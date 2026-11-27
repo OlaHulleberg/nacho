@@ -251,8 +251,8 @@ async fn ui_snapshot_tracks_surfaces_and_theme_lifecycle() -> Result<(), Box<dyn
     let surfaces = snapshot["result"]["surfaces"]
         .as_array()
         .ok_or("missing surfaces")?;
-    assert_eq!(surfaces.len(), 1);
-    assert_eq!(surfaces[0]["id"], "test.ui.surface");
+    assert!(surfaces.iter().any(|s| s["id"] == "marketplace.panel"));
+    assert!(surfaces.iter().any(|s| s["id"] == "test.ui.surface"));
     assert_eq!(snapshot["result"]["theme"]["accent"], "#ff0000");
 
     let unload = json!({"plugin_id": "test.ui"});
@@ -262,7 +262,8 @@ async fn ui_snapshot_tracks_surfaces_and_theme_lifecycle() -> Result<(), Box<dyn
     let surfaces = after["result"]["surfaces"]
         .as_array()
         .ok_or("missing surfaces")?;
-    assert!(surfaces.is_empty());
+    assert!(surfaces.iter().any(|s| s["id"] == "marketplace.panel"));
+    assert!(!surfaces.iter().any(|s| s["id"] == "test.ui.surface"));
     assert_eq!(after["result"]["theme"]["accent"], Value::Null);
 
     server.abort();

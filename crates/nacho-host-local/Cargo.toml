@@ -15,6 +15,7 @@ nacho-codemode = { path = "../../plugins/codemode", features = ["native"] }
 nacho-contracts = { workspace = true }
 nacho-durable-loop = { path = "../../plugins/durable-loop", features = ["native"] }
 nacho-kernel = { workspace = true }
+nacho-marketplace = { path = "../../plugins/marketplace", features = ["native"] }
 nacho-ui-registry = { path = "../../plugins/ui-registry", features = ["native"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 rpc-acp = { path = "../../plugins/rpc-acp" }
@@ -29,6 +30,7 @@ wasmtime = { workspace = true }
 wasmtime-wasi = { workspace = true }
 
 [dev-dependencies]
+sha2 = "0.11"
 tokio-tungstenite = "0.30"
 
 [lints]

@@ -38,52 +38,8 @@ pub async fn boot_full_kernel(
 ) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
     let kernel = Kernel::with_loader(loader);
-    let storage = match db_path {
-        Some(path) => SqliteStoragePlugin::open(path)?,
-        None => SqliteStoragePlugin::in_memory()?,
-    };
-    kernel
-        .register_plugin(Arc::new(storage), Payload::empty())
-        .await?;
-    kernel
-        .register_plugin(Arc::new(LocalHttpPlugin::new()), Payload::empty())
-        .await?;
-    kernel
-        .register_plugin(Arc::new(LocalWasmExecPlugin::new()), Payload::empty())
-        .await?;
-    kernel
-        .register_plugin(
-            Arc::new(KernelControlPlugin::new(kernel.clone())),
-            Payload::empty(),
-        )
-        .await?;
-    kernel
-        .register_plugin(
-            Arc::new(session_log::SessionLogNativePlugin::new()),
-            Payload::empty(),
-        )
-        .await?;
-    kernel
-        .register_plugin(Arc::new(llm::LlmNativePlugin::new()), Payload::empty())
-        .await?;
-    kernel
-        .register_plugin(
-            Arc::new(nacho_codemode::CodeModeNativePlugin::new()),
-            Payload::empty(),
-        )
-        .await?;
-    kernel
-        .register_plugin(
-            Arc::new(nacho_durable_loop::DurableLoopNativePlugin::new()),
-            Payload::empty(),
-        )
-        .await?;
-    kernel
-        .register_plugin(
-            Arc::new(nacho_ui_registry::UiRegistryNativePlugin::new()),
-            Payload::empty(),
-        )
-        .await?;
+    mount_host_capabilities(&kernel, db_path).await?;
+    mount_standard_plugins(&kernel).await?;
     let rpc = Arc::new(RpcAcpPlugin::new());
     kernel
         .register_plugin(
@@ -92,6 +48,35 @@ pub async fn boot_full_kernel(
         )
         .await?;
     Ok((kernel, rpc))
+}
+
+async fn mount_host_capabilities(kernel: &Kernel, db_path: Option<&Path>) -> Result<(), KernelError> {
+    let storage = match db_path {
+        Some(path) => SqliteStoragePlugin::open(path)?,
+        None => SqliteStoragePlugin::in_memory()?,
+    };
+    kernel.register_plugin(Arc::new(storage), Payload::empty()).await?;
+    kernel.register_plugin(Arc::new(LocalHttpPlugin::new()), Payload::empty()).await?;
+    kernel.register_plugin(Arc::new(LocalWasmExecPlugin::new()), Payload::empty()).await?;
+    kernel
+        .register_plugin(Arc::new(KernelControlPlugin::new(kernel.clone())), Payload::empty())
+        .await?;
+    Ok(())
+}
+
+async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
+    let plugins: Vec<Arc<dyn nacho_kernel::PluginInstance>> = vec![
+        Arc::new(session_log::SessionLogNativePlugin::new()),
+        Arc::new(llm::LlmNativePlugin::new()),
+        Arc::new(nacho_codemode::CodeModeNativePlugin::new()),
+        Arc::new(nacho_durable_loop::DurableLoopNativePlugin::new()),
+        Arc::new(nacho_ui_registry::UiRegistryNativePlugin::new()),
+        Arc::new(nacho_marketplace::MarketplaceNativePlugin::new()),
+    ];
+    for plugin in plugins {
+        kernel.register_plugin(plugin, Payload::empty()).await?;
+    }
+    Ok(())
 }
 
 pub fn build_router(kernel: Kernel, rpc: Arc<RpcAcpPlugin>) -> Router {

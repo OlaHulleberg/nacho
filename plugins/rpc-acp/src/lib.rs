@@ -105,10 +105,13 @@ impl RpcAcpPlugin {
             "nacho/plugin/load" => self.plugin_load(params).await,
             "nacho/plugin/reload" => self.plugin_reload(params).await,
             "nacho/plugin/unload" => self.plugin_unload(params).await,
-            other => Err(RpcError {
-                code: METHOD_NOT_FOUND,
-                message: format!("method not found: {other}"),
-            }),
+            other => match other.strip_prefix("nacho/marketplace/") {
+                Some(method) => self.call(services::MARKETPLACE, method, params).await,
+                None => Err(RpcError {
+                    code: METHOD_NOT_FOUND,
+                    message: format!("method not found: {other}"),
+                }),
+            },
         }
     }
 

@@ -38,6 +38,21 @@ impl KernelControlPlugin {
         self.kernel.unload(&request.plugin_id).await?;
         Payload::json(&json!({ "unloaded": request.plugin_id }))
     }
+
+    async fn schedule_reload_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
+        let request: PluginReloadReq = input.parse_json()?;
+        let bytes = decode_wasm(&request.wasm_base64)?;
+        let plugin_id = request.plugin_id;
+        let target = plugin_id.clone();
+        let kernel = self.kernel.clone();
+        std::mem::drop(tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            if let Err(error) = kernel.reload_bytes(&target, &bytes, None).await {
+                tracing::warn!(plugin = %target, error = %error, "scheduled plugin reload failed");
+            }
+        }));
+        Payload::json(&json!({ "scheduled": true, "plugin_id": plugin_id }))
+    }
 }
 
 impl PluginInstance for KernelControlPlugin {
@@ -78,6 +93,7 @@ impl PluginInstance for KernelControlPlugin {
                 "status" => Payload::json(&self.kernel.status()),
                 "load_plugin" => self.load_plugin(input).await,
                 "reload_plugin" => self.reload_plugin(input).await,
+                "schedule_reload_plugin" => self.schedule_reload_plugin(input).await,
                 "unload_plugin" => self.unload_plugin(input).await,
                 other => Err(KernelError::plugin(
                     "unknown_method",
