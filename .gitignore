@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+.env
+.env.*
+!.env.example
+.wrangler/
+worker/build/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
