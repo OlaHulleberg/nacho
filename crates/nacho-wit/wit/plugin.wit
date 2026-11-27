@@ -1,0 +1,91 @@
+package nacho:kernel@0.1.0;
+
+interface types {
+    /// Opaque handle identifying a registered effect inside a plugin's EffectScope.
+    type handle = u64;
+
+    /// Static plugin metadata and spatial dependency declarations (Cordis Reactive DI).
+    record manifest {
+        id: string,
+        version: string,
+        /// Capability/service keys this plugin provides (e.g. "service.llm").
+        provides: list<string>,
+        /// Capability/service keys that must be active before this plugin mounts.
+        requires: list<string>,
+    }
+
+    /// Transport-neutral typed payload passed across service calls and events.
+    record payload {
+        content-type: string,
+        body: list<u8>,
+    }
+
+    /// Outcome of a waterfall event interceptor.
+    variant intercept-outcome {
+        /// Pass this (possibly transformed) payload to the next interceptor/subscribers.
+        pass(payload),
+        /// Short-circuit remaining interceptors and subscribers with this payload.
+        halt(payload),
+    }
+
+    /// Structured error crossing the plugin boundary.
+    record plugin-error {
+        code: string,
+        message: string,
+    }
+}
+
+/// Cordis host context imported by every plugin.
+/// Every registration is bound to the plugin's EffectScope and unwound in LIFO order on dispose.
+interface host {
+    use types.{handle, payload, plugin-error};
+
+    /// Register a service key served by this plugin's `invoke-service` export.
+    provide-service: func(service: string) -> result<handle, plugin-error>;
+
+    /// Call any currently active service in the kernel.
+    call-service: func(service: string, method: string, input: payload) -> result<payload, plugin-error>;
+
+    /// Subscribe to broadcast events on `topic` (dispatched to `on-event`).
+    subscribe: func(topic: string) -> result<handle, plugin-error>;
+
+    /// Register a waterfall interceptor on `topic` (lower priority runs first).
+    intercept: func(topic: string, priority: s32) -> result<handle, plugin-error>;
+
+    /// Emit an event into the kernel bus (interceptors run first, then subscribers).
+    emit: func(topic: string, data: payload) -> result<payload, plugin-error>;
+
+    /// Explicitly dispose a single handle early.
+    dispose: func(h: handle);
+
+    /// Forward a structured log entry to the host runtime.
+    log: func(level: string, message: string);
+}
+
+/// Lifecycle & dispatch interface exported by every Nacho plugin component.
+interface lifecycle {
+    use types.{manifest, payload, intercept-outcome, plugin-error};
+
+    /// Return static plugin metadata and dependency declarations.
+    describe: func() -> manifest;
+
+    /// Mount the plugin into its fresh EffectScope once all `requires` are satisfied.
+    mount: func(config: payload) -> result<_, plugin-error>;
+
+    /// Notify the plugin before the kernel unwinds its LIFO disposables.
+    unmount: func() -> result<_, plugin-error>;
+
+    /// Handle an invocation targeting a service registered by this plugin.
+    invoke-service: func(service: string, method: string, input: payload) -> result<payload, plugin-error>;
+
+    /// Handle a broadcast event for a subscribed topic.
+    on-event: func(topic: string, data: payload) -> result<_, plugin-error>;
+
+    /// Handle a waterfall interceptor for an intercepted topic.
+    on-intercept: func(topic: string, data: payload) -> result<intercept-outcome, plugin-error>;
+}
+
+world plugin {
+    import host;
+    export lifecycle;
+}

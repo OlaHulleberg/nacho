@@ -1,0 +1,349 @@
+//! Ergonomic Rust SDK for writing hot-swappable Nacho WASM Component plugins.
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(target_arch = "wasm32")]
+pub mod bindings {
+    wit_bindgen::generate!({
+        path: "../nacho-wit/wit",
+        world: "plugin",
+        pub_export_macro: true,
+        export_macro_name: "__export_wit_plugin",
+    });
+}
+
+/// Static plugin metadata and Cordis spatial dependency declarations.
+#[derive(Debug, Clone)]
+pub struct Manifest {
+    pub id: String,
+    pub version: String,
+    pub provides: Vec<String>,
+    pub requires: Vec<String>,
+}
+
+/// Typed payload envelope crossing service & event boundaries.
+#[derive(Debug, Clone)]
+pub struct Payload {
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+impl Payload {
+    pub const JSON: &'static str = "application/json";
+
+    pub fn empty() -> Self {
+        Self {
+            content_type: "application/octet-stream".into(),
+            body: Vec::new(),
+        }
+    }
+
+    pub fn json<T: Serialize>(value: &T) -> Result<Self, PluginError> {
+        let body = serde_json::to_vec(value)
+            .map_err(|e| PluginError::new("serialize", e.to_string()))?;
+        Ok(Self {
+            content_type: Self::JSON.into(),
+            body,
+        })
+    }
+
+    pub fn parse_json<T: for<'de> Deserialize<'de>>(&self) -> Result<T, PluginError> {
+        serde_json::from_slice(&self.body)
+            .map_err(|e| PluginError::new("deserialize", e.to_string()))
+    }
+}
+
+/// Outcome of a waterfall event interceptor.
+#[derive(Debug, Clone)]
+pub enum InterceptOutcome {
+    Pass(Payload),
+    Halt(Payload),
+}
+
+/// Structured error returned by plugin callbacks.
+#[derive(Debug, Clone)]
+pub struct PluginError {
+    pub code: String,
+    pub message: String,
+}
+
+impl PluginError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// Host capability handle available to plugins during lifecycle and dispatch callbacks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PluginCtx;
+
+impl PluginCtx {
+    #[cfg(target_arch = "wasm32")]
+    pub fn provide_service(&self, service: &str) -> Result<u64, PluginError> {
+        bindings::nacho::kernel::host::provide_service(service).map_err(Into::into)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn provide_service(&self, _service: &str) -> Result<u64, PluginError> {
+        Err(PluginError::new("host_only", "PluginCtx requires wasm32 guest target"))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn call_service(
+        &self,
+        service: &str,
+        method: &str,
+        input: Payload,
+    ) -> Result<Payload, PluginError> {
+        bindings::nacho::kernel::host::call_service(service, method, &input.into())
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn call_service(
+        &self,
+        _service: &str,
+        _method: &str,
+        _input: Payload,
+    ) -> Result<Payload, PluginError> {
+        Err(PluginError::new("host_only", "PluginCtx requires wasm32 guest target"))
+    }
+
+    pub fn call_json<Req: Serialize, Res: for<'de> Deserialize<'de>>(
+        &self,
+        service: &str,
+        method: &str,
+        req: &Req,
+    ) -> Result<Res, PluginError> {
+        let res = self.call_service(service, method, Payload::json(req)?)?;
+        res.parse_json()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn subscribe(&self, topic: &str) -> Result<u64, PluginError> {
+        bindings::nacho::kernel::host::subscribe(topic).map_err(Into::into)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn subscribe(&self, _topic: &str) -> Result<u64, PluginError> {
+        Err(PluginError::new("host_only", "PluginCtx requires wasm32 guest target"))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn intercept(&self, topic: &str, priority: i32) -> Result<u64, PluginError> {
+        bindings::nacho::kernel::host::intercept(topic, priority).map_err(Into::into)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn intercept(&self, _topic: &str, _priority: i32) -> Result<u64, PluginError> {
+        Err(PluginError::new("host_only", "PluginCtx requires wasm32 guest target"))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn emit(&self, topic: &str, data: Payload) -> Result<Payload, PluginError> {
+        bindings::nacho::kernel::host::emit(topic, &data.into())
+            .map(Into::into)
+            .map_err(Into::into)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn emit(&self, _topic: &str, _data: Payload) -> Result<Payload, PluginError> {
+        Err(PluginError::new("host_only", "PluginCtx requires wasm32 guest target"))
+    }
+
+    pub fn emit_json<T: Serialize>(&self, topic: &str, value: &T) -> Result<Payload, PluginError> {
+        self.emit(topic, Payload::json(value)?)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn dispose(&self, handle: u64) {
+        bindings::nacho::kernel::host::dispose(handle);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn dispose(&self, _handle: u64) {}
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn log(&self, level: &str, message: &str) {
+        bindings::nacho::kernel::host::log(level, message);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn log(&self, _level: &str, _message: &str) {}
+}
+
+/// Trait implemented by every Rust WASM plugin for Nacho.
+pub trait NachoPlugin: Default + 'static {
+    fn describe(&self) -> Manifest;
+
+    fn mount(&self, ctx: PluginCtx, config: Payload) -> Result<(), PluginError>;
+
+    fn unmount(&self, _ctx: PluginCtx) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    fn invoke_service(
+        &self,
+        _ctx: PluginCtx,
+        service: &str,
+        method: &str,
+        _input: Payload,
+    ) -> Result<Payload, PluginError> {
+        Err(PluginError::new(
+            "unimplemented",
+            format!("unhandled service call {service}.{method}"),
+        ))
+    }
+
+    fn on_event(
+        &self,
+        _ctx: PluginCtx,
+        _topic: &str,
+        _data: Payload,
+    ) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    fn on_intercept(
+        &self,
+        _ctx: PluginCtx,
+        _topic: &str,
+        data: Payload,
+    ) -> Result<InterceptOutcome, PluginError> {
+        Ok(InterceptOutcome::Pass(data))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod wit_conversions {
+    use super::*;
+    use crate::bindings::nacho::kernel::types as wit;
+
+    impl From<Manifest> for wit::Manifest {
+        fn from(m: Manifest) -> Self {
+            Self {
+                id: m.id,
+                version: m.version,
+                provides: m.provides,
+                requires: m.requires,
+            }
+        }
+    }
+
+    impl From<Payload> for wit::Payload {
+        fn from(p: Payload) -> Self {
+            Self {
+                content_type: p.content_type,
+                body: p.body,
+            }
+        }
+    }
+
+    impl From<wit::Payload> for Payload {
+        fn from(p: wit::Payload) -> Self {
+            Self {
+                content_type: p.content_type,
+                body: p.body,
+            }
+        }
+    }
+
+    impl From<InterceptOutcome> for wit::InterceptOutcome {
+        fn from(o: InterceptOutcome) -> Self {
+            match o {
+                InterceptOutcome::Pass(p) => Self::Pass(p.into()),
+                InterceptOutcome::Halt(p) => Self::Halt(p.into()),
+            }
+        }
+    }
+
+    impl From<PluginError> for wit::PluginError {
+        fn from(e: PluginError) -> Self {
+            Self {
+                code: e.code,
+                message: e.message,
+            }
+        }
+    }
+
+    impl From<wit::PluginError> for PluginError {
+        fn from(e: wit::PluginError) -> Self {
+            Self {
+                code: e.code,
+                message: e.message,
+            }
+        }
+    }
+}
+
+/// Export a [`NachoPlugin`] type as a `nacho:kernel@0.1.0` WASM Component.
+#[macro_export]
+macro_rules! export_plugin {
+    ($plugin_ty:ident) => {
+        #[cfg(target_arch = "wasm32")]
+        mod __nacho_export {
+            use super::$plugin_ty;
+            use std::sync::OnceLock;
+            use $crate::bindings::exports::nacho::kernel::lifecycle::Guest;
+            use $crate::bindings::nacho::kernel::types as wit;
+            use $crate::{NachoPlugin, PluginCtx};
+
+            static INSTANCE: OnceLock<$plugin_ty> = OnceLock::new();
+
+            fn instance() -> &'static $plugin_ty {
+                INSTANCE.get_or_init(<$plugin_ty as Default>::default)
+            }
+
+            struct Bridge;
+
+            impl Guest for Bridge {
+                fn describe() -> wit::Manifest {
+                    instance().describe().into()
+                }
+
+                fn mount(config: wit::Payload) -> Result<(), wit::PluginError> {
+                    instance()
+                        .mount(PluginCtx, config.into())
+                        .map_err(Into::into)
+                }
+
+                fn unmount() -> Result<(), wit::PluginError> {
+                    instance().unmount(PluginCtx).map_err(Into::into)
+                }
+
+                fn invoke_service(
+                    service: String,
+                    method: String,
+                    input: wit::Payload,
+                ) -> Result<wit::Payload, wit::PluginError> {
+                    instance()
+                        .invoke_service(PluginCtx, &service, &method, input.into())
+                        .map(Into::into)
+                        .map_err(Into::into)
+                }
+
+                fn on_event(topic: String, data: wit::Payload) -> Result<(), wit::PluginError> {
+                    instance()
+                        .on_event(PluginCtx, &topic, data.into())
+                        .map_err(Into::into)
+                }
+
+                fn on_intercept(
+                    topic: String,
+                    data: wit::Payload,
+                ) -> Result<wit::InterceptOutcome, wit::PluginError> {
+                    instance()
+                        .on_intercept(PluginCtx, &topic, data.into())
+                        .map(Into::into)
+                        .map_err(Into::into)
+                }
+            }
+
+            $crate::bindings::__export_wit_plugin!(Bridge with_types_in $crate::bindings);
+        }
+    };
+}

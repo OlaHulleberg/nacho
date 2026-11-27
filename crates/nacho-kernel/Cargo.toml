@@ -1,0 +1,15 @@
+[package]
+name = "nacho-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure Cordis microkernel for Nacho: spatiotemporal composability, LIFO effect scopes, reactive DI, and hot-swappable plugin lifecycle."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
