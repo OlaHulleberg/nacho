@@ -167,7 +167,7 @@ fn render_code(value: &str, language: Option<&str>, palette: NachoPalette) -> An
     box_el
         .child(
             div()
-                .font_family("DejaVu Sans Mono")
+                .font_family("monospace")
                 .text_xs()
                 .text_color(palette.text)
                 .child(value.to_owned()),
@@ -240,7 +240,7 @@ fn render_key_value(key: &str, value: &str, palette: NachoPalette) -> AnyElement
         .child(
             div()
                 .text_xs()
-                .font_family("DejaVu Sans Mono")
+                .font_family("monospace")
                 .text_color(palette.text)
                 .child(value.to_owned()),
         )
@@ -271,7 +271,7 @@ fn render_progress(
                 .child(
                     div()
                         .text_xs()
-                        .font_family("DejaVu Sans Mono")
+                        .font_family("monospace")
                         .text_color(palette.muted)
                         .child(header_right),
                 ),

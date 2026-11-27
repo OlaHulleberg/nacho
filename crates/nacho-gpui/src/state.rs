@@ -16,6 +16,26 @@ pub enum InspectorTab {
     PluginSurface(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanelToggle {
+    #[default]
+    Open,
+    Closed,
+}
+
+impl PanelToggle {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Open => Self::Closed,
+            Self::Closed => Self::Open,
+        }
+    }
+
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Open)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ConnectionStatus {
     #[default]
@@ -147,6 +167,9 @@ pub struct AppViewState {
     pub workspace_files: BTreeMap<String, String>,
     pub selected_workspace_file: Option<String>,
     pub inspector_tab: InspectorTab,
+    pub sidebar_toggle: PanelToggle,
+    pub inspector_toggle: PanelToggle,
+    pub connection_drawer: PanelToggle,
     pub theme_mode: NachoThemeMode,
     pub busy_label: Option<String>,
     pub status_notice: Option<String>,
@@ -167,6 +190,9 @@ impl Default for AppViewState {
             workspace_files: BTreeMap::new(),
             selected_workspace_file: None,
             inspector_tab: InspectorTab::Plugins,
+            sidebar_toggle: PanelToggle::Open,
+            inspector_toggle: PanelToggle::Open,
+            connection_drawer: PanelToggle::Closed,
             theme_mode: NachoThemeMode::Dark,
             busy_label: None,
             status_notice: None,
@@ -238,20 +264,28 @@ impl AppViewState {
             .find(|surface| surface.id == target_id && matches!(surface.slot, UiSlot::MainView))
     }
 
+    pub fn active_plugin_count(&self) -> usize {
+        self.kernel_status
+            .plugins
+            .iter()
+            .filter(|p| matches!(p.state, PluginStateDto::Active))
+            .count()
+    }
+
     pub fn sidebar_visible(&self) -> bool {
-        self.ui.layout.show_sidebar.unwrap_or(true)
+        self.ui.layout.show_sidebar.unwrap_or(true) && self.sidebar_toggle.is_open()
     }
 
     pub fn sidebar_width(&self) -> f32 {
-        f32::from(self.ui.layout.sidebar_width.unwrap_or(250))
+        f32::from(self.ui.layout.sidebar_width.unwrap_or(244))
     }
 
     pub fn inspector_visible(&self) -> bool {
-        self.ui.layout.show_inspector.unwrap_or(true)
+        self.ui.layout.show_inspector.unwrap_or(true) && self.inspector_toggle.is_open()
     }
 
     pub fn inspector_width(&self) -> f32 {
-        f32::from(self.ui.layout.inspector_width.unwrap_or(320))
+        f32::from(self.ui.layout.inspector_width.unwrap_or(340))
     }
 
     pub fn status_bar_visible(&self) -> bool {

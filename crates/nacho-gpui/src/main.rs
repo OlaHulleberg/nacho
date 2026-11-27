@@ -33,7 +33,7 @@ fn main() {
             gpui_component::init(cx);
             apply_gpui_theme(NachoThemeMode::Dark, cx);
 
-            let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+            let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {

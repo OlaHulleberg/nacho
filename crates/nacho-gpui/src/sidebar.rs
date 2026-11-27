@@ -1,5 +1,5 @@
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -26,108 +26,260 @@ pub fn render_sidebar(
         .bg(palette.panel)
         .border_r_1()
         .border_color(palette.border)
-        .child(render_brand_header(app, palette, cx))
-        .child(render_endpoint_box(app, palette, cx))
-        .child(render_session_actions(app, palette, cx))
-        .child(render_session_list(app, palette, cx))
+        .child(render_rail_header(app, palette, cx))
+        .child(render_thread_list(app, palette, cx))
         .child(render_sidebar_plugins(app, palette, cx))
+        .when(app.view.connection_drawer.is_open(), |el| {
+            el.child(render_endpoint_drawer(app, palette, cx))
+        })
+        .child(render_connection_dock(app, palette, cx))
 }
 
-fn render_brand_header(
+fn render_rail_header(
     app: &NachoApp,
     palette: NachoPalette,
     cx: &mut Context<NachoApp>,
 ) -> impl IntoElement {
-    let theme_label = app.view.theme_mode.label();
-    v_flex()
-        .gap_2p5()
-        .p_3p5()
+    let busy = app.view.busy_label.is_some();
+    h_flex()
+        .h(px(48.))
+        .px_3()
+        .items_center()
+        .justify_between()
         .border_b_1()
         .border_color(palette.border)
         .child(
             h_flex()
                 .items_center()
-                .justify_between()
-                .child(render_brand_identity(app, palette))
+                .gap_2()
+                .child(img(app.logo_image.clone()).size(px(24.)))
                 .child(
-                    Button::new("theme-toggle")
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text)
+                        .child("Nacho"),
+                ),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    Button::new("refresh-all")
                         .ghost()
                         .compact()
                         .with_size(Size::Small)
-                        .label(theme_label)
+                        .disabled(busy)
+                        .label("↻")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_theme(cx);
+                            this.refresh_all(cx);
+                        })),
+                )
+                .child(
+                    Button::new("new-session")
+                        .ghost()
+                        .compact()
+                        .with_size(Size::Small)
+                        .disabled(busy)
+                        .label("+ New")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.create_new_session(cx);
                         })),
                 ),
         )
-        .child(render_status_pill(app, palette))
 }
 
-fn render_brand_identity(app: &NachoApp, palette: NachoPalette) -> impl IntoElement {
-    h_flex()
-        .items_center()
-        .gap_2p5()
+fn render_thread_list(
+    app: &NachoApp,
+    palette: NachoPalette,
+    cx: &mut Context<NachoApp>,
+) -> impl IntoElement {
+    let selected = app.view.selected_session_id.clone();
+    let mut rows = Vec::with_capacity(app.view.sessions.len());
+    for session in &app.view.sessions {
+        let is_selected = selected.as_deref() == Some(session.id.as_str());
+        rows.push(render_thread_row(session, is_selected, palette, cx));
+    }
+    v_flex()
+        .flex_1()
+        .min_h_0()
         .child(
-            div()
-                .size(px(36.))
-                .rounded(px(10.))
-                .bg(palette.accent_soft)
-                .border_1()
-                .border_color(palette.border)
-                .overflow_hidden()
-                .flex_shrink_0()
-                .child(img(app.logo_image.clone()).size(px(36.))),
-        )
-        .child(
-            v_flex()
+            h_flex()
+                .px_3()
+                .pt_3()
+                .pb_1p5()
+                .items_center()
+                .justify_between()
                 .child(
                     div()
-                        .text_base()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(palette.text)
-                        .child("Nacho"),
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.muted)
+                        .child("Threads"),
                 )
                 .child(
                     div()
                         .text_xs()
+                        .font_family("monospace")
                         .text_color(palette.muted)
-                        .child("Malleable Agent"),
-                ),
-        )
-}
-
-fn render_status_pill(app: &NachoApp, palette: NachoPalette) -> impl IntoElement {
-    let status = &app.view.connection;
-    let (status_fg, status_bg) = status_colors(status, palette);
-    h_flex()
-        .items_center()
-        .justify_between()
-        .px_2p5()
-        .py_1()
-        .rounded(px(8.))
-        .bg(status_bg)
-        .child(
-            h_flex()
-                .items_center()
-                .gap_1p5()
-                .child(div().size(px(7.)).rounded(px(99.)).bg(status_fg))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(status_fg)
-                        .child(status.label().to_owned()),
+                        .child(app.view.sessions.len().to_string()),
                 ),
         )
         .child(
             div()
-                .text_xs()
-                .text_color(palette.muted)
-                .child(app.view.endpoint.label()),
+                .id("session-list-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .px_2()
+                .pb_3()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .children(rows)
+                .when(app.view.sessions.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .px_2p5()
+                            .py_3()
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .child("No threads yet. Type below or click + New."),
+                    )
+                }),
         )
 }
 
-fn render_endpoint_box(
+fn render_thread_row(
+    session: &SessionMeta,
+    selected: bool,
+    palette: NachoPalette,
+    cx: &mut Context<NachoApp>,
+) -> impl IntoElement + use<> {
+    let session_id = session.id.clone();
+    let title = if session.title.trim().is_empty() {
+        session.id.clone()
+    } else {
+        session.title.clone()
+    };
+    let bg = if selected {
+        palette.hover
+    } else {
+        palette.panel
+    };
+
+    h_flex()
+        .id(SharedString::from(format!("sess-{}", session.id)))
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_2()
+        .rounded(px(8.))
+        .bg(bg)
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.hover))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.select_session(session_id.clone(), cx);
+        }))
+        .child(
+            div()
+                .w(px(2.))
+                .h(px(22.))
+                .rounded(px(99.))
+                .bg(if selected {
+                    palette.accent
+                } else {
+                    palette.panel
+                }),
+        )
+        .child(render_thread_row_text(session, title, selected, palette))
+}
+
+fn render_thread_row_text(
+    session: &SessionMeta,
+    title: String,
+    selected: bool,
+    palette: NachoPalette,
+) -> impl IntoElement {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_0p5()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(palette.text)
+                .truncate()
+                .child(title),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family("monospace")
+                        .text_color(palette.muted)
+                        .truncate()
+                        .child(session.id.clone()),
+                )
+                .when_some(session.parent_session_id.as_ref(), |el, parent| {
+                    el.child(
+                        div()
+                            .px_1p5()
+                            .rounded(px(4.))
+                            .bg(palette.card)
+                            .text_xs()
+                            .text_color(palette.accent)
+                            .child(format!("↳ {parent}")),
+                    )
+                }),
+        )
+}
+
+fn render_sidebar_plugins(
+    app: &NachoApp,
+    palette: NachoPalette,
+    cx: &mut Context<NachoApp>,
+) -> impl IntoElement {
+    let surfaces = app
+        .view
+        .surfaces_for_slot(|slot| matches!(slot, UiSlot::Sidebar));
+    if surfaces.is_empty() {
+        return div().into_any_element();
+    }
+    let mut rendered = Vec::with_capacity(surfaces.len());
+    for surface in surfaces {
+        rendered.push(render_ui_surface(surface, palette, cx));
+    }
+    v_flex()
+        .max_h(px(220.))
+        .border_t_1()
+        .border_color(palette.border)
+        .child(
+            div()
+                .id("sidebar-plugins-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .p_2p5()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(rendered),
+        )
+        .into_any_element()
+}
+
+fn render_endpoint_drawer(
     app: &NachoApp,
     palette: NachoPalette,
     cx: &mut Context<NachoApp>,
@@ -136,7 +288,8 @@ fn render_endpoint_box(
     v_flex()
         .gap_2()
         .p_3()
-        .border_b_1()
+        .bg(palette.card)
+        .border_t_1()
         .border_color(palette.border)
         .child(render_endpoint_tabs(is_local, palette, cx))
         .child(Input::new(&app.endpoint_input).with_size(Size::Small))
@@ -145,7 +298,7 @@ fn render_endpoint_box(
         })
         .child(
             Button::new("connect-endpoint")
-                .secondary()
+                .primary()
                 .with_size(Size::Small)
                 .label("Connect")
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -178,15 +331,11 @@ fn endpoint_tab_button(
 ) -> impl IntoElement {
     let target_local = label == "Local";
     let bg = if active {
-        palette.accent
+        palette.hover
     } else {
         palette.canvas
     };
-    let fg = if active {
-        palette.accent_ink
-    } else {
-        palette.muted
-    };
+    let fg = if active { palette.text } else { palette.muted };
     div()
         .id(SharedString::from(format!("ep-{label}")))
         .flex_1()
@@ -194,7 +343,7 @@ fn endpoint_tab_button(
         .rounded(px(6.))
         .bg(bg)
         .text_xs()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .flex()
         .justify_center()
@@ -205,215 +354,70 @@ fn endpoint_tab_button(
         .child(label)
 }
 
-fn render_session_actions(
+fn render_connection_dock(
     app: &NachoApp,
     palette: NachoPalette,
     cx: &mut Context<NachoApp>,
 ) -> impl IntoElement {
-    let busy = app.view.busy_label.is_some();
+    let dock_label = format!(
+        "{} · {}",
+        app.view.endpoint.label(),
+        app.view.connection.label()
+    );
+    let (dot_fg, _) = status_colors(&app.view.connection, palette);
+    let chevron = if app.view.connection_drawer.is_open() { "▾" } else { "▴" };
+    let theme_label = app.view.theme_mode.label();
+
     h_flex()
-        .gap_2()
-        .px_3()
-        .py_2p5()
-        .border_b_1()
-        .border_color(palette.border)
-        .child(
-            div().flex_1().child(
-                Button::new("new-session")
-                    .primary()
-                    .with_size(Size::Small)
-                    .disabled(busy)
-                    .label("New Session")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.create_new_session(cx);
-                    })),
-            ),
-        )
-        .child(
-            Button::new("refresh-all")
-                .secondary()
-                .with_size(Size::Small)
-                .disabled(busy)
-                .label("Refresh")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.refresh_all(cx);
-                })),
-        )
-}
-
-fn render_session_list(
-    app: &NachoApp,
-    palette: NachoPalette,
-    cx: &mut Context<NachoApp>,
-) -> impl IntoElement {
-    let selected = app.view.selected_session_id.clone();
-    let mut rows = Vec::with_capacity(app.view.sessions.len());
-    for session in &app.view.sessions {
-        let is_selected = selected.as_deref() == Some(session.id.as_str());
-        rows.push(render_session_row(session, is_selected, palette, cx));
-    }
-    v_flex()
-        .flex_1()
-        .min_h_0()
-        .child(
-            div()
-                .px_3()
-                .pt_2p5()
-                .pb_1()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(palette.muted)
-                .child(format!("SESSIONS ({})", app.view.sessions.len())),
-        )
-        .child(
-            div()
-                .id("session-list-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scrollbar()
-                .px_2p5()
-                .pb_3()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .children(rows)
-                .when(app.view.sessions.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .p_3()
-                            .rounded(px(8.))
-                            .bg(palette.card)
-                            .border_1()
-                            .border_color(palette.border)
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .child("No sessions yet. Click New Session or Connect."),
-                    )
-                }),
-        )
-}
-
-fn render_session_row(
-    session: &SessionMeta,
-    selected: bool,
-    palette: NachoPalette,
-    cx: &mut Context<NachoApp>,
-) -> impl IntoElement + use<> {
-    let session_id = session.id.clone();
-    let title = if session.title.trim().is_empty() {
-        session.id.clone()
-    } else {
-        session.title.clone()
-    };
-    let bg = if selected {
-        palette.accent_soft
-    } else {
-        palette.panel
-    };
-    let border = if selected {
-        palette.accent
-    } else {
-        palette.border
-    };
-
-    div()
-        .id(SharedString::from(format!("sess-{}", session.id)))
-        .p_2p5()
-        .rounded(px(8.))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .cursor_pointer()
-        .hover(|s| s.bg(palette.card))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.select_session(session_id.clone(), cx);
-        }))
-        .child(render_session_row_content(session, title, palette))
-}
-
-fn render_session_row_content(
-    session: &SessionMeta,
-    title: String,
-    palette: NachoPalette,
-) -> impl IntoElement {
-    v_flex()
-        .gap_1()
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(palette.text)
-                .truncate()
-                .child(title),
-        )
-        .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .truncate()
-                        .child(session.id.clone()),
-                )
-                .when_some(session.parent_session_id.as_ref(), |el, parent| {
-                    el.child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(4.))
-                            .bg(palette.card)
-                            .text_xs()
-                            .text_color(palette.accent)
-                            .child(format!("fork:{parent}")),
-                    )
-                }),
-        )
-}
-
-fn render_sidebar_plugins(
-    app: &NachoApp,
-    palette: NachoPalette,
-    cx: &mut Context<NachoApp>,
-) -> impl IntoElement {
-    let surfaces = app
-        .view
-        .surfaces_for_slot(|slot| matches!(slot, UiSlot::Sidebar));
-    if surfaces.is_empty() {
-        return div().into_any_element();
-    }
-    let mut rendered = Vec::with_capacity(surfaces.len());
-    for surface in surfaces {
-        rendered.push(render_ui_surface(surface, palette, cx));
-    }
-    v_flex()
-        .max_h(px(260.))
+        .px_2p5()
+        .py_2()
+        .items_center()
+        .justify_between()
+        .gap_1p5()
         .border_t_1()
         .border_color(palette.border)
         .child(
-            div()
-                .px_3()
-                .pt_2()
-                .pb_1()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(palette.muted)
-                .child("PLUGINS"),
+            h_flex()
+                .id("connection-dock-toggle")
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .px_2()
+                .py_1p5()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_connection_drawer(cx);
+                }))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(div().size(px(7.)).rounded(px(99.)).bg(dot_fg))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text)
+                                .truncate()
+                                .child(dock_label),
+                        ),
+                )
+                .child(div().text_xs().text_color(palette.muted).child(chevron)),
         )
         .child(
-            div()
-                .id("sidebar-plugins-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scrollbar()
-                .p_2p5()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .children(rendered),
+            Button::new("theme-toggle")
+                .ghost()
+                .compact()
+                .with_size(Size::Small)
+                .label(theme_label)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_theme(cx);
+                })),
         )
-        .into_any_element()
 }
 
 fn status_colors(status: &ConnectionStatus, palette: NachoPalette) -> (gpui::Hsla, gpui::Hsla) {

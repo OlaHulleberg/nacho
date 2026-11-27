@@ -34,6 +34,7 @@ pub struct NachoPalette {
     pub canvas: Hsla,
     pub panel: Hsla,
     pub card: Hsla,
+    pub hover: Hsla,
     pub code_bg: Hsla,
     pub border: Hsla,
     pub text: Hsla,
@@ -62,49 +63,51 @@ impl NachoPalette {
 
     pub fn dark() -> Self {
         Self {
-            canvas: rgb(0x121215).into(),
-            panel: rgb(0x19191E).into(),
-            card: rgb(0x1F1F26).into(),
-            code_bg: rgb(0x0D0D10).into(),
-            border: rgb(0x26262E).into(),
-            text: rgb(0xF4F4F7).into(),
-            muted: rgb(0x9494A3).into(),
+            canvas: rgb(0x0D0D10).into(),
+            panel: rgb(0x121216).into(),
+            card: rgb(0x17171D).into(),
+            hover: rgb(0x1E1E26).into(),
+            code_bg: rgb(0x09090C).into(),
+            border: rgb(0x22222B).into(),
+            text: rgb(0xECECF1).into(),
+            muted: rgb(0x848496).into(),
             accent: rgb(0xF58220).into(),
-            accent_soft: rgba(0xF5822026).into(),
-            accent_hover: rgb(0xFF9F43).into(),
-            accent_ink: rgb(0x14100C).into(),
+            accent_soft: rgba(0xF5822024).into(),
+            accent_hover: rgb(0xFF9838).into(),
+            accent_ink: rgb(0x140E08).into(),
             active_fg: rgb(0x34D399).into(),
-            active_bg: rgba(0x10B98126).into(),
+            active_bg: rgba(0x10B9811F).into(),
             pending_fg: rgb(0xFBBF24).into(),
-            pending_bg: rgba(0xF59E0B26).into(),
+            pending_bg: rgba(0xF59E0B1F).into(),
             failed_fg: rgb(0xFB7185).into(),
-            failed_bg: rgba(0xF43F5E26).into(),
-            user_card: rgba(0xF582201A).into(),
-            radius: 8.0,
+            failed_bg: rgba(0xF43F5E1F).into(),
+            user_card: rgb(0x1B1B23).into(),
+            radius: 10.0,
         }
     }
 
     pub fn light() -> Self {
         Self {
-            canvas: rgb(0xF7F5F2).into(),
-            panel: rgb(0xFFFFFF).into(),
-            card: rgb(0xF1EEE9).into(),
-            code_bg: rgb(0xEAE6DF).into(),
-            border: rgb(0xE2DDD5).into(),
-            text: rgb(0x1A1A1F).into(),
-            muted: rgb(0x6B6B78).into(),
+            canvas: rgb(0xFAF9F7).into(),
+            panel: rgb(0xF3F1ED).into(),
+            card: rgb(0xFFFFFF).into(),
+            hover: rgb(0xEAE6DF).into(),
+            code_bg: rgb(0xEFECE6).into(),
+            border: rgb(0xE4DFD6).into(),
+            text: rgb(0x18181C).into(),
+            muted: rgb(0x6E6E7C).into(),
             accent: rgb(0xE6700E).into(),
-            accent_soft: rgba(0xF5822022).into(),
+            accent_soft: rgba(0xF582201F).into(),
             accent_hover: rgb(0xF58220).into(),
             accent_ink: rgb(0xFFFFFF).into(),
             active_fg: rgb(0x059669).into(),
-            active_bg: rgba(0x10B9811F).into(),
+            active_bg: rgba(0x10B9811A).into(),
             pending_fg: rgb(0xD97706).into(),
-            pending_bg: rgba(0xF59E0B22).into(),
+            pending_bg: rgba(0xF59E0B1C).into(),
             failed_fg: rgb(0xE11D48).into(),
-            failed_bg: rgba(0xF43F5E1F).into(),
-            user_card: rgba(0xF5822014).into(),
-            radius: 8.0,
+            failed_bg: rgba(0xF43F5E1A).into(),
+            user_card: rgb(0xEFECE7).into(),
+            radius: 10.0,
         }
     }
 
@@ -122,9 +125,8 @@ impl NachoPalette {
         apply_hex(&mut out.muted, patch.muted.as_deref());
         if let Some(color) = patch.accent.as_deref().and_then(parse_hex_color) {
             out.accent = color;
-            out.accent_soft = with_alpha(color, 0.16);
+            out.accent_soft = with_alpha(color, 0.14);
             out.accent_hover = color;
-            out.user_card = with_alpha(color, 0.10);
         }
         apply_tone(&mut out.active_fg, &mut out.active_bg, patch.success.as_deref());
         apply_tone(&mut out.pending_fg, &mut out.pending_bg, patch.warning.as_deref());
@@ -180,10 +182,10 @@ pub fn apply_gpui_theme_with_patch(base_mode: NachoThemeMode, patch: &ThemePatch
         theme.colors.button_primary_foreground = palette.accent_ink;
         theme.colors.secondary = palette.card;
         theme.colors.secondary_foreground = palette.text;
-        theme.colors.secondary_hover = palette.border;
+        theme.colors.secondary_hover = palette.hover;
         theme.colors.button_secondary = palette.card;
         theme.colors.button_secondary_foreground = palette.text;
-        theme.colors.button_secondary_hover = palette.border;
+        theme.colors.button_secondary_hover = palette.hover;
         theme.colors.ring = palette.accent;
         theme.colors.sidebar = palette.panel;
         theme.colors.sidebar_border = palette.border;
@@ -200,7 +202,7 @@ fn apply_hex(slot: &mut Hsla, raw: Option<&str>) {
 fn apply_tone(fg: &mut Hsla, bg: &mut Hsla, raw: Option<&str>) {
     if let Some(color) = raw.and_then(parse_hex_color) {
         *fg = color;
-        *bg = with_alpha(color, 0.15);
+        *bg = with_alpha(color, 0.14);
     }
 }
 

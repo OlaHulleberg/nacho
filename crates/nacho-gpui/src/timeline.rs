@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    div, img, px,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Textarea;
@@ -9,9 +9,11 @@ use gpui_component::{Disableable as _, Sizable as _, Size, h_flex, v_flex};
 use nacho_contracts::ui::UiSlot;
 
 use crate::app::NachoApp;
-use crate::state::{CodeExecOutcome, ConnectionStatus, TimelineItem};
+use crate::state::{CodeExecOutcome, ConnectionStatus, InspectorTab, TimelineItem};
 use crate::theme::NachoPalette;
 use crate::ui_renderer::render_ui_surface;
+
+const CONTENT_MAX_WIDTH: f32 = 780.0;
 
 pub fn render_timeline(
     app: &NachoApp,
@@ -23,13 +25,13 @@ pub fn render_timeline(
         .h_full()
         .min_w_0()
         .bg(palette.canvas)
-        .child(render_session_header(app, palette, cx))
+        .child(render_top_chrome(app, palette, cx))
         .child(render_notice_banner(app, palette))
-        .child(render_events_stream(app, palette))
-        .child(render_composer(app, palette, cx))
+        .child(render_events_stream(app, palette, cx))
+        .child(render_floating_composer(app, palette, cx))
 }
 
-fn render_session_header(
+fn render_top_chrome(
     app: &NachoApp,
     palette: NachoPalette,
     cx: &mut Context<NachoApp>,
@@ -44,50 +46,24 @@ fn render_session_header(
                 s.title.as_str()
             }
         })
-        .unwrap_or("No Session Selected");
-    let session_id = app
-        .view
-        .selected_session_id
-        .as_deref()
-        .unwrap_or("—");
+        .unwrap_or("New Thread");
 
     h_flex()
+        .h(px(48.))
+        .px_4()
         .items_center()
         .justify_between()
-        .px_5()
-        .py_3()
-        .bg(palette.panel)
+        .gap_3()
+        .bg(palette.canvas)
         .border_b_1()
         .border_color(palette.border)
-        .child(
-            h_flex()
-                .items_center()
-                .gap_2p5()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(palette.text)
-                        .child(title.to_owned()),
-                )
-                .child(
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(6.))
-                        .bg(palette.card)
-                        .border_1()
-                        .border_color(palette.border)
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .child(session_id.to_owned()),
-                ),
-        )
-        .child(render_header_right(app, palette, cx))
+        .child(render_chrome_left(app, title, palette, cx))
+        .child(render_chrome_right(app, palette, cx))
 }
 
-fn render_header_right(
+fn render_chrome_left(
     app: &NachoApp,
+    title: &str,
     palette: NachoPalette,
     cx: &mut Context<NachoApp>,
 ) -> impl IntoElement {
@@ -96,40 +72,137 @@ fn render_header_right(
     h_flex()
         .items_center()
         .gap_2()
-        .when_some(app.view.busy_label.as_deref(), |el, label| {
-            el.child(
-                div()
-                    .px_2p5()
-                    .py_1()
-                    .rounded(px(6.))
-                    .bg(palette.accent_soft)
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(palette.accent)
-                    .child(label.to_owned()),
-            )
-        })
+        .min_w_0()
         .child(
-            Button::new("fork-session")
-                .secondary()
+            Button::new("toggle-sidebar")
+                .ghost()
                 .compact()
                 .with_size(Size::Small)
-                .disabled(busy || !has_session)
-                .label("Fork")
+                .label("◧")
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.fork_selected_session(cx);
+                    this.toggle_sidebar(cx);
                 })),
         )
         .child(
             div()
-                .px_2()
-                .py_1()
-                .rounded(px(6.))
-                .bg(palette.card)
-                .text_xs()
-                .text_color(palette.muted)
-                .child(format!("{} items", app.view.timeline.len())),
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text)
+                .truncate()
+                .child(title.to_owned()),
         )
+        .when(has_session, |el| {
+            el.child(
+                Button::new("fork-session")
+                    .ghost()
+                    .compact()
+                    .with_size(Size::Small)
+                    .disabled(busy)
+                    .label("Fork")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.fork_selected_session(cx);
+                    })),
+            )
+        })
+}
+
+fn render_chrome_right(
+    app: &NachoApp,
+    palette: NachoPalette,
+    cx: &mut Context<NachoApp>,
+) -> impl IntoElement {
+    let plugin_count = app.view.active_plugin_count();
+    let file_count = app.view.workspace_files.len();
+    let dynamic_tabs = app
+        .view
+        .surfaces_for_slot(|slot| matches!(slot, UiSlot::InspectorTab { .. }));
+    let mut pills = vec![
+        drawer_pill(
+            format!("Plugins · {plugin_count}"),
+            InspectorTab::Plugins,
+            app,
+            palette,
+            cx,
+        ),
+        drawer_pill(
+            format!("Files · {file_count}"),
+            InspectorTab::Workspace,
+            app,
+            palette,
+            cx,
+        ),
+    ];
+    for surface in dynamic_tabs {
+        if let UiSlot::InspectorTab { title } = &surface.slot {
+            pills.push(drawer_pill(
+                title.clone(),
+                InspectorTab::PluginSurface(surface.id.clone()),
+                app,
+                palette,
+                cx,
+            ));
+        }
+    }
+
+    h_flex()
+        .items_center()
+        .gap_1p5()
+        .when_some(app.view.busy_label.as_deref(), |el, label| {
+            el.child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(99.))
+                    .bg(palette.accent_soft)
+                    .child(div().size(px(6.)).rounded(px(99.)).bg(palette.accent))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.accent)
+                            .child(label.to_owned()),
+                    ),
+            )
+        })
+        .children(pills)
+}
+
+fn drawer_pill(
+    label: String,
+    tab: InspectorTab,
+    app: &NachoApp,
+    palette: NachoPalette,
+    cx: &mut Context<NachoApp>,
+) -> impl IntoElement + use<> {
+    let active = app.view.inspector_visible() && app.view.inspector_tab == tab;
+    let id = match &tab {
+        InspectorTab::Plugins => "top-tab-plugins".to_owned(),
+        InspectorTab::Workspace => "top-tab-files".to_owned(),
+        InspectorTab::PluginSurface(s) => format!("top-tab-{s}"),
+    };
+    div()
+        .id(SharedString::from(id))
+        .px_2p5()
+        .py_1()
+        .rounded(px(7.))
+        .bg(if active { palette.hover } else { palette.canvas })
+        .border_1()
+        .border_color(if active {
+            palette.border
+        } else {
+            palette.canvas
+        })
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if active { palette.text } else { palette.muted })
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.hover).text_color(palette.text))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.toggle_or_select_inspector(tab.clone(), cx);
+        }))
+        .child(label)
 }
 
 fn render_notice_banner(app: &NachoApp, palette: NachoPalette) -> impl IntoElement {
@@ -157,130 +230,167 @@ fn render_notice_banner(app: &NachoApp, palette: NachoPalette) -> impl IntoEleme
     })
 }
 
-fn render_events_stream(app: &NachoApp, palette: NachoPalette) -> impl IntoElement {
+fn render_events_stream(
+    app: &NachoApp,
+    palette: NachoPalette,
+    cx: &mut Context<NachoApp>,
+) -> impl IntoElement {
+    let column = v_flex()
+        .w_full()
+        .max_w(px(CONTENT_MAX_WIDTH))
+        .mx_auto()
+        .gap_4()
+        .children(
+            app.view
+                .timeline
+                .iter()
+                .map(|item| render_timeline_item(app, item, palette)),
+        )
+        .when(app.view.timeline.is_empty(), |el| {
+            el.child(render_empty_stage(app, palette, cx))
+        });
+
     div()
         .id("timeline-scroll")
         .flex_1()
         .min_h_0()
         .overflow_y_scrollbar()
-        .p_5()
-        .flex()
-        .flex_col()
-        .gap_3p5()
-        .children(
-            app.view
-                .timeline
-                .iter()
-                .map(|item| render_timeline_item(item, palette)),
-        )
-        .when(app.view.timeline.is_empty(), |el| {
-            el.child(render_empty_timeline(app, palette))
-        })
+        .px_6()
+        .py_6()
+        .child(column)
 }
 
-fn render_empty_timeline(app: &NachoApp, palette: NachoPalette) -> impl IntoElement {
+fn render_empty_stage(
+    app: &NachoApp,
+    palette: NachoPalette,
+    cx: &mut Context<NachoApp>,
+) -> impl IntoElement {
     v_flex()
         .items_center()
         .justify_center()
-        .gap_3()
-        .py_12()
-        .px_6()
-        .rounded(px(12.))
-        .bg(palette.panel)
-        .border_1()
-        .border_color(palette.border)
+        .gap_4()
+        .pt_16()
+        .pb_8()
+        .child(img(app.logo_image.clone()).size(px(72.)))
         .child(
-            div()
-                .size(px(64.))
-                .rounded(px(16.))
-                .bg(palette.accent_soft)
-                .overflow_hidden()
-                .child(img(app.logo_image.clone()).size(px(64.))),
-        )
-        .child(
-            div()
-                .text_base()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(palette.text)
-                .child("Ready to reshape Nacho live"),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(palette.muted)
-                .child("Send a prompt below or inspect live Cordis plugins & VFS files on the right."),
-        )
-}
-
-fn render_timeline_item(item: &TimelineItem, palette: NachoPalette) -> gpui::AnyElement {
-    match item {
-        TimelineItem::UserPrompt { seq, content } => {
-            render_message_card(*seq, "USER", content, true, palette).into_any_element()
-        }
-        TimelineItem::AssistantReply { seq, content } => {
-            render_message_card(*seq, "NACHO", content, false, palette).into_any_element()
-        }
-        TimelineItem::CodeExec { .. } => render_code_exec_card(item, palette).into_any_element(),
-        TimelineItem::SystemError { seq, message } => {
-            render_error_card(*seq, message, palette).into_any_element()
-        }
-    }
-}
-
-fn render_message_card(
-    seq: u64,
-    role: &str,
-    content: &str,
-    is_user: bool,
-    palette: NachoPalette,
-) -> impl IntoElement {
-    let bg = if is_user {
-        palette.user_card
-    } else {
-        palette.panel
-    };
-    let badge_fg = if is_user {
-        palette.accent
-    } else {
-        palette.active_fg
-    };
-    let badge_bg = if is_user {
-        palette.accent_soft
-    } else {
-        palette.active_bg
-    };
-
-    v_flex()
-        .gap_2()
-        .p_3p5()
-        .rounded(px(10.))
-        .bg(bg)
-        .border_1()
-        .border_color(palette.border)
-        .child(
-            h_flex()
+            v_flex()
                 .items_center()
-                .justify_between()
+                .gap_1()
                 .child(
                     div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(5.))
-                        .bg(badge_bg)
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(badge_fg)
-                        .child(role.to_owned()),
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text)
+                        .child("What should Nacho build?"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(palette.muted)
-                        .child(format!("#{seq}")),
+                        .child("Hot-swappable plugins · Durable loops · Live malleable UI"),
                 ),
         )
         .child(
+            h_flex()
+                .flex_wrap()
+                .justify_center()
+                .gap_2()
+                .pt_2()
+                .child(starter_chip(
+                    "Create hello.txt in VFS",
+                    "Create hello.txt with a greeting",
+                    palette,
+                    cx,
+                ))
+                .child(starter_chip(
+                    "Inspect workspace files",
+                    "mock:exec:{\"code\":\"write note.md # Nacho\\nls\",\"language\":\"nacho-script\",\"backend\":\"auto\"}",
+                    palette,
+                    cx,
+                ))
+                .child(starter_chip(
+                    "Run ephemeral WASM script",
+                    "mock:exec:{\"code\":\"echo one orange braincell online\",\"language\":\"nacho-script\",\"backend\":\"local_wasm\"}",
+                    palette,
+                    cx,
+                )),
+        )
+}
+
+fn starter_chip(
+    label: &'static str,
+    prompt: &'static str,
+    palette: NachoPalette,
+    cx: &mut Context<NachoApp>,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("starter-{label}")))
+        .px_3()
+        .py_1p5()
+        .rounded(px(99.))
+        .bg(palette.card)
+        .border_1()
+        .border_color(palette.border)
+        .text_xs()
+        .text_color(palette.muted)
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.hover).text_color(palette.text))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.submit_prompt_text(prompt.to_owned(), cx);
+        }))
+        .child(label)
+}
+
+fn render_timeline_item(
+    app: &NachoApp,
+    item: &TimelineItem,
+    palette: NachoPalette,
+) -> AnyElement {
+    match item {
+        TimelineItem::UserPrompt { content, .. } => {
+            render_user_bubble(content, palette).into_any_element()
+        }
+        TimelineItem::AssistantReply { content, .. } => {
+            render_assistant_reply(app, content, palette).into_any_element()
+        }
+        TimelineItem::CodeExec { .. } => render_code_exec_card(item, palette).into_any_element(),
+        TimelineItem::SystemError { message, .. } => {
+            render_error_card(message, palette).into_any_element()
+        }
+    }
+}
+
+fn render_user_bubble(content: &str, palette: NachoPalette) -> impl IntoElement {
+    h_flex().w_full().justify_end().child(
+        div()
+            .max_w(px(580.))
+            .px_4()
+            .py_2p5()
+            .rounded(px(14.))
+            .bg(palette.user_card)
+            .border_1()
+            .border_color(palette.border)
+            .text_sm()
+            .text_color(palette.text)
+            .child(content.to_owned()),
+    )
+}
+
+fn render_assistant_reply(
+    app: &NachoApp,
+    content: &str,
+    palette: NachoPalette,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap_3()
+        .py_1()
+        .child(img(app.logo_image.clone()).size(px(22.)).flex_shrink_0())
+        .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .text_sm()
                 .text_color(palette.text)
                 .child(content.to_owned()),
@@ -289,7 +399,6 @@ fn render_message_card(
 
 fn render_code_exec_card(item: &TimelineItem, palette: NachoPalette) -> impl IntoElement {
     let TimelineItem::CodeExec {
-        seq,
         language,
         backend,
         code,
@@ -300,32 +409,21 @@ fn render_code_exec_card(item: &TimelineItem, palette: NachoPalette) -> impl Int
         return div().into_any_element();
     };
     v_flex()
-        .gap_2p5()
-        .p_3p5()
-        .rounded(px(10.))
-        .bg(palette.panel)
+        .ml(px(34.))
+        .gap_2()
+        .p_3()
+        .rounded(px(palette.radius))
+        .bg(palette.card)
         .border_1()
         .border_color(palette.border)
         .child(render_code_exec_header(
-            *seq,
             language,
             backend,
             outcome.as_ref(),
             palette,
         ))
         .when(!code.is_empty(), |el| {
-            el.child(
-                div()
-                    .p_2p5()
-                    .rounded(px(7.))
-                    .bg(palette.code_bg)
-                    .border_1()
-                    .border_color(palette.border)
-                    .font_family("DejaVu Sans Mono")
-                    .text_xs()
-                    .text_color(palette.text)
-                    .child(code.clone()),
-            )
+            el.child(render_mono_well(code, palette.text, palette))
         })
         .when_some(outcome.as_ref(), |el, out| {
             el.child(render_code_outcome(out, palette))
@@ -334,68 +432,54 @@ fn render_code_exec_card(item: &TimelineItem, palette: NachoPalette) -> impl Int
 }
 
 fn render_code_exec_header(
-    seq: u64,
     language: &str,
     backend: &str,
     outcome: Option<&CodeExecOutcome>,
     palette: NachoPalette,
 ) -> impl IntoElement {
+    let dot_color = match outcome {
+        None => palette.pending_fg,
+        Some(o) if o.exit_code == 0 => palette.active_fg,
+        Some(_) => palette.failed_fg,
+    };
     h_flex()
         .items_center()
         .justify_between()
+        .gap_2()
         .child(
             h_flex()
                 .items_center()
                 .gap_2()
+                .child(div().size(px(7.)).rounded(px(99.)).bg(dot_color))
                 .child(
                     div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(5.))
-                        .bg(palette.accent_soft)
+                        .font_family("monospace")
                         .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(palette.accent)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text)
                         .child("code_exec"),
                 )
-                .child(badge_pill(backend, palette.pending_fg, palette.pending_bg))
-                .child(badge_pill(language, palette.muted, palette.card)),
+                .child(subtle_pill(backend, palette.accent, palette.accent_soft))
+                .child(subtle_pill(language, palette.muted, palette.panel)),
         )
-        .child(
-            h_flex()
-                .items_center()
-                .gap_2()
-                .when_some(outcome, |el, out| {
-                    let ok = out.exit_code == 0;
-                    let (fg, bg) = if ok {
-                        (palette.active_fg, palette.active_bg)
-                    } else {
-                        (palette.failed_fg, palette.failed_bg)
-                    };
-                    el.child(badge_pill(&format!("exit {}", out.exit_code), fg, bg))
-                })
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .child(format!("#{seq}")),
-                ),
-        )
+        .when_some(outcome, |el, out| {
+            let (fg, bg) = if out.exit_code == 0 {
+                (palette.active_fg, palette.active_bg)
+            } else {
+                (palette.failed_fg, palette.failed_bg)
+            };
+            el.child(subtle_pill(&format!("exit {}", out.exit_code), fg, bg))
+        })
 }
 
 fn render_code_outcome(outcome: &CodeExecOutcome, palette: NachoPalette) -> impl IntoElement {
     v_flex()
         .gap_2()
         .when(!outcome.stdout.is_empty(), |el| {
-            el.child(render_output_block("stdout", &outcome.stdout, palette.text, palette))
+            el.child(render_mono_well(&outcome.stdout, palette.text, palette))
         })
         .when(!outcome.stderr.is_empty(), |el| {
-            el.child(render_output_block(
-                "stderr",
-                &outcome.stderr,
-                palette.failed_fg,
-                palette,
-            ))
+            el.child(render_mono_well(&outcome.stderr, palette.failed_fg, palette))
         })
         .when(!outcome.files_modified.is_empty(), |el| {
             el.child(
@@ -403,86 +487,59 @@ fn render_code_outcome(outcome: &CodeExecOutcome, palette: NachoPalette) -> impl
                     .flex_wrap()
                     .gap_1p5()
                     .items_center()
-                    .child(div().text_xs().text_color(palette.muted).child("Modified:"))
-                    .children(
-                        outcome
-                            .files_modified
-                            .iter()
-                            .map(|path| badge_pill(path, palette.active_fg, palette.active_bg)),
-                    ),
+                    .children(outcome.files_modified.iter().map(|path| {
+                        subtle_pill(&format!("+ {path}"), palette.active_fg, palette.active_bg)
+                    })),
             )
         })
 }
 
-fn render_output_block(
-    label: &str,
-    text: &str,
-    fg: gpui::Hsla,
-    palette: NachoPalette,
-) -> impl IntoElement {
-    v_flex()
-        .gap_1()
-        .child(div().text_xs().text_color(palette.muted).child(label.to_owned()))
-        .child(
-            div()
-                .p_2p5()
-                .rounded(px(7.))
-                .bg(palette.code_bg)
-                .border_1()
-                .border_color(palette.border)
-                .font_family("DejaVu Sans Mono")
-                .text_xs()
-                .text_color(fg)
-                .child(text.to_owned()),
-        )
+fn render_mono_well(text: &str, fg: gpui::Hsla, palette: NachoPalette) -> impl IntoElement {
+    div()
+        .p_2p5()
+        .rounded(px(7.))
+        .bg(palette.code_bg)
+        .border_1()
+        .border_color(palette.border)
+        .font_family("monospace")
+        .text_xs()
+        .text_color(fg)
+        .child(text.to_owned())
 }
 
-fn render_error_card(seq: u64, message: &str, palette: NachoPalette) -> impl IntoElement {
-    v_flex()
-        .gap_1p5()
-        .p_3()
-        .rounded(px(10.))
+fn render_error_card(message: &str, palette: NachoPalette) -> impl IntoElement {
+    div()
+        .ml(px(34.))
+        .px_3p5()
+        .py_2p5()
+        .rounded(px(palette.radius))
         .bg(palette.failed_bg)
         .border_1()
         .border_color(palette.failed_fg)
-        .child(
-            h_flex()
-                .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(palette.failed_fg)
-                        .child("ERROR"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .child(format!("#{seq}")),
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(palette.text)
-                .child(message.to_owned()),
-        )
+        .text_xs()
+        .text_color(palette.failed_fg)
+        .child(message.to_owned())
 }
 
-fn render_composer(
+fn render_floating_composer(
     app: &NachoApp,
     palette: NachoPalette,
     cx: &mut Context<NachoApp>,
 ) -> impl IntoElement {
-    v_flex()
-        .gap_2p5()
-        .p_4()
-        .bg(palette.panel)
-        .border_t_1()
-        .border_color(palette.border)
-        .child(Textarea::new(&app.prompt_input).with_size(Size::Small))
-        .child(render_composer_toolbar(app, palette, cx))
+    div().w_full().px_6().pb_4().pt_2().child(
+        v_flex()
+            .w_full()
+            .max_w(px(CONTENT_MAX_WIDTH))
+            .mx_auto()
+            .gap_2()
+            .p_3()
+            .rounded(px(14.))
+            .bg(palette.card)
+            .border_1()
+            .border_color(palette.border)
+            .child(Textarea::new(&app.prompt_input).with_size(Size::Small))
+            .child(render_composer_toolbar(app, palette, cx)),
+    )
 }
 
 fn render_composer_toolbar(
@@ -506,36 +563,45 @@ fn render_composer_toolbar(
         .flex_wrap()
         .gap_2()
         .child(
-            div()
-                .text_xs()
-                .text_color(palette.muted)
-                .child(format!(
-                    "Model: {}/{}",
-                    app.view.model_provider, app.view.model_name
-                )),
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(subtle_pill(
+                    &format!("{}/{}", app.view.model_provider, app.view.model_name),
+                    palette.muted,
+                    palette.panel,
+                ))
+                .child(subtle_pill(
+                    app.view.endpoint.label(),
+                    palette.muted,
+                    palette.panel,
+                ))
+                .children(actions),
         )
         .child(
             h_flex()
                 .items_center()
-                .flex_wrap()
-                .gap_2()
-                .children(actions)
-                .child(
-                    Button::new("resume-turn")
-                        .secondary()
-                        .with_size(Size::Small)
-                        .disabled(busy || !has_session)
-                        .label("Resume")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.resume_selected_session(cx);
-                        })),
-                )
+                .gap_1p5()
+                .when(has_session, |el| {
+                    el.child(
+                        Button::new("resume-turn")
+                            .ghost()
+                            .compact()
+                            .with_size(Size::Small)
+                            .disabled(busy)
+                            .label("Resume")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.resume_selected_session(cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new("send-prompt")
                         .primary()
+                        .compact()
                         .with_size(Size::Small)
                         .disabled(busy)
-                        .label("Send")
+                        .label("Send ↵")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.send_prompt(window, cx);
                         })),
@@ -543,14 +609,14 @@ fn render_composer_toolbar(
         )
 }
 
-fn badge_pill(label: &str, fg: gpui::Hsla, bg: gpui::Hsla) -> impl IntoElement {
+fn subtle_pill(label: &str, fg: gpui::Hsla, bg: gpui::Hsla) -> impl IntoElement + use<> {
     div()
         .px_2()
         .py_0p5()
-        .rounded(px(5.))
+        .rounded(px(6.))
         .bg(bg)
+        .font_family("monospace")
         .text_xs()
-        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(fg)
         .child(label.to_owned())
 }

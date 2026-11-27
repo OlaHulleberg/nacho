@@ -97,8 +97,34 @@ impl NachoApp {
         cx.notify();
     }
 
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.view.sidebar_toggle = self.view.sidebar_toggle.toggle();
+        cx.notify();
+    }
+
+    pub fn toggle_connection_drawer(&mut self, cx: &mut Context<Self>) {
+        self.view.connection_drawer = self.view.connection_drawer.toggle();
+        cx.notify();
+    }
+
+    pub fn close_inspector(&mut self, cx: &mut Context<Self>) {
+        self.view.inspector_toggle = crate::state::PanelToggle::Closed;
+        cx.notify();
+    }
+
+    pub fn toggle_or_select_inspector(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
+        if self.view.inspector_toggle.is_open() && self.view.inspector_tab == tab {
+            self.view.inspector_toggle = crate::state::PanelToggle::Closed;
+        } else {
+            self.view.inspector_tab = tab;
+            self.view.inspector_toggle = crate::state::PanelToggle::Open;
+        }
+        cx.notify();
+    }
+
     pub fn set_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
         self.view.inspector_tab = tab;
+        self.view.inspector_toggle = crate::state::PanelToggle::Open;
         cx.notify();
     }
 
@@ -258,6 +284,13 @@ impl NachoApp {
         self.prompt_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
+        self.submit_prompt_text(prompt, cx);
+    }
+
+    pub fn submit_prompt_text(&mut self, prompt: String, cx: &mut Context<Self>) {
+        if prompt.trim().is_empty() || self.view.busy_label.is_some() {
+            return;
+        }
         let target_session = self.view.selected_session_id.clone();
         let client = Arc::clone(&self.client);
         let endpoint = self.view.endpoint.clone();

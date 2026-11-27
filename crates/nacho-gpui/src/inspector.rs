@@ -1,5 +1,5 @@
 use gpui::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -24,7 +24,7 @@ pub fn render_inspector(
         .bg(palette.panel)
         .border_l_1()
         .border_color(palette.border)
-        .child(render_inspector_header(app, palette, cx))
+        .child(render_drawer_header(app, palette, cx))
         .child(match &app.view.inspector_tab {
             InspectorTab::Plugins => render_plugins_tab(app, palette, cx).into_any_element(),
             InspectorTab::Workspace => render_workspace_tab(app, palette, cx).into_any_element(),
@@ -34,7 +34,7 @@ pub fn render_inspector(
         })
 }
 
-fn render_inspector_header(
+fn render_drawer_header(
     app: &NachoApp,
     palette: NachoPalette,
     cx: &mut Context<NachoApp>,
@@ -43,15 +43,15 @@ fn render_inspector_header(
         .view
         .surfaces_for_slot(|slot| matches!(slot, UiSlot::InspectorTab { .. }));
     let mut tab_buttons = vec![
-        inspector_tab_button(
+        drawer_tab_button(
             "Plugins".to_owned(),
             InspectorTab::Plugins,
             app.view.inspector_tab == InspectorTab::Plugins,
             palette,
             cx,
         ),
-        inspector_tab_button(
-            "Workspace".to_owned(),
+        drawer_tab_button(
+            "Files".to_owned(),
             InspectorTab::Workspace,
             app.view.inspector_tab == InspectorTab::Workspace,
             palette,
@@ -62,42 +62,39 @@ fn render_inspector_header(
         if let UiSlot::InspectorTab { title } = &surface.slot {
             let tab = InspectorTab::PluginSurface(surface.id.clone());
             let active = app.view.inspector_tab == tab;
-            tab_buttons.push(inspector_tab_button(
-                title.clone(),
-                tab,
-                active,
-                palette,
-                cx,
-            ));
+            tab_buttons.push(drawer_tab_button(title.clone(), tab, active, palette, cx));
         }
     }
 
-    v_flex()
-        .gap_2p5()
-        .p_3p5()
+    h_flex()
+        .h(px(48.))
+        .px_3()
+        .items_center()
+        .justify_between()
+        .gap_2()
         .border_b_1()
         .border_color(palette.border)
         .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(palette.text)
-                .child("Malleability Inspector"),
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_1()
+                .children(tab_buttons),
         )
         .child(
-            h_flex()
-                .flex_wrap()
-                .gap_1()
-                .p_1()
-                .rounded(px(palette.radius))
-                .bg(palette.canvas)
-                .border_1()
-                .border_color(palette.border)
-                .children(tab_buttons),
+            Button::new("close-inspector")
+                .ghost()
+                .compact()
+                .with_size(Size::Small)
+                .label("×")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_inspector(cx);
+                })),
         )
 }
 
-fn inspector_tab_button(
+fn drawer_tab_button(
     label: String,
     tab: InspectorTab,
     active: bool,
@@ -109,29 +106,21 @@ fn inspector_tab_button(
         InspectorTab::Workspace => "workspace".to_owned(),
         InspectorTab::PluginSurface(id) => format!("surface-{id}"),
     };
-    let bg = if active {
-        palette.accent
-    } else {
-        palette.canvas
-    };
-    let fg = if active {
-        palette.accent_ink
-    } else {
-        palette.muted
-    };
     div()
         .id(SharedString::from(format!("insp-tab-{id_key}")))
-        .flex_1()
-        .px_2()
+        .px_2p5()
         .py_1()
-        .rounded(px(6.))
-        .bg(bg)
+        .rounded(px(7.))
+        .bg(if active { palette.hover } else { palette.panel })
         .text_xs()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(fg)
-        .flex()
-        .justify_center()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if active { palette.text } else { palette.muted })
         .cursor_pointer()
+        .hover(|s| s.bg(palette.hover).text_color(palette.text))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.set_inspector_tab(tab.clone(), cx);
         }))
@@ -149,7 +138,7 @@ fn render_plugin_surface_tab(
     });
     let content = match surface {
         Some(s) => render_ui_surface(s, palette, cx),
-        None => empty_box("Plugin inspector surface unavailable.", palette).into_any_element(),
+        None => empty_hint("Plugin panel unavailable.", palette).into_any_element(),
     };
     div()
         .id("inspector-plugin-scroll")
@@ -167,80 +156,54 @@ fn render_plugins_tab(
 ) -> impl IntoElement {
     let plugins = app.view.plugin_summaries();
     let is_empty = plugins.is_empty();
-    let mut cards = Vec::with_capacity(plugins.len());
+    let mut rows = Vec::with_capacity(plugins.len());
     for plugin in &plugins {
-        cards.push(render_plugin_card(plugin, app, palette, cx));
+        rows.push(render_plugin_row(plugin, app, palette, cx));
     }
     v_flex()
         .flex_1()
         .min_h_0()
-        .child(render_kernel_metrics(&app.view.kernel_status, palette))
+        .child(render_telemetry_strip(&app.view.kernel_status, palette))
         .child(
             div()
                 .id("plugins-scroll")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
-                .p_3()
+                .p_2p5()
                 .flex()
                 .flex_col()
-                .gap_2p5()
-                .children(cards)
+                .gap_1p5()
+                .children(rows)
                 .when(is_empty, |el| {
-                    el.child(empty_box("No plugins reported by host yet.", palette))
+                    el.child(empty_hint("No plugins reported by host.", palette))
                 }),
         )
 }
 
-fn render_kernel_metrics(
+fn render_telemetry_strip(
     status: &KernelStatusSnapshot,
     palette: NachoPalette,
 ) -> impl IntoElement {
-    v_flex()
-        .gap_2()
-        .p_3()
+    h_flex()
+        .px_3()
+        .py_2()
+        .items_center()
+        .justify_between()
         .border_b_1()
         .border_color(palette.border)
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(palette.muted)
-                .child("CORDIS KERNEL"),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .child(metric_tile("Services", status.active_services.len(), palette))
-                .child(metric_tile("Scopes", status.active_scopes, palette))
-                .child(metric_tile("Handles", status.active_handles, palette)),
-        )
+        .font_family("monospace")
+        .text_xs()
+        .text_color(palette.muted)
+        .child(format!(
+            "{} svc · {} scopes · {} handles",
+            status.active_services.len(),
+            status.active_scopes,
+            status.active_handles
+        ))
 }
 
-fn metric_tile(label: &str, count: usize, palette: NachoPalette) -> impl IntoElement {
-    v_flex()
-        .flex_1()
-        .p_2()
-        .rounded(px(8.))
-        .bg(palette.card)
-        .border_1()
-        .border_color(palette.border)
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(palette.text)
-                .child(count.to_string()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(palette.muted)
-                .child(label.to_owned()),
-        )
-}
-
-fn render_plugin_card(
+fn render_plugin_row(
     plugin: &PluginSummary,
     app: &NachoApp,
     palette: NachoPalette,
@@ -250,145 +213,130 @@ fn render_plugin_card(
     let local_only = !app.view.endpoint.is_local();
     let unload_id = plugin.id.clone();
     let reload_id = plugin.id.clone();
+    let dot_color = match &plugin.state {
+        PluginStateDto::Active => palette.active_fg,
+        PluginStateDto::Pending { .. } => palette.pending_fg,
+        PluginStateDto::Failed(_) => palette.failed_fg,
+    };
 
     v_flex()
-        .gap_2()
-        .p_3()
-        .rounded(px(10.))
+        .gap_1p5()
+        .px_2p5()
+        .py_2()
+        .rounded(px(8.))
         .bg(palette.card)
         .border_1()
         .border_color(palette.border)
-        .child(render_plugin_title_row(plugin, palette))
-        .when_some(plugin_detail_text(&plugin.state), |el, detail| {
-            el.child(div().text_xs().text_color(palette.muted).child(detail))
-        })
-        .when(!plugin.provides.is_empty(), |el| {
-            el.child(pill_row(
-                "provides",
-                &plugin.provides,
-                palette.active_fg,
-                palette.active_bg,
-                palette,
-            ))
-        })
-        .when(!plugin.requires.is_empty(), |el| {
-            el.child(pill_row(
-                "requires",
-                &plugin.requires,
-                palette.muted,
-                palette.panel,
-                palette,
-            ))
-        })
         .child(
             h_flex()
+                .items_center()
+                .justify_between()
                 .gap_2()
-                .pt_1()
-                .child(
-                    Button::new(SharedString::from(format!("reload-{}", plugin.id)))
-                        .secondary()
-                        .compact()
-                        .with_size(Size::Small)
-                        .disabled(busy || local_only)
-                        .label("Reload")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.reload_plugin(reload_id.clone(), cx);
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("unload-{}", plugin.id)))
-                        .danger()
-                        .compact()
-                        .with_size(Size::Small)
-                        .disabled(busy || local_only)
-                        .label("Unload")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.unload_plugin(unload_id.clone(), cx);
-                        })),
-                ),
+                .child(render_plugin_name(plugin, dot_color, palette))
+                .child(render_plugin_actions(
+                    reload_id, unload_id, busy || local_only, cx,
+                )),
         )
+        .when_some(plugin_detail_text(&plugin.state), |el, detail| {
+            el.child(div().text_xs().text_color(palette.pending_fg).child(detail))
+        })
+        .when(!plugin.provides.is_empty(), |el| {
+            el.child(capability_tags("→", &plugin.provides, palette.active_fg, palette))
+        })
+        .when(!plugin.requires.is_empty(), |el| {
+            el.child(capability_tags("←", &plugin.requires, palette.muted, palette))
+        })
 }
 
-fn render_plugin_title_row(plugin: &PluginSummary, palette: NachoPalette) -> impl IntoElement {
-    let (state_label, state_fg, state_bg) = match &plugin.state {
-        PluginStateDto::Active => ("Active", palette.active_fg, palette.active_bg),
-        PluginStateDto::Pending { .. } => ("Pending", palette.pending_fg, palette.pending_bg),
-        PluginStateDto::Failed(_) => ("Failed", palette.failed_fg, palette.failed_bg),
-    };
-
+fn render_plugin_name(
+    plugin: &PluginSummary,
+    dot_color: gpui::Hsla,
+    palette: NachoPalette,
+) -> impl IntoElement {
     h_flex()
         .items_center()
-        .justify_between()
         .gap_2()
+        .min_w_0()
+        .flex_1()
+        .child(div().size(px(6.)).rounded(px(99.)).bg(dot_color).flex_shrink_0())
         .child(
-            v_flex()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(palette.text)
-                        .truncate()
-                        .child(plugin.id.clone()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .child(format!("v{}", plugin.version)),
-                ),
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text)
+                .truncate()
+                .child(plugin.id.clone()),
         )
         .child(
             div()
-                .px_2()
-                .py_0p5()
-                .rounded(px(5.))
-                .bg(state_bg)
                 .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(state_fg)
-                .child(state_label),
+                .font_family("monospace")
+                .text_color(palette.muted)
+                .child(format!("v{}", plugin.version)),
+        )
+}
+
+fn render_plugin_actions(
+    reload_id: String,
+    unload_id: String,
+    disabled: bool,
+    cx: &mut Context<NachoApp>,
+) -> impl IntoElement + use<> {
+    h_flex()
+        .items_center()
+        .gap_0p5()
+        .child(
+            Button::new(SharedString::from(format!("reload-{reload_id}")))
+                .ghost()
+                .compact()
+                .with_size(Size::Small)
+                .disabled(disabled)
+                .label("↻")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.reload_plugin(reload_id.clone(), cx);
+                })),
+        )
+        .child(
+            Button::new(SharedString::from(format!("unload-{unload_id}")))
+                .ghost()
+                .compact()
+                .with_size(Size::Small)
+                .disabled(disabled)
+                .label("×")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.unload_plugin(unload_id.clone(), cx);
+                })),
         )
 }
 
 fn plugin_detail_text(state: &PluginStateDto) -> Option<String> {
     match state {
         PluginStateDto::Active => None,
-        PluginStateDto::Pending { missing } => {
-            Some(format!("Waiting for: {}", missing.join(", ")))
-        }
+        PluginStateDto::Pending { missing } => Some(format!("Waiting: {}", missing.join(", "))),
         PluginStateDto::Failed(err) => Some(err.clone()),
     }
 }
 
-fn pill_row(
-    prefix: &str,
+fn capability_tags(
+    arrow: &'static str,
     items: &[String],
     fg: gpui::Hsla,
-    bg: gpui::Hsla,
     palette: NachoPalette,
 ) -> impl IntoElement {
     h_flex()
         .flex_wrap()
         .items_center()
         .gap_1()
-        .child(
-            div()
-                .text_xs()
-                .text_color(palette.muted)
-                .child(format!("{prefix}:")),
-        )
         .children(items.iter().map(|item| {
             div()
                 .px_1p5()
                 .py_0p5()
                 .rounded(px(4.))
-                .bg(bg)
-                .border_1()
-                .border_color(palette.border)
+                .bg(palette.panel)
+                .font_family("monospace")
                 .text_xs()
                 .text_color(fg)
-                .child(item.clone())
+                .child(format!("{arrow} {item}"))
         }))
 }
 
@@ -414,32 +362,18 @@ fn render_workspace_tab(
         .min_h_0()
         .child(
             div()
-                .px_3()
-                .py_2p5()
-                .border_b_1()
-                .border_color(palette.border)
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(palette.muted)
-                .child(format!(
-                    "SQLITE VFS ({} FILES)",
-                    app.view.workspace_files.len()
-                )),
-        )
-        .child(
-            div()
                 .id("workspace-files-scroll")
-                .h(px(210.))
+                .h(px(200.))
                 .overflow_y_scrollbar()
-                .p_2p5()
+                .p_2()
                 .border_b_1()
                 .border_color(palette.border)
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_0p5()
                 .children(file_rows)
                 .when(app.view.workspace_files.is_empty(), |el| {
-                    el.child(empty_box("Workspace VFS is empty.", palette))
+                    el.child(empty_hint("Workspace VFS is empty.", palette))
                 }),
         )
         .child(render_file_preview(app, palette))
@@ -453,30 +387,14 @@ fn render_workspace_file_row(
     cx: &mut Context<NachoApp>,
 ) -> impl IntoElement + use<> {
     let owned_path = path.to_owned();
-    let bg = if selected {
-        palette.accent_soft
-    } else {
-        palette.panel
-    };
-    let fg = if selected {
-        palette.accent
-    } else {
-        palette.text
-    };
-
     div()
         .id(SharedString::from(format!("vfs-{path}")))
         .px_2p5()
         .py_1p5()
         .rounded(px(6.))
-        .bg(bg)
-        .border_1()
-        .border_color(if selected {
-            palette.accent
-        } else {
-            palette.border
-        })
+        .bg(if selected { palette.hover } else { palette.panel })
         .cursor_pointer()
+        .hover(|s| s.bg(palette.hover))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.select_workspace_file(owned_path.clone(), cx);
         }))
@@ -488,16 +406,17 @@ fn render_workspace_file_row(
                 .child(
                     div()
                         .text_xs()
-                        .font_family("DejaVu Sans Mono")
-                        .text_color(fg)
+                        .font_family("monospace")
+                        .text_color(if selected { palette.accent } else { palette.text })
                         .truncate()
                         .child(path.to_owned()),
                 )
                 .child(
                     div()
                         .text_xs()
+                        .font_family("monospace")
                         .text_color(palette.muted)
-                        .child(format!("{bytes} B")),
+                        .child(format!("{bytes}B")),
                 ),
         )
 }
@@ -513,8 +432,8 @@ fn render_file_preview(app: &NachoApp, palette: NachoPalette) -> impl IntoElemen
             el.child(
                 div()
                     .text_xs()
-                    .font_family("DejaVu Sans Mono")
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .font_family("monospace")
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.accent)
                     .child(path.to_owned()),
             )
@@ -529,24 +448,20 @@ fn render_file_preview(app: &NachoApp, palette: NachoPalette) -> impl IntoElemen
                     .bg(palette.code_bg)
                     .border_1()
                     .border_color(palette.border)
-                    .font_family("DejaVu Sans Mono")
+                    .font_family("monospace")
                     .text_xs()
                     .text_color(palette.text)
                     .child(content.to_owned()),
             )
         })
         .when(preview.is_none(), |el| {
-            el.child(empty_box("Select a workspace file to inspect.", palette))
+            el.child(empty_hint("Select a file to preview.", palette))
         })
 }
 
-fn empty_box(text: &str, palette: NachoPalette) -> impl IntoElement {
+fn empty_hint(text: &str, palette: NachoPalette) -> impl IntoElement {
     div()
         .p_3()
-        .rounded(px(8.))
-        .bg(palette.card)
-        .border_1()
-        .border_color(palette.border)
         .text_xs()
         .text_color(palette.muted)
         .child(text.to_owned())
