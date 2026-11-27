@@ -49,7 +49,7 @@ cargo test --workspace
 ### Roadmap
 
 - [x] **Phase 1** — Pure Cordis microkernel, WIT contracts, Rust plugin SDK, & live Wasmtime hot-swap with atomic rollback
-- [ ] **Phase 2** — `pi-durable`-style agent loop, Code Mode, & Cloudflare Durable Object + per-command sandbox host
+- [x] **Phase 2** — Stateless `pi-durable`-style agent loop, Code Mode VFS, ephemeral per-command sandboxes, & 100% Rust Cloudflare Durable Object host
 - [ ] **Phase 3** — ACP protocol bridge & standalone **GPUI** desktop app
 - [ ] **Phase 4** — Self-updating plugin marketplace
 

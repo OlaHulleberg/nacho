@@ -127,7 +127,6 @@ struct WasmRuntime {
     instance: bindings::Plugin,
 }
 
-/// Live isolated WASM Component plugin backed by its own Wasmtime `Store`.
 pub struct WasmPluginInstance {
     manifest: Manifest,
     runtime: Mutex<WasmRuntime>,
@@ -231,7 +230,6 @@ impl PluginInstance for WasmPluginInstance {
     }
 }
 
-/// [`PluginLoader`] that compiles and instantiates `wasm32-wasip2` components in Wasmtime.
 pub struct WasmtimeLoader {
     engine: Engine,
     linker: Arc<Linker<HostState>>,
@@ -257,7 +255,6 @@ impl WasmtimeLoader {
         })
     }
 
-    /// Async load helper (avoids `block_in_place` when called directly from async code).
     pub async fn load_async(&self, bytes: &[u8]) -> Result<Arc<WasmPluginInstance>, KernelError> {
         let component = Component::from_binary(&self.engine, bytes)
             .map_err(|e| KernelError::Loader(format!("invalid wasm component: {e}")))?;
@@ -303,7 +300,6 @@ impl PluginLoader for WasmtimeLoader {
         let linker = Arc::clone(&self.linker);
         let handle = self.handle.clone();
 
-        // Execute async instantiation cleanly without starving Tokio workers.
         let instance = tokio::task::block_in_place(|| {
             handle.block_on(async move {
                 let component = Component::from_binary(&engine, &bytes)

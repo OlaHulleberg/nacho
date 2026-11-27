@@ -1,0 +1,35 @@
+[package]
+name = "nacho-host-cf"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "100% Rust Cloudflare Workers Durable Object host for Nacho."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nacho-kernel = { path = "../nacho-kernel" }
+nacho-contracts = { path = "../nacho-contracts" }
+session-log = { path = "../../plugins/session-log", features = ["native"] }
+llm = { path = "../../plugins/llm", features = ["native"] }
+nacho-codemode = { path = "../../plugins/codemode", features = ["native"] }
+nacho-durable-loop = { path = "../../plugins/durable-loop", features = ["native"] }
+worker = "0.9"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+too_many_arguments = "deny"
+struct_excessive_bools = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"

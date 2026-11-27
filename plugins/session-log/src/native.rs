@@ -1,0 +1,174 @@
+use std::sync::{Mutex, MutexGuard};
+
+use nacho_contracts::services;
+use nacho_contracts::storage::{
+    KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq, LogAppendReq, LogAppendRes,
+    LogEntry, LogReadReq, LogReadRes,
+};
+use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::api;
+use crate::fault::Fault;
+use crate::store::Store;
+
+pub struct NativeStore<'a> {
+    ctx: &'a Context,
+}
+
+impl<'a> NativeStore<'a> {
+    pub fn new(ctx: &'a Context) -> Self {
+        Self { ctx }
+    }
+
+    async fn call<Req: Serialize, Res: DeserializeOwned>(
+        &self,
+        method: &str,
+        request: &Req,
+    ) -> Result<Res, Fault> {
+        let input = Payload::json(request)?;
+        let output = self.ctx.call_service(services::STORAGE, method, input).await?;
+        Ok(output.parse_json()?)
+    }
+
+    async fn send<Req: Serialize>(&self, method: &str, request: &Req) -> Result<(), Fault> {
+        let input = Payload::json(request)?;
+        self.ctx.call_service(services::STORAGE, method, input).await?;
+        Ok(())
+    }
+}
+
+impl Store for NativeStore<'_> {
+    async fn kv_get(&self, namespace: &str, key: &str) -> Result<Option<Value>, Fault> {
+        let request = KvGetReq {
+            namespace: namespace.to_owned(),
+            key: key.to_owned(),
+        };
+        let response: KvGetRes = self.call("kv_get", &request).await?;
+        Ok(response.value)
+    }
+
+    async fn kv_put(&self, namespace: &str, key: &str, value: Value) -> Result<(), Fault> {
+        let request = KvPutReq {
+            namespace: namespace.to_owned(),
+            key: key.to_owned(),
+            value,
+        };
+        self.send("kv_put", &request).await
+    }
+
+    async fn kv_list(&self, namespace: &str, prefix: &str) -> Result<Vec<KvEntry>, Fault> {
+        let request = KvListReq {
+            namespace: namespace.to_owned(),
+            prefix: prefix.to_owned(),
+        };
+        let response: KvListRes = self.call("kv_list", &request).await?;
+        Ok(response.entries)
+    }
+
+    async fn log_append(&self, stream: &str, data: Value) -> Result<u64, Fault> {
+        let request = LogAppendReq {
+            stream: stream.to_owned(),
+            data,
+        };
+        let response: LogAppendRes = self.call("log_append", &request).await?;
+        Ok(response.seq)
+    }
+
+    async fn log_read(
+        &self,
+        stream: &str,
+        after_seq: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<LogEntry>, Fault> {
+        let request = LogReadReq {
+            stream: stream.to_owned(),
+            after_seq,
+            limit,
+        };
+        let response: LogReadRes = self.call("log_read", &request).await?;
+        Ok(response.entries)
+    }
+
+    async fn emit(&self, topic: &str, data: Value) -> Result<(), Fault> {
+        self.ctx.emit(topic, Payload::json(&data)?).await?;
+        Ok(())
+    }
+}
+
+pub struct SessionLogNativePlugin {
+    context: Mutex<Option<Context>>,
+}
+
+impl SessionLogNativePlugin {
+    pub fn new() -> Self {
+        Self {
+            context: Mutex::new(None),
+        }
+    }
+
+    fn recovered(&self) -> MutexGuard<'_, Option<Context>> {
+        self.context
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn mounted(&self) -> Result<Context, KernelError> {
+        self.recovered().clone().ok_or_else(|| {
+            KernelError::plugin("not_mounted", "session-log native plugin is not mounted")
+        })
+    }
+}
+
+impl Default for SessionLogNativePlugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PluginInstance for SessionLogNativePlugin {
+    fn describe(&self) -> Manifest {
+        crate::kernel_manifest()
+    }
+
+    fn mount<'a>(
+        &'a self,
+        ctx: Context,
+        _config: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            ctx.provide_service(services::SESSION)?;
+            *self.recovered() = Some(ctx);
+            Ok(())
+        })
+    }
+
+    fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            self.recovered().take();
+            Ok(())
+        })
+    }
+
+    fn invoke_service<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        Box::pin(async move {
+            if service != services::SESSION {
+                return Err(KernelError::plugin(
+                    "unknown_service",
+                    format!("unsupported service {service}"),
+                ));
+            }
+            let context = self.mounted()?;
+            let store = NativeStore::new(&context);
+            let output = api::handle(&store, method, &input.body).await?;
+            Payload::json(&output)
+        })
+    }
+}

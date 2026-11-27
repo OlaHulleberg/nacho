@@ -1,0 +1,226 @@
+use nacho_contracts::{services, storage};
+use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use worker::{SqlStorage, SqlStorageValue};
+
+const PLUGIN_ID: &str = "nacho.cf.storage-do";
+const VERSION: &str = "0.1.0";
+const DEFAULT_LOG_LIMIT: usize = 512;
+const MAX_LOG_LIMIT: usize = 4096;
+const CREATE_KV: &str = "CREATE TABLE IF NOT EXISTS kv (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (namespace, key))";
+const CREATE_LOGS: &str = "CREATE TABLE IF NOT EXISTS logs (stream TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (stream, seq))";
+
+pub struct DoSqliteStoragePlugin {
+    sql: SqlStorage,
+}
+
+#[derive(Deserialize)]
+struct ValueRow {
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct KvRow {
+    key: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct SeqRow {
+    seq: i64,
+}
+
+#[derive(Deserialize)]
+struct LogRow {
+    seq: i64,
+    data: String,
+}
+
+fn storage_failure(error: worker::Error) -> KernelError {
+    KernelError::plugin("storage", error.to_string())
+}
+
+fn json_failure(error: serde_json::Error) -> KernelError {
+    KernelError::Serialization(error.to_string())
+}
+
+fn decode<T: DeserializeOwned>(raw: &str) -> Result<T, KernelError> {
+    serde_json::from_str(raw).map_err(json_failure)
+}
+
+fn encode<T: serde::Serialize>(value: &T) -> Result<String, KernelError> {
+    serde_json::to_string(value).map_err(json_failure)
+}
+
+fn char_count(text: &str) -> i64 {
+    text.chars().count() as i64
+}
+
+impl DoSqliteStoragePlugin {
+    pub fn new(sql: SqlStorage) -> Self {
+        Self { sql }
+    }
+
+    fn exec(
+        &self,
+        query: &str,
+        bindings: Vec<SqlStorageValue>,
+    ) -> Result<worker::SqlCursor, KernelError> {
+        self.sql.exec(query, bindings).map_err(storage_failure)
+    }
+
+    fn rows<T: DeserializeOwned>(
+        &self,
+        query: &str,
+        bindings: Vec<SqlStorageValue>,
+    ) -> Result<Vec<T>, KernelError> {
+        self.exec(query, bindings)?
+            .to_array()
+            .map_err(storage_failure)
+    }
+
+    fn kv_get(&self, req: storage::KvGetReq) -> Result<storage::KvGetRes, KernelError> {
+        let rows: Vec<ValueRow> = self.rows(
+            "SELECT value FROM kv WHERE namespace = ? AND key = ? LIMIT 1",
+            vec![req.namespace.into(), req.key.into()],
+        )?;
+        let value = match rows.first() {
+            Some(row) => Some(decode(&row.value)?),
+            None => None,
+        };
+        Ok(storage::KvGetRes { value })
+    }
+
+    fn kv_put(&self, req: storage::KvPutReq) -> Result<serde_json::Value, KernelError> {
+        let value = encode(&req.value)?;
+        self.exec(
+            "INSERT INTO kv (namespace, key, value) VALUES (?, ?, ?) ON CONFLICT (namespace, key) DO UPDATE SET value = excluded.value",
+            vec![req.namespace.into(), req.key.into(), value.into()],
+        )?;
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    fn kv_delete(&self, req: storage::KvDeleteReq) -> Result<serde_json::Value, KernelError> {
+        self.exec(
+            "DELETE FROM kv WHERE namespace = ? AND key = ?",
+            vec![req.namespace.into(), req.key.into()],
+        )?;
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    fn kv_list(&self, req: storage::KvListReq) -> Result<storage::KvListRes, KernelError> {
+        let rows: Vec<KvRow> = if req.prefix.is_empty() {
+            self.rows(
+                "SELECT key, value FROM kv WHERE namespace = ? ORDER BY key",
+                vec![req.namespace.into()],
+            )?
+        } else {
+            self.rows(
+                "SELECT key, value FROM kv WHERE namespace = ? AND substr(key, 1, ?) = ? ORDER BY key",
+                vec![
+                    req.namespace.into(),
+                    char_count(&req.prefix).into(),
+                    req.prefix.into(),
+                ],
+            )?
+        };
+        let entries = rows
+            .into_iter()
+            .map(|row| {
+                Ok(storage::KvEntry {
+                    key: row.key,
+                    value: decode(&row.value)?,
+                })
+            })
+            .collect::<Result<Vec<_>, KernelError>>()?;
+        Ok(storage::KvListRes { entries })
+    }
+
+    fn log_append(&self, req: storage::LogAppendReq) -> Result<storage::LogAppendRes, KernelError> {
+        let data = encode(&req.data)?;
+        let stream = req.stream;
+        self.exec(
+            "INSERT INTO logs (stream, seq, data) VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM logs WHERE stream = ?), ?)",
+            vec![stream.clone().into(), stream.clone().into(), data.into()],
+        )?;
+        let rows: Vec<SeqRow> = self.rows(
+            "SELECT COALESCE(MAX(seq), 0) AS seq FROM logs WHERE stream = ?",
+            vec![stream.into()],
+        )?;
+        let seq = rows.first().map_or(0, |row| row.seq) as u64;
+        Ok(storage::LogAppendRes { seq })
+    }
+
+    fn log_read(&self, req: storage::LogReadReq) -> Result<storage::LogReadRes, KernelError> {
+        let limit = req.limit.unwrap_or(DEFAULT_LOG_LIMIT).min(MAX_LOG_LIMIT);
+        let rows: Vec<LogRow> = self.rows(
+            "SELECT seq, data FROM logs WHERE stream = ? AND seq > ? ORDER BY seq LIMIT ?",
+            vec![
+                req.stream.into(),
+                (req.after_seq as i64).into(),
+                (limit as i64).into(),
+            ],
+        )?;
+        let entries = rows
+            .into_iter()
+            .map(|row| {
+                Ok(storage::LogEntry {
+                    seq: row.seq as u64,
+                    data: decode(&row.data)?,
+                })
+            })
+            .collect::<Result<Vec<_>, KernelError>>()?;
+        Ok(storage::LogReadRes { entries })
+    }
+}
+
+fn dispatch(
+    plugin: &DoSqliteStoragePlugin,
+    method: &str,
+    input: Payload,
+) -> Result<Payload, KernelError> {
+    match method {
+        "kv_get" => Payload::json(&plugin.kv_get(input.parse_json()?)?),
+        "kv_put" => Payload::json(&plugin.kv_put(input.parse_json()?)?),
+        "kv_delete" => Payload::json(&plugin.kv_delete(input.parse_json()?)?),
+        "kv_list" => Payload::json(&plugin.kv_list(input.parse_json()?)?),
+        "log_append" => Payload::json(&plugin.log_append(input.parse_json()?)?),
+        "log_read" => Payload::json(&plugin.log_read(input.parse_json()?)?),
+        other => Err(KernelError::plugin("unknown_method", other)),
+    }
+}
+
+impl PluginInstance for DoSqliteStoragePlugin {
+    fn describe(&self) -> Manifest {
+        Manifest {
+            id: PLUGIN_ID.to_owned(),
+            version: VERSION.to_owned(),
+            provides: vec![services::STORAGE.to_owned()],
+            requires: Vec::new(),
+        }
+    }
+
+    fn mount<'a>(
+        &'a self,
+        ctx: Context,
+        _config: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            self.exec(CREATE_KV, Vec::new())?;
+            self.exec(CREATE_LOGS, Vec::new())?;
+            ctx.provide_service(services::STORAGE)?;
+            tracing::debug!(plugin = PLUGIN_ID, "mounted");
+            Ok(())
+        })
+    }
+
+    fn invoke_service<'a>(
+        &'a self,
+        _service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        Box::pin(async move { dispatch(self, method, input) })
+    }
+}

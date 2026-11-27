@@ -2,15 +2,19 @@
 resolver = "3"
 members = [
     "crates/nacho-wit",
+    "crates/nacho-contracts",
     "crates/nacho-kernel",
     "crates/nacho-sdk",
     "crates/nacho-host-local",
 ]
-# WASM guest plugins are built with `--target wasm32-wasip2` from their own manifests
-# so `cargo test` on the host workspace never tries to compile guest cdylibs for host targets.
 exclude = [
+    "crates/nacho-host-cf",
     "plugins/example-greeter",
     "plugins/example-caller",
+    "plugins/session-log",
+    "plugins/llm",
+    "plugins/codemode",
+    "plugins/durable-loop",
 ]
 
 [workspace.package]
@@ -19,8 +23,23 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/OlaHulleberg/nacho"
 
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+too_many_arguments = "deny"
+struct_excessive_bools = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+
 [workspace.dependencies]
 nacho-wit = { path = "crates/nacho-wit" }
+nacho-contracts = { path = "crates/nacho-contracts" }
 nacho-kernel = { path = "crates/nacho-kernel" }
 nacho-sdk = { path = "crates/nacho-sdk" }
 

@@ -1,0 +1,28 @@
+name = "nacho-host-cf"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-06-01"
+compatibility_flags = ["nodejs_compat"]
+
+[build]
+command = "worker-build --release"
+
+[observability]
+enabled = true
+
+[durable_objects]
+bindings = [
+  { name = "NACHO_SESSION", class_name = "NachoSessionDo" },
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["NachoSessionDo"]
+
+[[worker_loaders]]
+bindings = [
+  { name = "LOADER" },
+]
+
+[[services]]
+binding = "SANDBOX_CONTAINER"
+service = "nacho-sandbox"

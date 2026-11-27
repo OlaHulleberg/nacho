@@ -89,7 +89,29 @@ Nacho is a 100% Rust, microkernel-first AI agent harness built on **Cordis** pri
 
 ---
 
-## 4. Workspace Layout
+## 4. State Ownership & Complexity Guardrails
+
+### Where State Lives (Only 3 Authoritative Homes)
+1. **`service.storage` (SQLite locally / Durable Object SQLite on Cloudflare):** 100% of durable domain state — session event logs, `LoopCheckpoint`, virtual workspace files, and installed plugin manifests.
+2. **`nacho-kernel`:** Ephemeral Cordis wiring topology only — `EffectScope` tree, LIFO disposables, loaded plugin slots, active service/hook maps. Zero domain state.
+3. **UI Renderers (`nacho-gpui`, TUI):** Ephemeral view state only — scroll position, draft input, focused pane, derived projection of streamed events.
+
+### Where State Must NOT Live
+- **Logic plugins (`session-log`, `llm`, `codemode`, `durable-loop`, `rpc-acp`) are strictly stateless.** No in-memory session maps, file caches, or `static Mutex<HashMap>` caches inside WASM memory. Hot-swapping or Cloudflare DO eviction loses zero state.
+- **Per-command sandboxes (`exec-*`) are 100% ephemeral.** Spawned for a single command with a workspace snapshot, return output + `file_changes`, and immediately destroyed.
+- **No mirrored state machines.** Only `durable-loop` owns `LoopPhase` (`Idle | PendingModel | PendingExec | Completed | Failed`) in `service.storage`. Other layers project from it rather than inventing parallel state machines.
+
+### Mechanical Enforcement (`clippy.toml` + `[workspace.lints]`)
+- `clippy::cognitive_complexity = "deny"` (max `15`)
+- `clippy::too_many_lines = "deny"` (max `60`)
+- `clippy::too_many_arguments = "deny"` (max `5`)
+- `clippy::struct_excessive_bools = "deny"` (max `2`)
+- `clippy::unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` = `"deny"` outside tests
+- No unnecessary comments — code must be self-documenting through sharp naming and clean structure.
+
+---
+
+## 5. Workspace Layout
 
 ```text
 nacho/

@@ -9,3 +9,6 @@ description = "Ergonomic Rust SDK for authoring hot-swappable Nacho WASM Compone
 serde = { workspace = true }
 serde_json = { workspace = true }
 wit-bindgen = { workspace = true }
+
+[lints]
+workspace = true

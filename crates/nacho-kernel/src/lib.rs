@@ -1,13 +1,3 @@
-//! # nacho-kernel
-//!
-//! Pure Cordis microkernel for Nacho.
-//!
-//! Contains **zero** agent, LLM, tool, or UI logic — strictly:
-//! - [`EffectScope`] & LIFO [`Handle`] disposables (temporal composability)
-//! - [`Context`] (`fork`, `provide_service`, `call_service`, `subscribe`, `intercept`, `emit`)
-//! - Reactive Dependency Injection (`provides` / `requires` reconciliation)
-//! - Atomic plugin hot-swapping with rollback via [`Kernel`]
-
 pub mod context;
 pub mod kernel;
 pub mod plugin;

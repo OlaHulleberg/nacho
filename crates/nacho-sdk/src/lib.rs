@@ -1,8 +1,6 @@
-//! Ergonomic Rust SDK for writing hot-swappable Nacho WASM Component plugins.
-
 use serde::{Deserialize, Serialize};
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 pub mod bindings {
     wit_bindgen::generate!({
         path: "../nacho-wit/wit",
@@ -12,7 +10,6 @@ pub mod bindings {
     });
 }
 
-/// Static plugin metadata and Cordis spatial dependency declarations.
 #[derive(Debug, Clone)]
 pub struct Manifest {
     pub id: String,
@@ -21,7 +18,6 @@ pub struct Manifest {
     pub requires: Vec<String>,
 }
 
-/// Typed payload envelope crossing service & event boundaries.
 #[derive(Debug, Clone)]
 pub struct Payload {
     pub content_type: String,
@@ -53,14 +49,12 @@ impl Payload {
     }
 }
 
-/// Outcome of a waterfall event interceptor.
 #[derive(Debug, Clone)]
 pub enum InterceptOutcome {
     Pass(Payload),
     Halt(Payload),
 }
 
-/// Structured error returned by plugin callbacks.
 #[derive(Debug, Clone)]
 pub struct PluginError {
     pub code: String,
@@ -76,22 +70,21 @@ impl PluginError {
     }
 }
 
-/// Host capability handle available to plugins during lifecycle and dispatch callbacks.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PluginCtx;
 
 impl PluginCtx {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub fn provide_service(&self, service: &str) -> Result<u64, PluginError> {
         bindings::nacho::kernel::host::provide_service(service).map_err(Into::into)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
     pub fn provide_service(&self, _service: &str) -> Result<u64, PluginError> {
-        Err(PluginError::new("host_only", "PluginCtx requires wasm32 guest target"))
+        Err(PluginError::new("host_only", "PluginCtx requires wasm32-wasip2 guest target"))
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub fn call_service(
         &self,
         service: &str,
@@ -103,14 +96,14 @@ impl PluginCtx {
             .map_err(Into::into)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
     pub fn call_service(
         &self,
         _service: &str,
         _method: &str,
         _input: Payload,
     ) -> Result<Payload, PluginError> {
-        Err(PluginError::new("host_only", "PluginCtx requires wasm32 guest target"))
+        Err(PluginError::new("host_only", "PluginCtx requires wasm32-wasip2 guest target"))
     }
 
     pub fn call_json<Req: Serialize, Res: for<'de> Deserialize<'de>>(
@@ -123,60 +116,59 @@ impl PluginCtx {
         res.parse_json()
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub fn subscribe(&self, topic: &str) -> Result<u64, PluginError> {
         bindings::nacho::kernel::host::subscribe(topic).map_err(Into::into)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
     pub fn subscribe(&self, _topic: &str) -> Result<u64, PluginError> {
-        Err(PluginError::new("host_only", "PluginCtx requires wasm32 guest target"))
+        Err(PluginError::new("host_only", "PluginCtx requires wasm32-wasip2 guest target"))
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub fn intercept(&self, topic: &str, priority: i32) -> Result<u64, PluginError> {
         bindings::nacho::kernel::host::intercept(topic, priority).map_err(Into::into)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
     pub fn intercept(&self, _topic: &str, _priority: i32) -> Result<u64, PluginError> {
-        Err(PluginError::new("host_only", "PluginCtx requires wasm32 guest target"))
+        Err(PluginError::new("host_only", "PluginCtx requires wasm32-wasip2 guest target"))
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub fn emit(&self, topic: &str, data: Payload) -> Result<Payload, PluginError> {
         bindings::nacho::kernel::host::emit(topic, &data.into())
             .map(Into::into)
             .map_err(Into::into)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
     pub fn emit(&self, _topic: &str, _data: Payload) -> Result<Payload, PluginError> {
-        Err(PluginError::new("host_only", "PluginCtx requires wasm32 guest target"))
+        Err(PluginError::new("host_only", "PluginCtx requires wasm32-wasip2 guest target"))
     }
 
     pub fn emit_json<T: Serialize>(&self, topic: &str, value: &T) -> Result<Payload, PluginError> {
         self.emit(topic, Payload::json(value)?)
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub fn dispose(&self, handle: u64) {
         bindings::nacho::kernel::host::dispose(handle);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
     pub fn dispose(&self, _handle: u64) {}
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub fn log(&self, level: &str, message: &str) {
         bindings::nacho::kernel::host::log(level, message);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
     pub fn log(&self, _level: &str, _message: &str) {}
 }
 
-/// Trait implemented by every Rust WASM plugin for Nacho.
 pub trait NachoPlugin: Default + 'static {
     fn describe(&self) -> Manifest;
 
@@ -218,7 +210,7 @@ pub trait NachoPlugin: Default + 'static {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 mod wit_conversions {
     use super::*;
     use crate::bindings::nacho::kernel::types as wit;
@@ -280,11 +272,10 @@ mod wit_conversions {
     }
 }
 
-/// Export a [`NachoPlugin`] type as a `nacho:kernel@0.1.0` WASM Component.
 #[macro_export]
 macro_rules! export_plugin {
     ($plugin_ty:ident) => {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         mod __nacho_export {
             use super::$plugin_ty;
             use std::sync::OnceLock;
