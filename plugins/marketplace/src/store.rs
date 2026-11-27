@@ -2,8 +2,9 @@ use nacho_contracts::marketplace::InstalledRecord;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
 
+use crate::catalog::CatalogRecord;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
-use crate::manifest::INSTALLED_NAMESPACE;
+use crate::manifest::{CATALOG_NAMESPACE, INSTALLED_NAMESPACE};
 
 pub(crate) async fn list<H: Host>(host: &H) -> Result<Vec<InstalledRecord>, HostError> {
     let request = KvListReq {
@@ -46,6 +47,55 @@ pub(crate) async fn put<H: Host>(host: &H, record: &InstalledRecord) -> Result<(
 pub(crate) async fn delete<H: Host>(host: &H, key: &str) -> Result<(), HostError> {
     let request = KvDeleteReq {
         namespace: INSTALLED_NAMESPACE.to_owned(),
+        key: key.to_owned(),
+    };
+    call_void(host, services::STORAGE, "kv_delete", &request).await
+}
+
+pub(crate) async fn catalog_list<H: Host>(host: &H) -> Result<Vec<CatalogRecord>, HostError> {
+    let request = KvListReq {
+        namespace: CATALOG_NAMESPACE.to_owned(),
+        prefix: String::new(),
+    };
+    let response: KvListRes = call_json(host, services::STORAGE, "kv_list", &request).await?;
+    let mut records = Vec::with_capacity(response.entries.len());
+    for entry in response.entries {
+        records.push(decode::<CatalogRecord>(entry.value)?);
+    }
+    records.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(records)
+}
+
+pub(crate) async fn catalog_get<H: Host>(
+    host: &H,
+    key: &str,
+) -> Result<Option<CatalogRecord>, HostError> {
+    let request = KvGetReq {
+        namespace: CATALOG_NAMESPACE.to_owned(),
+        key: key.to_owned(),
+    };
+    let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
+    match response.value {
+        Some(value) => Ok(Some(decode(value)?)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn catalog_put<H: Host>(
+    host: &H,
+    record: &CatalogRecord,
+) -> Result<(), HostError> {
+    let request = KvPutReq {
+        namespace: CATALOG_NAMESPACE.to_owned(),
+        key: record.id.clone(),
+        value: encode(record)?,
+    };
+    call_void(host, services::STORAGE, "kv_put", &request).await
+}
+
+pub(crate) async fn catalog_delete<H: Host>(host: &H, key: &str) -> Result<(), HostError> {
+    let request = KvDeleteReq {
+        namespace: CATALOG_NAMESPACE.to_owned(),
         key: key.to_owned(),
     };
     call_void(host, services::STORAGE, "kv_delete", &request).await

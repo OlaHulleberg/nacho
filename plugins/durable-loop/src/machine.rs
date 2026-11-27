@@ -1,7 +1,12 @@
+use std::collections::HashSet;
+
 use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, RunTurnReq, TurnRes};
-use nacho_contracts::exec::{CodeModeRunRes, ExecBackendHint};
+#[cfg(test)]
+use nacho_contracts::exec::CodeModeRunRes;
+use nacho_contracts::exec::ExecBackendHint;
 use nacho_contracts::llm::{ChatMessage, CompleteRes, ToolCall};
 use serde::Deserialize;
+use serde_json::Value;
 
 const CODE_EXEC: &str = "code_exec";
 const DEFAULT_LANGUAGE: &str = "nacho-script";
@@ -9,13 +14,15 @@ const MAX_STEPS_ERROR: &str = "max steps exceeded";
 
 pub(crate) struct ExecCall {
     pub call_id: String,
+    pub name: String,
+    pub arguments: Value,
     pub code: String,
     pub language: String,
     pub backend: ExecBackendHint,
 }
 
 pub(crate) enum Advance {
-    Exec(ExecCall),
+    Exec,
     Done(String),
     Failed(String),
 }
@@ -74,36 +81,117 @@ pub(crate) fn turn_response(checkpoint: &LoopCheckpoint, steps_executed: u32) ->
 pub(crate) fn accept_model(checkpoint: &mut LoopCheckpoint, response: CompleteRes) -> Advance {
     checkpoint.messages.push(assistant_message(&response));
     checkpoint.step += 1;
-    match response
-        .tool_calls
-        .iter()
-        .find(|call| call.name == CODE_EXEC)
-    {
+    match response.tool_calls.first() {
         Some(call) => start_exec(checkpoint, call),
         None => complete(checkpoint, response.content),
     }
 }
 
+pub(crate) fn accept_tool_result(
+    checkpoint: &mut LoopCheckpoint,
+    call_id: &str,
+    output: &str,
+) -> LoopPhase {
+    checkpoint.messages.push(ChatMessage {
+        role: "tool".to_owned(),
+        content: output.to_owned(),
+        tool_calls: Vec::new(),
+        tool_call_id: Some(call_id.to_owned()),
+    });
+    checkpoint.step += 1;
+    if checkpoint.step >= checkpoint.max_steps {
+        checkpoint.phase = LoopPhase::Failed {
+            error: MAX_STEPS_ERROR.to_owned(),
+        };
+        return checkpoint.phase.clone();
+    }
+    match next_pending_call(checkpoint) {
+        Some(call) => match exec_call(&call) {
+            Ok(exec) => {
+                checkpoint.phase = pending_phase(&exec);
+            }
+            Err(error) => checkpoint.phase = failed_phase(error),
+        },
+        None => checkpoint.phase = LoopPhase::PendingModel,
+    }
+    checkpoint.phase.clone()
+}
+
+#[cfg(test)]
 pub(crate) fn accept_exec(
     checkpoint: &mut LoopCheckpoint,
     call_id: &str,
     result: &CodeModeRunRes,
 ) -> LoopPhase {
-    checkpoint.messages.push(ChatMessage {
-        role: "tool".to_owned(),
-        content: serde_json::to_string(result).unwrap_or_default(),
-        tool_calls: Vec::new(),
-        tool_call_id: Some(call_id.to_owned()),
-    });
-    checkpoint.step += 1;
-    checkpoint.phase = if checkpoint.step >= checkpoint.max_steps {
-        LoopPhase::Failed {
-            error: MAX_STEPS_ERROR.to_owned(),
-        }
-    } else {
-        LoopPhase::PendingModel
+    let output = serde_json::to_string(result).unwrap_or_default();
+    accept_tool_result(checkpoint, call_id, &output)
+}
+
+pub(crate) fn exec_call(call: &ToolCall) -> Result<ExecCall, String> {
+    let arguments: Value = serde_json::from_str(&call.arguments)
+        .map_err(|error| format!("invalid {} arguments: {error}", call.name))?;
+    if call.name == CODE_EXEC {
+        let parsed: ToolArgs = serde_json::from_value(arguments.clone())
+            .map_err(|error| format!("invalid code_exec arguments: {error}"))?;
+        return Ok(ExecCall {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            arguments,
+            code: parsed.code,
+            language: parsed
+                .language
+                .unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned()),
+            backend: parsed.backend.unwrap_or_default(),
+        });
+    }
+    Ok(ExecCall {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        code: arguments.to_string(),
+        arguments,
+        language: call.name.clone(),
+        backend: ExecBackendHint::Auto,
+    })
+}
+
+pub(crate) fn pending_call(checkpoint: &LoopCheckpoint, call_id: &str) -> Option<ToolCall> {
+    checkpoint
+        .messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == "assistant")
+        .flat_map(|message| message.tool_calls.iter())
+        .find(|call| call.id == call_id)
+        .cloned()
+}
+
+pub(crate) fn set_failed(checkpoint: &mut LoopCheckpoint, error: &str) {
+    checkpoint.phase = failed_phase(error.to_owned());
+}
+
+pub(crate) fn set_completed(checkpoint: &mut LoopCheckpoint, answer: &str) {
+    checkpoint.phase = LoopPhase::Completed {
+        answer: answer.to_owned(),
     };
-    checkpoint.phase.clone()
+}
+
+fn next_pending_call(checkpoint: &LoopCheckpoint) -> Option<ToolCall> {
+    let assistant = checkpoint
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant" && !message.tool_calls.is_empty())?;
+    let completed: HashSet<&str> = checkpoint
+        .messages
+        .iter()
+        .filter(|message| message.role == "tool")
+        .filter_map(|message| message.tool_call_id.as_deref())
+        .collect();
+    assistant
+        .tool_calls
+        .iter()
+        .find(|call| !completed.contains(call.id.as_str()))
+        .cloned()
 }
 
 fn assistant_message(response: &CompleteRes) -> ChatMessage {
@@ -115,16 +203,20 @@ fn assistant_message(response: &CompleteRes) -> ChatMessage {
     }
 }
 
+fn pending_phase(exec: &ExecCall) -> LoopPhase {
+    LoopPhase::PendingExec {
+        call_id: exec.call_id.clone(),
+        code: exec.code.clone(),
+        language: exec.language.clone(),
+        backend: exec.backend,
+    }
+}
+
 fn start_exec(checkpoint: &mut LoopCheckpoint, call: &ToolCall) -> Advance {
-    match parse_call(call) {
+    match exec_call(call) {
         Ok(exec) => {
-            checkpoint.phase = LoopPhase::PendingExec {
-                call_id: exec.call_id.clone(),
-                code: exec.code.clone(),
-                language: exec.language.clone(),
-                backend: exec.backend,
-            };
-            Advance::Exec(exec)
+            checkpoint.phase = pending_phase(&exec);
+            Advance::Exec
         }
         Err(error) => fail(checkpoint, error),
     }
@@ -138,19 +230,10 @@ fn complete(checkpoint: &mut LoopCheckpoint, answer: String) -> Advance {
 }
 
 fn fail(checkpoint: &mut LoopCheckpoint, error: String) -> Advance {
-    checkpoint.phase = LoopPhase::Failed {
-        error: error.clone(),
-    };
+    checkpoint.phase = failed_phase(error.clone());
     Advance::Failed(error)
 }
 
-fn parse_call(call: &ToolCall) -> Result<ExecCall, String> {
-    let args: ToolArgs = serde_json::from_str(&call.arguments)
-        .map_err(|error| format!("invalid code_exec arguments: {error}"))?;
-    Ok(ExecCall {
-        call_id: call.id.clone(),
-        code: args.code,
-        language: args.language.unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned()),
-        backend: args.backend.unwrap_or_default(),
-    })
+fn failed_phase(error: String) -> LoopPhase {
+    LoopPhase::Failed { error }
 }

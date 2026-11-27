@@ -2,7 +2,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant, Justify,
+    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 
 use crate::manifest::ID;
@@ -11,10 +12,16 @@ pub(crate) fn panel(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
-            width: Some(256),
+            width: Some(264),
             full_height: true,
             bg: Some(SurfaceBg::Panel),
             border: Some(BorderSide::Right),
+            animation: Some(AnimationSpec {
+                kind: AnimationKind::SlideRight,
+                duration_ms: 160,
+                easing: AnimationEasing::EaseOut,
+                repeat: false,
+            }),
             ..NodeStyle::default()
         },
         children,
@@ -39,6 +46,14 @@ pub(crate) fn label(value: impl Into<String>, size: TextSize, tone: UiTone, bold
     }
 }
 
+pub(crate) fn icon(name: &str, size: u16, tone: UiTone) -> UiNode {
+    UiNode::Icon {
+        name: name.to_owned(),
+        size: Some(size),
+        tone,
+    }
+}
+
 pub(crate) fn bar_style(height: u16) -> NodeStyle {
     NodeStyle {
         axis: Axis::Horizontal,
@@ -57,7 +72,6 @@ pub(crate) struct Action {
     icon: Option<String>,
     label: Option<String>,
     payload: serde_json::Value,
-    plugin_id: String,
 }
 
 impl Action {
@@ -70,7 +84,6 @@ impl Action {
             icon: None,
             label: None,
             payload: serde_json::Value::Null,
-            plugin_id: ID.to_owned(),
         }
     }
 
@@ -89,8 +102,8 @@ impl Action {
         self
     }
 
-    pub(crate) fn plugin_id(mut self, plugin_id: &str) -> Self {
-        self.plugin_id = plugin_id.to_owned();
+    pub(crate) fn payload(mut self, payload: serde_json::Value) -> Self {
+        self.payload = payload;
         self
     }
 
@@ -101,7 +114,7 @@ impl Action {
             icon: self.icon,
             variant: self.variant,
             service: self.service,
-            plugin_id: self.plugin_id,
+            plugin_id: ID.to_owned(),
             action_id: self.action_id,
             payload: self.payload,
             field_ids: Vec::new(),
@@ -115,7 +128,6 @@ pub(crate) struct ListEntry {
     title: String,
     icon: Option<String>,
     subtitle: Option<String>,
-    badge: Option<String>,
     active: bool,
     service: String,
     action_id: String,
@@ -129,7 +141,6 @@ impl ListEntry {
             title: title.to_owned(),
             icon: None,
             subtitle: None,
-            badge: None,
             active: false,
             service: String::new(),
             action_id: String::new(),
@@ -144,11 +155,6 @@ impl ListEntry {
 
     pub(crate) fn subtitle(mut self, text: Option<&str>) -> Self {
         self.subtitle = text.map(str::to_owned);
-        self
-    }
-
-    pub(crate) fn badge(mut self, text: Option<&str>) -> Self {
-        self.badge = text.map(str::to_owned);
         self
     }
 
@@ -175,7 +181,7 @@ impl ListEntry {
             title: self.title,
             subtitle: self.subtitle,
             trailing: None,
-            badge: self.badge,
+            badge: None,
             active: self.active,
             service: self.service,
             plugin_id: ID.to_owned(),

@@ -1,5 +1,6 @@
 mod app;
 mod client;
+mod render_anim;
 mod render_content;
 mod render_controls;
 mod render_layout;

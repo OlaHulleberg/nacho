@@ -1,8 +1,12 @@
-use nacho_contracts::llm::CompleteReq;
+use nacho_contracts::llm::{CompleteReq, CompleteRes};
+use nacho_contracts::providers::{ProviderPreset, ProviderStateRes};
+use nacho_contracts::services;
 use serde_json::Value;
 
+use crate::anthropic;
 use crate::codec;
 use crate::fault::Fault;
+use crate::gemini;
 use crate::mock;
 use crate::openai;
 use crate::transport::Transport;
@@ -23,17 +27,72 @@ pub async fn handle<T: Transport + Sync>(
 
 async fn complete<T: Transport + Sync>(
     transport: &T,
-    request: CompleteReq,
+    mut request: CompleteReq,
 ) -> Result<Value, Fault> {
-    let response = match request.config.provider.as_str() {
-        "openai-compatible" => openai::complete(transport, &request).await?,
-        "mock" => mock::complete(&request),
-        other => {
-            return Err(Fault::new(
-                "unknown_provider",
-                format!("unsupported provider {other}"),
-            ));
+    let provider = request.config.provider.clone();
+    let response = match provider.as_str() {
+        "anthropic" => anthropic::complete(transport, &request).await?,
+        "gemini" => gemini::complete(transport, &request).await?,
+        "openai-compatible" | "openai" | "deepseek" | "openrouter" | "ollama" | "groq" => {
+            openai::complete(transport, &request).await?
         }
+        "mock" => mock::complete(&request),
+        other => registered(transport, &mut request, other).await?,
     };
     codec::encode(&response)
+}
+
+async fn registered<T: Transport + Sync>(
+    transport: &T,
+    request: &mut CompleteReq,
+    provider: &str,
+) -> Result<CompleteRes, Fault> {
+    if let Some(preset) = find_preset(transport, provider).await {
+        if request.config.base_url.is_none() && !preset.default_base_url.trim().is_empty() {
+            request.config.base_url = Some(preset.default_base_url);
+        }
+        request.config.provider = preset.protocol;
+        return dispatch_protocol(transport, request).await;
+    }
+    if provider.starts_with("service.") {
+        let input = codec::encode(request)?;
+        let value = transport.call(provider, "complete", &input).await?;
+        return Ok(serde_json::from_value(value)?);
+    }
+    Err(Fault::new(
+        "unknown_provider",
+        format!("unsupported provider {provider}"),
+    ))
+}
+
+async fn find_preset<T: Transport + Sync>(
+    transport: &T,
+    provider: &str,
+) -> Option<ProviderPreset> {
+    let value = transport
+        .call(services::PROVIDERS, "get_state", &Value::Null)
+        .await
+        .ok()?;
+    let state: ProviderStateRes = serde_json::from_value(value).ok()?;
+    state
+        .providers
+        .into_iter()
+        .find(|preset| {
+            preset.id == provider || preset.service == provider || preset.plugin_id == provider
+        })
+}
+
+async fn dispatch_protocol<T: Transport + Sync>(
+    transport: &T,
+    request: &CompleteReq,
+) -> Result<CompleteRes, Fault> {
+    match request.config.provider.as_str() {
+        "anthropic" => anthropic::complete(transport, request).await,
+        "gemini" => gemini::complete(transport, request).await,
+        "openai-compatible" => openai::complete(transport, request).await,
+        other => Err(Fault::new(
+            "unknown_provider",
+            format!("unsupported provider protocol {other}"),
+        )),
+    }
 }

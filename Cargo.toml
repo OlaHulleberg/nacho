@@ -27,6 +27,15 @@ exclude = [
     "plugins/runtime-registry",
     "plugins/runtime-local",
     "plugins/runtime-cloudflare",
+    "plugins/providers",
+    "plugins/provider-anthropic",
+    "plugins/provider-openai",
+    "plugins/provider-deepseek",
+    "plugins/provider-openrouter",
+    "plugins/provider-gemini",
+    "plugins/provider-ollama",
+    "plugins/projects",
+    "plugins/tools-core",
 ]
 
 [workspace.package]

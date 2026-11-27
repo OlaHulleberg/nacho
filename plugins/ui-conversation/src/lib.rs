@@ -1,6 +1,8 @@
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod api;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod chat;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod events;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 mod guest;
@@ -8,14 +10,24 @@ mod guest;
 mod host;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod manifest;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod marketplace_page;
 #[cfg(feature = "native")]
 mod native;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod nodes;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod plugins_page;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod projects;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod providers;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod render;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod runtime;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod settings_page;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod state;
 #[cfg(all(test, feature = "native"))]

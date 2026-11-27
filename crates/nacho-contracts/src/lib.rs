@@ -17,14 +17,23 @@ pub mod services {
     pub const MARKETPLACE: &str = "service.marketplace";
     pub const RUNTIMES: &str = "service.runtimes";
     pub const CLOUD_AUTH: &str = "service.cloud_auth";
+    pub const ENV: &str = "service.env";
+    pub const PROVIDERS: &str = "service.providers";
+    pub const PROJECTS: &str = "service.projects";
+    pub const TOOLS: &str = "service.tools";
+    pub const FS_LOCAL: &str = "service.fs_local";
+    pub const SHELL_LOCAL: &str = "service.shell_local";
+    pub const GIT_LOCAL: &str = "service.git_local";
 }
 
 pub mod topics {
     pub const SESSION_EVENT: &str = "session.event";
     pub const AGENT_STEP: &str = "agent.step";
+    pub const AGENT_THINKING: &str = "agent.thinking";
     pub const AGENT_TOOL_CALL: &str = "agent.tool_call";
     pub const AGENT_TOOL_RESULT: &str = "agent.tool_result";
     pub const AGENT_DONE: &str = "agent.done";
+    pub const AGENT_CANCELLED: &str = "agent.cancelled";
     pub const UI_UPDATED: &str = "ui.updated";
 }
 
@@ -693,6 +702,38 @@ pub mod ui {
         Horizontal,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum AnimationKind {
+        FadeIn,
+        SlideUp,
+        SlideDown,
+        SlideLeft,
+        SlideRight,
+        ScaleIn,
+        Spin,
+        Pulse,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum AnimationEasing {
+        Linear,
+        #[default]
+        EaseOut,
+        EaseInOut,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AnimationSpec {
+        pub kind: AnimationKind,
+        pub duration_ms: u32,
+        #[serde(default)]
+        pub easing: AnimationEasing,
+        #[serde(default)]
+        pub repeat: bool,
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
     pub struct NodeStyle {
         #[serde(default)]
@@ -722,6 +763,8 @@ pub mod ui {
         #[serde(default)]
         pub justify: Option<Justify>,
         #[serde(default)]
+        pub animation: Option<AnimationSpec>,
+        #[serde(default)]
         pub center_x: bool,
         #[serde(default)]
         pub full_height: bool,
@@ -743,6 +786,30 @@ pub mod ui {
         #[serde(default)]
         pub line_no: Option<u32>,
         pub text: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct DropdownItem {
+        pub id: String,
+        pub label: String,
+        #[serde(default)]
+        pub subtitle: Option<String>,
+        #[serde(default)]
+        pub icon: Option<String>,
+        #[serde(default)]
+        pub badge: Option<String>,
+        #[serde(default)]
+        pub active: bool,
+        #[serde(default)]
+        pub disabled: bool,
+        #[serde(default)]
+        pub service: String,
+        #[serde(default)]
+        pub plugin_id: String,
+        #[serde(default)]
+        pub action_id: String,
+        #[serde(default)]
+        pub payload: serde_json::Value,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -790,6 +857,31 @@ pub mod ui {
             gap: u16,
             #[serde(default)]
             children: Vec<UiNode>,
+        },
+        Grid {
+            columns: u8,
+            #[serde(default)]
+            gap: u16,
+            #[serde(default)]
+            children: Vec<UiNode>,
+        },
+        Spinner {
+            #[serde(default)]
+            label: Option<String>,
+            #[serde(default)]
+            size: Option<u16>,
+        },
+        Dropdown {
+            id: String,
+            label: String,
+            #[serde(default)]
+            icon: Option<String>,
+            #[serde(default)]
+            variant: ButtonVariant,
+            #[serde(default)]
+            menu_animation: Option<AnimationSpec>,
+            #[serde(default)]
+            items: Vec<DropdownItem>,
         },
         Card {
             #[serde(default)]
@@ -948,6 +1040,8 @@ pub mod ui {
             icon: Option<String>,
             #[serde(default)]
             shortcut_hint: Option<String>,
+            #[serde(default)]
+            masked: bool,
             #[serde(default)]
             service: String,
             #[serde(default)]
@@ -1229,5 +1323,368 @@ pub mod runtime {
         pub worker_url: Option<String>,
         #[serde(default)]
         pub message: Option<String>,
+    }
+}
+
+pub mod providers {
+    use super::llm::ModelConfig;
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum KeySource {
+        #[default]
+        Missing,
+        Environment,
+        Stored,
+        NotRequired,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ProviderPreset {
+        pub id: String,
+        #[serde(default)]
+        pub plugin_id: String,
+        #[serde(default)]
+        pub service: String,
+        pub label: String,
+        pub protocol: String,
+        pub default_base_url: String,
+        #[serde(default)]
+        pub requires_key: bool,
+        pub env_var: Option<String>,
+        pub models: Vec<String>,
+        pub key_source: KeySource,
+        #[serde(default)]
+        pub base_url_override: Option<String>,
+        #[serde(default)]
+        pub masked_key: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterProviderReq {
+        pub preset: ProviderPreset,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterProviderReq {
+        pub id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ProviderStateRes {
+        pub providers: Vec<ProviderPreset>,
+        pub active_provider_id: String,
+        pub active_model: String,
+        pub ready: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SaveProviderReq {
+        pub provider_id: String,
+        #[serde(default)]
+        pub model: Option<String>,
+        #[serde(default)]
+        pub api_key: Option<String>,
+        #[serde(default)]
+        pub base_url: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SelectModelReq {
+        pub provider_id: String,
+        pub model: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct TestProviderReq {
+        pub provider_id: String,
+        #[serde(default)]
+        pub model: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct TestProviderRes {
+        pub ok: bool,
+        pub message: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct ResolveModelRes {
+        pub config: ModelConfig,
+        pub provider_label: String,
+        pub ready: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DetectedEnvProvider {
+        pub provider_id: String,
+        pub env_var: String,
+        pub masked_key: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    pub struct DetectEnvRes {
+        #[serde(default)]
+        pub detected: Vec<DetectedEnvProvider>,
+        #[serde(default)]
+        pub ollama_models: Vec<String>,
+        #[serde(default)]
+        pub cwd: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ReadEnvKeyReq {
+        pub env_var: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ReadEnvKeyRes {
+        pub value: Option<String>,
+    }
+}
+
+pub mod projects {
+    use super::ui::DiffLine;
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ProjectInfo {
+        pub id: String,
+        pub name: String,
+        pub root_path: String,
+        #[serde(default)]
+        pub git_branch: Option<String>,
+        #[serde(default)]
+        pub changed_count: u32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    pub struct ListProjectsRes {
+        #[serde(default)]
+        pub projects: Vec<ProjectInfo>,
+        #[serde(default)]
+        pub active_project_id: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AddProjectReq {
+        pub path: String,
+        #[serde(default)]
+        pub name: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SelectProjectReq {
+        pub project_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ProjectSessionReq {
+        pub session_id: String,
+        pub project_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GetSessionProjectReq {
+        pub session_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SessionProjectRes {
+        pub session_id: String,
+        pub project: Option<ProjectInfo>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    pub struct ListSessionProjectsRes {
+        #[serde(default)]
+        pub assignments: BTreeMap<String, String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LocalFsReadReq {
+        pub root: String,
+        pub path: String,
+        #[serde(default)]
+        pub start_line: Option<u32>,
+        #[serde(default)]
+        pub end_line: Option<u32>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LocalFsReadRes {
+        pub content: String,
+        pub total_lines: u32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LocalFsWriteReq {
+        pub root: String,
+        pub path: String,
+        pub content: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LocalFsEditReq {
+        pub root: String,
+        pub path: String,
+        pub old_text: String,
+        pub new_text: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LocalFsListReq {
+        pub root: String,
+        #[serde(default)]
+        pub path: String,
+        #[serde(default)]
+        pub limit: Option<usize>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LocalFileEntry {
+        pub path: String,
+        pub size_bytes: u64,
+        pub is_dir: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LocalFsListRes {
+        pub entries: Vec<LocalFileEntry>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LocalFsSearchReq {
+        pub root: String,
+        pub query: String,
+        #[serde(default)]
+        pub path: String,
+        #[serde(default)]
+        pub limit: Option<usize>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SearchHit {
+        pub path: String,
+        pub line_no: u32,
+        pub line: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LocalFsSearchRes {
+        pub hits: Vec<SearchHit>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ShellRunReq {
+        pub cwd: String,
+        pub command: String,
+        #[serde(default)]
+        pub timeout_ms: Option<u64>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ShellRunRes {
+        pub stdout: String,
+        pub stderr: String,
+        pub exit_code: i32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GitStatusReq {
+        pub root: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GitChangedFile {
+        pub path: String,
+        pub status: String,
+        pub additions: u32,
+        pub deletions: u32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    pub struct GitStatusRes {
+        pub is_repo: bool,
+        #[serde(default)]
+        pub branch: Option<String>,
+        #[serde(default)]
+        pub files: Vec<GitChangedFile>,
+        #[serde(default)]
+        pub total_additions: u32,
+        #[serde(default)]
+        pub total_deletions: u32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GitDiffReq {
+        pub root: String,
+        #[serde(default)]
+        pub path: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    pub struct GitDiffRes {
+        pub path: String,
+        pub additions: u32,
+        pub deletions: u32,
+        pub lines: Vec<DiffLine>,
+    }
+}
+
+pub mod tools {
+    use super::llm::ToolDef;
+    use super::*;
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct RegisterToolReq {
+        pub plugin_id: String,
+        pub service: String,
+        pub def: ToolDef,
+    }
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    pub struct ListToolsRes {
+        pub tools: Vec<ToolDef>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct InvokeToolReq {
+        pub session_id: String,
+        pub tool_name: String,
+        pub arguments: serde_json::Value,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct InvokeToolRes {
+        pub ok: bool,
+        pub summary: String,
+        pub output: String,
+        #[serde(default)]
+        pub file_path: Option<String>,
+        #[serde(default)]
+        pub additions: u32,
+        #[serde(default)]
+        pub deletions: u32,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct CancelTurnReq {
+        pub session_id: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct TurnStatusReq {
+        pub session_id: String,
+    }
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    pub struct TurnStatusRes {
+        pub session_id: String,
+        pub running: bool,
+        pub step: u32,
+        #[serde(default)]
+        pub detail: Option<String>,
     }
 }

@@ -146,6 +146,15 @@ fn resolve_node(surfaces: &[UiSurface], node: &UiNode, depth: usize) -> UiNode {
             gap: *gap,
             children: resolve_children(surfaces, children, depth),
         },
+        UiNode::Grid {
+            columns,
+            gap,
+            children,
+        } => UiNode::Grid {
+            columns: *columns,
+            gap: *gap,
+            children: resolve_children(surfaces, children, depth),
+        },
         other => resolve_composite_node(surfaces, other, depth),
     }
 }

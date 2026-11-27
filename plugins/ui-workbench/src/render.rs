@@ -1,41 +1,31 @@
-use nacho_contracts::marketplace::{InstalledListRes, InstalledRecord};
-use nacho_contracts::services;
-use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, DiffLine, DiffLineKind, Justify, NodeStyle, TextSize, UiNode,
-    UiSlot, UiSurface, UiTone,
+use std::collections::BTreeMap;
+
+use nacho_contracts::projects::{
+    GitChangedFile, GitDiffRes, GitStatusRes, LocalFileEntry, ProjectInfo,
 };
-use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
-use serde::Deserialize;
+use nacho_contracts::ui::{
+    Axis, ButtonVariant, DiffLine, DiffLineKind, NodeStyle, TextSize, UiNode, UiSlot, UiSurface,
+    UiTone,
+};
 use serde_json::{Value, json};
 
 use crate::api::PRIORITY;
-use crate::host::{Host, HostError, call_json, encode};
+use crate::host::{Host, HostError, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action, ListEntry};
+use crate::projects::{self, ProjectView};
 use crate::state::{self, StudioState};
 
 pub(crate) const SURFACE_ID: &str = "nacho.ui.workbench.right-drawer";
 
-#[derive(Debug, Deserialize)]
-struct KernelStatus {
-    #[serde(default)]
-    plugins: Vec<PluginRow>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PluginRow {
-    id: String,
-    #[serde(default)]
-    version: String,
-    #[serde(default)]
-    provides: Vec<String>,
-    #[serde(default)]
-    state: Value,
-}
-
 pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let studio = state::load(host).await?;
-    let body = body(host, &studio).await?;
+    let view = projects::load(host, studio.selected_session_id.as_deref()).await;
+    let dirty = match &view.active {
+        Some(project) => projects::git_status(host, project).await.files.len(),
+        None => 0,
+    };
+    let body = body(host, &studio, &view).await;
     encode(&UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),
@@ -44,32 +34,21 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
             name: "right_drawer".to_owned(),
         },
         priority: PRIORITY,
-        root: nodes::frame(vec![header(&studio), body]),
+        root: nodes::frame(vec![header(&studio, dirty), body]),
     })
 }
 
-fn header(studio: &StudioState) -> UiNode {
+fn header(studio: &StudioState, dirty: usize) -> UiNode {
+    let changes_label = if dirty > 0 {
+        format!("Changes {dirty}")
+    } else {
+        "Changes".to_owned()
+    };
     let left = nodes::row(
         4,
         vec![
-            nodes::switcher(
-                toggle_variant(studio, "plugins"),
-                "drawer-plugins",
-                "Plugins",
-                "plugins",
-            ),
-            nodes::switcher(
-                toggle_variant(studio, "files"),
-                "drawer-files",
-                "Files",
-                "files",
-            ),
-            nodes::switcher(
-                toggle_variant(studio, "marketplace"),
-                "drawer-marketplace",
-                "Marketplace",
-                "marketplace",
-            ),
+            tab(studio, "changes", "git-branch", changes_label.as_str()),
+            tab(studio, "files", "file-code", "Files"),
         ],
     );
     let close = Action::new("drawer-close", "service.ui.shell", "close_drawer")
@@ -79,25 +58,27 @@ fn header(studio: &StudioState) -> UiNode {
     nodes::boxed(nodes::header_style(), vec![left, close])
 }
 
-fn toggle_variant(studio: &StudioState, name: &str) -> ButtonVariant {
-    if studio.drawer_is(name) {
-        ButtonVariant::Secondary
-    } else {
-        ButtonVariant::Ghost
-    }
+fn tab(studio: &StudioState, name: &str, icon: &str, label: &str) -> UiNode {
+    let active = studio.drawer_is(name);
+    Action::new(&format!("drawer-tab-{name}"), SERVICE, "set_drawer")
+        .icon(icon)
+        .label(label)
+        .variant(if active {
+            ButtonVariant::Secondary
+        } else {
+            ButtonVariant::Ghost
+        })
+        .payload(json!({ "drawer": name }))
+        .build()
 }
 
-async fn body<H: Host>(host: &H, studio: &StudioState) -> Result<UiNode, HostError> {
-    let children = if studio.drawer_is("plugins") {
-        plugins_panel(host).await
-    } else if studio.drawer_is("files") {
-        files_panel(host, studio).await?
-    } else if studio.drawer_is("marketplace") {
-        marketplace_panel(host).await
+async fn body<H: Host>(host: &H, studio: &StudioState, view: &ProjectView) -> UiNode {
+    let children = if studio.drawer_is("files") {
+        files_panel(host, studio, view).await
     } else {
-        vec![hint("Open plugins, files, or marketplace.")]
+        changes_panel(host, studio, view).await
     };
-    Ok(UiNode::Scroll {
+    UiNode::Scroll {
         id: "drawer-scroll".to_owned(),
         style: NodeStyle {
             axis: Axis::Vertical,
@@ -108,117 +89,192 @@ async fn body<H: Host>(host: &H, studio: &StudioState) -> Result<UiNode, HostErr
             ..NodeStyle::default()
         },
         children,
-    })
+    }
 }
 
-async fn plugins_panel<H: Host>(host: &H) -> Vec<UiNode> {
-    let rows = kernel_plugins(host).await;
-    let mut children = vec![summary(&rows)];
-    children.extend(rows.iter().map(plugin_row));
+async fn changes_panel<H: Host>(
+    host: &H,
+    studio: &StudioState,
+    view: &ProjectView,
+) -> Vec<UiNode> {
+    let Some(project) = &view.active else {
+        return vec![hint("No workspace selected.")];
+    };
+    let status = projects::git_status(host, project).await;
+    let mut children = vec![git_summary(project, &status)];
+    if status.files.is_empty() {
+        children.push(hint("Working tree clean."));
+    }
+    children.extend(status.files.iter().map(|file| change_item(studio, file)));
+    if let Some(path) = &studio.selected_file {
+        children.push(diff_block(host, project, path).await);
+    }
     children
 }
 
-async fn kernel_plugins<H: Host>(host: &H) -> Vec<PluginRow> {
-    let Ok(value) = host
-        .call(services::KERNEL_CONTROL, "status", Value::Null)
-        .await
-    else {
-        return Vec::new();
-    };
-    serde_json::from_value::<KernelStatus>(value)
-        .map(|status| status.plugins)
-        .unwrap_or_default()
-}
-
-fn summary(rows: &[PluginRow]) -> UiNode {
-    let active = rows.iter().filter(|row| active(row)).count();
-    nodes::mono(
-        format!("{} plugins · {active} active", rows.len()),
-        TextSize::Xs,
-        UiTone::Muted,
-    )
-}
-
-fn active(row: &PluginRow) -> bool {
-    row.state.as_str() == Some("Active")
-}
-
-fn plugin_row(row: &PluginRow) -> UiNode {
-    let tone = if active(row) {
-        UiTone::Success
-    } else {
-        UiTone::Muted
-    };
-    let detail = format!("v{} · {}", row.version, row.provides.join(" · "));
-    let info = nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            flex_grow: Some(1),
-            gap: Some(2),
-            ..NodeStyle::default()
-        },
+fn git_summary(project: &ProjectInfo, status: &GitStatusRes) -> UiNode {
+    let mut rows = vec![nodes::row(
+        6,
         vec![
-            nodes::text(&row.id, TextSize::Sm, UiTone::Default),
-            nodes::text(detail, TextSize::Xs, UiTone::Muted),
+            nodes::icon("folder", 14, UiTone::Muted),
+            nodes::bold(project.name.as_str(), TextSize::Sm, UiTone::Default),
         ],
-    );
-    let toggle = UiNode::ToggleSwitch {
-        id: format!("plugin-{}", row.id),
-        label: None,
-        checked: active(row),
-        service: SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "toggle_plugin".to_owned(),
-        payload: json!({ "plugin_id": &row.id }),
-    };
+    )];
+    if let Some(branch) = &status.branch {
+        rows.push(nodes::row(
+            6,
+            vec![
+                nodes::icon("git-branch", 13, UiTone::Muted),
+                nodes::mono(branch.as_str(), TextSize::Xs, UiTone::Muted),
+            ],
+        ));
+    }
+    rows.push(nodes::row(
+        6,
+        vec![
+            nodes::badge(format!("+{}", status.total_additions), UiTone::Success),
+            nodes::badge(format!("-{}", status.total_deletions), UiTone::Danger),
+            nodes::text(
+                format!("{} changed", status.files.len()),
+                TextSize::Xs,
+                UiTone::Muted,
+            ),
+        ],
+    ));
     nodes::boxed(
         NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            gap: Some(8),
+            axis: Axis::Vertical,
+            gap: Some(5),
+            padding_y: Some(4),
             ..NodeStyle::default()
         },
-        vec![nodes::status_dot(tone), info, toggle],
+        rows,
     )
 }
 
-async fn files_panel<H: Host>(host: &H, studio: &StudioState) -> Result<Vec<UiNode>, HostError> {
-    let Some(session_id) = studio.selected_session_id.clone() else {
-        return Ok(vec![hint("Select a session to browse files.")]);
-    };
-    let request = SnapshotReq { session_id };
-    let snapshot: SnapshotRes = call_json(host, services::WORKSPACE, "snapshot", &request).await?;
-    let mut children = vec![nodes::mono(
-        format!("{} files", snapshot.files.len()),
-        TextSize::Xs,
-        UiTone::Muted,
-    )];
-    for (path, content) in &snapshot.files {
-        children.push(file_item(studio, path, content.len()));
-    }
-    if snapshot.files.is_empty() {
-        children.push(hint("No files yet."));
-    }
-    if let Some(path) = &studio.selected_file
-        && let Some(content) = snapshot.files.get(path)
-    {
-        children.extend(diff_nodes(path, content));
-    }
-    Ok(children)
-}
-
-fn file_item(studio: &StudioState, path: &str, len: usize) -> UiNode {
-    let selected = studio.selected_file.as_deref() == Some(path);
-    ListEntry::new(&format!("file-{path}"), path)
+fn change_item(studio: &StudioState, file: &GitChangedFile) -> UiNode {
+    let selected = studio.selected_file.as_deref() == Some(file.path.as_str());
+    let metric = format!("+{} -{}", file.additions, file.deletions);
+    ListEntry::new(&format!("change-{}", file.path), &file.path)
         .icon("file-code")
-        .trailing(Some(&format!("{len}B")))
+        .subtitle(Some(file.status.as_str()))
+        .trailing(Some(metric.as_str()))
         .active(selected)
         .action(SERVICE, "select_file")
-        .payload(json!({ "path": path }))
+        .payload(json!({ "path": &file.path }))
         .build()
 }
 
-fn diff_nodes(path: &str, content: &str) -> Vec<UiNode> {
+async fn diff_block<H: Host>(host: &H, project: &ProjectInfo, path: &str) -> UiNode {
+    let diff = projects::git_diff(host, project, path).await;
+    diff_node(&diff)
+}
+
+fn diff_node(diff: &GitDiffRes) -> UiNode {
+    if diff.lines.is_empty() {
+        return UiNode::Card {
+            title: Some("No diff available".to_owned()),
+            tone: UiTone::Muted,
+            children: vec![nodes::text(
+                "This file has no tracked changes.",
+                TextSize::Xs,
+                UiTone::Muted,
+            )],
+        };
+    }
+    UiNode::DiffView {
+        path: diff.path.clone(),
+        additions: diff.additions,
+        deletions: diff.deletions,
+        lines: diff.lines.clone(),
+    }
+}
+
+async fn files_panel<H: Host>(
+    host: &H,
+    studio: &StudioState,
+    view: &ProjectView,
+) -> Vec<UiNode> {
+    if let Some(project) = &view.active {
+        let entries = projects::list_files(host, project).await;
+        if !entries.is_empty() {
+            return project_files(host, studio, project, &entries).await;
+        }
+    }
+    snapshot_files(host, studio).await
+}
+
+async fn project_files<H: Host>(
+    host: &H,
+    studio: &StudioState,
+    project: &ProjectInfo,
+    entries: &[LocalFileEntry],
+) -> Vec<UiNode> {
+    let files: Vec<&LocalFileEntry> = entries.iter().filter(|entry| !entry.is_dir).collect();
+    let mut children = vec![nodes::text(
+        format!("{} · {} files", project.name, files.len()),
+        TextSize::Xs,
+        UiTone::Muted,
+    )];
+    children.extend(files.iter().map(|entry| local_item(studio, entry)));
+    if let Some(path) = &studio.selected_file {
+        let content = projects::read_file(host, project, path).await;
+        children.push(file_content(
+            path,
+            content.as_deref().unwrap_or("Unable to read file."),
+        ));
+    }
+    children
+}
+
+fn local_item(studio: &StudioState, entry: &LocalFileEntry) -> UiNode {
+    let selected = studio.selected_file.as_deref() == Some(entry.path.as_str());
+    let size = format!("{}B", entry.size_bytes);
+    ListEntry::new(&format!("file-{}", entry.path), &entry.path)
+        .icon("file-code")
+        .trailing(Some(size.as_str()))
+        .active(selected)
+        .action(SERVICE, "select_file")
+        .payload(json!({ "path": &entry.path }))
+        .build()
+}
+
+async fn snapshot_files<H: Host>(host: &H, studio: &StudioState) -> Vec<UiNode> {
+    let files = projects::snapshot(host, studio.selected_session_id.as_deref()).await;
+    snapshot_rows(studio, &files)
+}
+
+fn snapshot_rows(studio: &StudioState, files: &BTreeMap<String, String>) -> Vec<UiNode> {
+    if files.is_empty() {
+        return vec![hint("No files in this thread yet.")];
+    }
+    let mut children = vec![nodes::text(
+        format!("{} cloud files", files.len()),
+        TextSize::Xs,
+        UiTone::Muted,
+    )];
+    for (path, content) in files {
+        let selected = studio.selected_file.as_deref() == Some(path.as_str());
+        let size = format!("{}B", content.len());
+        children.push(
+            ListEntry::new(&format!("file-{path}"), path)
+                .icon("file-code")
+                .trailing(Some(size.as_str()))
+                .active(selected)
+                .action(SERVICE, "select_file")
+                .payload(json!({ "path": path }))
+                .build(),
+        );
+    }
+    if let Some(path) = &studio.selected_file
+        && let Some(content) = files.get(path)
+    {
+        children.push(file_content(path, content));
+    }
+    children
+}
+
+fn file_content(path: &str, content: &str) -> UiNode {
     let lines: Vec<DiffLine> = content
         .lines()
         .enumerate()
@@ -228,82 +284,12 @@ fn diff_nodes(path: &str, content: &str) -> Vec<UiNode> {
             text: text.to_owned(),
         })
         .collect();
-    let additions = lines.len() as u32;
-    vec![
-        nodes::row(
-            6,
-            vec![
-                nodes::badge(format!("+{additions}"), UiTone::Success),
-                nodes::mono(path, TextSize::Xs, UiTone::Muted),
-            ],
-        ),
-        UiNode::DiffView {
-            path: path.to_owned(),
-            additions,
-            deletions: 0,
-            lines,
-        },
-    ]
-}
-
-async fn marketplace_panel<H: Host>(host: &H) -> Vec<UiNode> {
-    let version = marketplace_version(host).await;
-    let installed = installed_plugins(host).await;
-    let mut children = vec![marketplace_header(&version)];
-    if installed.is_empty() {
-        children.push(hint("No plugins installed."));
+    UiNode::DiffView {
+        path: path.to_owned(),
+        additions: lines.len() as u32,
+        deletions: 0,
+        lines,
     }
-    children.extend(installed.iter().map(record_row));
-    children
-}
-
-fn marketplace_header(version: &str) -> UiNode {
-    let badge = nodes::badge(format!("v{version}"), UiTone::Accent);
-    let title = nodes::text("Marketplace", TextSize::Sm, UiTone::Default);
-    let refresh = Action::new("market-refresh", SERVICE, "refresh_marketplace")
-        .icon("refresh-cw")
-        .label("Refresh")
-        .variant(ButtonVariant::Ghost)
-        .build();
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            ..NodeStyle::default()
-        },
-        vec![nodes::row(6, vec![badge, title]), refresh],
-    )
-}
-
-async fn marketplace_version<H: Host>(host: &H) -> String {
-    host.call(services::MARKETPLACE, "version", Value::Null)
-        .await
-        .ok()
-        .and_then(|value| {
-            value
-                .get("version")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "unknown".to_owned())
-}
-
-async fn installed_plugins<H: Host>(host: &H) -> Vec<InstalledRecord> {
-    host.call(services::MARKETPLACE, "list_installed", Value::Null)
-        .await
-        .ok()
-        .and_then(|value| serde_json::from_value::<InstalledListRes>(value).ok())
-        .map(|response| response.installed)
-        .unwrap_or_default()
-}
-
-fn record_row(record: &InstalledRecord) -> UiNode {
-    ListEntry::new(&format!("market-{}", record.id), &record.id)
-        .icon("store")
-        .subtitle(Some(&record.version))
-        .trailing(Some("installed"))
-        .build()
 }
 
 fn hint(message: &str) -> UiNode {

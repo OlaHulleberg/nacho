@@ -1,12 +1,11 @@
-use nacho_contracts::protocol::PluginUnloadReq;
 use nacho_contracts::services;
 use nacho_contracts::ui::{RegisterUiProviderReq, UiActionReq, UiActionRes, UiSlot};
 use serde_json::{Value, json};
 
-use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::render;
-use crate::state;
+use crate::state::{self, CHAT};
 
 pub(crate) const PRIORITY: i32 = 100;
 
@@ -42,12 +41,26 @@ pub(crate) async fn dispatch<H: Host>(
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
     let response = match request.action_id.as_str() {
+        "set_drawer" => set_drawer(host, &request.payload).await?,
         "select_file" => select_file(host, &request.payload).await?,
-        "toggle_plugin" => toggle_plugin(host, &request.payload).await?,
-        "refresh_marketplace" => refresh(host).await?,
         other => failed(format!("unsupported action {other}")),
     };
     encode(&response)
+}
+
+async fn set_drawer<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(drawer) = state::payload_string(payload, "drawer") else {
+        return Ok(failed("missing drawer".to_owned()));
+    };
+    if drawer != "changes" && drawer != "files" {
+        return Ok(failed(format!("unknown drawer {drawer}")));
+    }
+    let mut studio = state::load(host).await?;
+    studio.drawer = drawer.clone();
+    studio.active_view = CHAT.to_owned();
+    state::save(host, &studio).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "drawer": drawer })))
 }
 
 async fn select_file<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
@@ -59,30 +72,6 @@ async fn select_file<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, 
     state::save(host, &studio).await?;
     state::emit_updated(host).await?;
     Ok(done(json!({ "path": path })))
-}
-
-async fn toggle_plugin<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let Some(plugin_id) = state::payload_string(payload, "plugin_id") else {
-        return Ok(failed("missing plugin_id".to_owned()));
-    };
-    let checked = payload
-        .get("checked")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if checked {
-        return Ok(done(json!({ "plugin_id": plugin_id })));
-    }
-    let request = PluginUnloadReq {
-        plugin_id: plugin_id.clone(),
-    };
-    let _: Value = call_json(host, services::KERNEL_CONTROL, "unload_plugin", &request).await?;
-    state::emit_updated(host).await?;
-    Ok(done(json!({ "plugin_id": plugin_id, "checked": false })))
-}
-
-async fn refresh<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    state::emit_updated(host).await?;
-    Ok(done(Value::Null))
 }
 
 fn done(data: Value) -> UiActionRes {

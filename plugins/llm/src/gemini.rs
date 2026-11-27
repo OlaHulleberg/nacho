@@ -1,0 +1,400 @@
+use std::collections::BTreeMap;
+
+use nacho_contracts::http::HttpRequest;
+use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, TokenUsage, ToolCall, ToolDef};
+use serde_json::{Map, Value, json};
+
+use crate::fault::Fault;
+use crate::transport::Transport;
+
+pub const PROVIDER: &str = "gemini";
+pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+
+pub async fn complete<T: Transport + Sync>(
+    transport: &T,
+    request: &CompleteReq,
+) -> Result<CompleteRes, Fault> {
+    let response = transport.request(&build_request(request)).await?;
+    if !(200..300).contains(&response.status) {
+        return Err(Fault::new(
+            "http_status",
+            format!("provider returned {}: {}", response.status, response.body),
+        ));
+    }
+    parse_response(&response.body)
+}
+
+pub fn build_request(request: &CompleteReq) -> HttpRequest {
+    HttpRequest {
+        method: "POST".to_owned(),
+        url: endpoint(request),
+        headers: headers(),
+        body: Some(body(request).to_string()),
+    }
+}
+
+fn endpoint(request: &CompleteReq) -> String {
+    format!(
+        "{}/models/{}:generateContent{}",
+        base_url(&request.config.base_url),
+        request.config.model.trim(),
+        key_query(&request.config.api_key)
+    )
+}
+
+fn base_url(configured: &Option<String>) -> String {
+    configured
+        .as_deref()
+        .unwrap_or(DEFAULT_BASE_URL)
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+fn key_query(api_key: &Option<String>) -> String {
+    match api_key.as_deref().map(str::trim) {
+        Some(key) if !key.is_empty() => format!("?key={key}"),
+        _ => String::new(),
+    }
+}
+
+fn headers() -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+    headers
+}
+
+fn body(request: &CompleteReq) -> Value {
+    let mut body = Map::new();
+    if let Some(system) = system_text(&request.messages) {
+        body.insert(
+            "systemInstruction".to_owned(),
+            json!({ "parts": [{ "text": system }] }),
+        );
+    }
+    body.insert(
+        "contents".to_owned(),
+        Value::Array(contents(&request.messages)),
+    );
+    if !request.tools.is_empty() {
+        body.insert(
+            "tools".to_owned(),
+            json!([{ "functionDeclarations": declarations(&request.tools) }]),
+        );
+    }
+    if let Some(max_tokens) = request.config.max_tokens {
+        body.insert(
+            "generationConfig".to_owned(),
+            json!({ "maxOutputTokens": max_tokens }),
+        );
+    }
+    Value::Object(body)
+}
+
+fn system_text(messages: &[ChatMessage]) -> Option<String> {
+    let parts: Vec<String> = messages
+        .iter()
+        .filter(|message| message.role == "system")
+        .map(|message| message.content.trim().to_owned())
+        .filter(|content| !content.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+fn contents(messages: &[ChatMessage]) -> Vec<Value> {
+    let mut output = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        let (role, parts) = match message.role.as_str() {
+            "system" => continue,
+            "assistant" => ("model", assistant_parts(message)),
+            "tool" => ("user", tool_parts(message, messages, index)),
+            _ => ("user", user_parts(message)),
+        };
+        merge(&mut output, role, parts);
+    }
+    output
+}
+
+fn user_parts(message: &ChatMessage) -> Vec<Value> {
+    vec![json!({ "text": message.content })]
+}
+
+fn assistant_parts(message: &ChatMessage) -> Vec<Value> {
+    let mut parts = Vec::new();
+    if !message.content.is_empty() {
+        parts.push(json!({ "text": message.content }));
+    }
+    for call in &message.tool_calls {
+        parts.push(function_call(call));
+    }
+    if parts.is_empty() {
+        parts.push(json!({ "text": "" }));
+    }
+    parts
+}
+
+fn tool_parts(message: &ChatMessage, messages: &[ChatMessage], index: usize) -> Vec<Value> {
+    let name = tool_name(messages, index, message.tool_call_id.as_deref());
+    vec![json!({
+        "functionResponse": {
+            "name": name,
+            "response": { "content": message.content }
+        }
+    })]
+}
+
+fn tool_name(messages: &[ChatMessage], index: usize, call_id: Option<&str>) -> String {
+    let call_id = call_id.unwrap_or_default();
+    messages[..index]
+        .iter()
+        .rev()
+        .flat_map(|message| message.tool_calls.iter())
+        .find(|call| call.id == call_id)
+        .map(|call| call.name.clone())
+        .unwrap_or_else(|| call_id.to_owned())
+}
+
+fn function_call(call: &ToolCall) -> Value {
+    json!({
+        "functionCall": {
+            "name": call.name,
+            "args": arguments(&call.arguments)
+        }
+    })
+}
+
+fn arguments(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
+}
+
+fn merge(output: &mut Vec<Value>, role: &str, parts: Vec<Value>) {
+    if let Some(last) = output.last_mut() {
+        let same_role = last.get("role").and_then(Value::as_str) == Some(role);
+        if same_role
+            && let Some(existing) = last.get_mut("parts").and_then(Value::as_array_mut)
+        {
+            existing.extend(parts);
+            return;
+        }
+    }
+    output.push(json!({ "role": role, "parts": parts }));
+}
+
+fn declarations(tools: &[ToolDef]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters
+            })
+        })
+        .collect()
+}
+
+pub fn parse_response(raw: &str) -> Result<CompleteRes, Fault> {
+    let value: Value = serde_json::from_str(raw)?;
+    let candidate = value
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|candidates| candidates.first())
+        .ok_or_else(|| Fault::new("provider_response", "response contains no candidates"))?;
+    let parts = candidate
+        .get("content")
+        .and_then(|content| content.get("parts"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(CompleteRes {
+        content: text(&parts),
+        tool_calls: tool_calls(&parts),
+        finish_reason: candidate
+            .get("finishReason")
+            .and_then(Value::as_str)
+            .unwrap_or("stop")
+            .to_owned(),
+        usage: usage(&value),
+    })
+}
+
+fn text(parts: &[Value]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn tool_calls(parts: &[Value]) -> Vec<ToolCall> {
+    parts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, part)| parse_call(index, part))
+        .collect()
+}
+
+fn parse_call(index: usize, part: &Value) -> Option<ToolCall> {
+    let call = part.get("functionCall")?;
+    Some(ToolCall {
+        id: format!("call_{index}"),
+        name: call.get("name").and_then(Value::as_str)?.to_owned(),
+        arguments: call
+            .get("args")
+            .map(Value::to_string)
+            .unwrap_or_else(|| "{}".to_owned()),
+    })
+}
+
+fn usage(value: &Value) -> Option<TokenUsage> {
+    let usage = value.get("usageMetadata")?;
+    Some(TokenUsage {
+        prompt_tokens: tokens(usage.get("promptTokenCount")),
+        completion_tokens: tokens(usage.get("candidatesTokenCount")),
+    })
+}
+
+fn tokens(value: Option<&Value>) -> u32 {
+    value
+        .and_then(Value::as_u64)
+        .and_then(|count| u32::try_from(count).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use nacho_contracts::llm::{ChatMessage, CompleteReq, ModelConfig, ToolCall, ToolDef};
+    use serde_json::{Value, json};
+
+    use super::{build_request, parse_response};
+
+    fn request(max_tokens: Option<u32>) -> CompleteReq {
+        CompleteReq {
+            config: ModelConfig {
+                provider: "gemini".to_owned(),
+                model: "gemini-2.5-pro".to_owned(),
+                base_url: None,
+                api_key: Some("gm-test".to_owned()),
+                max_tokens,
+            },
+            messages: vec![
+                ChatMessage {
+                    role: "system".to_owned(),
+                    content: "be terse".to_owned(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "user".to_owned(),
+                    content: "hello".to_owned(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+            ],
+            tools: vec![ToolDef {
+                name: "code_exec".to_owned(),
+                description: "run code".to_owned(),
+                parameters: json!({ "type": "object" }),
+            }],
+        }
+    }
+
+    fn body(raw: &str) -> Value {
+        serde_json::from_str(raw).unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn builds_generate_content_request_with_key() {
+        let request = request(None);
+        let built = build_request(&request);
+        assert_eq!(built.method, "POST");
+        assert_eq!(
+            built.url,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent?key=gm-test"
+        );
+        let body = body(built.body.as_deref().unwrap_or_default());
+        assert_eq!(body["systemInstruction"]["parts"][0]["text"], json!("be terse"));
+        assert_eq!(body["contents"][0]["role"], json!("user"));
+        assert_eq!(body["contents"][0]["parts"][0]["text"], json!("hello"));
+        assert_eq!(
+            body["tools"][0]["functionDeclarations"][0]["name"],
+            json!("code_exec")
+        );
+        assert!(body.get("generationConfig").is_none());
+    }
+
+    #[test]
+    fn maps_assistant_function_calls_and_tool_responses() {
+        let mut request = request(Some(128));
+        request.messages.push(ChatMessage {
+            role: "assistant".to_owned(),
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "call_2".to_owned(),
+                name: "code_exec".to_owned(),
+                arguments: "{\"code\":\"ls\"}".to_owned(),
+            }],
+            tool_call_id: None,
+        });
+        request.messages.push(ChatMessage {
+            role: "tool".to_owned(),
+            content: "a.txt".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_2".to_owned()),
+        });
+        let built = build_request(&request);
+        let body = body(built.body.as_deref().unwrap_or_default());
+        assert_eq!(body["generationConfig"]["maxOutputTokens"], json!(128));
+        assert_eq!(body["contents"][1]["role"], json!("model"));
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionCall"]["name"],
+            json!("code_exec")
+        );
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionCall"]["args"]["code"],
+            json!("ls")
+        );
+        assert_eq!(body["contents"][2]["role"], json!("user"));
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["name"],
+            json!("code_exec")
+        );
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["response"]["content"],
+            json!("a.txt")
+        );
+    }
+
+    #[test]
+    fn honors_custom_base_url_without_key() {
+        let mut request = request(None);
+        request.config.base_url = Some("http://localhost:9000/v1beta/".to_owned());
+        request.config.api_key = None;
+        let built = build_request(&request);
+        assert_eq!(
+            built.url,
+            "http://localhost:9000/v1beta/models/gemini-2.5-pro:generateContent"
+        );
+        assert!(!built.headers.contains_key("x-api-key"));
+    }
+
+    #[test]
+    fn parses_text_function_calls_and_usage() {
+        let raw = r#"{"candidates":[{"content":{"parts":[{"text":"Hi"},{"functionCall":{"name":"code_exec","args":{"code":"ls"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":4}}"#;
+        let reply = parse_response(raw).expect("parse reply");
+        assert_eq!(reply.content, "Hi");
+        assert_eq!(reply.finish_reason, "STOP");
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(reply.tool_calls[0].id, "call_1");
+        assert_eq!(reply.tool_calls[0].name, "code_exec");
+        assert_eq!(reply.tool_calls[0].arguments, "{\"code\":\"ls\"}");
+        let usage = reply.usage.expect("usage");
+        assert_eq!(usage.prompt_tokens, 9);
+        assert_eq!(usage.completion_tokens, 4);
+    }
+
+    #[test]
+    fn rejects_response_without_candidates() {
+        let error = parse_response("{}").expect_err("must fail");
+        assert_eq!(error.code, "provider_response");
+    }
+}

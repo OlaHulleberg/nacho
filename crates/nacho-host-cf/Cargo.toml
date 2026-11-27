@@ -14,7 +14,15 @@ nacho-contracts = { path = "../nacho-contracts" }
 session-log = { path = "../../plugins/session-log", features = ["native"] }
 llm = { path = "../../plugins/llm", features = ["native"] }
 nacho-codemode = { path = "../../plugins/codemode", features = ["native"] }
+nacho-projects = { path = "../../plugins/projects", features = ["native"] }
+nacho-tools-core = { path = "../../plugins/tools-core", features = ["native"] }
 nacho-durable-loop = { path = "../../plugins/durable-loop", features = ["native"] }
+nacho-providers = { path = "../../plugins/providers", features = ["native"] }
+nacho-provider-anthropic = { path = "../../plugins/provider-anthropic", features = ["native"] }
+nacho-provider-deepseek = { path = "../../plugins/provider-deepseek", features = ["native"] }
+nacho-provider-openai = { path = "../../plugins/provider-openai", features = ["native"] }
+nacho-provider-openrouter = { path = "../../plugins/provider-openrouter", features = ["native"] }
+nacho-provider-gemini = { path = "../../plugins/provider-gemini", features = ["native"] }
 nacho-ui-registry = { path = "../../plugins/ui-registry", features = ["native"] }
 nacho-ui-theme-obsidian = { path = "../../plugins/ui-theme-obsidian", features = ["native"] }
 nacho-ui-shell = { path = "../../plugins/ui-shell", features = ["native"] }

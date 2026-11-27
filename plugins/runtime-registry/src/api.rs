@@ -60,8 +60,7 @@ async fn unregister<H: Host>(host: &H, request: UnregisterRuntimeReq) -> Result<
 }
 
 async fn list<H: Host>(host: &H) -> Result<Value, HostError> {
-    let (runtimes, default_runtime_id) = snapshot(host).await?;
-    let onboarding = load_onboarding(host).await?;
+    let (runtimes, default_runtime_id, onboarding) = snapshot(host).await?;
     encode(&ListRuntimesRes {
         runtimes,
         default_runtime_id,
@@ -69,19 +68,13 @@ async fn list<H: Host>(host: &H) -> Result<Value, HostError> {
     })
 }
 
-async fn set_default<H: Host>(
-    host: &H,
-    request: SetDefaultRuntimeReq,
-) -> Result<Value, HostError> {
+async fn set_default<H: Host>(host: &H, request: SetDefaultRuntimeReq) -> Result<Value, HostError> {
     store::put(host, NAMESPACE, DEFAULT_KEY, &request.runtime_id).await?;
     emit_updated(host).await?;
     Ok(Value::Null)
 }
 
-async fn set_onboarding<H: Host>(
-    host: &H,
-    request: SetOnboardingReq,
-) -> Result<Value, HostError> {
+async fn set_onboarding<H: Host>(host: &H, request: SetOnboardingReq) -> Result<Value, HostError> {
     store::put(host, NAMESPACE, ONBOARDING_KEY, &request.onboarding).await?;
     emit_updated(host).await?;
     Ok(Value::Null)
@@ -91,7 +84,7 @@ async fn get_thread_runtime<H: Host>(
     host: &H,
     request: GetThreadRuntimeReq,
 ) -> Result<Value, HostError> {
-    let (runtimes, default_id) = snapshot(host).await?;
+    let (runtimes, default_id, _) = snapshot(host).await?;
     let runtime_id = thread_runtime_id(host, &runtimes, &default_id, &request.session_id).await?;
     encode(&ThreadRuntimeRes {
         session_id: request.session_id,
@@ -115,13 +108,17 @@ async fn set_thread_runtime<H: Host>(
 }
 
 async fn list_thread_runtimes<H: Host>(host: &H) -> Result<Value, HostError> {
-    let assignments: BTreeMap<String, String> = store::list_map(host, THREADS_NAMESPACE).await?;
+    let (runtimes, _, _) = snapshot(host).await?;
+    let mut assignments: BTreeMap<String, String> =
+        store::list_map(host, THREADS_NAMESPACE).await?;
+    assignments.retain(|_, runtime_id| runtimes.iter().any(|target| &target.id == runtime_id));
     encode(&ListThreadRuntimesRes { assignments })
 }
 
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
     let target = target_for_thread(host, &request.session_id).await?;
     store::put(host, THREADS_NAMESPACE, &request.session_id, &target.id).await?;
+    emit_updated(host).await?;
     forward(host, &target.service, "run_turn", &request).await
 }
 
@@ -147,7 +144,7 @@ async fn target_for_thread<H: Host>(
     host: &H,
     session_id: &str,
 ) -> Result<RuntimeTarget, HostError> {
-    let (runtimes, default_id) = snapshot(host).await?;
+    let (runtimes, default_id, _) = snapshot(host).await?;
     let assigned: Option<String> = store::get(host, THREADS_NAMESPACE, session_id).await?;
     if let Some(assigned) = assigned
         && let Some(target) = runtimes.iter().find(|target| target.id == assigned)
@@ -171,17 +168,18 @@ async fn thread_runtime_id<H: Host>(
     {
         return Ok(assigned);
     }
-    Ok(choose_target(runtimes, default_id)
-        .map(|target| target.id.clone())
-        .unwrap_or_else(|| default_id.to_owned()))
+    Ok(default_id.to_owned())
 }
 
-async fn snapshot<H: Host>(host: &H) -> Result<(Vec<RuntimeTarget>, String), HostError> {
+async fn snapshot<H: Host>(
+    host: &H,
+) -> Result<(Vec<RuntimeTarget>, String, CloudOnboardingState), HostError> {
     let stored: Option<String> = store::get(host, NAMESPACE, DEFAULT_KEY).await?;
+    let onboarding = load_onboarding(host).await?;
     let mut runtimes: Vec<RuntimeTarget> = filtered_targets(host).await?.into_values().collect();
     runtimes.sort_by(order_target);
-    let default_id = compute_default(&runtimes, stored);
-    Ok((runtimes, default_id))
+    let default_id = effective_default_runtime_id(&runtimes, stored.as_deref(), &onboarding);
+    Ok((runtimes, default_id, onboarding))
 }
 
 async fn filtered_targets<H: Host>(host: &H) -> Result<BTreeMap<String, RuntimeTarget>, HostError> {
@@ -234,13 +232,25 @@ async fn active_plugins<H: Host>(host: &H) -> Option<BTreeSet<String>> {
     )
 }
 
-fn compute_default(runtimes: &[RuntimeTarget], stored: Option<String>) -> String {
+fn effective_default_runtime_id(
+    runtimes: &[RuntimeTarget],
+    stored: Option<&str>,
+    onboarding: &CloudOnboardingState,
+) -> String {
     if let Some(stored) = stored
-        && runtimes.iter().any(|target| target.id == stored)
+        && has_runtime(runtimes, stored)
     {
-        return stored;
+        return stored.to_owned();
     }
-    if runtimes.iter().any(|target| target.id == CLOUDFLARE) {
+    if matches!(onboarding, CloudOnboardingState::Connected { .. })
+        && has_runtime(runtimes, CLOUDFLARE)
+    {
+        return CLOUDFLARE.to_owned();
+    }
+    if matches!(onboarding, CloudOnboardingState::Skipped) && has_runtime(runtimes, LOCAL) {
+        return LOCAL.to_owned();
+    }
+    if has_runtime(runtimes, CLOUDFLARE) {
         return CLOUDFLARE.to_owned();
     }
     match runtimes.first() {
@@ -249,10 +259,11 @@ fn compute_default(runtimes: &[RuntimeTarget], stored: Option<String>) -> String
     }
 }
 
-fn choose_target<'a>(
-    runtimes: &'a [RuntimeTarget],
-    default_id: &str,
-) -> Option<&'a RuntimeTarget> {
+fn has_runtime(runtimes: &[RuntimeTarget], id: &str) -> bool {
+    runtimes.iter().any(|target| target.id == id)
+}
+
+fn choose_target<'a>(runtimes: &'a [RuntimeTarget], default_id: &str) -> Option<&'a RuntimeTarget> {
     let default = runtimes.iter().find(|target| target.id == default_id);
     if let Some(target) = default
         && target.readiness == RuntimeReadiness::Ready
@@ -273,8 +284,11 @@ fn order_target(left: &RuntimeTarget, right: &RuntimeTarget) -> Ordering {
 }
 
 async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
-    host.emit(topics::UI_UPDATED, json!({ "kind": "runtimes", "plugin_id": ID }))
-        .await
+    host.emit(
+        topics::UI_UPDATED,
+        json!({ "kind": "runtimes", "plugin_id": ID }),
+    )
+    .await
 }
 
 fn unknown(service: &str, method: &str) -> HostError {

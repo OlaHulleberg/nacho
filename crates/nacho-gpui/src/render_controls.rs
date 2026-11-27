@@ -1,15 +1,23 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    AnyElement, App, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    Anchor, AnyElement, App, Bounds, FontWeight, InteractiveElement as _, IntoElement,
+    MouseDownEvent, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
+    Styled as _, anchored, deferred, div, point, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, Textarea};
 use gpui_component::switch::Switch;
-use gpui_component::{Disableable as _, FocusableExt as _, Icon, Sizable as _, Size, h_flex, v_flex};
-use nacho_contracts::ui::{ButtonVariant, UiActionReq, UiNode, UiTone};
+use gpui_component::{
+    Disableable as _, FocusableExt as _, Icon, Selectable as _, Sizable as _, Size, h_flex,
+    v_flex,
+};
+use nacho_contracts::ui::{ButtonVariant, DropdownItem, UiActionReq, UiNode, UiTone};
 use serde_json::{Value, json};
 
 use crate::app::{ComposerSpec, NachoApp, TextInputSpec};
+use crate::render_anim::apply_animation;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, render_children, tone_badge_colors, tone_fg};
 
@@ -19,6 +27,7 @@ pub fn render_control_node(
     path: &str,
 ) -> AnyElement {
     match node {
+        UiNode::Dropdown { .. } => render_dropdown(rctx, node, path),
         UiNode::Button { .. } => render_button(rctx, node, path),
         UiNode::ActionButton { .. } => render_action_button(rctx, node, path),
         UiNode::ListItem { .. } => render_list_item(rctx, node, path),
@@ -91,9 +100,14 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
         return render_circle_send(rctx, node, path, base_req);
     }
     let mut btn = Button::new(SharedString::from(format!("act-{id}-{path}")))
-        .compact()
         .with_size(Size::Small)
         .disabled(*disabled);
+    if matches!(variant, ButtonVariant::Ghost | ButtonVariant::Icon) || label.is_none() {
+        btn = btn.compact();
+    }
+    if !*disabled {
+        btn = btn.cursor_pointer();
+    }
     if let Some(text) = label {
         btn = btn.label(text.clone());
     }
@@ -516,6 +530,218 @@ fn render_collapsible_left(node: &UiNode, open: bool, palette: NachoPalette) -> 
     left.into_any_element()
 }
 
+fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
+    let UiNode::Dropdown { id, .. } = node else {
+        return div().into_any_element();
+    };
+    let is_open = rctx.app.open_dropdown.as_deref() == Some(id.as_str());
+    let trigger_bounds = Rc::new(Cell::new(Bounds::default()));
+    let bounds_capture = Rc::clone(&trigger_bounds);
+    let trigger = render_dropdown_trigger(rctx, node, path, is_open);
+    let trigger_wrap = div()
+        .on_children_prepainted(move |bounds, _, _| {
+            if let Some(first) = bounds.first() {
+                bounds_capture.set(*first);
+            }
+        })
+        .child(trigger);
+
+    v_flex()
+        .relative()
+        .child(trigger_wrap)
+        .when(is_open, |container| {
+            let menu = render_dropdown_menu(rctx, node, path, trigger_bounds);
+            container.child(
+                div().h(px(0.)).child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::TopLeft)
+                            .offset(point(px(0.), px(4.)))
+                            .snap_to_window_with_margin(px(8.))
+                            .child(menu),
+                    )
+                    .with_priority(10),
+                ),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_dropdown_trigger(
+    rctx: &mut RenderCtx<'_, '_>,
+    node: &UiNode,
+    path: &str,
+    is_open: bool,
+) -> AnyElement {
+    let UiNode::Dropdown {
+        id,
+        label,
+        icon,
+        variant,
+        ..
+    } = node
+    else {
+        return div().into_any_element();
+    };
+    let palette = rctx.palette;
+    let mut btn = Button::new(SharedString::from(format!("dd-trigger-{id}-{path}")))
+        .compact()
+        .with_size(Size::Small)
+        .selected(is_open)
+        .cursor_pointer()
+        .label(label.clone())
+        .child(
+            Icon::empty()
+                .path("icons/chevron-down.svg")
+                .size(px(12.))
+                .text_color(palette.muted),
+        );
+    if let Some(icon_name) = icon {
+        btn = btn.icon(
+            Icon::empty()
+                .path(format!("icons/{icon_name}.svg"))
+                .size(px(14.)),
+        );
+    }
+    let dropdown_id = id.clone();
+    apply_button_variant(btn, *variant)
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            if this.open_dropdown.as_deref() == Some(dropdown_id.as_str()) {
+                this.open_dropdown = None;
+            } else {
+                this.open_dropdown = Some(dropdown_id.clone());
+            }
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
+fn render_dropdown_menu(
+    rctx: &mut RenderCtx<'_, '_>,
+    node: &UiNode,
+    path: &str,
+    trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
+) -> AnyElement {
+    let UiNode::Dropdown {
+        id,
+        menu_animation,
+        items,
+        ..
+    } = node
+    else {
+        return div().into_any_element();
+    };
+    let palette = rctx.palette;
+    let rows: Vec<AnyElement> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| render_dropdown_item(rctx, item, path, idx))
+        .collect();
+    let menu = v_flex()
+        .id(SharedString::from(format!("dd-menu-{id}-{path}")))
+        .occlude()
+        .min_w(px(220.))
+        .max_w(px(320.))
+        .p_1p5()
+        .gap_0p5()
+        .rounded(px(12.))
+        .bg(palette.panel)
+        .border_1()
+        .border_color(palette.border)
+        .shadow_lg()
+        .on_mouse_down_out(rctx.cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+            if !trigger_bounds.get().contains(&ev.position)
+                && this.open_dropdown.take().is_some()
+            {
+                cx.notify();
+            }
+        }))
+        .children(rows);
+    apply_animation(
+        menu,
+        SharedString::from(format!("anim-dd-{id}-{path}")),
+        menu_animation.as_ref(),
+    )
+}
+
+fn render_dropdown_item(
+    rctx: &mut RenderCtx<'_, '_>,
+    item: &DropdownItem,
+    path: &str,
+    idx: usize,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let mut row = h_flex()
+        .id(SharedString::from(format!("dd-item-{}-{path}-{idx}", item.id)))
+        .w_full()
+        .items_center()
+        .gap_2()
+        .px_2p5()
+        .py_1p5()
+        .rounded_lg();
+
+    if let Some(icon_name) = item.icon.as_deref() {
+        let icon_color = if item.active { palette.accent } else { palette.muted };
+        row = row.child(
+            Icon::empty()
+                .path(format!("icons/{icon_name}.svg"))
+                .size(px(14.))
+                .text_color(icon_color),
+        );
+    }
+    row = row.child(render_dropdown_item_text(item, palette));
+    if let Some(badge) = item.badge.as_deref().filter(|b| !b.trim().is_empty()) {
+        row = row.child(render_list_item_badge(badge, palette));
+    }
+    if item.active {
+        row = row.child(
+            Icon::empty()
+                .path("icons/check.svg")
+                .size(px(14.))
+                .text_color(palette.accent),
+        );
+    }
+    if item.disabled {
+        return row.opacity(0.45).into_any_element();
+    }
+    let req = UiActionReq {
+        surface_id: item.id.clone(),
+        plugin_id: item.plugin_id.clone(),
+        service: item.service.clone(),
+        action_id: item.action_id.clone(),
+        payload: item.payload.clone(),
+    };
+    row.cursor_pointer()
+        .hover(move |s| s.bg(palette.hover))
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            this.open_dropdown = None;
+            this.dispatch_ui_action(req.clone(), cx);
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
+fn render_dropdown_item_text(item: &DropdownItem, palette: NachoPalette) -> AnyElement {
+    let mut col = v_flex().flex_1().min_w_0().gap_0p5().child(
+        div()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.text)
+            .truncate()
+            .child(item.label.clone()),
+    );
+    if let Some(sub) = item.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
+        col = col.child(
+            div()
+                .text_xs()
+                .text_color(palette.muted)
+                .truncate()
+                .child(sub.to_owned()),
+        );
+    }
+    col.into_any_element()
+}
+
 fn render_text_input(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElement {
     let UiNode::TextInput {
         field_id,
@@ -523,6 +749,7 @@ fn render_text_input(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElement 
         value,
         icon,
         shortcut_hint,
+        masked,
         service,
         plugin_id,
         submit_action,
@@ -534,6 +761,7 @@ fn render_text_input(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElement 
         field_id,
         placeholder,
         initial_value: value,
+        masked: *masked,
         service,
         plugin_id,
         submit_action: submit_action.as_deref(),
@@ -559,15 +787,15 @@ fn render_text_input(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElement 
                 .text_color(palette.muted),
         );
     }
-    row = row.child(
-        div().flex_1().min_w_0().child(
-            Input::new(&state)
-                .appearance(false)
-                .bordered(false)
-                .focus_ring(false)
-                .with_size(Size::Small),
-        ),
-    );
+    let mut input = Input::new(&state)
+        .appearance(false)
+        .bordered(false)
+        .focus_ring(false)
+        .with_size(Size::Small);
+    if *masked {
+        input = input.mask_toggle();
+    }
+    row = row.child(div().flex_1().min_w_0().child(input));
     if let Some(hint) = shortcut_hint.as_deref().filter(|h| !h.trim().is_empty()) {
         row = row.child(render_shortcut_badge(hint, palette));
     }

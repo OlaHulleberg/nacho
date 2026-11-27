@@ -4,7 +4,7 @@ compatibility_date = "2026-06-01"
 compatibility_flags = ["nodejs_compat"]
 
 [build]
-command = "worker-build --release"
+command = "(command -v worker-build >/dev/null 2>&1 || cargo install -q worker-build) && worker-build --release"
 
 [observability]
 enabled = true
@@ -19,10 +19,4 @@ tag = "v1"
 new_sqlite_classes = ["NachoSessionDo"]
 
 [[worker_loaders]]
-bindings = [
-  { name = "LOADER" },
-]
-
-[[services]]
-binding = "SANDBOX_CONTAINER"
-service = "nacho-sandbox"
+binding = "LOADER"

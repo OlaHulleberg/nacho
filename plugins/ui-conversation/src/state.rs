@@ -8,18 +8,22 @@ use crate::host::{Host, HostError, call_json, call_void, encode};
 pub(crate) const NAMESPACE: &str = "ui_state";
 pub(crate) const KEY: &str = "studio";
 pub(crate) const CLOSED: &str = "closed";
+pub(crate) const CHAT: &str = "chat";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct StudioState {
     pub selected_session_id: Option<String>,
     pub sidebar_open: bool,
+    pub active_view: String,
     pub drawer: String,
     pub selected_file: Option<String>,
     pub search_query: String,
-    pub model_provider: String,
-    pub model_name: String,
+    pub market_query: String,
+    pub market_category: String,
+    pub selected_provider_id: String,
     pub theme_mode: String,
+    pub status_banner: Option<String>,
 }
 
 impl Default for StudioState {
@@ -27,12 +31,15 @@ impl Default for StudioState {
         Self {
             selected_session_id: None,
             sidebar_open: true,
+            active_view: CHAT.to_owned(),
             drawer: CLOSED.to_owned(),
             selected_file: None,
             search_query: String::new(),
-            model_provider: "mock".to_owned(),
-            model_name: "mock-v1".to_owned(),
+            market_query: String::new(),
+            market_category: "All".to_owned(),
+            selected_provider_id: String::new(),
             theme_mode: "dark".to_owned(),
+            status_banner: None,
         }
     }
 }
@@ -66,4 +73,19 @@ pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
 
 pub(crate) fn payload_string(payload: &Value, key: &str) -> Option<String> {
     payload.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+pub(crate) fn payload_field(payload: &Value, key: &str) -> Option<String> {
+    payload
+        .get("fields")
+        .and_then(|fields| fields.get(key))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+pub(crate) fn payload_text(payload: &Value, key: &str) -> Option<String> {
+    payload_string(payload, key)
+        .or_else(|| payload_string(payload, "value"))
+        .or_else(|| payload_string(payload, "text"))
+        .filter(|text| !text.trim().is_empty())
 }

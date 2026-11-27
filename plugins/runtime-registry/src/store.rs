@@ -7,11 +7,7 @@ use serde::de::DeserializeOwned;
 
 use crate::host::{Host, HostError, call_json, call_void, encode};
 
-pub(crate) async fn get<H, T>(
-    host: &H,
-    namespace: &str,
-    key: &str,
-) -> Result<Option<T>, HostError>
+pub(crate) async fn get<H, T>(host: &H, namespace: &str, key: &str) -> Result<Option<T>, HostError>
 where
     H: Host,
     T: DeserializeOwned,
@@ -69,4 +65,3 @@ where
     };
     call_void(host, services::STORAGE, "kv_put", &request).await
 }
-

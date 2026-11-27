@@ -4,17 +4,22 @@ use std::sync::Mutex;
 
 use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::exec::{CodeModeRunRes, ExecBackendHint};
-use nacho_contracts::llm::{CompleteRes, ModelConfig, ToolCall, ToolDef};
+use nacho_contracts::llm::{CompleteReq, CompleteRes, ModelConfig, ToolCall, ToolDef};
+use nacho_contracts::projects::{GetSessionProjectReq, ProjectInfo, SessionProjectRes};
 use nacho_contracts::services;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
 };
+use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, TurnStatusRes};
 use nacho_contracts::topics;
 use serde_json::{Value, json};
 
+use crate::api;
 use crate::driver;
 use crate::host::{Host, HostError, HostFuture, decode, encode};
 use crate::machine;
+use crate::store;
 
 fn model_config() -> ModelConfig {
     ModelConfig {
@@ -117,7 +122,7 @@ fn model_response_with_tool_enters_exec() {
     let mut state = checkpoint(4);
     let call = tool_call("call-1", r#"{"code": "print(1)"}"#);
     let advance = machine::accept_model(&mut state, response("", vec![call]));
-    assert!(matches!(advance, machine::Advance::Exec(ref exec) if exec.code == "print(1)"));
+    assert!(matches!(advance, machine::Advance::Exec));
     assert_eq!(
         state.phase,
         LoopPhase::PendingExec {
@@ -134,11 +139,15 @@ fn model_response_honors_language_and_backend() {
     let mut state = checkpoint(4);
     let args = r#"{"code": "x", "language": "js", "backend": "container"}"#;
     let advance = machine::accept_model(&mut state, response("", vec![tool_call("c", args)]));
-    let machine::Advance::Exec(exec) = advance else {
+    assert!(matches!(advance, machine::Advance::Exec));
+    let LoopPhase::PendingExec {
+        language, backend, ..
+    } = state.phase
+    else {
         return;
     };
-    assert_eq!(exec.language, "js");
-    assert_eq!(exec.backend, ExecBackendHint::Container);
+    assert_eq!(language, "js");
+    assert_eq!(backend, ExecBackendHint::Container);
 }
 
 #[test]
@@ -189,7 +198,13 @@ struct FakeHost {
     events: Mutex<Vec<String>>,
     emitted: Mutex<Vec<String>>,
     completions: Mutex<VecDeque<CompleteRes>>,
+    complete_errors: Mutex<VecDeque<HostError>>,
+    requests: Mutex<Vec<CompleteReq>>,
     execs: Mutex<VecDeque<CodeModeRunRes>>,
+    storage: Mutex<std::collections::BTreeMap<(String, String), Value>>,
+    invocations: Mutex<Vec<String>>,
+    tools: bool,
+    project: Option<ProjectInfo>,
 }
 
 impl FakeHost {
@@ -198,9 +213,14 @@ impl FakeHost {
             (services::SESSION, "get_checkpoint") => self.get_checkpoint(input),
             (services::SESSION, "save_checkpoint") => self.save_checkpoint(input),
             (services::SESSION, "append_event") => self.append_event(input),
-            (services::LLM, "complete") => self.complete(),
+            (services::LLM, "complete") => self.complete(input),
             (services::CODEMODE, "tool_def") => tool_definition(),
             (services::CODEMODE, "run") => self.run_code(),
+            (services::TOOLS, "list_defs") => self.list_defs(),
+            (services::TOOLS, "invoke") => self.invoke_tool(input),
+            (services::PROJECTS, "get_session_project") => self.session_project(input),
+            (services::STORAGE, "kv_get") => self.kv_get(input),
+            (services::STORAGE, "kv_put") => self.kv_put(input),
             _ => Err(HostError::new("unknown", "unknown method")),
         }
     }
@@ -236,7 +256,20 @@ impl FakeHost {
         Ok(Value::Null)
     }
 
-    fn complete(&self) -> Result<Value, HostError> {
+    fn complete(&self, input: Value) -> Result<Value, HostError> {
+        let request: CompleteReq = decode(input)?;
+        self.requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(request);
+        if let Some(error) = self
+            .complete_errors
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pop_front()
+        {
+            return Err(error);
+        }
         let response = self
             .completions
             .lock()
@@ -254,6 +287,71 @@ impl FakeHost {
             .pop_front()
             .ok_or_else(|| HostError::new("no_exec", "no queued exec"))?;
         encode(&result)
+    }
+
+    fn list_defs(&self) -> Result<Value, HostError> {
+        if !self.tools {
+            return Err(HostError::new(
+                "service_not_found",
+                "service 'service.tools' not found",
+            ));
+        }
+        encode(&ListToolsRes {
+            tools: vec![
+                named_tool("read_file"),
+                named_tool("write_file"),
+                named_tool("run_command"),
+            ],
+        })
+    }
+
+    fn invoke_tool(&self, input: Value) -> Result<Value, HostError> {
+        let request: InvokeToolReq = decode(input)?;
+        self.invocations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(request.tool_name.clone());
+        let ok = request.tool_name != "run_command";
+        encode(&InvokeToolRes {
+            ok,
+            summary: format!("invoked {}", request.tool_name),
+            output: if ok {
+                "tool-ok".to_owned()
+            } else {
+                "command failed".to_owned()
+            },
+            file_path: None,
+            additions: 0,
+            deletions: 0,
+        })
+    }
+
+    fn session_project(&self, input: Value) -> Result<Value, HostError> {
+        let request: GetSessionProjectReq = decode(input)?;
+        encode(&SessionProjectRes {
+            session_id: request.session_id,
+            project: self.project.clone(),
+        })
+    }
+
+    fn kv_get(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvGetReq = decode(input)?;
+        let value = self
+            .storage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(request.namespace, request.key))
+            .cloned();
+        encode(&KvGetRes { value })
+    }
+
+    fn kv_put(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvPutReq = decode(input)?;
+        self.storage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert((request.namespace, request.key), request.value);
+        Ok(Value::Null)
     }
 }
 
@@ -283,6 +381,32 @@ fn tool_definition() -> Result<Value, HostError> {
         description: String::new(),
         parameters: json!({}),
     })
+}
+
+fn named_tool(name: &str) -> ToolDef {
+    ToolDef {
+        name: name.to_owned(),
+        description: String::new(),
+        parameters: json!({}),
+    }
+}
+
+fn project() -> ProjectInfo {
+    ProjectInfo {
+        id: "p1".to_owned(),
+        name: "demo".to_owned(),
+        root_path: "/work/demo".to_owned(),
+        git_branch: Some("main".to_owned()),
+        changed_count: 2,
+    }
+}
+
+fn named_call(id: &str, name: &str, arguments: Value) -> ToolCall {
+    ToolCall {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        arguments: arguments.to_string(),
+    }
 }
 
 fn json_message(role: &str, content: &str) -> nacho_contracts::llm::ChatMessage {
@@ -506,4 +630,223 @@ fn turn_response_reflects_checkpoint() {
     assert_eq!(turn.turn_id, 7);
     assert_eq!(turn.steps_executed, 2);
     assert_eq!(turn.session_id, "session");
+}
+
+fn requests(host: &FakeHost) -> Vec<CompleteReq> {
+    host.requests
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+fn invocations(host: &FakeHost) -> Vec<String> {
+    host.invocations
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+#[test]
+fn multiple_tool_calls_execute_in_one_turn() {
+    let host = FakeHost {
+        tools: true,
+        ..FakeHost::default()
+    };
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response(
+            "",
+            vec![
+                named_call("c1", "read_file", json!({"path": "a.rs"})),
+                named_call("c2", "write_file", json!({"path": "b.rs", "content": "x"})),
+            ],
+        ));
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response("finished", Vec::new()));
+    let turn = block_on(driver::run_turn(&host, request(8, None))).ok();
+    let Some(turn) = turn else {
+        return;
+    };
+    assert_eq!(
+        turn.phase,
+        LoopPhase::Completed {
+            answer: "finished".to_owned()
+        }
+    );
+    assert_eq!(turn.steps_executed, 4);
+    assert_eq!(invocations(&host), vec!["read_file", "write_file"]);
+    let results = event_kinds(&host)
+        .iter()
+        .filter(|kind| kind.as_str() == "tool_result")
+        .count();
+    assert_eq!(results, 2);
+    let calls = emitted_topics(&host)
+        .iter()
+        .filter(|topic| topic.as_str() == topics::AGENT_TOOL_CALL)
+        .count();
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn tool_failure_is_fed_back_to_the_model() {
+    let host = FakeHost {
+        tools: true,
+        ..FakeHost::default()
+    };
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response(
+            "",
+            vec![named_call("c1", "run_command", json!({"command": "false"}))],
+        ));
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response("recovered", Vec::new()));
+    let turn = block_on(driver::run_turn(&host, request(8, None))).ok();
+    let Some(turn) = turn else {
+        return;
+    };
+    assert_eq!(
+        turn.phase,
+        LoopPhase::Completed {
+            answer: "recovered".to_owned()
+        }
+    );
+    assert!(event_kinds(&host).iter().any(|kind| kind == "tool_result"));
+    assert!(
+        emitted_topics(&host)
+            .iter()
+            .any(|topic| topic == topics::AGENT_TOOL_RESULT)
+    );
+}
+
+#[test]
+fn model_transport_error_fails_turn_cleanly() {
+    let host = FakeHost::default();
+    host.complete_errors
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(HostError::new("http_401", "unauthorized"));
+    let turn = block_on(driver::run_turn(&host, request(4, None))).ok();
+    let Some(turn) = turn else {
+        return;
+    };
+    assert!(matches!(
+        turn.phase,
+        LoopPhase::Failed { ref error } if error.contains("unauthorized")
+    ));
+    assert!(event_kinds(&host).iter().any(|kind| kind == "error"));
+    let topics_seen = emitted_topics(&host);
+    assert!(topics_seen.iter().any(|topic| topic == topics::AGENT_DONE));
+    assert!(topics_seen.iter().any(|topic| topic == topics::UI_UPDATED));
+}
+
+#[test]
+fn cancel_before_resume_stops_cleanly() {
+    let host = FakeHost::default();
+    let mut state = checkpoint(4);
+    state.phase = LoopPhase::PendingModel;
+    *host
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(state);
+    block_on(store::cancel(&host, "session")).unwrap();
+    let turn = block_on(driver::resume(
+        &host,
+        ResumeReq {
+            session_id: "session".to_owned(),
+            step_budget: None,
+        },
+    ))
+    .ok();
+    let Some(turn) = turn else {
+        return;
+    };
+    assert_eq!(
+        turn.phase,
+        LoopPhase::Completed {
+            answer: "Stopped.".to_owned()
+        }
+    );
+    assert!(event_kinds(&host).iter().any(|kind| kind == "cancelled"));
+    assert!(
+        emitted_topics(&host)
+            .iter()
+            .any(|topic| topic == topics::AGENT_CANCELLED)
+    );
+}
+
+#[test]
+fn cancel_turn_and_turn_status_methods() {
+    let host = FakeHost::default();
+    let cancel = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "cancel_turn",
+        json!({"session_id": "session"}),
+    ));
+    assert!(cancel.is_ok());
+    let status = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "turn_status",
+        json!({"session_id": "session"}),
+    ))
+    .ok();
+    let Some(status) = status else {
+        return;
+    };
+    let status: TurnStatusRes = decode(status).unwrap();
+    assert_eq!(status.session_id, "session");
+    assert!(!status.running);
+    assert!(status.detail.is_some());
+}
+
+#[test]
+fn new_conversation_injects_coding_system_prompt() {
+    let host = FakeHost {
+        project: Some(project()),
+        ..FakeHost::default()
+    };
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response("ok", Vec::new()));
+    let mut request = request(4, None);
+    request.model_config.provider = "openai-compatible".to_owned();
+    let _ = block_on(driver::run_turn(&host, request));
+    let requests = requests(&host);
+    let Some(first) = requests.first() else {
+        return;
+    };
+    assert_eq!(first.messages[0].role, "system");
+    assert!(first.messages[0].content.contains("/work/demo"));
+    assert!(first.messages[0].content.contains("main"));
+    assert!(first.tools.iter().any(|tool| tool.name == "code_exec"));
+}
+
+#[test]
+fn mock_provider_keeps_history_deterministic() {
+    let host = FakeHost {
+        project: Some(project()),
+        ..FakeHost::default()
+    };
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response("ok", Vec::new()));
+    let mut request = request(4, None);
+    request.model_config.provider = "mock".to_owned();
+    let _ = block_on(driver::run_turn(&host, request));
+    let requests = requests(&host);
+    let Some(first) = requests.first() else {
+        return;
+    };
+    assert_eq!(first.messages[0].role, "user");
+    assert_eq!(first.messages.len(), 1);
 }

@@ -1,9 +1,11 @@
 use nacho_contracts::services;
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
 
+pub mod anthropic;
 pub mod api;
 pub mod codec;
 pub mod fault;
+pub mod gemini;
 pub mod mock;
 pub mod openai;
 pub mod rt;

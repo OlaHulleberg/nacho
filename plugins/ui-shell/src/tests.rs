@@ -125,6 +125,23 @@ fn action(host: &FakeHost, action_id: &str, payload: Value) -> UiActionRes {
     serde_json::from_value(value).unwrap()
 }
 
+fn slots(root: &Value) -> Vec<String> {
+    let mut found = Vec::new();
+    collect_slots(&root["root"], &mut found);
+    found
+}
+
+fn collect_slots(node: &Value, found: &mut Vec<String>) {
+    if let Some(slot) = node.get("slot").and_then(Value::as_str) {
+        found.push(slot.to_owned());
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_slots(child, found);
+        }
+    }
+}
+
 #[test]
 fn mount_registers_window_root_provider() {
     let host = FakeHost::default();
@@ -136,13 +153,21 @@ fn mount_registers_window_root_provider() {
 }
 
 #[test]
-fn render_uses_slots_for_open_sidebar_and_closed_drawer() {
+fn render_uses_all_three_stage_slots() {
     let host = FakeHost::default();
+    action(&host, "toggle_drawer", json!({ "drawer": "changes" }));
     let root = render(&host);
-    let children = root["root"]["children"].as_array().expect("children");
-    assert_eq!(children.len(), 2);
-    assert_eq!(children[0]["slot"], "left_rail");
-    assert_eq!(children[1]["children"][0]["slot"], "center_stage");
+    assert_eq!(slots(&root), vec!["left_rail", "center_stage", "right_drawer"]);
+}
+
+#[test]
+fn drawer_is_hidden_outside_chat_view() {
+    let host = FakeHost::default();
+    action(&host, "toggle_drawer", json!({ "drawer": "files" }));
+    action(&host, "set_view", json!({ "view": "marketplace" }));
+    let root = render(&host);
+    assert_eq!(slots(&root), vec!["left_rail", "center_stage"]);
+    assert_eq!(host.studio()["active_view"], "marketplace");
 }
 
 #[test]
@@ -155,26 +180,32 @@ fn toggle_sidebar_persists_and_emits() {
 }
 
 #[test]
-fn toggle_drawer_opens_and_closes() {
+fn toggle_drawer_opens_and_closes_and_returns_to_chat() {
     let host = FakeHost::default();
+    action(&host, "set_view", json!({ "view": "plugins" }));
     action(&host, "toggle_drawer", json!({ "drawer": "files" }));
     assert_eq!(host.studio()["drawer"], "files");
+    assert_eq!(host.studio()["active_view"], "chat");
     action(&host, "toggle_drawer", json!({ "drawer": "files" }));
     assert_eq!(host.studio()["drawer"], "closed");
-    let root = render(&host);
-    assert_eq!(
-        root["root"]["children"].as_array().expect("children").len(),
-        2
-    );
 }
 
 #[test]
-fn close_drawer_resets_state() {
+fn close_drawer_and_dismiss_banner_reset_state() {
     let host = FakeHost::default();
-    action(&host, "toggle_drawer", json!({ "drawer": "plugins" }));
+    action(&host, "toggle_drawer", json!({ "drawer": "changes" }));
     action(&host, "close_drawer", Value::Null);
     assert_eq!(host.studio()["drawer"], "closed");
-    assert_eq!(host.emitted().len(), 2);
+    action(&host, "dismiss_banner", Value::Null);
+    assert!(host.studio()["status_banner"].is_null());
+    assert_eq!(host.emitted().len(), 3);
+}
+
+#[test]
+fn reject_unknown_view() {
+    let host = FakeHost::default();
+    let response = action(&host, "set_view", json!({ "view": "nope" }));
+    assert!(!response.ok);
 }
 
 #[test]

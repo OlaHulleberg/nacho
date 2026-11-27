@@ -2,11 +2,9 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Mutex;
 
-use nacho_contracts::marketplace::InstalledRecord;
-use nacho_contracts::protocol::PluginUnloadReq;
+use nacho_contracts::projects::{GetSessionProjectReq, SessionProjectRes};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvPutReq};
-use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionRes, UiSlot, UiSurface};
 use serde_json::{Value, json};
 
@@ -17,10 +15,13 @@ use crate::manifest::SERVICE;
 #[derive(Default)]
 struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
-    files: Mutex<BTreeMap<String, String>>,
-    unloaded: Mutex<Vec<String>>,
+    projects: Mutex<Value>,
+    status: Mutex<Value>,
+    diff: Mutex<Value>,
+    files: Mutex<Value>,
+    contents: Mutex<BTreeMap<String, String>>,
+    snapshot: Mutex<Value>,
     calls: Mutex<Vec<String>>,
-    emitted: Mutex<Vec<String>>,
 }
 
 impl FakeHost {
@@ -28,14 +29,20 @@ impl FakeHost {
         match (service, method) {
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
-            (services::KERNEL_CONTROL, "status") => Ok(status()),
-            (services::KERNEL_CONTROL, "unload_plugin") => self.unload(input),
-            (services::WORKSPACE, "snapshot") => self.snapshot(),
-            (services::MARKETPLACE, "version") => Ok(json!({ "version": "0.4.2" })),
-            (services::MARKETPLACE, "list_installed") => self.installed(),
+            (services::PROJECTS, "list") => Ok(self.get(&self.projects)),
+            (services::PROJECTS, "get_session_project") => self.session_project(input),
+            (services::PROJECTS, "git_status") => self.git_status(input),
+            (services::PROJECTS, "git_diff") => self.git_diff(input),
+            (services::PROJECTS, "list_files") => self.list_files(input),
+            (services::PROJECTS, "read_file") => self.read_file(input),
+            (services::WORKSPACE, "snapshot") => Ok(self.get(&self.snapshot)),
             (services::UI, "register_provider") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
+    }
+
+    fn get(&self, cell: &Mutex<Value>) -> Value {
+        cell.lock().unwrap_or_else(|error| error.into_inner()).clone()
     }
 
     fn kv_get(&self, input: Value) -> Result<Value, HostError> {
@@ -54,32 +61,44 @@ impl FakeHost {
         Ok(Value::Null)
     }
 
-    fn unload(&self, input: Value) -> Result<Value, HostError> {
-        let request: PluginUnloadReq = decode(input)?;
-        self.unloaded
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(request.plugin_id);
-        Ok(Value::Null)
+    fn session_project(&self, input: Value) -> Result<Value, HostError> {
+        let request: GetSessionProjectReq = decode(input)?;
+        let list = self.get(&self.projects);
+        let project = list["projects"]
+            .as_array()
+            .and_then(|projects| projects.first())
+            .cloned();
+        Ok(json!(SessionProjectRes {
+            session_id: request.session_id,
+            project: project.and_then(|value| serde_json::from_value(value).ok()),
+        }))
     }
 
-    fn snapshot(&self) -> Result<Value, HostError> {
-        let files = self
-            .files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        Ok(json!({ "files": files }))
+    fn git_status(&self, _input: Value) -> Result<Value, HostError> {
+        Ok(self.get(&self.status))
     }
 
-    fn installed(&self) -> Result<Value, HostError> {
-        let record = InstalledRecord {
-            id: "nacho.llm".to_owned(),
-            version: "0.1.0".to_owned(),
-            sha256: "abc".to_owned(),
-            source_url: "registry/nacho.llm.wasm".to_owned(),
-        };
-        Ok(json!({ "installed": vec![record] }))
+    fn git_diff(&self, _input: Value) -> Result<Value, HostError> {
+        Ok(self.get(&self.diff))
+    }
+
+    fn list_files(&self, _input: Value) -> Result<Value, HostError> {
+        Ok(self.get(&self.files))
+    }
+
+    fn read_file(&self, input: Value) -> Result<Value, HostError> {
+        let path = input["path"].as_str().unwrap_or_default();
+        let content = self
+            .contents
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(path)
+            .cloned()
+            .unwrap_or_default();
+        Ok(json!({
+            "content": content,
+            "total_lines": content.lines().count()
+        }))
     }
 
     fn seed_studio(&self, value: Value) {
@@ -96,13 +115,6 @@ impl FakeHost {
             .get(&("ui_state".to_owned(), "studio".to_owned()))
             .cloned()
             .unwrap_or(Value::Null)
-    }
-
-    fn emitted(&self) -> Vec<String> {
-        self.emitted
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
     }
 }
 
@@ -121,11 +133,7 @@ impl Host for FakeHost {
         Box::pin(async move { result })
     }
 
-    fn emit<'a>(&'a self, topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
-        self.emitted
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(topic.to_owned());
+    fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -146,8 +154,9 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, HostError> 
 
 #[allow(clippy::unwrap_used)]
 fn render(host: &FakeHost) -> String {
-    let value = block_on(api::dispatch(host, SERVICE, "render_ui", Value::Null)).unwrap();
-    value.to_string()
+    block_on(api::dispatch(host, SERVICE, "render_ui", Value::Null))
+        .unwrap()
+        .to_string()
 }
 
 #[allow(clippy::unwrap_used)]
@@ -163,107 +172,153 @@ fn action(host: &FakeHost, action_id: &str, payload: Value) -> UiActionRes {
     serde_json::from_value(value).unwrap()
 }
 
+fn project() -> Value {
+    json!({
+        "id": "nacho",
+        "name": "nacho",
+        "root_path": "/workspace/nacho",
+        "git_branch": "main",
+        "changed_count": 1
+    })
+}
+
+fn projects() -> Value {
+    json!({ "projects": [project()], "active_project_id": "nacho" })
+}
+
 fn status() -> Value {
     json!({
-        "plugins": [
-            {
-                "id": "nacho.ui.shell",
-                "version": "0.1.0",
-                "provides": ["service.ui.shell"],
-                "state": "Active"
-            },
-            {
-                "id": "nacho.llm",
-                "version": "0.2.0",
-                "provides": ["service.llm"],
-                "state": { "Pending": { "missing": ["service.http"] } }
-            }
+        "is_repo": true,
+        "branch": "main",
+        "files": [{
+            "path": "src/main.rs",
+            "status": "M",
+            "additions": 12,
+            "deletions": 3
+        }],
+        "total_additions": 12,
+        "total_deletions": 3
+    })
+}
+
+fn diff() -> Value {
+    json!({
+        "path": "src/main.rs",
+        "additions": 1,
+        "deletions": 1,
+        "lines": [
+            {"kind": "context", "line_no": 1, "text": "fn main() {"},
+            {"kind": "add", "line_no": 2, "text": "    println!(\"hi\");"},
+            {"kind": "remove", "line_no": 3, "text": "    old();"}
         ]
     })
 }
 
+fn file_entries() -> Value {
+    json!({
+        "entries": [
+            {"path": "src/main.rs", "size_bytes": 120, "is_dir": false},
+            {"path": "src", "size_bytes": 0, "is_dir": true}
+        ]
+    })
+}
+
+fn host() -> FakeHost {
+    FakeHost {
+        projects: Mutex::new(projects()),
+        status: Mutex::new(status()),
+        diff: Mutex::new(diff()),
+        files: Mutex::new(file_entries()),
+        contents: Mutex::new(BTreeMap::from([(
+            "src/main.rs".to_owned(),
+            "fn main() {\n    println!(\"hi\");\n}".to_owned(),
+        )])),
+        snapshot: Mutex::new(json!({"files": {}})),
+        ..FakeHost::default()
+    }
+}
+
 #[test]
-fn mount_registers_right_drawer_provider() {
-    let host = FakeHost::default();
+fn mount_registers_right_drawer() {
+    let host = host();
     block_on(api::mount(&host)).expect("mount");
-    let calls = host
-        .calls
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
-    assert_eq!(calls, vec!["service.ui.register_provider".to_owned()]);
+    assert_eq!(
+        host.calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone(),
+        vec!["service.ui.register_provider".to_owned()]
+    );
 }
 
 #[test]
-fn plugins_drawer_lists_status_rows() {
-    let host = FakeHost::default();
-    host.seed_studio(json!({ "drawer": "plugins" }));
+fn changes_drawer_renders_branch_summary_and_real_diff() {
+    let host = host();
+    host.seed_studio(json!({"drawer": "changes", "selected_file": "src/main.rs"}));
     let tree = render(&host);
-    assert!(tree.contains("2 plugins · 1 active"));
-    assert!(tree.contains("nacho.ui.shell"));
-    assert!(tree.contains("service.llm"));
-    assert!(tree.contains("\"checked\":true"));
+    assert!(tree.contains("\"width\":340"));
+    assert!(tree.contains("slide_left"));
+    assert!(tree.contains("Changes 1"));
+    assert!(tree.contains("main"));
+    assert!(tree.contains("+12"));
+    assert!(tree.contains("-3"));
+    assert!(tree.contains("src/main.rs"));
+    assert!(tree.contains("diff_view"));
+    assert!(tree.contains("\"kind\":\"add\""));
+    assert!(tree.contains("\"kind\":\"remove\""));
 }
 
 #[test]
-fn files_drawer_renders_sizes_and_diff() {
-    let host = FakeHost::default();
+fn selecting_change_persists_file_and_emits() {
+    let host = host();
+    host.seed_studio(json!({"drawer": "changes"}));
+    let response = action(&host, "select_file", json!({"path": "src/main.rs"}));
+    assert!(response.ok);
+    assert_eq!(host.studio()["selected_file"], "src/main.rs");
+}
+
+#[test]
+fn files_drawer_lists_real_project_files_and_content() {
+    let host = host();
+    host.seed_studio(json!({"drawer": "files", "selected_file": "src/main.rs"}));
+    let tree = render(&host);
+    assert!(tree.contains("1 files"));
+    assert!(tree.contains("src/main.rs"));
+    assert!(tree.contains("println!"));
+    assert!(!tree.contains("\"path\":\"src\","));
+}
+
+#[test]
+fn files_drawer_falls_back_to_cloud_snapshot() {
+    let host = FakeHost {
+        projects: Mutex::new(json!({"projects": [], "active_project_id": null})),
+        snapshot: Mutex::new(json!({"files": {"notes.md": "hello cloud"}})),
+        ..FakeHost::default()
+    };
     host.seed_studio(json!({
         "drawer": "files",
         "selected_session_id": "sess-1",
-        "selected_file": "hello.txt",
+        "selected_file": "notes.md"
     }));
-    host.files
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert("hello.txt".to_owned(), "hi\nthere".to_owned());
     let tree = render(&host);
-    assert!(tree.contains("8B"));
-    assert!(tree.contains("\"diff_view\""));
-    assert!(tree.contains("\"line_no\":1"));
-    assert!(tree.contains("+2"));
+    assert!(tree.contains("cloud files"));
+    assert!(tree.contains("notes.md"));
+    assert!(tree.contains("hello cloud"));
 }
 
 #[test]
-fn select_file_persists_and_emits() {
-    let host = FakeHost::default();
-    let response = action(&host, "select_file", json!({ "path": "src/main.rs" }));
+fn switching_tabs_updates_drawer_and_keeps_chat_view() {
+    let host = host();
+    host.seed_studio(json!({"drawer": "changes", "active_view": "plugins"}));
+    let response = action(&host, "set_drawer", json!({"drawer": "files"}));
     assert!(response.ok);
-    assert_eq!(host.studio()["selected_file"], "src/main.rs");
-    assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned()]);
+    assert_eq!(host.studio()["drawer"], "files");
+    assert_eq!(host.studio()["active_view"], "chat");
 }
 
 #[test]
-fn toggle_off_unloads_plugin() {
-    let host = FakeHost::default();
-    let response = action(
-        &host,
-        "toggle_plugin",
-        json!({ "plugin_id": "nacho.llm", "checked": false }),
-    );
-    assert!(response.ok);
-    let unloaded = host
-        .unloaded
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
-    assert_eq!(unloaded, vec!["nacho.llm".to_owned()]);
-    assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned()]);
-}
-
-#[test]
-fn marketplace_drawer_shows_version_and_installed() {
-    let host = FakeHost::default();
-    host.seed_studio(json!({ "drawer": "marketplace" }));
-    let tree = render(&host);
-    assert!(tree.contains("v0.4.2"));
-    assert!(tree.contains("nacho.llm"));
-    assert!(tree.contains("Refresh"));
-}
-
-#[test]
-fn render_returns_ui_surface() {
-    let host = FakeHost::default();
+fn render_returns_right_drawer_surface() {
+    let host = host();
     let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
     let surface: UiSurface = serde_json::from_value(value).expect("surface");
     assert_eq!(

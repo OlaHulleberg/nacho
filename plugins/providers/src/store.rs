@@ -1,0 +1,123 @@
+use nacho_contracts::providers::ProviderPreset;
+use nacho_contracts::services;
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+
+pub(crate) const NAMESPACE: &str = "providers";
+pub(crate) const REGISTRY: &str = "providers_reg";
+const ACTIVE: &str = "active";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ActiveChoice {
+    pub provider_id: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ProviderConfig {
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub custom_model: Option<String>,
+}
+
+pub(crate) async fn load_active<H: Host>(host: &H) -> Result<Option<ActiveChoice>, HostError> {
+    match get(host, NAMESPACE, ACTIVE).await? {
+        Some(value) => decode(value).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn save_active<H: Host>(
+    host: &H,
+    choice: &ActiveChoice,
+) -> Result<(), HostError> {
+    put(host, NAMESPACE, ACTIVE, encode(choice)?).await
+}
+
+pub(crate) async fn load_config<H: Host>(
+    host: &H,
+    provider_id: &str,
+) -> Result<Option<ProviderConfig>, HostError> {
+    match get(host, NAMESPACE, &config_key(provider_id)).await? {
+        Some(value) => decode(value).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn save_config<H: Host>(
+    host: &H,
+    provider_id: &str,
+    config: &ProviderConfig,
+) -> Result<(), HostError> {
+    put(
+        host,
+        NAMESPACE,
+        &config_key(provider_id),
+        encode(config)?,
+    )
+    .await
+}
+
+pub(crate) async fn list_presets<H: Host>(host: &H) -> Result<Vec<ProviderPreset>, HostError> {
+    let request = KvListReq {
+        namespace: REGISTRY.to_owned(),
+        prefix: String::new(),
+    };
+    let response: KvListRes = call_json(host, services::STORAGE, "kv_list", &request).await?;
+    Ok(response
+        .entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry.value).ok())
+        .collect())
+}
+
+pub(crate) async fn save_preset<H: Host>(
+    host: &H,
+    preset: &ProviderPreset,
+) -> Result<(), HostError> {
+    put(host, REGISTRY, &preset.id, encode(preset)?).await
+}
+
+pub(crate) async fn delete_preset<H: Host>(host: &H, id: &str) -> Result<(), HostError> {
+    let request = KvDeleteReq {
+        namespace: REGISTRY.to_owned(),
+        key: id.to_owned(),
+    };
+    call_void(host, services::STORAGE, "kv_delete", &request).await
+}
+
+fn config_key(provider_id: &str) -> String {
+    format!("cfg:{provider_id}")
+}
+
+async fn get<H: Host>(
+    host: &H,
+    namespace: &str,
+    key: &str,
+) -> Result<Option<Value>, HostError> {
+    let request = KvGetReq {
+        namespace: namespace.to_owned(),
+        key: key.to_owned(),
+    };
+    let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
+    Ok(response.value)
+}
+
+async fn put<H: Host>(
+    host: &H,
+    namespace: &str,
+    key: &str,
+    value: Value,
+) -> Result<(), HostError> {
+    let request = KvPutReq {
+        namespace: namespace.to_owned(),
+        key: key.to_owned(),
+        value,
+    };
+    call_void(host, services::STORAGE, "kv_put", &request).await
+}

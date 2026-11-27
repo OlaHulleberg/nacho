@@ -1,0 +1,390 @@
+use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, ModelConfig};
+use nacho_contracts::providers::{
+    ProviderPreset, ProviderStateRes, RegisterProviderReq, ResolveModelRes, SaveProviderReq,
+    SelectModelReq, TestProviderReq, TestProviderRes, UnregisterProviderReq,
+};
+use nacho_contracts::services;
+use nacho_contracts::topics;
+use nacho_contracts::ui::{UiActionReq, UiActionRes};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::host::{Host, HostError, decode, encode};
+use crate::manifest::SERVICE;
+use crate::presets;
+use crate::state::{self, LoadedState};
+use crate::store::{self, ActiveChoice, ProviderConfig};
+
+#[derive(Debug, Deserialize)]
+struct ProviderKeyReq {
+    provider_id: String,
+}
+
+pub(crate) async fn mount<H: Host>(_host: &H) -> Result<(), HostError> {
+    Ok(())
+}
+
+pub(crate) async fn dispatch<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    if service != SERVICE {
+        return Err(unknown(service, method));
+    }
+    match method {
+        "get_state" => encode(&reload(host).await?),
+        "register_provider" => register_provider(host, decode(input)?).await,
+        "unregister_provider" => unregister_provider(host, decode(input)?).await,
+        "save_provider" => encode(&save_provider(host, decode(input)?).await?),
+        "select_model" | "set_model" => encode(&select_model(host, decode(input)?).await?),
+        "resolve_model" => encode(&resolve_model(host).await?),
+        "test_provider" => encode(&test_provider(host, decode(input)?).await?),
+        "clear_key" | "clear_provider_key" => {
+            encode(&clear_key(host, decode(input)?).await?)
+        }
+        "ui_action" => encode(&ui_action(host, decode(input)?).await?),
+        _ => Err(unknown(service, method)),
+    }
+}
+
+async fn register_provider<H: Host>(
+    host: &H,
+    request: RegisterProviderReq,
+) -> Result<Value, HostError> {
+    let preset = request.preset;
+    if preset.id.trim().is_empty() || preset.protocol.trim().is_empty() {
+        return Err(HostError::new(
+            "invalid_provider",
+            "provider id and protocol are required",
+        ));
+    }
+    store::save_preset(host, &preset).await?;
+    emit(host).await?;
+    Ok(Value::Null)
+}
+
+async fn unregister_provider<H: Host>(
+    host: &H,
+    request: UnregisterProviderReq,
+) -> Result<Value, HostError> {
+    store::delete_preset(host, &request.id).await?;
+    emit(host).await?;
+    Ok(Value::Null)
+}
+
+async fn save_provider<H: Host>(
+    host: &H,
+    request: SaveProviderReq,
+) -> Result<ProviderStateRes, HostError> {
+    let loaded = state::load(host).await?;
+    let preset = required(&loaded, &request.provider_id)?;
+    let mut config = store::load_config(host, &preset.id)
+        .await?
+        .unwrap_or_default();
+    apply_secret(&mut config, request.api_key);
+    apply_url(&mut config, request.base_url);
+    let model = choose_model(preset, &mut config, request.model.as_deref());
+    store::save_config(host, &preset.id, &config).await?;
+    store::save_active(
+        host,
+        &ActiveChoice {
+            provider_id: preset.id.clone(),
+            model,
+        },
+    )
+    .await?;
+    emit(host).await?;
+    reload(host).await
+}
+
+async fn select_model<H: Host>(
+    host: &H,
+    request: SelectModelReq,
+) -> Result<ProviderStateRes, HostError> {
+    let loaded = state::load(host).await?;
+    let preset = required(&loaded, &request.provider_id)?;
+    let model = presets::non_empty(Some(request.model.as_str()))
+        .ok_or_else(|| HostError::new("invalid_model", "model must not be empty"))?;
+    remember_model(host, preset, &model).await?;
+    store::save_active(
+        host,
+        &ActiveChoice {
+            provider_id: preset.id.clone(),
+            model,
+        },
+    )
+    .await?;
+    emit(host).await?;
+    reload(host).await
+}
+
+async fn resolve_model<H: Host>(host: &H) -> Result<ResolveModelRes, HostError> {
+    let loaded = state::load(host).await?;
+    let built = state::build(&loaded);
+    let Some(preset) = state::find(&loaded, &built.active_provider_id) else {
+        return Ok(ResolveModelRes {
+            config: ModelConfig {
+                provider: String::new(),
+                model: built.active_model,
+                base_url: None,
+                api_key: None,
+                max_tokens: None,
+            },
+            provider_label: String::new(),
+            ready: false,
+        });
+    };
+    Ok(ResolveModelRes {
+        config: model_config(&loaded, preset, &built.active_model),
+        provider_label: preset.label.clone(),
+        ready: built.ready,
+    })
+}
+
+async fn test_provider<H: Host>(
+    host: &H,
+    request: TestProviderReq,
+) -> Result<TestProviderRes, HostError> {
+    let loaded = state::load(host).await?;
+    let Some(preset) = state::find(&loaded, &request.provider_id) else {
+        return Ok(failed_test(format!(
+            "Unknown provider {}",
+            request.provider_id
+        )));
+    };
+    let model = test_model(preset, &loaded, request.model.as_deref());
+    let mut config = model_config(&loaded, preset, &model);
+    if preset.requires_key && config.api_key.is_none() {
+        return Ok(failed_test(format!("Missing API key for {}", preset.label)));
+    }
+    config.max_tokens = Some(8);
+    match probe_completion(host, config).await {
+        Ok(()) => Ok(TestProviderRes {
+            ok: true,
+            message: format!("Connected — {model}"),
+        }),
+        Err(error) => Ok(failed_test(error.message)),
+    }
+}
+
+async fn ui_action<H: Host>(
+    host: &H,
+    request: UiActionReq,
+) -> Result<UiActionRes, HostError> {
+    match request.action_id.as_str() {
+        "select_model" | "set_model" => select_action(host, request.payload).await,
+        "save_provider" => save_action(host, request.payload).await,
+        "test_provider" => test_action(host, request.payload).await,
+        "clear_key" | "clear_provider_key" => clear_action(host, request.payload).await,
+        other => Ok(failed_action(format!("unsupported action {other}"))),
+    }
+}
+
+async fn select_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
+    match decode::<SelectModelReq>(payload) {
+        Ok(request) => match select_model(host, request).await {
+            Ok(state) => state_action("model selected", &state),
+            Err(error) => Ok(failed_action(error.message)),
+        },
+        Err(error) => Ok(failed_action(error.message)),
+    }
+}
+
+async fn save_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
+    match decode::<SaveProviderReq>(payload) {
+        Ok(request) => match save_provider(host, request).await {
+            Ok(state) => state_action("provider saved", &state),
+            Err(error) => Ok(failed_action(error.message)),
+        },
+        Err(error) => Ok(failed_action(error.message)),
+    }
+}
+
+async fn test_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
+    match decode::<TestProviderReq>(payload) {
+        Ok(request) => match test_provider(host, request).await {
+            Ok(result) => Ok(UiActionRes {
+                ok: result.ok,
+                message: Some(result.message.clone()),
+                data: encode(&result)?,
+            }),
+            Err(error) => Ok(failed_action(error.message)),
+        },
+        Err(error) => Ok(failed_action(error.message)),
+    }
+}
+
+async fn clear_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
+    match decode::<ProviderKeyReq>(payload) {
+        Ok(request) => match clear_key(host, request).await {
+            Ok(state) => state_action("key cleared", &state),
+            Err(error) => Ok(failed_action(error.message)),
+        },
+        Err(error) => Ok(failed_action(error.message)),
+    }
+}
+
+async fn clear_key<H: Host>(
+    host: &H,
+    request: ProviderKeyReq,
+) -> Result<ProviderStateRes, HostError> {
+    let loaded = state::load(host).await?;
+    let preset = required(&loaded, &request.provider_id)?;
+    let mut config = store::load_config(host, &preset.id)
+        .await?
+        .unwrap_or_default();
+    if config.api_key.take().is_some() {
+        store::save_config(host, &preset.id, &config).await?;
+    }
+    emit(host).await?;
+    reload(host).await
+}
+
+async fn remember_model<H: Host>(
+    host: &H,
+    preset: &ProviderPreset,
+    model: &str,
+) -> Result<(), HostError> {
+    if preset.models.iter().any(|known| known == model) {
+        return Ok(());
+    }
+    let mut config = store::load_config(host, &preset.id)
+        .await?
+        .unwrap_or_default();
+    if config.custom_model.as_deref() != Some(model) {
+        config.custom_model = Some(model.to_owned());
+        store::save_config(host, &preset.id, &config).await?;
+    }
+    Ok(())
+}
+
+fn choose_model(
+    preset: &ProviderPreset,
+    config: &mut ProviderConfig,
+    requested: Option<&str>,
+) -> String {
+    let model = requested
+        .and_then(|model| presets::non_empty(Some(model)))
+        .or_else(|| presets::non_empty(config.custom_model.as_deref()))
+        .unwrap_or_else(|| presets::first_model(preset));
+    if !preset.models.iter().any(|known| known == &model)
+        && config.custom_model.as_deref() != Some(model.as_str())
+    {
+        config.custom_model = Some(model.clone());
+    }
+    model
+}
+
+fn apply_secret(config: &mut ProviderConfig, api_key: Option<String>) {
+    if let Some(key) = presets::non_empty(api_key.as_deref()) {
+        config.api_key = Some(key);
+    }
+}
+
+fn apply_url(config: &mut ProviderConfig, base_url: Option<String>) {
+    if let Some(url) = presets::non_empty(base_url.as_deref()) {
+        config.base_url = Some(url);
+    }
+}
+
+fn model_config(
+    loaded: &LoadedState,
+    preset: &ProviderPreset,
+    model: &str,
+) -> ModelConfig {
+    let config = loaded.configs.get(&preset.id);
+    ModelConfig {
+        provider: preset.protocol.clone(),
+        model: model.to_owned(),
+        base_url: Some(base_url(preset, config)),
+        api_key: presets::stored_key(config).map(str::to_owned),
+        max_tokens: None,
+    }
+}
+
+fn base_url(preset: &ProviderPreset, config: Option<&ProviderConfig>) -> String {
+    config
+        .and_then(|config| presets::non_empty(config.base_url.as_deref()))
+        .unwrap_or_else(|| preset.default_base_url.clone())
+}
+
+fn test_model(
+    preset: &ProviderPreset,
+    loaded: &LoadedState,
+    requested: Option<&str>,
+) -> String {
+    if let Some(model) = requested.and_then(|model| presets::non_empty(Some(model))) {
+        return model;
+    }
+    if loaded.active.provider_id == preset.id
+        && let Some(model) = presets::non_empty(Some(loaded.active.model.as_str()))
+    {
+        return model;
+    }
+    presets::first_model(preset)
+}
+
+async fn probe_completion<H: Host>(host: &H, config: ModelConfig) -> Result<(), HostError> {
+    let request = CompleteReq {
+        config,
+        messages: vec![ChatMessage {
+            role: "user".to_owned(),
+            content: "Say OK".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }],
+        tools: Vec::new(),
+    };
+    let value = host
+        .call(services::LLM, "complete", encode(&request)?)
+        .await?;
+    let _response: CompleteRes = decode(value)?;
+    Ok(())
+}
+
+fn required<'a>(
+    loaded: &'a LoadedState,
+    provider_id: &str,
+) -> Result<&'a ProviderPreset, HostError> {
+    state::find(loaded, provider_id)
+        .ok_or_else(|| HostError::new("unknown_provider", format!("unknown provider {provider_id}")))
+}
+
+async fn reload<H: Host>(host: &H) -> Result<ProviderStateRes, HostError> {
+    let loaded = state::load(host).await?;
+    Ok(state::build(&loaded))
+}
+
+fn failed_test(message: String) -> TestProviderRes {
+    TestProviderRes { ok: false, message }
+}
+
+fn state_action(message: &str, state: &ProviderStateRes) -> Result<UiActionRes, HostError> {
+    Ok(UiActionRes {
+        ok: true,
+        message: Some(message.to_owned()),
+        data: encode(state)?,
+    })
+}
+
+fn failed_action(message: String) -> UiActionRes {
+    UiActionRes {
+        ok: false,
+        message: Some(message),
+        data: Value::Null,
+    }
+}
+
+async fn emit<H: Host>(host: &H) -> Result<(), HostError> {
+    host.emit(topics::UI_UPDATED, json!({ "kind": "providers" }))
+        .await
+}
+
+fn unknown(service: &str, method: &str) -> HostError {
+    HostError::new(
+        "unknown_method",
+        format!("unsupported call {service}.{method}"),
+    )
+}

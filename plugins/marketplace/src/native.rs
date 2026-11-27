@@ -5,6 +5,7 @@ use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginIns
 use serde_json::Value;
 
 use crate::api;
+use crate::effects;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 use crate::surface;
@@ -56,6 +57,15 @@ impl Host for ContextHost {
             response_json(&response)
         })
     }
+
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        let ctx = self.ctx.clone();
+        Box::pin(async move {
+            let payload = Payload::json(&data).map_err(host_error)?;
+            let _ = ctx.emit(topic, payload).await.map_err(host_error)?;
+            Ok(())
+        })
+    }
 }
 
 impl PluginInstance for MarketplaceNativePlugin {
@@ -82,6 +92,7 @@ impl PluginInstance for MarketplaceNativePlugin {
                 ));
             }
             let host = ContextHost { ctx: ctx.clone() };
+            let _ = effects::restore(&host).await;
             let _ = surface::refresh(&host).await;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             Ok(())

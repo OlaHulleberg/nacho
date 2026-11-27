@@ -106,7 +106,8 @@ fn mount_applies_obsidian_dark_by_default() {
     block_on(api::mount(&host)).expect("mount");
     let theme = host.last_theme().expect("theme");
     assert_eq!(theme.patch.mode.as_deref(), Some("dark"));
-    assert_eq!(theme.patch.canvas.as_deref(), Some("#09090B"));
+    assert_eq!(theme.patch.canvas.as_deref(), Some("#090A0D"));
+    assert_eq!(theme.patch.panel.as_deref(), Some("#0E1015"));
     assert_eq!(theme.patch.accent.as_deref(), Some("#F58220"));
     assert_eq!(theme.patch.radius, Some(10));
 }
@@ -119,8 +120,8 @@ fn toggle_mode_switches_to_editorial_light() {
     assert_eq!(response.data["theme_mode"], "light");
     let theme = host.last_theme().expect("theme");
     assert_eq!(theme.patch.mode.as_deref(), Some("light"));
-    assert_eq!(theme.patch.canvas.as_deref(), Some("#FAF9F7"));
-    assert_eq!(theme.patch.accent.as_deref(), Some("#E6700E"));
+    assert_eq!(theme.patch.canvas.as_deref(), Some("#FAFAF8"));
+    assert_eq!(theme.patch.accent.as_deref(), Some("#E8730C"));
 }
 
 #[test]

@@ -2,9 +2,9 @@ use gpui::{
     AnyElement, FontWeight, Hsla, IntoElement, ParentElement as _, SharedString, Styled as _, div,
     img, px, relative, rgb, rgba,
 };
-use gpui_component::Icon;
+use gpui_component::spinner::Spinner;
 use gpui_component::text::TextView;
-use gpui_component::{h_flex, v_flex};
+use gpui_component::{Icon, Sizable as _, Size, h_flex, v_flex};
 use nacho_contracts::ui::{DiffLine, DiffLineKind, TextSize, UiNode, UiTone};
 
 use crate::theme::NachoPalette;
@@ -35,6 +35,7 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyEl
         UiNode::Progress { value, max, label } => {
             render_progress(*value, *max, label.as_deref(), palette)
         }
+        UiNode::Spinner { label, size } => render_spinner(label.as_deref(), *size, palette),
         _ => div().into_any_element(),
     }
 }
@@ -383,4 +384,19 @@ fn render_progress(
                 .child(div().h_full().w(relative(ratio)).bg(palette.accent)),
         )
         .into_any_element()
+}
+
+fn render_spinner(label: Option<&str>, size: Option<u16>, palette: NachoPalette) -> AnyElement {
+    let spinner_size = size.map_or(Size::Small, |sz| Size::Size(px(f32::from(sz.max(10)))));
+    let spinner = Spinner::new().with_size(spinner_size).color(palette.accent);
+    let mut row = h_flex().items_center().gap_2().child(spinner);
+    if let Some(text) = label.filter(|l| !l.trim().is_empty()) {
+        row = row.child(
+            div()
+                .text_xs()
+                .text_color(palette.muted)
+                .child(text.to_owned()),
+        );
+    }
+    row.into_any_element()
 }

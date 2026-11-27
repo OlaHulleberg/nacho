@@ -27,6 +27,20 @@ impl Transport for NativeTransport<'_> {
             .await?;
         Ok(output.parse_json()?)
     }
+
+    async fn call(
+        &self,
+        service: &str,
+        method: &str,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, Fault> {
+        let payload = Payload::json(input)?;
+        let output = self.ctx.call_service(service, method, payload).await?;
+        if output.body.is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        Ok(output.parse_json()?)
+    }
 }
 
 pub struct LlmNativePlugin {

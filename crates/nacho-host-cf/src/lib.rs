@@ -13,6 +13,14 @@ use nacho_contracts::session::GetEventsReq;
 use nacho_contracts::workspace::SnapshotReq;
 use nacho_durable_loop::DurableLoopNativePlugin;
 use nacho_kernel::{Kernel, KernelError, Payload, PluginInstance};
+use nacho_projects::ProjectsNativePlugin;
+use nacho_provider_anthropic::ProviderAnthropicNativePlugin;
+use nacho_provider_deepseek::ProviderDeepseekNativePlugin;
+use nacho_provider_gemini::ProviderGeminiNativePlugin;
+use nacho_provider_openai::ProviderOpenaiNativePlugin;
+use nacho_provider_openrouter::ProviderOpenrouterNativePlugin;
+use nacho_providers::ProvidersNativePlugin;
+use nacho_tools_core::ToolsCoreNativePlugin;
 use nacho_ui_conversation::ConversationNativePlugin;
 use nacho_ui_registry::UiRegistryNativePlugin;
 use nacho_ui_shell::ShellNativePlugin;
@@ -157,8 +165,16 @@ impl NachoSessionDo {
             Arc::new(SessionLogNativePlugin::new()),
             Arc::new(LlmNativePlugin::new()),
             Arc::new(CodeModeNativePlugin::new()),
+            Arc::new(ProjectsNativePlugin::new()),
+            Arc::new(ToolsCoreNativePlugin::new()),
             Arc::new(DurableLoopNativePlugin::new()),
             Arc::new(UiRegistryNativePlugin::new()),
+            Arc::new(ProvidersNativePlugin::new()),
+            Arc::new(ProviderAnthropicNativePlugin::new()),
+            Arc::new(ProviderDeepseekNativePlugin::new()),
+            Arc::new(ProviderOpenaiNativePlugin::new()),
+            Arc::new(ProviderOpenrouterNativePlugin::new()),
+            Arc::new(ProviderGeminiNativePlugin::new()),
             Arc::new(ThemeObsidianNativePlugin::new()),
             Arc::new(ShellNativePlugin::new()),
             Arc::new(SidebarNativePlugin::new()),

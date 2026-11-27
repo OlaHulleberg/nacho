@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use nacho_contracts::http::{HttpRequest, HttpResponse};
+use nacho_contracts::llm::CompleteReq;
+use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes};
+use nacho_contracts::services;
 use serde_json::{Value, json};
 
 use crate::api;
@@ -11,6 +14,9 @@ use crate::transport::Transport;
 
 struct FakeTransport {
     requests: Mutex<Vec<HttpRequest>>,
+    calls: Mutex<Vec<(String, String)>>,
+    direct: Mutex<Vec<CompleteReq>>,
+    providers: Mutex<Option<ProviderStateRes>>,
     status: u16,
     body: String,
 }
@@ -19,13 +25,38 @@ impl FakeTransport {
     fn new(status: u16, body: &str) -> Self {
         Self {
             requests: Mutex::new(Vec::new()),
+            calls: Mutex::new(Vec::new()),
+            direct: Mutex::new(Vec::new()),
+            providers: Mutex::new(None),
             status,
             body: body.to_owned(),
         }
     }
 
+    fn with_providers(self, state: ProviderStateRes) -> Self {
+        *self
+            .providers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(state);
+        self
+    }
+
     fn sent(&self) -> Vec<HttpRequest> {
         self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn calls(&self) -> Vec<(String, String)> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn direct(&self) -> Vec<CompleteReq> {
+        self.direct
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -43,6 +74,40 @@ impl Transport for FakeTransport {
             headers: BTreeMap::new(),
             body: self.body.clone(),
         })
+    }
+
+    async fn call(&self, service: &str, method: &str, input: &Value) -> Result<Value, Fault> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((service.to_owned(), method.to_owned()));
+        if service == services::PROVIDERS && method == "get_state" {
+            let state = self
+                .providers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            return match state {
+                Some(state) => Ok(serde_json::to_value(state)?),
+                None => Err(Fault::new("unavailable", "providers unavailable")),
+            };
+        }
+        if method == "complete" {
+            let request: CompleteReq = serde_json::from_value(input.clone())?;
+            self.direct
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request);
+            return Ok(json!({
+                "content": "direct",
+                "tool_calls": [],
+                "finish_reason": "stop"
+            }));
+        }
+        Err(Fault::new(
+            "unknown_call",
+            format!("unsupported {service}.{method}"),
+        ))
     }
 }
 
@@ -240,6 +305,20 @@ fn mock_replies_to_user_when_no_tools_are_passed() {
 }
 
 #[test]
+fn openai_alias_routes_to_openai_compatible() {
+    let transport = FakeTransport::new(200, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+    let mut request = openai_request();
+    request["config"]["provider"] = json!("deepseek");
+    let reply = call(&transport, &request);
+    assert_eq!(reply["content"], json!("ok"));
+    let sent = transport.sent();
+    assert_eq!(
+        sent.first().expect("request").url,
+        "https://api.openai.com/v1/chat/completions"
+    );
+}
+
+#[test]
 fn rejects_unknown_provider() {
     let transport = FakeTransport::new(200, "");
     let body = json!({
@@ -247,6 +326,80 @@ fn rejects_unknown_provider() {
         "messages": []
     });
     let bytes = serde_json::to_vec(&body).expect("encode");
+    let error = block_on(api::handle(&transport, "complete", &bytes)).expect_err("must fail");
+    assert_eq!(error.code, "unknown_provider");
+}
+fn acme_state() -> ProviderStateRes {
+    ProviderStateRes {
+        providers: vec![ProviderPreset {
+            id: "acme".to_owned(),
+            plugin_id: "nacho.provider.acme".to_owned(),
+            service: "service.provider.acme".to_owned(),
+            label: "Acme".to_owned(),
+            protocol: "anthropic".to_owned(),
+            default_base_url: "https://acme.test/v1".to_owned(),
+            requires_key: true,
+            env_var: None,
+            models: vec!["acme-1".to_owned()],
+            key_source: KeySource::Stored,
+            base_url_override: None,
+            masked_key: None,
+        }],
+        active_provider_id: "acme".to_owned(),
+        active_model: "acme-1".to_owned(),
+        ready: true,
+    }
+}
+
+#[test]
+fn dispatches_registered_provider_by_id_through_its_protocol() {
+    let transport = FakeTransport::new(
+        200,
+        r#"{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn"}"#,
+    )
+    .with_providers(acme_state());
+    let request = json!({
+        "config": { "provider": "acme", "model": "acme-1", "api_key": "sk-acme" },
+        "messages": [ { "role": "user", "content": "hello" } ]
+    });
+    let reply = call(&transport, &request);
+    assert_eq!(reply["content"], json!("hi"));
+    let sent = transport.sent();
+    let sent = sent.first().expect("request");
+    assert_eq!(sent.url, "https://acme.test/v1/messages");
+    assert_eq!(
+        sent.headers.get("x-api-key").map(String::as_str),
+        Some("sk-acme")
+    );
+    assert_eq!(
+        transport.calls(),
+        vec![(services::PROVIDERS.to_owned(), "get_state".to_owned())]
+    );
+}
+
+#[test]
+fn dispatches_unknown_service_provider_directly() {
+    let transport = FakeTransport::new(200, "");
+    let request = json!({
+        "config": { "provider": "service.provider.custom", "model": "m" },
+        "messages": [ { "role": "user", "content": "hello" } ]
+    });
+    let reply = call(&transport, &request);
+    assert_eq!(reply["content"], json!("direct"));
+    assert_eq!(reply["finish_reason"], json!("stop"));
+    assert!(transport.sent().is_empty());
+    let direct = transport.direct();
+    assert_eq!(direct[0].config.provider, "service.provider.custom");
+}
+
+#[test]
+fn rejects_unknown_provider_after_registry_lookup() {
+    let transport = FakeTransport::new(200, "");
+    let request = json!({
+        "config": { "provider": "nope", "model": "m" },
+        "messages": []
+    });
+    let bytes = serde_json::to_vec(&request).expect("encode");
     let error = block_on(api::handle(&transport, "complete", &bytes)).expect_err("must fail");
     assert_eq!(error.code, "unknown_provider");
 }

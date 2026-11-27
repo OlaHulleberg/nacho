@@ -23,7 +23,7 @@ pub(crate) fn default_target() -> RuntimeTarget {
         service: "service.runtime.local".to_owned(),
         label: DEFAULT_LABEL.to_owned(),
         icon: DEFAULT_ICON.to_owned(),
-        description: String::new(),
+        description: "Run directly on this machine with no VM overhead".to_owned(),
         priority: 0,
         readiness: RuntimeReadiness::Ready,
         status_detail: None,
@@ -109,15 +109,6 @@ pub(crate) fn resolve(list: &ListRuntimesRes, runtime_id: &str) -> RuntimeTarget
         .or_else(|| list.runtimes.first())
         .cloned()
         .unwrap_or_else(default_target)
-}
-
-pub(crate) fn next_id(runtimes: &[RuntimeTarget], current_id: &str) -> Option<String> {
-    if runtimes.is_empty() {
-        return None;
-    }
-    let found = runtimes.iter().position(|target| target.id == current_id);
-    let index = found.map_or(0, |position| (position + 1) % runtimes.len());
-    runtimes.get(index).map(|target| target.id.clone())
 }
 
 pub(crate) fn icon(target: &RuntimeTarget) -> &str {

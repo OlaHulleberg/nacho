@@ -3,9 +3,26 @@ use nacho_contracts::services;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
 };
+use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::tools::TurnStatusRes;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::host::{Host, HostError, call_json, call_void};
+
+const STATUS_NS: &str = "loop_status";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct LoopStatus {
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub cancel: bool,
+    #[serde(default)]
+    pub step: u32,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
 
 pub(crate) async fn load<H: Host>(
     host: &H,
@@ -46,4 +63,96 @@ pub(crate) async fn append<H: Host>(
         payload,
     };
     call_void(host, services::SESSION, "append_event", &request).await
+}
+
+pub(crate) async fn start_turn<H: Host>(host: &H, session_id: &str) {
+    let status = LoopStatus {
+        running: true,
+        cancel: false,
+        step: 0,
+        detail: None,
+    };
+    let _ = put_status(host, session_id, &status).await;
+}
+
+pub(crate) async fn resume_turn<H: Host>(host: &H, session_id: &str, step: u32) {
+    let mut status = load_status(host, session_id).await;
+    status.running = true;
+    status.step = step;
+    let _ = put_status(host, session_id, &status).await;
+}
+
+pub(crate) async fn touch<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {
+    let mut status = load_status(host, &checkpoint.session_id).await;
+    status.running = true;
+    status.step = checkpoint.step;
+    let _ = put_status(host, &checkpoint.session_id, &status).await;
+}
+
+pub(crate) async fn finish_turn<H: Host>(host: &H, session_id: &str) {
+    let mut status = load_status(host, session_id).await;
+    status.running = false;
+    status.cancel = false;
+    let _ = put_status(host, session_id, &status).await;
+}
+
+pub(crate) async fn is_cancelled<H: Host>(host: &H, session_id: &str) -> bool {
+    load_status(host, session_id).await.cancel
+}
+
+pub(crate) async fn cancel<H: Host>(host: &H, session_id: &str) -> Result<(), HostError> {
+    let mut status = get_status(host, session_id).await?.unwrap_or_default();
+    status.cancel = true;
+    status.detail = Some("cancel requested".to_owned());
+    put_status(host, session_id, &status).await
+}
+
+pub(crate) async fn status<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<TurnStatusRes, HostError> {
+    let status = get_status(host, session_id).await?.unwrap_or_default();
+    Ok(TurnStatusRes {
+        session_id: session_id.to_owned(),
+        running: status.running,
+        step: status.step,
+        detail: status.detail,
+    })
+}
+
+async fn get_status<H: Host>(host: &H, session_id: &str) -> Result<Option<LoopStatus>, HostError> {
+    let request = KvGetReq {
+        namespace: STATUS_NS.to_owned(),
+        key: session_id.to_owned(),
+    };
+    let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
+    match response.value {
+        Some(value) => serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| HostError::new("status_decode", error.to_string())),
+        None => Ok(None),
+    }
+}
+
+async fn load_status<H: Host>(host: &H, session_id: &str) -> LoopStatus {
+    get_status(host, session_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+async fn put_status<H: Host>(
+    host: &H,
+    session_id: &str,
+    status: &LoopStatus,
+) -> Result<(), HostError> {
+    let value = serde_json::to_value(status)
+        .map_err(|error| HostError::new("status_encode", error.to_string()))?;
+    let request = KvPutReq {
+        namespace: STATUS_NS.to_owned(),
+        key: session_id.to_owned(),
+        value,
+    };
+    call_void(host, services::STORAGE, "kv_put", &request).await
 }

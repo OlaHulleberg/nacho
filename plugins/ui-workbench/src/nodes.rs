@@ -1,5 +1,6 @@
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant, Justify,
+    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 
 use crate::manifest::ID;
@@ -8,10 +9,16 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
-            width: Some(380),
+            width: Some(340),
             full_height: true,
             bg: Some(SurfaceBg::Panel),
             border: Some(BorderSide::Left),
+            animation: Some(AnimationSpec {
+                kind: AnimationKind::SlideLeft,
+                duration_ms: 180,
+                easing: AnimationEasing::EaseOut,
+                repeat: false,
+            }),
             ..NodeStyle::default()
         },
         children,
@@ -36,6 +43,16 @@ pub(crate) fn text(value: impl Into<String>, size: TextSize, tone: UiTone) -> Ui
     }
 }
 
+pub(crate) fn bold(value: impl Into<String>, size: TextSize, tone: UiTone) -> UiNode {
+    UiNode::RichText {
+        value: value.into(),
+        size,
+        tone,
+        bold: true,
+        mono: false,
+    }
+}
+
 pub(crate) fn mono(value: impl Into<String>, size: TextSize, tone: UiTone) -> UiNode {
     UiNode::RichText {
         value: value.into(),
@@ -46,23 +63,19 @@ pub(crate) fn mono(value: impl Into<String>, size: TextSize, tone: UiTone) -> Ui
     }
 }
 
+pub(crate) fn icon(name: &str, size: u16, tone: UiTone) -> UiNode {
+    UiNode::Icon {
+        name: name.to_owned(),
+        size: Some(size),
+        tone,
+    }
+}
+
 pub(crate) fn badge(label: impl Into<String>, tone: UiTone) -> UiNode {
     UiNode::Badge {
         label: label.into(),
         tone,
     }
-}
-
-pub(crate) fn status_dot(tone: UiTone) -> UiNode {
-    UiNode::StatusDot { tone, size: None }
-}
-
-pub(crate) fn switcher(variant: ButtonVariant, id: &str, label: &str, drawer: &str) -> UiNode {
-    Action::new(id, "service.ui.shell", "toggle_drawer")
-        .label(label)
-        .variant(variant)
-        .payload(serde_json::json!({ "drawer": drawer }))
-        .build()
 }
 
 pub(crate) fn header_style() -> NodeStyle {

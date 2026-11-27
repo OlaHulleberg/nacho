@@ -120,22 +120,27 @@ nacho/
 ├── docs/
 │   └── ARCHITECTURE.md       # This document
 ├── crates/
+│   ├── nacho-contracts/      # Shared zero-logic JSON contracts & UI primitives
 │   ├── nacho-kernel/         # Pure Cordis microkernel
 │   ├── nacho-wit/            # Canonical WIT contracts
 │   ├── nacho-sdk/            # Rust plugin author SDK & macros
-│   ├── nacho-host-local/     # Local host: Tokio + Wasmtime + SQLite + WS/stdio
-│   ├── nacho-host-cf/        # Cloudflare host: workers-rs DO + SQLite + LOADER/Container
-│   └── nacho-gpui/           # Standalone GPUI + gpui-component renderer
-└── plugins/                  # Standard bundled plugins (Rust → .wasm)
+│   ├── nacho-host-local/     # Local host: Tokio + Wasmtime + SQLite + FS/Git/Shell + WS/stdio
+│   ├── nacho-host-cf/        # Cloudflare host: workers-rs DO + SQLite + LOADER
+│   └── nacho-gpui/           # Pure thin GPUI primitive renderer (zero hardcoded chrome/animations)
+└── plugins/                  # Standard bundled dual-mode plugins (wasm32-wasip2 + native)
     ├── session-log/          # Append-only trajectory log, replay, forking
-    ├── llm/                  # Streaming model adapters (OpenAI/Anthropic/DeepSeek/CF AI)
-    ├── durable-loop/         # Environment-less pi-durable state machine
-    ├── codemode/             # Code-mode tool surface & workspace VFS
-    ├── exec-cf-isolate/      # Single-command CF Dynamic Worker (WASM/JS) backend
-    ├── exec-cf-container/    # On-demand CF Container/microVM fallback backend
-    ├── exec-local-wasm/      # Local Wasmtime single-command sandbox
+    ├── llm/                  # Protocol engines (Anthropic, Gemini, OpenAI-compatible, dynamic)
+    ├── providers/            # Pure pluggable Provider Registry (zero hardcoded providers)
+    ├── provider-{anthropic,deepseek,openai,openrouter,gemini,ollama}/  # 1 plugin per provider
+    ├── projects/             # Local workspace folders, Git status/diff, session bindings
+    ├── tools-core/           # Pluggable coding tools (read/write/edit/list/search/run/code_exec)
+    ├── durable-loop/         # Cancellable multi-tool pi-durable state machine
+    ├── codemode/             # Code-mode VFS & ephemeral sandbox runner
+    ├── runtime-{registry,local,cloudflare}/  # Pluggable per-thread execution targets
     ├── rpc-acp/              # ACP + Nacho kernel control RPC bridge
-    └── marketplace/          # Install / remove / publish / self-update
+    ├── marketplace/          # App Store catalog (live themes/tools/runtimes) + WASM self-update
+    ├── ui-registry/          # Dynamic UI provider & recursive WindowRoot/SlotRef composer
+    └── ui-{theme-obsidian,shell,sidebar,conversation,workbench}/  # Bundled Studio UI plugins
 ```
 
 ---

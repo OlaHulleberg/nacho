@@ -3,6 +3,7 @@ use std::future::Future;
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
 use nacho_sdk::PluginCtx;
+use serde_json::Value;
 
 use crate::fault::Fault;
 
@@ -23,6 +24,13 @@ pub trait Transport {
         &self,
         request: &HttpRequest,
     ) -> impl Future<Output = Result<HttpResponse, Fault>> + MaybeSend;
+
+    fn call(
+        &self,
+        service: &str,
+        method: &str,
+        input: &Value,
+    ) -> impl Future<Output = Result<Value, Fault>> + MaybeSend;
 }
 
 pub struct GuestTransport {
@@ -38,5 +46,10 @@ impl GuestTransport {
 impl Transport for GuestTransport {
     async fn request(&self, request: &HttpRequest) -> Result<HttpResponse, Fault> {
         Ok(self.ctx.call_json(services::HTTP, "request", request)?)
+    }
+
+    async fn call(&self, service: &str, method: &str, input: &Value) -> Result<Value, Fault> {
+        let value: Value = self.ctx.call_json(service, method, input)?;
+        Ok(value)
     }
 }

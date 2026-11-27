@@ -1,4 +1,3 @@
-use nacho_contracts::runtime::{CloudOnboardingState, RuntimeTarget};
 use nacho_contracts::services;
 use nacho_contracts::session::{ListSessionsRes, SessionMeta};
 use nacho_contracts::ui::{
@@ -11,24 +10,24 @@ use crate::api::PRIORITY;
 use crate::host::{Host, HostError, call_json, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action, ListEntry};
+use crate::projects::{self, ProjectView};
 use crate::runtime::{self, RuntimeView};
 use crate::state::{self, StudioState};
 
 pub(crate) const SURFACE_ID: &str = "nacho.ui.sidebar.left-rail";
-const CLOUD_SERVICE: &str = "service.runtime.cloudflare";
-const CLOUD_PLUGIN: &str = "nacho.runtime.cloudflare";
 
 pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let studio = state::load(host).await?;
-    let sessions: ListSessionsRes =
-        call_json(host, services::SESSION, "list_sessions", &Value::Null).await?;
+    let sessions = load_sessions(host).await;
     let runtimes = runtime::load(host).await;
+    let projects = projects::load(host).await;
     let children = vec![
         top_bar(),
-        new_session(),
+        new_thread(),
         navigation(&studio),
         search(&studio),
-        threads(&studio, &sessions.sessions, &runtimes),
+        project_header(&projects),
+        threads(&studio, &sessions, &runtimes),
         footer(&studio, &runtimes),
     ];
     encode(&UiSurface {
@@ -43,6 +42,12 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     })
 }
 
+async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
+    call_json::<_, _, ListSessionsRes>(host, services::SESSION, "list_sessions", &Value::Null)
+        .await
+        .map_or_else(|_| Vec::new(), |response| response.sessions)
+}
+
 fn top_bar() -> UiNode {
     let brand = nodes::row(
         8,
@@ -53,10 +58,6 @@ fn top_bar() -> UiNode {
                 rounded: None,
             },
             nodes::label("Nacho", TextSize::Base, UiTone::Default, true),
-            UiNode::Badge {
-                label: "HARNESS".to_owned(),
-                tone: UiTone::Muted,
-            },
         ],
     );
     let toggle = Action::new("rail-toggle", "service.ui.shell", "toggle_sidebar")
@@ -68,10 +69,11 @@ fn top_bar() -> UiNode {
     nodes::boxed(style, vec![brand, toggle])
 }
 
-fn new_session() -> UiNode {
-    let button = Action::new("rail-new-session", SERVICE, "new_session")
+fn new_thread() -> UiNode {
+    let button = Action::new("rail-new-thread", SERVICE, "new_thread")
         .icon("plus")
-        .label("New Session")
+        .label("New Thread")
+        .variant(ButtonVariant::Secondary)
         .build();
     let style = NodeStyle {
         padding_x: Some(12),
@@ -83,13 +85,18 @@ fn new_session() -> UiNode {
 
 fn navigation(studio: &StudioState) -> UiNode {
     let entries = [
-        ("nav-plugins", "Plugins", "puzzle", "plugins"),
         ("nav-marketplace", "Marketplace", "store", "marketplace"),
-        ("nav-workspace", "Workspace", "folder", "files"),
+        ("nav-plugins", "Plugins", "puzzle", "plugins"),
+        (
+            "nav-settings",
+            "Models & Cloud",
+            "sliders-horizontal",
+            "settings",
+        ),
     ];
     let items = entries
         .iter()
-        .map(|(id, title, icon, drawer)| nav_entry(studio, id, title, icon, drawer))
+        .map(|(id, title, icon, view)| nav_entry(studio, id, title, icon, view))
         .collect();
     let style = NodeStyle {
         padding_x: Some(8),
@@ -99,22 +106,23 @@ fn navigation(studio: &StudioState) -> UiNode {
     nodes::boxed(style, items)
 }
 
-fn nav_entry(studio: &StudioState, id: &str, title: &str, icon: &str, drawer: &str) -> UiNode {
+fn nav_entry(studio: &StudioState, id: &str, title: &str, icon: &str, view: &str) -> UiNode {
     ListEntry::new(id, title)
         .icon(icon)
-        .active(studio.drawer == *drawer)
-        .action("service.ui.shell", "toggle_drawer")
-        .payload(json!({ "drawer": drawer }))
+        .active(studio.active_view == view)
+        .action("service.ui.shell", "set_view")
+        .payload(json!({ "view": view }))
         .build()
 }
 
 fn search(studio: &StudioState) -> UiNode {
     let input = UiNode::TextInput {
         field_id: "sidebar_search".to_owned(),
-        placeholder: "Search".to_owned(),
+        placeholder: "Search threads".to_owned(),
         value: studio.search_query.clone(),
         icon: Some("search".to_owned()),
         shortcut_hint: Some("Ctrl+K".to_owned()),
+        masked: false,
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         submit_action: Some("set_search".to_owned()),
@@ -125,6 +133,41 @@ fn search(studio: &StudioState) -> UiNode {
         ..NodeStyle::default()
     };
     nodes::boxed(style, vec![input])
+}
+
+fn project_header(projects: &ProjectView) -> UiNode {
+    let Some(project) = &projects.active else {
+        return nodes::boxed(
+            NodeStyle {
+                padding_x: Some(12),
+                padding_y: Some(4),
+                ..NodeStyle::default()
+            },
+            vec![nodes::label(
+                "No workspace yet",
+                TextSize::Xs,
+                UiTone::Muted,
+                false,
+            )],
+        );
+    };
+    let mut items = vec![
+        nodes::icon("folder", 13, UiTone::Muted),
+        nodes::label(project.name.as_str(), TextSize::Xs, UiTone::Default, true),
+    ];
+    if let Some(branch) = &project.git_branch {
+        items.push(UiNode::Badge {
+            label: branch.clone(),
+            tone: UiTone::Accent,
+        });
+    }
+    let style = NodeStyle {
+        padding_x: Some(12),
+        padding_y: Some(6),
+        gap: Some(6),
+        ..NodeStyle::default()
+    };
+    nodes::boxed(style, vec![nodes::row(6, items)])
 }
 
 fn threads(studio: &StudioState, sessions: &[SessionMeta], runtimes: &RuntimeView) -> UiNode {
@@ -157,41 +200,43 @@ fn matches(session: &SessionMeta, query: &str) -> bool {
 
 fn thread_item(studio: &StudioState, session: &SessionMeta, runtimes: &RuntimeView) -> UiNode {
     let target = runtimes.target_for(&session.id);
-    let icon = thread_icon(session, &target);
-    let selected = studio.selected_session_id.as_deref() == Some(session.id.as_str());
-    let entry = ListEntry::new(&format!("thread-{}", session.id), &session.title)
-        .icon(&icon)
-        .subtitle(Some(&target.label))
-        .badge(session.parent_session_id.as_deref())
-        .active(selected)
-        .action(SERVICE, "select_session")
-        .payload(json!({ "session_id": &session.id }));
-    entry.build()
-}
-
-fn thread_icon(session: &SessionMeta, target: &RuntimeTarget) -> String {
-    if session.parent_session_id.is_some() {
+    let icon = if session.parent_session_id.is_some() {
         "git-branch".to_owned()
     } else {
-        runtime::icon(target).to_owned()
-    }
+        runtime::icon(&target).to_owned()
+    };
+    let selected = studio.selected_session_id.as_deref() == Some(session.id.as_str());
+    ListEntry::new(&format!("thread-{}", session.id), &session.title)
+        .icon(&icon)
+        .subtitle(Some(target.label.as_str()))
+        .active(selected)
+        .action(SERVICE, "select_session")
+        .payload(json!({ "session_id": &session.id }))
+        .build()
 }
 
 fn footer(studio: &StudioState, runtimes: &RuntimeView) -> UiNode {
     let target = runtimes.default_target();
-    let mut items = vec![
-        status_dot(&runtimes.list.onboarding),
-        nodes::label(
-            runtime::footer_label(&runtimes.list.onboarding, &target),
-            TextSize::Xs,
-            UiTone::Muted,
-            false,
-        ),
-    ];
-    if matches!(runtimes.list.onboarding, CloudOnboardingState::Skipped) {
-        items.push(connect_cloud());
-    }
-    let status = nodes::row(6, items);
+    let status = nodes::row(
+        6,
+        vec![
+            UiNode::StatusDot {
+                tone: runtime::status_tone(&runtimes.list.onboarding, &target),
+                size: None,
+            },
+            nodes::label(
+                runtime::footer_label(&runtimes.list.onboarding, &target),
+                TextSize::Xs,
+                UiTone::Muted,
+                false,
+            ),
+        ],
+    );
+    let gear = Action::new("rail-settings", "service.ui.shell", "set_view")
+        .icon("settings")
+        .variant(ButtonVariant::Icon)
+        .payload(json!({ "view": "settings" }))
+        .build();
     let icon = if studio.is_dark() { "sun" } else { "moon" };
     let toggle = Action::new("rail-theme", "service.ui.theme", "toggle_mode")
         .icon(icon)
@@ -206,21 +251,5 @@ fn footer(studio: &StudioState, runtimes: &RuntimeView) -> UiNode {
         justify: Some(Justify::Between),
         ..NodeStyle::default()
     };
-    nodes::boxed(style, vec![status, nodes::row(4, vec![toggle])])
-}
-
-fn status_dot(onboarding: &CloudOnboardingState) -> UiNode {
-    let tone = match onboarding {
-        CloudOnboardingState::Connected { .. } | CloudOnboardingState::Skipped => UiTone::Success,
-        _ => UiTone::Warning,
-    };
-    UiNode::StatusDot { tone, size: None }
-}
-
-fn connect_cloud() -> UiNode {
-    Action::new("rail-connect-cloud", CLOUD_SERVICE, "reset_onboarding")
-        .plugin_id(CLOUD_PLUGIN)
-        .icon("cloud")
-        .variant(ButtonVariant::Icon)
-        .build()
+    nodes::boxed(style, vec![status, nodes::row(4, vec![gear, toggle])])
 }

@@ -9,11 +9,15 @@ use nacho_contracts::services;
 use nacho_contracts::storage::{
     KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
 };
-use nacho_contracts::ui::{UiActionReq, UiActionRes, UiNode, UiSlot, UiSurface};
+use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
+use nacho_contracts::topics;
+use nacho_contracts::ui::{SetThemePatchReq, UiActionReq, UiActionRes, UiNode, UiSlot, UiSurface};
 use serde_json::{Value, json};
 
 use crate::api;
+use crate::catalog::{self, CatalogInstallReq, CatalogKind, CatalogRecord, CatalogReq, CatalogRes};
 use crate::checksum::{decode_base64, encode_base64, sha256_hex, verify_sha256};
+use crate::effects;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, VERSION};
 use crate::store;
@@ -28,6 +32,9 @@ struct FakeHost {
     files: Mutex<BTreeMap<String, String>>,
     kernel_calls: Mutex<Vec<String>>,
     surfaces: Mutex<Vec<UiSurface>>,
+    themes: Mutex<Vec<SetThemePatchReq>>,
+    service_calls: Mutex<Vec<(String, Value)>>,
+    emitted: Mutex<Vec<String>>,
 }
 
 impl FakeHost {
@@ -46,6 +53,27 @@ impl FakeHost {
 
     fn served(&self) -> Vec<UiSurface> {
         self.surfaces
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn themes(&self) -> Vec<SetThemePatchReq> {
+        self.themes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn service_calls(&self) -> Vec<(String, Value)> {
+        self.service_calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn emitted(&self) -> Vec<String> {
+        self.emitted
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
@@ -72,6 +100,9 @@ impl FakeHost {
             (services::HTTP, "request") => self.http_request(input),
             (services::KERNEL_CONTROL, other) => self.kernel_call(other),
             (services::UI, "register_surface") => self.register_surface(input),
+            (services::UI, "set_theme_patch") => self.set_theme(input),
+            (services::TOOLS, other) => self.record_call(other, input),
+            (services::RUNTIMES, other) => self.record_call(other, input),
             _ => Err(HostError::new(
                 "unknown",
                 format!("unknown call {service}.{method}"),
@@ -153,6 +184,23 @@ impl FakeHost {
             .push(surface);
         Ok(Value::Null)
     }
+
+    fn set_theme(&self, input: Value) -> Result<Value, HostError> {
+        let request: SetThemePatchReq = decode(input)?;
+        self.themes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(request);
+        Ok(Value::Null)
+    }
+
+    fn record_call(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        self.service_calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((method.to_owned(), input));
+        Ok(Value::Null)
+    }
 }
 
 impl Host for FakeHost {
@@ -164,6 +212,14 @@ impl Host for FakeHost {
     ) -> HostFuture<'a, Result<Value, HostError>> {
         let result = self.handle(service, method, input);
         Box::pin(async move { result })
+    }
+
+    fn emit<'a>(&'a self, topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.emitted
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(topic.to_owned());
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -335,7 +391,7 @@ fn surface_exposes_tab_version_and_refresh_button() {
         sha256: sha256_hex(b"x"),
         source_url: "mem://x".to_owned(),
     }];
-    let surface = surface::build(&records);
+    let surface = surface::build(&records, &[], false);
     assert_eq!(surface.id, "marketplace.panel");
     assert_eq!(surface.plugin_id, ID);
     assert_eq!(surface.service, services::MARKETPLACE);
@@ -417,6 +473,241 @@ fn ui_action_refresh_reregisters_surface_with_installed_records() {
     let surfaces = host.served();
     assert_eq!(surfaces.len(), 1);
     assert_eq!(surfaces[0].id, "marketplace.panel");
+}
+
+#[test]
+fn catalog_returns_curated_items_and_filters() {
+    let host = FakeHost::default();
+    let response = catalog_response(&host);
+    assert!(response.items.len() >= 8);
+    assert_eq!(
+        response.categories,
+        vec![
+            "Themes".to_owned(),
+            "Tools".to_owned(),
+            "Runtimes".to_owned(),
+            "Workflows".to_owned()
+        ]
+    );
+    assert!(response.installed_ids.is_empty());
+    let tokyo = response
+        .items
+        .iter()
+        .find(|item| item.id == catalog::TOKYO_NIGHT)
+        .expect("tokyo night");
+    assert_eq!(tokyo.category, "Themes");
+    assert_eq!(tokyo.icon, "moon-star");
+    assert_eq!(tokyo.author, "Nacho Labs");
+    assert!(tokyo.featured);
+    assert_eq!(tokyo.kind, CatalogKind::ThemePatch);
+
+    let themes = catalog::filter("", Some("Themes"));
+    assert_eq!(themes.len(), 4);
+    let docker = catalog::filter("docker", None);
+    assert_eq!(docker.len(), 1);
+    assert_eq!(docker[0].id, catalog::DOCKER);
+    let tools = catalog::filter("", Some("Tools"));
+    assert_eq!(tools.len(), 2);
+}
+
+#[test]
+fn install_catalog_theme_switches_live_and_replaces_previous_theme() {
+    let host = FakeHost::default();
+    let first = install_item(&host, catalog::TOKYO_NIGHT);
+    assert!(first.ok);
+    let themes = host.themes();
+    assert_eq!(themes.len(), 1);
+    assert_eq!(themes[0].plugin_id, ID);
+    assert_eq!(themes[0].priority, 20);
+    assert_eq!(themes[0].patch.canvas.as_deref(), Some("#0E101A"));
+    assert_eq!(themes[0].patch.accent.as_deref(), Some("#7AA2F7"));
+    assert!(host.emitted().contains(&topics::UI_UPDATED.to_owned()));
+
+    let second = install_item(&host, catalog::ROSE_PINE);
+    assert!(second.ok);
+    let themes = host.themes();
+    assert_eq!(themes.len(), 3);
+    assert!(themes[1].patch.canvas.is_none());
+    assert_eq!(themes[2].patch.canvas.as_deref(), Some("#12101B"));
+    assert_eq!(themes[2].patch.accent.as_deref(), Some("#EBBCBA"));
+    let response = catalog_response(&host);
+    assert_eq!(response.installed_ids, vec![catalog::ROSE_PINE.to_owned()]);
+}
+
+#[test]
+fn remove_catalog_theme_restores_default_patch_and_storage() {
+    let host = FakeHost::default();
+    let _ = install_item(&host, catalog::NORDIC_FROST);
+    let removed = remove_item(&host, catalog::NORDIC_FROST);
+    assert!(removed.ok);
+    let themes = host.themes();
+    let last = themes.last().expect("theme patch");
+    assert!(last.patch.mode.is_none());
+    assert!(last.patch.canvas.is_none());
+    assert!(last.patch.accent.is_none());
+    assert_eq!(last.priority, 20);
+    assert_eq!(last.plugin_id, ID);
+    let empty = host
+        .store()
+        .get("marketplace_catalog")
+        .map(|bucket| bucket.is_empty())
+        .unwrap_or(true);
+    assert!(empty);
+    assert!(catalog_response(&host).installed_ids.is_empty());
+}
+
+#[test]
+fn install_catalog_tool_registers_and_invokes_web_fetch() {
+    let host = FakeHost::default();
+    host.serve("https://example.com/doc", "hello from the web");
+    let installed = install_item(&host, catalog::WEB_FETCH);
+    assert!(installed.ok);
+    let calls = host.service_calls();
+    let (_, register) = calls
+        .iter()
+        .find(|(method, _)| method == "register_tool")
+        .expect("register_tool");
+    assert_eq!(register["plugin_id"], json!(ID));
+    assert_eq!(register["service"], json!(services::MARKETPLACE));
+    assert_eq!(register["def"]["name"], json!("web_fetch"));
+    assert_eq!(register["def"]["parameters"]["required"], json!(["url"]));
+
+    let request = InvokeToolReq {
+        session_id: "s1".to_owned(),
+        tool_name: "web_fetch".to_owned(),
+        arguments: json!({ "url": "https://example.com/doc" }),
+    };
+    let response: InvokeToolRes =
+        decode(call(&host, "invoke_tool", encode(&request).unwrap()).unwrap()).unwrap();
+    assert!(response.ok);
+    assert_eq!(response.output, "hello from the web");
+    assert!(response.summary.contains("200"));
+
+    let removed = remove_item(&host, catalog::WEB_FETCH);
+    assert!(removed.ok);
+    assert!(
+        host.service_calls()
+            .iter()
+            .any(|(method, _)| method == "unregister_plugin")
+    );
+}
+
+#[test]
+fn invoke_tool_formats_and_validates_json() {
+    let host = FakeHost::default();
+    let request = InvokeToolReq {
+        session_id: "s1".to_owned(),
+        tool_name: "json_format".to_owned(),
+        arguments: json!({ "input": "{\"b\":2,\"a\":1}" }),
+    };
+    let response: InvokeToolRes =
+        decode(call(&host, "invoke_tool", encode(&request).unwrap()).unwrap()).unwrap();
+    assert!(response.ok);
+    assert!(response.output.contains("\"a\": 1"));
+    assert!(response.output.contains("\"b\": 2"));
+
+    let request = InvokeToolReq {
+        session_id: "s1".to_owned(),
+        tool_name: "json_format".to_owned(),
+        arguments: json!({ "input": "{broken" }),
+    };
+    let response: InvokeToolRes =
+        decode(call(&host, "invoke_tool", encode(&request).unwrap()).unwrap()).unwrap();
+    assert!(!response.ok);
+    assert_eq!(response.summary, "invalid json");
+}
+
+#[test]
+fn install_catalog_runtime_registers_docker_target() {
+    let host = FakeHost::default();
+    let installed = install_item(&host, catalog::DOCKER);
+    assert!(installed.ok);
+    let calls = host.service_calls();
+    let (_, register) = calls
+        .iter()
+        .find(|(method, _)| method == "register")
+        .expect("register_runtime");
+    assert_eq!(register["target"]["id"], json!("docker"));
+    assert_eq!(register["target"]["plugin_id"], json!(ID));
+    assert_eq!(register["target"]["label"], json!("Docker"));
+    assert_eq!(register["target"]["icon"], json!("container"));
+    assert_eq!(register["target"]["priority"], json!(40));
+    assert_eq!(
+        register["target"]["service"],
+        json!(catalog::DOCKER_SERVICE)
+    );
+
+    let removed = remove_item(&host, catalog::DOCKER);
+    assert!(removed.ok);
+    let calls = host.service_calls();
+    let (_, unregister) = calls
+        .iter()
+        .find(|(method, _)| method == "unregister")
+        .expect("unregister_runtime");
+    assert_eq!(unregister["id"], json!("docker"));
+}
+
+#[test]
+fn ui_action_routes_catalog_install_and_remove() {
+    let host = FakeHost::default();
+    let request = UiActionReq {
+        surface_id: "marketplace.panel".to_owned(),
+        plugin_id: ID.to_owned(),
+        service: services::MARKETPLACE.to_owned(),
+        action_id: "install_catalog".to_owned(),
+        payload: json!({ "id": catalog::EMERALD_LAB }),
+    };
+    let response: UiActionRes =
+        decode(call(&host, "ui_action", encode(&request).unwrap()).unwrap()).unwrap();
+    assert!(response.ok);
+    let themes = host.themes();
+    assert_eq!(
+        themes.last().expect("theme").patch.accent.as_deref(),
+        Some("#10B981")
+    );
+
+    let request = UiActionReq {
+        surface_id: "marketplace.panel".to_owned(),
+        plugin_id: ID.to_owned(),
+        service: services::MARKETPLACE.to_owned(),
+        action_id: "remove_catalog".to_owned(),
+        payload: json!({ "id": catalog::EMERALD_LAB }),
+    };
+    let response: UiActionRes =
+        decode(call(&host, "ui_action", encode(&request).unwrap()).unwrap()).unwrap();
+    assert!(response.ok);
+    assert!(host.themes().last().expect("theme").patch.accent.is_none());
+}
+
+#[test]
+fn restore_reapplies_installed_catalog_effects() {
+    let host = FakeHost::default();
+    let item = catalog::find(catalog::DOCKER).expect("docker item");
+    block_on(store::catalog_put(&host, &CatalogRecord::from_item(item))).unwrap();
+    block_on(effects::restore(&host)).unwrap();
+    assert!(
+        host.service_calls()
+            .iter()
+            .any(|(method, _)| method == "register")
+    );
+}
+
+#[allow(clippy::unwrap_used)]
+fn install_item(host: &FakeHost, id: &str) -> UiActionRes {
+    let request = CatalogInstallReq { id: id.to_owned() };
+    decode(call(host, "install_catalog", encode(&request).unwrap()).unwrap()).unwrap()
+}
+
+#[allow(clippy::unwrap_used)]
+fn remove_item(host: &FakeHost, id: &str) -> UiActionRes {
+    let request = CatalogInstallReq { id: id.to_owned() };
+    decode(call(host, "remove_catalog", encode(&request).unwrap()).unwrap()).unwrap()
+}
+
+#[allow(clippy::unwrap_used)]
+fn catalog_response(host: &FakeHost) -> CatalogRes {
+    let request = CatalogReq::default();
+    decode(call(host, "catalog", encode(&request).unwrap()).unwrap()).unwrap()
 }
 
 #[allow(clippy::unwrap_used)]

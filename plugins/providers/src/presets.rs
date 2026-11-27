@@ -1,0 +1,83 @@
+use nacho_contracts::providers::{KeySource, ProviderPreset};
+
+use crate::store::ProviderConfig;
+
+pub(crate) fn respond(
+    registered: &ProviderPreset,
+    config: Option<&ProviderConfig>,
+) -> ProviderPreset {
+    let mut preset = registered.clone();
+    preset.models = models(registered, config);
+    preset.key_source = key_source(registered, config);
+    preset.base_url_override = config.and_then(|config| non_empty(config.base_url.as_deref()));
+    preset.masked_key = masked(registered, config);
+    preset
+}
+
+pub(crate) fn models(
+    registered: &ProviderPreset,
+    config: Option<&ProviderConfig>,
+) -> Vec<String> {
+    let mut models = registered.models.clone();
+    if let Some(custom) = config.and_then(|config| non_empty(config.custom_model.as_deref())) {
+        push_unique(&mut models, custom);
+    }
+    models
+}
+
+fn push_unique(models: &mut Vec<String>, candidate: String) {
+    if !candidate.is_empty() && !models.iter().any(|known| known == &candidate) {
+        models.push(candidate);
+    }
+}
+
+pub(crate) fn first_model(registered: &ProviderPreset) -> String {
+    registered.models.first().cloned().unwrap_or_default()
+}
+
+pub(crate) fn key_source(
+    registered: &ProviderPreset,
+    config: Option<&ProviderConfig>,
+) -> KeySource {
+    if stored_key(config).is_some() {
+        return KeySource::Stored;
+    }
+    if registered.requires_key {
+        return KeySource::Missing;
+    }
+    KeySource::NotRequired
+}
+
+fn masked(
+    registered: &ProviderPreset,
+    config: Option<&ProviderConfig>,
+) -> Option<String> {
+    match key_source(registered, config) {
+        KeySource::Stored => stored_key(config).map(mask),
+        _ => None,
+    }
+}
+
+pub(crate) fn stored_key(config: Option<&ProviderConfig>) -> Option<&str> {
+    config
+        .and_then(|config| config.api_key.as_deref())
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+}
+
+pub(crate) fn mask(key: &str) -> String {
+    let chars: Vec<char> = key.trim().chars().collect();
+    if chars.len() <= 7 {
+        return "••••".to_owned();
+    }
+    let prefix: String = chars[..3].iter().collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}••••{suffix}")
+}
+
+pub(crate) fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}

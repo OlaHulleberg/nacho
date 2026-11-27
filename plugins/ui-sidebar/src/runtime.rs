@@ -4,6 +4,7 @@ use nacho_contracts::runtime::{
     CloudOnboardingState, ListRuntimesRes, ListThreadRuntimesRes, RuntimeReadiness, RuntimeTarget,
 };
 use nacho_contracts::services;
+use nacho_contracts::ui::UiTone;
 use serde_json::Value;
 
 use crate::host::{Host, call_json};
@@ -24,7 +25,7 @@ pub(crate) fn default_target() -> RuntimeTarget {
         service: "service.runtime.local".to_owned(),
         label: DEFAULT_LABEL.to_owned(),
         icon: DEFAULT_ICON.to_owned(),
-        description: String::new(),
+        description: "Run directly on this machine".to_owned(),
         priority: 0,
         readiness: RuntimeReadiness::Ready,
         status_detail: None,
@@ -117,5 +118,18 @@ pub(crate) fn footer_label(onboarding: &CloudOnboardingState, target: &RuntimeTa
             target.label.clone()
         }
         _ => "Cloudflare · Setup".to_owned(),
+    }
+}
+
+pub(crate) fn status_tone(onboarding: &CloudOnboardingState, target: &RuntimeTarget) -> UiTone {
+    if target.readiness == RuntimeReadiness::Ready
+        && matches!(
+            onboarding,
+            CloudOnboardingState::Connected { .. } | CloudOnboardingState::Skipped
+        )
+    {
+        UiTone::Success
+    } else {
+        UiTone::Warning
     }
 }

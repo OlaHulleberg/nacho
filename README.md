@@ -23,9 +23,9 @@
 Most AI coding apps lock you into one loop, one UI, and one runtime. **Nacho is built to be reshaped like clay:**
 
 - **Malleable while running** — Every capability is a hot-swappable plugin (even the agent loop and marketplace). Upgrade or swap a plugin mid-session with automatic rollback and zero lost state.
-- **100% plugin-driven interface** — `nacho-gpui` is a thin GPU primitive renderer with zero hardcoded app chrome. The entire bundled Studio UI (theme, shell, sidebar, conversation, workbench) lives in hot-swappable plugins — replace a panel or the whole UI live.
-- **Per-thread pluggable runtimes** — Choose where each thread runs right from the prompt box: **Cloudflare** (default, one-click sign-in with zero URL setup) or **This machine** (direct in-process, zero VM overhead) — or drop in community runtime plugins for Docker or Firecracker.
-- **Bring your own interface** — Launch the native **GPUI** desktop app in one command (boots in-process with no local TCP port), plug into editors via **ACP** (stdio), or run headless over HTTP/WebSocket.
+- **100% plugin-driven interface** — `nacho-gpui` is a pure GPU primitive renderer with zero hardcoded chrome or animations. The entire bundled Studio UI (themes, App Store Marketplace, Plugins studio, Models & Cloud settings, Git diffs, floating dropdowns, and declarative animations) lives in hot-swappable plugins.
+- **One plugin per provider & runtime** — Add or swap LLM providers (`Anthropic`, `DeepSeek`, `OpenAI`, `OpenRouter`, `Google Gemini`, `Ollama`) and per-thread execution runtimes (`Cloudflare`, `This machine`, `Docker`, ...) as standalone plugins — pick both from floating dropdowns right in the composer.
+- **Real coding harness out of the box** — Real local project folders, real `read_file`/`write_file`/`edit_file`/`list_files`/`search_files`/`run_command`/`code_exec` tools, real Git branch & unified diffs, cancellable multi-tool durable loop, and zero-port in-process desktop boot.
 
 ---
 

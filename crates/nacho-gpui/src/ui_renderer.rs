@@ -43,6 +43,7 @@ pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         | UiNode::Spacer
         | UiNode::Column { .. }
         | UiNode::Row { .. }
+        | UiNode::Grid { .. }
         | UiNode::Card { .. }
         | UiNode::Divider => render_layout_node(rctx, node, path),
         UiNode::Text { .. }
@@ -55,8 +56,10 @@ pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         | UiNode::Code { .. }
         | UiNode::DiffView { .. }
         | UiNode::KeyValue { .. }
-        | UiNode::Progress { .. } => render_content_node(rctx, node),
-        UiNode::Button { .. }
+        | UiNode::Progress { .. }
+        | UiNode::Spinner { .. } => render_content_node(rctx, node),
+        UiNode::Dropdown { .. }
+        | UiNode::Button { .. }
         | UiNode::ActionButton { .. }
         | UiNode::ListItem { .. }
         | UiNode::ToggleSwitch { .. }

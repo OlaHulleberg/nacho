@@ -1,0 +1,347 @@
+use std::collections::BTreeMap;
+
+use nacho_contracts::http::HttpRequest;
+use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, TokenUsage, ToolCall, ToolDef};
+use serde_json::{Map, Value, json};
+
+use crate::fault::Fault;
+use crate::transport::Transport;
+
+pub const PROVIDER: &str = "anthropic";
+pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
+pub const API_VERSION: &str = "2023-06-01";
+const PATH: &str = "/messages";
+const DEFAULT_MAX_TOKENS: u32 = 4096;
+
+pub async fn complete<T: Transport + Sync>(
+    transport: &T,
+    request: &CompleteReq,
+) -> Result<CompleteRes, Fault> {
+    let response = transport.request(&build_request(request)).await?;
+    if !(200..300).contains(&response.status) {
+        return Err(Fault::new(
+            "http_status",
+            format!("provider returned {}: {}", response.status, response.body),
+        ));
+    }
+    parse_response(&response.body)
+}
+
+pub fn build_request(request: &CompleteReq) -> HttpRequest {
+    HttpRequest {
+        method: "POST".to_owned(),
+        url: format!("{}{PATH}", base_url(&request.config.base_url)),
+        headers: headers(request),
+        body: Some(body(request).to_string()),
+    }
+}
+
+fn base_url(configured: &Option<String>) -> String {
+    configured
+        .as_deref()
+        .unwrap_or(DEFAULT_BASE_URL)
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+fn headers(request: &CompleteReq) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+    headers.insert("anthropic-version".to_owned(), API_VERSION.to_owned());
+    if let Some(api_key) = &request.config.api_key {
+        headers.insert("x-api-key".to_owned(), api_key.clone());
+    }
+    headers
+}
+
+fn body(request: &CompleteReq) -> Value {
+    let mut body = Map::new();
+    body.insert("model".to_owned(), Value::from(request.config.model.clone()));
+    body.insert(
+        "max_tokens".to_owned(),
+        Value::from(request.config.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)),
+    );
+    if let Some(system) = system_text(request) {
+        body.insert("system".to_owned(), Value::from(system));
+    }
+    body.insert(
+        "messages".to_owned(),
+        Value::Array(messages(&request.messages)),
+    );
+    if !request.tools.is_empty() {
+        body.insert(
+            "tools".to_owned(),
+            Value::Array(request.tools.iter().map(tool).collect()),
+        );
+    }
+    Value::Object(body)
+}
+
+fn system_text(request: &CompleteReq) -> Option<String> {
+    let parts: Vec<String> = request
+        .messages
+        .iter()
+        .filter(|message| message.role == "system")
+        .map(|message| message.content.trim().to_owned())
+        .filter(|content| !content.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+fn messages(messages: &[ChatMessage]) -> Vec<Value> {
+    let mut output = Vec::new();
+    for message in messages {
+        match message.role.as_str() {
+            "system" => continue,
+            "assistant" => merge(&mut output, "assistant", assistant_blocks(message)),
+            "tool" => merge(&mut output, "user", tool_blocks(message)),
+            _ => merge(&mut output, "user", user_blocks(message)),
+        }
+    }
+    output
+}
+
+fn user_blocks(message: &ChatMessage) -> Vec<Value> {
+    vec![json!({ "type": "text", "text": message.content })]
+}
+
+fn assistant_blocks(message: &ChatMessage) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    if !message.content.is_empty() {
+        blocks.push(json!({ "type": "text", "text": message.content }));
+    }
+    for call in &message.tool_calls {
+        blocks.push(tool_use(call));
+    }
+    if blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": "" }));
+    }
+    blocks
+}
+
+fn tool_blocks(message: &ChatMessage) -> Vec<Value> {
+    vec![json!({
+        "type": "tool_result",
+        "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
+        "content": message.content
+    })]
+}
+
+fn tool_use(call: &ToolCall) -> Value {
+    json!({
+        "type": "tool_use",
+        "id": call.id,
+        "name": call.name,
+        "input": arguments(&call.arguments)
+    })
+}
+
+fn arguments(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
+}
+
+fn merge(output: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
+    if let Some(last) = output.last_mut() {
+        let same_role = last.get("role").and_then(Value::as_str) == Some(role);
+        if same_role
+            && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut)
+        {
+            content.extend(blocks);
+            return;
+        }
+    }
+    output.push(json!({ "role": role, "content": blocks }));
+}
+
+fn tool(tool: &ToolDef) -> Value {
+    json!({
+        "name": tool.name,
+        "description": tool.description,
+        "input_schema": tool.parameters
+    })
+}
+
+pub fn parse_response(raw: &str) -> Result<CompleteRes, Fault> {
+    let value: Value = serde_json::from_str(raw)?;
+    let blocks = value
+        .get("content")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Fault::new("provider_response", "response contains no content"))?;
+    Ok(CompleteRes {
+        content: text(blocks),
+        tool_calls: tool_calls(blocks),
+        finish_reason: value
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("stop")
+            .to_owned(),
+        usage: usage(&value),
+    })
+}
+
+fn text(blocks: &[Value]) -> String {
+    blocks
+        .iter()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn tool_calls(blocks: &[Value]) -> Vec<ToolCall> {
+    blocks
+        .iter()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .filter_map(parse_call)
+        .collect()
+}
+
+fn parse_call(block: &Value) -> Option<ToolCall> {
+    Some(ToolCall {
+        id: block.get("id").and_then(Value::as_str)?.to_owned(),
+        name: block.get("name").and_then(Value::as_str)?.to_owned(),
+        arguments: block
+            .get("input")
+            .map(Value::to_string)
+            .unwrap_or_else(|| "{}".to_owned()),
+    })
+}
+
+fn usage(value: &Value) -> Option<TokenUsage> {
+    let usage = value.get("usage")?;
+    Some(TokenUsage {
+        prompt_tokens: tokens(usage.get("input_tokens")),
+        completion_tokens: tokens(usage.get("output_tokens")),
+    })
+}
+
+fn tokens(value: Option<&Value>) -> u32 {
+    value
+        .and_then(Value::as_u64)
+        .and_then(|count| u32::try_from(count).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use nacho_contracts::llm::{ChatMessage, CompleteReq, ModelConfig, ToolCall, ToolDef};
+    use serde_json::{Value, json};
+
+    use super::{build_request, parse_response};
+
+    fn request(max_tokens: Option<u32>) -> CompleteReq {
+        CompleteReq {
+            config: ModelConfig {
+                provider: "anthropic".to_owned(),
+                model: "claude-sonnet-4-5".to_owned(),
+                base_url: None,
+                api_key: Some("sk-ant-test".to_owned()),
+                max_tokens,
+            },
+            messages: vec![
+                ChatMessage {
+                    role: "system".to_owned(),
+                    content: "be terse".to_owned(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "user".to_owned(),
+                    content: "hello".to_owned(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+            ],
+            tools: vec![ToolDef {
+                name: "code_exec".to_owned(),
+                description: "run code".to_owned(),
+                parameters: json!({ "type": "object" }),
+            }],
+        }
+    }
+
+    fn body(raw: &str) -> Value {
+        serde_json::from_str(raw).unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn builds_messages_request_with_system_and_tools() {
+        let request = request(None);
+        let built = build_request(&request);
+        assert_eq!(built.method, "POST");
+        assert_eq!(built.url, "https://api.anthropic.com/v1/messages");
+        assert_eq!(
+            built.headers.get("anthropic-version").map(String::as_str),
+            Some("2023-06-01")
+        );
+        assert_eq!(
+            built.headers.get("x-api-key").map(String::as_str),
+            Some("sk-ant-test")
+        );
+        let body = body(built.body.as_deref().unwrap_or_default());
+        assert_eq!(body["model"], json!("claude-sonnet-4-5"));
+        assert_eq!(body["max_tokens"], json!(4096));
+        assert_eq!(body["system"], json!("be terse"));
+        assert_eq!(body["messages"][0]["role"], json!("user"));
+        assert_eq!(body["messages"][0]["content"][0]["type"], json!("text"));
+        assert_eq!(body["tools"][0]["name"], json!("code_exec"));
+        assert_eq!(body["tools"][0]["input_schema"]["type"], json!("object"));
+    }
+
+    #[test]
+    fn maps_assistant_tool_use_and_tool_results() {
+        let mut request = request(Some(256));
+        request.messages.push(ChatMessage {
+            role: "assistant".to_owned(),
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "call_1".to_owned(),
+                name: "code_exec".to_owned(),
+                arguments: "{\"code\":\"ls\"}".to_owned(),
+            }],
+            tool_call_id: None,
+        });
+        request.messages.push(ChatMessage {
+            role: "tool".to_owned(),
+            content: "a.txt".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_1".to_owned()),
+        });
+        let built = build_request(&request);
+        let body = body(built.body.as_deref().unwrap_or_default());
+        assert_eq!(body["max_tokens"], json!(256));
+        assert_eq!(body["messages"][1]["role"], json!("assistant"));
+        assert_eq!(body["messages"][1]["content"][0]["type"], json!("tool_use"));
+        assert_eq!(body["messages"][1]["content"][0]["input"]["code"], json!("ls"));
+        assert_eq!(body["messages"][2]["role"], json!("user"));
+        assert_eq!(
+            body["messages"][2]["content"][0]["type"],
+            json!("tool_result")
+        );
+        assert_eq!(
+            body["messages"][2]["content"][0]["tool_use_id"],
+            json!("call_1")
+        );
+    }
+
+    #[test]
+    fn parses_text_tool_calls_and_usage() {
+        let raw = r#"{"content":[{"type":"text","text":"Hi"},{"type":"text","text":" there"},{"type":"tool_use","id":"toolu_1","name":"code_exec","input":{"code":"ls"}}],"stop_reason":"tool_use","usage":{"input_tokens":12,"output_tokens":7}}"#;
+        let reply = parse_response(raw).expect("parse reply");
+        assert_eq!(reply.content, "Hi there");
+        assert_eq!(reply.finish_reason, "tool_use");
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(reply.tool_calls[0].id, "toolu_1");
+        assert_eq!(reply.tool_calls[0].name, "code_exec");
+        assert_eq!(reply.tool_calls[0].arguments, "{\"code\":\"ls\"}");
+        let usage = reply.usage.expect("usage");
+        assert_eq!(usage.prompt_tokens, 12);
+        assert_eq!(usage.completion_tokens, 7);
+    }
+
+    #[test]
+    fn rejects_response_without_content() {
+        let error = parse_response(r#"{"stop_reason":"end_turn"}"#).expect_err("must fail");
+        assert_eq!(error.code, "provider_response");
+    }
+}

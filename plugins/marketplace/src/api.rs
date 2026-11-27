@@ -6,15 +6,21 @@ use nacho_contracts::marketplace::{
 };
 use nacho_contracts::protocol::{PluginLoadReq, PluginReloadReq, PluginUnloadReq};
 use nacho_contracts::services;
+use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
+use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
 
+use crate::catalog::{self, CatalogInstallReq, CatalogRecord, CatalogReq, CatalogRes};
 use crate::checksum::encode_base64;
+use crate::effects;
 use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::manifest::{ID, VERSION};
 use crate::registry;
 use crate::store;
 use crate::surface;
+
+const FETCH_LIMIT: usize = 4000;
 
 pub(crate) async fn dispatch<H: Host>(
     host: &H,
@@ -28,6 +34,10 @@ pub(crate) async fn dispatch<H: Host>(
     match method {
         "version" => Ok(json!({ "version": VERSION })),
         "search" => search(host, decode(input)?).await,
+        "catalog" => catalog_items(host, decode(input)?).await,
+        "install_catalog" => install_catalog(host, decode(input)?).await,
+        "remove_catalog" => remove_catalog(host, decode(input)?).await,
+        "invoke_tool" => invoke_tool(host, decode(input)?).await,
         "list_installed" => list_installed(host).await,
         "install" => install(host, decode(input)?).await,
         "remove" => remove(host, decode(input)?).await,
@@ -56,6 +66,138 @@ fn matches_query(package: &PluginPackage, query: &str) -> bool {
     query.is_empty()
         || package.id.to_lowercase().contains(query)
         || package.description.to_lowercase().contains(query)
+}
+
+async fn catalog_items<H: Host>(host: &H, request: CatalogReq) -> Result<Value, HostError> {
+    let installed = store::catalog_list(host).await?;
+    let installed_ids = installed.iter().map(|record| record.id.clone()).collect();
+    let items = catalog::filter(&request.query, request.category.as_deref());
+    encode(&CatalogRes {
+        items,
+        installed_ids,
+        categories: catalog::categories(),
+    })
+}
+
+async fn install_catalog<H: Host>(
+    host: &H,
+    request: CatalogInstallReq,
+) -> Result<Value, HostError> {
+    encode(&apply_catalog(host, &request.id).await?)
+}
+
+async fn apply_catalog<H: Host>(host: &H, id: &str) -> Result<UiActionRes, HostError> {
+    let Some(item) = catalog::find(id) else {
+        return Ok(failed(format!("unknown catalog item {id}")));
+    };
+    if store::catalog_get(host, id).await?.is_some() {
+        return Ok(done(
+            format!("{} is already installed", item.name),
+            json!({ "id": id }),
+        ));
+    }
+    effects::apply(host, item).await?;
+    store::catalog_put(host, &CatalogRecord::from_item(item)).await?;
+    surface::refresh(host).await?;
+    emit_catalog(host, id).await?;
+    Ok(done(
+        format!("installed {}", item.name),
+        json!({ "id": id, "kind": item.kind }),
+    ))
+}
+
+async fn remove_catalog<H: Host>(host: &H, request: CatalogInstallReq) -> Result<Value, HostError> {
+    encode(&revert_catalog(host, &request.id).await?)
+}
+
+async fn revert_catalog<H: Host>(host: &H, id: &str) -> Result<UiActionRes, HostError> {
+    let Some(item) = catalog::find(id) else {
+        return Ok(failed(format!("unknown catalog item {id}")));
+    };
+    if store::catalog_get(host, id).await?.is_some() {
+        effects::reverse(host, item).await?;
+        store::catalog_delete(host, id).await?;
+    }
+    surface::refresh(host).await?;
+    emit_catalog(host, id).await?;
+    Ok(done(format!("removed {}", item.name), json!({ "id": id })))
+}
+
+async fn invoke_tool<H: Host>(host: &H, request: InvokeToolReq) -> Result<Value, HostError> {
+    let response = match request.tool_name.as_str() {
+        "web_fetch" => web_fetch(host, &request.arguments).await?,
+        "json_format" => json_format(&request.arguments)?,
+        other => {
+            return Err(HostError::new(
+                "unknown_tool",
+                format!("unsupported tool {other}"),
+            ));
+        }
+    };
+    encode(&response)
+}
+
+async fn web_fetch<H: Host>(host: &H, arguments: &Value) -> Result<InvokeToolRes, HostError> {
+    let url = argument_str(arguments, "url")?;
+    let response = registry::request(host, "GET", &url, BTreeMap::new(), None).await?;
+    let output = truncate(&response.body, FETCH_LIMIT);
+    Ok(tool_response(
+        response.status < 400,
+        format!("GET {url} -> {}", response.status),
+        output,
+    ))
+}
+
+fn json_format(arguments: &Value) -> Result<InvokeToolRes, HostError> {
+    let raw = match arguments.get("input") {
+        Some(Value::String(text)) => text.clone(),
+        Some(value) => value.to_string(),
+        None => {
+            return Err(HostError::new(
+                "missing_argument",
+                "missing string argument input",
+            ));
+        }
+    };
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(value) => {
+            let output = serde_json::to_string_pretty(&value)
+                .map_err(|error| HostError::new("serialize", error.to_string()))?;
+            Ok(tool_response(true, "valid json".to_owned(), output))
+        }
+        Err(error) => Ok(tool_response(
+            false,
+            "invalid json".to_owned(),
+            error.to_string(),
+        )),
+    }
+}
+
+fn tool_response(ok: bool, summary: String, output: String) -> InvokeToolRes {
+    InvokeToolRes {
+        ok,
+        summary,
+        output,
+        file_path: None,
+        additions: 0,
+        deletions: 0,
+    }
+}
+
+fn argument_str(arguments: &Value, key: &str) -> Result<String, HostError> {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| HostError::new("missing_argument", format!("missing string argument {key}")))
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    let mut output: String = text.chars().take(limit).collect();
+    if text.chars().nth(limit).is_some() {
+        output.push_str("\n[truncated]");
+    }
+    output
 }
 
 async fn list_installed<H: Host>(host: &H) -> Result<Value, HostError> {
@@ -172,20 +314,70 @@ async fn self_update<H: Host>(host: &H, request: SelfUpdateReq) -> Result<Value,
 }
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
-    if request.action_id == "refresh" {
-        surface::refresh(host).await?;
-        let installed = store::list(host).await?;
-        return encode(&UiActionRes {
-            ok: true,
-            message: Some("refreshed".to_owned()),
-            data: json!({ "installed": installed }),
-        });
+    match request.action_id.as_str() {
+        "refresh" => refresh_action(host).await,
+        "install_catalog" => install_catalog(host, catalog_request(&request.payload)?).await,
+        "remove_catalog" => remove_catalog(host, catalog_request(&request.payload)?).await,
+        "prompt" => encode(&prompt_action(&request.payload)),
+        other => encode(&failed(format!("unsupported action {other}"))),
     }
+}
+
+async fn refresh_action<H: Host>(host: &H) -> Result<Value, HostError> {
+    surface::refresh(host).await?;
+    let installed = store::list(host).await?;
+    let catalog_installed = store::catalog_list(host).await?;
     encode(&UiActionRes {
-        ok: false,
-        message: Some(format!("unsupported action {}", request.action_id)),
-        data: Value::Null,
+        ok: true,
+        message: Some("refreshed".to_owned()),
+        data: json!({ "installed": installed, "catalog": catalog_installed }),
     })
+}
+
+fn prompt_action(payload: &Value) -> UiActionRes {
+    let prompt = payload
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    UiActionRes {
+        ok: true,
+        message: Some("prompt ready".to_owned()),
+        data: json!({ "prompt": prompt }),
+    }
+}
+
+fn catalog_request(payload: &Value) -> Result<CatalogInstallReq, HostError> {
+    let id = payload
+        .get("id")
+        .and_then(Value::as_str)
+        .or_else(|| payload.as_str())
+        .ok_or_else(|| HostError::new("missing_id", "catalog action requires an id"))?;
+    Ok(CatalogInstallReq { id: id.to_owned() })
+}
+
+async fn emit_catalog<H: Host>(host: &H, id: &str) -> Result<(), HostError> {
+    host.emit(
+        topics::UI_UPDATED,
+        json!({ "kind": "catalog", "plugin_id": ID, "item_id": id }),
+    )
+    .await
+}
+
+fn done(message: String, data: Value) -> UiActionRes {
+    UiActionRes {
+        ok: true,
+        message: Some(message),
+        data,
+    }
+}
+
+fn failed(message: String) -> UiActionRes {
+    UiActionRes {
+        ok: false,
+        message: Some(message),
+        data: Value::Null,
+    }
 }
 
 fn unknown(service: &str, method: &str) -> HostError {

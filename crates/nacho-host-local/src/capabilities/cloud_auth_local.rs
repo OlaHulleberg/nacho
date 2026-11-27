@@ -211,10 +211,22 @@ fn locate_cf_crate() -> Option<PathBuf> {
 }
 
 fn non_empty_error(raw: &str, fallback: &str) -> String {
+    if let Some(line) = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| line.contains("[ERROR]") || line.contains("Error:"))
+    {
+        return line
+            .trim_start_matches('✘')
+            .trim()
+            .trim_start_matches("[ERROR]")
+            .trim()
+            .to_owned();
+    }
     raw.lines()
         .rev()
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .find(|line| !line.is_empty() && !line.contains("Logs were written to"))
         .map_or_else(|| fallback.to_owned(), str::to_owned)
 }
 

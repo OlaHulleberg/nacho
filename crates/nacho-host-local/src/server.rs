@@ -19,8 +19,8 @@ use tokio::sync::mpsc;
 
 use crate::WasmtimeLoader;
 use crate::capabilities::{
-    KernelControlPlugin, LocalCloudAuthPlugin, LocalHttpPlugin, LocalWasmExecPlugin,
-    SqliteStoragePlugin,
+    KernelControlPlugin, LocalCloudAuthPlugin, LocalEnvPlugin, LocalHttpPlugin,
+    LocalWasmExecPlugin, LocalWorkspacePlugin, SqliteStoragePlugin,
 };
 
 const PARSE_ERROR: i32 = -32700;
@@ -63,18 +63,33 @@ async fn mount_host_capabilities(kernel: &Kernel, db_path: Option<&Path>) -> Res
         .register_plugin(Arc::new(LocalCloudAuthPlugin::new()), Payload::empty())
         .await?;
     kernel
+        .register_plugin(Arc::new(LocalEnvPlugin::new()), Payload::empty())
+        .await?;
+    kernel
+        .register_plugin(Arc::new(LocalWorkspacePlugin::new()), Payload::empty())
+        .await?;
+    kernel
         .register_plugin(Arc::new(KernelControlPlugin::new(kernel.clone())), Payload::empty())
         .await?;
     Ok(())
 }
 
 async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
-    let plugins: Vec<Arc<dyn nacho_kernel::PluginInstance>> = vec![
+    let core_plugins: Vec<Arc<dyn nacho_kernel::PluginInstance>> = vec![
         Arc::new(session_log::SessionLogNativePlugin::new()),
         Arc::new(llm::LlmNativePlugin::new()),
         Arc::new(nacho_codemode::CodeModeNativePlugin::new()),
+        Arc::new(nacho_projects::ProjectsNativePlugin::new()),
+        Arc::new(nacho_tools_core::ToolsCoreNativePlugin::new()),
         Arc::new(nacho_durable_loop::DurableLoopNativePlugin::new()),
         Arc::new(nacho_ui_registry::UiRegistryNativePlugin::new()),
+        Arc::new(nacho_providers::ProvidersNativePlugin::new()),
+        Arc::new(nacho_provider_anthropic::ProviderAnthropicNativePlugin::new()),
+        Arc::new(nacho_provider_deepseek::ProviderDeepseekNativePlugin::new()),
+        Arc::new(nacho_provider_openai::ProviderOpenaiNativePlugin::new()),
+        Arc::new(nacho_provider_openrouter::ProviderOpenrouterNativePlugin::new()),
+        Arc::new(nacho_provider_gemini::ProviderGeminiNativePlugin::new()),
+        Arc::new(nacho_provider_ollama::ProviderOllamaNativePlugin::new()),
         Arc::new(nacho_runtime_registry::RuntimeRegistryNativePlugin::new()),
         Arc::new(nacho_runtime_local::RuntimeLocalNativePlugin::new()),
         Arc::new(nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::new()),
@@ -85,7 +100,7 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_ui_conversation::ConversationNativePlugin::new()),
         Arc::new(nacho_ui_workbench::WorkbenchNativePlugin::new()),
     ];
-    for plugin in plugins {
+    for plugin in core_plugins {
         kernel.register_plugin(plugin, Payload::empty()).await?;
     }
     Ok(())

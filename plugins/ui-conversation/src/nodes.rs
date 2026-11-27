@@ -2,7 +2,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant, DropdownItem,
+    Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 
 use crate::manifest::ID;
@@ -47,16 +48,6 @@ pub(crate) fn bold(value: impl Into<String>, size: TextSize, tone: UiTone) -> Ui
     }
 }
 
-pub(crate) fn mono(value: impl Into<String>, size: TextSize, tone: UiTone) -> UiNode {
-    UiNode::RichText {
-        value: value.into(),
-        size,
-        tone,
-        bold: false,
-        mono: true,
-    }
-}
-
 pub(crate) fn icon(name: &str, size: u16, tone: UiTone) -> UiNode {
     UiNode::Icon {
         name: name.to_owned(),
@@ -91,6 +82,46 @@ pub(crate) fn centered(max_width: u16, gap: u16, children: Vec<UiNode>) -> UiNod
         },
         children,
     )
+}
+
+pub(crate) fn justify_row(gap: u16, justify: Justify, children: Vec<UiNode>) -> UiNode {
+    boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            gap: Some(gap),
+            align: Some(Align::Center),
+            justify: Some(justify),
+            ..NodeStyle::default()
+        },
+        children,
+    )
+}
+
+pub(crate) fn fade_in() -> AnimationSpec {
+    AnimationSpec {
+        kind: AnimationKind::FadeIn,
+        duration_ms: 150,
+        easing: AnimationEasing::EaseOut,
+        repeat: false,
+    }
+}
+
+pub(crate) fn slide_up() -> AnimationSpec {
+    AnimationSpec {
+        kind: AnimationKind::SlideUp,
+        duration_ms: 160,
+        easing: AnimationEasing::EaseOut,
+        repeat: false,
+    }
+}
+
+pub(crate) fn menu_slide_down() -> AnimationSpec {
+    AnimationSpec {
+        kind: AnimationKind::SlideDown,
+        duration_ms: 130,
+        easing: AnimationEasing::EaseOut,
+        repeat: false,
+    }
 }
 
 pub(crate) struct Action {
@@ -173,17 +204,50 @@ impl Action {
     }
 }
 
-pub(crate) fn justify_row(gap: u16, justify: Justify, children: Vec<UiNode>) -> UiNode {
-    boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            gap: Some(gap),
-            align: Some(Align::Center),
-            justify: Some(justify),
-            ..NodeStyle::default()
-        },
-        children,
-    )
+pub(crate) struct Dropdown {
+    id: String,
+    label: String,
+    icon: Option<String>,
+    variant: ButtonVariant,
+    items: Vec<DropdownItem>,
+}
+
+impl Dropdown {
+    pub(crate) fn new(id: &str, label: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            icon: None,
+            variant: ButtonVariant::Ghost,
+            items: Vec::new(),
+        }
+    }
+
+    pub(crate) fn icon(mut self, name: &str) -> Self {
+        self.icon = Some(name.to_owned());
+        self
+    }
+
+    pub(crate) fn variant(mut self, variant: ButtonVariant) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    pub(crate) fn items(mut self, items: Vec<DropdownItem>) -> Self {
+        self.items = items;
+        self
+    }
+
+    pub(crate) fn build(self) -> UiNode {
+        UiNode::Dropdown {
+            id: self.id,
+            label: self.label,
+            icon: self.icon,
+            variant: self.variant,
+            menu_animation: Some(menu_slide_down()),
+            items: self.items,
+        }
+    }
 }
 
 pub(crate) fn hash_id(prefix: &str, seed: &str) -> String {

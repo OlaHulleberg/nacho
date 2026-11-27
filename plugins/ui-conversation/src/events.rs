@@ -20,6 +20,8 @@ struct ToolResult {
     exit_code: i32,
     #[serde(default)]
     backend_used: String,
+    #[serde(default)]
+    files_modified: Vec<String>,
 }
 
 pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, String>) -> Vec<UiNode> {
@@ -136,14 +138,30 @@ fn tool_call(event: &SessionEvent, results: &BTreeMap<String, ToolResult>) -> Ui
     }
     UiNode::Collapsible {
         id: format!("tool-{call_id}"),
-        title: "code_exec".to_owned(),
+        title: tool_name(event),
         subtitle: result.map(|item| item.backend_used.clone()),
         trailing: Some(format!("exit {exit}")),
-        icon: Some("terminal".to_owned()),
+        icon: Some(tool_icon(result).to_owned()),
         tone,
         default_open: false,
         children,
     }
+}
+
+fn tool_icon(result: Option<&ToolResult>) -> &'static str {
+    match result {
+        Some(item) if !item.files_modified.is_empty() => "file-code",
+        _ => "terminal",
+    }
+}
+
+fn tool_name(event: &SessionEvent) -> String {
+    event
+        .payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("code_exec")
+        .to_owned()
 }
 
 fn output(result: &ToolResult) -> Vec<UiNode> {
@@ -160,18 +178,30 @@ fn output(result: &ToolResult) -> Vec<UiNode> {
             language: None,
         });
     }
+    if !result.files_modified.is_empty() {
+        children.push(nodes::text(
+            format!("modified: {}", result.files_modified.join(", ")),
+            TextSize::Xs,
+            UiTone::Muted,
+        ));
+    }
     children
 }
 
 fn error_note(event: &SessionEvent) -> UiNode {
+    let settings = Action::new("error-model-settings", "service.ui.shell", "set_view")
+        .icon("sliders-horizontal")
+        .label("Open Model Settings")
+        .variant(ButtonVariant::Secondary)
+        .payload(json!({ "view": "settings" }))
+        .build();
     UiNode::Card {
         title: Some("error".to_owned()),
         tone: UiTone::Danger,
-        children: vec![nodes::text(
-            content(&event.payload),
-            TextSize::Sm,
-            UiTone::Danger,
-        )],
+        children: vec![
+            nodes::text(content(&event.payload), TextSize::Sm, UiTone::Danger),
+            settings,
+        ],
     }
 }
 

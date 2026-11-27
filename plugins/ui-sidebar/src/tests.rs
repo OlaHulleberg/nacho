@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Mutex;
 
+use nacho_contracts::projects::{ListProjectsRes, ProjectInfo, ProjectSessionReq};
 use nacho_contracts::runtime::{
-    CloudOnboardingState, ListRuntimesRes, RuntimeReadiness, RuntimeTarget,
+    CloudOnboardingState, ListRuntimesRes, RuntimeReadiness, RuntimeTarget, SetThreadRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{CreateSessionReq, SessionMeta};
@@ -20,8 +21,11 @@ use crate::manifest::SERVICE;
 struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
     sessions: Mutex<Vec<SessionMeta>>,
+    projects: Mutex<ListProjectsRes>,
     runtimes: Mutex<Option<ListRuntimesRes>>,
     assignments: Mutex<BTreeMap<String, String>>,
+    bindings: Mutex<Vec<ProjectSessionReq>>,
+    runtime_sets: Mutex<Vec<SetThreadRuntimeReq>>,
     calls: Mutex<Vec<String>>,
     emitted: Mutex<Vec<String>>,
 }
@@ -33,8 +37,11 @@ impl FakeHost {
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::SESSION, "list_sessions") => self.list_sessions(),
             (services::SESSION, "create_session") => self.create_session(input),
+            (services::PROJECTS, "list") => self.list_projects(),
+            (services::PROJECTS, "bind_session") => self.bind_session(input),
             (services::RUNTIMES, "list") => self.runtime_list(),
             (services::RUNTIMES, "list_thread_runtimes") => self.list_thread_runtimes(),
+            (services::RUNTIMES, "set_thread_runtime") => self.set_thread_runtime(input),
             (services::UI, "register_provider") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
@@ -80,6 +87,33 @@ impl FakeHost {
         Ok(json!(meta))
     }
 
+    fn list_projects(&self) -> Result<Value, HostError> {
+        let list = self
+            .projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        Ok(json!(list))
+    }
+
+    fn bind_session(&self, input: Value) -> Result<Value, HostError> {
+        let request: ProjectSessionReq = decode(input)?;
+        self.bindings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(request);
+        Ok(Value::Null)
+    }
+
+    fn set_thread_runtime(&self, input: Value) -> Result<Value, HostError> {
+        let request: SetThreadRuntimeReq = decode(input)?;
+        self.runtime_sets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(request);
+        Ok(Value::Null)
+    }
+
     fn studio(&self) -> Value {
         self.store
             .lock()
@@ -99,6 +133,23 @@ impl FakeHost {
                 parent_session_id: parent.map(str::to_owned),
                 forked_from_seq: None,
             });
+    }
+
+    fn seed_project(&self, branch: &str) {
+        let project = ProjectInfo {
+            id: "nacho".to_owned(),
+            name: "nacho".to_owned(),
+            root_path: "/workspace/nacho".to_owned(),
+            git_branch: Some(branch.to_owned()),
+            changed_count: 0,
+        };
+        *self
+            .projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = ListProjectsRes {
+            projects: vec![project],
+            active_project_id: Some("nacho".to_owned()),
+        };
     }
 
     fn runtime_list(&self) -> Result<Value, HostError> {
@@ -213,29 +264,43 @@ fn action(host: &FakeHost, action_id: &str, payload: Value) -> UiActionRes {
 fn mount_registers_left_rail_provider() {
     let host = FakeHost::default();
     block_on(api::mount(&host)).expect("mount");
-    let calls = host
-        .calls
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
-    assert_eq!(calls, vec!["service.ui.register_provider".to_owned()]);
+    assert_eq!(
+        host.calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone(),
+        vec!["service.ui.register_provider".to_owned()]
+    );
 }
 
 #[test]
-fn render_draws_rail_threads_and_footer() {
+fn render_draws_dsh_rail_navigation_and_search() {
     let host = FakeHost::default();
+    host.seed_project("main");
     host.seed_session("sess-1", "Refactor kernel", None);
     host.seed_session("sess-2", "Forked thread", Some("sess-1"));
     let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
-    assert_eq!(value["root"]["style"]["width"], json!(256));
+    assert_eq!(value["root"]["style"]["width"], json!(264));
     let tree = value.to_string();
     assert!(tree.contains("Refactor kernel"));
     assert!(tree.contains("git-branch"));
-    assert!(tree.contains("HARNESS"));
+    assert!(tree.contains("Marketplace"));
+    assert!(tree.contains("Models & Cloud"));
+    assert!(tree.contains("sliders-horizontal"));
     assert!(tree.contains("Ctrl+K"));
     assert!(tree.contains("sun"));
     assert!(tree.contains("This machine"));
-    assert!(tree.contains("rail-connect-cloud"));
+    assert!(tree.contains("rail-settings"));
+    assert!(tree.contains("slide_right"));
+}
+
+#[test]
+fn project_header_shows_branch() {
+    let host = FakeHost::default();
+    host.seed_project("feature/app-store");
+    let tree = render(&host);
+    assert!(tree.contains("nacho"));
+    assert!(tree.contains("feature/app-store"));
 }
 
 #[test]
@@ -253,7 +318,6 @@ fn threads_show_runtime_icons_and_labels() {
     assert!(tree.contains("\"icon\":\"git-branch\""));
     assert!(tree.contains("\"subtitle\":\"This machine\""));
     assert!(tree.contains("\"subtitle\":\"Cloudflare\""));
-    assert!(!tree.contains("\"subtitle\":\"sess-1\""));
 }
 
 #[test]
@@ -263,33 +327,6 @@ fn footer_shows_cloudflare_setup_state() {
     let tree = render(&host);
     assert!(tree.contains("Cloudflare · Setup"));
     assert!(tree.contains("\"tone\":\"warning\""));
-    assert!(!tree.contains("rail-connect-cloud"));
-}
-
-#[test]
-fn footer_offers_connect_when_cloud_is_skipped() {
-    let host = FakeHost::default();
-    host.seed_runtimes(runtime_list(CloudOnboardingState::Skipped, "local"));
-    let tree = render(&host);
-    assert!(tree.contains("This machine"));
-    assert!(tree.contains("\"tone\":\"success\""));
-    assert!(tree.contains("rail-connect-cloud"));
-    assert!(tree.contains("reset_onboarding"));
-}
-
-#[test]
-fn footer_shows_connected_cloudflare() {
-    let host = FakeHost::default();
-    host.seed_runtimes(runtime_list(
-        CloudOnboardingState::Connected {
-            account: "nacho@example.com".to_owned(),
-        },
-        "cloudflare",
-    ));
-    let tree = render(&host);
-    assert!(tree.contains("Cloudflare"));
-    assert!(tree.contains("\"tone\":\"success\""));
-    assert!(!tree.contains("rail-connect-cloud"));
 }
 
 #[test]
@@ -305,21 +342,38 @@ fn search_filters_threads() {
 }
 
 #[test]
-fn new_session_creates_and_selects() {
+fn new_thread_binds_project_and_runtime_and_switches_to_chat() {
     let host = FakeHost::default();
-    let response = action(&host, "new_session", Value::Null);
+    host.seed_project("main");
+    host.seed_runtimes(runtime_list(CloudOnboardingState::Skipped, "local"));
+    let response = action(&host, "new_thread", Value::Null);
     assert!(response.ok);
     let studio = host.studio();
     assert!(studio["selected_session_id"].as_str().is_some());
+    assert_eq!(studio["active_view"], "chat");
+    let bindings = host
+        .bindings
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].project_id, "nacho");
+    let runtimes = host
+        .runtime_sets
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    assert_eq!(runtimes.len(), 1);
+    assert_eq!(runtimes[0].runtime_id, "local");
     assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned()]);
 }
 
 #[test]
-fn select_session_persists_choice() {
+fn select_session_switches_back_to_chat() {
     let host = FakeHost::default();
-    let response = action(&host, "select_session", json!({ "session_id": "sess-9" }));
-    assert!(response.ok);
+    action(&host, "select_session", json!({ "session_id": "sess-9" }));
     assert_eq!(host.studio()["selected_session_id"], "sess-9");
+    assert_eq!(host.studio()["active_view"], "chat");
 }
 
 #[test]

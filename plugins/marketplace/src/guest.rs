@@ -3,6 +3,7 @@ use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
 use serde_json::Value;
 
 use crate::api;
+use crate::effects;
 use crate::host::{Host, HostError, HostFuture, block_on};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 use crate::surface;
@@ -31,6 +32,14 @@ impl Host for WasmHost {
             response_json(&response)
         })
     }
+
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        let ctx = self.ctx;
+        Box::pin(async move {
+            let _ = ctx.emit_json(topic, &data).map_err(host_error)?;
+            Ok(())
+        })
+    }
 }
 
 impl NachoPlugin for MarketplacePlugin {
@@ -52,6 +61,7 @@ impl NachoPlugin for MarketplacePlugin {
             ));
         }
         let host = WasmHost { ctx };
+        let _ = block_on(effects::restore(&host));
         let _ = block_on(surface::refresh(&host));
         Ok(())
     }

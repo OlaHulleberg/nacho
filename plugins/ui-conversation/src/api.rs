@@ -1,14 +1,19 @@
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
-use nacho_contracts::llm::ModelConfig;
+use nacho_contracts::projects::{AddProjectReq, ProjectInfo, SelectProjectReq};
+use nacho_contracts::protocol::PluginUnloadReq;
+use nacho_contracts::providers::{SaveProviderReq, SelectModelReq, TestProviderReq, TestProviderRes};
 use nacho_contracts::runtime::{SetDefaultRuntimeReq, SetThreadRuntimeReq};
 use nacho_contracts::services;
 use nacho_contracts::session::{CreateSessionReq, ForkSessionReq, ListSessionsRes, SessionMeta};
+use nacho_contracts::tools::CancelTurnReq;
 use nacho_contracts::ui::{RegisterUiProviderReq, UiActionReq, UiActionRes, UiSlot};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::hash_id;
+use crate::projects;
+use crate::providers;
 use crate::render;
 use crate::runtime;
 use crate::state::{self, StudioState};
@@ -47,20 +52,293 @@ pub(crate) async fn dispatch<H: Host>(
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
     let response = match request.action_id.as_str() {
-        "send_prompt" => send_prompt(host, &request.payload).await?,
-        "send_quick_prompt" => quick_prompt(host, &request.payload).await?,
-        "resume" => resume(host).await?,
-        "cycle_runtime" => cycle_runtime(host).await?,
-        "fork_session" => fork_session(host).await?,
-        "open_file" => open_file(host, &request.payload).await?,
-        "attach" => UiActionRes {
-            ok: true,
-            message: Some("attachments unavailable".to_owned()),
-            data: Value::Null,
-        },
+        "set_market_search" | "set_market_category" | "refresh_marketplace" => {
+            market_action(host, &request).await?
+        }
+        "set_provider" | "save_provider" | "test_provider" | "clear_provider_key"
+        | "set_model" => provider_action(host, &request).await?,
+        "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
+        "set_project" | "add_project" => project_action(host, &request).await?,
+        "send_prompt" | "send_quick_prompt" | "stop_turn" | "resume" | "fork_session"
+        | "open_file" => thread_action(host, &request).await?,
+        "unload_plugin" => unload_plugin(host, &request.payload).await?,
         other => failed(format!("unsupported action {other}")),
     };
     encode(&response)
+}
+
+async fn market_action<H: Host>(
+    host: &H,
+    request: &UiActionReq,
+) -> Result<UiActionRes, HostError> {
+    match request.action_id.as_str() {
+        "set_market_search" => set_market_search(host, &request.payload).await,
+        "set_market_category" => set_market_category(host, &request.payload).await,
+        _ => refresh(host).await,
+    }
+}
+
+async fn provider_action<H: Host>(
+    host: &H,
+    request: &UiActionReq,
+) -> Result<UiActionRes, HostError> {
+    match request.action_id.as_str() {
+        "set_provider" => set_provider(host, &request.payload).await,
+        "save_provider" => save_provider(host, &request.payload).await,
+        "test_provider" => test_provider(host, &request.payload).await,
+        "clear_provider_key" => clear_provider_key(host, &request.payload).await,
+        _ => set_model(host, &request.payload).await,
+    }
+}
+
+async fn runtime_action<H: Host>(
+    host: &H,
+    request: &UiActionReq,
+) -> Result<UiActionRes, HostError> {
+    if request.action_id == "set_default_runtime" {
+        set_default_runtime(host, &request.payload).await
+    } else {
+        set_runtime(host, &request.payload).await
+    }
+}
+
+async fn project_action<H: Host>(
+    host: &H,
+    request: &UiActionReq,
+) -> Result<UiActionRes, HostError> {
+    if request.action_id == "add_project" {
+        add_project(host, &request.payload).await
+    } else {
+        set_project(host, &request.payload).await
+    }
+}
+
+async fn thread_action<H: Host>(
+    host: &H,
+    request: &UiActionReq,
+) -> Result<UiActionRes, HostError> {
+    match request.action_id.as_str() {
+        "send_prompt" => send_prompt(host, &request.payload).await,
+        "send_quick_prompt" => quick_prompt(host, &request.payload).await,
+        "stop_turn" => stop_turn(host).await,
+        "resume" => resume(host).await,
+        "fork_session" => fork_session(host).await,
+        _ => open_file(host, &request.payload).await,
+    }
+}
+
+async fn set_market_search<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let text = state::payload_text(payload, "query").unwrap_or_default();
+    update(host, |studio| studio.market_query = text.clone()).await?;
+    Ok(done(json!({ "market_query": text })))
+}
+
+async fn set_market_category<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(category) = state::payload_string(payload, "category") else {
+        return Ok(failed("missing category".to_owned()));
+    };
+    update(host, |studio| studio.market_category = category.clone()).await?;
+    Ok(done(json!({ "market_category": category })))
+}
+
+async fn refresh<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    state::emit_updated(host).await?;
+    Ok(done(Value::Null))
+}
+
+async fn set_provider<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(provider_id) = state::payload_string(payload, "provider_id") else {
+        return Ok(failed("missing provider_id".to_owned()));
+    };
+    update(host, |studio| studio.selected_provider_id = provider_id.clone()).await?;
+    Ok(done(json!({ "provider_id": provider_id })))
+}
+
+async fn save_provider<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(provider_id) = state::payload_string(payload, "provider_id") else {
+        return Ok(failed("missing provider_id".to_owned()));
+    };
+    let view = providers::load(host, &provider_id).await;
+    let model = view.selected.as_ref().map(|provider| {
+        if provider.id == view.state.active_provider_id && !view.state.active_model.is_empty() {
+            view.state.active_model.clone()
+        } else {
+            provider.models.first().cloned().unwrap_or_default()
+        }
+    });
+    let key_field = format!("provider_api_key_{provider_id}");
+    let url_field = format!("provider_base_url_{provider_id}");
+    let request = SaveProviderReq {
+        provider_id: provider_id.clone(),
+        model,
+        api_key: field(payload, &key_field).or_else(|| field(payload, "provider_api_key")),
+        base_url: field(payload, &url_field).or_else(|| field(payload, "provider_base_url")),
+    };
+    match call_json::<_, _, Value>(host, services::PROVIDERS, "save_provider", &request).await {
+        Ok(_) => {
+            update(host, |studio| {
+                studio.selected_provider_id = provider_id.clone();
+                studio.status_banner = Some(format!("Activated {provider_id}."));
+            })
+            .await?;
+            Ok(done(json!({ "provider_id": provider_id })))
+        }
+        Err(error) => {
+            let res = failure(error);
+            let msg = res.message.clone();
+            let _ = update(host, |studio| studio.status_banner = msg).await;
+            Ok(res)
+        }
+    }
+}
+
+async fn test_provider<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(provider_id) = state::payload_string(payload, "provider_id") else {
+        return Ok(failed("missing provider_id".to_owned()));
+    };
+    let request = TestProviderReq {
+        provider_id,
+        model: None,
+    };
+    match call_json::<_, _, TestProviderRes>(
+        host,
+        services::PROVIDERS,
+        "test_provider",
+        &request,
+    )
+    .await
+    {
+        Ok(response) => {
+            let banner = response.message.clone();
+            let _ = update(host, |studio| studio.status_banner = Some(banner)).await;
+            if response.ok {
+                Ok(done(json!({ "message": response.message })))
+            } else {
+                Ok(failed(response.message))
+            }
+        }
+        Err(error) => {
+            let res = failure(error);
+            let msg = res.message.clone();
+            let _ = update(host, |studio| studio.status_banner = msg).await;
+            Ok(res)
+        }
+    }
+}
+
+async fn clear_provider_key<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(provider_id) = state::payload_string(payload, "provider_id") else {
+        return Ok(failed("missing provider_id".to_owned()));
+    };
+    let request = json!({ "provider_id": &provider_id });
+    if host
+        .call(services::PROVIDERS, "clear_key", request)
+        .await
+        .is_ok()
+    {
+        return Ok(done(json!({ "cleared": provider_id })));
+    }
+    let fallback = SaveProviderReq {
+        provider_id: provider_id.clone(),
+        model: None,
+        api_key: Some(String::new()),
+        base_url: None,
+    };
+    if call_json::<_, _, Value>(host, services::PROVIDERS, "save_provider", &fallback)
+        .await
+        .is_ok()
+    {
+        return Ok(done(json!({ "cleared": provider_id })));
+    }
+    Ok(failed("could not clear provider key".to_owned()))
+}
+
+async fn set_model<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(provider_id) = state::payload_string(payload, "provider_id") else {
+        return Ok(failed("missing provider_id".to_owned()));
+    };
+    let Some(model) = state::payload_string(payload, "model") else {
+        return Ok(failed("missing model".to_owned()));
+    };
+    let request = SelectModelReq {
+        provider_id: provider_id.clone(),
+        model: model.clone(),
+    };
+    call_json::<_, _, Value>(host, services::PROVIDERS, "select_model", &request).await?;
+    update(host, |studio| studio.selected_provider_id = provider_id).await?;
+    Ok(done(json!({ "model": model })))
+}
+
+async fn set_runtime<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(runtime_id) = state::payload_string(payload, "runtime_id") else {
+        return Ok(failed("missing runtime_id".to_owned()));
+    };
+    let studio = state::load(host).await?;
+    if let Some(session_id) = studio.selected_session_id.as_deref() {
+        let request = SetThreadRuntimeReq {
+            session_id: session_id.to_owned(),
+            runtime_id: runtime_id.clone(),
+        };
+        call_json::<_, _, Value>(host, services::RUNTIMES, "set_thread_runtime", &request).await?;
+    } else {
+        set_default_runtime_id(host, &runtime_id).await?;
+    }
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "runtime_id": runtime_id })))
+}
+
+async fn set_default_runtime<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(runtime_id) = state::payload_string(payload, "runtime_id") else {
+        return Ok(failed("missing runtime_id".to_owned()));
+    };
+    set_default_runtime_id(host, &runtime_id).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "runtime_id": runtime_id })))
+}
+
+async fn set_default_runtime_id<H: Host>(host: &H, runtime_id: &str) -> Result<(), HostError> {
+    let request = SetDefaultRuntimeReq {
+        runtime_id: runtime_id.to_owned(),
+    };
+    call_json::<_, _, Value>(host, services::RUNTIMES, "set_default", &request)
+        .await
+        .map(|_| ())
+}
+
+async fn set_project<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(project_id) = state::payload_string(payload, "project_id") else {
+        return Ok(failed("missing project_id".to_owned()));
+    };
+    let request = SelectProjectReq {
+        project_id: project_id.clone(),
+    };
+    call_json::<_, _, Value>(host, services::PROJECTS, "select", &request).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "project_id": project_id })))
+}
+
+async fn add_project<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(path) = field(payload, "workspace_path")
+        .or_else(|| state::payload_text(payload, "path"))
+    else {
+        return Ok(failed("workspace path is required".to_owned()));
+    };
+    let request = AddProjectReq { path, name: None };
+    match call_json::<_, _, ProjectInfo>(host, services::PROJECTS, "add", &request).await {
+        Ok(project) => {
+            let select = SelectProjectReq {
+                project_id: project.id.clone(),
+            };
+            let _ = call_json::<_, _, Value>(host, services::PROJECTS, "select", &select).await;
+            state::emit_updated(host).await?;
+            Ok(done(json!({ "project_id": project.id })))
+        }
+        Err(error) => Ok(failure(error)),
+    }
+}
+
+fn field(payload: &Value, key: &str) -> Option<String> {
+    state::payload_field(payload, key).filter(|value| !value.trim().is_empty())
 }
 
 async fn send_prompt<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
@@ -78,12 +356,9 @@ async fn quick_prompt<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes,
 }
 
 fn prompt_text(payload: &Value) -> Option<String> {
-    let text = payload.get("text").and_then(Value::as_str).or_else(|| {
-        payload
-            .get("fields")
-            .and_then(|fields| fields.get("prompt"))
-            .and_then(Value::as_str)
-    })?;
+    let text = field(payload, "prompt")
+        .or_else(|| state::payload_string(payload, "text"))
+        .or_else(|| state::payload_string(payload, "prompt"))?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         None
@@ -93,19 +368,43 @@ fn prompt_text(payload: &Value) -> Option<String> {
 }
 
 async fn run_prompt<H: Host>(host: &H, prompt: &str) -> Result<UiActionRes, HostError> {
+    let resolved = providers::resolve(host).await;
+    if !resolved.ready {
+        return needs_provider(host).await;
+    }
     let mut studio = state::load(host).await?;
+    let created = studio.selected_session_id.is_none();
     let session_id = ensure_session(host, &mut studio, prompt).await?;
+    if created {
+        bind_project(host, &session_id).await;
+        bind_runtime(host, &session_id).await;
+    }
+    studio.status_banner = None;
+    state::save(host, &studio).await?;
+    state::emit_updated(host).await?;
     let request = RunTurnReq {
         session_id,
         prompt: prompt.to_owned(),
-        model_config: model_config(&studio),
+        model_config: resolved.config,
         max_steps: 12,
         step_budget: None,
     };
     let response = dispatch_turn(host, &request).await?;
-    state::save(host, &studio).await?;
+    if !response.ok {
+        studio.status_banner = response.message.clone();
+        state::save(host, &studio).await?;
+    }
     state::emit_updated(host).await?;
     Ok(response)
+}
+
+async fn needs_provider<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    update(host, |studio| {
+        studio.status_banner = Some("Connect a model provider first to run threads.".to_owned());
+        studio.active_view = "settings".to_owned();
+    })
+    .await?;
+    Ok(failed("connect a model provider first".to_owned()))
 }
 
 async fn dispatch_turn<H: Host>(host: &H, request: &RunTurnReq) -> Result<UiActionRes, HostError> {
@@ -116,82 +415,6 @@ async fn dispatch_turn<H: Host>(host: &H, request: &RunTurnReq) -> Result<UiActi
             Ok(done(encode(&turn)?))
         }
         Err(error) => Ok(failure(error)),
-    }
-}
-
-async fn cycle_runtime<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    let studio = state::load(host).await?;
-    let list = runtime::list(host).await;
-    if list.runtimes.len() <= 1 {
-        return Ok(done(Value::Null));
-    }
-    let current = runtime::active_id(host, studio.selected_session_id.as_deref(), &list).await;
-    let Some(next_id) = runtime::next_id(&list.runtimes, &current) else {
-        return Ok(done(Value::Null));
-    };
-    apply_runtime(host, studio.selected_session_id.as_deref(), &next_id).await?;
-    state::emit_updated(host).await?;
-    Ok(done(json!({ "runtime_id": next_id })))
-}
-
-async fn apply_runtime<H: Host>(
-    host: &H,
-    session_id: Option<&str>,
-    runtime_id: &str,
-) -> Result<(), HostError> {
-    if let Some(session_id) = session_id {
-        let request = SetThreadRuntimeReq {
-            session_id: session_id.to_owned(),
-            runtime_id: runtime_id.to_owned(),
-        };
-        call_void(host, services::RUNTIMES, "set_thread_runtime", &request).await
-    } else {
-        let request = SetDefaultRuntimeReq {
-            runtime_id: runtime_id.to_owned(),
-        };
-        call_void(host, services::RUNTIMES, "set_default", &request).await
-    }
-}
-
-async fn ensure_session<H: Host>(
-    host: &H,
-    studio: &mut StudioState,
-    prompt: &str,
-) -> Result<String, HostError> {
-    if let Some(id) = studio.selected_session_id.clone() {
-        return Ok(id);
-    }
-    let sessions: ListSessionsRes =
-        call_json(host, services::SESSION, "list_sessions", &Value::Null).await?;
-    let id = hash_id(
-        "sess",
-        &format!("turn:{}:{prompt}", sessions.sessions.len()),
-    );
-    let request = CreateSessionReq {
-        id: id.clone(),
-        title: title_from(prompt),
-    };
-    let _: SessionMeta = call_json(host, services::SESSION, "create_session", &request).await?;
-    studio.selected_session_id = Some(id.clone());
-    Ok(id)
-}
-
-fn title_from(prompt: &str) -> String {
-    let title: String = prompt.trim().chars().take(36).collect();
-    if title.is_empty() {
-        "New Session".to_owned()
-    } else {
-        title
-    }
-}
-
-fn model_config(studio: &StudioState) -> ModelConfig {
-    ModelConfig {
-        provider: studio.model_provider.clone(),
-        model: studio.model_name.clone(),
-        base_url: None,
-        api_key: None,
-        max_tokens: None,
     }
 }
 
@@ -220,19 +443,28 @@ async fn dispatch_resume<H: Host>(host: &H, request: &ResumeReq) -> Result<UiAct
     }
 }
 
+async fn stop_turn<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let studio = state::load(host).await?;
+    let Some(session_id) = studio.selected_session_id.clone() else {
+        return Ok(failed("no session selected".to_owned()));
+    };
+    let request = CancelTurnReq { session_id };
+    let _ = call_json::<_, _, Value>(host, services::LOOP, "cancel_turn", &request).await;
+    state::emit_updated(host).await?;
+    Ok(done(Value::Null))
+}
+
 async fn fork_session<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut studio = state::load(host).await?;
     let Some(source) = studio.selected_session_id.clone() else {
         return Ok(failed("no session selected".to_owned()));
     };
-    let sessions: ListSessionsRes =
-        call_json(host, services::SESSION, "list_sessions", &Value::Null).await?;
+    let sessions = sessions(host).await;
     let title = sessions
-        .sessions
         .iter()
         .find(|session| session.id == source)
         .map_or_else(|| "Thread".to_owned(), |session| session.title.clone());
-    let id = hash_id("fork", &format!("{source}:{}", sessions.sessions.len()));
+    let id = hash_id("fork", &format!("{source}:{}", sessions.len()));
     let request = ForkSessionReq {
         source_session_id: source,
         new_session_id: id.clone(),
@@ -241,6 +473,7 @@ async fn fork_session<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     };
     let _: SessionMeta = call_json(host, services::SESSION, "fork_session", &request).await?;
     studio.selected_session_id = Some(id.clone());
+    studio.active_view = state::CHAT.to_owned();
     state::save(host, &studio).await?;
     state::emit_updated(host).await?;
     Ok(done(json!({ "session_id": id })))
@@ -250,12 +483,96 @@ async fn open_file<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Ho
     let Some(path) = state::payload_string(payload, "path") else {
         return Ok(failed("missing path".to_owned()));
     };
-    let mut studio = state::load(host).await?;
-    studio.selected_file = Some(path.clone());
-    studio.drawer = "files".to_owned();
-    state::save(host, &studio).await?;
-    state::emit_updated(host).await?;
+    update(host, |studio| {
+        studio.selected_file = Some(path.clone());
+        studio.drawer = "files".to_owned();
+        studio.active_view = state::CHAT.to_owned();
+    })
+    .await?;
     Ok(done(json!({ "path": path })))
+}
+
+async fn unload_plugin<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(plugin_id) = state::payload_string(payload, "plugin_id") else {
+        return Ok(failed("missing plugin_id".to_owned()));
+    };
+    let checked = payload
+        .get("checked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if checked {
+        return Ok(done(json!({ "plugin_id": plugin_id })));
+    }
+    let request = PluginUnloadReq {
+        plugin_id: plugin_id.clone(),
+    };
+    call_json::<_, _, Value>(host, services::KERNEL_CONTROL, "unload_plugin", &request).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "plugin_id": plugin_id, "checked": false })))
+}
+
+async fn ensure_session<H: Host>(
+    host: &H,
+    studio: &mut StudioState,
+    prompt: &str,
+) -> Result<String, HostError> {
+    if let Some(id) = studio.selected_session_id.clone() {
+        return Ok(id);
+    }
+    let sessions = sessions(host).await;
+    let id = hash_id("thread", &format!("turn:{}:{prompt}", sessions.len()));
+    let request = CreateSessionReq {
+        id: id.clone(),
+        title: title_from(prompt),
+    };
+    let _: SessionMeta = call_json(host, services::SESSION, "create_session", &request).await?;
+    studio.selected_session_id = Some(id.clone());
+    Ok(id)
+}
+
+fn title_from(prompt: &str) -> String {
+    let title: String = prompt.trim().chars().take(40).collect();
+    if title.is_empty() {
+        "New Thread".to_owned()
+    } else {
+        title
+    }
+}
+
+async fn sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
+    call_json::<_, _, ListSessionsRes>(host, services::SESSION, "list_sessions", &Value::Null)
+        .await
+        .map_or_else(|_| Vec::new(), |response| response.sessions)
+}
+
+async fn bind_project<H: Host>(host: &H, session_id: &str) {
+    let Some(project) = projects::load(host).await.active else {
+        return;
+    };
+    let request = json!({ "session_id": session_id, "project_id": project.id });
+    let _ = call_json::<_, _, Value>(host, services::PROJECTS, "bind_session", &request).await;
+}
+
+async fn bind_runtime<H: Host>(host: &H, session_id: &str) {
+    let target = runtime::list(host).await.default_runtime_id;
+    if target.is_empty() {
+        return;
+    }
+    let request = SetThreadRuntimeReq {
+        session_id: session_id.to_owned(),
+        runtime_id: target,
+    };
+    let _ = call_json::<_, _, Value>(host, services::RUNTIMES, "set_thread_runtime", &request).await;
+}
+
+async fn update<H: Host, F>(host: &H, change: F) -> Result<(), HostError>
+where
+    F: FnOnce(&mut StudioState),
+{
+    let mut studio = state::load(host).await?;
+    change(&mut studio);
+    state::save(host, &studio).await?;
+    state::emit_updated(host).await
 }
 
 fn done(data: Value) -> UiActionRes {

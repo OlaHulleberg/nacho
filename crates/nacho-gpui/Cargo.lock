@@ -4496,9 +4496,18 @@ dependencies = [
  "nacho-durable-loop",
  "nacho-kernel",
  "nacho-marketplace",
+ "nacho-projects",
+ "nacho-provider-anthropic",
+ "nacho-provider-deepseek",
+ "nacho-provider-gemini",
+ "nacho-provider-ollama",
+ "nacho-provider-openai",
+ "nacho-provider-openrouter",
+ "nacho-providers",
  "nacho-runtime-cloudflare",
  "nacho-runtime-local",
  "nacho-runtime-registry",
+ "nacho-tools-core",
  "nacho-ui-conversation",
  "nacho-ui-registry",
  "nacho-ui-shell",
@@ -4542,6 +4551,94 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-projects"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-provider-anthropic"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-provider-deepseek"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-provider-gemini"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-provider-ollama"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-provider-openai"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-provider-openrouter"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-providers"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-runtime-cloudflare"
 version = "0.1.0"
 dependencies = [
@@ -4581,6 +4678,17 @@ dependencies = [
  "serde",
  "serde_json",
  "wit-bindgen 0.63.0",
+]
+
+[[package]]
+name = "nacho-tools-core"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

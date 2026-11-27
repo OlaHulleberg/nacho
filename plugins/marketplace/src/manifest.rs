@@ -10,5 +10,7 @@ pub(crate) const PROVIDES: [&str; 1] = [services::MARKETPLACE];
 pub(crate) const REQUIRES: [&str; 3] =
     [services::STORAGE, services::HTTP, services::KERNEL_CONTROL];
 pub(crate) const INSTALLED_NAMESPACE: &str = "marketplace_installed";
+pub(crate) const CATALOG_NAMESPACE: &str = "marketplace_catalog";
 pub(crate) const SURFACE_ID: &str = "marketplace.panel";
 pub(crate) const SURFACE_PRIORITY: i32 = 50;
+pub(crate) const THEME_PRIORITY: i32 = 20;

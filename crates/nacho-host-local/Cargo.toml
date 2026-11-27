@@ -16,9 +16,18 @@ nacho-contracts = { workspace = true }
 nacho-durable-loop = { path = "../../plugins/durable-loop", features = ["native"] }
 nacho-kernel = { workspace = true }
 nacho-marketplace = { path = "../../plugins/marketplace", features = ["native"] }
+nacho-projects = { path = "../../plugins/projects", features = ["native"] }
+nacho-provider-anthropic = { path = "../../plugins/provider-anthropic", features = ["native"] }
+nacho-provider-deepseek = { path = "../../plugins/provider-deepseek", features = ["native"] }
+nacho-provider-gemini = { path = "../../plugins/provider-gemini", features = ["native"] }
+nacho-provider-ollama = { path = "../../plugins/provider-ollama", features = ["native"] }
+nacho-provider-openai = { path = "../../plugins/provider-openai", features = ["native"] }
+nacho-provider-openrouter = { path = "../../plugins/provider-openrouter", features = ["native"] }
+nacho-providers = { path = "../../plugins/providers", features = ["native"] }
 nacho-runtime-cloudflare = { path = "../../plugins/runtime-cloudflare", features = ["native"] }
 nacho-runtime-local = { path = "../../plugins/runtime-local", features = ["native"] }
 nacho-runtime-registry = { path = "../../plugins/runtime-registry", features = ["native"] }
+nacho-tools-core = { path = "../../plugins/tools-core", features = ["native"] }
 nacho-ui-conversation = { path = "../../plugins/ui-conversation", features = ["native"] }
 nacho-ui-registry = { path = "../../plugins/ui-registry", features = ["native"] }
 nacho-ui-shell = { path = "../../plugins/ui-shell", features = ["native"] }

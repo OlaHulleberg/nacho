@@ -6,6 +6,7 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
 use nacho_contracts::ui::{Align, Axis, BorderSide, Justify, NodeStyle, SurfaceBg, UiNode, UiTone};
 
+use crate::render_anim::apply_animation;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, render_children, tone_card_colors};
 
@@ -25,6 +26,11 @@ pub fn render_layout_node(
         UiNode::Spacer => div().flex_1().into_any_element(),
         UiNode::Column { gap, children } => render_column(rctx, *gap, children, path),
         UiNode::Row { gap, children } => render_row(rctx, *gap, children, path),
+        UiNode::Grid {
+            columns,
+            gap,
+            children,
+        } => render_grid(rctx, *columns, *gap, children, path),
         UiNode::Card {
             title,
             tone,
@@ -46,8 +52,12 @@ fn render_box(
     path: &str,
 ) -> AnyElement {
     let rendered = render_children(rctx, children, path, "b");
-    let el = apply_node_style(div().flex(), style, rctx.palette);
-    el.children(rendered).into_any_element()
+    let el = apply_node_style(div().flex(), style, rctx.palette).children(rendered);
+    apply_animation(
+        el,
+        SharedString::from(format!("anim-box-{path}")),
+        style.animation.as_ref(),
+    )
 }
 
 fn render_scroll(
@@ -59,11 +69,18 @@ fn render_scroll(
 ) -> AnyElement {
     let rendered = render_children(rctx, children, path, "s");
     let base: Stateful<Div> = div().id(SharedString::from(format!("scroll-{id}-{path}")));
+    let bottom_pad = f32::from(style.padding_y.unwrap_or(0)).max(16.0);
     let el = apply_node_style(base.flex(), style, rctx.palette)
         .min_h_0()
         .min_w_0()
-        .overflow_y_scrollbar();
-    el.children(rendered).into_any_element()
+        .pb(px(bottom_pad))
+        .overflow_y_scrollbar()
+        .children(rendered);
+    apply_animation(
+        el,
+        SharedString::from(format!("anim-scroll-{id}-{path}")),
+        style.animation.as_ref(),
+    )
 }
 
 fn render_column(
@@ -90,6 +107,23 @@ fn render_row(
         .flex_wrap()
         .items_center()
         .gap(px(f32::from(gap)))
+        .children(rendered)
+        .into_any_element()
+}
+
+fn render_grid(
+    rctx: &mut RenderCtx<'_, '_>,
+    columns: u8,
+    gap: u16,
+    children: &[UiNode],
+    path: &str,
+) -> AnyElement {
+    let rendered = render_children(rctx, children, path, "g");
+    div()
+        .grid()
+        .grid_cols(u16::from(columns.max(1)))
+        .gap(px(f32::from(gap)))
+        .w_full()
         .children(rendered)
         .into_any_element()
 }

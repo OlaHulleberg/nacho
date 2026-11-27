@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, FontWeight, Image, ImageFormat, IntoElement,
-    ParentElement as _, Render, Styled as _, Window, div, img, px,
+    App, AppContext as _, Context, Entity, FocusHandle, FontWeight, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _,
+    Window, div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
@@ -54,6 +55,7 @@ pub struct TextInputSpec<'a> {
     pub field_id: &'a str,
     pub placeholder: &'a str,
     pub initial_value: &'a str,
+    pub masked: bool,
     pub service: &'a str,
     pub plugin_id: &'a str,
     pub submit_action: Option<&'a str>,
@@ -83,6 +85,8 @@ pub struct NachoApp {
     pub text_inputs: HashMap<String, Entity<InputState>>,
     pub composers: HashMap<String, Entity<TextareaState>>,
     pub disclosures: HashMap<String, bool>,
+    pub open_dropdown: Option<String>,
+    pub focus_handle: FocusHandle,
     pub fallback_endpoint_input: Option<Entity<InputState>>,
     ws_target_tx: Option<watch::Sender<Option<WsTarget>>>,
     notify_tx: mpsc::UnboundedSender<()>,
@@ -102,6 +106,8 @@ impl NachoApp {
         ));
         let (transport, fallback_endpoint_input, ws_target_tx) =
             setup_mode_transport(&runtime, &launch_mode, &notify_tx, window, cx);
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
 
         let mut app = Self {
             runtime,
@@ -113,6 +119,8 @@ impl NachoApp {
             text_inputs: HashMap::new(),
             composers: HashMap::new(),
             disclosures: HashMap::new(),
+            open_dropdown: None,
+            focus_handle,
             fallback_endpoint_input,
             ws_target_tx,
             notify_tx,
@@ -282,8 +290,11 @@ impl NachoApp {
         }
         let placeholder = spec.placeholder.to_owned();
         let initial_value = spec.initial_value.to_owned();
+        let masked = spec.masked;
         let state = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder(placeholder);
+            let mut input = InputState::new(window, cx)
+                .placeholder(placeholder)
+                .masked(masked);
             if !initial_value.is_empty() {
                 input.set_value(initial_value, window, cx);
             }
@@ -396,29 +407,84 @@ impl NachoApp {
             Ok(snapshot) => {
                 self.connection = ConnectionStatus::Connected;
                 self.ui = snapshot;
-                apply_gpui_theme_with_patch(NachoThemeMode::Dark, &self.ui.theme, cx);
+                let mode = resolve_theme_mode(&self.ui);
+                apply_gpui_theme_with_patch(mode, &self.ui.theme, cx);
             }
             Err(err) => {
                 self.connection = ConnectionStatus::Error(err.to_string());
             }
         }
     }
+
+    fn dispatch_shortcut_action(
+        &mut self,
+        service: &str,
+        action_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let req = UiActionReq {
+            surface_id: "keyboard-shortcut".to_owned(),
+            plugin_id: String::new(),
+            service: service.to_owned(),
+            action_id: action_id.to_owned(),
+            payload: json!({}),
+        };
+        self.dispatch_ui_action(req, cx);
+    }
+
+    fn on_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let cmd = (mods.control || mods.platform) && !mods.alt && !mods.shift;
+        if key.eq_ignore_ascii_case("escape") {
+            if self.open_dropdown.take().is_some() {
+                cx.notify();
+            } else {
+                self.dispatch_shortcut_action("service.ui.shell", "close_drawer", cx);
+            }
+            return;
+        }
+        if cmd && key.eq_ignore_ascii_case("b") {
+            self.dispatch_shortcut_action("service.ui.shell", "toggle_sidebar", cx);
+        } else if cmd && key.eq_ignore_ascii_case("n") {
+            self.dispatch_shortcut_action("service.ui.sidebar", "new_session", cx);
+        }
+    }
+}
+
+pub fn resolve_theme_mode(snapshot: &UiSnapshot) -> NachoThemeMode {
+    match snapshot.theme.mode.as_deref().map(str::trim) {
+        Some(m) if m.eq_ignore_ascii_case("light") => NachoThemeMode::Light,
+        _ => NachoThemeMode::Dark,
+    }
 }
 
 impl Render for NachoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = NachoPalette::for_mode(NachoThemeMode::Dark).apply_patch(&self.ui.theme);
-        if let Some(root) = self.ui.root.clone() {
-            return render_ui_root(self, &root, palette, window, cx);
-        }
-        match &self.launch_mode {
-            LaunchMode::InProcess { .. } => {
-                render_in_process_splash(self, palette, cx).into_any_element()
+        let mode = resolve_theme_mode(&self.ui);
+        let palette = NachoPalette::for_mode(mode).apply_patch(&self.ui.theme);
+        let content = if let Some(root) = self.ui.root.clone() {
+            render_ui_root(self, &root, palette, window, cx)
+        } else {
+            match &self.launch_mode {
+                LaunchMode::InProcess { .. } => {
+                    render_in_process_splash(self, palette, cx).into_any_element()
+                }
+                LaunchMode::Remote(endpoint) => {
+                    render_fallback_connect(self, endpoint, palette, cx).into_any_element()
+                }
             }
-            LaunchMode::Remote(endpoint) => {
-                render_fallback_connect(self, endpoint, palette, cx).into_any_element()
-            }
-        }
+        };
+        div()
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_root_key_down))
+            .child(content)
     }
 }
 
@@ -736,6 +802,18 @@ async fn run_on_tokio<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_light_and_dark_theme_modes_from_snapshot() {
+        let mut snap = UiSnapshot::default();
+        assert_eq!(resolve_theme_mode(&snap), NachoThemeMode::Dark);
+        snap.theme.mode = Some("light".to_owned());
+        assert_eq!(resolve_theme_mode(&snap), NachoThemeMode::Light);
+        snap.theme.mode = Some(" LIGHT ".to_owned());
+        assert_eq!(resolve_theme_mode(&snap), NachoThemeMode::Light);
+        snap.theme.mode = Some("dark".to_owned());
+        assert_eq!(resolve_theme_mode(&snap), NachoThemeMode::Dark);
+    }
 
     #[test]
     fn detects_session_update_notifications() {

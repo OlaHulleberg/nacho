@@ -25,6 +25,7 @@ struct FakeHost {
     calls: Mutex<Vec<String>>,
     emitted: Mutex<Vec<String>>,
     kernel: Mutex<Option<Value>>,
+    bindings: Mutex<Vec<Option<Value>>>,
 }
 
 impl FakeHost {
@@ -35,7 +36,10 @@ impl FakeHost {
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::KERNEL_CONTROL, "status") => self.kernel_status(),
-            ("service.runtime.local", "run_turn") => Ok(turn_response(input)),
+            ("service.runtime.local", "run_turn") => {
+                self.record_binding(&input);
+                Ok(turn_response(input))
+            }
             ("service.runtime.local", "resume") => Ok(turn_response(input)),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
@@ -93,6 +97,30 @@ impl FakeHost {
             .unwrap_or_else(|error| error.into_inner())
             .get(&(namespace.to_owned(), key.to_owned()))
             .cloned()
+    }
+
+    fn record_binding(&self, input: &Value) {
+        let session = input
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let assigned = self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&("runtime_threads".to_owned(), session.to_owned()))
+            .cloned();
+        self.bindings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(assigned);
+    }
+
+    fn bindings(&self) -> Vec<Option<Value>> {
+        self.bindings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     fn calls(&self) -> Vec<String> {
@@ -448,6 +476,157 @@ fn native_manifest_matches_registry_contract() {
     }))
     .expect("request");
     assert_eq!(request.session_id, "s");
+}
+
+#[test]
+fn effective_default_honors_skipped_onboarding_and_explicit_selection() {
+    let host = FakeHost::default();
+    register_standard_pair(&host);
+    let _ = ok(
+        &host,
+        "set_onboarding",
+        json!({ "onboarding": { "state": "skipped" } }),
+    );
+    let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
+    assert_eq!(listed.default_runtime_id, "local");
+    let thread: ThreadRuntimeRes = decode(ok(
+        &host,
+        "get_thread_runtime",
+        json!({ "session_id": "unassigned" }),
+    ))
+    .expect("runtime");
+    assert_eq!(thread.runtime_id, "local");
+
+    let _ = ok(&host, "set_default", json!({ "runtime_id": "cloudflare" }));
+    let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
+    assert_eq!(listed.default_runtime_id, "cloudflare");
+    let thread: ThreadRuntimeRes = decode(ok(
+        &host,
+        "get_thread_runtime",
+        json!({ "session_id": "unassigned" }),
+    ))
+    .expect("runtime");
+    assert_eq!(thread.runtime_id, "cloudflare");
+}
+
+#[test]
+fn connected_onboarding_prefers_cloudflare_everywhere() {
+    let host = FakeHost::default();
+    register_standard_pair(&host);
+    let _ = ok(
+        &host,
+        "set_onboarding",
+        json!({ "onboarding": { "state": "connected", "account": "acct" } }),
+    );
+    let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
+    assert_eq!(listed.default_runtime_id, "cloudflare");
+    let thread: ThreadRuntimeRes = decode(ok(
+        &host,
+        "get_thread_runtime",
+        json!({ "session_id": "unassigned" }),
+    ))
+    .expect("runtime");
+    assert_eq!(thread.runtime_id, "cloudflare");
+}
+
+#[test]
+fn run_turn_binds_thread_before_forwarding_and_emits() {
+    let host = FakeHost::default();
+    register(
+        &host,
+        target(
+            "local",
+            "nacho.runtime.local",
+            "service.runtime.local",
+            50,
+            RuntimeReadiness::Ready,
+        ),
+    );
+    let input = json!({
+        "session_id": "s1",
+        "prompt": "hi",
+        "model_config": { "provider": "p", "model": "m" }
+    });
+    let _: TurnRes = decode(ok(&host, "run_turn", input)).expect("turn");
+    assert_eq!(host.bindings(), vec![Some(json!("local"))]);
+    assert_eq!(host.stored("runtime_threads", "s1"), Some(json!("local")));
+    assert!(host.emitted().contains(&topics::UI_UPDATED.to_owned()));
+}
+
+#[test]
+fn set_thread_runtime_persists_and_emits_for_assignment() {
+    let host = FakeHost::default();
+    register(
+        &host,
+        target(
+            "local",
+            "nacho.runtime.local",
+            "service.runtime.local",
+            50,
+            RuntimeReadiness::Ready,
+        ),
+    );
+    let before = host.emitted().len();
+    let _ = ok(
+        &host,
+        "set_thread_runtime",
+        json!({ "session_id": "s1", "runtime_id": "local" }),
+    );
+    assert_eq!(host.stored("runtime_threads", "s1"), Some(json!("local")));
+    assert_eq!(host.emitted().len(), before + 1);
+    assert_eq!(host.emitted().last(), Some(&topics::UI_UPDATED.to_owned()));
+}
+
+#[test]
+fn list_thread_runtimes_keeps_only_registered_assignments() {
+    let host = FakeHost::default();
+    register(
+        &host,
+        target(
+            "local",
+            "nacho.runtime.local",
+            "service.runtime.local",
+            50,
+            RuntimeReadiness::Ready,
+        ),
+    );
+    let _ = ok(
+        &host,
+        "set_thread_runtime",
+        json!({ "session_id": "s1", "runtime_id": "local" }),
+    );
+    let _ = ok(
+        &host,
+        "set_thread_runtime",
+        json!({ "session_id": "s2", "runtime_id": "ghost" }),
+    );
+    let listed: ListThreadRuntimesRes =
+        decode(ok(&host, "list_thread_runtimes", Value::Null)).expect("assignments");
+    assert_eq!(listed.assignments.get("s1"), Some(&"local".to_owned()));
+    assert!(!listed.assignments.contains_key("s2"));
+}
+
+fn register_standard_pair(host: &FakeHost) {
+    register(
+        host,
+        target(
+            "local",
+            "nacho.runtime.local",
+            "service.runtime.local",
+            50,
+            RuntimeReadiness::Ready,
+        ),
+    );
+    register(
+        host,
+        target(
+            "cloudflare",
+            "nacho.runtime.cloudflare",
+            "service.runtime.cloudflare",
+            100,
+            RuntimeReadiness::Ready,
+        ),
+    );
 }
 
 fn turn_response(input: Value) -> Value {
