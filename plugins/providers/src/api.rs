@@ -116,11 +116,38 @@ async fn refresh_models<H: Host>(
     if force || !config.models_synced {
         let changed = sync_provider_models(host, preset, &mut config, force).await;
         store::save_config(host, &preset.id, &config).await?;
+        migrate_stale_active(host, &preset.id, &config.fetched_models).await?;
         if changed || force {
             emit(host).await?;
         }
     }
     reload(host).await
+}
+
+async fn migrate_stale_active<H: Host>(
+    host: &H,
+    provider_id: &str,
+    live_models: &[String],
+) -> Result<(), HostError> {
+    let Some(first) = live_models.first() else {
+        return Ok(());
+    };
+    let Some(active) = store::load_active(host).await? else {
+        return Ok(());
+    };
+    if active.provider_id == provider_id
+        && !live_models.iter().any(|known| known == &active.model)
+    {
+        store::save_active(
+            host,
+            &ActiveChoice {
+                provider_id: provider_id.to_owned(),
+                model: first.clone(),
+            },
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn sync_provider_models<H: Host>(

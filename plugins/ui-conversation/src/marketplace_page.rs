@@ -489,9 +489,9 @@ fn hero(item: &CatalogItem, is_installed: bool) -> UiNode {
         justify: Some(Justify::Between),
         gap: Some(20),
         radius: Some(16),
-        padding_x: Some(22),
-        padding_y: Some(20),
-        bg: Some(SurfaceBg::Card),
+        padding_x: Some(24),
+        padding_y: Some(22),
+        bg: Some(SurfaceBg::AccentSoft),
         border: Some(BorderSide::All),
         animation: Some(nodes::slide_up()),
         ..NodeStyle::default()

@@ -36,7 +36,7 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
         UiNode::Divider,
         projects_section(&projects),
     ]);
-    let inner = nodes::centered(740, 22, children);
+    let inner = nodes::centered(680, 22, children);
     UiNode::Scroll {
         id: "settings-scroll".to_owned(),
         style: NodeStyle {
@@ -111,16 +111,28 @@ fn providers_grid(view: &ProvidersView) -> UiNode {
             )],
         };
     }
-    UiNode::Grid {
+    let grid = UiNode::Grid {
         columns: 3,
-        gap: 8,
+        gap: 4,
         children: view
             .state
             .providers
             .iter()
             .map(|provider| provider_tile(view, provider))
             .collect(),
-    }
+    };
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            padding_x: Some(5),
+            padding_y: Some(5),
+            radius: Some(12),
+            bg: Some(SurfaceBg::Panel),
+            border: Some(BorderSide::All),
+            ..NodeStyle::default()
+        },
+        vec![grid],
+    )
 }
 
 fn provider_tile(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
@@ -128,9 +140,12 @@ fn provider_tile(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
         .selected
         .as_ref()
         .is_some_and(|current| current.id == provider.id);
-    let ready = providers::ready(provider);
-    let badge = if ready { Some("Ready".to_owned()) } else { None };
-    let item = UiNode::ListItem {
+    let badge = if providers::ready(provider) {
+        Some("Ready".to_owned())
+    } else {
+        None
+    };
+    UiNode::ListItem {
         id: format!("provider-{}", provider.id),
         icon: None,
         title: provider.label.clone(),
@@ -142,21 +157,7 @@ fn provider_tile(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
         plugin_id: ID.to_owned(),
         action_id: "set_provider".to_owned(),
         payload: json!({ "provider_id": &provider.id }),
-    };
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            radius: Some(10),
-            bg: Some(if selected {
-                SurfaceBg::Hover
-            } else {
-                SurfaceBg::Card
-            }),
-            border: Some(BorderSide::All),
-            ..NodeStyle::default()
-        },
-        vec![item],
-    )
+    }
 }
 
 fn config_card(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
@@ -164,10 +165,19 @@ fn config_card(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
     if provider.requires_key {
         children.push(key_field(provider));
     }
-    children.push(base_url_field(provider));
+    children.push(UiNode::Collapsible {
+        id: format!("provider-advanced-{}", provider.id),
+        title: "Advanced · Custom Base URL".to_owned(),
+        subtitle: None,
+        trailing: None,
+        icon: Some("link".to_owned()),
+        tone: UiTone::Muted,
+        default_open: provider.base_url_override.is_some(),
+        children: vec![base_url_field(provider)],
+    });
     children.push(action_row(provider));
-    let mut style = card_style(14, 20, 18);
-    style.gap = Some(14);
+    let mut style = card_style(14, 22, 20);
+    style.gap = Some(16);
     style.animation = Some(nodes::slide_up());
     nodes::boxed(style, children)
 }

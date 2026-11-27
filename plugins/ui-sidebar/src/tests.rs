@@ -280,7 +280,7 @@ fn render_draws_dsh_rail_navigation_and_search() {
     host.seed_session("sess-1", "Refactor kernel", None);
     host.seed_session("sess-2", "Forked thread", Some("sess-1"));
     let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
-    assert_eq!(value["root"]["style"]["width"], json!(248));
+    assert_eq!(value["root"]["style"]["width"], json!(236));
     let tree = value.to_string();
     assert!(tree.contains("Refactor kernel"));
     assert!(tree.contains("git-branch"));
@@ -316,8 +316,8 @@ fn threads_show_runtime_icons_and_labels() {
     assert!(tree.contains("\"icon\":\"laptop\""));
     assert!(tree.contains("\"icon\":\"cloud\""));
     assert!(tree.contains("\"icon\":\"git-branch\""));
-    assert!(tree.contains("\"subtitle\":\"This machine\""));
-    assert!(tree.contains("\"subtitle\":\"Cloudflare\""));
+    assert!(tree.contains("Local thread"));
+    assert!(tree.contains("Cloud thread"));
 }
 
 #[test]

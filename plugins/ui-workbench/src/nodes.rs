@@ -11,8 +11,9 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
             axis: Axis::Vertical,
             width: Some(340),
             full_height: true,
-            bg: Some(SurfaceBg::Panel),
-            border: Some(BorderSide::Left),
+            radius: Some(14),
+            bg: Some(SurfaceBg::Canvas),
+            border: Some(BorderSide::All),
             animation: Some(AnimationSpec {
                 kind: AnimationKind::SlideLeft,
                 duration_ms: 180,

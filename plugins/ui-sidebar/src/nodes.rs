@@ -2,8 +2,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use nacho_contracts::ui::{
-    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant, Justify,
-    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant, Justify, NodeStyle,
+    SurfaceBg, TextSize, UiNode, UiTone,
 };
 
 use crate::manifest::ID;
@@ -12,10 +12,9 @@ pub(crate) fn panel(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
-            width: Some(248),
+            width: Some(236),
             full_height: true,
             bg: Some(SurfaceBg::Panel),
-            border: Some(BorderSide::Right),
             animation: Some(AnimationSpec {
                 kind: AnimationKind::SlideRight,
                 duration_ms: 160,
@@ -92,11 +91,6 @@ impl Action {
         self
     }
 
-    pub(crate) fn label(mut self, text: &str) -> Self {
-        self.label = Some(text.to_owned());
-        self
-    }
-
     pub(crate) fn variant(mut self, variant: ButtonVariant) -> Self {
         self.variant = variant;
         self
@@ -145,11 +139,6 @@ impl ListEntry {
 
     pub(crate) fn icon(mut self, name: &str) -> Self {
         self.icon = Some(name.to_owned());
-        self
-    }
-
-    pub(crate) fn subtitle(mut self, text: Option<&str>) -> Self {
-        self.subtitle = text.map(str::to_owned);
         self
     }
 

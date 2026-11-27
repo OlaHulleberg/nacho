@@ -248,18 +248,17 @@ fn render_list_item(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
         .min_w_0()
         .overflow_hidden()
         .items_center()
-        .gap_2()
-        .px_2()
-        .py_1p5()
-        .rounded(px(8.))
+        .gap_2p5()
+        .px_2p5()
+        .py_2()
+        .rounded(px(9.))
         .cursor_pointer()
         .bg(if *active {
             palette.hover
         } else {
             gpui::transparent_black()
         })
-        .hover(move |s| s.bg(palette.hover))
-        .child(render_list_accent_bar(*active, palette));
+        .hover(move |s| s.bg(palette.hover));
 
     if let Some(icon_name) = icon {
         let icon_color = if *active { palette.text } else { palette.muted };
@@ -267,7 +266,8 @@ fn render_list_item(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
             Icon::empty()
                 .path(format!("icons/{icon_name}.svg"))
                 .size(px(14.))
-                .text_color(icon_color),
+                .text_color(icon_color)
+                .flex_shrink_0(),
         );
     }
     row = row.child(render_list_item_text(title, subtitle.as_deref(), *active, palette));
@@ -298,20 +298,6 @@ fn append_list_item_right(
         );
     }
     row
-}
-
-fn render_list_accent_bar(active: bool, palette: NachoPalette) -> AnyElement {
-    div()
-        .w(px(2.))
-        .h(px(16.))
-        .rounded(px(99.))
-        .flex_shrink_0()
-        .bg(if active {
-            palette.accent
-        } else {
-            gpui::transparent_black()
-        })
-        .into_any_element()
 }
 
 fn render_list_item_text(
@@ -811,11 +797,17 @@ fn render_dropdown_list(
                 .into_any_element(),
         );
     }
-    let row_count = rows.len().max(1);
-    let list_height = ((row_count as f32) * 34.0 + 16.0).min(280.0);
+    if filtered.len() <= DROPDOWN_SEARCH_THRESHOLD {
+        return v_flex()
+            .w_full()
+            .p_1p5()
+            .gap_0p5()
+            .children(rows)
+            .into_any_element();
+    }
     div()
         .w_full()
-        .h(px(list_height))
+        .h(px(288.))
         .child(
             v_flex()
                 .w_full()
@@ -990,10 +982,10 @@ fn render_text_input(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElement 
         .overflow_hidden()
         .items_center()
         .gap_2()
-        .px_2p5()
-        .py_1()
-        .rounded(px(8.))
-        .bg(palette.card)
+        .px_3()
+        .py_1p5()
+        .rounded(px(9.))
+        .bg(palette.code_bg)
         .border_1()
         .border_color(palette.border);
     if let Some(icon_name) = icon {
@@ -1062,14 +1054,15 @@ fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
 
     let mut box_el = v_flex()
         .w_full()
-        .rounded(px(16.))
+        .rounded(px(18.))
         .bg(palette.card)
         .border_1()
         .border_color(palette.border)
-        .px_3p5()
-        .pt_3()
+        .shadow_md()
+        .px_4()
+        .pt_3p5()
         .pb_2p5()
-        .gap_2()
+        .gap_2p5()
         .child(Textarea::new(&state).appearance(false).bordered(false));
 
     if !left_nodes.is_empty() || !right_nodes.is_empty() {

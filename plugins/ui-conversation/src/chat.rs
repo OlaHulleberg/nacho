@@ -41,11 +41,24 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     };
     let git = project_status(host, &projects).await;
     let title = thread_title(&studio, &sessions);
-    let mut children = Vec::new();
+    let mut children = vec![header(HeaderData {
+        studio: &studio,
+        title: &title,
+        active: &runtimes.active,
+        project: projects.active.as_ref(),
+        git: &git,
+        has_messages: !events.is_empty(),
+    })];
     if let Some(message) = &studio.status_banner {
-        children.push(banner(message));
+        children.push(nodes::boxed(
+            NodeStyle {
+                padding_x: Some(20),
+                padding_y: Some(10),
+                ..NodeStyle::default()
+            },
+            vec![banner(message)],
+        ));
     }
-    children.push(header(&studio, &title, &runtimes.active, projects.active.as_ref(), &git));
     if events.is_empty() && stream_draft.is_none() {
         children.push(hero(&runtimes, &providers, &projects));
     } else {
@@ -140,29 +153,40 @@ pub(crate) fn banner(message: &str) -> UiNode {
         .icon("x")
         .variant(ButtonVariant::Icon)
         .build();
-    let text = nodes::text(message, TextSize::Xs, UiTone::Warning);
+    let left = nodes::row(
+        8,
+        vec![
+            nodes::icon("triangle-alert", 14, UiTone::Warning),
+            nodes::text(message, TextSize::Xs, UiTone::Default),
+        ],
+    );
     let style = NodeStyle {
         axis: Axis::Horizontal,
         align: Some(Align::Center),
         justify: Some(Justify::Between),
-        padding_x: Some(16),
-        padding_y: Some(8),
+        gap: Some(10),
+        padding_x: Some(14),
+        padding_y: Some(10),
+        radius: Some(10),
         bg: Some(SurfaceBg::WarningSoft),
-        border: Some(BorderSide::Bottom),
+        border: Some(BorderSide::All),
         ..NodeStyle::default()
     };
-    nodes::boxed(style, vec![text, dismiss])
+    nodes::boxed(style, vec![left, dismiss])
 }
 
-fn header(
-    studio: &StudioState,
-    title: &str,
-    active: &RuntimeTarget,
-    project: Option<&ProjectInfo>,
-    git: &GitStatusRes,
-) -> UiNode {
+struct HeaderData<'a> {
+    studio: &'a StudioState,
+    title: &'a str,
+    active: &'a RuntimeTarget,
+    project: Option<&'a ProjectInfo>,
+    git: &'a GitStatusRes,
+    has_messages: bool,
+}
+
+fn header(data: HeaderData<'_>) -> UiNode {
     let mut left = Vec::new();
-    if !studio.sidebar_open {
+    if !data.studio.sidebar_open {
         left.push(
             Action::new("conv-rail", "service.ui.shell", "toggle_sidebar")
                 .icon("panel-left")
@@ -170,20 +194,22 @@ fn header(
                 .build(),
         );
     }
-    let project_name = project.map_or("Workspace", |project| project.name.as_str());
+    let project_name = data
+        .project
+        .map_or("Workspace", |project| project.name.as_str());
     left.push(nodes::text(
-        format!("{project_name} / {title}"),
+        format!("{project_name} / {}", data.title),
         TextSize::Sm,
         UiTone::Default,
     ));
     left.push(nodes::row(
         6,
         vec![
-            nodes::icon(runtime::icon(active), 12, UiTone::Muted),
-            nodes::text(active.label.as_str(), TextSize::Xs, UiTone::Muted),
+            nodes::icon(runtime::icon(data.active), 12, UiTone::Muted),
+            nodes::text(data.active.label.as_str(), TextSize::Xs, UiTone::Muted),
         ],
     ));
-    if studio.selected_session_id.is_some() {
+    if data.has_messages && data.studio.selected_session_id.is_some() {
         left.push(
             Action::new("conv-fork", SERVICE, "fork_session")
                 .icon("git-branch")
@@ -192,7 +218,10 @@ fn header(
                 .build(),
         );
     }
-    nodes::boxed(header_style(), vec![nodes::row(10, left), right_actions(git)])
+    nodes::boxed(
+        header_style(),
+        vec![nodes::row(10, left), right_actions(data.git)],
+    )
 }
 
 fn header_style() -> NodeStyle {
@@ -225,14 +254,20 @@ fn right_actions(git: &GitStatusRes) -> UiNode {
 }
 
 fn hero(runtimes: &RuntimeView, providers: &ProvidersView, projects: &ProjectsView) -> UiNode {
-    let brand = nodes::row(
-        10,
+    let intro = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            align: Some(Align::Center),
+            gap: Some(10),
+            ..NodeStyle::default()
+        },
         vec![
-            nodes::avatar(36),
-            nodes::bold("Nacho", TextSize::Xl, UiTone::Default),
+            nodes::avatar(52),
+            nodes::bold("What should we build?", TextSize::Xl, UiTone::Default),
+            workspace_strip(projects),
         ],
     );
-    let mut columns = vec![brand, workspace_strip(projects)];
+    let mut columns = vec![intro];
     if let Some(card) = setup_card(runtimes, providers) {
         columns.push(card);
     }
@@ -243,12 +278,12 @@ fn hero(runtimes: &RuntimeView, providers: &ProvidersView, projects: &ProjectsVi
         running: false,
     }));
     columns.push(starters());
-    let inner = nodes::centered(680, 16, columns);
+    let inner = nodes::centered(680, 20, columns);
     let mut style = NodeStyle {
         flex_grow: Some(1),
         align: Some(Align::Center),
         justify: Some(Justify::Center),
-        padding_x: Some(24),
+        padding_x: Some(28),
         ..NodeStyle::default()
     };
     style.animation = Some(nodes::fade_in());
@@ -544,34 +579,59 @@ fn starters() -> UiNode {
         (
             "starter-git",
             "git-branch",
-            "Inspect project & git status",
+            "Inspect changes",
+            "Check git status & recent diffs",
             "Inspect this workspace structure, git branch, and recent changes, then summarize what this project does.",
         ),
         (
             "starter-arch",
             "layers",
-            "Review architecture",
+            "Map architecture",
+            "Survey key modules & entrypoints",
             "Explore the key source files in this workspace and give me a concise architectural overview.",
         ),
         (
             "starter-tests",
             "terminal",
-            "Run checks & tests",
+            "Run test suite",
+            "Execute checks & report failures",
             "Run the project's test or check suite using run_command and report the results.",
         ),
     ];
-    let chips = entries
+    let cards = entries
         .iter()
-        .map(|(id, icon, label, prompt)| {
-            Action::new(id, SERVICE, "send_quick_prompt")
-                .icon(icon)
-                .label(label)
-                .variant(ButtonVariant::Ghost)
-                .payload(json!({ "prompt": prompt }))
-                .build()
+        .map(|(id, icon, title, subtitle, prompt)| {
+            nodes::boxed(
+                NodeStyle {
+                    axis: Axis::Vertical,
+                    radius: Some(12),
+                    padding_x: Some(4),
+                    padding_y: Some(4),
+                    bg: Some(SurfaceBg::Card),
+                    border: Some(BorderSide::All),
+                    ..NodeStyle::default()
+                },
+                vec![UiNode::ListItem {
+                    id: (*id).to_owned(),
+                    icon: Some((*icon).to_owned()),
+                    title: (*title).to_owned(),
+                    subtitle: Some((*subtitle).to_owned()),
+                    trailing: None,
+                    badge: None,
+                    active: false,
+                    service: SERVICE.to_owned(),
+                    plugin_id: ID.to_owned(),
+                    action_id: "send_quick_prompt".to_owned(),
+                    payload: json!({ "prompt": prompt }),
+                }],
+            )
         })
         .collect();
-    nodes::justify_row(8, Justify::Center, chips)
+    UiNode::Grid {
+        columns: 3,
+        gap: 10,
+        children: cards,
+    }
 }
 
 fn stream(

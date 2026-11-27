@@ -13,10 +13,10 @@ pub(crate) fn preset() -> ProviderPreset {
         requires_key: true,
         env_var: None,
         models: vec![
-            "anthropic/claude-sonnet-4".to_owned(),
-            "deepseek/deepseek-chat-v3-0324".to_owned(),
+            "google/gemini-2.5-pro".to_owned(),
             "openai/gpt-4.1".to_owned(),
-            "google/gemini-2.5-pro".to_owned()
+            "deepseek/deepseek-chat-v3-0324".to_owned(),
+            "anthropic/claude-haiku-4.5".to_owned()
         ],
         key_source: KeySource::Missing,
         base_url_override: None,

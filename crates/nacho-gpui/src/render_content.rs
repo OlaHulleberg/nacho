@@ -65,10 +65,14 @@ fn render_rich_text(node: &UiNode, palette: NachoPalette) -> AnyElement {
         TextSize::Sm => el.text_sm(),
         TextSize::Base => el.text_base(),
         TextSize::Lg => el.text_lg(),
-        TextSize::Xl => el.text_xl(),
+        TextSize::Xl => el.text_2xl(),
     };
     if *bold {
-        el = el.font_weight(FontWeight::SEMIBOLD);
+        el = el.font_weight(if matches!(size, TextSize::Xl) {
+            FontWeight::BOLD
+        } else {
+            FontWeight::SEMIBOLD
+        });
     }
     if *mono {
         el = el.font_family("monospace");
@@ -111,13 +115,27 @@ fn render_avatar(
     size: Option<u16>,
     rounded: Option<u16>,
 ) -> AnyElement {
-    let px_size = px(f32::from(size.unwrap_or(24)));
-    let px_round = px(f32::from(rounded.unwrap_or(8)));
-    img(rctx.app.logo_image.clone())
+    let raw_size = size.unwrap_or(24);
+    let px_size = px(f32::from(raw_size));
+    let px_round = px(f32::from(rounded.unwrap_or(if raw_size >= 40 { 14 } else { 8 })));
+    let avatar = img(rctx.app.logo_image.clone())
         .size(px_size)
         .rounded(px_round)
-        .flex_shrink_0()
-        .into_any_element()
+        .flex_shrink_0();
+    if raw_size >= 40 {
+        div()
+            .p_1()
+            .rounded(px(f32::from(rounded.unwrap_or(16))))
+            .bg(rctx.palette.accent_soft)
+            .border_1()
+            .border_color(rctx.palette.border)
+            .shadow_md()
+            .flex_shrink_0()
+            .child(avatar)
+            .into_any_element()
+    } else {
+        avatar.into_any_element()
+    }
 }
 
 fn render_status_dot(tone: UiTone, size: Option<u16>, palette: NachoPalette) -> AnyElement {

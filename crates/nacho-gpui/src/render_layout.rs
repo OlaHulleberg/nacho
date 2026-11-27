@@ -231,7 +231,15 @@ fn apply_flex_and_box_style<E: gpui::Styled>(
         el = el.bg(bg);
     }
     if let Some(border) = style.border {
-        el = apply_border_side(el, border, palette.border);
+        let color = if style.bg == Some(SurfaceBg::AccentSoft) {
+            Hsla {
+                a: 0.30,
+                ..palette.accent
+            }
+        } else {
+            palette.border
+        };
+        el = apply_border_side(el, border, color);
     }
     if let Some(radius) = style.radius {
         el = el.rounded(px(f32::from(radius)));
