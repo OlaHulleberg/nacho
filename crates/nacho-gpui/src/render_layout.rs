@@ -68,13 +68,15 @@ fn render_scroll(
     path: &str,
 ) -> AnyElement {
     let rendered = render_children(rctx, children, path, "s");
-    let base: Stateful<Div> = div().id(SharedString::from(format!("scroll-{id}-{path}")));
+    let scroll_id = SharedString::from(format!("scroll-{id}"));
+    let base: Stateful<Div> = div().id(SharedString::from(format!("scroll-inner-{id}-{path}")));
     let bottom_pad = f32::from(style.padding_y.unwrap_or(0)).max(16.0);
     let el = apply_node_style(base.flex(), style, rctx.palette)
         .min_h_0()
         .min_w_0()
         .pb(px(bottom_pad))
         .overflow_y_scrollbar()
+        .id(scroll_id)
         .children(rendered);
     apply_animation(
         el,

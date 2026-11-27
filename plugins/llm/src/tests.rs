@@ -17,6 +17,8 @@ struct FakeTransport {
     calls: Mutex<Vec<(String, String)>>,
     direct: Mutex<Vec<CompleteReq>>,
     providers: Mutex<Option<ProviderStateRes>>,
+    streams: Mutex<Vec<Value>>,
+    stream_available: bool,
     status: u16,
     body: String,
 }
@@ -28,9 +30,16 @@ impl FakeTransport {
             calls: Mutex::new(Vec::new()),
             direct: Mutex::new(Vec::new()),
             providers: Mutex::new(None),
+            streams: Mutex::new(Vec::new()),
+            stream_available: true,
             status,
             body: body.to_owned(),
         }
+    }
+
+    fn without_stream(mut self) -> Self {
+        self.stream_available = false;
+        self
     }
 
     fn with_providers(self, state: ProviderStateRes) -> Self {
@@ -43,6 +52,13 @@ impl FakeTransport {
 
     fn sent(&self) -> Vec<HttpRequest> {
         self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn streamed(&self) -> Vec<Value> {
+        self.streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -81,6 +97,24 @@ impl Transport for FakeTransport {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push((service.to_owned(), method.to_owned()));
+        if service == services::HTTP && method == "request_stream" {
+            self.streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(input.clone());
+            if !self.stream_available {
+                return Err(Fault::new(
+                    "unknown_method",
+                    "unsupported http method request_stream",
+                ));
+            }
+            let response = HttpResponse {
+                status: self.status,
+                headers: BTreeMap::new(),
+                body: self.body.clone(),
+            };
+            return Ok(serde_json::to_value(&response)?);
+        }
         if service == services::PROVIDERS && method == "get_state" {
             let state = self
                 .providers
@@ -402,4 +436,148 @@ fn rejects_unknown_provider_after_registry_lookup() {
     let bytes = serde_json::to_vec(&request).expect("encode");
     let error = block_on(api::handle(&transport, "complete", &bytes)).expect_err("must fail");
     assert_eq!(error.code, "unknown_provider");
+}
+
+fn stream_request(provider: &str, model: &str) -> Value {
+    json!({
+        "config": { "provider": provider, "model": model, "api_key": "sk-test" },
+        "messages": [ { "role": "user", "content": "hello" } ],
+        "stream_session_id": "sess-1"
+    })
+}
+
+fn streamed(transport: &FakeTransport) -> Value {
+    transport.streamed().into_iter().next().unwrap_or(Value::Null)
+}
+
+fn body_of(value: &Value) -> Value {
+    let raw = value.get("body").and_then(Value::as_str).unwrap_or_default();
+    serde_json::from_str(raw).unwrap_or(Value::Null)
+}
+
+const OPENAI_SSE: &str = r#"data: {"choices":[{"delta":{"content":"Hel"}}]}
+
+data: {"choices":[{"delta":{"content":"lo"}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"code_exec","arguments":"{\"code\":"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3}}
+
+data: [DONE]
+"#;
+
+const ANTHROPIC_SSE: &str = r#"event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":11,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" there"}}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"code_exec","input":{}}}
+
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"code\":"}}
+
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"ls\"}"}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}
+
+data: {"type":"message_stop"}
+"#;
+
+const GEMINI_SSE: &str = r#"data: {"candidates":[{"content":{"parts":[{"text":"Hel"}]}}]}
+
+data: {"candidates":[{"content":{"parts":[{"text":"lo"},{"functionCall":{"name":"code_exec","args":{"code":"ls"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}}
+"#;
+
+#[test]
+fn openai_streams_text_and_chunked_tool_arguments() {
+    let transport = FakeTransport::new(200, OPENAI_SSE);
+    let reply = call(&transport, &stream_request("openai-compatible", "gpt-4o-mini"));
+    assert_eq!(reply["content"], json!("Hello"));
+    assert_eq!(reply["finish_reason"], json!("tool_calls"));
+    assert_eq!(reply["tool_calls"][0]["id"], json!("call_1"));
+    assert_eq!(reply["tool_calls"][0]["name"], json!("code_exec"));
+    assert_eq!(
+        reply["tool_calls"][0]["arguments"],
+        json!("{\"code\":\"ls\"}")
+    );
+    assert_eq!(reply["usage"]["prompt_tokens"], json!(5));
+    assert_eq!(reply["usage"]["completion_tokens"], json!(3));
+    let streamed = streamed(&transport);
+    assert_eq!(streamed["session_id"], json!("sess-1"));
+    assert_eq!(streamed["protocol"], json!("openai-compatible"));
+    assert_eq!(body_of(&streamed)["stream"], json!(true));
+    assert!(transport.sent().is_empty());
+}
+
+#[test]
+fn openai_stream_falls_back_to_json_payload() {
+    let body = r#"{"choices":[{"message":{"content":"plain"},"finish_reason":"stop"}]}"#;
+    let transport = FakeTransport::new(200, body);
+    let reply = call(&transport, &stream_request("openai-compatible", "m"));
+    assert_eq!(reply["content"], json!("plain"));
+    assert_eq!(reply["finish_reason"], json!("stop"));
+    assert!(transport.sent().is_empty());
+}
+
+#[test]
+fn openai_stream_falls_back_when_host_lacks_method() {
+    let transport = FakeTransport::new(200, OPENAI_SSE).without_stream();
+    let reply = call(&transport, &stream_request("openai-compatible", "m"));
+    assert_eq!(reply["content"], json!("Hello"));
+    let sent = transport.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].url, "https://api.openai.com/v1/chat/completions");
+    let body: Value =
+        serde_json::from_str(sent[0].body.as_deref().unwrap_or_default()).expect("body");
+    assert_eq!(body["stream"], json!(true));
+}
+
+#[test]
+fn anthropic_streams_text_and_tool_use_input() {
+    let transport = FakeTransport::new(200, ANTHROPIC_SSE);
+    let reply = call(&transport, &stream_request("anthropic", "claude-sonnet-4-5"));
+    assert_eq!(reply["content"], json!("Hi there"));
+    assert_eq!(reply["finish_reason"], json!("tool_use"));
+    assert_eq!(reply["tool_calls"][0]["id"], json!("toolu_1"));
+    assert_eq!(reply["tool_calls"][0]["name"], json!("code_exec"));
+    assert_eq!(
+        reply["tool_calls"][0]["arguments"],
+        json!("{\"code\":\"ls\"}")
+    );
+    assert_eq!(reply["usage"]["prompt_tokens"], json!(11));
+    assert_eq!(reply["usage"]["completion_tokens"], json!(9));
+    let streamed = streamed(&transport);
+    assert_eq!(streamed["session_id"], json!("sess-1"));
+    assert_eq!(streamed["protocol"], json!("anthropic"));
+    assert_eq!(body_of(&streamed)["stream"], json!(true));
+    assert!(transport.sent().is_empty());
+}
+
+#[test]
+fn gemini_streams_text_function_calls_and_usage() {
+    let transport = FakeTransport::new(200, GEMINI_SSE);
+    let reply = call(&transport, &stream_request("gemini", "gemini-2.5-pro"));
+    assert_eq!(reply["content"], json!("Hello"));
+    assert_eq!(reply["finish_reason"], json!("STOP"));
+    assert_eq!(reply["tool_calls"][0]["id"], json!("call_0"));
+    assert_eq!(reply["tool_calls"][0]["name"], json!("code_exec"));
+    assert_eq!(reply["tool_calls"][0]["arguments"], json!("{\"code\":\"ls\"}"));
+    assert_eq!(reply["usage"]["prompt_tokens"], json!(7));
+    assert_eq!(reply["usage"]["completion_tokens"], json!(2));
+    let streamed = streamed(&transport);
+    assert_eq!(streamed["session_id"], json!("sess-1"));
+    assert_eq!(streamed["protocol"], json!("gemini"));
+    assert_eq!(
+        streamed["url"],
+        json!(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=sk-test"
+        )
+    );
+    assert!(transport.sent().is_empty());
 }

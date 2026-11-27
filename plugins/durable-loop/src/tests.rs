@@ -849,4 +849,16 @@ fn mock_provider_keeps_history_deterministic() {
     };
     assert_eq!(first.messages[0].role, "user");
     assert_eq!(first.messages.len(), 1);
+    assert_eq!(first.stream_session_id, None);
+}
+
+#[test]
+fn real_provider_requests_stream_for_session() {
+    let host = scripted_host();
+    let _ = block_on(driver::run_turn(&host, request(4, Some(1))));
+    let requests = requests(&host);
+    let Some(first) = requests.first() else {
+        return;
+    };
+    assert_eq!(first.stream_session_id.as_deref(), Some("session"));
 }

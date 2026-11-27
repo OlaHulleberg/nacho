@@ -1,17 +1,31 @@
 use std::error::Error;
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
+use axum::Router;
+use axum::body::Body;
+use axum::http::{StatusCode, header};
+use axum::response::Response;
+use axum::routing::{get, post};
+use futures_util::stream;
+use nacho_contracts::agent::{LoopPhase, RunTurnReq, TurnRes};
+use nacho_contracts::llm::ModelConfig;
+use nacho_contracts::marketplace::{PluginPackage, RegistryIndex};
 use nacho_contracts::projects::{AddProjectReq, GitDiffReq, GitStatusRes, ProjectInfo};
 use nacho_contracts::protocol::PluginUnloadReq;
 use nacho_contracts::providers::{KeySource, ProviderStateRes, SaveProviderReq};
 use nacho_contracts::services;
+use nacho_contracts::session::{CreateSessionReq, GetEventsReq, GetEventsRes};
+use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiNode, UiSnapshot};
 use nacho_host_local::boot_full_kernel;
 use nacho_kernel::{Kernel, Payload};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 async fn call_json<T: DeserializeOwned>(
     kernel: &Kernel,
@@ -284,5 +298,216 @@ async fn full_harness_providers_app_store_dropdowns_and_real_tools() -> Result<(
     verify_app_store_theme_swap(&kernel).await?;
     verify_app_store_extensions(&kernel).await?;
     verify_real_workspace_tools_and_git(&kernel).await?;
+    Ok(())
+}
+
+async fn sse_mock_handler() -> Response<Body> {
+    let chunks = vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"from \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Nacho SSE!\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ];
+    let body_stream = stream::unfold(chunks.into_iter(), |mut iter| async move {
+        let next = iter.next()?;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        Some((Ok::<_, std::io::Error>(next.as_bytes().to_vec()), iter))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from_stream(body_stream))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+async fn spawn_sse_server() -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), Box<dyn Error>> {
+    let app = Router::new().route("/v1/chat/completions", post(sse_mock_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((addr, handle))
+}
+
+async fn assert_sse_reply_and_cleared_draft(kernel: &Kernel, session_id: &str) -> Result<(), Box<dyn Error>> {
+    let events: GetEventsRes = call_json(
+        kernel,
+        services::SESSION,
+        "get_events",
+        &serde_json::to_value(GetEventsReq {
+            session_id: session_id.to_owned(),
+            after_seq: 0,
+            limit: None,
+        })?,
+    )
+    .await?;
+    let reply = events
+        .events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "assistant_message")
+        .and_then(|e| e.payload.get("content").and_then(Value::as_str))
+        .unwrap_or_default();
+    assert_eq!(reply, "Hello from Nacho SSE!");
+    let draft: KvGetRes = call_json(
+        kernel,
+        services::STORAGE,
+        "kv_get",
+        &serde_json::to_value(KvGetReq {
+            namespace: "loop_stream".to_owned(),
+            key: session_id.to_owned(),
+        })?,
+    )
+    .await?;
+    assert!(draft.value.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn token_by_token_sse_streaming_emits_live_deltas_and_clears_draft()
+-> Result<(), Box<dyn Error>> {
+    let (addr, server) = spawn_sse_server().await?;
+    let (kernel, rpc) = boot_full_kernel(None).await?;
+    let mut rx = rpc.subscribe_notifications();
+    let _: Value = call_json(
+        &kernel,
+        services::SESSION,
+        "create_session",
+        &serde_json::to_value(CreateSessionReq {
+            id: "s-sse".to_owned(),
+            title: "SSE Test".to_owned(),
+        })?,
+    )
+    .await?;
+    let turn_req = RunTurnReq {
+        session_id: "s-sse".to_owned(),
+        prompt: "say hello".to_owned(),
+        model_config: ModelConfig {
+            provider: "openai-compatible".to_owned(),
+            model: "test-stream-model".to_owned(),
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key: Some("test-key".to_owned()),
+            max_tokens: None,
+        },
+        max_steps: 4,
+        step_budget: None,
+    };
+    let turn: TurnRes = call_json(
+        &kernel,
+        services::LOOP,
+        "run_turn",
+        &serde_json::to_value(turn_req)?,
+    )
+    .await?;
+    assert!(matches!(turn.phase, LoopPhase::Completed { .. }));
+    let mut delta_events = 0_usize;
+    while let Ok(note) = rx.try_recv() {
+        if serde_json::to_string(&note)?.contains("agent.delta") {
+            delta_events += 1;
+        }
+    }
+    assert!(delta_events >= 2, "expected >=2 agent.delta events, got {delta_events}");
+    assert_sse_reply_and_cleared_draft(&kernel, "s-sse").await?;
+    server.abort();
+    Ok(())
+}
+
+async fn spawn_binary_registry(
+    wasm_bytes: Vec<u8>,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), Box<dyn Error>> {
+    let digest: String = Sha256::digest(&wasm_bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let index = RegistryIndex {
+        packages: vec![PluginPackage {
+            id: "example.greeter".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Live WASM greeter".to_owned(),
+            sha256: digest,
+            download_url: format!("http://{addr}/packages/example.greeter/1.0.0.wasm"),
+            provides: vec!["service.greeter".to_owned()],
+            requires: Vec::new(),
+        }],
+    };
+    let index_json = serde_json::to_string(&index)?;
+    let app = Router::new()
+        .route(
+            "/index.json",
+            get(move || {
+                let body = index_json.clone();
+                async move {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap_or_else(|_| Response::new(Body::empty()))
+                }
+            }),
+        )
+        .route(
+            "/packages/example.greeter/1.0.0.wasm",
+            get(move || {
+                let bytes = wasm_bytes.clone();
+                async move {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/wasm")
+                        .body(Body::from(bytes))
+                        .unwrap_or_else(|_| Response::new(Body::empty()))
+                }
+            }),
+        );
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((addr, handle))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn marketplace_installs_binary_wasm_component_from_registry_and_invokes_it()
+-> Result<(), Box<dyn Error>> {
+    let wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/example-greeter/target/wasm32-wasip2/release/example_greeter.wasm");
+    if !wasm_path.exists() {
+        return Ok(());
+    }
+    let (addr, server) = spawn_binary_registry(fs::read(&wasm_path)?).await?;
+    let (kernel, _rpc) = boot_full_kernel(None).await?;
+    let set_url = ui_action(
+        &kernel,
+        services::MARKETPLACE,
+        "set_registry_url",
+        json!({ "value": format!("http://{addr}/index.json") }),
+    )
+    .await?;
+    assert!(set_url.ok);
+    let install_res = ui_action(
+        &kernel,
+        services::MARKETPLACE,
+        "install_remote",
+        json!({ "id": "example.greeter" }),
+    )
+    .await?;
+    assert!(install_res.ok, "install failed: {:?}", install_res.message);
+    let greeting: Value =
+        call_json(&kernel, "service.greeter", "greet", &json!({ "name": "Cloudflare" })).await?;
+    assert_eq!(
+        greeting.get("greeting").and_then(Value::as_str),
+        Some("Hello from Nacho v1, Cloudflare!")
+    );
+    let remove_res = ui_action(
+        &kernel,
+        services::MARKETPLACE,
+        "remove_remote",
+        json!({ "id": "example.greeter" }),
+    )
+    .await?;
+    assert!(remove_res.ok);
+    server.abort();
     Ok(())
 }

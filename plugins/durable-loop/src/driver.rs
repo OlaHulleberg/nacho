@@ -99,17 +99,29 @@ fn pending_exec(checkpoint: &LoopCheckpoint, call_id: &str) -> Result<ExecCall, 
 
 async fn model_step<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result<(), HostError> {
     emit_thinking(host, checkpoint).await;
+    store::clear_stream(host, &checkpoint.session_id).await;
     let request = CompleteReq {
         config: checkpoint.model_config.clone(),
         messages: checkpoint.messages.clone(),
         tools: tool_definitions(host).await,
+        stream_session_id: stream_session(checkpoint),
     };
-    match call_json::<_, _, CompleteRes>(host, services::LLM, "complete", &request).await {
+    let result = call_json::<_, _, CompleteRes>(host, services::LLM, "complete", &request).await;
+    store::clear_stream(host, &checkpoint.session_id).await;
+    match result {
         Ok(response) => {
             let advance = machine::accept_model(checkpoint, response);
             persist_model(host, checkpoint, advance).await
         }
         Err(error) => recover_model_error(host, checkpoint, error.message).await,
+    }
+}
+
+fn stream_session(checkpoint: &LoopCheckpoint) -> Option<String> {
+    if checkpoint.model_config.provider == MOCK_PROVIDER {
+        None
+    } else {
+        Some(checkpoint.session_id.clone())
     }
 }
 
@@ -295,6 +307,7 @@ async fn recover_model_error<H: Host>(
     let error = format!("model error: {message}");
     machine::set_failed(checkpoint, &error);
     store::save(host, checkpoint).await?;
+    store::clear_stream(host, &checkpoint.session_id).await;
     let event = json!({"role": "system", "content": &error});
     store::append(host, &checkpoint.session_id, "error", event).await?;
     let payload = json!({
@@ -311,6 +324,7 @@ async fn recover_model_error<H: Host>(
 async fn cancelled<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result<(), HostError> {
     machine::set_completed(checkpoint, "Stopped.");
     store::save(host, checkpoint).await?;
+    store::clear_stream(host, &checkpoint.session_id).await;
     let payload = json!({
         "session_id": &checkpoint.session_id,
         "turn_id": checkpoint.turn_id,

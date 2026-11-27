@@ -3,7 +3,7 @@ use nacho_contracts::services;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
 };
-use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::TurnStatusRes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::host::{Host, HostError, call_json, call_void};
 
 const STATUS_NS: &str = "loop_status";
+const STREAM_NS: &str = "loop_stream";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct LoopStatus {
@@ -90,10 +91,19 @@ pub(crate) async fn touch<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {
 }
 
 pub(crate) async fn finish_turn<H: Host>(host: &H, session_id: &str) {
+    clear_stream(host, session_id).await;
     let mut status = load_status(host, session_id).await;
     status.running = false;
     status.cancel = false;
     let _ = put_status(host, session_id, &status).await;
+}
+
+pub(crate) async fn clear_stream<H: Host>(host: &H, session_id: &str) {
+    let request = KvDeleteReq {
+        namespace: STREAM_NS.to_owned(),
+        key: session_id.to_owned(),
+    };
+    let _ = call_void(host, services::STORAGE, "kv_delete", &request).await;
 }
 
 pub(crate) async fn is_cancelled<H: Host>(host: &H, session_id: &str) -> bool {

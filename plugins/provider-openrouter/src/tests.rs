@@ -110,6 +110,7 @@ fn request() -> CompleteReq {
             tool_call_id: None,
         }],
         tools: Vec::new(),
+        stream_session_id: None,
     }
 }
 

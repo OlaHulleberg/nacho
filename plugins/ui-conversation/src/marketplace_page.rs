@@ -1,3 +1,4 @@
+use nacho_contracts::marketplace::PluginPackage;
 use nacho_contracts::services;
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
@@ -10,7 +11,7 @@ use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
 use crate::state::StudioState;
 
-const CATEGORIES: [&str; 3] = ["All", "Themes", "Tools"];
+const CATEGORIES: [&str; 4] = ["All", "WASM Plugins", "Themes", "Tools"];
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct CatalogItem {
@@ -36,6 +37,20 @@ struct CatalogRes {
     installed_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct LiveRegistryRes {
+    #[serde(default)]
+    registry_url: String,
+    #[serde(default)]
+    online: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    packages: Vec<PluginPackage>,
+    #[serde(default)]
+    installed_ids: Vec<String>,
+}
+
 #[derive(Serialize)]
 struct CatalogReq<'a> {
     query: &'a str,
@@ -43,15 +58,20 @@ struct CatalogReq<'a> {
 }
 
 pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
-    let catalog = load(host, studio).await;
-    let mut children = vec![header(), search(studio)];
+    let catalog = load_catalog(host, studio).await;
+    let live = load_live(host, studio).await;
+    let mut children = vec![header(&live), search(studio), pills(studio)];
     if featured_visible(studio)
         && let Some(item) = featured(&catalog)
     {
-        children.push(hero(item, installed(&catalog, &item.id)));
+        children.push(hero(item, installed(&catalog.installed_ids, &item.id)));
     }
-    children.push(pills(studio));
-    children.push(grid(&catalog));
+    if show_wasm(studio) {
+        children.push(wasm_section(&live));
+    }
+    if show_catalog(studio) {
+        children.push(catalog_section(&catalog));
+    }
     UiNode::Scroll {
         id: "market-scroll".to_owned(),
         style: NodeStyle {
@@ -66,11 +86,10 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     }
 }
 
-async fn load<H: Host>(host: &H, studio: &StudioState) -> CatalogRes {
-    let category = if studio.market_category == "All" {
-        None
-    } else {
-        Some(studio.market_category.as_str())
+async fn load_catalog<H: Host>(host: &H, studio: &StudioState) -> CatalogRes {
+    let category = match studio.market_category.as_str() {
+        "All" | "WASM Plugins" => None,
+        other => Some(other),
     };
     let request = CatalogReq {
         query: &studio.market_query,
@@ -83,8 +102,28 @@ async fn load<H: Host>(host: &H, studio: &StudioState) -> CatalogRes {
         .unwrap_or_default()
 }
 
+async fn load_live<H: Host>(host: &H, studio: &StudioState) -> LiveRegistryRes {
+    host.call(
+        services::MARKETPLACE,
+        "live_registry",
+        json!({ "query": studio.market_query }),
+    )
+    .await
+    .ok()
+    .and_then(|value| serde_json::from_value(value).ok())
+    .unwrap_or_default()
+}
+
 fn encode(request: &CatalogReq<'_>) -> serde_json::Value {
     serde_json::to_value(request).unwrap_or(serde_json::Value::Null)
+}
+
+fn show_wasm(studio: &StudioState) -> bool {
+    matches!(studio.market_category.as_str(), "All" | "WASM Plugins")
+}
+
+fn show_catalog(studio: &StudioState) -> bool {
+    studio.market_category != "WASM Plugins"
 }
 
 fn featured_visible(studio: &StudioState) -> bool {
@@ -99,21 +138,32 @@ fn featured(catalog: &CatalogRes) -> Option<&CatalogItem> {
         .or_else(|| catalog.items.first())
 }
 
-fn installed(catalog: &CatalogRes, id: &str) -> bool {
-    catalog.installed_ids.iter().any(|known| known == id)
+fn installed(ids: &[String], id: &str) -> bool {
+    ids.iter().any(|known| known == id)
 }
 
-fn header() -> UiNode {
+fn header(live: &LiveRegistryRes) -> UiNode {
+    let status = if live.online {
+        nodes::badge("Cloudflare Registry · Live", UiTone::Success)
+    } else {
+        nodes::badge("Registry Offline", UiTone::Warning)
+    };
     let title = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(2),
+            gap: Some(4),
             ..NodeStyle::default()
         },
         vec![
-            nodes::bold("Marketplace", TextSize::Xl, UiTone::Default),
+            nodes::row(
+                10,
+                vec![
+                    nodes::bold("Marketplace", TextSize::Xl, UiTone::Default),
+                    status,
+                ],
+            ),
             nodes::text(
-                "Extend Nacho live — themes, tools, runtimes & workflows",
+                "Hot-load signed WASM Component plugins from Cloudflare Workers or install live themes & tools",
                 TextSize::Xs,
                 UiTone::Muted,
             ),
@@ -130,7 +180,7 @@ fn header() -> UiNode {
 fn search(studio: &StudioState) -> UiNode {
     UiNode::TextInput {
         field_id: "market_search".to_owned(),
-        placeholder: "Search apps, themes, tools...".to_owned(),
+        placeholder: "Search WASM plugins, themes, tools...".to_owned(),
         value: studio.market_query.clone(),
         icon: Some("search".to_owned()),
         shortcut_hint: None,
@@ -151,15 +201,179 @@ fn pills(studio: &StudioState) -> UiNode {
 
 fn pill(studio: &StudioState, category: &str) -> UiNode {
     let active = studio.market_category == category;
-    Action::new(&format!("market-pill-{category}"), SERVICE, "set_market_category")
-        .label(category)
-        .variant(if active {
-            ButtonVariant::Secondary
-        } else {
-            ButtonVariant::Ghost
-        })
-        .payload(json!({ "category": category }))
-        .build()
+    Action::new(
+        &format!("market-pill-{category}"),
+        SERVICE,
+        "set_market_category",
+    )
+    .label(category)
+    .variant(if active {
+        ButtonVariant::Secondary
+    } else {
+        ButtonVariant::Ghost
+    })
+    .payload(json!({ "category": category }))
+    .build()
+}
+
+fn wasm_section(live: &LiveRegistryRes) -> UiNode {
+    let mut children = vec![
+        nodes::justify_row(
+            8,
+            Justify::Between,
+            vec![
+                nodes::bold("Cloudflare WASM Registry", TextSize::Sm, UiTone::Default),
+                nodes::text(
+                    format!("{} packages", live.packages.len()),
+                    TextSize::Xs,
+                    UiTone::Muted,
+                ),
+            ],
+        ),
+        registry_bar(live),
+    ];
+    if let Some(error) = live.error.as_deref().filter(|_| !live.online) {
+        children.push(UiNode::Card {
+            title: Some("Registry unreachable".to_owned()),
+            tone: UiTone::Warning,
+            children: vec![nodes::text(error, TextSize::Xs, UiTone::Muted)],
+        });
+    } else if live.packages.is_empty() {
+        children.push(UiNode::Card {
+            title: Some("No WASM packages match".to_owned()),
+            tone: UiTone::Muted,
+            children: vec![nodes::text(
+                "Publish a wasm32-wasip2 component or clear your search filter.",
+                TextSize::Xs,
+                UiTone::Muted,
+            )],
+        });
+    } else {
+        children.push(UiNode::Grid {
+            columns: 2,
+            gap: 14,
+            children: live
+                .packages
+                .iter()
+                .map(|pkg| wasm_card(pkg, installed(&live.installed_ids, &pkg.id)))
+                .collect(),
+        });
+    }
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(12),
+            ..NodeStyle::default()
+        },
+        children,
+    )
+}
+
+fn registry_bar(live: &LiveRegistryRes) -> UiNode {
+    UiNode::TextInput {
+        field_id: "market_registry_url".to_owned(),
+        placeholder: "https://nacho-marketplace-cf.ola-hulleberg.workers.dev/index.json".to_owned(),
+        value: live.registry_url.clone(),
+        icon: Some("cloud".to_owned()),
+        shortcut_hint: Some("Enter to switch".to_owned()),
+        masked: false,
+        service: services::MARKETPLACE.to_owned(),
+        plugin_id: "nacho.marketplace".to_owned(),
+        submit_action: Some("set_registry_url".to_owned()),
+    }
+}
+
+fn wasm_card(pkg: &PluginPackage, is_installed: bool) -> UiNode {
+    let head = nodes::row(
+        10,
+        vec![
+            icon_tile("puzzle"),
+            nodes::boxed(
+                NodeStyle {
+                    axis: Axis::Vertical,
+                    gap: Some(2),
+                    flex_grow: Some(1),
+                    ..NodeStyle::default()
+                },
+                vec![
+                    nodes::bold(pkg.id.as_str(), TextSize::Sm, UiTone::Default),
+                    nodes::text(
+                        format!("v{} · sha256:{}", pkg.version, short_sha(&pkg.sha256)),
+                        TextSize::Xs,
+                        UiTone::Muted,
+                    ),
+                ],
+            ),
+            nodes::badge("WASM", UiTone::Accent),
+        ],
+    );
+    let provides = if pkg.provides.is_empty() {
+        String::new()
+    } else {
+        format!("Provides: {}", pkg.provides.join(", "))
+    };
+    let foot = nodes::justify_row(
+        8,
+        Justify::Between,
+        vec![
+            status_label(is_installed),
+            remote_install_button(&pkg.id, is_installed),
+        ],
+    );
+    let mut body = vec![
+        head,
+        nodes::text(pkg.description.as_str(), TextSize::Xs, UiTone::Muted),
+    ];
+    if !provides.is_empty() {
+        body.push(nodes::text(provides, TextSize::Xs, UiTone::Muted));
+    }
+    body.push(foot);
+    nodes::boxed(card_style(14, 18, 16), body)
+}
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..10).unwrap_or(sha)
+}
+
+fn remote_install_button(id: &str, is_installed: bool) -> UiNode {
+    let (label, variant, action) = if is_installed {
+        ("Uninstall", ButtonVariant::Secondary, "remove_remote")
+    } else {
+        ("Install WASM", ButtonVariant::Primary, "install_remote")
+    };
+    Action::new(
+        &format!("market-{action}-{id}"),
+        services::MARKETPLACE,
+        action,
+    )
+    .label(label)
+    .variant(variant)
+    .plugin_id("nacho.marketplace")
+    .payload(json!({ "id": id }))
+    .build()
+}
+
+fn catalog_section(catalog: &CatalogRes) -> UiNode {
+    let heading = nodes::justify_row(
+        8,
+        Justify::Between,
+        vec![
+            nodes::bold("Built-in Themes & Tools", TextSize::Sm, UiTone::Default),
+            nodes::text(
+                format!("{} extensions", catalog.items.len()),
+                TextSize::Xs,
+                UiTone::Muted,
+            ),
+        ],
+    );
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(12),
+            ..NodeStyle::default()
+        },
+        vec![heading, grid(catalog)],
+    )
 }
 
 fn grid(catalog: &CatalogRes) -> UiNode {
@@ -180,12 +394,12 @@ fn grid(catalog: &CatalogRes) -> UiNode {
         children: catalog
             .items
             .iter()
-            .map(|item| card(item, installed(catalog, &item.id)))
+            .map(|item| card(item, installed(&catalog.installed_ids, &item.id)))
             .collect(),
     }
 }
 
-fn card(item: &CatalogItem, installed: bool) -> UiNode {
+fn card(item: &CatalogItem, is_installed: bool) -> UiNode {
     let head = nodes::row(
         10,
         vec![
@@ -213,8 +427,8 @@ fn card(item: &CatalogItem, installed: bool) -> UiNode {
         8,
         Justify::Between,
         vec![
-            status_label(installed),
-            install_button(&item.id, installed, "Install", "Remove"),
+            status_label(is_installed),
+            install_button(&item.id, is_installed, "Install", "Remove"),
         ],
     );
     nodes::boxed(card_style(14, 18, 16), vec![head, description(item), foot])
@@ -224,15 +438,15 @@ fn description(item: &CatalogItem) -> UiNode {
     nodes::text(item.description.as_str(), TextSize::Xs, UiTone::Muted)
 }
 
-fn status_label(installed: bool) -> UiNode {
-    if installed {
+fn status_label(is_installed: bool) -> UiNode {
+    if is_installed {
         nodes::badge("Installed", UiTone::Success)
     } else {
         nodes::text("Available", TextSize::Xs, UiTone::Muted)
     }
 }
 
-fn hero(item: &CatalogItem, installed: bool) -> UiNode {
+fn hero(item: &CatalogItem, is_installed: bool) -> UiNode {
     let badge = nodes::badge("FEATURED", UiTone::Accent);
     let title = nodes::row(
         10,
@@ -247,7 +461,7 @@ fn hero(item: &CatalogItem, installed: bool) -> UiNode {
         TextSize::Xs,
         UiTone::Muted,
     );
-    let action = install_button(&item.id, installed, "Install", "Installed · Remove");
+    let action = install_button(&item.id, is_installed, "Install", "Installed · Remove");
     let body = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -267,18 +481,22 @@ fn hero(item: &CatalogItem, installed: bool) -> UiNode {
     nodes::boxed(style, vec![body, action])
 }
 
-fn install_button(id: &str, installed: bool, install: &str, remove: &str) -> UiNode {
-    let (label, variant, action) = if installed {
+fn install_button(id: &str, is_installed: bool, install: &str, remove: &str) -> UiNode {
+    let (label, variant, action) = if is_installed {
         (remove, ButtonVariant::Secondary, "remove_catalog")
     } else {
         (install, ButtonVariant::Primary, "install_catalog")
     };
-    Action::new(&format!("market-{action}-{id}"), services::MARKETPLACE, action)
-        .label(label)
-        .variant(variant)
-        .plugin_id("nacho.marketplace")
-        .payload(json!({ "id": id }))
-        .build()
+    Action::new(
+        &format!("market-{action}-{id}"),
+        services::MARKETPLACE,
+        action,
+    )
+    .label(label)
+    .variant(variant)
+    .plugin_id("nacho.marketplace")
+    .payload(json!({ "id": id }))
+    .build()
 }
 
 fn icon_tile(name: &str) -> UiNode {

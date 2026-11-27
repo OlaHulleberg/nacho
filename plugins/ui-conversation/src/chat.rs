@@ -4,6 +4,7 @@ use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
 use nacho_contracts::runtime::{CloudOnboardingState, RuntimeTarget};
 use nacho_contracts::services;
 use nacho_contracts::session::{GetEventsReq, GetEventsRes, ListSessionsRes, SessionEvent, SessionMeta};
+use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, DropdownItem, Justify, NodeStyle, SurfaceBg, TextSize,
@@ -33,6 +34,11 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let events = load_events(host, &studio).await?;
     let files = load_files(host, &studio).await?;
     let running = turn_running(host, studio.selected_session_id.as_deref()).await;
+    let stream_draft = if running {
+        load_stream_draft(host, studio.selected_session_id.as_deref()).await
+    } else {
+        None
+    };
     let git = project_status(host, &projects).await;
     let title = thread_title(&studio, &sessions);
     let mut children = Vec::new();
@@ -40,10 +46,10 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
         children.push(banner(message));
     }
     children.push(header(&studio, &title, &runtimes.active, projects.active.as_ref(), &git));
-    if events.is_empty() {
+    if events.is_empty() && stream_draft.is_none() {
         children.push(hero(&runtimes, &providers, &projects));
     } else {
-        children.push(stream(&events, &files, running));
+        children.push(stream(&events, &files, running, stream_draft.as_deref()));
         children.push(dock(&runtimes, &providers, &projects, running));
     }
     Ok(nodes::stage(children))
@@ -85,6 +91,21 @@ async fn load_files<H: Host>(
         Ok(response) => Ok(response.files),
         Err(_) => Ok(BTreeMap::new()),
     }
+}
+
+async fn load_stream_draft<H: Host>(host: &H, session_id: Option<&str>) -> Option<String> {
+    let session_id = session_id?;
+    let request = KvGetReq {
+        namespace: "loop_stream".to_owned(),
+        key: session_id.to_owned(),
+    };
+    let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request)
+        .await
+        .ok()?;
+    response
+        .value
+        .and_then(|val| val.as_str().map(str::to_owned))
+        .filter(|text| !text.is_empty())
 }
 
 async fn turn_running<H: Host>(host: &H, session_id: Option<&str>) -> bool {
@@ -545,10 +566,18 @@ fn starters() -> UiNode {
     nodes::justify_row(8, Justify::Center, chips)
 }
 
-fn stream(events: &[SessionEvent], files: &BTreeMap<String, String>, running: bool) -> UiNode {
+fn stream(
+    events: &[SessionEvent],
+    files: &BTreeMap<String, String>,
+    running: bool,
+    draft: Option<&str>,
+) -> UiNode {
     let mut children = events::build(events, files);
+    if let Some(text) = draft {
+        children.push(live_draft(text));
+    }
     if running {
-        children.push(running_row());
+        children.push(running_row(draft.is_some()));
     }
     let inner = nodes::centered(760, 16, children);
     UiNode::Scroll {
@@ -565,9 +594,32 @@ fn stream(events: &[SessionEvent], files: &BTreeMap<String, String>, running: bo
     }
 }
 
-fn running_row() -> UiNode {
+fn live_draft(text: &str) -> UiNode {
+    let markdown = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            flex_grow: Some(1),
+            ..NodeStyle::default()
+        },
+        vec![UiNode::Markdown {
+            id: "assistant-live-stream".to_owned(),
+            content: text.to_owned(),
+        }],
+    );
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            gap: Some(12),
+            align: Some(Align::Start),
+            ..NodeStyle::default()
+        },
+        vec![nodes::avatar(22), markdown],
+    )
+}
+
+fn running_row(streaming: bool) -> UiNode {
     let spinner = UiNode::Spinner {
-        label: Some("Working...".to_owned()),
+        label: Some(if streaming { "Streaming..." } else { "Thinking..." }.to_owned()),
         size: None,
     };
     let stop = Action::new("conv-stream-stop", SERVICE, "stop_turn")

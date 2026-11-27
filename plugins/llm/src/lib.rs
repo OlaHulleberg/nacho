@@ -9,6 +9,7 @@ pub mod gemini;
 pub mod mock;
 pub mod openai;
 pub mod rt;
+pub mod sse;
 pub mod transport;
 
 #[cfg(feature = "native")]

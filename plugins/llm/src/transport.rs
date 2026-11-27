@@ -1,6 +1,6 @@
 use std::future::Future;
 
-use nacho_contracts::http::{HttpRequest, HttpResponse};
+use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::services;
 use nacho_sdk::PluginCtx;
 use serde_json::Value;
@@ -31,6 +31,31 @@ pub trait Transport {
         method: &str,
         input: &Value,
     ) -> impl Future<Output = Result<Value, Fault>> + MaybeSend;
+
+    fn request_stream(
+        &self,
+        request: &HttpStreamReq,
+    ) -> impl Future<Output = Result<HttpResponse, Fault>> + MaybeSend
+    where
+        Self: Sync,
+    {
+        async move {
+            let input = serde_json::to_value(request)?;
+            match self.call(services::HTTP, "request_stream", &input).await {
+                Ok(value) => Ok(serde_json::from_value(value)?),
+                Err(error) if error.code == "unknown_method" => {
+                    let plain = HttpRequest {
+                        method: request.method.clone(),
+                        url: request.url.clone(),
+                        headers: request.headers.clone(),
+                        body: request.body.clone(),
+                    };
+                    self.request(&plain).await
+                }
+                Err(error) => Err(error),
+            }
+        }
+    }
 }
 
 pub struct GuestTransport {

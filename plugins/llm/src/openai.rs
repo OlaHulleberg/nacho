@@ -1,27 +1,59 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::http::HttpRequest;
+use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, TokenUsage, ToolCall, ToolDef};
 use serde_json::{Map, Value, json};
 
 use crate::fault::Fault;
+use crate::sse;
 use crate::transport::Transport;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+pub const PROTOCOL: &str = "openai-compatible";
 const PATH: &str = "/chat/completions";
 
 pub async fn complete<T: Transport + Sync>(
     transport: &T,
     request: &CompleteReq,
 ) -> Result<CompleteRes, Fault> {
-    let response = transport.request(&build_request(request)).await?;
-    if !(200..300).contains(&response.status) {
-        return Err(Fault::new(
-            "http_status",
-            format!("provider returned {}: {}", response.status, response.body),
-        ));
+    if request.stream_session_id.is_some() {
+        return complete_stream(transport, request).await;
     }
+    let response = transport.request(&build_request(request)).await?;
+    check_status(&response)?;
     parse_response(&response.body)
+}
+
+async fn complete_stream<T: Transport + Sync>(
+    transport: &T,
+    request: &CompleteReq,
+) -> Result<CompleteRes, Fault> {
+    let plain = build_request(request);
+    let stream = HttpStreamReq {
+        method: plain.method,
+        url: plain.url,
+        headers: plain.headers,
+        body: plain.body,
+        session_id: request.stream_session_id.clone().unwrap_or_default(),
+        protocol: PROTOCOL.to_owned(),
+    };
+    let response = transport.request_stream(&stream).await?;
+    check_status(&response)?;
+    if sse::is_sse(&response.body) {
+        parse_stream(&response.body)
+    } else {
+        parse_response(&response.body)
+    }
+}
+
+fn check_status(response: &HttpResponse) -> Result<(), Fault> {
+    if (200..300).contains(&response.status) {
+        return Ok(());
+    }
+    Err(Fault::new(
+        "http_status",
+        format!("provider returned {}: {}", response.status, response.body),
+    ))
 }
 
 pub fn build_request(request: &CompleteReq) -> HttpRequest {
@@ -65,6 +97,9 @@ fn body(request: &CompleteReq) -> Value {
     }
     if let Some(max_tokens) = request.config.max_tokens {
         body.insert("max_tokens".to_owned(), Value::from(max_tokens));
+    }
+    if request.stream_session_id.is_some() {
+        body.insert("stream".to_owned(), Value::Bool(true));
     }
     Value::Object(body)
 }
@@ -167,4 +202,105 @@ fn tokens(value: Option<&Value>) -> u32 {
         .and_then(Value::as_u64)
         .and_then(|count| u32::try_from(count).ok())
         .unwrap_or(0)
+}
+
+#[derive(Default)]
+struct StreamState {
+    content: String,
+    calls: BTreeMap<u64, StreamCall>,
+    finish_reason: Option<String>,
+    usage: Option<TokenUsage>,
+}
+
+#[derive(Default)]
+struct StreamCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl StreamState {
+    fn finish(self) -> CompleteRes {
+        CompleteRes {
+            content: self.content,
+            tool_calls: self
+                .calls
+                .into_iter()
+                .map(|(index, call)| call.into_tool_call(index))
+                .collect(),
+            finish_reason: self.finish_reason.unwrap_or_else(|| "stop".to_owned()),
+            usage: self.usage,
+        }
+    }
+}
+
+impl StreamCall {
+    fn into_tool_call(self, index: u64) -> ToolCall {
+        let id = if self.id.is_empty() {
+            format!("call_{index}")
+        } else {
+            self.id
+        };
+        ToolCall {
+            id,
+            name: self.name,
+            arguments: self.arguments,
+        }
+    }
+}
+
+pub fn parse_stream(body: &str) -> Result<CompleteRes, Fault> {
+    let mut state = StreamState::default();
+    for data in sse::iter_sse_data(body) {
+        let chunk: Value = serde_json::from_str(data)?;
+        apply_chunk(&mut state, &chunk);
+    }
+    Ok(state.finish())
+}
+
+fn apply_chunk(state: &mut StreamState, chunk: &Value) {
+    let choice = chunk
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first());
+    if let Some(choice) = choice {
+        if let Some(delta) = choice.get("delta") {
+            append_text(state, delta);
+            append_calls(state, delta);
+        }
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            state.finish_reason = Some(reason.to_owned());
+        }
+    }
+    if let Some(parsed) = usage(chunk) {
+        state.usage = Some(parsed);
+    }
+}
+
+fn append_text(state: &mut StreamState, delta: &Value) {
+    if let Some(text) = delta.get("content").and_then(Value::as_str) {
+        state.content.push_str(text);
+    }
+}
+
+fn append_calls(state: &mut StreamState, delta: &Value) {
+    let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) else {
+        return;
+    };
+    for call in calls {
+        let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let entry = state.calls.entry(index).or_default();
+        if let Some(id) = call.get("id").and_then(Value::as_str) {
+            entry.id = id.to_owned();
+        }
+        let Some(function) = call.get("function") else {
+            continue;
+        };
+        if let Some(name) = function.get("name").and_then(Value::as_str) {
+            entry.name = name.to_owned();
+        }
+        if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+            entry.arguments.push_str(arguments);
+        }
+    }
 }

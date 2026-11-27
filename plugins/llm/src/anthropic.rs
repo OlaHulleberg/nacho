@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::http::HttpRequest;
+use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, TokenUsage, ToolCall, ToolDef};
 use serde_json::{Map, Value, json};
 
 use crate::fault::Fault;
+use crate::sse;
 use crate::transport::Transport;
 
 pub const PROVIDER: &str = "anthropic";
@@ -17,14 +18,44 @@ pub async fn complete<T: Transport + Sync>(
     transport: &T,
     request: &CompleteReq,
 ) -> Result<CompleteRes, Fault> {
-    let response = transport.request(&build_request(request)).await?;
-    if !(200..300).contains(&response.status) {
-        return Err(Fault::new(
-            "http_status",
-            format!("provider returned {}: {}", response.status, response.body),
-        ));
+    if request.stream_session_id.is_some() {
+        return complete_stream(transport, request).await;
     }
+    let response = transport.request(&build_request(request)).await?;
+    check_status(&response)?;
     parse_response(&response.body)
+}
+
+async fn complete_stream<T: Transport + Sync>(
+    transport: &T,
+    request: &CompleteReq,
+) -> Result<CompleteRes, Fault> {
+    let plain = build_request(request);
+    let stream = HttpStreamReq {
+        method: plain.method,
+        url: plain.url,
+        headers: plain.headers,
+        body: plain.body,
+        session_id: request.stream_session_id.clone().unwrap_or_default(),
+        protocol: PROVIDER.to_owned(),
+    };
+    let response = transport.request_stream(&stream).await?;
+    check_status(&response)?;
+    if sse::is_sse(&response.body) {
+        parse_stream(&response.body)
+    } else {
+        parse_response(&response.body)
+    }
+}
+
+fn check_status(response: &HttpResponse) -> Result<(), Fault> {
+    if (200..300).contains(&response.status) {
+        return Ok(());
+    }
+    Err(Fault::new(
+        "http_status",
+        format!("provider returned {}: {}", response.status, response.body),
+    ))
 }
 
 pub fn build_request(request: &CompleteReq) -> HttpRequest {
@@ -73,6 +104,9 @@ fn body(request: &CompleteReq) -> Value {
             "tools".to_owned(),
             Value::Array(request.tools.iter().map(tool).collect()),
         );
+    }
+    if request.stream_session_id.is_some() {
+        body.insert("stream".to_owned(), Value::Bool(true));
     }
     Value::Object(body)
 }
@@ -222,6 +256,136 @@ fn tokens(value: Option<&Value>) -> u32 {
         .unwrap_or(0)
 }
 
+#[derive(Default)]
+struct StreamState {
+    content: String,
+    blocks: BTreeMap<u64, StreamBlock>,
+    finish_reason: Option<String>,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+}
+
+#[derive(Default)]
+struct StreamBlock {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl StreamState {
+    fn finish(self) -> CompleteRes {
+        let usage = match (self.input_tokens, self.output_tokens) {
+            (None, None) => None,
+            (prompt, completion) => Some(TokenUsage {
+                prompt_tokens: prompt.unwrap_or(0),
+                completion_tokens: completion.unwrap_or(0),
+            }),
+        };
+        CompleteRes {
+            content: self.content,
+            tool_calls: self.blocks.into_values().map(tool_call).collect(),
+            finish_reason: self.finish_reason.unwrap_or_else(|| "stop".to_owned()),
+            usage,
+        }
+    }
+}
+
+fn tool_call(block: StreamBlock) -> ToolCall {
+    ToolCall {
+        id: block.id,
+        name: block.name,
+        arguments: block.arguments,
+    }
+}
+
+fn count(value: Option<&Value>) -> Option<u32> {
+    value
+        .and_then(Value::as_u64)
+        .and_then(|tokens| u32::try_from(tokens).ok())
+}
+
+pub fn parse_stream(body: &str) -> Result<CompleteRes, Fault> {
+    let mut state = StreamState::default();
+    for data in sse::iter_sse_data(body) {
+        let event: Value = serde_json::from_str(data)?;
+        apply_event(&mut state, &event);
+    }
+    Ok(state.finish())
+}
+
+fn apply_event(state: &mut StreamState, event: &Value) {
+    match event.get("type").and_then(Value::as_str).unwrap_or_default() {
+        "message_start" => start_message(state, event),
+        "content_block_start" => start_block(state, event),
+        "content_block_delta" => block_delta(state, event),
+        "message_delta" => message_delta(state, event),
+        _ => {}
+    }
+}
+
+fn start_message(state: &mut StreamState, event: &Value) {
+    state.input_tokens = count(event.pointer("/message/usage/input_tokens"));
+}
+
+fn start_block(state: &mut StreamState, event: &Value) {
+    let Some(block) = event.get("content_block") else {
+        return;
+    };
+    if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+        return;
+    }
+    let index = event.get("index").and_then(Value::as_u64).unwrap_or(0);
+    let entry = state.blocks.entry(index).or_default();
+    entry.id = block
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    entry.name = block
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+}
+
+fn block_delta(state: &mut StreamState, event: &Value) {
+    let Some(delta) = event.get("delta") else {
+        return;
+    };
+    match delta.get("type").and_then(Value::as_str) {
+        Some("text_delta") => append_text(state, delta),
+        Some("input_json_delta") => append_json(state, event, delta),
+        _ => {}
+    }
+}
+
+fn append_text(state: &mut StreamState, delta: &Value) {
+    if let Some(text) = delta.get("text").and_then(Value::as_str) {
+        state.content.push_str(text);
+    }
+}
+
+fn append_json(state: &mut StreamState, event: &Value, delta: &Value) {
+    let index = event.get("index").and_then(Value::as_u64).unwrap_or(0);
+    if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
+        state
+            .blocks
+            .entry(index)
+            .or_default()
+            .arguments
+            .push_str(partial);
+    }
+}
+
+fn message_delta(state: &mut StreamState, event: &Value) {
+    if let Some(reason) = event.pointer("/delta/stop_reason").and_then(Value::as_str) {
+        state.finish_reason = Some(reason.to_owned());
+    }
+    if let Some(output) = count(event.pointer("/usage/output_tokens")) {
+        state.output_tokens = Some(output);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use nacho_contracts::llm::{ChatMessage, CompleteReq, ModelConfig, ToolCall, ToolDef};
@@ -257,6 +421,7 @@ mod tests {
                 description: "run code".to_owned(),
                 parameters: json!({ "type": "object" }),
             }],
+            stream_session_id: None,
         }
     }
 

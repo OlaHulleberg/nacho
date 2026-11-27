@@ -102,16 +102,28 @@ impl RpcAcpPlugin {
             "nacho/ui/action" => self.ui_action(params).await,
             "nacho/events" => self.nacho_events(params).await,
             "nacho/workspace" => self.nacho_workspace(params).await,
+            "nacho/plugin/load" | "nacho/plugin/reload" | "nacho/plugin/unload" => {
+                self.plugin(method, params).await
+            }
+            other => self.fallback(other, params).await,
+        }
+    }
+
+    async fn plugin(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        match method {
             "nacho/plugin/load" => self.plugin_load(params).await,
             "nacho/plugin/reload" => self.plugin_reload(params).await,
-            "nacho/plugin/unload" => self.plugin_unload(params).await,
-            other => match other.strip_prefix("nacho/marketplace/") {
-                Some(method) => self.call(services::MARKETPLACE, method, params).await,
-                None => Err(RpcError {
-                    code: METHOD_NOT_FOUND,
-                    message: format!("method not found: {other}"),
-                }),
-            },
+            _ => self.plugin_unload(params).await,
+        }
+    }
+
+    async fn fallback(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        match method.strip_prefix("nacho/marketplace/") {
+            Some(method) => self.call(services::MARKETPLACE, method, params).await,
+            None => Err(RpcError {
+                code: METHOD_NOT_FOUND,
+                message: format!("method not found: {method}"),
+            }),
         }
     }
 
@@ -265,6 +277,7 @@ impl PluginInstance for RpcAcpPlugin {
             for topic in [
                 topics::AGENT_STEP,
                 topics::AGENT_THINKING,
+                topics::AGENT_DELTA,
                 topics::AGENT_TOOL_CALL,
                 topics::AGENT_TOOL_RESULT,
                 topics::AGENT_DONE,

@@ -406,9 +406,12 @@ impl NachoApp {
         match result {
             Ok(snapshot) => {
                 self.connection = ConnectionStatus::Connected;
+                let theme_changed = self.ui.root.is_none() || self.ui.theme != snapshot.theme;
                 self.ui = snapshot;
-                let mode = resolve_theme_mode(&self.ui);
-                apply_gpui_theme_with_patch(mode, &self.ui.theme, cx);
+                if theme_changed {
+                    let mode = resolve_theme_mode(&self.ui);
+                    apply_gpui_theme_with_patch(mode, &self.ui.theme, cx);
+                }
             }
             Err(err) => {
                 self.connection = ConnectionStatus::Error(err.to_string());

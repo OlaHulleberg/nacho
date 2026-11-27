@@ -30,6 +30,7 @@ pub mod topics {
     pub const SESSION_EVENT: &str = "session.event";
     pub const AGENT_STEP: &str = "agent.step";
     pub const AGENT_THINKING: &str = "agent.thinking";
+    pub const AGENT_DELTA: &str = "agent.delta";
     pub const AGENT_TOOL_CALL: &str = "agent.tool_call";
     pub const AGENT_TOOL_RESULT: &str = "agent.tool_result";
     pub const AGENT_DONE: &str = "agent.done";
@@ -132,6 +133,18 @@ pub mod http {
         #[serde(default)]
         pub headers: BTreeMap<String, String>,
         pub body: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct HttpStreamReq {
+        pub method: String,
+        pub url: String,
+        #[serde(default)]
+        pub headers: BTreeMap<String, String>,
+        #[serde(default)]
+        pub body: Option<String>,
+        pub session_id: String,
+        pub protocol: String,
     }
 }
 
@@ -258,6 +271,8 @@ pub mod llm {
         pub messages: Vec<ChatMessage>,
         #[serde(default)]
         pub tools: Vec<ToolDef>,
+        #[serde(default)]
+        pub stream_session_id: Option<String>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]

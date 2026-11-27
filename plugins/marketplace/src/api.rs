@@ -34,6 +34,7 @@ pub(crate) async fn dispatch<H: Host>(
     match method {
         "version" => Ok(json!({ "version": VERSION })),
         "search" => search(host, decode(input)?).await,
+        "live_registry" => live_registry(host, input).await,
         "catalog" => catalog_items(host, decode(input)?).await,
         "install_catalog" => install_catalog(host, decode(input)?).await,
         "remove_catalog" => remove_catalog(host, decode(input)?).await,
@@ -49,9 +50,10 @@ pub(crate) async fn dispatch<H: Host>(
 }
 
 async fn search<H: Host>(host: &H, request: SearchReq) -> Result<Value, HostError> {
-    let registry_url = request
-        .registry_url
-        .ok_or_else(|| HostError::new("missing_registry", "search requires registry_url"))?;
+    let registry_url = match request.registry_url {
+        Some(url) if !url.trim().is_empty() => url,
+        _ => store::registry_url(host).await?,
+    };
     let index = registry::fetch_index(host, &registry_url).await?;
     let query = request.query.to_lowercase();
     let packages: Vec<PluginPackage> = index
@@ -60,6 +62,48 @@ async fn search<H: Host>(host: &H, request: SearchReq) -> Result<Value, HostErro
         .filter(|package| matches_query(package, &query))
         .collect();
     encode(&SearchRes { packages })
+}
+
+async fn live_registry<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let query = input
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let registry_url = match input.get("registry_url").and_then(Value::as_str) {
+        Some(url) if !url.trim().is_empty() => url.trim().to_owned(),
+        _ => store::registry_url(host).await?,
+    };
+    let installed_ids: Vec<String> = store::list(host)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|record| record.id)
+        .collect();
+    match registry::fetch_index(host, &registry_url).await {
+        Ok(index) => {
+            let packages: Vec<PluginPackage> = index
+                .packages
+                .into_iter()
+                .filter(|pkg| matches_query(pkg, &query))
+                .collect();
+            Ok(json!({
+                "registry_url": registry_url,
+                "online": true,
+                "error": Value::Null,
+                "packages": packages,
+                "installed_ids": installed_ids,
+            }))
+        }
+        Err(error) => Ok(json!({
+            "registry_url": registry_url,
+            "online": false,
+            "error": error.message,
+            "packages": [],
+            "installed_ids": installed_ids,
+        })),
+    }
 }
 
 fn matches_query(package: &PluginPackage, query: &str) -> bool {
@@ -228,10 +272,10 @@ async fn resolve_package<H: Host>(
     if let Some(package) = request.package.clone() {
         return Ok(package);
     }
-    let registry_url = request
-        .registry_url
-        .clone()
-        .ok_or_else(|| HostError::new("missing_registry", "install requires registry_url"))?;
+    let registry_url = match request.registry_url.clone() {
+        Some(url) if !url.trim().is_empty() => url,
+        _ => store::registry_url(host).await?,
+    };
     registry::find_package(host, &registry_url, &request.id).await
 }
 
@@ -318,9 +362,58 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "refresh" => refresh_action(host).await,
         "install_catalog" => install_catalog(host, catalog_request(&request.payload)?).await,
         "remove_catalog" => remove_catalog(host, catalog_request(&request.payload)?).await,
+        "install_remote" => install_remote_action(host, &request.payload).await,
+        "remove_remote" => remove_remote_action(host, &request.payload).await,
+        "set_registry_url" => set_registry_action(host, &request.payload).await,
         "prompt" => encode(&prompt_action(&request.payload)),
         other => encode(&failed(format!("unsupported action {other}"))),
     }
+}
+
+async fn install_remote_action<H: Host>(host: &H, payload: &Value) -> Result<Value, HostError> {
+    let req = catalog_request(payload)?;
+    let registry_url = store::registry_url(host).await?;
+    let install_req = InstallReq {
+        id: req.id.clone(),
+        registry_url: Some(registry_url),
+        package: None,
+    };
+    match install(host, install_req).await {
+        Ok(record) => {
+            emit_catalog(host, &req.id).await?;
+            encode(&done(format!("installed wasm plugin {}", req.id), record))
+        }
+        Err(error) => encode(&failed(error.message)),
+    }
+}
+
+async fn remove_remote_action<H: Host>(host: &H, payload: &Value) -> Result<Value, HostError> {
+    let req = catalog_request(payload)?;
+    match remove(host, RemoveReq { id: req.id.clone() }).await {
+        Ok(_) => {
+            emit_catalog(host, &req.id).await?;
+            encode(&done(
+                format!("uninstalled wasm plugin {}", req.id),
+                json!({ "id": req.id }),
+            ))
+        }
+        Err(error) => encode(&failed(error.message)),
+    }
+}
+
+async fn set_registry_action<H: Host>(host: &H, payload: &Value) -> Result<Value, HostError> {
+    let url = payload
+        .get("value")
+        .or_else(|| payload.get("url"))
+        .or_else(|| payload.pointer("/fields/market_registry_url"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let effective = store::set_registry_url(host, url).await?;
+    emit_catalog(host, "registry_url").await?;
+    encode(&done(
+        format!("registry updated to {effective}"),
+        json!({ "registry_url": effective }),
+    ))
 }
 
 async fn refresh_action<H: Host>(host: &H) -> Result<Value, HostError> {

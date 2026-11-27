@@ -9,6 +9,7 @@ members = [
 ]
 exclude = [
     "crates/nacho-host-cf",
+    "crates/nacho-marketplace-cf",
     "crates/nacho-gpui",
     "plugins/example-greeter",
     "plugins/example-caller",
