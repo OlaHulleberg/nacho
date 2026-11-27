@@ -1,0 +1,27 @@
+[package]
+name = "rpc-acp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Stateless JSON-RPC and ACP fan-out plugin for the Nacho kernel."
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+nacho-contracts = { path = "../../crates/nacho-contracts" }
+nacho-kernel = { path = "../../crates/nacho-kernel" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["sync"] }
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+too_many_arguments = "deny"
+struct_excessive_bools = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"

@@ -50,7 +50,7 @@ cargo test --workspace
 
 - [x] **Phase 1** — Pure Cordis microkernel, WIT contracts, Rust plugin SDK, & live Wasmtime hot-swap with atomic rollback
 - [x] **Phase 2** — Stateless `pi-durable`-style agent loop, Code Mode VFS, ephemeral per-command sandboxes, & 100% Rust Cloudflare Durable Object host
-- [ ] **Phase 3** — ACP protocol bridge & standalone **GPUI** desktop app
+- [x] **Phase 3** — ACP / WebSocket RPC bridge, declarative plugin UI & live theme/layout engine, & standalone **GPUI** desktop app
 - [ ] **Phase 4** — Self-updating plugin marketplace
 
 ---

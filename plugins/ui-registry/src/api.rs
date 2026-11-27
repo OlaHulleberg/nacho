@@ -1,0 +1,118 @@
+use nacho_contracts::services;
+use nacho_contracts::topics;
+use nacho_contracts::ui::{
+    SetLayoutPatchReq, SetThemePatchReq, UiActionReq, UiActionRes, UiSurface, UnregisterPluginUiReq,
+};
+use serde_json::{Value, json};
+
+use crate::host::{Host, HostError, decode, encode};
+use crate::snapshot;
+use crate::store;
+
+pub(crate) async fn dispatch<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    if service != services::UI {
+        return Err(unknown(service, method));
+    }
+    match method {
+        "register_surface" => register_surface(host, decode(input)?).await,
+        "set_theme_patch" => set_theme_patch(host, decode(input)?).await,
+        "set_layout_patch" => set_layout_patch(host, decode(input)?).await,
+        "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
+        "get_snapshot" => get_snapshot(host).await,
+        "dispatch_action" => dispatch_action(host, decode(input)?).await,
+        _ => Err(unknown(service, method)),
+    }
+}
+
+async fn register_surface<H: Host>(host: &H, surface: UiSurface) -> Result<Value, HostError> {
+    store::put(host, store::SURFACES, &surface.id, &surface).await?;
+    emit_updated(
+        host,
+        json!({ "kind": "surface", "plugin_id": surface.plugin_id }),
+    )
+    .await?;
+    Ok(Value::Null)
+}
+
+async fn set_theme_patch<H: Host>(
+    host: &H,
+    request: SetThemePatchReq,
+) -> Result<Value, HostError> {
+    store::put(host, store::THEMES, &request.plugin_id, &request).await?;
+    emit_updated(
+        host,
+        json!({ "kind": "theme", "plugin_id": request.plugin_id }),
+    )
+    .await?;
+    Ok(Value::Null)
+}
+
+async fn set_layout_patch<H: Host>(
+    host: &H,
+    request: SetLayoutPatchReq,
+) -> Result<Value, HostError> {
+    store::put(host, store::LAYOUTS, &request.plugin_id, &request).await?;
+    emit_updated(
+        host,
+        json!({ "kind": "layout", "plugin_id": request.plugin_id }),
+    )
+    .await?;
+    Ok(Value::Null)
+}
+
+async fn unregister_plugin<H: Host>(
+    host: &H,
+    request: UnregisterPluginUiReq,
+) -> Result<Value, HostError> {
+    let surfaces: Vec<UiSurface> = store::list(host, store::SURFACES).await?;
+    for surface in surfaces {
+        if surface.plugin_id == request.plugin_id {
+            store::delete(host, store::SURFACES, &surface.id).await?;
+        }
+    }
+    store::delete(host, store::THEMES, &request.plugin_id).await?;
+    store::delete(host, store::LAYOUTS, &request.plugin_id).await?;
+    emit_updated(
+        host,
+        json!({ "kind": "unregister", "plugin_id": request.plugin_id }),
+    )
+    .await?;
+    Ok(Value::Null)
+}
+
+async fn get_snapshot<H: Host>(host: &H) -> Result<Value, HostError> {
+    encode(&snapshot::build(host).await?)
+}
+
+async fn dispatch_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
+    let output = host
+        .call(&request.service, "ui_action", encode(&request)?)
+        .await?;
+    let response: UiActionRes = decode(output)?;
+    emit_updated(
+        host,
+        json!({
+            "kind": "action",
+            "plugin_id": request.plugin_id,
+            "action_id": request.action_id,
+        }),
+    )
+    .await?;
+    encode(&response)
+}
+
+async fn emit_updated<H: Host>(host: &H, data: Value) -> Result<(), HostError> {
+    host.emit(topics::UI_UPDATED, data).await
+}
+
+fn unknown(service: &str, method: &str) -> HostError {
+    HostError::new(
+        "unknown_method",
+        format!("unsupported call {service}.{method}"),
+    )
+}

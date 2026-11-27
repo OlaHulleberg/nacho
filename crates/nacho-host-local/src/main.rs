@@ -1,10 +1,16 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use nacho_host_local::WasmtimeLoader;
+use nacho_host_local::{WasmtimeLoader, boot_full_kernel, serve, serve_stdio};
 use nacho_kernel::{Kernel, Payload};
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
+
+struct ServeOptions {
+    port: u16,
+    db: Option<PathBuf>,
+}
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -15,30 +21,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
-        eprintln!(
-            "Usage:\n  {} demo <caller.wasm> <greeter_v1.wasm> <greeter_v2.wasm>",
-            args[0]
-        );
+    let bin = args
+        .first()
+        .map(String::as_str)
+        .unwrap_or("nacho-host-local");
+    let Some(command) = args.get(1) else {
+        print_usage(bin);
         std::process::exit(1);
-    }
+    };
 
-    match args[1].as_str() {
-        "demo" => {
-            if args.len() != 5 {
-                eprintln!(
-                    "Usage: {} demo <caller.wasm> <greeter_v1.wasm> <greeter_v2.wasm>",
-                    args[0]
-                );
-                std::process::exit(1);
-            }
-            run_demo(
-                PathBuf::from(&args[2]),
-                PathBuf::from(&args[3]),
-                PathBuf::from(&args[4]),
-            )
-            .await?;
-        }
+    match command.as_str() {
+        "demo" => run_demo_args(&args, bin).await?,
+        "serve" => run_serve(&args[2..]).await?,
+        "acp" => run_acp(&args[2..]).await?,
         other => {
             eprintln!("Unknown subcommand: {other}");
             std::process::exit(1);
@@ -46,6 +41,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+fn print_usage(bin: &str) {
+    eprintln!(
+        "Usage:\n  {bin} demo <caller.wasm> <greeter_v1.wasm> <greeter_v2.wasm>\n  {bin} serve [--port 7420] [--db path]\n  {bin} acp [--db path]"
+    );
+}
+
+async fn run_demo_args(args: &[String], bin: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if args.len() != 5 {
+        eprintln!("Usage: {bin} demo <caller.wasm> <greeter_v1.wasm> <greeter_v2.wasm>");
+        std::process::exit(1);
+    }
+    run_demo(
+        PathBuf::from(&args[2]),
+        PathBuf::from(&args[3]),
+        PathBuf::from(&args[4]),
+    )
+    .await
+}
+
+async fn run_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let options = parse_options(args)?;
+    let (kernel, rpc) = boot_full_kernel(options.db.as_deref()).await?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], options.port));
+    println!("nacho rpc server listening on http://{addr}");
+    serve(addr, kernel, rpc).await?;
+    Ok(())
+}
+
+async fn run_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let options = parse_options(args)?;
+    let (kernel, rpc) = boot_full_kernel(options.db.as_deref()).await?;
+    serve_stdio(kernel, rpc).await?;
+    Ok(())
+}
+
+fn parse_options(args: &[String]) -> Result<ServeOptions, Box<dyn std::error::Error>> {
+    let mut port = 7420_u16;
+    let mut db = None;
+    let mut iter = args.iter();
+    while let Some(argument) = iter.next() {
+        match argument.as_str() {
+            "--port" => {
+                port = iter
+                    .next()
+                    .ok_or("--port requires a value")?
+                    .parse::<u16>()?;
+            }
+            "--db" => {
+                db = Some(PathBuf::from(iter.next().ok_or("--db requires a value")?));
+            }
+            other => return Err(format!("unknown option: {other}").into()),
+        }
+    }
+    Ok(ServeOptions { port, db })
 }
 
 async fn run_demo(
@@ -69,7 +120,11 @@ async fn run_demo(
     println!("   Active services: {:?}", kernel.status().active_services);
 
     let res_v1: serde_json::Value = kernel
-        .call_service("service.caller", "say_hi", Payload::json(&json!({"name": "Nacho"}))?)
+        .call_service(
+            "service.caller",
+            "say_hi",
+            Payload::json(&json!({"name": "Nacho"}))?,
+        )
         .await?
         .parse_json()?;
     let pipe_v1: String = kernel
@@ -85,7 +140,11 @@ async fn run_demo(
         .await?;
 
     let res_v2: serde_json::Value = kernel
-        .call_service("service.caller", "say_hi", Payload::json(&json!({"name": "Nacho"}))?)
+        .call_service(
+            "service.caller",
+            "say_hi",
+            Payload::json(&json!({"name": "Nacho"}))?,
+        )
         .await?
         .parse_json()?;
     let pipe_v2: String = kernel

@@ -13,6 +13,7 @@ use nacho_contracts::session::GetEventsReq;
 use nacho_contracts::workspace::SnapshotReq;
 use nacho_durable_loop::DurableLoopNativePlugin;
 use nacho_kernel::{Kernel, KernelError, Payload};
+use nacho_ui_registry::UiRegistryNativePlugin;
 use session_log::SessionLogNativePlugin;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -27,6 +28,7 @@ pub use storage_do::DoSqliteStoragePlugin;
 
 const SESSION_BINDING: &str = "NACHO_SESSION";
 const NOT_FOUND: &str = "not_found";
+const UI_OBJECT: &str = "ui";
 
 fn worker_failure(error: worker::Error) -> KernelError {
     KernelError::plugin("worker", error.to_string())
@@ -82,6 +84,17 @@ fn split_service_path(path: &str) -> Option<(&str, &str)> {
     Some((service, method))
 }
 
+fn is_ui_path(path: &str) -> bool {
+    matches!(path, "/ui" | "/ui/action")
+}
+
+fn object_name(path: &str) -> Option<&str> {
+    if is_ui_path(path) {
+        return Some(UI_OBJECT);
+    }
+    split_session_path(path).map(|(session_id, _)| session_id)
+}
+
 fn query_u64(url: &worker::Url, key: &str) -> u64 {
     url.query_pairs()
         .find(|(name, _)| name.as_ref() == key)
@@ -113,11 +126,11 @@ async fn read_json<T: DeserializeOwned>(req: &mut Request) -> Result<T, KernelEr
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Response> {
     let path = req.path();
-    let Some((session_id, _)) = split_session_path(&path) else {
+    let Some(name) = object_name(&path) else {
         return not_found_response();
     };
     let namespace = env.durable_object(SESSION_BINDING)?;
-    let stub = namespace.id_from_name(session_id)?.get_stub()?;
+    let stub = namespace.id_from_name(name)?.get_stub()?;
     stub.fetch_with_request(req).await
 }
 
@@ -155,6 +168,9 @@ impl NachoSessionDo {
             .await?;
         kernel
             .register_plugin(Arc::new(DurableLoopNativePlugin::new()), Payload::empty())
+            .await?;
+        kernel
+            .register_plugin(Arc::new(UiRegistryNativePlugin::new()), Payload::empty())
             .await?;
         tracing::debug!("cloud kernel booted");
         Ok(kernel)
@@ -250,8 +266,39 @@ impl NachoSessionDo {
         payload_response(output)
     }
 
+    async fn ui_snapshot(&self, kernel: &Kernel) -> Result<Response, KernelError> {
+        let output = kernel
+            .call_service(services::UI, "get_snapshot", Payload::empty())
+            .await?;
+        payload_response(output)
+    }
+
+    async fn ui_action(
+        &self,
+        kernel: &Kernel,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let input = body_payload(req).await?;
+        let output = kernel
+            .call_service(services::UI, "dispatch_action", input)
+            .await?;
+        payload_response(output)
+    }
+
+    async fn dispatch_ui(&self, path: &str, req: &mut Request) -> Result<Response, KernelError> {
+        let kernel = self.kernel().await?;
+        match (req.method().as_ref(), path) {
+            ("GET", "/ui") => self.ui_snapshot(&kernel).await,
+            ("POST", "/ui/action") => self.ui_action(&kernel, req).await,
+            _ => json_response(&json!({ "error": NOT_FOUND }), 404),
+        }
+    }
+
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
+        if is_ui_path(&path) {
+            return self.dispatch_ui(&path, req).await;
+        }
         let Some((session_id, endpoint)) = split_session_path(&path) else {
             return json_response(&json!({ "error": NOT_FOUND }), 404);
         };

@@ -1,0 +1,270 @@
+use gpui::{App, Hsla, rgb, rgba};
+use gpui_component::{Theme, ThemeMode};
+use nacho_contracts::ui::ThemePatch;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NachoThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl NachoThemeMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Light",
+            Self::Light => "Dark",
+        }
+    }
+
+    pub fn palette(self) -> NachoPalette {
+        NachoPalette::for_mode(self)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NachoPalette {
+    pub canvas: Hsla,
+    pub panel: Hsla,
+    pub card: Hsla,
+    pub code_bg: Hsla,
+    pub border: Hsla,
+    pub text: Hsla,
+    pub muted: Hsla,
+    pub accent: Hsla,
+    pub accent_soft: Hsla,
+    pub accent_hover: Hsla,
+    pub accent_ink: Hsla,
+    pub active_fg: Hsla,
+    pub active_bg: Hsla,
+    pub pending_fg: Hsla,
+    pub pending_bg: Hsla,
+    pub failed_fg: Hsla,
+    pub failed_bg: Hsla,
+    pub user_card: Hsla,
+    pub radius: f32,
+}
+
+impl NachoPalette {
+    pub fn for_mode(mode: NachoThemeMode) -> Self {
+        match mode {
+            NachoThemeMode::Dark => Self::dark(),
+            NachoThemeMode::Light => Self::light(),
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            canvas: rgb(0x121215).into(),
+            panel: rgb(0x19191E).into(),
+            card: rgb(0x1F1F26).into(),
+            code_bg: rgb(0x0D0D10).into(),
+            border: rgb(0x26262E).into(),
+            text: rgb(0xF4F4F7).into(),
+            muted: rgb(0x9494A3).into(),
+            accent: rgb(0xF58220).into(),
+            accent_soft: rgba(0xF5822026).into(),
+            accent_hover: rgb(0xFF9F43).into(),
+            accent_ink: rgb(0x14100C).into(),
+            active_fg: rgb(0x34D399).into(),
+            active_bg: rgba(0x10B98126).into(),
+            pending_fg: rgb(0xFBBF24).into(),
+            pending_bg: rgba(0xF59E0B26).into(),
+            failed_fg: rgb(0xFB7185).into(),
+            failed_bg: rgba(0xF43F5E26).into(),
+            user_card: rgba(0xF582201A).into(),
+            radius: 8.0,
+        }
+    }
+
+    pub fn light() -> Self {
+        Self {
+            canvas: rgb(0xF7F5F2).into(),
+            panel: rgb(0xFFFFFF).into(),
+            card: rgb(0xF1EEE9).into(),
+            code_bg: rgb(0xEAE6DF).into(),
+            border: rgb(0xE2DDD5).into(),
+            text: rgb(0x1A1A1F).into(),
+            muted: rgb(0x6B6B78).into(),
+            accent: rgb(0xE6700E).into(),
+            accent_soft: rgba(0xF5822022).into(),
+            accent_hover: rgb(0xF58220).into(),
+            accent_ink: rgb(0xFFFFFF).into(),
+            active_fg: rgb(0x059669).into(),
+            active_bg: rgba(0x10B9811F).into(),
+            pending_fg: rgb(0xD97706).into(),
+            pending_bg: rgba(0xF59E0B22).into(),
+            failed_fg: rgb(0xE11D48).into(),
+            failed_bg: rgba(0xF43F5E1F).into(),
+            user_card: rgba(0xF5822014).into(),
+            radius: 8.0,
+        }
+    }
+
+    pub fn apply_patch(&self, patch: &ThemePatch) -> Self {
+        let mut out = match patch.mode.as_deref().map(str::trim) {
+            Some(m) if m.eq_ignore_ascii_case("light") => Self::light(),
+            Some(m) if m.eq_ignore_ascii_case("dark") => Self::dark(),
+            _ => *self,
+        };
+        apply_hex(&mut out.canvas, patch.canvas.as_deref());
+        apply_hex(&mut out.card, patch.surface.as_deref());
+        apply_hex(&mut out.panel, patch.panel.as_deref());
+        apply_hex(&mut out.border, patch.border.as_deref());
+        apply_hex(&mut out.text, patch.text.as_deref());
+        apply_hex(&mut out.muted, patch.muted.as_deref());
+        if let Some(color) = patch.accent.as_deref().and_then(parse_hex_color) {
+            out.accent = color;
+            out.accent_soft = with_alpha(color, 0.16);
+            out.accent_hover = color;
+            out.user_card = with_alpha(color, 0.10);
+        }
+        apply_tone(&mut out.active_fg, &mut out.active_bg, patch.success.as_deref());
+        apply_tone(&mut out.pending_fg, &mut out.pending_bg, patch.warning.as_deref());
+        apply_tone(&mut out.failed_fg, &mut out.failed_bg, patch.danger.as_deref());
+        if let Some(radius) = patch.radius {
+            out.radius = f32::from(radius);
+        }
+        out
+    }
+}
+
+pub fn parse_hex_color(raw: &str) -> Option<Hsla> {
+    let hex = raw.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    Some(rgb(value).into())
+}
+
+pub fn effective_theme_mode(base: NachoThemeMode, patch: &ThemePatch) -> NachoThemeMode {
+    match patch.mode.as_deref().map(str::trim) {
+        Some(m) if m.eq_ignore_ascii_case("light") => NachoThemeMode::Light,
+        Some(m) if m.eq_ignore_ascii_case("dark") => NachoThemeMode::Dark,
+        _ => base,
+    }
+}
+
+pub fn apply_gpui_theme(mode: NachoThemeMode, cx: &mut App) {
+    apply_gpui_theme_with_patch(mode, &ThemePatch::default(), cx);
+}
+
+pub fn apply_gpui_theme_with_patch(base_mode: NachoThemeMode, patch: &ThemePatch, cx: &mut App) {
+    let mode = effective_theme_mode(base_mode, patch);
+    let gpui_mode = match mode {
+        NachoThemeMode::Dark => ThemeMode::Dark,
+        NachoThemeMode::Light => ThemeMode::Light,
+    };
+    Theme::change(gpui_mode, None, cx);
+    let palette = mode.palette().apply_patch(patch);
+    Theme::update(cx, |theme| {
+        theme.colors.background = palette.canvas;
+        theme.colors.foreground = palette.text;
+        theme.colors.border = palette.border;
+        theme.colors.input = palette.border;
+        theme.colors.muted = palette.card;
+        theme.colors.muted_foreground = palette.muted;
+        theme.colors.primary = palette.accent;
+        theme.colors.primary_hover = palette.accent_hover;
+        theme.colors.primary_foreground = palette.accent_ink;
+        theme.colors.button_primary = palette.accent;
+        theme.colors.button_primary_hover = palette.accent_hover;
+        theme.colors.button_primary_foreground = palette.accent_ink;
+        theme.colors.secondary = palette.card;
+        theme.colors.secondary_foreground = palette.text;
+        theme.colors.secondary_hover = palette.border;
+        theme.colors.button_secondary = palette.card;
+        theme.colors.button_secondary_foreground = palette.text;
+        theme.colors.button_secondary_hover = palette.border;
+        theme.colors.ring = palette.accent;
+        theme.colors.sidebar = palette.panel;
+        theme.colors.sidebar_border = palette.border;
+        theme.colors.sidebar_foreground = palette.text;
+    });
+}
+
+fn apply_hex(slot: &mut Hsla, raw: Option<&str>) {
+    if let Some(color) = raw.and_then(parse_hex_color) {
+        *slot = color;
+    }
+}
+
+fn apply_tone(fg: &mut Hsla, bg: &mut Hsla, raw: Option<&str>) {
+    if let Some(color) = raw.and_then(parse_hex_color) {
+        *fg = color;
+        *bg = with_alpha(color, 0.15);
+    }
+}
+
+fn with_alpha(color: Hsla, a: f32) -> Hsla {
+    Hsla { a, ..color }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_and_invalid_hex_colors() {
+        let parsed = parse_hex_color("#1A2B3C");
+        let expected: Hsla = rgb(0x1A2B3C).into();
+        assert_eq!(parsed, Some(expected));
+        assert_eq!(parse_hex_color("  #ff8800 "), Some(rgb(0xFF8800).into()));
+        assert_eq!(parse_hex_color("1A2B3C"), None);
+        assert_eq!(parse_hex_color("#123"), None);
+        assert_eq!(parse_hex_color("#ZZZZZZ"), None);
+    }
+
+    #[test]
+    fn applies_theme_patch_colors_mode_and_radius() {
+        let base = NachoPalette::dark();
+        let patch = ThemePatch {
+            mode: Some("light".to_owned()),
+            canvas: Some("#101112".to_owned()),
+            surface: Some("#202122".to_owned()),
+            panel: Some("#303132".to_owned()),
+            border: Some("#404142".to_owned()),
+            text: Some("#EFEFEF".to_owned()),
+            muted: Some("#888888".to_owned()),
+            accent: Some("#3B82F6".to_owned()),
+            success: Some("#22C55E".to_owned()),
+            warning: Some("#EAB308".to_owned()),
+            danger: Some("#EF4444".to_owned()),
+            radius: Some(14),
+        };
+        let patched = base.apply_patch(&patch);
+        let light = NachoPalette::light();
+
+        assert_eq!(patched.code_bg, light.code_bg);
+        assert_eq!(patched.canvas, rgb(0x101112).into());
+        assert_eq!(patched.card, rgb(0x202122).into());
+        assert_eq!(patched.panel, rgb(0x303132).into());
+        assert_eq!(patched.border, rgb(0x404142).into());
+        assert_eq!(patched.text, rgb(0xEFEFEF).into());
+        assert_eq!(patched.muted, rgb(0x888888).into());
+        assert_eq!(patched.accent, rgb(0x3B82F6).into());
+        assert_eq!(patched.active_fg, rgb(0x22C55E).into());
+        assert_eq!(patched.pending_fg, rgb(0xEAB308).into());
+        assert_eq!(patched.failed_fg, rgb(0xEF4444).into());
+        assert_eq!(patched.radius, 14.0);
+    }
+
+    #[test]
+    fn mode_override_switches_base_without_mutating_unpatched_dark() {
+        let dark = NachoPalette::dark();
+        let light_patch = ThemePatch {
+            mode: Some("light".to_owned()),
+            ..Default::default()
+        };
+        let patched = dark.apply_patch(&light_patch);
+        assert_eq!(patched, NachoPalette::light());
+    }
+}

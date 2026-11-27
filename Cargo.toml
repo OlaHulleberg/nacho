@@ -9,12 +9,16 @@ members = [
 ]
 exclude = [
     "crates/nacho-host-cf",
+    "crates/nacho-gpui",
     "plugins/example-greeter",
     "plugins/example-caller",
     "plugins/session-log",
     "plugins/llm",
     "plugins/codemode",
     "plugins/durable-loop",
+    "plugins/rpc-acp",
+    "plugins/ui-registry",
+    "plugins/marketplace",
 ]
 
 [workspace.package]

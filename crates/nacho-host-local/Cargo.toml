@@ -6,17 +6,30 @@ license.workspace = true
 description = "Local Wasmtime host runtime for Nacho with live WASM Component hot-swapping."
 
 [dependencies]
+agent-client-protocol = { version = "5.6", features = ["stdio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+base64 = "0.22"
+futures-util = "0.3"
+llm = { path = "../../plugins/llm", features = ["native"] }
+nacho-codemode = { path = "../../plugins/codemode", features = ["native"] }
 nacho-contracts = { workspace = true }
+nacho-durable-loop = { path = "../../plugins/durable-loop", features = ["native"] }
 nacho-kernel = { workspace = true }
+nacho-ui-registry = { path = "../../plugins/ui-registry", features = ["native"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+rpc-acp = { path = "../../plugins/rpc-acp" }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+session-log = { path = "../../plugins/session-log", features = ["native"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 wasmtime = { workspace = true }
 wasmtime-wasi = { workspace = true }
+
+[dev-dependencies]
+tokio-tungstenite = "0.30"
 
 [lints]
 workspace = true

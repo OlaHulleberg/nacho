@@ -418,6 +418,7 @@ dependencies = [
  "nacho-contracts",
  "nacho-durable-loop",
  "nacho-kernel",
+ "nacho-ui-registry",
  "serde",
  "serde_json",
  "session-log",
@@ -444,6 +445,17 @@ dependencies = [
  "serde",
  "serde_json",
  "wit-bindgen",
+]
+
+[[package]]
+name = "nacho-ui-registry"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
