@@ -23,6 +23,8 @@ pub(crate) struct ProviderConfig {
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub custom_model: Option<String>,
+    pub fetched_models: Vec<String>,
+    pub models_synced: bool,
 }
 
 pub(crate) async fn load_active<H: Host>(host: &H) -> Result<Option<ActiveChoice>, HostError> {

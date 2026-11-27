@@ -1,5 +1,7 @@
-use nacho_contracts::providers::KeySource;
-use nacho_contracts::runtime::{CloudOnboardingState, ListRuntimesRes, RuntimeReadiness, RuntimeTarget};
+use nacho_contracts::providers::{KeySource, ProviderPreset};
+use nacho_contracts::runtime::{
+    CloudOnboardingState, ListRuntimesRes, RuntimeReadiness, RuntimeTarget,
+};
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, DropdownItem, Justify, NodeStyle, SurfaceBg, TextSize,
     UiNode, UiTone,
@@ -19,7 +21,7 @@ const CLOUD_SERVICE: &str = "service.runtime.cloudflare";
 const CLOUD_PLUGIN: &str = "nacho.runtime.cloudflare";
 
 pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
-    let providers = providers::load(host, &studio.selected_provider_id).await;
+    let providers = providers::load_synced(host, &studio.selected_provider_id).await;
     let runtimes = runtime::list(host).await;
     let projects = projects::load(host).await;
     let mut children = Vec::new();
@@ -28,20 +30,20 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     }
     children.extend(vec![
         header(),
-        section_title("Model Providers", "One plugin per provider — all live"),
-        providers_grid(&providers),
-        config_card(&providers),
+        providers_section(&providers),
+        UiNode::Divider,
         runtimes_section(&runtimes),
+        UiNode::Divider,
         projects_section(&projects),
     ]);
-    let inner = nodes::centered(920, 18, children);
+    let inner = nodes::centered(740, 22, children);
     UiNode::Scroll {
         id: "settings-scroll".to_owned(),
         style: NodeStyle {
             axis: Axis::Vertical,
             flex_grow: Some(1),
             padding_x: Some(28),
-            padding_y: Some(24),
+            padding_y: Some(28),
             animation: Some(nodes::fade_in()),
             ..NodeStyle::default()
         },
@@ -53,13 +55,13 @@ fn header() -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(2),
+            gap: Some(4),
             ..NodeStyle::default()
         },
         vec![
-            nodes::bold("Models, Providers & Cloud", TextSize::Xl, UiTone::Default),
+            nodes::bold("Settings", TextSize::Xl, UiTone::Default),
             nodes::text(
-                "Connect providers, choose models, and run threads anywhere",
+                "Models, API keys, runtimes, and local workspaces.",
                 TextSize::Xs,
                 UiTone::Muted,
             ),
@@ -81,6 +83,22 @@ fn section_title(title: &str, subtitle: &str) -> UiNode {
     )
 }
 
+fn providers_section(view: &ProvidersView) -> UiNode {
+    let mut children = vec![section_title("Models", "Select a provider to configure")];
+    children.push(providers_grid(view));
+    if let Some(provider) = &view.selected {
+        children.push(config_card(view, provider));
+    }
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(12),
+            ..NodeStyle::default()
+        },
+        children,
+    )
+}
+
 fn providers_grid(view: &ProvidersView) -> UiNode {
     if view.state.providers.is_empty() {
         return UiNode::Card {
@@ -95,102 +113,117 @@ fn providers_grid(view: &ProvidersView) -> UiNode {
     }
     UiNode::Grid {
         columns: 3,
-        gap: 10,
-        children: view.state.providers.iter().map(|provider| provider_tile(view, provider.id.as_str(), provider.label.as_str(), provider.protocol.as_str(), providers::ready(provider))).collect(),
+        gap: 8,
+        children: view
+            .state
+            .providers
+            .iter()
+            .map(|provider| provider_tile(view, provider))
+            .collect(),
     }
 }
 
-fn provider_tile(view: &ProvidersView, id: &str, label: &str, protocol: &str, ready: bool) -> UiNode {
-    let active = view
+fn provider_tile(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
+    let selected = view
         .selected
         .as_ref()
-        .map(|provider| provider.id == id)
-        .unwrap_or(false);
+        .is_some_and(|current| current.id == provider.id);
+    let ready = providers::ready(provider);
+    let badge = if ready { Some("Ready".to_owned()) } else { None };
     let item = UiNode::ListItem {
-        id: format!("provider-{id}"),
-        icon: Some("cpu".to_owned()),
-        title: label.to_owned(),
-        subtitle: Some(protocol.to_owned()),
+        id: format!("provider-{}", provider.id),
+        icon: None,
+        title: provider.label.clone(),
+        subtitle: None,
         trailing: None,
-        badge: badge_label(ready),
-        active,
+        badge,
+        active: selected,
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "set_provider".to_owned(),
-        payload: json!({ "provider_id": id }),
+        payload: json!({ "provider_id": &provider.id }),
     };
-    nodes::boxed(tile_style(active), vec![item])
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            radius: Some(10),
+            bg: Some(if selected {
+                SurfaceBg::Hover
+            } else {
+                SurfaceBg::Card
+            }),
+            border: Some(BorderSide::All),
+            ..NodeStyle::default()
+        },
+        vec![item],
+    )
 }
 
-fn badge_label(ready: bool) -> Option<String> {
-    if ready {
-        Some("Ready".to_owned())
-    } else {
-        Some("Key needed".to_owned())
-    }
-}
-
-fn tile_style(active: bool) -> NodeStyle {
-    NodeStyle {
-        axis: Axis::Vertical,
-        gap: Some(6),
-        padding_x: Some(10),
-        padding_y: Some(8),
-        radius: Some(12),
-        bg: Some(if active { SurfaceBg::Hover } else { SurfaceBg::Card }),
-        border: Some(BorderSide::All),
-        ..NodeStyle::default()
-    }
-}
-
-fn config_card(view: &ProvidersView) -> UiNode {
-    let Some(provider) = &view.selected else {
-        return UiNode::Box {
-            style: NodeStyle::default(),
-            children: Vec::new(),
-        };
-    };
-    let mut children = vec![config_header(view, provider)];
-    children.push(model_dropdown(view, provider));
+fn config_card(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
+    let mut children = vec![config_header(view, provider), model_field(view, provider)];
     if provider.requires_key {
-        children.extend(key_inputs(provider));
+        children.push(key_field(provider));
     }
-    children.push(base_url_input(provider));
+    children.push(base_url_field(provider));
     children.push(action_row(provider));
-    let mut style = card_style(14, 18, 16);
+    let mut style = card_style(14, 20, 18);
+    style.gap = Some(14);
     style.animation = Some(nodes::slide_up());
     nodes::boxed(style, children)
 }
 
-fn config_header(view: &ProvidersView, provider: &nacho_contracts::providers::ProviderPreset) -> UiNode {
+fn config_header(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
     let active = view.state.active_provider_id == provider.id;
-    let status = if providers::ready(provider) {
-        nodes::badge("Ready", UiTone::Success)
-    } else {
-        nodes::badge("Key needed", UiTone::Warning)
-    };
-    let mut items = vec![
-        nodes::bold(provider.label.as_str(), TextSize::Sm, UiTone::Default),
-        nodes::text(provider.protocol.as_str(), TextSize::Xs, UiTone::Muted),
-        status,
+    let ready = providers::ready(provider);
+    let mut left = vec![
+        UiNode::StatusDot {
+            tone: if ready {
+                UiTone::Success
+            } else {
+                UiTone::Muted
+            },
+            size: Some(7),
+        },
+        nodes::bold(provider.label.as_str(), TextSize::Base, UiTone::Default),
     ];
     if active {
-        items.push(nodes::badge("Active", UiTone::Accent));
+        left.push(nodes::badge("Active", UiTone::Accent));
     }
-    nodes::row(8, items)
+    let refresh = Action::new("provider-refresh-models", SERVICE, "refresh_models")
+        .icon("refresh-cw")
+        .label(&format!("{} models", provider.models.len()))
+        .variant(ButtonVariant::Ghost)
+        .payload(json!({ "provider_id": &provider.id }))
+        .build();
+    nodes::justify_row(8, Justify::Between, vec![nodes::row(8, left), refresh])
 }
 
-fn model_dropdown(
-    view: &ProvidersView,
-    provider: &nacho_contracts::providers::ProviderPreset,
-) -> UiNode {
+fn field_group(label: &str, hint: Option<String>, control: UiNode) -> UiNode {
+    let mut top = vec![nodes::bold(label, TextSize::Xs, UiTone::Muted)];
+    if let Some(text) = hint {
+        top.push(nodes::text(text, TextSize::Xs, UiTone::Muted));
+    }
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(6),
+            ..NodeStyle::default()
+        },
+        vec![nodes::justify_row(8, Justify::Between, top), control],
+    )
+}
+
+fn model_field(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
     let active_model = if view.state.active_provider_id == provider.id {
         view.state.active_model.as_str()
     } else {
         ""
     };
     let current = if active_model.is_empty() {
-        provider.models.first().map_or("Select a model", String::as_str)
+        provider
+            .models
+            .first()
+            .map_or("Select a model", String::as_str)
     } else {
         active_model
     };
@@ -199,24 +232,21 @@ fn model_dropdown(
         .iter()
         .map(|model| model_item(provider, model, active_model))
         .collect();
-    Dropdown::new("settings-model-dd", current)
-        .icon("sparkles")
+    let picker = Dropdown::new("settings-model-dd", current)
         .variant(ButtonVariant::Secondary)
         .items(items)
-        .build()
+        .build();
+    field_group("Model", None, picker)
 }
 
-fn model_item(
-    provider: &nacho_contracts::providers::ProviderPreset,
-    model: &str,
-    active_model: &str,
-) -> DropdownItem {
+fn model_item(provider: &ProviderPreset, model: &str, active_model: &str) -> DropdownItem {
+    let (label, vendor) = providers::split_model_display(model);
     DropdownItem {
         id: format!("settings-model-{}-{model}", provider.id),
-        label: model.to_owned(),
-        subtitle: Some(provider.label.clone()),
-        icon: Some("sparkles".to_owned()),
-        badge: None,
+        label: label.to_owned(),
+        subtitle: None,
+        icon: None,
+        badge: vendor.map(str::to_owned),
         active: model == active_model,
         disabled: false,
         service: SERVICE.to_owned(),
@@ -226,10 +256,18 @@ fn model_item(
     }
 }
 
-fn key_inputs(provider: &nacho_contracts::providers::ProviderPreset) -> Vec<UiNode> {
-    let mut children = vec![UiNode::TextInput {
+fn key_field(provider: &ProviderPreset) -> UiNode {
+    let hint = provider
+        .masked_key
+        .as_deref()
+        .map(|masked| format!("Saved · {masked}"));
+    let input = UiNode::TextInput {
         field_id: format!("provider_api_key_{}", provider.id),
-        placeholder: "Paste API key...".to_owned(),
+        placeholder: if provider.masked_key.is_some() {
+            "Enter new key to replace saved key...".to_owned()
+        } else {
+            "Paste API key...".to_owned()
+        },
         value: String::new(),
         icon: Some("key-round".to_owned()),
         shortcut_hint: None,
@@ -237,19 +275,12 @@ fn key_inputs(provider: &nacho_contracts::providers::ProviderPreset) -> Vec<UiNo
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         submit_action: None,
-    }];
-    if let Some(masked) = &provider.masked_key {
-        children.push(nodes::text(
-            format!("Saved key: {masked}"),
-            TextSize::Xs,
-            UiTone::Muted,
-        ));
-    }
-    children
+    };
+    field_group("API Key", hint, input)
 }
 
-fn base_url_input(provider: &nacho_contracts::providers::ProviderPreset) -> UiNode {
-    UiNode::TextInput {
+fn base_url_field(provider: &ProviderPreset) -> UiNode {
+    let input = UiNode::TextInput {
         field_id: format!("provider_base_url_{}", provider.id),
         placeholder: provider.default_base_url.clone(),
         value: provider.base_url_override.clone().unwrap_or_default(),
@@ -259,10 +290,11 @@ fn base_url_input(provider: &nacho_contracts::providers::ProviderPreset) -> UiNo
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         submit_action: None,
-    }
+    };
+    field_group("Base URL", Some("Optional".to_owned()), input)
 }
 
-fn action_row(provider: &nacho_contracts::providers::ProviderPreset) -> UiNode {
+fn action_row(provider: &ProviderPreset) -> UiNode {
     let key_field = format!("provider_api_key_{}", provider.id);
     let url_field = format!("provider_base_url_{}", provider.id);
     let save = Action::new("provider-save", SERVICE, "save_provider")
@@ -274,26 +306,29 @@ fn action_row(provider: &nacho_contracts::providers::ProviderPreset) -> UiNode {
         .build();
     let test = Action::new("provider-test", SERVICE, "test_provider")
         .icon("zap")
-        .label("Test Connection")
+        .label("Test")
         .variant(ButtonVariant::Secondary)
         .payload(json!({ "provider_id": &provider.id }))
         .build();
-    let mut buttons = vec![save, test];
+    let left = nodes::row(8, vec![save, test]);
+    let mut row_items = vec![left];
     if provider.key_source == KeySource::Stored {
-        buttons.push(
+        row_items.push(
             Action::new("provider-clear", SERVICE, "clear_provider_key")
-                .label("Clear Key")
+                .label("Clear key")
                 .variant(ButtonVariant::Ghost)
                 .payload(json!({ "provider_id": &provider.id }))
                 .build(),
         );
     }
-    nodes::row(8, buttons)
+    nodes::justify_row(8, Justify::Between, row_items)
 }
 
 fn runtimes_section(list: &ListRuntimesRes) -> UiNode {
-    let subtitle = "Cloud & runtimes — sign in and switch targets";
-    let mut children = vec![section_title("Runtimes", subtitle)];
+    let mut children = vec![section_title(
+        "Runtimes",
+        "Choose where new threads execute by default",
+    )];
     children.extend(list.runtimes.iter().map(|target| {
         runtime_row(
             target,
@@ -304,17 +339,21 @@ fn runtimes_section(list: &ListRuntimesRes) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(6),
+            gap: Some(8),
             ..NodeStyle::default()
         },
         children,
     )
 }
 
-fn runtime_row(target: &RuntimeTarget, default_id: &str, onboarding: &CloudOnboardingState) -> UiNode {
+fn runtime_row(
+    target: &RuntimeTarget,
+    default_id: &str,
+    onboarding: &CloudOnboardingState,
+) -> UiNode {
     let dot = UiNode::StatusDot {
         tone: runtime_tone(target, onboarding),
-        size: None,
+        size: Some(7),
     };
     let info = nodes::boxed(
         NodeStyle {
@@ -327,7 +366,7 @@ fn runtime_row(target: &RuntimeTarget, default_id: &str, onboarding: &CloudOnboa
             nodes::row(
                 6,
                 vec![
-                    nodes::icon(runtime::icon(target), 14, UiTone::Muted),
+                    nodes::icon(runtime::icon(target), 13, UiTone::Muted),
                     nodes::bold(target.label.as_str(), TextSize::Sm, UiTone::Default),
                 ],
             ),
@@ -353,24 +392,28 @@ fn runtime_action(target: &RuntimeTarget, default_id: &str) -> UiNode {
         return Action::new("runtime-sign-in", CLOUD_SERVICE, "sign_in")
             .plugin_id(CLOUD_PLUGIN)
             .icon("cloud")
-            .label("Sign in with Cloudflare")
+            .label("Sign in")
             .variant(ButtonVariant::Primary)
             .build();
     }
     if target.id == default_id {
         return nodes::badge("Default", UiTone::Accent);
     }
-    Action::new(&format!("runtime-default-{}", target.id), SERVICE, "set_default_runtime")
-        .label("Set as default")
-        .variant(ButtonVariant::Ghost)
-        .payload(json!({ "runtime_id": &target.id }))
-        .build()
+    Action::new(
+        &format!("runtime-default-{}", target.id),
+        SERVICE,
+        "set_default_runtime",
+    )
+    .label("Set default")
+    .variant(ButtonVariant::Ghost)
+    .payload(json!({ "runtime_id": &target.id }))
+    .build()
 }
 
 fn projects_section(projects: &ProjectsView) -> UiNode {
     let mut children = vec![section_title(
         "Workspaces",
-        "Local project folders power real files & Git",
+        "Local folders with real file tools & Git diffs",
     )];
     if projects.projects.is_empty() {
         children.push(nodes::text(
@@ -406,30 +449,45 @@ fn project_row(project: &nacho_contracts::projects::ProjectInfo) -> UiNode {
     );
     let mut items = vec![nodes::icon("folder", 14, UiTone::Muted), info];
     if let Some(branch) = &project.git_branch {
-        items.push(nodes::badge(branch.as_str(), UiTone::Accent));
+        items.push(nodes::badge(branch.as_str(), UiTone::Muted));
     }
     nodes::boxed(row_style(), items)
 }
 
 fn add_project_row() -> UiNode {
-    let input = UiNode::TextInput {
-        field_id: "workspace_path".to_owned(),
-        placeholder: "/path/to/project".to_owned(),
-        value: String::new(),
-        icon: Some("folder-plus".to_owned()),
-        shortcut_hint: None,
-        masked: false,
-        service: SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        submit_action: Some("add_project".to_owned()),
-    };
+    let input_wrap = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            flex_grow: Some(1),
+            ..NodeStyle::default()
+        },
+        vec![UiNode::TextInput {
+            field_id: "workspace_path".to_owned(),
+            placeholder: "/path/to/project".to_owned(),
+            value: String::new(),
+            icon: Some("folder-plus".to_owned()),
+            shortcut_hint: None,
+            masked: false,
+            service: SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            submit_action: Some("add_project".to_owned()),
+        }],
+    );
     let button = Action::new("project-add", SERVICE, "add_project")
         .icon("plus")
         .label("Add")
         .variant(ButtonVariant::Secondary)
         .fields(&["workspace_path"])
         .build();
-    nodes::justify_row(8, Justify::Between, vec![input, button])
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            gap: Some(8),
+            align: Some(Align::Center),
+            ..NodeStyle::default()
+        },
+        vec![input_wrap, button],
+    )
 }
 
 fn row_style() -> NodeStyle {
@@ -437,7 +495,7 @@ fn row_style() -> NodeStyle {
         axis: Axis::Horizontal,
         align: Some(Align::Center),
         gap: Some(10),
-        padding_x: Some(12),
+        padding_x: Some(14),
         padding_y: Some(10),
         radius: Some(10),
         bg: Some(SurfaceBg::Card),

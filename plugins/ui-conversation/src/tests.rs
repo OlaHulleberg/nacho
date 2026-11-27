@@ -477,7 +477,7 @@ fn plugins_page_separates_extensions_from_core() {
     };
     host.seed_studio(json!({ "active_view": "plugins" }));
     let tree = render(&host);
-    assert!(tree.contains("Installed Plugins"));
+    assert!(tree.contains("Plugins"));
     assert!(tree.contains("Studio Extensions"));
     assert!(tree.contains("Core Host & Kernel"));
     assert!(tree.contains("nacho.ui.sidebar"));
@@ -496,14 +496,14 @@ fn settings_page_renders_providers_models_and_cloud() {
     };
     host.seed_studio(json!({ "active_view": "settings" }));
     let tree = render(&host);
-    assert!(tree.contains("Models, Providers & Cloud"));
+    assert!(tree.contains("Settings"));
     assert!(tree.contains("Anthropic"));
     assert!(tree.contains("claude-sonnet-4-5"));
     assert!(tree.contains("settings-model-dd"));
     assert!(tree.contains("provider_api_key"));
     assert!(tree.contains("\"masked\":true"));
     assert!(tree.contains("Save & Activate"));
-    assert!(tree.contains("Sign in with Cloudflare"));
+    assert!(tree.contains("runtime-sign-in"));
     assert!(tree.contains("workspace_path"));
     assert!(tree.contains("fade_in"));
 }

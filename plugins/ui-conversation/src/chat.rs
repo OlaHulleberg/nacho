@@ -29,7 +29,7 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let studio = state::load(host).await?;
     let sessions = load_sessions(host).await;
     let runtimes = runtime::view(host, studio.selected_session_id.as_deref()).await;
-    let providers = providers::load(host, &studio.selected_provider_id).await;
+    let providers = providers::load_synced(host, &studio.selected_provider_id).await;
     let projects = projects::load(host).await;
     let events = load_events(host, &studio).await?;
     let files = load_files(host, &studio).await?;
@@ -198,8 +198,8 @@ fn header(
 fn header_style() -> NodeStyle {
     NodeStyle {
         axis: Axis::Horizontal,
-        height: Some(48),
-        padding_x: Some(14),
+        height: Some(44),
+        padding_x: Some(16),
         border: Some(BorderSide::Bottom),
         align: Some(Align::Center),
         justify: Some(Justify::Between),
@@ -216,24 +216,19 @@ fn right_actions(git: &GitStatusRes) -> UiNode {
     if dirty {
         changes = changes.label(&format!("+{} -{}", git.total_additions, git.total_deletions));
     }
-    let store = Action::new("conv-jump-market", "service.ui.shell", "set_view")
-        .icon("store")
-        .variant(ButtonVariant::Icon)
-        .payload(json!({ "view": "marketplace" }))
-        .build();
     let models = Action::new("conv-jump-settings", "service.ui.shell", "set_view")
         .icon("sliders-horizontal")
         .variant(ButtonVariant::Icon)
         .payload(json!({ "view": "settings" }))
         .build();
-    nodes::row(4, vec![changes.build(), store, models])
+    nodes::row(4, vec![changes.build(), models])
 }
 
 fn hero(runtimes: &RuntimeView, providers: &ProvidersView, projects: &ProjectsView) -> UiNode {
     let brand = nodes::row(
-        12,
+        10,
         vec![
-            nodes::avatar(44),
+            nodes::avatar(36),
             nodes::bold("Nacho", TextSize::Xl, UiTone::Default),
         ],
     );
@@ -248,7 +243,7 @@ fn hero(runtimes: &RuntimeView, providers: &ProvidersView, projects: &ProjectsVi
         running: false,
     }));
     columns.push(starters());
-    let inner = nodes::centered(720, 18, columns);
+    let inner = nodes::centered(680, 16, columns);
     let mut style = NodeStyle {
         flex_grow: Some(1),
         align: Some(Align::Center),
@@ -302,7 +297,7 @@ fn provider_card() -> UiNode {
     let configure = Action::new("setup-models", "service.ui.shell", "set_view")
         .icon("sliders-horizontal")
         .label("Configure Models")
-        .variant(ButtonVariant::Primary)
+        .variant(ButtonVariant::Secondary)
         .payload(json!({ "view": "settings" }))
         .build();
     setup_card_style(vec![title, description, nodes::row(8, vec![configure])])
@@ -498,26 +493,39 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
 }
 
 fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
+    let multi_provider = providers
+        .state
+        .providers
+        .iter()
+        .filter(|provider| providers::ready(provider))
+        .count()
+        > 1;
     let mut items: Vec<DropdownItem> = providers::choices(&providers.state)
         .into_iter()
-        .map(|choice| DropdownItem {
-            id: format!("composer-model-{}-{}", choice.provider_id, choice.model),
-            label: choice.model.clone(),
-            subtitle: Some(choice.provider_label.clone()),
-            icon: Some("sparkles".to_owned()),
-            badge: None,
-            active: choice.provider_id == providers.state.active_provider_id
-                && choice.model == providers.state.active_model,
-            disabled: false,
-            service: SERVICE.to_owned(),
-            plugin_id: ID.to_owned(),
-            action_id: "set_model".to_owned(),
-            payload: json!({ "provider_id": &choice.provider_id, "model": &choice.model }),
+        .map(|choice| {
+            let (short, vendor) = providers::split_model_display(&choice.model);
+            let badge = vendor
+                .map(str::to_owned)
+                .or_else(|| multi_provider.then_some(choice.provider_label.clone()));
+            DropdownItem {
+                id: format!("composer-model-{}-{}", choice.provider_id, choice.model),
+                label: short.to_owned(),
+                subtitle: None,
+                icon: None,
+                badge,
+                active: choice.provider_id == providers.state.active_provider_id
+                    && choice.model == providers.state.active_model,
+                disabled: false,
+                service: SERVICE.to_owned(),
+                plugin_id: ID.to_owned(),
+                action_id: "set_model".to_owned(),
+                payload: json!({ "provider_id": &choice.provider_id, "model": &choice.model }),
+            }
         })
         .collect();
     items.push(DropdownItem {
         id: "composer-model-configure".to_owned(),
-        label: "Configure providers...".to_owned(),
+        label: "Configure models...".to_owned(),
         subtitle: None,
         icon: Some("sliders-horizontal".to_owned()),
         badge: None,

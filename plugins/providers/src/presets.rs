@@ -18,7 +18,10 @@ pub(crate) fn models(
     registered: &ProviderPreset,
     config: Option<&ProviderConfig>,
 ) -> Vec<String> {
-    let mut models = registered.models.clone();
+    let mut models = match config {
+        Some(cfg) if !cfg.fetched_models.is_empty() => cfg.fetched_models.clone(),
+        _ => registered.models.clone(),
+    };
     if let Some(custom) = config.and_then(|config| non_empty(config.custom_model.as_deref())) {
         push_unique(&mut models, custom);
     }

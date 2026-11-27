@@ -55,8 +55,8 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "set_market_search" | "set_market_category" | "refresh_marketplace" => {
             market_action(host, &request).await?
         }
-        "set_provider" | "save_provider" | "test_provider" | "clear_provider_key"
-        | "set_model" => provider_action(host, &request).await?,
+        "set_provider" | "save_provider" | "test_provider" | "refresh_models"
+        | "clear_provider_key" | "set_model" => provider_action(host, &request).await?,
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
         "set_project" | "add_project" => project_action(host, &request).await?,
         "send_prompt" | "send_quick_prompt" | "stop_turn" | "resume" | "fork_session"
@@ -86,6 +86,7 @@ async fn provider_action<H: Host>(
         "set_provider" => set_provider(host, &request.payload).await,
         "save_provider" => save_provider(host, &request.payload).await,
         "test_provider" => test_provider(host, &request.payload).await,
+        "refresh_models" => refresh_models(host, &request.payload).await,
         "clear_provider_key" => clear_provider_key(host, &request.payload).await,
         _ => set_model(host, &request.payload).await,
     }
@@ -150,8 +151,42 @@ async fn set_provider<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes,
     let Some(provider_id) = state::payload_string(payload, "provider_id") else {
         return Ok(failed("missing provider_id".to_owned()));
     };
+    providers::sync_if_needed(host, &provider_id).await;
     update(host, |studio| studio.selected_provider_id = provider_id.clone()).await?;
     Ok(done(json!({ "provider_id": provider_id })))
+}
+
+async fn refresh_models<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(provider_id) = state::payload_string(payload, "provider_id") else {
+        return Ok(failed("missing provider_id".to_owned()));
+    };
+    match host
+        .call(
+            services::PROVIDERS,
+            "refresh_models",
+            json!({ "provider_id": provider_id }),
+        )
+        .await
+    {
+        Ok(value) => {
+            let count = serde_json::from_value::<nacho_contracts::providers::ProviderStateRes>(value)
+                .ok()
+                .and_then(|state| {
+                    state
+                        .providers
+                        .into_iter()
+                        .find(|p| p.id == provider_id)
+                        .map(|p| p.models.len())
+                })
+                .unwrap_or(0);
+            update(host, |studio| {
+                studio.status_banner = Some(format!("Synced {count} models for {provider_id}."));
+            })
+            .await?;
+            Ok(done(json!({ "provider_id": provider_id, "count": count })))
+        }
+        Err(error) => Ok(failure(error)),
+    }
 }
 
 async fn save_provider<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

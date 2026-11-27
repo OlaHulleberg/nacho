@@ -8,10 +8,10 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, Textarea};
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::switch::Switch;
 use gpui_component::{
-    Disableable as _, FocusableExt as _, Icon, Selectable as _, Sizable as _, Size, h_flex,
-    v_flex,
+    Disableable as _, FocusableExt as _, Icon, Sizable as _, Size, h_flex, v_flex,
 };
 use nacho_contracts::ui::{ButtonVariant, DropdownItem, UiActionReq, UiNode, UiTone};
 use serde_json::{Value, json};
@@ -245,11 +245,13 @@ fn render_list_item(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
     let mut row = h_flex()
         .id(SharedString::from(format!("list-item-{id}-{path}")))
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .items_center()
-        .gap_2p5()
-        .px_2p5()
-        .py_2()
-        .rounded_lg()
+        .gap_2()
+        .px_2()
+        .py_1p5()
+        .rounded(px(8.))
         .cursor_pointer()
         .bg(if *active {
             palette.hover
@@ -530,14 +532,18 @@ fn render_collapsible_left(node: &UiNode, open: bool, palette: NachoPalette) -> 
     left.into_any_element()
 }
 
+const DROPDOWN_SEARCH_THRESHOLD: usize = 8;
+const DROPDOWN_VISIBLE_LIMIT: usize = 100;
+
 fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
-    let UiNode::Dropdown { id, .. } = node else {
+    let UiNode::Dropdown { id, items, .. } = node else {
         return div().into_any_element();
     };
+    let searchable = items.len() > DROPDOWN_SEARCH_THRESHOLD;
     let is_open = rctx.app.open_dropdown.as_deref() == Some(id.as_str());
     let trigger_bounds = Rc::new(Cell::new(Bounds::default()));
     let bounds_capture = Rc::clone(&trigger_bounds);
-    let trigger = render_dropdown_trigger(rctx, node, path, is_open);
+    let trigger = render_dropdown_trigger(rctx, node, path, is_open, searchable);
     let trigger_wrap = div()
         .on_children_prepainted(move |bounds, _, _| {
             if let Some(first) = bounds.first() {
@@ -550,14 +556,14 @@ fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         .relative()
         .child(trigger_wrap)
         .when(is_open, |container| {
-            let menu = render_dropdown_menu(rctx, node, path, trigger_bounds);
+            let menu = render_dropdown_menu(rctx, node, path, trigger_bounds, searchable);
             container.child(
                 div().h(px(0.)).child(
                     deferred(
                         anchored()
                             .anchor(Anchor::TopLeft)
-                            .offset(point(px(0.), px(4.)))
-                            .snap_to_window_with_margin(px(8.))
+                            .offset(point(px(0.), px(6.)))
+                            .snap_to_window_with_margin(px(10.))
                             .child(menu),
                     )
                     .with_priority(10),
@@ -572,6 +578,7 @@ fn render_dropdown_trigger(
     node: &UiNode,
     path: &str,
     is_open: bool,
+    searchable: bool,
 ) -> AnyElement {
     let UiNode::Dropdown {
         id,
@@ -584,36 +591,92 @@ fn render_dropdown_trigger(
         return div().into_any_element();
     };
     let palette = rctx.palette;
-    let mut btn = Button::new(SharedString::from(format!("dd-trigger-{id}-{path}")))
-        .compact()
-        .with_size(Size::Small)
-        .selected(is_open)
-        .cursor_pointer()
-        .label(label.clone())
+    let is_secondary = matches!(variant, ButtonVariant::Secondary);
+    let trigger = style_dropdown_trigger(
+        h_flex().id(SharedString::from(format!("dd-trigger-{id}-{path}"))),
+        is_secondary,
+        is_open,
+        palette,
+    );
+    let left = render_dropdown_trigger_left(label, icon.as_deref(), is_secondary, palette);
+    let dropdown_id = id.clone();
+    trigger
+        .child(left)
         .child(
             Icon::empty()
                 .path("icons/chevron-down.svg")
                 .size(px(12.))
-                .text_color(palette.muted),
-        );
-    if let Some(icon_name) = icon {
-        btn = btn.icon(
-            Icon::empty()
-                .path(format!("icons/{icon_name}.svg"))
-                .size(px(14.)),
-        );
-    }
-    let dropdown_id = id.clone();
-    apply_button_variant(btn, *variant)
-        .on_click(rctx.cx.listener(move |this, _, _, cx| {
-            if this.open_dropdown.as_deref() == Some(dropdown_id.as_str()) {
-                this.open_dropdown = None;
-            } else {
-                this.open_dropdown = Some(dropdown_id.clone());
-            }
-            cx.notify();
+                .text_color(palette.muted)
+                .flex_shrink_0(),
+        )
+        .on_click(rctx.cx.listener(move |this, _, window, cx| {
+            this.toggle_dropdown(dropdown_id.clone(), searchable, window, cx);
         }))
         .into_any_element()
+}
+
+fn style_dropdown_trigger(
+    base: gpui::Stateful<gpui::Div>,
+    is_secondary: bool,
+    is_open: bool,
+    palette: NachoPalette,
+) -> gpui::Stateful<gpui::Div> {
+    let trigger = base
+        .min_w_0()
+        .max_w_full()
+        .overflow_hidden()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.hover));
+    if is_secondary {
+        trigger
+            .w_full()
+            .px_3()
+            .py_2()
+            .bg(if is_open { palette.hover } else { palette.card })
+            .border_1()
+            .border_color(if is_open { palette.accent } else { palette.border })
+    } else {
+        trigger
+            .max_w(px(260.))
+            .px_2()
+            .py_1()
+            .bg(if is_open {
+                palette.hover
+            } else {
+                gpui::transparent_black()
+            })
+    }
+}
+
+fn render_dropdown_trigger_left(
+    label: &str,
+    icon: Option<&str>,
+    is_secondary: bool,
+    palette: NachoPalette,
+) -> AnyElement {
+    let mut left = h_flex().items_center().gap_1p5().min_w_0();
+    if let Some(icon_name) = icon {
+        left = left.child(
+            Icon::empty()
+                .path(format!("icons/{icon_name}.svg"))
+                .size(px(13.))
+                .text_color(if is_secondary { palette.accent } else { palette.muted })
+                .flex_shrink_0(),
+        );
+    }
+    left.child(
+        div()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.text)
+            .truncate()
+            .child(label.to_owned()),
+    )
+    .into_any_element()
 }
 
 fn render_dropdown_menu(
@@ -621,9 +684,11 @@ fn render_dropdown_menu(
     node: &UiNode,
     path: &str,
     trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
+    searchable: bool,
 ) -> AnyElement {
     let UiNode::Dropdown {
         id,
+        variant,
         menu_animation,
         items,
         ..
@@ -632,36 +697,161 @@ fn render_dropdown_menu(
         return div().into_any_element();
     };
     let palette = rctx.palette;
-    let rows: Vec<AnyElement> = items
-        .iter()
-        .enumerate()
-        .map(|(idx, item)| render_dropdown_item(rctx, item, path, idx))
-        .collect();
-    let menu = v_flex()
+    let query = rctx.app.dropdown_query(id, rctx.cx);
+    let filtered = filter_dropdown_items(items, &query);
+    let total_matched = filtered.len();
+    let list_el = render_dropdown_list(rctx, id, path, &filtered);
+    let mut menu = v_flex()
         .id(SharedString::from(format!("dd-menu-{id}-{path}")))
         .occlude()
-        .min_w(px(220.))
-        .max_w(px(320.))
-        .p_1p5()
-        .gap_0p5()
         .rounded(px(12.))
         .bg(palette.panel)
         .border_1()
         .border_color(palette.border)
         .shadow_lg()
+        .overflow_hidden()
         .on_mouse_down_out(rctx.cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-            if !trigger_bounds.get().contains(&ev.position)
-                && this.open_dropdown.take().is_some()
-            {
-                cx.notify();
+            if !trigger_bounds.get().contains(&ev.position) {
+                this.close_dropdown(cx);
             }
-        }))
-        .children(rows);
+        }));
+    menu = if searchable {
+        let width = if matches!(variant, ButtonVariant::Secondary) {
+            px(440.)
+        } else {
+            px(360.)
+        };
+        menu.w(width)
+    } else {
+        menu.min_w(px(230.)).max_w(px(320.))
+    };
+    if searchable && let Some(search_entity) = rctx.app.dropdown_search_entity(id) {
+        menu = menu.child(render_dropdown_search(search_entity, total_matched, palette));
+    }
+    menu = menu.child(list_el);
     apply_animation(
         menu,
         SharedString::from(format!("anim-dd-{id}-{path}")),
         menu_animation.as_ref(),
     )
+}
+
+fn render_dropdown_search(
+    state: gpui::Entity<gpui_component::input::InputState>,
+    matched: usize,
+    palette: NachoPalette,
+) -> AnyElement {
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .px_2p5()
+        .py_1p5()
+        .border_b_1()
+        .border_color(palette.border)
+        .bg(palette.panel)
+        .child(
+            Icon::empty()
+                .path("icons/search.svg")
+                .size(px(13.))
+                .text_color(palette.muted)
+                .flex_shrink_0(),
+        )
+        .child(
+            div().flex_1().min_w_0().child(
+                Input::new(&state)
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_ring(false)
+                    .with_size(Size::Small),
+            ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_family("monospace")
+                .text_color(palette.muted)
+                .flex_shrink_0()
+                .child(matched.to_string()),
+        )
+        .into_any_element()
+}
+
+fn render_dropdown_list(
+    rctx: &mut RenderCtx<'_, '_>,
+    id: &str,
+    path: &str,
+    filtered: &[&DropdownItem],
+) -> AnyElement {
+    let palette = rctx.palette;
+    if filtered.is_empty() {
+        return div()
+            .px_3()
+            .py_4()
+            .text_xs()
+            .text_color(palette.muted)
+            .child("No matches found")
+            .into_any_element();
+    }
+    let mut rows: Vec<AnyElement> = filtered
+        .iter()
+        .take(DROPDOWN_VISIBLE_LIMIT)
+        .enumerate()
+        .map(|(idx, item)| render_dropdown_item(rctx, item, path, idx))
+        .collect();
+    if filtered.len() > DROPDOWN_VISIBLE_LIMIT {
+        let remaining = filtered.len() - DROPDOWN_VISIBLE_LIMIT;
+        rows.push(
+            div()
+                .px_2p5()
+                .py_1p5()
+                .text_xs()
+                .text_color(palette.muted)
+                .child(format!("Type to filter {remaining} more..."))
+                .into_any_element(),
+        );
+    }
+    let row_count = rows.len().max(1);
+    let list_height = ((row_count as f32) * 34.0 + 16.0).min(280.0);
+    div()
+        .w_full()
+        .h(px(list_height))
+        .child(
+            v_flex()
+                .w_full()
+                .p_1p5()
+                .gap_0p5()
+                .overflow_y_scrollbar()
+                .id(SharedString::from(format!("dd-scroll-{id}-{path}")))
+                .children(rows),
+        )
+        .into_any_element()
+}
+
+fn filter_dropdown_items<'a>(items: &'a [DropdownItem], query: &str) -> Vec<&'a DropdownItem> {
+    if query.is_empty() {
+        return items.iter().collect();
+    }
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    items
+        .iter()
+        .filter(|item| {
+            let label = item.label.to_ascii_lowercase();
+            let sub = item
+                .subtitle
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let badge = item
+                .badge
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            tokens
+                .iter()
+                .all(|tok| label.contains(tok) || sub.contains(tok) || badge.contains(tok))
+        })
+        .collect()
 }
 
 fn render_dropdown_item(
@@ -674,51 +864,76 @@ fn render_dropdown_item(
     let mut row = h_flex()
         .id(SharedString::from(format!("dd-item-{}-{path}-{idx}", item.id)))
         .w_full()
+        .min_w_0()
         .items_center()
         .gap_2()
         .px_2p5()
         .py_1p5()
-        .rounded_lg();
-
+        .rounded(px(7.))
+        .bg(if item.active {
+            palette.hover
+        } else {
+            gpui::transparent_black()
+        });
     if let Some(icon_name) = item.icon.as_deref() {
-        let icon_color = if item.active { palette.accent } else { palette.muted };
+        let color = if item.active { palette.accent } else { palette.muted };
         row = row.child(
             Icon::empty()
                 .path(format!("icons/{icon_name}.svg"))
-                .size(px(14.))
-                .text_color(icon_color),
+                .size(px(13.))
+                .text_color(color)
+                .flex_shrink_0(),
         );
     }
-    row = row.child(render_dropdown_item_text(item, palette));
+    row = append_dropdown_item_meta(row.child(render_dropdown_item_text(item, palette)), item, palette);
+    if item.disabled {
+        return row.opacity(0.45).into_any_element();
+    }
+    let req = dropdown_item_req(item);
+    row.cursor_pointer()
+        .hover(move |s| s.bg(palette.hover))
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            this.close_dropdown(cx);
+            this.dispatch_ui_action(req.clone(), cx);
+        }))
+        .into_any_element()
+}
+
+fn append_dropdown_item_meta(
+    mut row: gpui::Stateful<gpui::Div>,
+    item: &DropdownItem,
+    palette: NachoPalette,
+) -> gpui::Stateful<gpui::Div> {
     if let Some(badge) = item.badge.as_deref().filter(|b| !b.trim().is_empty()) {
-        row = row.child(render_list_item_badge(badge, palette));
+        row = row.child(
+            div()
+                .text_xs()
+                .font_family("monospace")
+                .text_color(palette.muted)
+                .flex_shrink_0()
+                .child(badge.to_owned()),
+        );
     }
     if item.active {
         row = row.child(
             Icon::empty()
                 .path("icons/check.svg")
-                .size(px(14.))
-                .text_color(palette.accent),
+                .size(px(13.))
+                .text_color(palette.accent)
+                .flex_shrink_0(),
         );
     }
-    if item.disabled {
-        return row.opacity(0.45).into_any_element();
-    }
-    let req = UiActionReq {
+    row
+}
+
+fn dropdown_item_req(item: &DropdownItem) -> UiActionReq {
+    UiActionReq {
         surface_id: item.id.clone(),
         plugin_id: item.plugin_id.clone(),
         service: item.service.clone(),
         action_id: item.action_id.clone(),
         payload: item.payload.clone(),
-    };
-    row.cursor_pointer()
-        .hover(move |s| s.bg(palette.hover))
-        .on_click(rctx.cx.listener(move |this, _, _, cx| {
-            this.open_dropdown = None;
-            this.dispatch_ui_action(req.clone(), cx);
-            cx.notify();
-        }))
-        .into_any_element()
+    }
 }
 
 fn render_dropdown_item_text(item: &DropdownItem, palette: NachoPalette) -> AnyElement {
@@ -771,11 +986,13 @@ fn render_text_input(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElement 
 
     let mut row = h_flex()
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .items_center()
         .gap_2()
         .px_2p5()
         .py_1()
-        .rounded(px(palette.radius))
+        .rounded(px(8.))
         .bg(palette.card)
         .border_1()
         .border_color(palette.border);
@@ -845,13 +1062,13 @@ fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
 
     let mut box_el = v_flex()
         .w_full()
-        .rounded(px(14.))
+        .rounded(px(16.))
         .bg(palette.card)
         .border_1()
         .border_color(palette.border)
-        .px_3()
-        .pt_2p5()
-        .pb_2()
+        .px_3p5()
+        .pt_3()
+        .pb_2p5()
         .gap_2()
         .child(Textarea::new(&state).appearance(false).bordered(false));
 
@@ -859,11 +1076,25 @@ fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         box_el = box_el.child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(h_flex().items_center().gap_1p5().children(left_nodes))
-                .child(h_flex().items_center().gap_1p5().children(right_nodes)),
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1()
+                        .children(left_nodes),
+                )
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1p5()
+                        .children(right_nodes),
+                ),
         );
     }
     box_el.into_any_element()

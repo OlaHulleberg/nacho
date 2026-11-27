@@ -78,11 +78,11 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
             axis: Axis::Vertical,
             flex_grow: Some(1),
             padding_x: Some(28),
-            padding_y: Some(24),
+            padding_y: Some(28),
             animation: Some(nodes::fade_in()),
             ..NodeStyle::default()
         },
-        children: vec![nodes::centered(1040, 18, children)],
+        children: vec![nodes::centered(880, 20, children)],
     }
 }
 
@@ -217,21 +217,18 @@ fn pill(studio: &StudioState, category: &str) -> UiNode {
 }
 
 fn wasm_section(live: &LiveRegistryRes) -> UiNode {
-    let mut children = vec![
-        nodes::justify_row(
-            8,
-            Justify::Between,
-            vec![
-                nodes::bold("Cloudflare WASM Registry", TextSize::Sm, UiTone::Default),
-                nodes::text(
-                    format!("{} packages", live.packages.len()),
-                    TextSize::Xs,
-                    UiTone::Muted,
-                ),
-            ],
-        ),
-        registry_bar(live),
-    ];
+    let mut children = vec![nodes::justify_row(
+        8,
+        Justify::Between,
+        vec![
+            nodes::bold("Cloudflare WASM Registry", TextSize::Sm, UiTone::Default),
+            nodes::text(
+                format!("{} packages", live.packages.len()),
+                TextSize::Xs,
+                UiTone::Muted,
+            ),
+        ],
+    )];
     if let Some(error) = live.error.as_deref().filter(|_| !live.online) {
         children.push(UiNode::Card {
             title: Some("Registry unreachable".to_owned()),
@@ -259,6 +256,16 @@ fn wasm_section(live: &LiveRegistryRes) -> UiNode {
                 .collect(),
         });
     }
+    children.push(UiNode::Collapsible {
+        id: "market-registry-config".to_owned(),
+        title: "Custom Registry URL".to_owned(),
+        subtitle: None,
+        trailing: None,
+        icon: Some("cloud".to_owned()),
+        tone: UiTone::Muted,
+        default_open: false,
+        children: vec![registry_bar(live)],
+    });
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -337,9 +344,9 @@ fn short_sha(sha: &str) -> &str {
 
 fn remote_install_button(id: &str, is_installed: bool) -> UiNode {
     let (label, variant, action) = if is_installed {
-        ("Uninstall", ButtonVariant::Secondary, "remove_remote")
+        ("Uninstall", ButtonVariant::Ghost, "remove_remote")
     } else {
-        ("Install WASM", ButtonVariant::Primary, "install_remote")
+        ("Install", ButtonVariant::Secondary, "install_remote")
     };
     Action::new(
         &format!("market-{action}-{id}"),
@@ -461,7 +468,7 @@ fn hero(item: &CatalogItem, is_installed: bool) -> UiNode {
         TextSize::Xs,
         UiTone::Muted,
     );
-    let action = install_button(&item.id, is_installed, "Install", "Installed · Remove");
+    let action = hero_install_button(&item.id, is_installed);
     let body = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -476,16 +483,45 @@ fn hero(item: &CatalogItem, is_installed: bool) -> UiNode {
             meta,
         ],
     );
-    let mut style = card_style(16, 24, 20);
-    style.animation = Some(nodes::slide_up());
+    let style = NodeStyle {
+        axis: Axis::Horizontal,
+        align: Some(Align::Center),
+        justify: Some(Justify::Between),
+        gap: Some(20),
+        radius: Some(16),
+        padding_x: Some(22),
+        padding_y: Some(20),
+        bg: Some(SurfaceBg::Card),
+        border: Some(BorderSide::All),
+        animation: Some(nodes::slide_up()),
+        ..NodeStyle::default()
+    };
     nodes::boxed(style, vec![body, action])
+}
+
+fn hero_install_button(id: &str, is_installed: bool) -> UiNode {
+    let (label, variant, action) = if is_installed {
+        ("Installed", ButtonVariant::Secondary, "remove_catalog")
+    } else {
+        ("Install", ButtonVariant::Primary, "install_catalog")
+    };
+    Action::new(
+        &format!("market-hero-{action}-{id}"),
+        services::MARKETPLACE,
+        action,
+    )
+    .label(label)
+    .variant(variant)
+    .plugin_id("nacho.marketplace")
+    .payload(json!({ "id": id }))
+    .build()
 }
 
 fn install_button(id: &str, is_installed: bool, install: &str, remove: &str) -> UiNode {
     let (label, variant, action) = if is_installed {
-        (remove, ButtonVariant::Secondary, "remove_catalog")
+        (remove, ButtonVariant::Ghost, "remove_catalog")
     } else {
-        (install, ButtonVariant::Primary, "install_catalog")
+        (install, ButtonVariant::Secondary, "install_catalog")
     };
     Action::new(
         &format!("market-{action}-{id}"),

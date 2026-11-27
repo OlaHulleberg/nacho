@@ -280,17 +280,17 @@ fn render_draws_dsh_rail_navigation_and_search() {
     host.seed_session("sess-1", "Refactor kernel", None);
     host.seed_session("sess-2", "Forked thread", Some("sess-1"));
     let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
-    assert_eq!(value["root"]["style"]["width"], json!(264));
+    assert_eq!(value["root"]["style"]["width"], json!(248));
     let tree = value.to_string();
     assert!(tree.contains("Refactor kernel"));
     assert!(tree.contains("git-branch"));
     assert!(tree.contains("Marketplace"));
-    assert!(tree.contains("Models & Cloud"));
+    assert!(tree.contains("Settings"));
     assert!(tree.contains("sliders-horizontal"));
     assert!(tree.contains("Ctrl+K"));
     assert!(tree.contains("sun"));
     assert!(tree.contains("This machine"));
-    assert!(tree.contains("rail-settings"));
+    assert!(tree.contains("nav-settings"));
     assert!(tree.contains("slide_right"));
 }
 

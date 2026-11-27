@@ -29,6 +29,7 @@ pub fn render_ui_root(
     };
     div()
         .size_full()
+        .overflow_hidden()
         .bg(palette.canvas)
         .text_color(palette.text)
         .child(render_node(&mut rctx, root, "root"))

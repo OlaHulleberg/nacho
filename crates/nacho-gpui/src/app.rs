@@ -86,6 +86,7 @@ pub struct NachoApp {
     pub composers: HashMap<String, Entity<TextareaState>>,
     pub disclosures: HashMap<String, bool>,
     pub open_dropdown: Option<String>,
+    pub dropdown_search: Option<(String, Entity<InputState>)>,
     pub focus_handle: FocusHandle,
     pub fallback_endpoint_input: Option<Entity<InputState>>,
     ws_target_tx: Option<watch::Sender<Option<WsTarget>>>,
@@ -120,6 +121,7 @@ impl NachoApp {
             composers: HashMap::new(),
             disclosures: HashMap::new(),
             open_dropdown: None,
+            dropdown_search: None,
             focus_handle,
             fallback_endpoint_input,
             ws_target_tx,
@@ -277,6 +279,57 @@ impl NachoApp {
         let next = !self.is_disclosure_open(id, default_open);
         self.disclosures.insert(id.to_owned(), next);
         cx.notify();
+    }
+
+    pub fn toggle_dropdown(
+        &mut self,
+        id: String,
+        searchable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_dropdown.as_deref() == Some(id.as_str()) {
+            self.close_dropdown(cx);
+            return;
+        }
+        self.open_dropdown = Some(id.clone());
+        if searchable {
+            let state = cx.new(|cx| InputState::new(window, cx).placeholder("Search..."));
+            cx.subscribe_in(&state, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                } else if matches!(event, InputEvent::Blur) {
+                    let _ = this;
+                }
+            })
+            .detach();
+            state.update(cx, |input, cx| input.focus(window, cx));
+            self.dropdown_search = Some((id, state));
+        } else {
+            self.dropdown_search = None;
+        }
+        cx.notify();
+    }
+
+    pub fn close_dropdown(&mut self, cx: &mut Context<Self>) {
+        let had = self.open_dropdown.take().is_some();
+        self.dropdown_search = None;
+        if had {
+            cx.notify();
+        }
+    }
+
+    pub fn dropdown_search_entity(&self, id: &str) -> Option<Entity<InputState>> {
+        self.dropdown_search
+            .as_ref()
+            .filter(|(owner, _)| owner == id)
+            .map(|(_, entity)| entity.clone())
+    }
+
+    pub fn dropdown_query(&self, id: &str, cx: &App) -> String {
+        self.dropdown_search_entity(id)
+            .map(|entity| entity.read(cx).value().trim().to_ascii_lowercase())
+            .unwrap_or_default()
     }
 
     pub fn ensure_text_input(
@@ -445,8 +498,8 @@ impl NachoApp {
         let mods = event.keystroke.modifiers;
         let cmd = (mods.control || mods.platform) && !mods.alt && !mods.shift;
         if key.eq_ignore_ascii_case("escape") {
-            if self.open_dropdown.take().is_some() {
-                cx.notify();
+            if self.open_dropdown.is_some() {
+                self.close_dropdown(cx);
             } else {
                 self.dispatch_shortcut_action("service.ui.shell", "close_drawer", cx);
             }

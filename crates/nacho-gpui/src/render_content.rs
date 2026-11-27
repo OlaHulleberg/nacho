@@ -1,6 +1,6 @@
 use gpui::{
     AnyElement, FontWeight, Hsla, IntoElement, ParentElement as _, SharedString, Styled as _, div,
-    img, px, relative, rgb, rgba,
+    img, px, relative, rgba,
 };
 use gpui_component::spinner::Spinner;
 use gpui_component::text::TextView;
@@ -41,7 +41,7 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyEl
 }
 
 fn render_text(value: &str, tone: UiTone, bold: bool, palette: NachoPalette) -> AnyElement {
-    let mut el = div().text_xs().text_color(tone_fg(tone, palette));
+    let mut el = div().min_w_0().text_xs().text_color(tone_fg(tone, palette));
     if bold {
         el = el.font_weight(FontWeight::SEMIBOLD);
     }
@@ -59,7 +59,7 @@ fn render_rich_text(node: &UiNode, palette: NachoPalette) -> AnyElement {
     else {
         return div().into_any_element();
     };
-    let mut el = div().text_color(tone_fg(*tone, palette));
+    let mut el = div().min_w_0().text_color(tone_fg(*tone, palette));
     el = match size {
         TextSize::Xs => el.text_xs(),
         TextSize::Sm => el.text_sm(),
@@ -77,12 +77,18 @@ fn render_rich_text(node: &UiNode, palette: NachoPalette) -> AnyElement {
 }
 
 fn render_markdown(id: &str, content: &str) -> AnyElement {
-    TextView::markdown(
-        SharedString::from(format!("md-{id}")),
-        content.to_owned(),
-    )
-    .selectable(true)
-    .into_any_element()
+    div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .child(
+            TextView::markdown(
+                SharedString::from(format!("md-{id}")),
+                content.to_owned(),
+            )
+            .selectable(true),
+        )
+        .into_any_element()
 }
 
 fn render_icon(
@@ -127,12 +133,11 @@ fn render_status_dot(tone: UiTone, size: Option<u16>, palette: NachoPalette) -> 
 fn render_badge(label: &str, tone: UiTone, palette: NachoPalette) -> AnyElement {
     let (fg, bg) = tone_badge_colors(tone, palette);
     div()
+        .flex_shrink_0()
         .px_2()
         .py_0p5()
         .rounded(px(99.))
         .bg(bg)
-        .border_1()
-        .border_color(palette.border)
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
@@ -142,6 +147,9 @@ fn render_badge(label: &str, tone: UiTone, palette: NachoPalette) -> AnyElement 
 
 fn render_code(value: &str, language: Option<&str>, palette: NachoPalette) -> AnyElement {
     let mut box_el = v_flex()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .gap_1()
         .p_2p5()
         .rounded(px(palette.radius))
@@ -161,6 +169,8 @@ fn render_code(value: &str, language: Option<&str>, palette: NachoPalette) -> An
     box_el
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .font_family("monospace")
                 .text_xs()
                 .text_color(palette.text)
@@ -184,6 +194,7 @@ fn render_diff_view(
 
     v_flex()
         .w_full()
+        .min_w_0()
         .rounded(px(palette.radius))
         .border_1()
         .border_color(palette.border)
@@ -192,8 +203,9 @@ fn render_diff_view(
         .child(
             v_flex()
                 .w_full()
+                .min_w_0()
                 .py_1()
-                .bg(rgb(0x050507))
+                .bg(palette.code_bg)
                 .children(rows),
         )
         .into_any_element()

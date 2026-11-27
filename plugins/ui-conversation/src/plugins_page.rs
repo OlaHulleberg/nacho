@@ -33,15 +33,24 @@ pub(crate) async fn page<H: Host>(host: &H) -> UiNode {
     let active = status.plugins.iter().filter(|row| is_active(row)).count();
     let mut children = vec![header(active, &status)];
     children.push(extensions_section(&extensions));
-    children.push(core_section(&core));
-    let inner = nodes::centered(960, 18, children);
+    children.push(UiNode::Collapsible {
+        id: "plugins-core-group".to_owned(),
+        title: "Core Host & Kernel".to_owned(),
+        subtitle: Some("Protected system capabilities".to_owned()),
+        trailing: Some(format!("{}", core.len())),
+        icon: Some("shield".to_owned()),
+        tone: UiTone::Muted,
+        default_open: false,
+        children: vec![core_section(&core)],
+    });
+    let inner = nodes::centered(820, 20, children);
     UiNode::Scroll {
         id: "plugins-scroll".to_owned(),
         style: NodeStyle {
             axis: Axis::Vertical,
             flex_grow: Some(1),
             padding_x: Some(28),
-            padding_y: Some(24),
+            padding_y: Some(28),
             animation: Some(nodes::fade_in()),
             ..NodeStyle::default()
         },
@@ -72,14 +81,17 @@ fn is_failed(row: &PluginRow) -> bool {
 }
 
 fn header(active: usize, status: &KernelStatus) -> UiNode {
-    let title = nodes::row(
-        10,
-        vec![
-            nodes::bold("Installed Plugins", TextSize::Xl, UiTone::Default),
-            nodes::badge(format!("{active} active"), UiTone::Success),
-            nodes::badge(format!("{} total", status.plugins.len()), UiTone::Muted),
-        ],
-    );
+    let mut badges = vec![
+        nodes::bold("Plugins", TextSize::Xl, UiTone::Default),
+        nodes::badge(format!("{active} active"), UiTone::Success),
+    ];
+    if active != status.plugins.len() {
+        badges.push(nodes::badge(
+            format!("{} total", status.plugins.len()),
+            UiTone::Muted,
+        ));
+    }
+    let title = nodes::row(10, badges);
     let browse = Action::new("plugins-browse", "service.ui.shell", "set_view")
         .icon("store")
         .label("Browse Marketplace")

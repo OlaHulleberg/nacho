@@ -25,6 +25,7 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
         top_bar(),
         new_thread(),
         navigation(&studio),
+        UiNode::Divider,
         search(&studio),
         project_header(&projects),
         threads(&studio, &sessions, &runtimes),
@@ -64,7 +65,7 @@ fn top_bar() -> UiNode {
         .icon("panel-left")
         .variant(ButtonVariant::Icon)
         .build();
-    let mut style = nodes::bar_style(48);
+    let mut style = nodes::bar_style(44);
     style.padding_x = Some(12);
     nodes::boxed(style, vec![brand, toggle])
 }
@@ -87,12 +88,7 @@ fn navigation(studio: &StudioState) -> UiNode {
     let entries = [
         ("nav-marketplace", "Marketplace", "store", "marketplace"),
         ("nav-plugins", "Plugins", "puzzle", "plugins"),
-        (
-            "nav-settings",
-            "Models & Cloud",
-            "sliders-horizontal",
-            "settings",
-        ),
+        ("nav-settings", "Settings", "sliders-horizontal", "settings"),
     ];
     let items = entries
         .iter()
@@ -100,6 +96,7 @@ fn navigation(studio: &StudioState) -> UiNode {
         .collect();
     let style = NodeStyle {
         padding_x: Some(8),
+        padding_y: Some(4),
         gap: Some(2),
         ..NodeStyle::default()
     };
@@ -172,7 +169,15 @@ fn project_header(projects: &ProjectView) -> UiNode {
 
 fn threads(studio: &StudioState, sessions: &[SessionMeta], runtimes: &RuntimeView) -> UiNode {
     let query = studio.search_query.to_lowercase();
-    let mut children = vec![nodes::label("Threads", TextSize::Xs, UiTone::Muted, false)];
+    let heading = nodes::boxed(
+        NodeStyle {
+            padding_x: Some(8),
+            padding_y: Some(2),
+            ..NodeStyle::default()
+        },
+        vec![nodes::label("Threads", TextSize::Xs, UiTone::Muted, false)],
+    );
+    let mut children = vec![heading];
     children.extend(
         sessions
             .iter()
@@ -222,7 +227,7 @@ fn footer(studio: &StudioState, runtimes: &RuntimeView) -> UiNode {
         vec![
             UiNode::StatusDot {
                 tone: runtime::status_tone(&runtimes.list.onboarding, &target),
-                size: None,
+                size: Some(7),
             },
             nodes::label(
                 runtime::footer_label(&runtimes.list.onboarding, &target),
@@ -232,11 +237,6 @@ fn footer(studio: &StudioState, runtimes: &RuntimeView) -> UiNode {
             ),
         ],
     );
-    let gear = Action::new("rail-settings", "service.ui.shell", "set_view")
-        .icon("settings")
-        .variant(ButtonVariant::Icon)
-        .payload(json!({ "view": "settings" }))
-        .build();
     let icon = if studio.is_dark() { "sun" } else { "moon" };
     let toggle = Action::new("rail-theme", "service.ui.theme", "toggle_mode")
         .icon(icon)
@@ -244,12 +244,12 @@ fn footer(studio: &StudioState, runtimes: &RuntimeView) -> UiNode {
         .build();
     let style = NodeStyle {
         axis: Axis::Horizontal,
-        height: Some(42),
-        padding_x: Some(10),
+        height: Some(40),
+        padding_x: Some(12),
         border: Some(BorderSide::Top),
         align: Some(Align::Center),
         justify: Some(Justify::Between),
         ..NodeStyle::default()
     };
-    nodes::boxed(style, vec![status, nodes::row(4, vec![gear, toggle])])
+    nodes::boxed(style, vec![status, toggle])
 }

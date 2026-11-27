@@ -12,7 +12,7 @@ pub(crate) fn panel(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
-            width: Some(264),
+            width: Some(248),
             full_height: true,
             bg: Some(SurfaceBg::Panel),
             border: Some(BorderSide::Right),
@@ -99,11 +99,6 @@ impl Action {
 
     pub(crate) fn variant(mut self, variant: ButtonVariant) -> Self {
         self.variant = variant;
-        self
-    }
-
-    pub(crate) fn payload(mut self, payload: serde_json::Value) -> Self {
-        self.payload = payload;
         self
     }
 

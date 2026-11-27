@@ -52,7 +52,17 @@ fn render_box(
     path: &str,
 ) -> AnyElement {
     let rendered = render_children(rctx, children, path, "b");
-    let el = apply_node_style(div().flex(), style, rctx.palette).children(rendered);
+    let mut el = apply_node_style(div().flex().min_w_0(), style, rctx.palette);
+    if style.width.is_some() || style.border.is_some() || style.radius.is_some() {
+        el = el.overflow_hidden();
+    }
+    if style.width.is_none()
+        && style.flex_grow.is_none()
+        && style.justify == Some(Justify::Between)
+    {
+        el = el.w_full();
+    }
+    let el = el.children(rendered);
     apply_animation(
         el,
         SharedString::from(format!("anim-box-{path}")),
@@ -70,8 +80,9 @@ fn render_scroll(
     let rendered = render_children(rctx, children, path, "s");
     let scroll_id = SharedString::from(format!("scroll-{id}"));
     let base: Stateful<Div> = div().id(SharedString::from(format!("scroll-inner-{id}-{path}")));
-    let bottom_pad = f32::from(style.padding_y.unwrap_or(0)).max(16.0);
+    let bottom_pad = f32::from(style.padding_y.unwrap_or(0)).max(20.0);
     let el = apply_node_style(base.flex(), style, rctx.palette)
+        .w_full()
         .min_h_0()
         .min_w_0()
         .pb(px(bottom_pad))
@@ -93,6 +104,8 @@ fn render_column(
 ) -> AnyElement {
     let rendered = render_children(rctx, children, path, "c");
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap(px(f32::from(gap)))
         .children(rendered)
         .into_any_element()
@@ -107,6 +120,7 @@ fn render_row(
     let rendered = render_children(rctx, children, path, "r");
     h_flex()
         .flex_wrap()
+        .min_w_0()
         .items_center()
         .gap(px(f32::from(gap)))
         .children(rendered)
@@ -120,12 +134,16 @@ fn render_grid(
     children: &[UiNode],
     path: &str,
 ) -> AnyElement {
-    let rendered = render_children(rctx, children, path, "g");
+    let rendered: Vec<AnyElement> = render_children(rctx, children, path, "g")
+        .into_iter()
+        .map(|child| div().min_w_0().overflow_hidden().child(child).into_any_element())
+        .collect();
     div()
         .grid()
         .grid_cols(u16::from(columns.max(1)))
         .gap(px(f32::from(gap)))
         .w_full()
+        .min_w_0()
         .children(rendered)
         .into_any_element()
 }
@@ -140,8 +158,11 @@ fn render_card(
     let (bg, border, title_fg) = tone_card_colors(tone, rctx.palette);
     let rendered = render_children(rctx, children, path, "k");
     let mut card = v_flex()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .gap_2()
-        .p_3()
+        .p_3p5()
         .rounded(px(rctx.palette.radius))
         .bg(bg)
         .border_1()

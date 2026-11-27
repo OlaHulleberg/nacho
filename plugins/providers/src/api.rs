@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::SERVICE;
+use crate::models_fetch;
 use crate::presets;
 use crate::state::{self, LoadedState};
 use crate::store::{self, ActiveChoice, ProviderConfig};
@@ -41,6 +42,8 @@ pub(crate) async fn dispatch<H: Host>(
         "select_model" | "set_model" => encode(&select_model(host, decode(input)?).await?),
         "resolve_model" => encode(&resolve_model(host).await?),
         "test_provider" => encode(&test_provider(host, decode(input)?).await?),
+        "refresh_models" => encode(&refresh_models(host, decode(input)?, true).await?),
+        "sync_models" => encode(&refresh_models(host, decode(input)?, false).await?),
         "clear_key" | "clear_provider_key" => {
             encode(&clear_key(host, decode(input)?).await?)
         }
@@ -85,6 +88,7 @@ async fn save_provider<H: Host>(
         .unwrap_or_default();
     apply_secret(&mut config, request.api_key);
     apply_url(&mut config, request.base_url);
+    let _ = sync_provider_models(host, preset, &mut config, true).await;
     let model = choose_model(preset, &mut config, request.model.as_deref());
     store::save_config(host, &preset.id, &config).await?;
     store::save_active(
@@ -97,6 +101,46 @@ async fn save_provider<H: Host>(
     .await?;
     emit(host).await?;
     reload(host).await
+}
+
+async fn refresh_models<H: Host>(
+    host: &H,
+    request: ProviderKeyReq,
+    force: bool,
+) -> Result<ProviderStateRes, HostError> {
+    let loaded = state::load(host).await?;
+    let preset = required(&loaded, &request.provider_id)?;
+    let mut config = store::load_config(host, &preset.id)
+        .await?
+        .unwrap_or_default();
+    if force || !config.models_synced {
+        let changed = sync_provider_models(host, preset, &mut config, force).await;
+        store::save_config(host, &preset.id, &config).await?;
+        if changed || force {
+            emit(host).await?;
+        }
+    }
+    reload(host).await
+}
+
+async fn sync_provider_models<H: Host>(
+    host: &H,
+    preset: &ProviderPreset,
+    config: &mut ProviderConfig,
+    force: bool,
+) -> bool {
+    if !force && config.models_synced {
+        return false;
+    }
+    config.models_synced = true;
+    if let Some(models) = models_fetch::fetch_live_models(host, preset, config).await
+        && !models.is_empty()
+        && config.fetched_models != models
+    {
+        config.fetched_models = models;
+        return true;
+    }
+    false
 }
 
 async fn select_model<H: Host>(
@@ -177,6 +221,7 @@ async fn ui_action<H: Host>(
         "select_model" | "set_model" => select_action(host, request.payload).await,
         "save_provider" => save_action(host, request.payload).await,
         "test_provider" => test_action(host, request.payload).await,
+        "refresh_models" => refresh_action(host, request.payload).await,
         "clear_key" | "clear_provider_key" => clear_action(host, request.payload).await,
         other => Ok(failed_action(format!("unsupported action {other}"))),
     }
@@ -210,6 +255,16 @@ async fn test_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, H
                 message: Some(result.message.clone()),
                 data: encode(&result)?,
             }),
+            Err(error) => Ok(failed_action(error.message)),
+        },
+        Err(error) => Ok(failed_action(error.message)),
+    }
+}
+
+async fn refresh_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
+    match decode::<ProviderKeyReq>(payload) {
+        Ok(request) => match refresh_models(host, request, true).await {
+            Ok(state) => state_action("models refreshed", &state),
             Err(error) => Ok(failed_action(error.message)),
         },
         Err(error) => Ok(failed_action(error.message)),
@@ -265,11 +320,17 @@ fn choose_model(
     config: &mut ProviderConfig,
     requested: Option<&str>,
 ) -> String {
+    let available = if config.fetched_models.is_empty() {
+        &preset.models
+    } else {
+        &config.fetched_models
+    };
     let model = requested
         .and_then(|model| presets::non_empty(Some(model)))
         .or_else(|| presets::non_empty(config.custom_model.as_deref()))
+        .or_else(|| available.first().cloned())
         .unwrap_or_else(|| presets::first_model(preset));
-    if !preset.models.iter().any(|known| known == &model)
+    if !available.iter().any(|known| known == &model)
         && config.custom_model.as_deref() != Some(model.as_str())
     {
         config.custom_model = Some(model.clone());

@@ -511,3 +511,58 @@ async fn marketplace_installs_binary_wasm_component_from_registry_and_invokes_it
     server.abort();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_refresh_models_fetches_live_openrouter_catalog() -> Result<(), Box<dyn Error>> {
+    let app = Router::new().route(
+        "/models",
+        get(|| async {
+            let body = json!({
+                "data": [
+                    { "id": "z-org/small-model" },
+                    { "id": "anthropic/claude-opus-4" },
+                    { "id": "deepseek/deepseek-r1" },
+                    { "id": "google/gemini-2.5-pro" },
+                    { "id": "openai/gpt-4.1" }
+                ]
+            })
+            .to_string();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap_or_else(|_| Response::new(Body::empty()))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (kernel, _rpc) = boot_full_kernel(None).await?;
+    let save = SaveProviderReq {
+        provider_id: "openrouter".to_owned(),
+        model: None,
+        api_key: Some("sk-or-test-1234567890".to_owned()),
+        base_url: Some(format!("http://{addr}")),
+    };
+    let saved: ProviderStateRes = call_json(
+        &kernel,
+        services::PROVIDERS,
+        "save_provider",
+        &serde_json::to_value(save)?,
+    )
+    .await?;
+    let openrouter = saved
+        .providers
+        .iter()
+        .find(|p| p.id == "openrouter")
+        .ok_or("missing openrouter")?;
+    assert_eq!(openrouter.models.len(), 5);
+    assert_eq!(openrouter.models[0], "anthropic/claude-opus-4");
+    assert_eq!(openrouter.models[4], "z-org/small-model");
+
+    server.abort();
+    Ok(())
+}
