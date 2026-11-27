@@ -5,7 +5,8 @@ pub mod wasm;
 
 pub use acp_stdio::{ACP_PROTOCOL_VERSION, serve_stdio, serve_stdio_lines};
 pub use capabilities::{
-    KernelControlPlugin, LocalHttpPlugin, LocalWasmExecPlugin, SqliteStoragePlugin,
+    KernelControlPlugin, LocalCloudAuthPlugin, LocalHttpPlugin, LocalWasmExecPlugin,
+    SqliteStoragePlugin,
 };
 pub use server::{boot_full_kernel, build_router, serve};
 pub use wasm::WasmtimeLoader;

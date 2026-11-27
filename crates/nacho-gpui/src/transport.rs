@@ -1,0 +1,171 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use nacho_contracts::services;
+use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSnapshot};
+use nacho_kernel::{Kernel, Payload};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
+
+use crate::client::{ClientError, EndpointKind, NachoClient};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchMode {
+    InProcess { db_path: Option<PathBuf> },
+    Remote(EndpointKind),
+}
+
+pub fn default_db_path() -> Option<PathBuf> {
+    let data_dir = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".local").join("share"))
+        })?;
+    let db_path = data_dir.join("nacho").join("nacho.sqlite");
+    let parent = db_path.parent()?;
+    std::fs::create_dir_all(parent).ok()?;
+    Some(db_path)
+}
+
+pub fn parse_launch_args<I>(args: I) -> LaunchMode
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter();
+    let mut selected: Option<LaunchMode> = None;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--remote" => {
+                if let Some(url) = iter.next() {
+                    selected = Some(LaunchMode::Remote(EndpointKind::from_input(&url)));
+                }
+            }
+            "--db" => {
+                if let Some(path) = iter.next() {
+                    selected = Some(LaunchMode::InProcess {
+                        db_path: Some(PathBuf::from(path)),
+                    });
+                }
+            }
+            "--memory" => {
+                selected = Some(LaunchMode::InProcess { db_path: None });
+            }
+            _ => {}
+        }
+    }
+    selected.unwrap_or_else(|| LaunchMode::InProcess {
+        db_path: default_db_path(),
+    })
+}
+
+pub enum UiTransport {
+    InProcess {
+        kernel: Kernel,
+    },
+    Remote {
+        client: Arc<NachoClient>,
+        endpoint: EndpointKind,
+    },
+}
+
+impl UiTransport {
+    pub async fn get_ui_snapshot(&self) -> Result<UiSnapshot, ClientError> {
+        match self {
+            Self::InProcess { kernel } => {
+                let payload = kernel
+                    .call_service(services::UI, "get_snapshot", Payload::empty())
+                    .await
+                    .map_err(|err| ClientError::Kernel(err.to_string()))?;
+                payload
+                    .parse_json::<UiSnapshot>()
+                    .map_err(|err| ClientError::Decode(err.to_string()))
+            }
+            Self::Remote { client, endpoint } => client.get_ui_snapshot(endpoint).await,
+        }
+    }
+
+    pub async fn dispatch_ui_action(&self, req: &UiActionReq) -> Result<UiActionRes, ClientError> {
+        match self {
+            Self::InProcess { kernel } => {
+                let input =
+                    Payload::json(req).map_err(|err| ClientError::Decode(err.to_string()))?;
+                let payload = kernel
+                    .call_service(services::UI, "dispatch_action", input)
+                    .await
+                    .map_err(|err| ClientError::Kernel(err.to_string()))?;
+                payload
+                    .parse_json::<UiActionRes>()
+                    .map_err(|err| ClientError::Decode(err.to_string()))
+            }
+            Self::Remote { client, endpoint } => client.dispatch_ui_action(endpoint, req).await,
+        }
+    }
+}
+
+pub async fn boot_in_process(
+    db_path: Option<PathBuf>,
+    notify_tx: mpsc::UnboundedSender<()>,
+) -> Result<UiTransport, ClientError> {
+    let (kernel, rpc) = nacho_host_local::boot_full_kernel(db_path.as_deref())
+        .await
+        .map_err(|err| ClientError::Kernel(err.to_string()))?;
+    let mut notifications = rpc.subscribe_notifications();
+    tokio::spawn(async move {
+        loop {
+            match notifications.recv().await {
+                Ok(_) => {
+                    if notify_tx.send(()).is_err() {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+    Ok(UiTransport::InProcess { kernel })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_launch_modes() {
+        assert_eq!(
+            parse_launch_args(["--memory".to_owned()]),
+            LaunchMode::InProcess { db_path: None }
+        );
+        assert_eq!(
+            parse_launch_args(["--db".to_owned(), "/tmp/test.db".to_owned()]),
+            LaunchMode::InProcess {
+                db_path: Some(PathBuf::from("/tmp/test.db"))
+            }
+        );
+        assert_eq!(
+            parse_launch_args([
+                "--remote".to_owned(),
+                "http://127.0.0.1:7420/rpc".to_owned(),
+            ]),
+            LaunchMode::Remote(EndpointKind::Local(
+                "http://127.0.0.1:7420/rpc".to_owned()
+            ))
+        );
+        let default_mode = parse_launch_args(Vec::<String>::new());
+        assert!(matches!(default_mode, LaunchMode::InProcess { .. }));
+    }
+
+    #[tokio::test]
+    async fn boots_in_process_and_reads_ui_snapshot_without_tcp() {
+        let (notify_tx, _notify_rx) = mpsc::unbounded_channel();
+        let transport = boot_in_process(None, notify_tx).await;
+        assert!(transport.is_ok());
+        if let Ok(transport) = transport {
+            let snapshot = transport.get_ui_snapshot().await;
+            assert!(snapshot.is_ok());
+        }
+    }
+}

@@ -1845,7 +1845,15 @@ dependencies = [
  "nacho-durable-loop",
  "nacho-kernel",
  "nacho-marketplace",
+ "nacho-runtime-cloudflare",
+ "nacho-runtime-local",
+ "nacho-runtime-registry",
+ "nacho-ui-conversation",
  "nacho-ui-registry",
+ "nacho-ui-shell",
+ "nacho-ui-sidebar",
+ "nacho-ui-theme-obsidian",
+ "nacho-ui-workbench",
  "reqwest",
  "rpc-acp",
  "rusqlite",
@@ -1886,6 +1894,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-runtime-cloudflare"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-runtime-local"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-runtime-registry"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-sdk"
 version = "0.1.0"
 dependencies = [
@@ -1895,7 +1936,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-ui-conversation"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-ui-registry"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-ui-shell"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-ui-sidebar"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-ui-theme-obsidian"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-ui-workbench"
 version = "0.1.0"
 dependencies = [
  "nacho-contracts",

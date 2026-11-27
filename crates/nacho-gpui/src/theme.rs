@@ -10,20 +10,6 @@ pub enum NachoThemeMode {
 }
 
 impl NachoThemeMode {
-    pub fn toggle(self) -> Self {
-        match self {
-            Self::Dark => Self::Light,
-            Self::Light => Self::Dark,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Dark => "Light",
-            Self::Light => "Dark",
-        }
-    }
-
     pub fn palette(self) -> NachoPalette {
         NachoPalette::for_mode(self)
     }
@@ -36,6 +22,7 @@ pub struct NachoPalette {
     pub card: Hsla,
     pub hover: Hsla,
     pub code_bg: Hsla,
+    pub user_bubble: Hsla,
     pub border: Hsla,
     pub text: Hsla,
     pub muted: Hsla,
@@ -49,7 +36,6 @@ pub struct NachoPalette {
     pub pending_bg: Hsla,
     pub failed_fg: Hsla,
     pub failed_bg: Hsla,
-    pub user_card: Hsla,
     pub radius: f32,
 }
 
@@ -68,6 +54,7 @@ impl NachoPalette {
             card: rgb(0x17171D).into(),
             hover: rgb(0x1E1E26).into(),
             code_bg: rgb(0x09090C).into(),
+            user_bubble: rgb(0x1B1B23).into(),
             border: rgb(0x22222B).into(),
             text: rgb(0xECECF1).into(),
             muted: rgb(0x848496).into(),
@@ -81,7 +68,6 @@ impl NachoPalette {
             pending_bg: rgba(0xF59E0B1F).into(),
             failed_fg: rgb(0xFB7185).into(),
             failed_bg: rgba(0xF43F5E1F).into(),
-            user_card: rgb(0x1B1B23).into(),
             radius: 10.0,
         }
     }
@@ -93,6 +79,7 @@ impl NachoPalette {
             card: rgb(0xFFFFFF).into(),
             hover: rgb(0xEAE6DF).into(),
             code_bg: rgb(0xEFECE6).into(),
+            user_bubble: rgb(0xEFECE7).into(),
             border: rgb(0xE4DFD6).into(),
             text: rgb(0x18181C).into(),
             muted: rgb(0x6E6E7C).into(),
@@ -106,7 +93,6 @@ impl NachoPalette {
             pending_bg: rgba(0xF59E0B1C).into(),
             failed_fg: rgb(0xE11D48).into(),
             failed_bg: rgba(0xF43F5E1A).into(),
-            user_card: rgb(0xEFECE7).into(),
             radius: 10.0,
         }
     }
@@ -120,6 +106,9 @@ impl NachoPalette {
         apply_hex(&mut out.canvas, patch.canvas.as_deref());
         apply_hex(&mut out.card, patch.surface.as_deref());
         apply_hex(&mut out.panel, patch.panel.as_deref());
+        apply_hex(&mut out.hover, patch.hover.as_deref());
+        apply_hex(&mut out.code_bg, patch.code_bg.as_deref());
+        apply_hex(&mut out.user_bubble, patch.user_bubble.as_deref());
         apply_hex(&mut out.border, patch.border.as_deref());
         apply_hex(&mut out.text, patch.text.as_deref());
         apply_hex(&mut out.muted, patch.muted.as_deref());
@@ -233,6 +222,9 @@ mod tests {
             canvas: Some("#101112".to_owned()),
             surface: Some("#202122".to_owned()),
             panel: Some("#303132".to_owned()),
+            hover: Some("#333435".to_owned()),
+            code_bg: Some("#050507".to_owned()),
+            user_bubble: Some("#252627".to_owned()),
             border: Some("#404142".to_owned()),
             text: Some("#EFEFEF".to_owned()),
             muted: Some("#888888".to_owned()),
@@ -243,12 +235,13 @@ mod tests {
             radius: Some(14),
         };
         let patched = base.apply_patch(&patch);
-        let light = NachoPalette::light();
 
-        assert_eq!(patched.code_bg, light.code_bg);
         assert_eq!(patched.canvas, rgb(0x101112).into());
         assert_eq!(patched.card, rgb(0x202122).into());
         assert_eq!(patched.panel, rgb(0x303132).into());
+        assert_eq!(patched.hover, rgb(0x333435).into());
+        assert_eq!(patched.code_bg, rgb(0x050507).into());
+        assert_eq!(patched.user_bubble, rgb(0x252627).into());
         assert_eq!(patched.border, rgb(0x404142).into());
         assert_eq!(patched.text, rgb(0xEFEFEF).into());
         assert_eq!(patched.muted, rgb(0x888888).into());

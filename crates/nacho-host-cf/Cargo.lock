@@ -418,7 +418,12 @@ dependencies = [
  "nacho-contracts",
  "nacho-durable-loop",
  "nacho-kernel",
+ "nacho-ui-conversation",
  "nacho-ui-registry",
+ "nacho-ui-shell",
+ "nacho-ui-sidebar",
+ "nacho-ui-theme-obsidian",
+ "nacho-ui-workbench",
  "serde",
  "serde_json",
  "session-log",
@@ -448,7 +453,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-ui-conversation"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-ui-registry"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-ui-shell"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-ui-sidebar"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-ui-theme-obsidian"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-ui-workbench"
 version = "0.1.0"
 dependencies = [
  "nacho-contracts",

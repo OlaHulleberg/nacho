@@ -12,8 +12,13 @@ use nacho_contracts::services;
 use nacho_contracts::session::GetEventsReq;
 use nacho_contracts::workspace::SnapshotReq;
 use nacho_durable_loop::DurableLoopNativePlugin;
-use nacho_kernel::{Kernel, KernelError, Payload};
+use nacho_kernel::{Kernel, KernelError, Payload, PluginInstance};
+use nacho_ui_conversation::ConversationNativePlugin;
 use nacho_ui_registry::UiRegistryNativePlugin;
+use nacho_ui_shell::ShellNativePlugin;
+use nacho_ui_sidebar::SidebarNativePlugin;
+use nacho_ui_theme_obsidian::ThemeObsidianNativePlugin;
+use nacho_ui_workbench::WorkbenchNativePlugin;
 use session_log::SessionLogNativePlugin;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -145,33 +150,24 @@ impl NachoSessionDo {
     async fn boot_kernel(&self) -> Result<Kernel, KernelError> {
         let kernel = Kernel::new();
         let storage = DoSqliteStoragePlugin::new(self.state.storage().sql());
-        kernel
-            .register_plugin(Arc::new(storage), Payload::empty())
-            .await?;
-        kernel
-            .register_plugin(Arc::new(CfHttpPlugin), Payload::empty())
-            .await?;
-        kernel
-            .register_plugin(
-                Arc::new(CfExecRouterPlugin::new(self.env.clone())),
-                Payload::empty(),
-            )
-            .await?;
-        kernel
-            .register_plugin(Arc::new(SessionLogNativePlugin::new()), Payload::empty())
-            .await?;
-        kernel
-            .register_plugin(Arc::new(LlmNativePlugin::new()), Payload::empty())
-            .await?;
-        kernel
-            .register_plugin(Arc::new(CodeModeNativePlugin::new()), Payload::empty())
-            .await?;
-        kernel
-            .register_plugin(Arc::new(DurableLoopNativePlugin::new()), Payload::empty())
-            .await?;
-        kernel
-            .register_plugin(Arc::new(UiRegistryNativePlugin::new()), Payload::empty())
-            .await?;
+        let plugins: Vec<Arc<dyn PluginInstance>> = vec![
+            Arc::new(storage),
+            Arc::new(CfHttpPlugin),
+            Arc::new(CfExecRouterPlugin::new(self.env.clone())),
+            Arc::new(SessionLogNativePlugin::new()),
+            Arc::new(LlmNativePlugin::new()),
+            Arc::new(CodeModeNativePlugin::new()),
+            Arc::new(DurableLoopNativePlugin::new()),
+            Arc::new(UiRegistryNativePlugin::new()),
+            Arc::new(ThemeObsidianNativePlugin::new()),
+            Arc::new(ShellNativePlugin::new()),
+            Arc::new(SidebarNativePlugin::new()),
+            Arc::new(ConversationNativePlugin::new()),
+            Arc::new(WorkbenchNativePlugin::new()),
+        ];
+        for plugin in plugins {
+            kernel.register_plugin(plugin, Payload::empty()).await?;
+        }
         tracing::debug!("cloud kernel booted");
         Ok(kernel)
     }

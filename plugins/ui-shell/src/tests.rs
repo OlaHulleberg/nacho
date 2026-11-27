@@ -1,0 +1,187 @@
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Mutex;
+
+use nacho_contracts::services;
+use nacho_contracts::storage::{KvGetReq, KvPutReq};
+use nacho_contracts::topics;
+use nacho_contracts::ui::{UiActionRes, UiSlot, UiSurface};
+use serde_json::{Value, json};
+
+use crate::api;
+use crate::host::{Host, HostError, HostFuture};
+use crate::manifest::SERVICE;
+
+#[derive(Default)]
+struct FakeHost {
+    store: Mutex<BTreeMap<(String, String), Value>>,
+    calls: Mutex<Vec<String>>,
+    emitted: Mutex<Vec<String>>,
+}
+
+impl FakeHost {
+    fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
+        match (service, method) {
+            (services::STORAGE, "kv_get") => self.kv_get(input),
+            (services::STORAGE, "kv_put") => self.kv_put(input),
+            (services::UI, "register_provider") => Ok(Value::Null),
+            _ => Err(HostError::new("unknown", "unknown call")),
+        }
+    }
+
+    fn kv_get(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvGetReq = decode(input)?;
+        let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let value = store.get(&(request.namespace, request.key)).cloned();
+        Ok(json!({ "value": value }))
+    }
+
+    fn kv_put(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvPutReq = decode(input)?;
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert((request.namespace, request.key), request.value);
+        Ok(Value::Null)
+    }
+
+    fn studio(&self) -> Value {
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&("ui_state".to_owned(), "studio".to_owned()))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn emitted(&self) -> Vec<String> {
+        self.emitted
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+}
+
+impl Host for FakeHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(format!("{service}.{method}"));
+        let result = self.handle(service, method, input);
+        Box::pin(async move { result })
+    }
+
+    fn emit<'a>(&'a self, topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.emitted
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(topic.to_owned());
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            return value;
+        }
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, HostError> {
+    serde_json::from_value(value).map_err(|error| HostError::new("decode", error.to_string()))
+}
+
+#[allow(clippy::unwrap_used)]
+fn render(host: &FakeHost) -> Value {
+    block_on(api::dispatch(host, SERVICE, "render_ui", Value::Null)).unwrap()
+}
+
+#[allow(clippy::unwrap_used)]
+fn action(host: &FakeHost, action_id: &str, payload: Value) -> UiActionRes {
+    let request = json!({
+        "surface_id": "window",
+        "plugin_id": "nacho.ui.shell",
+        "service": SERVICE,
+        "action_id": action_id,
+        "payload": payload,
+    });
+    let value = block_on(api::dispatch(host, SERVICE, "ui_action", request)).unwrap();
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn mount_registers_window_root_provider() {
+    let host = FakeHost::default();
+    block_on(api::mount(&host)).expect("mount");
+    assert_eq!(
+        host.calls(),
+        vec!["service.ui.register_provider".to_owned()]
+    );
+}
+
+#[test]
+fn render_uses_slots_for_open_sidebar_and_closed_drawer() {
+    let host = FakeHost::default();
+    let root = render(&host);
+    let children = root["root"]["children"].as_array().expect("children");
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0]["slot"], "left_rail");
+    assert_eq!(children[1]["children"][0]["slot"], "center_stage");
+}
+
+#[test]
+fn toggle_sidebar_persists_and_emits() {
+    let host = FakeHost::default();
+    let response = action(&host, "toggle_sidebar", Value::Null);
+    assert!(response.ok);
+    assert_eq!(host.studio()["sidebar_open"], json!(false));
+    assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned()]);
+}
+
+#[test]
+fn toggle_drawer_opens_and_closes() {
+    let host = FakeHost::default();
+    action(&host, "toggle_drawer", json!({ "drawer": "files" }));
+    assert_eq!(host.studio()["drawer"], "files");
+    action(&host, "toggle_drawer", json!({ "drawer": "files" }));
+    assert_eq!(host.studio()["drawer"], "closed");
+    let root = render(&host);
+    assert_eq!(
+        root["root"]["children"].as_array().expect("children").len(),
+        2
+    );
+}
+
+#[test]
+fn close_drawer_resets_state() {
+    let host = FakeHost::default();
+    action(&host, "toggle_drawer", json!({ "drawer": "plugins" }));
+    action(&host, "close_drawer", Value::Null);
+    assert_eq!(host.studio()["drawer"], "closed");
+    assert_eq!(host.emitted().len(), 2);
+}
+
+#[test]
+fn render_returns_ui_surface() {
+    let host = FakeHost::default();
+    let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
+    let surface: UiSurface = serde_json::from_value(value).expect("surface");
+    assert_eq!(surface.slot, UiSlot::WindowRoot);
+    assert_eq!(surface.priority, 100);
+}

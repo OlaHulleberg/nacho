@@ -1,0 +1,292 @@
+use std::collections::BTreeMap;
+
+use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
+use nacho_contracts::http::{HttpRequest, HttpResponse};
+use nacho_contracts::runtime::{
+    CloudAuthStatusRes, CloudOnboardingState, CloudProvisionRes, ListRuntimesRes,
+    RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, SetOnboardingReq,
+};
+use nacho_contracts::services;
+use nacho_contracts::topics;
+use nacho_contracts::ui::{UiActionReq, UiActionRes};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::manifest::{CONFIG_KEY, ID, LOCAL, NAMESPACE, RUNTIME_ID, SERVICE};
+use crate::store;
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub(crate) struct CloudflareConfig {
+    pub account: String,
+    pub worker_url: String,
+}
+
+pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    match store::get::<CloudflareConfig, _>(host, NAMESPACE, CONFIG_KEY).await? {
+        Some(config) => mount_connected(host, config).await,
+        None => register_target(host, RuntimeReadiness::NeedsAuth, None).await,
+    }
+}
+
+async fn mount_connected<H: Host>(host: &H, config: CloudflareConfig) -> Result<(), HostError> {
+    register_target(host, RuntimeReadiness::Ready, Some(config.account.clone())).await?;
+    if onboarding(host).await == Some(CloudOnboardingState::Unconfigured) {
+        let onboarding = CloudOnboardingState::Connected {
+            account: config.account,
+        };
+        set_onboarding(host, onboarding).await?;
+    }
+    Ok(())
+}
+
+async fn onboarding<H: Host>(host: &H) -> Option<CloudOnboardingState> {
+    let request = Value::Null;
+    call_json::<H, Value, ListRuntimesRes>(host, services::RUNTIMES, "list", &request)
+        .await
+        .ok()
+        .map(|listed| listed.onboarding)
+}
+
+pub(crate) async fn dispatch<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    if service != SERVICE {
+        return Err(unknown(service, method));
+    }
+    match method {
+        "ui_action" => ui_action(host, decode(input)?).await,
+        "sign_in" => encode(&sign_in(host).await?),
+        "skip" => encode(&skip(host).await?),
+        "reset_onboarding" => encode(&reset_onboarding(host).await?),
+        "run_turn" => run_turn(host, decode(input)?).await,
+        "resume" => resume(host, decode(input)?).await,
+        _ => Err(unknown(service, method)),
+    }
+}
+
+async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
+    let response = match request.action_id.as_str() {
+        "sign_in" => sign_in(host).await?,
+        "skip" => skip(host).await?,
+        "reset_onboarding" => reset_onboarding(host).await?,
+        other => failed(format!("unsupported action {other}")),
+    };
+    encode(&response)
+}
+
+async fn sign_in<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    set_onboarding(host, CloudOnboardingState::SigningIn).await?;
+    let login: CloudAuthStatusRes = match credentials(host, "login").await {
+        Ok(login) => login,
+        Err(error) => return fail(host, error.message).await,
+    };
+    if !login.signed_in {
+        let message = login
+            .message
+            .unwrap_or_else(|| "Cloudflare sign-in was not completed".to_owned());
+        return fail(host, message).await;
+    }
+    set_onboarding(host, CloudOnboardingState::SettingUp).await?;
+    let provision: CloudProvisionRes = match credentials(host, "provision").await {
+        Ok(provision) => provision,
+        Err(error) => return fail(host, error.message).await,
+    };
+    let account = provision.account.clone().or(login.account).unwrap_or_default();
+    let worker_url = provision.worker_url.clone();
+    if !provision.ok {
+        let message = provision
+            .message
+            .unwrap_or_else(|| "Cloudflare provisioning failed".to_owned());
+        return fail(host, message).await;
+    }
+    let Some(worker_url) = worker_url else {
+        let message = provision
+            .message
+            .unwrap_or_else(|| "Cloudflare provisioning failed".to_owned());
+        return fail(host, message).await;
+    };
+    finish_sign_in(host, CloudflareConfig { account, worker_url }).await
+}
+
+async fn credentials<H, T>(host: &H, method: &str) -> Result<T, HostError>
+where
+    H: Host,
+    T: DeserializeOwned,
+{
+    let request = Value::Null;
+    call_json(host, services::CLOUD_AUTH, method, &request).await
+}
+
+async fn finish_sign_in<H: Host>(
+    host: &H,
+    config: CloudflareConfig,
+) -> Result<UiActionRes, HostError> {
+    store::put(host, NAMESPACE, CONFIG_KEY, &config).await?;
+    let detail = Some(config.account.clone());
+    register_target(host, RuntimeReadiness::Ready, detail).await?;
+    let onboarding = CloudOnboardingState::Connected {
+        account: config.account.clone(),
+    };
+    set_onboarding(host, onboarding).await?;
+    set_default(host, RUNTIME_ID).await?;
+    emit_updated(host).await?;
+    Ok(UiActionRes {
+        ok: true,
+        message: Some("Connected to Cloudflare".to_owned()),
+        data: json!({ "account": config.account, "worker_url": config.worker_url }),
+    })
+}
+
+async fn fail<H: Host>(host: &H, message: String) -> Result<UiActionRes, HostError> {
+    let onboarding = CloudOnboardingState::Error {
+        message: message.clone(),
+    };
+    set_onboarding(host, onboarding).await?;
+    Ok(failed(message))
+}
+
+async fn skip<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    set_onboarding(host, CloudOnboardingState::Skipped).await?;
+    set_default(host, LOCAL).await?;
+    emit_updated(host).await?;
+    Ok(done(Value::Null))
+}
+
+async fn reset_onboarding<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    set_onboarding(host, CloudOnboardingState::Unconfigured).await?;
+    emit_updated(host).await?;
+    Ok(done(Value::Null))
+}
+
+async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
+    let url = endpoint(host, &request.session_id, "turn").await?;
+    let response: TurnRes = post_json(host, &url, &request).await?;
+    emit_updated(host).await?;
+    encode(&response)
+}
+
+async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
+    let url = endpoint(host, &request.session_id, "resume").await?;
+    let response: TurnRes = post_json(host, &url, &request).await?;
+    emit_updated(host).await?;
+    encode(&response)
+}
+
+async fn endpoint<H: Host>(
+    host: &H,
+    session_id: &str,
+    action: &str,
+) -> Result<String, HostError> {
+    let config = store::get::<CloudflareConfig, _>(host, NAMESPACE, CONFIG_KEY).await?;
+    let config = config.ok_or_else(unconfigured)?;
+    Ok(format!(
+        "{}/sessions/{session_id}/{action}",
+        config.worker_url.trim_end_matches('/')
+    ))
+}
+
+async fn post_json<H, Req, Res>(host: &H, url: &str, request: &Req) -> Result<Res, HostError>
+where
+    H: Host,
+    Req: Serialize,
+    Res: DeserializeOwned,
+{
+    let body = serde_json::to_string(request)
+        .map_err(|error| HostError::new("serialize", error.to_string()))?;
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    let http_request = HttpRequest {
+        method: "POST".to_owned(),
+        url: url.to_owned(),
+        headers,
+        body: Some(body),
+    };
+    let response: HttpResponse = call_json(host, services::HTTP, "request", &http_request).await?;
+    if response.status >= 400 {
+        return Err(HostError::new(
+            "cloudflare_http",
+            format!("POST {url} returned status {}", response.status),
+        ));
+    }
+    serde_json::from_str(&response.body)
+        .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))
+}
+
+async fn register_target<H: Host>(
+    host: &H,
+    readiness: RuntimeReadiness,
+    status_detail: Option<String>,
+) -> Result<(), HostError> {
+    let target = target(readiness, status_detail);
+    let request = RegisterRuntimeReq { target };
+    call_void(host, services::RUNTIMES, "register", &request).await
+}
+
+async fn set_onboarding<H: Host>(
+    host: &H,
+    onboarding: CloudOnboardingState,
+) -> Result<(), HostError> {
+    let request = SetOnboardingReq { onboarding };
+    call_void(host, services::RUNTIMES, "set_onboarding", &request).await
+}
+
+async fn set_default<H: Host>(host: &H, runtime_id: &str) -> Result<(), HostError> {
+    let request = SetDefaultRuntimeReq {
+        runtime_id: runtime_id.to_owned(),
+    };
+    call_void(host, services::RUNTIMES, "set_default", &request).await
+}
+
+async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
+    let data = json!({ "kind": "runtime", "id": RUNTIME_ID });
+    host.emit(topics::UI_UPDATED, data).await
+}
+
+fn target(readiness: RuntimeReadiness, status_detail: Option<String>) -> RuntimeTarget {
+    RuntimeTarget {
+        id: RUNTIME_ID.to_owned(),
+        plugin_id: ID.to_owned(),
+        service: SERVICE.to_owned(),
+        label: "Cloudflare".to_owned(),
+        icon: "cloud".to_owned(),
+        description: "Durable threads on Cloudflare Workers".to_owned(),
+        priority: 100,
+        readiness,
+        status_detail,
+    }
+}
+
+fn done(data: Value) -> UiActionRes {
+    UiActionRes {
+        ok: true,
+        message: None,
+        data,
+    }
+}
+
+fn failed(message: String) -> UiActionRes {
+    UiActionRes {
+        ok: false,
+        message: Some(message),
+        data: Value::Null,
+    }
+}
+
+fn unconfigured() -> HostError {
+    HostError::new(
+        "cloudflare_unconfigured",
+        "Sign in with Cloudflare or switch this thread to This machine",
+    )
+}
+
+fn unknown(service: &str, method: &str) -> HostError {
+    HostError::new(
+        "unknown_method",
+        format!("unsupported call {service}.{method}"),
+    )
+}

@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 use crate::host::{Host, HostError, call_json, call_void, encode};
 
 pub(crate) const SURFACES: &str = "ui_surfaces";
+pub(crate) const PROVIDERS: &str = "ui_providers";
 pub(crate) const THEMES: &str = "ui_themes";
 pub(crate) const LAYOUTS: &str = "ui_layouts";
 
@@ -23,8 +24,7 @@ where
 }
 
 fn decode_entry<T: DeserializeOwned>(entry: KvEntry) -> Result<T, HostError> {
-    serde_json::from_value(entry.value)
-        .map_err(|error| HostError::new("decode", error.to_string()))
+    serde_json::from_value(entry.value).map_err(|error| HostError::new("decode", error.to_string()))
 }
 
 pub(crate) async fn put<H, T>(

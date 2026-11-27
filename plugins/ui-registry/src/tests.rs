@@ -3,13 +3,11 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use nacho_contracts::services;
-use nacho_contracts::storage::{
-    KvDeleteReq, KvEntry, KvListReq, KvListRes, KvPutReq,
-};
+use nacho_contracts::storage::{KvDeleteReq, KvEntry, KvListReq, KvListRes, KvPutReq};
 use nacho_contracts::topics;
 use nacho_contracts::ui::{
-    LayoutPatch, SetLayoutPatchReq, SetThemePatchReq, ThemePatch, UiNode, UiSlot, UiSnapshot,
-    UiSurface, UiTone,
+    LayoutPatch, NodeStyle, RegisterUiProviderReq, SetLayoutPatchReq, SetThemePatchReq, ThemePatch,
+    UiNode, UiSlot, UiSnapshot, UiSurface, UiTone,
 };
 use serde_json::{Value, json};
 
@@ -25,6 +23,8 @@ struct FakeHost {
     emitted: Mutex<Vec<String>>,
     plugins: Mutex<Option<Plugins>>,
     action_input: Mutex<Option<Value>>,
+    renders: Mutex<BTreeMap<String, Value>>,
+    rendered_services: Mutex<Vec<String>>,
 }
 
 impl FakeHost {
@@ -50,6 +50,7 @@ impl FakeHost {
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::KERNEL_CONTROL, "status") => self.kernel_status(),
+            (_, "render_ui") => self.render_ui(service),
             (_, "ui_action") => self.ui_action(input),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
@@ -109,6 +110,29 @@ impl FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(input);
         Ok(json!({ "ok": true, "message": "done", "data": { "echo": 1 } }))
+    }
+
+    fn render_ui(&self, service: &str) -> Result<Value, HostError> {
+        self.rendered_services
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(service.to_owned());
+        match self
+            .renders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(service)
+        {
+            Some(value) => Ok(value.clone()),
+            None => Err(HostError::new("render_failed", "provider failed")),
+        }
+    }
+
+    fn rendered_services(&self) -> Vec<String> {
+        self.rendered_services
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     fn emitted_topics(&self) -> Vec<String> {
@@ -187,6 +211,72 @@ fn register(host: &FakeHost, item: &UiSurface) {
     call(host, "register_surface", encode(item));
 }
 
+fn slot_surface(id: &str, plugin_id: &str, slot: UiSlot, priority: i32, root: UiNode) -> UiSurface {
+    UiSurface {
+        id: id.to_owned(),
+        plugin_id: plugin_id.to_owned(),
+        service: "service.demo".to_owned(),
+        slot,
+        priority,
+        root,
+    }
+}
+
+fn text(value: &str) -> UiNode {
+    UiNode::Text {
+        value: value.to_owned(),
+        tone: UiTone::Default,
+        bold: false,
+    }
+}
+
+fn named(name: &str) -> UiSlot {
+    UiSlot::Named {
+        name: name.to_owned(),
+    }
+}
+
+fn provider(host: &FakeHost, id: &str, service: &str, slot: UiSlot, priority: i32) {
+    let request = RegisterUiProviderReq {
+        id: id.to_owned(),
+        plugin_id: "shell".to_owned(),
+        service: service.to_owned(),
+        slot,
+        priority,
+    };
+    call(host, "register_provider", encode(&request));
+}
+
+#[allow(clippy::unwrap_used)]
+fn render(host: &FakeHost, service: &str, surface: &UiSurface) {
+    host.renders
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(service.to_owned(), encode(surface));
+}
+
+fn node_depth(node: &UiNode) -> usize {
+    let children: &[UiNode] = match node {
+        UiNode::Box { children, .. }
+        | UiNode::Scroll { children, .. }
+        | UiNode::Column { children, .. }
+        | UiNode::Row { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Collapsible { children, .. } => children,
+        UiNode::Composer {
+            bottom_left,
+            bottom_right,
+            ..
+        } => {
+            let left = bottom_left.iter().map(node_depth).max().unwrap_or(0);
+            let right = bottom_right.iter().map(node_depth).max().unwrap_or(0);
+            return 1 + left.max(right);
+        }
+        _ => return 1,
+    };
+    1 + children.iter().map(node_depth).max().unwrap_or(0)
+}
+
 fn theme(host: &FakeHost, plugin_id: &str, priority: i32, patch: ThemePatch) {
     let request = SetThemePatchReq {
         plugin_id: plugin_id.to_owned(),
@@ -213,10 +303,7 @@ fn accent(value: &str) -> ThemePatch {
 }
 
 fn active(host: &FakeHost, plugin_id: &str) {
-    host.active_plugins(BTreeMap::from([(
-        plugin_id.to_owned(),
-        json!("Active"),
-    )]));
+    host.active_plugins(BTreeMap::from([(plugin_id.to_owned(), json!("Active"))]));
 }
 
 #[test]
@@ -372,4 +459,155 @@ fn dispatch_action_forwards_and_emits() {
         .unwrap();
     assert_eq!(forwarded["action_id"], "refresh");
     assert_eq!(host.emitted_topics(), vec![topics::UI_UPDATED]);
+}
+
+#[allow(clippy::unwrap_used)]
+#[test]
+fn dynamic_provider_resolves_window_root_and_nested_slots() {
+    let host = FakeHost::default();
+    active(&host, "shell");
+    provider(&host, "root", "service.root", UiSlot::WindowRoot, 0);
+    provider(&host, "inner", "service.inner", named("inner"), 0);
+    let root = UiNode::Column {
+        gap: 0,
+        children: vec![UiNode::SlotRef {
+            slot: "inner".to_owned(),
+        }],
+    };
+    render(
+        &host,
+        "service.root",
+        &slot_surface("root", "shell", UiSlot::WindowRoot, 0, root),
+    );
+    let inner = UiNode::Column {
+        gap: 2,
+        children: vec![text("nested")],
+    };
+    render(
+        &host,
+        "service.inner",
+        &slot_surface("inner", "shell", named("inner"), 0, inner),
+    );
+    let snapshot = snapshot(&host);
+    assert_eq!(
+        snapshot.root,
+        Some(UiNode::Column {
+            gap: 0,
+            children: vec![UiNode::Column {
+                gap: 2,
+                children: vec![text("nested")],
+            }],
+        })
+    );
+    let rendered = host.rendered_services();
+    assert!(rendered.contains(&"service.root".to_owned()));
+    assert!(rendered.contains(&"service.inner".to_owned()));
+    assert_eq!(snapshot.surfaces.len(), 2);
+}
+
+#[allow(clippy::unwrap_used)]
+#[test]
+fn slot_resolution_stops_at_max_depth() {
+    let host = FakeHost::default();
+    active(&host, "shell");
+    provider(&host, "root", "service.root", UiSlot::WindowRoot, 0);
+    let root = UiNode::SlotRef {
+        slot: "loop".to_owned(),
+    };
+    render(
+        &host,
+        "service.root",
+        &slot_surface("root", "shell", UiSlot::WindowRoot, 0, root),
+    );
+    let loop_root = UiNode::Box {
+        style: NodeStyle::default(),
+        children: vec![UiNode::SlotRef {
+            slot: "loop".to_owned(),
+        }],
+    };
+    register(
+        &host,
+        &slot_surface("loop", "shell", named("loop"), 0, loop_root),
+    );
+    let snapshot = snapshot(&host);
+    let root = snapshot.root.as_ref().unwrap();
+    assert_eq!(node_depth(root), crate::snapshot::MAX_SLOT_DEPTH + 1);
+}
+
+#[test]
+fn failing_provider_is_isolated() {
+    let host = FakeHost::default();
+    active(&host, "shell");
+    provider(&host, "broken", "service.broken", UiSlot::WindowRoot, 0);
+    provider(&host, "good", "service.good", named("panel"), 0);
+    let good = slot_surface("good", "shell", named("panel"), 0, text("ok"));
+    render(&host, "service.good", &good);
+    register(&host, &surface("static", "shell", 1));
+    let snapshot = snapshot(&host);
+    assert_eq!(snapshot.surfaces.len(), 2);
+    assert_eq!(snapshot.root, None);
+}
+
+#[test]
+fn unregister_removes_provider_and_rendered_surface() {
+    let host = FakeHost::default();
+    active(&host, "shell");
+    provider(&host, "root", "service.root", UiSlot::WindowRoot, 0);
+    let root = slot_surface("root", "shell", UiSlot::WindowRoot, 0, text("root"));
+    render(&host, "service.root", &root);
+    assert_eq!(snapshot(&host).surfaces.len(), 1);
+    let request = nacho_contracts::ui::UnregisterPluginUiReq {
+        plugin_id: "shell".to_owned(),
+    };
+    call(&host, "unregister_plugin", encode(&request));
+    let snapshot = snapshot(&host);
+    assert!(snapshot.surfaces.is_empty());
+    assert_eq!(snapshot.root, None);
+}
+
+#[test]
+fn inactive_provider_is_not_rendered() {
+    let host = FakeHost::default();
+    host.active_plugins(BTreeMap::from([("shell".to_owned(), json!("Inactive"))]));
+    provider(&host, "root", "service.root", UiSlot::WindowRoot, 0);
+    let root = slot_surface("root", "shell", UiSlot::WindowRoot, 0, text("root"));
+    render(&host, "service.root", &root);
+    let snapshot = snapshot(&host);
+    assert!(snapshot.surfaces.is_empty());
+    assert_eq!(snapshot.root, None);
+    assert!(host.rendered_services().is_empty());
+}
+
+#[test]
+fn theme_patches_merge_extended_fields() {
+    let host = FakeHost::default();
+    host.active_plugins(BTreeMap::from([
+        ("low".to_owned(), json!("Active")),
+        ("high".to_owned(), json!("Active")),
+    ]));
+    theme(
+        &host,
+        "low",
+        0,
+        ThemePatch {
+            hover: Some("#111111".to_owned()),
+            code_bg: Some("#222222".to_owned()),
+            user_bubble: Some("#333333".to_owned()),
+            ..ThemePatch::default()
+        },
+    );
+    theme(
+        &host,
+        "high",
+        10,
+        ThemePatch {
+            hover: Some("#aaaaaa".to_owned()),
+            user_bubble: Some("#bbbbbb".to_owned()),
+            ..ThemePatch::default()
+        },
+    );
+    let snapshot = snapshot(&host);
+    assert_eq!(snapshot.theme.hover.as_deref(), Some("#aaaaaa"));
+    assert_eq!(snapshot.theme.code_bg.as_deref(), Some("#222222"));
+    assert_eq!(snapshot.theme.user_bubble.as_deref(), Some("#bbbbbb"));
 }

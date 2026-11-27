@@ -7,6 +7,8 @@ description = "Standalone native GPUI desktop client for Nacho."
 
 [dependencies]
 nacho-contracts = { path = "../nacho-contracts" }
+nacho-host-local = { path = "../nacho-host-local" }
+nacho-kernel = { path = "../nacho-kernel" }
 gpui = { version = "=0.3.14", package = "gpui-pre" }
 gpui_platform = { version = "=0.3.14", package = "gpui-pre-platform", features = ["wayland", "x11"] }
 gpui-component = "0.11.0"
@@ -14,7 +16,9 @@ gpui-kit-assets = "0.11.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
 
 [lints.clippy]
 cognitive_complexity = "deny"

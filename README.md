@@ -23,9 +23,9 @@
 Most AI coding apps lock you into one loop, one UI, and one runtime. **Nacho is built to be reshaped like clay:**
 
 - **Malleable while running** — Every capability is a hot-swappable plugin (even the agent loop and marketplace). Upgrade or swap a plugin mid-session with automatic rollback and zero lost state.
-- **Plugins reshape the app itself** — Any plugin can contribute declarative UI panels, toolbar actions, status indicators, and live theme/layout overrides that appear immediately in GPUI — and vanish cleanly on unload.
-- **Bring your own interface** — Comes with a native GPU-accelerated **GPUI** desktop app, runs headless over HTTP/WebSocket, or plugs straight into editors via **ACP** (stdio).
-- **Zero-babysitting cloud runs** — Run the exact same durable agent loop on **Cloudflare Durable Objects + SQLite** with no always-on VM: each command spins up an isolated Dynamic Worker or on-demand Container just for that one step.
+- **100% plugin-driven interface** — `nacho-gpui` is a thin GPU primitive renderer with zero hardcoded app chrome. The entire bundled Studio UI (theme, shell, sidebar, conversation, workbench) lives in hot-swappable plugins — replace a panel or the whole UI live.
+- **Per-thread pluggable runtimes** — Choose where each thread runs right from the prompt box: **Cloudflare** (default, one-click sign-in with zero URL setup) or **This machine** (direct in-process, zero VM overhead) — or drop in community runtime plugins for Docker or Firecracker.
+- **Bring your own interface** — Launch the native **GPUI** desktop app in one command (boots in-process with no local TCP port), plug into editors via **ACP** (stdio), or run headless over HTTP/WebSocket.
 
 ---
 
@@ -34,14 +34,12 @@ Most AI coding apps lock you into one loop, one UI, and one runtime. **Nacho is 
 Requires Rust with `wasm32-wasip2` (`rustup target add wasm32-wasip2`).
 
 ```bash
-# 1. Start the local Nacho kernel server (HTTP/WS RPC + SQLite + hot-swappable plugins)
-cargo run -p nacho-host-local -- serve --port 7420 --db ./nacho.sqlite
-
-# 2. Launch the native GPUI desktop app (connects to Local or any Cloudflare Worker)
+# Launch the native GPUI desktop app (boots in-process, zero local TCP port)
 cargo run --manifest-path crates/nacho-gpui/Cargo.toml
 
-# Or run Nacho headless as an ACP agent over stdio
+# Optional: run headless as an ACP agent over stdio, or expose HTTP/WS RPC
 cargo run -p nacho-host-local -- acp --db ./nacho.sqlite
+cargo run -p nacho-host-local -- serve --port 7420 --db ./nacho.sqlite
 
 # Run the full test suite (Cordis hot-swap, crash recovery, ACP/WS, self-updating marketplace)
 cargo test --workspace
@@ -63,6 +61,7 @@ cargo test --workspace
 - [x] **Phase 2** — Stateless `pi-durable`-style loop, Code Mode SQLite VFS, ephemeral per-command sandboxes, & 100% Rust Cloudflare Durable Object host
 - [x] **Phase 3** — ACP / WebSocket RPC bridge, declarative plugin UI & live theme/layout engine, & standalone **GPUI** desktop app
 - [x] **Phase 4** — Self-updating **Marketplace** WASM plugin (SHA-256 verified installs, live GPUI tab, atomic self-update & rollback)
+- [x] **Phase 5** — Pure primitive GPUI renderer + 5 bundled Studio UI plugins + pluggable per-thread runtimes (`Cloudflare` & `This machine`) + zero-port in-process desktop boot
 
 ---
 

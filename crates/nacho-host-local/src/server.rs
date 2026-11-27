@@ -19,7 +19,8 @@ use tokio::sync::mpsc;
 
 use crate::WasmtimeLoader;
 use crate::capabilities::{
-    KernelControlPlugin, LocalHttpPlugin, LocalWasmExecPlugin, SqliteStoragePlugin,
+    KernelControlPlugin, LocalCloudAuthPlugin, LocalHttpPlugin, LocalWasmExecPlugin,
+    SqliteStoragePlugin,
 };
 
 const PARSE_ERROR: i32 = -32700;
@@ -59,6 +60,9 @@ async fn mount_host_capabilities(kernel: &Kernel, db_path: Option<&Path>) -> Res
     kernel.register_plugin(Arc::new(LocalHttpPlugin::new()), Payload::empty()).await?;
     kernel.register_plugin(Arc::new(LocalWasmExecPlugin::new()), Payload::empty()).await?;
     kernel
+        .register_plugin(Arc::new(LocalCloudAuthPlugin::new()), Payload::empty())
+        .await?;
+    kernel
         .register_plugin(Arc::new(KernelControlPlugin::new(kernel.clone())), Payload::empty())
         .await?;
     Ok(())
@@ -71,7 +75,15 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_codemode::CodeModeNativePlugin::new()),
         Arc::new(nacho_durable_loop::DurableLoopNativePlugin::new()),
         Arc::new(nacho_ui_registry::UiRegistryNativePlugin::new()),
+        Arc::new(nacho_runtime_registry::RuntimeRegistryNativePlugin::new()),
+        Arc::new(nacho_runtime_local::RuntimeLocalNativePlugin::new()),
+        Arc::new(nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::new()),
         Arc::new(nacho_marketplace::MarketplaceNativePlugin::new()),
+        Arc::new(nacho_ui_theme_obsidian::ThemeObsidianNativePlugin::new()),
+        Arc::new(nacho_ui_shell::ShellNativePlugin::new()),
+        Arc::new(nacho_ui_sidebar::SidebarNativePlugin::new()),
+        Arc::new(nacho_ui_conversation::ConversationNativePlugin::new()),
+        Arc::new(nacho_ui_workbench::WorkbenchNativePlugin::new()),
     ];
     for plugin in plugins {
         kernel.register_plugin(plugin, Payload::empty()).await?;

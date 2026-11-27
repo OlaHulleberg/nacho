@@ -1,391 +1,210 @@
+use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use futures_util::StreamExt as _;
 use gpui::{
-    AppContext as _, Context, Entity, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window, div,
+    App, AppContext as _, Context, Entity, FontWeight, Image, ImageFormat, IntoElement,
+    ParentElement as _, Render, Styled as _, Window, div, img, px,
 };
-use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{h_flex, v_flex};
-use gpui_component::input::{InputEvent, InputState, TextareaState};
-use nacho_contracts::llm::ModelConfig;
-use nacho_contracts::session::ForkSessionReq;
-use nacho_contracts::ui::{UiActionReq, UiSlot, UiSurface};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_component::{Disableable as _, Sizable as _, Size, h_flex, v_flex};
+use nacho_contracts::ui::{UiActionReq, UiSnapshot};
+use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::Message;
 
-use crate::client::{
-    ClientError, DEFAULT_CF_BASE_URL, DEFAULT_CF_SESSION_ID, DEFAULT_LOCAL_RPC_URL, EndpointKind,
-    HostSnapshot, NachoClient,
-};
-use crate::inspector::render_inspector;
-use crate::sidebar::render_sidebar;
-use crate::state::{AppViewState, ConnectionStatus, InspectorTab, project_timeline};
-use crate::theme::{NachoPalette, apply_gpui_theme_with_patch};
-use crate::timeline::render_timeline;
-use crate::ui_renderer::render_ui_surface;
+use crate::client::{ClientError, DEFAULT_LOCAL_RPC_URL, EndpointKind, NachoClient};
+use crate::theme::{NachoPalette, NachoThemeMode, apply_gpui_theme_with_patch};
+use crate::transport::{LaunchMode, UiTransport, boot_in_process};
+use crate::ui_renderer::render_ui_root;
 
 const NACHO_LOGO_BYTES: &[u8] = include_bytes!("../../../assets/nacho-logo.png");
-static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ConnectionStatus {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Error(String),
+}
+
+impl ConnectionStatus {
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Disconnected => "Offline".to_owned(),
+            Self::Connecting => "Connecting...".to_owned(),
+            Self::Connected => "Connected".to_owned(),
+            Self::Error(err) => format!("Error: {err}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WsTarget {
+    LocalWs(String),
+    PollCloudflare,
+}
+
+pub struct TextInputSpec<'a> {
+    pub field_id: &'a str,
+    pub placeholder: &'a str,
+    pub initial_value: &'a str,
+    pub service: &'a str,
+    pub plugin_id: &'a str,
+    pub submit_action: Option<&'a str>,
+}
+
+pub struct ComposerSpec<'a> {
+    pub field_id: &'a str,
+    pub placeholder: &'a str,
+    pub service: &'a str,
+    pub plugin_id: &'a str,
+    pub action_id: &'a str,
+}
+
+type ModeSetup = (
+    Option<Arc<UiTransport>>,
+    Option<Entity<InputState>>,
+    Option<watch::Sender<Option<WsTarget>>>,
+);
 
 pub struct NachoApp {
-    pub view: AppViewState,
-    pub client: Arc<NachoClient>,
     pub runtime: Arc<tokio::runtime::Runtime>,
+    pub launch_mode: LaunchMode,
+    pub transport: Option<Arc<UiTransport>>,
+    pub connection: ConnectionStatus,
+    pub ui: UiSnapshot,
     pub logo_image: Arc<Image>,
-    pub prompt_input: Entity<TextareaState>,
-    pub endpoint_input: Entity<InputState>,
-    pub cf_session_input: Entity<InputState>,
-    _prompt_sub: Subscription,
+    pub text_inputs: HashMap<String, Entity<InputState>>,
+    pub composers: HashMap<String, Entity<TextareaState>>,
+    pub disclosures: HashMap<String, bool>,
+    pub fallback_endpoint_input: Option<Entity<InputState>>,
+    ws_target_tx: Option<watch::Sender<Option<WsTarget>>>,
+    notify_tx: mpsc::UnboundedSender<()>,
 }
 
 impl NachoApp {
     pub fn new(
         runtime: Arc<tokio::runtime::Runtime>,
+        launch_mode: LaunchMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let prompt_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(2, 6)
-                .placeholder("Ask Nacho to write or execute code...")
-        });
-        let endpoint_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("http://127.0.0.1:7420/rpc");
-            state.set_value(DEFAULT_LOCAL_RPC_URL, window, cx);
-            state
-        });
-        let cf_session_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("Cloudflare session id");
-            state.set_value(DEFAULT_CF_SESSION_ID, window, cx);
-            state
-        });
-        let _prompt_sub = cx.subscribe_in(&prompt_input, window, Self::on_prompt_event);
+        let (notify_tx, notify_rx) = mpsc::unbounded_channel();
         let logo_image = Arc::new(Image::from_bytes(
             ImageFormat::Png,
             NACHO_LOGO_BYTES.to_vec(),
         ));
+        let (transport, fallback_endpoint_input, ws_target_tx) =
+            setup_mode_transport(&runtime, &launch_mode, &notify_tx, window, cx);
 
         let mut app = Self {
-            view: AppViewState::default(),
-            client: Arc::new(NachoClient::new()),
             runtime,
+            launch_mode: launch_mode.clone(),
+            transport,
+            connection: ConnectionStatus::Connecting,
+            ui: UiSnapshot::default(),
             logo_image,
-            prompt_input,
-            endpoint_input,
-            cf_session_input,
-            _prompt_sub,
+            text_inputs: HashMap::new(),
+            composers: HashMap::new(),
+            disclosures: HashMap::new(),
+            fallback_endpoint_input,
+            ws_target_tx,
+            notify_tx,
         };
-        app.refresh_all(cx);
+        app.spawn_refresh_loop(notify_rx, cx);
+        match launch_mode {
+            LaunchMode::InProcess { db_path } => app.start_in_process_boot(db_path, cx),
+            LaunchMode::Remote(_) => app.refresh_snapshot(cx),
+        }
         app
     }
 
-    fn on_prompt_event(
+    fn start_in_process_boot(&mut self, db_path: Option<PathBuf>, cx: &mut Context<Self>) {
+        let runtime = Arc::clone(&self.runtime);
+        let notify_tx = self.notify_tx.clone();
+        self.connection = ConnectionStatus::Connecting;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = run_on_tokio(&runtime, async move {
+                let transport = Arc::new(boot_in_process(db_path, notify_tx).await?);
+                let snapshot = transport.get_ui_snapshot().await;
+                Ok((transport, snapshot))
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok((transport, snapshot_res)) => {
+                        this.transport = Some(transport);
+                        this.apply_snapshot_result(snapshot_res, cx);
+                    }
+                    Err(err) => {
+                        this.connection = ConnectionStatus::Error(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_fallback_enter(
         &mut self,
-        _: &Entity<TextareaState>,
+        _: &Entity<InputState>,
         event: &InputEvent,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-            self.send_prompt(window, cx);
+        if matches!(event, InputEvent::PressEnter { .. }) {
+            self.connect_from_fallback(cx);
         }
     }
 
-    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.view.theme_mode = self.view.theme_mode.toggle();
-        apply_gpui_theme_with_patch(self.view.theme_mode, &self.view.ui.theme, cx);
-        cx.notify();
-    }
-
-    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.view.sidebar_toggle = self.view.sidebar_toggle.toggle();
-        cx.notify();
-    }
-
-    pub fn toggle_connection_drawer(&mut self, cx: &mut Context<Self>) {
-        self.view.connection_drawer = self.view.connection_drawer.toggle();
-        cx.notify();
-    }
-
-    pub fn close_inspector(&mut self, cx: &mut Context<Self>) {
-        self.view.inspector_toggle = crate::state::PanelToggle::Closed;
-        cx.notify();
-    }
-
-    pub fn toggle_or_select_inspector(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
-        if self.view.inspector_toggle.is_open() && self.view.inspector_tab == tab {
-            self.view.inspector_toggle = crate::state::PanelToggle::Closed;
-        } else {
-            self.view.inspector_tab = tab;
-            self.view.inspector_toggle = crate::state::PanelToggle::Open;
-        }
-        cx.notify();
-    }
-
-    pub fn set_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
-        self.view.inspector_tab = tab;
-        self.view.inspector_toggle = crate::state::PanelToggle::Open;
-        cx.notify();
-    }
-
-    pub fn select_workspace_file(&mut self, path: String, cx: &mut Context<Self>) {
-        self.view.selected_workspace_file = Some(path);
-        cx.notify();
-    }
-
-    pub fn switch_endpoint_mode(
-        &mut self,
-        local: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if local {
-            self.view.endpoint = EndpointKind::default_local();
-            self.endpoint_input.update(cx, |state, cx| {
-                state.set_value(DEFAULT_LOCAL_RPC_URL, window, cx);
-            });
-        } else {
-            self.view.endpoint = EndpointKind::default_cloudflare();
-            self.endpoint_input.update(cx, |state, cx| {
-                state.set_value(DEFAULT_CF_BASE_URL, window, cx);
-            });
-        }
-        self.view.connection = ConnectionStatus::Disconnected;
-        self.view.status_notice = None;
-        cx.notify();
-    }
-
-    pub fn apply_endpoint_and_refresh(&mut self, cx: &mut Context<Self>) {
-        let url = self.endpoint_input.read(cx).value().trim().to_owned();
-        let cf_session = self.cf_session_input.read(cx).value().trim().to_owned();
-        self.view.endpoint = match &self.view.endpoint {
-            EndpointKind::Local(_) => EndpointKind::Local(fallback(url, DEFAULT_LOCAL_RPC_URL)),
-            EndpointKind::Cloudflare { .. } => EndpointKind::Cloudflare {
-                base_url: fallback(url, DEFAULT_CF_BASE_URL),
-                session_id: fallback(cf_session, DEFAULT_CF_SESSION_ID),
-            },
-        };
-        let client = Arc::clone(&self.client);
-        let endpoint = self.view.endpoint.clone();
-        let preferred = self.view.selected_session_id.clone();
-        let runtime = Arc::clone(&self.runtime);
-
-        self.view.busy_label = Some("Connecting...".to_owned());
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let result = run_on_tokio(&runtime, async move {
-                let _ = client.initialize(&endpoint).await?;
-                client.fetch_snapshot(&endpoint, preferred).await
-            })
-            .await;
-            let _ = this.update(cx, |this, cx| {
-                this.view.busy_label = None;
-                this.apply_snapshot_result(result, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
-        let client = Arc::clone(&self.client);
-        let endpoint = self.view.endpoint.clone();
-        let preferred = self.view.selected_session_id.clone();
-        let runtime = Arc::clone(&self.runtime);
-
-        self.view.busy_label = Some("Syncing...".to_owned());
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let result = run_on_tokio(&runtime, async move {
-                client.fetch_snapshot(&endpoint, preferred).await
-            })
-            .await;
-            let _ = this.update(cx, |this, cx| {
-                this.view.busy_label = None;
-                this.apply_snapshot_result(result, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn select_session(&mut self, session_id: String, cx: &mut Context<Self>) {
-        self.view.selected_session_id = Some(session_id);
-        self.refresh_all(cx);
-    }
-
-    pub fn create_new_session(&mut self, cx: &mut Context<Self>) {
-        let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let id = format!("session-{seq}");
-        let title = format!("Nacho Session #{seq}");
-        let client = Arc::clone(&self.client);
-        let endpoint = self.view.endpoint.clone();
-        let runtime = Arc::clone(&self.runtime);
-
-        self.view.busy_label = Some("Creating session...".to_owned());
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let result = run_on_tokio(&runtime, async move {
-                let meta = client.create_session(&endpoint, &id, &title).await?;
-                client.fetch_snapshot(&endpoint, Some(meta.id)).await
-            })
-            .await;
-            let _ = this.update(cx, |this, cx| {
-                this.view.busy_label = None;
-                this.apply_snapshot_result(result, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn fork_selected_session(&mut self, cx: &mut Context<Self>) {
-        let Some(source_session_id) = self.view.selected_session_id.clone() else {
+    pub fn connect_from_fallback(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.fallback_endpoint_input.as_ref() else {
             return;
         };
-        let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let new_session_id = format!("fork-{seq}");
-        let req = ForkSessionReq {
-            source_session_id,
-            new_session_id: new_session_id.clone(),
-            title: format!("Fork #{seq}"),
-            up_to_seq: None,
+        let raw = input.read(cx).value().trim().to_owned();
+        let endpoint = EndpointKind::from_input(&raw);
+        let client = match self.transport.as_deref() {
+            Some(UiTransport::Remote { client, .. }) => Arc::clone(client),
+            _ => Arc::new(NachoClient::new()),
         };
-        let client = Arc::clone(&self.client);
-        let endpoint = self.view.endpoint.clone();
-        let runtime = Arc::clone(&self.runtime);
-
-        self.view.busy_label = Some("Forking session...".to_owned());
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let result = run_on_tokio(&runtime, async move {
-                let meta = client.fork_session(&endpoint, req).await?;
-                client.fetch_snapshot(&endpoint, Some(meta.id)).await
-            })
-            .await;
-            let _ = this.update(cx, |this, cx| {
-                this.view.busy_label = None;
-                this.apply_snapshot_result(result, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = self.prompt_input.read(cx).value().trim().to_owned();
-        if prompt.is_empty() || self.view.busy_label.is_some() {
-            return;
+        self.launch_mode = LaunchMode::Remote(endpoint.clone());
+        self.transport = Some(Arc::new(UiTransport::Remote {
+            client,
+            endpoint: endpoint.clone(),
+        }));
+        if let Some(tx) = &self.ws_target_tx {
+            let _ = tx.send(ws_target_for(&endpoint));
         }
-        self.prompt_input.update(cx, |state, cx| {
-            state.set_value("", window, cx);
-        });
-        self.submit_prompt_text(prompt, cx);
+        self.refresh_snapshot(cx);
     }
 
-    pub fn submit_prompt_text(&mut self, prompt: String, cx: &mut Context<Self>) {
-        if prompt.trim().is_empty() || self.view.busy_label.is_some() {
-            return;
-        }
-        let target_session = self.view.selected_session_id.clone();
-        let client = Arc::clone(&self.client);
-        let endpoint = self.view.endpoint.clone();
-        let model = self.current_model_config();
-        let runtime = Arc::clone(&self.runtime);
-
-        self.view.busy_label = Some("Running turn...".to_owned());
-        self.view.status_notice = None;
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let result = run_on_tokio(&runtime, async move {
-                let session_id = ensure_session_id(&client, &endpoint, target_session).await?;
-                let _ = client
-                    .send_prompt(&endpoint, &session_id, &prompt, model)
-                    .await?;
-                client.fetch_snapshot(&endpoint, Some(session_id)).await
-            })
-            .await;
-            let _ = this.update(cx, |this, cx| {
-                this.view.busy_label = None;
-                this.apply_snapshot_result(result, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn resume_selected_session(&mut self, cx: &mut Context<Self>) {
-        let Some(session_id) = self.view.selected_session_id.clone() else {
+    pub fn refresh_snapshot(&mut self, cx: &mut Context<Self>) {
+        let Some(transport) = self.transport.as_ref().map(Arc::clone) else {
+            if let LaunchMode::InProcess { db_path } = self.launch_mode.clone() {
+                self.start_in_process_boot(db_path, cx);
+            }
             return;
         };
-        let client = Arc::clone(&self.client);
-        let endpoint = self.view.endpoint.clone();
         let runtime = Arc::clone(&self.runtime);
 
-        self.view.busy_label = Some("Resuming...".to_owned());
-        cx.notify();
+        if self.ui.root.is_none() {
+            self.connection = ConnectionStatus::Connecting;
+            cx.notify();
+        }
 
         cx.spawn(async move |this, cx| {
-            let result = run_on_tokio(&runtime, async move {
-                let _ = client.resume_session(&endpoint, &session_id).await?;
-                client.fetch_snapshot(&endpoint, Some(session_id)).await
-            })
-            .await;
+            let result =
+                run_on_tokio(&runtime, async move { transport.get_ui_snapshot().await }).await;
             let _ = this.update(cx, |this, cx| {
-                this.view.busy_label = None;
-                this.apply_snapshot_result(result, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn unload_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
-        let client = Arc::clone(&self.client);
-        let endpoint = self.view.endpoint.clone();
-        let preferred = self.view.selected_session_id.clone();
-        let runtime = Arc::clone(&self.runtime);
-
-        self.view.busy_label = Some(format!("Unloading {plugin_id}..."));
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let result = run_on_tokio(&runtime, async move {
-                client.unload_plugin(&endpoint, &plugin_id).await?;
-                client.fetch_snapshot(&endpoint, preferred).await
-            })
-            .await;
-            let _ = this.update(cx, |this, cx| {
-                this.view.busy_label = None;
-                this.apply_snapshot_result(result, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn reload_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
-        let client = Arc::clone(&self.client);
-        let endpoint = self.view.endpoint.clone();
-        let preferred = self.view.selected_session_id.clone();
-        let runtime = Arc::clone(&self.runtime);
-
-        self.view.busy_label = Some(format!("Reloading {plugin_id}..."));
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let result = run_on_tokio(&runtime, async move {
-                client.reload_plugin(&endpoint, &plugin_id, "").await?;
-                client.fetch_snapshot(&endpoint, preferred).await
-            })
-            .await;
-            let _ = this.update(cx, |this, cx| {
-                this.view.busy_label = None;
                 this.apply_snapshot_result(result, cx);
                 cx.notify();
             });
@@ -394,198 +213,512 @@ impl NachoApp {
     }
 
     pub fn dispatch_ui_action(&mut self, req: UiActionReq, cx: &mut Context<Self>) {
-        let client = Arc::clone(&self.client);
-        let endpoint = self.view.endpoint.clone();
-        let preferred = self.view.selected_session_id.clone();
+        let Some(transport) = self.transport.as_ref().map(Arc::clone) else {
+            return;
+        };
         let runtime = Arc::clone(&self.runtime);
-
-        self.view.busy_label = Some(format!("Running {}...", req.action_id));
-        cx.notify();
 
         cx.spawn(async move |this, cx| {
             let result = run_on_tokio(&runtime, async move {
-                let action_res = client
-                    .dispatch_ui_action(&endpoint, &req)
-                    .await
-                    .map_err(ClientError::Network)?;
-                let snapshot = client.fetch_snapshot(&endpoint, preferred).await?;
-                Ok((snapshot, action_res.message))
+                let _ = transport.dispatch_ui_action(&req).await?;
+                transport.get_ui_snapshot().await
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                this.view.busy_label = None;
-                match result {
-                    Ok((snapshot, notice)) => {
-                        this.apply_snapshot_result(Ok(snapshot), cx);
-                        if notice.is_some() {
-                            this.view.status_notice = notice;
-                        }
-                    }
-                    Err(err) => this.apply_snapshot_result(Err(err), cx),
-                }
+                this.apply_snapshot_result(result, cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn apply_snapshot_result(
+    pub fn collect_field_values(&self, field_ids: &[String], cx: &App) -> Map<String, Value> {
+        let mut fields = Map::new();
+        for field_id in field_ids {
+            if let Some(input) = self.text_inputs.get(field_id) {
+                let val = input.read(cx).value().to_string();
+                fields.insert(field_id.clone(), Value::String(val));
+            } else if let Some(composer) = self.composers.get(field_id) {
+                let val = composer.read(cx).value().to_string();
+                fields.insert(field_id.clone(), Value::String(val));
+            }
+        }
+        fields
+    }
+
+    pub fn clear_composer_fields(
         &mut self,
-        result: Result<HostSnapshot, ClientError>,
+        field_ids: &[String],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match result {
-            Ok(snapshot) => {
-                self.view.connection = ConnectionStatus::Connected;
-                self.view.status_notice = None;
-                self.view.sessions = snapshot.sessions;
-                self.view.selected_session_id = snapshot.selected_session_id;
-                self.view.timeline = project_timeline(&snapshot.events);
-                self.view.kernel_status = snapshot.kernel_status;
-                self.view.workspace_files = snapshot.workspace_files;
-                self.view.ui = snapshot.ui;
-                self.view.reconcile_workspace_selection();
-                self.view.reconcile_ui_selection();
-                apply_gpui_theme_with_patch(self.view.theme_mode, &self.view.ui.theme, cx);
-            }
-            Err(err) => {
-                self.view.connection = ConnectionStatus::Error(err.to_string());
+        for field_id in field_ids {
+            if let Some(composer) = self.composers.get(field_id) {
+                composer.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
             }
         }
     }
 
-    fn current_model_config(&self) -> ModelConfig {
-        ModelConfig {
-            provider: self.view.model_provider.clone(),
-            model: self.view.model_name.clone(),
-            base_url: None,
-            api_key: None,
-            max_tokens: None,
+    pub fn is_disclosure_open(&self, id: &str, default_open: bool) -> bool {
+        self.disclosures.get(id).copied().unwrap_or(default_open)
+    }
+
+    pub fn toggle_disclosure(&mut self, id: &str, default_open: bool, cx: &mut Context<Self>) {
+        let next = !self.is_disclosure_open(id, default_open);
+        self.disclosures.insert(id.to_owned(), next);
+        cx.notify();
+    }
+
+    pub fn ensure_text_input(
+        &mut self,
+        spec: &TextInputSpec<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(existing) = self.text_inputs.get(spec.field_id) {
+            return existing.clone();
+        }
+        let placeholder = spec.placeholder.to_owned();
+        let initial_value = spec.initial_value.to_owned();
+        let state = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(placeholder);
+            if !initial_value.is_empty() {
+                input.set_value(initial_value, window, cx);
+            }
+            input
+        });
+        if let Some(action_id) = spec.submit_action {
+            let field_id = spec.field_id.to_owned();
+            let service = spec.service.to_owned();
+            let plugin_id = spec.plugin_id.to_owned();
+            let action = action_id.to_owned();
+            cx.subscribe_in(&state, window, move |this, entity, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let text = entity.read(cx).value().to_string();
+                    let req = UiActionReq {
+                        surface_id: field_id.clone(),
+                        plugin_id: plugin_id.clone(),
+                        service: service.clone(),
+                        action_id: action.clone(),
+                        payload: json!({ "value": text, "text": text, "field_id": field_id }),
+                    };
+                    this.dispatch_ui_action(req, cx);
+                }
+            })
+            .detach();
+        }
+        self.text_inputs
+            .insert(spec.field_id.to_owned(), state.clone());
+        state
+    }
+
+    pub fn ensure_composer(
+        &mut self,
+        spec: &ComposerSpec<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextareaState> {
+        if let Some(existing) = self.composers.get(spec.field_id) {
+            return existing.clone();
+        }
+        let placeholder = spec.placeholder.to_owned();
+        let state = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .placeholder(placeholder)
+        });
+        let field_id = spec.field_id.to_owned();
+        let service = spec.service.to_owned();
+        let plugin_id = spec.plugin_id.to_owned();
+        let action_id = spec.action_id.to_owned();
+        cx.subscribe_in(&state, window, move |this, entity, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                let text = entity.read(cx).value().trim().to_owned();
+                if text.is_empty() {
+                    return;
+                }
+                entity.update(cx, |s, cx| s.set_value("", window, cx));
+                let req = UiActionReq {
+                    surface_id: field_id.clone(),
+                    plugin_id: plugin_id.clone(),
+                    service: service.clone(),
+                    action_id: action_id.clone(),
+                    payload: json!({ "text": text }),
+                };
+                this.dispatch_ui_action(req, cx);
+            }
+        })
+        .detach();
+        self.composers
+            .insert(spec.field_id.to_owned(), state.clone());
+        state
+    }
+
+    fn spawn_refresh_loop(
+        &self,
+        mut notify_rx: mpsc::UnboundedReceiver<()>,
+        cx: &mut Context<Self>,
+    ) {
+        let runtime = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            while notify_rx.recv().await.is_some() {
+                while notify_rx.try_recv().is_ok() {}
+                let Ok(transport) = this.read_with(cx, |this, _| this.transport.clone()) else {
+                    break;
+                };
+                let Some(transport) = transport else {
+                    continue;
+                };
+                let result =
+                    run_on_tokio(&runtime, async move { transport.get_ui_snapshot().await }).await;
+                if this
+                    .update(cx, |this, cx| {
+                        this.apply_snapshot_result(result, cx);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_snapshot_result(
+        &mut self,
+        result: Result<UiSnapshot, ClientError>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(snapshot) => {
+                self.connection = ConnectionStatus::Connected;
+                self.ui = snapshot;
+                apply_gpui_theme_with_patch(NachoThemeMode::Dark, &self.ui.theme, cx);
+            }
+            Err(err) => {
+                self.connection = ConnectionStatus::Error(err.to_string());
+            }
         }
     }
 }
 
 impl Render for NachoApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette =
-            NachoPalette::for_mode(self.view.theme_mode).apply_patch(&self.view.ui.theme);
-        let mut middle = h_flex().flex_1().min_h_0().w_full();
-        if self.view.sidebar_visible() {
-            middle = middle.child(render_sidebar(self, palette, cx));
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = NachoPalette::for_mode(NachoThemeMode::Dark).apply_patch(&self.ui.theme);
+        if let Some(root) = self.ui.root.clone() {
+            return render_ui_root(self, &root, palette, window, cx);
         }
-        middle = middle.child(render_center_pane(self, palette, cx));
-        if self.view.inspector_visible() {
-            middle = middle.child(render_inspector(self, palette, cx));
+        match &self.launch_mode {
+            LaunchMode::InProcess { .. } => {
+                render_in_process_splash(self, palette, cx).into_any_element()
+            }
+            LaunchMode::Remote(endpoint) => {
+                render_fallback_connect(self, endpoint, palette, cx).into_any_element()
+            }
         }
-        let mut root = v_flex()
-            .size_full()
-            .bg(palette.canvas)
-            .text_color(palette.text)
-            .child(middle);
-        if self.view.status_bar_visible() {
-            root = root.child(render_status_bar(self, palette, cx));
-        }
-        root
     }
 }
 
-fn render_center_pane(
-    app: &NachoApp,
-    palette: NachoPalette,
+fn setup_mode_transport(
+    runtime: &tokio::runtime::Runtime,
+    launch_mode: &LaunchMode,
+    notify_tx: &mpsc::UnboundedSender<()>,
+    window: &mut Window,
     cx: &mut Context<NachoApp>,
-) -> impl IntoElement {
-    let top_surfaces = app
-        .view
-        .surfaces_for_slot(|slot| matches!(slot, UiSlot::TopBar));
-    let mut pane = v_flex().flex_1().h_full().min_w_0().bg(palette.canvas);
-    if !top_surfaces.is_empty() {
-        pane = pane.child(render_top_bar(&top_surfaces, palette, cx));
-    }
-    let main_content = match app.view.main_replacement_surface() {
-        Some(surface) => render_main_plugin_surface(surface, palette, cx).into_any_element(),
-        None => render_timeline(app, palette, cx).into_any_element(),
+) -> ModeSetup {
+    let LaunchMode::Remote(endpoint) = launch_mode else {
+        return (None, None, None);
     };
-    pane.child(main_content)
+    let initial_url = endpoint.display_url().to_owned();
+    let input = cx.new(|cx| {
+        let mut state = InputState::new(window, cx).placeholder(DEFAULT_LOCAL_RPC_URL);
+        state.set_value(initial_url, window, cx);
+        state
+    });
+    cx.subscribe_in(&input, window, NachoApp::on_fallback_enter)
+        .detach();
+    let transport = Arc::new(UiTransport::Remote {
+        client: Arc::new(NachoClient::new()),
+        endpoint: endpoint.clone(),
+    });
+    let (ws_target_tx, ws_target_rx) = watch::channel(ws_target_for(endpoint));
+    runtime.spawn(run_ws_listener(ws_target_rx, notify_tx.clone()));
+    (Some(transport), Some(input), Some(ws_target_tx))
 }
 
-fn render_top_bar(
-    surfaces: &[&UiSurface],
-    palette: NachoPalette,
-    cx: &mut Context<NachoApp>,
-) -> impl IntoElement {
-    let mut children = Vec::with_capacity(surfaces.len());
-    for surface in surfaces {
-        children.push(render_ui_surface(surface, palette, cx));
-    }
-    h_flex()
-        .w_full()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .px_4()
-        .py_2()
-        .bg(palette.panel)
-        .border_b_1()
-        .border_color(palette.border)
-        .children(children)
-}
-
-fn render_main_plugin_surface(
-    surface: &UiSurface,
-    palette: NachoPalette,
-    cx: &mut Context<NachoApp>,
-) -> impl IntoElement {
-    div()
-        .id("main-plugin-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scrollbar()
-        .p_5()
-        .bg(palette.canvas)
-        .child(render_ui_surface(surface, palette, cx))
-}
-
-fn render_status_bar(
+fn render_in_process_splash(
     app: &NachoApp,
     palette: NachoPalette,
     cx: &mut Context<NachoApp>,
 ) -> impl IntoElement {
-    let surfaces = app
-        .view
-        .surfaces_for_slot(|slot| matches!(slot, UiSlot::StatusBar));
-    let mut children = Vec::with_capacity(surfaces.len());
-    for surface in surfaces {
-        children.push(render_ui_surface(surface, palette, cx));
-    }
-    h_flex()
-        .w_full()
-        .flex_wrap()
+    let mut card = v_flex()
         .items_center()
-        .justify_between()
         .gap_3()
-        .px_4()
-        .py_1p5()
-        .bg(palette.panel)
-        .border_t_1()
-        .border_color(palette.border)
-        .children(children)
+        .max_w(px(360.))
+        .child(img(app.logo_image.clone()).size(px(64.)).rounded(px(16.)))
+        .child(
+            div()
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text)
+                .child("Nacho"),
+        );
+
+    if let ConnectionStatus::Error(err) = &app.connection {
+        card = card
+            .child(div().text_xs().text_color(palette.failed_fg).child(err.clone()))
+            .child(
+                Button::new("in-process-retry")
+                    .primary()
+                    .with_size(Size::Small)
+                    .label("Retry")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_snapshot(cx);
+                    })),
+            );
+    } else {
+        card = card.child(div().text_xs().text_color(palette.muted).child("Starting..."));
+    }
+
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .bg(palette.canvas)
+        .text_color(palette.text)
+        .p_6()
+        .child(card)
 }
 
-async fn ensure_session_id(
-    client: &NachoClient,
+fn render_fallback_connect(
+    app: &NachoApp,
     endpoint: &EndpointKind,
-    existing: Option<String>,
-) -> Result<String, ClientError> {
-    if let Some(id) = existing {
-        return Ok(id);
+    palette: NachoPalette,
+    cx: &mut Context<NachoApp>,
+) -> impl IntoElement {
+    let mut panel = v_flex()
+        .w(px(420.))
+        .p_6()
+        .gap_4()
+        .rounded(px(14.))
+        .bg(palette.panel)
+        .border_1()
+        .border_color(palette.border)
+        .child(render_fallback_header(app, palette))
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.muted)
+                .child(format!("Endpoint ({})", endpoint.display_url())),
+        );
+    if let Some(input) = app.fallback_endpoint_input.as_ref() {
+        panel = panel.child(render_fallback_form(app, input, cx));
     }
-    let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let id = format!("session-{seq}");
-    let meta = client
-        .create_session(endpoint, &id, &format!("Nacho Session #{seq}"))
-        .await?;
-    Ok(meta.id)
+
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .bg(palette.canvas)
+        .text_color(palette.text)
+        .p_6()
+        .child(panel)
+}
+
+fn render_fallback_header(app: &NachoApp, palette: NachoPalette) -> impl IntoElement {
+    let dot_color = match &app.connection {
+        ConnectionStatus::Connected => palette.active_fg,
+        ConnectionStatus::Connecting => palette.pending_fg,
+        ConnectionStatus::Disconnected => palette.muted,
+        ConnectionStatus::Error(_) => palette.failed_fg,
+    };
+    let status_text = match &app.connection {
+        ConnectionStatus::Connected => "Connected (awaiting UI root)".to_owned(),
+        other => other.summary(),
+    };
+    h_flex()
+        .items_center()
+        .gap_3()
+        .child(img(app.logo_image.clone()).size(px(48.)).rounded(px(12.)))
+        .child(
+            v_flex()
+                .gap_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text)
+                        .child("Nacho"),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(8.))
+                                .rounded(px(99.))
+                                .flex_shrink_0()
+                                .bg(dot_color),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted)
+                                .truncate()
+                                .child(status_text),
+                        ),
+                ),
+        )
+}
+
+fn render_fallback_form(
+    app: &NachoApp,
+    input: &Entity<InputState>,
+    cx: &mut Context<NachoApp>,
+) -> impl IntoElement {
+    let is_connecting = matches!(app.connection, ConnectionStatus::Connecting);
+    h_flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(input).with_size(Size::Small)),
+        )
+        .child(
+            Button::new("fallback-connect")
+                .primary()
+                .with_size(Size::Small)
+                .disabled(is_connecting)
+                .label(if is_connecting {
+                    "Connecting"
+                } else {
+                    "Connect"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.connect_from_fallback(cx);
+                })),
+        )
+}
+
+fn ws_target_for(endpoint: &EndpointKind) -> Option<WsTarget> {
+    match endpoint {
+        EndpointKind::Local(_) => endpoint.ws_url().map(WsTarget::LocalWs),
+        EndpointKind::Cloudflare { .. } => Some(WsTarget::PollCloudflare),
+    }
+}
+
+async fn run_ws_listener(
+    mut target_rx: watch::Receiver<Option<WsTarget>>,
+    notify_tx: mpsc::UnboundedSender<()>,
+) {
+    loop {
+        let current = target_rx.borrow_and_update().clone();
+        match current {
+            None => {
+                if target_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            Some(WsTarget::LocalWs(url)) => {
+                if !listen_ws_until_change(&url, &mut target_rx, &notify_tx).await {
+                    break;
+                }
+            }
+            Some(WsTarget::PollCloudflare) => {
+                if !poll_until_change(&mut target_rx, &notify_tx).await {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn listen_ws_until_change(
+    ws_url: &str,
+    target_rx: &mut watch::Receiver<Option<WsTarget>>,
+    notify_tx: &mpsc::UnboundedSender<()>,
+) -> bool {
+    let mut backoff_ms = 500_u64;
+    loop {
+        tokio::select! {
+            changed = target_rx.changed() => return changed.is_ok(),
+            conn = tokio_tungstenite::connect_async(ws_url) => {
+                if let Ok((mut stream, _)) = conn {
+                    backoff_ms = 500;
+                    let _ = notify_tx.send(());
+                    if !read_ws_frames(&mut stream, target_rx, notify_tx).await {
+                        return false;
+                    }
+                    if target_rx.has_changed().unwrap_or(false) {
+                        return true;
+                    }
+                }
+            }
+        }
+        tokio::select! {
+            changed = target_rx.changed() => return changed.is_ok(),
+            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
+                backoff_ms = (backoff_ms * 2).min(5_000);
+            }
+        }
+    }
+}
+
+async fn read_ws_frames<S>(
+    stream: &mut S,
+    target_rx: &mut watch::Receiver<Option<WsTarget>>,
+    notify_tx: &mpsc::UnboundedSender<()>,
+) -> bool
+where
+    S: futures_util::Stream<
+            Item = Result<Message, tokio_tungstenite::tungstenite::Error>,
+        > + Unpin,
+{
+    loop {
+        tokio::select! {
+            changed = target_rx.changed() => return changed.is_ok(),
+            frame = stream.next() => {
+                match frame {
+                    Some(Ok(Message::Text(text))) => {
+                        if is_session_update(text.as_str()) {
+                            let _ = notify_tx.send(());
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return true,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn poll_until_change(
+    target_rx: &mut watch::Receiver<Option<WsTarget>>,
+    notify_tx: &mpsc::UnboundedSender<()>,
+) -> bool {
+    loop {
+        tokio::select! {
+            changed = target_rx.changed() => return changed.is_ok(),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                let _ = notify_tx.send(());
+            }
+        }
+    }
+}
+
+pub fn is_session_update(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.get("method").and_then(Value::as_str).map(str::to_owned))
+        .as_deref()
+        == Some("session/update")
 }
 
 async fn run_on_tokio<T: Send + 'static>(
@@ -600,10 +733,18 @@ async fn run_on_tokio<T: Send + 'static>(
         .unwrap_or_else(|_| Err(ClientError::Network("background task dropped".to_owned())))
 }
 
-fn fallback(value: String, default_value: &str) -> String {
-    if value.is_empty() {
-        default_value.to_owned()
-    } else {
-        value
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_session_update_notifications() {
+        assert!(is_session_update(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1"}}"#
+        ));
+        assert!(!is_session_update(
+            r#"{"jsonrpc":"2.0","method":"other/event","params":{}}"#
+        ));
+        assert!(!is_session_update("not-json"));
     }
 }

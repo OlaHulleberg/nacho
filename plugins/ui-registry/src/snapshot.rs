@@ -3,13 +3,16 @@ use std::collections::BTreeSet;
 
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    LayoutPatch, SetLayoutPatchReq, SetThemePatchReq, ThemePatch, UiSnapshot, UiSurface,
+    LayoutPatch, NodeStyle, RegisterUiProviderReq, SetLayoutPatchReq, SetThemePatchReq, ThemePatch,
+    UiNode, UiRenderReq, UiSlot, UiSnapshot, UiSurface,
 };
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::host::{Host, HostError};
+use crate::host::{Host, HostError, call_json};
 use crate::store;
+
+pub(crate) const MAX_SLOT_DEPTH: usize = 8;
 
 #[derive(Deserialize)]
 struct KernelStatusRes {
@@ -24,24 +27,49 @@ struct PluginStatusEntry {
 
 pub(crate) async fn build<H: Host>(host: &H) -> Result<UiSnapshot, HostError> {
     let mut surfaces: Vec<UiSurface> = store::list(host, store::SURFACES).await?;
+    let mut providers: Vec<RegisterUiProviderReq> = store::list(host, store::PROVIDERS).await?;
     let mut themes: Vec<SetThemePatchReq> = store::list(host, store::THEMES).await?;
     let mut layouts: Vec<SetLayoutPatchReq> = store::list(host, store::LAYOUTS).await?;
 
     if let Some(active) = active_plugins(host).await? {
         surfaces.retain(|surface| active.contains(&surface.plugin_id));
+        providers.retain(|provider| active.contains(&provider.plugin_id));
         themes.retain(|theme| active.contains(&theme.plugin_id));
         layouts.retain(|layout| active.contains(&layout.plugin_id));
     }
 
     surfaces.sort_by(order_surface);
+    providers.sort_by(order_provider);
     themes.sort_by(order_theme);
     layouts.sort_by(order_layout);
 
+    surfaces.extend(render_providers(host, &providers).await);
+    surfaces.sort_by(order_surface);
+
     Ok(UiSnapshot {
+        root: resolve_root(&surfaces),
         surfaces,
         theme: merge_themes(&themes),
         layout: merge_layouts(&layouts),
     })
+}
+
+async fn render_providers<H: Host>(
+    host: &H,
+    providers: &[RegisterUiProviderReq],
+) -> Vec<UiSurface> {
+    let mut rendered = Vec::new();
+    for provider in providers {
+        let request = UiRenderReq {
+            slot: Some(provider.slot.clone()),
+        };
+        let result: Result<UiSurface, HostError> =
+            call_json(host, &provider.service, "render_ui", &request).await;
+        if let Ok(surface) = result {
+            rendered.push(surface);
+        }
+    }
+    rendered
 }
 
 async fn active_plugins<H: Host>(host: &H) -> Result<Option<BTreeSet<String>>, HostError> {
@@ -68,6 +96,12 @@ fn order_surface(left: &UiSurface, right: &UiSurface) -> Ordering {
         .then_with(|| left.id.cmp(&right.id))
 }
 
+fn order_provider(left: &RegisterUiProviderReq, right: &RegisterUiProviderReq) -> Ordering {
+    left.priority
+        .cmp(&right.priority)
+        .then_with(|| left.id.cmp(&right.id))
+}
+
 fn order_theme(left: &SetThemePatchReq, right: &SetThemePatchReq) -> Ordering {
     left.priority
         .cmp(&right.priority)
@@ -78,6 +112,136 @@ fn order_layout(left: &SetLayoutPatchReq, right: &SetLayoutPatchReq) -> Ordering
     left.priority
         .cmp(&right.priority)
         .then_with(|| left.plugin_id.cmp(&right.plugin_id))
+}
+
+fn resolve_root(surfaces: &[UiSurface]) -> Option<UiNode> {
+    let window = surfaces
+        .iter()
+        .filter(|surface| surface.slot == UiSlot::WindowRoot)
+        .max_by(|left, right| order_surface(left, right))?;
+    Some(resolve_node(surfaces, &window.root, 0))
+}
+
+fn resolve_node(surfaces: &[UiSurface], node: &UiNode, depth: usize) -> UiNode {
+    match node {
+        UiNode::SlotRef { slot } => resolve_slot(surfaces, slot, depth),
+        UiNode::Box { style, children } => UiNode::Box {
+            style: style.clone(),
+            children: resolve_children(surfaces, children, depth),
+        },
+        UiNode::Scroll {
+            id,
+            style,
+            children,
+        } => UiNode::Scroll {
+            id: id.clone(),
+            style: style.clone(),
+            children: resolve_children(surfaces, children, depth),
+        },
+        UiNode::Column { gap, children } => UiNode::Column {
+            gap: *gap,
+            children: resolve_children(surfaces, children, depth),
+        },
+        UiNode::Row { gap, children } => UiNode::Row {
+            gap: *gap,
+            children: resolve_children(surfaces, children, depth),
+        },
+        other => resolve_composite_node(surfaces, other, depth),
+    }
+}
+
+fn resolve_composite_node(surfaces: &[UiSurface], node: &UiNode, depth: usize) -> UiNode {
+    match node {
+        UiNode::Card {
+            title,
+            tone,
+            children,
+        } => UiNode::Card {
+            title: title.clone(),
+            tone: *tone,
+            children: resolve_children(surfaces, children, depth),
+        },
+        UiNode::Collapsible {
+            id,
+            title,
+            subtitle,
+            trailing,
+            icon,
+            tone,
+            default_open,
+            children,
+        } => UiNode::Collapsible {
+            id: id.clone(),
+            title: title.clone(),
+            subtitle: subtitle.clone(),
+            trailing: trailing.clone(),
+            icon: icon.clone(),
+            tone: *tone,
+            default_open: *default_open,
+            children: resolve_children(surfaces, children, depth),
+        },
+        UiNode::Composer {
+            field_id,
+            placeholder,
+            service,
+            plugin_id,
+            action_id,
+            bottom_left,
+            bottom_right,
+        } => UiNode::Composer {
+            field_id: field_id.clone(),
+            placeholder: placeholder.clone(),
+            service: service.clone(),
+            plugin_id: plugin_id.clone(),
+            action_id: action_id.clone(),
+            bottom_left: resolve_children(surfaces, bottom_left, depth),
+            bottom_right: resolve_children(surfaces, bottom_right, depth),
+        },
+        other => other.clone(),
+    }
+}
+
+fn resolve_children(surfaces: &[UiSurface], children: &[UiNode], depth: usize) -> Vec<UiNode> {
+    children
+        .iter()
+        .map(|child| resolve_node(surfaces, child, depth))
+        .collect()
+}
+
+fn resolve_slot(surfaces: &[UiSurface], name: &str, depth: usize) -> UiNode {
+    if depth >= MAX_SLOT_DEPTH {
+        return empty_box();
+    }
+    let matching = matching_surfaces(surfaces, name);
+    if matching.is_empty() {
+        return empty_box();
+    }
+    if let [surface] = matching.as_slice() {
+        return resolve_node(surfaces, &surface.root, depth + 1);
+    }
+    UiNode::Column {
+        gap: 8,
+        children: matching
+            .iter()
+            .map(|surface| resolve_node(surfaces, &surface.root, depth + 1))
+            .collect(),
+    }
+}
+
+fn matching_surfaces<'a>(surfaces: &'a [UiSurface], name: &str) -> Vec<&'a UiSurface> {
+    let mut matching: Vec<&UiSurface> = surfaces
+        .iter()
+        .filter(|surface| matches!(&surface.slot, UiSlot::Named { name: slot } if slot == name))
+        .collect();
+    matching.sort_by(|left, right| order_surface(left, right));
+    matching
+}
+
+fn empty_box() -> UiNode {
+    UiNode::Box {
+        style: NodeStyle::default(),
+        children: Vec::new(),
+    }
 }
 
 fn merge_themes(patches: &[SetThemePatchReq]) -> ThemePatch {
@@ -101,6 +265,9 @@ fn overlay_theme(target: &mut ThemePatch, patch: &ThemePatch) {
     overlay(&mut target.canvas, &patch.canvas);
     overlay(&mut target.surface, &patch.surface);
     overlay(&mut target.panel, &patch.panel);
+    overlay(&mut target.hover, &patch.hover);
+    overlay(&mut target.code_bg, &patch.code_bg);
+    overlay(&mut target.user_bubble, &patch.user_bubble);
     overlay(&mut target.border, &patch.border);
     overlay(&mut target.text, &patch.text);
     overlay(&mut target.muted, &patch.muted);

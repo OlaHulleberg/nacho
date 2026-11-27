@@ -16,6 +16,11 @@ llm = { path = "../../plugins/llm", features = ["native"] }
 nacho-codemode = { path = "../../plugins/codemode", features = ["native"] }
 nacho-durable-loop = { path = "../../plugins/durable-loop", features = ["native"] }
 nacho-ui-registry = { path = "../../plugins/ui-registry", features = ["native"] }
+nacho-ui-theme-obsidian = { path = "../../plugins/ui-theme-obsidian", features = ["native"] }
+nacho-ui-shell = { path = "../../plugins/ui-shell", features = ["native"] }
+nacho-ui-sidebar = { path = "../../plugins/ui-sidebar", features = ["native"] }
+nacho-ui-conversation = { path = "../../plugins/ui-conversation", features = ["native"] }
+nacho-ui-workbench = { path = "../../plugins/ui-workbench", features = ["native"] }
 worker = "0.9"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

@@ -1,10 +1,10 @@
 mod app;
 mod client;
-mod inspector;
-mod sidebar;
-mod state;
+mod render_content;
+mod render_controls;
+mod render_layout;
 mod theme;
-mod timeline;
+mod transport;
 mod ui_renderer;
 
 use std::sync::Arc;
@@ -16,8 +16,10 @@ use gpui_component::Root;
 
 use crate::app::NachoApp;
 use crate::theme::{NachoThemeMode, apply_gpui_theme};
+use crate::transport::parse_launch_args;
 
 fn main() {
+    let launch_mode = parse_launch_args(std::env::args().skip(1));
     let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -28,7 +30,7 @@ fn main() {
     let runtime = Arc::new(runtime);
 
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(gpui_kit_assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
             apply_gpui_theme(NachoThemeMode::Dark, cx);
@@ -45,8 +47,9 @@ fn main() {
             };
 
             let rt = Arc::clone(&runtime);
+            let mode = launch_mode.clone();
             if let Err(err) = cx.open_window(options, move |window, cx| {
-                let view = cx.new(|cx| NachoApp::new(Arc::clone(&rt), window, cx));
+                let view = cx.new(|cx| NachoApp::new(Arc::clone(&rt), mode, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             }) {
                 eprintln!("failed to open Nacho window: {err}");

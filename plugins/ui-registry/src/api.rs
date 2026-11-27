@@ -1,7 +1,8 @@
 use nacho_contracts::services;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{
-    SetLayoutPatchReq, SetThemePatchReq, UiActionReq, UiActionRes, UiSurface, UnregisterPluginUiReq,
+    RegisterUiProviderReq, SetLayoutPatchReq, SetThemePatchReq, UiActionReq, UiActionRes,
+    UiSurface, UnregisterPluginUiReq,
 };
 use serde_json::{Value, json};
 
@@ -20,6 +21,7 @@ pub(crate) async fn dispatch<H: Host>(
     }
     match method {
         "register_surface" => register_surface(host, decode(input)?).await,
+        "register_provider" => register_provider(host, decode(input)?).await,
         "set_theme_patch" => set_theme_patch(host, decode(input)?).await,
         "set_layout_patch" => set_layout_patch(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
@@ -39,10 +41,20 @@ async fn register_surface<H: Host>(host: &H, surface: UiSurface) -> Result<Value
     Ok(Value::Null)
 }
 
-async fn set_theme_patch<H: Host>(
+async fn register_provider<H: Host>(
     host: &H,
-    request: SetThemePatchReq,
+    provider: RegisterUiProviderReq,
 ) -> Result<Value, HostError> {
+    store::put(host, store::PROVIDERS, &provider.id, &provider).await?;
+    emit_updated(
+        host,
+        json!({ "kind": "provider", "plugin_id": provider.plugin_id }),
+    )
+    .await?;
+    Ok(Value::Null)
+}
+
+async fn set_theme_patch<H: Host>(host: &H, request: SetThemePatchReq) -> Result<Value, HostError> {
     store::put(host, store::THEMES, &request.plugin_id, &request).await?;
     emit_updated(
         host,
@@ -73,6 +85,12 @@ async fn unregister_plugin<H: Host>(
     for surface in surfaces {
         if surface.plugin_id == request.plugin_id {
             store::delete(host, store::SURFACES, &surface.id).await?;
+        }
+    }
+    let providers: Vec<RegisterUiProviderReq> = store::list(host, store::PROVIDERS).await?;
+    for provider in providers {
+        if provider.plugin_id == request.plugin_id {
+            store::delete(host, store::PROVIDERS, &provider.id).await?;
         }
     }
     store::delete(host, store::THEMES, &request.plugin_id).await?;

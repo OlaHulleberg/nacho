@@ -18,7 +18,15 @@ exclude = [
     "plugins/durable-loop",
     "plugins/rpc-acp",
     "plugins/ui-registry",
+    "plugins/ui-theme-obsidian",
+    "plugins/ui-shell",
+    "plugins/ui-sidebar",
+    "plugins/ui-conversation",
+    "plugins/ui-workbench",
     "plugins/marketplace",
+    "plugins/runtime-registry",
+    "plugins/runtime-local",
+    "plugins/runtime-cloudflare",
 ]
 
 [workspace.package]

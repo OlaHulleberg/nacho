@@ -248,6 +248,7 @@ async fn ui_snapshot_tracks_surfaces_and_theme_lifecycle() -> Result<(), Box<dyn
     let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await?;
 
     let (snapshot, _) = call(&mut ws, 1, "nacho/ui/snapshot", json!({})).await?;
+    assert!(snapshot["result"]["root"].is_object());
     let surfaces = snapshot["result"]["surfaces"]
         .as_array()
         .ok_or("missing surfaces")?;
@@ -259,12 +260,13 @@ async fn ui_snapshot_tracks_surfaces_and_theme_lifecycle() -> Result<(), Box<dyn
     call(&mut ws, 2, "nacho/plugin/unload", unload).await?;
 
     let (after, _) = call(&mut ws, 3, "nacho/ui/snapshot", json!({})).await?;
+    assert!(after["result"]["root"].is_object());
     let surfaces = after["result"]["surfaces"]
         .as_array()
         .ok_or("missing surfaces")?;
     assert!(surfaces.iter().any(|s| s["id"] == "marketplace.panel"));
     assert!(!surfaces.iter().any(|s| s["id"] == "test.ui.surface"));
-    assert_eq!(after["result"]["theme"]["accent"], Value::Null);
+    assert_eq!(after["result"]["theme"]["accent"], "#F58220");
 
     server.abort();
     Ok(())

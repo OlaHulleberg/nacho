@@ -15,6 +15,8 @@ pub mod services {
     pub const UI: &str = "service.ui";
     pub const KERNEL_CONTROL: &str = "service.kernel_control";
     pub const MARKETPLACE: &str = "service.marketplace";
+    pub const RUNTIMES: &str = "service.runtimes";
+    pub const CLOUD_AUTH: &str = "service.cloud_auth";
 }
 
 pub mod topics {
@@ -614,9 +616,140 @@ pub mod ui {
         Danger,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum TextSize {
+        Xs,
+        #[default]
+        Sm,
+        Base,
+        Lg,
+        Xl,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ButtonVariant {
+        Primary,
+        #[default]
+        Secondary,
+        Ghost,
+        Icon,
+        CircleSend,
+        Danger,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SurfaceBg {
+        #[default]
+        Transparent,
+        Canvas,
+        Panel,
+        Card,
+        Hover,
+        Code,
+        Accent,
+        AccentSoft,
+        SuccessSoft,
+        WarningSoft,
+        DangerSoft,
+        UserBubble,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum BorderSide {
+        All,
+        Top,
+        Bottom,
+        Left,
+        Right,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Align {
+        Start,
+        Center,
+        End,
+        Stretch,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Justify {
+        Start,
+        Center,
+        End,
+        Between,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Axis {
+        #[default]
+        Vertical,
+        Horizontal,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    pub struct NodeStyle {
+        #[serde(default)]
+        pub axis: Axis,
+        #[serde(default)]
+        pub gap: Option<u16>,
+        #[serde(default)]
+        pub width: Option<u16>,
+        #[serde(default)]
+        pub max_width: Option<u16>,
+        #[serde(default)]
+        pub height: Option<u16>,
+        #[serde(default)]
+        pub padding_x: Option<u16>,
+        #[serde(default)]
+        pub padding_y: Option<u16>,
+        #[serde(default)]
+        pub flex_grow: Option<u8>,
+        #[serde(default)]
+        pub bg: Option<SurfaceBg>,
+        #[serde(default)]
+        pub border: Option<BorderSide>,
+        #[serde(default)]
+        pub radius: Option<u16>,
+        #[serde(default)]
+        pub align: Option<Align>,
+        #[serde(default)]
+        pub justify: Option<Justify>,
+        #[serde(default)]
+        pub center_x: bool,
+        #[serde(default)]
+        pub full_height: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DiffLineKind {
+        #[default]
+        Context,
+        Add,
+        Remove,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DiffLine {
+        #[serde(default)]
+        pub kind: DiffLineKind,
+        #[serde(default)]
+        pub line_no: Option<u32>,
+        pub text: String,
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "kind", rename_all = "snake_case")]
     pub enum UiSlot {
+        WindowRoot,
+        Named { name: String },
         Sidebar,
         TopBar,
         StatusBar,
@@ -629,6 +762,23 @@ pub mod ui {
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum UiNode {
+        Box {
+            #[serde(default)]
+            style: NodeStyle,
+            #[serde(default)]
+            children: Vec<UiNode>,
+        },
+        Scroll {
+            id: String,
+            #[serde(default)]
+            style: NodeStyle,
+            #[serde(default)]
+            children: Vec<UiNode>,
+        },
+        SlotRef {
+            slot: String,
+        },
+        Spacer,
         Column {
             #[serde(default)]
             gap: u16,
@@ -656,10 +806,54 @@ pub mod ui {
             #[serde(default)]
             bold: bool,
         },
+        RichText {
+            value: String,
+            #[serde(default)]
+            size: TextSize,
+            #[serde(default)]
+            tone: UiTone,
+            #[serde(default)]
+            bold: bool,
+            #[serde(default)]
+            mono: bool,
+        },
+        Markdown {
+            id: String,
+            content: String,
+        },
+        Icon {
+            name: String,
+            #[serde(default)]
+            size: Option<u16>,
+            #[serde(default)]
+            tone: UiTone,
+        },
+        Avatar {
+            asset: String,
+            #[serde(default)]
+            size: Option<u16>,
+            #[serde(default)]
+            rounded: Option<u16>,
+        },
+        StatusDot {
+            #[serde(default)]
+            tone: UiTone,
+            #[serde(default)]
+            size: Option<u16>,
+        },
         Code {
             value: String,
             #[serde(default)]
             language: Option<String>,
+        },
+        DiffView {
+            path: String,
+            #[serde(default)]
+            additions: u32,
+            #[serde(default)]
+            deletions: u32,
+            #[serde(default)]
+            lines: Vec<DiffLine>,
         },
         Badge {
             label: String,
@@ -673,6 +867,107 @@ pub mod ui {
             tone: UiTone,
             #[serde(default)]
             payload: serde_json::Value,
+        },
+        ActionButton {
+            id: String,
+            #[serde(default)]
+            label: Option<String>,
+            #[serde(default)]
+            icon: Option<String>,
+            #[serde(default)]
+            variant: ButtonVariant,
+            #[serde(default)]
+            service: String,
+            #[serde(default)]
+            plugin_id: String,
+            action_id: String,
+            #[serde(default)]
+            payload: serde_json::Value,
+            #[serde(default)]
+            field_ids: Vec<String>,
+            #[serde(default)]
+            disabled: bool,
+        },
+        ListItem {
+            id: String,
+            #[serde(default)]
+            icon: Option<String>,
+            title: String,
+            #[serde(default)]
+            subtitle: Option<String>,
+            #[serde(default)]
+            trailing: Option<String>,
+            #[serde(default)]
+            badge: Option<String>,
+            #[serde(default)]
+            active: bool,
+            #[serde(default)]
+            service: String,
+            #[serde(default)]
+            plugin_id: String,
+            action_id: String,
+            #[serde(default)]
+            payload: serde_json::Value,
+        },
+        ToggleSwitch {
+            id: String,
+            #[serde(default)]
+            label: Option<String>,
+            checked: bool,
+            #[serde(default)]
+            service: String,
+            #[serde(default)]
+            plugin_id: String,
+            action_id: String,
+            #[serde(default)]
+            payload: serde_json::Value,
+        },
+        Collapsible {
+            id: String,
+            title: String,
+            #[serde(default)]
+            subtitle: Option<String>,
+            #[serde(default)]
+            trailing: Option<String>,
+            #[serde(default)]
+            icon: Option<String>,
+            #[serde(default)]
+            tone: UiTone,
+            #[serde(default)]
+            default_open: bool,
+            #[serde(default)]
+            children: Vec<UiNode>,
+        },
+        TextInput {
+            field_id: String,
+            #[serde(default)]
+            placeholder: String,
+            #[serde(default)]
+            value: String,
+            #[serde(default)]
+            icon: Option<String>,
+            #[serde(default)]
+            shortcut_hint: Option<String>,
+            #[serde(default)]
+            service: String,
+            #[serde(default)]
+            plugin_id: String,
+            #[serde(default)]
+            submit_action: Option<String>,
+        },
+        Composer {
+            field_id: String,
+            #[serde(default)]
+            placeholder: String,
+            #[serde(default)]
+            service: String,
+            #[serde(default)]
+            plugin_id: String,
+            action_id: String,
+            #[serde(default)]
+            bottom_left: Vec<UiNode>,
+            #[serde(default)]
+            bottom_right: Vec<UiNode>,
         },
         KeyValue {
             key: String,
@@ -697,6 +992,12 @@ pub mod ui {
         pub surface: Option<String>,
         #[serde(default)]
         pub panel: Option<String>,
+        #[serde(default)]
+        pub hover: Option<String>,
+        #[serde(default)]
+        pub code_bg: Option<String>,
+        #[serde(default)]
+        pub user_bubble: Option<String>,
         #[serde(default)]
         pub border: Option<String>,
         #[serde(default)]
@@ -742,6 +1043,21 @@ pub mod ui {
         pub root: UiNode,
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterUiProviderReq {
+        pub id: String,
+        pub plugin_id: String,
+        pub service: String,
+        pub slot: UiSlot,
+        #[serde(default)]
+        pub priority: i32,
+    }
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    pub struct UiRenderReq {
+        pub slot: Option<UiSlot>,
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct SetThemePatchReq {
         pub plugin_id: String,
@@ -765,6 +1081,8 @@ pub mod ui {
 
     #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
     pub struct UiSnapshot {
+        #[serde(default)]
+        pub root: Option<UiNode>,
         #[serde(default)]
         pub surfaces: Vec<UiSurface>,
         #[serde(default)]
@@ -790,5 +1108,126 @@ pub mod ui {
         pub message: Option<String>,
         #[serde(default)]
         pub data: serde_json::Value,
+    }
+}
+
+pub mod runtime {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum RuntimeReadiness {
+        #[default]
+        Ready,
+        NeedsAuth,
+        SettingUp,
+        Error,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RuntimeTarget {
+        pub id: String,
+        pub plugin_id: String,
+        pub service: String,
+        pub label: String,
+        pub icon: String,
+        pub description: String,
+        #[serde(default)]
+        pub priority: i32,
+        #[serde(default)]
+        pub readiness: RuntimeReadiness,
+        #[serde(default)]
+        pub status_detail: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterRuntimeReq {
+        pub target: RuntimeTarget,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterRuntimeReq {
+        pub id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    pub enum CloudOnboardingState {
+        #[default]
+        Unconfigured,
+        SigningIn,
+        SettingUp,
+        Connected {
+            account: String,
+        },
+        Skipped,
+        Error {
+            message: String,
+        },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    pub struct ListRuntimesRes {
+        #[serde(default)]
+        pub runtimes: Vec<RuntimeTarget>,
+        #[serde(default)]
+        pub default_runtime_id: String,
+        #[serde(default)]
+        pub onboarding: CloudOnboardingState,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SetThreadRuntimeReq {
+        pub session_id: String,
+        pub runtime_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GetThreadRuntimeReq {
+        pub session_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ThreadRuntimeRes {
+        pub session_id: String,
+        pub runtime_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SetDefaultRuntimeReq {
+        pub runtime_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SetOnboardingReq {
+        pub onboarding: CloudOnboardingState,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    pub struct ListThreadRuntimesRes {
+        #[serde(default)]
+        pub assignments: BTreeMap<String, String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CloudAuthStatusRes {
+        pub signed_in: bool,
+        #[serde(default)]
+        pub account: Option<String>,
+        #[serde(default)]
+        pub worker_url: Option<String>,
+        #[serde(default)]
+        pub message: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CloudProvisionRes {
+        pub ok: bool,
+        #[serde(default)]
+        pub account: Option<String>,
+        #[serde(default)]
+        pub worker_url: Option<String>,
+        #[serde(default)]
+        pub message: Option<String>,
     }
 }

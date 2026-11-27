@@ -1,0 +1,53 @@
+use nacho_contracts::runtime::{RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget};
+use nacho_contracts::services;
+use serde_json::Value;
+
+use crate::host::{Host, HostError, call_void};
+use crate::manifest::{ID, RUNTIME_ID, SERVICE};
+
+pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    let request = RegisterRuntimeReq { target: target() };
+    let _ = call_void(host, services::RUNTIMES, "register", &request).await;
+    Ok(())
+}
+
+pub(crate) async fn dispatch<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    if service != SERVICE {
+        return Err(unknown(service, method));
+    }
+    match method {
+        "run_turn" => forward(host, "run_turn", input).await,
+        "resume" => forward(host, "resume", input).await,
+        _ => Err(unknown(service, method)),
+    }
+}
+
+async fn forward<H: Host>(host: &H, method: &str, input: Value) -> Result<Value, HostError> {
+    host.call(services::LOOP, method, input).await
+}
+
+fn target() -> RuntimeTarget {
+    RuntimeTarget {
+        id: RUNTIME_ID.to_owned(),
+        plugin_id: ID.to_owned(),
+        service: SERVICE.to_owned(),
+        label: "This machine".to_owned(),
+        icon: "laptop".to_owned(),
+        description: "Run directly on this machine with no VM overhead".to_owned(),
+        priority: 50,
+        readiness: RuntimeReadiness::Ready,
+        status_detail: None,
+    }
+}
+
+fn unknown(service: &str, method: &str) -> HostError {
+    HostError::new(
+        "unknown_method",
+        format!("unsupported call {service}.{method}"),
+    )
+}
