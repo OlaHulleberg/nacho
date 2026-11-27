@@ -8,7 +8,7 @@ description = "Standalone native GPUI desktop client for Nacho."
 [dependencies]
 nacho-contracts = { path = "../nacho-contracts" }
 gpui = { version = "=0.3.14", package = "gpui-pre" }
-gpui_platform = { version = "=0.3.14", package = "gpui-pre-platform" }
+gpui_platform = { version = "=0.3.14", package = "gpui-pre-platform", features = ["wayland", "x11"] }
 gpui-component = "0.11.0"
 gpui-kit-assets = "0.11.0"
 serde = { version = "1.0", features = ["derive"] }

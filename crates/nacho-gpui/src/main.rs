@@ -40,14 +40,19 @@ fn main() {
                     title: Some("Nacho".into()),
                     ..Default::default()
                 }),
+                app_id: Some("nacho".to_owned()),
                 ..Default::default()
             };
 
             let rt = Arc::clone(&runtime);
-            let _ = cx.open_window(options, move |window, cx| {
+            if let Err(err) = cx.open_window(options, move |window, cx| {
                 let view = cx.new(|cx| NachoApp::new(Arc::clone(&rt), window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
-            });
+            }) {
+                eprintln!("failed to open Nacho window: {err}");
+                cx.quit();
+                return;
+            }
             cx.activate(true);
         });
 }
