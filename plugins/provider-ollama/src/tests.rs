@@ -124,7 +124,7 @@ fn mount_registers_the_provider_preset() {
     assert_eq!(preset.protocol, "openai-compatible");
     assert_eq!(preset.default_base_url, "http://127.0.0.1:11434/v1");
     assert!(!preset.requires_key);
-    assert_eq!(preset.key_source, KeySource::NotRequired);
+    assert_eq!(preset.key_source, KeySource::Missing);
     assert!(preset.models.contains(&"qwen2.5-coder:14b".to_owned()));
     let registrations = host
         .calls()

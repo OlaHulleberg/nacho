@@ -13,6 +13,18 @@ use crate::nodes::{self, Action};
 #[derive(Debug, Clone, Default, Deserialize)]
 struct ToolResult {
     #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    output: String,
+    #[serde(default)]
+    file_path: Option<String>,
+    #[serde(default)]
+    additions: u32,
+    #[serde(default)]
+    deletions: u32,
+    #[serde(default)]
     stdout: String,
     #[serde(default)]
     stderr: String,
@@ -32,6 +44,7 @@ pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, String>) -
             "user_message" => nodes.push(user_message(event)),
             "assistant_message" => nodes.push(assistant_message(event)),
             "tool_call" => nodes.push(tool_call(event, &results)),
+            "cancelled" => nodes.push(cancelled_note()),
             "error" => nodes.push(error_note(event)),
             _ => {}
         }
@@ -106,51 +119,109 @@ fn assistant_message(event: &SessionEvent) -> UiNode {
     )
 }
 
+fn cancelled_note() -> UiNode {
+    nodes::text("Stopped.", TextSize::Xs, UiTone::Muted)
+}
+
 fn tool_call(event: &SessionEvent, results: &BTreeMap<String, ToolResult>) -> UiNode {
     let call_id = event
         .payload
         .get("call_id")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let code = event
-        .payload
-        .get("code")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let language = event
-        .payload
-        .get("language")
-        .and_then(Value::as_str)
-        .unwrap_or("nacho-script");
     let result = results.get(call_id);
-    let exit = result.map_or(0, |item| item.exit_code);
-    let tone = if exit == 0 {
+    let succeeded = result.map_or(true, is_ok);
+    let tone = if succeeded {
         UiTone::Success
     } else {
         UiTone::Danger
     };
-    let mut children = vec![UiNode::Code {
-        value: code.to_owned(),
-        language: Some(language.to_owned()),
-    }];
+    let mut children = call_input(event);
     if let Some(item) = result {
         children.extend(output(item));
     }
     UiNode::Collapsible {
         id: format!("tool-{call_id}"),
         title: tool_name(event),
-        subtitle: result.map(|item| item.backend_used.clone()),
-        trailing: Some(format!("exit {exit}")),
-        icon: Some(tool_icon(result).to_owned()),
+        subtitle: tool_subtitle(result),
+        trailing: Some(tool_trailing(result)),
+        icon: Some(tool_icon(&tool_name(event), result).to_owned()),
         tone,
         default_open: false,
         children,
     }
 }
 
-fn tool_icon(result: Option<&ToolResult>) -> &'static str {
+fn is_ok(result: &ToolResult) -> bool {
+    result.ok.unwrap_or(result.exit_code == 0)
+}
+
+fn call_input(event: &SessionEvent) -> Vec<UiNode> {
+    let code = event
+        .payload
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !code.trim().is_empty() {
+        let language = event
+            .payload
+            .get("language")
+            .and_then(Value::as_str)
+            .unwrap_or("shell");
+        return vec![UiNode::Code {
+            value: code.to_owned(),
+            language: Some(language.to_owned()),
+        }];
+    }
+    let Some(args) = event.payload.get("arguments") else {
+        return Vec::new();
+    };
+    if args.is_null() {
+        return Vec::new();
+    }
+    let formatted = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+    vec![UiNode::Code {
+        value: formatted,
+        language: Some("json".to_owned()),
+    }]
+}
+
+fn tool_subtitle(result: Option<&ToolResult>) -> Option<String> {
+    let item = result?;
+    if !item.summary.is_empty() {
+        return Some(item.summary.clone());
+    }
+    if !item.backend_used.is_empty() {
+        return Some(item.backend_used.clone());
+    }
+    item.file_path.clone()
+}
+
+fn tool_trailing(result: Option<&ToolResult>) -> String {
+    let Some(item) = result else {
+        return "running".to_owned();
+    };
+    if item.additions + item.deletions > 0 {
+        return format!("+{} -{}", item.additions, item.deletions);
+    }
+    if item.ok.is_some() {
+        return if is_ok(item) { "ok" } else { "failed" }.to_owned();
+    }
+    format!("exit {}", item.exit_code)
+}
+
+fn tool_icon(name: &str, result: Option<&ToolResult>) -> &'static str {
+    if matches!(name, "read_file" | "write_file" | "edit_file" | "list_files") {
+        return "file-code";
+    }
+    if name == "search_files" {
+        return "search";
+    }
+    if name == "web_fetch" {
+        return "globe";
+    }
     match result {
-        Some(item) if !item.files_modified.is_empty() => "file-code",
+        Some(item) if !item.files_modified.is_empty() || item.file_path.is_some() => "file-code",
         _ => "terminal",
     }
 }
@@ -166,6 +237,12 @@ fn tool_name(event: &SessionEvent) -> String {
 
 fn output(result: &ToolResult) -> Vec<UiNode> {
     let mut children = Vec::new();
+    if !result.output.is_empty() {
+        children.push(UiNode::Code {
+            value: result.output.clone(),
+            language: None,
+        });
+    }
     if !result.stdout.is_empty() {
         children.push(UiNode::Code {
             value: result.stdout.clone(),

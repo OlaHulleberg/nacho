@@ -180,8 +180,7 @@ pub(crate) async fn refresh<H: Host>(host: &H) -> Result<(), HostError> {
     let installed = store::list(host).await?;
     let records = store::catalog_list(host).await?;
     let installed_ids: Vec<String> = records.iter().map(|record| record.id.clone()).collect();
-    let workflow = installed_ids.iter().any(|id| id == catalog::REVIEW_PROMPTS);
-    let surface = build(&installed, &installed_ids, workflow);
+    let surface = build(&installed, &installed_ids, false);
     let _ = host
         .call(services::UI, "register_surface", encode(&surface)?)
         .await?;

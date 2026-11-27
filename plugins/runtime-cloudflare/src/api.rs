@@ -7,6 +7,7 @@ use nacho_contracts::runtime::{
     RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, SetOnboardingReq,
 };
 use nacho_contracts::services;
+use nacho_contracts::session::{AppendEventReq, GetEventsReq, GetEventsRes};
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde::Serialize;
@@ -166,6 +167,7 @@ async fn reset_onboarding<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
     let url = endpoint(host, &request.session_id, "turn").await?;
     let response: TurnRes = post_json(host, &url, &request).await?;
+    sync_remote_events(host, &request.session_id).await;
     emit_updated(host).await?;
     encode(&response)
 }
@@ -173,8 +175,47 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
     let url = endpoint(host, &request.session_id, "resume").await?;
     let response: TurnRes = post_json(host, &url, &request).await?;
+    sync_remote_events(host, &request.session_id).await;
     emit_updated(host).await?;
     encode(&response)
+}
+
+async fn sync_remote_events<H: Host>(host: &H, session_id: &str) {
+    let Ok(url) = endpoint(host, session_id, "events").await else {
+        return;
+    };
+    let local_req = GetEventsReq {
+        session_id: session_id.to_owned(),
+        after_seq: 0,
+        limit: None,
+    };
+    let existing = call_json::<_, _, GetEventsRes>(host, services::SESSION, "get_events", &local_req)
+        .await
+        .map_or(0, |res| res.events.len());
+    let http_req = HttpRequest {
+        method: "GET".to_owned(),
+        url,
+        headers: BTreeMap::new(),
+        body: None,
+    };
+    let Ok(resp) = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &http_req).await
+    else {
+        return;
+    };
+    if resp.status >= 400 {
+        return;
+    }
+    let Ok(remote) = serde_json::from_str::<GetEventsRes>(&resp.body) else {
+        return;
+    };
+    for event in remote.events.into_iter().skip(existing) {
+        let append = AppendEventReq {
+            session_id: session_id.to_owned(),
+            kind: event.kind,
+            payload: event.payload,
+        };
+        let _ = call_void(host, services::SESSION, "append_event", &append).await;
+    }
 }
 
 async fn endpoint<H: Host>(

@@ -1,4 +1,3 @@
-use nacho_contracts::runtime::{RegisterRuntimeReq, UnregisterRuntimeReq};
 use nacho_contracts::services;
 use nacho_contracts::tools::RegisterToolReq;
 use nacho_contracts::ui::{SetThemePatchReq, ThemePatch};
@@ -13,8 +12,6 @@ pub(crate) async fn apply<H: Host>(host: &H, item: &CatalogItem) -> Result<(), H
     match item.kind {
         CatalogKind::ThemePatch => apply_theme(host, item).await,
         CatalogKind::Tool => register_tool(host, item).await,
-        CatalogKind::Runtime => register_runtime(host, item).await,
-        CatalogKind::Banner => Ok(()),
     }
 }
 
@@ -22,8 +19,6 @@ pub(crate) async fn reverse<H: Host>(host: &H, item: &CatalogItem) -> Result<(),
     match item.kind {
         CatalogKind::ThemePatch => set_patch(host, ThemePatch::default()).await,
         CatalogKind::Tool => unregister_tool(host, item).await,
-        CatalogKind::Runtime => unregister_runtime(host, item).await,
-        CatalogKind::Banner => Ok(()),
     }
 }
 
@@ -105,18 +100,4 @@ async fn unregister_tool<H: Host>(host: &H, item: &CatalogItem) -> Result<(), Ho
         }
     }
     Ok(())
-}
-
-async fn register_runtime<H: Host>(host: &H, item: &CatalogItem) -> Result<(), HostError> {
-    let target = catalog::runtime_target(&item.id)
-        .ok_or_else(|| HostError::new("invalid_catalog", "missing runtime target"))?;
-    let request = RegisterRuntimeReq { target };
-    call_void(host, services::RUNTIMES, "register", &request).await
-}
-
-async fn unregister_runtime<H: Host>(host: &H, item: &CatalogItem) -> Result<(), HostError> {
-    let target = catalog::runtime_target(&item.id)
-        .ok_or_else(|| HostError::new("invalid_catalog", "missing runtime target"))?;
-    let request = UnregisterRuntimeReq { id: target.id };
-    call_void(host, services::RUNTIMES, "unregister", &request).await
 }

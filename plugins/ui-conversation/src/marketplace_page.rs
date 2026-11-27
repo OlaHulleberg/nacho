@@ -10,7 +10,7 @@ use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
 use crate::state::StudioState;
 
-const CATEGORIES: [&str; 5] = ["All", "Themes", "Tools", "Runtimes", "Workflows"];
+const CATEGORIES: [&str; 3] = ["All", "Themes", "Tools"];
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct CatalogItem {

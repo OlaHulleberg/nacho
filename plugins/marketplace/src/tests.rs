@@ -479,15 +479,10 @@ fn ui_action_refresh_reregisters_surface_with_installed_records() {
 fn catalog_returns_curated_items_and_filters() {
     let host = FakeHost::default();
     let response = catalog_response(&host);
-    assert!(response.items.len() >= 8);
+    assert_eq!(response.items.len(), 6);
     assert_eq!(
         response.categories,
-        vec![
-            "Themes".to_owned(),
-            "Tools".to_owned(),
-            "Runtimes".to_owned(),
-            "Workflows".to_owned()
-        ]
+        vec!["Themes".to_owned(), "Tools".to_owned()]
     );
     assert!(response.installed_ids.is_empty());
     let tokyo = response
@@ -503,9 +498,9 @@ fn catalog_returns_curated_items_and_filters() {
 
     let themes = catalog::filter("", Some("Themes"));
     assert_eq!(themes.len(), 4);
-    let docker = catalog::filter("docker", None);
-    assert_eq!(docker.len(), 1);
-    assert_eq!(docker[0].id, catalog::DOCKER);
+    let web = catalog::filter("web_fetch", None);
+    assert_eq!(web.len(), 1);
+    assert_eq!(web[0].id, catalog::WEB_FETCH);
     let tools = catalog::filter("", Some("Tools"));
     assert_eq!(tools.len(), 2);
 }
@@ -618,77 +613,15 @@ fn invoke_tool_formats_and_validates_json() {
 }
 
 #[test]
-fn install_catalog_runtime_registers_docker_target() {
-    let host = FakeHost::default();
-    let installed = install_item(&host, catalog::DOCKER);
-    assert!(installed.ok);
-    let calls = host.service_calls();
-    let (_, register) = calls
-        .iter()
-        .find(|(method, _)| method == "register")
-        .expect("register_runtime");
-    assert_eq!(register["target"]["id"], json!("docker"));
-    assert_eq!(register["target"]["plugin_id"], json!(ID));
-    assert_eq!(register["target"]["label"], json!("Docker"));
-    assert_eq!(register["target"]["icon"], json!("container"));
-    assert_eq!(register["target"]["priority"], json!(40));
-    assert_eq!(
-        register["target"]["service"],
-        json!(catalog::DOCKER_SERVICE)
-    );
-
-    let removed = remove_item(&host, catalog::DOCKER);
-    assert!(removed.ok);
-    let calls = host.service_calls();
-    let (_, unregister) = calls
-        .iter()
-        .find(|(method, _)| method == "unregister")
-        .expect("unregister_runtime");
-    assert_eq!(unregister["id"], json!("docker"));
-}
-
-#[test]
-fn ui_action_routes_catalog_install_and_remove() {
-    let host = FakeHost::default();
-    let request = UiActionReq {
-        surface_id: "marketplace.panel".to_owned(),
-        plugin_id: ID.to_owned(),
-        service: services::MARKETPLACE.to_owned(),
-        action_id: "install_catalog".to_owned(),
-        payload: json!({ "id": catalog::EMERALD_LAB }),
-    };
-    let response: UiActionRes =
-        decode(call(&host, "ui_action", encode(&request).unwrap()).unwrap()).unwrap();
-    assert!(response.ok);
-    let themes = host.themes();
-    assert_eq!(
-        themes.last().expect("theme").patch.accent.as_deref(),
-        Some("#10B981")
-    );
-
-    let request = UiActionReq {
-        surface_id: "marketplace.panel".to_owned(),
-        plugin_id: ID.to_owned(),
-        service: services::MARKETPLACE.to_owned(),
-        action_id: "remove_catalog".to_owned(),
-        payload: json!({ "id": catalog::EMERALD_LAB }),
-    };
-    let response: UiActionRes =
-        decode(call(&host, "ui_action", encode(&request).unwrap()).unwrap()).unwrap();
-    assert!(response.ok);
-    assert!(host.themes().last().expect("theme").patch.accent.is_none());
-}
-
-#[test]
 fn restore_reapplies_installed_catalog_effects() {
     let host = FakeHost::default();
-    let item = catalog::find(catalog::DOCKER).expect("docker item");
+    let item = catalog::find(catalog::WEB_FETCH).expect("web fetch item");
     block_on(store::catalog_put(&host, &CatalogRecord::from_item(item))).unwrap();
     block_on(effects::restore(&host)).unwrap();
     assert!(
         host.service_calls()
             .iter()
-            .any(|(method, _)| method == "register")
+            .any(|(method, _)| method == "register_tool")
     );
 }
 

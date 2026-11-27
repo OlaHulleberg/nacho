@@ -5,7 +5,6 @@ use std::process::Command;
 use nacho_contracts::projects::{AddProjectReq, GitDiffReq, GitStatusRes, ProjectInfo};
 use nacho_contracts::protocol::PluginUnloadReq;
 use nacho_contracts::providers::{KeySource, ProviderStateRes, SaveProviderReq};
-use nacho_contracts::runtime::ListRuntimesRes;
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiNode, UiSnapshot};
@@ -169,18 +168,6 @@ async fn verify_app_store_theme_swap(kernel: &Kernel) -> Result<(), Box<dyn Erro
 }
 
 async fn verify_app_store_extensions(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
-    let docker = ui_action(
-        kernel,
-        services::MARKETPLACE,
-        "install_catalog",
-        json!({ "id": "nacho.runtime.docker" }),
-    )
-    .await?;
-    assert!(docker.ok);
-    let runtimes: ListRuntimesRes =
-        call_json(kernel, services::RUNTIMES, "list", &Value::Null).await?;
-    assert!(runtimes.runtimes.iter().any(|r| r.id == "docker"));
-
     let web_fetch = ui_action(
         kernel,
         services::MARKETPLACE,
@@ -191,6 +178,23 @@ async fn verify_app_store_extensions(kernel: &Kernel) -> Result<(), Box<dyn Erro
     assert!(web_fetch.ok);
     let tools: ListToolsRes = call_json(kernel, services::TOOLS, "list_defs", &Value::Null).await?;
     assert!(tools.tools.iter().any(|t| t.name == "web_fetch"));
+
+    let json_tool = ui_action(
+        kernel,
+        services::MARKETPLACE,
+        "install_catalog",
+        json!({ "id": "nacho.tool.json-query" }),
+    )
+    .await?;
+    assert!(json_tool.ok);
+    let formatted = invoke_tool(
+        kernel,
+        "s-real",
+        "json_format",
+        json!({ "input": "{\"b\":2,\"a\":1}" }),
+    )
+    .await?;
+    assert!(formatted.ok && formatted.output.contains("\"a\": 1"));
     Ok(())
 }
 

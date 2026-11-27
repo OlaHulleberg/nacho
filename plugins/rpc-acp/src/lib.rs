@@ -163,14 +163,33 @@ impl RpcAcpPlugin {
 
     async fn session_prompt(&self, params: Value) -> Result<Value, RpcError> {
         let request: SessionPromptReq = decode(params)?;
+        let model_config = match request.model_config {
+            Some(config) => config,
+            None => self.resolve_active_model().await,
+        };
         let turn = RunTurnReq {
             session_id: request.session_id,
             prompt: request.prompt,
-            model_config: request.model_config.unwrap_or_else(mock_model),
+            model_config,
             max_steps: request.max_steps.unwrap_or(DEFAULT_MAX_STEPS),
             step_budget: None,
         };
         self.call(services::LOOP, "run_turn", json!(turn)).await
+    }
+
+    async fn resolve_active_model(&self) -> ModelConfig {
+        let Ok(value) = self.call(services::PROVIDERS, "resolve_model", Value::Null).await else {
+            return mock_model();
+        };
+        let Ok(resolved) = serde_json::from_value::<nacho_contracts::providers::ResolveModelRes>(value)
+        else {
+            return mock_model();
+        };
+        if resolved.ready {
+            resolved.config
+        } else {
+            mock_model()
+        }
     }
 
     async fn session_resume(&self, params: Value) -> Result<Value, RpcError> {
@@ -245,9 +264,11 @@ impl PluginInstance for RpcAcpPlugin {
             ctx.provide_service(services::RPC)?;
             for topic in [
                 topics::AGENT_STEP,
+                topics::AGENT_THINKING,
                 topics::AGENT_TOOL_CALL,
                 topics::AGENT_TOOL_RESULT,
                 topics::AGENT_DONE,
+                topics::AGENT_CANCELLED,
                 topics::SESSION_EVENT,
                 topics::UI_UPDATED,
             ] {

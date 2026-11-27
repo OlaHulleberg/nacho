@@ -45,7 +45,11 @@ pub(crate) fn key_source(
     if registered.requires_key {
         return KeySource::Missing;
     }
-    KeySource::NotRequired
+    if config.is_some() {
+        KeySource::NotRequired
+    } else {
+        registered.key_source
+    }
 }
 
 fn masked(

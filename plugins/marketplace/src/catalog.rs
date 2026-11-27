@@ -1,7 +1,6 @@
 use std::sync::LazyLock;
 
 use nacho_contracts::llm::ToolDef;
-use nacho_contracts::runtime::{RuntimeReadiness, RuntimeTarget};
 use nacho_contracts::ui::ThemePatch;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -12,10 +11,6 @@ pub(crate) const NORDIC_FROST: &str = "nacho.theme.nord-frost";
 pub(crate) const EMERALD_LAB: &str = "nacho.theme.emerald-matrix";
 pub(crate) const WEB_FETCH: &str = "nacho.tool.web-fetch";
 pub(crate) const JSON_QUERY: &str = "nacho.tool.json-query";
-pub(crate) const DOCKER: &str = "nacho.runtime.docker";
-pub(crate) const REVIEW_PROMPTS: &str = "nacho.workflow.prompts";
-
-pub(crate) const DOCKER_SERVICE: &str = "service.runtime.docker";
 
 const LABS: &str = "Nacho Labs";
 const COMMUNITY: &str = "Community";
@@ -25,8 +20,6 @@ const COMMUNITY: &str = "Community";
 pub enum CatalogKind {
     ThemePatch,
     Tool,
-    Runtime,
-    Banner,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,8 +93,6 @@ static ITEMS: LazyLock<Vec<CatalogItem>> = LazyLock::new(build_items);
 fn build_items() -> Vec<CatalogItem> {
     let mut items = theme_items();
     items.extend(tool_items());
-    items.extend(runtime_items());
-    items.extend(workflow_items());
     items
 }
 
@@ -187,36 +178,6 @@ fn tool_items() -> Vec<CatalogItem> {
     ]
 }
 
-fn runtime_items() -> Vec<CatalogItem> {
-    vec![item!(
-        DOCKER,
-        "Docker Sandbox",
-        "Run agent turns inside an isolated container.",
-        "Registers a Docker runtime target in the composer runtime dropdown so you can point any thread at an isolated sandbox with one click.",
-        "Runtimes",
-        "container",
-        LABS,
-        "1.0.0",
-        true,
-        CatalogKind::Runtime
-    )]
-}
-
-fn workflow_items() -> Vec<CatalogItem> {
-    vec![item!(
-        REVIEW_PROMPTS,
-        "Code Review Prompts",
-        "One-click review and refactor prompts.",
-        "Adds quick review and refactor prompt actions to the marketplace workbench so you can kick off a focused code pass instantly.",
-        "Workflows",
-        "wand-sparkles",
-        COMMUNITY,
-        "1.0.0",
-        false,
-        CatalogKind::Banner
-    )]
-}
-
 pub(crate) fn all() -> &'static [CatalogItem] {
     ITEMS.as_slice()
 }
@@ -226,12 +187,7 @@ pub(crate) fn find(id: &str) -> Option<&'static CatalogItem> {
 }
 
 pub(crate) fn categories() -> Vec<String> {
-    vec![
-        "Themes".to_owned(),
-        "Tools".to_owned(),
-        "Runtimes".to_owned(),
-        "Workflows".to_owned(),
-    ]
+    vec!["Themes".to_owned(), "Tools".to_owned()]
 }
 
 pub(crate) fn filter(query: &str, category: Option<&str>) -> Vec<CatalogItem> {
@@ -384,26 +340,5 @@ fn json_format_def() -> ToolDef {
             },
             "required": ["input"]
         }),
-    }
-}
-
-pub(crate) fn runtime_target(id: &str) -> Option<RuntimeTarget> {
-    match id {
-        DOCKER => Some(docker_target()),
-        _ => None,
-    }
-}
-
-fn docker_target() -> RuntimeTarget {
-    RuntimeTarget {
-        id: "docker".to_owned(),
-        plugin_id: "nacho.marketplace".to_owned(),
-        service: DOCKER_SERVICE.to_owned(),
-        label: "Docker".to_owned(),
-        icon: "container".to_owned(),
-        description: "Run agent turns inside an isolated Docker sandbox".to_owned(),
-        priority: 40,
-        readiness: RuntimeReadiness::Ready,
-        status_detail: None,
     }
 }

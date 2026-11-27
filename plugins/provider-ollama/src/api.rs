@@ -9,7 +9,13 @@ use crate::preset;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let mut preset = preset::preset();
-    preset.models = live_models(host, preset.models).await;
+    let (models, running) = live_models(host, preset.models).await;
+    preset.models = models;
+    preset.key_source = if running {
+        nacho_contracts::providers::KeySource::NotRequired
+    } else {
+        nacho_contracts::providers::KeySource::Missing
+    };
     register(host, preset).await
 }
 
@@ -36,7 +42,7 @@ pub(crate) async fn dispatch<H: Host>(
     }
 }
 
-async fn live_models<H: Host>(host: &H, base: Vec<String>) -> Vec<String> {
+async fn live_models<H: Host>(host: &H, base: Vec<String>) -> (Vec<String>, bool) {
     let detected: DetectEnvRes = match host
         .call(services::ENV, "detect_providers", Value::Null)
         .await
@@ -44,6 +50,7 @@ async fn live_models<H: Host>(host: &H, base: Vec<String>) -> Vec<String> {
         Ok(value) => serde_json::from_value(value).unwrap_or_default(),
         Err(_) => DetectEnvRes::default(),
     };
+    let running = !detected.ollama_models.is_empty();
     let mut models = base;
     for model in detected.ollama_models {
         let model = model.trim().to_owned();
@@ -51,7 +58,7 @@ async fn live_models<H: Host>(host: &H, base: Vec<String>) -> Vec<String> {
             models.push(model);
         }
     }
-    models
+    (models, running)
 }
 
 async fn register<H: Host>(
