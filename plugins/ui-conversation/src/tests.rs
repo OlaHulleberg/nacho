@@ -523,7 +523,7 @@ fn chat_composer_exposes_runtime_project_and_model_dropdowns() {
     assert!(tree.contains("claude-sonnet-4-5"));
     assert!(tree.contains("menu_animation"));
     assert!(tree.contains("slide_down"));
-    assert!(tree.contains("Inspect project & git status"));
+    assert!(tree.contains("Inspect changes"));
     assert!(tree.contains("feature/app-store"));
     assert!(tree.contains("fade_in"));
 }

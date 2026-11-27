@@ -1066,29 +1066,29 @@ fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         .child(Textarea::new(&state).appearance(false).bordered(false));
 
     if !left_nodes.is_empty() || !right_nodes.is_empty() {
-        box_el = box_el.child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .items_center()
-                        .gap_1()
-                        .children(left_nodes),
-                )
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_1p5()
-                        .children(right_nodes),
-                ),
-        );
+        box_el = box_el.child(render_composer_footer(left_nodes, right_nodes));
     }
     box_el.into_any_element()
+}
+
+fn render_composer_footer(
+    left_nodes: Vec<AnyElement>,
+    right_nodes: Vec<AnyElement>,
+) -> AnyElement {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(h_flex().min_w_0().items_center().gap_1().children(left_nodes))
+        .child(
+            h_flex()
+                .min_w_0()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1p5()
+                .children(right_nodes),
+        )
+        .into_any_element()
 }
