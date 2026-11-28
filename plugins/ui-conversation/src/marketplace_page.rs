@@ -60,7 +60,7 @@ struct CatalogReq<'a> {
 pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let catalog = load_catalog(host, studio).await;
     let live = load_live(host, studio).await;
-    let mut children = vec![header(&live), search(studio), pills(studio)];
+    let mut children = vec![toolbar(studio)];
     if featured_visible(studio)
         && let Some(item) = featured(&catalog)
     {
@@ -72,18 +72,19 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     if show_catalog(studio) {
         children.push(catalog_section(&catalog));
     }
-    UiNode::Scroll {
+    let scroll = UiNode::Scroll {
         id: "market-scroll".to_owned(),
         style: NodeStyle {
             axis: Axis::Vertical,
             flex_grow: Some(1),
-            padding_x: Some(28),
-            padding_y: Some(28),
+            padding_x: Some(32),
+            padding_y: Some(24),
             animation: Some(nodes::fade_in()),
             ..NodeStyle::default()
         },
         children: vec![nodes::centered(880, 20, children)],
-    }
+    };
+    nodes::stage(vec![top_bar(&live), scroll])
 }
 
 async fn load_catalog<H: Host>(host: &H, studio: &StudioState) -> CatalogRes {
@@ -142,31 +143,17 @@ fn installed(ids: &[String], id: &str) -> bool {
     ids.iter().any(|known| known == id)
 }
 
-fn header(live: &LiveRegistryRes) -> UiNode {
+fn top_bar(live: &LiveRegistryRes) -> UiNode {
     let status = if live.online {
         nodes::badge("Cloudflare Registry · Live", UiTone::Success)
     } else {
         nodes::badge("Registry Offline", UiTone::Warning)
     };
-    let title = nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(4),
-            ..NodeStyle::default()
-        },
+    let left = nodes::row(
+        8,
         vec![
-            nodes::row(
-                10,
-                vec![
-                    nodes::bold("Marketplace", TextSize::Xl, UiTone::Default),
-                    status,
-                ],
-            ),
-            nodes::text(
-                "Hot-load signed WASM Component plugins from Cloudflare Workers or install live themes & tools",
-                TextSize::Xs,
-                UiTone::Muted,
-            ),
+            nodes::bold("Marketplace", TextSize::Sm, UiTone::Default),
+            status,
         ],
     );
     let refresh = Action::new("market-refresh", SERVICE, "refresh_marketplace")
@@ -174,21 +161,48 @@ fn header(live: &LiveRegistryRes) -> UiNode {
         .label("Refresh")
         .variant(ButtonVariant::Secondary)
         .build();
-    nodes::justify_row(10, Justify::Between, vec![title, refresh])
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            height: Some(46),
+            padding_x: Some(18),
+            border: Some(BorderSide::Bottom),
+            align: Some(Align::Center),
+            justify: Some(Justify::Between),
+            ..NodeStyle::default()
+        },
+        vec![left, refresh],
+    )
 }
 
-fn search(studio: &StudioState) -> UiNode {
-    UiNode::TextInput {
-        field_id: "market_search".to_owned(),
-        placeholder: "Search WASM plugins, themes, tools...".to_owned(),
-        value: studio.market_query.clone(),
-        icon: Some("search".to_owned()),
-        shortcut_hint: None,
-        masked: false,
-        service: SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        submit_action: Some("set_market_search".to_owned()),
-    }
+fn toolbar(studio: &StudioState) -> UiNode {
+    let search_wrap = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            flex_grow: Some(1),
+            ..NodeStyle::default()
+        },
+        vec![UiNode::TextInput {
+            field_id: "market_search".to_owned(),
+            placeholder: "Search WASM plugins, themes, tools...".to_owned(),
+            value: studio.market_query.clone(),
+            icon: Some("search".to_owned()),
+            shortcut_hint: None,
+            masked: false,
+            service: SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            submit_action: Some("set_market_search".to_owned()),
+        }],
+    );
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(10),
+            ..NodeStyle::default()
+        },
+        vec![search_wrap, pills(studio)],
+    )
 }
 
 fn pills(studio: &StudioState) -> UiNode {
@@ -196,7 +210,7 @@ fn pills(studio: &StudioState) -> UiNode {
         .iter()
         .map(|category| pill(studio, category))
         .collect();
-    nodes::row(8, items)
+    nodes::row(4, items)
 }
 
 fn pill(studio: &StudioState, category: &str) -> UiNode {
@@ -221,7 +235,7 @@ fn wasm_section(live: &LiveRegistryRes) -> UiNode {
         8,
         Justify::Between,
         vec![
-            nodes::bold("Cloudflare WASM Registry", TextSize::Sm, UiTone::Default),
+            nodes::bold("Cloudflare WASM Registry", TextSize::Base, UiTone::Default),
             nodes::text(
                 format!("{} packages", live.packages.len()),
                 TextSize::Xs,
@@ -248,7 +262,7 @@ fn wasm_section(live: &LiveRegistryRes) -> UiNode {
     } else {
         children.push(UiNode::Grid {
             columns: 2,
-            gap: 14,
+            gap: 12,
             children: live
                 .packages
                 .iter()
@@ -311,7 +325,7 @@ fn wasm_card(pkg: &PluginPackage, is_installed: bool) -> UiNode {
                     ),
                 ],
             ),
-            nodes::badge("WASM", UiTone::Accent),
+            nodes::badge("WASM", UiTone::Muted),
         ],
     );
     let provides = if pkg.provides.is_empty() {
@@ -335,7 +349,7 @@ fn wasm_card(pkg: &PluginPackage, is_installed: bool) -> UiNode {
         body.push(nodes::text(provides, TextSize::Xs, UiTone::Muted));
     }
     body.push(foot);
-    nodes::boxed(card_style(14, 18, 16), body)
+    nodes::boxed(card_style(12, 16, 14), body)
 }
 
 fn short_sha(sha: &str) -> &str {
@@ -365,7 +379,7 @@ fn catalog_section(catalog: &CatalogRes) -> UiNode {
         8,
         Justify::Between,
         vec![
-            nodes::bold("Built-in Themes & Tools", TextSize::Sm, UiTone::Default),
+            nodes::bold("Built-in Themes & Tools", TextSize::Base, UiTone::Default),
             nodes::text(
                 format!("{} extensions", catalog.items.len()),
                 TextSize::Xs,
@@ -397,7 +411,7 @@ fn grid(catalog: &CatalogRes) -> UiNode {
     }
     UiNode::Grid {
         columns: 2,
-        gap: 14,
+        gap: 12,
         children: catalog
             .items
             .iter()
@@ -427,7 +441,7 @@ fn card(item: &CatalogItem, is_installed: bool) -> UiNode {
                     ),
                 ],
             ),
-            nodes::badge(item.category.as_str(), UiTone::Accent),
+            nodes::badge(item.category.as_str(), UiTone::Muted),
         ],
     );
     let foot = nodes::justify_row(
@@ -438,7 +452,7 @@ fn card(item: &CatalogItem, is_installed: bool) -> UiNode {
             install_button(&item.id, is_installed, "Install", "Remove"),
         ],
     );
-    nodes::boxed(card_style(14, 18, 16), vec![head, description(item), foot])
+    nodes::boxed(card_style(12, 16, 14), vec![head, description(item), foot])
 }
 
 fn description(item: &CatalogItem) -> UiNode {
@@ -488,10 +502,10 @@ fn hero(item: &CatalogItem, is_installed: bool) -> UiNode {
         align: Some(Align::Center),
         justify: Some(Justify::Between),
         gap: Some(20),
-        radius: Some(16),
-        padding_x: Some(24),
-        padding_y: Some(22),
-        bg: Some(SurfaceBg::AccentSoft),
+        radius: Some(12),
+        padding_x: Some(20),
+        padding_y: Some(18),
+        bg: Some(SurfaceBg::Card),
         border: Some(BorderSide::All),
         animation: Some(nodes::slide_up()),
         ..NodeStyle::default()
@@ -539,15 +553,16 @@ fn icon_tile(name: &str) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
-            width: Some(36),
-            height: Some(36),
-            radius: Some(10),
-            bg: Some(SurfaceBg::AccentSoft),
+            width: Some(34),
+            height: Some(34),
+            radius: Some(8),
+            bg: Some(SurfaceBg::Hover),
+            border: Some(BorderSide::All),
             align: Some(Align::Center),
             justify: Some(Justify::Center),
             ..NodeStyle::default()
         },
-        vec![nodes::icon(name, 18, UiTone::Accent)],
+        vec![nodes::icon(name, 15, UiTone::Default)],
     )
 }
 

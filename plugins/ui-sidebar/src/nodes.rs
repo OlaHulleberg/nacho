@@ -1,6 +1,6 @@
 use nacho_contracts::ui::{
-    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant, Justify, NodeStyle,
-    SurfaceBg, TextSize, UiNode, UiTone,
+    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant, Justify,
+    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 
 use crate::manifest::ID;
@@ -9,9 +9,10 @@ pub(crate) fn panel(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
-            width: Some(236),
+            width: Some(252),
             full_height: true,
             bg: Some(SurfaceBg::Panel),
+            border: Some(BorderSide::Right),
             animation: Some(AnimationSpec {
                 kind: AnimationKind::SlideRight,
                 duration_ms: 160,
@@ -28,12 +29,11 @@ pub(crate) fn compact_panel(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
-            width: Some(44),
+            width: Some(48),
             full_height: true,
-            padding_y: Some(8),
-            gap: Some(6),
-            align: Some(Align::Center),
+            align: Some(Align::Stretch),
             bg: Some(SurfaceBg::Panel),
+            border: Some(BorderSide::Right),
             ..NodeStyle::default()
         },
         children,

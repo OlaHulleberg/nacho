@@ -49,50 +49,50 @@ impl NachoPalette {
 
     pub fn dark() -> Self {
         Self {
-            canvas: rgb(0x0D0D10).into(),
-            panel: rgb(0x121216).into(),
-            card: rgb(0x17171D).into(),
-            hover: rgb(0x1E1E26).into(),
-            code_bg: rgb(0x09090C).into(),
-            user_bubble: rgb(0x1B1B23).into(),
-            border: rgb(0x22222B).into(),
-            text: rgb(0xECECF1).into(),
-            muted: rgb(0x848496).into(),
-            accent: rgb(0xF58220).into(),
-            accent_soft: rgba(0xF5822024).into(),
-            accent_hover: rgb(0xFF9838).into(),
-            accent_ink: rgb(0x140E08).into(),
+            canvas: rgb(0x000000).into(),
+            panel: rgb(0x0A0A0B).into(),
+            card: rgb(0x111113).into(),
+            hover: rgb(0x191A1D).into(),
+            code_bg: rgb(0x0B0B0D).into(),
+            user_bubble: rgb(0x1B1B1F).into(),
+            border: rgb(0x1F1F23).into(),
+            text: rgb(0xF3F4F6).into(),
+            muted: rgb(0x9A9AA2).into(),
+            accent: rgb(0x5271FF).into(),
+            accent_soft: rgba(0x5271FF22).into(),
+            accent_hover: rgb(0x6682FF).into(),
+            accent_ink: rgb(0xFFFFFF).into(),
             active_fg: rgb(0x34D399).into(),
-            active_bg: rgba(0x10B9811F).into(),
+            active_bg: rgba(0x10B9811E).into(),
             pending_fg: rgb(0xFBBF24).into(),
-            pending_bg: rgba(0xF59E0B1F).into(),
-            failed_fg: rgb(0xFB7185).into(),
-            failed_bg: rgba(0xF43F5E1F).into(),
+            pending_bg: rgba(0xF59E0B1E).into(),
+            failed_fg: rgb(0xF87171).into(),
+            failed_bg: rgba(0xEF44441E).into(),
             radius: 10.0,
         }
     }
 
     pub fn light() -> Self {
         Self {
-            canvas: rgb(0xFAF9F7).into(),
-            panel: rgb(0xF3F1ED).into(),
+            canvas: rgb(0xFCFCFC).into(),
+            panel: rgb(0xF7F7F8).into(),
             card: rgb(0xFFFFFF).into(),
-            hover: rgb(0xEAE6DF).into(),
-            code_bg: rgb(0xEFECE6).into(),
-            user_bubble: rgb(0xEFECE7).into(),
-            border: rgb(0xE4DFD6).into(),
-            text: rgb(0x18181C).into(),
-            muted: rgb(0x6E6E7C).into(),
-            accent: rgb(0xE6700E).into(),
-            accent_soft: rgba(0xF582201F).into(),
-            accent_hover: rgb(0xF58220).into(),
+            hover: rgb(0xEFEFF1).into(),
+            code_bg: rgb(0xF4F4F5).into(),
+            user_bubble: rgb(0xECECEF).into(),
+            border: rgb(0xE4E4E7).into(),
+            text: rgb(0x18181B).into(),
+            muted: rgb(0x71717A).into(),
+            accent: rgb(0x3B5BDB).into(),
+            accent_soft: rgba(0x3B5BDB1A).into(),
+            accent_hover: rgb(0x4C6EF5).into(),
             accent_ink: rgb(0xFFFFFF).into(),
             active_fg: rgb(0x059669).into(),
-            active_bg: rgba(0x10B9811A).into(),
+            active_bg: rgba(0x10B98118).into(),
             pending_fg: rgb(0xD97706).into(),
-            pending_bg: rgba(0xF59E0B1C).into(),
-            failed_fg: rgb(0xE11D48).into(),
-            failed_bg: rgba(0xF43F5E1A).into(),
+            pending_bg: rgba(0xF59E0B18).into(),
+            failed_fg: rgb(0xDC2626).into(),
+            failed_bg: rgba(0xEF444418).into(),
             radius: 10.0,
         }
     }
@@ -171,14 +171,19 @@ pub fn apply_gpui_theme_with_patch(base_mode: NachoThemeMode, patch: &ThemePatch
         theme.colors.button_primary_hover = palette.accent_hover;
         theme.colors.button_primary_active = palette.accent_hover;
         theme.colors.button_primary_foreground = palette.accent_ink;
+        let btn_sec_hover = if mode == NachoThemeMode::Dark {
+            rgb(0x25262B).into()
+        } else {
+            rgb(0xE4E4E7).into()
+        };
         theme.colors.secondary = palette.hover;
         theme.colors.secondary_foreground = palette.text;
-        theme.colors.secondary_hover = palette.border;
-        theme.colors.secondary_active = palette.border;
+        theme.colors.secondary_hover = btn_sec_hover;
+        theme.colors.secondary_active = btn_sec_hover;
         theme.colors.button_secondary = palette.hover;
         theme.colors.button_secondary_foreground = palette.text;
-        theme.colors.button_secondary_hover = palette.border;
-        theme.colors.button_secondary_active = palette.border;
+        theme.colors.button_secondary_hover = btn_sec_hover;
+        theme.colors.button_secondary_active = btn_sec_hover;
         theme.colors.accent = palette.hover;
         theme.colors.accent_foreground = palette.text;
         theme.colors.popover = palette.panel;

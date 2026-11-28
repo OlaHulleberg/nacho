@@ -266,7 +266,7 @@ async fn ui_snapshot_tracks_surfaces_and_theme_lifecycle() -> Result<(), Box<dyn
         .ok_or("missing surfaces")?;
     assert!(surfaces.iter().any(|s| s["id"] == "marketplace.panel"));
     assert!(!surfaces.iter().any(|s| s["id"] == "test.ui.surface"));
-    assert_eq!(after["result"]["theme"]["accent"], "#F58220");
+    assert_eq!(after["result"]["theme"]["accent"], "#5271FF");
 
     server.abort();
     Ok(())

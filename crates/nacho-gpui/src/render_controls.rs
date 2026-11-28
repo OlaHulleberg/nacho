@@ -2,17 +2,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, AnyElement, App, Bounds, FontWeight, InteractiveElement as _, IntoElement,
+    Anchor, AnyElement, App, Bounds, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     MouseDownEvent, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
     Styled as _, anchored, deferred, div, point, prelude::FluentBuilder as _, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, Textarea};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::switch::Switch;
-use gpui_component::{
-    Disableable as _, FocusableExt as _, Icon, Sizable as _, Size, h_flex, v_flex,
-};
+use gpui_component::{FocusableExt as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use nacho_contracts::ui::{ButtonVariant, DropdownItem, UiActionReq, UiNode, UiTone};
 use serde_json::{Value, json};
 
@@ -39,6 +36,58 @@ pub fn render_control_node(
     }
 }
 
+struct ButtonStyle {
+    bg: Hsla,
+    hover_bg: Hsla,
+    border: Option<Hsla>,
+    fg: Hsla,
+    icon_fg: Hsla,
+    hover_fg: Hsla,
+}
+
+fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
+    match variant {
+        ButtonVariant::Primary | ButtonVariant::CircleSend => ButtonStyle {
+            bg: palette.accent,
+            hover_bg: palette.accent_hover,
+            border: None,
+            fg: palette.accent_ink,
+            icon_fg: palette.accent_ink,
+            hover_fg: palette.accent_ink,
+        },
+        ButtonVariant::Secondary => ButtonStyle {
+            bg: palette.card,
+            hover_bg: palette.hover,
+            border: Some(palette.border),
+            fg: palette.text,
+            icon_fg: palette.muted,
+            hover_fg: palette.text,
+        },
+        ButtonVariant::Ghost | ButtonVariant::Icon => ButtonStyle {
+            bg: gpui::transparent_black(),
+            hover_bg: palette.hover,
+            border: None,
+            fg: palette.muted,
+            icon_fg: palette.muted,
+            hover_fg: palette.text,
+        },
+        ButtonVariant::Danger => ButtonStyle {
+            bg: palette.failed_bg,
+            hover_bg: Hsla {
+                a: 0.24,
+                ..palette.failed_fg
+            },
+            border: Some(Hsla {
+                a: 0.32,
+                ..palette.failed_fg
+            }),
+            fg: palette.failed_fg,
+            icon_fg: palette.failed_fg,
+            hover_fg: palette.failed_fg,
+        },
+    }
+}
+
 fn render_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
     let UiNode::Button {
         label,
@@ -56,21 +105,34 @@ fn render_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> Any
         action_id: action_id.clone(),
         payload: payload.clone(),
     };
-    let btn = Button::new(SharedString::from(format!("ui-btn-{path}-{action_id}")))
-        .compact()
-        .with_size(Size::Small)
-        .label(label.clone());
-    let styled = match tone {
-        UiTone::Accent => btn.primary(),
-        UiTone::Danger => btn.danger(),
-        UiTone::Muted => btn.ghost(),
-        UiTone::Default | UiTone::Success | UiTone::Warning => btn.secondary(),
+    let variant = match tone {
+        UiTone::Accent => ButtonVariant::Primary,
+        UiTone::Danger => ButtonVariant::Danger,
+        UiTone::Muted => ButtonVariant::Ghost,
+        UiTone::Default | UiTone::Success | UiTone::Warning => ButtonVariant::Secondary,
     };
-    styled
-        .on_click(rctx.cx.listener(move |this, _, _, cx| {
-            this.dispatch_ui_action(req.clone(), cx);
-        }))
-        .into_any_element()
+    let style = button_style(variant, rctx.palette);
+    let mut el = h_flex()
+        .id(SharedString::from(format!("ui-btn-{path}-{action_id}")))
+        .h(px(28.))
+        .px_2p5()
+        .rounded(px(8.))
+        .items_center()
+        .justify_center()
+        .bg(style.bg)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(style.fg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(style.hover_bg).text_color(style.hover_fg))
+        .child(label.clone());
+    if let Some(border) = style.border {
+        el = el.border_1().border_color(border);
+    }
+    el.on_click(rctx.cx.listener(move |this, _, _, cx| {
+        this.dispatch_ui_action(req.clone(), cx);
+    }))
+    .into_any_element()
 }
 
 fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
@@ -99,28 +161,26 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
     if *variant == ButtonVariant::CircleSend {
         return render_circle_send(rctx, node, path, base_req);
     }
-    let mut btn = Button::new(SharedString::from(format!("act-{id}-{path}")))
-        .with_size(Size::Small)
-        .disabled(*disabled);
-    if matches!(variant, ButtonVariant::Ghost | ButtonVariant::Icon) || label.is_none() {
-        btn = btn.compact();
-    }
-    if !*disabled {
-        btn = btn.cursor_pointer();
+    let style = button_style(*variant, rctx.palette);
+    let icon_only = label.is_none();
+    let mut el = styled_action_shell(
+        SharedString::from(format!("act-{id}-{path}")),
+        *variant,
+        icon_only,
+        &style,
+    );
+    if let Some(icon_name) = icon {
+        el = el.child(action_button_icon(icon_name, style.icon_fg));
     }
     if let Some(text) = label {
-        btn = btn.label(text.clone());
+        el = el.child(div().truncate().child(text.clone()));
     }
-    if let Some(icon_name) = icon {
-        btn = btn.icon(
-            Icon::empty()
-                .path(format!("icons/{icon_name}.svg"))
-                .size(px(14.)),
-        );
+    if *disabled {
+        return el.opacity(0.45).into_any_element();
     }
-    let styled = apply_button_variant(btn, *variant);
     let field_ids = field_ids.clone();
-    styled
+    el.cursor_pointer()
+        .hover(move |s| s.bg(style.hover_bg).text_color(style.hover_fg))
         .on_click(rctx.cx.listener(move |this, _, _, cx| {
             let mut req = base_req.clone();
             if !field_ids.is_empty() {
@@ -129,6 +189,44 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
             this.dispatch_ui_action(req, cx);
         }))
         .into_any_element()
+}
+
+fn action_button_icon(name: &str, color: Hsla) -> AnyElement {
+    Icon::empty()
+        .path(format!("icons/{name}.svg"))
+        .size(px(14.))
+        .text_color(color)
+        .flex_shrink_0()
+        .into_any_element()
+}
+
+fn styled_action_shell(
+    id: SharedString,
+    variant: ButtonVariant,
+    icon_only: bool,
+    style: &ButtonStyle,
+) -> gpui::Stateful<gpui::Div> {
+    let mut el = h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .bg(style.bg)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(style.fg);
+    el = if icon_only {
+        el.size(px(28.)).rounded(px(7.))
+    } else if matches!(variant, ButtonVariant::Ghost | ButtonVariant::Icon) {
+        el.h(px(28.)).px_2().rounded(px(7.))
+    } else {
+        el.h(px(30.)).px_2p5().rounded(px(8.))
+    };
+    if let Some(border) = style.border {
+        el = el.border_1().border_color(border);
+    }
+    el
 }
 
 fn render_circle_send(
@@ -161,7 +259,7 @@ fn render_circle_send(
     };
     let mut el = div()
         .id(SharedString::from(format!("send-{id}-{path}")))
-        .size(px(28.))
+        .size(px(30.))
         .rounded(px(99.))
         .flex()
         .items_center()
@@ -189,15 +287,6 @@ fn render_circle_send(
             }));
     }
     el.into_any_element()
-}
-
-fn apply_button_variant(btn: Button, variant: ButtonVariant) -> Button {
-    match variant {
-        ButtonVariant::Primary | ButtonVariant::CircleSend => btn.primary(),
-        ButtonVariant::Secondary => btn.secondary(),
-        ButtonVariant::Ghost | ButtonVariant::Icon => btn.ghost(),
-        ButtonVariant::Danger => btn.danger(),
-    }
 }
 
 fn inject_fields(
@@ -248,10 +337,10 @@ fn render_list_item(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
         .min_w_0()
         .overflow_hidden()
         .items_center()
-        .gap_2p5()
-        .px_2p5()
-        .py_2()
-        .rounded(px(9.))
+        .gap_2()
+        .px_2()
+        .py_1p5()
+        .rounded(px(7.))
         .cursor_pointer()
         .bg(if *active {
             palette.hover
@@ -335,7 +424,7 @@ fn render_list_item_badge(label: &str, palette: NachoPalette) -> AnyElement {
     div()
         .px_1p5()
         .py_0p5()
-        .rounded(px(99.))
+        .rounded(px(5.))
         .bg(bg)
         .border_1()
         .border_color(palette.border)
@@ -446,9 +535,9 @@ fn render_collapsible_header(
         .items_center()
         .justify_between()
         .gap_2()
-        .px_2p5()
-        .py_1p5()
-        .rounded_md()
+        .px_2()
+        .py_1()
+        .rounded(px(6.))
         .cursor_pointer()
         .hover(move |s| s.bg(palette.hover))
         .child(left)
@@ -982,9 +1071,9 @@ fn render_text_input(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElement 
         .overflow_hidden()
         .items_center()
         .gap_2()
-        .px_3()
+        .px_2p5()
         .py_1p5()
-        .rounded(px(9.))
+        .rounded(px(8.))
         .bg(palette.code_bg)
         .border_1()
         .border_color(palette.border);
@@ -1054,16 +1143,20 @@ fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
 
     let mut box_el = v_flex()
         .w_full()
-        .rounded(px(18.))
+        .rounded(px(16.))
         .bg(palette.card)
         .border_1()
         .border_color(palette.border)
-        .shadow_md()
         .px_4()
         .pt_3p5()
         .pb_2p5()
-        .gap_2p5()
-        .child(Textarea::new(&state).appearance(false).bordered(false));
+        .gap_3()
+        .child(
+            div()
+                .w_full()
+                .min_h(px(56.))
+                .child(Textarea::new(&state).appearance(false).bordered(false)),
+        );
 
     if !left_nodes.is_empty() || !right_nodes.is_empty() {
         box_el = box_el.child(render_composer_footer(left_nodes, right_nodes));

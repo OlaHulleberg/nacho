@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::session::SessionEvent;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Align, Axis, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -82,9 +82,8 @@ fn user_message(event: &SessionEvent) -> UiNode {
             max_width: Some(560),
             padding_x: Some(14),
             padding_y: Some(10),
-            radius: Some(14),
+            radius: Some(16),
             bg: Some(SurfaceBg::UserBubble),
-            border: Some(BorderSide::All),
             ..NodeStyle::default()
         },
         vec![nodes::text(
@@ -111,11 +110,11 @@ fn assistant_message(event: &SessionEvent) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
-            gap: Some(12),
+            gap: Some(10),
             align: Some(Align::Start),
             ..NodeStyle::default()
         },
-        vec![nodes::avatar(22), markdown],
+        vec![nodes::avatar(18), markdown],
     )
 }
 
@@ -132,7 +131,7 @@ fn tool_call(event: &SessionEvent, results: &BTreeMap<String, ToolResult>) -> Ui
     let result = results.get(call_id);
     let succeeded = result.is_none_or(is_ok);
     let tone = if succeeded {
-        UiTone::Success
+        UiTone::Muted
     } else {
         UiTone::Danger
     };

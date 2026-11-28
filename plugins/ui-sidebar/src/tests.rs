@@ -290,7 +290,7 @@ fn render_draws_dsh_rail_navigation_and_search() {
     host.seed_session("sess-1", "Refactor kernel", None);
     host.seed_session("sess-2", "Forked thread", Some("sess-1"));
     let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
-    assert_eq!(value["root"]["style"]["width"], json!(236));
+    assert_eq!(value["root"]["style"]["width"], json!(252));
     let tree = value.to_string();
     assert!(tree.contains("Refactor kernel"));
     assert!(tree.contains("git-branch"));
@@ -413,7 +413,7 @@ fn collapsed_sidebar_renders_compact_icon_rail() {
             json!({ "sidebar_open": false, "active_view": "marketplace" }),
         );
     let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
-    assert_eq!(value["root"]["style"]["width"], json!(44));
+    assert_eq!(value["root"]["style"]["width"], json!(48));
     let tree = value.to_string();
     assert!(tree.contains("toggle_sidebar"));
     assert!(tree.contains("panel-left"));

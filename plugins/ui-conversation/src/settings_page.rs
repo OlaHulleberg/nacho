@@ -20,7 +20,7 @@ use crate::state::StudioState;
 
 const CLOUD_SERVICE: &str = "service.runtime.cloudflare";
 const CLOUD_PLUGIN: &str = "nacho.runtime.cloudflare";
-const TABS: [(&str, &str, &str); 3] = [
+const SECTIONS: [(&str, &str, &str); 3] = [
     ("models", "Models", "sparkles"),
     ("runtimes", "Runtimes", "cpu"),
     ("workspaces", "Workspaces", "folder"),
@@ -28,39 +28,40 @@ const TABS: [(&str, &str, &str); 3] = [
 
 pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let tab = active_tab(studio);
-    let mut children = Vec::new();
+    let providers = providers::load_synced(host, &studio.selected_provider_id).await;
+    let runtimes = runtime::list(host).await;
+    let projects = projects::load(host).await;
+    let nav = settings_nav(tab, &providers, &runtimes, &projects);
+    let mut pane_children = Vec::new();
     if let Some(message) = &studio.status_banner {
-        children.push(chat::banner(message));
+        pane_children.push(chat::banner(message));
     }
-    children.push(header());
-    children.push(tab_strip(tab));
-    match tab {
-        "runtimes" => {
-            let runtimes = runtime::list(host).await;
-            children.push(runtimes_section(&runtimes));
-        }
-        "workspaces" => {
-            let projects = projects::load(host).await;
-            children.push(projects_section(&projects));
-        }
-        _ => {
-            let providers = providers::load_synced(host, &studio.selected_provider_id).await;
-            children.push(providers_section(&providers));
-        }
-    }
-    let inner = nodes::centered(680, 18, children);
-    UiNode::Scroll {
+    pane_children.push(match tab {
+        "runtimes" => runtimes_section(&runtimes),
+        "workspaces" => projects_section(&projects),
+        _ => providers_section(&providers),
+    });
+    let pane = UiNode::Scroll {
         id: "settings-scroll".to_owned(),
         style: NodeStyle {
             axis: Axis::Vertical,
             flex_grow: Some(1),
-            padding_x: Some(28),
+            padding_x: Some(32),
             padding_y: Some(28),
             animation: Some(nodes::fade_in()),
             ..NodeStyle::default()
         },
-        children: vec![inner],
-    }
+        children: vec![nodes::centered(660, 18, pane_children)],
+    };
+    let split = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            flex_grow: Some(1),
+            ..NodeStyle::default()
+        },
+        vec![nav, pane],
+    );
+    nodes::stage(vec![top_bar(tab), split])
 }
 
 fn active_tab(studio: &StudioState) -> &str {
@@ -71,52 +72,94 @@ fn active_tab(studio: &StudioState) -> &str {
     }
 }
 
-fn header() -> UiNode {
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(4),
-            ..NodeStyle::default()
-        },
-        vec![
-            nodes::bold("Settings", TextSize::Xl, UiTone::Default),
-            nodes::text(
-                "Configure models, execution runtimes, and local project folders.",
-                TextSize::Xs,
-                UiTone::Muted,
-            ),
-        ],
-    )
+fn tab_label(tab: &str) -> &'static str {
+    match tab {
+        "runtimes" => "Runtimes",
+        "workspaces" => "Workspaces",
+        _ => "Models",
+    }
 }
 
-fn tab_strip(current: &str) -> UiNode {
-    let buttons = TABS
-        .iter()
-        .map(|(id, label, icon)| {
-            Action::new(&format!("settings-tab-{id}"), SERVICE, "set_settings_tab")
-                .icon(icon)
-                .label(label)
-                .variant(if current == *id {
-                    ButtonVariant::Secondary
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .payload(json!({ "tab": id }))
-                .build()
-        })
-        .collect();
+fn top_bar(tab: &str) -> UiNode {
+    let breadcrumb = nodes::row(
+        6,
+        vec![
+            nodes::text("Settings", TextSize::Sm, UiTone::Muted),
+            nodes::text("/", TextSize::Sm, UiTone::Muted),
+            nodes::bold(tab_label(tab), TextSize::Sm, UiTone::Default),
+        ],
+    );
+    let back = Action::new("settings-back", "service.ui.shell", "set_view")
+        .icon("x")
+        .variant(ButtonVariant::Icon)
+        .payload(json!({ "view": "chat" }))
+        .build();
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
-            gap: Some(4),
-            padding_x: Some(4),
-            padding_y: Some(4),
-            radius: Some(10),
-            bg: Some(SurfaceBg::Panel),
-            border: Some(BorderSide::All),
+            height: Some(46),
+            padding_x: Some(18),
+            border: Some(BorderSide::Bottom),
+            align: Some(Align::Center),
+            justify: Some(Justify::Between),
             ..NodeStyle::default()
         },
-        buttons,
+        vec![breadcrumb, back],
+    )
+}
+
+fn settings_nav(
+    current: &str,
+    providers: &ProvidersView,
+    runtimes: &ListRuntimesRes,
+    projects: &ProjectsView,
+) -> UiNode {
+    let mut items = vec![nodes::boxed(
+        NodeStyle {
+            padding_x: Some(8),
+            padding_y: Some(6),
+            ..NodeStyle::default()
+        },
+        vec![nodes::text("Configuration", TextSize::Xs, UiTone::Muted)],
+    )];
+    for (id, label, icon) in SECTIONS {
+        let badge = match id {
+            "models" => Some(if providers.state.ready { "Ready" } else { "Setup" }.to_owned()),
+            "runtimes" => Some(if runtimes.default_runtime_id == "local" {
+                "Local".to_owned()
+            } else {
+                "Cloud".to_owned()
+            }),
+            "workspaces" => Some(projects.projects.len().to_string()),
+            _ => None,
+        };
+        items.push(UiNode::ListItem {
+            id: format!("settings-tab-{id}"),
+            icon: Some(icon.to_owned()),
+            title: label.to_owned(),
+            subtitle: None,
+            trailing: None,
+            badge,
+            active: current == id,
+            service: SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "set_settings_tab".to_owned(),
+            payload: json!({ "tab": id }),
+        });
+    }
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            width: Some(212),
+            full_height: true,
+            padding_x: Some(10),
+            padding_y: Some(12),
+            gap: Some(2),
+            bg: Some(SurfaceBg::Panel),
+            border: Some(BorderSide::Right),
+            ..NodeStyle::default()
+        },
+        items,
     )
 }
 
@@ -124,68 +167,82 @@ fn section_title(title: &str, subtitle: &str) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(2),
+            gap: Some(4),
             ..NodeStyle::default()
         },
         vec![
-            nodes::bold(title, TextSize::Sm, UiTone::Default),
+            nodes::bold(title, TextSize::Lg, UiTone::Default),
             nodes::text(subtitle, TextSize::Xs, UiTone::Muted),
         ],
     )
 }
 
 fn providers_section(view: &ProvidersView) -> UiNode {
-    let mut children = vec![active_model_strip(view), providers_grid(view)];
+    let mut children = vec![
+        section_title(
+            "Models & Providers",
+            "Connect an API key or local Ollama endpoint and pick your default coding model.",
+        ),
+        active_model_group(view),
+        providers_grid(view),
+    ];
     if let Some(provider) = &view.selected {
-        children.push(config_card(view, provider));
+        children.push(config_group(view, provider));
     }
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(14),
+            gap: Some(16),
             ..NodeStyle::default()
         },
         children,
     )
 }
 
-fn active_model_strip(view: &ProvidersView) -> UiNode {
+fn active_model_group(view: &ProvidersView) -> UiNode {
     let active_label = view
         .state
         .providers
         .iter()
         .find(|p| p.id == view.state.active_provider_id)
         .map_or(view.state.active_provider_id.as_str(), |p| p.label.as_str());
-    let (tone, text) = if view.state.ready && !view.state.active_model.is_empty() {
+    let (tone, text, status) = if view.state.ready && !view.state.active_model.is_empty() {
         (
             UiTone::Success,
             format!("Active model · {active_label} / {}", view.state.active_model),
+            nodes::badge("Connected", UiTone::Success),
         )
     } else {
         (
             UiTone::Warning,
-            "No active model yet — add an API key below or select Ollama.".to_owned(),
+            "Active model · None configured yet".to_owned(),
+            nodes::badge("Setup required", UiTone::Warning),
         )
     };
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            gap: Some(8),
-            padding_x: Some(14),
-            padding_y: Some(10),
-            radius: Some(10),
-            bg: Some(SurfaceBg::Panel),
-            border: Some(BorderSide::All),
-            ..NodeStyle::default()
-        },
+    let left = nodes::row(
+        8,
         vec![
             UiNode::StatusDot {
                 tone,
-                size: Some(7),
+                size: Some(6),
             },
-            nodes::text(text, TextSize::Xs, UiTone::Default),
+            nodes::text(text, TextSize::Sm, UiTone::Default),
         ],
+    );
+    nodes::boxed(
+        settings_group_style(),
+        vec![nodes::boxed(
+            NodeStyle {
+                axis: Axis::Horizontal,
+                align: Some(Align::Center),
+                justify: Some(Justify::Between),
+                padding_x: Some(16),
+                padding_y: Some(12),
+                gap: Some(10),
+                ..NodeStyle::default()
+            },
+            vec![left, status],
+        )],
     )
 }
 
@@ -214,8 +271,8 @@ fn providers_grid(view: &ProvidersView) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            padding_x: Some(5),
-            padding_y: Some(5),
+            padding_x: Some(6),
+            padding_y: Some(6),
             radius: Some(12),
             bg: Some(SurfaceBg::Panel),
             border: Some(BorderSide::All),
@@ -253,13 +310,14 @@ fn provider_tile(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
     }
 }
 
-fn config_card(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
-    let mut children = vec![config_header(view, provider)];
+fn config_group(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
+    let mut rows = vec![group_row(vec![config_header(view, provider)]), UiNode::Divider];
+    let mut fields = Vec::new();
     if provider.requires_key {
-        children.push(key_field(provider));
+        fields.push(key_field(provider));
     }
-    children.push(model_field(view, provider));
-    children.push(UiNode::Collapsible {
+    fields.push(model_field(view, provider));
+    fields.push(UiNode::Collapsible {
         id: format!("provider-advanced-{}", provider.id),
         title: "Advanced · Custom Base URL".to_owned(),
         subtitle: None,
@@ -269,16 +327,17 @@ fn config_card(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
         default_open: provider.base_url_override.is_some(),
         children: vec![base_url_field(provider)],
     });
-    children.push(action_row(provider));
-    let mut style = card_style(14, 22, 20);
-    style.gap = Some(16);
+    rows.push(group_row(fields));
+    rows.push(UiNode::Divider);
+    rows.push(group_row(vec![action_row(provider)]));
+    let mut style = settings_group_style();
     style.animation = Some(nodes::slide_up());
-    nodes::boxed(style, children)
+    nodes::boxed(style, rows)
 }
 
 fn config_header(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
-    let active = view.state.active_provider_id == provider.id;
     let ready = providers::ready(provider);
+    let active = view.state.active_provider_id == provider.id && ready;
     let mut left = vec![
         UiNode::StatusDot {
             tone: if ready {
@@ -286,7 +345,7 @@ fn config_header(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
             } else {
                 UiTone::Muted
             },
-            size: Some(7),
+            size: Some(6),
         },
         nodes::bold(provider.label.as_str(), TextSize::Base, UiTone::Default),
     ];
@@ -303,7 +362,7 @@ fn config_header(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
 }
 
 fn field_group(label: &str, hint: Option<String>, control: UiNode) -> UiNode {
-    let mut top = vec![nodes::bold(label, TextSize::Xs, UiTone::Muted)];
+    let mut top = vec![nodes::bold(label, TextSize::Xs, UiTone::Default)];
     if let Some(text) = hint {
         top.push(nodes::text(text, TextSize::Xs, UiTone::Muted));
     }
@@ -433,22 +492,33 @@ fn action_row(provider: &ProviderPreset) -> UiNode {
 }
 
 fn runtimes_section(list: &ListRuntimesRes) -> UiNode {
-    let mut children = vec![section_title(
-        "Execution Runtimes",
-        "Choose where new threads execute by default. You can also switch per-thread in the composer.",
-    )];
     let mut ordered: Vec<&RuntimeTarget> = list.runtimes.iter().collect();
     ordered.sort_by_key(|target| if target.id == "local" { 0 } else { 1 });
-    children.extend(ordered.into_iter().map(|target| {
-        runtime_row(target, list.default_runtime_id.as_str(), &list.onboarding)
-    }));
+    let mut rows = Vec::new();
+    for (idx, target) in ordered.into_iter().enumerate() {
+        if idx > 0 {
+            rows.push(UiNode::Divider);
+        }
+        rows.push(runtime_row(
+            target,
+            list.default_runtime_id.as_str(),
+            &list.onboarding,
+        ));
+    }
+    let group = nodes::boxed(settings_group_style(), rows);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(12),
+            gap: Some(16),
             ..NodeStyle::default()
         },
-        children,
+        vec![
+            section_title(
+                "Execution Runtimes",
+                "Choose where new threads execute by default. You can also switch per-thread below the composer.",
+            ),
+            group,
+        ],
     )
 }
 
@@ -461,7 +531,7 @@ fn runtime_row(
     let mut title_items = vec![
         UiNode::StatusDot {
             tone: runtime_tone(target, onboarding),
-            size: Some(7),
+            size: Some(6),
         },
         nodes::icon(runtime::icon(target), 14, UiTone::Muted),
         nodes::bold(target.label.as_str(), TextSize::Sm, UiTone::Default),
@@ -482,7 +552,17 @@ fn runtime_row(
         ],
     );
     let action = runtime_action(target, default_id);
-    nodes::boxed(row_style(16, 14), vec![info, action])
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(12),
+            padding_x: Some(16),
+            padding_y: Some(14),
+            ..NodeStyle::default()
+        },
+        vec![info, action],
+    )
 }
 
 fn runtime_description(target: &RuntimeTarget, onboarding: &CloudOnboardingState) -> String {
@@ -534,32 +614,38 @@ fn runtime_action(target: &RuntimeTarget, default_id: &str) -> UiNode {
 }
 
 fn projects_section(projects: &ProjectsView) -> UiNode {
-    let mut children = vec![section_title(
-        "Local Workspaces",
-        "Project folders available to local threads for file edits, search, shell commands, and Git diffs.",
-    )];
+    let active_id = projects.active.as_ref().map(|p| p.id.as_str());
+    let mut rows = Vec::new();
     if projects.projects.is_empty() {
-        children.push(nodes::text(
+        rows.push(group_row(vec![nodes::text(
             "No workspaces yet — add a folder path below.",
             TextSize::Xs,
             UiTone::Muted,
-        ));
+        )]));
+    } else {
+        for (idx, project) in projects.projects.iter().enumerate() {
+            if idx > 0 {
+                rows.push(UiNode::Divider);
+            }
+            rows.push(project_row(project, active_id == Some(project.id.as_str())));
+        }
     }
-    let active_id = projects.active.as_ref().map(|p| p.id.as_str());
-    children.extend(
-        projects
-            .projects
-            .iter()
-            .map(|project| project_row(project, active_id == Some(project.id.as_str()))),
-    );
-    children.push(add_project_row());
+    rows.push(UiNode::Divider);
+    rows.push(group_row(vec![add_project_row()]));
+    let group = nodes::boxed(settings_group_style(), rows);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(10),
+            gap: Some(16),
             ..NodeStyle::default()
         },
-        children,
+        vec![
+            section_title(
+                "Local Workspaces",
+                "Project folders available to local threads for file edits, search, shell commands, and Git diffs.",
+            ),
+            group,
+        ],
     )
 }
 
@@ -576,11 +662,8 @@ fn project_row(project: &ProjectInfo, active: bool) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            padding_x: Some(4),
-            padding_y: Some(4),
-            radius: Some(12),
-            bg: Some(SurfaceBg::Card),
-            border: Some(BorderSide::All),
+            padding_x: Some(8),
+            padding_y: Some(6),
             ..NodeStyle::default()
         },
         vec![UiNode::ListItem {
@@ -635,13 +718,9 @@ fn add_project_row() -> UiNode {
     )
 }
 
-fn row_style(padding_x: u16, padding_y: u16) -> NodeStyle {
+fn settings_group_style() -> NodeStyle {
     NodeStyle {
-        axis: Axis::Horizontal,
-        align: Some(Align::Center),
-        gap: Some(12),
-        padding_x: Some(padding_x),
-        padding_y: Some(padding_y),
+        axis: Axis::Vertical,
         radius: Some(12),
         bg: Some(SurfaceBg::Card),
         border: Some(BorderSide::All),
@@ -649,15 +728,15 @@ fn row_style(padding_x: u16, padding_y: u16) -> NodeStyle {
     }
 }
 
-fn card_style(radius: u16, padding_x: u16, padding_y: u16) -> NodeStyle {
-    NodeStyle {
-        axis: Axis::Vertical,
-        radius: Some(radius),
-        padding_x: Some(padding_x),
-        padding_y: Some(padding_y),
-        gap: Some(10),
-        bg: Some(SurfaceBg::Card),
-        border: Some(BorderSide::All),
-        ..NodeStyle::default()
-    }
+fn group_row(children: Vec<UiNode>) -> UiNode {
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(14),
+            padding_x: Some(16),
+            padding_y: Some(14),
+            ..NodeStyle::default()
+        },
+        children,
+    )
 }

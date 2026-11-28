@@ -25,7 +25,7 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
         nodes::panel(vec![
             top_bar(),
             search(&studio),
-            project_header(&projects),
+            project_shelf(&projects),
             threads(&studio, &sessions, &runtimes),
             navigation(&studio),
             footer(&studio, &runtimes),
@@ -46,25 +46,53 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
 }
 
 fn compact_rail(studio: &StudioState) -> UiNode {
-    let logo = UiNode::Avatar {
-        asset: "nacho-logo".to_owned(),
-        size: Some(22),
-        rounded: Some(6),
-    };
-    let expand = Action::new("rail-toggle", "service.ui.shell", "toggle_sidebar")
-        .icon("panel-left")
-        .variant(ButtonVariant::Icon)
-        .build();
-    let new_btn = Action::new("rail-new-thread", SERVICE, "new_thread")
-        .icon("square-pen")
-        .variant(ButtonVariant::Icon)
-        .build();
+    let expand_bar = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            height: Some(46),
+            align: Some(Align::Center),
+            justify: Some(Justify::Center),
+            border: Some(BorderSide::Bottom),
+            ..NodeStyle::default()
+        },
+        vec![
+            Action::new("rail-toggle", "service.ui.shell", "toggle_sidebar")
+                .icon("panel-left")
+                .variant(ButtonVariant::Icon)
+                .build(),
+        ],
+    );
+    let top_actions = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            padding_y: Some(10),
+            gap: Some(6),
+            align: Some(Align::Center),
+            ..NodeStyle::default()
+        },
+        vec![
+            UiNode::Avatar {
+                asset: "nacho-logo".to_owned(),
+                size: Some(20),
+                rounded: Some(5),
+            },
+            Action::new("rail-new-thread", SERVICE, "new_thread")
+                .icon("square-pen")
+                .variant(ButtonVariant::Icon)
+                .build(),
+        ],
+    );
+    let bottom = compact_bottom(studio);
+    nodes::compact_panel(vec![expand_bar, top_actions, UiNode::Spacer, bottom])
+}
+
+fn compact_bottom(studio: &StudioState) -> UiNode {
     let nav_items = [
         ("nav-marketplace", "store", "marketplace"),
         ("nav-plugins", "puzzle", "plugins"),
         ("nav-settings", "sliders-horizontal", "settings"),
     ];
-    let mut children = vec![logo, expand, new_btn, UiNode::Spacer];
+    let mut children = Vec::new();
     for (id, icon, view) in nav_items {
         let variant = if studio.active_view == view {
             ButtonVariant::Secondary
@@ -86,7 +114,17 @@ fn compact_rail(studio: &StudioState) -> UiNode {
             .variant(ButtonVariant::Icon)
             .build(),
     );
-    nodes::compact_panel(children)
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            padding_y: Some(10),
+            gap: Some(4),
+            align: Some(Align::Center),
+            border: Some(BorderSide::Top),
+            ..NodeStyle::default()
+        },
+        children,
+    )
 }
 
 async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
@@ -101,8 +139,8 @@ fn top_bar() -> UiNode {
         vec![
             UiNode::Avatar {
                 asset: "nacho-logo".to_owned(),
-                size: Some(22),
-                rounded: Some(6),
+                size: Some(18),
+                rounded: Some(5),
             },
             nodes::label("Nacho", TextSize::Sm, UiTone::Default, true),
         ],
@@ -115,8 +153,9 @@ fn top_bar() -> UiNode {
         .icon("panel-left")
         .variant(ButtonVariant::Icon)
         .build();
-    let mut style = nodes::bar_style(40);
-    style.padding_x = Some(8);
+    let mut style = nodes::bar_style(46);
+    style.padding_x = Some(12);
+    style.border = Some(BorderSide::Bottom);
     nodes::boxed(style, vec![brand, nodes::row(2, vec![new_btn, toggle])])
 }
 
@@ -132,20 +171,22 @@ fn search(studio: &StudioState) -> UiNode {
         plugin_id: ID.to_owned(),
         submit_action: Some("set_search".to_owned()),
     };
-    let style = NodeStyle {
-        padding_x: Some(4),
-        padding_y: Some(6),
-        ..NodeStyle::default()
-    };
-    nodes::boxed(style, vec![input])
+    nodes::boxed(
+        NodeStyle {
+            padding_x: Some(10),
+            padding_y: Some(8),
+            ..NodeStyle::default()
+        },
+        vec![input],
+    )
 }
 
-fn project_header(projects: &ProjectView) -> UiNode {
+fn project_shelf(projects: &ProjectView) -> UiNode {
     let Some(project) = &projects.active else {
         return nodes::boxed(
             NodeStyle {
-                padding_x: Some(8),
-                padding_y: Some(4),
+                padding_x: Some(12),
+                padding_y: Some(6),
                 ..NodeStyle::default()
             },
             vec![nodes::label(
@@ -157,8 +198,8 @@ fn project_header(projects: &ProjectView) -> UiNode {
         );
     };
     let mut items = vec![
-        nodes::icon("folder", 12, UiTone::Muted),
-        nodes::label(project.name.as_str(), TextSize::Xs, UiTone::Default, true),
+        nodes::icon("folder", 13, UiTone::Muted),
+        nodes::label(project.name.as_str(), TextSize::Sm, UiTone::Default, true),
     ];
     if let Some(branch) = &project.git_branch {
         items.push(UiNode::Badge {
@@ -166,38 +207,57 @@ fn project_header(projects: &ProjectView) -> UiNode {
             tone: UiTone::Muted,
         });
     }
-    let style = NodeStyle {
-        padding_x: Some(8),
-        padding_y: Some(6),
-        ..NodeStyle::default()
-    };
-    nodes::boxed(style, vec![nodes::row(6, items)])
+    let quick_new = Action::new("rail-project-new", SERVICE, "new_thread")
+        .icon("plus")
+        .variant(ButtonVariant::Icon)
+        .build();
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            padding_x: Some(12),
+            padding_y: Some(4),
+            align: Some(Align::Center),
+            justify: Some(Justify::Between),
+            ..NodeStyle::default()
+        },
+        vec![nodes::row(6, items), quick_new],
+    )
 }
 
 fn threads(studio: &StudioState, sessions: &[SessionMeta], runtimes: &RuntimeView) -> UiNode {
     let query = studio.search_query.to_lowercase();
-    let heading = nodes::boxed(
-        NodeStyle {
-            padding_x: Some(8),
-            padding_y: Some(2),
-            ..NodeStyle::default()
-        },
-        vec![nodes::label("Threads", TextSize::Xs, UiTone::Muted, false)],
-    );
-    let mut children = vec![heading];
-    children.extend(
-        sessions
-            .iter()
-            .filter(|session| matches(session, &query))
-            .map(|session| thread_item(studio, session, runtimes)),
-    );
+    let matched: Vec<&SessionMeta> = sessions
+        .iter()
+        .filter(|session| matches(session, &query))
+        .collect();
+    let children = if matched.is_empty() {
+        let copy = if query.is_empty() {
+            "No threads yet"
+        } else {
+            "No matching threads"
+        };
+        vec![nodes::boxed(
+            NodeStyle {
+                padding_x: Some(10),
+                padding_y: Some(8),
+                ..NodeStyle::default()
+            },
+            vec![nodes::label(copy, TextSize::Xs, UiTone::Muted, false)],
+        )]
+    } else {
+        matched
+            .into_iter()
+            .map(|session| thread_item(studio, session, runtimes))
+            .collect()
+    };
     UiNode::Scroll {
         id: "sidebar-threads".to_owned(),
         style: NodeStyle {
             axis: Axis::Vertical,
             flex_grow: Some(1),
-            padding_x: Some(2),
-            gap: Some(2),
+            padding_x: Some(8),
+            padding_y: Some(2),
+            gap: Some(1),
             ..NodeStyle::default()
         },
         children,
@@ -233,11 +293,15 @@ fn thread_item(studio: &StudioState, session: &SessionMeta, runtimes: &RuntimeVi
         },
         vec![entry],
     );
-    let delete = Action::new(&format!("thread-del-{}", session.id), SERVICE, "delete_session")
-        .icon("x")
-        .variant(ButtonVariant::Icon)
-        .payload(json!({ "session_id": &session.id }))
-        .build();
+    let delete = Action::new(
+        &format!("thread-del-{}", session.id),
+        SERVICE,
+        "delete_session",
+    )
+    .icon("x")
+    .variant(ButtonVariant::Icon)
+    .payload(json!({ "session_id": &session.id }))
+    .build();
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -259,14 +323,16 @@ fn navigation(studio: &StudioState) -> UiNode {
         .iter()
         .map(|(id, title, icon, view)| nav_entry(studio, id, title, icon, view))
         .collect();
-    let style = NodeStyle {
-        padding_x: Some(2),
-        padding_y: Some(6),
-        gap: Some(2),
-        border: Some(BorderSide::Top),
-        ..NodeStyle::default()
-    };
-    nodes::boxed(style, items)
+    nodes::boxed(
+        NodeStyle {
+            padding_x: Some(8),
+            padding_y: Some(8),
+            gap: Some(1),
+            border: Some(BorderSide::Top),
+            ..NodeStyle::default()
+        },
+        items,
+    )
 }
 
 fn nav_entry(studio: &StudioState, id: &str, title: &str, icon: &str, view: &str) -> UiNode {
@@ -285,7 +351,7 @@ fn footer(studio: &StudioState, runtimes: &RuntimeView) -> UiNode {
         vec![
             UiNode::StatusDot {
                 tone: runtime::status_tone(&runtimes.list.onboarding, &target),
-                size: Some(7),
+                size: Some(6),
             },
             nodes::label(
                 runtime::footer_label(&runtimes.list.onboarding, &target),
@@ -300,13 +366,16 @@ fn footer(studio: &StudioState, runtimes: &RuntimeView) -> UiNode {
         .icon(icon)
         .variant(ButtonVariant::Icon)
         .build();
-    let style = NodeStyle {
-        axis: Axis::Horizontal,
-        height: Some(36),
-        padding_x: Some(8),
-        align: Some(Align::Center),
-        justify: Some(Justify::Between),
-        ..NodeStyle::default()
-    };
-    nodes::boxed(style, vec![status, toggle])
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            height: Some(38),
+            padding_x: Some(12),
+            border: Some(BorderSide::Top),
+            align: Some(Align::Center),
+            justify: Some(Justify::Between),
+            ..NodeStyle::default()
+        },
+        vec![status, toggle],
+    )
 }

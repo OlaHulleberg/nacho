@@ -11,12 +11,11 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
             axis: Axis::Vertical,
             width: Some(340),
             full_height: true,
-            radius: Some(14),
-            bg: Some(SurfaceBg::Canvas),
-            border: Some(BorderSide::All),
+            bg: Some(SurfaceBg::Panel),
+            border: Some(BorderSide::Left),
             animation: Some(AnimationSpec {
                 kind: AnimationKind::SlideLeft,
-                duration_ms: 180,
+                duration_ms: 160,
                 easing: AnimationEasing::EaseOut,
                 repeat: false,
             }),
@@ -82,7 +81,7 @@ pub(crate) fn badge(label: impl Into<String>, tone: UiTone) -> UiNode {
 pub(crate) fn header_style() -> NodeStyle {
     NodeStyle {
         axis: Axis::Horizontal,
-        height: Some(48),
+        height: Some(46),
         padding_x: Some(12),
         border: Some(BorderSide::Bottom),
         align: Some(Align::Center),

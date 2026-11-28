@@ -177,7 +177,7 @@ async fn verify_app_store_theme_swap(kernel: &Kernel) -> Result<(), Box<dyn Erro
     .await?;
     assert!(removed.ok);
     let restored: UiSnapshot = call_json(kernel, services::UI, "get_snapshot", &Value::Null).await?;
-    assert_eq!(restored.theme.accent.as_deref(), Some("#F58220"));
+    assert_eq!(restored.theme.accent.as_deref(), Some("#5271FF"));
     Ok(())
 }
 

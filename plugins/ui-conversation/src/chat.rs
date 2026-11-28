@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
-use nacho_contracts::runtime::{CloudOnboardingState, RuntimeTarget};
+use nacho_contracts::runtime::RuntimeTarget;
 use nacho_contracts::services;
 use nacho_contracts::session::{GetEventsReq, GetEventsRes, ListSessionsRes, SessionEvent, SessionMeta};
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
@@ -185,22 +185,21 @@ struct HeaderData<'a> {
 }
 
 fn header(data: HeaderData<'_>) -> UiNode {
-    let mut left = Vec::new();
     let project_name = data
         .project
         .map_or("Workspace", |project| project.name.as_str());
-    left.push(nodes::text(
-        format!("{project_name} / {}", data.title),
-        TextSize::Sm,
-        UiTone::Default,
-    ));
-    left.push(nodes::row(
+    let mut left = vec![nodes::row(
         6,
         vec![
-            nodes::icon(runtime::icon(data.active), 12, UiTone::Muted),
-            nodes::text(data.active.label.as_str(), TextSize::Xs, UiTone::Muted),
+            nodes::icon("folder", 13, UiTone::Muted),
+            nodes::text(project_name, TextSize::Sm, UiTone::Muted),
+            nodes::text("/", TextSize::Sm, UiTone::Muted),
+            nodes::bold(data.title, TextSize::Sm, UiTone::Default),
         ],
-    ));
+    )];
+    if data.has_messages {
+        left.push(nodes::badge(data.active.label.as_str(), UiTone::Muted));
+    }
     if data.has_messages && data.studio.selected_session_id.is_some() {
         left.push(
             Action::new("conv-fork", SERVICE, "fork_session")
@@ -219,8 +218,8 @@ fn header(data: HeaderData<'_>) -> UiNode {
 fn header_style() -> NodeStyle {
     NodeStyle {
         axis: Axis::Horizontal,
-        height: Some(44),
-        padding_x: Some(16),
+        height: Some(46),
+        padding_x: Some(18),
         border: Some(BorderSide::Bottom),
         align: Some(Align::Center),
         justify: Some(Justify::Between),
@@ -232,7 +231,11 @@ fn right_actions(git: &GitStatusRes) -> UiNode {
     let dirty = git.total_additions + git.total_deletions > 0;
     let mut changes = Action::new("conv-drawer-changes", "service.ui.shell", "toggle_drawer")
         .icon(if dirty { "file-diff" } else { "file-code" })
-        .variant(ButtonVariant::Icon)
+        .variant(if dirty {
+            ButtonVariant::Secondary
+        } else {
+            ButtonVariant::Icon
+        })
         .payload(json!({ "drawer": "changes" }));
     if dirty {
         changes = changes.label(&format!("+{} -{}", git.total_additions, git.total_deletions));
@@ -242,35 +245,31 @@ fn right_actions(git: &GitStatusRes) -> UiNode {
         .variant(ButtonVariant::Icon)
         .payload(json!({ "view": "settings" }))
         .build();
-    nodes::row(4, vec![changes.build(), models])
+    nodes::row(6, vec![changes.build(), models])
 }
 
 fn hero(runtimes: &RuntimeView, providers: &ProvidersView, projects: &ProjectsView) -> UiNode {
-    let intro = nodes::boxed(
+    let headline = match &projects.active {
+        Some(project) => format!("What should we build in {}?", project.name),
+        None => "What should we build?".to_owned(),
+    };
+    let heading = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
             align: Some(Align::Center),
-            gap: Some(10),
+            padding_y: Some(6),
             ..NodeStyle::default()
         },
-        vec![
-            nodes::avatar(52),
-            nodes::bold("What should we build?", TextSize::Xl, UiTone::Default),
-            workspace_strip(projects),
-        ],
+        vec![nodes::bold(headline, TextSize::Xl, UiTone::Default)],
     );
-    let mut columns = vec![intro];
-    if let Some(card) = setup_card(runtimes, providers) {
-        columns.push(card);
-    }
-    columns.push(composer(ComposerData {
+    let surface = composer_surface(ComposerData {
         runtimes,
         providers,
         projects,
         running: false,
-    }));
-    columns.push(starters());
-    let inner = nodes::centered(680, 20, columns);
+    });
+    let columns = vec![heading, surface, starters()];
+    let inner = nodes::centered(720, 18, columns);
     let mut style = NodeStyle {
         flex_grow: Some(1),
         align: Some(Align::Center),
@@ -282,130 +281,6 @@ fn hero(runtimes: &RuntimeView, providers: &ProvidersView, projects: &ProjectsVi
     nodes::boxed(style, vec![inner])
 }
 
-fn workspace_strip(projects: &ProjectsView) -> UiNode {
-    let mut items = vec![nodes::icon("folder", 13, UiTone::Muted)];
-    match &projects.active {
-        Some(project) => {
-            items.push(nodes::text(project.name.as_str(), TextSize::Xs, UiTone::Muted));
-            if let Some(branch) = &project.git_branch {
-                items.push(nodes::text("·", TextSize::Xs, UiTone::Muted));
-                items.push(nodes::icon("git-branch", 13, UiTone::Muted));
-                items.push(nodes::text(branch.as_str(), TextSize::Xs, UiTone::Muted));
-            }
-        }
-        None => items.push(nodes::text("No workspace", TextSize::Xs, UiTone::Muted)),
-    }
-    nodes::row(6, items)
-}
-
-fn setup_card(runtimes: &RuntimeView, providers: &ProvidersView) -> Option<UiNode> {
-    if !providers.state.ready {
-        return Some(provider_card());
-    }
-    if runtime::onboarding_visible(&runtimes.list.onboarding) {
-        return Some(cloud_card(&runtimes.list.onboarding));
-    }
-    None
-}
-
-fn provider_card() -> UiNode {
-    let title = nodes::row(
-        8,
-        vec![
-            nodes::icon("key-round", 16, UiTone::Accent),
-            nodes::bold("Connect a Model Provider", TextSize::Sm, UiTone::Default),
-        ],
-    );
-    let description = nodes::text(
-        "Add an API key or select Ollama to start running real coding threads.",
-        TextSize::Xs,
-        UiTone::Muted,
-    );
-    let configure = Action::new("setup-models", "service.ui.shell", "set_view")
-        .icon("sliders-horizontal")
-        .label("Configure Models")
-        .variant(ButtonVariant::Secondary)
-        .payload(json!({ "view": "settings" }))
-        .build();
-    setup_card_style(vec![title, description, nodes::row(8, vec![configure])])
-}
-
-fn setup_card_style(children: Vec<UiNode>) -> UiNode {
-    let mut style = NodeStyle {
-        axis: Axis::Vertical,
-        gap: Some(10),
-        max_width: Some(720),
-        padding_x: Some(16),
-        padding_y: Some(14),
-        radius: Some(12),
-        bg: Some(SurfaceBg::Card),
-        border: Some(BorderSide::All),
-        ..NodeStyle::default()
-    };
-    style.animation = Some(nodes::slide_up());
-    nodes::boxed(style, children)
-}
-
-fn cloud_card(onboarding: &CloudOnboardingState) -> UiNode {
-    let title = nodes::row(
-        8,
-        vec![
-            nodes::icon("cloud", 16, UiTone::Accent),
-            nodes::bold(runtime::onboarding_title(onboarding), TextSize::Sm, UiTone::Default),
-        ],
-    );
-    let mut children = vec![title, onboarding_subtitle(onboarding)];
-    if runtime::onboarding_busy(onboarding) {
-        children.push(UiNode::Spinner {
-            label: Some("Connecting...".to_owned()),
-            size: None,
-        });
-    }
-    children.push(onboarding_actions(onboarding));
-    setup_card_style(children)
-}
-
-fn onboarding_subtitle(onboarding: &CloudOnboardingState) -> UiNode {
-    match onboarding {
-        CloudOnboardingState::SigningIn => nodes::text(
-            "Complete sign-in in your browser to connect your account.",
-            TextSize::Xs,
-            UiTone::Muted,
-        ),
-        CloudOnboardingState::SettingUp => nodes::text(
-            "Deploying your personal Nacho worker automatically.",
-            TextSize::Xs,
-            UiTone::Muted,
-        ),
-        CloudOnboardingState::Error { message } => {
-            nodes::text(message.as_str(), TextSize::Xs, UiTone::Warning)
-        }
-        _ => nodes::text(
-            "Cloud threads stay durable across devices with zero URL setup.",
-            TextSize::Xs,
-            UiTone::Muted,
-        ),
-    }
-}
-
-fn onboarding_actions(onboarding: &CloudOnboardingState) -> UiNode {
-    let retry = matches!(onboarding, CloudOnboardingState::Error { .. });
-    let label = if retry { "Try again" } else { "Sign in with Cloudflare" };
-    let primary = Action::new("cf-sign-in", CLOUD_SERVICE, "sign_in")
-        .plugin_id(CLOUD_PLUGIN)
-        .icon("cloud")
-        .label(label)
-        .variant(ButtonVariant::Primary)
-        .disabled(runtime::onboarding_busy(onboarding))
-        .build();
-    let skip = Action::new("cf-skip", CLOUD_SERVICE, "skip")
-        .plugin_id(CLOUD_PLUGIN)
-        .label("Skip — use this machine")
-        .variant(ButtonVariant::Ghost)
-        .build();
-    nodes::row(8, vec![primary, skip])
-}
-
 struct ComposerData<'a> {
     runtimes: &'a RuntimeView,
     providers: &'a ProvidersView,
@@ -413,42 +288,37 @@ struct ComposerData<'a> {
     running: bool,
 }
 
-fn composer(data: ComposerData<'_>) -> UiNode {
-    UiNode::Composer {
+fn composer_surface(data: ComposerData<'_>) -> UiNode {
+    let card = UiNode::Composer {
         field_id: "prompt".to_owned(),
-        placeholder: "Describe what you want to build, / commands, @ files".to_owned(),
+        placeholder: "Ask anything, @ to mention files, / for commands".to_owned(),
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "send_prompt".to_owned(),
-        bottom_left: left_controls(data.runtimes, data.projects),
-        bottom_right: right_controls(data.providers, data.running),
-    }
+        bottom_left: composer_left(data.providers),
+        bottom_right: composer_right(data.running),
+    };
+    let strip = context_strip(data.runtimes, data.providers, data.projects);
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(6),
+            ..NodeStyle::default()
+        },
+        vec![card, strip],
+    )
 }
 
-fn left_controls(runtimes: &RuntimeView, projects: &ProjectsView) -> Vec<UiNode> {
-    let runtime = Dropdown::new("composer-runtime-dd", runtimes.active.label.as_str())
-        .icon(runtime::icon(&runtimes.active))
-        .items(runtime_items(runtimes))
-        .build();
-    let mut controls = vec![runtime];
-    if !projects.projects.is_empty() {
-        let label = projects.active.as_ref().map_or("Workspace", |project| project.name.as_str());
-        controls.push(
-            Dropdown::new("composer-project-dd", label)
-                .icon("folder")
-                .items(project_items(projects))
-                .build(),
-        );
-    }
-    controls
-}
-
-fn right_controls(providers: &ProvidersView, running: bool) -> Vec<UiNode> {
+fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
     let label = providers::model_label(&providers.state);
     let model = Dropdown::new("composer-model-dd", label.as_str())
         .icon("sparkles")
         .items(model_items(providers))
         .build();
+    vec![model]
+}
+
+fn composer_right(running: bool) -> Vec<UiNode> {
     let send = if running {
         Action::new("conv-stop", SERVICE, "stop_turn")
             .icon("square")
@@ -461,7 +331,78 @@ fn right_controls(providers: &ProvidersView, running: bool) -> Vec<UiNode> {
             .fields(&["prompt"])
             .build()
     };
-    vec![model, send]
+    vec![send]
+}
+
+fn context_strip(
+    runtimes: &RuntimeView,
+    providers: &ProvidersView,
+    projects: &ProjectsView,
+) -> UiNode {
+    let mut left = vec![
+        Dropdown::new("composer-runtime-dd", runtimes.active.label.as_str())
+            .icon(runtime::icon(&runtimes.active))
+            .items(runtime_items(runtimes))
+            .build(),
+    ];
+    if !projects.projects.is_empty() {
+        let label = projects
+            .active
+            .as_ref()
+            .map_or("Workspace", |project| project.name.as_str());
+        left.push(
+            Dropdown::new("composer-project-dd", label)
+                .icon("folder")
+                .items(project_items(projects))
+                .build(),
+        );
+    }
+    if let Some(branch) = projects
+        .active
+        .as_ref()
+        .and_then(|project| project.git_branch.as_deref())
+    {
+        left.push(nodes::row(
+            5,
+            vec![
+                nodes::icon("git-branch", 12, UiTone::Muted),
+                nodes::text(branch, TextSize::Xs, UiTone::Muted),
+            ],
+        ));
+    }
+    let right = context_strip_right(runtimes, providers);
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            padding_x: Some(4),
+            align: Some(Align::Center),
+            justify: Some(Justify::Between),
+            gap: Some(8),
+            ..NodeStyle::default()
+        },
+        vec![nodes::row(4, left), right],
+    )
+}
+
+fn context_strip_right(runtimes: &RuntimeView, providers: &ProvidersView) -> UiNode {
+    if !providers.state.ready {
+        return Action::new("setup-models", "service.ui.shell", "set_view")
+            .icon("key-round")
+            .label("Connect model")
+            .variant(ButtonVariant::Secondary)
+            .payload(json!({ "view": "settings" }))
+            .build();
+    }
+    if runtime::onboarding_visible(&runtimes.list.onboarding) {
+        return Action::new("cf-sign-in", CLOUD_SERVICE, "sign_in")
+            .plugin_id(CLOUD_PLUGIN)
+            .icon("cloud")
+            .label("Connect Cloudflare")
+            .variant(ButtonVariant::Ghost)
+            .disabled(runtime::onboarding_busy(&runtimes.list.onboarding))
+            .build();
+    }
+    nodes::text("Enter to send", TextSize::Xs, UiTone::Muted)
 }
 
 fn runtime_items(runtimes: &RuntimeView) -> Vec<DropdownItem> {
@@ -572,58 +513,43 @@ fn starters() -> UiNode {
             "starter-git",
             "git-branch",
             "Inspect changes",
-            "Check git status & recent diffs",
             "Inspect this workspace structure, git branch, and recent changes, then summarize what this project does.",
         ),
         (
             "starter-arch",
             "layers",
             "Map architecture",
-            "Survey key modules & entrypoints",
             "Explore the key source files in this workspace and give me a concise architectural overview.",
         ),
         (
             "starter-tests",
             "terminal",
             "Run test suite",
-            "Execute checks & report failures",
             "Run the project's test or check suite using run_command and report the results.",
         ),
     ];
-    let cards = entries
+    let chips = entries
         .iter()
-        .map(|(id, icon, title, subtitle, prompt)| {
-            nodes::boxed(
-                NodeStyle {
-                    axis: Axis::Vertical,
-                    radius: Some(12),
-                    padding_x: Some(4),
-                    padding_y: Some(4),
-                    bg: Some(SurfaceBg::Card),
-                    border: Some(BorderSide::All),
-                    ..NodeStyle::default()
-                },
-                vec![UiNode::ListItem {
-                    id: (*id).to_owned(),
-                    icon: Some((*icon).to_owned()),
-                    title: (*title).to_owned(),
-                    subtitle: Some((*subtitle).to_owned()),
-                    trailing: None,
-                    badge: None,
-                    active: false,
-                    service: SERVICE.to_owned(),
-                    plugin_id: ID.to_owned(),
-                    action_id: "send_quick_prompt".to_owned(),
-                    payload: json!({ "prompt": prompt }),
-                }],
-            )
+        .map(|(id, icon, label, prompt)| {
+            Action::new(id, SERVICE, "send_quick_prompt")
+                .icon(icon)
+                .label(label)
+                .variant(ButtonVariant::Secondary)
+                .payload(json!({ "prompt": prompt }))
+                .build()
         })
         .collect();
-    UiNode::Grid {
-        columns: 3,
-        gap: 10,
-        children: cards,
-    }
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            justify: Some(Justify::Center),
+            align: Some(Align::Center),
+            gap: Some(8),
+            padding_y: Some(4),
+            ..NodeStyle::default()
+        },
+        chips,
+    )
 }
 
 fn stream(
@@ -639,14 +565,14 @@ fn stream(
     if running {
         children.push(running_row(draft.is_some()));
     }
-    let inner = nodes::centered(760, 16, children);
+    let inner = nodes::centered(736, 18, children);
     UiNode::Scroll {
         id: "chat-scroll".to_owned(),
         style: NodeStyle {
             axis: Axis::Vertical,
             flex_grow: Some(1),
             padding_x: Some(24),
-            padding_y: Some(20),
+            padding_y: Some(24),
             animation: Some(nodes::fade_in()),
             ..NodeStyle::default()
         },
@@ -669,11 +595,11 @@ fn live_draft(text: &str) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
-            gap: Some(12),
+            gap: Some(10),
             align: Some(Align::Start),
             ..NodeStyle::default()
         },
-        vec![nodes::avatar(22), markdown],
+        vec![nodes::avatar(18), markdown],
     )
 }
 
@@ -696,17 +622,17 @@ fn dock(
     projects: &ProjectsView,
     running: bool,
 ) -> UiNode {
-    let data = ComposerData {
+    let surface = composer_surface(ComposerData {
         runtimes,
         providers,
         projects,
         running,
-    };
-    let inner = nodes::centered(760, 0, vec![composer(data)]);
+    });
+    let inner = nodes::centered(736, 0, vec![surface]);
     nodes::boxed(
         NodeStyle {
             padding_x: Some(24),
-            padding_y: Some(14),
+            padding_y: Some(12),
             ..NodeStyle::default()
         },
         vec![inner],

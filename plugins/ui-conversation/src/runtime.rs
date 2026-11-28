@@ -129,15 +129,6 @@ pub(crate) fn onboarding_visible(onboarding: &CloudOnboardingState) -> bool {
     )
 }
 
-pub(crate) fn onboarding_title(onboarding: &CloudOnboardingState) -> &'static str {
-    match onboarding {
-        CloudOnboardingState::SigningIn => "Signing in with Cloudflare...",
-        CloudOnboardingState::SettingUp => "Setting up your Cloudflare workspace...",
-        CloudOnboardingState::Error { .. } => "Cloudflare setup needs attention",
-        _ => "Run threads on Cloudflare",
-    }
-}
-
 pub(crate) fn onboarding_busy(onboarding: &CloudOnboardingState) -> bool {
     matches!(
         onboarding,

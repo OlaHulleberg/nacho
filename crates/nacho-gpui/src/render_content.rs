@@ -61,15 +61,15 @@ fn render_rich_text(node: &UiNode, palette: NachoPalette) -> AnyElement {
     };
     let mut el = div().min_w_0().text_color(tone_fg(*tone, palette));
     el = match size {
-        TextSize::Xs => el.text_xs(),
-        TextSize::Sm => el.text_sm(),
-        TextSize::Base => el.text_base(),
-        TextSize::Lg => el.text_lg(),
-        TextSize::Xl => el.text_2xl(),
+        TextSize::Xs => el.text_size(px(12.)).line_height(px(16.)),
+        TextSize::Sm => el.text_size(px(13.)).line_height(px(18.)),
+        TextSize::Base => el.text_size(px(14.)).line_height(px(20.)),
+        TextSize::Lg => el.text_size(px(18.)).line_height(px(24.)),
+        TextSize::Xl => el.text_size(px(28.)).line_height(px(34.)),
     };
     if *bold {
         el = el.font_weight(if matches!(size, TextSize::Xl) {
-            FontWeight::BOLD
+            FontWeight::MEDIUM
         } else {
             FontWeight::SEMIBOLD
         });
@@ -117,25 +117,12 @@ fn render_avatar(
 ) -> AnyElement {
     let raw_size = size.unwrap_or(24);
     let px_size = px(f32::from(raw_size));
-    let px_round = px(f32::from(rounded.unwrap_or(if raw_size >= 40 { 14 } else { 8 })));
-    let avatar = img(rctx.app.logo_image.clone())
+    let px_round = px(f32::from(rounded.unwrap_or(if raw_size >= 40 { 12 } else { 6 })));
+    img(rctx.app.logo_image.clone())
         .size(px_size)
         .rounded(px_round)
-        .flex_shrink_0();
-    if raw_size >= 40 {
-        div()
-            .p_1()
-            .rounded(px(f32::from(rounded.unwrap_or(16))))
-            .bg(rctx.palette.accent_soft)
-            .border_1()
-            .border_color(rctx.palette.border)
-            .shadow_md()
-            .flex_shrink_0()
-            .child(avatar)
-            .into_any_element()
-    } else {
-        avatar.into_any_element()
-    }
+        .flex_shrink_0()
+        .into_any_element()
 }
 
 fn render_status_dot(tone: UiTone, size: Option<u16>, palette: NachoPalette) -> AnyElement {
@@ -150,17 +137,19 @@ fn render_status_dot(tone: UiTone, size: Option<u16>, palette: NachoPalette) -> 
 
 fn render_badge(label: &str, tone: UiTone, palette: NachoPalette) -> AnyElement {
     let (fg, bg) = tone_badge_colors(tone, palette);
-    div()
+    let mut el = div()
         .flex_shrink_0()
-        .px_2()
+        .px_1p5()
         .py_0p5()
-        .rounded(px(99.))
+        .rounded(px(5.))
         .bg(bg)
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
-        .text_color(fg)
-        .child(label.to_owned())
-        .into_any_element()
+        .text_color(fg);
+    if matches!(tone, UiTone::Default | UiTone::Muted) {
+        el = el.border_1().border_color(palette.border);
+    }
+    el.child(label.to_owned()).into_any_element()
 }
 
 fn render_code(value: &str, language: Option<&str>, palette: NachoPalette) -> AnyElement {

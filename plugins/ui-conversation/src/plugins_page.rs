@@ -77,24 +77,23 @@ pub(crate) async fn page<H: Host>(host: &H) -> UiNode {
         .collect();
     let ext_count = user_wasm.len() + installed_catalog.len();
     let children = vec![
-        header(ext_count, status.plugins.len()),
         extensions_section(&user_wasm, &installed_catalog),
         capabilities_section(&capabilities),
         system_disclosure(&system),
     ];
-    let inner = nodes::centered(820, 22, children);
-    UiNode::Scroll {
+    let scroll = UiNode::Scroll {
         id: "plugins-scroll".to_owned(),
         style: NodeStyle {
             axis: Axis::Vertical,
             flex_grow: Some(1),
-            padding_x: Some(28),
-            padding_y: Some(28),
+            padding_x: Some(32),
+            padding_y: Some(24),
             animation: Some(nodes::fade_in()),
             ..NodeStyle::default()
         },
-        children: vec![inner],
-    }
+        children: vec![nodes::centered(820, 22, children)],
+    };
+    nodes::stage(vec![top_bar(ext_count, status.plugins.len()), scroll])
 }
 
 async fn status<H: Host>(host: &H) -> KernelStatus {
@@ -139,36 +138,25 @@ fn is_failed(row: &PluginRow) -> bool {
     row.state.get("Failed").is_some()
 }
 
-fn header(extensions: usize, total: usize) -> UiNode {
+fn top_bar(extensions: usize, total: usize) -> UiNode {
     let count = if extensions == 1 {
         "1 installed".to_owned()
     } else {
         format!("{extensions} installed")
     };
-    let left = vec![
-        nodes::bold("Plugins", TextSize::Xl, UiTone::Default),
-        nodes::badge(
-            count,
-            if extensions > 0 {
-                UiTone::Success
-            } else {
-                UiTone::Muted
-            },
-        ),
-    ];
-    let title = nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(4),
-            ..NodeStyle::default()
-        },
+    let left = nodes::row(
+        8,
         vec![
-            nodes::row(10, left),
-            nodes::text(
-                format!("Installed extensions, model providers, runtimes, and {total} kernel modules."),
-                TextSize::Xs,
-                UiTone::Muted,
+            nodes::bold("Plugins", TextSize::Sm, UiTone::Default),
+            nodes::badge(
+                count,
+                if extensions > 0 {
+                    UiTone::Success
+                } else {
+                    UiTone::Muted
+                },
             ),
+            nodes::text(format!("{total} modules"), TextSize::Xs, UiTone::Muted),
         ],
     );
     let browse = Action::new("plugins-browse", "service.ui.shell", "set_view")
@@ -177,7 +165,18 @@ fn header(extensions: usize, total: usize) -> UiNode {
         .variant(ButtonVariant::Secondary)
         .payload(json!({ "view": "marketplace" }))
         .build();
-    nodes::justify_row(10, Justify::Between, vec![title, browse])
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            height: Some(46),
+            padding_x: Some(18),
+            border: Some(BorderSide::Bottom),
+            align: Some(Align::Center),
+            justify: Some(Justify::Between),
+            ..NodeStyle::default()
+        },
+        vec![left, browse],
+    )
 }
 
 fn extensions_section(wasm: &[&PluginRow], catalog: &[&CatalogItem]) -> UiNode {
@@ -186,22 +185,33 @@ fn extensions_section(wasm: &[&PluginRow], catalog: &[&CatalogItem]) -> UiNode {
         TextSize::Xs,
         UiTone::Muted,
     );
-    let mut children = vec![section_title("Installed Extensions", subtitle)];
+    let mut rows = Vec::new();
     if wasm.is_empty() && catalog.is_empty() {
-        children.push(empty_extensions_card());
+        rows.push(empty_extensions_row());
     } else {
-        let mut cards: Vec<UiNode> = wasm.iter().map(|row| wasm_extension_card(row)).collect();
-        cards.extend(catalog.iter().map(|item| catalog_extension_card(item)));
-        children.push(UiNode::Grid {
-            columns: 2,
-            gap: 12,
-            children: cards,
-        });
+        for (idx, row) in wasm.iter().enumerate() {
+            if idx > 0 {
+                rows.push(UiNode::Divider);
+            }
+            rows.push(wasm_extension_row(row));
+        }
+        for (idx, item) in catalog.iter().enumerate() {
+            if idx > 0 || !wasm.is_empty() {
+                rows.push(UiNode::Divider);
+            }
+            rows.push(catalog_extension_row(item));
+        }
     }
-    vertical(10, children)
+    vertical(
+        10,
+        vec![
+            section_title("Installed Extensions", subtitle),
+            nodes::boxed(group_style(), rows),
+        ],
+    )
 }
 
-fn empty_extensions_card() -> UiNode {
+fn empty_extensions_row() -> UiNode {
     let copy = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -224,13 +234,10 @@ fn empty_extensions_card() -> UiNode {
         .variant(ButtonVariant::Secondary)
         .payload(json!({ "view": "marketplace" }))
         .build();
-    nodes::boxed(
-        row_card_style(14, 16, 14),
-        vec![icon_tile("puzzle"), copy, explore],
-    )
+    nodes::boxed(row_style(16, 14), vec![icon_tile("puzzle"), copy, explore])
 }
 
-fn wasm_extension_card(row: &PluginRow) -> UiNode {
+fn wasm_extension_row(row: &PluginRow) -> UiNode {
     let info = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -244,10 +251,10 @@ fn wasm_extension_card(row: &PluginRow) -> UiNode {
                 vec![
                     UiNode::StatusDot {
                         tone: tone(row),
-                        size: Some(7),
+                        size: Some(6),
                     },
                     nodes::bold(row.id.as_str(), TextSize::Sm, UiTone::Default),
-                    nodes::badge("WASM", UiTone::Accent),
+                    nodes::badge("WASM", UiTone::Muted),
                 ],
             ),
             nodes::text(
@@ -266,10 +273,10 @@ fn wasm_extension_card(row: &PluginRow) -> UiNode {
         action_id: "unload_plugin".to_owned(),
         payload: json!({ "plugin_id": &row.id }),
     };
-    nodes::boxed(row_card_style(12, 14, 12), vec![info, toggle])
+    nodes::boxed(row_style(16, 12), vec![icon_tile("puzzle"), info, toggle])
 }
 
-fn catalog_extension_card(item: &CatalogItem) -> UiNode {
+fn catalog_extension_row(item: &CatalogItem) -> UiNode {
     let info = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -306,10 +313,7 @@ fn catalog_extension_card(item: &CatalogItem) -> UiNode {
     .plugin_id("nacho.marketplace")
     .payload(json!({ "id": &item.id }))
     .build();
-    nodes::boxed(
-        row_card_style(12, 14, 12),
-        vec![icon_tile(&item.icon), info, remove],
-    )
+    nodes::boxed(row_style(16, 12), vec![icon_tile(&item.icon), info, remove])
 }
 
 fn capabilities_section(rows: &[&PluginRow]) -> UiNode {
@@ -362,7 +366,7 @@ fn capability_card(row: &PluginRow) -> UiNode {
     .payload(json!({ "tab": meta.settings_tab }))
     .build();
     nodes::boxed(
-        row_card_style(12, 14, 10),
+        card_row_style(12, 14, 10),
         vec![icon_tile(meta.icon), info, configure],
     )
 }
@@ -440,8 +444,14 @@ fn system_disclosure(rows: &[&PluginRow]) -> UiNode {
 }
 
 fn core_section(rows: &[&PluginRow]) -> UiNode {
-    let children = rows.iter().map(|row| core_row(row)).collect();
-    vertical(6, children)
+    let mut items = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if idx > 0 {
+            items.push(UiNode::Divider);
+        }
+        items.push(core_row(row));
+    }
+    nodes::boxed(group_style(), items)
 }
 
 fn core_row(row: &PluginRow) -> UiNode {
@@ -457,19 +467,8 @@ fn core_row(row: &PluginRow) -> UiNode {
             nodes::text(provides_label(row), TextSize::Xs, UiTone::Muted),
         ],
     );
-    let style = NodeStyle {
-        axis: Axis::Horizontal,
-        align: Some(Align::Center),
-        gap: Some(10),
-        padding_x: Some(12),
-        padding_y: Some(8),
-        radius: Some(10),
-        bg: Some(SurfaceBg::Panel),
-        border: Some(BorderSide::All),
-        ..NodeStyle::default()
-    };
     nodes::boxed(
-        style,
+        row_style(14, 9),
         vec![
             UiNode::StatusDot {
                 tone: tone(row),
@@ -482,7 +481,7 @@ fn core_row(row: &PluginRow) -> UiNode {
 }
 
 fn section_title(title: &str, subtitle: UiNode) -> UiNode {
-    vertical(2, vec![nodes::bold(title, TextSize::Sm, UiTone::Default), subtitle])
+    vertical(3, vec![nodes::bold(title, TextSize::Base, UiTone::Default), subtitle])
 }
 
 fn vertical(gap: u16, children: Vec<UiNode>) -> UiNode {
@@ -496,7 +495,28 @@ fn vertical(gap: u16, children: Vec<UiNode>) -> UiNode {
     )
 }
 
-fn row_card_style(radius: u16, padding_x: u16, padding_y: u16) -> NodeStyle {
+fn group_style() -> NodeStyle {
+    NodeStyle {
+        axis: Axis::Vertical,
+        radius: Some(12),
+        bg: Some(SurfaceBg::Card),
+        border: Some(BorderSide::All),
+        ..NodeStyle::default()
+    }
+}
+
+fn row_style(padding_x: u16, padding_y: u16) -> NodeStyle {
+    NodeStyle {
+        axis: Axis::Horizontal,
+        align: Some(Align::Center),
+        gap: Some(12),
+        padding_x: Some(padding_x),
+        padding_y: Some(padding_y),
+        ..NodeStyle::default()
+    }
+}
+
+fn card_row_style(radius: u16, padding_x: u16, padding_y: u16) -> NodeStyle {
     NodeStyle {
         axis: Axis::Horizontal,
         align: Some(Align::Center),
@@ -517,12 +537,13 @@ fn icon_tile(name: &str) -> UiNode {
             width: Some(32),
             height: Some(32),
             radius: Some(8),
-            bg: Some(SurfaceBg::AccentSoft),
+            bg: Some(SurfaceBg::Hover),
+            border: Some(BorderSide::All),
             align: Some(Align::Center),
             justify: Some(Justify::Center),
             ..NodeStyle::default()
         },
-        vec![nodes::icon(name, 15, UiTone::Accent)],
+        vec![nodes::icon(name, 14, UiTone::Muted)],
     )
 }
 
