@@ -395,6 +395,7 @@ async fn run_command_tool<H: Host>(
             command: args.command.clone(),
             timeout_ms: args.timeout_ms,
             session_id: Some(request.session_id.clone()),
+            stdin: None,
         };
         match call_json::<_, _, ShellRunRes>(host, services::SHELL_LOCAL, "run", &local).await {
             Ok(response) => return Ok(command_result(&response, args.description.as_deref())),

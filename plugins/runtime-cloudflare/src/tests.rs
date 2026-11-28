@@ -1,16 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::Mutex;
 
 use nacho_contracts::agent::TurnRes;
-use nacho_contracts::runtime::{
-    CloudOnboardingState, RegisterRuntimeReq, RuntimeReadiness, SetDefaultRuntimeReq,
-    SetOnboardingReq,
-};
+use nacho_contracts::projects::ShellRunReq;
+use nacho_contracts::runtime::{RegisterRuntimeReq, RuntimeReadiness, SetDefaultRuntimeReq};
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvGetReq, KvPutReq};
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvPutReq};
 use nacho_contracts::topics;
 use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
@@ -19,6 +17,7 @@ use crate::api::{self, CloudflareConfig};
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, RUNTIME_ID, SERVICE};
 use crate::native::RuntimeCloudflareNativePlugin;
+use crate::provision;
 
 #[derive(Default)]
 struct FakeHost {
@@ -26,8 +25,8 @@ struct FakeHost {
     calls: Mutex<Vec<String>>,
     emitted: Mutex<Vec<String>>,
     registered: Mutex<Vec<Value>>,
-    login: Mutex<Option<Value>>,
-    provision: Mutex<Option<Value>>,
+    shell_responses: Mutex<VecDeque<Value>>,
+    shell_requests: Mutex<Vec<ShellRunReq>>,
     http: Mutex<Option<Value>>,
     http_requests: Mutex<Vec<Value>>,
 }
@@ -37,12 +36,12 @@ impl FakeHost {
         match (service, method) {
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
+            (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::RUNTIMES, "register") => self.register(input),
-            (services::RUNTIMES, "set_onboarding") => self.set_onboarding(input),
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "list") => Ok(self.runtimes_list()),
-            (services::CLOUD_AUTH, "login") => take(&self.login),
-            (services::CLOUD_AUTH, "provision") => take(&self.provision),
+            (services::ACCOUNTS, "register") => Ok(Value::Null),
+            (services::SHELL_LOCAL, "run") => self.shell_run(input),
             (services::HTTP, "request") => self.http_request(input),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
@@ -64,6 +63,15 @@ impl FakeHost {
         Ok(Value::Null)
     }
 
+    fn kv_delete(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvDeleteReq = decode(input)?;
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(request.namespace, request.key));
+        Ok(Value::Null)
+    }
+
     fn register(&self, input: Value) -> Result<Value, HostError> {
         self.registered
             .lock()
@@ -72,18 +80,23 @@ impl FakeHost {
         Ok(Value::Null)
     }
 
-    fn set_onboarding(&self, input: Value) -> Result<Value, HostError> {
-        let request: SetOnboardingReq = decode(input)?;
-        let value = serde_json::to_value(request.onboarding)
-            .map_err(|error| HostError::new("serialize", error.to_string()))?;
-        self.put_state("onboarding", value);
-        Ok(Value::Null)
-    }
-
     fn set_default(&self, input: Value) -> Result<Value, HostError> {
         let request: SetDefaultRuntimeReq = decode(input)?;
         self.put_state("default", json!(request.runtime_id));
         Ok(Value::Null)
+    }
+
+    fn shell_run(&self, input: Value) -> Result<Value, HostError> {
+        let request: ShellRunReq = decode(input)?;
+        self.shell_requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(request);
+        self.shell_responses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pop_front()
+            .ok_or_else(|| HostError::new("missing", "missing shell response"))
     }
 
     fn http_request(&self, input: Value) -> Result<Value, HostError> {
@@ -95,9 +108,6 @@ impl FakeHost {
     }
 
     fn runtimes_list(&self) -> Value {
-        let onboarding = self
-            .stored("service.runtimes", "onboarding")
-            .unwrap_or(json!({ "state": "unconfigured" }));
         let default = self
             .stored("service.runtimes", "default")
             .unwrap_or(json!("local"));
@@ -108,8 +118,7 @@ impl FakeHost {
             .collect();
         json!({
             "runtimes": targets,
-            "default_runtime_id": default,
-            "onboarding": onboarding
+            "default_runtime_id": default
         })
     }
 
@@ -133,11 +142,6 @@ impl FakeHost {
             .and_then(|value| serde_json::from_value(value).ok())
     }
 
-    fn onboarding(&self) -> Option<CloudOnboardingState> {
-        self.stored("service.runtimes", "onboarding")
-            .and_then(|value| serde_json::from_value(value).ok())
-    }
-
     fn default_runtime(&self) -> Option<String> {
         self.stored("service.runtimes", "default")
             .and_then(|value| serde_json::from_value(value).ok())
@@ -145,6 +149,18 @@ impl FakeHost {
 
     fn registered(&self) -> Vec<Value> {
         self.registered
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn last_registered(&self) -> RegisterRuntimeReq {
+        let last = self.registered().pop().expect("registered");
+        decode(last).expect("request")
+    }
+
+    fn shell_requests(&self) -> Vec<ShellRunReq> {
+        self.shell_requests
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
@@ -218,7 +234,25 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, HostError> 
 }
 
 fn worker_url() -> String {
-    ["https:", "/", "/worker.example"].concat()
+    ["https:", "/", "/nacho.acct.workers.dev"].concat()
+}
+
+fn shell_ok(stdout: &str) -> Value {
+    json!({
+        "exit_code": 0,
+        "stdout": stdout,
+        "stderr": "",
+        "timed_out": false
+    })
+}
+
+fn shell_err(stderr: &str) -> Value {
+    json!({
+        "exit_code": 1,
+        "stdout": "",
+        "stderr": stderr,
+        "timed_out": false
+    })
 }
 
 fn config() -> CloudflareConfig {
@@ -239,10 +273,9 @@ fn with_config() -> FakeHost {
     host
 }
 
-fn with_credentials(login: Value, provision: Value) -> FakeHost {
+fn with_shell(responses: Vec<Value>) -> FakeHost {
     FakeHost {
-        login: Mutex::new(Some(login)),
-        provision: Mutex::new(Some(provision)),
+        shell_responses: Mutex::new(responses.into()),
         ..FakeHost::default()
     }
 }
@@ -292,8 +325,7 @@ fn turn_body(session_id: &str) -> Value {
 fn mount_without_config_needs_auth() {
     let host = FakeHost::default();
     block_on(api::mount(&host)).expect("mount");
-    let registered = host.registered();
-    let request: RegisterRuntimeReq = decode(registered[0].clone()).expect("request");
+    let request = host.last_registered();
     assert_eq!(request.target.id, RUNTIME_ID);
     assert_eq!(request.target.plugin_id, ID);
     assert_eq!(request.target.service, SERVICE);
@@ -302,106 +334,132 @@ fn mount_without_config_needs_auth() {
     assert_eq!(request.target.priority, 100);
     assert_eq!(request.target.readiness, RuntimeReadiness::NeedsAuth);
     assert_eq!(request.target.status_detail, None);
-}
-
-#[test]
-fn mount_with_config_registers_ready_and_onboarding() {
-    let host = with_config();
-    block_on(api::mount(&host)).expect("mount");
-    let registered = host.registered();
-    let request: RegisterRuntimeReq = decode(registered[0].clone()).expect("request");
-    assert_eq!(request.target.readiness, RuntimeReadiness::Ready);
-    assert_eq!(request.target.status_detail, Some("acct".to_owned()));
+    assert_eq!(request.target.connect_action.as_deref(), Some("sign_in"));
     assert_eq!(
-        host.onboarding(),
-        Some(CloudOnboardingState::Connected {
-            account: "acct".to_owned()
-        })
+        request.target.disconnect_action.as_deref(),
+        Some("sign_out")
     );
 }
 
 #[test]
-fn skip_marks_onboarding_and_selects_local() {
+fn mount_with_config_registers_ready() {
+    let host = with_config();
+    block_on(api::mount(&host)).expect("mount");
+    let request = host.last_registered();
+    assert_eq!(request.target.readiness, RuntimeReadiness::Ready);
+    assert_eq!(
+        request.target.status_detail,
+        Some("Connected (acct)".to_owned())
+    );
+}
+
+#[test]
+fn skip_selects_local_runtime() {
     let host = FakeHost::default();
     let response = ui_action(&host, "skip");
     assert!(response.ok);
-    assert_eq!(host.onboarding(), Some(CloudOnboardingState::Skipped));
     assert_eq!(host.default_runtime(), Some("local".to_owned()));
     assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned()]);
 }
 
 #[test]
-fn reset_onboarding_clears_state() {
+fn reset_onboarding_marks_needs_auth() {
     let host = with_config();
     let response = ui_action(&host, "reset_onboarding");
     assert!(response.ok);
-    assert_eq!(
-        host.onboarding(),
-        Some(CloudOnboardingState::Unconfigured)
-    );
+    assert_eq!(host.last_registered().target.readiness, RuntimeReadiness::NeedsAuth);
     assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned()]);
 }
 
 #[test]
-fn sign_in_connects_target_and_persists_config() {
-    let host = with_credentials(
-        json!({ "signed_in": true, "account": "acct" }),
-        json!({ "ok": true, "account": "acct", "worker_url": worker_url() }),
-    );
+fn sign_in_provisions_via_shell_and_persists_config() {
+    let token = "a".repeat(64);
+    let host = with_shell(vec![
+        shell_ok("You are logged in with an OAuth Token, associated with the email user@example.com."),
+        shell_ok("plugins/runtime-cloudflare/worker"),
+        shell_ok(&format!("Published nacho-host-cf\n  {}", worker_url())),
+        shell_ok(&token),
+        shell_ok("Success! Uploaded secret NACHO_API_TOKEN"),
+        shell_ok("│ user@example.com │ 1234 │"),
+    ]);
     let response = ui_action(&host, "sign_in");
     assert!(response.ok);
     assert_eq!(response.message.as_deref(), Some("Connected to Cloudflare"));
-    assert_eq!(host.config().map(|item| item.worker_url), Some(worker_url()));
-    let registered = host.registered();
-    let request: RegisterRuntimeReq = decode(registered.last().expect("registered").clone()).expect("request");
+    let saved = host.config().expect("saved config");
+    assert_eq!(saved.worker_url, worker_url());
+    assert_eq!(saved.api_token.as_deref(), Some(token.as_str()));
+    assert_eq!(saved.account, "user@example.com");
+    let request = host.last_registered();
     assert_eq!(request.target.readiness, RuntimeReadiness::Ready);
-    assert_eq!(request.target.status_detail, Some("acct".to_owned()));
     assert_eq!(
-        host.onboarding(),
-        Some(CloudOnboardingState::Connected {
-            account: "acct".to_owned()
-        })
+        request.target.status_detail,
+        Some("Connected (user@example.com)".to_owned())
     );
-    assert_eq!(host.default_runtime(), None);
+    let shell_calls = host.shell_requests();
+    assert_eq!(shell_calls[4].stdin.as_deref(), Some(token.as_str()));
     assert!(host.emitted().contains(&topics::UI_UPDATED.to_owned()));
-    assert!(host.calls().contains(&"service.cloud_auth.login".to_owned()));
-    assert!(host.calls().contains(&"service.cloud_auth.provision".to_owned()));
+    assert!(host.calls().contains(&"service.shell_local.run".to_owned()));
 }
 
 #[test]
-fn sign_in_failure_records_onboarding_error() {
-    let host = with_credentials(
-        json!({ "signed_in": false, "message": "denied" }),
-        json!({ "ok": true }),
-    );
+fn sign_in_failure_marks_runtime_error() {
+    let host = with_shell(vec![
+        shell_err("not authenticated"),
+        shell_err("[ERROR] denied"),
+    ]);
     let response = ui_action(&host, "sign_in");
     assert!(!response.ok);
     assert_eq!(response.message.as_deref(), Some("denied"));
-    assert_eq!(
-        host.onboarding(),
-        Some(CloudOnboardingState::Error {
-            message: "denied".to_owned()
-        })
-    );
-    assert!(host.registered().is_empty());
+    let request = host.last_registered();
+    assert_eq!(request.target.readiness, RuntimeReadiness::Error);
+    assert_eq!(request.target.status_detail.as_deref(), Some("denied"));
+    assert!(host.config().is_none());
 }
 
 #[test]
-fn provisioning_failure_records_onboarding_error() {
-    let host = with_credentials(
-        json!({ "signed_in": true }),
-        json!({ "ok": false, "message": "quota" }),
-    );
+fn provisioning_failure_marks_runtime_error() {
+    let host = with_shell(vec![
+        shell_ok("│ acct │ 1234 │"),
+        shell_ok("plugins/runtime-cloudflare/worker"),
+        shell_err("[ERROR] quota exceeded"),
+    ]);
     let response = ui_action(&host, "sign_in");
     assert!(!response.ok);
-    assert_eq!(response.message.as_deref(), Some("quota"));
+    assert_eq!(response.message.as_deref(), Some("quota exceeded"));
+    let request = host.last_registered();
+    assert_eq!(request.target.readiness, RuntimeReadiness::Error);
     assert_eq!(
-        host.onboarding(),
-        Some(CloudOnboardingState::Error {
-            message: "quota".to_owned()
-        })
+        request.target.status_detail.as_deref(),
+        Some("quota exceeded")
     );
     assert!(host.config().is_none());
+}
+
+#[test]
+fn sign_out_clears_config_and_resets_default() {
+    let host = with_config();
+    let response = ui_action(&host, "sign_out");
+    assert!(response.ok);
+    assert!(host.config().is_none());
+    assert_eq!(host.default_runtime(), Some("local".to_owned()));
+    assert_eq!(
+        host.last_registered().target.readiness,
+        RuntimeReadiness::NeedsAuth
+    );
+}
+
+#[test]
+fn extracts_workers_url_and_account_name() {
+    let url = "Deployed to https://nacho-host-cf.demo.workers.dev/ successfully.";
+    assert_eq!(
+        provision::extract_workers_url(url).as_deref(),
+        Some("https://nacho-host-cf.demo.workers.dev")
+    );
+    let table = "│ Account Name │ Account ID │\n│ ──────────── │ ────────── │\n│ Team Nacho   │ abc123     │";
+    assert_eq!(
+        provision::extract_account_name(table).as_deref(),
+        Some("Team Nacho")
+    );
 }
 
 #[test]

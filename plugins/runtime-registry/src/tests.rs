@@ -6,8 +6,7 @@ use std::sync::Mutex;
 
 use nacho_contracts::agent::{RunTurnReq, TurnRes};
 use nacho_contracts::runtime::{
-    CloudOnboardingState, ListRuntimesRes, ListThreadRuntimesRes, RuntimeReadiness, RuntimeTarget,
-    ThreadRuntimeRes,
+    ListRuntimesRes, ListThreadRuntimesRes, RuntimeReadiness, RuntimeTarget, ThreadRuntimeRes,
 };
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvListReq, KvPutReq};
@@ -208,6 +207,9 @@ fn target(
         priority,
         readiness,
         status_detail: None,
+        connect_action: None,
+        connect_label: None,
+        disconnect_action: None,
     }
 }
 
@@ -314,7 +316,6 @@ fn list_keeps_targets_when_kernel_control_is_absent() {
     );
     let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
     assert_eq!(listed.runtimes.len(), 1);
-    assert_eq!(listed.onboarding, CloudOnboardingState::Unconfigured);
 }
 
 #[test]
@@ -401,7 +402,7 @@ fn get_thread_runtime_prefers_assignment_then_default() {
 }
 
 #[test]
-fn set_default_and_onboarding_persist() {
+fn set_default_persists() {
     let host = FakeHost::default();
     register(
         &host,
@@ -414,20 +415,9 @@ fn set_default_and_onboarding_persist() {
         ),
     );
     let _ = ok(&host, "set_default", json!({ "runtime_id": "local" }));
-    let _ = ok(
-        &host,
-        "set_onboarding",
-        json!({ "onboarding": { "state": "connected", "account": "acct" } }),
-    );
     let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
     assert_eq!(listed.default_runtime_id, "local");
-    assert_eq!(
-        listed.onboarding,
-        CloudOnboardingState::Connected {
-            account: "acct".to_owned()
-        }
-    );
-    assert_eq!(host.emitted().len(), 3);
+    assert_eq!(host.emitted().len(), 2);
 }
 
 #[test]
@@ -479,14 +469,9 @@ fn native_manifest_matches_registry_contract() {
 }
 
 #[test]
-fn effective_default_honors_skipped_onboarding_and_explicit_selection() {
+fn effective_default_uses_local_until_explicitly_switched() {
     let host = FakeHost::default();
     register_standard_pair(&host);
-    let _ = ok(
-        &host,
-        "set_onboarding",
-        json!({ "onboarding": { "state": "skipped" } }),
-    );
     let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
     assert_eq!(listed.default_runtime_id, "local");
     let thread: ThreadRuntimeRes = decode(ok(
@@ -507,26 +492,6 @@ fn effective_default_honors_skipped_onboarding_and_explicit_selection() {
     ))
     .expect("runtime");
     assert_eq!(thread.runtime_id, "cloudflare");
-}
-
-#[test]
-fn connected_onboarding_keeps_local_default_until_explicitly_switched() {
-    let host = FakeHost::default();
-    register_standard_pair(&host);
-    let _ = ok(
-        &host,
-        "set_onboarding",
-        json!({ "onboarding": { "state": "connected", "account": "acct" } }),
-    );
-    let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
-    assert_eq!(listed.default_runtime_id, "local");
-    let thread: ThreadRuntimeRes = decode(ok(
-        &host,
-        "get_thread_runtime",
-        json!({ "session_id": "unassigned" }),
-    ))
-    .expect("runtime");
-    assert_eq!(thread.runtime_id, "local");
 }
 
 #[test]

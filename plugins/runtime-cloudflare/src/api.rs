@@ -8,8 +8,7 @@ use nacho_contracts::projects::{
     LocalFsReadRes, ProjectInfo, SessionProjectRes,
 };
 use nacho_contracts::runtime::{
-    CloudAuthStatusRes, CloudOnboardingState, CloudProvisionRes, ListRuntimesRes,
-    RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, SetOnboardingReq,
+    RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq,
     UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
@@ -23,6 +22,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::manifest::{CONFIG_KEY, ID, LOCAL, NAMESPACE, RUNTIME_ID, SERVICE};
+use crate::provision;
 use crate::store;
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -53,29 +53,20 @@ pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
 }
 
 async fn mount_connected<H: Host>(host: &H, config: CloudflareConfig) -> Result<(), HostError> {
-    register_target(host, RuntimeReadiness::Ready, Some(config.account.clone())).await?;
+    register_target(
+        host,
+        RuntimeReadiness::Ready,
+        Some(format!("Connected ({})", config.account)),
+    )
+    .await?;
     register_account(
         host,
         AccountStatus::SignedIn,
-        Some(config.account.clone()),
+        Some(config.account),
         Some("Cloudflare Workers".to_owned()),
     )
     .await;
-    if onboarding(host).await == Some(CloudOnboardingState::Unconfigured) {
-        let onboarding = CloudOnboardingState::Connected {
-            account: config.account,
-        };
-        set_onboarding(host, onboarding).await?;
-    }
     Ok(())
-}
-
-async fn onboarding<H: Host>(host: &H) -> Option<CloudOnboardingState> {
-    let request = Value::Null;
-    call_json::<H, Value, ListRuntimesRes>(host, services::RUNTIMES, "list", &request)
-        .await
-        .ok()
-        .map(|listed| listed.onboarding)
 }
 
 pub(crate) async fn dispatch<H: Host>(
@@ -111,55 +102,42 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
 }
 
 async fn sign_in<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    set_onboarding(host, CloudOnboardingState::SigningIn).await?;
-    register_account(host, AccountStatus::SigningIn, None, Some("Opening Cloudflare login...".to_owned())).await;
-    let login: CloudAuthStatusRes = match credentials(host, "login").await {
-        Ok(login) => login,
+    register_target(
+        host,
+        RuntimeReadiness::SettingUp,
+        Some("Signing in to Cloudflare...".to_owned()),
+    )
+    .await?;
+    register_account(
+        host,
+        AccountStatus::SigningIn,
+        None,
+        Some("Opening Cloudflare login...".to_owned()),
+    )
+    .await;
+    let account = match provision::login(host).await {
+        Ok(account) => account,
         Err(error) => return fail(host, error.message).await,
     };
-    if !login.signed_in {
-        let message = login
-            .message
-            .unwrap_or_else(|| "Cloudflare sign-in was not completed".to_owned());
-        return fail(host, message).await;
-    }
-    set_onboarding(host, CloudOnboardingState::SettingUp).await?;
-    let provision: CloudProvisionRes = match credentials(host, "provision").await {
-        Ok(provision) => provision,
+    register_target(
+        host,
+        RuntimeReadiness::SettingUp,
+        Some("Deploying Cloudflare Worker...".to_owned()),
+    )
+    .await?;
+    let provisioned = match provision::provision(host, account).await {
+        Ok(provisioned) => provisioned,
         Err(error) => return fail(host, error.message).await,
-    };
-    let account = provision.account.clone().or(login.account).unwrap_or_default();
-    let worker_url = provision.worker_url.clone();
-    if !provision.ok {
-        let message = provision
-            .message
-            .unwrap_or_else(|| "Cloudflare provisioning failed".to_owned());
-        return fail(host, message).await;
-    }
-    let Some(worker_url) = worker_url else {
-        let message = provision
-            .message
-            .unwrap_or_else(|| "Cloudflare provisioning failed".to_owned());
-        return fail(host, message).await;
     };
     finish_sign_in(
         host,
         CloudflareConfig {
-            account,
-            worker_url,
-            api_token: provision.api_token,
+            account: provisioned.account,
+            worker_url: provisioned.worker_url,
+            api_token: Some(provisioned.api_token),
         },
     )
     .await
-}
-
-async fn credentials<H, T>(host: &H, method: &str) -> Result<T, HostError>
-where
-    H: Host,
-    T: DeserializeOwned,
-{
-    let request = Value::Null;
-    call_json(host, services::CLOUD_AUTH, method, &request).await
 }
 
 async fn finish_sign_in<H: Host>(
@@ -167,8 +145,12 @@ async fn finish_sign_in<H: Host>(
     config: CloudflareConfig,
 ) -> Result<UiActionRes, HostError> {
     store::put(host, NAMESPACE, CONFIG_KEY, &config).await?;
-    let detail = Some(config.account.clone());
-    register_target(host, RuntimeReadiness::Ready, detail).await?;
+    register_target(
+        host,
+        RuntimeReadiness::Ready,
+        Some(format!("Connected ({})", config.account)),
+    )
+    .await?;
     register_account(
         host,
         AccountStatus::SignedIn,
@@ -176,10 +158,6 @@ async fn finish_sign_in<H: Host>(
         Some("Cloudflare Workers".to_owned()),
     )
     .await;
-    let onboarding = CloudOnboardingState::Connected {
-        account: config.account.clone(),
-    };
-    set_onboarding(host, onboarding).await?;
     emit_updated(host).await?;
     Ok(UiActionRes {
         ok: true,
@@ -197,7 +175,6 @@ async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
     register_account(host, AccountStatus::SignedOut, None, None).await;
     set_default(host, LOCAL).await?;
-    set_onboarding(host, CloudOnboardingState::Unconfigured).await?;
     emit_updated(host).await?;
     Ok(done(json!({ "signed_out": true })))
 }
@@ -226,23 +203,20 @@ async fn register_account<H: Host>(
 }
 
 async fn fail<H: Host>(host: &H, message: String) -> Result<UiActionRes, HostError> {
+    register_target(host, RuntimeReadiness::Error, Some(message.clone())).await?;
     register_account(host, AccountStatus::Error, None, Some(message.clone())).await;
-    let onboarding = CloudOnboardingState::Error {
-        message: message.clone(),
-    };
-    set_onboarding(host, onboarding).await?;
+    emit_updated(host).await?;
     Ok(failed(message))
 }
 
 async fn skip<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    set_onboarding(host, CloudOnboardingState::Skipped).await?;
     set_default(host, LOCAL).await?;
     emit_updated(host).await?;
     Ok(done(Value::Null))
 }
 
 async fn reset_onboarding<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    set_onboarding(host, CloudOnboardingState::Unconfigured).await?;
+    register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
     emit_updated(host).await?;
     Ok(done(Value::Null))
 }
@@ -575,14 +549,6 @@ async fn register_target<H: Host>(
     call_void(host, services::RUNTIMES, "register", &request).await
 }
 
-async fn set_onboarding<H: Host>(
-    host: &H,
-    onboarding: CloudOnboardingState,
-) -> Result<(), HostError> {
-    let request = SetOnboardingReq { onboarding };
-    call_void(host, services::RUNTIMES, "set_onboarding", &request).await
-}
-
 async fn set_default<H: Host>(host: &H, runtime_id: &str) -> Result<(), HostError> {
     let request = SetDefaultRuntimeReq {
         runtime_id: runtime_id.to_owned(),
@@ -602,10 +568,14 @@ fn target(readiness: RuntimeReadiness, status_detail: Option<String>) -> Runtime
         service: SERVICE.to_owned(),
         label: "Cloudflare".to_owned(),
         icon: "cloud".to_owned(),
-        description: "Durable threads on Cloudflare Workers".to_owned(),
+        description: "Remote durable threads on Cloudflare Workers with isolated code execution"
+            .to_owned(),
         priority: 100,
         readiness,
         status_detail,
+        connect_action: Some("sign_in".to_owned()),
+        connect_label: Some("Sign in".to_owned()),
+        disconnect_action: Some("sign_out".to_owned()),
     }
 }
 

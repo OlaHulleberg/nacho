@@ -19,8 +19,8 @@ use tokio::sync::mpsc;
 
 use crate::WasmtimeLoader;
 use crate::capabilities::{
-    KernelControlPlugin, LocalCloudAuthPlugin, LocalEnvPlugin, LocalHttpPlugin,
-    LocalWasmExecPlugin, LocalWorkspacePlugin, SqliteStoragePlugin,
+    KernelControlPlugin, LocalEnvPlugin, LocalHttpPlugin, LocalWasmExecPlugin,
+    LocalWorkspacePlugin, SqliteStoragePlugin,
 };
 
 const PARSE_ERROR: i32 = -32700;
@@ -29,9 +29,10 @@ const DOWNSTREAM_ERROR: i32 = -32000;
 const OUTBOX_CAPACITY: usize = 512;
 
 #[derive(Clone)]
-struct AppState {
-    kernel: Kernel,
-    rpc: Arc<RpcAcpPlugin>,
+pub(crate) struct AppState {
+    pub(crate) kernel: Kernel,
+    pub(crate) rpc: Arc<RpcAcpPlugin>,
+    pub(crate) token: Option<Arc<String>>,
 }
 
 pub async fn boot_full_kernel(
@@ -60,9 +61,6 @@ async fn mount_host_capabilities(kernel: &Kernel, db_path: Option<&Path>) -> Res
     kernel.register_plugin(Arc::new(storage), Payload::empty()).await?;
     kernel.register_plugin(Arc::new(LocalHttpPlugin::new()), Payload::empty()).await?;
     kernel.register_plugin(Arc::new(LocalWasmExecPlugin::new()), Payload::empty()).await?;
-    kernel
-        .register_plugin(Arc::new(LocalCloudAuthPlugin::new()), Payload::empty())
-        .await?;
     kernel
         .register_plugin(Arc::new(LocalEnvPlugin::new()), Payload::empty())
         .await?;
@@ -111,11 +109,27 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
 }
 
 pub fn build_router(kernel: Kernel, rpc: Arc<RpcAcpPlugin>) -> Router {
-    let state = AppState { kernel, rpc };
+    build_router_with_token(kernel, rpc, None)
+}
+
+pub fn build_router_with_token(
+    kernel: Kernel,
+    rpc: Arc<RpcAcpPlugin>,
+    token: Option<String>,
+) -> Router {
+    let token = token
+        .filter(|value| !value.trim().is_empty())
+        .map(Arc::new);
+    let state = AppState { kernel, rpc, token };
     Router::new()
         .route("/status", get(status))
         .route("/rpc", post(rpc_dispatch))
         .route("/ws", get(upgrade))
+        .merge(crate::remote_http::routes())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::remote_http::require_auth,
+        ))
         .with_state(state)
 }
 
@@ -124,8 +138,17 @@ pub async fn serve(
     kernel: Kernel,
     rpc: Arc<RpcAcpPlugin>,
 ) -> Result<(), std::io::Error> {
+    serve_with_token(addr, kernel, rpc, None).await
+}
+
+pub async fn serve_with_token(
+    addr: SocketAddr,
+    kernel: Kernel,
+    rpc: Arc<RpcAcpPlugin>,
+    token: Option<String>,
+) -> Result<(), std::io::Error> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, build_router(kernel, rpc)).await
+    axum::serve(listener, build_router_with_token(kernel, rpc, token)).await
 }
 
 async fn status(State(state): State<AppState>) -> Json<KernelStatus> {

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
 use nacho_contracts::runtime::RuntimeTarget;
+use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::services;
 use nacho_contracts::session::{GetEventsReq, GetEventsRes, ListSessionsRes, SessionEvent, SessionMeta};
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
@@ -21,9 +22,6 @@ use crate::projects::{self, ProjectsView};
 use crate::providers::{self, ProvidersView};
 use crate::runtime::{self, RuntimeView};
 use crate::state::{self, StudioState};
-
-const CLOUD_SERVICE: &str = "service.runtime.cloudflare";
-const CLOUD_PLUGIN: &str = "nacho.runtime.cloudflare";
 
 pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let studio = state::load(host).await?;
@@ -496,14 +494,21 @@ fn context_strip_right(runtimes: &RuntimeView, providers: &ProvidersView) -> UiN
             .payload(json!({ "view": "settings" }))
             .build();
     }
-    if runtime::onboarding_visible(&runtimes.list.onboarding) {
-        return Action::new("cf-sign-in", CLOUD_SERVICE, "sign_in")
-            .plugin_id(CLOUD_PLUGIN)
-            .icon("cloud")
-            .label("Connect Cloudflare")
-            .variant(ButtonVariant::Ghost)
-            .disabled(runtime::onboarding_busy(&runtimes.list.onboarding))
-            .build();
+    if runtimes.active.readiness != RuntimeReadiness::Ready
+        && let Some(action) = runtimes.active.connect_action.as_deref()
+    {
+        let label = format!("Connect {}", runtimes.active.label);
+        return Action::new(
+            &format!("runtime-connect-{}", runtimes.active.id),
+            &runtimes.active.service,
+            action,
+        )
+        .plugin_id(&runtimes.active.plugin_id)
+        .icon(runtime::icon(&runtimes.active))
+        .label(&label)
+        .variant(ButtonVariant::Ghost)
+        .disabled(runtimes.active.readiness == RuntimeReadiness::SettingUp)
+        .build();
     }
     nodes::text("Enter to send", TextSize::Xs, UiTone::Muted)
 }

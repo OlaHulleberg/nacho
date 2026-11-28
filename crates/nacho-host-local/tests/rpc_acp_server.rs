@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use nacho_contracts::services;
-use nacho_host_local::{boot_full_kernel, build_router, serve_stdio_lines};
+use nacho_host_local::{
+    boot_full_kernel, build_router, build_router_with_token, serve_stdio_lines,
+};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
@@ -335,5 +337,104 @@ async fn stdio_acp_streams_responses_and_updates() -> Result<(), Box<dyn Error>>
 
     drop(writer);
     server.await??;
+    Ok(())
+}
+
+async fn authed_get_json(
+    client: &reqwest::Client,
+    url: String,
+    auth: &str,
+) -> Result<Value, Box<dyn Error>> {
+    let text = client
+        .get(url)
+        .header("authorization", auth)
+        .send()
+        .await?
+        .text()
+        .await?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+async fn authed_post_text(
+    client: &reqwest::Client,
+    url: String,
+    auth: &str,
+    body: &Value,
+) -> Result<String, Box<dyn Error>> {
+    Ok(client
+        .post(url)
+        .header("authorization", auth)
+        .header("content-type", "application/json")
+        .body(serde_json::to_string(body)?)
+        .send()
+        .await?
+        .text()
+        .await?)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_http_sse_and_bearer_auth() -> Result<(), Box<dyn Error>> {
+    let (kernel, rpc) = boot_full_kernel(None).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = build_router_with_token(kernel, rpc, Some("secret-token".to_owned()));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let client = reqwest::Client::new();
+    let unauth = client
+        .get(format!("http://{addr}/sessions/r1/status"))
+        .send()
+        .await?;
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    let auth = "Bearer secret-token";
+    let status = client
+        .get(format!("http://{addr}/sessions/r1/status"))
+        .header("authorization", auth)
+        .send()
+        .await?;
+    assert_eq!(status.status().as_u16(), 200);
+
+    let synced_text = authed_post_text(
+        &client,
+        format!("http://{addr}/sessions/r1/workspace"),
+        auth,
+        &json!({ "files": { "seed.txt": "seeded" } }),
+    )
+    .await?;
+    let synced: Value = serde_json::from_str(&synced_text)?;
+    assert_eq!(synced["synced"], 1);
+
+    let turn_req = json!({
+        "session_id": "r1",
+        "prompt": "Create hello.txt",
+        "model_config": { "provider": "mock", "model": "mock-v1" },
+        "max_steps": 8
+    });
+    let stream_text = authed_post_text(
+        &client,
+        format!("http://{addr}/sessions/r1/turn/stream"),
+        auth,
+        &turn_req,
+    )
+    .await?;
+    assert!(stream_text.contains("\"type\":\"event\""));
+    assert!(stream_text.contains("\"type\":\"done\""));
+    assert!(stream_text.contains("\"completed\""));
+
+    let workspace = authed_get_json(&client, format!("http://{addr}/sessions/r1/workspace"), auth).await?;
+    assert_eq!(workspace["files"]["seed.txt"], "seeded");
+    assert_eq!(workspace["files"]["hello.txt"], "Hello from Nacho!");
+
+    let events = authed_get_json(
+        &client,
+        format!("http://{addr}/sessions/r1/events?after_seq=0"),
+        auth,
+    )
+    .await?;
+    assert!(!events["events"].as_array().ok_or("events")?.is_empty());
+
+    server.abort();
     Ok(())
 }

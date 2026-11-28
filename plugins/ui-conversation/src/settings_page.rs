@@ -1,8 +1,6 @@
 use nacho_contracts::projects::ProjectInfo;
 use nacho_contracts::providers::{KeySource, ProviderPreset};
-use nacho_contracts::runtime::{
-    CloudOnboardingState, ListRuntimesRes, RuntimeReadiness, RuntimeTarget,
-};
+use nacho_contracts::runtime::{ListRuntimesRes, RuntimeReadiness, RuntimeTarget};
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, DropdownItem, Justify, MenuDivider, NodeStyle,
     SurfaceBg, TextSize, UiNode, UiTone, WindowRegion,
@@ -17,9 +15,6 @@ use crate::projects::{self, ProjectsView};
 use crate::providers::{self, ProvidersView};
 use crate::runtime;
 use crate::state::StudioState;
-
-const CLOUD_SERVICE: &str = "service.runtime.cloudflare";
-const CLOUD_PLUGIN: &str = "nacho.runtime.cloudflare";
 const SECTIONS: [(&str, &str, &str); 4] = [
     ("models", "Models", "sparkles"),
     ("runtimes", "Runtimes", "cpu"),
@@ -518,18 +513,12 @@ fn action_row(provider: &ProviderPreset) -> UiNode {
 }
 
 fn runtimes_section(list: &ListRuntimesRes) -> UiNode {
-    let mut ordered: Vec<&RuntimeTarget> = list.runtimes.iter().collect();
-    ordered.sort_by_key(|target| if target.id == "local" { 0 } else { 1 });
     let mut rows = Vec::new();
-    for (idx, target) in ordered.into_iter().enumerate() {
+    for (idx, target) in list.runtimes.iter().enumerate() {
         if idx > 0 {
             rows.push(UiNode::Divider);
         }
-        rows.push(runtime_row(
-            target,
-            list.default_runtime_id.as_str(),
-            &list.onboarding,
-        ));
+        rows.push(runtime_row(target, list.default_runtime_id.as_str()));
     }
     let group = nodes::boxed(settings_group_style(), rows);
     nodes::boxed(
@@ -541,30 +530,23 @@ fn runtimes_section(list: &ListRuntimesRes) -> UiNode {
         vec![
             section_title(
                 "Execution Runtimes",
-                "Choose where new threads execute by default. You can also switch per-thread below the composer.",
+                "Choose where new threads execute by default. Any runtime plugin can register a host here.",
             ),
             group,
         ],
     )
 }
 
-fn runtime_row(
-    target: &RuntimeTarget,
-    default_id: &str,
-    onboarding: &CloudOnboardingState,
-) -> UiNode {
-    let detail = runtime_description(target, onboarding);
-    let mut title_items = vec![
+fn runtime_row(target: &RuntimeTarget, default_id: &str) -> UiNode {
+    let detail = runtime_description(target);
+    let title_items = vec![
         UiNode::StatusDot {
-            tone: runtime_tone(target, onboarding),
+            tone: runtime_tone(target),
             size: Some(6),
         },
         nodes::icon(runtime::icon(target), 14, UiTone::Muted),
         nodes::bold(target.label.as_str(), TextSize::Sm, UiTone::Default),
     ];
-    if target.id == "local" {
-        title_items.push(nodes::badge("Recommended", UiTone::Muted));
-    }
     let info = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -577,7 +559,7 @@ fn runtime_row(
             nodes::text(detail, TextSize::Xs, UiTone::Muted),
         ],
     );
-    let action = runtime_action(target, default_id, onboarding);
+    let action = runtime_action(target, default_id);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -591,43 +573,40 @@ fn runtime_row(
     )
 }
 
-fn runtime_description(target: &RuntimeTarget, onboarding: &CloudOnboardingState) -> String {
-    if target.id == "local" {
-        return "Direct access to local project files, shell commands, Git diffs, and live token streaming.".to_owned();
+fn runtime_description(target: &RuntimeTarget) -> String {
+    match target.status_detail.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(detail) if !target.description.is_empty() => {
+            format!("{detail} · {}", target.description)
+        }
+        Some(detail) => detail.to_owned(),
+        None => target.description.clone(),
     }
-    if target.id == "cloudflare" {
-        return match onboarding {
-            CloudOnboardingState::Connected { account } if !account.is_empty() => format!(
-                "Connected ({account}). Remote durable threads on Cloudflare Workers with isolated code execution."
-            ),
-            _ => "Remote durable threads on Cloudflare Workers with isolated code execution across devices.".to_owned(),
-        };
-    }
-    target.description.clone()
 }
 
-fn runtime_tone(target: &RuntimeTarget, onboarding: &CloudOnboardingState) -> UiTone {
-    if target.readiness == RuntimeReadiness::Ready
-        && !matches!(onboarding, CloudOnboardingState::Error { .. })
+fn runtime_tone(target: &RuntimeTarget) -> UiTone {
+    match target.readiness {
+        RuntimeReadiness::Ready => UiTone::Success,
+        RuntimeReadiness::Error => UiTone::Danger,
+        RuntimeReadiness::NeedsAuth | RuntimeReadiness::SettingUp => UiTone::Warning,
+    }
+}
+
+fn runtime_action(target: &RuntimeTarget, default_id: &str) -> UiNode {
+    if target.readiness != RuntimeReadiness::Ready
+        && let Some(action) = target.connect_action.as_deref()
     {
-        UiTone::Success
-    } else {
-        UiTone::Warning
-    }
-}
-
-fn runtime_action(
-    target: &RuntimeTarget,
-    default_id: &str,
-    onboarding: &CloudOnboardingState,
-) -> UiNode {
-    if target.id == "cloudflare" && target.readiness != RuntimeReadiness::Ready {
-        return Action::new("runtime-sign-in", CLOUD_SERVICE, "sign_in")
-            .plugin_id(CLOUD_PLUGIN)
-            .icon("cloud")
-            .label("Sign in")
-            .variant(ButtonVariant::Primary)
-            .build();
+        let label = target.connect_label.as_deref().unwrap_or("Connect");
+        return Action::new(
+            &format!("runtime-connect-{}", target.id),
+            &target.service,
+            action,
+        )
+        .plugin_id(&target.plugin_id)
+        .icon(runtime::icon(target))
+        .label(label)
+        .variant(ButtonVariant::Primary)
+        .disabled(target.readiness == RuntimeReadiness::SettingUp)
+        .build();
     }
     let primary = if target.id == default_id {
         nodes::badge("Default", UiTone::Accent)
@@ -642,16 +621,20 @@ fn runtime_action(
         .payload(json!({ "runtime_id": &target.id }))
         .build()
     };
-    if target.id == "cloudflare"
-        && matches!(onboarding, CloudOnboardingState::Connected { .. })
+    if target.readiness == RuntimeReadiness::Ready
+        && let Some(action) = target.disconnect_action.as_deref()
     {
-        let sign_out = Action::new("runtime-sign-out", CLOUD_SERVICE, "sign_out")
-            .plugin_id(CLOUD_PLUGIN)
-            .icon("log-out")
-            .label("Sign out")
-            .variant(ButtonVariant::Danger)
-            .build();
-        return nodes::row(8, vec![primary, sign_out]);
+        let disconnect = Action::new(
+            &format!("runtime-disconnect-{}", target.id),
+            &target.service,
+            action,
+        )
+        .plugin_id(&target.plugin_id)
+        .icon("log-out")
+        .label("Disconnect")
+        .variant(ButtonVariant::Danger)
+        .build();
+        return nodes::row(8, vec![primary, disconnect]);
     }
     primary
 }

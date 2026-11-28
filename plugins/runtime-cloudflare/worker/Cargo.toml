@@ -1,0 +1,55 @@
+[package]
+name = "nacho-host-cf"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "100% Rust Cloudflare Workers Durable Object host for Nacho."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nacho-kernel = { path = "../../../crates/nacho-kernel" }
+nacho-contracts = { path = "../../../crates/nacho-contracts" }
+session-log = { path = "../../session-log", features = ["native"] }
+llm = { path = "../../llm", features = ["native"] }
+nacho-accounts = { path = "../../accounts", features = ["native"] }
+nacho-codemode = { path = "../../codemode", features = ["native"] }
+nacho-projects = { path = "../../projects", features = ["native"] }
+nacho-tools-core = { path = "../../tools-core", features = ["native"] }
+nacho-durable-loop = { path = "../../durable-loop", features = ["native"] }
+nacho-orchestration = { path = "../../orchestration", features = ["native"] }
+nacho-swarm = { path = "../../swarm", features = ["native"] }
+nacho-github = { path = "../../github", features = ["native"] }
+nacho-providers = { path = "../../providers", features = ["native"] }
+nacho-provider-anthropic = { path = "../../provider-anthropic", features = ["native"] }
+nacho-provider-deepseek = { path = "../../provider-deepseek", features = ["native"] }
+nacho-provider-openai = { path = "../../provider-openai", features = ["native"] }
+nacho-provider-openrouter = { path = "../../provider-openrouter", features = ["native"] }
+nacho-provider-gemini = { path = "../../provider-gemini", features = ["native"] }
+nacho-ui-registry = { path = "../../ui-registry", features = ["native"] }
+nacho-ui-theme-obsidian = { path = "../../ui-theme-obsidian", features = ["native"] }
+nacho-ui-shell = { path = "../../ui-shell", features = ["native"] }
+nacho-ui-sidebar = { path = "../../ui-sidebar", features = ["native"] }
+nacho-ui-conversation = { path = "../../ui-conversation", features = ["native"] }
+nacho-ui-workbench = { path = "../../ui-workbench", features = ["native"] }
+worker = "0.9"
+futures-channel = "0.3"
+futures-util = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+too_many_arguments = "deny"
+struct_excessive_bools = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"

@@ -16,7 +16,6 @@ pub mod services {
     pub const KERNEL_CONTROL: &str = "service.kernel_control";
     pub const RUNTIMES: &str = "service.runtimes";
     pub const ACCOUNTS: &str = "service.accounts";
-    pub const CLOUD_AUTH: &str = "service.cloud_auth";
     pub const ENV: &str = "service.env";
     pub const PROVIDERS: &str = "service.providers";
     pub const PROJECTS: &str = "service.projects";
@@ -1363,6 +1362,12 @@ pub mod runtime {
         pub readiness: RuntimeReadiness,
         #[serde(default)]
         pub status_detail: Option<String>,
+        #[serde(default)]
+        pub connect_action: Option<String>,
+        #[serde(default)]
+        pub connect_label: Option<String>,
+        #[serde(default)]
+        pub disconnect_action: Option<String>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1376,29 +1381,11 @@ pub mod runtime {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-    #[serde(tag = "state", rename_all = "snake_case")]
-    pub enum CloudOnboardingState {
-        #[default]
-        Unconfigured,
-        SigningIn,
-        SettingUp,
-        Connected {
-            account: String,
-        },
-        Skipped,
-        Error {
-            message: String,
-        },
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
     pub struct ListRuntimesRes {
         #[serde(default)]
         pub runtimes: Vec<RuntimeTarget>,
         #[serde(default)]
         pub default_runtime_id: String,
-        #[serde(default)]
-        pub onboarding: CloudOnboardingState,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1423,39 +1410,10 @@ pub mod runtime {
         pub runtime_id: String,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct SetOnboardingReq {
-        pub onboarding: CloudOnboardingState,
-    }
-
     #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
     pub struct ListThreadRuntimesRes {
         #[serde(default)]
         pub assignments: BTreeMap<String, String>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct CloudAuthStatusRes {
-        pub signed_in: bool,
-        #[serde(default)]
-        pub account: Option<String>,
-        #[serde(default)]
-        pub worker_url: Option<String>,
-        #[serde(default)]
-        pub message: Option<String>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct CloudProvisionRes {
-        pub ok: bool,
-        #[serde(default)]
-        pub account: Option<String>,
-        #[serde(default)]
-        pub worker_url: Option<String>,
-        #[serde(default)]
-        pub api_token: Option<String>,
-        #[serde(default)]
-        pub message: Option<String>,
     }
 }
 
@@ -1719,6 +1677,8 @@ pub mod projects {
         pub timeout_ms: Option<u64>,
         #[serde(default)]
         pub session_id: Option<String>,
+        #[serde(default)]
+        pub stdin: Option<String>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

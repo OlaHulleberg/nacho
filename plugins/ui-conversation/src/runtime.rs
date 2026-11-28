@@ -1,6 +1,5 @@
 use nacho_contracts::runtime::{
-    CloudOnboardingState, GetThreadRuntimeReq, ListRuntimesRes, RuntimeReadiness, RuntimeTarget,
-    ThreadRuntimeRes,
+    GetThreadRuntimeReq, ListRuntimesRes, RuntimeReadiness, RuntimeTarget, ThreadRuntimeRes,
 };
 use nacho_contracts::services;
 use serde_json::Value;
@@ -23,10 +22,13 @@ pub(crate) fn default_target() -> RuntimeTarget {
         service: "service.runtime.local".to_owned(),
         label: DEFAULT_LABEL.to_owned(),
         icon: DEFAULT_ICON.to_owned(),
-        description: "Run directly on this machine with no VM overhead".to_owned(),
+        description: "Run directly on this machine with direct files, shell, and Git".to_owned(),
         priority: 0,
         readiness: RuntimeReadiness::Ready,
         status_detail: None,
+        connect_action: None,
+        connect_label: None,
+        disconnect_action: None,
     }
 }
 
@@ -34,7 +36,6 @@ pub(crate) fn fallback_list() -> ListRuntimesRes {
     ListRuntimesRes {
         runtimes: vec![default_target()],
         default_runtime_id: DEFAULT_ID.to_owned(),
-        onboarding: CloudOnboardingState::Skipped,
     }
 }
 
@@ -117,21 +118,4 @@ pub(crate) fn icon(target: &RuntimeTarget) -> &str {
     } else {
         target.icon.as_str()
     }
-}
-
-pub(crate) fn onboarding_visible(onboarding: &CloudOnboardingState) -> bool {
-    matches!(
-        onboarding,
-        CloudOnboardingState::Unconfigured
-            | CloudOnboardingState::SigningIn
-            | CloudOnboardingState::SettingUp
-            | CloudOnboardingState::Error { .. }
-    )
-}
-
-pub(crate) fn onboarding_busy(onboarding: &CloudOnboardingState) -> bool {
-    matches!(
-        onboarding,
-        CloudOnboardingState::SigningIn | CloudOnboardingState::SettingUp
-    )
 }

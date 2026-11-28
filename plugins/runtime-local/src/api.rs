@@ -48,10 +48,13 @@ fn target() -> RuntimeTarget {
         service: SERVICE.to_owned(),
         label: "This machine".to_owned(),
         icon: "laptop".to_owned(),
-        description: "Run directly on this machine with no VM overhead".to_owned(),
+        description: "Run directly on this machine with direct files, shell, and Git".to_owned(),
         priority: 50,
         readiness: RuntimeReadiness::Ready,
         status_detail: None,
+        connect_action: None,
+        connect_label: None,
+        disconnect_action: None,
     }
 }
 

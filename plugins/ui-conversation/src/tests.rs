@@ -4,8 +4,8 @@ use std::sync::Mutex;
 
 use nacho_contracts::agent::{LoopPhase, RunTurnReq, TurnRes};
 use nacho_contracts::runtime::{
-    CloudOnboardingState, GetThreadRuntimeReq, ListRuntimesRes, RuntimeReadiness, RuntimeTarget,
-    SetDefaultRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes,
+    GetThreadRuntimeReq, ListRuntimesRes, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq,
+    SetThreadRuntimeReq, ThreadRuntimeRes,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{
@@ -349,7 +349,13 @@ fn provider_state(ready: bool) -> Value {
     })
 }
 
-fn target(id: &str, label: &str, icon: &str, readiness: RuntimeReadiness) -> RuntimeTarget {
+fn target(
+    id: &str,
+    label: &str,
+    icon: &str,
+    readiness: RuntimeReadiness,
+    connect: Option<&str>,
+) -> RuntimeTarget {
     RuntimeTarget {
         id: id.to_owned(),
         plugin_id: format!("nacho.runtime.{id}"),
@@ -360,13 +366,16 @@ fn target(id: &str, label: &str, icon: &str, readiness: RuntimeReadiness) -> Run
         priority: 0,
         readiness,
         status_detail: None,
+        connect_action: connect.map(str::to_owned),
+        connect_label: connect.map(|_| "Sign in".to_owned()),
+        disconnect_action: connect.map(|_| "sign_out".to_owned()),
     }
 }
 
 fn runtimes(ready: bool) -> ListRuntimesRes {
     ListRuntimesRes {
         runtimes: vec![
-            target("local", "This machine", "laptop", RuntimeReadiness::Ready),
+            target("local", "This machine", "laptop", RuntimeReadiness::Ready, None),
             target(
                 "cloudflare",
                 "Cloudflare",
@@ -376,14 +385,10 @@ fn runtimes(ready: bool) -> ListRuntimesRes {
                 } else {
                     RuntimeReadiness::NeedsAuth
                 },
+                Some("sign_in"),
             ),
         ],
         default_runtime_id: "local".to_owned(),
-        onboarding: if ready {
-            CloudOnboardingState::Skipped
-        } else {
-            CloudOnboardingState::Unconfigured
-        },
     }
 }
 
@@ -545,7 +550,7 @@ fn settings_page_switches_between_runtimes_and_workspaces_tabs() {
     assert!(action(&host, "set_settings_tab", json!({ "tab": "runtimes" })).ok);
     let runtimes_tree = render(&host);
     assert!(runtimes_tree.contains("Execution Runtimes"));
-    assert!(runtimes_tree.contains("runtime-sign-in"));
+    assert!(runtimes_tree.contains("runtime-connect-cloudflare"));
 
     assert!(action(&host, "set_settings_tab", json!({ "tab": "workspaces" })).ok);
     let workspaces_tree = render(&host);

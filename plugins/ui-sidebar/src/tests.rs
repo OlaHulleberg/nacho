@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use nacho_contracts::projects::{ListProjectsRes, ProjectInfo, ProjectSessionReq};
 use nacho_contracts::runtime::{
-    CloudOnboardingState, ListRuntimesRes, RuntimeReadiness, RuntimeTarget, SetThreadRuntimeReq,
+    ListRuntimesRes, RuntimeReadiness, RuntimeTarget, SetThreadRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{CreateSessionReq, DeleteSessionReq, SessionKind, SessionMeta};
@@ -342,7 +342,7 @@ fn project_header_shows_branch() {
 #[test]
 fn threads_show_runtime_icons_and_labels() {
     let host = FakeHost::default();
-    host.seed_runtimes(runtime_list(CloudOnboardingState::Skipped, "local"));
+    host.seed_runtimes(runtime_list(RuntimeReadiness::Ready, "local"));
     host.seed_session("sess-1", "Local thread", None);
     host.seed_session("sess-2", "Forked cloud thread", Some("sess-1"));
     host.seed_session("sess-3", "Cloud thread", None);
@@ -358,14 +358,14 @@ fn threads_show_runtime_icons_and_labels() {
 }
 
 #[test]
-fn footer_shows_cloudflare_setup_state() {
+fn footer_shows_runtime_setup_state_generically() {
     let host = FakeHost::default();
-    host.seed_runtimes(runtime_list(CloudOnboardingState::Unconfigured, "cloudflare"));
+    host.seed_runtimes(runtime_list(RuntimeReadiness::NeedsAuth, "cloudflare"));
     let tree = render(&host);
     assert!(tree.contains("Cloudflare · Setup"));
     assert!(tree.contains("\"status_tone\":\"warning\""));
 
-    host.seed_runtimes(runtime_list(CloudOnboardingState::Unconfigured, "local"));
+    host.seed_runtimes(runtime_list(RuntimeReadiness::NeedsAuth, "local"));
     let local_tree = render(&host);
     assert!(local_tree.contains("This machine"));
     assert!(!local_tree.contains("Cloudflare · Setup"));
@@ -387,7 +387,7 @@ fn search_filters_threads() {
 fn new_thread_clears_selection_without_creating_empty_session() {
     let host = FakeHost::default();
     host.seed_project("main");
-    host.seed_runtimes(runtime_list(CloudOnboardingState::Skipped, "local"));
+    host.seed_runtimes(runtime_list(RuntimeReadiness::Ready, "local"));
     action(&host, "select_session", json!({ "session_id": "sess-1" }));
     let response = action(&host, "new_thread", Value::Null);
     assert!(response.ok);
@@ -506,7 +506,7 @@ fn subagents_are_hidden_from_sidebar_and_counted_on_parent() {
     assert!(!tree.contains("@bob"));
 }
 
-fn target(id: &str, label: &str, icon: &str) -> RuntimeTarget {
+fn target(id: &str, label: &str, icon: &str, readiness: RuntimeReadiness) -> RuntimeTarget {
     RuntimeTarget {
         id: id.to_owned(),
         plugin_id: format!("nacho.runtime.{id}"),
@@ -515,18 +515,20 @@ fn target(id: &str, label: &str, icon: &str) -> RuntimeTarget {
         icon: icon.to_owned(),
         description: String::new(),
         priority: 0,
-        readiness: RuntimeReadiness::Ready,
+        readiness,
         status_detail: None,
+        connect_action: None,
+        connect_label: None,
+        disconnect_action: None,
     }
 }
 
-fn runtime_list(onboarding: CloudOnboardingState, default_runtime_id: &str) -> ListRuntimesRes {
+fn runtime_list(remote_readiness: RuntimeReadiness, default_runtime_id: &str) -> ListRuntimesRes {
     ListRuntimesRes {
         runtimes: vec![
-            target("local", "This machine", "laptop"),
-            target("cloudflare", "Cloudflare", "cloud"),
+            target("local", "This machine", "laptop", RuntimeReadiness::Ready),
+            target("cloudflare", "Cloudflare", "cloud", remote_readiness),
         ],
         default_runtime_id: default_runtime_id.to_owned(),
-        onboarding,
     }
 }

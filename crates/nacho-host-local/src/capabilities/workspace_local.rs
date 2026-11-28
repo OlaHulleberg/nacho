@@ -389,18 +389,15 @@ fn collect_file_hits(
     }
 }
 
-async fn shell_run(
-    req: ShellRunReq,
-    mut cancel_rx: watch::Receiver<bool>,
-) -> Result<Payload, KernelError> {
-    let timeout_ms = req
-        .timeout_ms
-        .unwrap_or(DEFAULT_TIMEOUT_MS)
-        .clamp(500, MAX_TIMEOUT_MS);
+fn spawn_shell_child(req: &ShellRunReq) -> Result<tokio::process::Child, KernelError> {
     let mut cmd = Command::new("bash");
     cmd.arg("-lc")
         .arg(&req.command)
-        .stdin(Stdio::null())
+        .stdin(if req.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
@@ -409,6 +406,27 @@ async fn shell_run(
         cmd.current_dir(&req.cwd);
     }
     let mut child = cmd.spawn().map_err(io_err)?;
+    if let Some(input) = req.stdin.clone()
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let _ = stdin.write_all(input.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
+    Ok(child)
+}
+
+async fn shell_run(
+    req: ShellRunReq,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<Payload, KernelError> {
+    let timeout_ms = req
+        .timeout_ms
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .clamp(500, MAX_TIMEOUT_MS);
+    let mut child = spawn_shell_child(&req)?;
     let pid = child.id();
     let out_task = spawn_pipe_reader(child.stdout.take());
     let err_task = spawn_pipe_reader(child.stderr.take());

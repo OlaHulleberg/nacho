@@ -687,8 +687,8 @@ fn profile_summary(
     accounts: &ListAccountsRes,
 ) -> (String, String, UiTone) {
     let target = runtimes.default_target();
-    let fallback_sub = runtime::footer_label(&runtimes.list.onboarding, &target);
-    let fallback_tone = runtime::status_tone(&runtimes.list.onboarding, &target);
+    let fallback_sub = runtime::footer_label(&target);
+    let fallback_tone = runtime::status_tone(&target);
     let Some(account) = primary_account(accounts) else {
         return ("Nacho Studio".to_owned(), fallback_sub, fallback_tone);
     };
@@ -730,7 +730,7 @@ fn profile_menu(
     compact: bool,
 ) -> UiNode {
     let target = runtimes.default_target();
-    let runtime_label = runtime::footer_label(&runtimes.list.onboarding, &target);
+    let runtime_label = runtime::footer_label(&target);
     let (title, subtitle, tone) = profile_summary(runtimes, accounts);
     let label = if compact { String::new() } else { title };
     UiNode::Dropdown {

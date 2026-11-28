@@ -37,11 +37,11 @@ Nacho is a 100% Rust, microkernel-first AI agent harness built on **Cordis** pri
   │  • session-log (append-only)   • llm (providers / AI Gateway)   │
   │  • rpc-acp (client bridge)     • providers / runtimes / ui      │
   └──────────────────────────────┬──────────────────────────────────┘
-                                 │  Host Capabilities (storage, http, sandbox)
+                                 │  Host Primitives (storage, http, fs, shell, sandbox)
          ┌───────────────────────┴───────────────────────┐
          ▼                                               ▼
-  nacho-host-local (Tokio + Wasmtime + SQLite)    nacho-host-cf (workers-rs DO + DO SQLite
-                                                   + Dynamic Workers + CF Containers)
+  nacho-host-local (Tokio + Wasmtime + SQLite)    plugins/runtime-*/ (pluggable hosts:
+  Unified RPC/WS + HTTP/SSE remote wire protocol  Cloudflare Workers DO, Hetzner/VPS, etc.)
 ```
 
 ---
@@ -73,7 +73,7 @@ Nacho is a 100% Rust, microkernel-first AI agent harness built on **Cordis** pri
     - **`exec-cf-isolate` (fast path):** Spins up a Cloudflare Dynamic Worker (`env.LOADER.load(...)`) V8/WASM isolate *just for that single command* (~ms startup).
     - **`exec-cf-container` (heavy path):** Falls back to an on-demand Cloudflare Container / microVM with workspace state projected from DO SQLite when a command needs real Linux binaries/compilers.
     - **`exec-local-wasm` (local dev parity):** Runs single-command Wasmtime sandboxes locally so everything develops and tests cleanly offline.
-- **100% Rust Cloudflare Host (`nacho-host-cf`):** Built on `workers-rs` Durable Objects + native DO SQLite (`state.storage().sql()`), with thin `wasm-bindgen` bindings for `env.LOADER` and `ctx.container`.
+- **Plugin-owned Hosts (`plugins/runtime-*`):** Core `crates/` contain zero vendor or cloud-specific code. Every remote host (such as `plugins/runtime-cloudflare/`, which bundles its own `worker/` Durable Object target and provisions itself over generic `service.shell_local` + `service.http`) is a plugin. Any Linux server (Hetzner, Fly, Docker, SSH) can run `nacho-host-local serve --host 0.0.0.0 --token ...` and speak the exact same HTTP+SSE remote runtime protocol (`/sessions/:id/turn/stream`, `/events`, `/workspace`, `/service/:svc/:method`).
 
 ### 3.4 UI & Protocol Split (GPUI First, ACP Native)
 - **`plugin-rpc-acp`:** Implements the **Agent Client Protocol (ACP)** (`agent-client-protocol` crate) for sessions, streaming output, tool calls, diffs, and permissions over stdio / WebSocket / local IPC, plus a lightweight `nacho/*` extension namespace for kernel & plugin inspection/hot-reload.
@@ -119,8 +119,7 @@ nacho/
 │   ├── nacho-kernel/         # Pure Cordis microkernel
 │   ├── nacho-wit/            # Canonical WIT contracts
 │   ├── nacho-sdk/            # Rust plugin author SDK & macros
-│   ├── nacho-host-local/     # Local host: Tokio + Wasmtime + SQLite + FS/Git/Shell + WS/stdio
-│   ├── nacho-host-cf/        # Cloudflare host: workers-rs DO + SQLite + LOADER
+│   ├── nacho-host-local/     # Generic host: Tokio + Wasmtime + SQLite + FS/Git/Shell + WS/HTTP/SSE
 │   └── nacho-gpui/           # Pure thin GPUI primitive renderer (zero hardcoded chrome/animations)
 └── plugins/                  # Standard bundled dual-mode plugins (wasm32-wasip2 + native)
     ├── session-log/          # Append-only trajectory log, replay, forking
@@ -131,7 +130,7 @@ nacho/
     ├── tools-core/           # Pluggable coding tools (read/write/edit/list/search/run/code_exec)
     ├── durable-loop/         # Cancellable multi-tool pi-durable state machine
     ├── codemode/             # Code-mode VFS & ephemeral sandbox runner
-    ├── runtime-{registry,local,cloudflare}/  # Pluggable per-thread execution targets
+    ├── runtime-{registry,local,cloudflare}/  # Pluggable host targets (incl. runtime-cloudflare/worker/)
     ├── rpc-acp/              # ACP + Nacho kernel control RPC bridge
     ├── ui-registry/          # Dynamic UI provider & recursive WindowRoot/SlotRef composer
     └── ui-{theme-obsidian,shell,sidebar,conversation,workbench}/  # Bundled Studio UI plugins
@@ -148,7 +147,7 @@ nacho/
 
 ### Phase 2 — Durable Loop & Cloudflare Computer
 - Build `session-log`, `llm`, `durable-loop`, `codemode`, and `exec-local-wasm`.
-- Build `nacho-host-cf` (`workers-rs` DO + DO SQLite) with `exec-cf-isolate` and `exec-cf-container`.
+- Build `plugins/runtime-cloudflare/worker` (`workers-rs` DO + DO SQLite) with `exec-cf-isolate` and `exec-cf-container`.
 - Verify an end-to-end crash-resilient agent session running on Cloudflare with per-command sandboxes.
 
 ### Phase 3 — Protocol, ACP & GPUI Renderer

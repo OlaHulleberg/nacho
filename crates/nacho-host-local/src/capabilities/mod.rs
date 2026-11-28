@@ -1,4 +1,3 @@
-pub mod cloud_auth_local;
 pub mod env_local;
 pub mod exec_local_wasm;
 pub mod http_local;
@@ -6,7 +5,6 @@ pub mod kernel_control;
 pub mod storage_sqlite;
 pub mod workspace_local;
 
-pub use cloud_auth_local::LocalCloudAuthPlugin;
 pub use env_local::LocalEnvPlugin;
 pub use exec_local_wasm::LocalWasmExecPlugin;
 pub use http_local::LocalHttpPlugin;

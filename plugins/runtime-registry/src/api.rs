@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
 use nacho_contracts::runtime::{
-    CloudOnboardingState, GetThreadRuntimeReq, ListRuntimesRes, ListThreadRuntimesRes,
-    RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, SetOnboardingReq,
-    SetThreadRuntimeReq, ThreadRuntimeRes, UnregisterRuntimeReq,
+    GetThreadRuntimeReq, ListRuntimesRes, ListThreadRuntimesRes, RegisterRuntimeReq,
+    RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes,
+    UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::topics;
@@ -14,9 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, decode, encode};
-use crate::manifest::{
-    DEFAULT_KEY, ID, LOCAL, NAMESPACE, ONBOARDING_KEY, TARGETS_KEY, THREADS_NAMESPACE,
-};
+use crate::manifest::{DEFAULT_KEY, ID, LOCAL, NAMESPACE, TARGETS_KEY, THREADS_NAMESPACE};
 use crate::store;
 
 pub(crate) async fn dispatch<H: Host>(
@@ -33,7 +31,6 @@ pub(crate) async fn dispatch<H: Host>(
         "unregister" => unregister(host, decode(input)?).await,
         "list" => list(host).await,
         "set_default" => set_default(host, decode(input)?).await,
-        "set_onboarding" => set_onboarding(host, decode(input)?).await,
         "get_thread_runtime" => get_thread_runtime(host, decode(input)?).await,
         "set_thread_runtime" => set_thread_runtime(host, decode(input)?).await,
         "list_thread_runtimes" => list_thread_runtimes(host).await,
@@ -60,11 +57,10 @@ async fn unregister<H: Host>(host: &H, request: UnregisterRuntimeReq) -> Result<
 }
 
 async fn list<H: Host>(host: &H) -> Result<Value, HostError> {
-    let (runtimes, default_runtime_id, onboarding) = snapshot(host).await?;
+    let (runtimes, default_runtime_id) = snapshot(host).await?;
     encode(&ListRuntimesRes {
         runtimes,
         default_runtime_id,
-        onboarding,
     })
 }
 
@@ -74,17 +70,11 @@ async fn set_default<H: Host>(host: &H, request: SetDefaultRuntimeReq) -> Result
     Ok(Value::Null)
 }
 
-async fn set_onboarding<H: Host>(host: &H, request: SetOnboardingReq) -> Result<Value, HostError> {
-    store::put(host, NAMESPACE, ONBOARDING_KEY, &request.onboarding).await?;
-    emit_updated(host).await?;
-    Ok(Value::Null)
-}
-
 async fn get_thread_runtime<H: Host>(
     host: &H,
     request: GetThreadRuntimeReq,
 ) -> Result<Value, HostError> {
-    let (runtimes, default_id, _) = snapshot(host).await?;
+    let (runtimes, default_id) = snapshot(host).await?;
     let runtime_id = thread_runtime_id(host, &runtimes, &default_id, &request.session_id).await?;
     encode(&ThreadRuntimeRes {
         session_id: request.session_id,
@@ -108,7 +98,7 @@ async fn set_thread_runtime<H: Host>(
 }
 
 async fn list_thread_runtimes<H: Host>(host: &H) -> Result<Value, HostError> {
-    let (runtimes, _, _) = snapshot(host).await?;
+    let (runtimes, _) = snapshot(host).await?;
     let mut assignments: BTreeMap<String, String> =
         store::list_map(host, THREADS_NAMESPACE).await?;
     assignments.retain(|_, runtime_id| runtimes.iter().any(|target| &target.id == runtime_id));
@@ -144,7 +134,7 @@ async fn target_for_thread<H: Host>(
     host: &H,
     session_id: &str,
 ) -> Result<RuntimeTarget, HostError> {
-    let (runtimes, default_id, _) = snapshot(host).await?;
+    let (runtimes, default_id) = snapshot(host).await?;
     let assigned: Option<String> = store::get(host, THREADS_NAMESPACE, session_id).await?;
     if let Some(assigned) = assigned
         && let Some(target) = runtimes.iter().find(|target| target.id == assigned)
@@ -171,15 +161,12 @@ async fn thread_runtime_id<H: Host>(
     Ok(default_id.to_owned())
 }
 
-async fn snapshot<H: Host>(
-    host: &H,
-) -> Result<(Vec<RuntimeTarget>, String, CloudOnboardingState), HostError> {
+async fn snapshot<H: Host>(host: &H) -> Result<(Vec<RuntimeTarget>, String), HostError> {
     let stored: Option<String> = store::get(host, NAMESPACE, DEFAULT_KEY).await?;
-    let onboarding = load_onboarding(host).await?;
     let mut runtimes: Vec<RuntimeTarget> = filtered_targets(host).await?.into_values().collect();
     runtimes.sort_by(order_target);
-    let default_id = effective_default_runtime_id(&runtimes, stored.as_deref(), &onboarding);
-    Ok((runtimes, default_id, onboarding))
+    let default_id = effective_default_runtime_id(&runtimes, stored.as_deref());
+    Ok((runtimes, default_id))
 }
 
 async fn filtered_targets<H: Host>(host: &H) -> Result<BTreeMap<String, RuntimeTarget>, HostError> {
@@ -195,12 +182,6 @@ async fn filtered_targets<H: Host>(host: &H) -> Result<BTreeMap<String, RuntimeT
 
 async fn load_targets<H: Host>(host: &H) -> Result<BTreeMap<String, RuntimeTarget>, HostError> {
     Ok(store::get(host, NAMESPACE, TARGETS_KEY)
-        .await?
-        .unwrap_or_default())
-}
-
-async fn load_onboarding<H: Host>(host: &H) -> Result<CloudOnboardingState, HostError> {
-    Ok(store::get(host, NAMESPACE, ONBOARDING_KEY)
         .await?
         .unwrap_or_default())
 }
@@ -232,11 +213,7 @@ async fn active_plugins<H: Host>(host: &H) -> Option<BTreeSet<String>> {
     )
 }
 
-fn effective_default_runtime_id(
-    runtimes: &[RuntimeTarget],
-    stored: Option<&str>,
-    _onboarding: &CloudOnboardingState,
-) -> String {
+fn effective_default_runtime_id(runtimes: &[RuntimeTarget], stored: Option<&str>) -> String {
     if let Some(stored) = stored
         && has_runtime(runtimes, stored)
     {

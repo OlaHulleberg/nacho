@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::runtime::{
-    CloudOnboardingState, ListRuntimesRes, ListThreadRuntimesRes, RuntimeReadiness, RuntimeTarget,
+    ListRuntimesRes, ListThreadRuntimesRes, RuntimeReadiness, RuntimeTarget,
 };
 use nacho_contracts::services;
 use nacho_contracts::ui::UiTone;
@@ -29,6 +29,9 @@ pub(crate) fn default_target() -> RuntimeTarget {
         priority: 0,
         readiness: RuntimeReadiness::Ready,
         status_detail: None,
+        connect_action: None,
+        connect_label: None,
+        disconnect_action: None,
     }
 }
 
@@ -36,7 +39,6 @@ pub(crate) fn fallback_list() -> ListRuntimesRes {
     ListRuntimesRes {
         runtimes: vec![default_target()],
         default_runtime_id: DEFAULT_ID.to_owned(),
-        onboarding: CloudOnboardingState::Skipped,
     }
 }
 
@@ -112,24 +114,18 @@ pub(crate) fn icon(target: &RuntimeTarget) -> &str {
     }
 }
 
-pub(crate) fn footer_label(onboarding: &CloudOnboardingState, target: &RuntimeTarget) -> String {
-    if target.id == "cloudflare"
-        && !matches!(onboarding, CloudOnboardingState::Connected { .. })
-    {
-        return "Cloudflare · Setup".to_owned();
+pub(crate) fn footer_label(target: &RuntimeTarget) -> String {
+    if target.readiness == RuntimeReadiness::Ready {
+        target.label.clone()
+    } else {
+        format!("{} · Setup", target.label)
     }
-    target.label.clone()
 }
 
-pub(crate) fn status_tone(onboarding: &CloudOnboardingState, target: &RuntimeTarget) -> UiTone {
-    if target.id == "cloudflare"
-        && !matches!(onboarding, CloudOnboardingState::Connected { .. })
-    {
-        return UiTone::Warning;
-    }
-    if target.readiness == RuntimeReadiness::Ready {
-        UiTone::Success
-    } else {
-        UiTone::Warning
+pub(crate) fn status_tone(target: &RuntimeTarget) -> UiTone {
+    match target.readiness {
+        RuntimeReadiness::Ready => UiTone::Success,
+        RuntimeReadiness::Error => UiTone::Danger,
+        RuntimeReadiness::NeedsAuth | RuntimeReadiness::SettingUp => UiTone::Warning,
     }
 }
