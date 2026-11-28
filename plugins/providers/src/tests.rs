@@ -194,6 +194,7 @@ fn preset(id: &str, requires_key: bool) -> ProviderPreset {
         plugin_id: format!("nacho.provider.{id}"),
         service: format!("service.provider.{id}"),
         label: format!("{id} label"),
+        icon: None,
         protocol: "openai-compatible".to_owned(),
         default_base_url: format!("https://{id}.test/v1"),
         requires_key,

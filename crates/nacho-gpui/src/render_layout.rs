@@ -1,10 +1,12 @@
 use gpui::{
     AnyElement, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Stateful, Styled as _, div, px,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
-use nacho_contracts::ui::{Align, Axis, BorderSide, Justify, NodeStyle, SurfaceBg, UiNode, UiTone};
+use nacho_contracts::ui::{
+    Align, Axis, BorderSide, Justify, NodeStyle, SurfaceBg, UiActionReq, UiNode, UiTone,
+};
 
 use crate::render_anim::apply_animation;
 use crate::theme::NachoPalette;
@@ -17,6 +19,7 @@ pub fn render_layout_node(
 ) -> AnyElement {
     match node {
         UiNode::Box { style, children } => render_box(rctx, style, children, path),
+        UiNode::Clickable { .. } => render_clickable(rctx, node, path),
         UiNode::Scroll {
             id,
             style,
@@ -62,10 +65,76 @@ fn render_box(
     {
         el = el.w_full();
     }
+    if let Some(group) = style.hover_group.as_deref() {
+        el = el.group(SharedString::from(group.to_owned()));
+    }
+    if let Some(group) = style.reveal_on_hover_group.as_deref() {
+        let group_name = SharedString::from(group.to_owned());
+        el = el.opacity(0.0).group_hover(group_name, |s| s.opacity(1.0));
+    }
     let el = el.children(rendered);
     apply_animation(
         el,
         SharedString::from(format!("anim-box-{path}")),
+        style.animation.as_ref(),
+    )
+}
+
+fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
+    let UiNode::Clickable {
+        id,
+        style,
+        active,
+        service,
+        plugin_id,
+        action_id,
+        payload,
+        children,
+    } = node
+    else {
+        return div().into_any_element();
+    };
+    let palette = rctx.palette;
+    let rendered = render_children(rctx, children, path, "k");
+    let mut el = apply_node_style(
+        div()
+            .id(SharedString::from(format!("click-{id}-{path}")))
+            .flex()
+            .w_full()
+            .min_w_0(),
+        style,
+        palette,
+    );
+    if style.border.is_some() || style.radius.is_some() || style.width.is_some() {
+        el = el.overflow_hidden();
+    }
+    if *active && style.bg.is_none() {
+        el = el.bg(palette.hover);
+    }
+    if let Some(group) = style.hover_group.as_deref() {
+        el = el.group(SharedString::from(group.to_owned()));
+    }
+    if let Some(group) = style.reveal_on_hover_group.as_deref() {
+        let group_name = SharedString::from(group.to_owned());
+        el = el.opacity(0.0).group_hover(group_name, |s| s.opacity(1.0));
+    }
+    let req = UiActionReq {
+        surface_id: id.clone(),
+        plugin_id: plugin_id.clone(),
+        service: service.clone(),
+        action_id: action_id.clone(),
+        payload: payload.clone(),
+    };
+    let el = el
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.hover))
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            this.dispatch_ui_action(req.clone(), cx);
+        }))
+        .children(rendered);
+    apply_animation(
+        el,
+        SharedString::from(format!("anim-click-{id}-{path}")),
         style.animation.as_ref(),
     )
 }

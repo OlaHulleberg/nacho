@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::api::PRIORITY;
 use crate::host::{Host, HostError, encode};
+use crate::lineage;
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action, ListEntry};
 use crate::projects::{self, ProjectView};
@@ -26,6 +27,8 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
         None => 0,
     };
     let body = body(host, &studio, &view).await;
+    let lineage_view = lineage::load(host, &studio).await;
+    let lineage_block = lineage::section(&lineage_view, studio.selected_session_id.is_some());
     encode(&UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),
@@ -34,7 +37,12 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
             name: "right_drawer".to_owned(),
         },
         priority: PRIORITY,
-        root: nodes::frame(vec![header(&studio, dirty), body]),
+        root: nodes::frame(vec![
+            header(&studio, dirty),
+            body,
+            UiNode::Divider,
+            lineage_block,
+        ]),
     })
 }
 

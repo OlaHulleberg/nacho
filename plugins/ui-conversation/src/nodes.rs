@@ -3,7 +3,7 @@ use std::hash::{Hash, Hasher};
 
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant, DropdownItem,
-    Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    DropdownTriggerStyle, Justify, MenuPlacement, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 
 use crate::manifest::ID;
@@ -209,6 +209,7 @@ pub(crate) struct Dropdown {
     label: String,
     icon: Option<String>,
     variant: ButtonVariant,
+    placement: MenuPlacement,
     items: Vec<DropdownItem>,
 }
 
@@ -219,6 +220,7 @@ impl Dropdown {
             label: label.to_owned(),
             icon: None,
             variant: ButtonVariant::Ghost,
+            placement: MenuPlacement::Bottom,
             items: Vec::new(),
         }
     }
@@ -233,6 +235,11 @@ impl Dropdown {
         self
     }
 
+    pub(crate) fn placement(mut self, placement: MenuPlacement) -> Self {
+        self.placement = placement;
+        self
+    }
+
     pub(crate) fn items(mut self, items: Vec<DropdownItem>) -> Self {
         self.items = items;
         self
@@ -242,8 +249,13 @@ impl Dropdown {
         UiNode::Dropdown {
             id: self.id,
             label: self.label,
+            subtitle: None,
             icon: self.icon,
+            avatar: None,
+            status_tone: None,
             variant: self.variant,
+            trigger_style: DropdownTriggerStyle::Default,
+            placement: self.placement,
             menu_animation: Some(menu_slide_down()),
             items: self.items,
         }

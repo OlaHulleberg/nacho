@@ -78,10 +78,29 @@ fn js_message(value: &JsValue) -> String {
     if let Some(message) = value.as_string() {
         return message;
     }
+    if let Ok(stack) = Reflect::get(value, &JsValue::from_str("stack"))
+        && let Some(text) = stack.as_string()
+        && !text.trim().is_empty()
+    {
+        return text;
+    }
+    if let Ok(msg) = Reflect::get(value, &JsValue::from_str("message"))
+        && let Some(text) = msg.as_string()
+        && !text.trim().is_empty()
+    {
+        return text;
+    }
+    if let Ok(text) = call(value, "toString", &Array::new())
+        && let Some(rendered) = text.as_string()
+        && rendered != "[object Object]"
+    {
+        return rendered;
+    }
     js_sys::JSON::stringify(value)
         .ok()
         .and_then(|text| text.as_string())
-        .unwrap_or_else(|| "javascript error".to_owned())
+        .filter(|text| text != "{}")
+        .unwrap_or_else(|| "javascript execution error".to_owned())
 }
 
 fn js_failure(value: JsValue) -> KernelError {
@@ -207,22 +226,28 @@ fn parse_result(text: &str, backend: &str) -> Result<ExecResult, KernelError> {
     serde_json::from_value(value).map_err(json_failure)
 }
 
-fn container_missing(error: KernelError) -> KernelError {
-    KernelError::plugin(
-        "container_binding_missing",
-        format!("{error}; shell backend requires the SANDBOX_CONTAINER binding"),
+fn is_shell(language: &str) -> bool {
+    matches!(
+        language.trim().to_ascii_lowercase().as_str(),
+        "shell" | "sh" | "bash" | "zsh"
     )
 }
 
-fn is_shell(language: &str) -> bool {
-    matches!(language, "shell" | "sh" | "bash")
+fn is_javascript(language: &str) -> bool {
+    matches!(
+        language.trim().to_ascii_lowercase().as_str(),
+        "" | "js" | "javascript" | "ts" | "typescript" | "nacho-script"
+    )
 }
 
-fn uses_isolate(req: &ExecRequest) -> bool {
-    match req.backend {
-        ExecBackendHint::Isolate | ExecBackendHint::LocalWasm => true,
-        ExecBackendHint::Container => false,
-        ExecBackendHint::Auto => !is_shell(&req.language),
+fn error_exec_result(stderr: String, backend: &str) -> ExecResult {
+    ExecResult {
+        stdout: String::new(),
+        stderr,
+        exit_code: 1,
+        file_changes: BTreeMap::new(),
+        deleted_files: Vec::new(),
+        backend_used: backend.to_owned(),
     }
 }
 
@@ -236,17 +261,25 @@ impl CfExecRouterPlugin {
         let env = JsValue::from(self.env.clone());
         let loader = lookup_binding(&env, LOADER_BINDING)?;
         let options = loader_options(&main, &user)?;
-        let worker = await_js(call(&loader, "load", &Array::of1(&options))?).await?;
+        let worker = match await_js(call(&loader, "load", &Array::of1(&options))?).await {
+            Ok(worker) => worker,
+            Err(err) => return Ok(error_exec_result(err.to_string(), ISOLATE_BACKEND)),
+        };
         let entry = await_js(call(&worker, "getEntrypoint", &Array::new())?).await?;
         let request = exec_request(EXEC_URL)?;
         let request = JsValue::from(request.inner().to_owned());
-        let response = await_js(call(&entry, "fetch", &Array::of1(&request))?).await?;
+        let response = match await_js(call(&entry, "fetch", &Array::of1(&request))?).await {
+            Ok(resp) => resp,
+            Err(err) => return Ok(error_exec_result(err.to_string(), ISOLATE_BACKEND)),
+        };
         parse_result(&response_text(&response).await?, ISOLATE_BACKEND)
     }
 
     async fn run_container(&self, req: ExecRequest) -> Result<ExecResult, KernelError> {
         let env = JsValue::from(self.env.clone());
-        let binding = lookup_binding(&env, CONTAINER_BINDING).map_err(container_missing)?;
+        let Ok(binding) = lookup_binding(&env, CONTAINER_BINDING) else {
+            return Ok(crate::shell_cf::run(&req));
+        };
         let target = container_target(&binding, &req.session_id)?;
         let request = container_request(&req)?;
         let request = JsValue::from(request.inner().to_owned());
@@ -263,10 +296,18 @@ async fn dispatch(
     match method {
         "exec" => {
             let req: ExecRequest = input.parse_json()?;
-            let result = if uses_isolate(&req) {
+            let result = if is_shell(&req.language) || req.backend == ExecBackendHint::Container {
+                plugin.run_container(req).await?
+            } else if is_javascript(&req.language) {
                 plugin.run_isolate(req).await?
             } else {
-                plugin.run_container(req).await?
+                let lang = req.language;
+                error_exec_result(
+                    format!(
+                        "Cloudflare sandbox runs JavaScript (language: \"js\") via code_exec or shell commands (ls, cat, grep, find, head, tail, wc, echo, ...) via run_command. Unsupported language: {lang}"
+                    ),
+                    ISOLATE_BACKEND,
+                )
             };
             Payload::json(&result)
         }

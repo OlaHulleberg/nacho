@@ -665,6 +665,7 @@ pub mod ui {
         Ghost,
         Icon,
         CircleSend,
+        CircleStop,
         Danger,
     }
 
@@ -788,6 +789,26 @@ pub mod ui {
         pub center_x: bool,
         #[serde(default)]
         pub full_height: bool,
+        #[serde(default)]
+        pub hover_group: Option<String>,
+        #[serde(default)]
+        pub reveal_on_hover_group: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MenuPlacement {
+        #[default]
+        Bottom,
+        Top,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DropdownTriggerStyle {
+        #[default]
+        Default,
+        Profile,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -808,6 +829,14 @@ pub mod ui {
         pub text: String,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MenuDivider {
+        #[default]
+        None,
+        Before,
+    }
+
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct DropdownItem {
         pub id: String,
@@ -818,6 +847,12 @@ pub mod ui {
         pub icon: Option<String>,
         #[serde(default)]
         pub badge: Option<String>,
+        #[serde(default)]
+        pub group: Option<String>,
+        #[serde(default)]
+        pub group_icon: Option<String>,
+        #[serde(default)]
+        pub divider: MenuDivider,
         #[serde(default)]
         pub active: bool,
         #[serde(default)]
@@ -852,6 +887,22 @@ pub mod ui {
         Box {
             #[serde(default)]
             style: NodeStyle,
+            #[serde(default)]
+            children: Vec<UiNode>,
+        },
+        Clickable {
+            id: String,
+            #[serde(default)]
+            style: NodeStyle,
+            #[serde(default)]
+            active: bool,
+            #[serde(default)]
+            service: String,
+            #[serde(default)]
+            plugin_id: String,
+            action_id: String,
+            #[serde(default)]
+            payload: serde_json::Value,
             #[serde(default)]
             children: Vec<UiNode>,
         },
@@ -895,9 +946,19 @@ pub mod ui {
             id: String,
             label: String,
             #[serde(default)]
+            subtitle: Option<String>,
+            #[serde(default)]
             icon: Option<String>,
             #[serde(default)]
+            avatar: Option<String>,
+            #[serde(default)]
+            status_tone: Option<UiTone>,
+            #[serde(default)]
             variant: ButtonVariant,
+            #[serde(default)]
+            trigger_style: DropdownTriggerStyle,
+            #[serde(default)]
+            placement: MenuPlacement,
             #[serde(default)]
             menu_animation: Option<AnimationSpec>,
             #[serde(default)]
@@ -1370,6 +1431,8 @@ pub mod providers {
         #[serde(default)]
         pub service: String,
         pub label: String,
+        #[serde(default)]
+        pub icon: Option<String>,
         pub protocol: String,
         pub default_base_url: String,
         #[serde(default)]

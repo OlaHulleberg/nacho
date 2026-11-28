@@ -77,6 +77,7 @@ fn content(payload: &Value) -> String {
 }
 
 fn user_message(event: &SessionEvent) -> UiNode {
+    let group_id = format!("msg-{}", event.seq);
     let bubble = nodes::boxed(
         NodeStyle {
             max_width: Some(560),
@@ -92,22 +93,33 @@ fn user_message(event: &SessionEvent) -> UiNode {
             UiTone::Default,
         )],
     );
-    nodes::boxed(
+    let row = nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
             justify: Some(Justify::End),
             ..NodeStyle::default()
         },
         vec![bubble],
+    );
+    let actions = message_hover_actions(event.seq, &group_id, Justify::End);
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(4),
+            hover_group: Some(group_id),
+            ..NodeStyle::default()
+        },
+        vec![row, actions],
     )
 }
 
 fn assistant_message(event: &SessionEvent) -> UiNode {
+    let group_id = format!("msg-{}", event.seq);
     let markdown = UiNode::Markdown {
         id: format!("assistant-{}", event.seq),
         content: content(&event.payload),
     };
-    nodes::boxed(
+    let body = nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
             gap: Some(10),
@@ -115,6 +127,36 @@ fn assistant_message(event: &SessionEvent) -> UiNode {
             ..NodeStyle::default()
         },
         vec![nodes::avatar(18), markdown],
+    );
+    let actions = message_hover_actions(event.seq, &group_id, Justify::Start);
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(4),
+            hover_group: Some(group_id),
+            ..NodeStyle::default()
+        },
+        vec![body, actions],
+    )
+}
+
+fn message_hover_actions(seq: u64, group_id: &str, justify: Justify) -> UiNode {
+    let fork = Action::new(&format!("msg-fork-{seq}"), SERVICE, "fork_session")
+        .icon("git-branch")
+        .label("Fork")
+        .variant(ButtonVariant::Ghost)
+        .payload(json!({ "up_to_seq": seq }))
+        .build();
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            justify: Some(justify),
+            padding_x: Some(26),
+            gap: Some(4),
+            reveal_on_hover_group: Some(group_id.to_owned()),
+            ..NodeStyle::default()
+        },
+        vec![fork],
     )
 }
 

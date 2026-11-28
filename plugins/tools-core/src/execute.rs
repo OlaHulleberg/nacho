@@ -221,6 +221,15 @@ async fn read_workspace<H: Host>(
     response.content.ok_or_else(|| not_found(path))
 }
 
+fn normalize_prefix(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches("./").trim_start_matches('/');
+    if trimmed == "." {
+        String::new()
+    } else {
+        trimmed.trim_end_matches('/').to_owned()
+    }
+}
+
 async fn list_files_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
@@ -239,16 +248,18 @@ async fn list_files_tool<H: Host>(
             Err(error) => return Err(error),
         }
     }
+    let prefix = normalize_prefix(&path);
     let workspace = ListFilesReq {
         session_id: request.session_id.clone(),
-        prefix: path.clone(),
+        prefix: prefix.clone(),
     };
     let response: ListFilesRes =
         call_json(host, services::WORKSPACE, "list_files", &workspace).await?;
     let output = response.files.join("\n");
+    let label = if prefix.is_empty() { "." } else { &prefix };
     Ok(InvokeToolRes {
         ok: true,
-        summary: format!("Listed {} files under {path}", response.files.len()),
+        summary: format!("Listed {} files under {label}", response.files.len()),
         output,
         file_path: None,
         additions: 0,
@@ -299,7 +310,8 @@ async fn search_files_tool<H: Host>(
         session_id: request.session_id.clone(),
     };
     let response: SnapshotRes = call_json(host, services::WORKSPACE, "snapshot", &snapshot).await?;
-    let hits = scan_snapshot(&response.files, &args.query, &path);
+    let prefix = normalize_prefix(&path);
+    let hits = scan_snapshot(&response.files, &args.query, &prefix);
     Ok(search_result(&args.query, &hits))
 }
 

@@ -62,6 +62,7 @@ fn find_dropdown<'a>(node: &'a UiNode, target_id: &str) -> Option<&'a UiNode> {
     match node {
         UiNode::Dropdown { id, .. } if id == target_id => Some(node),
         UiNode::Box { children, .. }
+        | UiNode::Clickable { children, .. }
         | UiNode::Scroll { children, .. }
         | UiNode::Column { children, .. }
         | UiNode::Row { children, .. }
@@ -86,6 +87,7 @@ fn has_grid(node: &UiNode) -> bool {
     match node {
         UiNode::Grid { children, .. } => !children.is_empty(),
         UiNode::Box { children, .. }
+        | UiNode::Clickable { children, .. }
         | UiNode::Scroll { children, .. }
         | UiNode::Column { children, .. }
         | UiNode::Row { children, .. }

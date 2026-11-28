@@ -39,6 +39,7 @@ pub fn render_ui_root(
 pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
     match node {
         UiNode::Box { .. }
+        | UiNode::Clickable { .. }
         | UiNode::Scroll { .. }
         | UiNode::SlotRef { .. }
         | UiNode::Spacer

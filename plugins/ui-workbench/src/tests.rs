@@ -36,6 +36,17 @@ impl FakeHost {
             (services::PROJECTS, "list_files") => self.list_files(input),
             (services::PROJECTS, "read_file") => self.read_file(input),
             (services::WORKSPACE, "snapshot") => Ok(self.get(&self.snapshot)),
+            (services::SESSION, "list_sessions") => Ok(json!({
+                "sessions": [
+                    { "id": "sess-1", "title": "Root thread", "parent_session_id": null, "forked_from_seq": null },
+                    { "id": "sess-2", "title": "Forked task", "parent_session_id": "sess-1", "forked_from_seq": 4 },
+                    { "id": "sess-3", "title": "Earlier run", "parent_session_id": null, "forked_from_seq": null }
+                ]
+            })),
+            (services::LOOP, "turn_status") => {
+                let running = input["session_id"] == "sess-2";
+                Ok(json!({ "session_id": input["session_id"], "running": running }))
+            }
             (services::UI, "register_provider") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
@@ -266,6 +277,9 @@ fn changes_drawer_renders_branch_summary_and_real_diff() {
     assert!(tree.contains("diff_view"));
     assert!(tree.contains("\"kind\":\"add\""));
     assert!(tree.contains("\"kind\":\"remove\""));
+    assert!(tree.contains("Lineage"));
+    assert!(tree.contains("Forked task"));
+    assert!(tree.contains("Previous threads"));
 }
 
 #[test]

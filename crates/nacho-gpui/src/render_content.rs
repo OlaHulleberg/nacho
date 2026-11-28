@@ -103,7 +103,7 @@ fn render_icon(
 ) -> AnyElement {
     let px_size = px(f32::from(size.unwrap_or(16)));
     Icon::empty()
-        .path(format!("icons/{name}.svg"))
+        .path(crate::assets::resolve_icon_path(name))
         .size(px_size)
         .text_color(tone_fg(tone, palette))
         .into_any_element()

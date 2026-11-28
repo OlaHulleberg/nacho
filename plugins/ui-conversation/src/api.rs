@@ -124,7 +124,7 @@ async fn thread_action<H: Host>(
         "send_quick_prompt" => quick_prompt(host, &request.payload).await,
         "stop_turn" => stop_turn(host).await,
         "resume" => resume(host).await,
-        "fork_session" => fork_session(host).await,
+        "fork_session" => fork_session(host, &request.payload).await,
         _ => open_file(host, &request.payload).await,
     }
 }
@@ -507,7 +507,7 @@ async fn stop_turn<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     Ok(done(Value::Null))
 }
 
-async fn fork_session<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+async fn fork_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let mut studio = state::load(host).await?;
     let Some(source) = studio.selected_session_id.clone() else {
         return Ok(failed("no session selected".to_owned()));
@@ -517,12 +517,13 @@ async fn fork_session<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         .iter()
         .find(|session| session.id == source)
         .map_or_else(|| "Thread".to_owned(), |session| session.title.clone());
-    let id = hash_id("fork", &format!("{source}:{}", sessions.len()));
+    let up_to_seq = payload.get("up_to_seq").and_then(Value::as_u64);
+    let id = hash_id("fork", &format!("{source}:{}:{up_to_seq:?}", sessions.len()));
     let request = ForkSessionReq {
         source_session_id: source,
         new_session_id: id.clone(),
         title: format!("Fork of {title}"),
-        up_to_seq: None,
+        up_to_seq,
     };
     let _: SessionMeta = call_json(host, services::SESSION, "fork_session", &request).await?;
     studio.selected_session_id = Some(id.clone());

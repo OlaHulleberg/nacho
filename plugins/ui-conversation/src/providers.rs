@@ -19,6 +19,7 @@ pub(crate) struct Resolved {
 pub(crate) struct ModelChoice {
     pub provider_id: String,
     pub provider_label: String,
+    pub provider_icon: Option<String>,
     pub model: String,
 }
 
@@ -110,6 +111,17 @@ pub(crate) fn model_label(state: &ProviderStateRes) -> String {
     }
 }
 
+pub(crate) fn active_provider_icon(state: &ProviderStateRes) -> Option<String> {
+    if !state.ready {
+        return None;
+    }
+    state
+        .providers
+        .iter()
+        .find(|provider| provider.id == state.active_provider_id)
+        .and_then(|provider| provider.icon.clone())
+}
+
 pub(crate) fn choices(state: &ProviderStateRes) -> Vec<ModelChoice> {
     let mut choices: Vec<ModelChoice> = Vec::new();
     for provider in state.providers.iter().filter(|provider| ready(provider)) {
@@ -117,6 +129,7 @@ pub(crate) fn choices(state: &ProviderStateRes) -> Vec<ModelChoice> {
             let choice = ModelChoice {
                 provider_id: provider.id.clone(),
                 provider_label: provider.label.clone(),
+                provider_icon: provider.icon.clone(),
                 model: model.clone(),
             };
             if !choices

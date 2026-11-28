@@ -323,9 +323,10 @@ fn threads_show_runtime_icons_and_labels() {
     host.seed_assignment("sess-2", "cloudflare");
     host.seed_assignment("sess-3", "cloudflare");
     let tree = render(&host);
-    assert!(tree.contains("\"icon\":\"laptop\""));
-    assert!(tree.contains("\"icon\":\"cloud\""));
-    assert!(tree.contains("\"icon\":\"git-branch\""));
+    assert!(tree.contains("\"name\":\"laptop\""));
+    assert!(tree.contains("\"name\":\"cloud\""));
+    assert!(tree.contains("\"name\":\"git-branch\""));
+    assert!(tree.contains("+1"));
     assert!(tree.contains("Local thread"));
     assert!(tree.contains("Cloud thread"));
 }
@@ -336,7 +337,7 @@ fn footer_shows_cloudflare_setup_state() {
     host.seed_runtimes(runtime_list(CloudOnboardingState::Unconfigured, "cloudflare"));
     let tree = render(&host);
     assert!(tree.contains("Cloudflare · Setup"));
-    assert!(tree.contains("\"tone\":\"warning\""));
+    assert!(tree.contains("\"status_tone\":\"warning\""));
 
     host.seed_runtimes(runtime_list(CloudOnboardingState::Unconfigured, "local"));
     let local_tree = render(&host);

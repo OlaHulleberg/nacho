@@ -2,12 +2,15 @@ use nacho_contracts::providers::{KeySource, ProviderPreset};
 
 use crate::manifest::{ID, SERVICE};
 
+const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h6l5-6h7"/><path d="M18 3l3 3-3 3"/><path d="M9 12l5 6h7"/><path d="M18 15l3 3-3 3"/></svg>"#;
+
 pub(crate) fn preset() -> ProviderPreset {
     ProviderPreset {
         id: "openrouter".to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
         label: "OpenRouter".to_owned(),
+        icon: Some(ICON_SVG.to_owned()),
         protocol: "openai-compatible".to_owned(),
         default_base_url: "https://openrouter.ai/api/v1".to_owned(),
         requires_key: true,

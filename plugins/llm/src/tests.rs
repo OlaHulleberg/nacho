@@ -370,6 +370,7 @@ fn acme_state() -> ProviderStateRes {
             plugin_id: "nacho.provider.acme".to_owned(),
             service: "service.provider.acme".to_owned(),
             label: "Acme".to_owned(),
+            icon: None,
             protocol: "anthropic".to_owned(),
             default_base_url: "https://acme.test/v1".to_owned(),
             requires_key: true,

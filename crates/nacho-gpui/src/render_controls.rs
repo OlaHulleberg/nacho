@@ -4,19 +4,23 @@ use std::rc::Rc;
 use gpui::{
     Anchor, AnyElement, App, Bounds, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     MouseDownEvent, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
-    Styled as _, anchored, deferred, div, point, prelude::FluentBuilder as _, px,
+    Styled as _, anchored, deferred, div, img, point, prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{Input, Textarea};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::switch::Switch;
 use gpui_component::{FocusableExt as _, Icon, Sizable as _, Size, h_flex, v_flex};
-use nacho_contracts::ui::{ButtonVariant, DropdownItem, UiActionReq, UiNode, UiTone};
+use nacho_contracts::ui::{
+    ButtonVariant, DropdownItem, DropdownTriggerStyle, MenuDivider, MenuPlacement, UiActionReq,
+    UiNode, UiTone,
+};
 use serde_json::{Value, json};
 
 use crate::app::{ComposerSpec, NachoApp, TextInputSpec};
+use crate::assets::resolve_icon_path;
 use crate::render_anim::apply_animation;
 use crate::theme::NachoPalette;
-use crate::ui_renderer::{RenderCtx, render_children, tone_badge_colors, tone_fg};
+use crate::ui_renderer::{RenderCtx, render_children, tone_badge_colors, tone_dot_color, tone_fg};
 
 pub fn render_control_node(
     rctx: &mut RenderCtx<'_, '_>,
@@ -71,7 +75,7 @@ fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
             icon_fg: palette.muted,
             hover_fg: palette.text,
         },
-        ButtonVariant::Danger => ButtonStyle {
+        ButtonVariant::Danger | ButtonVariant::CircleStop => ButtonStyle {
             bg: palette.failed_bg,
             hover_bg: Hsla {
                 a: 0.24,
@@ -158,8 +162,8 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
         action_id: action_id.clone(),
         payload: payload.clone(),
     };
-    if *variant == ButtonVariant::CircleSend {
-        return render_circle_send(rctx, node, path, base_req);
+    if matches!(*variant, ButtonVariant::CircleSend | ButtonVariant::CircleStop) {
+        return render_circle_action(rctx, node, path, base_req, *variant);
     }
     let style = button_style(*variant, rctx.palette);
     let icon_only = label.is_none();
@@ -182,6 +186,7 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
     el.cursor_pointer()
         .hover(move |s| s.bg(style.hover_bg).text_color(style.hover_fg))
         .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
             let mut req = base_req.clone();
             if !field_ids.is_empty() {
                 req.payload = inject_fields(this, &req.payload, &field_ids, cx);
@@ -193,7 +198,7 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
 
 fn action_button_icon(name: &str, color: Hsla) -> AnyElement {
     Icon::empty()
-        .path(format!("icons/{name}.svg"))
+        .path(resolve_icon_path(name))
         .size(px(14.))
         .text_color(color)
         .flex_shrink_0()
@@ -229,11 +234,26 @@ fn styled_action_shell(
     el
 }
 
-fn render_circle_send(
+fn circle_action_colors(is_stop: bool, disabled: bool, palette: NachoPalette) -> (Hsla, Hsla, Hsla) {
+    if disabled {
+        return (palette.hover, palette.hover, palette.muted);
+    }
+    if is_stop {
+        let hover = Hsla {
+            a: 0.86,
+            ..palette.failed_fg
+        };
+        return (palette.failed_fg, hover, palette.accent_ink);
+    }
+    (palette.accent, palette.accent_hover, palette.accent_ink)
+}
+
+fn render_circle_action(
     rctx: &mut RenderCtx<'_, '_>,
     node: &UiNode,
     path: &str,
     base_req: UiActionReq,
+    variant: ButtonVariant,
 ) -> AnyElement {
     let UiNode::ActionButton {
         id,
@@ -245,18 +265,11 @@ fn render_circle_send(
     else {
         return div().into_any_element();
     };
-    let palette = rctx.palette;
-    let icon_name = icon.as_deref().unwrap_or("arrow-up");
-    let icon_color = if *disabled {
-        palette.muted
-    } else {
-        palette.accent_ink
-    };
-    let bg = if *disabled {
-        palette.hover
-    } else {
-        palette.accent
-    };
+    let is_stop = variant == ButtonVariant::CircleStop;
+    let icon_name = icon
+        .as_deref()
+        .unwrap_or(if is_stop { "square" } else { "arrow-up" });
+    let (bg, hover_bg, icon_color) = circle_action_colors(is_stop, *disabled, rctx.palette);
     let mut el = div()
         .id(SharedString::from(format!("send-{id}-{path}")))
         .size(px(30.))
@@ -268,16 +281,17 @@ fn render_circle_send(
         .bg(bg)
         .child(
             Icon::empty()
-                .path(format!("icons/{icon_name}.svg"))
-                .size(px(15.))
+                .path(resolve_icon_path(icon_name))
+                .size(px(if is_stop { 12. } else { 15. }))
                 .text_color(icon_color),
         );
     if !*disabled {
         let field_ids = field_ids.clone();
         el = el
             .cursor_pointer()
-            .hover(move |s| s.bg(palette.accent_hover))
+            .hover(move |s| s.bg(hover_bg))
             .on_click(rctx.cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
                 let mut req = base_req.clone();
                 if !field_ids.is_empty() {
                     req.payload = inject_fields(this, &req.payload, &field_ids, cx);
@@ -353,7 +367,7 @@ fn render_list_item(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
         let icon_color = if *active { palette.text } else { palette.muted };
         row = row.child(
             Icon::empty()
-                .path(format!("icons/{icon_name}.svg"))
+                .path(resolve_icon_path(icon_name))
                 .size(px(14.))
                 .text_color(icon_color)
                 .flex_shrink_0(),
@@ -611,7 +625,14 @@ const DROPDOWN_SEARCH_THRESHOLD: usize = 8;
 const DROPDOWN_VISIBLE_LIMIT: usize = 100;
 
 fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
-    let UiNode::Dropdown { id, items, .. } = node else {
+    let UiNode::Dropdown {
+        id,
+        items,
+        placement,
+        trigger_style,
+        ..
+    } = node
+    else {
         return div().into_any_element();
     };
     let searchable = items.len() > DROPDOWN_SEARCH_THRESHOLD;
@@ -620,6 +641,9 @@ fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
     let bounds_capture = Rc::clone(&trigger_bounds);
     let trigger = render_dropdown_trigger(rctx, node, path, is_open, searchable);
     let trigger_wrap = div()
+        .when(matches!(trigger_style, DropdownTriggerStyle::Profile), |el| {
+            el.w_full()
+        })
         .on_children_prepainted(move |bounds, _, _| {
             if let Some(first) = bounds.first() {
                 bounds_capture.set(*first);
@@ -627,24 +651,44 @@ fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         })
         .child(trigger);
 
-    v_flex()
-        .relative()
-        .child(trigger_wrap)
-        .when(is_open, |container| {
-            let menu = render_dropdown_menu(rctx, node, path, trigger_bounds, searchable);
-            container.child(
-                div().h(px(0.)).child(
-                    deferred(
-                        anchored()
-                            .anchor(Anchor::TopLeft)
-                            .offset(point(px(0.), px(6.)))
-                            .snap_to_window_with_margin(px(10.))
-                            .child(menu),
-                    )
-                    .with_priority(10),
-                ),
+    let opens_up = matches!(placement, MenuPlacement::Top);
+    let popup = is_open.then(|| {
+        let menu = render_dropdown_menu(rctx, node, path, trigger_bounds, searchable);
+        render_dropdown_anchor(menu, opens_up)
+    });
+    let mut container = v_flex().relative().when(
+        matches!(trigger_style, DropdownTriggerStyle::Profile),
+        |el| el.w_full(),
+    );
+    if opens_up && let Some(el) = popup {
+        container = container.child(el).child(trigger_wrap);
+    } else if let Some(el) = popup {
+        container = container.child(trigger_wrap).child(el);
+    } else {
+        container = container.child(trigger_wrap);
+    }
+    container.into_any_element()
+}
+
+fn render_dropdown_anchor(menu: AnyElement, opens_up: bool) -> AnyElement {
+    let anchor = if opens_up {
+        Anchor::BottomLeft
+    } else {
+        Anchor::TopLeft
+    };
+    let dy = if opens_up { px(-6.) } else { px(6.) };
+    div()
+        .h(px(0.))
+        .child(
+            deferred(
+                anchored()
+                    .anchor(anchor)
+                    .offset(point(px(0.), dy))
+                    .snap_to_window_with_margin(px(10.))
+                    .child(menu),
             )
-        })
+            .with_priority(10),
+        )
         .into_any_element()
 }
 
@@ -658,13 +702,32 @@ fn render_dropdown_trigger(
     let UiNode::Dropdown {
         id,
         label,
+        subtitle,
         icon,
+        avatar,
+        status_tone,
         variant,
+        trigger_style,
         ..
     } = node
     else {
         return div().into_any_element();
     };
+    if matches!(trigger_style, DropdownTriggerStyle::Profile) {
+        return render_profile_trigger(
+            rctx,
+            ProfileTriggerData {
+                id,
+                path,
+                label,
+                subtitle: subtitle.as_deref(),
+                avatar: avatar.as_deref(),
+                status_tone: *status_tone,
+                is_open,
+                searchable,
+            },
+        );
+    }
     let palette = rctx.palette;
     let is_secondary = matches!(variant, ButtonVariant::Secondary);
     let trigger = style_dropdown_trigger(
@@ -688,6 +751,165 @@ fn render_dropdown_trigger(
             this.toggle_dropdown(dropdown_id.clone(), searchable, window, cx);
         }))
         .into_any_element()
+}
+
+struct ProfileTriggerData<'a> {
+    id: &'a str,
+    path: &'a str,
+    label: &'a str,
+    subtitle: Option<&'a str>,
+    avatar: Option<&'a str>,
+    status_tone: Option<UiTone>,
+    is_open: bool,
+    searchable: bool,
+}
+
+fn render_profile_trigger(rctx: &mut RenderCtx<'_, '_>, data: ProfileTriggerData<'_>) -> AnyElement {
+    let palette = rctx.palette;
+    let dropdown_id = data.id.to_owned();
+    let searchable = data.searchable;
+    let avatar = render_profile_avatar(rctx, data.avatar.is_some(), data.status_tone);
+    if data.label.trim().is_empty() {
+        return h_flex()
+            .id(SharedString::from(format!(
+                "dd-profile-{}-{}",
+                data.id, data.path
+            )))
+            .size(px(34.))
+            .rounded(px(9.))
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .bg(if data.is_open {
+                palette.hover
+            } else {
+                gpui::transparent_black()
+            })
+            .hover(move |s| s.bg(palette.hover))
+            .child(avatar)
+            .on_click(rctx.cx.listener(move |this, _, window, cx| {
+                this.toggle_dropdown(dropdown_id.clone(), searchable, window, cx);
+            }))
+            .into_any_element();
+    }
+    let text = render_profile_text(data.label, data.subtitle, data.status_tone, palette);
+    h_flex()
+        .id(SharedString::from(format!(
+            "dd-profile-{}-{}",
+            data.id, data.path
+        )))
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_2p5()
+        .px_2()
+        .py_1p5()
+        .rounded(px(9.))
+        .cursor_pointer()
+        .bg(if data.is_open {
+            palette.hover
+        } else {
+            gpui::transparent_black()
+        })
+        .hover(move |s| s.bg(palette.hover))
+        .child(avatar)
+        .child(text)
+        .child(
+            Icon::empty()
+                .path("icons/chevrons-up-down.svg")
+                .size(px(13.))
+                .text_color(palette.muted)
+                .flex_shrink_0(),
+        )
+        .on_click(rctx.cx.listener(move |this, _, window, cx| {
+            this.toggle_dropdown(dropdown_id.clone(), searchable, window, cx);
+        }))
+        .into_any_element()
+}
+
+fn render_profile_avatar(
+    rctx: &RenderCtx<'_, '_>,
+    has_avatar: bool,
+    status_tone: Option<UiTone>,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let inner = if has_avatar {
+        img(rctx.app.logo_image.clone())
+            .size(px(22.))
+            .rounded(px(5.))
+            .into_any_element()
+    } else {
+        Icon::empty()
+            .path("icons/user.svg")
+            .size(px(14.))
+            .text_color(palette.text)
+            .into_any_element()
+    };
+    let mut box_el = div()
+        .relative()
+        .size(px(28.))
+        .rounded(px(7.))
+        .bg(palette.card)
+        .border_1()
+        .border_color(palette.border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(inner);
+    if let Some(tone) = status_tone {
+        box_el = box_el.child(
+            div()
+                .absolute()
+                .right(px(-2.))
+                .bottom(px(-2.))
+                .size(px(8.))
+                .rounded(px(99.))
+                .bg(tone_dot_color(tone, palette))
+                .border_1()
+                .border_color(palette.panel),
+        );
+    }
+    box_el.into_any_element()
+}
+
+fn render_profile_text(
+    label: &str,
+    subtitle: Option<&str>,
+    status_tone: Option<UiTone>,
+    palette: NachoPalette,
+) -> AnyElement {
+    let mut col = v_flex().flex_1().min_w_0().gap_0p5().child(
+        div()
+            .text_size(px(12.))
+            .line_height(px(15.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(palette.text)
+            .truncate()
+            .child(label.to_owned()),
+    );
+    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+        let mut sub_row = h_flex().items_center().gap_1p5().min_w_0();
+        if let Some(tone) = status_tone {
+            sub_row = sub_row.child(
+                div()
+                    .size(px(5.))
+                    .rounded(px(99.))
+                    .flex_shrink_0()
+                    .bg(tone_dot_color(tone, palette)),
+            );
+        }
+        sub_row = sub_row.child(
+            div()
+                .text_size(px(11.))
+                .line_height(px(14.))
+                .text_color(palette.muted)
+                .truncate()
+                .child(sub.to_owned()),
+        );
+        col = col.child(sub_row);
+    }
+    col.into_any_element()
 }
 
 fn style_dropdown_trigger(
@@ -737,7 +959,7 @@ fn render_dropdown_trigger_left(
     if let Some(icon_name) = icon {
         left = left.child(
             Icon::empty()
-                .path(format!("icons/{icon_name}.svg"))
+                .path(resolve_icon_path(icon_name))
                 .size(px(13.))
                 .text_color(if is_secondary { palette.accent } else { palette.muted })
                 .flex_shrink_0(),
@@ -772,43 +994,247 @@ fn render_dropdown_menu(
         return div().into_any_element();
     };
     let palette = rctx.palette;
+    let groups = collect_dropdown_groups(items);
+    let has_rail = searchable && !groups.is_empty();
+    let selected_group = rctx
+        .app
+        .dropdown_selected_group(id)
+        .filter(|name| groups.iter().any(|(group, _)| group == name))
+        .map(str::to_owned);
+    let (body_items, footer_items) = split_footer_items(items, has_rail);
     let query = rctx.app.dropdown_query(id, rctx.cx);
-    let filtered = filter_dropdown_items(items, &query);
-    let total_matched = filtered.len();
-    let list_el = render_dropdown_list(rctx, id, path, &filtered);
-    let mut menu = v_flex()
-        .id(SharedString::from(format!("dd-menu-{id}-{path}")))
-        .occlude()
-        .rounded(px(12.))
-        .bg(palette.panel)
-        .border_1()
-        .border_color(palette.border)
-        .shadow_lg()
-        .overflow_hidden()
-        .on_mouse_down_out(rctx.cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-            if !trigger_bounds.get().contains(&ev.position) {
-                this.close_dropdown(cx);
-            }
-        }));
-    menu = if searchable {
-        let width = if matches!(variant, ButtonVariant::Secondary) {
-            px(440.)
-        } else {
-            px(360.)
-        };
-        menu.w(width)
+    let filtered = filter_dropdown_items(&body_items, &query, selected_group.as_deref());
+    let main_col = render_dropdown_main_col(
+        rctx,
+        id,
+        path,
+        &filtered,
+        &footer_items,
+    );
+    let content: AnyElement = if has_rail {
+        let rail = render_dropdown_group_rail(rctx, id, path, &groups, selected_group.as_deref());
+        h_flex().w_full().items_stretch().child(rail).child(main_col).into_any_element()
     } else {
-        menu.min_w(px(230.)).max_w(px(320.))
+        main_col
     };
-    if searchable && let Some(search_entity) = rctx.app.dropdown_search_entity(id) {
-        menu = menu.child(render_dropdown_search(search_entity, total_matched, palette));
-    }
-    menu = menu.child(list_el);
+    let menu = apply_dropdown_menu_width(
+        v_flex()
+            .id(SharedString::from(format!("dd-menu-{id}-{path}")))
+            .occlude()
+            .rounded(px(12.))
+            .bg(palette.panel)
+            .border_1()
+            .border_color(palette.border)
+            .shadow_lg()
+            .overflow_hidden()
+            .on_mouse_down_out(rctx.cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                if !trigger_bounds.get().contains(&ev.position) {
+                    this.close_dropdown(cx);
+                }
+            }))
+            .child(content),
+        *variant,
+        searchable,
+        has_rail,
+    );
     apply_animation(
         menu,
         SharedString::from(format!("anim-dd-{id}-{path}")),
         menu_animation.as_ref(),
     )
+}
+
+fn render_dropdown_main_col(
+    rctx: &mut RenderCtx<'_, '_>,
+    id: &str,
+    path: &str,
+    filtered: &[&DropdownItem],
+    footer_items: &[&DropdownItem],
+) -> AnyElement {
+    let mut main_col = v_flex().flex_1().min_w_0();
+    if let Some(search_entity) = rctx.app.dropdown_search_entity(id) {
+        main_col = main_col.child(render_dropdown_search(
+            search_entity,
+            filtered.len(),
+            rctx.palette,
+        ));
+    }
+    main_col = main_col.child(render_dropdown_list(rctx, id, path, filtered));
+    if !footer_items.is_empty() {
+        main_col = main_col.child(render_dropdown_footer(rctx, footer_items, path));
+    }
+    main_col.into_any_element()
+}
+
+fn apply_dropdown_menu_width(
+    menu: gpui::Stateful<gpui::Div>,
+    variant: ButtonVariant,
+    searchable: bool,
+    has_rail: bool,
+) -> gpui::Stateful<gpui::Div> {
+    if has_rail {
+        menu.w(if matches!(variant, ButtonVariant::Secondary) {
+            px(460.)
+        } else {
+            px(400.)
+        })
+    } else if searchable {
+        menu.w(if matches!(variant, ButtonVariant::Secondary) {
+            px(440.)
+        } else {
+            px(360.)
+        })
+    } else {
+        menu.min_w(px(232.)).max_w(px(300.))
+    }
+}
+
+fn collect_dropdown_groups(items: &[DropdownItem]) -> Vec<(String, Option<String>)> {
+    let mut groups: Vec<(String, Option<String>)> = Vec::new();
+    for item in items {
+        let Some(name) = item.group.as_deref().filter(|g| !g.trim().is_empty()) else {
+            continue;
+        };
+        if !groups.iter().any(|(known, _)| known == name) {
+            groups.push((name.to_owned(), item.group_icon.clone()));
+        }
+    }
+    groups
+}
+
+fn split_footer_items(
+    items: &[DropdownItem],
+    has_rail: bool,
+) -> (Vec<&DropdownItem>, Vec<&DropdownItem>) {
+    if !has_rail {
+        return (items.iter().collect(), Vec::new());
+    }
+    let mut body = Vec::with_capacity(items.len());
+    let mut footer = Vec::new();
+    for item in items {
+        if item.group.is_none() && item.divider == MenuDivider::Before {
+            footer.push(item);
+        } else {
+            body.push(item);
+        }
+    }
+    (body, footer)
+}
+
+fn render_dropdown_group_rail(
+    rctx: &mut RenderCtx<'_, '_>,
+    id: &str,
+    path: &str,
+    groups: &[(String, Option<String>)],
+    selected: Option<&str>,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let mut buttons = vec![render_rail_tab(
+        rctx,
+        RailTabData {
+            dropdown_id: id,
+            tab_key: &format!("rail-all-{id}-{path}"),
+            group: None,
+            icon: "star",
+            active: selected.is_none(),
+        },
+    )];
+    for (idx, (group, icon)) in groups.iter().enumerate() {
+        buttons.push(render_rail_tab(
+            rctx,
+            RailTabData {
+                dropdown_id: id,
+                tab_key: &format!("rail-g{idx}-{id}-{path}"),
+                group: Some(group.as_str()),
+                icon: icon.as_deref().unwrap_or("sparkles"),
+                active: selected == Some(group.as_str()),
+            },
+        ));
+    }
+    v_flex()
+        .w(px(44.))
+        .flex_shrink_0()
+        .items_center()
+        .py_1p5()
+        .gap_1()
+        .bg(palette.code_bg)
+        .border_r_1()
+        .border_color(palette.border)
+        .children(buttons)
+        .into_any_element()
+}
+
+struct RailTabData<'a> {
+    dropdown_id: &'a str,
+    tab_key: &'a str,
+    group: Option<&'a str>,
+    icon: &'a str,
+    active: bool,
+}
+
+fn render_rail_tab(rctx: &mut RenderCtx<'_, '_>, data: RailTabData<'_>) -> AnyElement {
+    let palette = rctx.palette;
+    let dd_id = data.dropdown_id.to_owned();
+    let group_val = data.group.map(str::to_owned);
+    let icon_color = if data.active {
+        palette.text
+    } else {
+        palette.muted
+    };
+    let mut btn = h_flex()
+        .id(SharedString::from(data.tab_key.to_owned()))
+        .relative()
+        .size(px(32.))
+        .rounded(px(7.))
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(if data.active {
+            palette.hover
+        } else {
+            gpui::transparent_black()
+        })
+        .hover(move |s| s.bg(palette.hover))
+        .child(
+            Icon::empty()
+                .path(resolve_icon_path(data.icon))
+                .size(px(15.))
+                .text_color(icon_color),
+        );
+    if data.active {
+        btn = btn.child(
+            div()
+                .absolute()
+                .right(px(-5.))
+                .w(px(2.))
+                .h(px(16.))
+                .rounded(px(2.))
+                .bg(palette.accent),
+        );
+    }
+    btn.on_click(rctx.cx.listener(move |this, _, _, cx| {
+        this.set_dropdown_group(dd_id.clone(), group_val.clone(), cx);
+    }))
+    .into_any_element()
+}
+
+fn render_dropdown_footer(
+    rctx: &mut RenderCtx<'_, '_>,
+    items: &[&DropdownItem],
+    path: &str,
+) -> AnyElement {
+    let rows: Vec<AnyElement> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| render_dropdown_item(rctx, item, path, 900 + idx))
+        .collect();
+    v_flex()
+        .w_full()
+        .p_1p5()
+        .border_t_1()
+        .border_color(rctx.palette.border)
+        .children(rows)
+        .into_any_element()
 }
 
 fn render_dropdown_search(
@@ -868,12 +1294,7 @@ fn render_dropdown_list(
             .child("No matches found")
             .into_any_element();
     }
-    let mut rows: Vec<AnyElement> = filtered
-        .iter()
-        .take(DROPDOWN_VISIBLE_LIMIT)
-        .enumerate()
-        .map(|(idx, item)| render_dropdown_item(rctx, item, path, idx))
-        .collect();
+    let mut rows = build_dropdown_rows(rctx, path, filtered);
     if filtered.len() > DROPDOWN_VISIBLE_LIMIT {
         let remaining = filtered.len() - DROPDOWN_VISIBLE_LIMIT;
         rows.push(
@@ -896,7 +1317,7 @@ fn render_dropdown_list(
     }
     div()
         .w_full()
-        .h(px(288.))
+        .h(px(300.))
         .child(
             v_flex()
                 .w_full()
@@ -909,14 +1330,98 @@ fn render_dropdown_list(
         .into_any_element()
 }
 
-fn filter_dropdown_items<'a>(items: &'a [DropdownItem], query: &str) -> Vec<&'a DropdownItem> {
-    if query.is_empty() {
-        return items.iter().collect();
+fn build_dropdown_rows(
+    rctx: &mut RenderCtx<'_, '_>,
+    path: &str,
+    filtered: &[&DropdownItem],
+) -> Vec<AnyElement> {
+    let palette = rctx.palette;
+    let mut rows = Vec::with_capacity(filtered.len().min(DROPDOWN_VISIBLE_LIMIT) + 4);
+    let mut current_group: Option<&str> = None;
+    for (idx, item) in filtered.iter().take(DROPDOWN_VISIBLE_LIMIT).enumerate() {
+        let has_divider = item.divider == MenuDivider::Before;
+        if has_divider && !rows.is_empty() {
+            rows.push(dropdown_divider(palette));
+        }
+        let next_group = item.group.as_deref().filter(|g| !g.trim().is_empty());
+        if next_group != current_group {
+            if next_group.is_some() && !rows.is_empty() && !has_divider {
+                rows.push(dropdown_divider(palette));
+            }
+            if let Some(group) = next_group {
+                rows.push(render_dropdown_group_header(
+                    group,
+                    item.group_icon.as_deref(),
+                    palette,
+                ));
+            }
+            current_group = next_group;
+        }
+        rows.push(render_dropdown_item(rctx, item, path, idx));
     }
+    rows
+}
+
+fn dropdown_divider(palette: NachoPalette) -> AnyElement {
+    div()
+        .w_full()
+        .my_1()
+        .h(px(1.))
+        .bg(palette.border)
+        .into_any_element()
+}
+
+fn render_dropdown_group_header(
+    label: &str,
+    icon: Option<&str>,
+    palette: NachoPalette,
+) -> AnyElement {
+    let mut row = h_flex()
+        .w_full()
+        .items_center()
+        .gap_1p5()
+        .px_2p5()
+        .pt_1p5()
+        .pb_1();
+    if let Some(icon_name) = icon {
+        row = row.child(
+            Icon::empty()
+                .path(resolve_icon_path(icon_name))
+                .size(px(12.))
+                .text_color(palette.muted)
+                .flex_shrink_0(),
+        );
+    }
+    row.child(
+        div()
+            .text_size(px(11.))
+            .line_height(px(14.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(palette.muted)
+            .truncate()
+            .child(label.to_owned()),
+    )
+    .into_any_element()
+}
+
+fn filter_dropdown_items<'a>(
+    items: &[&'a DropdownItem],
+    query: &str,
+    selected_group: Option<&str>,
+) -> Vec<&'a DropdownItem> {
     let tokens: Vec<&str> = query.split_whitespace().collect();
     items
         .iter()
+        .copied()
         .filter(|item| {
+            if let Some(wanted) = selected_group
+                && item.group.as_deref() != Some(wanted)
+            {
+                return false;
+            }
+            if tokens.is_empty() {
+                return true;
+            }
             let label = item.label.to_ascii_lowercase();
             let sub = item
                 .subtitle
@@ -928,9 +1433,17 @@ fn filter_dropdown_items<'a>(items: &'a [DropdownItem], query: &str) -> Vec<&'a 
                 .as_deref()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            tokens
-                .iter()
-                .all(|tok| label.contains(tok) || sub.contains(tok) || badge.contains(tok))
+            let group = item
+                .group
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            tokens.iter().all(|tok| {
+                label.contains(tok)
+                    || sub.contains(tok)
+                    || badge.contains(tok)
+                    || group.contains(tok)
+            })
         })
         .collect()
 }
@@ -960,7 +1473,7 @@ fn render_dropdown_item(
         let color = if item.active { palette.accent } else { palette.muted };
         row = row.child(
             Icon::empty()
-                .path(format!("icons/{icon_name}.svg"))
+                .path(resolve_icon_path(icon_name))
                 .size(px(13.))
                 .text_color(color)
                 .flex_shrink_0(),

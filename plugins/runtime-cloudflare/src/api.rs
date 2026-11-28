@@ -2,6 +2,10 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
+use nacho_contracts::projects::{
+    GetSessionProjectReq, ListProjectsRes, LocalFsListReq, LocalFsListRes, LocalFsReadReq,
+    LocalFsReadRes, ProjectInfo, SessionProjectRes,
+};
 use nacho_contracts::runtime::{
     CloudAuthStatusRes, CloudOnboardingState, CloudProvisionRes, ListRuntimesRes,
     RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, SetOnboardingReq,
@@ -186,6 +190,7 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     let _ = call_void(host, services::SESSION, "append_event", &user_event).await;
     set_loop_running(host, &request.session_id, true).await;
     emit_updated(host).await?;
+    sync_local_workspace(host, &config, &request.session_id).await;
     let result = post_turn_stream(host, &config, &stream_url, &fallback_url, &request).await;
     clear_loop_stream(host, &request.session_id).await;
     set_loop_running(host, &request.session_id, false).await;
@@ -193,6 +198,108 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     sync_remote_events(host, &config, &request.session_id).await;
     emit_updated(host).await?;
     encode(&response)
+}
+
+const MAX_SYNC_FILES: usize = 64;
+const MAX_SYNC_BYTES: usize = 320 * 1024;
+const MAX_FILE_BYTES: u64 = 48 * 1024;
+
+async fn sync_local_workspace<H: Host>(host: &H, config: &CloudflareConfig, session_id: &str) {
+    let Some(project) = active_project(host, session_id).await else {
+        return;
+    };
+    let marker_key = format!("synced:{session_id}");
+    let already = store::get::<String, _>(host, NAMESPACE, &marker_key)
+        .await
+        .ok()
+        .flatten();
+    if already.as_deref() == Some(project.id.as_str()) {
+        return;
+    }
+    let files = collect_sync_files(host, &project).await;
+    if files.is_empty() {
+        return;
+    }
+    let url = worker_endpoint(config, session_id, "workspace");
+    if post_json::<_, _, Value>(host, config, &url, &json!({ "files": files }))
+        .await
+        .is_ok()
+    {
+        let _ = store::put(host, NAMESPACE, &marker_key, &project.id).await;
+    }
+}
+
+async fn active_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
+    let req = GetSessionProjectReq {
+        session_id: session_id.to_owned(),
+    };
+    if let Ok(res) =
+        call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)
+            .await
+        && let Some(project) = res.project
+    {
+        return Some(project);
+    }
+    let list: ListProjectsRes =
+        call_json(host, services::PROJECTS, "list", &Value::Null)
+            .await
+            .ok()?;
+    let active_id = list.active_project_id.as_deref()?;
+    list.projects.into_iter().find(|p| p.id == active_id)
+}
+
+async fn collect_sync_files<H: Host>(
+    host: &H,
+    project: &ProjectInfo,
+) -> BTreeMap<String, String> {
+    let list_req = LocalFsListReq {
+        root: project.root_path.clone(),
+        path: String::new(),
+        limit: Some(256),
+    };
+    let Ok(listed) =
+        call_json::<_, _, LocalFsListRes>(host, services::FS_LOCAL, "list", &list_req).await
+    else {
+        return BTreeMap::new();
+    };
+    let mut files = BTreeMap::new();
+    let mut total = 0_usize;
+    for entry in listed.entries {
+        if entry.is_dir || entry.size_bytes > MAX_FILE_BYTES || !is_syncable_path(&entry.path) {
+            continue;
+        }
+        let read_req = LocalFsReadReq {
+            root: project.root_path.clone(),
+            path: entry.path.clone(),
+            start_line: None,
+            end_line: None,
+        };
+        let Ok(res) =
+            call_json::<_, _, LocalFsReadRes>(host, services::FS_LOCAL, "read", &read_req).await
+        else {
+            continue;
+        };
+        if total + res.content.len() > MAX_SYNC_BYTES {
+            break;
+        }
+        total += res.content.len();
+        files.insert(entry.path, res.content);
+        if files.len() >= MAX_SYNC_FILES {
+            break;
+        }
+    }
+    files
+}
+
+fn is_syncable_path(path: &str) -> bool {
+    let skip_dirs = ["target/", ".git/", "node_modules/", "build/", "dist/"];
+    if skip_dirs.iter().any(|dir| path.starts_with(dir) || path.contains(&format!("/{dir}"))) {
+        return false;
+    }
+    let skip_exts = [
+        ".wasm", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".sqlite", ".db", ".lock", ".pdf", ".zip",
+    ];
+    !skip_exts.iter().any(|ext| path.ends_with(ext))
 }
 
 async fn clear_loop_stream<H: Host>(host: &H, session_id: &str) {

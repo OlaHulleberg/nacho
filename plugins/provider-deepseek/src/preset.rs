@@ -2,12 +2,15 @@ use nacho_contracts::providers::{KeySource, ProviderPreset};
 
 use crate::manifest::{ID, SERVICE};
 
+const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13c2.5-5 7.5-7 13-5.5 2.4.7 4 2.5 5 4.5-1.5 3.5-5.5 6-10.5 6-3.2 0-5.8-1.5-7.5-5Z"/><circle cx="15.5" cy="11.5" r="1.2" fill="currentColor" stroke="none"/><path d="M3 13c-.8-1.8-.3-3.5 1.5-4.5"/></svg>"#;
+
 pub(crate) fn preset() -> ProviderPreset {
     ProviderPreset {
         id: "deepseek".to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
         label: "DeepSeek".to_owned(),
+        icon: Some(ICON_SVG.to_owned()),
         protocol: "openai-compatible".to_owned(),
         default_base_url: "https://api.deepseek.com/v1".to_owned(),
         requires_key: true,

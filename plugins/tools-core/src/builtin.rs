@@ -168,13 +168,13 @@ fn run_definition() -> ToolDef {
 fn code_definition() -> ToolDef {
     ToolDef {
         name: CODE_EXEC.to_owned(),
-        description: "Execute code against the session workspace in an isolated backend."
+        description: "Execute JavaScript (language: \"js\", with globals fs, files, console) or shell commands (language: \"sh\") against the session workspace in an isolated sandbox."
             .to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "code": { "type": "string" },
-                "language": { "type": "string" },
+                "language": { "type": "string", "description": "Use \"js\" for JavaScript isolate or \"sh\" for shell" },
                 "backend": {
                     "type": "string",
                     "enum": ["auto", "isolate", "container", "local_wasm"]

@@ -1,4 +1,5 @@
 mod app;
+mod assets;
 mod client;
 mod render_anim;
 mod render_content;
@@ -31,7 +32,7 @@ fn main() {
     let runtime = Arc::new(runtime);
 
     gpui_platform::application()
-        .with_assets(gpui_kit_assets::AllAssets)
+        .with_assets(assets::NachoAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
             apply_gpui_theme(NachoThemeMode::Dark, cx);

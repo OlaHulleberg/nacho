@@ -6,13 +6,13 @@ use nacho_contracts::ui::{
 use crate::manifest::ID;
 
 pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
-    UiNode::Box {
+    let card = UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
-            width: Some(340),
-            full_height: true,
+            flex_grow: Some(1),
             bg: Some(SurfaceBg::Panel),
-            border: Some(BorderSide::Left),
+            border: Some(BorderSide::All),
+            radius: Some(12),
             animation: Some(AnimationSpec {
                 kind: AnimationKind::SlideLeft,
                 duration_ms: 160,
@@ -22,6 +22,17 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
             ..NodeStyle::default()
         },
         children,
+    };
+    UiNode::Box {
+        style: NodeStyle {
+            axis: Axis::Vertical,
+            width: Some(340),
+            full_height: true,
+            padding_x: Some(10),
+            padding_y: Some(10),
+            ..NodeStyle::default()
+        },
+        children: vec![card],
     }
 }
 

@@ -87,6 +87,7 @@ pub struct NachoApp {
     pub disclosures: HashMap<String, bool>,
     pub open_dropdown: Option<String>,
     pub dropdown_search: Option<(String, Entity<InputState>)>,
+    pub dropdown_group: HashMap<String, Option<String>>,
     pub focus_handle: FocusHandle,
     pub fallback_endpoint_input: Option<Entity<InputState>>,
     ws_target_tx: Option<watch::Sender<Option<WsTarget>>>,
@@ -122,6 +123,7 @@ impl NachoApp {
             disclosures: HashMap::new(),
             open_dropdown: None,
             dropdown_search: None,
+            dropdown_group: HashMap::new(),
             focus_handle,
             fallback_endpoint_input,
             ws_target_tx,
@@ -330,6 +332,22 @@ impl NachoApp {
         self.dropdown_search_entity(id)
             .map(|entity| entity.read(cx).value().trim().to_ascii_lowercase())
             .unwrap_or_default()
+    }
+
+    pub fn dropdown_selected_group(&self, id: &str) -> Option<&str> {
+        self.dropdown_group
+            .get(id)
+            .and_then(|group| group.as_deref())
+    }
+
+    pub fn set_dropdown_group(
+        &mut self,
+        id: String,
+        group: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dropdown_group.insert(id, group);
+        cx.notify();
     }
 
     pub fn ensure_text_input(

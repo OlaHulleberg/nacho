@@ -7,8 +7,8 @@ use nacho_contracts::session::{GetEventsReq, GetEventsRes, ListSessionsRes, Sess
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, DropdownItem, Justify, NodeStyle, SurfaceBg, TextSize,
-    UiNode, UiTone,
+    Align, Axis, BorderSide, ButtonVariant, DropdownItem, Justify, MenuDivider, MenuPlacement,
+    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde_json::{Value, json};
@@ -42,7 +42,6 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let git = project_status(host, &projects).await;
     let title = thread_title(&studio, &sessions);
     let mut children = vec![header(HeaderData {
-        studio: &studio,
         title: &title,
         active: &runtimes.active,
         project: projects.active.as_ref(),
@@ -176,7 +175,6 @@ pub(crate) fn banner(message: &str) -> UiNode {
 }
 
 struct HeaderData<'a> {
-    studio: &'a StudioState,
     title: &'a str,
     active: &'a RuntimeTarget,
     project: Option<&'a ProjectInfo>,
@@ -199,15 +197,6 @@ fn header(data: HeaderData<'_>) -> UiNode {
     )];
     if data.has_messages {
         left.push(nodes::badge(data.active.label.as_str(), UiTone::Muted));
-    }
-    if data.has_messages && data.studio.selected_session_id.is_some() {
-        left.push(
-            Action::new("conv-fork", SERVICE, "fork_session")
-                .icon("git-branch")
-                .label("Fork")
-                .variant(ButtonVariant::Ghost)
-                .build(),
-        );
     }
     nodes::boxed(
         header_style(),
@@ -311,8 +300,10 @@ fn composer_surface(data: ComposerData<'_>) -> UiNode {
 
 fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
     let label = providers::model_label(&providers.state);
+    let icon = providers::active_provider_icon(&providers.state);
     let model = Dropdown::new("composer-model-dd", label.as_str())
-        .icon("sparkles")
+        .icon(icon.as_deref().unwrap_or("sparkles"))
+        .placement(MenuPlacement::Top)
         .items(model_items(providers))
         .build();
     vec![model]
@@ -322,7 +313,7 @@ fn composer_right(running: bool) -> Vec<UiNode> {
     let send = if running {
         Action::new("conv-stop", SERVICE, "stop_turn")
             .icon("square")
-            .variant(ButtonVariant::Danger)
+            .variant(ButtonVariant::CircleStop)
             .build()
     } else {
         Action::new("conv-send", SERVICE, "send_prompt")
@@ -342,6 +333,7 @@ fn context_strip(
     let mut left = vec![
         Dropdown::new("composer-runtime-dd", runtimes.active.label.as_str())
             .icon(runtime::icon(&runtimes.active))
+            .placement(MenuPlacement::Top)
             .items(runtime_items(runtimes))
             .build(),
     ];
@@ -353,6 +345,7 @@ fn context_strip(
         left.push(
             Dropdown::new("composer-project-dd", label)
                 .icon("folder")
+                .placement(MenuPlacement::Top)
                 .items(project_items(projects))
                 .build(),
         );
@@ -416,6 +409,9 @@ fn runtime_items(runtimes: &RuntimeView) -> Vec<DropdownItem> {
             subtitle: Some(target.description.clone()),
             icon: Some(runtime::icon(target).to_owned()),
             badge: None,
+            group: None,
+            group_icon: None,
+            divider: MenuDivider::None,
             active: target.id == runtimes.active.id,
             disabled: false,
             service: SERVICE.to_owned(),
@@ -436,6 +432,9 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
             subtitle: Some(project.root_path.clone()),
             icon: Some("folder".to_owned()),
             badge: project.git_branch.clone(),
+            group: None,
+            group_icon: None,
+            divider: MenuDivider::None,
             active: Some(&project.id) == projects.active.as_ref().map(|item| &item.id),
             disabled: false,
             service: SERVICE.to_owned(),
@@ -450,6 +449,9 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
         subtitle: None,
         icon: Some("sliders-horizontal".to_owned()),
         badge: None,
+        group: None,
+        group_icon: None,
+        divider: MenuDivider::Before,
         active: false,
         disabled: false,
         service: "service.ui.shell".to_owned(),
@@ -461,26 +463,23 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
 }
 
 fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
-    let multi_provider = providers
-        .state
-        .providers
-        .iter()
-        .filter(|provider| providers::ready(provider))
-        .count()
-        > 1;
     let mut items: Vec<DropdownItem> = providers::choices(&providers.state)
         .into_iter()
         .map(|choice| {
             let (short, vendor) = providers::split_model_display(&choice.model);
-            let badge = vendor
-                .map(str::to_owned)
-                .or_else(|| multi_provider.then_some(choice.provider_label.clone()));
+            let icon = choice
+                .provider_icon
+                .clone()
+                .or_else(|| Some("sparkles".to_owned()));
             DropdownItem {
                 id: format!("composer-model-{}-{}", choice.provider_id, choice.model),
                 label: short.to_owned(),
                 subtitle: None,
-                icon: None,
-                badge,
+                icon: icon.clone(),
+                badge: vendor.map(str::to_owned),
+                group: Some(choice.provider_label),
+                group_icon: icon,
+                divider: MenuDivider::None,
                 active: choice.provider_id == providers.state.active_provider_id
                     && choice.model == providers.state.active_model,
                 disabled: false,
@@ -497,6 +496,9 @@ fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
         subtitle: None,
         icon: Some("sliders-horizontal".to_owned()),
         badge: None,
+        group: None,
+        group_icon: None,
+        divider: MenuDivider::Before,
         active: false,
         disabled: false,
         service: "service.ui.shell".to_owned(),
@@ -604,16 +606,10 @@ fn live_draft(text: &str) -> UiNode {
 }
 
 fn running_row(streaming: bool) -> UiNode {
-    let spinner = UiNode::Spinner {
+    UiNode::Spinner {
         label: Some(if streaming { "Streaming..." } else { "Thinking..." }.to_owned()),
         size: None,
-    };
-    let stop = Action::new("conv-stream-stop", SERVICE, "stop_turn")
-        .icon("square")
-        .label("Stop")
-        .variant(ButtonVariant::Danger)
-        .build();
-    nodes::row(10, vec![spinner, stop])
+    }
 }
 
 fn dock(

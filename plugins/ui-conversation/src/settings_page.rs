@@ -4,8 +4,8 @@ use nacho_contracts::runtime::{
     CloudOnboardingState, ListRuntimesRes, RuntimeReadiness, RuntimeTarget,
 };
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, DropdownItem, Justify, NodeStyle, SurfaceBg, TextSize,
-    UiNode, UiTone,
+    Align, Axis, BorderSide, ButtonVariant, DropdownItem, Justify, MenuDivider, NodeStyle,
+    SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -297,7 +297,7 @@ fn provider_tile(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
     };
     UiNode::ListItem {
         id: format!("provider-{}", provider.id),
-        icon: None,
+        icon: provider.icon.clone(),
         title: provider.label.clone(),
         subtitle: None,
         trailing: None,
@@ -338,17 +338,22 @@ fn config_group(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
 fn config_header(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
     let ready = providers::ready(provider);
     let active = view.state.active_provider_id == provider.id && ready;
-    let mut left = vec![
-        UiNode::StatusDot {
-            tone: if ready {
-                UiTone::Success
-            } else {
-                UiTone::Muted
-            },
-            size: Some(6),
+    let mut left = vec![UiNode::StatusDot {
+        tone: if ready {
+            UiTone::Success
+        } else {
+            UiTone::Muted
         },
-        nodes::bold(provider.label.as_str(), TextSize::Base, UiTone::Default),
-    ];
+        size: Some(6),
+    }];
+    if let Some(icon) = provider.icon.as_deref() {
+        left.push(nodes::icon(icon, 15, UiTone::Default));
+    }
+    left.push(nodes::bold(
+        provider.label.as_str(),
+        TextSize::Base,
+        UiTone::Default,
+    ));
     if active {
         left.push(nodes::badge("Active", UiTone::Accent));
     }
@@ -412,8 +417,11 @@ fn model_item(provider: &ProviderPreset, model: &str, active_model: &str) -> Dro
         id: format!("settings-model-{}-{model}", provider.id),
         label: label.to_owned(),
         subtitle: None,
-        icon: None,
+        icon: provider.icon.clone(),
         badge: vendor.map(str::to_owned),
+        group: Some(provider.label.clone()),
+        group_icon: provider.icon.clone(),
+        divider: MenuDivider::None,
         active: model == active_model,
         disabled: false,
         service: SERVICE.to_owned(),

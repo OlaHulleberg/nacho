@@ -1,5 +1,6 @@
 mod exec_cf;
 mod http_cf;
+mod shell_cf;
 mod storage_do;
 mod stream_cf;
 
@@ -11,7 +12,7 @@ use nacho_codemode::CodeModeNativePlugin;
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
 use nacho_contracts::services;
 use nacho_contracts::session::GetEventsReq;
-use nacho_contracts::workspace::SnapshotReq;
+use nacho_contracts::workspace::{SnapshotReq, WriteFileReq};
 use nacho_durable_loop::DurableLoopNativePlugin;
 use nacho_kernel::{Kernel, KernelError, Payload, PluginInstance};
 use nacho_projects::ProjectsNativePlugin;
@@ -345,6 +346,32 @@ impl NachoSessionDo {
         payload_response(output)
     }
 
+    async fn sync_workspace(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let body: serde_json::Value = read_json(req).await?;
+        let mut count = 0_usize;
+        if let Some(files) = body.get("files").and_then(Value::as_object) {
+            for (path, content) in files {
+                if let Some(text) = content.as_str() {
+                    let write = WriteFileReq {
+                        session_id: session_id.to_owned(),
+                        path: path.clone(),
+                        content: text.to_owned(),
+                    };
+                    kernel
+                        .call_service(services::WORKSPACE, "write_file", Payload::json(&write)?)
+                        .await?;
+                    count += 1;
+                }
+            }
+        }
+        json_response(&json!({ "synced": count }), 200)
+    }
+
     async fn get_workspace(
         &self,
         kernel: &Kernel,
@@ -407,6 +434,7 @@ impl NachoSessionDo {
             ("POST", "resume") => self.resume(&kernel, session_id, req).await,
             ("GET", "events") => self.get_events(&kernel, session_id, req).await,
             ("GET", "workspace") => self.get_workspace(&kernel, session_id).await,
+            ("POST", "workspace") => self.sync_workspace(&kernel, session_id, req).await,
             ("POST", service_path) if service_path.starts_with("service/") => {
                 self.call_service(&kernel, service_path, req).await
             }
