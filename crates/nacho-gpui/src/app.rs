@@ -8,8 +8,8 @@ use std::time::Duration;
 use futures_util::StreamExt as _;
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, FontWeight, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _,
-    Window, WindowDecorations, div, img, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
+    Styled as _, Window, WindowDecorations, div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
@@ -76,6 +76,20 @@ type ModeSetup = (
     Option<watch::Sender<Option<WsTarget>>>,
 );
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DragState {
+    #[default]
+    Idle,
+    Armed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollFollow {
+    #[default]
+    Bottom,
+    Manual,
+}
+
 pub struct NachoApp {
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub launch_mode: LaunchMode,
@@ -95,6 +109,9 @@ pub struct NachoApp {
     stream_shown_chars: usize,
     stream_anim_active: bool,
     last_system_titlebar: Option<bool>,
+    pub window_drag: DragState,
+    pub scroll_handles: HashMap<String, ScrollHandle>,
+    pub chat_follow: ScrollFollow,
     pub focus_handle: FocusHandle,
     pub fallback_endpoint_input: Option<Entity<InputState>>,
     ws_target_tx: Option<watch::Sender<Option<WsTarget>>>,
@@ -140,6 +157,9 @@ impl NachoApp {
             stream_shown_chars: 0,
             stream_anim_active: false,
             last_system_titlebar: None,
+            window_drag: DragState::Idle,
+            scroll_handles: HashMap::new(),
+            chat_follow: ScrollFollow::Bottom,
             focus_handle,
             fallback_endpoint_input,
             ws_target_tx,
@@ -251,6 +271,12 @@ impl NachoApp {
             }
             return;
         }
+        if matches!(
+            req.action_id.as_str(),
+            "send_prompt" | "send_quick_prompt" | "select_session" | "new_thread"
+        ) {
+            self.arm_chat_follow();
+        }
         let Some(transport) = self.transport.as_ref().map(Arc::clone) else {
             return;
         };
@@ -313,6 +339,20 @@ impl NachoApp {
                     state.set_value("", window, cx);
                 });
             }
+        }
+    }
+
+    pub fn scroll_handle_for(&mut self, id: &str) -> ScrollHandle {
+        self.scroll_handles
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    pub fn arm_chat_follow(&mut self) {
+        self.chat_follow = ScrollFollow::Bottom;
+        if let Some(handle) = self.scroll_handles.get("chat-scroll") {
+            handle.scroll_to_bottom();
         }
     }
 
@@ -624,6 +664,11 @@ impl NachoApp {
                 if theme_changed {
                     let mode = resolve_theme_mode(&self.ui);
                     apply_gpui_theme_with_patch(mode, &self.ui.theme, cx);
+                }
+                if self.chat_follow == ScrollFollow::Bottom
+                    && let Some(handle) = self.scroll_handles.get("chat-scroll")
+                {
+                    handle.scroll_to_bottom();
                 }
             }
             Err(err) => {

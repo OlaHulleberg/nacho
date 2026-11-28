@@ -1,7 +1,7 @@
 use gpui::{
-    AnyElement, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, WindowControlArea, div,
-    px,
+    AnyElement, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, ScrollEvent, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, WindowControlArea, div, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
@@ -10,6 +10,7 @@ use nacho_contracts::ui::{
     SurfaceBg, UiActionReq, UiNode, UiTone, WindowRegion,
 };
 
+use crate::app::{DragState, ScrollFollow};
 use crate::render_anim::apply_animation;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, render_children, tone_card_colors};
@@ -75,7 +76,13 @@ fn render_box(
         el = el.opacity(0.0).group_hover(group_name, |s| s.opacity(1.0));
     }
     if style.window_region == WindowRegion::Drag {
-        el = el.window_control_area(WindowControlArea::Drag);
+        let drag_el = wrap_drag_region(rctx, el, path, rendered);
+        let anim_key = style.hover_group.as_deref().unwrap_or(path);
+        return apply_animation(
+            drag_el,
+            SharedString::from(format!("anim-box-{anim_key}")),
+            style.animation.as_ref(),
+        );
     }
     let el = el.children(rendered);
     let anim_key = style.hover_group.as_deref().unwrap_or(path);
@@ -84,6 +91,52 @@ fn render_box(
         SharedString::from(format!("anim-box-{anim_key}")),
         style.animation.as_ref(),
     )
+}
+
+fn wrap_drag_region(
+    rctx: &mut RenderCtx<'_, '_>,
+    el: Div,
+    path: &str,
+    children: Vec<AnyElement>,
+) -> Stateful<Div> {
+    el.id(SharedString::from(format!("drag-{path}")))
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(
+            MouseButton::Left,
+            rctx.cx.listener(|this, ev: &MouseDownEvent, window, _| {
+                if window.default_prevented() {
+                    this.window_drag = DragState::Idle;
+                    return;
+                }
+                if ev.click_count == 2 {
+                    this.window_drag = DragState::Idle;
+                    window.zoom_window();
+                    return;
+                }
+                this.window_drag = DragState::Armed;
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            rctx.cx.listener(|this, _, _, _| {
+                this.window_drag = DragState::Idle;
+            }),
+        )
+        .on_mouse_move(rctx.cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+            if ev.pressed_button != Some(MouseButton::Left) {
+                this.window_drag = DragState::Idle;
+                return;
+            }
+            if this.window_drag == DragState::Armed {
+                this.window_drag = DragState::Idle;
+                cx.stop_active_drag(window);
+                window.start_window_move();
+            }
+        }))
+        .on_mouse_down(MouseButton::Right, |ev: &MouseDownEvent, window, _| {
+            window.show_window_menu(ev.position);
+        })
+        .children(children)
 }
 
 fn apply_clickable_states(
@@ -171,6 +224,9 @@ fn render_scroll(
     children: &[UiNode],
     path: &str,
 ) -> AnyElement {
+    if id == "chat-scroll" {
+        return render_chat_scroll(rctx, id, style, children, path);
+    }
     let rendered = render_children(rctx, children, path, "s");
     let scroll_id = SharedString::from(format!("scroll-{id}"));
     let base: Stateful<Div> = div().id(SharedString::from(format!("scroll-inner-{id}-{path}")));
@@ -185,6 +241,64 @@ fn render_scroll(
         .children(rendered);
     apply_animation(
         el,
+        SharedString::from(format!("anim-scroll-{id}-{path}")),
+        style.animation.as_ref(),
+    )
+}
+
+fn render_chat_scroll(
+    rctx: &mut RenderCtx<'_, '_>,
+    id: &str,
+    style: &NodeStyle,
+    children: &[UiNode],
+    path: &str,
+) -> AnyElement {
+    let rendered = render_children(rctx, children, path, "s");
+    let handle = rctx.app.scroll_handle_for(id);
+    if rctx.app.chat_follow == ScrollFollow::Bottom {
+        handle.scroll_to_bottom();
+    }
+    let wheel_handle = handle.clone();
+    let bottom_pad = f32::from(style.padding_y.unwrap_or(0)).max(24.0);
+    let inner = apply_node_style(div().flex(), style, rctx.palette)
+        .w_full()
+        .flex_none()
+        .pb(px(bottom_pad))
+        .children(rendered);
+    let scroll_area = div()
+        .id(SharedString::from(format!("scroll-{id}")))
+        .size_full()
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .min_w_0()
+        .overflow_y_scroll()
+        .track_scroll(&handle)
+        .on_scroll(rctx.cx.listener(move |this, ev: &ScrollEvent, _, _| {
+            let dy = ev.delta.pixel_delta(px(20.)).y;
+            if dy > px(0.) {
+                this.chat_follow = ScrollFollow::Manual;
+            } else if dy < px(0.) {
+                let dist = wheel_handle.offset().y + wheel_handle.max_offset().y;
+                if dist <= px(48.) || wheel_handle.max_offset().y <= px(0.) {
+                    this.chat_follow = ScrollFollow::Bottom;
+                }
+            }
+        }))
+        .child(inner);
+    let wrapper = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
+        .child(scroll_area)
+        .vertical_scrollbar(&handle);
+    apply_animation(
+        wrapper,
         SharedString::from(format!("anim-scroll-{id}-{path}")),
         style.animation.as_ref(),
     )

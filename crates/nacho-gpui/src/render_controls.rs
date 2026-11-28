@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use gpui::{
     Anchor, AnyElement, App, Bounds, Focusable as _, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, MouseDownEvent, ParentElement as _, Pixels, SharedString,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels, SharedString,
     StatefulInteractiveElement as _, Styled as _, anchored, deferred, div, img, point,
     prelude::FluentBuilder as _, px,
 };
@@ -105,6 +105,9 @@ fn traffic_dot(
         .items_center()
         .justify_center()
         .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.prevent_default();
+        })
         .on_click(handler)
         .child(
             div()
@@ -308,6 +311,9 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
     }
     let field_ids = field_ids.clone();
     apply_button_interactions(el, style)
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.prevent_default();
+        })
         .on_click(rctx.cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             let mut req = base_req.clone();
@@ -1000,6 +1006,9 @@ fn render_dropdown_trigger(
     trigger
         .child(left)
         .child(chevron)
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.prevent_default();
+        })
         .on_click(rctx.cx.listener(move |this, _, window, cx| {
             this.toggle_dropdown(dropdown_id.clone(), searchable, window, cx);
         }))
