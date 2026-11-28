@@ -31,7 +31,7 @@ pub(crate) async fn dispatch<H: Host>(
         "delegate_task" => encode(&tasks::delegate_task(host, decode(input)?).await?),
         "_execute_task" => {
             let req: tasks::ExecuteTaskReq = decode(input)?;
-            encode(&tasks::execute_task(host, &req.task_id).await?)
+            encode(&tasks::execute_task(host, &req.task_id, req.spawned_async).await?)
         }
         "task_status" => encode(&tasks::task_status(host, decode(input)?).await?),
         "task_cancel" => encode(&tasks::task_cancel(host, decode(input)?).await?),
@@ -49,7 +49,7 @@ pub(crate) async fn dispatch<H: Host>(
             encode(&threads::list_threads(host, req).await?)
         }
         "read_thread" => encode(&threads::read_thread(host, decode(input)?).await?),
-        "send_to_thread" => encode(&threads::send_to_thread(host, decode(input)?).await?),
+        "send_to_thread" => encode(&threads::send_to_thread(host, decode(input)?, None).await?),
         "wait_thread" => encode(&threads::wait_thread(host, decode(input)?).await?),
         "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
         "ui_action" => encode(&ui_action(host, decode(input)?).await?),

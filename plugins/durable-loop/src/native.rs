@@ -1,3 +1,7 @@
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 use std::sync::Mutex;
 
 use nacho_contracts::services;
@@ -10,13 +14,30 @@ use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
 pub struct DurableLoopNativePlugin {
     ctx: Mutex<Option<Context>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl DurableLoopNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            session_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .session_locks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Arc::clone(
+            guard
+                .entry(session_id.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     fn context(&self) -> Result<Context, KernelError> {
@@ -105,6 +126,17 @@ impl PluginInstance for DurableLoopNativePlugin {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
             let value = request_json(&input)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let _guard = if matches!(method, "run_turn" | "resume") {
+                if let Some(sid) = value.get("session_id").and_then(Value::as_str) {
+                    let lock = self.session_lock(sid);
+                    Some(lock.lock_owned().await)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;

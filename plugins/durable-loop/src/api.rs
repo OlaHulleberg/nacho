@@ -38,6 +38,13 @@ async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostErro
 
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
     store::cancel(host, &request.session_id).await?;
+    let _ = host
+        .call(
+            services::SHELL_LOCAL,
+            "cancel_session",
+            json!({ "session_id": &request.session_id }),
+        )
+        .await;
     let payload = json!({
         "session_id": &request.session_id,
         "action": "cancel"

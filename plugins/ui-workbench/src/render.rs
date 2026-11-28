@@ -21,7 +21,8 @@ use crate::state::{self, StudioState};
 pub(crate) const SURFACE_ID: &str = "nacho.ui.workbench.right-drawer";
 
 pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
-    let studio = state::load(host).await?;
+    let mut studio = state::load(host).await?;
+    studio.changes_expanded = state::load_changes_expanded(host).await;
     let view = projects::load(host, studio.selected_session_id.as_deref()).await;
     let status = match &view.active {
         Some(project) => Some(projects::git_status(host, project).await),
@@ -137,55 +138,69 @@ async fn changes_panel<H: Host>(
             &owned_status
         }
     };
-    let mut children = vec![git_summary(project, status)];
+    let mut children = vec![changes_toggle_header(studio, project, status)];
+    let expanded = studio.changes_expanded || studio.selected_file.is_some();
     if status.files.is_empty() {
-        children.push(hint("Working tree clean."));
+        if expanded {
+            children.push(hint("Working tree clean."));
+        }
+        return children;
     }
-    children.extend(status.files.iter().map(|file| change_item(studio, file)));
-    if let Some(path) = &studio.selected_file {
-        children.push(diff_block(host, project, path).await);
+    if expanded {
+        children.extend(status.files.iter().map(|file| change_item(studio, file)));
+        if let Some(path) = &studio.selected_file {
+            children.push(diff_block(host, project, path).await);
+        }
     }
     children
 }
 
-fn git_summary(project: &ProjectInfo, status: &GitStatusRes) -> UiNode {
-    let mut rows = vec![nodes::row(
+fn changes_toggle_header(
+    studio: &StudioState,
+    project: &ProjectInfo,
+    status: &GitStatusRes,
+) -> UiNode {
+    let expanded = studio.changes_expanded || studio.selected_file.is_some();
+    let chevron = if expanded { "chevron-down" } else { "chevron-right" };
+    let branch_label = status
+        .branch
+        .as_deref()
+        .map_or_else(|| project.name.clone(), |branch| format!("vs {branch}"));
+    let left = nodes::row(
         6,
         vec![
-            nodes::icon("folder", 14, UiTone::Muted),
-            nodes::bold(project.name.as_str(), TextSize::Sm, UiTone::Default),
+            nodes::icon(chevron, 12, UiTone::Muted),
+            nodes::bold("Changes", TextSize::Xs, UiTone::Default),
+            nodes::mono(branch_label, TextSize::Xs, UiTone::Muted),
         ],
-    )];
-    if let Some(branch) = &status.branch {
-        rows.push(nodes::row(
-            6,
-            vec![
-                nodes::icon("git-branch", 13, UiTone::Muted),
-                nodes::mono(branch.as_str(), TextSize::Xs, UiTone::Muted),
-            ],
-        ));
-    }
-    rows.push(nodes::row(
-        6,
+    );
+    let right = nodes::row(
+        4,
         vec![
             nodes::badge(format!("+{}", status.total_additions), UiTone::Success),
             nodes::badge(format!("-{}", status.total_deletions), UiTone::Danger),
-            nodes::text(
-                format!("{} changed", status.files.len()),
-                TextSize::Xs,
-                UiTone::Muted,
-            ),
         ],
-    ));
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(5),
-            padding_y: Some(4),
+    );
+    UiNode::Clickable {
+        id: "changes-collapse-toggle".to_owned(),
+        style: NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(nacho_contracts::ui::Align::Center),
+            justify: Some(nacho_contracts::ui::Justify::Between),
+            padding_x: Some(8),
+            padding_y: Some(6),
+            radius: Some(7),
+            gap: Some(6),
             ..NodeStyle::default()
         },
-        rows,
-    )
+        active: false,
+        service: SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "toggle_changes".to_owned(),
+        payload: json!({}),
+        children: vec![left, right],
+        context_menu: Vec::new(),
+    }
 }
 
 fn change_item(studio: &StudioState, file: &GitChangedFile) -> UiNode {

@@ -43,9 +43,22 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
     let response = match request.action_id.as_str() {
         "set_drawer" => set_drawer(host, &request.payload).await?,
         "select_file" => select_file(host, &request.payload).await?,
+        "toggle_changes" => toggle_changes(host).await?,
         other => failed(format!("unsupported action {other}")),
     };
     encode(&response)
+}
+
+async fn toggle_changes<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let next = !state::load_changes_expanded(host).await;
+    state::save_changes_expanded(host, next).await?;
+    if !next {
+        let mut studio = state::load(host).await?;
+        studio.selected_file = None;
+        state::save(host, &studio).await?;
+    }
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "changes_expanded": next })))
 }
 
 async fn set_drawer<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

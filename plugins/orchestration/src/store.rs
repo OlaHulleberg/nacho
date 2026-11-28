@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nacho_contracts::orchestration::{DelegatedTask, WorkState};
 use nacho_contracts::services;
@@ -10,6 +11,7 @@ use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 const NAMESPACE_TASKS: &str = "orchestration_tasks";
 const NAMESPACE_META: &str = "orchestration_meta";
 const SEQ_KEY: &str = "seq";
+static LOCAL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) async fn next_seq<H: Host>(host: &H) -> Result<u64, HostError> {
     let req = KvGetReq {
@@ -17,11 +19,8 @@ pub(crate) async fn next_seq<H: Host>(host: &H) -> Result<u64, HostError> {
         key: SEQ_KEY.to_owned(),
     };
     let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
-    let next = res
-        .value
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0)
-        .saturating_add(1);
+    let persisted = res.value.and_then(|value| value.as_u64()).unwrap_or(0);
+    let next = reserve_next_seq(persisted);
     let put = KvPutReq {
         namespace: NAMESPACE_META.to_owned(),
         key: SEQ_KEY.to_owned(),
@@ -29,6 +28,17 @@ pub(crate) async fn next_seq<H: Host>(host: &H) -> Result<u64, HostError> {
     };
     call_void(host, services::STORAGE, "kv_put", &put).await?;
     Ok(next)
+}
+
+fn reserve_next_seq(persisted: u64) -> u64 {
+    let mut current = LOCAL_SEQ.load(Ordering::SeqCst);
+    loop {
+        let next = current.max(persisted).saturating_add(1);
+        match LOCAL_SEQ.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return next,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 pub(crate) async fn save_task<H: Host>(host: &H, task: &DelegatedTask) -> Result<(), HostError> {
@@ -96,6 +106,41 @@ pub(crate) async fn active_children_of<H: Host>(
 
 pub(crate) fn is_active(state: WorkState) -> bool {
     matches!(state, WorkState::Working | WorkState::WaitingForChildren)
+}
+
+pub(crate) async fn find_by_child_session<H: Host>(
+    host: &H,
+    child_session_id: &str,
+) -> Result<Option<DelegatedTask>, HostError> {
+    let tasks = list_tasks(host).await?;
+    Ok(tasks
+        .into_iter()
+        .find(|task| task.child_session_id == child_session_id))
+}
+
+pub(crate) async fn has_active_task_for_session<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<bool, HostError> {
+    let Some(task) = find_by_child_session(host, session_id).await? else {
+        return Ok(false);
+    };
+    Ok(task.work_state == WorkState::Working)
+}
+
+pub(crate) async fn undelivered_settled_children<H: Host>(
+    host: &H,
+    parent_session_id: &str,
+) -> Result<Vec<DelegatedTask>, HostError> {
+    let tasks = list_tasks(host).await?;
+    Ok(tasks
+        .into_iter()
+        .filter(|task| {
+            task.parent_session_id == parent_session_id
+                && !task.delivered
+                && matches!(task.work_state, WorkState::ResultAvailable | WorkState::Failed)
+        })
+        .collect())
 }
 
 pub(crate) async fn descendants_of<H: Host>(

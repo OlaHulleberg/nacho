@@ -7,6 +7,7 @@ use crate::host::{Host, HostError, call_json, call_void, encode};
 
 pub(crate) const NAMESPACE: &str = "ui_state";
 pub(crate) const KEY: &str = "studio";
+pub(crate) const CHANGES_EXPANDED_KEY: &str = "workbench_changes_expanded";
 pub(crate) const CLOSED: &str = "closed";
 pub(crate) const CHAT: &str = "chat";
 
@@ -17,6 +18,7 @@ pub(crate) struct StudioState {
     pub sidebar_open: bool,
     pub active_view: String,
     pub drawer: String,
+    pub changes_expanded: bool,
     pub selected_file: Option<String>,
     pub search_query: String,
     pub market_query: String,
@@ -34,6 +36,7 @@ impl Default for StudioState {
             sidebar_open: true,
             active_view: CHAT.to_owned(),
             drawer: CLOSED.to_owned(),
+            changes_expanded: false,
             selected_file: None,
             search_query: String::new(),
             market_query: String::new(),
@@ -70,6 +73,31 @@ pub(crate) async fn save<H: Host>(host: &H, state: &StudioState) -> Result<(), H
         namespace: NAMESPACE.to_owned(),
         key: KEY.to_owned(),
         value: encode(state)?,
+    };
+    call_void(host, services::STORAGE, "kv_put", &request).await
+}
+
+pub(crate) async fn load_changes_expanded<H: Host>(host: &H) -> bool {
+    let request = KvGetReq {
+        namespace: NAMESPACE.to_owned(),
+        key: CHANGES_EXPANDED_KEY.to_owned(),
+    };
+    call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &request)
+        .await
+        .ok()
+        .and_then(|res| res.value)
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+pub(crate) async fn save_changes_expanded<H: Host>(
+    host: &H,
+    expanded: bool,
+) -> Result<(), HostError> {
+    let request = KvPutReq {
+        namespace: NAMESPACE.to_owned(),
+        key: CHANGES_EXPANDED_KEY.to_owned(),
+        value: json!(expanded),
     };
     call_void(host, services::STORAGE, "kv_put", &request).await
 }

@@ -1,6 +1,9 @@
 use nacho_contracts::agent::{LoopCheckpoint, RunTurnReq, TurnRes};
 use nacho_contracts::llm::ModelConfig;
-use nacho_contracts::projects::{GetSessionProjectReq, SessionProjectRes};
+use nacho_contracts::projects::{
+    GetSessionProjectReq, GitWorktreeAddReq, GitWorktreeAddRes, GitWorktreeRemoveReq,
+    SessionProjectRes, SetSessionRootReq,
+};
 use nacho_contracts::providers::ResolveModelRes;
 use nacho_contracts::runtime::{GetThreadRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes};
 use nacho_contracts::services;
@@ -145,6 +148,76 @@ async fn parent_project_id<H: Host>(host: &H, parent_session_id: Option<&str>) -
             .await
             .ok()?;
     res.project.map(|project| project.id)
+}
+
+pub(crate) async fn create_worktree<H: Host>(
+    host: &H,
+    parent_session_id: &str,
+    task_id: &str,
+    child_session_id: &str,
+) -> Result<Option<(String, String)>, HostError> {
+    let req = GetSessionProjectReq {
+        session_id: parent_session_id.to_owned(),
+    };
+    let Ok(res) =
+        call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)
+            .await
+    else {
+        return Ok(None);
+    };
+    let Some(project) = res.project else {
+        return Ok(None);
+    };
+    let branch = format!("nacho/{task_id}");
+    let path = format!("/tmp/nacho-worktrees/{task_id}");
+    let add = GitWorktreeAddReq {
+        root: project.root_path,
+        branch: branch.clone(),
+        path: path.clone(),
+    };
+    let created: GitWorktreeAddRes =
+        call_json(host, services::GIT_LOCAL, "worktree_add", &add).await?;
+    let set_root = SetSessionRootReq {
+        session_id: child_session_id.to_owned(),
+        root_path: Some(created.path.clone()),
+    };
+    let _ = call_json::<_, _, Value>(host, services::PROJECTS, "set_session_root", &set_root).await;
+    Ok(Some((created.path, created.branch)))
+}
+
+pub(crate) async fn cleanup_worktree<H: Host>(
+    host: &H,
+    parent_session_id: &str,
+    child_session_id: &str,
+    worktree_path: Option<&str>,
+    worktree_branch: Option<&str>,
+) {
+    let Some(path) = worktree_path.filter(|p| !p.trim().is_empty()) else {
+        return;
+    };
+    let clear = SetSessionRootReq {
+        session_id: child_session_id.to_owned(),
+        root_path: None,
+    };
+    let _ = call_json::<_, _, Value>(host, services::PROJECTS, "set_session_root", &clear).await;
+    let req = GetSessionProjectReq {
+        session_id: parent_session_id.to_owned(),
+    };
+    let Ok(res) =
+        call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)
+            .await
+    else {
+        return;
+    };
+    let Some(project) = res.project else {
+        return;
+    };
+    let remove = GitWorktreeRemoveReq {
+        root: project.root_path,
+        path: path.to_owned(),
+        branch: worktree_branch.map(str::to_owned),
+    };
+    let _ = call_json::<_, _, Value>(host, services::GIT_LOCAL, "worktree_remove", &remove).await;
 }
 
 pub(crate) async fn bind_runtime<H: Host>(

@@ -1,7 +1,7 @@
 use nacho_contracts::llm::ToolDef;
 use nacho_contracts::orchestration::{
     DelegateTaskReq, LaunchThreadReq, ReadThreadReq, SendThreadReq, TaskCancelReq, TaskMode,
-    TaskRole, TaskStatusReq, ThreadSendMode, WaitThreadReq,
+    TaskRole, TaskStatusReq, ThreadSendMode, WaitThreadReq, WorkspaceIsolation,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, RegisterToolReq};
@@ -45,7 +45,7 @@ pub(crate) async fn invoke_tool<H: Host>(
         "launch_thread" => run_launch(host, &request.session_id, request.arguments).await,
         "list_threads" => run_list_threads(host, request.arguments).await,
         "read_thread" => run_read_thread(host, request.arguments).await,
-        "send_to_thread" => run_send_thread(host, request.arguments).await,
+        "send_to_thread" => run_send_thread(host, &request.session_id, request.arguments).await,
         "wait_thread" => run_wait_thread(host, request.arguments).await,
         other => Err(HostError::new(
             "unknown_tool",
@@ -63,6 +63,8 @@ struct DelegateToolArgs {
     role: TaskRole,
     #[serde(default)]
     mode: TaskMode,
+    #[serde(default)]
+    isolation: WorkspaceIsolation,
     #[serde(default)]
     provider_id: Option<String>,
     #[serde(default)]
@@ -85,6 +87,7 @@ async fn run_delegate<H: Host>(
             title: args.title,
             role: args.role,
             mode: args.mode,
+            isolation: args.isolation,
             provider_id: args.provider_id,
             model: args.model,
             runtime_id: args.runtime_id,
@@ -155,7 +158,11 @@ struct SendToolArgs {
     wait: bool,
 }
 
-async fn run_send_thread<H: Host>(host: &H, arguments: Value) -> Result<InvokeToolRes, HostError> {
+async fn run_send_thread<H: Host>(
+    host: &H,
+    caller_session_id: &str,
+    arguments: Value,
+) -> Result<InvokeToolRes, HostError> {
     let args: SendToolArgs = decode(arguments)?;
     let res = threads::send_to_thread(
         host,
@@ -165,6 +172,7 @@ async fn run_send_thread<H: Host>(host: &H, arguments: Value) -> Result<InvokeTo
             mode: args.mode,
             wait: args.wait,
         },
+        Some(caller_session_id.to_owned()),
     )
     .await?;
     let summary = format!("Sent message to thread {}", res.thread_id);
@@ -218,6 +226,7 @@ fn delegate_tool_def() -> ToolDef {
                 "title": { "type": "string", "description": "Optional short label for the subagent thread." },
                 "role": { "type": "string", "enum": ["implementation", "research", "review", "design", "test", "general"] },
                 "mode": { "type": "string", "enum": ["async", "wait"] },
+                "isolation": { "type": "string", "enum": ["shared", "worktree"], "description": "Use 'worktree' for an isolated Git worktree checkout when editing files in parallel." },
                 "provider_id": { "type": "string", "description": "Optional provider id override." },
                 "model": { "type": "string", "description": "Optional model override." },
                 "runtime_id": { "type": "string", "description": "Optional runtime target override." }
@@ -279,12 +288,13 @@ fn launch_thread_def() -> ToolDef {
 fn list_threads_def() -> ToolDef {
     ToolDef {
         name: "list_threads".to_owned(),
-        description: "List existing Nacho threads with their running state and lineage.".to_owned(),
+        description: "List top-level Nacho threads (set include_subagents=true to also include delegated subagents).".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "query": { "type": "string" },
-                "limit": { "type": "integer" }
+                "limit": { "type": "integer" },
+                "include_subagents": { "type": "boolean" }
             }
         }),
     }

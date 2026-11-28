@@ -157,6 +157,7 @@ async fn try_gh_cli_discover<H: Host>(host: &H) -> Option<GithubConfig> {
         cwd: ".".to_owned(),
         command: "gh auth token".to_owned(),
         timeout_ms: Some(4_000),
+        session_id: None,
     };
     let res: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &req)
         .await

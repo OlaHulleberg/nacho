@@ -4,6 +4,7 @@ use nacho_contracts::projects::{
     AddProjectReq, GetSessionProjectReq, GitDiffReq, GitDiffRes, GitStatusReq, GitStatusRes,
     ListProjectsRes, ListSessionProjectsRes, LocalFsListReq, LocalFsListRes, LocalFsReadReq,
     LocalFsReadRes, ProjectInfo, ProjectSessionReq, SelectProjectReq, SessionProjectRes,
+    SetSessionRootReq,
 };
 use nacho_contracts::providers::DetectEnvRes;
 use nacho_contracts::services;
@@ -36,6 +37,7 @@ pub(crate) async fn dispatch<H: Host>(
         "select" => select_project(host, decode(input)?).await,
         "remove" => remove_project(host, decode(input)?).await,
         "bind_session" => bind_session(host, decode(input)?).await,
+        "set_session_root" => set_session_root(host, decode(input)?).await,
         "get_session_project" => get_session_project(host, decode(input)?).await,
         "list_session_projects" => list_session_projects(host).await,
         "git_status" => git_status(host, decode(input)?).await,
@@ -167,11 +169,31 @@ async fn bind_session<H: Host>(host: &H, request: ProjectSessionReq) -> Result<V
     Ok(Value::Null)
 }
 
+async fn set_session_root<H: Host>(
+    host: &H,
+    request: SetSessionRootReq,
+) -> Result<Value, HostError> {
+    store::set_session_root(host, &request.session_id, request.root_path.as_deref()).await?;
+    emit_ui(host, "set_session_root", Some(&request.session_id)).await;
+    Ok(Value::Null)
+}
+
 async fn get_session_project<H: Host>(
     host: &H,
     request: GetSessionProjectReq,
 ) -> Result<Value, HostError> {
-    let project = resolve_project(host, None, Some(&request.session_id)).await?;
+    let mut project = resolve_project(host, None, Some(&request.session_id)).await?;
+    if let Some(root_override) = store::session_root(host, &request.session_id).await? {
+        if let Some(ref mut item) = project {
+            item.root_path = root_override;
+        } else {
+            project = Some(StoredProject {
+                id: format!("wt-{}", request.session_id),
+                name: paths::project_name(&root_override),
+                root_path: root_override,
+            });
+        }
+    }
     let info = match project {
         Some(value) => Some(enrich(host, &value).await),
         None => None,

@@ -1,18 +1,22 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nacho_contracts::projects::{
-    GitChangedFile, GitDiffReq, GitDiffRes, GitStatusReq, GitStatusRes, LocalFileEntry,
-    LocalFsEditReq, LocalFsListReq, LocalFsListRes, LocalFsReadReq, LocalFsReadRes,
-    LocalFsSearchReq, LocalFsSearchRes, LocalFsWriteReq, SearchHit, ShellRunReq, ShellRunRes,
+    GitChangedFile, GitDiffReq, GitDiffRes, GitStatusReq, GitStatusRes, GitWorktreeAddReq,
+    GitWorktreeAddRes, GitWorktreeRemoveReq, LocalFileEntry, LocalFsEditReq, LocalFsListReq,
+    LocalFsListRes, LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes,
+    LocalFsWriteReq, SearchHit, ShellCancelReq, ShellRunReq, ShellRunRes,
 };
 use nacho_contracts::services;
 use nacho_contracts::ui::{DiffLine, DiffLineKind};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use tokio::process::Command;
+use tokio::sync::watch;
 
 const PLUGIN_ID: &str = "nacho.host.workspace-local";
 const DEFAULT_LIST_LIMIT: usize = 200;
@@ -23,15 +27,62 @@ const MAX_TIMEOUT_MS: u64 = 120_000;
 const GIT_CACHE_TTL: Duration = Duration::from_secs(2);
 const SKIP_DIRS: [&str; 6] = [".git", "target", "node_modules", ".next", "dist", ".wrangler"];
 
+type ShellHandle = (u64, watch::Sender<bool>);
+
 pub struct LocalWorkspacePlugin {
     git_cache: Mutex<HashMap<String, (Instant, GitStatusRes)>>,
+    active_shells: Mutex<HashMap<String, Vec<ShellHandle>>>,
+    next_shell_id: AtomicU64,
 }
 
 impl LocalWorkspacePlugin {
     pub fn new() -> Self {
         Self {
             git_cache: Mutex::new(HashMap::new()),
+            active_shells: Mutex::new(HashMap::new()),
+            next_shell_id: AtomicU64::new(1),
         }
+    }
+
+    fn register_shell(&self, session_id: Option<&str>) -> (u64, watch::Receiver<bool>) {
+        let id = self.next_shell_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = watch::channel(false);
+        if let Some(sid) = session_id.filter(|value| !value.trim().is_empty()) {
+            self.active_shells
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(sid.to_owned())
+                .or_default()
+                .push((id, tx));
+        }
+        (id, rx)
+    }
+
+    fn unregister_shell(&self, session_id: Option<&str>, shell_id: u64) {
+        let Some(sid) = session_id.filter(|value| !value.trim().is_empty()) else {
+            return;
+        };
+        let mut guard = self.active_shells.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = guard.get_mut(sid) {
+            entries.retain(|(id, _)| *id != shell_id);
+            if entries.is_empty() {
+                guard.remove(sid);
+            }
+        }
+    }
+
+    fn cancel_session_shells(&self, session_id: &str) -> usize {
+        let entries = self
+            .active_shells
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id)
+            .unwrap_or_default();
+        let count = entries.len();
+        for (_, tx) in entries {
+            let _ = tx.send(true);
+        }
+        count
     }
 
     fn cached_git_status(&self, root: &str) -> Option<GitStatusRes> {
@@ -139,9 +190,17 @@ impl LocalWorkspacePlugin {
             "run" => {
                 let req: ShellRunReq = input.parse_json()?;
                 let cwd = req.cwd.clone();
-                let res = shell_run(req).await?;
+                let session = req.session_id.clone();
+                let (shell_id, rx) = self.register_shell(session.as_deref());
+                let res = shell_run(req, rx).await;
+                self.unregister_shell(session.as_deref(), shell_id);
                 self.invalidate_git_cache(&cwd);
-                Ok(res)
+                res
+            }
+            "cancel_session" => {
+                let req: ShellCancelReq = input.parse_json()?;
+                let killed = self.cancel_session_shells(&req.session_id);
+                Payload::json(&serde_json::json!({ "cancelled": killed }))
             }
             other => Err(KernelError::plugin(
                 "unknown_method",
@@ -154,6 +213,8 @@ impl LocalWorkspacePlugin {
         match method {
             "status" => self.git_status(input.parse_json()?).await,
             "diff" => git_diff(input.parse_json()?).await,
+            "worktree_add" => git_worktree_add(input.parse_json()?).await,
+            "worktree_remove" => git_worktree_remove(input.parse_json()?).await,
             other => Err(KernelError::plugin(
                 "unknown_method",
                 format!("unknown git method: {other}"),
@@ -328,28 +389,149 @@ fn collect_file_hits(
     }
 }
 
-async fn shell_run(req: ShellRunReq) -> Result<Payload, KernelError> {
+async fn shell_run(
+    req: ShellRunReq,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<Payload, KernelError> {
     let timeout_ms = req
         .timeout_ms
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .clamp(500, MAX_TIMEOUT_MS);
     let mut cmd = Command::new("bash");
-    cmd.arg("-lc").arg(&req.command);
+    cmd.arg("-lc")
+        .arg(&req.command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
     if !req.cwd.trim().is_empty() && Path::new(&req.cwd).is_dir() {
         cmd.current_dir(&req.cwd);
     }
-    let output = tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output())
-        .await
-        .map_err(|_| KernelError::plugin("shell_timeout", format!("command timed out after {timeout_ms}ms")))?
-        .map_err(io_err)?;
-    let stdout = truncate_text(&String::from_utf8_lossy(&output.stdout));
-    let stderr = truncate_text(&String::from_utf8_lossy(&output.stderr));
-    let exit_code = output.status.code().unwrap_or(1);
-    Payload::json(&ShellRunRes {
-        stdout,
-        stderr,
-        exit_code,
+    let mut child = cmd.spawn().map_err(io_err)?;
+    let pid = child.id();
+    let out_task = spawn_pipe_reader(child.stdout.take());
+    let err_task = spawn_pipe_reader(child.stderr.take());
+    let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms));
+    tokio::pin!(sleep);
+    tokio::select! {
+        status = child.wait() => {
+            let status = status.map_err(io_err)?;
+            let stdout = join_pipe_reader(out_task).await;
+            let stderr = join_pipe_reader(err_task).await;
+            Payload::json(&ShellRunRes {
+                stdout,
+                stderr,
+                exit_code: status.code().unwrap_or(1),
+            })
+        }
+        _ = &mut sleep => {
+            terminate_process_group(pid, &mut child).await;
+            Err(KernelError::plugin(
+                "shell_timeout",
+                format!("command timed out after {timeout_ms}ms"),
+            ))
+        }
+        _ = wait_cancelled(&mut cancel_rx) => {
+            terminate_process_group(pid, &mut child).await;
+            Payload::json(&ShellRunRes {
+                stdout: String::new(),
+                stderr: "Command cancelled.".to_owned(),
+                exit_code: 130,
+            })
+        }
+    }
+}
+
+fn spawn_pipe_reader<R>(pipe: Option<R>) -> tokio::task::JoinHandle<String>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let Some(mut reader) = pipe else {
+            return String::new();
+        };
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf).await;
+        truncate_text(&String::from_utf8_lossy(&buf))
     })
+}
+
+async fn join_pipe_reader(handle: tokio::task::JoinHandle<String>) -> String {
+    handle.await.unwrap_or_default()
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn terminate_process_group(pid: Option<u32>, child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pgid) = pid {
+        let target = format!("-{pgid}");
+        let _ = Command::new("kill").args(["-TERM", &target]).status().await;
+        if tokio::time::timeout(Duration::from_millis(250), child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        let _ = Command::new("kill").args(["-KILL", &target]).status().await;
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+async fn git_worktree_add(req: GitWorktreeAddReq) -> Result<Payload, KernelError> {
+    if !Path::new(&req.root).is_dir() {
+        return Err(KernelError::plugin("git", format!("repo root not found: {}", req.root)));
+    }
+    if let Some(parent) = Path::new(&req.path).parent() {
+        fs::create_dir_all(parent).map_err(io_err)?;
+    }
+    let output = Command::new("git")
+        .args(["worktree", "add", "-b", &req.branch, &req.path, "HEAD"])
+        .current_dir(&req.root)
+        .output()
+        .await
+        .map_err(io_err)?;
+    if !output.status.success() {
+        let msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(KernelError::plugin("git_worktree", msg));
+    }
+    Payload::json(&GitWorktreeAddRes {
+        path: req.path,
+        branch: req.branch,
+    })
+}
+
+async fn git_worktree_remove(req: GitWorktreeRemoveReq) -> Result<Payload, KernelError> {
+    if Path::new(&req.root).is_dir() {
+        let _ = Command::new("git")
+            .args(["worktree", "remove", "--force", &req.path])
+            .current_dir(&req.root)
+            .output()
+            .await;
+        if let Some(branch) = req.branch.as_deref().filter(|b| !b.is_empty()) {
+            let _ = Command::new("git")
+                .args(["branch", "-D", branch])
+                .current_dir(&req.root)
+                .output()
+                .await;
+        }
+    }
+    Payload::json(&serde_json::json!({ "removed": true }))
 }
 
 async fn compute_git_status(root: &str) -> GitStatusRes {

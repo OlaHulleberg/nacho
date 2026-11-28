@@ -335,6 +335,23 @@ fn switching_tabs_updates_drawer_and_keeps_chat_view() {
 }
 
 #[test]
+fn changes_drawer_is_collapsed_by_default_and_toggles_open() {
+    let host = host();
+    host.seed_studio(json!({
+        "selected_session_id": "sess-1",
+        "drawer": "changes"
+    }));
+    let collapsed = render(&host);
+    assert!(collapsed.contains("changes-collapse-toggle"));
+    assert!(collapsed.contains("+12"));
+    assert!(!collapsed.contains("change-src/main.rs"));
+    let toggled = action(&host, "toggle_changes", json!({}));
+    assert!(toggled.ok);
+    let expanded = render(&host);
+    assert!(expanded.contains("change-src/main.rs"));
+}
+
+#[test]
 fn render_returns_right_drawer_surface() {
     let host = host();
     let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");

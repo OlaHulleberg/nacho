@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use nacho_contracts::agent::{LoopPhase, RunTurnReq, TurnRes};
 use nacho_contracts::orchestration::{
     DelegateTaskReq, LaunchThreadReq, ReadThreadReq, SendThreadReq, TaskCancelReq, TaskMode,
-    TaskRole, TaskStatusReq, ThreadSendMode, WaitThreadReq, WorkState,
+    TaskRole, TaskStatusReq, ThreadSendMode, WaitThreadReq, WorkState, WorkspaceIsolation,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{
@@ -228,6 +228,7 @@ fn delegate_task_creates_child_session_and_returns_summary() {
         title: Some("Dep audit".to_owned()),
         role: TaskRole::Review,
         mode: TaskMode::Wait,
+        isolation: WorkspaceIsolation::Shared,
         provider_id: None,
         model: None,
         runtime_id: None,
@@ -273,6 +274,10 @@ fn sample_task(
         provider_id: None,
         model: None,
         runtime_id: None,
+        isolation: WorkspaceIsolation::Shared,
+        worktree_path: None,
+        worktree_branch: None,
+        delivered: false,
         created_seq: u64::from(depth),
         updated_seq: u64::from(depth),
     }
@@ -435,4 +440,49 @@ fn unready_providers_inherits_caller_checkpoint_for_delegate_and_launch() {
         .unwrap(),
     );
     assert!(launched.ok);
+}
+
+#[test]
+fn send_to_finished_subagent_refreshes_task_status_and_list_threads_hides_subagents_by_default() {
+    let host = FakeHost::default();
+    let del: nacho_contracts::orchestration::DelegateTaskRes = call_orch(
+        &host,
+        "delegate_task",
+        serde_json::to_value(DelegateTaskReq {
+            parent_session_id: "root-2".to_owned(),
+            task: "Initial work".to_owned(),
+            title: Some("Worker".to_owned()),
+            role: TaskRole::Research,
+            mode: TaskMode::Wait,
+            isolation: WorkspaceIsolation::Shared,
+            provider_id: None,
+            model: None,
+            runtime_id: None,
+        })
+        .unwrap(),
+    );
+    let _: nacho_contracts::orchestration::SendThreadRes = call_orch(
+        &host,
+        "send_to_thread",
+        serde_json::to_value(SendThreadReq {
+            thread_id: del.task.child_session_id.clone(),
+            message: "Follow-up summary".to_owned(),
+            mode: ThreadSendMode::Auto,
+            wait: true,
+        })
+        .unwrap(),
+    );
+    let status: nacho_contracts::orchestration::TaskStatusRes = call_orch(
+        &host,
+        "task_status",
+        serde_json::to_value(TaskStatusReq {
+            task_id: del.task.task_id,
+        })
+        .unwrap(),
+    );
+    assert!(status.task.summary.unwrap().contains("Follow-up summary"));
+    let listed_default: Value = call_orch(&host, "list_threads", json!({}));
+    assert_eq!(listed_default["threads"].as_array().unwrap().len(), 0);
+    let listed_all: Value = call_orch(&host, "list_threads", json!({ "include_subagents": true }));
+    assert_eq!(listed_all["threads"].as_array().unwrap().len(), 1);
 }

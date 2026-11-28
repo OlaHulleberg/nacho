@@ -1781,6 +1781,41 @@ pub mod projects {
         pub command: String,
         #[serde(default)]
         pub timeout_ms: Option<u64>,
+        #[serde(default)]
+        pub session_id: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ShellCancelReq {
+        pub session_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SetSessionRootReq {
+        pub session_id: String,
+        #[serde(default)]
+        pub root_path: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GitWorktreeAddReq {
+        pub root: String,
+        pub branch: String,
+        pub path: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GitWorktreeAddRes {
+        pub path: String,
+        pub branch: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GitWorktreeRemoveReq {
+        pub root: String,
+        pub path: String,
+        #[serde(default)]
+        pub branch: Option<String>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1931,6 +1966,14 @@ pub mod orchestration {
         Restart,
     }
 
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum WorkspaceIsolation {
+        #[default]
+        Shared,
+        Worktree,
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct DelegatedTask {
         pub task_id: String,
@@ -1951,6 +1994,14 @@ pub mod orchestration {
         pub model: Option<String>,
         #[serde(default)]
         pub runtime_id: Option<String>,
+        #[serde(default)]
+        pub isolation: WorkspaceIsolation,
+        #[serde(default)]
+        pub worktree_path: Option<String>,
+        #[serde(default)]
+        pub worktree_branch: Option<String>,
+        #[serde(default)]
+        pub delivered: bool,
         pub created_seq: u64,
         pub updated_seq: u64,
     }
@@ -1965,6 +2016,8 @@ pub mod orchestration {
         pub role: TaskRole,
         #[serde(default)]
         pub mode: TaskMode,
+        #[serde(default)]
+        pub isolation: WorkspaceIsolation,
         #[serde(default)]
         pub provider_id: Option<String>,
         #[serde(default)]

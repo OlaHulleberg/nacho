@@ -244,6 +244,9 @@ async fn exec_step<H: Host>(
         }
         Err(error) => (failure_value(&error.message), false),
     };
+    if store::is_cancelled(host, &checkpoint.session_id).await {
+        return cancelled(host, checkpoint).await;
+    }
     let serialized = serde_json::to_string(&result).unwrap_or_default();
     let next_phase = machine::accept_tool_result(checkpoint, &call.call_id, &serialized);
     store::save(host, checkpoint).await?;

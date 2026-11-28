@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::host::{Host, HostError, call_json};
 use crate::runtime;
 use crate::store;
+use crate::tasks;
 
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
 const POLL_INTERVAL_MS: u64 = 50;
@@ -34,6 +35,8 @@ pub(crate) struct ListThreadsReq {
     pub query: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub include_subagents: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -63,8 +66,20 @@ pub(crate) async fn launch_thread<H: Host>(
     };
     let session: SessionMeta =
         call_json(host, services::SESSION, "create_session", &create).await?;
-    runtime::bind_project(host, None, &id, request.project_id.as_deref()).await;
-    runtime::bind_runtime(host, None, &id, request.runtime_id.as_deref()).await;
+    runtime::bind_project(
+        host,
+        request.caller_session_id.as_deref(),
+        &id,
+        request.project_id.as_deref(),
+    )
+    .await;
+    runtime::bind_runtime(
+        host,
+        request.caller_session_id.as_deref(),
+        &id,
+        request.runtime_id.as_deref(),
+    )
+    .await;
     let _ = host
         .emit(topics::UI_UPDATED, json!({ "session_id": &id }))
         .await;
@@ -99,7 +114,9 @@ pub(crate) async fn execute_thread_turn<H: Host>(
     request: ExecuteThreadTurnReq,
 ) -> Result<Option<String>, HostError> {
     let config = resolve_thread_model(host, &request).await?;
+    tasks::sync_task_on_turn_start(host, &request.thread_id).await;
     let turn = runtime::run_session_turn(host, &request.thread_id, request.message, config).await?;
+    tasks::sync_task_on_turn_done(host, &request.thread_id, &turn).await;
     let _ = host
         .emit(topics::UI_UPDATED, json!({ "session_id": &request.thread_id }))
         .await;
@@ -127,6 +144,9 @@ pub(crate) async fn list_threads<H: Host>(
     let limit = request.limit.unwrap_or(50).min(200);
     let mut threads = Vec::new();
     for session in list.sessions {
+        if !request.include_subagents && session.is_subagent() {
+            continue;
+        }
         if let Some(ref query) = needle
             && !session.title.to_lowercase().contains(query)
             && !session.id.to_lowercase().contains(query)
@@ -170,6 +190,7 @@ pub(crate) async fn read_thread<H: Host>(
 pub(crate) async fn send_to_thread<H: Host>(
     host: &H,
     request: SendThreadReq,
+    caller_session_id: Option<String>,
 ) -> Result<SendThreadRes, HostError> {
     let body = request.message.trim();
     if body.is_empty() {
@@ -179,10 +200,11 @@ pub(crate) async fn send_to_thread<H: Host>(
     if request.mode == ThreadSendMode::Restart {
         runtime::cancel_session_turn(host, &request.thread_id).await;
     }
+    tasks::sync_task_on_turn_start(host, &request.thread_id).await;
     let turn_req = ExecuteThreadTurnReq {
         thread_id: request.thread_id.clone(),
         message: body.to_owned(),
-        caller_session_id: None,
+        caller_session_id,
         provider_id: None,
         model: None,
     };
@@ -207,7 +229,8 @@ pub(crate) async fn wait_thread<H: Host>(
     let mut running = false;
     let mut active_children = 0_usize;
     for _ in 0..max_polls {
-        running = runtime::is_session_running(host, &request.thread_id).await;
+        running = runtime::is_session_running(host, &request.thread_id).await
+            || store::has_active_task_for_session(host, &request.thread_id).await?;
         active_children = if request.until_delegated_work_settled {
             store::active_children_of(host, &request.thread_id).await?
         } else {

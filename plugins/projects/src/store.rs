@@ -11,6 +11,7 @@ use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 
 pub(crate) const PROJECTS_NS: &str = "projects";
 pub(crate) const SESSIONS_NS: &str = "project_sessions";
+pub(crate) const SESSION_ROOTS_NS: &str = "project_session_roots";
 pub(crate) const LIST_KEY: &str = "list";
 pub(crate) const ACTIVE_KEY: &str = "active";
 
@@ -65,6 +66,24 @@ pub(crate) async fn session_binding<H: Host>(
 
 pub(crate) async fn remove_binding<H: Host>(host: &H, session_id: &str) -> Result<(), HostError> {
     kv_delete(host, SESSIONS_NS, session_id).await
+}
+
+pub(crate) async fn set_session_root<H: Host>(
+    host: &H,
+    session_id: &str,
+    root_path: Option<&str>,
+) -> Result<(), HostError> {
+    match root_path.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(path) => kv_put(host, SESSION_ROOTS_NS, session_id, &path).await,
+        None => kv_delete(host, SESSION_ROOTS_NS, session_id).await,
+    }
+}
+
+pub(crate) async fn session_root<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<Option<String>, HostError> {
+    kv_get(host, SESSION_ROOTS_NS, session_id).await
 }
 
 pub(crate) async fn bindings<H: Host>(host: &H) -> Result<BTreeMap<String, String>, HostError> {
