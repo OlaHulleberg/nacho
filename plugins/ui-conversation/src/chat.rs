@@ -41,8 +41,10 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     };
     let git = project_status(host, &projects).await;
     let title = thread_title(&studio, &sessions);
+    let parent_link = subagent_parent(&studio, &sessions);
     let mut children = vec![header(HeaderData {
         title: &title,
+        parent: parent_link.as_ref(),
         active: &runtimes.active,
         project: projects.active.as_ref(),
         git: &git,
@@ -183,8 +185,32 @@ pub(crate) fn banner(message: &str) -> UiNode {
     nodes::boxed(style, vec![left, dismiss])
 }
 
+fn subagent_parent(studio: &StudioState, sessions: &[SessionMeta]) -> Option<(String, String)> {
+    let selected = studio.selected_session_id.as_deref()?;
+    let current = sessions.iter().find(|s| s.id == selected)?;
+    if !current.is_subagent() {
+        return None;
+    }
+    let parent_id = current.parent_session_id.as_deref()?;
+    let parent_title = sessions
+        .iter()
+        .find(|s| s.id == parent_id)
+        .map_or_else(|| "Parent thread".to_owned(), |s| clean_title(&s.title, 26));
+    Some((parent_id.to_owned(), parent_title))
+}
+
+fn clean_title(raw: &str, max_chars: usize) -> String {
+    let single: String = raw.split_whitespace().collect::<Vec<&str>>().join(" ");
+    if single.chars().count() <= max_chars {
+        return single;
+    }
+    let prefix: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
+
 struct HeaderData<'a> {
     title: &'a str,
+    parent: Option<&'a (String, String)>,
     active: &'a RuntimeTarget,
     project: Option<&'a ProjectInfo>,
     git: &'a GitStatusRes,
@@ -200,15 +226,34 @@ fn header(data: HeaderData<'_>) -> UiNode {
     if !data.studio.sidebar_open {
         left.push(UiNode::WindowControls);
     }
-    left.push(nodes::row(
-        6,
-        vec![
-            nodes::icon("folder", 13, UiTone::Muted),
-            nodes::text(project_name, TextSize::Sm, UiTone::Muted),
-            nodes::text("/", TextSize::Sm, UiTone::Muted),
-            nodes::bold(data.title, TextSize::Sm, UiTone::Default),
-        ],
-    ));
+    if let Some((parent_id, parent_title)) = data.parent {
+        let back = Action::new("conv-back-parent", "service.ui.sidebar", "select_session")
+            .icon("arrow-left")
+            .label(parent_title)
+            .tooltip("Back to parent thread")
+            .variant(ButtonVariant::Ghost)
+            .payload(json!({ "session_id": parent_id }))
+            .build();
+        left.push(nodes::row(
+            6,
+            vec![
+                back,
+                nodes::text("/", TextSize::Sm, UiTone::Muted),
+                nodes::badge("Subagent", UiTone::Accent),
+                nodes::bold(data.title, TextSize::Sm, UiTone::Default),
+            ],
+        ));
+    } else {
+        left.push(nodes::row(
+            6,
+            vec![
+                nodes::icon("folder", 13, UiTone::Muted),
+                nodes::text(project_name, TextSize::Sm, UiTone::Muted),
+                nodes::text("/", TextSize::Sm, UiTone::Muted),
+                nodes::bold(data.title, TextSize::Sm, UiTone::Default),
+            ],
+        ));
+    }
     if data.has_messages {
         left.push(nodes::badge(data.active.label.as_str(), UiTone::Muted));
     }

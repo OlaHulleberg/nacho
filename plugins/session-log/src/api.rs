@@ -1,7 +1,7 @@
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq, CreateChildSessionReq,
     CreateSessionReq, DeleteSessionReq, ForkSessionReq, GetEventsReq, GetEventsRes,
-    ListSessionsRes, SessionEvent, SessionMeta,
+    ListSessionsRes, SessionEvent, SessionKind, SessionMeta,
 };
 use nacho_contracts::topics;
 use nacho_contracts::storage::LogEntry;
@@ -42,6 +42,7 @@ async fn create_session<S: Store + Sync>(
         title: request.title,
         parent_session_id: None,
         forked_from_seq: None,
+        kind: SessionKind::Thread,
     };
     save_meta(store, &meta).await?;
     codec::encode(&meta)
@@ -56,6 +57,7 @@ async fn create_child_session<S: Store + Sync>(
         title: request.title,
         parent_session_id: Some(request.parent_session_id),
         forked_from_seq: None,
+        kind: SessionKind::Subagent,
     };
     save_meta(store, &meta).await?;
     codec::encode(&meta)
@@ -103,6 +105,7 @@ async fn fork_session<S: Store + Sync>(
         title: request.title,
         parent_session_id: Some(request.source_session_id),
         forked_from_seq: entries.iter().map(|entry| entry.seq).max(),
+        kind: SessionKind::Fork,
     };
     save_meta(store, &meta).await?;
     copy_events(store, &request.new_session_id, entries).await?;

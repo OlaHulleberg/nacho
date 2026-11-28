@@ -7,7 +7,7 @@ use nacho_contracts::runtime::{
     CloudOnboardingState, ListRuntimesRes, RuntimeReadiness, RuntimeTarget, SetThreadRuntimeReq,
 };
 use nacho_contracts::services;
-use nacho_contracts::session::{CreateSessionReq, DeleteSessionReq, SessionMeta};
+use nacho_contracts::session::{CreateSessionReq, DeleteSessionReq, SessionKind, SessionMeta};
 use nacho_contracts::storage::{KvGetReq, KvPutReq};
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionRes, UiSlot, UiSurface};
@@ -87,6 +87,7 @@ impl FakeHost {
             title: request.title,
             parent_session_id: None,
             forked_from_seq: None,
+            kind: SessionKind::Thread,
         };
         self.sessions
             .lock()
@@ -148,7 +149,25 @@ impl FakeHost {
                 id: id.to_owned(),
                 title: title.to_owned(),
                 parent_session_id: parent.map(str::to_owned),
+                forked_from_seq: parent.map(|_| 1),
+                kind: if parent.is_some() {
+                    SessionKind::Fork
+                } else {
+                    SessionKind::Thread
+                },
+            });
+    }
+
+    fn seed_subagent(&self, id: &str, title: &str, parent: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(SessionMeta {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                parent_session_id: Some(parent.to_owned()),
                 forked_from_seq: None,
+                kind: SessionKind::Subagent,
             });
     }
 
@@ -472,6 +491,19 @@ fn account_sign_out_is_last_and_styled_danger() {
     assert!(settings_idx < theme_idx);
     assert!(theme_idx < signout_idx);
     assert!(tree.contains("\"tone\":\"danger\""));
+}
+
+#[test]
+fn subagents_are_hidden_from_sidebar_and_counted_on_parent() {
+    let host = FakeHost::default();
+    host.seed_session("root-1", "Main orchestration thread", None);
+    host.seed_subagent("sub-1", "@alice · Smoke test", "root-1");
+    host.seed_subagent("sub-2", "@bob · Smoke test", "root-1");
+    let tree = render(&host);
+    assert!(tree.contains("Main orchestration thread"));
+    assert!(tree.contains("+2"));
+    assert!(!tree.contains("@alice"));
+    assert!(!tree.contains("@bob"));
 }
 
 fn target(id: &str, label: &str, icon: &str) -> RuntimeTarget {

@@ -30,8 +30,15 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let dirty = status.as_ref().map_or(0, |git| git.files.len());
     let agents_view = agents::load(host, &studio).await;
     let body = body(host, &studio, &view, status.as_ref(), &agents_view).await;
-    let lineage_view = lineage::load(host, &studio).await;
-    let lineage_block = lineage::section(&lineage_view, studio.selected_session_id.is_some());
+    let mut frame_children = vec![header(&studio, dirty, agents_view.active_count), body];
+    if !studio.drawer_is("agents") {
+        let lineage_view = lineage::load(host, &studio).await;
+        frame_children.push(UiNode::Divider);
+        frame_children.push(lineage::section(
+            &lineage_view,
+            studio.selected_session_id.is_some(),
+        ));
+    }
     encode(&UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),
@@ -40,12 +47,7 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
             name: "right_drawer".to_owned(),
         },
         priority: PRIORITY,
-        root: nodes::frame(vec![
-            header(&studio, dirty, agents_view.active_count),
-            body,
-            UiNode::Divider,
-            lineage_block,
-        ]),
+        root: nodes::frame(frame_children),
     })
 }
 

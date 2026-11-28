@@ -128,7 +128,7 @@ pub(crate) async fn post_message<H: Host>(
                 .and_then(|sid| member_name_for_session(&board, sid))
         })
         .unwrap_or_else(|| "user".to_owned());
-    let mentions = parse_mentions(body);
+    let mentions = valid_mentions(&board, &parse_mentions(body));
     let message = store::append_message(host, &board.board_id, &author, body, mentions.clone()).await?;
     board.next_seq = message.seq.saturating_add(1);
     store::save_board(host, &board).await?;
@@ -147,7 +147,7 @@ pub(crate) async fn read_board<H: Host>(
     host: &H,
     request: SwarmReadReq,
 ) -> Result<SwarmReadRes, HostError> {
-    let Some(board) = resolve_board_optional(
+    let Some(mut board) = resolve_board_optional(
         host,
         request.session_id.as_deref(),
         request.board_id.as_deref(),
@@ -156,6 +156,7 @@ pub(crate) async fn read_board<H: Host>(
     else {
         return Ok(SwarmReadRes::default());
     };
+    refresh_coordinator_state(host, &mut board).await;
     let limit = request.limit.unwrap_or(50).min(200);
     let messages = store::read_messages(host, &board.board_id, request.after_seq, Some(limit)).await?;
     Ok(SwarmReadRes {
@@ -168,7 +169,7 @@ pub(crate) async fn status<H: Host>(
     host: &H,
     request: SwarmStatusReq,
 ) -> Result<SwarmStatusRes, HostError> {
-    let Some(board) = resolve_board_optional(
+    let Some(mut board) = resolve_board_optional(
         host,
         request.session_id.as_deref(),
         request.board_id.as_deref(),
@@ -177,11 +178,23 @@ pub(crate) async fn status<H: Host>(
     else {
         return Ok(SwarmStatusRes::default());
     };
+    refresh_coordinator_state(host, &mut board).await;
     let messages = store::read_messages(host, &board.board_id, 0, None).await?;
     Ok(SwarmStatusRes {
         board: Some(board),
         message_count: messages.len(),
     })
+}
+
+async fn refresh_coordinator_state<H: Host>(host: &H, board: &mut SwarmBoard) {
+    let running = runtime::is_session_running(host, &board.coordinator_session_id).await;
+    if let Some(coord) = board.members.iter_mut().find(|m| m.is_coordinator) {
+        coord.state = if running {
+            SwarmMemberState::Working
+        } else {
+            SwarmMemberState::Waiting
+        };
+    }
 }
 
 pub(crate) async fn kill_member<H: Host>(
@@ -298,15 +311,15 @@ async fn finalize_member_wake<H: Host>(
     let Some(mut board) = store::load_board(host, board_id).await? else {
         return Ok(());
     };
-    let recent = store::read_messages(host, board_id, seq_before, Some(50)).await?;
-    let member_posted = recent.iter().any(|msg| msg.author == member_name);
-    let mut latest_seq = recent.last().map_or(seq_before, |msg| msg.seq);
+    let all_msgs = store::read_messages(host, board_id, 0, None).await?;
+    let ever_posted = all_msgs.iter().any(|msg| msg.author == member_name);
+    let mut latest_seq = all_msgs.last().map_or(seq_before, |msg| msg.seq);
     let added_by = board
         .members
         .iter()
         .find(|item| item.name == member_name)
         .map_or_else(|| COORDINATOR.to_owned(), |item| item.added_by.clone());
-    if !member_posted
+    if !ever_posted
         && let Some(text) = answer.as_deref().map(str::trim).filter(|value| !value.is_empty())
     {
         let mirrored = format!("@{added_by} {text}");
@@ -528,7 +541,8 @@ pub(crate) fn parse_mentions(body: &str) -> Vec<String> {
     let bytes = body.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'@' {
+        let boundary = i == 0 || !is_mention_char(bytes[i - 1]);
+        if bytes[i] == b'@' && boundary {
             let start = i + 1;
             let mut end = start;
             while end < bytes.len() && is_mention_char(bytes[end]) {
@@ -546,6 +560,15 @@ pub(crate) fn parse_mentions(body: &str) -> Vec<String> {
         }
     }
     mentions
+}
+
+fn valid_mentions(board: &SwarmBoard, raw: &[String]) -> Vec<String> {
+    raw.iter()
+        .filter(|token| {
+            token.as_str() == "all" || board.members.iter().any(|member| member.name == **token)
+        })
+        .cloned()
+        .collect()
 }
 
 fn is_mention_char(byte: u8) -> bool {

@@ -156,12 +156,32 @@ pub mod http {
 pub mod session {
     use super::*;
 
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SessionKind {
+        #[default]
+        Thread,
+        Fork,
+        Subagent,
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct SessionMeta {
         pub id: String,
         pub title: String,
         pub parent_session_id: Option<String>,
         pub forked_from_seq: Option<u64>,
+        #[serde(default)]
+        pub kind: SessionKind,
+    }
+
+    impl SessionMeta {
+        pub fn is_subagent(&self) -> bool {
+            self.kind == SessionKind::Subagent
+                || (self.parent_session_id.is_some()
+                    && self.forked_from_seq.is_none()
+                    && self.kind == SessionKind::Thread)
+        }
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]

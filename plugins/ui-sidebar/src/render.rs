@@ -29,6 +29,7 @@ struct ThreadMeta<'a> {
     provider_icon: Option<&'a str>,
     child_counts: &'a BTreeMap<String, usize>,
     running_ids: &'a BTreeSet<String>,
+    active_root_id: Option<&'a str>,
 }
 
 struct ThreadListInput<'a> {
@@ -280,14 +281,51 @@ fn project_shelf(projects: &ProjectView) -> UiNode {
     )
 }
 
+fn root_ancestor<'a>(session_id: &'a str, sessions: &'a [SessionMeta]) -> &'a str {
+    let mut current = session_id;
+    for _ in 0..8 {
+        let Some(meta) = sessions.iter().find(|item| item.id == current) else {
+            break;
+        };
+        if !meta.is_subagent() {
+            return &meta.id;
+        }
+        let Some(parent) = meta.parent_session_id.as_deref() else {
+            break;
+        };
+        current = parent;
+    }
+    current
+}
+
 fn count_children(sessions: &[SessionMeta]) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for session in sessions {
-        if let Some(parent_id) = &session.parent_session_id {
-            *counts.entry(parent_id.clone()).or_insert(0) += 1;
+        let Some(parent_id) = session.parent_session_id.as_deref() else {
+            continue;
+        };
+        let target = if session.is_subagent() {
+            root_ancestor(&session.id, sessions)
+        } else {
+            parent_id
+        };
+        if target != session.id {
+            *counts.entry(target.to_owned()).or_insert(0) += 1;
         }
     }
     counts
+}
+
+fn expand_running_to_roots(
+    sessions: &[SessionMeta],
+    running_ids: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut active = running_ids.clone();
+    for id in running_ids {
+        let root = root_ancestor(id, sessions);
+        active.insert(root.to_owned());
+    }
+    active
 }
 
 fn threads(input: &ThreadListInput<'_>) -> UiNode {
@@ -295,9 +333,15 @@ fn threads(input: &ThreadListInput<'_>) -> UiNode {
     let matched: Vec<&SessionMeta> = input
         .sessions
         .iter()
-        .filter(|session| matches(session, &query))
+        .filter(|session| !session.is_subagent() && matches(session, &query))
         .collect();
     let child_counts = count_children(input.sessions);
+    let effective_running = expand_running_to_roots(input.sessions, input.running_ids);
+    let active_root = input
+        .studio
+        .selected_session_id
+        .as_deref()
+        .map(|id| root_ancestor(id, input.sessions));
     let project_name = input
         .projects
         .active
@@ -309,7 +353,8 @@ fn threads(input: &ThreadListInput<'_>) -> UiNode {
         project_name,
         provider_icon: input.provider_icon,
         child_counts: &child_counts,
-        running_ids: input.running_ids,
+        running_ids: &effective_running,
+        active_root_id: active_root,
     };
     let children = if matched.is_empty() {
         empty_threads(&query)
@@ -409,7 +454,8 @@ fn project_badge(project_name: &str, highlighted: bool) -> UiNode {
 
 fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
     let selected = meta.studio.active_view == "chat"
-        && meta.studio.selected_session_id.as_deref() == Some(session.id.as_str());
+        && (meta.studio.selected_session_id.as_deref() == Some(session.id.as_str())
+            || meta.active_root_id == Some(session.id.as_str()));
     let group_id = format!("thread-row-{}", session.id);
     let top_row = thread_card_top(meta, session, &group_id, selected);
     let title = nodes::label(
@@ -572,7 +618,7 @@ fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
     let mut right_items = Vec::new();
     let child_count = meta.child_counts.get(&session.id).copied().unwrap_or(0);
     if child_count > 0 {
-        right_items.push(nodes::icon("git-branch", 12, UiTone::Warning));
+        right_items.push(nodes::icon("bot", 12, UiTone::Warning));
         right_items.push(nodes::label(
             format!("+{child_count}"),
             TextSize::Xs,

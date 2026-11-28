@@ -2,6 +2,7 @@ use nacho_contracts::orchestration::{
     DelegatedTask, ListTasksReq, ListTasksRes, TaskRole, WorkState,
 };
 use nacho_contracts::services;
+use nacho_contracts::session::{ListSessionsRes, SessionMeta};
 use nacho_contracts::swarm::{
     ListSwarmsRes, SwarmBoard, SwarmMember, SwarmMemberState, SwarmMessage, SwarmReadReq,
     SwarmReadRes,
@@ -25,8 +26,10 @@ pub(crate) struct AgentsView {
 }
 
 pub(crate) async fn load<H: Host>(host: &H, studio: &StudioState) -> AgentsView {
-    let tasks = load_tasks(host, studio.selected_session_id.as_deref()).await;
-    let (board, messages) = load_swarm(host, studio.selected_session_id.as_deref()).await;
+    let root_sid = resolve_root_session(host, studio.selected_session_id.as_deref()).await;
+    let scope = root_sid.as_deref().or(studio.selected_session_id.as_deref());
+    let tasks = load_tasks(host, scope).await;
+    let (board, messages) = load_swarm(host, studio.selected_session_id.as_deref(), scope).await;
     let running_tasks = tasks
         .iter()
         .filter(|task| matches!(task.work_state, WorkState::Working | WorkState::WaitingForChildren))
@@ -43,6 +46,27 @@ pub(crate) async fn load<H: Host>(host: &H, studio: &StudioState) -> AgentsView 
         messages,
         active_count: running_tasks + active_workers,
     }
+}
+
+async fn resolve_root_session<H: Host>(host: &H, selected: Option<&str>) -> Option<String> {
+    let mut current = selected?.to_owned();
+    let list: ListSessionsRes =
+        call_json(host, services::SESSION, "list_sessions", &Value::Null)
+            .await
+            .ok()?;
+    for _ in 0..8 {
+        let Some(meta) = list.sessions.iter().find(|s: &&SessionMeta| s.id == current) else {
+            break;
+        };
+        if !meta.is_subagent() {
+            return Some(meta.id.clone());
+        }
+        let Some(parent) = meta.parent_session_id.clone() else {
+            break;
+        };
+        current = parent;
+    }
+    Some(current)
 }
 
 async fn load_tasks<H: Host>(host: &H, session_id: Option<&str>) -> Vec<DelegatedTask> {
@@ -66,18 +90,23 @@ async fn load_tasks<H: Host>(host: &H, session_id: Option<&str>) -> Vec<Delegate
 async fn load_swarm<H: Host>(
     host: &H,
     session_id: Option<&str>,
+    root_session_id: Option<&str>,
 ) -> (Option<SwarmBoard>, Vec<SwarmMessage>) {
-    if let Some(sid) = session_id {
+    for sid in [session_id, root_session_id].into_iter().flatten() {
         let req = SwarmReadReq {
             session_id: Some(sid.to_owned()),
             board_id: None,
             after_seq: 0,
             limit: Some(40),
         };
-        return match call_json::<_, _, SwarmReadRes>(host, services::SWARM, "read", &req).await {
-            Ok(res) => (res.board, res.messages),
-            Err(_) => (None, Vec::new()),
-        };
+        if let Ok(res) = call_json::<_, _, SwarmReadRes>(host, services::SWARM, "read", &req).await
+            && res.board.is_some()
+        {
+            return (res.board, res.messages);
+        }
+    }
+    if session_id.is_some() {
+        return (None, Vec::new());
     }
     let Ok(list) =
         call_json::<_, _, ListSwarmsRes>(host, services::SWARM, "list_boards", &Value::Null).await

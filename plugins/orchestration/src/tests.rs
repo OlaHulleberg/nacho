@@ -11,7 +11,7 @@ use nacho_contracts::orchestration::{
 use nacho_contracts::services;
 use nacho_contracts::session::{
     CreateChildSessionReq, CreateSessionReq, GetEventsReq, GetEventsRes, ListSessionsRes,
-    SessionEvent, SessionMeta,
+    SessionEvent, SessionKind, SessionMeta,
 };
 use nacho_contracts::storage::{KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, TurnStatusRes};
@@ -75,6 +75,7 @@ impl FakeHost {
                     title: req.title,
                     parent_session_id: None,
                     forked_from_seq: None,
+                    kind: SessionKind::Thread,
                 };
                 self.sessions.lock().unwrap().insert(req.id, meta.clone());
                 Ok(serde_json::to_value(meta).unwrap())
@@ -86,6 +87,7 @@ impl FakeHost {
                     title: req.title,
                     parent_session_id: Some(req.parent_session_id),
                     forked_from_seq: None,
+                    kind: SessionKind::Subagent,
                 };
                 self.sessions.lock().unwrap().insert(req.id, meta.clone());
                 Ok(serde_json::to_value(meta).unwrap())

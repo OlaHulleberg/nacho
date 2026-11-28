@@ -281,7 +281,7 @@ fn changes_drawer_renders_branch_summary_and_real_diff() {
     assert!(tree.contains("diff_view"));
     assert!(tree.contains("\"kind\":\"add\""));
     assert!(tree.contains("\"kind\":\"remove\""));
-    assert!(tree.contains("Lineage"));
+    assert!(tree.contains("Subagents"));
     assert!(tree.contains("Forked task"));
     assert!(!tree.contains("Earlier run"));
 }

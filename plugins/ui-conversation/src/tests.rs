@@ -8,7 +8,9 @@ use nacho_contracts::runtime::{
     SetDefaultRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes,
 };
 use nacho_contracts::services;
-use nacho_contracts::session::{CreateSessionReq, ForkSessionReq, SessionEvent, SessionMeta};
+use nacho_contracts::session::{
+    CreateSessionReq, ForkSessionReq, SessionEvent, SessionKind, SessionMeta,
+};
 use nacho_contracts::storage::{KvGetReq, KvPutReq};
 use nacho_contracts::ui::{UiActionRes, UiSlot, UiSurface};
 use serde_json::{Value, json};
@@ -102,6 +104,7 @@ impl FakeHost {
             title: request.title,
             parent_session_id: None,
             forked_from_seq: None,
+            kind: SessionKind::Thread,
         };
         self.sessions
             .lock()
@@ -116,7 +119,8 @@ impl FakeHost {
             id: request.new_session_id,
             title: request.title,
             parent_session_id: Some(request.source_session_id),
-            forked_from_seq: None,
+            forked_from_seq: Some(1),
+            kind: SessionKind::Fork,
         };
         Ok(json!(meta))
     }

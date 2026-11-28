@@ -5,7 +5,7 @@ use nacho_contracts::providers::ResolveModelRes;
 use nacho_contracts::runtime::{GetThreadRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes};
 use nacho_contracts::services;
 use nacho_contracts::session::{CheckpointGetReq, CheckpointGetRes};
-use nacho_contracts::tools::CancelTurnReq;
+use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, service_unavailable};
@@ -182,4 +182,13 @@ pub(crate) async fn cancel_session_turn<H: Host>(host: &H, session_id: &str) {
         session_id: session_id.to_owned(),
     };
     let _ = call_json::<_, _, Value>(host, services::LOOP, "cancel_turn", &req).await;
+}
+
+pub(crate) async fn is_session_running<H: Host>(host: &H, session_id: &str) -> bool {
+    let req = TurnStatusReq {
+        session_id: session_id.to_owned(),
+    };
+    call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &req)
+        .await
+        .is_ok_and(|res| res.running)
 }

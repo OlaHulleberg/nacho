@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use nacho_contracts::agent::{LoopPhase, RunTurnReq, TurnRes};
 use nacho_contracts::services;
-use nacho_contracts::session::{CreateChildSessionReq, SessionMeta};
+use nacho_contracts::session::{CreateChildSessionReq, SessionKind, SessionMeta};
 use nacho_contracts::storage::{
     KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq, LogAppendReq, LogAppendRes,
     LogEntry, LogReadReq, LogReadRes,
@@ -101,6 +101,7 @@ impl FakeHost {
                     title: req.title,
                     parent_session_id: Some(req.parent_session_id),
                     forked_from_seq: None,
+                    kind: SessionKind::Subagent,
                 };
                 self.sessions.lock().unwrap().insert(req.id, meta.clone());
                 Ok(serde_json::to_value(meta).unwrap())
