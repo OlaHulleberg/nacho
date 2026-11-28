@@ -9,7 +9,7 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
     let card = UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
-            flex_grow: Some(1),
+            max_height_pct: Some(100),
             bg: Some(SurfaceBg::Panel),
             border: Some(BorderSide::All),
             radius: Some(12),
@@ -28,6 +28,7 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
             axis: Axis::Vertical,
             width: Some(340),
             full_height: true,
+            justify: Some(Justify::Start),
             padding_x: Some(10),
             padding_y: Some(10),
             ..NodeStyle::default()
@@ -92,8 +93,8 @@ pub(crate) fn badge(label: impl Into<String>, tone: UiTone) -> UiNode {
 pub(crate) fn header_style() -> NodeStyle {
     NodeStyle {
         axis: Axis::Horizontal,
-        height: Some(46),
-        padding_x: Some(12),
+        height: Some(42),
+        padding_x: Some(10),
         border: Some(BorderSide::Bottom),
         align: Some(Align::Center),
         justify: Some(Justify::Between),

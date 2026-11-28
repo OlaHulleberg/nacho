@@ -31,15 +31,7 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let dirty = status.as_ref().map_or(0, |git| git.files.len());
     let agents_view = agents::load(host, &studio).await;
     let body = body(host, &studio, &view, status.as_ref(), &agents_view).await;
-    let mut frame_children = vec![header(&studio, dirty, agents_view.active_count), body];
-    if !studio.drawer_is("agents") {
-        let lineage_view = lineage::load(host, &studio).await;
-        frame_children.push(UiNode::Divider);
-        frame_children.push(lineage::section(
-            &lineage_view,
-            studio.selected_session_id.is_some(),
-        ));
-    }
+    let frame_children = vec![header(&studio, dirty, agents_view.active_count), body];
     encode(&UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),
@@ -100,20 +92,29 @@ async fn body<H: Host>(
     status: Option<&GitStatusRes>,
     agents_view: &AgentsView,
 ) -> UiNode {
-    let children = if studio.drawer_is("files") {
+    let mut children = if studio.drawer_is("files") {
         files_panel(host, studio, view).await
     } else if studio.drawer_is("agents") {
         agents::panel(agents_view, studio)
     } else {
         changes_panel(host, studio, view, status).await
     };
+    if !studio.drawer_is("agents") {
+        let lineage_view = lineage::load(host, studio).await;
+        if lineage_view.root.is_some() {
+            children.push(UiNode::Divider);
+            children.push(lineage::section(
+                &lineage_view,
+                studio.selected_session_id.is_some(),
+            ));
+        }
+    }
     UiNode::Scroll {
         id: "drawer-scroll".to_owned(),
         style: NodeStyle {
             axis: Axis::Vertical,
-            flex_grow: Some(1),
             padding_x: Some(12),
-            padding_y: Some(12),
+            padding_y: Some(10),
             gap: Some(6),
             ..NodeStyle::default()
         },

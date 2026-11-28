@@ -1,9 +1,9 @@
 use gpui::{
-    AnyElement, FontWeight, Hsla, IntoElement, ParentElement as _, SharedString, Styled as _, div,
-    img, px, relative, rgba,
+    AnyElement, FontWeight, HighlightStyle, Hsla, IntoElement, ParentElement as _, SharedString,
+    StyleRefinement, Styled as _, div, img, px, relative, rems, rgba,
 };
 use gpui_component::spinner::Spinner;
-use gpui_component::text::TextView;
+use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{Icon, Sizable as _, Size, h_flex, v_flex};
 use nacho_contracts::ui::{
     AnimationEasing, AnimationKind, AnimationSpec, DiffLine, DiffLineKind, TextSize, UiNode, UiTone,
@@ -98,11 +98,11 @@ fn render_selectable_text(
 ) -> AnyElement {
     let mut el = div().min_w_0().text_color(tone_fg(tone, palette));
     el = match size {
-        TextSize::Xs => el.text_size(px(12.)).line_height(px(16.)),
-        TextSize::Sm => el.text_size(px(13.)).line_height(px(18.)),
-        TextSize::Base => el.text_size(px(14.)).line_height(px(20.)),
-        TextSize::Lg => el.text_size(px(18.)).line_height(px(24.)),
-        TextSize::Xl => el.text_size(px(28.)).line_height(px(34.)),
+        TextSize::Xs => el.text_size(px(12.)).line_height(px(17.)),
+        TextSize::Sm => el.text_size(px(13.)).line_height(px(19.)),
+        TextSize::Base => el.text_size(px(13.5)).line_height(px(20.5)),
+        TextSize::Lg => el.text_size(px(17.)).line_height(px(23.)),
+        TextSize::Xl => el.text_size(px(26.)).line_height(px(32.)),
     };
     let html = escape_plain_html(value);
     el.child(TextView::html(SharedString::from(format!("sel-{id}")), html).selectable(true))
@@ -124,17 +124,49 @@ fn escape_plain_html(text: &str) -> String {
     out
 }
 
+fn markdown_style(palette: NachoPalette) -> TextViewStyle {
+    let mut code_block = StyleRefinement::default();
+    code_block.text.font_size = Some(px(12.).into());
+    code_block.text.line_height = Some(px(18.).into());
+    let inline_code = HighlightStyle {
+        background_color: Some(palette.code_bg),
+        ..HighlightStyle::default()
+    };
+    TextViewStyle {
+        paragraph_gap: rems(0.55),
+        heading_base_font_size: px(13.5),
+        is_dark: palette.canvas.l < 0.5,
+        ..TextViewStyle::default()
+    }
+    .heading_font_size(|level, _| match level {
+        1 => px(17.),
+        2 => px(15.5),
+        3 => px(14.5),
+        _ => px(13.5),
+    })
+    .code_block(code_block)
+    .inline_code(inline_code)
+}
+
 fn render_markdown(rctx: &mut RenderCtx<'_, '_>, id: &str, content: &str) -> AnyElement {
     let displayed = if id == "assistant-live-stream" {
         rctx.app.smooth_stream_text(content, rctx.cx)
     } else {
         content.to_owned()
     };
+    let style = markdown_style(rctx.palette);
     div()
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .child(TextView::markdown(SharedString::from(format!("md-{id}")), displayed).selectable(true))
+        .text_size(px(13.5))
+        .line_height(px(20.5))
+        .text_color(rctx.palette.text)
+        .child(
+            TextView::markdown(SharedString::from(format!("md-{id}")), displayed)
+                .style(style)
+                .selectable(true),
+        )
         .into_any_element()
 }
 

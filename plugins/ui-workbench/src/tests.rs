@@ -272,6 +272,7 @@ fn changes_drawer_renders_branch_summary_and_real_diff() {
     }));
     let tree = render(&host);
     assert!(tree.contains("\"width\":340"));
+    assert!(tree.contains("\"max_height_pct\":100"));
     assert!(tree.contains("slide_left"));
     assert!(tree.contains("Changes 1"));
     assert!(tree.contains("main"));
@@ -349,6 +350,18 @@ fn changes_drawer_is_collapsed_by_default_and_toggles_open() {
     assert!(toggled.ok);
     let expanded = render(&host);
     assert!(expanded.contains("change-src/main.rs"));
+}
+
+#[test]
+fn right_drawer_hides_empty_lineage_and_hugs_content_height() {
+    let host = host();
+    host.seed_studio(json!({
+        "selected_session_id": "sess-3",
+        "drawer": "changes"
+    }));
+    let tree = render(&host);
+    assert!(tree.contains("\"max_height_pct\":100"));
+    assert!(!tree.contains("No subagents or forks"));
 }
 
 #[test]

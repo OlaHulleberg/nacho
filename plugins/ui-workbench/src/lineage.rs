@@ -211,8 +211,7 @@ pub(crate) fn section(view: &LineageView, has_selected: bool) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            padding_x: Some(12),
-            padding_y: Some(10),
+            padding_y: Some(4),
             gap: Some(6),
             ..NodeStyle::default()
         },

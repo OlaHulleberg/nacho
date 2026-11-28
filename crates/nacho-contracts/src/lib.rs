@@ -746,6 +746,8 @@ pub mod ui {
         #[serde(default)]
         pub height: Option<u16>,
         #[serde(default)]
+        pub max_height_pct: Option<u8>,
+        #[serde(default)]
         pub padding_x: Option<u16>,
         #[serde(default)]
         pub padding_y: Option<u16>,

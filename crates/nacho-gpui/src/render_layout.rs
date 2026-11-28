@@ -1,7 +1,7 @@
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement as _, ScrollEvent, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, WindowControlArea, div, px, svg,
+    StatefulInteractiveElement as _, Styled as _, WindowControlArea, div, px, relative, svg,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
@@ -368,12 +368,22 @@ fn render_scroll(
     let rendered = render_children(rctx, children, path, "s");
     let scroll_id = SharedString::from(format!("scroll-{id}"));
     let base: Stateful<Div> = div().id(SharedString::from(format!("scroll-inner-{id}-{path}")));
-    let bottom_pad = f32::from(style.padding_y.unwrap_or(0)).max(20.0);
-    let el = apply_node_style(base.flex(), style, rctx.palette)
+    let auto_height =
+        style.flex_grow.is_none() && style.height.is_none() && !style.full_height;
+    let bottom_pad = if auto_height {
+        f32::from(style.padding_y.unwrap_or(10))
+    } else {
+        f32::from(style.padding_y.unwrap_or(0)).max(20.0)
+    };
+    let mut inner = apply_node_style(base.flex(), style, rctx.palette)
         .w_full()
         .min_h_0()
         .min_w_0()
-        .pb(px(bottom_pad))
+        .pb(px(bottom_pad));
+    if auto_height {
+        inner = inner.h_auto();
+    }
+    let el = inner
         .overflow_y_scrollbar()
         .id(scroll_id)
         .children(rendered);
@@ -558,6 +568,16 @@ fn apply_node_style<E: gpui::Styled>(mut el: E, style: &NodeStyle, palette: Nach
     }
     if let Some(height) = style.height {
         el = el.h(px(f32::from(height)));
+        if style.flex_grow.is_none() {
+            el = el.flex_shrink_0();
+        }
+    }
+    if let Some(max_pct) = style.max_height_pct {
+        el = if max_pct >= 100 {
+            el.max_h_full().min_h_0()
+        } else {
+            el.max_h(relative(f32::from(max_pct) / 100.0)).min_h_0()
+        };
     }
     if let Some(px_val) = style.padding_x {
         el = el.px(px(f32::from(px_val)));
