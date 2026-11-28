@@ -5,6 +5,7 @@ use nacho_contracts::providers::{SaveProviderReq, SelectModelReq, TestProviderRe
 use nacho_contracts::runtime::{SetDefaultRuntimeReq, SetThreadRuntimeReq};
 use nacho_contracts::services;
 use nacho_contracts::session::{CreateSessionReq, ForkSessionReq, ListSessionsRes, SessionMeta};
+use nacho_contracts::swarm::SwarmTitleReq;
 use nacho_contracts::tools::CancelTurnReq;
 use nacho_contracts::ui::{RegisterUiProviderReq, UiActionReq, UiActionRes, UiSlot};
 use serde_json::{Value, json};
@@ -427,18 +428,17 @@ async fn run_prompt<H: Host>(host: &H, prompt: &str) -> Result<UiActionRes, Host
         return needs_provider(host).await;
     }
     let mut studio = state::load(host).await?;
-    let created = studio.selected_session_id.is_none();
-    let session_id = ensure_session(host, &mut studio, prompt).await?;
-    if created {
-        bind_project(host, &session_id).await;
-        bind_runtime(host, &session_id).await;
-    }
+    let session_id = prepare_session(host, &mut studio, prompt).await?;
+    let effective_prompt = match maybe_prepare_swarm(host, &mut studio, &session_id, prompt).await {
+        Ok(expanded) => expanded,
+        Err(message) => return report_prompt_error(host, &mut studio, message).await,
+    };
     studio.status_banner = None;
     state::save(host, &studio).await?;
     state::emit_updated(host).await?;
     let request = RunTurnReq {
         session_id,
-        prompt: prompt.to_owned(),
+        prompt: effective_prompt,
         model_config: resolved.config,
         max_steps: 64,
         step_budget: None,
@@ -450,6 +450,68 @@ async fn run_prompt<H: Host>(host: &H, prompt: &str) -> Result<UiActionRes, Host
     }
     state::emit_updated(host).await?;
     Ok(response)
+}
+
+async fn prepare_session<H: Host>(
+    host: &H,
+    studio: &mut StudioState,
+    prompt: &str,
+) -> Result<String, HostError> {
+    let created = studio.selected_session_id.is_none();
+    let session_id = ensure_session(host, studio, prompt).await?;
+    if created {
+        bind_project(host, &session_id).await;
+        bind_runtime(host, &session_id).await;
+    }
+    Ok(session_id)
+}
+
+async fn report_prompt_error<H: Host>(
+    host: &H,
+    studio: &mut StudioState,
+    message: String,
+) -> Result<UiActionRes, HostError> {
+    studio.status_banner = Some(message.clone());
+    state::save(host, studio).await?;
+    state::emit_updated(host).await?;
+    Ok(failed(message))
+}
+
+async fn maybe_prepare_swarm<H: Host>(
+    host: &H,
+    studio: &mut StudioState,
+    session_id: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    let trimmed = prompt.trim();
+    let rest = if trimmed == "/swarm" {
+        Some("")
+    } else {
+        trimmed.strip_prefix("/swarm ")
+    };
+    let Some(raw_goal) = rest else {
+        return Ok(prompt.to_owned());
+    };
+    let goal = if raw_goal.trim().is_empty() {
+        "Swarm session"
+    } else {
+        raw_goal.trim()
+    };
+    let title: String = goal.chars().take(60).collect();
+    let req = SwarmTitleReq {
+        session_id: session_id.to_owned(),
+        title,
+    };
+    if let Err(error) = call_json::<_, _, Value>(host, services::SWARM, "title", &req).await {
+        return Err(format!("Swarm unavailable: {}", error.message));
+    }
+    studio.drawer = "agents".to_owned();
+    Ok(format!(
+        "Start a multi-agent swarm as @coordinator for this goal:\n{goal}\n\n\
+         Break the work into clear roles, spawn workers with swarm_add, coordinate on the \
+         shared board using swarm_post with @mentions, inspect progress with swarm_read and \
+         swarm_status, and synthesize the final result."
+    ))
 }
 
 async fn needs_provider<H: Host>(host: &H) -> Result<UiActionRes, HostError> {

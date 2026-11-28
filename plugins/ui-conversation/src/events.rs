@@ -493,6 +493,43 @@ fn tool_title(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> 
             .map_or_else(|| "List files".to_owned(), |path| format!("List {path}")),
         "search_files" => arg_str(event, "query")
             .map_or_else(|| "Search files".to_owned(), |q| format!("Search \"{q}\"")),
+        other => orchestration_tool_title(event, other),
+    }
+}
+
+fn orchestration_tool_title(event: &SessionEvent, name: &str) -> String {
+    match name {
+        "delegate_task" => arg_str(event, "title")
+            .or_else(|| arg_str(event, "task"))
+            .map_or_else(
+                || "Delegate subagent".to_owned(),
+                |text| format!("Delegate: {}", compact_snippet(text, 44)),
+            ),
+        "task_status" => arg_str(event, "task_id")
+            .map_or_else(|| "Check subagent".to_owned(), |id| format!("Status {id}")),
+        "task_cancel" => arg_str(event, "task_id")
+            .map_or_else(|| "Cancel subagent".to_owned(), |id| format!("Cancel {id}")),
+        "launch_thread" => arg_str(event, "title")
+            .map_or_else(|| "Launch thread".to_owned(), |t| format!("Launch \"{t}\"")),
+        "list_threads" => "List threads".to_owned(),
+        "read_thread" => arg_str(event, "thread_id")
+            .map_or_else(|| "Read thread".to_owned(), |id| format!("Read {id}")),
+        "send_to_thread" => arg_str(event, "thread_id")
+            .map_or_else(|| "Message thread".to_owned(), |id| format!("Send to {id}")),
+        "wait_thread" => arg_str(event, "thread_id")
+            .map_or_else(|| "Wait for thread".to_owned(), |id| format!("Wait {id}")),
+        "swarm_title" => arg_str(event, "title")
+            .map_or_else(|| "Name swarm".to_owned(), |t| format!("Swarm: {t}")),
+        "swarm_add" => arg_str(event, "name")
+            .map_or_else(|| "Spawn swarm worker".to_owned(), |n| format!("Spawn @{n}")),
+        "swarm_post" => arg_str(event, "body").map_or_else(
+            || "Post to swarm".to_owned(),
+            |body| format!("Board: {}", compact_snippet(body, 48)),
+        ),
+        "swarm_read" => "Read swarm board".to_owned(),
+        "swarm_status" => "Swarm status".to_owned(),
+        "swarm_kill" => arg_str(event, "name")
+            .map_or_else(|| "Stop worker".to_owned(), |n| format!("Kill @{n}")),
         _ => name.to_owned(),
     }
 }
@@ -553,6 +590,12 @@ fn tool_icon(name: &str, result: Option<&ToolResult>) -> &'static str {
         "list_files" => "folder",
         "search_files" => "search",
         "web_fetch" => "globe",
+        "delegate_task" | "task_status" | "task_cancel" => "bot",
+        "launch_thread" | "list_threads" | "read_thread" | "send_to_thread" | "wait_thread" => {
+            "git-fork"
+        }
+        "swarm_title" | "swarm_add" | "swarm_post" | "swarm_read" | "swarm_status"
+        | "swarm_kill" => "sparkles",
         "run_command" | "code_exec" => "terminal",
         _ => match result {
             Some(item) if !item.files_modified.is_empty() || item.file_path.is_some() => {

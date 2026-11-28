@@ -26,7 +26,8 @@ fn children(studio: &StudioState) -> Vec<UiNode> {
         nodes::slot("left_rail"),
         nodes::stage(vec![nodes::slot("center_stage")]),
     ];
-    if studio.active_view == CHAT && matches!(studio.drawer.as_str(), "changes" | "files") {
+    if studio.active_view == CHAT && matches!(studio.drawer.as_str(), "changes" | "files" | "agents")
+    {
         children.push(nodes::slot("right_drawer"));
     }
     children

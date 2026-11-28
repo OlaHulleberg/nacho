@@ -1857,6 +1857,7 @@ dependencies = [
  "nacho-durable-loop",
  "nacho-kernel",
  "nacho-marketplace",
+ "nacho-orchestration",
  "nacho-projects",
  "nacho-provider-anthropic",
  "nacho-provider-deepseek",
@@ -1868,6 +1869,7 @@ dependencies = [
  "nacho-runtime-cloudflare",
  "nacho-runtime-local",
  "nacho-runtime-registry",
+ "nacho-swarm",
  "nacho-tools-core",
  "nacho-ui-conversation",
  "nacho-ui-registry",
@@ -1912,6 +1914,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.2",
+]
+
+[[package]]
+name = "nacho-orchestration"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -2042,6 +2056,18 @@ dependencies = [
  "serde",
  "serde_json",
  "wit-bindgen 0.63.0",
+]
+
+[[package]]
+name = "nacho-swarm"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

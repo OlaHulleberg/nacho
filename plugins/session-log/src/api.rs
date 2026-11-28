@@ -1,7 +1,7 @@
 use nacho_contracts::session::{
-    AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq, CreateSessionReq,
-    DeleteSessionReq, ForkSessionReq, GetEventsReq, GetEventsRes, ListSessionsRes, SessionEvent,
-    SessionMeta,
+    AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq, CreateChildSessionReq,
+    CreateSessionReq, DeleteSessionReq, ForkSessionReq, GetEventsReq, GetEventsRes,
+    ListSessionsRes, SessionEvent, SessionMeta,
 };
 use nacho_contracts::topics;
 use nacho_contracts::storage::LogEntry;
@@ -18,6 +18,7 @@ pub async fn handle<S: Store + Sync>(
 ) -> Result<Value, Fault> {
     match method {
         "create_session" => create_session(store, codec::decode(body)?).await,
+        "create_child_session" => create_child_session(store, codec::decode(body)?).await,
         "delete_session" => delete_session(store, codec::decode(body)?).await,
         "append_event" => append_event(store, codec::decode(body)?).await,
         "get_events" => get_events(store, codec::decode(body)?).await,
@@ -40,6 +41,20 @@ async fn create_session<S: Store + Sync>(
         id: request.id,
         title: request.title,
         parent_session_id: None,
+        forked_from_seq: None,
+    };
+    save_meta(store, &meta).await?;
+    codec::encode(&meta)
+}
+
+async fn create_child_session<S: Store + Sync>(
+    store: &S,
+    request: CreateChildSessionReq,
+) -> Result<Value, Fault> {
+    let meta = SessionMeta {
+        id: request.id,
+        title: request.title,
+        parent_session_id: Some(request.parent_session_id),
         forked_from_seq: None,
     };
     save_meta(store, &meta).await?;

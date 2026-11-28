@@ -465,8 +465,9 @@ fn thread_card_top(
         });
         right_items.push(nodes::label("Working", TextSize::Xs, UiTone::Accent, true));
     } else if session.parent_session_id.is_some() {
-        right_items.push(nodes::icon("git-branch", 11, UiTone::Muted));
-        right_items.push(nodes::label("Fork", TextSize::Xs, UiTone::Muted, false));
+        let (icon_name, kind_label) = child_badge(&session.title);
+        right_items.push(nodes::icon(icon_name, 11, UiTone::Muted));
+        right_items.push(nodes::label(kind_label, TextSize::Xs, UiTone::Muted, false));
     }
     right_items.push(delete_trigger(session, group_id));
     nodes::boxed(
@@ -480,6 +481,16 @@ fn thread_card_top(
         },
         vec![left, nodes::row(5, right_items)],
     )
+}
+
+fn child_badge(title: &str) -> (&'static str, &'static str) {
+    if title.starts_with('@') {
+        ("sparkles", "Swarm")
+    } else if title.starts_with('[') {
+        ("bot", "Subagent")
+    } else {
+        ("git-branch", "Fork")
+    }
 }
 
 fn delete_trigger(session: &SessionMeta, group_id: &str) -> UiNode {

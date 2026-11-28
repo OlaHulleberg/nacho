@@ -40,7 +40,7 @@ pub(crate) async fn dispatch<H: Host>(
         "unregister_provider" => unregister_provider(host, decode(input)?).await,
         "save_provider" => encode(&save_provider(host, decode(input)?).await?),
         "select_model" | "set_model" => encode(&select_model(host, decode(input)?).await?),
-        "resolve_model" => encode(&resolve_model(host).await?),
+        "resolve_model" => encode(&resolve_model(host, input).await?),
         "test_provider" => encode(&test_provider(host, decode(input)?).await?),
         "refresh_models" => encode(&refresh_models(host, decode(input)?, true).await?),
         "sync_models" => encode(&refresh_models(host, decode(input)?, false).await?),
@@ -191,14 +191,28 @@ async fn select_model<H: Host>(
     reload(host).await
 }
 
-async fn resolve_model<H: Host>(host: &H) -> Result<ResolveModelRes, HostError> {
+#[derive(Debug, Default, Deserialize)]
+struct ResolveModelReq {
+    #[serde(default)]
+    provider_id: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRes, HostError> {
+    let override_req = serde_json::from_value::<ResolveModelReq>(input).unwrap_or_default();
     let loaded = state::load(host).await?;
     let built = state::build(&loaded);
-    let Some(preset) = state::find(&loaded, &built.active_provider_id) else {
+    let target_provider = override_req
+        .provider_id
+        .as_deref()
+        .and_then(|id| presets::non_empty(Some(id)))
+        .unwrap_or_else(|| built.active_provider_id.clone());
+    let Some(preset) = state::find(&loaded, &target_provider) else {
         return Ok(ResolveModelRes {
             config: ModelConfig {
                 provider: String::new(),
-                model: built.active_model,
+                model: override_req.model.unwrap_or(built.active_model),
                 base_url: None,
                 api_key: None,
                 max_tokens: None,
@@ -207,10 +221,23 @@ async fn resolve_model<H: Host>(host: &H) -> Result<ResolveModelRes, HostError> 
             ready: false,
         });
     };
+    let model = override_req
+        .model
+        .as_deref()
+        .and_then(|m| presets::non_empty(Some(m)))
+        .unwrap_or_else(|| {
+            if preset.id == built.active_provider_id && !built.active_model.is_empty() {
+                built.active_model.clone()
+            } else {
+                test_model(preset, &loaded, None)
+            }
+        });
+    let config = model_config(&loaded, preset, &model);
+    let ready = (!preset.requires_key || config.api_key.is_some()) && !model.is_empty();
     Ok(ResolveModelRes {
-        config: model_config(&loaded, preset, &built.active_model),
+        config,
         provider_label: preset.label.clone(),
-        ready: built.ready,
+        ready,
     })
 }
 

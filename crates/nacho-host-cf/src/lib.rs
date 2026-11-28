@@ -16,6 +16,7 @@ use nacho_contracts::session::GetEventsReq;
 use nacho_contracts::workspace::{SnapshotReq, WriteFileReq};
 use nacho_durable_loop::DurableLoopNativePlugin;
 use nacho_kernel::{Kernel, KernelError, Payload, PluginInstance};
+use nacho_orchestration::OrchestrationNativePlugin;
 use nacho_projects::ProjectsNativePlugin;
 use nacho_provider_anthropic::ProviderAnthropicNativePlugin;
 use nacho_provider_deepseek::ProviderDeepseekNativePlugin;
@@ -23,6 +24,7 @@ use nacho_provider_gemini::ProviderGeminiNativePlugin;
 use nacho_provider_openai::ProviderOpenaiNativePlugin;
 use nacho_provider_openrouter::ProviderOpenrouterNativePlugin;
 use nacho_providers::ProvidersNativePlugin;
+use nacho_swarm::SwarmNativePlugin;
 use nacho_tools_core::ToolsCoreNativePlugin;
 use nacho_ui_conversation::ConversationNativePlugin;
 use nacho_ui_registry::UiRegistryNativePlugin;
@@ -217,6 +219,8 @@ impl NachoSessionDo {
             Arc::new(ProjectsNativePlugin::new()),
             Arc::new(ToolsCoreNativePlugin::new()),
             Arc::new(DurableLoopNativePlugin::new()),
+            Arc::new(OrchestrationNativePlugin::new()),
+            Arc::new(SwarmNativePlugin::new()),
             Arc::new(UiRegistryNativePlugin::new()),
             Arc::new(AccountsNativePlugin::new()),
             Arc::new(ProvidersNativePlugin::new()),

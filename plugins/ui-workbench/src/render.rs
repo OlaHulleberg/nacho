@@ -9,6 +9,7 @@ use nacho_contracts::ui::{
 };
 use serde_json::{Value, json};
 
+use crate::agents::{self, AgentsView};
 use crate::api::PRIORITY;
 use crate::host::{Host, HostError, encode};
 use crate::lineage;
@@ -27,7 +28,8 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
         None => None,
     };
     let dirty = status.as_ref().map_or(0, |git| git.files.len());
-    let body = body(host, &studio, &view, status.as_ref()).await;
+    let agents_view = agents::load(host, &studio).await;
+    let body = body(host, &studio, &view, status.as_ref(), &agents_view).await;
     let lineage_view = lineage::load(host, &studio).await;
     let lineage_block = lineage::section(&lineage_view, studio.selected_session_id.is_some());
     encode(&UiSurface {
@@ -39,7 +41,7 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
         },
         priority: PRIORITY,
         root: nodes::frame(vec![
-            header(&studio, dirty),
+            header(&studio, dirty, agents_view.active_count),
             body,
             UiNode::Divider,
             lineage_block,
@@ -47,17 +49,23 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     })
 }
 
-fn header(studio: &StudioState, dirty: usize) -> UiNode {
+fn header(studio: &StudioState, dirty: usize, active_agents: usize) -> UiNode {
     let changes_label = if dirty > 0 {
         format!("Changes {dirty}")
     } else {
         "Changes".to_owned()
+    };
+    let agents_label = if active_agents > 0 {
+        format!("Agents {active_agents}")
+    } else {
+        "Agents".to_owned()
     };
     let left = nodes::row(
         4,
         vec![
             tab(studio, "changes", "git-branch", changes_label.as_str()),
             tab(studio, "files", "file-code", "Files"),
+            tab(studio, "agents", "bot", agents_label.as_str()),
         ],
     );
     let close = Action::new("drawer-close", "service.ui.shell", "close_drawer")
@@ -87,9 +95,12 @@ async fn body<H: Host>(
     studio: &StudioState,
     view: &ProjectView,
     status: Option<&GitStatusRes>,
+    agents_view: &AgentsView,
 ) -> UiNode {
     let children = if studio.drawer_is("files") {
         files_panel(host, studio, view).await
+    } else if studio.drawer_is("agents") {
+        agents::panel(agents_view, studio)
     } else {
         changes_panel(host, studio, view, status).await
     };

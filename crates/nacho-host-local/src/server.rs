@@ -82,6 +82,8 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_projects::ProjectsNativePlugin::new()),
         Arc::new(nacho_tools_core::ToolsCoreNativePlugin::new()),
         Arc::new(nacho_durable_loop::DurableLoopNativePlugin::new()),
+        Arc::new(nacho_orchestration::OrchestrationNativePlugin::new()),
+        Arc::new(nacho_swarm::SwarmNativePlugin::new()),
         Arc::new(nacho_ui_registry::UiRegistryNativePlugin::new()),
         Arc::new(nacho_providers::ProvidersNativePlugin::new()),
         Arc::new(nacho_provider_anthropic::ProviderAnthropicNativePlugin::new()),

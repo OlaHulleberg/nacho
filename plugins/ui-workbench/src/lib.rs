@@ -1,4 +1,6 @@
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod agents;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod api;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 mod guest;

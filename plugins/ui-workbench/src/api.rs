@@ -52,7 +52,7 @@ async fn set_drawer<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, H
     let Some(drawer) = state::payload_string(payload, "drawer") else {
         return Ok(failed("missing drawer".to_owned()));
     };
-    if drawer != "changes" && drawer != "files" {
+    if !matches!(drawer.as_str(), "changes" | "files" | "agents") {
         return Ok(failed(format!("unknown drawer {drawer}")));
     }
     let mut studio = state::load(host).await?;

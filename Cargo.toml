@@ -38,6 +38,8 @@ exclude = [
     "plugins/provider-ollama",
     "plugins/projects",
     "plugins/tools-core",
+    "plugins/orchestration",
+    "plugins/swarm",
 ]
 
 [workspace.package]

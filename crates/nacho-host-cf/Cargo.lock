@@ -432,6 +432,7 @@ dependencies = [
  "nacho-contracts",
  "nacho-durable-loop",
  "nacho-kernel",
+ "nacho-orchestration",
  "nacho-projects",
  "nacho-provider-anthropic",
  "nacho-provider-deepseek",
@@ -439,6 +440,7 @@ dependencies = [
  "nacho-provider-openai",
  "nacho-provider-openrouter",
  "nacho-providers",
+ "nacho-swarm",
  "nacho-tools-core",
  "nacho-ui-conversation",
  "nacho-ui-registry",
@@ -463,6 +465,18 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "nacho-orchestration"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -549,6 +563,18 @@ dependencies = [
  "serde",
  "serde_json",
  "wit-bindgen",
+]
+
+[[package]]
+name = "nacho-swarm"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

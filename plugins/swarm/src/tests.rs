@@ -1,0 +1,284 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use nacho_contracts::agent::{LoopPhase, RunTurnReq, TurnRes};
+use nacho_contracts::services;
+use nacho_contracts::session::{CreateChildSessionReq, SessionMeta};
+use nacho_contracts::storage::{
+    KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq, LogAppendReq, LogAppendRes,
+    LogEntry, LogReadReq, LogReadRes,
+};
+use nacho_contracts::swarm::{
+    SwarmAddReq, SwarmAddRes, SwarmKillReq, SwarmKillRes, SwarmMemberState, SwarmPostReq,
+    SwarmPostRes, SwarmReadReq, SwarmReadRes, SwarmStatusReq, SwarmStatusRes, SwarmTitleReq,
+};
+use serde_json::Value;
+
+use crate::api;
+use crate::board;
+use crate::host::{Host, HostError, HostFuture};
+
+#[derive(Default)]
+struct FakeHost {
+    kv: Mutex<BTreeMap<(String, String), Value>>,
+    logs: Mutex<BTreeMap<String, Vec<LogEntry>>>,
+    sessions: Mutex<BTreeMap<String, SessionMeta>>,
+    registered_tools: Mutex<Vec<String>>,
+    turns_run: Mutex<Vec<String>>,
+}
+
+impl FakeHost {
+    fn handle_storage(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "kv_get" => {
+                let req: KvGetReq = serde_json::from_value(input).unwrap();
+                let value = self.kv.lock().unwrap().get(&(req.namespace, req.key)).cloned();
+                Ok(serde_json::to_value(KvGetRes { value }).unwrap())
+            }
+            "kv_put" => {
+                let req: KvPutReq = serde_json::from_value(input).unwrap();
+                self.kv
+                    .lock()
+                    .unwrap()
+                    .insert((req.namespace, req.key), req.value);
+                Ok(Value::Null)
+            }
+            "kv_list" => {
+                let req: KvListReq = serde_json::from_value(input).unwrap();
+                let entries = self
+                    .kv
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((ns, key), _)| ns == &req.namespace && key.starts_with(&req.prefix))
+                    .map(|((_, key), value)| KvEntry {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect();
+                Ok(serde_json::to_value(KvListRes { entries }).unwrap())
+            }
+            "log_append" => {
+                let req: LogAppendReq = serde_json::from_value(input).unwrap();
+                let mut logs = self.logs.lock().unwrap();
+                let stream = logs.entry(req.stream).or_default();
+                let seq = stream.len() as u64 + 1;
+                stream.push(LogEntry {
+                    seq,
+                    data: req.data,
+                });
+                Ok(serde_json::to_value(LogAppendRes { seq }).unwrap())
+            }
+            "log_read" => {
+                let req: LogReadReq = serde_json::from_value(input).unwrap();
+                let entries = self
+                    .logs
+                    .lock()
+                    .unwrap()
+                    .get(&req.stream)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|entry| entry.seq > req.after_seq)
+                    .take(req.limit.unwrap_or(usize::MAX))
+                    .collect();
+                Ok(serde_json::to_value(LogReadRes { entries }).unwrap())
+            }
+            _ => Err(HostError::new("unknown_method", method)),
+        }
+    }
+
+    fn handle_session(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "create_child_session" => {
+                let req: CreateChildSessionReq = serde_json::from_value(input).unwrap();
+                let meta = SessionMeta {
+                    id: req.id.clone(),
+                    title: req.title,
+                    parent_session_id: Some(req.parent_session_id),
+                    forked_from_seq: None,
+                };
+                self.sessions.lock().unwrap().insert(req.id, meta.clone());
+                Ok(serde_json::to_value(meta).unwrap())
+            }
+            _ => Err(HostError::new("unknown_method", method)),
+        }
+    }
+
+    fn handle_loop(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "run_turn" => {
+                let req: RunTurnReq = serde_json::from_value(input).unwrap();
+                self.turns_run.lock().unwrap().push(req.session_id.clone());
+                let answer = format!("Ack from {}", req.session_id);
+                let res = TurnRes {
+                    session_id: req.session_id,
+                    turn_id: 1,
+                    step: 1,
+                    steps_executed: 1,
+                    phase: LoopPhase::Completed { answer },
+                };
+                Ok(serde_json::to_value(res).unwrap())
+            }
+            "cancel_turn" => Ok(Value::Null),
+            _ => Err(HostError::new("unknown_method", method)),
+        }
+    }
+}
+
+impl Host for FakeHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        let out = match service {
+            services::STORAGE => self.handle_storage(method, input),
+            services::SESSION => self.handle_session(method, input),
+            services::LOOP => self.handle_loop(method, input),
+            services::TOOLS if method == "register_tool" => {
+                if let Some(name) = input["def"]["name"].as_str() {
+                    self.registered_tools.lock().unwrap().push(name.to_owned());
+                }
+                Ok(Value::Null)
+            }
+            services::TOOLS if method == "unregister_plugin" => {
+                self.registered_tools.lock().unwrap().clear();
+                Ok(Value::Null)
+            }
+            _ => Err(HostError::new("service_not_found", format!("not found: {service}"))),
+        };
+        Box::pin(async move { out })
+    }
+
+    fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn run<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+#[test]
+fn parse_mentions_extracts_unique_lowercase_handles() {
+    let parsed = board::parse_mentions("Hey @Backend_1 and @ALL, check with @backend_1 + @qa-2!");
+    assert_eq!(parsed, vec!["backend_1", "all", "qa-2"]);
+}
+
+#[test]
+fn mount_registers_six_swarm_tools() {
+    let host = FakeHost::default();
+    run(api::mount(&host)).unwrap();
+    let tools = host.registered_tools.lock().unwrap().clone();
+    assert_eq!(tools.len(), 6);
+    assert!(tools.contains(&"swarm_add".to_owned()));
+    assert!(tools.contains(&"swarm_post".to_owned()));
+    run(api::unmount(&host)).unwrap();
+    assert!(host.registered_tools.lock().unwrap().is_empty());
+}
+
+fn call_swarm<T: serde::de::DeserializeOwned>(host: &FakeHost, method: &str, body: Value) -> T {
+    let out = run(api::dispatch(host, services::SWARM, method, body)).unwrap();
+    serde_json::from_value(out).unwrap()
+}
+
+fn setup_sharded_board(host: &FakeHost) -> SwarmAddRes {
+    let _: nacho_contracts::swarm::SwarmBoard = call_swarm(
+        host,
+        "title",
+        serde_json::to_value(SwarmTitleReq {
+            session_id: "coord-1".to_owned(),
+            title: "Build Auth".to_owned(),
+        })
+        .unwrap(),
+    );
+    call_swarm(
+        host,
+        "add",
+        serde_json::to_value(SwarmAddReq {
+            session_id: "coord-1".to_owned(),
+            name: "dev".to_owned(),
+            brief: "Implement slice".to_owned(),
+            n: None,
+            tasks: vec!["login".to_owned(), "tokens".to_owned()],
+            provider_id: None,
+            model: None,
+            runtime_id: None,
+        })
+        .unwrap(),
+    )
+}
+
+#[test]
+fn swarm_sharded_add_and_mention_wakeup_deliver_messages() {
+    let host = FakeHost::default();
+    let added = setup_sharded_board(&host);
+    assert_eq!(added.spawned.len(), 2);
+    assert_eq!(added.spawned[0].name, "dev-1");
+    assert_eq!(added.spawned[1].name, "dev-2");
+    let post: SwarmPostRes = call_swarm(
+        &host,
+        "post",
+        serde_json::to_value(SwarmPostReq {
+            session_id: Some("coord-1".to_owned()),
+            board_id: None,
+            author: None,
+            body: "@dev-1 please sync with @dev-2".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(post.woken, vec!["dev-1", "dev-2"]);
+    let read: SwarmReadRes = call_swarm(
+        &host,
+        "read",
+        serde_json::to_value(SwarmReadReq {
+            session_id: Some("coord-1".to_owned()),
+            board_id: None,
+            after_seq: 0,
+            limit: Some(50),
+        })
+        .unwrap(),
+    );
+    assert!(read.messages.len() >= 5);
+}
+
+#[test]
+fn swarm_kill_marks_worker_killed_in_status() {
+    let host = FakeHost::default();
+    let _ = setup_sharded_board(&host);
+    let killed: SwarmKillRes = call_swarm(
+        &host,
+        "kill",
+        serde_json::to_value(SwarmKillReq {
+            session_id: "coord-1".to_owned(),
+            name: "dev-2".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(killed.killed);
+    let status: SwarmStatusRes = call_swarm(
+        &host,
+        "status",
+        serde_json::to_value(SwarmStatusReq {
+            session_id: Some("coord-1".to_owned()),
+            board_id: None,
+        })
+        .unwrap(),
+    );
+    let dev2 = status
+        .board
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|m| m.name == "dev-2")
+        .unwrap();
+    assert_eq!(dev2.state, SwarmMemberState::Killed);
+}

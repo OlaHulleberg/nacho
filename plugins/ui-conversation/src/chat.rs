@@ -206,12 +206,12 @@ fn header(data: HeaderData<'_>) -> UiNode {
     if data.has_messages {
         left.push(nodes::badge(data.active.label.as_str(), UiTone::Muted));
     }
-    let drawer_open = matches!(data.studio.drawer.as_str(), "changes" | "files");
+    let drawer_open = matches!(data.studio.drawer.as_str(), "changes" | "files" | "agents");
     nodes::boxed(
         header_style(),
         vec![
             nodes::row(10, left),
-            right_actions(data.git, drawer_open),
+            right_actions(data.git, data.studio.drawer.as_str(), drawer_open),
         ],
     )
 }
@@ -229,8 +229,22 @@ fn header_style() -> NodeStyle {
     }
 }
 
-fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {
+fn right_actions(git: &GitStatusRes, drawer: &str, drawer_open: bool) -> UiNode {
     let dirty = git.total_additions + git.total_deletions > 0;
+    let agents = Action::new("conv-drawer-agents", "service.ui.shell", "toggle_drawer")
+        .icon("bot")
+        .tooltip(if drawer == "agents" {
+            "Hide agents & swarm"
+        } else {
+            "Show agents & swarm"
+        })
+        .variant(if drawer == "agents" {
+            ButtonVariant::Secondary
+        } else {
+            ButtonVariant::Icon
+        })
+        .payload(json!({ "drawer": "agents" }))
+        .build();
     let mut changes = Action::new("conv-drawer-changes", "service.ui.shell", "toggle_drawer")
         .icon(if dirty { "file-diff" } else { "file-code" })
         .tooltip(if drawer_open {
@@ -238,7 +252,7 @@ fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {
         } else {
             "Show workspace drawer"
         })
-        .variant(if dirty || drawer_open {
+        .variant(if dirty || matches!(drawer, "changes" | "files") {
             ButtonVariant::Secondary
         } else {
             ButtonVariant::Icon
@@ -253,7 +267,7 @@ fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {
         .variant(ButtonVariant::Icon)
         .payload(json!({ "view": "settings" }))
         .build();
-    nodes::row(6, vec![changes.build(), models])
+    nodes::row(6, vec![agents, changes.build(), models])
 }
 
 fn hero(runtimes: &RuntimeView, providers: &ProvidersView, projects: &ProjectsView) -> UiNode {

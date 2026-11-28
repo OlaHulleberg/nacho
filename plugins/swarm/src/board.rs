@@ -1,0 +1,610 @@
+use std::collections::BTreeSet;
+
+use nacho_contracts::session::{CreateChildSessionReq, SessionMeta};
+use nacho_contracts::swarm::{
+    ListSwarmsRes, SwarmAddReq, SwarmAddRes, SwarmBoard, SwarmKillReq, SwarmKillRes, SwarmMember,
+    SwarmMemberState, SwarmMessage, SwarmPostReq, SwarmPostRes, SwarmReadReq, SwarmReadRes,
+    SwarmStatusReq, SwarmStatusRes, SwarmTitleReq,
+};
+use nacho_contracts::{services, topics};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::host::{Host, HostError, call_json};
+use crate::runtime;
+use crate::store;
+
+const COORDINATOR: &str = "coordinator";
+const MAX_COPIES: u32 = 12;
+const MAX_WAKES: usize = 8;
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct WakeMemberReq {
+    pub board_id: String,
+    pub member_name: String,
+}
+
+pub(crate) async fn set_title<H: Host>(
+    host: &H,
+    request: SwarmTitleReq,
+) -> Result<SwarmBoard, HostError> {
+    let title = request.title.trim();
+    if title.is_empty() {
+        return Err(HostError::new("invalid_title", "swarm title must not be empty"));
+    }
+    let mut board = ensure_board(host, &request.session_id, title).await?;
+    if board.coordinator_session_id != request.session_id {
+        return Err(HostError::new(
+            "forbidden",
+            "only the coordinator can rename the swarm",
+        ));
+    }
+    board.title = title.to_owned();
+    store::save_board(host, &board).await?;
+    emit_updated(host, &board).await;
+    Ok(board)
+}
+
+pub(crate) async fn add_workers<H: Host>(
+    host: &H,
+    request: SwarmAddReq,
+) -> Result<SwarmAddRes, HostError> {
+    let brief = request.brief.trim();
+    if brief.is_empty() {
+        return Err(HostError::new("invalid_brief", "worker brief must not be empty"));
+    }
+    let _ = runtime::resolve_model(
+        host,
+        request.provider_id.as_deref(),
+        request.model.as_deref(),
+    )
+    .await?;
+    let mut board = ensure_board(host, &request.session_id, "Swarm").await?;
+    let caller = member_name_for_session(&board, &request.session_id)
+        .unwrap_or_else(|| COORDINATOR.to_owned());
+    let specs = expand_worker_specs(&request.name, brief, request.n, &request.tasks)?;
+    validate_new_names(&board, &specs)?;
+    let mut spawned = Vec::with_capacity(specs.len());
+    let mut seqs = Vec::with_capacity(specs.len());
+    for (worker_name, worker_brief) in specs {
+        let spec = WorkerSpec {
+            caller: &caller,
+            name: &worker_name,
+            brief: &worker_brief,
+        };
+        let member = create_worker(host, &board, &request, &spec).await?;
+        let post_body = format!("@{worker_name} {worker_brief}");
+        let msg = store::append_message(
+            host,
+            &board.board_id,
+            &caller,
+            &post_body,
+            vec![worker_name.clone()],
+        )
+        .await?;
+        board.next_seq = msg.seq.saturating_add(1);
+        board.members.push(member.clone());
+        spawned.push(member);
+        seqs.push(msg.seq);
+    }
+    store::save_board(host, &board).await?;
+    emit_updated(host, &board).await;
+    for member in &spawned {
+        trigger_wake(host, &board.board_id, &member.name).await;
+    }
+    Ok(SwarmAddRes {
+        board_id: board.board_id,
+        spawned,
+        message_seqs: seqs,
+    })
+}
+
+pub(crate) async fn post_message<H: Host>(
+    host: &H,
+    request: SwarmPostReq,
+) -> Result<SwarmPostRes, HostError> {
+    let body = request.body.trim();
+    if body.is_empty() {
+        return Err(HostError::new("invalid_message", "message body must not be empty"));
+    }
+    let mut board = resolve_board_required(
+        host,
+        request.session_id.as_deref(),
+        request.board_id.as_deref(),
+    )
+    .await?;
+    let author = request
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            request
+                .session_id
+                .as_deref()
+                .and_then(|sid| member_name_for_session(&board, sid))
+        })
+        .unwrap_or_else(|| "user".to_owned());
+    let mentions = parse_mentions(body);
+    let message = store::append_message(host, &board.board_id, &author, body, mentions.clone()).await?;
+    board.next_seq = message.seq.saturating_add(1);
+    store::save_board(host, &board).await?;
+    emit_updated(host, &board).await;
+    let targets = wake_targets(&board, &author, &mentions, host.can_spawn());
+    for target in &targets {
+        trigger_wake(host, &board.board_id, target).await;
+    }
+    Ok(SwarmPostRes {
+        message,
+        woken: targets,
+    })
+}
+
+pub(crate) async fn read_board<H: Host>(
+    host: &H,
+    request: SwarmReadReq,
+) -> Result<SwarmReadRes, HostError> {
+    let Some(board) = resolve_board_optional(
+        host,
+        request.session_id.as_deref(),
+        request.board_id.as_deref(),
+    )
+    .await?
+    else {
+        return Ok(SwarmReadRes::default());
+    };
+    let limit = request.limit.unwrap_or(50).min(200);
+    let messages = store::read_messages(host, &board.board_id, request.after_seq, Some(limit)).await?;
+    Ok(SwarmReadRes {
+        board: Some(board),
+        messages,
+    })
+}
+
+pub(crate) async fn status<H: Host>(
+    host: &H,
+    request: SwarmStatusReq,
+) -> Result<SwarmStatusRes, HostError> {
+    let Some(board) = resolve_board_optional(
+        host,
+        request.session_id.as_deref(),
+        request.board_id.as_deref(),
+    )
+    .await?
+    else {
+        return Ok(SwarmStatusRes::default());
+    };
+    let messages = store::read_messages(host, &board.board_id, 0, None).await?;
+    Ok(SwarmStatusRes {
+        board: Some(board),
+        message_count: messages.len(),
+    })
+}
+
+pub(crate) async fn kill_member<H: Host>(
+    host: &H,
+    request: SwarmKillReq,
+) -> Result<SwarmKillRes, HostError> {
+    let mut board = resolve_board_required(host, Some(&request.session_id), None).await?;
+    let caller = member_name_for_session(&board, &request.session_id)
+        .unwrap_or_else(|| COORDINATOR.to_owned());
+    let is_coord = board.coordinator_session_id == request.session_id;
+    let Some(member) = board.members.iter_mut().find(|item| item.name == request.name) else {
+        return Err(HostError::new(
+            "member_not_found",
+            format!("swarm member {} not found", request.name),
+        ));
+    };
+    if member.is_coordinator {
+        return Err(HostError::new("forbidden", "cannot kill the coordinator"));
+    }
+    if !is_coord && member.added_by != caller {
+        return Err(HostError::new(
+            "forbidden",
+            format!("only coordinator or {} can kill {}", member.added_by, member.name),
+        ));
+    }
+    let session_id = member.session_id.clone();
+    member.state = SwarmMemberState::Killed;
+    runtime::cancel_session_turn(host, &session_id).await;
+    let notice = format!("@{} was terminated by @{caller}.", request.name);
+    let msg = store::append_message(host, &board.board_id, "system", &notice, Vec::new()).await?;
+    board.next_seq = msg.seq.saturating_add(1);
+    store::save_board(host, &board).await?;
+    emit_updated(host, &board).await;
+    Ok(SwarmKillRes {
+        board_id: board.board_id,
+        name: request.name,
+        killed: true,
+    })
+}
+
+pub(crate) async fn list_boards<H: Host>(host: &H) -> Result<ListSwarmsRes, HostError> {
+    Ok(ListSwarmsRes {
+        boards: store::list_boards(host).await?,
+    })
+}
+
+pub(crate) async fn wake_member<H: Host>(
+    host: &H,
+    request: WakeMemberReq,
+) -> Result<(), HostError> {
+    let Some(mut board) = store::load_board(host, &request.board_id).await? else {
+        return Ok(());
+    };
+    let Some(idx) = board
+        .members
+        .iter()
+        .position(|member| member.name == request.member_name)
+    else {
+        return Ok(());
+    };
+    if matches!(
+        board.members[idx].state,
+        SwarmMemberState::Working | SwarmMemberState::Killed
+    ) {
+        return Ok(());
+    }
+    board.members[idx].state = SwarmMemberState::Working;
+    let member = board.members[idx].clone();
+    store::save_board(host, &board).await?;
+    emit_updated(host, &board).await;
+    let unread = store::read_messages(host, &board.board_id, member.last_read_seq, Some(50)).await?;
+    let seq_before = unread.last().map_or(member.last_read_seq, |msg| msg.seq);
+    let prompt = format_wake_prompt(&board, &member, &unread);
+    let answer = run_member_turn(host, &member, prompt).await;
+    finalize_member_wake(host, &board.board_id, &member.name, seq_before, answer).await
+}
+
+async fn run_member_turn<H: Host>(host: &H, member: &SwarmMember, prompt: String) -> Option<String> {
+    let config = runtime::resolve_model(
+        host,
+        member.provider_id.as_deref(),
+        member.model.as_deref(),
+    )
+    .await
+    .ok()?;
+    let turn = runtime::run_session_turn(host, &member.session_id, prompt, config)
+        .await
+        .ok()?;
+    match turn.phase {
+        nacho_contracts::agent::LoopPhase::Completed { answer } => Some(answer),
+        _ => None,
+    }
+}
+
+async fn finalize_member_wake<H: Host>(
+    host: &H,
+    board_id: &str,
+    member_name: &str,
+    seq_before: u64,
+    answer: Option<String>,
+) -> Result<(), HostError> {
+    let Some(mut board) = store::load_board(host, board_id).await? else {
+        return Ok(());
+    };
+    let recent = store::read_messages(host, board_id, seq_before, Some(50)).await?;
+    let member_posted = recent.iter().any(|msg| msg.author == member_name);
+    let mut latest_seq = recent.last().map_or(seq_before, |msg| msg.seq);
+    let added_by = board
+        .members
+        .iter()
+        .find(|item| item.name == member_name)
+        .map_or_else(|| COORDINATOR.to_owned(), |item| item.added_by.clone());
+    if !member_posted
+        && let Some(text) = answer.as_deref().map(str::trim).filter(|value| !value.is_empty())
+    {
+        let mirrored = format!("@{added_by} {text}");
+        let msg = store::append_message(
+            host,
+            board_id,
+            member_name,
+            &mirrored,
+            vec![added_by],
+        )
+        .await?;
+        latest_seq = msg.seq;
+        board.next_seq = latest_seq.saturating_add(1);
+    }
+    if let Some(member) = board.members.iter_mut().find(|item| item.name == member_name) {
+        member.last_read_seq = latest_seq;
+        if member.state != SwarmMemberState::Killed {
+            member.state = SwarmMemberState::Waiting;
+        }
+    }
+    store::save_board(host, &board).await?;
+    emit_updated(host, &board).await;
+    Ok(())
+}
+
+async fn ensure_board<H: Host>(
+    host: &H,
+    session_id: &str,
+    default_title: &str,
+) -> Result<SwarmBoard, HostError> {
+    if let Some(board_id) = store::board_id_for_session(host, session_id).await?
+        && let Some(board) = store::load_board(host, &board_id).await?
+    {
+        return Ok(board);
+    }
+    let board_id = store::next_board_id(host).await?;
+    let coordinator = SwarmMember {
+        name: COORDINATOR.to_owned(),
+        session_id: session_id.to_owned(),
+        is_coordinator: true,
+        added_by: "user".to_owned(),
+        state: SwarmMemberState::Working,
+        provider_id: None,
+        model: None,
+        runtime_id: None,
+        brief: default_title.to_owned(),
+        last_read_seq: 0,
+    };
+    let board = SwarmBoard {
+        board_id: board_id.clone(),
+        title: default_title.to_owned(),
+        coordinator_session_id: session_id.to_owned(),
+        members: vec![coordinator],
+        next_seq: 1,
+    };
+    store::save_board(host, &board).await?;
+    store::bind_session(host, session_id, &board_id).await?;
+    Ok(board)
+}
+
+async fn resolve_board_optional<H: Host>(
+    host: &H,
+    session_id: Option<&str>,
+    board_id: Option<&str>,
+) -> Result<Option<SwarmBoard>, HostError> {
+    if let Some(id) = board_id.map(str::trim).filter(|value| !value.is_empty()) {
+        return store::load_board(host, id).await;
+    }
+    if let Some(sid) = session_id.map(str::trim).filter(|value| !value.is_empty())
+        && let Some(id) = store::board_id_for_session(host, sid).await?
+    {
+        return store::load_board(host, &id).await;
+    }
+    Ok(None)
+}
+
+async fn resolve_board_required<H: Host>(
+    host: &H,
+    session_id: Option<&str>,
+    board_id: Option<&str>,
+) -> Result<SwarmBoard, HostError> {
+    resolve_board_optional(host, session_id, board_id)
+        .await?
+        .ok_or_else(|| HostError::new("swarm_not_found", "no active swarm board for this session"))
+}
+
+struct WorkerSpec<'a> {
+    caller: &'a str,
+    name: &'a str,
+    brief: &'a str,
+}
+
+async fn create_worker<H: Host>(
+    host: &H,
+    board: &SwarmBoard,
+    request: &SwarmAddReq,
+    spec: &WorkerSpec<'_>,
+) -> Result<SwarmMember, HostError> {
+    let child_id = format!("{}-{}", board.board_id, spec.name);
+    let create = CreateChildSessionReq {
+        id: child_id.clone(),
+        title: format!("@{} · {}", spec.name, board.title),
+        parent_session_id: request.session_id.clone(),
+    };
+    let _: SessionMeta = call_json(host, services::SESSION, "create_child_session", &create).await?;
+    runtime::inherit_project(host, &request.session_id, &child_id).await;
+    runtime::inherit_runtime(host, &request.session_id, &child_id, request.runtime_id.as_deref()).await;
+    store::bind_session(host, &child_id, &board.board_id).await?;
+    Ok(SwarmMember {
+        name: spec.name.to_owned(),
+        session_id: child_id,
+        is_coordinator: false,
+        added_by: spec.caller.to_owned(),
+        state: SwarmMemberState::Waiting,
+        provider_id: request.provider_id.clone(),
+        model: request.model.clone(),
+        runtime_id: request.runtime_id.clone(),
+        brief: spec.brief.to_owned(),
+        last_read_seq: board.next_seq.saturating_sub(1),
+    })
+}
+
+async fn trigger_wake<H: Host>(host: &H, board_id: &str, member_name: &str) {
+    if host.can_spawn() {
+        let spawned = host.spawn_call(
+            services::SWARM.to_owned(),
+            "_wake_member".to_owned(),
+            json!({ "board_id": board_id, "member_name": member_name }),
+        );
+        if spawned {
+            return;
+        }
+    }
+    let _ = wake_member(
+        host,
+        WakeMemberReq {
+            board_id: board_id.to_owned(),
+            member_name: member_name.to_owned(),
+        },
+    )
+    .await;
+}
+
+fn expand_worker_specs(
+    base_name: &str,
+    brief: &str,
+    n: Option<u32>,
+    tasks: &[String],
+) -> Result<Vec<(String, String)>, HostError> {
+    let base = base_name.trim().to_lowercase();
+    if !tasks.is_empty() {
+        let count = tasks.len().min(MAX_COPIES as usize);
+        return (0..count)
+            .map(|idx| {
+                let name = format!("{base}-{}", idx + 1);
+                validate_name(&name)?;
+                Ok((name, format!("{brief}\n\nAssigned slice: {}", tasks[idx].trim())))
+            })
+            .collect();
+    }
+    if let Some(copies) = n.filter(|count| *count > 1) {
+        let capped = copies.min(MAX_COPIES);
+        return (1..=capped)
+            .map(|idx| {
+                let name = format!("{base}-{idx}");
+                validate_name(&name)?;
+                Ok((name, brief.to_owned()))
+            })
+            .collect();
+    }
+    validate_name(&base)?;
+    Ok(vec![(base, brief.to_owned())])
+}
+
+fn validate_name(name: &str) -> Result<(), HostError> {
+    let valid_len = !name.is_empty() && name.len() <= 24;
+    let first_ok = name
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit());
+    let chars_ok = name
+        .chars()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_');
+    let reserved = name == "all" || name == COORDINATOR || name.starts_with("coordinator-");
+    if !valid_len || !first_ok || !chars_ok || reserved {
+        return Err(HostError::new(
+            "invalid_worker_name",
+            format!("invalid swarm worker name '{name}'"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_new_names(board: &SwarmBoard, specs: &[(String, String)]) -> Result<(), HostError> {
+    let mut seen = BTreeSet::new();
+    for (name, _) in specs {
+        if !seen.insert(name.as_str()) || board.members.iter().any(|m| m.name == *name) {
+            return Err(HostError::new(
+                "duplicate_worker_name",
+                format!("worker @{name} already exists in swarm"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn member_name_for_session(board: &SwarmBoard, session_id: &str) -> Option<String> {
+    board
+        .members
+        .iter()
+        .find(|member| member.session_id == session_id)
+        .map(|member| member.name.clone())
+}
+
+pub(crate) fn parse_mentions(body: &str) -> Vec<String> {
+    let mut mentions = Vec::new();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && is_mention_char(bytes[end]) {
+                end += 1;
+            }
+            if end > start {
+                let token = body[start..end].to_lowercase();
+                if !mentions.contains(&token) {
+                    mentions.push(token);
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    mentions
+}
+
+fn is_mention_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+}
+
+fn wake_targets(
+    board: &SwarmBoard,
+    author: &str,
+    mentions: &[String],
+    allow_coordinator: bool,
+) -> Vec<String> {
+    let mention_all = mentions.iter().any(|name| name == "all");
+    let mut targets = Vec::new();
+    for member in &board.members {
+        if member.name == author || member.state == SwarmMemberState::Killed {
+            continue;
+        }
+        if member.is_coordinator && !allow_coordinator {
+            continue;
+        }
+        if !matches!(
+            member.state,
+            SwarmMemberState::Waiting | SwarmMemberState::Stopped
+        ) {
+            continue;
+        }
+        if mention_all || mentions.iter().any(|name| name == &member.name) {
+            targets.push(member.name.clone());
+            if targets.len() >= MAX_WAKES {
+                break;
+            }
+        }
+    }
+    targets
+}
+
+fn format_wake_prompt(board: &SwarmBoard, member: &SwarmMember, unread: &[SwarmMessage]) -> String {
+    let roster: Vec<String> = board
+        .members
+        .iter()
+        .map(|item| format!("@{} ({:?})", item.name, item.state))
+        .collect();
+    let feed = if unread.is_empty() {
+        "(no new board messages)".to_owned()
+    } else {
+        unread
+            .iter()
+            .map(|msg| format!("#{} @{}: {}", msg.seq, msg.author, msg.body))
+            .collect::<Vec<String>>()
+            .join("\n")
+    };
+    format!(
+        "[Swarm Member @{} · Board: {} ({})]\n\
+         Roster: {}\n\
+         Your assignment: {}\n\n\
+         New messages on the shared board:\n{}\n\n\
+         Use swarm_post with @mentions (for example @{} or @all) to coordinate and report results. \
+         You can read full history with swarm_read or inspect teammates with swarm_status.",
+        member.name,
+        board.title,
+        board.board_id,
+        roster.join(", "),
+        member.brief,
+        feed,
+        member.added_by
+    )
+}
+
+async fn emit_updated<H: Host>(host: &H, board: &SwarmBoard) {
+    let payload = json!({
+        "board_id": &board.board_id,
+        "coordinator_session_id": &board.coordinator_session_id,
+        "members": board.members.len()
+    });
+    let _ = host.emit(topics::SWARM_UPDATED, payload.clone()).await;
+    let _ = host.emit(topics::UI_UPDATED, payload).await;
+}

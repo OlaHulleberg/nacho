@@ -416,7 +416,27 @@ fn system_prompt(project: Option<&ProjectInfo>, tools: &[ToolDef]) -> String {
             prompt.push_str(&format!(" {} files changed.", project.changed_count));
         }
     }
+    append_orchestration_hints(&mut prompt, &names);
     prompt
+}
+
+fn append_orchestration_hints(prompt: &mut String, names: &[&str]) {
+    if names.contains(&"delegate_task") {
+        prompt.push_str(
+            "\nOrchestration: use delegate_task (with role and async/wait mode) to spawn \
+             isolated subagents, task_status/task_cancel to manage them, and launch_thread, \
+             list_threads, read_thread, send_to_thread, and wait_thread to coordinate across \
+             top-level threads.",
+        );
+    }
+    if names.contains(&"swarm_add") {
+        prompt.push_str(
+            "\nSwarm: when coordinating a multi-agent swarm, use swarm_title to name the goal, \
+             swarm_add to spawn named workers (or n copies / sharded tasks), swarm_post with \
+             @mentions or @all to communicate on the shared board, swarm_read and swarm_status \
+             to check progress, and swarm_kill to retire finished workers.",
+        );
+    }
 }
 
 async fn emit_thinking<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {
