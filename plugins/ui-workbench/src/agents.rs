@@ -98,6 +98,7 @@ async fn load_swarm<H: Host>(
             board_id: None,
             after_seq: 0,
             limit: Some(40),
+            advance_cursor: false,
         };
         if let Ok(res) = call_json::<_, _, SwarmReadRes>(host, services::SWARM, "read", &req).await
             && res.board.is_some()
@@ -121,6 +122,7 @@ async fn load_swarm<H: Host>(
         board_id: Some(first.board_id.clone()),
         after_seq: 0,
         limit: Some(40),
+        advance_cursor: false,
     };
     match call_json::<_, _, SwarmReadRes>(host, services::SWARM, "read", &read_req).await {
         Ok(res) => (res.board.or(Some(first)), res.messages),
@@ -303,6 +305,16 @@ fn member_row(board: &SwarmBoard, member: &SwarmMember) -> UiNode {
             .build(),
         );
     }
+    let mut left = vec![
+        UiNode::StatusDot {
+            tone,
+            size: Some(6),
+        },
+        nodes::mono(format!("@{}", member.name), TextSize::Xs, UiTone::Default),
+    ];
+    if let Some(seq) = member.last_post_seq {
+        left.push(nodes::mono(format!("#{seq}"), TextSize::Xs, UiTone::Muted));
+    }
     UiNode::Clickable {
         id: format!("swarm-member-{}", member.name),
         style: NodeStyle {
@@ -320,19 +332,7 @@ fn member_row(board: &SwarmBoard, member: &SwarmMember) -> UiNode {
         plugin_id: ID.to_owned(),
         action_id: "select_session".to_owned(),
         payload: json!({ "session_id": &member.session_id }),
-        children: vec![
-            nodes::row(
-                6,
-                vec![
-                    UiNode::StatusDot {
-                        tone,
-                        size: Some(6),
-                    },
-                    nodes::mono(format!("@{}", member.name), TextSize::Xs, UiTone::Default),
-                ],
-            ),
-            nodes::row(4, right),
-        ],
+        children: vec![nodes::row(6, left), nodes::row(4, right)],
         context_menu: vec![copy_thread_id_item(&member.session_id)],
     }
 }

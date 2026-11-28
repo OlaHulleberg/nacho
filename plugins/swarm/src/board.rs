@@ -17,11 +17,14 @@ use crate::store;
 const COORDINATOR: &str = "coordinator";
 const MAX_COPIES: u32 = 12;
 const MAX_WAKES: usize = 8;
+const MAX_REWAKE_DEPTH: u8 = 4;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct WakeMemberReq {
     pub board_id: String,
     pub member_name: String,
+    #[serde(default)]
+    pub depth: u8,
 }
 
 pub(crate) async fn set_title<H: Host>(
@@ -85,6 +88,7 @@ pub(crate) async fn add_workers<H: Host>(
         )
         .await?;
         board.next_seq = msg.seq.saturating_add(1);
+        record_author_post(&mut board, &caller, msg.seq);
         board.members.push(member.clone());
         spawned.push(member);
         seqs.push(msg.seq);
@@ -92,7 +96,7 @@ pub(crate) async fn add_workers<H: Host>(
     store::save_board(host, &board).await?;
     emit_updated(host, &board).await;
     for member in &spawned {
-        trigger_wake(host, &board.board_id, &member.name).await;
+        trigger_wake(host, &board.board_id, &member.name, 0).await;
     }
     Ok(SwarmAddRes {
         board_id: board.board_id,
@@ -115,7 +119,26 @@ pub(crate) async fn post_message<H: Host>(
         request.board_id.as_deref(),
     )
     .await?;
-    let author = request
+    refresh_coordinator_state(host, &mut board).await;
+    let author = resolve_post_author(&board, &request);
+    let mentions = valid_mentions(&board, &parse_mentions(body));
+    let message = store::append_message(host, &board.board_id, &author, body, mentions.clone()).await?;
+    board.next_seq = message.seq.saturating_add(1);
+    record_author_post(&mut board, &author, message.seq);
+    store::save_board(host, &board).await?;
+    emit_updated(host, &board).await;
+    let targets = wake_targets(&board, &author, &mentions, host.can_spawn());
+    for target in &targets {
+        trigger_wake(host, &board.board_id, target, 0).await;
+    }
+    Ok(SwarmPostRes {
+        message,
+        woken: targets,
+    })
+}
+
+fn resolve_post_author(board: &SwarmBoard, request: &SwarmPostReq) -> String {
+    request
         .author
         .as_deref()
         .map(str::trim)
@@ -125,22 +148,16 @@ pub(crate) async fn post_message<H: Host>(
             request
                 .session_id
                 .as_deref()
-                .and_then(|sid| member_name_for_session(&board, sid))
+                .and_then(|sid| member_name_for_session(board, sid))
         })
-        .unwrap_or_else(|| "user".to_owned());
-    let mentions = valid_mentions(&board, &parse_mentions(body));
-    let message = store::append_message(host, &board.board_id, &author, body, mentions.clone()).await?;
-    board.next_seq = message.seq.saturating_add(1);
-    store::save_board(host, &board).await?;
-    emit_updated(host, &board).await;
-    let targets = wake_targets(&board, &author, &mentions, host.can_spawn());
-    for target in &targets {
-        trigger_wake(host, &board.board_id, target).await;
+        .unwrap_or_else(|| "user".to_owned())
+}
+
+fn record_author_post(board: &mut SwarmBoard, author: &str, seq: u64) {
+    if let Some(member) = board.members.iter_mut().find(|item| item.name == author) {
+        member.last_post_seq = Some(seq);
+        member.last_read_seq = member.last_read_seq.max(seq);
     }
-    Ok(SwarmPostRes {
-        message,
-        woken: targets,
-    })
 }
 
 pub(crate) async fn read_board<H: Host>(
@@ -159,6 +176,15 @@ pub(crate) async fn read_board<H: Host>(
     refresh_coordinator_state(host, &mut board).await;
     let limit = request.limit.unwrap_or(50).min(200);
     let messages = store::read_messages(host, &board.board_id, request.after_seq, Some(limit)).await?;
+    if request.advance_cursor
+        && let Some(sid) = request.session_id.as_deref()
+        && let Some(last_seq) = messages.last().map(|msg| msg.seq)
+        && let Some(member) = board.members.iter_mut().find(|item| item.session_id == sid)
+        && last_seq > member.last_read_seq
+    {
+        member.last_read_seq = last_seq;
+        store::save_board(host, &board).await?;
+    }
     Ok(SwarmReadRes {
         board: Some(board),
         messages,
@@ -241,6 +267,35 @@ pub(crate) async fn list_boards<H: Host>(host: &H) -> Result<ListSwarmsRes, Host
     })
 }
 
+pub(crate) async fn on_session_done<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<(), HostError> {
+    let Some(board_id) = store::board_id_for_session(host, session_id).await? else {
+        return Ok(());
+    };
+    let Some(mut board) = store::load_board(host, &board_id).await? else {
+        return Ok(());
+    };
+    if board.coordinator_session_id != session_id {
+        return Ok(());
+    }
+    let Some(coord) = board.members.iter_mut().find(|m| m.is_coordinator) else {
+        return Ok(());
+    };
+    if coord.state == SwarmMemberState::Killed {
+        return Ok(());
+    }
+    coord.state = SwarmMemberState::Waiting;
+    let snapshot = coord.clone();
+    store::save_board(host, &board).await?;
+    emit_updated(host, &board).await;
+    if host.can_spawn() && has_unread_mention(host, &board, &snapshot).await? {
+        trigger_wake(host, &board.board_id, &snapshot.name, 0).await;
+    }
+    Ok(())
+}
+
 pub(crate) async fn wake_member<H: Host>(
     host: &H,
     request: WakeMemberReq,
@@ -255,6 +310,9 @@ pub(crate) async fn wake_member<H: Host>(
     else {
         return Ok(());
     };
+    if board.members[idx].is_coordinator {
+        refresh_coordinator_state(host, &mut board).await;
+    }
     if matches!(
         board.members[idx].state,
         SwarmMemberState::Working | SwarmMemberState::Killed
@@ -266,10 +324,17 @@ pub(crate) async fn wake_member<H: Host>(
     store::save_board(host, &board).await?;
     emit_updated(host, &board).await;
     let unread = store::read_messages(host, &board.board_id, member.last_read_seq, Some(50)).await?;
-    let seq_before = unread.last().map_or(member.last_read_seq, |msg| msg.seq);
+    let seq_delivered = unread.last().map_or(member.last_read_seq, |msg| msg.seq);
     let prompt = format_wake_prompt(&board, &member, &unread);
-    let answer = run_member_turn(host, &board.coordinator_session_id, &member, prompt).await;
-    finalize_member_wake(host, &board.board_id, &member.name, seq_before, answer).await
+    run_member_turn(host, &board.coordinator_session_id, &member, prompt).await;
+    finalize_member_wake(
+        host,
+        &board.board_id,
+        &member.name,
+        seq_delivered,
+        request.depth,
+    )
+    .await
 }
 
 async fn run_member_turn<H: Host>(
@@ -277,72 +342,64 @@ async fn run_member_turn<H: Host>(
     coordinator_session_id: &str,
     member: &SwarmMember,
     prompt: String,
-) -> Option<String> {
-    let config = match runtime::resolve_model(
+) {
+    let Ok(config) = runtime::resolve_model(
         host,
         Some(coordinator_session_id),
         member.provider_id.as_deref(),
         member.model.as_deref(),
     )
     .await
-    {
-        Ok(config) => config,
-        Err(error) => return Some(format!("Failed to start turn: {}", error.message)),
+    else {
+        return;
     };
-    match runtime::run_session_turn(host, &member.session_id, prompt, config).await {
-        Ok(turn) => match turn.phase {
-            nacho_contracts::agent::LoopPhase::Completed { answer } => Some(answer),
-            nacho_contracts::agent::LoopPhase::Failed { error } => {
-                Some(format!("Turn failed: {error}"))
-            }
-            _ => None,
-        },
-        Err(error) => Some(format!("Turn error: {}", error.message)),
-    }
+    let _ = runtime::run_session_turn(host, &member.session_id, prompt, config).await;
 }
 
 async fn finalize_member_wake<H: Host>(
     host: &H,
     board_id: &str,
     member_name: &str,
-    seq_before: u64,
-    answer: Option<String>,
+    seq_delivered: u64,
+    depth: u8,
 ) -> Result<(), HostError> {
     let Some(mut board) = store::load_board(host, board_id).await? else {
         return Ok(());
     };
-    let all_msgs = store::read_messages(host, board_id, 0, None).await?;
-    let ever_posted = all_msgs.iter().any(|msg| msg.author == member_name);
-    let mut latest_seq = all_msgs.last().map_or(seq_before, |msg| msg.seq);
-    let added_by = board
-        .members
-        .iter()
-        .find(|item| item.name == member_name)
-        .map_or_else(|| COORDINATOR.to_owned(), |item| item.added_by.clone());
-    if !ever_posted
-        && let Some(text) = answer.as_deref().map(str::trim).filter(|value| !value.is_empty())
-    {
-        let mirrored = format!("@{added_by} {text}");
-        let msg = store::append_message(
-            host,
-            board_id,
-            member_name,
-            &mirrored,
-            vec![added_by],
-        )
-        .await?;
-        latest_seq = msg.seq;
-        board.next_seq = latest_seq.saturating_add(1);
-    }
+    let mut updated = None;
     if let Some(member) = board.members.iter_mut().find(|item| item.name == member_name) {
-        member.last_read_seq = latest_seq;
+        member.last_read_seq = member.last_read_seq.max(seq_delivered);
         if member.state != SwarmMemberState::Killed {
             member.state = SwarmMemberState::Waiting;
         }
+        updated = Some(member.clone());
     }
     store::save_board(host, &board).await?;
     emit_updated(host, &board).await;
+    if let Some(member) = updated
+        && member.state == SwarmMemberState::Waiting
+        && depth < MAX_REWAKE_DEPTH
+        && (!member.is_coordinator || host.can_spawn())
+        && has_unread_mention(host, &board, &member).await?
+    {
+        trigger_wake(host, board_id, member_name, depth + 1).await;
+    }
     Ok(())
+}
+
+async fn has_unread_mention<H: Host>(
+    host: &H,
+    board: &SwarmBoard,
+    member: &SwarmMember,
+) -> Result<bool, HostError> {
+    let unread = store::read_messages(host, &board.board_id, member.last_read_seq, Some(50)).await?;
+    Ok(unread.iter().any(|msg| {
+        msg.author != member.name
+            && msg
+                .mentions
+                .iter()
+                .any(|mention| mention_targets_member(mention, &member.name))
+    }))
 }
 
 async fn ensure_board<H: Host>(
@@ -368,6 +425,7 @@ async fn ensure_board<H: Host>(
         runtime_id: None,
         brief: default_title.to_owned(),
         last_read_seq: 0,
+        last_post_seq: None,
     };
     let board = SwarmBoard {
         board_id: board_id.clone(),
@@ -441,27 +499,29 @@ async fn create_worker<H: Host>(
         runtime_id: request.runtime_id.clone(),
         brief: spec.brief.to_owned(),
         last_read_seq: board.next_seq.saturating_sub(1),
+        last_post_seq: None,
     })
 }
 
-async fn trigger_wake<H: Host>(host: &H, board_id: &str, member_name: &str) {
+async fn trigger_wake<H: Host>(host: &H, board_id: &str, member_name: &str, depth: u8) {
     if host.can_spawn() {
         let spawned = host.spawn_call(
             services::SWARM.to_owned(),
             "_wake_member".to_owned(),
-            json!({ "board_id": board_id, "member_name": member_name }),
+            json!({ "board_id": board_id, "member_name": member_name, "depth": depth }),
         );
         if spawned {
             return;
         }
     }
-    let _ = wake_member(
+    let _ = Box::pin(wake_member(
         host,
         WakeMemberReq {
             board_id: board_id.to_owned(),
             member_name: member_name.to_owned(),
+            depth,
         },
-    )
+    ))
     .await;
 }
 
@@ -565,10 +625,24 @@ pub(crate) fn parse_mentions(body: &str) -> Vec<String> {
 fn valid_mentions(board: &SwarmBoard, raw: &[String]) -> Vec<String> {
     raw.iter()
         .filter(|token| {
-            token.as_str() == "all" || board.members.iter().any(|member| member.name == **token)
+            token.as_str() == "all"
+                || board
+                    .members
+                    .iter()
+                    .any(|member| mention_targets_member(token, &member.name))
         })
         .cloned()
         .collect()
+}
+
+fn mention_targets_member(mention: &str, member_name: &str) -> bool {
+    if mention == "all" || mention == member_name {
+        return true;
+    }
+    member_name
+        .strip_prefix(mention)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_mention_char(byte: u8) -> bool {
@@ -581,7 +655,6 @@ fn wake_targets(
     mentions: &[String],
     allow_coordinator: bool,
 ) -> Vec<String> {
-    let mention_all = mentions.iter().any(|name| name == "all");
     let mut targets = Vec::new();
     for member in &board.members {
         if member.name == author || member.state == SwarmMemberState::Killed {
@@ -596,7 +669,10 @@ fn wake_targets(
         ) {
             continue;
         }
-        if mention_all || mentions.iter().any(|name| name == &member.name) {
+        if mentions
+            .iter()
+            .any(|mention| mention_targets_member(mention, &member.name))
+        {
             targets.push(member.name.clone());
             if targets.len() >= MAX_WAKES {
                 break;
@@ -626,7 +702,9 @@ fn format_wake_prompt(board: &SwarmBoard, member: &SwarmMember, unread: &[SwarmM
          Roster: {}\n\
          Your assignment: {}\n\n\
          New messages on the shared board:\n{}\n\n\
-         Use swarm_post with @mentions (for example @{} or @all) to coordinate and report results. \
+         Your assistant reply stays private to your own conversation; only swarm_post publishes to the shared board. \
+         Use swarm_post with @<name>, @<group>, @{} or @all when you have an update, question, or result to share. \
+         If nothing needs a reply right now, end your turn without calling swarm_post to return to sleep. \
          You can read full history with swarm_read or inspect teammates with swarm_status.",
         member.name,
         board.title,

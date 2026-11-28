@@ -1,10 +1,11 @@
 use std::sync::Mutex;
 
-use nacho_contracts::services;
+use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
 use crate::api;
+use crate::board;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
@@ -102,6 +103,7 @@ impl PluginInstance for SwarmNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(services::SWARM)?;
+            let _ = ctx.subscribe(topics::AGENT_DONE)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
             let host = ContextHost { ctx };
             api::mount(&host).await.map_err(kernel_error)?;
@@ -134,6 +136,31 @@ impl PluginInstance for SwarmNativePlugin {
                 .await
                 .map_err(kernel_error)?;
             Payload::json(&output)
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        let ctx = self.context();
+        Box::pin(async move {
+            if topic != topics::AGENT_DONE {
+                return Ok(());
+            }
+            let Ok(ctx) = ctx else {
+                return Ok(());
+            };
+            let Ok(value) = request_json(&data) else {
+                return Ok(());
+            };
+            let Some(session_id) = value.get("session_id").and_then(Value::as_str) else {
+                return Ok(());
+            };
+            let host = ContextHost { ctx };
+            let _ = board::on_session_done(&host, session_id).await;
+            Ok(())
         })
     }
 }

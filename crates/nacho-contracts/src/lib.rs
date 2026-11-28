@@ -2120,6 +2120,8 @@ pub mod swarm {
         pub runtime_id: Option<String>,
         pub brief: String,
         pub last_read_seq: u64,
+        #[serde(default)]
+        pub last_post_seq: Option<u64>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2198,6 +2200,8 @@ pub mod swarm {
         pub after_seq: u64,
         #[serde(default)]
         pub limit: Option<usize>,
+        #[serde(default)]
+        pub advance_cursor: bool,
     }
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]

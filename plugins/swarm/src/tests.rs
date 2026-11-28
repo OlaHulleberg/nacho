@@ -29,6 +29,8 @@ struct FakeHost {
     providers_unready: Mutex<bool>,
     registered_tools: Mutex<Vec<String>>,
     turns_run: Mutex<Vec<String>>,
+    running_sessions: Mutex<Vec<String>>,
+    mid_turn_posts: Mutex<Vec<(String, String, String)>>,
 }
 
 impl FakeHost {
@@ -120,7 +122,30 @@ impl FakeHost {
             "run_turn" => {
                 let req: RunTurnReq = serde_json::from_value(input).unwrap();
                 self.turns_run.lock().unwrap().push(req.session_id.clone());
-                let answer = format!("Ack from {}", req.session_id);
+                let pending = {
+                    let mut queue = self.mid_turn_posts.lock().unwrap();
+                    queue
+                        .iter()
+                        .position(|(sid, _, _)| sid == &req.session_id)
+                        .map(|pos| queue.remove(pos))
+                };
+                if let Some((_, board_id, body)) = pending {
+                    let stream = format!("swarm:{board_id}");
+                    let mut logs = self.logs.lock().unwrap();
+                    let entries = logs.entry(stream).or_default();
+                    let seq = entries.len() as u64 + 1;
+                    let mentions = board::parse_mentions(&body);
+                    entries.push(LogEntry {
+                        seq,
+                        data: serde_json::json!({
+                            "board_id": board_id,
+                            "author": "peer",
+                            "body": body,
+                            "mentions": mentions,
+                        }),
+                    });
+                }
+                let answer = format!("Private reply from {}", req.session_id);
                 let res = TurnRes {
                     session_id: req.session_id,
                     turn_id: 1,
@@ -129,6 +154,16 @@ impl FakeHost {
                     phase: LoopPhase::Completed { answer },
                 };
                 Ok(serde_json::to_value(res).unwrap())
+            }
+            "turn_status" => {
+                let sid = input["session_id"].as_str().unwrap_or_default();
+                let running = self
+                    .running_sessions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item == sid);
+                Ok(serde_json::json!({ "session_id": sid, "running": running }))
             }
             "cancel_turn" => Ok(Value::Null),
             _ => Err(HostError::new("unknown_method", method)),
@@ -233,7 +268,7 @@ fn setup_sharded_board(host: &FakeHost) -> SwarmAddRes {
 }
 
 #[test]
-fn swarm_sharded_add_and_mention_wakeup_deliver_messages() {
+fn swarm_sharded_add_group_mentions_and_explicit_posting_only() {
     let host = FakeHost::default();
     let added = setup_sharded_board(&host);
     assert_eq!(added.spawned.len(), 2);
@@ -246,10 +281,11 @@ fn swarm_sharded_add_and_mention_wakeup_deliver_messages() {
             session_id: Some("coord-1".to_owned()),
             board_id: None,
             author: None,
-            body: "@dev-1 please sync with @dev-2".to_owned(),
+            body: "@dev please sync (prose @mentions and user@example.com ignored)".to_owned(),
         })
         .unwrap(),
     );
+    assert_eq!(post.message.mentions, vec!["dev"]);
     assert_eq!(post.woken, vec!["dev-1", "dev-2"]);
     let read: SwarmReadRes = call_swarm(
         &host,
@@ -259,10 +295,67 @@ fn swarm_sharded_add_and_mention_wakeup_deliver_messages() {
             board_id: None,
             after_seq: 0,
             limit: Some(50),
+            advance_cursor: false,
         })
         .unwrap(),
     );
-    assert!(read.messages.len() >= 5);
+    assert_eq!(read.messages.len(), 3);
+    assert!(read.messages.iter().all(|m| !m.body.contains("Private reply")));
+}
+
+fn read_coord_member(host: &FakeHost, advance_cursor: bool) -> nacho_contracts::swarm::SwarmMember {
+    let res: SwarmReadRes = call_swarm(
+        host,
+        "read",
+        serde_json::to_value(SwarmReadReq {
+            session_id: Some("coord-1".to_owned()),
+            board_id: None,
+            after_seq: 0,
+            limit: Some(50),
+            advance_cursor,
+        })
+        .unwrap(),
+    );
+    res.board
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|m| m.is_coordinator)
+        .unwrap()
+}
+
+#[test]
+fn advance_cursor_updates_member_read_seq_and_mid_turn_mentions_rewake() {
+    let host = FakeHost::default();
+    let added = setup_sharded_board(&host);
+    let dev1_sid = added.spawned[0].session_id.clone();
+    let initial_turns = host.turns_run.lock().unwrap().len();
+    host.mid_turn_posts.lock().unwrap().push((
+        dev1_sid.clone(),
+        added.board_id.clone(),
+        "@dev-1 urgent follow-up while working".to_owned(),
+    ));
+    let _: SwarmPostRes = call_swarm(
+        &host,
+        "post",
+        serde_json::to_value(SwarmPostReq {
+            session_id: Some("coord-1".to_owned()),
+            board_id: None,
+            author: None,
+            body: "@dev-1 start pass".to_owned(),
+        })
+        .unwrap(),
+    );
+    let turns = host.turns_run.lock().unwrap().clone();
+    let dev1_extra = turns[initial_turns..]
+        .iter()
+        .filter(|sid| **sid == dev1_sid)
+        .count();
+    assert_eq!(dev1_extra, 2);
+    assert_eq!(read_coord_member(&host, false).last_read_seq, 3);
+    let coord_after = read_coord_member(&host, true);
+    assert_eq!(coord_after.last_read_seq, 4);
+    assert_eq!(coord_after.last_post_seq, Some(3));
 }
 
 #[test]

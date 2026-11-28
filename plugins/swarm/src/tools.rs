@@ -170,6 +170,7 @@ async fn run_read<H: Host>(
             board_id: args.board_id,
             after_seq: args.after_seq,
             limit: args.limit,
+            advance_cursor: true,
         },
     )
     .await?;
@@ -285,7 +286,7 @@ fn add_def() -> ToolDef {
 fn post_def() -> ToolDef {
     ToolDef {
         name: "swarm_post".to_owned(),
-        description: "Post a message to the shared swarm board. Mention @<name>, @coordinator, or @all to wake waiting members.".to_owned(),
+        description: "Post a message to the shared swarm board. Mention @<name>, @<group>, @coordinator, or @all to wake waiting members. Assistant replies stay private to your own thread; only swarm_post publishes to the board.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
