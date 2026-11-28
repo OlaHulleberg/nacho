@@ -21,9 +21,11 @@ pub struct NachoPalette {
     pub panel: Hsla,
     pub card: Hsla,
     pub hover: Hsla,
+    pub pressed: Hsla,
     pub code_bg: Hsla,
     pub user_bubble: Hsla,
     pub border: Hsla,
+    pub border_strong: Hsla,
     pub text: Hsla,
     pub muted: Hsla,
     pub accent: Hsla,
@@ -49,40 +51,44 @@ impl NachoPalette {
 
     pub fn dark() -> Self {
         Self {
-            canvas: rgb(0x000000).into(),
-            panel: rgb(0x0A0A0B).into(),
-            card: rgb(0x111113).into(),
-            hover: rgb(0x191A1D).into(),
-            code_bg: rgb(0x0B0B0D).into(),
-            user_bubble: rgb(0x1B1B1F).into(),
-            border: rgb(0x1F1F23).into(),
-            text: rgb(0xF3F4F6).into(),
-            muted: rgb(0x9A9AA2).into(),
-            accent: rgb(0x5271FF).into(),
-            accent_soft: rgba(0x5271FF22).into(),
-            accent_hover: rgb(0x6682FF).into(),
+            canvas: rgb(0x09090B).into(),
+            panel: rgb(0x0E0F12).into(),
+            card: rgb(0x141519).into(),
+            hover: rgb(0x1C1E24).into(),
+            pressed: rgb(0x24272F).into(),
+            code_bg: rgb(0x0C0D10).into(),
+            user_bubble: rgb(0x1B1D23).into(),
+            border: rgb(0x22242B).into(),
+            border_strong: rgb(0x343742).into(),
+            text: rgb(0xF4F5F7).into(),
+            muted: rgb(0x9498A4).into(),
+            accent: rgb(0x5B76FF).into(),
+            accent_soft: rgba(0x5B76FF24).into(),
+            accent_hover: rgb(0x6F88FF).into(),
             accent_ink: rgb(0xFFFFFF).into(),
             active_fg: rgb(0x34D399).into(),
             active_bg: rgba(0x10B9811E).into(),
             pending_fg: rgb(0xFBBF24).into(),
             pending_bg: rgba(0xF59E0B1E).into(),
             failed_fg: rgb(0xF87171).into(),
-            failed_bg: rgba(0xEF44441E).into(),
+            failed_bg: rgba(0xEF444422).into(),
             radius: 10.0,
         }
     }
 
     pub fn light() -> Self {
         Self {
-            canvas: rgb(0xFCFCFC).into(),
-            panel: rgb(0xF7F7F8).into(),
+            canvas: rgb(0xFAFAFB).into(),
+            panel: rgb(0xF4F4F6).into(),
             card: rgb(0xFFFFFF).into(),
-            hover: rgb(0xEFEFF1).into(),
-            code_bg: rgb(0xF4F4F5).into(),
-            user_bubble: rgb(0xECECEF).into(),
-            border: rgb(0xE4E4E7).into(),
+            hover: rgb(0xECECEF).into(),
+            pressed: rgb(0xE2E2E8).into(),
+            code_bg: rgb(0xF2F2F5).into(),
+            user_bubble: rgb(0xEBEBF0).into(),
+            border: rgb(0xE4E4E8).into(),
+            border_strong: rgb(0xCFCFD8).into(),
             text: rgb(0x18181B).into(),
-            muted: rgb(0x71717A).into(),
+            muted: rgb(0x6E6E78).into(),
             accent: rgb(0x3B5BDB).into(),
             accent_soft: rgba(0x3B5BDB1A).into(),
             accent_hover: rgb(0x4C6EF5).into(),
@@ -92,7 +98,7 @@ impl NachoPalette {
             pending_fg: rgb(0xD97706).into(),
             pending_bg: rgba(0xF59E0B18).into(),
             failed_fg: rgb(0xDC2626).into(),
-            failed_bg: rgba(0xEF444418).into(),
+            failed_bg: rgba(0xEF44441A).into(),
             radius: 10.0,
         }
     }
@@ -106,10 +112,20 @@ impl NachoPalette {
         apply_hex(&mut out.canvas, patch.canvas.as_deref());
         apply_hex(&mut out.card, patch.surface.as_deref());
         apply_hex(&mut out.panel, patch.panel.as_deref());
+        let is_light = patch
+            .mode
+            .as_deref()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("light"));
         apply_hex(&mut out.hover, patch.hover.as_deref());
+        if patch.hover.is_some() {
+            out.pressed = shift_lightness(out.hover, if is_light { -0.04 } else { 0.04 });
+        }
         apply_hex(&mut out.code_bg, patch.code_bg.as_deref());
         apply_hex(&mut out.user_bubble, patch.user_bubble.as_deref());
         apply_hex(&mut out.border, patch.border.as_deref());
+        if patch.border.is_some() {
+            out.border_strong = shift_lightness(out.border, if is_light { -0.08 } else { 0.08 });
+        }
         apply_hex(&mut out.text, patch.text.as_deref());
         apply_hex(&mut out.muted, patch.muted.as_deref());
         if let Some(color) = patch.accent.as_deref().and_then(parse_hex_color) {
@@ -211,6 +227,13 @@ fn apply_tone(fg: &mut Hsla, bg: &mut Hsla, raw: Option<&str>) {
 
 fn with_alpha(color: Hsla, a: f32) -> Hsla {
     Hsla { a, ..color }
+}
+
+fn shift_lightness(color: Hsla, delta: f32) -> Hsla {
+    Hsla {
+        l: (color.l + delta).clamp(0.0, 1.0),
+        ..color
+    }
 }
 
 #[cfg(test)]

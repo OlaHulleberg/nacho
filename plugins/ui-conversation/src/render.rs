@@ -13,7 +13,7 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let studio = state::load(host).await?;
     let root: UiNode = match studio.active_view.as_str() {
         "marketplace" => marketplace_page::page(host, &studio).await,
-        "plugins" => plugins_page::page(host).await,
+        "plugins" => plugins_page::page(host, &studio).await,
         "settings" => settings_page::page(host, &studio).await,
         _ => chat::stage(host).await?,
     };

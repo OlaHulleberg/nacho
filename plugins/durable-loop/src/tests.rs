@@ -122,7 +122,7 @@ fn model_response_with_tool_enters_exec() {
     let mut state = checkpoint(4);
     let call = tool_call("call-1", r#"{"code": "print(1)"}"#);
     let advance = machine::accept_model(&mut state, response("", vec![call]));
-    assert!(matches!(advance, machine::Advance::Exec));
+    assert!(matches!(advance, machine::Advance::Exec(_)));
     assert_eq!(
         state.phase,
         LoopPhase::PendingExec {
@@ -139,7 +139,7 @@ fn model_response_honors_language_and_backend() {
     let mut state = checkpoint(4);
     let args = r#"{"code": "x", "language": "js", "backend": "container"}"#;
     let advance = machine::accept_model(&mut state, response("", vec![tool_call("c", args)]));
-    assert!(matches!(advance, machine::Advance::Exec));
+    assert!(matches!(advance, machine::Advance::Exec(_)));
     let LoopPhase::PendingExec {
         language, backend, ..
     } = state.phase
@@ -498,6 +498,40 @@ fn run_turn_completes_after_tool_call() {
             "missing topic {topic}"
         );
     }
+}
+
+#[test]
+fn assistant_prelude_is_preserved_before_tool_call() {
+    let host = FakeHost::default();
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response(
+            "Let me check the workspace first.",
+            vec![tool_call("call-1", r#"{"code": "x"}"#)],
+        ));
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response("All done!", Vec::new()));
+    host.execs
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(exec_result());
+    let turn = block_on(driver::run_turn(&host, request(4, None))).ok();
+    assert!(matches!(
+        turn.map(|item| item.phase),
+        Some(LoopPhase::Completed { .. })
+    ));
+    let kinds = event_kinds(&host);
+    let first_assistant = kinds.iter().position(|k| k == "assistant_message");
+    let first_tool = kinds.iter().position(|k| k == "tool_call");
+    assert!(first_assistant.is_some() && first_tool.is_some() && first_assistant < first_tool);
+    let assistant_count = kinds
+        .iter()
+        .filter(|k| k.as_str() == "assistant_message")
+        .count();
+    assert_eq!(assistant_count, 2);
 }
 
 #[test]

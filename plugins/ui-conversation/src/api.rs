@@ -150,6 +150,7 @@ async fn set_settings_tab<H: Host>(host: &H, payload: &Value) -> Result<UiAction
     let normalized = match tab.as_str() {
         "runtimes" => "runtimes",
         "workspaces" => "workspaces",
+        "appearance" => "appearance",
         _ => "models",
     };
     update(host, |studio| {

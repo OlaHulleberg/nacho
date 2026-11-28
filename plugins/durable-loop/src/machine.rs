@@ -22,7 +22,7 @@ pub(crate) struct ExecCall {
 }
 
 pub(crate) enum Advance {
-    Exec,
+    Exec(Option<String>),
     Done(String),
     Failed(String),
 }
@@ -81,8 +81,9 @@ pub(crate) fn turn_response(checkpoint: &LoopCheckpoint, steps_executed: u32) ->
 pub(crate) fn accept_model(checkpoint: &mut LoopCheckpoint, response: CompleteRes) -> Advance {
     checkpoint.messages.push(assistant_message(&response));
     checkpoint.step += 1;
+    let prelude = (!response.content.trim().is_empty()).then_some(response.content.clone());
     match response.tool_calls.first() {
-        Some(call) => start_exec(checkpoint, call),
+        Some(call) => start_exec(checkpoint, call, prelude),
         None => complete(checkpoint, response.content),
     }
 }
@@ -212,11 +213,15 @@ fn pending_phase(exec: &ExecCall) -> LoopPhase {
     }
 }
 
-fn start_exec(checkpoint: &mut LoopCheckpoint, call: &ToolCall) -> Advance {
+fn start_exec(
+    checkpoint: &mut LoopCheckpoint,
+    call: &ToolCall,
+    prelude: Option<String>,
+) -> Advance {
     match exec_call(call) {
         Ok(exec) => {
             checkpoint.phase = pending_phase(&exec);
-            Advance::Exec
+            Advance::Exec(prelude)
         }
         Err(error) => fail(checkpoint, error),
     }

@@ -5,8 +5,11 @@ use gpui::{
 use gpui_component::spinner::Spinner;
 use gpui_component::text::TextView;
 use gpui_component::{Icon, Sizable as _, Size, h_flex, v_flex};
-use nacho_contracts::ui::{DiffLine, DiffLineKind, TextSize, UiNode, UiTone};
+use nacho_contracts::ui::{
+    AnimationEasing, AnimationKind, AnimationSpec, DiffLine, DiffLineKind, TextSize, UiNode, UiTone,
+};
 
+use crate::render_anim::apply_animation;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, tone_badge_colors, tone_dot_color, tone_fg};
 
@@ -15,7 +18,7 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyEl
     match node {
         UiNode::Text { value, tone, bold } => render_text(value, *tone, *bold, palette),
         UiNode::RichText { .. } => render_rich_text(node, palette),
-        UiNode::Markdown { id, content } => render_markdown(id, content),
+        UiNode::Markdown { id, content } => render_markdown(rctx, id, content),
         UiNode::Icon { name, size, tone } => render_icon(name, *size, *tone, palette),
         UiNode::Avatar {
             asset,
@@ -80,18 +83,17 @@ fn render_rich_text(node: &UiNode, palette: NachoPalette) -> AnyElement {
     el.child(value.clone()).into_any_element()
 }
 
-fn render_markdown(id: &str, content: &str) -> AnyElement {
+fn render_markdown(rctx: &mut RenderCtx<'_, '_>, id: &str, content: &str) -> AnyElement {
+    let displayed = if id == "assistant-live-stream" {
+        rctx.app.smooth_stream_text(content, rctx.cx)
+    } else {
+        content.to_owned()
+    };
     div()
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .child(
-            TextView::markdown(
-                SharedString::from(format!("md-{id}")),
-                content.to_owned(),
-            )
-            .selectable(true),
-        )
+        .child(TextView::markdown(SharedString::from(format!("md-{id}")), displayed).selectable(true))
         .into_any_element()
 }
 
@@ -410,12 +412,28 @@ fn render_spinner(label: Option<&str>, size: Option<u16>, palette: NachoPalette)
     let spinner = Spinner::new().with_size(spinner_size).color(palette.accent);
     let mut row = h_flex().items_center().gap_2().child(spinner);
     if let Some(text) = label.filter(|l| !l.trim().is_empty()) {
-        row = row.child(
-            div()
-                .text_xs()
-                .text_color(palette.muted)
-                .child(text.to_owned()),
+        let pulse = AnimationSpec {
+            kind: AnimationKind::Pulse,
+            duration_ms: 1400,
+            easing: AnimationEasing::EaseInOut,
+            repeat: true,
+        };
+        let label_el = apply_animation(
+            div().text_xs().text_color(palette.muted).child(text.to_owned()),
+            SharedString::from(format!("spin-lbl-{text}")),
+            Some(&pulse),
         );
+        row = row.child(label_el);
     }
-    row.into_any_element()
+    let fade = AnimationSpec {
+        kind: AnimationKind::FadeIn,
+        duration_ms: 160,
+        easing: AnimationEasing::EaseOut,
+        repeat: false,
+    };
+    apply_animation(
+        row,
+        SharedString::from(format!("spin-row-{}", label.unwrap_or("default"))),
+        Some(&fade),
+    )
 }

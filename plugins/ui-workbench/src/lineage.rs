@@ -145,6 +145,7 @@ pub(crate) fn section(view: &LineageView, has_selected: bool) -> UiNode {
         header_items.push(
             Action::new("workbench-fork", "service.ui.conversation", "fork_session")
                 .icon("git-fork")
+                .tooltip("Fork current thread")
                 .variant(ButtonVariant::Icon)
                 .build(),
         );

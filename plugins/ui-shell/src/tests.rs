@@ -146,10 +146,9 @@ fn collect_slots(node: &Value, found: &mut Vec<String>) {
 fn mount_registers_window_root_provider() {
     let host = FakeHost::default();
     block_on(api::mount(&host)).expect("mount");
-    assert_eq!(
-        host.calls(),
-        vec!["service.ui.register_provider".to_owned()]
-    );
+    let calls = host.calls();
+    assert!(calls.iter().any(|call| call == "service.ui.register_provider"));
+    assert!(calls.iter().any(|call| call == "service.ui.set_layout_patch"));
 }
 
 #[test]

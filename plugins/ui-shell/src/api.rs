@@ -1,5 +1,7 @@
 use nacho_contracts::services;
-use nacho_contracts::ui::{RegisterUiProviderReq, UiActionReq, UiActionRes, UiSlot};
+use nacho_contracts::ui::{
+    LayoutPatch, RegisterUiProviderReq, SetLayoutPatchReq, UiActionReq, UiActionRes, UiSlot,
+};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_void, decode, encode};
@@ -20,6 +22,9 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         priority: PRIORITY,
     };
     let _ = call_void(host, services::UI, "register_provider", &request).await;
+    if let Ok(studio) = state::load(host).await {
+        push_layout_patch(host, studio.use_system_titlebar).await;
+    }
     Ok(())
 }
 
@@ -46,6 +51,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "toggle_drawer" => toggle_drawer(host, &request.payload).await?,
         "close_drawer" => close_drawer(host).await?,
         "dismiss_banner" => dismiss_banner(host).await?,
+        "set_system_titlebar" => set_system_titlebar(host, &request.payload).await?,
         other => failed(format!("unsupported action {other}")),
     };
     encode(&response)
@@ -102,6 +108,31 @@ async fn dismiss_banner<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     studio.status_banner = None;
     persist(host, &studio).await?;
     Ok(done(Value::Null))
+}
+
+async fn set_system_titlebar<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let mut studio = state::load(host).await?;
+    let next = payload
+        .get("checked")
+        .and_then(Value::as_bool)
+        .unwrap_or(!studio.use_system_titlebar);
+    studio.use_system_titlebar = next;
+    state::save(host, &studio).await?;
+    push_layout_patch(host, next).await;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "use_system_titlebar": next })))
+}
+
+async fn push_layout_patch<H: Host>(host: &H, use_system_titlebar: bool) {
+    let req = SetLayoutPatchReq {
+        plugin_id: ID.to_owned(),
+        priority: PRIORITY,
+        patch: LayoutPatch {
+            use_system_titlebar: Some(use_system_titlebar),
+            ..LayoutPatch::default()
+        },
+    };
+    let _ = call_void(host, services::UI, "set_layout_patch", &req).await;
 }
 
 async fn persist<H: Host>(host: &H, studio: &state::StudioState) -> Result<(), HostError> {

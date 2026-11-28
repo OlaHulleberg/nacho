@@ -83,6 +83,7 @@ pub(crate) struct Action {
     variant: ButtonVariant,
     icon: Option<String>,
     label: Option<String>,
+    tooltip: Option<String>,
     payload: serde_json::Value,
 }
 
@@ -95,12 +96,18 @@ impl Action {
             variant: ButtonVariant::Secondary,
             icon: None,
             label: None,
+            tooltip: None,
             payload: serde_json::Value::Null,
         }
     }
 
     pub(crate) fn icon(mut self, name: &str) -> Self {
         self.icon = Some(name.to_owned());
+        self
+    }
+
+    pub(crate) fn tooltip(mut self, text: &str) -> Self {
+        self.tooltip = Some(text.to_owned());
         self
     }
 
@@ -119,7 +126,7 @@ impl Action {
             id: self.id,
             label: self.label,
             icon: self.icon,
-            tooltip: None,
+            tooltip: self.tooltip,
             variant: self.variant,
             service: self.service,
             plugin_id: ID.to_owned(),

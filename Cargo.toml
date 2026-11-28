@@ -25,6 +25,7 @@ exclude = [
     "plugins/ui-conversation",
     "plugins/ui-workbench",
     "plugins/marketplace",
+    "plugins/accounts",
     "plugins/runtime-registry",
     "plugins/runtime-local",
     "plugins/runtime-cloudflare",

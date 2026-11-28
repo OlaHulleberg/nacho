@@ -1,7 +1,8 @@
 use nacho_contracts::marketplace::PluginPackage;
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode,
+    UiTone, WindowRegion,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -84,7 +85,7 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
         },
         children: vec![nodes::centered(880, 20, children)],
     };
-    nodes::stage(vec![top_bar(&live), scroll])
+    nodes::stage(vec![top_bar(&live, studio.sidebar_open), scroll])
 }
 
 async fn load_catalog<H: Host>(host: &H, studio: &StudioState) -> CatalogRes {
@@ -143,23 +144,29 @@ fn installed(ids: &[String], id: &str) -> bool {
     ids.iter().any(|known| known == id)
 }
 
-fn top_bar(live: &LiveRegistryRes) -> UiNode {
+fn top_bar(live: &LiveRegistryRes, sidebar_open: bool) -> UiNode {
     let status = if live.online {
         nodes::badge("Cloudflare Registry · Live", UiTone::Success)
     } else {
         nodes::badge("Registry Offline", UiTone::Warning)
     };
-    let left = nodes::row(
-        8,
-        vec![
-            nodes::bold("Marketplace", TextSize::Sm, UiTone::Default),
-            status,
-        ],
-    );
+    let mut left_items = Vec::new();
+    if !sidebar_open {
+        left_items.push(UiNode::WindowControls);
+    }
+    left_items.push(nodes::bold("Marketplace", TextSize::Sm, UiTone::Default));
+    left_items.push(status);
+    let left = nodes::row(8, left_items);
     let refresh = Action::new("market-refresh", SERVICE, "refresh_marketplace")
         .icon("refresh-cw")
         .label("Refresh")
         .variant(ButtonVariant::Secondary)
+        .build();
+    let back = Action::new("market-back", "service.ui.shell", "set_view")
+        .icon("x")
+        .tooltip("Back to conversation")
+        .variant(ButtonVariant::Icon)
+        .payload(json!({ "view": "chat" }))
         .build();
     nodes::boxed(
         NodeStyle {
@@ -169,9 +176,10 @@ fn top_bar(live: &LiveRegistryRes) -> UiNode {
             border: Some(BorderSide::Bottom),
             align: Some(Align::Center),
             justify: Some(Justify::Between),
+            window_region: WindowRegion::Drag,
             ..NodeStyle::default()
         },
-        vec![left, refresh],
+        vec![left, nodes::row(6, vec![refresh, back])],
     )
 }
 

@@ -24,6 +24,7 @@ pub(crate) struct StudioState {
     pub selected_provider_id: String,
     pub settings_tab: String,
     pub theme_mode: String,
+    pub use_system_titlebar: bool,
     pub status_banner: Option<String>,
 }
 
@@ -41,6 +42,7 @@ impl Default for StudioState {
             selected_provider_id: String::new(),
             settings_tab: "models".to_owned(),
             theme_mode: "dark".to_owned(),
+            use_system_titlebar: false,
             status_banner: None,
         }
     }

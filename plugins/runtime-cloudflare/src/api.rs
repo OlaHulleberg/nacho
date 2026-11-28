@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use nacho_contracts::accounts::{AccountProvider, AccountStatus, RegisterAccountReq};
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::projects::{
@@ -34,12 +35,23 @@ pub(crate) struct CloudflareConfig {
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     match store::get::<CloudflareConfig, _>(host, NAMESPACE, CONFIG_KEY).await? {
         Some(config) => mount_connected(host, config).await,
-        None => register_target(host, RuntimeReadiness::NeedsAuth, None).await,
+        None => {
+            register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
+            register_account(host, AccountStatus::SignedOut, None, None).await;
+            Ok(())
+        }
     }
 }
 
 async fn mount_connected<H: Host>(host: &H, config: CloudflareConfig) -> Result<(), HostError> {
     register_target(host, RuntimeReadiness::Ready, Some(config.account.clone())).await?;
+    register_account(
+        host,
+        AccountStatus::SignedIn,
+        Some(config.account.clone()),
+        Some("Cloudflare Workers".to_owned()),
+    )
+    .await;
     if onboarding(host).await == Some(CloudOnboardingState::Unconfigured) {
         let onboarding = CloudOnboardingState::Connected {
             account: config.account,
@@ -69,6 +81,7 @@ pub(crate) async fn dispatch<H: Host>(
     match method {
         "ui_action" => ui_action(host, decode(input)?).await,
         "sign_in" => encode(&sign_in(host).await?),
+        "sign_out" => encode(&sign_out(host).await?),
         "skip" => encode(&skip(host).await?),
         "reset_onboarding" => encode(&reset_onboarding(host).await?),
         "run_turn" => run_turn(host, decode(input)?).await,
@@ -80,6 +93,7 @@ pub(crate) async fn dispatch<H: Host>(
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
     let response = match request.action_id.as_str() {
         "sign_in" => sign_in(host).await?,
+        "sign_out" => sign_out(host).await?,
         "skip" => skip(host).await?,
         "reset_onboarding" => reset_onboarding(host).await?,
         other => failed(format!("unsupported action {other}")),
@@ -89,6 +103,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
 
 async fn sign_in<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     set_onboarding(host, CloudOnboardingState::SigningIn).await?;
+    register_account(host, AccountStatus::SigningIn, None, Some("Opening Cloudflare login...".to_owned())).await;
     let login: CloudAuthStatusRes = match credentials(host, "login").await {
         Ok(login) => login,
         Err(error) => return fail(host, error.message).await,
@@ -145,6 +160,13 @@ async fn finish_sign_in<H: Host>(
     store::put(host, NAMESPACE, CONFIG_KEY, &config).await?;
     let detail = Some(config.account.clone());
     register_target(host, RuntimeReadiness::Ready, detail).await?;
+    register_account(
+        host,
+        AccountStatus::SignedIn,
+        Some(config.account.clone()),
+        Some("Cloudflare Workers".to_owned()),
+    )
+    .await;
     let onboarding = CloudOnboardingState::Connected {
         account: config.account.clone(),
     };
@@ -157,7 +179,45 @@ async fn finish_sign_in<H: Host>(
     })
 }
 
+async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let del = KvDeleteReq {
+        namespace: NAMESPACE.to_owned(),
+        key: CONFIG_KEY.to_owned(),
+    };
+    let _ = call_void(host, services::STORAGE, "kv_delete", &del).await;
+    register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
+    register_account(host, AccountStatus::SignedOut, None, None).await;
+    set_default(host, LOCAL).await?;
+    set_onboarding(host, CloudOnboardingState::Unconfigured).await?;
+    emit_updated(host).await?;
+    Ok(done(json!({ "signed_out": true })))
+}
+
+async fn register_account<H: Host>(
+    host: &H,
+    status: AccountStatus,
+    identity: Option<String>,
+    detail: Option<String>,
+) {
+    let req = RegisterAccountReq {
+        provider: AccountProvider {
+            id: RUNTIME_ID.to_owned(),
+            plugin_id: ID.to_owned(),
+            service: SERVICE.to_owned(),
+            label: "Cloudflare".to_owned(),
+            icon: "cloud".to_owned(),
+            status,
+            identity,
+            detail,
+            sign_in_action: Some("sign_in".to_owned()),
+            sign_out_action: Some("sign_out".to_owned()),
+        },
+    };
+    let _ = call_void(host, services::ACCOUNTS, "register", &req).await;
+}
+
 async fn fail<H: Host>(host: &H, message: String) -> Result<UiActionRes, HostError> {
+    register_account(host, AccountStatus::Error, None, Some(message.clone())).await;
     let onboarding = CloudOnboardingState::Error {
         message: message.clone(),
     };

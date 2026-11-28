@@ -61,6 +61,7 @@ fn header(studio: &StudioState, dirty: usize) -> UiNode {
     );
     let close = Action::new("drawer-close", "service.ui.shell", "close_drawer")
         .icon("x")
+        .tooltip("Close drawer")
         .variant(ButtonVariant::Icon)
         .build();
     nodes::boxed(nodes::header_style(), vec![left, close])
@@ -165,7 +166,7 @@ fn change_item(studio: &StudioState, file: &GitChangedFile) -> UiNode {
     let metric = format!("+{} -{}", file.additions, file.deletions);
     ListEntry::new(&format!("change-{}", file.path), &file.path)
         .icon("file-code")
-        .subtitle(Some(file.status.as_str()))
+        .badge(Some(file.status.as_str()))
         .trailing(Some(metric.as_str()))
         .active(selected)
         .action(SERVICE, "select_file")

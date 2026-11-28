@@ -5,7 +5,7 @@ use nacho_contracts::runtime::{
 };
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, DropdownItem, Justify, MenuDivider, NodeStyle,
-    SurfaceBg, TextSize, UiNode, UiTone,
+    SurfaceBg, TextSize, UiNode, UiTone, WindowRegion,
 };
 use serde_json::json;
 
@@ -20,10 +20,11 @@ use crate::state::StudioState;
 
 const CLOUD_SERVICE: &str = "service.runtime.cloudflare";
 const CLOUD_PLUGIN: &str = "nacho.runtime.cloudflare";
-const SECTIONS: [(&str, &str, &str); 3] = [
+const SECTIONS: [(&str, &str, &str); 4] = [
     ("models", "Models", "sparkles"),
     ("runtimes", "Runtimes", "cpu"),
     ("workspaces", "Workspaces", "folder"),
+    ("appearance", "Appearance", "monitor"),
 ];
 
 pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
@@ -31,7 +32,7 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let providers = providers::load_synced(host, &studio.selected_provider_id).await;
     let runtimes = runtime::list(host).await;
     let projects = projects::load(host).await;
-    let nav = settings_nav(tab, &providers, &runtimes, &projects);
+    let nav = settings_nav(tab, studio, &providers, &runtimes, &projects);
     let mut pane_children = Vec::new();
     if let Some(message) = &studio.status_banner {
         pane_children.push(chat::banner(message));
@@ -39,6 +40,7 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     pane_children.push(match tab {
         "runtimes" => runtimes_section(&runtimes),
         "workspaces" => projects_section(&projects),
+        "appearance" => appearance_section(studio),
         _ => providers_section(&providers),
     });
     let pane = UiNode::Scroll {
@@ -61,13 +63,14 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
         },
         vec![nav, pane],
     );
-    nodes::stage(vec![top_bar(tab), split])
+    nodes::stage(vec![top_bar(tab, studio.sidebar_open), split])
 }
 
 fn active_tab(studio: &StudioState) -> &str {
     match studio.settings_tab.as_str() {
         "runtimes" => "runtimes",
         "workspaces" => "workspaces",
+        "appearance" => "appearance",
         _ => "models",
     }
 }
@@ -76,21 +79,27 @@ fn tab_label(tab: &str) -> &'static str {
     match tab {
         "runtimes" => "Runtimes",
         "workspaces" => "Workspaces",
+        "appearance" => "Appearance",
         _ => "Models",
     }
 }
 
-fn top_bar(tab: &str) -> UiNode {
-    let breadcrumb = nodes::row(
+fn top_bar(tab: &str, sidebar_open: bool) -> UiNode {
+    let mut left = Vec::new();
+    if !sidebar_open {
+        left.push(UiNode::WindowControls);
+    }
+    left.push(nodes::row(
         6,
         vec![
             nodes::text("Settings", TextSize::Sm, UiTone::Muted),
             nodes::text("/", TextSize::Sm, UiTone::Muted),
             nodes::bold(tab_label(tab), TextSize::Sm, UiTone::Default),
         ],
-    );
+    ));
     let back = Action::new("settings-back", "service.ui.shell", "set_view")
         .icon("x")
+        .tooltip("Back to conversation")
         .variant(ButtonVariant::Icon)
         .payload(json!({ "view": "chat" }))
         .build();
@@ -102,14 +111,16 @@ fn top_bar(tab: &str) -> UiNode {
             border: Some(BorderSide::Bottom),
             align: Some(Align::Center),
             justify: Some(Justify::Between),
+            window_region: WindowRegion::Drag,
             ..NodeStyle::default()
         },
-        vec![breadcrumb, back],
+        vec![nodes::row(10, left), back],
     )
 }
 
 fn settings_nav(
     current: &str,
+    studio: &StudioState,
     providers: &ProvidersView,
     runtimes: &ListRuntimesRes,
     projects: &ProjectsView,
@@ -131,6 +142,11 @@ fn settings_nav(
                 "Cloud".to_owned()
             }),
             "workspaces" => Some(projects.projects.len().to_string()),
+            "appearance" => Some(if studio.theme_mode == "light" {
+                "Light".to_owned()
+            } else {
+                "Dark".to_owned()
+            }),
             _ => None,
         };
         items.push(UiNode::ListItem {
@@ -424,6 +440,7 @@ fn model_item(provider: &ProviderPreset, model: &str, active_model: &str) -> Dro
         divider: MenuDivider::None,
         active: model == active_model,
         disabled: false,
+        tone: UiTone::Default,
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "set_model".to_owned(),
@@ -490,8 +507,9 @@ fn action_row(provider: &ProviderPreset) -> UiNode {
     if provider.key_source == KeySource::Stored {
         row_items.push(
             Action::new("provider-clear", SERVICE, "clear_provider_key")
+                .icon("trash-2")
                 .label("Clear key")
-                .variant(ButtonVariant::Ghost)
+                .variant(ButtonVariant::Danger)
                 .payload(json!({ "provider_id": &provider.id }))
                 .build(),
         );
@@ -559,7 +577,7 @@ fn runtime_row(
             nodes::text(detail, TextSize::Xs, UiTone::Muted),
         ],
     );
-    let action = runtime_action(target, default_id);
+    let action = runtime_action(target, default_id, onboarding);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -598,7 +616,11 @@ fn runtime_tone(target: &RuntimeTarget, onboarding: &CloudOnboardingState) -> Ui
     }
 }
 
-fn runtime_action(target: &RuntimeTarget, default_id: &str) -> UiNode {
+fn runtime_action(
+    target: &RuntimeTarget,
+    default_id: &str,
+    onboarding: &CloudOnboardingState,
+) -> UiNode {
     if target.id == "cloudflare" && target.readiness != RuntimeReadiness::Ready {
         return Action::new("runtime-sign-in", CLOUD_SERVICE, "sign_in")
             .plugin_id(CLOUD_PLUGIN)
@@ -607,18 +629,31 @@ fn runtime_action(target: &RuntimeTarget, default_id: &str) -> UiNode {
             .variant(ButtonVariant::Primary)
             .build();
     }
-    if target.id == default_id {
-        return nodes::badge("Default", UiTone::Accent);
+    let primary = if target.id == default_id {
+        nodes::badge("Default", UiTone::Accent)
+    } else {
+        Action::new(
+            &format!("runtime-default-{}", target.id),
+            SERVICE,
+            "set_default_runtime",
+        )
+        .label("Use as default")
+        .variant(ButtonVariant::Secondary)
+        .payload(json!({ "runtime_id": &target.id }))
+        .build()
+    };
+    if target.id == "cloudflare"
+        && matches!(onboarding, CloudOnboardingState::Connected { .. })
+    {
+        let sign_out = Action::new("runtime-sign-out", CLOUD_SERVICE, "sign_out")
+            .plugin_id(CLOUD_PLUGIN)
+            .icon("log-out")
+            .label("Sign out")
+            .variant(ButtonVariant::Danger)
+            .build();
+        return nodes::row(8, vec![primary, sign_out]);
     }
-    Action::new(
-        &format!("runtime-default-{}", target.id),
-        SERVICE,
-        "set_default_runtime",
-    )
-    .label("Use as default")
-    .variant(ButtonVariant::Secondary)
-    .payload(json!({ "runtime_id": &target.id }))
-    .build()
+    primary
 }
 
 fn projects_section(projects: &ProjectsView) -> UiNode {
@@ -746,5 +781,98 @@ fn group_row(children: Vec<UiNode>) -> UiNode {
             ..NodeStyle::default()
         },
         children,
+    )
+}
+
+fn appearance_section(studio: &StudioState) -> UiNode {
+    let heading = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(4),
+            ..NodeStyle::default()
+        },
+        vec![
+            nodes::bold("Appearance & Window", TextSize::Lg, UiTone::Default),
+            nodes::text(
+                "Customize window decorations and theme mode.",
+                TextSize::Xs,
+                UiTone::Muted,
+            ),
+        ],
+    );
+    let titlebar_row = toggle_setting_row(ToggleRowSpec {
+        id: "settings-system-titlebar",
+        title: "System titlebar",
+        subtitle: "Show native OS window decorations instead of integrated Mac-style controls.",
+        checked: studio.use_system_titlebar,
+        service: "service.ui.shell",
+        action_id: "set_system_titlebar",
+    });
+    let dark_mode_row = toggle_setting_row(ToggleRowSpec {
+        id: "settings-dark-mode",
+        title: "Dark mode",
+        subtitle: "Use OLED dark canvas or crisp light appearance.",
+        checked: studio.theme_mode != "light",
+        service: "service.ui.theme",
+        action_id: "toggle_mode",
+    });
+    let card = nodes::boxed(
+        settings_group_style(),
+        vec![
+            group_row(vec![titlebar_row]),
+            UiNode::Divider,
+            group_row(vec![dark_mode_row]),
+        ],
+    );
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(16),
+            ..NodeStyle::default()
+        },
+        vec![heading, card],
+    )
+}
+
+struct ToggleRowSpec<'a> {
+    id: &'a str,
+    title: &'a str,
+    subtitle: &'a str,
+    checked: bool,
+    service: &'a str,
+    action_id: &'a str,
+}
+
+fn toggle_setting_row(spec: ToggleRowSpec<'_>) -> UiNode {
+    let copy = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(2),
+            flex_grow: Some(1),
+            ..NodeStyle::default()
+        },
+        vec![
+            nodes::bold(spec.title, TextSize::Sm, UiTone::Default),
+            nodes::text(spec.subtitle, TextSize::Xs, UiTone::Muted),
+        ],
+    );
+    let toggle = UiNode::ToggleSwitch {
+        id: spec.id.to_owned(),
+        label: None,
+        checked: spec.checked,
+        service: spec.service.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: spec.action_id.to_owned(),
+        payload: json!({}),
+    };
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            justify: Some(Justify::Between),
+            gap: Some(12),
+            ..NodeStyle::default()
+        },
+        vec![copy, toggle],
     )
 }

@@ -8,7 +8,7 @@ use futures_util::StreamExt as _;
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, FontWeight, Image, ImageFormat,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _,
-    Window, div, img, px,
+    Window, WindowDecorations, div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
@@ -85,9 +85,15 @@ pub struct NachoApp {
     pub text_inputs: HashMap<String, Entity<InputState>>,
     pub composers: HashMap<String, Entity<TextareaState>>,
     pub disclosures: HashMap<String, bool>,
+    pub disclosure_epochs: HashMap<String, u64>,
+    pub collapsing_disclosures: HashMap<String, u64>,
     pub open_dropdown: Option<String>,
     pub dropdown_search: Option<(String, Entity<InputState>)>,
     pub dropdown_group: HashMap<String, Option<String>>,
+    stream_target: String,
+    stream_shown_chars: usize,
+    stream_anim_active: bool,
+    last_system_titlebar: Option<bool>,
     pub focus_handle: FocusHandle,
     pub fallback_endpoint_input: Option<Entity<InputState>>,
     ws_target_tx: Option<watch::Sender<Option<WsTarget>>>,
@@ -121,9 +127,15 @@ impl NachoApp {
             text_inputs: HashMap::new(),
             composers: HashMap::new(),
             disclosures: HashMap::new(),
+            disclosure_epochs: HashMap::new(),
+            collapsing_disclosures: HashMap::new(),
             open_dropdown: None,
             dropdown_search: None,
             dropdown_group: HashMap::new(),
+            stream_target: String::new(),
+            stream_shown_chars: 0,
+            stream_anim_active: false,
+            last_system_titlebar: None,
             focus_handle,
             fallback_endpoint_input,
             ws_target_tx,
@@ -283,10 +295,87 @@ impl NachoApp {
         self.disclosures.get(id).copied().unwrap_or(default_open)
     }
 
+    pub fn disclosure_epoch(&self, id: &str) -> u64 {
+        self.disclosure_epochs.get(id).copied().unwrap_or(0)
+    }
+
+    pub fn is_disclosure_collapsing(&self, id: &str) -> bool {
+        self.collapsing_disclosures.contains_key(id)
+    }
+
     pub fn toggle_disclosure(&mut self, id: &str, default_open: bool, cx: &mut Context<Self>) {
         let next = !self.is_disclosure_open(id, default_open);
+        let epoch = self.disclosure_epoch(id).wrapping_add(1);
+        self.disclosure_epochs.insert(id.to_owned(), epoch);
         self.disclosures.insert(id.to_owned(), next);
+        if next {
+            self.collapsing_disclosures.remove(id);
+        } else {
+            self.collapsing_disclosures.insert(id.to_owned(), epoch);
+            let target_id = id.to_owned();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(145))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.collapsing_disclosures.get(&target_id) == Some(&epoch) {
+                        this.collapsing_disclosures.remove(&target_id);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         cx.notify();
+    }
+
+    pub fn smooth_stream_text(&mut self, incoming: &str, cx: &mut Context<Self>) -> String {
+        if incoming != self.stream_target {
+            if !incoming.starts_with(&self.stream_target) {
+                self.stream_shown_chars = 0;
+            }
+            self.stream_target = incoming.to_owned();
+        }
+        let total = self.stream_target.chars().count();
+        if self.stream_shown_chars >= total {
+            self.stream_shown_chars = total;
+            return self.stream_target.clone();
+        }
+        if !self.stream_anim_active {
+            self.stream_anim_active = true;
+            self.spawn_stream_ticker(cx);
+        }
+        take_char_prefix(&self.stream_target, self.stream_shown_chars)
+    }
+
+    fn spawn_stream_ticker(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this.update(cx, |this, cx| {
+                    let total = this.stream_target.chars().count();
+                    if this.stream_shown_chars >= total {
+                        this.stream_anim_active = false;
+                        return false;
+                    }
+                    let remaining = total - this.stream_shown_chars;
+                    let step = (remaining / 4).clamp(2, 24).min(remaining);
+                    this.stream_shown_chars += step;
+                    cx.notify();
+                    if this.stream_shown_chars >= total {
+                        this.stream_anim_active = false;
+                        return false;
+                    }
+                    true
+                });
+                if !keep_going.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn toggle_dropdown(
@@ -544,8 +633,24 @@ pub fn resolve_theme_mode(snapshot: &UiSnapshot) -> NachoThemeMode {
     }
 }
 
+fn take_char_prefix(text: &str, count: usize) -> String {
+    match text.char_indices().nth(count) {
+        Some((byte_idx, _)) => text[..byte_idx].to_owned(),
+        None => text.to_owned(),
+    }
+}
+
 impl Render for NachoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let want_server = self.ui.layout.use_system_titlebar.unwrap_or(false);
+        if self.last_system_titlebar != Some(want_server) {
+            self.last_system_titlebar = Some(want_server);
+            window.request_decorations(if want_server {
+                WindowDecorations::Server
+            } else {
+                WindowDecorations::Client
+            });
+        }
         let mode = resolve_theme_mode(&self.ui);
         let palette = NachoPalette::for_mode(mode).apply_patch(&self.ui.theme);
         let content = if let Some(root) = self.ui.root.clone() {

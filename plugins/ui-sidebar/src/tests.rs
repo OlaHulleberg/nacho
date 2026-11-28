@@ -23,6 +23,7 @@ struct FakeHost {
     sessions: Mutex<Vec<SessionMeta>>,
     projects: Mutex<ListProjectsRes>,
     runtimes: Mutex<Option<ListRuntimesRes>>,
+    accounts: Mutex<Option<Value>>,
     assignments: Mutex<BTreeMap<String, String>>,
     bindings: Mutex<Vec<ProjectSessionReq>>,
     runtime_sets: Mutex<Vec<SetThreadRuntimeReq>>,
@@ -43,6 +44,12 @@ impl FakeHost {
             (services::RUNTIMES, "list") => self.runtime_list(),
             (services::RUNTIMES, "list_thread_runtimes") => self.list_thread_runtimes(),
             (services::RUNTIMES, "set_thread_runtime") => self.set_thread_runtime(input),
+            (services::ACCOUNTS, "list") => Ok(self
+                .accounts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+                .unwrap_or_else(|| json!({ "accounts": [], "primary_id": null }))),
             (services::UI, "register_provider") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
@@ -435,6 +442,36 @@ fn render_returns_ui_surface() {
         }
     );
     assert_eq!(surface.priority, 100);
+}
+
+#[test]
+fn account_sign_out_is_last_and_styled_danger() {
+    let host = FakeHost::default();
+    *host
+        .accounts
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(json!({
+        "accounts": [{
+            "id": "cloudflare",
+            "plugin_id": "nacho.runtime.cloudflare",
+            "service": "service.runtime.cloudflare",
+            "label": "Cloudflare",
+            "icon": "cloud",
+            "status": "signed_in",
+            "identity": "dev@nacho.sh",
+            "detail": null,
+            "sign_in_action": "sign_in",
+            "sign_out_action": "sign_out"
+        }],
+        "primary_id": "cloudflare"
+    }));
+    let tree = render(&host);
+    let settings_idx = tree.find("nav-settings").expect("settings item");
+    let theme_idx = tree.find("rail-theme").expect("theme item");
+    let signout_idx = tree.find("account-signout-cloudflare").expect("signout item");
+    assert!(settings_idx < theme_idx);
+    assert!(theme_idx < signout_idx);
+    assert!(tree.contains("\"tone\":\"danger\""));
 }
 
 fn target(id: &str, label: &str, icon: &str) -> RuntimeTarget {

@@ -16,6 +16,7 @@ pub mod services {
     pub const KERNEL_CONTROL: &str = "service.kernel_control";
     pub const MARKETPLACE: &str = "service.marketplace";
     pub const RUNTIMES: &str = "service.runtimes";
+    pub const ACCOUNTS: &str = "service.accounts";
     pub const CLOUD_AUTH: &str = "service.cloud_auth";
     pub const ENV: &str = "service.env";
     pub const PROVIDERS: &str = "service.providers";
@@ -756,6 +757,14 @@ pub mod ui {
         pub repeat: bool,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum WindowRegion {
+        #[default]
+        None,
+        Drag,
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
     pub struct NodeStyle {
         #[serde(default)]
@@ -794,6 +803,8 @@ pub mod ui {
         pub hover_group: Option<String>,
         #[serde(default)]
         pub reveal_on_hover_group: Option<String>,
+        #[serde(default)]
+        pub window_region: WindowRegion,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -858,6 +869,8 @@ pub mod ui {
         pub active: bool,
         #[serde(default)]
         pub disabled: bool,
+        #[serde(default)]
+        pub tone: UiTone,
         #[serde(default)]
         pub service: String,
         #[serde(default)]
@@ -1157,6 +1170,7 @@ pub mod ui {
             #[serde(default)]
             label: Option<String>,
         },
+        WindowControls,
         Divider,
     }
 
@@ -1208,6 +1222,8 @@ pub mod ui {
         pub inspector_width: Option<u16>,
         #[serde(default)]
         pub replace_main_surface: Option<String>,
+        #[serde(default)]
+        pub use_system_titlebar: Option<bool>,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1286,6 +1302,57 @@ pub mod ui {
         pub message: Option<String>,
         #[serde(default)]
         pub data: serde_json::Value,
+    }
+}
+
+pub mod accounts {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum AccountStatus {
+        #[default]
+        SignedOut,
+        SigningIn,
+        SignedIn,
+        Error,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AccountProvider {
+        pub id: String,
+        pub plugin_id: String,
+        pub service: String,
+        pub label: String,
+        pub icon: String,
+        #[serde(default)]
+        pub status: AccountStatus,
+        #[serde(default)]
+        pub identity: Option<String>,
+        #[serde(default)]
+        pub detail: Option<String>,
+        #[serde(default)]
+        pub sign_in_action: Option<String>,
+        #[serde(default)]
+        pub sign_out_action: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterAccountReq {
+        pub provider: AccountProvider,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterAccountReq {
+        pub id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    pub struct ListAccountsRes {
+        #[serde(default)]
+        pub accounts: Vec<AccountProvider>,
+        #[serde(default)]
+        pub primary_id: Option<String>,
     }
 }
 

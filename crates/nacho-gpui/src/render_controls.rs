@@ -2,9 +2,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, AnyElement, App, Bounds, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    MouseDownEvent, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
-    Styled as _, anchored, deferred, div, img, point, prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, App, Bounds, Focusable as _, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, MouseDownEvent, ParentElement as _, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled as _, anchored, deferred, div, img, point,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{Input, Textarea};
 use gpui_component::scroll::ScrollableElement as _;
@@ -12,14 +13,14 @@ use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{FocusableExt as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use nacho_contracts::ui::{
-    ButtonVariant, DropdownItem, DropdownTriggerStyle, MenuDivider, MenuPlacement, UiActionReq,
-    UiNode, UiTone,
+    AnimationEasing, AnimationKind, AnimationSpec, ButtonVariant, DropdownItem,
+    DropdownTriggerStyle, MenuDivider, MenuPlacement, UiActionReq, UiNode, UiTone,
 };
 use serde_json::{Value, json};
 
 use crate::app::{ComposerSpec, NachoApp, TextInputSpec};
 use crate::assets::resolve_icon_path;
-use crate::render_anim::apply_animation;
+use crate::render_anim::{apply_animation, apply_collapse_animation};
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, render_children, tone_badge_colors, tone_dot_color, tone_fg};
 
@@ -37,14 +38,93 @@ pub fn render_control_node(
         UiNode::Collapsible { .. } => render_collapsible(rctx, node, path),
         UiNode::TextInput { .. } => render_text_input(rctx, node),
         UiNode::Composer { .. } => render_composer(rctx, node, path),
+        UiNode::WindowControls => render_window_controls(rctx),
         _ => div().into_any_element(),
     }
+}
+
+fn render_window_controls(rctx: &mut RenderCtx<'_, '_>) -> AnyElement {
+    if rctx.app.ui.layout.use_system_titlebar.unwrap_or(false) {
+        return div().into_any_element();
+    }
+    let group = SharedString::from("window-traffic-lights");
+    let close = traffic_dot(
+        "win-close",
+        gpui::rgb(0xFF5F56).into(),
+        "×",
+        group.clone(),
+        rctx.cx.listener(|_, _, window, cx| {
+            cx.stop_propagation();
+            window.remove_window();
+        }),
+    );
+    let minimize = traffic_dot(
+        "win-minimize",
+        gpui::rgb(0xFFBD2E).into(),
+        "−",
+        group.clone(),
+        rctx.cx.listener(|_, _, window, cx| {
+            cx.stop_propagation();
+            window.minimize_window();
+        }),
+    );
+    let zoom = traffic_dot(
+        "win-zoom",
+        gpui::rgb(0x27C93F).into(),
+        "+",
+        group.clone(),
+        rctx.cx.listener(|_, _, window, cx| {
+            cx.stop_propagation();
+            window.zoom_window();
+        }),
+    );
+    h_flex()
+        .group(group)
+        .items_center()
+        .gap(px(7.))
+        .pr_1()
+        .flex_shrink_0()
+        .children([close, minimize, zoom])
+        .into_any_element()
+}
+
+fn traffic_dot(
+    id: &'static str,
+    color: Hsla,
+    glyph: &'static str,
+    group: SharedString,
+    handler: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
+) -> AnyElement {
+    let glyph_color: Hsla = gpui::rgba(0x000000A8).into();
+    div()
+        .id(id)
+        .size(px(12.))
+        .rounded(px(99.))
+        .bg(color)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_click(handler)
+        .child(
+            div()
+                .text_size(px(9.))
+                .line_height(px(9.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(glyph_color)
+                .opacity(0.0)
+                .group_hover(group, |s| s.opacity(1.0))
+                .child(glyph),
+        )
+        .into_any_element()
 }
 
 struct ButtonStyle {
     bg: Hsla,
     hover_bg: Hsla,
+    pressed_bg: Hsla,
     border: Option<Hsla>,
+    hover_border: Option<Hsla>,
     fg: Hsla,
     icon_fg: Hsla,
     hover_fg: Hsla,
@@ -55,7 +135,9 @@ fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
         ButtonVariant::Primary | ButtonVariant::CircleSend => ButtonStyle {
             bg: palette.accent,
             hover_bg: palette.accent_hover,
+            pressed_bg: palette.accent,
             border: None,
+            hover_border: None,
             fg: palette.accent_ink,
             icon_fg: palette.accent_ink,
             hover_fg: palette.accent_ink,
@@ -63,7 +145,9 @@ fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
         ButtonVariant::Secondary => ButtonStyle {
             bg: palette.card,
             hover_bg: palette.hover,
+            pressed_bg: palette.pressed,
             border: Some(palette.border),
+            hover_border: Some(palette.border_strong),
             fg: palette.text,
             icon_fg: palette.muted,
             hover_fg: palette.text,
@@ -71,7 +155,9 @@ fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
         ButtonVariant::Ghost | ButtonVariant::Icon | ButtonVariant::CompactIcon => ButtonStyle {
             bg: gpui::transparent_black(),
             hover_bg: palette.hover,
+            pressed_bg: palette.pressed,
             border: None,
+            hover_border: None,
             fg: palette.muted,
             icon_fg: palette.muted,
             hover_fg: palette.text,
@@ -79,11 +165,19 @@ fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
         ButtonVariant::Danger | ButtonVariant::CircleStop => ButtonStyle {
             bg: palette.failed_bg,
             hover_bg: Hsla {
-                a: 0.24,
+                a: 0.26,
+                ..palette.failed_fg
+            },
+            pressed_bg: Hsla {
+                a: 0.34,
                 ..palette.failed_fg
             },
             border: Some(Hsla {
                 a: 0.32,
+                ..palette.failed_fg
+            }),
+            hover_border: Some(Hsla {
+                a: 0.55,
                 ..palette.failed_fg
             }),
             fg: palette.failed_fg,
@@ -117,6 +211,7 @@ fn render_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> Any
         UiTone::Default | UiTone::Success | UiTone::Warning => ButtonVariant::Secondary,
     };
     let style = button_style(variant, rctx.palette);
+    let hover_border = style.hover_border;
     let mut el = h_flex()
         .id(SharedString::from(format!("ui-btn-{path}-{action_id}")))
         .h(px(28.))
@@ -129,7 +224,15 @@ fn render_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> Any
         .font_weight(FontWeight::MEDIUM)
         .text_color(style.fg)
         .cursor_pointer()
-        .hover(move |s| s.bg(style.hover_bg).text_color(style.hover_fg))
+        .hover(move |s| {
+            let s = s.bg(style.hover_bg).text_color(style.hover_fg);
+            if let Some(border) = hover_border {
+                s.border_color(border)
+            } else {
+                s
+            }
+        })
+        .active(move |s| s.bg(style.pressed_bg))
         .child(label.clone());
     if let Some(border) = style.border {
         el = el.border_1().border_color(border);
@@ -138,6 +241,22 @@ fn render_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> Any
         this.dispatch_ui_action(req.clone(), cx);
     }))
     .into_any_element()
+}
+
+fn apply_button_interactions(
+    el: gpui::Stateful<gpui::Div>,
+    style: ButtonStyle,
+) -> gpui::Stateful<gpui::Div> {
+    el.cursor_pointer()
+        .hover(move |s| {
+            let s = s.bg(style.hover_bg).text_color(style.hover_fg);
+            if let Some(border) = style.hover_border {
+                s.border_color(border)
+            } else {
+                s
+            }
+        })
+        .active(move |s| s.bg(style.pressed_bg))
 }
 
 fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
@@ -168,16 +287,17 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
         return render_circle_action(rctx, node, path, base_req, *variant);
     }
     let style = button_style(*variant, rctx.palette);
-    let icon_only = label.is_none();
+    let hover_group = SharedString::from(format!("act-grp-{id}-{path}"));
     let mut el = styled_action_shell(
         SharedString::from(format!("act-{id}-{path}")),
         *variant,
-        icon_only,
+        label.is_none(),
         &style,
-    );
+    )
+    .group(hover_group.clone());
     if let Some(icon_name) = icon {
         let px_size = if *variant == ButtonVariant::CompactIcon { 12. } else { 14. };
-        el = el.child(action_button_icon(icon_name, px_size, style.icon_fg));
+        el = el.child(action_button_icon(icon_name, px_size, style.icon_fg, style.hover_fg, hover_group));
     }
     if let Some(text) = label {
         el = el.child(div().truncate().child(text.clone()));
@@ -187,8 +307,7 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
         return el.opacity(0.45).into_any_element();
     }
     let field_ids = field_ids.clone();
-    el.cursor_pointer()
-        .hover(move |s| s.bg(style.hover_bg).text_color(style.hover_fg))
+    apply_button_interactions(el, style)
         .on_click(rctx.cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             let mut req = base_req.clone();
@@ -213,13 +332,32 @@ fn apply_action_tooltip(
     }
 }
 
-fn action_button_icon(name: &str, size_px: f32, color: Hsla) -> AnyElement {
-    Icon::empty()
-        .path(resolve_icon_path(name))
-        .size(px(size_px))
-        .text_color(color)
+fn hover_icon_path(
+    path: impl Into<SharedString>,
+    size_px: f32,
+    color: Hsla,
+    hover_color: Hsla,
+    group: SharedString,
+) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
         .flex_shrink_0()
+        .text_color(color)
+        .group_hover(group, move |s| s.text_color(hover_color))
+        .child(Icon::empty().path(path).size(px(size_px)))
         .into_any_element()
+}
+
+fn action_button_icon(
+    name: &str,
+    size_px: f32,
+    color: Hsla,
+    hover_color: Hsla,
+    group: SharedString,
+) -> AnyElement {
+    hover_icon_path(resolve_icon_path(name), size_px, color, hover_color, group)
 }
 
 fn styled_action_shell(
@@ -277,6 +415,7 @@ fn render_circle_action(
     let UiNode::ActionButton {
         id,
         icon,
+        tooltip,
         field_ids,
         disabled,
         ..
@@ -304,11 +443,13 @@ fn render_circle_action(
                 .size(px(if is_stop { 12. } else { 15. }))
                 .text_color(icon_color),
         );
+    el = apply_action_tooltip(el, tooltip.as_deref());
     if !*disabled {
         let field_ids = field_ids.clone();
         el = el
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(bg).opacity(0.88))
             .on_click(rctx.cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 let mut req = base_req.clone();
@@ -339,6 +480,44 @@ fn inject_fields(
     }
 }
 
+fn list_item_shell(
+    id: SharedString,
+    group_id: SharedString,
+    active: bool,
+    palette: NachoPalette,
+) -> gpui::Stateful<gpui::Div> {
+    let hover_border = if active {
+        palette.border_strong
+    } else {
+        palette.border
+    };
+    h_flex()
+        .id(id)
+        .group(group_id)
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1p5()
+        .rounded(px(7.))
+        .border_1()
+        .border_color(if active {
+            palette.border_strong
+        } else {
+            gpui::transparent_black()
+        })
+        .cursor_pointer()
+        .bg(if active {
+            palette.hover
+        } else {
+            gpui::transparent_black()
+        })
+        .hover(move |s| s.bg(palette.hover).border_color(hover_border))
+        .active(move |s| s.bg(palette.pressed))
+}
+
 fn render_list_item(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
     let UiNode::ListItem {
         id,
@@ -364,33 +543,22 @@ fn render_list_item(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
         action_id: action_id.clone(),
         payload: payload.clone(),
     };
-    let mut row = h_flex()
-        .id(SharedString::from(format!("list-item-{id}-{path}")))
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .items_center()
-        .gap_2()
-        .px_2()
-        .py_1p5()
-        .rounded(px(7.))
-        .cursor_pointer()
-        .bg(if *active {
-            palette.hover
-        } else {
-            gpui::transparent_black()
-        })
-        .hover(move |s| s.bg(palette.hover));
-
+    let group_id = SharedString::from(format!("list-grp-{id}-{path}"));
+    let mut row = list_item_shell(
+        SharedString::from(format!("list-item-{id}-{path}")),
+        group_id.clone(),
+        *active,
+        palette,
+    );
     if let Some(icon_name) = icon {
         let icon_color = if *active { palette.text } else { palette.muted };
-        row = row.child(
-            Icon::empty()
-                .path(resolve_icon_path(icon_name))
-                .size(px(14.))
-                .text_color(icon_color)
-                .flex_shrink_0(),
-        );
+        row = row.child(hover_icon_path(
+            resolve_icon_path(icon_name),
+            14.,
+            icon_color,
+            palette.text,
+            group_id,
+        ));
     }
     row = row.child(render_list_item_text(title, subtitle.as_deref(), *active, palette));
     row = append_list_item_right(row, badge.as_deref(), trailing.as_deref(), palette);
@@ -410,14 +578,7 @@ fn append_list_item_right(
         row = row.child(render_list_item_badge(badge_text, palette));
     }
     if let Some(trailing_text) = trailing.filter(|t| !t.trim().is_empty()) {
-        row = row.child(
-            div()
-                .text_xs()
-                .font_family("monospace")
-                .text_color(palette.muted)
-                .flex_shrink_0()
-                .child(trailing_text.to_owned()),
-        );
+        row = row.child(render_collapsible_trailing(trailing_text, palette));
     }
     row
 }
@@ -526,19 +687,35 @@ fn render_collapsible(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -
     };
     let palette = rctx.palette;
     let open = rctx.app.is_disclosure_open(id, *default_open);
+    let collapsing = !open && rctx.app.is_disclosure_collapsing(id);
+    let epoch = rctx.app.disclosure_epoch(id);
     let header = render_collapsible_header(rctx, node, path, open);
     let mut container = v_flex().w_full().gap_1().child(header);
-    if open && !children.is_empty() {
+    if (open || collapsing) && !children.is_empty() {
         let rendered = render_children(rctx, children, path, "d");
-        container = container.child(
-            v_flex()
-                .gap_1p5()
-                .pl_4()
-                .pt_1()
-                .border_l_1()
-                .border_color(palette.border)
-                .children(rendered),
-        );
+        let body = v_flex()
+            .gap_1p5()
+            .pl_4()
+            .pt_1()
+            .border_l_1()
+            .border_color(palette.border)
+            .children(rendered);
+        let animated = if collapsing {
+            apply_collapse_animation(body, SharedString::from(format!("coll-close-{id}-{epoch}")), 140)
+        } else {
+            let expand_spec = AnimationSpec {
+                kind: AnimationKind::SlideDown,
+                duration_ms: 175,
+                easing: AnimationEasing::EaseOut,
+                repeat: false,
+            };
+            apply_animation(
+                body,
+                SharedString::from(format!("coll-open-{id}-{epoch}")),
+                Some(&expand_spec),
+            )
+        };
+        container = container.child(animated);
     }
     container.into_any_element()
 }
@@ -559,11 +736,13 @@ fn render_collapsible_header(
         return div().into_any_element();
     };
     let palette = rctx.palette;
-    let left = render_collapsible_left(node, open, palette);
+    let group_id = SharedString::from(format!("coll-grp-{id}-{path}"));
+    let left = render_collapsible_left(node, open, palette, group_id.clone());
     let toggle_id = id.clone();
     let default_val = *default_open;
     let mut header = h_flex()
         .id(SharedString::from(format!("coll-{id}-{path}")))
+        .group(group_id)
         .w_full()
         .items_center()
         .justify_between()
@@ -573,6 +752,7 @@ fn render_collapsible_header(
         .rounded(px(6.))
         .cursor_pointer()
         .hover(move |s| s.bg(palette.hover))
+        .active(move |s| s.bg(palette.pressed))
         .child(left)
         .on_click(rctx.cx.listener(move |this, _, _, cx| {
             this.toggle_disclosure(&toggle_id, default_val, cx);
@@ -623,7 +803,12 @@ fn parse_diff_trailing(meta: &str) -> Option<(&str, &str)> {
     Some((add, del))
 }
 
-fn render_collapsible_left(node: &UiNode, open: bool, palette: NachoPalette) -> AnyElement {
+fn render_collapsible_left(
+    node: &UiNode,
+    open: bool,
+    palette: NachoPalette,
+    group_id: SharedString,
+) -> AnyElement {
     let UiNode::Collapsible {
         title,
         subtitle,
@@ -639,24 +824,31 @@ fn render_collapsible_left(node: &UiNode, open: bool, palette: NachoPalette) -> 
     } else {
         "chevron-right"
     };
-    let mut left = h_flex().items_center().gap_2().min_w_0().child(
-        Icon::empty()
-            .path(format!("icons/{chevron}.svg"))
-            .size(px(14.))
-            .text_color(palette.muted),
-    );
+    let mut left = h_flex().items_center().gap_2().min_w_0().child(hover_icon_path(
+        format!("icons/{chevron}.svg"),
+        14.,
+        palette.muted,
+        palette.text,
+        group_id.clone(),
+    ));
     if let Some(icon_name) = icon {
-        left = left.child(
-            Icon::empty()
-                .path(resolve_icon_path(icon_name))
-                .size(px(14.))
-                .text_color(if *tone == UiTone::Default {
-                    palette.muted
-                } else {
-                    tone_fg(*tone, palette)
-                })
-                .flex_shrink_0(),
-        );
+        let base_color = if *tone == UiTone::Default {
+            palette.muted
+        } else {
+            tone_fg(*tone, palette)
+        };
+        let hover_color = if *tone == UiTone::Default {
+            palette.text
+        } else {
+            base_color
+        };
+        left = left.child(hover_icon_path(
+            resolve_icon_path(icon_name),
+            14.,
+            base_color,
+            hover_color,
+            group_id,
+        ));
     }
     left = left.child(
         div()
@@ -787,23 +979,27 @@ fn render_dropdown_trigger(
     }
     let palette = rctx.palette;
     let is_secondary = matches!(variant, ButtonVariant::Secondary);
+    let group_id = SharedString::from(format!("dd-trig-grp-{id}-{path}"));
     let trigger = style_dropdown_trigger(
-        h_flex().id(SharedString::from(format!("dd-trigger-{id}-{path}"))),
+        h_flex()
+            .id(SharedString::from(format!("dd-trigger-{id}-{path}")))
+            .group(group_id.clone()),
         is_secondary,
         is_open,
         palette,
     );
-    let left = render_dropdown_trigger_left(label, icon.as_deref(), is_secondary, palette);
+    let left = render_dropdown_trigger_left(
+        label,
+        icon.as_deref(),
+        is_secondary,
+        palette,
+        group_id.clone(),
+    );
+    let chevron = hover_icon_path("icons/chevron-down.svg", 12., palette.muted, palette.text, group_id);
     let dropdown_id = id.clone();
     trigger
         .child(left)
-        .child(
-            Icon::empty()
-                .path("icons/chevron-down.svg")
-                .size(px(12.))
-                .text_color(palette.muted)
-                .flex_shrink_0(),
-        )
+        .child(chevron)
         .on_click(rctx.cx.listener(move |this, _, window, cx| {
             this.toggle_dropdown(dropdown_id.clone(), searchable, window, cx);
         }))
@@ -821,17 +1017,52 @@ struct ProfileTriggerData<'a> {
     searchable: bool,
 }
 
+fn profile_trigger_shell(
+    id: SharedString,
+    group_id: SharedString,
+    is_open: bool,
+    palette: NachoPalette,
+) -> gpui::Stateful<gpui::Div> {
+    let hover_border = if is_open {
+        palette.border_strong
+    } else {
+        palette.border
+    };
+    h_flex()
+        .id(id)
+        .group(group_id)
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_2p5()
+        .px_2()
+        .py_1p5()
+        .rounded(px(9.))
+        .border_1()
+        .border_color(if is_open {
+            palette.border_strong
+        } else {
+            gpui::transparent_black()
+        })
+        .cursor_pointer()
+        .bg(if is_open {
+            palette.hover
+        } else {
+            gpui::transparent_black()
+        })
+        .hover(move |s| s.bg(palette.hover).border_color(hover_border))
+        .active(move |s| s.bg(palette.pressed))
+}
+
 fn render_profile_trigger(rctx: &mut RenderCtx<'_, '_>, data: ProfileTriggerData<'_>) -> AnyElement {
     let palette = rctx.palette;
     let dropdown_id = data.id.to_owned();
     let searchable = data.searchable;
     let avatar = render_profile_avatar(rctx, data.avatar.is_some(), data.status_tone);
+    let elem_id = SharedString::from(format!("dd-profile-{}-{}", data.id, data.path));
     if data.label.trim().is_empty() {
         return h_flex()
-            .id(SharedString::from(format!(
-                "dd-profile-{}-{}",
-                data.id, data.path
-            )))
+            .id(elem_id)
             .size(px(34.))
             .rounded(px(9.))
             .items_center()
@@ -843,41 +1074,21 @@ fn render_profile_trigger(rctx: &mut RenderCtx<'_, '_>, data: ProfileTriggerData
                 gpui::transparent_black()
             })
             .hover(move |s| s.bg(palette.hover))
+            .active(move |s| s.bg(palette.pressed))
             .child(avatar)
             .on_click(rctx.cx.listener(move |this, _, window, cx| {
                 this.toggle_dropdown(dropdown_id.clone(), searchable, window, cx);
             }))
             .into_any_element();
     }
+    let group_id = SharedString::from(format!("dd-prof-grp-{}-{}", data.id, data.path));
     let text = render_profile_text(data.label, data.subtitle, data.status_tone, palette);
-    h_flex()
-        .id(SharedString::from(format!(
-            "dd-profile-{}-{}",
-            data.id, data.path
-        )))
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .gap_2p5()
-        .px_2()
-        .py_1p5()
-        .rounded(px(9.))
-        .cursor_pointer()
-        .bg(if data.is_open {
-            palette.hover
-        } else {
-            gpui::transparent_black()
-        })
-        .hover(move |s| s.bg(palette.hover))
+    let chevrons =
+        hover_icon_path("icons/chevrons-up-down.svg", 13., palette.muted, palette.text, group_id.clone());
+    profile_trigger_shell(elem_id, group_id, data.is_open, palette)
         .child(avatar)
         .child(text)
-        .child(
-            Icon::empty()
-                .path("icons/chevrons-up-down.svg")
-                .size(px(13.))
-                .text_color(palette.muted)
-                .flex_shrink_0(),
-        )
+        .child(chevrons)
         .on_click(rctx.cx.listener(move |this, _, window, cx| {
             this.toggle_dropdown(dropdown_id.clone(), searchable, window, cx);
         }))
@@ -887,7 +1098,7 @@ fn render_profile_trigger(rctx: &mut RenderCtx<'_, '_>, data: ProfileTriggerData
 fn render_profile_avatar(
     rctx: &RenderCtx<'_, '_>,
     has_avatar: bool,
-    status_tone: Option<UiTone>,
+    _status_tone: Option<UiTone>,
 ) -> AnyElement {
     let palette = rctx.palette;
     let inner = if has_avatar {
@@ -902,8 +1113,7 @@ fn render_profile_avatar(
             .text_color(palette.text)
             .into_any_element()
     };
-    let mut box_el = div()
-        .relative()
+    div()
         .size(px(28.))
         .rounded(px(7.))
         .bg(palette.card)
@@ -913,21 +1123,8 @@ fn render_profile_avatar(
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .child(inner);
-    if let Some(tone) = status_tone {
-        box_el = box_el.child(
-            div()
-                .absolute()
-                .right(px(-2.))
-                .bottom(px(-2.))
-                .size(px(8.))
-                .rounded(px(99.))
-                .bg(tone_dot_color(tone, palette))
-                .border_1()
-                .border_color(palette.panel),
-        );
-    }
-    box_el.into_any_element()
+        .child(inner)
+        .into_any_element()
 }
 
 fn render_profile_text(
@@ -984,7 +1181,7 @@ fn style_dropdown_trigger(
         .gap_2()
         .rounded(px(8.))
         .cursor_pointer()
-        .hover(move |s| s.bg(palette.hover));
+        .active(move |s| s.bg(palette.pressed));
     if is_secondary {
         trigger
             .w_full()
@@ -993,6 +1190,13 @@ fn style_dropdown_trigger(
             .bg(if is_open { palette.hover } else { palette.card })
             .border_1()
             .border_color(if is_open { palette.accent } else { palette.border })
+            .hover(move |s| {
+                s.bg(palette.hover).border_color(if is_open {
+                    palette.accent
+                } else {
+                    palette.border_strong
+                })
+            })
     } else {
         trigger
             .max_w(px(260.))
@@ -1003,6 +1207,7 @@ fn style_dropdown_trigger(
             } else {
                 gpui::transparent_black()
             })
+            .hover(move |s| s.bg(palette.hover))
     }
 }
 
@@ -1011,16 +1216,27 @@ fn render_dropdown_trigger_left(
     icon: Option<&str>,
     is_secondary: bool,
     palette: NachoPalette,
+    group_id: SharedString,
 ) -> AnyElement {
     let mut left = h_flex().items_center().gap_1p5().min_w_0();
     if let Some(icon_name) = icon {
-        left = left.child(
-            Icon::empty()
-                .path(resolve_icon_path(icon_name))
-                .size(px(13.))
-                .text_color(if is_secondary { palette.accent } else { palette.muted })
-                .flex_shrink_0(),
-        );
+        let base_color = if is_secondary {
+            palette.accent
+        } else {
+            palette.muted
+        };
+        let hover_color = if is_secondary {
+            palette.accent
+        } else {
+            palette.text
+        };
+        left = left.child(hover_icon_path(
+            resolve_icon_path(icon_name),
+            13.,
+            base_color,
+            hover_color,
+            group_id,
+        ));
     }
     left.child(
         div()
@@ -1233,6 +1449,8 @@ fn render_rail_tab(rctx: &mut RenderCtx<'_, '_>, data: RailTabData<'_>) -> AnyEl
     let palette = rctx.palette;
     let dd_id = data.dropdown_id.to_owned();
     let group_val = data.group.map(str::to_owned);
+    let tip_text = data.group.unwrap_or("All models").to_owned();
+    let group_id = SharedString::from(format!("rail-grp-{}", data.tab_key));
     let icon_color = if data.active {
         palette.text
     } else {
@@ -1240,6 +1458,7 @@ fn render_rail_tab(rctx: &mut RenderCtx<'_, '_>, data: RailTabData<'_>) -> AnyEl
     };
     let mut btn = h_flex()
         .id(SharedString::from(data.tab_key.to_owned()))
+        .group(group_id.clone())
         .relative()
         .size(px(32.))
         .rounded(px(7.))
@@ -1252,12 +1471,15 @@ fn render_rail_tab(rctx: &mut RenderCtx<'_, '_>, data: RailTabData<'_>) -> AnyEl
             gpui::transparent_black()
         })
         .hover(move |s| s.bg(palette.hover))
-        .child(
-            Icon::empty()
-                .path(resolve_icon_path(data.icon))
-                .size(px(15.))
-                .text_color(icon_color),
-        );
+        .active(move |s| s.bg(palette.pressed))
+        .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
+        .child(hover_icon_path(
+            resolve_icon_path(data.icon),
+            15.,
+            icon_color,
+            palette.text,
+            group_id,
+        ));
     if data.active {
         btn = btn.child(
             div()
@@ -1505,6 +1727,24 @@ fn filter_dropdown_items<'a>(
         .collect()
 }
 
+fn dropdown_item_colors(item: &DropdownItem, palette: NachoPalette) -> (Hsla, Hsla, Hsla, Hsla) {
+    if item.tone == UiTone::Danger {
+        return (
+            palette.failed_fg,
+            palette.failed_fg,
+            palette.failed_bg,
+            Hsla {
+                a: 0.28,
+                ..palette.failed_fg
+            },
+        );
+    }
+    if item.active || item.tone == UiTone::Accent {
+        return (palette.accent, palette.accent, palette.hover, palette.pressed);
+    }
+    (palette.muted, palette.text, palette.hover, palette.pressed)
+}
+
 fn render_dropdown_item(
     rctx: &mut RenderCtx<'_, '_>,
     item: &DropdownItem,
@@ -1512,8 +1752,11 @@ fn render_dropdown_item(
     idx: usize,
 ) -> AnyElement {
     let palette = rctx.palette;
+    let group_id = SharedString::from(format!("dd-it-grp-{}-{path}-{idx}", item.id));
+    let (icon_fg, icon_hover, hover_bg, pressed_bg) = dropdown_item_colors(item, palette);
     let mut row = h_flex()
         .id(SharedString::from(format!("dd-item-{}-{path}-{idx}", item.id)))
+        .group(group_id.clone())
         .w_full()
         .min_w_0()
         .items_center()
@@ -1527,14 +1770,13 @@ fn render_dropdown_item(
             gpui::transparent_black()
         });
     if let Some(icon_name) = item.icon.as_deref() {
-        let color = if item.active { palette.accent } else { palette.muted };
-        row = row.child(
-            Icon::empty()
-                .path(resolve_icon_path(icon_name))
-                .size(px(13.))
-                .text_color(color)
-                .flex_shrink_0(),
-        );
+        row = row.child(hover_icon_path(
+            resolve_icon_path(icon_name),
+            13.,
+            icon_fg,
+            icon_hover,
+            group_id,
+        ));
     }
     row = append_dropdown_item_meta(row.child(render_dropdown_item_text(item, palette)), item, palette);
     if item.disabled {
@@ -1542,7 +1784,8 @@ fn render_dropdown_item(
     }
     let req = dropdown_item_req(item);
     row.cursor_pointer()
-        .hover(move |s| s.bg(palette.hover))
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(pressed_bg))
         .on_click(rctx.cx.listener(move |this, _, _, cx| {
             this.close_dropdown(cx);
             this.dispatch_ui_action(req.clone(), cx);
@@ -1588,11 +1831,16 @@ fn dropdown_item_req(item: &DropdownItem) -> UiActionReq {
 }
 
 fn render_dropdown_item_text(item: &DropdownItem, palette: NachoPalette) -> AnyElement {
+    let label_color = if item.tone == UiTone::Danger {
+        palette.failed_fg
+    } else {
+        palette.text
+    };
     let mut col = v_flex().flex_1().min_w_0().gap_0p5().child(
         div()
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
-            .text_color(palette.text)
+            .text_color(label_color)
             .truncate()
             .child(item.label.clone()),
     );
@@ -1606,6 +1854,27 @@ fn render_dropdown_item_text(item: &DropdownItem, palette: NachoPalette) -> AnyE
         );
     }
     col.into_any_element()
+}
+
+fn text_input_shell(focused: bool, palette: NachoPalette) -> gpui::Div {
+    let hover_border = if focused {
+        palette.accent
+    } else {
+        palette.border_strong
+    };
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .items_center()
+        .gap_2()
+        .px_2p5()
+        .py_1p5()
+        .rounded(px(8.))
+        .bg(palette.code_bg)
+        .border_1()
+        .border_color(if focused { palette.accent } else { palette.border })
+        .hover(move |s| s.border_color(hover_border))
 }
 
 fn render_text_input(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElement {
@@ -1633,26 +1902,15 @@ fn render_text_input(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElement 
         submit_action: submit_action.as_deref(),
     };
     let state = rctx.app.ensure_text_input(&spec, rctx.window, rctx.cx);
+    let focused = state.focus_handle(rctx.cx).is_focused(rctx.window);
     let palette = rctx.palette;
-
-    let mut row = h_flex()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .items_center()
-        .gap_2()
-        .px_2p5()
-        .py_1p5()
-        .rounded(px(8.))
-        .bg(palette.code_bg)
-        .border_1()
-        .border_color(palette.border);
+    let mut row = text_input_shell(focused, palette);
     if let Some(icon_name) = icon {
         row = row.child(
             Icon::empty()
                 .path(format!("icons/{icon_name}.svg"))
                 .size(px(14.))
-                .text_color(palette.muted),
+                .text_color(if focused { palette.text } else { palette.muted }),
         );
     }
     let mut input = Input::new(&state)
@@ -1707,6 +1965,7 @@ fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         action_id,
     };
     let state = rctx.app.ensure_composer(&spec, rctx.window, rctx.cx);
+    let focused = state.focus_handle(rctx.cx).is_focused(rctx.window);
     let palette = rctx.palette;
     let left_nodes = render_children(rctx, bottom_left, path, "cl");
     let right_nodes = render_children(rctx, bottom_right, path, "cr");
@@ -1716,7 +1975,19 @@ fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         .rounded(px(16.))
         .bg(palette.card)
         .border_1()
-        .border_color(palette.border)
+        .border_color(if focused {
+            palette.accent
+        } else {
+            palette.border
+        })
+        .hover(move |s| {
+            if focused {
+                s.border_color(palette.accent)
+            } else {
+                s.border_color(palette.border_strong)
+            }
+        })
+        .shadow_sm()
         .px_4()
         .pt_3p5()
         .pb_2p5()

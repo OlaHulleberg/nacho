@@ -92,10 +92,13 @@ fn flush_tool_run(
             idx += 1;
         }
     }
+    let first_seq = batch.first().map_or(0, |event| event.seq);
     out.push(nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
             gap: Some(2),
+            hover_group: Some(format!("tool-run-{first_seq}")),
+            animation: Some(nodes::slide_up()),
             ..NodeStyle::default()
         },
         rows,
@@ -272,8 +275,9 @@ fn user_message(event: &SessionEvent) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(4),
+            gap: Some(2),
             hover_group: Some(group_id),
+            animation: Some(nodes::slide_up()),
             ..NodeStyle::default()
         },
         vec![row, actions],
@@ -300,8 +304,9 @@ fn assistant_message(event: &SessionEvent) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(4),
+            gap: Some(2),
             hover_group: Some(group_id),
+            animation: Some(nodes::slide_up()),
             ..NodeStyle::default()
         },
         vec![body, actions],
@@ -605,7 +610,7 @@ fn error_note(event: &SessionEvent) -> UiNode {
         .payload(json!({ "view": "settings" }))
         .build();
     UiNode::Card {
-        title: Some("error".to_owned()),
+        title: Some("Request failed".to_owned()),
         tone: UiTone::Danger,
         children: vec![
             nodes::text(content(&event.payload), TextSize::Sm, UiTone::Danger),
@@ -619,9 +624,14 @@ fn changed_files(files: &BTreeMap<String, String>) -> UiNode {
         .iter()
         .map(|(path, body)| file_row(path, body.len()))
         .collect();
-    UiNode::Card {
-        title: Some("CHANGED FILES".to_owned()),
-        tone: UiTone::Default,
+    UiNode::Collapsible {
+        id: "chat-changed-files".to_owned(),
+        title: "Workspace files".to_owned(),
+        subtitle: None,
+        trailing: Some(files.len().to_string()),
+        icon: Some("file-diff".to_owned()),
+        tone: UiTone::Muted,
+        default_open: false,
         children: rows,
     }
 }

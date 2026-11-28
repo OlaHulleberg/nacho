@@ -149,10 +149,22 @@ async fn persist_model<H: Host>(
 ) -> Result<(), HostError> {
     store::save(host, checkpoint).await?;
     match advance {
-        Advance::Exec => Ok(()),
+        Advance::Exec(Some(text)) => on_assistant_prelude(host, checkpoint, text).await,
+        Advance::Exec(None) => Ok(()),
         Advance::Done(answer) => on_done(host, checkpoint, answer).await,
         Advance::Failed(error) => on_failure(host, checkpoint, error).await,
     }
+}
+
+async fn on_assistant_prelude<H: Host>(
+    host: &H,
+    checkpoint: &LoopCheckpoint,
+    content: String,
+) -> Result<(), HostError> {
+    let event = json!({"role": "assistant", "content": &content});
+    store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
+    emit_ui(host, checkpoint).await;
+    Ok(())
 }
 
 async fn emit_tool_call<H: Host>(

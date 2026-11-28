@@ -316,6 +316,10 @@ fn overlay_layout(target: &mut LayoutPatch, patch: &LayoutPatch) {
         &mut target.replace_main_surface,
         &patch.replace_main_surface,
     );
+    overlay(
+        &mut target.use_system_titlebar,
+        &patch.use_system_titlebar,
+    );
 }
 
 fn overlay<T: Clone>(target: &mut Option<T>, incoming: &Option<T>) {

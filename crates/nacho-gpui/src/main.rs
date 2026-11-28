@@ -12,7 +12,8 @@ mod ui_renderer;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
+    point, px, size,
 };
 use gpui_component::Root;
 
@@ -40,9 +41,11 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_decorations: Some(WindowDecorations::Client),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Nacho".into()),
-                    ..Default::default()
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(12.), px(17.))),
                 }),
                 app_id: Some("nacho".to_owned()),
                 ..Default::default()

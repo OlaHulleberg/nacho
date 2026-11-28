@@ -13,6 +13,7 @@ nacho-kernel = { path = "../nacho-kernel" }
 nacho-contracts = { path = "../nacho-contracts" }
 session-log = { path = "../../plugins/session-log", features = ["native"] }
 llm = { path = "../../plugins/llm", features = ["native"] }
+nacho-accounts = { path = "../../plugins/accounts", features = ["native"] }
 nacho-codemode = { path = "../../plugins/codemode", features = ["native"] }
 nacho-projects = { path = "../../plugins/projects", features = ["native"] }
 nacho-tools-core = { path = "../../plugins/tools-core", features = ["native"] }

@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use llm::LlmNativePlugin;
+use nacho_accounts::AccountsNativePlugin;
 use nacho_codemode::CodeModeNativePlugin;
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
 use nacho_contracts::services;
@@ -217,6 +218,7 @@ impl NachoSessionDo {
             Arc::new(ToolsCoreNativePlugin::new()),
             Arc::new(DurableLoopNativePlugin::new()),
             Arc::new(UiRegistryNativePlugin::new()),
+            Arc::new(AccountsNativePlugin::new()),
             Arc::new(ProvidersNativePlugin::new()),
             Arc::new(ProviderAnthropicNativePlugin::new()),
             Arc::new(ProviderDeepseekNativePlugin::new()),

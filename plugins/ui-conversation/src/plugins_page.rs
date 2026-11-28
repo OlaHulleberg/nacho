@@ -1,6 +1,7 @@
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode,
+    UiTone, WindowRegion,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -8,6 +9,7 @@ use serde_json::json;
 use crate::host::Host;
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
+use crate::state::StudioState;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct KernelStatus {
@@ -52,7 +54,7 @@ struct CapabilityMeta {
     settings_tab: &'static str,
 }
 
-pub(crate) async fn page<H: Host>(host: &H) -> UiNode {
+pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let status = status(host).await;
     let catalog = catalog(host).await;
     let user_wasm: Vec<&PluginRow> = status
@@ -93,7 +95,10 @@ pub(crate) async fn page<H: Host>(host: &H) -> UiNode {
         },
         children: vec![nodes::centered(820, 22, children)],
     };
-    nodes::stage(vec![top_bar(ext_count, status.plugins.len()), scroll])
+    nodes::stage(vec![
+        top_bar(ext_count, status.plugins.len(), studio.sidebar_open),
+        scroll,
+    ])
 }
 
 async fn status<H: Host>(host: &H) -> KernelStatus {
@@ -138,32 +143,42 @@ fn is_failed(row: &PluginRow) -> bool {
     row.state.get("Failed").is_some()
 }
 
-fn top_bar(extensions: usize, total: usize) -> UiNode {
+fn top_bar(extensions: usize, total: usize, sidebar_open: bool) -> UiNode {
     let count = if extensions == 1 {
         "1 installed".to_owned()
     } else {
         format!("{extensions} installed")
     };
-    let left = nodes::row(
-        8,
-        vec![
-            nodes::bold("Plugins", TextSize::Sm, UiTone::Default),
-            nodes::badge(
-                count,
-                if extensions > 0 {
-                    UiTone::Success
-                } else {
-                    UiTone::Muted
-                },
-            ),
-            nodes::text(format!("{total} modules"), TextSize::Xs, UiTone::Muted),
-        ],
-    );
+    let mut left_items = Vec::new();
+    if !sidebar_open {
+        left_items.push(UiNode::WindowControls);
+    }
+    left_items.push(nodes::bold("Plugins", TextSize::Sm, UiTone::Default));
+    left_items.push(nodes::badge(
+        count,
+        if extensions > 0 {
+            UiTone::Success
+        } else {
+            UiTone::Muted
+        },
+    ));
+    left_items.push(nodes::text(
+        format!("{total} modules"),
+        TextSize::Xs,
+        UiTone::Muted,
+    ));
+    let left = nodes::row(8, left_items);
     let browse = Action::new("plugins-browse", "service.ui.shell", "set_view")
         .icon("store")
         .label("Browse Marketplace")
         .variant(ButtonVariant::Secondary)
         .payload(json!({ "view": "marketplace" }))
+        .build();
+    let back = Action::new("plugins-back", "service.ui.shell", "set_view")
+        .icon("x")
+        .tooltip("Back to conversation")
+        .variant(ButtonVariant::Icon)
+        .payload(json!({ "view": "chat" }))
         .build();
     nodes::boxed(
         NodeStyle {
@@ -173,9 +188,10 @@ fn top_bar(extensions: usize, total: usize) -> UiNode {
             border: Some(BorderSide::Bottom),
             align: Some(Align::Center),
             justify: Some(Justify::Between),
+            window_region: WindowRegion::Drag,
             ..NodeStyle::default()
         },
-        vec![left, browse],
+        vec![left, nodes::row(6, vec![browse, back])],
     )
 }
 
@@ -376,37 +392,37 @@ fn capability_meta(id: &str) -> CapabilityMeta {
         "nacho.provider.anthropic" => CapabilityMeta {
             title: "Anthropic",
             summary: "Claude models via Anthropic API",
-            icon: "sparkles",
+            icon: "provider-anthropic",
             settings_tab: "models",
         },
         "nacho.provider.deepseek" => CapabilityMeta {
             title: "DeepSeek",
             summary: "DeepSeek V3 & reasoning models",
-            icon: "sparkles",
+            icon: "provider-deepseek",
             settings_tab: "models",
         },
         "nacho.provider.gemini" => CapabilityMeta {
             title: "Google Gemini",
             summary: "Gemini models via Google AI",
-            icon: "sparkles",
+            icon: "provider-gemini",
             settings_tab: "models",
         },
         "nacho.provider.ollama" => CapabilityMeta {
             title: "Ollama",
             summary: "Local open-weight models",
-            icon: "laptop",
+            icon: "provider-ollama",
             settings_tab: "models",
         },
         "nacho.provider.openai" => CapabilityMeta {
             title: "OpenAI",
             summary: "GPT & reasoning models",
-            icon: "sparkles",
+            icon: "provider-openai",
             settings_tab: "models",
         },
         "nacho.provider.openrouter" => CapabilityMeta {
             title: "OpenRouter",
             summary: "350+ models with one API key",
-            icon: "sparkles",
+            icon: "provider-openrouter",
             settings_tab: "models",
         },
         "nacho.runtime.local" => CapabilityMeta {

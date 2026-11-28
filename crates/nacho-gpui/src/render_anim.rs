@@ -23,6 +23,19 @@ where
         .into_any_element()
 }
 
+pub fn apply_collapse_animation<E>(el: E, id: SharedString, duration_ms: u32) -> AnyElement
+where
+    E: Styled + IntoElement + 'static,
+{
+    let anim = Animation::new(Duration::from_millis(u64::from(duration_ms.max(16))))
+        .with_easing(ease_out_quint());
+    el.with_animation(id, anim, |el, delta| {
+        let inv = 1.0 - delta;
+        el.opacity(inv).mt(px(-5.0 * delta))
+    })
+    .into_any_element()
+}
+
 fn build_gpui_animation(spec: &AnimationSpec) -> Animation {
     let duration = Duration::from_millis(u64::from(spec.duration_ms.max(16)));
     let mut anim = Animation::new(duration);
@@ -39,13 +52,13 @@ fn build_gpui_animation(spec: &AnimationSpec) -> Animation {
 fn apply_anim_frame<E: Styled>(el: E, kind: AnimationKind, delta: f32) -> E {
     match kind {
         AnimationKind::FadeIn => el.opacity(delta),
-        AnimationKind::SlideUp => el.opacity(delta).mt(px((1.0 - delta) * 8.0)),
-        AnimationKind::SlideDown => el.opacity(delta).mt(px((delta - 1.0) * 6.0)),
-        AnimationKind::SlideLeft => el.opacity(delta).ml(px((1.0 - delta) * 14.0)),
-        AnimationKind::SlideRight => el.opacity(delta).mr(px((1.0 - delta) * 14.0)),
-        AnimationKind::ScaleIn => el.opacity(0.35 + 0.65 * delta),
-        AnimationKind::Spin => el.opacity(0.55 + 0.45 * ping_pong(delta)),
-        AnimationKind::Pulse => el.opacity(0.45 + 0.55 * ping_pong(delta)),
+        AnimationKind::SlideUp => el.opacity(delta).mt(px((1.0 - delta) * 6.0)),
+        AnimationKind::SlideDown => el.opacity(delta).mt(px((delta - 1.0) * 5.0)),
+        AnimationKind::SlideLeft => el.opacity(delta).ml(px((1.0 - delta) * 10.0)),
+        AnimationKind::SlideRight => el.opacity(delta).mr(px((1.0 - delta) * 10.0)),
+        AnimationKind::ScaleIn => el.opacity(delta).mt(px((1.0 - delta) * 3.0)),
+        AnimationKind::Spin => el.opacity(0.60 + 0.40 * ping_pong(delta)),
+        AnimationKind::Pulse => el.opacity(0.50 + 0.50 * ping_pong(delta)),
     }
 }
 

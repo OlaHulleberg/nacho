@@ -1,6 +1,6 @@
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant, Justify,
-    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone, WindowRegion,
 };
 
 use crate::manifest::ID;
@@ -97,6 +97,7 @@ pub(crate) fn header_style() -> NodeStyle {
         border: Some(BorderSide::Bottom),
         align: Some(Align::Center),
         justify: Some(Justify::Between),
+        window_region: WindowRegion::Drag,
         ..NodeStyle::default()
     }
 }
@@ -108,6 +109,7 @@ pub(crate) struct Action {
     variant: ButtonVariant,
     icon: Option<String>,
     label: Option<String>,
+    tooltip: Option<String>,
     payload: serde_json::Value,
 }
 
@@ -120,6 +122,7 @@ impl Action {
             variant: ButtonVariant::Secondary,
             icon: None,
             label: None,
+            tooltip: None,
             payload: serde_json::Value::Null,
         }
     }
@@ -131,6 +134,11 @@ impl Action {
 
     pub(crate) fn label(mut self, text: &str) -> Self {
         self.label = Some(text.to_owned());
+        self
+    }
+
+    pub(crate) fn tooltip(mut self, text: &str) -> Self {
+        self.tooltip = Some(text.to_owned());
         self
     }
 
@@ -149,7 +157,7 @@ impl Action {
             id: self.id,
             label: self.label,
             icon: self.icon,
-            tooltip: None,
+            tooltip: self.tooltip,
             variant: self.variant,
             service: self.service,
             plugin_id: ID.to_owned(),
@@ -166,6 +174,7 @@ pub(crate) struct ListEntry {
     title: String,
     icon: Option<String>,
     subtitle: Option<String>,
+    badge: Option<String>,
     trailing: Option<String>,
     active: bool,
     service: String,
@@ -180,6 +189,7 @@ impl ListEntry {
             title: title.to_owned(),
             icon: None,
             subtitle: None,
+            badge: None,
             trailing: None,
             active: false,
             service: String::new(),
@@ -193,8 +203,8 @@ impl ListEntry {
         self
     }
 
-    pub(crate) fn subtitle(mut self, text: Option<&str>) -> Self {
-        self.subtitle = text.map(str::to_owned);
+    pub(crate) fn badge(mut self, text: Option<&str>) -> Self {
+        self.badge = text.map(str::to_owned);
         self
     }
 
@@ -226,7 +236,7 @@ impl ListEntry {
             title: self.title,
             subtitle: self.subtitle,
             trailing: self.trailing,
-            badge: None,
+            badge: self.badge,
             active: self.active,
             service: self.service,
             plugin_id: ID.to_owned(),

@@ -8,7 +8,7 @@ use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, DropdownItem, Justify, MenuDivider, MenuPlacement,
-    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone, WindowRegion,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde_json::{Value, json};
@@ -47,6 +47,8 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
         project: projects.active.as_ref(),
         git: &git,
         has_messages: !events.is_empty(),
+        sidebar_open: studio.sidebar_open,
+        drawer_open: matches!(studio.drawer.as_str(), "changes" | "files"),
     })];
     if let Some(message) = &studio.status_banner {
         children.push(nodes::boxed(
@@ -150,6 +152,7 @@ fn thread_title(studio: &StudioState, sessions: &[SessionMeta]) -> String {
 pub(crate) fn banner(message: &str) -> UiNode {
     let dismiss = Action::new("conv-banner-dismiss", "service.ui.shell", "dismiss_banner")
         .icon("x")
+        .tooltip("Dismiss")
         .variant(ButtonVariant::Icon)
         .build();
     let left = nodes::row(
@@ -169,6 +172,7 @@ pub(crate) fn banner(message: &str) -> UiNode {
         radius: Some(10),
         bg: Some(SurfaceBg::WarningSoft),
         border: Some(BorderSide::All),
+        animation: Some(nodes::menu_slide_down()),
         ..NodeStyle::default()
     };
     nodes::boxed(style, vec![left, dismiss])
@@ -180,13 +184,19 @@ struct HeaderData<'a> {
     project: Option<&'a ProjectInfo>,
     git: &'a GitStatusRes,
     has_messages: bool,
+    sidebar_open: bool,
+    drawer_open: bool,
 }
 
 fn header(data: HeaderData<'_>) -> UiNode {
     let project_name = data
         .project
         .map_or("Workspace", |project| project.name.as_str());
-    let mut left = vec![nodes::row(
+    let mut left = Vec::new();
+    if !data.sidebar_open {
+        left.push(UiNode::WindowControls);
+    }
+    left.push(nodes::row(
         6,
         vec![
             nodes::icon("folder", 13, UiTone::Muted),
@@ -194,13 +204,16 @@ fn header(data: HeaderData<'_>) -> UiNode {
             nodes::text("/", TextSize::Sm, UiTone::Muted),
             nodes::bold(data.title, TextSize::Sm, UiTone::Default),
         ],
-    )];
+    ));
     if data.has_messages {
         left.push(nodes::badge(data.active.label.as_str(), UiTone::Muted));
     }
     nodes::boxed(
         header_style(),
-        vec![nodes::row(10, left), right_actions(data.git)],
+        vec![
+            nodes::row(10, left),
+            right_actions(data.git, data.drawer_open),
+        ],
     )
 }
 
@@ -212,15 +225,21 @@ fn header_style() -> NodeStyle {
         border: Some(BorderSide::Bottom),
         align: Some(Align::Center),
         justify: Some(Justify::Between),
+        window_region: WindowRegion::Drag,
         ..NodeStyle::default()
     }
 }
 
-fn right_actions(git: &GitStatusRes) -> UiNode {
+fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {
     let dirty = git.total_additions + git.total_deletions > 0;
     let mut changes = Action::new("conv-drawer-changes", "service.ui.shell", "toggle_drawer")
         .icon(if dirty { "file-diff" } else { "file-code" })
-        .variant(if dirty {
+        .tooltip(if drawer_open {
+            "Hide workspace drawer"
+        } else {
+            "Show workspace drawer"
+        })
+        .variant(if dirty || drawer_open {
             ButtonVariant::Secondary
         } else {
             ButtonVariant::Icon
@@ -231,6 +250,7 @@ fn right_actions(git: &GitStatusRes) -> UiNode {
     }
     let models = Action::new("conv-jump-settings", "service.ui.shell", "set_view")
         .icon("sliders-horizontal")
+        .tooltip("Settings")
         .variant(ButtonVariant::Icon)
         .payload(json!({ "view": "settings" }))
         .build();
@@ -242,14 +262,20 @@ fn hero(runtimes: &RuntimeView, providers: &ProvidersView, projects: &ProjectsVi
         Some(project) => format!("What should we build in {}?", project.name),
         None => "What should we build?".to_owned(),
     };
+    let subtitle = hero_subtitle(runtimes, providers, projects);
     let heading = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
             align: Some(Align::Center),
+            gap: Some(8),
             padding_y: Some(6),
             ..NodeStyle::default()
         },
-        vec![nodes::bold(headline, TextSize::Xl, UiTone::Default)],
+        vec![
+            nodes::avatar(34),
+            nodes::bold(headline, TextSize::Xl, UiTone::Default),
+            nodes::text(subtitle, TextSize::Sm, UiTone::Muted),
+        ],
     );
     let surface = composer_surface(ComposerData {
         runtimes,
@@ -268,6 +294,24 @@ fn hero(runtimes: &RuntimeView, providers: &ProvidersView, projects: &ProjectsVi
     };
     style.animation = Some(nodes::fade_in());
     nodes::boxed(style, vec![inner])
+}
+
+fn hero_subtitle(
+    runtimes: &RuntimeView,
+    providers: &ProvidersView,
+    projects: &ProjectsView,
+) -> String {
+    if !providers.state.ready {
+        return "Connect a model provider in Settings to start coding.".to_owned();
+    }
+    match projects
+        .active
+        .as_ref()
+        .and_then(|p| p.git_branch.as_deref())
+    {
+        Some(branch) => format!("Running on {} · branch {branch}", runtimes.active.label),
+        None => format!("Running on {}", runtimes.active.label),
+    }
 }
 
 struct ComposerData<'a> {
@@ -313,11 +357,13 @@ fn composer_right(running: bool) -> Vec<UiNode> {
     let send = if running {
         Action::new("conv-stop", SERVICE, "stop_turn")
             .icon("square")
+            .tooltip("Stop generating")
             .variant(ButtonVariant::CircleStop)
             .build()
     } else {
         Action::new("conv-send", SERVICE, "send_prompt")
             .icon("arrow-up")
+            .tooltip("Send message (Enter)")
             .variant(ButtonVariant::CircleSend)
             .fields(&["prompt"])
             .build()
@@ -414,6 +460,7 @@ fn runtime_items(runtimes: &RuntimeView) -> Vec<DropdownItem> {
             divider: MenuDivider::None,
             active: target.id == runtimes.active.id,
             disabled: false,
+            tone: UiTone::Default,
             service: SERVICE.to_owned(),
             plugin_id: ID.to_owned(),
             action_id: "set_runtime".to_owned(),
@@ -437,6 +484,7 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
             divider: MenuDivider::None,
             active: Some(&project.id) == projects.active.as_ref().map(|item| &item.id),
             disabled: false,
+            tone: UiTone::Default,
             service: SERVICE.to_owned(),
             plugin_id: ID.to_owned(),
             action_id: "set_project".to_owned(),
@@ -454,6 +502,7 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
         divider: MenuDivider::Before,
         active: false,
         disabled: false,
+        tone: UiTone::Default,
         service: "service.ui.shell".to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "set_view".to_owned(),
@@ -483,6 +532,7 @@ fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
                 active: choice.provider_id == providers.state.active_provider_id
                     && choice.model == providers.state.active_model,
                 disabled: false,
+                tone: UiTone::Default,
                 service: SERVICE.to_owned(),
                 plugin_id: ID.to_owned(),
                 action_id: "set_model".to_owned(),
@@ -501,6 +551,7 @@ fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
         divider: MenuDivider::Before,
         active: false,
         disabled: false,
+        tone: UiTone::Default,
         service: "service.ui.shell".to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "set_view".to_owned(),
@@ -599,6 +650,8 @@ fn live_draft(text: &str) -> UiNode {
             axis: Axis::Horizontal,
             gap: Some(10),
             align: Some(Align::Start),
+            hover_group: Some("assistant-live-stream".to_owned()),
+            animation: Some(nodes::fade_in()),
             ..NodeStyle::default()
         },
         vec![nodes::avatar(18), markdown],

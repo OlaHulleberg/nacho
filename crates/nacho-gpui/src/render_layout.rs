@@ -1,11 +1,13 @@
 use gpui::{
     AnyElement, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, div, px,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, WindowControlArea, div,
+    px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, Justify, NodeStyle, SurfaceBg, UiActionReq, UiNode, UiTone,
+    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, Justify, NodeStyle,
+    SurfaceBg, UiActionReq, UiNode, UiTone, WindowRegion,
 };
 
 use crate::render_anim::apply_animation;
@@ -72,12 +74,40 @@ fn render_box(
         let group_name = SharedString::from(group.to_owned());
         el = el.opacity(0.0).group_hover(group_name, |s| s.opacity(1.0));
     }
+    if style.window_region == WindowRegion::Drag {
+        el = el.window_control_area(WindowControlArea::Drag);
+    }
     let el = el.children(rendered);
+    let anim_key = style.hover_group.as_deref().unwrap_or(path);
     apply_animation(
         el,
-        SharedString::from(format!("anim-box-{path}")),
+        SharedString::from(format!("anim-box-{anim_key}")),
         style.animation.as_ref(),
     )
+}
+
+fn apply_clickable_states(
+    el: Stateful<Div>,
+    active: bool,
+    has_bg: bool,
+    has_border: bool,
+    palette: NachoPalette,
+) -> Stateful<Div> {
+    let base = if active && !has_bg {
+        el.bg(palette.hover).border_1().border_color(palette.border_strong)
+    } else if !has_border {
+        el.border_1().border_color(gpui::transparent_black())
+    } else {
+        el
+    };
+    let hover_border = if active {
+        palette.border_strong
+    } else {
+        palette.border
+    };
+    base.cursor_pointer()
+        .hover(move |s| s.bg(palette.hover).border_color(hover_border))
+        .active(move |s| s.bg(palette.pressed).border_color(palette.border_strong))
 }
 
 fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
@@ -108,9 +138,6 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
     if style.border.is_some() || style.radius.is_some() || style.width.is_some() {
         el = el.overflow_hidden();
     }
-    if *active && style.bg.is_none() {
-        el = el.bg(palette.hover).border_1().border_color(palette.border);
-    }
     if let Some(group) = style.hover_group.as_deref() {
         el = el.group(SharedString::from(group.to_owned()));
     }
@@ -125,9 +152,7 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
         action_id: action_id.clone(),
         payload: payload.clone(),
     };
-    let el = el
-        .cursor_pointer()
-        .hover(move |s| s.bg(palette.hover))
+    let el = apply_clickable_states(el, *active, style.bg.is_some(), style.border.is_some(), palette)
         .on_click(rctx.cx.listener(move |this, _, _, cx| {
             this.dispatch_ui_action(req.clone(), cx);
         }))
@@ -245,7 +270,18 @@ fn render_card(
                 .child(text.to_owned()),
         );
     }
-    card.children(rendered).into_any_element()
+    let card = card.children(rendered);
+    let fade = AnimationSpec {
+        kind: AnimationKind::FadeIn,
+        duration_ms: 150,
+        easing: AnimationEasing::EaseOut,
+        repeat: false,
+    };
+    apply_animation(
+        card,
+        SharedString::from(format!("anim-card-{path}")),
+        Some(&fade),
+    )
 }
 
 fn apply_node_style<E: gpui::Styled>(mut el: E, style: &NodeStyle, palette: NachoPalette) -> E {
