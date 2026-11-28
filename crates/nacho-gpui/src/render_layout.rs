@@ -492,11 +492,21 @@ fn render_grid(
 ) -> AnyElement {
     let rendered: Vec<AnyElement> = render_children(rctx, children, path, "g")
         .into_iter()
-        .map(|child| div().min_w_0().overflow_hidden().child(child).into_any_element())
+        .map(|child| {
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .child(child)
+                .into_any_element()
+        })
         .collect();
     div()
         .grid()
         .grid_cols(u16::from(columns.max(1)))
+        .items_stretch()
         .gap(px(f32::from(gap)))
         .w_full()
         .min_w_0()

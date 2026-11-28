@@ -271,7 +271,7 @@ fn providers_grid(view: &ProvidersView) -> UiNode {
     }
     let grid = UiNode::Grid {
         columns: 3,
-        gap: 4,
+        gap: 6,
         children: view
             .state
             .providers
@@ -282,8 +282,8 @@ fn providers_grid(view: &ProvidersView) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            padding_x: Some(6),
-            padding_y: Some(6),
+            padding_x: Some(8),
+            padding_y: Some(8),
             radius: Some(12),
             bg: Some(SurfaceBg::Panel),
             border: Some(BorderSide::All),

@@ -492,20 +492,22 @@ fn list_item_shell(
     active: bool,
     palette: NachoPalette,
 ) -> gpui::Stateful<gpui::Div> {
+    let hover_bg = if active { palette.hover } else { palette.card };
     let hover_border = if active {
         palette.border_strong
     } else {
-        palette.border
+        gpui::transparent_black()
     };
     h_flex()
         .id(id)
         .group(group_id)
         .w_full()
         .min_w_0()
+        .min_h(px(36.))
         .overflow_hidden()
         .items_center()
         .gap_2()
-        .px_2()
+        .px_2p5()
         .py_1p5()
         .rounded(px(7.))
         .border_1()
@@ -520,7 +522,7 @@ fn list_item_shell(
         } else {
             gpui::transparent_black()
         })
-        .hover(move |s| s.bg(palette.hover).border_color(hover_border))
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
         .active(move |s| s.bg(palette.pressed))
 }
 
@@ -622,13 +624,15 @@ fn render_list_item_text(
 fn render_list_item_badge(label: &str, palette: NachoPalette) -> AnyElement {
     let (fg, bg) = tone_badge_colors(UiTone::Muted, palette);
     div()
-        .px_1p5()
-        .py_0p5()
+        .flex_shrink_0()
+        .px(px(6.))
+        .py(px(1.))
         .rounded(px(5.))
         .bg(bg)
         .border_1()
         .border_color(palette.border)
-        .text_xs()
+        .text_size(px(11.))
+        .line_height(px(14.))
         .text_color(fg)
         .child(label.to_owned())
         .into_any_element()
