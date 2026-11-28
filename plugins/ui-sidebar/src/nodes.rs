@@ -24,6 +24,22 @@ pub(crate) fn panel(children: Vec<UiNode>) -> UiNode {
     }
 }
 
+pub(crate) fn compact_panel(children: Vec<UiNode>) -> UiNode {
+    UiNode::Box {
+        style: NodeStyle {
+            axis: Axis::Vertical,
+            width: Some(44),
+            full_height: true,
+            padding_y: Some(8),
+            gap: Some(6),
+            align: Some(Align::Center),
+            bg: Some(SurfaceBg::Panel),
+            ..NodeStyle::default()
+        },
+        children,
+    }
+}
+
 pub(crate) fn boxed(style: NodeStyle, children: Vec<UiNode>) -> UiNode {
     UiNode::Box { style, children }
 }
@@ -90,6 +106,11 @@ impl Action {
 
     pub(crate) fn variant(mut self, variant: ButtonVariant) -> Self {
         self.variant = variant;
+        self
+    }
+
+    pub(crate) fn payload(mut self, payload: serde_json::Value) -> Self {
+        self.payload = payload;
         self
     }
 

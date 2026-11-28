@@ -175,6 +175,11 @@ pub mod session {
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct DeleteSessionReq {
+        pub id: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct AppendEventReq {
         pub session_id: String,
         pub kind: String,
@@ -1336,6 +1341,8 @@ pub mod runtime {
         pub account: Option<String>,
         #[serde(default)]
         pub worker_url: Option<String>,
+        #[serde(default)]
+        pub api_token: Option<String>,
         #[serde(default)]
         pub message: Option<String>,
     }

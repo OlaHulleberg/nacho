@@ -15,6 +15,17 @@ const VERSION: &str = "0.1.0";
 const WASM_TYPE: &str = "application/wasm";
 const WASM_CACHE: &str = "public, max-age=31536000, immutable";
 
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 #[derive(Debug)]
 pub struct Failure {
     status: u16,
@@ -85,12 +96,15 @@ impl MarketplaceDo {
 
     fn authorize(&self, req: &Request) -> Result<(), Failure> {
         let Some(expected) = codec::publish_token(&self.env) else {
-            return Ok(());
+            return Err(Failure::unauthorized());
         };
         let Some(value) = req.headers().get("authorization")? else {
             return Err(Failure::unauthorized());
         };
-        if codec::bearer_token(&value) == Some(expected.as_str()) {
+        let Some(actual) = codec::bearer_token(&value) else {
+            return Err(Failure::unauthorized());
+        };
+        if constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
             Ok(())
         } else {
             Err(Failure::unauthorized())

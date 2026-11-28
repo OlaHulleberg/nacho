@@ -225,6 +225,7 @@ fn config() -> CloudflareConfig {
     CloudflareConfig {
         account: "acct".to_owned(),
         worker_url: worker_url(),
+        api_token: Some("tok-secret".to_owned()),
     }
 }
 

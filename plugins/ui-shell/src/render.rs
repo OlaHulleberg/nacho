@@ -22,11 +22,10 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
 }
 
 fn children(studio: &StudioState) -> Vec<UiNode> {
-    let mut children: Vec<UiNode> = Vec::new();
-    if studio.sidebar_open {
-        children.push(nodes::slot("left_rail"));
-    }
-    children.push(nodes::stage(vec![nodes::slot("center_stage")]));
+    let mut children = vec![
+        nodes::slot("left_rail"),
+        nodes::stage(vec![nodes::slot("center_stage")]),
+    ];
     if studio.active_view == CHAT && matches!(studio.drawer.as_str(), "changes" | "files") {
         children.push(nodes::slot("right_drawer"));
     }

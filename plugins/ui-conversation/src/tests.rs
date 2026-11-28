@@ -455,11 +455,9 @@ fn marketplace_page_renders_featured_hero_and_grid() {
         projects: Mutex::new(projects()),
         ..FakeHost::default()
     };
-    host.seed_studio(json!({ "active_view": "marketplace", "sidebar_open": false }));
+    host.seed_studio(json!({ "active_view": "marketplace" }));
     let tree = render(&host);
     assert!(tree.contains("Marketplace"));
-    assert!(tree.contains("page-rail-expand"));
-    assert!(tree.contains("toggle_sidebar"));
     assert!(tree.contains("FEATURED"));
     assert!(tree.contains("Tokyo Night"));
     assert!(tree.contains("\"columns\":2"));
@@ -481,10 +479,9 @@ fn plugins_page_separates_extensions_from_core() {
         projects: Mutex::new(projects()),
         ..FakeHost::default()
     };
-    host.seed_studio(json!({ "active_view": "plugins", "sidebar_open": false }));
+    host.seed_studio(json!({ "active_view": "plugins" }));
     let tree = render(&host);
     assert!(tree.contains("Plugins"));
-    assert!(tree.contains("page-rail-expand"));
     assert!(tree.contains("Installed Extensions"));
     assert!(tree.contains("Providers & Runtimes"));
     assert!(tree.contains("System & Kernel"));
@@ -506,11 +503,10 @@ fn settings_page_renders_models_tab() {
         projects: Mutex::new(projects()),
         ..FakeHost::default()
     };
-    host.seed_studio(json!({ "active_view": "settings", "sidebar_open": false }));
+    host.seed_studio(json!({ "active_view": "settings" }));
     let models_tree = render(&host);
     for needle in [
         "Settings",
-        "page-rail-expand",
         "settings-tab-models",
         "settings-tab-runtimes",
         "settings-tab-workspaces",

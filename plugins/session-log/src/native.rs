@@ -2,8 +2,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use nacho_contracts::services;
 use nacho_contracts::storage::{
-    KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq, LogAppendReq, LogAppendRes,
-    LogEntry, LogReadReq, LogReadRes,
+    KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq, LogAppendReq,
+    LogAppendRes, LogEntry, LogReadReq, LogReadRes,
 };
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Serialize;
@@ -57,6 +57,14 @@ impl Store for NativeStore<'_> {
             value,
         };
         self.send("kv_put", &request).await
+    }
+
+    async fn kv_delete(&self, namespace: &str, key: &str) -> Result<(), Fault> {
+        let request = KvDeleteReq {
+            namespace: namespace.to_owned(),
+            key: key.to_owned(),
+        };
+        self.send("kv_delete", &request).await
     }
 
     async fn kv_list(&self, namespace: &str, prefix: &str) -> Result<Vec<KvEntry>, Fault> {

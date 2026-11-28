@@ -8,7 +8,6 @@ use serde_json::json;
 use crate::host::Host;
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
-use crate::state::StudioState;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct KernelStatus {
@@ -53,7 +52,7 @@ struct CapabilityMeta {
     settings_tab: &'static str,
 }
 
-pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
+pub(crate) async fn page<H: Host>(host: &H) -> UiNode {
     let status = status(host).await;
     let catalog = catalog(host).await;
     let user_wasm: Vec<&PluginRow> = status
@@ -78,7 +77,7 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
         .collect();
     let ext_count = user_wasm.len() + installed_catalog.len();
     let children = vec![
-        header(studio, ext_count, status.plugins.len()),
+        header(ext_count, status.plugins.len()),
         extensions_section(&user_wasm, &installed_catalog),
         capabilities_section(&capabilities),
         system_disclosure(&system),
@@ -140,25 +139,23 @@ fn is_failed(row: &PluginRow) -> bool {
     row.state.get("Failed").is_some()
 }
 
-fn header(studio: &StudioState, extensions: usize, total: usize) -> UiNode {
-    let mut left = Vec::new();
-    if let Some(toggle) = nodes::rail_toggle(studio) {
-        left.push(toggle);
-    }
+fn header(extensions: usize, total: usize) -> UiNode {
     let count = if extensions == 1 {
         "1 installed".to_owned()
     } else {
         format!("{extensions} installed")
     };
-    left.push(nodes::bold("Plugins", TextSize::Xl, UiTone::Default));
-    left.push(nodes::badge(
-        count,
-        if extensions > 0 {
-            UiTone::Success
-        } else {
-            UiTone::Muted
-        },
-    ));
+    let left = vec![
+        nodes::bold("Plugins", TextSize::Xl, UiTone::Default),
+        nodes::badge(
+            count,
+            if extensions > 0 {
+                UiTone::Success
+            } else {
+                UiTone::Muted
+            },
+        ),
+    ];
     let title = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,

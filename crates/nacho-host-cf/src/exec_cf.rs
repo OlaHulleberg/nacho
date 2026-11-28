@@ -17,12 +17,12 @@ const ISOLATE_BACKEND: &str = "cf-isolate";
 const CONTAINER_BACKEND: &str = "cf-container";
 const COMPATIBILITY_DATE: &str = "2026-06-01";
 const MAIN_MODULE: &str = "nacho-exec.js";
+const USER_MODULE: &str = "user-code.js";
 const EXEC_URL: &str = "https://nacho.internal/exec";
 const CONTAINER_URL: &str = "https://sandbox.internal/exec";
-const CODE_PLACEHOLDER: &str = "__NACHO_CODE__";
 const FILES_PLACEHOLDER: &str = "__NACHO_FILES__";
 
-const ISOLATE_TEMPLATE: &str = r#"const NACHO_CODE = __NACHO_CODE__;
+const ISOLATE_TEMPLATE: &str = r#"import runUser from "./user-code.js";
 const NACHO_FILES = __NACHO_FILES__;
 export default {
   async fetch() {
@@ -31,7 +31,7 @@ export default {
     const fileChanges = {};
     const deletedFiles = [];
     const capture = (sink) => (...items) => sink.push(items.map((item) => String(item)).join(" "));
-    globalThis.console = { log: capture(stdout), info: capture(stdout), error: capture(stderr), warn: capture(stderr) };
+    const outConsole = { log: capture(stdout), info: capture(stdout), error: capture(stderr), warn: capture(stderr) };
     const fs = {
       read: (path) => NACHO_FILES[path] ?? "",
       write: (path, content) => { fileChanges[path] = String(content); },
@@ -40,8 +40,7 @@ export default {
     };
     let exitCode = 0;
     try {
-      const run = new Function("fs", "files", "console", `"use strict";\n${NACHO_CODE}`);
-      const value = await run(fs, NACHO_FILES, globalThis.console);
+      const value = await runUser(fs, NACHO_FILES, outConsole);
       if (value !== undefined) stdout.push(String(value));
     } catch (error) {
       exitCode = 1;
@@ -129,17 +128,20 @@ async fn await_js(value: JsValue) -> Result<JsValue, KernelError> {
     }
 }
 
-fn isolate_source(req: &ExecRequest) -> Result<String, KernelError> {
-    let code = serde_json::to_string(&req.code).map_err(json_failure)?;
+fn isolate_sources(req: &ExecRequest) -> Result<(String, String), KernelError> {
     let files = serde_json::to_string(&req.workspace_files).map_err(json_failure)?;
-    Ok(ISOLATE_TEMPLATE
-        .replace(CODE_PLACEHOLDER, &code)
-        .replace(FILES_PLACEHOLDER, &files))
+    let main = ISOLATE_TEMPLATE.replace(FILES_PLACEHOLDER, &files);
+    let user = format!(
+        "export default async function(fs, files, console) {{\n{}\n}}\n",
+        req.code
+    );
+    Ok((main, user))
 }
 
-fn loader_options(source: &str) -> Result<JsValue, KernelError> {
+fn loader_options(main: &str, user: &str) -> Result<JsValue, KernelError> {
     let modules = Object::new();
-    set(&modules, MAIN_MODULE, &JsValue::from_str(source))?;
+    set(&modules, MAIN_MODULE, &JsValue::from_str(main))?;
+    set(&modules, USER_MODULE, &JsValue::from_str(user))?;
     let options = Object::new();
     set(
         &options,
@@ -230,10 +232,10 @@ impl CfExecRouterPlugin {
     }
 
     async fn run_isolate(&self, req: ExecRequest) -> Result<ExecResult, KernelError> {
-        let source = isolate_source(&req)?;
+        let (main, user) = isolate_sources(&req)?;
         let env = JsValue::from(self.env.clone());
         let loader = lookup_binding(&env, LOADER_BINDING)?;
-        let options = loader_options(&source)?;
+        let options = loader_options(&main, &user)?;
         let worker = await_js(call(&loader, "load", &Array::of1(&options))?).await?;
         let entry = await_js(call(&worker, "getEntrypoint", &Array::new())?).await?;
         let request = exec_request(EXEC_URL)?;

@@ -32,7 +32,7 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     if let Some(message) = &studio.status_banner {
         children.push(chat::banner(message));
     }
-    children.push(header(studio));
+    children.push(header());
     children.push(tab_strip(tab));
     match tab {
         "runtimes" => {
@@ -71,12 +71,7 @@ fn active_tab(studio: &StudioState) -> &str {
     }
 }
 
-fn header(studio: &StudioState) -> UiNode {
-    let mut title_row = Vec::new();
-    if let Some(toggle) = nodes::rail_toggle(studio) {
-        title_row.push(toggle);
-    }
-    title_row.push(nodes::bold("Settings", TextSize::Xl, UiTone::Default));
+fn header() -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -84,7 +79,7 @@ fn header(studio: &StudioState) -> UiNode {
             ..NodeStyle::default()
         },
         vec![
-            nodes::row(10, title_row),
+            nodes::bold("Settings", TextSize::Xl, UiTone::Default),
             nodes::text(
                 "Configure models, execution runtimes, and local project folders.",
                 TextSize::Xs,

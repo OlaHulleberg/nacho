@@ -186,14 +186,6 @@ struct HeaderData<'a> {
 
 fn header(data: HeaderData<'_>) -> UiNode {
     let mut left = Vec::new();
-    if !data.studio.sidebar_open {
-        left.push(
-            Action::new("conv-rail", "service.ui.shell", "toggle_sidebar")
-                .icon("panel-left")
-                .variant(ButtonVariant::Icon)
-                .build(),
-        );
-    }
     let project_name = data
         .project
         .map_or("Workspace", |project| project.name.as_str());

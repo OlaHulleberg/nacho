@@ -1,4 +1,5 @@
 use nacho_contracts::services;
+use nacho_contracts::session::DeleteSessionReq;
 use nacho_contracts::ui::{RegisterUiProviderReq, UiActionReq, UiActionRes, UiSlot};
 use serde_json::{Value, json};
 
@@ -43,6 +44,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
     let response = match request.action_id.as_str() {
         "new_thread" => new_thread(host).await?,
         "select_session" => select_session(host, &request.payload).await?,
+        "delete_session" => delete_session(host, &request.payload).await?,
         "set_search" => set_search(host, &request.payload).await?,
         other => failed(format!("unsupported action {other}")),
     };
@@ -69,6 +71,21 @@ async fn select_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     state::save(host, &studio).await?;
     state::emit_updated(host).await?;
     Ok(done(json!({ "session_id": id })))
+}
+
+async fn delete_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(id) = state::payload_string(payload, "session_id") else {
+        return Ok(failed("missing session_id".to_owned()));
+    };
+    let request = DeleteSessionReq { id: id.clone() };
+    call_void(host, services::SESSION, "delete_session", &request).await?;
+    let mut studio = state::load(host).await?;
+    if studio.selected_session_id.as_deref() == Some(id.as_str()) {
+        studio.selected_session_id = None;
+        state::save(host, &studio).await?;
+    }
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "deleted": id })))
 }
 
 async fn set_search<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

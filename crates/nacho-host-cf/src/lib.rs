@@ -1,6 +1,7 @@
 mod exec_cf;
 mod http_cf;
 mod storage_do;
+mod stream_cf;
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -38,10 +39,50 @@ use worker::{
 pub use exec_cf::CfExecRouterPlugin;
 pub use http_cf::CfHttpPlugin;
 pub use storage_do::DoSqliteStoragePlugin;
+use stream_cf::{CfStreamBridgePlugin, StreamHub, sse_frame};
 
 const SESSION_BINDING: &str = "NACHO_SESSION";
+const API_TOKEN_SECRET: &str = "NACHO_API_TOKEN";
 const NOT_FOUND: &str = "not_found";
 const UI_OBJECT: &str = "ui";
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn check_auth(req: &Request, env: &Env) -> Option<worker::Result<Response>> {
+    let expected = env
+        .secret(API_TOKEN_SECRET)
+        .ok()
+        .map(|secret| secret.to_string())
+        .filter(|token| !token.trim().is_empty());
+    let Some(expected) = expected else {
+        return Some(
+            Response::from_json(&json!({ "error": "auth_unconfigured" }))
+                .map(|response| response.with_status(503)),
+        );
+    };
+    let provided = req
+        .headers()
+        .get("authorization")
+        .ok()
+        .flatten()
+        .and_then(|header| header.strip_prefix("Bearer ").map(str::to_owned));
+    match provided {
+        Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => None,
+        _ => Some(
+            Response::from_json(&json!({ "error": "unauthorized" }))
+                .map(|response| response.with_status(401)),
+        ),
+    }
+}
 
 fn worker_failure(error: worker::Error) -> KernelError {
     KernelError::plugin("worker", error.to_string())
@@ -138,6 +179,9 @@ async fn read_json<T: DeserializeOwned>(req: &mut Request) -> Result<T, KernelEr
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Response> {
+    if let Some(denied) = check_auth(&req, &env) {
+        return denied;
+    }
     let path = req.path();
     let Some(name) = object_name(&path) else {
         return not_found_response();
@@ -150,6 +194,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
 #[durable_object]
 pub struct NachoSessionDo {
     kernel: RefCell<Option<Kernel>>,
+    hub: StreamHub,
     state: State,
     env: Env,
 }
@@ -158,10 +203,12 @@ impl NachoSessionDo {
     async fn boot_kernel(&self) -> Result<Kernel, KernelError> {
         let kernel = Kernel::new();
         let storage = DoSqliteStoragePlugin::new(self.state.storage().sql());
+        let bridge = CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone());
         let plugins: Vec<Arc<dyn PluginInstance>> = vec![
             Arc::new(storage),
-            Arc::new(CfHttpPlugin),
+            Arc::new(CfHttpPlugin::default()),
             Arc::new(CfExecRouterPlugin::new(self.env.clone())),
+            Arc::new(bridge),
             Arc::new(SessionLogNativePlugin::new()),
             Arc::new(LlmNativePlugin::new()),
             Arc::new(CodeModeNativePlugin::new()),
@@ -226,6 +273,44 @@ impl NachoSessionDo {
             .call_service(services::LOOP, "run_turn", Payload::json(&turn)?)
             .await?;
         payload_response(output)
+    }
+
+    async fn run_turn_stream(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let mut turn: RunTurnReq = read_json(req).await?;
+        turn.session_id = session_id.to_owned();
+        let (sink_id, tx, rx) = self.hub.open(session_id);
+        let kernel = kernel.clone();
+        let hub = self.hub.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let frame = match Payload::json(&turn) {
+                Ok(input) => match kernel.call_service(services::LOOP, "run_turn", input).await {
+                    Ok(out) => match out.parse_json::<Value>() {
+                        Ok(val) => json!({ "type": "done", "turn": val }),
+                        Err(err) => json!({ "type": "error", "message": err.to_string() }),
+                    },
+                    Err(err) => json!({ "type": "error", "message": err.to_string() }),
+                },
+                Err(err) => json!({ "type": "error", "message": err.to_string() }),
+            };
+            let _ = tx.unbounded_send(Ok(sse_frame(&frame)));
+            hub.close(sink_id);
+            drop(tx);
+        });
+        let mut response = Response::from_stream(rx).map_err(worker_failure)?;
+        response
+            .headers_mut()
+            .set("content-type", "text/event-stream; charset=utf-8")
+            .map_err(worker_failure)?;
+        response
+            .headers_mut()
+            .set("cache-control", "no-cache")
+            .map_err(worker_failure)?;
+        Ok(response)
     }
 
     async fn resume(
@@ -318,6 +403,7 @@ impl NachoSessionDo {
         match (req.method().as_ref(), endpoint) {
             ("GET", "status") => self.status(&kernel),
             ("POST", "turn") => self.run_turn(&kernel, session_id, req).await,
+            ("POST", "turn/stream") => self.run_turn_stream(&kernel, session_id, req).await,
             ("POST", "resume") => self.resume(&kernel, session_id, req).await,
             ("GET", "events") => self.get_events(&kernel, session_id, req).await,
             ("GET", "workspace") => self.get_workspace(&kernel, session_id).await,
@@ -333,6 +419,7 @@ impl DurableObject for NachoSessionDo {
     fn new(state: State, env: Env) -> Self {
         Self {
             kernel: RefCell::new(None),
+            hub: StreamHub::default(),
             state,
             env,
         }

@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use futures_util::StreamExt;
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
-use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::session::AppendEventReq;
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::{Value, json};
@@ -179,6 +180,7 @@ struct StreamTracker {
     line_buf: String,
     draft_text: String,
     pending_delta: String,
+    pending_events: Vec<(String, Value)>,
     last_flush: Instant,
     last_cancel_check: Instant,
 }
@@ -191,6 +193,7 @@ impl StreamTracker {
             line_buf: String::new(),
             draft_text: String::new(),
             pending_delta: String::new(),
+            pending_events: Vec::new(),
             last_flush: now.checked_sub(FLUSH_INTERVAL).unwrap_or(now),
             last_cancel_check: now,
         }
@@ -202,6 +205,14 @@ impl StreamTracker {
         while let Some(pos) = self.line_buf.find('\n') {
             let line = self.line_buf[..pos].trim_end_matches('\r').to_owned();
             self.line_buf.drain(..=pos);
+            if protocol == "nacho-turn"
+                && let Some((kind, payload)) = extract_nacho_event(&line)
+            {
+                self.draft_text.clear();
+                self.pending_delta.clear();
+                self.pending_events.push((kind, payload));
+                continue;
+            }
             if let Some(delta) = extract_sse_delta(&line, protocol) {
                 self.draft_text.push_str(&delta);
                 self.pending_delta.push_str(&delta);
@@ -220,26 +231,64 @@ async fn stream_body(
     let mut tracker = StreamTracker::new();
     while let Some(next) = stream.next().await {
         let bytes = next.map_err(http_err)?;
-        let chunk = String::from_utf8_lossy(&bytes);
-        tracker.push_chunk(&chunk, protocol);
-        if let Some(ref ctx) = ctx {
-            if !tracker.pending_delta.is_empty() && tracker.last_flush.elapsed() >= FLUSH_INTERVAL {
-                flush_delta(ctx, session_id, &mut tracker).await;
-            }
-            if tracker.last_cancel_check.elapsed() >= CANCEL_CHECK_INTERVAL {
-                tracker.last_cancel_check = Instant::now();
-                if is_cancelled(ctx, session_id).await {
-                    break;
-                }
-            }
+        tracker.push_chunk(&String::from_utf8_lossy(&bytes), protocol);
+        if let Some(ref ctx) = ctx
+            && tick_stream(ctx, session_id, &mut tracker).await
+        {
+            break;
         }
     }
-    if let Some(ref ctx) = ctx
-        && !tracker.pending_delta.is_empty()
-    {
-        flush_delta(ctx, session_id, &mut tracker).await;
+    if let Some(ref ctx) = ctx {
+        flush_final(ctx, session_id, &mut tracker).await;
     }
     Ok(tracker.raw_body)
+}
+
+async fn tick_stream(ctx: &Context, session_id: &str, tracker: &mut StreamTracker) -> bool {
+    if !tracker.pending_events.is_empty() {
+        flush_events(ctx, session_id, tracker).await;
+    }
+    if !tracker.pending_delta.is_empty() && tracker.last_flush.elapsed() >= FLUSH_INTERVAL {
+        flush_delta(ctx, session_id, tracker).await;
+    }
+    if tracker.last_cancel_check.elapsed() >= CANCEL_CHECK_INTERVAL {
+        tracker.last_cancel_check = Instant::now();
+        return is_cancelled(ctx, session_id).await;
+    }
+    false
+}
+
+async fn flush_final(ctx: &Context, session_id: &str, tracker: &mut StreamTracker) {
+    if !tracker.pending_events.is_empty() {
+        flush_events(ctx, session_id, tracker).await;
+    }
+    if !tracker.pending_delta.is_empty() {
+        flush_delta(ctx, session_id, tracker).await;
+    }
+}
+
+async fn flush_events(ctx: &Context, session_id: &str, tracker: &mut StreamTracker) {
+    let events = std::mem::take(&mut tracker.pending_events);
+    let del = KvDeleteReq {
+        namespace: STREAM_NS.to_owned(),
+        key: session_id.to_owned(),
+    };
+    if let Ok(payload) = Payload::json(&del) {
+        let _ = ctx.call_service(services::STORAGE, "kv_delete", payload).await;
+    }
+    for (kind, payload) in events {
+        let req = AppendEventReq {
+            session_id: session_id.to_owned(),
+            kind,
+            payload,
+        };
+        if let Ok(body) = Payload::json(&req) {
+            let _ = ctx.call_service(services::SESSION, "append_event", body).await;
+        }
+    }
+    if let Ok(payload) = Payload::json(&json!({ "kind": "stream_event", "session_id": session_id })) {
+        let _ = ctx.emit(topics::UI_UPDATED, payload).await;
+    }
 }
 
 async fn flush_delta(ctx: &Context, session_id: &str, tracker: &mut StreamTracker) {
@@ -293,8 +342,35 @@ pub fn extract_sse_delta(line: &str, protocol: &str) -> Option<String> {
     match protocol {
         "anthropic" => anthropic_delta(&value),
         "gemini" => gemini_delta(&value),
+        "nacho-turn" => nacho_turn_delta(&value),
         _ => openai_delta(&value),
     }
+}
+
+fn nacho_turn_delta(value: &Value) -> Option<String> {
+    if value.get("type").and_then(Value::as_str) != Some("delta") {
+        return None;
+    }
+    value
+        .get("delta")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_nacho_event(line: &str) -> Option<(String, Value)> {
+    let data = line.trim().strip_prefix("data:")?.trim();
+    let value: Value = serde_json::from_str(data).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("event") {
+        return None;
+    }
+    let event = value.get("event")?;
+    let kind = event.get("kind").and_then(Value::as_str)?;
+    if kind == "user_message" {
+        return None;
+    }
+    let payload = event.get("payload").cloned().unwrap_or(Value::Null);
+    Some((kind.to_owned(), payload))
 }
 
 fn openai_delta(value: &Value) -> Option<String> {

@@ -7,19 +7,6 @@ use nacho_contracts::ui::{
 };
 
 use crate::manifest::ID;
-use crate::state::StudioState;
-
-pub(crate) fn rail_toggle(studio: &StudioState) -> Option<UiNode> {
-    if studio.sidebar_open {
-        return None;
-    }
-    Some(
-        Action::new("page-rail-expand", "service.ui.shell", "toggle_sidebar")
-            .icon("panel-left")
-            .variant(ButtonVariant::Icon)
-            .build(),
-    )
-}
 
 pub(crate) fn boxed(style: NodeStyle, children: Vec<UiNode>) -> UiNode {
     UiNode::Box { style, children }

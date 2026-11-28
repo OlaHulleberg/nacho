@@ -18,17 +18,21 @@ pub(crate) const SURFACE_ID: &str = "nacho.ui.sidebar.left-rail";
 
 pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let studio = state::load(host).await?;
-    let sessions = load_sessions(host).await;
-    let runtimes = runtime::load(host).await;
-    let projects = projects::load(host).await;
-    let children = vec![
-        top_bar(),
-        search(&studio),
-        project_header(&projects),
-        threads(&studio, &sessions, &runtimes),
-        navigation(&studio),
-        footer(&studio, &runtimes),
-    ];
+    let root = if studio.sidebar_open {
+        let sessions = load_sessions(host).await;
+        let runtimes = runtime::load(host).await;
+        let projects = projects::load(host).await;
+        nodes::panel(vec![
+            top_bar(),
+            search(&studio),
+            project_header(&projects),
+            threads(&studio, &sessions, &runtimes),
+            navigation(&studio),
+            footer(&studio, &runtimes),
+        ])
+    } else {
+        compact_rail(&studio)
+    };
     encode(&UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),
@@ -37,8 +41,52 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
             name: "left_rail".to_owned(),
         },
         priority: PRIORITY,
-        root: nodes::panel(children),
+        root,
     })
+}
+
+fn compact_rail(studio: &StudioState) -> UiNode {
+    let logo = UiNode::Avatar {
+        asset: "nacho-logo".to_owned(),
+        size: Some(22),
+        rounded: Some(6),
+    };
+    let expand = Action::new("rail-toggle", "service.ui.shell", "toggle_sidebar")
+        .icon("panel-left")
+        .variant(ButtonVariant::Icon)
+        .build();
+    let new_btn = Action::new("rail-new-thread", SERVICE, "new_thread")
+        .icon("square-pen")
+        .variant(ButtonVariant::Icon)
+        .build();
+    let nav_items = [
+        ("nav-marketplace", "store", "marketplace"),
+        ("nav-plugins", "puzzle", "plugins"),
+        ("nav-settings", "sliders-horizontal", "settings"),
+    ];
+    let mut children = vec![logo, expand, new_btn, UiNode::Spacer];
+    for (id, icon, view) in nav_items {
+        let variant = if studio.active_view == view {
+            ButtonVariant::Secondary
+        } else {
+            ButtonVariant::Icon
+        };
+        children.push(
+            Action::new(id, "service.ui.shell", "set_view")
+                .icon(icon)
+                .variant(variant)
+                .payload(json!({ "view": view }))
+                .build(),
+        );
+    }
+    let theme_icon = if studio.is_dark() { "sun" } else { "moon" };
+    children.push(
+        Action::new("rail-theme", "service.ui.theme", "toggle_mode")
+            .icon(theme_icon)
+            .variant(ButtonVariant::Icon)
+            .build(),
+    );
+    nodes::compact_panel(children)
 }
 
 async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
@@ -171,12 +219,34 @@ fn thread_item(studio: &StudioState, session: &SessionMeta, runtimes: &RuntimeVi
     };
     let selected = studio.active_view == "chat"
         && studio.selected_session_id.as_deref() == Some(session.id.as_str());
-    ListEntry::new(&format!("thread-{}", session.id), &session.title)
+    let entry = ListEntry::new(&format!("thread-{}", session.id), &session.title)
         .icon(&icon)
         .active(selected)
         .action(SERVICE, "select_session")
         .payload(json!({ "session_id": &session.id }))
-        .build()
+        .build();
+    let entry_wrap = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            flex_grow: Some(1),
+            ..NodeStyle::default()
+        },
+        vec![entry],
+    );
+    let delete = Action::new(&format!("thread-del-{}", session.id), SERVICE, "delete_session")
+        .icon("x")
+        .variant(ButtonVariant::Icon)
+        .payload(json!({ "session_id": &session.id }))
+        .build();
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(2),
+            ..NodeStyle::default()
+        },
+        vec![entry_wrap, delete],
+    )
 }
 
 fn navigation(studio: &StudioState) -> UiNode {

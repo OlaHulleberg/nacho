@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
-use nacho_contracts::http::{HttpRequest, HttpResponse};
+use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::runtime::{
     CloudAuthStatusRes, CloudOnboardingState, CloudProvisionRes, ListRuntimesRes,
     RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, SetOnboardingReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{AppendEventReq, GetEventsReq, GetEventsRes};
+use nacho_contracts::storage::KvDeleteReq;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde::Serialize;
@@ -22,6 +23,8 @@ use crate::store;
 pub(crate) struct CloudflareConfig {
     pub account: String,
     pub worker_url: String,
+    #[serde(default)]
+    pub api_token: Option<String>,
 }
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
@@ -111,7 +114,15 @@ async fn sign_in<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
             .unwrap_or_else(|| "Cloudflare provisioning failed".to_owned());
         return fail(host, message).await;
     };
-    finish_sign_in(host, CloudflareConfig { account, worker_url }).await
+    finish_sign_in(
+        host,
+        CloudflareConfig {
+            account,
+            worker_url,
+            api_token: provision.api_token,
+        },
+    )
+    .await
 }
 
 async fn credentials<H, T>(host: &H, method: &str) -> Result<T, HostError>
@@ -164,7 +175,9 @@ async fn reset_onboarding<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 }
 
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
-    let url = endpoint(host, &request.session_id, "turn").await?;
+    let config = load_config(host).await?;
+    let stream_url = worker_endpoint(&config, &request.session_id, "turn/stream");
+    let fallback_url = worker_endpoint(&config, &request.session_id, "turn");
     let user_event = AppendEventReq {
         session_id: request.session_id.clone(),
         kind: "user_message".to_owned(),
@@ -173,12 +186,83 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     let _ = call_void(host, services::SESSION, "append_event", &user_event).await;
     set_loop_running(host, &request.session_id, true).await;
     emit_updated(host).await?;
-    let result = post_json::<_, _, TurnRes>(host, &url, &request).await;
+    let result = post_turn_stream(host, &config, &stream_url, &fallback_url, &request).await;
+    clear_loop_stream(host, &request.session_id).await;
     set_loop_running(host, &request.session_id, false).await;
     let response = result?;
-    sync_remote_events(host, &request.session_id).await;
+    sync_remote_events(host, &config, &request.session_id).await;
     emit_updated(host).await?;
     encode(&response)
+}
+
+async fn clear_loop_stream<H: Host>(host: &H, session_id: &str) {
+    let req = KvDeleteReq {
+        namespace: "loop_stream".to_owned(),
+        key: session_id.to_owned(),
+    };
+    let _ = call_void(host, services::STORAGE, "kv_delete", &req).await;
+}
+
+async fn post_turn_stream<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    stream_url: &str,
+    fallback_url: &str,
+    request: &RunTurnReq,
+) -> Result<TurnRes, HostError> {
+    let body = serde_json::to_string(request)
+        .map_err(|error| HostError::new("serialize", error.to_string()))?;
+    let mut headers = auth_headers(config);
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    let stream_req = HttpStreamReq {
+        method: "POST".to_owned(),
+        url: stream_url.to_owned(),
+        headers,
+        body: Some(body),
+        session_id: request.session_id.clone(),
+        protocol: "nacho-turn".to_owned(),
+    };
+    match call_json::<_, _, HttpResponse>(host, services::HTTP, "request_stream", &stream_req).await
+    {
+        Ok(resp) if resp.status < 400 => parse_stream_turn(&resp.body),
+        Ok(resp) if resp.status == 404 => post_json(host, config, fallback_url, request).await,
+        Ok(resp) => Err(HostError::new(
+            "cloudflare_http",
+            format!("POST {stream_url} returned status {}", resp.status),
+        )),
+        Err(err) if err.code == "unknown_method" || err.code == "unknown" => {
+            post_json(host, config, fallback_url, request).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn parse_stream_turn(body: &str) -> Result<TurnRes, HostError> {
+    for line in body.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
+            continue;
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some("done") => {
+                let turn = value.get("turn").cloned().unwrap_or(Value::Null);
+                return serde_json::from_value(turn)
+                    .map_err(|error| HostError::new("cloudflare_decode", error.to_string()));
+            }
+            Some("error") => {
+                let msg = value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Cloudflare turn failed");
+                return Err(HostError::new("cloudflare_turn", msg));
+            }
+            _ => {}
+        }
+    }
+    serde_json::from_str(body)
+        .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))
 }
 
 async fn set_loop_running<H: Host>(host: &H, session_id: &str, running: bool) {
@@ -192,17 +276,16 @@ async fn set_loop_running<H: Host>(host: &H, session_id: &str, running: bool) {
 }
 
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
-    let url = endpoint(host, &request.session_id, "resume").await?;
-    let response: TurnRes = post_json(host, &url, &request).await?;
-    sync_remote_events(host, &request.session_id).await;
+    let config = load_config(host).await?;
+    let url = worker_endpoint(&config, &request.session_id, "resume");
+    let response: TurnRes = post_json(host, &config, &url, &request).await?;
+    sync_remote_events(host, &config, &request.session_id).await;
     emit_updated(host).await?;
     encode(&response)
 }
 
-async fn sync_remote_events<H: Host>(host: &H, session_id: &str) {
-    let Ok(url) = endpoint(host, session_id, "events").await else {
-        return;
-    };
+async fn sync_remote_events<H: Host>(host: &H, config: &CloudflareConfig, session_id: &str) {
+    let url = worker_endpoint(config, session_id, "events");
     let local_req = GetEventsReq {
         session_id: session_id.to_owned(),
         after_seq: 0,
@@ -214,7 +297,7 @@ async fn sync_remote_events<H: Host>(host: &H, session_id: &str) {
     let http_req = HttpRequest {
         method: "GET".to_owned(),
         url,
-        headers: BTreeMap::new(),
+        headers: auth_headers(config),
         body: None,
     };
     let Ok(resp) = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &http_req).await
@@ -237,20 +320,36 @@ async fn sync_remote_events<H: Host>(host: &H, session_id: &str) {
     }
 }
 
-async fn endpoint<H: Host>(
-    host: &H,
-    session_id: &str,
-    action: &str,
-) -> Result<String, HostError> {
+async fn load_config<H: Host>(host: &H) -> Result<CloudflareConfig, HostError> {
     let config = store::get::<CloudflareConfig, _>(host, NAMESPACE, CONFIG_KEY).await?;
-    let config = config.ok_or_else(unconfigured)?;
-    Ok(format!(
-        "{}/sessions/{session_id}/{action}",
-        config.worker_url.trim_end_matches('/')
-    ))
+    config.ok_or_else(unconfigured)
 }
 
-async fn post_json<H, Req, Res>(host: &H, url: &str, request: &Req) -> Result<Res, HostError>
+fn worker_endpoint(config: &CloudflareConfig, session_id: &str, action: &str) -> String {
+    format!(
+        "{}/sessions/{session_id}/{action}",
+        config.worker_url.trim_end_matches('/')
+    )
+}
+
+fn auth_headers(config: &CloudflareConfig) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    if let Some(token) = config
+        .api_token
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        headers.insert("authorization".to_owned(), format!("Bearer {token}"));
+    }
+    headers
+}
+
+async fn post_json<H, Req, Res>(
+    host: &H,
+    config: &CloudflareConfig,
+    url: &str,
+    request: &Req,
+) -> Result<Res, HostError>
 where
     H: Host,
     Req: Serialize,
@@ -258,7 +357,7 @@ where
 {
     let body = serde_json::to_string(request)
         .map_err(|error| HostError::new("serialize", error.to_string()))?;
-    let mut headers = BTreeMap::new();
+    let mut headers = auth_headers(config);
     headers.insert("content-type".to_owned(), "application/json".to_owned());
     let http_request = HttpRequest {
         method: "POST".to_owned(),

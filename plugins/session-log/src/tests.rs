@@ -45,6 +45,12 @@ impl Store for FakeStore {
         Ok(())
     }
 
+    async fn kv_delete(&self, namespace: &str, key: &str) -> Result<(), Fault> {
+        let lookup = (namespace.to_owned(), key.to_owned());
+        self.with(|state| state.entries.remove(&lookup));
+        Ok(())
+    }
+
     async fn kv_list(&self, namespace: &str, prefix: &str) -> Result<Vec<KvEntry>, Fault> {
         let entries = self.with(|state| {
             state
@@ -195,6 +201,25 @@ fn saves_and_loads_checkpoints() {
     assert_eq!(saved["checkpoint"]["step"], json!(3));
     let missing = call(&store, "get_checkpoint", &json!({ "session_id": "absent" }));
     assert!(missing["checkpoint"].is_null());
+}
+
+#[test]
+fn deletes_session_and_checkpoint() {
+    let store = FakeStore::default();
+    call(&store, "create_session", &session("s1", "First"));
+    call(&store, "create_session", &session("s2", "Second"));
+    call(
+        &store,
+        "save_checkpoint",
+        &json!({ "session_id": "s1", "checkpoint": { "step": 2 } }),
+    );
+    call(&store, "delete_session", &json!({ "id": "s1" }));
+    let listed: ListSessionsRes =
+        serde_json::from_value(call(&store, "list_sessions", &Value::Null)).expect("list");
+    assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(listed.sessions[0].id, "s2");
+    let cp = call(&store, "get_checkpoint", &json!({ "session_id": "s1" }));
+    assert!(cp["checkpoint"].is_null());
 }
 
 #[test]

@@ -7,7 +7,7 @@ use nacho_contracts::runtime::{
     CloudOnboardingState, ListRuntimesRes, RuntimeReadiness, RuntimeTarget, SetThreadRuntimeReq,
 };
 use nacho_contracts::services;
-use nacho_contracts::session::{CreateSessionReq, SessionMeta};
+use nacho_contracts::session::{CreateSessionReq, DeleteSessionReq, SessionMeta};
 use nacho_contracts::storage::{KvGetReq, KvPutReq};
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionRes, UiSlot, UiSurface};
@@ -37,6 +37,7 @@ impl FakeHost {
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::SESSION, "list_sessions") => self.list_sessions(),
             (services::SESSION, "create_session") => self.create_session(input),
+            (services::SESSION, "delete_session") => self.delete_session(input),
             (services::PROJECTS, "list") => self.list_projects(),
             (services::PROJECTS, "bind_session") => self.bind_session(input),
             (services::RUNTIMES, "list") => self.runtime_list(),
@@ -85,6 +86,15 @@ impl FakeHost {
             .unwrap_or_else(|error| error.into_inner())
             .push(meta.clone());
         Ok(json!(meta))
+    }
+
+    fn delete_session(&self, input: Value) -> Result<Value, HostError> {
+        let request: DeleteSessionReq = decode(input)?;
+        self.sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|meta| meta.id != request.id);
+        Ok(Value::Null)
     }
 
     fn list_projects(&self) -> Result<Value, HostError> {
@@ -375,6 +385,41 @@ fn select_session_switches_back_to_chat() {
     action(&host, "select_session", json!({ "session_id": "sess-9" }));
     assert_eq!(host.studio()["selected_session_id"], "sess-9");
     assert_eq!(host.studio()["active_view"], "chat");
+}
+
+#[test]
+fn delete_session_removes_thread_and_clears_selection() {
+    let host = FakeHost::default();
+    host.seed_session("sess-1", "First", None);
+    host.seed_session("sess-2", "Second", None);
+    action(&host, "select_session", json!({ "session_id": "sess-1" }));
+    let res = action(&host, "delete_session", json!({ "session_id": "sess-1" }));
+    assert!(res.ok);
+    assert!(host.studio()["selected_session_id"].is_null());
+    let tree = render(&host);
+    assert!(!tree.contains("First"));
+    assert!(tree.contains("Second"));
+    assert!(tree.contains("thread-del-sess-2"));
+}
+
+#[test]
+fn collapsed_sidebar_renders_compact_icon_rail() {
+    let host = FakeHost::default();
+    host.store
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(
+            ("ui_state".to_owned(), "studio".to_owned()),
+            json!({ "sidebar_open": false, "active_view": "marketplace" }),
+        );
+    let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
+    assert_eq!(value["root"]["style"]["width"], json!(44));
+    let tree = value.to_string();
+    assert!(tree.contains("toggle_sidebar"));
+    assert!(tree.contains("panel-left"));
+    assert!(tree.contains("new_thread"));
+    assert!(tree.contains("nav-marketplace"));
+    assert!(tree.contains("nav-settings"));
 }
 
 #[test]

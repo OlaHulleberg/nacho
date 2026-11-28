@@ -1,6 +1,7 @@
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq, CreateSessionReq,
-    ForkSessionReq, GetEventsReq, GetEventsRes, ListSessionsRes, SessionEvent, SessionMeta,
+    DeleteSessionReq, ForkSessionReq, GetEventsReq, GetEventsRes, ListSessionsRes, SessionEvent,
+    SessionMeta,
 };
 use nacho_contracts::topics;
 use nacho_contracts::storage::LogEntry;
@@ -17,6 +18,7 @@ pub async fn handle<S: Store + Sync>(
 ) -> Result<Value, Fault> {
     match method {
         "create_session" => create_session(store, codec::decode(body)?).await,
+        "delete_session" => delete_session(store, codec::decode(body)?).await,
         "append_event" => append_event(store, codec::decode(body)?).await,
         "get_events" => get_events(store, codec::decode(body)?).await,
         "fork_session" => fork_session(store, codec::decode(body)?).await,
@@ -42,6 +44,15 @@ async fn create_session<S: Store + Sync>(
     };
     save_meta(store, &meta).await?;
     codec::encode(&meta)
+}
+
+async fn delete_session<S: Store + Sync>(
+    store: &S,
+    request: DeleteSessionReq,
+) -> Result<Value, Fault> {
+    store.kv_delete(SESSIONS, &request.id).await?;
+    store.kv_delete(CHECKPOINTS, &request.id).await?;
+    Ok(Value::Null)
 }
 
 async fn append_event<S: Store + Sync>(
