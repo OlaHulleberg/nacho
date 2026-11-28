@@ -931,6 +931,8 @@ pub mod ui {
             payload: serde_json::Value,
             #[serde(default)]
             children: Vec<UiNode>,
+            #[serde(default)]
+            context_menu: Vec<DropdownItem>,
         },
         Scroll {
             id: String,
@@ -1985,6 +1987,8 @@ pub mod orchestration {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct LaunchThreadReq {
         pub title: String,
+        #[serde(default)]
+        pub caller_session_id: Option<String>,
         #[serde(default)]
         pub message: Option<String>,
         #[serde(default)]

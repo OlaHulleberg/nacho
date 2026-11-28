@@ -5,7 +5,8 @@ use nacho_contracts::services;
 use nacho_contracts::session::{ListSessionsRes, SessionMeta};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, Justify, NodeStyle, TextSize, UiNode, UiTone,
+    Align, Axis, ButtonVariant, DropdownItem, Justify, MenuDivider, NodeStyle, TextSize, UiNode,
+    UiTone,
 };
 use serde_json::{Value, json};
 
@@ -239,6 +240,27 @@ fn lineage_row(entry: &LineageEntry, provider_icon: Option<&str>) -> UiNode {
         action_id: "select_session".to_owned(),
         payload: json!({ "session_id": &entry.session.id }),
         children: vec![nodes::row(7, left_items), right],
+        context_menu: vec![copy_id_item(&entry.session.id)],
+    }
+}
+
+fn copy_id_item(session_id: &str) -> DropdownItem {
+    DropdownItem {
+        id: format!("ctx-lineage-copy-{session_id}"),
+        label: "Copy thread ID".to_owned(),
+        subtitle: Some(session_id.to_owned()),
+        icon: Some("copy".to_owned()),
+        badge: None,
+        group: None,
+        group_icon: None,
+        divider: MenuDivider::None,
+        active: false,
+        disabled: false,
+        tone: UiTone::Default,
+        service: "client.clipboard".to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "copy".to_owned(),
+        payload: json!({ "text": session_id }),
     }
 }
 

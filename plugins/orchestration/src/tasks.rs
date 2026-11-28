@@ -64,8 +64,9 @@ async fn create_delegated_task<H: Host>(
             format!("delegation depth {depth} exceeds maximum {MAX_DEPTH}"),
         ));
     }
-    let _ = runtime::resolve_model(
+    let resolved = runtime::resolve_model(
         host,
+        Some(&request.parent_session_id),
         request.provider_id.as_deref(),
         request.model.as_deref(),
     )
@@ -94,7 +95,7 @@ async fn create_delegated_task<H: Host>(
         summary: None,
         error: None,
         provider_id: request.provider_id,
-        model: request.model,
+        model: request.model.or(Some(resolved.model)),
         runtime_id: request.runtime_id,
         created_seq: seq,
         updated_seq: seq,
@@ -111,6 +112,7 @@ pub(crate) async fn execute_task<H: Host>(
     }
     let config = match runtime::resolve_model(
         host,
+        Some(&task.parent_session_id),
         task.provider_id.as_deref(),
         task.model.as_deref(),
     )

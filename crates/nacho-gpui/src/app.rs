@@ -8,13 +8,13 @@ use std::time::Duration;
 use futures_util::StreamExt as _;
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, FontWeight, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
-    Styled as _, Window, WindowDecorations, div, img, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Point, Render,
+    ScrollHandle, Styled as _, Window, WindowDecorations, div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_component::{Disableable as _, Sizable as _, Size, h_flex, v_flex};
-use nacho_contracts::ui::{UiActionReq, UiSnapshot};
+use nacho_contracts::ui::{DropdownItem, UiActionReq, UiSnapshot};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
@@ -90,6 +90,13 @@ pub enum ScrollFollow {
     Manual,
 }
 
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub id: String,
+    pub position: Point<Pixels>,
+    pub items: Vec<DropdownItem>,
+}
+
 pub struct NachoApp {
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub launch_mode: LaunchMode,
@@ -105,6 +112,7 @@ pub struct NachoApp {
     pub open_dropdown: Option<String>,
     pub dropdown_search: Option<(String, Entity<InputState>)>,
     pub dropdown_group: HashMap<String, Option<String>>,
+    pub open_context_menu: Option<ContextMenuState>,
     stream_target: String,
     stream_shown_chars: usize,
     stream_anim_active: bool,
@@ -153,6 +161,7 @@ impl NachoApp {
             open_dropdown: None,
             dropdown_search: None,
             dropdown_group: HashMap::new(),
+            open_context_menu: None,
             stream_target: String::new(),
             stream_shown_chars: 0,
             stream_anim_active: false,
@@ -481,6 +490,29 @@ impl NachoApp {
         }
     }
 
+    pub fn open_context_menu(
+        &mut self,
+        id: String,
+        position: Point<Pixels>,
+        items: Vec<DropdownItem>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_dropdown = None;
+        self.dropdown_search = None;
+        self.open_context_menu = Some(ContextMenuState {
+            id,
+            position,
+            items,
+        });
+        cx.notify();
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.open_context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn dropdown_search_entity(&self, id: &str) -> Option<Entity<InputState>> {
         self.dropdown_search
             .as_ref()
@@ -703,7 +735,9 @@ impl NachoApp {
         let mods = event.keystroke.modifiers;
         let cmd = (mods.control || mods.platform) && !mods.alt && !mods.shift;
         if key.eq_ignore_ascii_case("escape") {
-            if self.open_dropdown.is_some() {
+            if self.open_context_menu.is_some() {
+                self.close_context_menu(cx);
+            } else if self.open_dropdown.is_some() {
                 self.close_dropdown(cx);
             } else {
                 self.dispatch_shortcut_action("service.ui.shell", "close_drawer", cx);
@@ -757,11 +791,18 @@ impl Render for NachoApp {
                 }
             }
         };
-        div()
+        let mut root = div()
+            .relative()
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_root_key_down))
-            .child(content)
+            .child(content);
+        if let Some(menu) = self.open_context_menu.clone() {
+            root = root.child(crate::render_layout::render_context_menu_overlay(
+                &menu, palette, cx,
+            ));
+        }
+        root
     }
 }
 

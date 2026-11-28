@@ -236,3 +236,76 @@ async fn orchestration_and_swarm_work_end_to_end_and_unload_independently() {
     assert!(!after_both.contains(&"delegate_task".to_owned()));
     assert!(after_both.contains(&"read_file".to_owned()));
 }
+
+async fn seed_remote_checkpoint(kernel: &Kernel, session_id: &str, model: &str) {
+    let _ = kernel
+        .call_service(
+            services::SESSION,
+            "create_session",
+            Payload::json(&json!({ "id": session_id, "title": "Cloudflare Root" })).unwrap(),
+        )
+        .await
+        .unwrap();
+    let turn_req = nacho_contracts::agent::RunTurnReq {
+        session_id: session_id.to_owned(),
+        prompt: "Bootstrap checkpoint".to_owned(),
+        model_config: nacho_contracts::llm::ModelConfig {
+            provider: "mock".to_owned(),
+            model: model.to_owned(),
+            base_url: None,
+            api_key: Some("cf-turn-key".to_owned()),
+            max_tokens: None,
+        },
+        max_steps: 4,
+        step_budget: None,
+    };
+    let _ = kernel
+        .call_service(services::LOOP, "run_turn", Payload::json(&turn_req).unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn remote_session_without_provider_keys_inherits_checkpoint_model_for_spawns() {
+    let (kernel, _rpc) = boot_full_kernel(None).await.unwrap();
+    seed_remote_checkpoint(&kernel, "cf-root", "cf-inherited-model").await;
+    let delegated = invoke_tool(
+        &kernel,
+        "cf-root",
+        "delegate_task",
+        json!({ "task": "Run without explicit provider_id", "mode": "wait" }),
+    )
+    .await;
+    assert!(delegated.ok, "delegate failed: {}", delegated.output);
+    let del_res: DelegateTaskRes = serde_json::from_str(&delegated.output).unwrap();
+    assert_eq!(del_res.task.model.as_deref(), Some("cf-inherited-model"));
+    let launched = invoke_tool(
+        &kernel,
+        "cf-root",
+        "launch_thread",
+        json!({ "title": "Inherited thread", "message": "Hello", "mode": "wait" }),
+    )
+    .await;
+    assert!(launched.ok, "launch_thread failed: {}", launched.output);
+    let _ = invoke_tool(&kernel, "cf-root", "swarm_title", json!({ "title": "CF Swarm" })).await;
+    let added = invoke_tool(
+        &kernel,
+        "cf-root",
+        "swarm_add",
+        json!({ "name": "alpha", "brief": "Say hello", "model": "cf-override-model" }),
+    )
+    .await;
+    assert!(added.ok, "swarm_add failed: {}", added.output);
+    let add_res: SwarmAddRes = serde_json::from_str(&added.output).unwrap();
+    assert_eq!(add_res.spawned[0].model.as_deref(), Some("cf-override-model"));
+    let status = invoke_tool(&kernel, "cf-root", "swarm_status", json!({})).await;
+    let status_res: SwarmStatusRes = serde_json::from_str(&status.output).unwrap();
+    let coord = status_res
+        .board
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|m| m.is_coordinator)
+        .unwrap();
+    assert_eq!(coord.model.as_deref(), Some("cf-inherited-model"));
+}

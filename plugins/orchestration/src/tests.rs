@@ -25,6 +25,8 @@ struct FakeHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
     sessions: Mutex<BTreeMap<String, SessionMeta>>,
     events: Mutex<BTreeMap<String, Vec<SessionEvent>>>,
+    checkpoints: Mutex<BTreeMap<String, Value>>,
+    providers_unready: Mutex<bool>,
     registered_tools: Mutex<Vec<String>>,
     cancelled: Mutex<Vec<String>>,
 }
@@ -103,6 +105,11 @@ impl FakeHost {
                     .unwrap_or_default();
                 Ok(serde_json::to_value(GetEventsRes { events }).unwrap())
             }
+            "get_checkpoint" => {
+                let sid = input["session_id"].as_str().unwrap_or_default();
+                let checkpoint = self.checkpoints.lock().unwrap().get(sid).cloned();
+                Ok(json!({ "checkpoint": checkpoint }))
+            }
             _ => Err(HostError::new("unknown_method", method)),
         }
     }
@@ -162,6 +169,13 @@ impl Host for FakeHost {
             services::STORAGE => self.handle_storage(method, input),
             services::SESSION => self.handle_session(method, input),
             services::LOOP => self.handle_loop(method, input),
+            services::PROVIDERS if method == "resolve_model" && *self.providers_unready.lock().unwrap() => {
+                Ok(json!({
+                    "config": { "provider": "", "model": "" },
+                    "provider_label": "",
+                    "ready": false
+                }))
+            }
             services::TOOLS if method == "register_tool" => {
                 if let Some(name) = input["def"]["name"].as_str() {
                     self.registered_tools.lock().unwrap().push(name.to_owned());
@@ -302,6 +316,7 @@ fn top_level_thread_launch_send_read_and_wait_work_end_to_end() {
         "launch_thread",
         serde_json::to_value(LaunchThreadReq {
             title: "Refactor auth".to_owned(),
+            caller_session_id: None,
             message: Some("Start plan".to_owned()),
             provider_id: None,
             model: None,
@@ -371,4 +386,51 @@ fn invoke_tool_routes_delegate_task_cleanly() {
     let res: nacho_contracts::tools::InvokeToolRes = serde_json::from_value(out).unwrap();
     assert!(res.ok);
     assert!(res.summary.contains("test"));
+}
+
+#[test]
+fn unready_providers_inherits_caller_checkpoint_for_delegate_and_launch() {
+    let host = FakeHost::default();
+    *host.providers_unready.lock().unwrap() = true;
+    let checkpoint = nacho_contracts::agent::LoopCheckpoint {
+        session_id: "cf-parent".to_owned(),
+        turn_id: 1,
+        step: 1,
+        max_steps: 32,
+        phase: LoopPhase::PendingModel,
+        model_config: nacho_contracts::llm::ModelConfig {
+            provider: "anthropic".to_owned(),
+            model: "claude-sonnet-4".to_owned(),
+            base_url: None,
+            api_key: Some("sk-remote".to_owned()),
+            max_tokens: None,
+        },
+        messages: Vec::new(),
+    };
+    host.checkpoints
+        .lock()
+        .unwrap()
+        .insert("cf-parent".to_owned(), serde_json::to_value(checkpoint).unwrap());
+    let del: nacho_contracts::tools::InvokeToolRes = call_orch(
+        &host,
+        "invoke_tool",
+        serde_json::to_value(InvokeToolReq {
+            session_id: "cf-parent".to_owned(),
+            tool_name: "delegate_task".to_owned(),
+            arguments: json!({ "task": "Say hi", "mode": "wait" }),
+        })
+        .unwrap(),
+    );
+    assert!(del.ok);
+    let launched: nacho_contracts::tools::InvokeToolRes = call_orch(
+        &host,
+        "invoke_tool",
+        serde_json::to_value(InvokeToolReq {
+            session_id: "cf-parent".to_owned(),
+            tool_name: "launch_thread".to_owned(),
+            arguments: json!({ "title": "Peer", "message": "Hi", "mode": "wait" }),
+        })
+        .unwrap(),
+    );
+    assert!(launched.ok);
 }

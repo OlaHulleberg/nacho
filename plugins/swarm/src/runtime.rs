@@ -1,9 +1,10 @@
-use nacho_contracts::agent::{RunTurnReq, TurnRes};
+use nacho_contracts::agent::{LoopCheckpoint, RunTurnReq, TurnRes};
 use nacho_contracts::llm::ModelConfig;
 use nacho_contracts::projects::{GetSessionProjectReq, SessionProjectRes};
 use nacho_contracts::providers::ResolveModelRes;
 use nacho_contracts::runtime::{GetThreadRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes};
 use nacho_contracts::services;
+use nacho_contracts::session::{CheckpointGetReq, CheckpointGetRes};
 use nacho_contracts::tools::CancelTurnReq;
 use serde_json::{Value, json};
 
@@ -13,17 +14,12 @@ const DEFAULT_MAX_STEPS: u32 = 48;
 
 pub(crate) async fn resolve_model<H: Host>(
     host: &H,
+    fallback_session_id: Option<&str>,
     provider_id: Option<&str>,
     model: Option<&str>,
 ) -> Result<ModelConfig, HostError> {
     if provider_id == Some("mock") {
-        return Ok(ModelConfig {
-            provider: "mock".to_owned(),
-            model: model.unwrap_or("mock-model").to_owned(),
-            base_url: None,
-            api_key: None,
-            max_tokens: None,
-        });
+        return Ok(mock_model_config(Some("mock"), model));
     }
     let request = json!({
         "provider_id": provider_id,
@@ -35,18 +31,75 @@ pub(crate) async fn resolve_model<H: Host>(
         Ok(res) if res.ready && !res.config.provider.is_empty() && !res.config.model.is_empty() => {
             Ok(res.config)
         }
-        Ok(_) => Err(HostError::new(
-            "provider_not_ready",
-            "No ready model provider is configured for the swarm worker.",
-        )),
-        Err(error) if service_unavailable(&error) => Ok(ModelConfig {
-            provider: provider_id.unwrap_or("mock").to_owned(),
-            model: model.unwrap_or("mock-model").to_owned(),
-            base_url: None,
-            api_key: None,
-            max_tokens: None,
-        }),
+        Ok(_) => {
+            if let Some(inherited) =
+                inherit_session_model(host, fallback_session_id, provider_id, model).await
+            {
+                return Ok(inherited);
+            }
+            Err(HostError::new(
+                "provider_not_ready",
+                "No ready model provider is configured for the swarm worker.",
+            ))
+        }
+        Err(error) if service_unavailable(&error) => {
+            if let Some(inherited) =
+                inherit_session_model(host, fallback_session_id, provider_id, model).await
+            {
+                return Ok(inherited);
+            }
+            Ok(mock_model_config(provider_id, model))
+        }
         Err(error) => Err(error),
+    }
+}
+
+pub(crate) async fn session_model_config<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Option<ModelConfig> {
+    let req = CheckpointGetReq {
+        session_id: session_id.to_owned(),
+    };
+    let res: CheckpointGetRes = call_json(host, services::SESSION, "get_checkpoint", &req)
+        .await
+        .ok()?;
+    let checkpoint = serde_json::from_value::<LoopCheckpoint>(res.checkpoint?).ok()?;
+    if checkpoint.model_config.provider.is_empty() || checkpoint.model_config.model.is_empty() {
+        return None;
+    }
+    Some(checkpoint.model_config)
+}
+
+async fn inherit_session_model<H: Host>(
+    host: &H,
+    fallback_session_id: Option<&str>,
+    provider_id: Option<&str>,
+    model: Option<&str>,
+) -> Option<ModelConfig> {
+    let session_id = fallback_session_id?.trim();
+    if session_id.is_empty() {
+        return None;
+    }
+    let mut cfg = session_model_config(host, session_id).await?;
+    if let Some(wanted) = provider_id.map(str::trim).filter(|id| !id.is_empty())
+        && !wanted.eq_ignore_ascii_case(&cfg.provider)
+    {
+        return None;
+    }
+    if let Some(wanted_model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        cfg.model = wanted_model.to_owned();
+    }
+    Some(cfg)
+}
+
+fn mock_model_config(provider_id: Option<&str>, model: Option<&str>) -> ModelConfig {
+    ModelConfig {
+        provider: provider_id.unwrap_or("mock").to_owned(),
+        model: model.unwrap_or("mock-model").to_owned(),
+        base_url: None,
+        api_key: None,
+        max_tokens: None,
     }
 }
 

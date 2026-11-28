@@ -16,6 +16,7 @@ const DEFAULT_MAX_STEPS: u32 = 48;
 
 pub(crate) async fn resolve_model<H: Host>(
     host: &H,
+    fallback_session_id: Option<&str>,
     provider_id: Option<&str>,
     model: Option<&str>,
 ) -> Result<ModelConfig, HostError> {
@@ -32,11 +33,25 @@ pub(crate) async fn resolve_model<H: Host>(
         Ok(res) if res.ready && !res.config.provider.is_empty() && !res.config.model.is_empty() => {
             Ok(res.config)
         }
-        Ok(_) => Err(HostError::new(
-            "provider_not_ready",
-            "No ready model provider is configured for the requested target.",
-        )),
-        Err(error) if service_unavailable(&error) => Ok(mock_model_config(provider_id, model)),
+        Ok(_) => {
+            if let Some(inherited) =
+                inherit_session_model(host, fallback_session_id, provider_id, model).await
+            {
+                return Ok(inherited);
+            }
+            Err(HostError::new(
+                "provider_not_ready",
+                "No ready model provider is configured for the requested target.",
+            ))
+        }
+        Err(error) if service_unavailable(&error) => {
+            if let Some(inherited) =
+                inherit_session_model(host, fallback_session_id, provider_id, model).await
+            {
+                return Ok(inherited);
+            }
+            Ok(mock_model_config(provider_id, model))
+        }
         Err(error) => Err(error),
     }
 }
@@ -53,7 +68,29 @@ pub(crate) async fn resolve_model_for_session<H: Host>(
     {
         return Ok(existing);
     }
-    resolve_model(host, provider_id, model).await
+    resolve_model(host, Some(session_id), provider_id, model).await
+}
+
+async fn inherit_session_model<H: Host>(
+    host: &H,
+    fallback_session_id: Option<&str>,
+    provider_id: Option<&str>,
+    model: Option<&str>,
+) -> Option<ModelConfig> {
+    let session_id = fallback_session_id?.trim();
+    if session_id.is_empty() {
+        return None;
+    }
+    let mut cfg = session_model_config(host, session_id).await?;
+    if let Some(wanted) = provider_id.map(str::trim).filter(|id| !id.is_empty())
+        && !wanted.eq_ignore_ascii_case(&cfg.provider)
+    {
+        return None;
+    }
+    if let Some(wanted_model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        cfg.model = wanted_model.to_owned();
+    }
+    Some(cfg)
 }
 
 async fn session_model_config<H: Host>(host: &H, session_id: &str) -> Option<ModelConfig> {

@@ -53,8 +53,9 @@ pub(crate) async fn add_workers<H: Host>(
     if brief.is_empty() {
         return Err(HostError::new("invalid_brief", "worker brief must not be empty"));
     }
-    let _ = runtime::resolve_model(
+    let resolved = runtime::resolve_model(
         host,
+        Some(&request.session_id),
         request.provider_id.as_deref(),
         request.model.as_deref(),
     )
@@ -71,6 +72,7 @@ pub(crate) async fn add_workers<H: Host>(
             caller: &caller,
             name: &worker_name,
             brief: &worker_brief,
+            model: request.model.as_deref().unwrap_or(resolved.model.as_str()),
         };
         let member = create_worker(host, &board, &request, &spec).await?;
         let post_body = format!("@{worker_name} {worker_brief}");
@@ -253,24 +255,36 @@ pub(crate) async fn wake_member<H: Host>(
     let unread = store::read_messages(host, &board.board_id, member.last_read_seq, Some(50)).await?;
     let seq_before = unread.last().map_or(member.last_read_seq, |msg| msg.seq);
     let prompt = format_wake_prompt(&board, &member, &unread);
-    let answer = run_member_turn(host, &member, prompt).await;
+    let answer = run_member_turn(host, &board.coordinator_session_id, &member, prompt).await;
     finalize_member_wake(host, &board.board_id, &member.name, seq_before, answer).await
 }
 
-async fn run_member_turn<H: Host>(host: &H, member: &SwarmMember, prompt: String) -> Option<String> {
-    let config = runtime::resolve_model(
+async fn run_member_turn<H: Host>(
+    host: &H,
+    coordinator_session_id: &str,
+    member: &SwarmMember,
+    prompt: String,
+) -> Option<String> {
+    let config = match runtime::resolve_model(
         host,
+        Some(coordinator_session_id),
         member.provider_id.as_deref(),
         member.model.as_deref(),
     )
     .await
-    .ok()?;
-    let turn = runtime::run_session_turn(host, &member.session_id, prompt, config)
-        .await
-        .ok()?;
-    match turn.phase {
-        nacho_contracts::agent::LoopPhase::Completed { answer } => Some(answer),
-        _ => None,
+    {
+        Ok(config) => config,
+        Err(error) => return Some(format!("Failed to start turn: {}", error.message)),
+    };
+    match runtime::run_session_turn(host, &member.session_id, prompt, config).await {
+        Ok(turn) => match turn.phase {
+            nacho_contracts::agent::LoopPhase::Completed { answer } => Some(answer),
+            nacho_contracts::agent::LoopPhase::Failed { error } => {
+                Some(format!("Turn failed: {error}"))
+            }
+            _ => None,
+        },
+        Err(error) => Some(format!("Turn error: {}", error.message)),
     }
 }
 
@@ -329,14 +343,15 @@ async fn ensure_board<H: Host>(
         return Ok(board);
     }
     let board_id = store::next_board_id(host).await?;
+    let coord_cfg = runtime::session_model_config(host, session_id).await;
     let coordinator = SwarmMember {
         name: COORDINATOR.to_owned(),
         session_id: session_id.to_owned(),
         is_coordinator: true,
         added_by: "user".to_owned(),
         state: SwarmMemberState::Working,
-        provider_id: None,
-        model: None,
+        provider_id: coord_cfg.as_ref().map(|cfg| cfg.provider.clone()),
+        model: coord_cfg.as_ref().map(|cfg| cfg.model.clone()),
         runtime_id: None,
         brief: default_title.to_owned(),
         last_read_seq: 0,
@@ -383,6 +398,7 @@ struct WorkerSpec<'a> {
     caller: &'a str,
     name: &'a str,
     brief: &'a str,
+    model: &'a str,
 }
 
 async fn create_worker<H: Host>(
@@ -408,7 +424,7 @@ async fn create_worker<H: Host>(
         added_by: spec.caller.to_owned(),
         state: SwarmMemberState::Waiting,
         provider_id: request.provider_id.clone(),
-        model: request.model.clone(),
+        model: Some(spec.model.to_owned()),
         runtime_id: request.runtime_id.clone(),
         brief: spec.brief.to_owned(),
         last_read_seq: board.next_seq.saturating_sub(1),

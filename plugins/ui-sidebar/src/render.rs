@@ -268,6 +268,7 @@ fn project_shelf(projects: &ProjectView) -> UiNode {
         action_id: "set_settings_tab".to_owned(),
         payload: json!({ "tab": "workspaces" }),
         children: vec![nodes::row(6, items), nodes::row(4, right)],
+        context_menu: Vec::new(),
     };
     nodes::boxed(
         NodeStyle {
@@ -435,7 +436,47 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
         action_id: "select_session".to_owned(),
         payload: json!({ "session_id": &session.id }),
         children: vec![top_row, title, bottom_row],
+        context_menu: thread_context_menu(session),
     }
+}
+
+fn thread_context_menu(session: &SessionMeta) -> Vec<DropdownItem> {
+    vec![
+        DropdownItem {
+            id: format!("ctx-copy-id-{}", session.id),
+            label: "Copy thread ID".to_owned(),
+            subtitle: Some(session.id.clone()),
+            icon: Some("copy".to_owned()),
+            badge: None,
+            group: None,
+            group_icon: None,
+            divider: MenuDivider::None,
+            active: false,
+            disabled: false,
+            tone: UiTone::Default,
+            service: "client.clipboard".to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "copy".to_owned(),
+            payload: json!({ "text": &session.id }),
+        },
+        DropdownItem {
+            id: format!("ctx-del-thread-{}", session.id),
+            label: "Delete thread".to_owned(),
+            subtitle: None,
+            icon: Some("x".to_owned()),
+            badge: None,
+            group: None,
+            group_icon: None,
+            divider: MenuDivider::Before,
+            active: false,
+            disabled: false,
+            tone: UiTone::Danger,
+            service: SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "delete_session".to_owned(),
+            payload: json!({ "session_id": &session.id }),
+        },
+    ]
 }
 
 fn thread_card_top(

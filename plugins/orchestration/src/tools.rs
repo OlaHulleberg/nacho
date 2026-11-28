@@ -42,7 +42,7 @@ pub(crate) async fn invoke_tool<H: Host>(
         "delegate_task" => run_delegate(host, &request.session_id, request.arguments).await,
         "task_status" => run_status(host, request.arguments).await,
         "task_cancel" => run_cancel(host, request.arguments).await,
-        "launch_thread" => run_launch(host, request.arguments).await,
+        "launch_thread" => run_launch(host, &request.session_id, request.arguments).await,
         "list_threads" => run_list_threads(host, request.arguments).await,
         "read_thread" => run_read_thread(host, request.arguments).await,
         "send_to_thread" => run_send_thread(host, request.arguments).await,
@@ -117,8 +117,15 @@ async fn run_cancel<H: Host>(host: &H, arguments: Value) -> Result<InvokeToolRes
     Ok(ok_json(summary, &res))
 }
 
-async fn run_launch<H: Host>(host: &H, arguments: Value) -> Result<InvokeToolRes, HostError> {
-    let req: LaunchThreadReq = decode(arguments)?;
+async fn run_launch<H: Host>(
+    host: &H,
+    caller_session_id: &str,
+    arguments: Value,
+) -> Result<InvokeToolRes, HostError> {
+    let mut req: LaunchThreadReq = decode(arguments)?;
+    if req.caller_session_id.is_none() {
+        req.caller_session_id = Some(caller_session_id.to_owned());
+    }
     let res = threads::launch_thread(host, req).await?;
     let summary = format!("Launched thread {} ({})", res.session.title, res.session.id);
     Ok(ok_json(summary, &res))

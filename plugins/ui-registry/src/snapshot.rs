@@ -138,6 +138,7 @@ fn resolve_node(surfaces: &[UiSurface], node: &UiNode, depth: usize) -> UiNode {
             action_id,
             payload,
             children,
+            context_menu,
         } => UiNode::Clickable {
             id: id.clone(),
             style: style.clone(),
@@ -147,6 +148,7 @@ fn resolve_node(surfaces: &[UiSurface], node: &UiNode, depth: usize) -> UiNode {
             action_id: action_id.clone(),
             payload: payload.clone(),
             children: resolve_children(surfaces, children, depth),
+            context_menu: context_menu.clone(),
         },
         UiNode::Scroll {
             id,

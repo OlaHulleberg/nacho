@@ -25,6 +25,8 @@ struct FakeHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
     logs: Mutex<BTreeMap<String, Vec<LogEntry>>>,
     sessions: Mutex<BTreeMap<String, SessionMeta>>,
+    checkpoints: Mutex<BTreeMap<String, Value>>,
+    providers_unready: Mutex<bool>,
     registered_tools: Mutex<Vec<String>>,
     turns_run: Mutex<Vec<String>>,
 }
@@ -103,6 +105,11 @@ impl FakeHost {
                 self.sessions.lock().unwrap().insert(req.id, meta.clone());
                 Ok(serde_json::to_value(meta).unwrap())
             }
+            "get_checkpoint" => {
+                let sid = input["session_id"].as_str().unwrap_or_default();
+                let checkpoint = self.checkpoints.lock().unwrap().get(sid).cloned();
+                Ok(serde_json::json!({ "checkpoint": checkpoint }))
+            }
             _ => Err(HostError::new("unknown_method", method)),
         }
     }
@@ -139,6 +146,13 @@ impl Host for FakeHost {
             services::STORAGE => self.handle_storage(method, input),
             services::SESSION => self.handle_session(method, input),
             services::LOOP => self.handle_loop(method, input),
+            services::PROVIDERS if method == "resolve_model" && *self.providers_unready.lock().unwrap() => {
+                Ok(serde_json::json!({
+                    "config": { "provider": "", "model": "" },
+                    "provider_label": "",
+                    "ready": false
+                }))
+            }
             services::TOOLS if method == "register_tool" => {
                 if let Some(name) = input["def"]["name"].as_str() {
                     self.registered_tools.lock().unwrap().push(name.to_owned());
@@ -281,4 +295,56 @@ fn swarm_kill_marks_worker_killed_in_status() {
         .find(|m| m.name == "dev-2")
         .unwrap();
     assert_eq!(dev2.state, SwarmMemberState::Killed);
+}
+
+#[test]
+fn unready_providers_inherits_coordinator_checkpoint_for_workers() {
+    let host = FakeHost::default();
+    *host.providers_unready.lock().unwrap() = true;
+    let checkpoint = nacho_contracts::agent::LoopCheckpoint {
+        session_id: "cf-coord".to_owned(),
+        turn_id: 1,
+        step: 1,
+        max_steps: 32,
+        phase: LoopPhase::PendingModel,
+        model_config: nacho_contracts::llm::ModelConfig {
+            provider: "anthropic".to_owned(),
+            model: "claude-sonnet-4".to_owned(),
+            base_url: None,
+            api_key: Some("sk-remote".to_owned()),
+            max_tokens: None,
+        },
+        messages: Vec::new(),
+    };
+    host.checkpoints
+        .lock()
+        .unwrap()
+        .insert("cf-coord".to_owned(), serde_json::to_value(checkpoint).unwrap());
+    let board: nacho_contracts::swarm::SwarmBoard = call_swarm(
+        &host,
+        "title",
+        serde_json::to_value(SwarmTitleReq {
+            session_id: "cf-coord".to_owned(),
+            title: "Remote Swarm".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(board.members[0].model.as_deref(), Some("claude-sonnet-4"));
+    let added: SwarmAddRes = call_swarm(
+        &host,
+        "add",
+        serde_json::to_value(SwarmAddReq {
+            session_id: "cf-coord".to_owned(),
+            name: "alpha".to_owned(),
+            brief: "Say hello".to_owned(),
+            n: None,
+            tasks: Vec::new(),
+            provider_id: None,
+            model: Some("claude-haiku-4".to_owned()),
+            runtime_id: None,
+        })
+        .unwrap(),
+    );
+    assert_eq!(added.spawned[0].model.as_deref(), Some("claude-haiku-4"));
+    assert_eq!(host.turns_run.lock().unwrap().len(), 1);
 }

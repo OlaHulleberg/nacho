@@ -7,8 +7,8 @@ use nacho_contracts::swarm::{
     SwarmReadRes,
 };
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode,
-    UiTone,
+    Align, Axis, BorderSide, ButtonVariant, DropdownItem, Justify, MenuDivider, NodeStyle,
+    SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde_json::{Value, json};
 
@@ -173,6 +173,7 @@ fn task_card(task: &DelegatedTask, selected_session: Option<&str>) -> UiNode {
         action_id: "select_session".to_owned(),
         payload: json!({ "session_id": &task.child_session_id }),
         children: card_children,
+        context_menu: vec![copy_thread_id_item(&task.child_session_id)],
     }
 }
 
@@ -308,6 +309,27 @@ fn member_row(board: &SwarmBoard, member: &SwarmMember) -> UiNode {
             ),
             nodes::row(4, right),
         ],
+        context_menu: vec![copy_thread_id_item(&member.session_id)],
+    }
+}
+
+fn copy_thread_id_item(session_id: &str) -> DropdownItem {
+    DropdownItem {
+        id: format!("ctx-agent-copy-{session_id}"),
+        label: "Copy thread ID".to_owned(),
+        subtitle: Some(session_id.to_owned()),
+        icon: Some("copy".to_owned()),
+        badge: None,
+        group: None,
+        group_icon: None,
+        divider: MenuDivider::None,
+        active: false,
+        disabled: false,
+        tone: UiTone::Default,
+        service: "client.clipboard".to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "copy".to_owned(),
+        payload: json!({ "text": session_id }),
     }
 }
 

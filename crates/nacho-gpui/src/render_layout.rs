@@ -1,16 +1,17 @@
 use gpui::{
-    AnyElement, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement as _, ScrollEvent, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, WindowControlArea, div, px,
+    StatefulInteractiveElement as _, Styled as _, WindowControlArea, div, px, svg,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
 use nacho_contracts::ui::{
-    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, Justify, NodeStyle,
-    SurfaceBg, UiActionReq, UiNode, UiTone, WindowRegion,
+    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, DropdownItem, Justify,
+    MenuDivider, NodeStyle, SurfaceBg, UiActionReq, UiNode, UiTone, WindowRegion,
 };
 
-use crate::app::{DragState, ScrollFollow};
+use crate::app::{ContextMenuState, DragState, NachoApp, ScrollFollow};
+use crate::assets::resolve_icon_path;
 use crate::render_anim::apply_animation;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, render_children, tone_card_colors};
@@ -173,6 +174,7 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
         action_id,
         payload,
         children,
+        context_menu,
     } = node
     else {
         return div().into_any_element();
@@ -207,14 +209,150 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
     };
     let el = apply_clickable_states(el, *active, style.bg.is_some(), style.border.is_some(), palette)
         .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            this.close_context_menu(cx);
             this.dispatch_ui_action(req.clone(), cx);
-        }))
-        .children(rendered);
+        }));
+    let el = bind_context_menu(rctx, el, id, context_menu).children(rendered);
     apply_animation(
         el,
         SharedString::from(format!("anim-click-{id}-{path}")),
         style.animation.as_ref(),
     )
+}
+
+fn bind_context_menu(
+    rctx: &mut RenderCtx<'_, '_>,
+    el: Stateful<Div>,
+    id: &str,
+    items: &[DropdownItem],
+) -> Stateful<Div> {
+    if items.is_empty() {
+        return el;
+    }
+    let menu_id = id.to_owned();
+    let menu_items = items.to_vec();
+    el.on_mouse_down(
+        MouseButton::Right,
+        rctx.cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            this.open_context_menu(menu_id.clone(), ev.position, menu_items.clone(), cx);
+        }),
+    )
+}
+
+pub fn render_context_menu_overlay(
+    menu: &ContextMenuState,
+    palette: NachoPalette,
+    cx: &mut Context<NachoApp>,
+) -> AnyElement {
+    let mut rows = v_flex().gap(px(2.));
+    for item in &menu.items {
+        if item.divider == MenuDivider::Before {
+            rows = rows.child(
+                div()
+                    .w_full()
+                    .h(px(1.))
+                    .my(px(3.))
+                    .bg(palette.border),
+            );
+        }
+        rows = rows.child(render_context_menu_item(&menu.id, item, palette, cx));
+    }
+    let card = div()
+        .id("context-menu-card")
+        .absolute()
+        .left(menu.position.x)
+        .top(menu.position.y)
+        .min_w(px(208.))
+        .max_w(px(280.))
+        .p(px(5.))
+        .rounded(px(10.))
+        .bg(palette.card)
+        .border_1()
+        .border_color(palette.border_strong)
+        .shadow_lg()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .child(rows);
+    div()
+        .id("context-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.close_context_menu(cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.close_context_menu(cx)),
+        )
+        .child(card)
+        .into_any_element()
+}
+
+fn render_context_menu_item(
+    menu_id: &str,
+    item: &DropdownItem,
+    palette: NachoPalette,
+    cx: &mut Context<NachoApp>,
+) -> AnyElement {
+    let fg = match item.tone {
+        UiTone::Danger => palette.failed_fg,
+        UiTone::Accent => palette.accent,
+        UiTone::Success => palette.active_fg,
+        UiTone::Warning => palette.pending_fg,
+        UiTone::Muted => palette.muted,
+        UiTone::Default => palette.text,
+    };
+    let req = UiActionReq {
+        surface_id: menu_id.to_owned(),
+        plugin_id: item.plugin_id.clone(),
+        service: item.service.clone(),
+        action_id: item.action_id.clone(),
+        payload: item.payload.clone(),
+    };
+    let mut text_col = v_flex().min_w_0().flex_1().child(
+        div()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg)
+            .truncate()
+            .child(item.label.clone()),
+    );
+    if let Some(sub) = item.subtitle.as_deref() {
+        text_col = text_col.child(
+            div()
+                .text_size(px(11.))
+                .text_color(palette.muted)
+                .truncate()
+                .child(sub.to_owned()),
+        );
+    }
+    let mut row = h_flex()
+        .id(SharedString::from(format!("ctx-item-{}", item.id)))
+        .w_full()
+        .items_center()
+        .gap(px(8.))
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.hover))
+        .active(move |s| s.bg(palette.pressed))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.close_context_menu(cx);
+            this.dispatch_ui_action(req.clone(), cx);
+        }));
+    if let Some(icon) = item.icon.as_deref() {
+        row = row.child(
+            svg()
+                .path(resolve_icon_path(icon))
+                .size(px(13.))
+                .text_color(fg)
+                .flex_shrink_0(),
+        );
+    }
+    row.child(text_col).into_any_element()
 }
 
 fn render_scroll(

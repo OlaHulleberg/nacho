@@ -21,6 +21,8 @@ pub(crate) struct ExecuteThreadTurnReq {
     pub thread_id: String,
     pub message: String,
     #[serde(default)]
+    pub caller_session_id: Option<String>,
+    #[serde(default)]
     pub provider_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -80,6 +82,7 @@ pub(crate) async fn launch_thread<H: Host>(
     let turn_req = ExecuteThreadTurnReq {
         thread_id: id,
         message,
+        caller_session_id: request.caller_session_id,
         provider_id: request.provider_id,
         model: request.model,
     };
@@ -95,13 +98,7 @@ pub(crate) async fn execute_thread_turn<H: Host>(
     host: &H,
     request: ExecuteThreadTurnReq,
 ) -> Result<Option<String>, HostError> {
-    let config = runtime::resolve_model_for_session(
-        host,
-        &request.thread_id,
-        request.provider_id.as_deref(),
-        request.model.as_deref(),
-    )
-    .await?;
+    let config = resolve_thread_model(host, &request).await?;
     let turn = runtime::run_session_turn(host, &request.thread_id, request.message, config).await?;
     let _ = host
         .emit(topics::UI_UPDATED, json!({ "session_id": &request.thread_id }))
@@ -185,6 +182,7 @@ pub(crate) async fn send_to_thread<H: Host>(
     let turn_req = ExecuteThreadTurnReq {
         thread_id: request.thread_id.clone(),
         message: body.to_owned(),
+        caller_session_id: None,
         provider_id: None,
         model: None,
     };
@@ -256,19 +254,14 @@ async fn dispatch_thread_message<H: Host>(
     wait: bool,
 ) -> Result<Option<String>, HostError> {
     if !wait && host.can_spawn() {
-        let _ = runtime::resolve_model_for_session(
-            host,
-            &turn.thread_id,
-            turn.provider_id.as_deref(),
-            turn.model.as_deref(),
-        )
-        .await?;
+        let _ = resolve_thread_model(host, &turn).await?;
         let spawned = host.spawn_call(
             services::ORCHESTRATION.to_owned(),
             "_execute_thread_turn".to_owned(),
             json!({
                 "thread_id": turn.thread_id,
                 "message": turn.message,
+                "caller_session_id": turn.caller_session_id,
                 "provider_id": turn.provider_id,
                 "model": turn.model
             }),
@@ -278,4 +271,27 @@ async fn dispatch_thread_message<H: Host>(
         }
     }
     execute_thread_turn(host, turn).await
+}
+
+async fn resolve_thread_model<H: Host>(
+    host: &H,
+    turn: &ExecuteThreadTurnReq,
+) -> Result<nacho_contracts::llm::ModelConfig, HostError> {
+    if let Ok(cfg) = runtime::resolve_model_for_session(
+        host,
+        &turn.thread_id,
+        turn.provider_id.as_deref(),
+        turn.model.as_deref(),
+    )
+    .await
+    {
+        return Ok(cfg);
+    }
+    runtime::resolve_model(
+        host,
+        turn.caller_session_id.as_deref(),
+        turn.provider_id.as_deref(),
+        turn.model.as_deref(),
+    )
+    .await
 }
