@@ -109,7 +109,7 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
         el = el.overflow_hidden();
     }
     if *active && style.bg.is_none() {
-        el = el.bg(palette.hover);
+        el = el.bg(palette.hover).border_1().border_color(palette.border);
     }
     if let Some(group) = style.hover_group.as_deref() {
         el = el.group(SharedString::from(group.to_owned()));

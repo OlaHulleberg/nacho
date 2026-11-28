@@ -50,12 +50,16 @@ pub(crate) struct SearchArgs {
 pub(crate) struct RunArgs {
     pub command: String,
     #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CodeArgs {
     pub code: String,
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]
@@ -153,14 +157,15 @@ fn search_definition() -> ToolDef {
 fn run_definition() -> ToolDef {
     ToolDef {
         name: RUN_COMMAND.to_owned(),
-        description: "Run a shell command in the project root and return its output.".to_owned(),
+        description: "Run a shell command in the project root and return its output. Always provide a concise human-readable description.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "command": { "type": "string" },
+                "command": { "type": "string", "description": "Shell command to execute" },
+                "description": { "type": "string", "description": "Short 3-7 word description of what this command does" },
                 "timeout_ms": { "type": "integer" }
             },
-            "required": ["command"]
+            "required": ["command", "description"]
         }),
     }
 }
@@ -168,19 +173,20 @@ fn run_definition() -> ToolDef {
 fn code_definition() -> ToolDef {
     ToolDef {
         name: CODE_EXEC.to_owned(),
-        description: "Execute JavaScript (language: \"js\", with globals fs, files, console) or shell commands (language: \"sh\") against the session workspace in an isolated sandbox."
+        description: "Execute JavaScript (language: \"js\", with globals fs, files, console, and internet fetch()) or shell commands (language: \"sh\") against the session workspace. Always provide a concise human-readable description."
             .to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "code": { "type": "string" },
+                "code": { "type": "string", "description": "Code or shell script to run" },
+                "description": { "type": "string", "description": "Short 3-7 word description of what this execution does" },
                 "language": { "type": "string", "description": "Use \"js\" for JavaScript isolate or \"sh\" for shell" },
                 "backend": {
                     "type": "string",
                     "enum": ["auto", "isolate", "container", "local_wasm"]
                 }
             },
-            "required": ["code"]
+            "required": ["code", "description"]
         }),
     }
 }

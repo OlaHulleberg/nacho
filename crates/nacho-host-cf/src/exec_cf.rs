@@ -169,7 +169,6 @@ fn loader_options(main: &str, user: &str) -> Result<JsValue, KernelError> {
     )?;
     set(&options, "mainModule", &JsValue::from_str(MAIN_MODULE))?;
     set(&options, "modules", &modules)?;
-    set(&options, "globalOutbound", &JsValue::NULL)?;
     Ok(options.into())
 }
 
@@ -278,7 +277,7 @@ impl CfExecRouterPlugin {
     async fn run_container(&self, req: ExecRequest) -> Result<ExecResult, KernelError> {
         let env = JsValue::from(self.env.clone());
         let Ok(binding) = lookup_binding(&env, CONTAINER_BINDING) else {
-            return Ok(crate::shell_cf::run(&req));
+            return Ok(crate::shell_cf::run(&req).await);
         };
         let target = container_target(&binding, &req.session_id)?;
         let request = container_request(&req)?;

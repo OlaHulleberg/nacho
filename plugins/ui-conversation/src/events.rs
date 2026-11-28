@@ -170,10 +170,11 @@ fn tool_call(event: &SessionEvent, results: &BTreeMap<String, ToolResult>) -> Ui
         .get("call_id")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let name = tool_name(event);
     let result = results.get(call_id);
     let succeeded = result.is_none_or(is_ok);
     let tone = if succeeded {
-        UiTone::Muted
+        UiTone::Default
     } else {
         UiTone::Danger
     };
@@ -183,10 +184,10 @@ fn tool_call(event: &SessionEvent, results: &BTreeMap<String, ToolResult>) -> Ui
     }
     UiNode::Collapsible {
         id: format!("tool-{call_id}"),
-        title: tool_name(event),
-        subtitle: tool_subtitle(result),
-        trailing: Some(tool_trailing(result)),
-        icon: Some(tool_icon(&tool_name(event), result).to_owned()),
+        title: tool_title(event, &name, result),
+        subtitle: tool_subtitle(event, &name, result),
+        trailing: Some(tool_trailing(&name, result)),
+        icon: Some(tool_icon(&name, result).to_owned()),
         tone,
         default_open: false,
         children,
@@ -227,7 +228,90 @@ fn call_input(event: &SessionEvent) -> Vec<UiNode> {
     }]
 }
 
-fn tool_subtitle(result: Option<&ToolResult>) -> Option<String> {
+fn arg_str<'a>(event: &'a SessionEvent, key: &str) -> Option<&'a str> {
+    event
+        .payload
+        .get("arguments")
+        .and_then(|args| args.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn arg_u64(event: &SessionEvent, key: &str) -> Option<u64> {
+    event
+        .payload
+        .get("arguments")
+        .and_then(|args| args.get(key))
+        .and_then(Value::as_u64)
+}
+
+fn compact_snippet(text: &str, max_chars: usize) -> String {
+    let first = text.lines().next().unwrap_or(text).trim();
+    if first.chars().count() <= max_chars {
+        return first.to_owned();
+    }
+    let prefix: String = first.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
+
+fn tool_title(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> String {
+    match name {
+        "read_file" | "write_file" | "edit_file" => arg_str(event, "path")
+            .or_else(|| result.and_then(|item| item.file_path.as_deref()))
+            .unwrap_or(name)
+            .to_owned(),
+        "run_command" | "code_exec" => {
+            if let Some(desc) = arg_str(event, "description") {
+                return desc.to_owned();
+            }
+            if let Some(cmd) = arg_str(event, "command") {
+                return compact_snippet(cmd, 56);
+            }
+            if let Some(code) = arg_str(event, "code")
+                .or_else(|| event.payload.get("code").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return compact_snippet(code, 56);
+            }
+            if name == "run_command" {
+                "Run command".to_owned()
+            } else {
+                "Run script".to_owned()
+            }
+        }
+        "list_files" => arg_str(event, "path")
+            .map_or_else(|| "List files".to_owned(), |path| format!("List {path}")),
+        "search_files" => arg_str(event, "query")
+            .map_or_else(|| "Search files".to_owned(), |q| format!("Search \"{q}\"")),
+        _ => name.to_owned(),
+    }
+}
+
+fn tool_subtitle(
+    event: &SessionEvent,
+    name: &str,
+    result: Option<&ToolResult>,
+) -> Option<String> {
+    if name == "read_file" {
+        return match (arg_u64(event, "start_line"), arg_u64(event, "end_line")) {
+            (Some(start), Some(end)) => Some(format!("L{start}-{end}")),
+            (Some(start), None) => Some(format!("L{start}+")),
+            _ => None,
+        };
+    }
+    if matches!(name, "write_file" | "edit_file") {
+        return None;
+    }
+    if matches!(name, "run_command" | "code_exec") {
+        if let Some(item) = result
+            && !is_ok(item)
+        {
+            return Some(format!("exit {}", item.exit_code));
+        }
+        return None;
+    }
     let item = result?;
     if !item.summary.is_empty() {
         return Some(item.summary.clone());
@@ -238,12 +322,15 @@ fn tool_subtitle(result: Option<&ToolResult>) -> Option<String> {
     item.file_path.clone()
 }
 
-fn tool_trailing(result: Option<&ToolResult>) -> String {
+fn tool_trailing(name: &str, result: Option<&ToolResult>) -> String {
     let Some(item) = result else {
         return "running".to_owned();
     };
     if item.additions + item.deletions > 0 {
         return format!("+{} -{}", item.additions, item.deletions);
+    }
+    if matches!(name, "write_file" | "edit_file") && is_ok(item) {
+        return "+0 -0".to_owned();
     }
     if item.ok.is_some() {
         return if is_ok(item) { "ok" } else { "failed" }.to_owned();
@@ -252,18 +339,19 @@ fn tool_trailing(result: Option<&ToolResult>) -> String {
 }
 
 fn tool_icon(name: &str, result: Option<&ToolResult>) -> &'static str {
-    if matches!(name, "read_file" | "write_file" | "edit_file" | "list_files") {
-        return "file-code";
-    }
-    if name == "search_files" {
-        return "search";
-    }
-    if name == "web_fetch" {
-        return "globe";
-    }
-    match result {
-        Some(item) if !item.files_modified.is_empty() || item.file_path.is_some() => "file-code",
-        _ => "terminal",
+    match name {
+        "read_file" => "eye",
+        "write_file" | "edit_file" => "file-pen-line",
+        "list_files" => "folder",
+        "search_files" => "search",
+        "web_fetch" => "globe",
+        "run_command" | "code_exec" => "terminal",
+        _ => match result {
+            Some(item) if !item.files_modified.is_empty() || item.file_path.is_some() => {
+                "file-pen-line"
+            }
+            _ => "terminal",
+        },
     }
 }
 

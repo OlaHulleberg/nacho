@@ -643,3 +643,44 @@ fn render_returns_center_stage_surface() {
     );
     assert_eq!(surface.priority, 100);
 }
+
+fn tool_event(seq: u64, kind: &str, payload: Value) -> SessionEvent {
+    SessionEvent {
+        seq,
+        session_id: "sess-tools".to_owned(),
+        kind: kind.to_owned(),
+        payload,
+    }
+}
+
+#[test]
+fn tool_rows_show_description_eye_and_write_diff() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-tools" }));
+    host.events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            "sess-tools".to_owned(),
+            vec![
+                tool_event(1, "tool_call", json!({ "call_id": "c-bash", "name": "code_exec", "arguments": { "code": "fetch('https://example.com')", "description": "Fetch Cloudflare egress IP" } })),
+                tool_event(2, "tool_result", json!({ "call_id": "c-bash", "result": { "ok": true, "summary": "Fetch Cloudflare egress IP", "output": "1.1.1.1" } })),
+                tool_event(3, "tool_call", json!({ "call_id": "c-read", "name": "read_file", "arguments": { "path": "src/main.rs" } })),
+                tool_event(4, "tool_result", json!({ "call_id": "c-read", "result": { "ok": true, "file_path": "src/main.rs", "output": "fn main() {}" } })),
+                tool_event(5, "tool_call", json!({ "call_id": "c-write", "name": "write_file", "arguments": { "path": "scratch.txt", "content": "a\nb\nc\n" } })),
+                tool_event(6, "tool_result", json!({ "call_id": "c-write", "result": { "ok": true, "file_path": "scratch.txt", "additions": 3, "deletions": 1 } })),
+            ],
+        );
+    let tree = render(&host);
+    assert!(tree.contains("Fetch Cloudflare egress IP"));
+    assert!(tree.contains("\"icon\":\"eye\""));
+    assert!(tree.contains("\"title\":\"src/main.rs\""));
+    assert!(tree.contains("\"icon\":\"file-pen-line\""));
+    assert!(tree.contains("\"title\":\"scratch.txt\""));
+    assert!(tree.contains("\"+3 -1\""));
+}

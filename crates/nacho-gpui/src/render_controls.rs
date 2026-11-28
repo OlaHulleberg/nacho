@@ -67,7 +67,7 @@ fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
             icon_fg: palette.muted,
             hover_fg: palette.text,
         },
-        ButtonVariant::Ghost | ButtonVariant::Icon => ButtonStyle {
+        ButtonVariant::Ghost | ButtonVariant::Icon | ButtonVariant::CompactIcon => ButtonStyle {
             bg: gpui::transparent_black(),
             hover_bg: palette.hover,
             border: None,
@@ -174,7 +174,12 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
         &style,
     );
     if let Some(icon_name) = icon {
-        el = el.child(action_button_icon(icon_name, style.icon_fg));
+        let icon_px = if *variant == ButtonVariant::CompactIcon {
+            11.
+        } else {
+            14.
+        };
+        el = el.child(action_button_icon(icon_name, icon_px, style.icon_fg));
     }
     if let Some(text) = label {
         el = el.child(div().truncate().child(text.clone()));
@@ -196,10 +201,10 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
         .into_any_element()
 }
 
-fn action_button_icon(name: &str, color: Hsla) -> AnyElement {
+fn action_button_icon(name: &str, size_px: f32, color: Hsla) -> AnyElement {
     Icon::empty()
         .path(resolve_icon_path(name))
-        .size(px(14.))
+        .size(px(size_px))
         .text_color(color)
         .flex_shrink_0()
         .into_any_element()
@@ -221,7 +226,9 @@ fn styled_action_shell(
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(style.fg);
-    el = if icon_only {
+    el = if variant == ButtonVariant::CompactIcon {
+        el.size(px(18.)).rounded(px(5.))
+    } else if icon_only {
         el.size(px(28.)).rounded(px(7.))
     } else if matches!(variant, ButtonVariant::Ghost | ButtonVariant::Icon) {
         el.h(px(28.)).px_2().rounded(px(7.))
@@ -559,16 +566,49 @@ fn render_collapsible_header(
             this.toggle_disclosure(&toggle_id, default_val, cx);
         }));
     if let Some(meta) = trailing.as_deref().filter(|t| !t.trim().is_empty()) {
-        header = header.child(
-            div()
-                .text_xs()
-                .font_family("monospace")
-                .text_color(palette.muted)
-                .flex_shrink_0()
-                .child(meta.to_owned()),
-        );
+        header = header.child(render_collapsible_trailing(meta, palette));
     }
     header.into_any_element()
+}
+
+fn render_collapsible_trailing(meta: &str, palette: NachoPalette) -> AnyElement {
+    if let Some((add, del)) = parse_diff_trailing(meta) {
+        return h_flex()
+            .items_center()
+            .gap_1p5()
+            .flex_shrink_0()
+            .text_xs()
+            .font_family("monospace")
+            .child(div().text_color(palette.active_fg).child(add.to_owned()))
+            .child(div().text_color(palette.failed_fg).child(del.to_owned()))
+            .into_any_element();
+    }
+    div()
+        .text_xs()
+        .font_family("monospace")
+        .text_color(palette.muted)
+        .flex_shrink_0()
+        .child(meta.to_owned())
+        .into_any_element()
+}
+
+fn parse_diff_trailing(meta: &str) -> Option<(&str, &str)> {
+    let mut parts = meta.split_whitespace();
+    let add = parts.next()?;
+    let del = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let add_digits = add.strip_prefix('+')?;
+    let del_digits = del.strip_prefix('-')?;
+    if add_digits.is_empty()
+        || del_digits.is_empty()
+        || !add_digits.bytes().all(|b| b.is_ascii_digit())
+        || !del_digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((add, del))
 }
 
 fn render_collapsible_left(node: &UiNode, open: bool, palette: NachoPalette) -> AnyElement {
@@ -596,9 +636,14 @@ fn render_collapsible_left(node: &UiNode, open: bool, palette: NachoPalette) -> 
     if let Some(icon_name) = icon {
         left = left.child(
             Icon::empty()
-                .path(format!("icons/{icon_name}.svg"))
+                .path(resolve_icon_path(icon_name))
                 .size(px(14.))
-                .text_color(tone_fg(*tone, palette)),
+                .text_color(if *tone == UiTone::Default {
+                    palette.muted
+                } else {
+                    tone_fg(*tone, palette)
+                })
+                .flex_shrink_0(),
         );
     }
     left = left.child(

@@ -7,8 +7,8 @@ use nacho_contracts::session::{ListSessionsRes, SessionMeta};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant,
-    DropdownItem, DropdownTriggerStyle, Justify, MenuDivider, MenuPlacement, NodeStyle, TextSize,
-    UiNode, UiSlot, UiSurface, UiTone,
+    DropdownItem, DropdownTriggerStyle, Justify, MenuDivider, MenuPlacement, NodeStyle, SurfaceBg,
+    TextSize, UiNode, UiSlot, UiSurface, UiTone,
 };
 use serde_json::{Value, json};
 
@@ -293,8 +293,8 @@ fn threads(input: &ThreadListInput<'_>) -> UiNode {
             axis: Axis::Vertical,
             flex_grow: Some(1),
             padding_x: Some(8),
-            padding_y: Some(4),
-            gap: Some(4),
+            padding_y: Some(6),
+            gap: Some(6),
             ..NodeStyle::default()
         },
         children,
@@ -323,26 +323,73 @@ fn matches(session: &SessionMeta, query: &str) -> bool {
         || session.id.to_lowercase().contains(query)
 }
 
+fn project_monogram(name: &str) -> String {
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if words.len() >= 2 {
+        let a = words[0].chars().next().unwrap_or('N');
+        let b = words[1].chars().next().unwrap_or('O');
+        return format!("{a}{b}").to_uppercase();
+    }
+    let chars: Vec<char> = words
+        .first()
+        .copied()
+        .unwrap_or("NO")
+        .chars()
+        .collect();
+    match chars.as_slice() {
+        [] => "NO".to_owned(),
+        [only] => only.to_uppercase().to_string(),
+        [first, .., last] => format!("{first}{last}").to_uppercase(),
+    }
+}
+
+fn project_badge(project_name: &str) -> UiNode {
+    if project_name == "No project" {
+        return nodes::icon("folder", 13, UiTone::Muted);
+    }
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            height: Some(18),
+            padding_x: Some(4),
+            radius: Some(5),
+            bg: Some(SurfaceBg::AccentSoft),
+            align: Some(Align::Center),
+            justify: Some(Justify::Center),
+            ..NodeStyle::default()
+        },
+        vec![nodes::label(
+            project_monogram(project_name),
+            TextSize::Xs,
+            UiTone::Accent,
+            true,
+        )],
+    )
+}
+
 fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
     let selected = meta.studio.active_view == "chat"
         && meta.studio.selected_session_id.as_deref() == Some(session.id.as_str());
     let group_id = format!("thread-row-{}", session.id);
     let top_row = thread_card_top(meta, session, &group_id);
     let title = nodes::label(
-        truncate_label(&session.title, 30),
-        TextSize::Sm,
+        truncate_label(&session.title, 26),
+        TextSize::Base,
         UiTone::Default,
-        selected,
+        true,
     );
     let bottom_row = thread_card_bottom(meta, session);
     UiNode::Clickable {
         id: format!("thread-{}", session.id),
         style: NodeStyle {
             axis: Axis::Vertical,
-            padding_x: Some(10),
-            padding_y: Some(8),
-            gap: Some(3),
-            radius: Some(9),
+            padding_x: Some(11),
+            padding_y: Some(10),
+            gap: Some(6),
+            radius: Some(10),
             hover_group: Some(group_id),
             ..NodeStyle::default()
         },
@@ -357,11 +404,11 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
 
 fn thread_card_top(meta: &ThreadMeta<'_>, session: &SessionMeta, group_id: &str) -> UiNode {
     let left = nodes::row(
-        5,
+        6,
         vec![
-            nodes::icon("folder", 12, UiTone::Muted),
+            project_badge(meta.project_name),
             nodes::label(
-                truncate_label(meta.project_name, 16),
+                truncate_label(meta.project_name, 15),
                 TextSize::Xs,
                 UiTone::Muted,
                 false,
@@ -370,11 +417,11 @@ fn thread_card_top(meta: &ThreadMeta<'_>, session: &SessionMeta, group_id: &str)
     );
     let mut right_items = Vec::new();
     if meta.running_ids.contains(&session.id) {
-        right_items.push(UiNode::StatusDot {
-            tone: UiTone::Accent,
-            size: Some(6),
+        right_items.push(UiNode::Spinner {
+            label: None,
+            size: Some(12),
         });
-        right_items.push(nodes::label("Working", TextSize::Xs, UiTone::Accent, false));
+        right_items.push(nodes::label("Working", TextSize::Xs, UiTone::Accent, true));
     } else if session.parent_session_id.is_some() {
         right_items.push(nodes::icon("git-branch", 11, UiTone::Muted));
         right_items.push(nodes::label("Fork", TextSize::Xs, UiTone::Muted, false));
@@ -383,12 +430,13 @@ fn thread_card_top(meta: &ThreadMeta<'_>, session: &SessionMeta, group_id: &str)
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
+            height: Some(18),
             align: Some(Align::Center),
             justify: Some(Justify::Between),
             gap: Some(6),
             ..NodeStyle::default()
         },
-        vec![left, nodes::row(4, right_items)],
+        vec![left, nodes::row(5, right_items)],
     )
 }
 
@@ -399,7 +447,7 @@ fn delete_trigger(session: &SessionMeta, group_id: &str) -> UiNode {
         "delete_session",
     )
     .icon("x")
-    .variant(ButtonVariant::Icon)
+    .variant(ButtonVariant::CompactIcon)
     .payload(json!({ "session_id": &session.id }))
     .build();
     nodes::boxed(
@@ -415,9 +463,9 @@ fn delete_trigger(session: &SessionMeta, group_id: &str) -> UiNode {
 fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
     let target = meta.runtimes.target_for(&session.id);
     let left = nodes::row(
-        5,
+        6,
         vec![
-            nodes::icon(runtime::icon(&target), 12, UiTone::Muted),
+            nodes::icon(runtime::icon(&target), 13, UiTone::Muted),
             nodes::label(
                 truncate_label(&target.label, 16),
                 TextSize::Xs,
@@ -429,7 +477,7 @@ fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
     let mut right_items = Vec::new();
     let child_count = meta.child_counts.get(&session.id).copied().unwrap_or(0);
     if child_count > 0 {
-        right_items.push(nodes::icon("git-branch", 11, UiTone::Warning));
+        right_items.push(nodes::icon("git-branch", 12, UiTone::Warning));
         right_items.push(nodes::label(
             format!("+{child_count}"),
             TextSize::Xs,
@@ -438,11 +486,12 @@ fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
         ));
     }
     if let Some(icon) = meta.provider_icon {
-        right_items.push(nodes::icon(icon, 13, UiTone::Muted));
+        right_items.push(nodes::icon(icon, 15, UiTone::Default));
     }
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
+            height: Some(18),
             align: Some(Align::Center),
             justify: Some(Justify::Between),
             gap: Some(6),

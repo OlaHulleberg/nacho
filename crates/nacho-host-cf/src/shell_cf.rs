@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::exec::{ExecRequest, ExecResult};
+use wasm_bindgen::JsValue;
+use worker::{Fetch, Headers, Method, Request, RequestInit};
 
 const SHELL_BACKEND: &str = "cf-shell";
 
@@ -58,7 +60,7 @@ impl ShellState {
     }
 }
 
-pub fn run(req: &ExecRequest) -> ExecResult {
+pub async fn run(req: &ExecRequest) -> ExecResult {
     let mut state = ShellState::new(&req.workspace_files);
     for (op, segment) in split_chains(&req.code) {
         let should_run = match op {
@@ -67,7 +69,7 @@ pub fn run(req: &ExecRequest) -> ExecResult {
             ChainOp::Or => state.exit_code != 0,
         };
         if should_run {
-            run_pipeline(&mut state, &segment);
+            run_pipeline(&mut state, &segment).await;
         }
     }
     state.finish()
@@ -150,7 +152,7 @@ fn split_pipes(input: &str) -> Vec<String> {
     out
 }
 
-fn run_pipeline(state: &mut ShellState, pipeline: &str) {
+async fn run_pipeline(state: &mut ShellState, pipeline: &str) {
     let stages = split_pipes(pipeline);
     let mut stdin = String::new();
     for (idx, stage) in stages.iter().enumerate() {
@@ -158,7 +160,7 @@ fn run_pipeline(state: &mut ShellState, pipeline: &str) {
         if tokens.is_empty() {
             continue;
         }
-        let (out, err, code) = execute_command(state, &tokens[0], &tokens[1..], &stdin);
+        let (out, err, code) = execute_command(state, &tokens[0], &tokens[1..], &stdin).await;
         state.exit_code = code;
         if !err.is_empty() {
             state.stderr.push(err);
@@ -235,7 +237,7 @@ fn tokenize(input: &str) -> Vec<String> {
     out
 }
 
-fn execute_command(
+async fn execute_command(
     state: &mut ShellState,
     cmd: &str,
     args: &[String],
@@ -260,12 +262,133 @@ fn execute_command(
         "cp" => cmd_cp(state, args),
         "mv" => cmd_mv(state, args),
         "mkdir" => (String::new(), String::new(), 0),
+        "curl" => cmd_curl(args).await,
         other => (
             String::new(),
-            format!("cf-shell: {other}: command not available in Cloudflare isolate sandbox (available: ls, pwd, cat, head, tail, wc, grep, find, echo, touch, rm, cp, mv, mkdir; or use code_exec with JavaScript)"),
+            format!("cf-shell: {other}: command not available in Cloudflare isolate sandbox (available: ls, pwd, cat, head, tail, wc, grep, find, echo, touch, rm, cp, mv, mkdir, curl; or use code_exec with JavaScript)"),
             127,
         ),
     }
+}
+
+struct CurlSpec {
+    url: String,
+    method: Method,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+    include_headers: bool,
+    head_only: bool,
+}
+
+fn parse_curl_args(args: &[String]) -> Result<CurlSpec, String> {
+    let mut url = None;
+    let mut method = Method::Get;
+    let mut headers = Vec::new();
+    let mut body = None;
+    let mut include_headers = false;
+    let mut head_only = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        match arg {
+            "-X" | "--request" => {
+                idx += 1;
+                if let Some(m) = args.get(idx) {
+                    method = parse_http_method(m);
+                }
+            }
+            "-H" | "--header" => {
+                idx += 1;
+                if let Some(h) = args.get(idx)
+                    && let Some((k, v)) = h.split_once(':')
+                {
+                    headers.push((k.trim().to_owned(), v.trim().to_owned()));
+                }
+            }
+            "-d" | "--data" | "--data-raw" => {
+                idx += 1;
+                if let Some(d) = args.get(idx) {
+                    body = Some(d.clone());
+                    if matches!(method, Method::Get) {
+                        method = Method::Post;
+                    }
+                }
+            }
+            "-i" | "--include" => include_headers = true,
+            "-I" | "--head" => {
+                head_only = true;
+                method = Method::Head;
+            }
+            "-s" | "-S" | "-sS" | "-L" | "-f" | "-sSL" | "-fsSL" | "-sL" => {}
+            other if other.starts_with('-') => {}
+            other => url = Some(other.to_owned()),
+        }
+        idx += 1;
+    }
+    let Some(url) = url else {
+        return Err("curl: missing URL".to_owned());
+    };
+    Ok(CurlSpec {
+        url,
+        method,
+        headers,
+        body,
+        include_headers,
+        head_only,
+    })
+}
+
+fn parse_http_method(raw: &str) -> Method {
+    match raw.to_ascii_uppercase().as_str() {
+        "POST" => Method::Post,
+        "PUT" => Method::Put,
+        "PATCH" => Method::Patch,
+        "DELETE" => Method::Delete,
+        "HEAD" => Method::Head,
+        "OPTIONS" => Method::Options,
+        _ => Method::Get,
+    }
+}
+
+async fn cmd_curl(args: &[String]) -> (String, String, i32) {
+    let spec = match parse_curl_args(args) {
+        Ok(spec) => spec,
+        Err(err) => return (String::new(), err, 2),
+    };
+    let headers = Headers::new();
+    let _ = headers.set("user-agent", "nacho-cf-curl/1.0");
+    for (key, value) in &spec.headers {
+        let _ = headers.set(key, value);
+    }
+    let mut init = RequestInit::new();
+    init.with_method(spec.method);
+    init.with_headers(headers);
+    if let Some(body) = spec.body {
+        init.with_body(Some(JsValue::from_str(&body)));
+    }
+    let request = match Request::new_with_init(&spec.url, &init) {
+        Ok(req) => req,
+        Err(err) => return (String::new(), format!("curl: {err}"), 3),
+    };
+    let mut response = match Fetch::Request(request).send().await {
+        Ok(resp) => resp,
+        Err(err) => return (String::new(), format!("curl: {err}"), 7),
+    };
+    let mut output = String::new();
+    if spec.include_headers || spec.head_only {
+        output.push_str(&format!("HTTP {}\n", response.status_code()));
+        for (k, v) in response.headers().entries() {
+            output.push_str(&format!("{k}: {v}\n"));
+        }
+        output.push('\n');
+    }
+    if !spec.head_only {
+        match response.text().await {
+            Ok(text) => output.push_str(&text),
+            Err(err) => return (output, format!("curl: {err}"), 18),
+        }
+    }
+    (output, String::new(), 0)
 }
 
 fn cmd_echo(args: &[String]) -> (String, String, i32) {

@@ -120,34 +120,64 @@ async fn write_file_tool<H: Host>(
 ) -> Result<InvokeToolRes, HostError> {
     let args: WriteArgs = decode_args(&request.arguments)?;
     if let Some(project) = project_info(host, &request.session_id).await {
+        let previous = read_local_optional(host, &project.root_path, &args.path).await;
+        let (additions, deletions) = diff_counts(&previous, &args.content);
         let local = LocalFsWriteReq {
             root: project.root_path,
             path: args.path.clone(),
             content: args.content.clone(),
         };
         match call_json::<_, _, Value>(host, services::FS_LOCAL, "write", &local).await {
-            Ok(_) => return Ok(write_result(&args.path, args.content.len())),
+            Ok(_) => {
+                return Ok(write_result(
+                    &args.path,
+                    args.content.len(),
+                    additions,
+                    deletions,
+                ));
+            }
             Err(error) if service_unavailable(&error, services::FS_LOCAL) => {}
             Err(error) => return Err(error),
         }
     }
+    let previous = read_workspace(host, &request.session_id, &args.path)
+        .await
+        .unwrap_or_default();
+    let (additions, deletions) = diff_counts(&previous, &args.content);
     let workspace = WriteFileReq {
         session_id: request.session_id.clone(),
         path: args.path.clone(),
         content: args.content.clone(),
     };
     call_void(host, services::WORKSPACE, "write_file", &workspace).await?;
-    Ok(write_result(&args.path, args.content.len()))
+    Ok(write_result(
+        &args.path,
+        args.content.len(),
+        additions,
+        deletions,
+    ))
 }
 
-fn write_result(path: &str, bytes: usize) -> InvokeToolRes {
+async fn read_local_optional<H: Host>(host: &H, root: &str, path: &str) -> String {
+    let local = LocalFsReadReq {
+        root: root.to_owned(),
+        path: path.to_owned(),
+        start_line: None,
+        end_line: None,
+    };
+    call_json::<_, _, LocalFsReadRes>(host, services::FS_LOCAL, "read", &local)
+        .await
+        .map_or_else(|_| String::new(), |res| res.content)
+}
+
+fn write_result(path: &str, bytes: usize, additions: u32, deletions: u32) -> InvokeToolRes {
     InvokeToolRes {
         ok: true,
         summary: format!("Wrote {bytes} bytes to {path}"),
         output: String::new(),
         file_path: Some(path.to_owned()),
-        additions: 0,
-        deletions: 0,
+        additions,
+        deletions,
     }
 }
 
@@ -366,7 +396,7 @@ async fn run_command_tool<H: Host>(
             timeout_ms: args.timeout_ms,
         };
         match call_json::<_, _, ShellRunRes>(host, services::SHELL_LOCAL, "run", &local).await {
-            Ok(response) => return Ok(command_result(&response)),
+            Ok(response) => return Ok(command_result(&response, args.description.as_deref())),
             Err(error) if service_unavailable(&error, services::SHELL_LOCAL) => {}
             Err(error) => return Err(error),
         }
@@ -387,13 +417,20 @@ async fn run_command_tool<H: Host>(
         }
         Err(error) => return Err(error),
     };
-    Ok(code_result(&response))
+    Ok(code_result(&response, args.description.as_deref()))
 }
 
-fn command_result(response: &ShellRunRes) -> InvokeToolRes {
+fn command_result(response: &ShellRunRes, description: Option<&str>) -> InvokeToolRes {
+    let summary = description
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map_or_else(
+            || format!("Command exited with code {}", response.exit_code),
+            str::to_owned,
+        );
     InvokeToolRes {
         ok: response.exit_code == 0,
-        summary: format!("Command exited with code {}", response.exit_code),
+        summary,
         output: combine_output(&response.stdout, &response.stderr),
         file_path: None,
         additions: 0,
@@ -413,13 +450,20 @@ async fn code_exec_tool<H: Host>(
         backend: parse_backend(args.backend.as_deref()),
     };
     let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &code).await?;
-    Ok(code_result(&response))
+    Ok(code_result(&response, args.description.as_deref()))
 }
 
-fn code_result(response: &CodeModeRunRes) -> InvokeToolRes {
+fn code_result(response: &CodeModeRunRes, description: Option<&str>) -> InvokeToolRes {
+    let summary = description
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map_or_else(
+            || format!("Code exited with code {}", response.exit_code),
+            str::to_owned,
+        );
     InvokeToolRes {
         ok: response.exit_code == 0,
-        summary: format!("Code exited with code {}", response.exit_code),
+        summary,
         output: combine_output(&response.stdout, &response.stderr),
         file_path: None,
         additions: 0,

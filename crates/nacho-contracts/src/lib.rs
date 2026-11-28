@@ -664,6 +664,7 @@ pub mod ui {
         Secondary,
         Ghost,
         Icon,
+        CompactIcon,
         CircleSend,
         CircleStop,
         Danger,
