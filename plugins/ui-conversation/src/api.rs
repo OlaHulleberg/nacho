@@ -648,7 +648,8 @@ async fn ensure_session<H: Host>(
 }
 
 fn title_from(prompt: &str) -> String {
-    let title: String = prompt.trim().chars().take(40).collect();
+    let single: String = prompt.split_whitespace().collect::<Vec<&str>>().join(" ");
+    let title: String = single.chars().take(40).collect();
     if title.is_empty() {
         "New Thread".to_owned()
     } else {

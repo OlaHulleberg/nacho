@@ -1007,6 +1007,14 @@ pub mod ui {
             #[serde(default)]
             bold: bool,
         },
+        SelectableText {
+            id: String,
+            value: String,
+            #[serde(default)]
+            size: TextSize,
+            #[serde(default)]
+            tone: UiTone,
+        },
         RichText {
             value: String,
             #[serde(default)]

@@ -6,7 +6,9 @@ use base64::Engine as _;
 use futures_util::StreamExt;
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::session::AppendEventReq;
-use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{
+    KvDeleteReq, KvGetReq, KvGetRes, KvPutReq, LogAppendReq, LogReadReq, LogReadRes,
+};
 use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::{Value, json};
@@ -175,12 +177,30 @@ impl PluginInstance for LocalHttpPlugin {
     }
 }
 
+enum SyncOp {
+    KvPut {
+        namespace: String,
+        key: String,
+        value: Value,
+    },
+    KvDelete {
+        namespace: String,
+        key: String,
+    },
+    LogAppend {
+        stream: String,
+        seq: u64,
+        data: Value,
+    },
+}
+
 struct StreamTracker {
     raw_body: String,
     line_buf: String,
-    draft_text: String,
-    pending_delta: String,
-    pending_events: Vec<(String, Value)>,
+    drafts: BTreeMap<String, String>,
+    pending_deltas: BTreeMap<String, String>,
+    pending_events: Vec<(String, String, Value)>,
+    pending_sync: Vec<SyncOp>,
     last_flush: Instant,
     last_cancel_check: Instant,
 }
@@ -191,32 +211,53 @@ impl StreamTracker {
         Self {
             raw_body: String::new(),
             line_buf: String::new(),
-            draft_text: String::new(),
-            pending_delta: String::new(),
+            drafts: BTreeMap::new(),
+            pending_deltas: BTreeMap::new(),
             pending_events: Vec::new(),
+            pending_sync: Vec::new(),
             last_flush: now.checked_sub(FLUSH_INTERVAL).unwrap_or(now),
             last_cancel_check: now,
         }
     }
 
-    fn push_chunk(&mut self, text: &str, protocol: &str) {
+    fn push_chunk(&mut self, text: &str, protocol: &str, default_session: &str) {
         self.raw_body.push_str(text);
         self.line_buf.push_str(text);
         while let Some(pos) = self.line_buf.find('\n') {
             let line = self.line_buf[..pos].trim_end_matches('\r').to_owned();
             self.line_buf.drain(..=pos);
-            if protocol == "nacho-turn"
-                && let Some((kind, payload)) = extract_nacho_event(&line)
-            {
-                self.draft_text.clear();
-                self.pending_delta.clear();
-                self.pending_events.push((kind, payload));
-                continue;
+            self.handle_line(&line, protocol, default_session);
+        }
+    }
+
+    fn handle_line(&mut self, line: &str, protocol: &str, default_session: &str) {
+        if protocol == "nacho-turn" {
+            if let Some(op) = extract_nacho_sync(line) {
+                self.pending_sync.push(op);
+                return;
             }
-            if let Some(delta) = extract_sse_delta(&line, protocol) {
-                self.draft_text.push_str(&delta);
-                self.pending_delta.push_str(&delta);
+            if let Some((sid, kind, payload)) = extract_nacho_event(line, default_session) {
+                self.drafts.remove(&sid);
+                self.pending_deltas.remove(&sid);
+                self.pending_events.push((sid, kind, payload));
+                return;
             }
+            if let Some((sid, delta)) = extract_nacho_delta(line, default_session) {
+                self.drafts.entry(sid.clone()).or_default().push_str(&delta);
+                self.pending_deltas.entry(sid).or_default().push_str(&delta);
+                return;
+            }
+            return;
+        }
+        if let Some(delta) = extract_sse_delta(line, protocol) {
+            self.drafts
+                .entry(default_session.to_owned())
+                .or_default()
+                .push_str(&delta);
+            self.pending_deltas
+                .entry(default_session.to_owned())
+                .or_default()
+                .push_str(&delta);
         }
     }
 }
@@ -231,7 +272,7 @@ async fn stream_body(
     let mut tracker = StreamTracker::new();
     while let Some(next) = stream.next().await {
         let bytes = next.map_err(http_err)?;
-        tracker.push_chunk(&String::from_utf8_lossy(&bytes), protocol);
+        tracker.push_chunk(&String::from_utf8_lossy(&bytes), protocol, session_id);
         if let Some(ref ctx) = ctx
             && tick_stream(ctx, session_id, &mut tracker).await
         {
@@ -239,17 +280,20 @@ async fn stream_body(
         }
     }
     if let Some(ref ctx) = ctx {
-        flush_final(ctx, session_id, &mut tracker).await;
+        flush_final(ctx, &mut tracker).await;
     }
     Ok(tracker.raw_body)
 }
 
 async fn tick_stream(ctx: &Context, session_id: &str, tracker: &mut StreamTracker) -> bool {
-    if !tracker.pending_events.is_empty() {
-        flush_events(ctx, session_id, tracker).await;
+    if !tracker.pending_sync.is_empty() {
+        flush_sync(ctx, tracker).await;
     }
-    if !tracker.pending_delta.is_empty() && tracker.last_flush.elapsed() >= FLUSH_INTERVAL {
-        flush_delta(ctx, session_id, tracker).await;
+    if !tracker.pending_events.is_empty() {
+        flush_events(ctx, tracker).await;
+    }
+    if !tracker.pending_deltas.is_empty() && tracker.last_flush.elapsed() >= FLUSH_INTERVAL {
+        flush_deltas(ctx, tracker).await;
     }
     if tracker.last_cancel_check.elapsed() >= CANCEL_CHECK_INTERVAL {
         tracker.last_cancel_check = Instant::now();
@@ -258,60 +302,128 @@ async fn tick_stream(ctx: &Context, session_id: &str, tracker: &mut StreamTracke
     false
 }
 
-async fn flush_final(ctx: &Context, session_id: &str, tracker: &mut StreamTracker) {
-    if !tracker.pending_events.is_empty() {
-        flush_events(ctx, session_id, tracker).await;
+async fn flush_final(ctx: &Context, tracker: &mut StreamTracker) {
+    if !tracker.pending_sync.is_empty() {
+        flush_sync(ctx, tracker).await;
     }
-    if !tracker.pending_delta.is_empty() {
-        flush_delta(ctx, session_id, tracker).await;
+    if !tracker.pending_events.is_empty() {
+        flush_events(ctx, tracker).await;
+    }
+    if !tracker.pending_deltas.is_empty() {
+        flush_deltas(ctx, tracker).await;
     }
 }
 
-async fn flush_events(ctx: &Context, session_id: &str, tracker: &mut StreamTracker) {
-    let events = std::mem::take(&mut tracker.pending_events);
-    let del = KvDeleteReq {
-        namespace: STREAM_NS.to_owned(),
-        key: session_id.to_owned(),
-    };
-    if let Ok(payload) = Payload::json(&del) {
-        let _ = ctx.call_service(services::STORAGE, "kv_delete", payload).await;
+async fn flush_sync(ctx: &Context, tracker: &mut StreamTracker) {
+    let ops = std::mem::take(&mut tracker.pending_sync);
+    for op in ops {
+        apply_sync_op(ctx, op).await;
     }
-    for (kind, payload) in events {
+    if let Ok(payload) = Payload::json(&json!({ "kind": "remote_sync" })) {
+        let _ = ctx.emit(topics::UI_UPDATED, payload).await;
+    }
+}
+
+async fn apply_sync_op(ctx: &Context, op: SyncOp) {
+    match op {
+        SyncOp::KvPut {
+            namespace,
+            key,
+            value,
+        } => {
+            let req = KvPutReq {
+                namespace,
+                key,
+                value,
+            };
+            if let Ok(payload) = Payload::json(&req) {
+                let _ = ctx.call_service(services::STORAGE, "kv_put", payload).await;
+            }
+        }
+        SyncOp::KvDelete { namespace, key } => {
+            let req = KvDeleteReq { namespace, key };
+            if let Ok(payload) = Payload::json(&req) {
+                let _ = ctx.call_service(services::STORAGE, "kv_delete", payload).await;
+            }
+        }
+        SyncOp::LogAppend { stream, seq, data } => {
+            let read_req = LogReadReq {
+                stream: stream.clone(),
+                after_seq: 0,
+                limit: None,
+            };
+            let existing = Payload::json(&read_req)
+                .ok()
+                .map(|p| ctx.call_service(services::STORAGE, "log_read", p));
+            let local_max = match existing {
+                Some(fut) => fut
+                    .await
+                    .ok()
+                    .and_then(|out| out.parse_json::<LogReadRes>().ok())
+                    .and_then(|res| res.entries.last().map(|entry| entry.seq))
+                    .unwrap_or(0),
+                None => 0,
+            };
+            if seq > local_max {
+                let req = LogAppendReq { stream, data };
+                if let Ok(payload) = Payload::json(&req) {
+                    let _ = ctx.call_service(services::STORAGE, "log_append", payload).await;
+                }
+            }
+        }
+    }
+}
+
+async fn flush_events(ctx: &Context, tracker: &mut StreamTracker) {
+    let events = std::mem::take(&mut tracker.pending_events);
+    let mut last_sid = String::new();
+    for (sid, kind, payload) in events {
+        let del = KvDeleteReq {
+            namespace: STREAM_NS.to_owned(),
+            key: sid.clone(),
+        };
+        if let Ok(body) = Payload::json(&del) {
+            let _ = ctx.call_service(services::STORAGE, "kv_delete", body).await;
+        }
         let req = AppendEventReq {
-            session_id: session_id.to_owned(),
+            session_id: sid.clone(),
             kind,
             payload,
         };
         if let Ok(body) = Payload::json(&req) {
             let _ = ctx.call_service(services::SESSION, "append_event", body).await;
         }
+        last_sid = sid;
     }
-    if let Ok(payload) = Payload::json(&json!({ "kind": "stream_event", "session_id": session_id })) {
+    if let Ok(payload) = Payload::json(&json!({ "kind": "stream_event", "session_id": last_sid })) {
         let _ = ctx.emit(topics::UI_UPDATED, payload).await;
     }
 }
 
-async fn flush_delta(ctx: &Context, session_id: &str, tracker: &mut StreamTracker) {
-    let delta = std::mem::take(&mut tracker.pending_delta);
+async fn flush_deltas(ctx: &Context, tracker: &mut StreamTracker) {
+    let deltas = std::mem::take(&mut tracker.pending_deltas);
     tracker.last_flush = Instant::now();
-    let put = KvPutReq {
-        namespace: STREAM_NS.to_owned(),
-        key: session_id.to_owned(),
-        value: Value::String(tracker.draft_text.clone()),
-    };
-    if let Ok(payload) = Payload::json(&put) {
-        let _ = ctx.call_service(services::STORAGE, "kv_put", payload).await;
-    }
-    let event = json!({
-        "session_id": session_id,
-        "delta": delta,
-        "text": tracker.draft_text,
-    });
-    if let Ok(payload) = Payload::json(&event) {
-        let _ = ctx.emit(topics::AGENT_DELTA, payload).await;
-    }
-    if let Ok(payload) = Payload::json(&json!({ "kind": "stream", "session_id": session_id })) {
-        let _ = ctx.emit(topics::UI_UPDATED, payload).await;
+    for (sid, delta) in deltas {
+        let draft = tracker.drafts.get(&sid).cloned().unwrap_or_default();
+        let put = KvPutReq {
+            namespace: STREAM_NS.to_owned(),
+            key: sid.clone(),
+            value: Value::String(draft.clone()),
+        };
+        if let Ok(payload) = Payload::json(&put) {
+            let _ = ctx.call_service(services::STORAGE, "kv_put", payload).await;
+        }
+        let event = json!({
+            "session_id": &sid,
+            "delta": delta,
+            "text": draft,
+        });
+        if let Ok(payload) = Payload::json(&event) {
+            let _ = ctx.emit(topics::AGENT_DELTA, payload).await;
+        }
+        if let Ok(payload) = Payload::json(&json!({ "kind": "stream", "session_id": &sid })) {
+            let _ = ctx.emit(topics::UI_UPDATED, payload).await;
+        }
     }
 }
 
@@ -358,7 +470,20 @@ fn nacho_turn_delta(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn extract_nacho_event(line: &str) -> Option<(String, Value)> {
+fn extract_nacho_delta(line: &str, default_session: &str) -> Option<(String, String)> {
+    let data = line.trim().strip_prefix("data:")?.trim();
+    let value: Value = serde_json::from_str(data).ok()?;
+    let delta = nacho_turn_delta(&value)?;
+    let sid = value
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_session)
+        .to_owned();
+    Some((sid, delta))
+}
+
+fn extract_nacho_event(line: &str, default_session: &str) -> Option<(String, String, Value)> {
     let data = line.trim().strip_prefix("data:")?.trim();
     let value: Value = serde_json::from_str(data).ok()?;
     if value.get("type").and_then(Value::as_str) != Some("event") {
@@ -366,11 +491,38 @@ fn extract_nacho_event(line: &str) -> Option<(String, Value)> {
     }
     let event = value.get("event")?;
     let kind = event.get("kind").and_then(Value::as_str)?;
-    if kind == "user_message" {
+    let sid = event
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_session);
+    if kind == "user_message" && sid == default_session {
         return None;
     }
     let payload = event.get("payload").cloned().unwrap_or(Value::Null);
-    Some((kind.to_owned(), payload))
+    Some((sid.to_owned(), kind.to_owned(), payload))
+}
+
+fn extract_nacho_sync(line: &str) -> Option<SyncOp> {
+    let data = line.trim().strip_prefix("data:")?.trim();
+    let value: Value = serde_json::from_str(data).ok()?;
+    match value.get("type").and_then(Value::as_str)? {
+        "kv_put" => Some(SyncOp::KvPut {
+            namespace: value.get("namespace")?.as_str()?.to_owned(),
+            key: value.get("key")?.as_str()?.to_owned(),
+            value: value.get("value").cloned().unwrap_or(Value::Null),
+        }),
+        "kv_delete" => Some(SyncOp::KvDelete {
+            namespace: value.get("namespace")?.as_str()?.to_owned(),
+            key: value.get("key")?.as_str()?.to_owned(),
+        }),
+        "log_append" => Some(SyncOp::LogAppend {
+            stream: value.get("stream")?.as_str()?.to_owned(),
+            seq: value.get("seq")?.as_u64()?,
+            data: value.get("data").cloned().unwrap_or(Value::Null),
+        }),
+        _ => None,
+    }
 }
 
 fn openai_delta(value: &Value) -> Option<String> {

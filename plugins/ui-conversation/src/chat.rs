@@ -142,10 +142,16 @@ async fn project_status<H: Host>(host: &H, projects: &ProjectsView) -> GitStatus
 
 fn thread_title(studio: &StudioState, sessions: &[SessionMeta]) -> String {
     let selected = studio.selected_session_id.as_deref();
-    sessions
+    let raw = sessions
         .iter()
         .find(|session| Some(session.id.as_str()) == selected)
-        .map_or_else(|| "New Thread".to_owned(), |session| session.title.clone())
+        .map_or_else(|| "New Thread".to_owned(), |session| session.title.clone());
+    let single: String = raw.split_whitespace().collect::<Vec<&str>>().join(" ");
+    if single.is_empty() {
+        "New Thread".to_owned()
+    } else {
+        single
+    }
 }
 
 pub(crate) fn banner(message: &str) -> UiNode {

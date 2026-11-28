@@ -13,7 +13,10 @@ const NS_SESSION_INDEX: &str = "swarm_session_board";
 const NS_META: &str = "swarm_meta";
 const SEQ_KEY: &str = "board_seq";
 
-pub(crate) async fn next_board_id<H: Host>(host: &H) -> Result<String, HostError> {
+pub(crate) async fn next_board_id<H: Host>(
+    host: &H,
+    coordinator_session_id: &str,
+) -> Result<String, HostError> {
     let req = KvGetReq {
         namespace: NS_META.to_owned(),
         key: SEQ_KEY.to_owned(),
@@ -30,7 +33,13 @@ pub(crate) async fn next_board_id<H: Host>(host: &H) -> Result<String, HostError
         value: json!(next),
     };
     call_void(host, services::STORAGE, "kv_put", &put).await?;
-    Ok(format!("swarm-{next}"))
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in coordinator_session_id.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let tag: String = format!("{hash:06x}").chars().take(6).collect();
+    Ok(format!("swarm-{tag}-{next}"))
 }
 
 pub(crate) async fn save_board<H: Host>(host: &H, board: &SwarmBoard) -> Result<(), HostError> {

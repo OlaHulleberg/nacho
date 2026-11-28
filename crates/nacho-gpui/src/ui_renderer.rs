@@ -49,6 +49,7 @@ pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         | UiNode::Card { .. }
         | UiNode::Divider => render_layout_node(rctx, node, path),
         UiNode::Text { .. }
+        | UiNode::SelectableText { .. }
         | UiNode::RichText { .. }
         | UiNode::Markdown { .. }
         | UiNode::Icon { .. }

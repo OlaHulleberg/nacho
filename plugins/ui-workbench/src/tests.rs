@@ -265,7 +265,11 @@ fn mount_registers_right_drawer() {
 #[test]
 fn changes_drawer_renders_branch_summary_and_real_diff() {
     let host = host();
-    host.seed_studio(json!({"drawer": "changes", "selected_file": "src/main.rs"}));
+    host.seed_studio(json!({
+        "selected_session_id": "sess-1",
+        "drawer": "changes",
+        "selected_file": "src/main.rs"
+    }));
     let tree = render(&host);
     assert!(tree.contains("\"width\":340"));
     assert!(tree.contains("slide_left"));
@@ -279,7 +283,7 @@ fn changes_drawer_renders_branch_summary_and_real_diff() {
     assert!(tree.contains("\"kind\":\"remove\""));
     assert!(tree.contains("Lineage"));
     assert!(tree.contains("Forked task"));
-    assert!(tree.contains("Previous threads"));
+    assert!(!tree.contains("Earlier run"));
 }
 
 #[test]

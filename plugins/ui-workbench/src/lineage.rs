@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use nacho_contracts::providers::ProviderStateRes;
 use nacho_contracts::services;
@@ -17,7 +17,6 @@ use crate::state::StudioState;
 
 pub(crate) struct LineageView {
     pub related: Vec<LineageEntry>,
-    pub previous: Vec<LineageEntry>,
     pub running_count: usize,
     pub provider_icon: Option<String>,
 }
@@ -33,7 +32,12 @@ pub(crate) async fn load<H: Host>(host: &H, studio: &StudioState) -> LineageView
     let sessions = load_sessions(host).await;
     let provider_icon = load_provider_icon(host).await;
     let running_ids = load_running(host, &sessions).await;
-    partition(studio.selected_session_id.as_deref(), &sessions, &running_ids, provider_icon)
+    partition(
+        studio.selected_session_id.as_deref(),
+        &sessions,
+        &running_ids,
+        provider_icon,
+    )
 }
 
 async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
@@ -56,7 +60,7 @@ async fn load_provider_icon<H: Host>(host: &H) -> Option<String> {
 
 async fn load_running<H: Host>(host: &H, sessions: &[SessionMeta]) -> BTreeSet<String> {
     let mut running = BTreeSet::new();
-    for session in sessions.iter().take(12) {
+    for session in sessions.iter().take(24) {
         let req = TurnStatusReq {
             session_id: session.id.clone(),
         };
@@ -70,64 +74,112 @@ async fn load_running<H: Host>(host: &H, sessions: &[SessionMeta]) -> BTreeSet<S
     running
 }
 
+fn ancestor_ids(selected_id: &str, sessions: &[SessionMeta]) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    let mut cursor = Some(selected_id);
+    while let Some(id) = cursor {
+        let parent = sessions
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.parent_session_id.as_deref());
+        if let Some(pid) = parent
+            && ids.insert(pid.to_owned())
+        {
+            cursor = Some(pid);
+        } else {
+            break;
+        }
+    }
+    ids
+}
+
+fn descendant_ids(root_id: &str, sessions: &[SessionMeta]) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root_id.to_owned());
+    while let Some(parent_id) = queue.pop_front() {
+        for session in sessions {
+            if session.parent_session_id.as_deref() == Some(parent_id.as_str())
+                && ids.insert(session.id.clone())
+            {
+                queue.push_back(session.id.clone());
+            }
+        }
+    }
+    ids
+}
+
 fn partition(
     selected_id: Option<&str>,
     sessions: &[SessionMeta],
     running_ids: &BTreeSet<String>,
     provider_icon: Option<String>,
 ) -> LineageView {
-    let selected_parent = selected_id.and_then(|id| {
-        sessions
-            .iter()
-            .find(|session| session.id == id)
-            .and_then(|session| session.parent_session_id.as_deref())
-    });
+    let Some(selected) = selected_id else {
+        return LineageView {
+            related: Vec::new(),
+            running_count: 0,
+            provider_icon,
+        };
+    };
+    let ancestors = ancestor_ids(selected, sessions);
+    let descendants = descendant_ids(selected, sessions);
+    let selected_parent = sessions
+        .iter()
+        .find(|s| s.id == selected)
+        .and_then(|s| s.parent_session_id.as_deref());
     let mut related = Vec::new();
-    let mut previous = Vec::new();
     for session in sessions {
-        let selected = selected_id == Some(session.id.as_str());
-        let running = running_ids.contains(&session.id);
-        let is_child = selected_id.is_some()
-            && session.parent_session_id.as_deref() == selected_id;
-        let is_parent = selected_parent == Some(session.id.as_str());
+        let is_selected = session.id == selected;
+        let is_ancestor = ancestors.contains(&session.id);
+        let is_descendant = descendants.contains(&session.id);
         let is_sibling = selected_parent.is_some()
-            && !selected
+            && !is_selected
             && session.parent_session_id.as_deref() == selected_parent;
-        if is_child || is_parent || is_sibling || running {
-            let tag = entry_tag(running, selected, is_child, is_parent);
-            related.push(LineageEntry {
-                session: session.clone(),
-                tag,
-                running,
-                selected,
-            });
-        } else if !selected {
-            previous.push(LineageEntry {
-                session: session.clone(),
-                tag: "Thread",
-                running: false,
-                selected: false,
-            });
+        if !(is_selected || is_ancestor || is_descendant || is_sibling) {
+            continue;
         }
+        let running = running_ids.contains(&session.id);
+        let tag = entry_tag(running, is_selected, is_ancestor, is_descendant, &session.title);
+        related.push(LineageEntry {
+            session: session.clone(),
+            tag,
+            running,
+            selected: is_selected,
+        });
+    }
+    if related.len() == 1 && related[0].selected && !related[0].running {
+        related.clear();
     }
     let running_count = related.iter().filter(|entry| entry.running).count();
     LineageView {
         related,
-        previous,
         running_count,
         provider_icon,
     }
 }
 
-fn entry_tag(running: bool, selected: bool, is_child: bool, is_parent: bool) -> &'static str {
+fn entry_tag(
+    running: bool,
+    selected: bool,
+    is_ancestor: bool,
+    is_descendant: bool,
+    title: &str,
+) -> &'static str {
     if running {
         "Running"
     } else if selected {
         "Active"
-    } else if is_child {
-        "Fork"
-    } else if is_parent {
+    } else if is_ancestor {
         "Parent"
+    } else if is_descendant {
+        if title.starts_with('@') {
+            "Swarm"
+        } else if title.starts_with('[') {
+            "Subagent"
+        } else {
+            "Fork"
+        }
     } else {
         "Sibling"
     }
@@ -161,18 +213,15 @@ pub(crate) fn section(view: &LineageView, has_selected: bool) -> UiNode {
         header_items,
     );
     let mut children = vec![header];
-    if view.related.is_empty() && view.previous.is_empty() {
+    if view.related.is_empty() {
         children.push(nodes::text(
-            "Fork any message to branch a thread.",
+            "No forked or spawned child threads yet.",
             TextSize::Xs,
             UiTone::Muted,
         ));
     } else {
         for entry in &view.related {
             children.push(lineage_row(entry, view.provider_icon.as_deref()));
-        }
-        if !view.previous.is_empty() {
-            children.push(previous_agents(&view.previous, view.provider_icon.as_deref()));
         }
     }
     nodes::boxed(
@@ -188,11 +237,17 @@ pub(crate) fn section(view: &LineageView, has_selected: bool) -> UiNode {
 }
 
 fn lineage_row(entry: &LineageEntry, provider_icon: Option<&str>) -> UiNode {
-    let icon_name = provider_icon.unwrap_or(if entry.session.parent_session_id.is_some() {
-        "git-branch"
-    } else {
+    let icon_name = if entry.session.title.starts_with('@') {
+        "sparkles"
+    } else if entry.session.title.starts_with('[') {
         "bot"
-    });
+    } else {
+        provider_icon.unwrap_or(if entry.session.parent_session_id.is_some() {
+            "git-branch"
+        } else {
+            "bot"
+        })
+    };
     let mut left_items = vec![nodes::icon(
         icon_name,
         14,
@@ -264,29 +319,12 @@ fn copy_id_item(session_id: &str) -> DropdownItem {
     }
 }
 
-fn previous_agents(entries: &[LineageEntry], provider_icon: Option<&str>) -> UiNode {
-    let rows = entries
-        .iter()
-        .take(12)
-        .map(|entry| lineage_row(entry, provider_icon))
-        .collect();
-    UiNode::Collapsible {
-        id: "workbench-previous-agents".to_owned(),
-        title: "Previous threads".to_owned(),
-        subtitle: None,
-        trailing: Some(entries.len().to_string()),
-        icon: Some("bot".to_owned()),
-        tone: UiTone::Muted,
-        default_open: false,
-        children: rows,
-    }
-}
-
 fn truncate_title(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
+    let single: String = text.split_whitespace().collect::<Vec<&str>>().join(" ");
+    let count = single.chars().count();
     if count <= max_chars {
-        return text.to_owned();
+        return single;
     }
-    let prefix: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    let prefix: String = single.chars().take(max_chars.saturating_sub(1)).collect();
     format!("{prefix}…")
 }

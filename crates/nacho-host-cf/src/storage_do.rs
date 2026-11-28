@@ -2,7 +2,10 @@ use nacho_contracts::{services, storage};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use serde_json::json;
 use worker::{SqlStorage, SqlStorageValue};
+
+use crate::stream_cf::StreamHub;
 
 const PLUGIN_ID: &str = "nacho.cf.storage-do";
 const VERSION: &str = "0.1.0";
@@ -13,6 +16,7 @@ const CREATE_LOGS: &str = "CREATE TABLE IF NOT EXISTS logs (stream TEXT NOT NULL
 
 pub struct DoSqliteStoragePlugin {
     sql: SqlStorage,
+    hub: StreamHub,
 }
 
 #[derive(Deserialize)]
@@ -58,8 +62,8 @@ fn char_count(text: &str) -> i64 {
 }
 
 impl DoSqliteStoragePlugin {
-    pub fn new(sql: SqlStorage) -> Self {
-        Self { sql }
+    pub fn new(sql: SqlStorage, hub: StreamHub) -> Self {
+        Self { sql, hub }
     }
 
     fn exec(
@@ -96,16 +100,31 @@ impl DoSqliteStoragePlugin {
         let value = encode(&req.value)?;
         self.exec(
             "INSERT INTO kv (namespace, key, value) VALUES (?, ?, ?) ON CONFLICT (namespace, key) DO UPDATE SET value = excluded.value",
-            vec![req.namespace.into(), req.key.into(), value.into()],
+            vec![req.namespace.clone().into(), req.key.clone().into(), value.into()],
         )?;
+        if is_syncable_kv(&req.namespace) {
+            self.hub.broadcast_all(&json!({
+                "type": "kv_put",
+                "namespace": req.namespace,
+                "key": req.key,
+                "value": req.value
+            }));
+        }
         Ok(serde_json::json!({ "ok": true }))
     }
 
     fn kv_delete(&self, req: storage::KvDeleteReq) -> Result<serde_json::Value, KernelError> {
         self.exec(
             "DELETE FROM kv WHERE namespace = ? AND key = ?",
-            vec![req.namespace.into(), req.key.into()],
+            vec![req.namespace.clone().into(), req.key.clone().into()],
         )?;
+        if is_syncable_kv(&req.namespace) {
+            self.hub.broadcast_all(&json!({
+                "type": "kv_delete",
+                "namespace": req.namespace,
+                "key": req.key
+            }));
+        }
         Ok(serde_json::json!({ "ok": true }))
     }
 
@@ -146,9 +165,17 @@ impl DoSqliteStoragePlugin {
         )?;
         let rows: Vec<SeqRow> = self.rows(
             "SELECT COALESCE(MAX(seq), 0) AS seq FROM logs WHERE stream = ?",
-            vec![stream.into()],
+            vec![stream.clone().into()],
         )?;
         let seq = rows.first().map_or(0, |row| row.seq) as u64;
+        if !stream.starts_with("session:") {
+            self.hub.broadcast_all(&json!({
+                "type": "log_append",
+                "stream": stream,
+                "seq": seq,
+                "data": req.data
+            }));
+        }
         Ok(storage::LogAppendRes { seq })
     }
 
@@ -173,6 +200,16 @@ impl DoSqliteStoragePlugin {
             .collect::<Result<Vec<_>, KernelError>>()?;
         Ok(storage::LogReadRes { entries })
     }
+}
+
+fn is_syncable_kv(namespace: &str) -> bool {
+    !matches!(
+        namespace,
+        "checkpoints" | "ui_state" | "loop_stream" | "orchestration_meta" | "swarm_meta"
+    ) && !namespace.starts_with("providers_")
+        && !namespace.starts_with("cloud_")
+        && !namespace.starts_with("runtime_")
+        && !namespace.starts_with("projects_")
 }
 
 fn dispatch(

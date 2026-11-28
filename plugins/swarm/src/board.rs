@@ -342,7 +342,7 @@ async fn ensure_board<H: Host>(
     {
         return Ok(board);
     }
-    let board_id = store::next_board_id(host).await?;
+    let board_id = store::next_board_id(host, session_id).await?;
     let coord_cfg = runtime::session_model_config(host, session_id).await;
     let coordinator = SwarmMember {
         name: COORDINATOR.to_owned(),

@@ -17,6 +17,12 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyEl
     let palette = rctx.palette;
     match node {
         UiNode::Text { value, tone, bold } => render_text(value, *tone, *bold, palette),
+        UiNode::SelectableText {
+            id,
+            value,
+            size,
+            tone,
+        } => render_selectable_text(id, value, *size, *tone, palette),
         UiNode::RichText { .. } => render_rich_text(node, palette),
         UiNode::Markdown { id, content } => render_markdown(rctx, id, content),
         UiNode::Icon { name, size, tone } => render_icon(name, *size, *tone, palette),
@@ -81,6 +87,41 @@ fn render_rich_text(node: &UiNode, palette: NachoPalette) -> AnyElement {
         el = el.font_family("monospace");
     }
     el.child(value.clone()).into_any_element()
+}
+
+fn render_selectable_text(
+    id: &str,
+    value: &str,
+    size: TextSize,
+    tone: UiTone,
+    palette: NachoPalette,
+) -> AnyElement {
+    let mut el = div().min_w_0().text_color(tone_fg(tone, palette));
+    el = match size {
+        TextSize::Xs => el.text_size(px(12.)).line_height(px(16.)),
+        TextSize::Sm => el.text_size(px(13.)).line_height(px(18.)),
+        TextSize::Base => el.text_size(px(14.)).line_height(px(20.)),
+        TextSize::Lg => el.text_size(px(18.)).line_height(px(24.)),
+        TextSize::Xl => el.text_size(px(28.)).line_height(px(34.)),
+    };
+    let html = escape_plain_html(value);
+    el.child(TextView::html(SharedString::from(format!("sel-{id}")), html).selectable(true))
+        .into_any_element()
+}
+
+fn escape_plain_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' => out.push_str("<br/>"),
+            '\r' => {}
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn render_markdown(rctx: &mut RenderCtx<'_, '_>, id: &str, content: &str) -> AnyElement {

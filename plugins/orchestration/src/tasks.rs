@@ -72,7 +72,8 @@ async fn create_delegated_task<H: Host>(
     )
     .await?;
     let seq = store::next_seq(host).await?;
-    let child_session_id = format!("sub-{seq}");
+    let tag = short_hash(&request.parent_session_id);
+    let child_session_id = format!("sub-{tag}-{seq}");
     let title = task_title(request.title.as_deref(), request.role, prompt_body);
     create_child_session(host, &child_session_id, &title, &request.parent_session_id).await?;
     runtime::bind_project(host, Some(&request.parent_session_id), &child_session_id, None).await;
@@ -84,7 +85,7 @@ async fn create_delegated_task<H: Host>(
     )
     .await;
     Ok(DelegatedTask {
-        task_id: format!("task-{seq}"),
+        task_id: format!("task-{tag}-{seq}"),
         parent_session_id: request.parent_session_id,
         child_session_id,
         title,
@@ -275,6 +276,15 @@ async fn create_child_session<H: Host>(
         parent_session_id: parent_session_id.to_owned(),
     };
     call_json(host, services::SESSION, "create_child_session", &req).await
+}
+
+fn short_hash(input: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in input.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:06x}").chars().take(6).collect()
 }
 
 fn task_title(explicit: Option<&str>, role: TaskRole, task: &str) -> String {

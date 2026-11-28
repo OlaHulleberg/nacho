@@ -261,7 +261,12 @@ fn user_message(event: &SessionEvent) -> UiNode {
             bg: Some(SurfaceBg::UserBubble),
             ..NodeStyle::default()
         },
-        vec![nodes::text(text.clone(), TextSize::Sm, UiTone::Default)],
+        vec![UiNode::SelectableText {
+            id: format!("user-{}", event.seq),
+            value: text.clone(),
+            size: TextSize::Sm,
+            tone: UiTone::Default,
+        }],
     );
     let row = nodes::boxed(
         NodeStyle {
@@ -390,7 +395,7 @@ fn tool_call(event: &SessionEvent, results: &BTreeMap<String, ToolResult>) -> Ui
     if let Some(item) = result {
         children.extend(output(item));
     }
-    UiNode::Collapsible {
+    let collapsible = UiNode::Collapsible {
         id: format!("tool-{call_id}"),
         title: tool_title(event, &name, result),
         subtitle: tool_subtitle(event, &name, result),
@@ -399,7 +404,82 @@ fn tool_call(event: &SessionEvent, results: &BTreeMap<String, ToolResult>) -> Ui
         tone,
         default_open: false,
         children,
+    };
+    let links = spawned_thread_links(&name, result, call_id);
+    if links.is_empty() {
+        return collapsible;
     }
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(3),
+            ..NodeStyle::default()
+        },
+        vec![
+            collapsible,
+            nodes::boxed(
+                NodeStyle {
+                    axis: Axis::Horizontal,
+                    padding_x: Some(22),
+                    gap: Some(6),
+                    ..NodeStyle::default()
+                },
+                links,
+            ),
+        ],
+    )
+}
+
+fn spawned_thread_links(name: &str, result: Option<&ToolResult>, call_id: &str) -> Vec<UiNode> {
+    if !matches!(name, "swarm_add" | "delegate_task" | "launch_thread") {
+        return Vec::new();
+    }
+    let Some(item) = result else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&item.output) else {
+        return Vec::new();
+    };
+    let mut targets: Vec<(String, String)> = Vec::new();
+    if let Some(arr) = parsed.get("spawned").and_then(Value::as_array) {
+        for member in arr {
+            if let (Some(n), Some(sid)) = (
+                member.get("name").and_then(Value::as_str),
+                member.get("session_id").and_then(Value::as_str),
+            ) {
+                targets.push((format!("Watch @{n}"), sid.to_owned()));
+            }
+        }
+    }
+    if let Some(sid) = parsed.pointer("/task/child_session_id").and_then(Value::as_str) {
+        let label = parsed
+            .pointer("/task/title")
+            .and_then(Value::as_str)
+            .map_or_else(|| "Watch subagent".to_owned(), |t| format!("Watch {t}"));
+        targets.push((compact_snippet(&label, 30), sid.to_owned()));
+    }
+    if let Some(sid) = parsed.pointer("/session/id").and_then(Value::as_str) {
+        let label = parsed
+            .pointer("/session/title")
+            .and_then(Value::as_str)
+            .map_or_else(|| "Open thread".to_owned(), |t| format!("Open {t}"));
+        targets.push((compact_snippet(&label, 30), sid.to_owned()));
+    }
+    targets
+        .into_iter()
+        .map(|(label, sid)| {
+            Action::new(
+                &format!("watch-{call_id}-{sid}"),
+                "service.ui.sidebar",
+                "select_session",
+            )
+            .icon("arrow-up-right")
+            .label(&label)
+            .variant(ButtonVariant::Ghost)
+            .payload(json!({ "session_id": sid }))
+            .build()
+        })
+        .collect()
 }
 
 fn is_ok(result: &ToolResult) -> bool {

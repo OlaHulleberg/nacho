@@ -57,32 +57,27 @@ async fn load_tasks<H: Host>(host: &H, session_id: Option<&str>) -> Vec<Delegate
     let Some(selected) = session_id else {
         return res.tasks;
     };
-    let mut scoped: Vec<DelegatedTask> = res
-        .tasks
-        .iter()
+    res.tasks
+        .into_iter()
         .filter(|task| task.parent_session_id == selected || task.child_session_id == selected)
-        .cloned()
-        .collect();
-    if scoped.is_empty() {
-        scoped = res.tasks;
-    }
-    scoped
+        .collect()
 }
 
 async fn load_swarm<H: Host>(
     host: &H,
     session_id: Option<&str>,
 ) -> (Option<SwarmBoard>, Vec<SwarmMessage>) {
-    let req = SwarmReadReq {
-        session_id: session_id.map(str::to_owned),
-        board_id: None,
-        after_seq: 0,
-        limit: Some(40),
-    };
-    if let Ok(res) = call_json::<_, _, SwarmReadRes>(host, services::SWARM, "read", &req).await
-        && res.board.is_some()
-    {
-        return (res.board, res.messages);
+    if let Some(sid) = session_id {
+        let req = SwarmReadReq {
+            session_id: Some(sid.to_owned()),
+            board_id: None,
+            after_seq: 0,
+            limit: Some(40),
+        };
+        return match call_json::<_, _, SwarmReadRes>(host, services::SWARM, "read", &req).await {
+            Ok(res) => (res.board, res.messages),
+            Err(_) => (None, Vec::new()),
+        };
     }
     let Ok(list) =
         call_json::<_, _, ListSwarmsRes>(host, services::SWARM, "list_boards", &Value::Null).await

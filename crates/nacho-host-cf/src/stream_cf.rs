@@ -55,6 +55,23 @@ impl StreamHub {
             tx.unbounded_send(Ok(bytes.clone())).is_ok()
         });
     }
+
+    pub fn broadcast_all(&self, frame: &Value) {
+        let bytes = sse_frame(frame);
+        let mut sinks = self
+            .sinks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sinks.retain(|(_, _, tx)| tx.unbounded_send(Ok(bytes.clone())).is_ok());
+    }
+
+    pub fn is_root_session(&self, session_id: &str) -> bool {
+        let sinks = self
+            .sinks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sinks.iter().any(|(_, target, _)| target == session_id)
+    }
 }
 
 pub fn sse_frame(value: &Value) -> Vec<u8> {
@@ -129,14 +146,19 @@ impl PluginInstance for CfStreamBridgePlugin {
             };
             if topic == topics::AGENT_DELTA {
                 if let Some(delta) = value.get("delta").and_then(Value::as_str) {
-                    self.hub
-                        .broadcast(session_id, &json!({ "type": "delta", "delta": delta }));
+                    self.hub.broadcast_all(&json!({
+                        "type": "delta",
+                        "session_id": session_id,
+                        "delta": delta
+                    }));
                 }
-            } else if topic == topics::SESSION_EVENT
-                && value.get("kind").and_then(Value::as_str) != Some("user_message")
-            {
-                self.hub
-                    .broadcast(session_id, &json!({ "type": "event", "event": value }));
+            } else if topic == topics::SESSION_EVENT {
+                let kind = value.get("kind").and_then(Value::as_str);
+                let skip_root_user = kind == Some("user_message") && self.hub.is_root_session(session_id);
+                if !skip_root_user {
+                    self.hub
+                        .broadcast_all(&json!({ "type": "event", "event": value }));
+                }
             }
             Ok(())
         })
