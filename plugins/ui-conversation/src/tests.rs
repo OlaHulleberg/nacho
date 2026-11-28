@@ -25,7 +25,6 @@ struct FakeHost {
     sessions: Mutex<Vec<SessionMeta>>,
     events: Mutex<BTreeMap<String, Vec<SessionEvent>>>,
     providers: Mutex<Value>,
-    catalog: Mutex<Value>,
     projects: Mutex<Value>,
     kernel: Mutex<Value>,
     runtimes: Mutex<ListRuntimesRes>,
@@ -46,9 +45,13 @@ impl FakeHost {
             (services::SESSION, "fork_session") => self.fork_session(input),
             (services::SESSION, "get_events") => self.get_events(input),
             (services::WORKSPACE, "snapshot") => Ok(json!({ "files": {} })),
-            (services::MARKETPLACE, "catalog") => Ok(self.catalog()),
             (services::KERNEL_CONTROL, "status") => Ok(self.kernel()),
-            (services::KERNEL_CONTROL, "unload_plugin") => Ok(Value::Null),
+            (services::KERNEL_CONTROL, "enable_plugin") => Ok(json!({ "enabled": true })),
+            (services::KERNEL_CONTROL, "disable_plugin") => Ok(json!({ "disabled": true })),
+            (services::KERNEL_CONTROL, "unload_plugin") => Ok(json!({ "unloaded": true })),
+            (services::KERNEL_CONTROL, "load_plugin_file") => {
+                Ok(json!({ "plugin_id": "custom.tool", "reloaded": false }))
+            }
             (services::PROVIDERS, "get_state") => Ok(self.providers()),
             (services::PROVIDERS, "resolve_model") => Ok(self.resolve_model()),
             (services::PROVIDERS, "test_provider") => Ok(json!({"ok": true, "message": "reachable"})),
@@ -157,13 +160,6 @@ impl FakeHost {
             "provider_label": "Anthropic",
             "ready": state["ready"]
         })
-    }
-
-    fn catalog(&self) -> Value {
-        self.catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
     }
 
     fn projects(&self) -> Value {
@@ -324,7 +320,10 @@ fn provider_state(ready: bool) -> Value {
         "providers": [
             {
                 "id": "anthropic",
+                "plugin_id": "nacho.provider.anthropic",
+                "service": "service.provider.anthropic",
                 "label": "Anthropic",
+                "icon": "<svg viewBox=\"0 0 24 24\"></svg>",
                 "protocol": "anthropic",
                 "default_base_url": "api.anthropic.com/v1",
                 "requires_key": true,
@@ -401,46 +400,15 @@ fn projects() -> Value {
     })
 }
 
-fn catalog() -> Value {
-    json!({
-        "items": [
-            {
-                "id": "nacho.theme.tokyo-night",
-                "name": "Tokyo Night",
-                "tagline": "Deep indigo twilight",
-                "description": "A late-night canvas inspired by Shinjuku neon.",
-                "category": "Themes",
-                "icon": "moon-star",
-                "author": "Nacho Labs",
-                "version": "1.0.0",
-                "featured": true
-            },
-            {
-                "id": "nacho.tool.web-fetch",
-                "name": "Web Fetch",
-                "tagline": "Fetch pages",
-                "description": "Fetch any URL from a thread.",
-                "category": "Tools",
-                "icon": "globe",
-                "author": "Community",
-                "version": "1.0.0",
-                "featured": false
-            }
-        ],
-        "installed_ids": ["nacho.tool.web-fetch"],
-        "categories": ["Themes", "Tools", "Runtimes", "Workflows"]
-    })
-}
-
 fn kernel() -> Value {
     json!({
         "plugins": [
-            {"id": "example.greeter", "version": "0.1.0", "provides": ["service.greeter"], "state": "Active"},
-            {"id": "nacho.provider.anthropic", "version": "0.1.0", "provides": ["service.provider.anthropic"], "state": "Active"},
-            {"id": "nacho.runtime.local", "version": "0.1.0", "provides": ["service.runtime.local"], "state": "Active"},
-            {"id": "nacho.ui.sidebar", "version": "0.1.0", "provides": ["service.ui.sidebar"], "state": "Active"},
-            {"id": "nacho.ui.shell", "version": "0.1.0", "provides": ["service.ui.shell"], "state": "Active"},
-            {"id": "nacho.host.kernel-control", "version": "0.1.0", "provides": ["service.kernel_control"], "state": "Active"}
+            {"id": "nacho.github", "version": "0.1.0", "provides": ["service.github"], "requires": ["service.http"], "state": "Active"},
+            {"id": "nacho.provider.anthropic", "version": "0.1.0", "provides": ["service.provider.anthropic"], "requires": ["service.providers"], "state": "Active"},
+            {"id": "nacho.runtime.local", "version": "0.1.0", "provides": ["service.runtime.local"], "requires": ["service.runtimes"], "state": "Active"},
+            {"id": "nacho.ui.sidebar", "version": "0.1.0", "provides": ["service.ui.sidebar"], "requires": ["service.ui"], "state": "Disabled"},
+            {"id": "nacho.ui.shell", "version": "0.1.0", "provides": ["service.ui.shell"], "requires": ["service.ui"], "state": "Active"},
+            {"id": "nacho.host.kernel-control", "version": "0.1.0", "provides": ["service.kernel_control"], "requires": [], "state": "Active"}
         ],
         "active_services": [],
         "active_subscriptions": 0,
@@ -451,33 +419,9 @@ fn kernel() -> Value {
 }
 
 #[test]
-fn marketplace_page_renders_featured_hero_and_grid() {
-    let host = FakeHost {
-        providers: Mutex::new(provider_state(true)),
-        catalog: Mutex::new(catalog()),
-        runtimes: Mutex::new(runtimes(true)),
-        projects: Mutex::new(projects()),
-        ..FakeHost::default()
-    };
-    host.seed_studio(json!({ "active_view": "marketplace" }));
-    let tree = render(&host);
-    assert!(tree.contains("Marketplace"));
-    assert!(tree.contains("FEATURED"));
-    assert!(tree.contains("Tokyo Night"));
-    assert!(tree.contains("\"columns\":2"));
-    assert!(tree.contains("Install"));
-    assert!(tree.contains("Remove"));
-    assert!(tree.contains("set_market_category"));
-    assert!(tree.contains("market_search"));
-    assert!(tree.contains("fade_in"));
-    assert!(tree.contains("slide_up"));
-}
-
-#[test]
-fn plugins_page_separates_extensions_from_core() {
+fn plugins_page_exposes_all_plugins_uniformly_with_controls() {
     let host = FakeHost {
         kernel: Mutex::new(kernel()),
-        catalog: Mutex::new(catalog()),
         providers: Mutex::new(provider_state(true)),
         runtimes: Mutex::new(runtimes(true)),
         projects: Mutex::new(projects()),
@@ -485,18 +429,80 @@ fn plugins_page_separates_extensions_from_core() {
     };
     host.seed_studio(json!({ "active_view": "plugins" }));
     let tree = render(&host);
-    assert!(tree.contains("Plugins"));
-    assert!(tree.contains("Installed Extensions"));
-    assert!(tree.contains("Providers & Runtimes"));
-    assert!(tree.contains("System & Kernel"));
-    assert!(tree.contains("example.greeter"));
-    assert!(tree.contains("Web Fetch"));
-    assert!(tree.contains("Anthropic"));
-    assert!(tree.contains("This machine"));
-    assert!(tree.contains("unload_plugin"));
-    assert!(tree.contains("Core"));
-    assert!(!tree.contains("plugin-nacho.ui.shell"));
-    assert!(!tree.contains("plugin-nacho.ui.sidebar"));
+    for needle in [
+        "Plugins",
+        "5 / 6 active",
+        "nacho.github",
+        "nacho.provider.anthropic",
+        "nacho.runtime.local",
+        "nacho.ui.shell",
+        "nacho.ui.sidebar",
+        "nacho.host.kernel-control",
+        "plugin-toggle-nacho.ui.shell",
+        "plugin-toggle-nacho.provider.anthropic",
+        "plugin-toggle-nacho.runtime.local",
+        "plugin-toggle-nacho.host.kernel-control",
+        "plugin-unload-nacho.ui.shell",
+        "plugin-unload-nacho.provider.anthropic",
+        "Provides: service.provider.anthropic",
+        "toggle_plugin",
+        "unload_plugin",
+        "load_plugin_file",
+        "<svg viewBox=\\\"0 0 24 24\\\"></svg>",
+    ] {
+        assert!(tree.contains(needle), "missing {needle}");
+    }
+    assert!(!tree.contains("Protected core runtime"));
+    assert!(!tree.contains("Providers & Runtimes"));
+    assert!(!tree.contains("Marketplace"));
+    assert!(!tree.contains("provider-anthropic"));
+}
+
+#[test]
+fn plugin_actions_toggle_unload_and_load_file() {
+    let host = FakeHost {
+        kernel: Mutex::new(kernel()),
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "active_view": "plugins" }));
+    assert!(action(&host, "toggle_plugin", json!({ "plugin_id": "nacho.ui.shell", "checked": false })).ok);
+    assert!(action(&host, "toggle_plugin", json!({ "plugin_id": "nacho.ui.sidebar", "checked": true })).ok);
+    assert!(action(&host, "unload_plugin", json!({ "plugin_id": "nacho.host.kernel-control" })).ok);
+    assert!(action(&host, "load_plugin_file", json!({ "fields": { "plugin_wasm_path": "/tmp/custom.wasm" } })).ok);
+    let calls = host.calls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for expected in [
+        "service.kernel_control.disable_plugin",
+        "service.kernel_control.enable_plugin",
+        "service.kernel_control.unload_plugin",
+        "service.kernel_control.load_plugin_file",
+    ] {
+        assert!(calls.iter().any(|c| c == expected), "missing {expected}");
+    }
+}
+
+#[test]
+fn plugin_filters_narrow_visible_rows() {
+    let host = FakeHost {
+        kernel: Mutex::new(kernel()),
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "active_view": "plugins" }));
+    assert!(action(&host, "set_plugin_filter", json!({ "filter": "inactive" })).ok);
+    let inactive_tree = render(&host);
+    assert!(inactive_tree.contains("nacho.ui.sidebar"));
+    assert!(!inactive_tree.contains("plugin-toggle-nacho.github"));
+
+    assert!(action(&host, "set_plugin_filter", json!({ "filter": "all" })).ok);
+    assert!(action(&host, "set_plugin_search", json!({ "query": "anthropic" })).ok);
+    let searched = render(&host);
+    assert!(searched.contains("nacho.provider.anthropic"));
+    assert!(!searched.contains("plugin-toggle-nacho.github"));
 }
 
 #[test]
@@ -613,20 +619,6 @@ fn prompt_with_ready_provider_binds_and_dispatches() {
     assert_eq!(host.bindings.lock().expect("bindings").len(), 1);
     assert_eq!(host.runtime_sets.lock().expect("sets").len(), 1);
     assert_eq!(host.studio()["active_view"], "chat");
-}
-
-#[test]
-fn market_search_and_category_persist() {
-    let host = FakeHost {
-        providers: Mutex::new(provider_state(true)),
-        catalog: Mutex::new(catalog()),
-        ..FakeHost::default()
-    };
-    action(&host, "set_market_search", json!({"text": "theme"}));
-    action(&host, "set_market_category", json!({"category": "Themes"}));
-    let studio = host.studio();
-    assert_eq!(studio["market_query"], "theme");
-    assert_eq!(studio["market_category"], "Themes");
 }
 
 #[test]

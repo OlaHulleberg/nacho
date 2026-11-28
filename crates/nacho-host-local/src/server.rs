@@ -48,6 +48,7 @@ pub async fn boot_full_kernel(
             Payload::empty(),
         )
         .await?;
+    crate::capabilities::kernel_control::apply_persisted_disabled(&kernel).await;
     Ok((kernel, rpc))
 }
 
@@ -97,7 +98,6 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_runtime_registry::RuntimeRegistryNativePlugin::new()),
         Arc::new(nacho_runtime_local::RuntimeLocalNativePlugin::new()),
         Arc::new(nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::new()),
-        Arc::new(nacho_marketplace::MarketplaceNativePlugin::new()),
         Arc::new(nacho_ui_theme_obsidian::ThemeObsidianNativePlugin::new()),
         Arc::new(nacho_ui_shell::ShellNativePlugin::new()),
         Arc::new(nacho_ui_sidebar::SidebarNativePlugin::new()),

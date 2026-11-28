@@ -10,8 +10,6 @@ mod guest;
 mod host;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod manifest;
-#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
-mod marketplace_page;
 #[cfg(feature = "native")]
 mod native;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]

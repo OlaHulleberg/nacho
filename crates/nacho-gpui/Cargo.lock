@@ -4521,7 +4521,6 @@ dependencies = [
  "nacho-durable-loop",
  "nacho-github",
  "nacho-kernel",
- "nacho-marketplace",
  "nacho-orchestration",
  "nacho-projects",
  "nacho-provider-anthropic",
@@ -4563,19 +4562,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
-]
-
-[[package]]
-name = "nacho-marketplace"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "nacho-contracts",
- "nacho-kernel",
- "nacho-sdk",
- "serde",
- "serde_json",
- "sha2 0.11.2",
 ]
 
 [[package]]

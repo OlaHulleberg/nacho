@@ -14,7 +14,6 @@ pub mod services {
     pub const RPC: &str = "service.rpc";
     pub const UI: &str = "service.ui";
     pub const KERNEL_CONTROL: &str = "service.kernel_control";
-    pub const MARKETPLACE: &str = "service.marketplace";
     pub const RUNTIMES: &str = "service.runtimes";
     pub const ACCOUNTS: &str = "service.accounts";
     pub const CLOUD_AUTH: &str = "service.cloud_auth";
@@ -588,80 +587,15 @@ pub mod protocol {
     pub struct PluginUnloadReq {
         pub plugin_id: String,
     }
-}
 
-pub mod marketplace {
-    use super::*;
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct PluginPackage {
-        pub id: String,
-        pub version: String,
-        pub description: String,
-        pub sha256: String,
-        pub download_url: String,
-        #[serde(default)]
-        pub provides: Vec<String>,
-        #[serde(default)]
-        pub requires: Vec<String>,
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct PluginToggleReq {
+        pub plugin_id: String,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct RegistryIndex {
-        pub packages: Vec<PluginPackage>,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct InstalledRecord {
-        pub id: String,
-        pub version: String,
-        pub sha256: String,
-        pub source_url: String,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct SearchReq {
-        #[serde(default)]
-        pub query: String,
-        #[serde(default)]
-        pub registry_url: Option<String>,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct SearchRes {
-        pub packages: Vec<PluginPackage>,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct InstallReq {
-        pub id: String,
-        #[serde(default)]
-        pub registry_url: Option<String>,
-        #[serde(default)]
-        pub package: Option<PluginPackage>,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct RemoveReq {
-        pub id: String,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct PublishReq {
-        pub registry_url: String,
-        pub package: PluginPackage,
-        #[serde(default)]
-        pub token: Option<String>,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct SelfUpdateReq {
-        pub package: PluginPackage,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct InstalledListRes {
-        pub installed: Vec<InstalledRecord>,
+    pub struct PluginLoadFileReq {
+        pub path: String,
     }
 }
 

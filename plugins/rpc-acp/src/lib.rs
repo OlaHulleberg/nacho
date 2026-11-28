@@ -4,8 +4,8 @@ use std::sync::{Mutex, MutexGuard};
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
 use nacho_contracts::llm::ModelConfig;
 use nacho_contracts::protocol::{
-    InitializeRes, PluginLoadReq, PluginReloadReq, PluginUnloadReq, RpcError, RpcNotification,
-    RpcRequest, RpcResponse, SessionPromptReq,
+    InitializeRes, PluginLoadFileReq, PluginLoadReq, PluginReloadReq, PluginToggleReq,
+    PluginUnloadReq, RpcError, RpcNotification, RpcRequest, RpcResponse, SessionPromptReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{ForkSessionReq, GetEventsReq, ListSessionsRes};
@@ -102,28 +102,27 @@ impl RpcAcpPlugin {
             "nacho/ui/action" => self.ui_action(params).await,
             "nacho/events" => self.nacho_events(params).await,
             "nacho/workspace" => self.nacho_workspace(params).await,
-            "nacho/plugin/load" | "nacho/plugin/reload" | "nacho/plugin/unload" => {
-                self.plugin(method, params).await
-            }
-            other => self.fallback(other, params).await,
+            "nacho/plugin/load"
+            | "nacho/plugin/load_file"
+            | "nacho/plugin/reload"
+            | "nacho/plugin/enable"
+            | "nacho/plugin/disable"
+            | "nacho/plugin/unload" => self.plugin(method, params).await,
+            other => Err(RpcError {
+                code: METHOD_NOT_FOUND,
+                message: format!("method not found: {other}"),
+            }),
         }
     }
 
     async fn plugin(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         match method {
             "nacho/plugin/load" => self.plugin_load(params).await,
+            "nacho/plugin/load_file" => self.plugin_load_file(params).await,
             "nacho/plugin/reload" => self.plugin_reload(params).await,
+            "nacho/plugin/enable" => self.plugin_enable(params).await,
+            "nacho/plugin/disable" => self.plugin_disable(params).await,
             _ => self.plugin_unload(params).await,
-        }
-    }
-
-    async fn fallback(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        match method.strip_prefix("nacho/marketplace/") {
-            Some(method) => self.call(services::MARKETPLACE, method, params).await,
-            None => Err(RpcError {
-                code: METHOD_NOT_FOUND,
-                message: format!("method not found: {method}"),
-            }),
         }
     }
 
@@ -240,9 +239,27 @@ impl RpcAcpPlugin {
             .await
     }
 
+    async fn plugin_load_file(&self, params: Value) -> Result<Value, RpcError> {
+        let request: PluginLoadFileReq = decode(params)?;
+        self.call(services::KERNEL_CONTROL, "load_plugin_file", json!(request))
+            .await
+    }
+
     async fn plugin_reload(&self, params: Value) -> Result<Value, RpcError> {
         let request: PluginReloadReq = decode(params)?;
         self.call(services::KERNEL_CONTROL, "reload_plugin", json!(request))
+            .await
+    }
+
+    async fn plugin_enable(&self, params: Value) -> Result<Value, RpcError> {
+        let request: PluginToggleReq = decode(params)?;
+        self.call(services::KERNEL_CONTROL, "enable_plugin", json!(request))
+            .await
+    }
+
+    async fn plugin_disable(&self, params: Value) -> Result<Value, RpcError> {
+        let request: PluginToggleReq = decode(params)?;
+        self.call(services::KERNEL_CONTROL, "disable_plugin", json!(request))
             .await
     }
 

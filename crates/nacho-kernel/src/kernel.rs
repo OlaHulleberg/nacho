@@ -388,6 +388,49 @@ impl Kernel {
         Ok(())
     }
 
+    pub async fn disable(&self, plugin_id: &str) -> Result<(), KernelError> {
+        let (instance, scope) = {
+            let mut reg = self.inner.write_reg();
+            let slot = reg
+                .plugins
+                .get_mut(plugin_id)
+                .ok_or_else(|| KernelError::PluginNotFound(plugin_id.to_owned()))?;
+            slot.state = PluginState::Disabled;
+            (Arc::clone(&slot.instance), slot.active_scope.take())
+        };
+
+        self.teardown_instance(plugin_id, &instance, scope).await;
+        info!(plugin = plugin_id, "plugin disabled");
+        self.reconcile().await;
+        Ok(())
+    }
+
+    pub async fn enable(&self, plugin_id: &str) -> Result<(), KernelError> {
+        let needs_reconcile = {
+            let mut reg = self.inner.write_reg();
+            let missing = {
+                let slot = reg
+                    .plugins
+                    .get(plugin_id)
+                    .ok_or_else(|| KernelError::PluginNotFound(plugin_id.to_owned()))?;
+                if matches!(slot.state, PluginState::Active) {
+                    return Ok(());
+                }
+                reg.missing_requires(&slot.manifest)
+            };
+            if let Some(slot) = reg.plugins.get_mut(plugin_id) {
+                slot.state = PluginState::Pending { missing };
+            }
+            true
+        };
+
+        if needs_reconcile {
+            info!(plugin = plugin_id, "plugin enabled");
+            self.reconcile().await;
+        }
+        Ok(())
+    }
+
     pub async fn reload_bytes(
         &self,
         plugin_id: &str,
@@ -1032,5 +1075,56 @@ mod tests {
             .parse_json()
             .unwrap();
         assert_eq!(restored, "start->A->B");
+    }
+
+    #[tokio::test]
+    async fn disable_and_enable_cascade_dependents_without_leaks() {
+        let kernel = Kernel::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        kernel
+            .register_plugin(
+                Arc::new(ProviderPlugin {
+                    version: "1.0.0".into(),
+                    prefix: "hi".into(),
+                    fail_mount: false,
+                    dispose_log: Arc::clone(&log),
+                }),
+                Payload::empty(),
+            )
+            .await
+            .unwrap();
+        kernel
+            .register_plugin(Arc::new(ConsumerPlugin::new()), Payload::empty())
+            .await
+            .unwrap();
+
+        kernel.disable("test.provider").await.unwrap();
+        let disabled = kernel.status();
+        assert_eq!(disabled.active_services.len(), 0);
+        assert_eq!(disabled.active_scopes, 0);
+        assert_eq!(disabled.active_handles, 0);
+        assert!(
+            disabled
+                .plugins
+                .iter()
+                .any(|p| p.id == "test.provider" && p.state == PluginState::Disabled)
+        );
+        assert!(disabled.plugins.iter().any(|p| {
+            p.id == "test.consumer"
+                && matches!(&p.state, PluginState::Pending { missing } if missing == &["service.greet"])
+        }));
+
+        kernel.enable("test.provider").await.unwrap();
+        let restored = kernel.status();
+        assert_eq!(
+            restored.active_services,
+            vec!["service.greet".to_owned(), "service.shout".to_owned()]
+        );
+        assert!(
+            restored
+                .plugins
+                .iter()
+                .all(|p| p.state == PluginState::Active)
+        );
     }
 }

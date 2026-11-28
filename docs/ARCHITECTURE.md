@@ -7,7 +7,7 @@ Nacho is a 100% Rust, microkernel-first AI agent harness built on **Cordis** pri
 ## 1. Core Principles
 
 1. **Kernel-only core (`nacho-kernel`).** Zero agent loop logic, zero LLM code, zero tool code, zero UI code. The core is strictly a Cordis microkernel.
-2. **Everything is a hot-swappable Rust plugin.** Agent loops, model providers, code-mode tools, sandbox executors, session logs, ACP/RPC servers, and the plugin marketplace itself are all plugins.
+2. **Everything is a hot-swappable Rust plugin.** Agent loops, model providers, code-mode tools, sandbox executors, session logs, ACP/RPC servers, and UI panels are all equal plugins that can be toggled, unloaded, or hot-swapped live.
 3. **Spatiotemporal composability (Cordis).**
    - *Temporal (Revertible Effects):* Every plugin mounts in its own `Fork` / `EffectScope`. Every registration (service, listener, interceptor, background task, child plugin) records a cleanup disposable. Unloading or hot-swapping unwinds in LIFO order with zero leaks.
    - *Spatial (Reactive DI):* Plugins declare `provides` and `requires` service keys. Dependents activate automatically when dependencies appear and cleanly suspend/rebind when a provider unloads or hot-swaps.
@@ -35,7 +35,7 @@ Nacho is a 100% Rust, microkernel-first AI agent harness built on **Cordis** pri
   │                Hot-Swappable Rust Plugins (.wasm)               │
   │  • durable-loop (pi-durable)   • codemode + exec-cf-*           │
   │  • session-log (append-only)   • llm (providers / AI Gateway)   │
-  │  • rpc-acp (client bridge)     • marketplace (self-updating)    │
+  │  • rpc-acp (client bridge)     • providers / runtimes / ui      │
   └──────────────────────────────┬──────────────────────────────────┘
                                  │  Host Capabilities (storage, http, sandbox)
          ┌───────────────────────┴───────────────────────┐
@@ -81,11 +81,6 @@ Nacho is a 100% Rust, microkernel-first AI agent harness built on **Cordis** pri
   - **`nacho-gpui`:** Standalone Rust desktop app built with `gpui` + `gpui-component`, connecting to either a local or remote Cloudflare kernel over the same protocol.
   - **ACP clients (Zed, T3 Code, Neovim, etc.):** Work directly against `plugin-rpc-acp`.
   - **TUI / Headless / Embedded:** Any client can attach to the same protocol.
-
-### 3.5 Self-Updating Marketplace (`plugin-marketplace`)
-- Implemented as a regular plugin (not kernel logic).
-- Handles discovering, installing, removing, verifying checksums, and publishing `.wasm` plugin packages (e.g., via GitHub Releases or a registry index).
-- Updates **itself** by downloading its new `.wasm` artifact and calling `kernel.reload("marketplace", bytes)` with automatic rollback if initialization fails.
 
 ---
 
@@ -138,7 +133,6 @@ nacho/
     ├── codemode/             # Code-mode VFS & ephemeral sandbox runner
     ├── runtime-{registry,local,cloudflare}/  # Pluggable per-thread execution targets
     ├── rpc-acp/              # ACP + Nacho kernel control RPC bridge
-    ├── marketplace/          # App Store catalog (live themes/tools/runtimes) + WASM self-update
     ├── ui-registry/          # Dynamic UI provider & recursive WindowRoot/SlotRef composer
     └── ui-{theme-obsidian,shell,sidebar,conversation,workbench}/  # Bundled Studio UI plugins
 ```
@@ -160,6 +154,3 @@ nacho/
 ### Phase 3 — Protocol, ACP & GPUI Renderer
 - Build `rpc-acp` supporting headless execution and standard ACP clients over stdio and WebSocket.
 - Build `nacho-gpui` (`gpui` + `gpui-component`) connecting to local or Cloudflare kernels with streaming sessions and a live plugin manager.
-
-### Phase 4 — Self-Updating Marketplace
-- Build `marketplace` plugin for install, uninstall, publish, and atomic self-update with rollback.

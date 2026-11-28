@@ -491,7 +491,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_derive",
- "sha2 0.10.9",
+ "sha2",
  "smallvec",
  "target-lexicon",
  "wasmtime-internal-core",
@@ -1870,7 +1870,6 @@ dependencies = [
  "nacho-durable-loop",
  "nacho-github",
  "nacho-kernel",
- "nacho-marketplace",
  "nacho-orchestration",
  "nacho-projects",
  "nacho-provider-anthropic",
@@ -1897,7 +1896,6 @@ dependencies = [
  "serde",
  "serde_json",
  "session-log",
- "sha2 0.11.2",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",
@@ -1915,19 +1913,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "nacho-marketplace"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "nacho-contracts",
- "nacho-kernel",
- "nacho-sdk",
- "serde",
- "serde_json",
- "sha2 0.11.2",
 ]
 
 [[package]]
@@ -3062,17 +3047,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha2"
-version = "0.11.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.3.1",
- "digest 0.11.3",
-]
-
-[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3984,7 +3958,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_derive",
- "sha2 0.10.9",
+ "sha2",
  "toml",
  "wasmtime-environ",
  "windows-sys 0.61.2",

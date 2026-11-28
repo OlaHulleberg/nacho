@@ -838,16 +838,9 @@ fn studio_menu_items(studio: &StudioState) -> Vec<DropdownItem> {
             "settings",
         ),
         (
-            "nav-marketplace",
-            "Marketplace",
-            "Extensions & WASM plugins",
-            "store",
-            "marketplace",
-        ),
-        (
             "nav-plugins",
             "Plugins",
-            "Installed modules & providers",
+            "Manage & hot-load plugins",
             "puzzle",
             "plugins",
         ),

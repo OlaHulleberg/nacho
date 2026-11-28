@@ -10,6 +10,7 @@ use nacho_contracts::projects::{
 use nacho_contracts::runtime::{
     CloudAuthStatusRes, CloudOnboardingState, CloudProvisionRes, ListRuntimesRes,
     RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, SetOnboardingReq,
+    UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{AppendEventReq, GetEventsReq, GetEventsRes};
@@ -41,6 +42,14 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
             Ok(())
         }
     }
+}
+
+pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    let request = UnregisterRuntimeReq {
+        id: RUNTIME_ID.to_owned(),
+    };
+    let _ = call_void(host, services::RUNTIMES, "unregister", &request).await;
+    Ok(())
 }
 
 async fn mount_connected<H: Host>(host: &H, config: CloudflareConfig) -> Result<(), HostError> {

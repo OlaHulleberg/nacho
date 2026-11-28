@@ -163,10 +163,10 @@ fn render_uses_all_three_stage_slots() {
 fn drawer_is_hidden_outside_chat_view() {
     let host = FakeHost::default();
     action(&host, "toggle_drawer", json!({ "drawer": "files" }));
-    action(&host, "set_view", json!({ "view": "marketplace" }));
+    action(&host, "set_view", json!({ "view": "plugins" }));
     let root = render(&host);
     assert_eq!(slots(&root), vec!["left_rail", "center_stage"]);
-    assert_eq!(host.studio()["active_view"], "marketplace");
+    assert_eq!(host.studio()["active_view"], "plugins");
 }
 
 #[test]

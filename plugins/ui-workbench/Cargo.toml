@@ -3,7 +3,7 @@ name = "nacho-ui-workbench"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Stateless plugin, file, and marketplace drawer provider for Nacho Studio."
+description = "Stateless changes, files, agents, and lineage drawer provider for Nacho Studio."
 
 [lib]
 crate-type = ["cdylib", "rlib"]

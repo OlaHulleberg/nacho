@@ -5,14 +5,13 @@ use crate::api::PRIORITY;
 use crate::host::{Host, HostError, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::state;
-use crate::{chat, marketplace_page, plugins_page, settings_page};
+use crate::{chat, plugins_page, settings_page};
 
 pub(crate) const SURFACE_ID: &str = "nacho.ui.conversation.center-stage";
 
 pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let studio = state::load(host).await?;
     let root: UiNode = match studio.active_view.as_str() {
-        "marketplace" => marketplace_page::page(host, &studio).await,
         "plugins" => plugins_page::page(host, &studio).await,
         "settings" => settings_page::page(host, &studio).await,
         _ => chat::stage(host).await?,

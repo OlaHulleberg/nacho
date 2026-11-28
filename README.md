@@ -26,7 +26,7 @@
 - **Malleable at runtime** — Every capability (agent loop, providers, sandboxes, accounts, themes, and the Studio UI itself) is a hot-swappable plugin with atomic rollback.
 - **Native GPU desktop app** — Built on GPUI with a frameless workspace, smooth 60fps token streaming, grouped file & command rows, and a floating Git diff & thread-lineage drawer.
 - **Bring any model or runtime** — Switch across Anthropic, OpenRouter, OpenAI, DeepSeek, Google Gemini, and local Ollama from the split model picker, and run threads locally or in isolated Cloudflare Worker sandboxes.
-- **Live WASM Marketplace** — Install signed `wasm32-wasip2` plugins, tools, and themes on the fly without restarting your session.
+- **Zero-lockout plugin control** — Inspect, disable, re-enable, unload, or hot-load any local `wasm32-wasip2` plugin at runtime with zero special-cased protected modules.
 
 ---
 

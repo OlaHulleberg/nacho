@@ -252,7 +252,7 @@ async fn ui_snapshot_tracks_surfaces_and_theme_lifecycle() -> Result<(), Box<dyn
     let surfaces = snapshot["result"]["surfaces"]
         .as_array()
         .ok_or("missing surfaces")?;
-    assert!(surfaces.iter().any(|s| s["id"] == "marketplace.panel"));
+    assert!(surfaces.iter().any(|s| s["id"] == "nacho.ui.shell.window-root"));
     assert!(surfaces.iter().any(|s| s["id"] == "test.ui.surface"));
     assert_eq!(snapshot["result"]["theme"]["accent"], "#ff0000");
 
@@ -264,7 +264,7 @@ async fn ui_snapshot_tracks_surfaces_and_theme_lifecycle() -> Result<(), Box<dyn
     let surfaces = after["result"]["surfaces"]
         .as_array()
         .ok_or("missing surfaces")?;
-    assert!(surfaces.iter().any(|s| s["id"] == "marketplace.panel"));
+    assert!(surfaces.iter().any(|s| s["id"] == "nacho.ui.shell.window-root"));
     assert!(!surfaces.iter().any(|s| s["id"] == "test.ui.surface"));
     assert_eq!(after["result"]["theme"]["accent"], "#5B76FF");
 

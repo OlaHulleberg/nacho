@@ -1,5 +1,6 @@
 mod exec_cf;
 mod http_cf;
+mod kernel_control_cf;
 mod shell_cf;
 mod storage_do;
 mod stream_cf;
@@ -214,6 +215,7 @@ impl NachoSessionDo {
             Arc::new(CfHttpPlugin::default()),
             Arc::new(CfExecRouterPlugin::new(self.env.clone())),
             Arc::new(bridge),
+            Arc::new(kernel_control_cf::CfKernelControlPlugin::new(kernel.clone())),
             Arc::new(SessionLogNativePlugin::new()),
             Arc::new(LlmNativePlugin::new()),
             Arc::new(CodeModeNativePlugin::new()),
@@ -240,6 +242,7 @@ impl NachoSessionDo {
         for plugin in plugins {
             kernel.register_plugin(plugin, Payload::empty()).await?;
         }
+        kernel_control_cf::apply_persisted_disabled(&kernel).await;
         tracing::debug!("cloud kernel booted");
         Ok(kernel)
     }

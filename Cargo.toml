@@ -9,10 +9,7 @@ members = [
 ]
 exclude = [
     "crates/nacho-host-cf",
-    "crates/nacho-marketplace-cf",
     "crates/nacho-gpui",
-    "plugins/example-greeter",
-    "plugins/example-caller",
     "plugins/session-log",
     "plugins/llm",
     "plugins/codemode",
@@ -24,7 +21,6 @@ exclude = [
     "plugins/ui-sidebar",
     "plugins/ui-conversation",
     "plugins/ui-workbench",
-    "plugins/marketplace",
     "plugins/accounts",
     "plugins/runtime-registry",
     "plugins/runtime-local",

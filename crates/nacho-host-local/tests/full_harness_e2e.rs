@@ -1,6 +1,5 @@
 use std::error::Error;
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
@@ -12,20 +11,19 @@ use axum::routing::{get, post};
 use futures_util::stream;
 use nacho_contracts::agent::{LoopPhase, RunTurnReq, TurnRes};
 use nacho_contracts::llm::ModelConfig;
-use nacho_contracts::marketplace::{PluginPackage, RegistryIndex};
 use nacho_contracts::projects::{AddProjectReq, GitDiffReq, GitStatusRes, ProjectInfo};
-use nacho_contracts::protocol::PluginUnloadReq;
+use nacho_contracts::protocol::{PluginToggleReq, PluginUnloadReq};
 use nacho_contracts::providers::{KeySource, ProviderStateRes, SaveProviderReq};
+use nacho_contracts::runtime::ListRuntimesRes;
 use nacho_contracts::services;
 use nacho_contracts::session::{CreateSessionReq, GetEventsReq, GetEventsRes};
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
+use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiNode, UiSnapshot};
 use nacho_host_local::boot_full_kernel;
 use nacho_kernel::{Kernel, Payload};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 async fn call_json<T: DeserializeOwned>(
     kernel: &Kernel,
@@ -80,20 +78,6 @@ fn find_dropdown<'a>(node: &'a UiNode, target_id: &str) -> Option<&'a UiNode> {
             .chain(bottom_right.iter())
             .find_map(|child| find_dropdown(child, target_id)),
         _ => None,
-    }
-}
-
-fn has_grid(node: &UiNode) -> bool {
-    match node {
-        UiNode::Grid { children, .. } => !children.is_empty(),
-        UiNode::Box { children, .. }
-        | UiNode::Clickable { children, .. }
-        | UiNode::Scroll { children, .. }
-        | UiNode::Column { children, .. }
-        | UiNode::Row { children, .. }
-        | UiNode::Card { children, .. }
-        | UiNode::Collapsible { children, .. } => children.iter().any(has_grid),
-        _ => false,
     }
 }
 
@@ -153,64 +137,39 @@ async fn verify_dropdowns(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn verify_app_store_theme_swap(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
-    let _ = ui_action(kernel, "service.ui.shell", "set_view", json!({ "view": "marketplace" })).await?;
-    let market_snap: UiSnapshot =
-        call_json(kernel, services::UI, "get_snapshot", &Value::Null).await?;
-    assert!(has_grid(market_snap.root.as_ref().ok_or("missing market root")?));
+async fn verify_plugins_uniform_toggle(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    let _ = ui_action(kernel, "service.ui.shell", "set_view", json!({ "view": "plugins" })).await?;
+    let snap: UiSnapshot = call_json(kernel, services::UI, "get_snapshot", &Value::Null).await?;
+    let tree = serde_json::to_string(&snap)?;
+    assert!(tree.contains("plugin-toggle-nacho.provider.deepseek"));
+    assert!(tree.contains("plugin-toggle-nacho.runtime.cloudflare"));
+    assert!(tree.contains("plugin-toggle-nacho.ui.workbench"));
+    assert!(!tree.contains("Protected core runtime"));
 
-    let res = ui_action(
+    let disable_rt = PluginToggleReq {
+        plugin_id: "nacho.runtime.cloudflare".to_owned(),
+    };
+    let _: Value = call_json(
         kernel,
-        services::MARKETPLACE,
-        "install_catalog",
-        json!({ "id": "nacho.theme.tokyo-night" }),
+        services::KERNEL_CONTROL,
+        "disable_plugin",
+        &serde_json::to_value(&disable_rt)?,
     )
     .await?;
-    assert!(res.ok);
-    let themed: UiSnapshot = call_json(kernel, services::UI, "get_snapshot", &Value::Null).await?;
-    assert_eq!(themed.theme.accent.as_deref(), Some("#7AA2F7"));
+    let runtimes: ListRuntimesRes =
+        call_json(kernel, services::RUNTIMES, "list", &Value::Null).await?;
+    assert!(!runtimes.runtimes.iter().any(|r| r.id == "cloudflare"));
 
-    let removed = ui_action(
+    let _: Value = call_json(
         kernel,
-        services::MARKETPLACE,
-        "remove_catalog",
-        json!({ "id": "nacho.theme.tokyo-night" }),
+        services::KERNEL_CONTROL,
+        "enable_plugin",
+        &serde_json::to_value(&disable_rt)?,
     )
     .await?;
-    assert!(removed.ok);
-    let restored: UiSnapshot = call_json(kernel, services::UI, "get_snapshot", &Value::Null).await?;
-    assert_eq!(restored.theme.accent.as_deref(), Some("#5B76FF"));
-    Ok(())
-}
-
-async fn verify_app_store_extensions(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
-    let web_fetch = ui_action(
-        kernel,
-        services::MARKETPLACE,
-        "install_catalog",
-        json!({ "id": "nacho.tool.web-fetch" }),
-    )
-    .await?;
-    assert!(web_fetch.ok);
-    let tools: ListToolsRes = call_json(kernel, services::TOOLS, "list_defs", &Value::Null).await?;
-    assert!(tools.tools.iter().any(|t| t.name == "web_fetch"));
-
-    let json_tool = ui_action(
-        kernel,
-        services::MARKETPLACE,
-        "install_catalog",
-        json!({ "id": "nacho.tool.json-query" }),
-    )
-    .await?;
-    assert!(json_tool.ok);
-    let formatted = invoke_tool(
-        kernel,
-        "s-real",
-        "json_format",
-        json!({ "input": "{\"b\":2,\"a\":1}" }),
-    )
-    .await?;
-    assert!(formatted.ok && formatted.output.contains("\"a\": 1"));
+    let restored: ListRuntimesRes =
+        call_json(kernel, services::RUNTIMES, "list", &Value::Null).await?;
+    assert!(restored.runtimes.iter().any(|r| r.id == "cloudflare"));
     Ok(())
 }
 
@@ -293,12 +252,11 @@ async fn verify_real_workspace_tools_and_git(kernel: &Kernel) -> Result<(), Box<
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn full_harness_providers_app_store_dropdowns_and_real_tools() -> Result<(), Box<dyn Error>> {
+async fn full_harness_providers_plugins_dropdowns_and_real_tools() -> Result<(), Box<dyn Error>> {
     let (kernel, _rpc) = boot_full_kernel(None).await?;
     verify_providers_are_pluggable(&kernel).await?;
     verify_dropdowns(&kernel).await?;
-    verify_app_store_theme_swap(&kernel).await?;
-    verify_app_store_extensions(&kernel).await?;
+    verify_plugins_uniform_toggle(&kernel).await?;
     verify_real_workspace_tools_and_git(&kernel).await?;
     Ok(())
 }
@@ -412,104 +370,6 @@ async fn token_by_token_sse_streaming_emits_live_deltas_and_clears_draft()
     }
     assert!(delta_events >= 2, "expected >=2 agent.delta events, got {delta_events}");
     assert_sse_reply_and_cleared_draft(&kernel, "s-sse").await?;
-    server.abort();
-    Ok(())
-}
-
-async fn spawn_binary_registry(
-    wasm_bytes: Vec<u8>,
-) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), Box<dyn Error>> {
-    let digest: String = Sha256::digest(&wasm_bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let index = RegistryIndex {
-        packages: vec![PluginPackage {
-            id: "example.greeter".to_owned(),
-            version: "1.0.0".to_owned(),
-            description: "Live WASM greeter".to_owned(),
-            sha256: digest,
-            download_url: format!("http://{addr}/packages/example.greeter/1.0.0.wasm"),
-            provides: vec!["service.greeter".to_owned()],
-            requires: Vec::new(),
-        }],
-    };
-    let index_json = serde_json::to_string(&index)?;
-    let app = Router::new()
-        .route(
-            "/index.json",
-            get(move || {
-                let body = index_json.clone();
-                async move {
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(body))
-                        .unwrap_or_else(|_| Response::new(Body::empty()))
-                }
-            }),
-        )
-        .route(
-            "/packages/example.greeter/1.0.0.wasm",
-            get(move || {
-                let bytes = wasm_bytes.clone();
-                async move {
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "application/wasm")
-                        .body(Body::from(bytes))
-                        .unwrap_or_else(|_| Response::new(Body::empty()))
-                }
-            }),
-        );
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    Ok((addr, handle))
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn marketplace_installs_binary_wasm_component_from_registry_and_invokes_it()
--> Result<(), Box<dyn Error>> {
-    let wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../plugins/example-greeter/target/wasm32-wasip2/release/example_greeter.wasm");
-    if !wasm_path.exists() {
-        return Ok(());
-    }
-    let (addr, server) = spawn_binary_registry(fs::read(&wasm_path)?).await?;
-    let (kernel, _rpc) = boot_full_kernel(None).await?;
-    let set_url = ui_action(
-        &kernel,
-        services::MARKETPLACE,
-        "set_registry_url",
-        json!({ "value": format!("http://{addr}/index.json") }),
-    )
-    .await?;
-    assert!(set_url.ok);
-    let install_res = ui_action(
-        &kernel,
-        services::MARKETPLACE,
-        "install_remote",
-        json!({ "id": "example.greeter" }),
-    )
-    .await?;
-    assert!(install_res.ok, "install failed: {:?}", install_res.message);
-    let greeting: Value =
-        call_json(&kernel, "service.greeter", "greet", &json!({ "name": "Cloudflare" })).await?;
-    assert_eq!(
-        greeting.get("greeting").and_then(Value::as_str),
-        Some("Hello from Nacho v1, Cloudflare!")
-    );
-    let remove_res = ui_action(
-        &kernel,
-        services::MARKETPLACE,
-        "remove_remote",
-        json!({ "id": "example.greeter" }),
-    )
-    .await?;
-    assert!(remove_res.ok);
     server.abort();
     Ok(())
 }

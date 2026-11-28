@@ -10,7 +10,7 @@ use crate::render;
 use crate::state::{self, CHAT, CLOSED};
 
 pub(crate) const PRIORITY: i32 = 100;
-const VIEWS: [&str; 4] = ["chat", "marketplace", "plugins", "settings"];
+const VIEWS: [&str; 3] = ["chat", "plugins", "settings"];
 const DRAWERS: [&str; 3] = ["changes", "files", "agents"];
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {

@@ -1,6 +1,6 @@
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::projects::{AddProjectReq, ProjectInfo, SelectProjectReq};
-use nacho_contracts::protocol::PluginUnloadReq;
+use nacho_contracts::protocol::{PluginLoadFileReq, PluginToggleReq, PluginUnloadReq};
 use nacho_contracts::providers::{SaveProviderReq, SelectModelReq, TestProviderReq, TestProviderRes};
 use nacho_contracts::runtime::{SetDefaultRuntimeReq, SetThreadRuntimeReq};
 use nacho_contracts::services;
@@ -53,9 +53,6 @@ pub(crate) async fn dispatch<H: Host>(
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
     let response = match request.action_id.as_str() {
-        "set_market_search" | "set_market_category" | "refresh_marketplace" => {
-            market_action(host, &request).await?
-        }
         "set_provider" | "save_provider" | "test_provider" | "refresh_models"
         | "clear_provider_key" | "set_model" => provider_action(host, &request).await?,
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
@@ -63,20 +60,23 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "set_settings_tab" => set_settings_tab(host, &request.payload).await?,
         "send_prompt" | "send_quick_prompt" | "stop_turn" | "resume" | "fork_session"
         | "open_file" => thread_action(host, &request).await?,
-        "unload_plugin" => unload_plugin(host, &request.payload).await?,
+        "set_plugin_search" | "set_plugin_filter" | "toggle_plugin" | "unload_plugin"
+        | "load_plugin_file" => plugin_action(host, &request).await?,
         other => failed(format!("unsupported action {other}")),
     };
     encode(&response)
 }
 
-async fn market_action<H: Host>(
+async fn plugin_action<H: Host>(
     host: &H,
     request: &UiActionReq,
 ) -> Result<UiActionRes, HostError> {
     match request.action_id.as_str() {
-        "set_market_search" => set_market_search(host, &request.payload).await,
-        "set_market_category" => set_market_category(host, &request.payload).await,
-        _ => refresh(host).await,
+        "set_plugin_search" => set_plugin_search(host, &request.payload).await,
+        "set_plugin_filter" => set_plugin_filter(host, &request.payload).await,
+        "toggle_plugin" => toggle_plugin(host, &request.payload).await,
+        "load_plugin_file" => load_plugin_file(host, &request.payload).await,
+        _ => unload_plugin(host, &request.payload).await,
     }
 }
 
@@ -130,18 +130,28 @@ async fn thread_action<H: Host>(
     }
 }
 
-async fn set_market_search<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let text = state::payload_text(payload, "query").unwrap_or_default();
-    update(host, |studio| studio.market_query = text.clone()).await?;
-    Ok(done(json!({ "market_query": text })))
+async fn set_plugin_search<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let mut view = state::load_plugins_view(host).await;
+    view.query = state::payload_text(payload, "query").unwrap_or_default();
+    state::save_plugins_view(host, &view).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "query": view.query })))
 }
 
-async fn set_market_category<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let Some(category) = state::payload_string(payload, "category") else {
-        return Ok(failed("missing category".to_owned()));
+async fn set_plugin_filter<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(filter) = state::payload_string(payload, "filter") else {
+        return Ok(failed("missing filter".to_owned()));
     };
-    update(host, |studio| studio.market_category = category.clone()).await?;
-    Ok(done(json!({ "market_category": category })))
+    let normalized = match filter.as_str() {
+        "active" => "active",
+        "inactive" => "inactive",
+        _ => "all",
+    };
+    let mut view = state::load_plugins_view(host).await;
+    view.filter = normalized.to_owned();
+    state::save_plugins_view(host, &view).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "filter": normalized })))
 }
 
 async fn set_settings_tab<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
@@ -154,17 +164,16 @@ async fn set_settings_tab<H: Host>(host: &H, payload: &Value) -> Result<UiAction
         "appearance" => "appearance",
         _ => "models",
     };
+    let provider_id = state::payload_string(payload, "provider_id");
     update(host, |studio| {
         studio.settings_tab = normalized.to_owned();
         studio.active_view = "settings".to_owned();
+        if let Some(id) = provider_id {
+            studio.selected_provider_id = id;
+        }
     })
     .await?;
     Ok(done(json!({ "settings_tab": normalized })))
-}
-
-async fn refresh<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    state::emit_updated(host).await?;
-    Ok(done(Value::Null))
 }
 
 async fn set_provider<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
@@ -609,7 +618,7 @@ async fn open_file<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Ho
     Ok(done(json!({ "path": path })))
 }
 
-async fn unload_plugin<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+async fn toggle_plugin<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let Some(plugin_id) = state::payload_string(payload, "plugin_id") else {
         return Ok(failed("missing plugin_id".to_owned()));
     };
@@ -617,15 +626,84 @@ async fn unload_plugin<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
         .get("checked")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if checked {
-        return Ok(done(json!({ "plugin_id": plugin_id })));
+    let method = if checked {
+        "enable_plugin"
+    } else {
+        "disable_plugin"
+    };
+    let request = PluginToggleReq {
+        plugin_id: plugin_id.clone(),
+    };
+    match call_json::<_, _, Value>(host, services::KERNEL_CONTROL, method, &request).await {
+        Ok(_) => {
+            let _ = state::emit_updated(host).await;
+            Ok(done(json!({ "plugin_id": plugin_id, "checked": checked })))
+        }
+        Err(error) => {
+            let res = failure(error);
+            let msg = res.message.clone();
+            let _ = update(host, |studio| studio.status_banner = msg).await;
+            Ok(res)
+        }
     }
+}
+
+async fn load_plugin_file<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(path) = field(payload, "plugin_wasm_path")
+        .or_else(|| state::payload_text(payload, "path"))
+    else {
+        return Ok(failed("plugin .wasm path is required".to_owned()));
+    };
+    let request = PluginLoadFileReq { path };
+    match call_json::<_, _, Value>(host, services::KERNEL_CONTROL, "load_plugin_file", &request)
+        .await
+    {
+        Ok(value) => {
+            let id = value
+                .get("plugin_id")
+                .and_then(Value::as_str)
+                .unwrap_or("plugin")
+                .to_owned();
+            let verb = if value.get("reloaded").and_then(Value::as_bool) == Some(true) {
+                "Hot-reloaded"
+            } else {
+                "Loaded"
+            };
+            let _ = update(host, |studio| {
+                studio.status_banner = Some(format!("{verb} {id}."));
+            })
+            .await;
+            Ok(done(value))
+        }
+        Err(error) => {
+            let res = failure(error);
+            let msg = res.message.clone();
+            let _ = update(host, |studio| studio.status_banner = msg).await;
+            Ok(res)
+        }
+    }
+}
+
+async fn unload_plugin<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(plugin_id) = state::payload_string(payload, "plugin_id") else {
+        return Ok(failed("missing plugin_id".to_owned()));
+    };
     let request = PluginUnloadReq {
         plugin_id: plugin_id.clone(),
     };
-    call_json::<_, _, Value>(host, services::KERNEL_CONTROL, "unload_plugin", &request).await?;
-    state::emit_updated(host).await?;
-    Ok(done(json!({ "plugin_id": plugin_id, "checked": false })))
+    match call_json::<_, _, Value>(host, services::KERNEL_CONTROL, "unload_plugin", &request).await
+    {
+        Ok(_) => {
+            let _ = state::emit_updated(host).await;
+            Ok(done(json!({ "plugin_id": plugin_id, "unloaded": true })))
+        }
+        Err(error) => {
+            let res = failure(error);
+            let msg = res.message.clone();
+            let _ = update(host, |studio| studio.status_banner = msg).await;
+            Ok(res)
+        }
+    }
 }
 
 async fn ensure_session<H: Host>(

@@ -268,7 +268,7 @@ fn providers_grid(view: &ProvidersView) -> UiNode {
             title: Some("No provider plugins".to_owned()),
             tone: UiTone::Warning,
             children: vec![nodes::text(
-                "Install a model provider from the Marketplace to get started.",
+                "Enable or load a model provider plugin from Plugins to get started.",
                 TextSize::Sm,
                 UiTone::Muted,
             )],

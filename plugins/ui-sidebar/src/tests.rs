@@ -320,7 +320,7 @@ fn render_draws_dsh_rail_navigation_and_search() {
     let tree = value.to_string();
     assert!(tree.contains("Refactor kernel"));
     assert!(tree.contains("git-branch"));
-    assert!(tree.contains("Marketplace"));
+    assert!(tree.contains("Plugins"));
     assert!(tree.contains("Settings"));
     assert!(tree.contains("sliders-horizontal"));
     assert!(tree.contains("Ctrl+K"));
@@ -437,7 +437,7 @@ fn collapsed_sidebar_renders_compact_icon_rail() {
         .unwrap_or_else(|error| error.into_inner())
         .insert(
             ("ui_state".to_owned(), "studio".to_owned()),
-            json!({ "sidebar_open": false, "active_view": "marketplace" }),
+            json!({ "sidebar_open": false, "active_view": "plugins" }),
         );
     let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
     assert_eq!(value["root"]["style"]["width"], json!(48));
@@ -445,7 +445,7 @@ fn collapsed_sidebar_renders_compact_icon_rail() {
     assert!(tree.contains("toggle_sidebar"));
     assert!(tree.contains("panel-left"));
     assert!(tree.contains("new_thread"));
-    assert!(tree.contains("nav-marketplace"));
+    assert!(tree.contains("nav-plugins"));
     assert!(tree.contains("nav-settings"));
 }
 

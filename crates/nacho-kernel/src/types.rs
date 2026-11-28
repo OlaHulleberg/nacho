@@ -56,6 +56,7 @@ pub enum InterceptOutcome {
 pub enum PluginState {
     Pending { missing: Vec<String> },
     Active,
+    Disabled,
     Failed(String),
 }
 

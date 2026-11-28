@@ -7,6 +7,7 @@ use crate::host::{Host, HostError, call_json, call_void, encode};
 
 pub(crate) const NAMESPACE: &str = "ui_state";
 pub(crate) const KEY: &str = "studio";
+pub(crate) const PLUGINS_VIEW_KEY: &str = "plugins_view";
 pub(crate) const CLOSED: &str = "closed";
 pub(crate) const CHAT: &str = "chat";
 
@@ -19,8 +20,6 @@ pub(crate) struct StudioState {
     pub drawer: String,
     pub selected_file: Option<String>,
     pub search_query: String,
-    pub market_query: String,
-    pub market_category: String,
     pub selected_provider_id: String,
     pub settings_tab: String,
     pub theme_mode: String,
@@ -37,13 +36,27 @@ impl Default for StudioState {
             drawer: CLOSED.to_owned(),
             selected_file: None,
             search_query: String::new(),
-            market_query: String::new(),
-            market_category: "All".to_owned(),
             selected_provider_id: String::new(),
             settings_tab: "models".to_owned(),
             theme_mode: "dark".to_owned(),
             use_system_titlebar: false,
             status_banner: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PluginsViewState {
+    pub query: String,
+    pub filter: String,
+}
+
+impl Default for PluginsViewState {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            filter: "all".to_owned(),
         }
     }
 }
@@ -66,6 +79,31 @@ pub(crate) async fn save<H: Host>(host: &H, state: &StudioState) -> Result<(), H
         namespace: NAMESPACE.to_owned(),
         key: KEY.to_owned(),
         value: encode(state)?,
+    };
+    call_void(host, services::STORAGE, "kv_put", &request).await
+}
+
+pub(crate) async fn load_plugins_view<H: Host>(host: &H) -> PluginsViewState {
+    let request = KvGetReq {
+        namespace: NAMESPACE.to_owned(),
+        key: PLUGINS_VIEW_KEY.to_owned(),
+    };
+    call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &request)
+        .await
+        .ok()
+        .and_then(|response| response.value)
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) async fn save_plugins_view<H: Host>(
+    host: &H,
+    view: &PluginsViewState,
+) -> Result<(), HostError> {
+    let request = KvPutReq {
+        namespace: NAMESPACE.to_owned(),
+        key: PLUGINS_VIEW_KEY.to_owned(),
+        value: encode(view)?,
     };
     call_void(host, services::STORAGE, "kv_put", &request).await
 }
