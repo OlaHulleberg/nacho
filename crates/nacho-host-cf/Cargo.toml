@@ -20,6 +20,7 @@ nacho-tools-core = { path = "../../plugins/tools-core", features = ["native"] }
 nacho-durable-loop = { path = "../../plugins/durable-loop", features = ["native"] }
 nacho-orchestration = { path = "../../plugins/orchestration", features = ["native"] }
 nacho-swarm = { path = "../../plugins/swarm", features = ["native"] }
+nacho-github = { path = "../../plugins/github", features = ["native"] }
 nacho-providers = { path = "../../plugins/providers", features = ["native"] }
 nacho-provider-anthropic = { path = "../../plugins/provider-anthropic", features = ["native"] }
 nacho-provider-deepseek = { path = "../../plugins/provider-deepseek", features = ["native"] }

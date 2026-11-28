@@ -440,7 +440,7 @@ async fn run_prompt<H: Host>(host: &H, prompt: &str) -> Result<UiActionRes, Host
         session_id,
         prompt: effective_prompt,
         model_config: resolved.config,
-        max_steps: 64,
+        max_steps: 200,
         step_budget: None,
     };
     let response = dispatch_turn(host, &request).await?;

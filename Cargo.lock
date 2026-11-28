@@ -1843,6 +1843,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-github"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-host-local"
 version = "0.1.0"
 dependencies = [
@@ -1855,6 +1867,7 @@ dependencies = [
  "nacho-codemode",
  "nacho-contracts",
  "nacho-durable-loop",
+ "nacho-github",
  "nacho-kernel",
  "nacho-marketplace",
  "nacho-orchestration",

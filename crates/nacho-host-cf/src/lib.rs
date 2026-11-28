@@ -15,6 +15,7 @@ use nacho_contracts::services;
 use nacho_contracts::session::GetEventsReq;
 use nacho_contracts::workspace::{SnapshotReq, WriteFileReq};
 use nacho_durable_loop::DurableLoopNativePlugin;
+use nacho_github::GithubNativePlugin;
 use nacho_kernel::{Kernel, KernelError, Payload, PluginInstance};
 use nacho_orchestration::OrchestrationNativePlugin;
 use nacho_projects::ProjectsNativePlugin;
@@ -223,6 +224,7 @@ impl NachoSessionDo {
             Arc::new(SwarmNativePlugin::new()),
             Arc::new(UiRegistryNativePlugin::new()),
             Arc::new(AccountsNativePlugin::new()),
+            Arc::new(GithubNativePlugin::new()),
             Arc::new(ProvidersNativePlugin::new()),
             Arc::new(ProviderAnthropicNativePlugin::new()),
             Arc::new(ProviderDeepseekNativePlugin::new()),

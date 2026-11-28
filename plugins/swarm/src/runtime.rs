@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, service_unavailable};
 
-const DEFAULT_MAX_STEPS: u32 = 48;
+const DEFAULT_MAX_STEPS: u32 = 128;
 
 pub(crate) async fn resolve_model<H: Host>(
     host: &H,

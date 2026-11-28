@@ -26,7 +26,7 @@ const CHANNEL_CAPACITY: usize = 512;
 const INVALID_PARAMS: i32 = -32602;
 const METHOD_NOT_FOUND: i32 = -32601;
 const DOWNSTREAM_ERROR: i32 = -32000;
-const DEFAULT_MAX_STEPS: u32 = 12;
+const DEFAULT_MAX_STEPS: u32 = 128;
 
 #[derive(Deserialize)]
 struct NewSessionParams {
@@ -179,6 +179,13 @@ impl RpcAcpPlugin {
             Some(config) => config,
             None => self.resolve_active_model().await,
         };
+        let _ = self
+            .call(
+                services::RUNTIMES,
+                "set_thread_runtime",
+                json!({ "session_id": &request.session_id, "runtime_id": "local" }),
+            )
+            .await;
         let turn = RunTurnReq {
             session_id: request.session_id,
             prompt: request.prompt,

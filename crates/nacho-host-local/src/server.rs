@@ -93,6 +93,7 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_provider_gemini::ProviderGeminiNativePlugin::new()),
         Arc::new(nacho_provider_ollama::ProviderOllamaNativePlugin::new()),
         Arc::new(nacho_accounts::AccountsNativePlugin::new()),
+        Arc::new(nacho_github::GithubNativePlugin::new()),
         Arc::new(nacho_runtime_registry::RuntimeRegistryNativePlugin::new()),
         Arc::new(nacho_runtime_local::RuntimeLocalNativePlugin::new()),
         Arc::new(nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::new()),

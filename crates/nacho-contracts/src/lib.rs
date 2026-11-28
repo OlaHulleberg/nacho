@@ -24,6 +24,7 @@ pub mod services {
     pub const TOOLS: &str = "service.tools";
     pub const ORCHESTRATION: &str = "service.orchestration";
     pub const SWARM: &str = "service.swarm";
+    pub const GITHUB: &str = "service.github";
     pub const FS_LOCAL: &str = "service.fs_local";
     pub const SHELL_LOCAL: &str = "service.shell_local";
     pub const GIT_LOCAL: &str = "service.git_local";
@@ -41,6 +42,7 @@ pub mod topics {
     pub const UI_UPDATED: &str = "ui.updated";
     pub const ORCHESTRATION_UPDATED: &str = "orchestration.updated";
     pub const SWARM_UPDATED: &str = "swarm.updated";
+    pub const GITHUB_UPDATED: &str = "github.updated";
 }
 
 pub mod storage {
@@ -2240,5 +2242,60 @@ pub mod swarm {
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     pub struct ListSwarmsRes {
         pub boards: Vec<SwarmBoard>,
+    }
+}
+
+pub mod github {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum GithubAuthMode {
+        #[default]
+        Token,
+        AppInstallation,
+        GhCli,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct GithubConfig {
+        pub token: String,
+        #[serde(default)]
+        pub auth_mode: GithubAuthMode,
+        #[serde(default)]
+        pub account: Option<String>,
+        #[serde(default)]
+        pub app_id: Option<String>,
+        #[serde(default)]
+        pub installation_id: Option<String>,
+        #[serde(default)]
+        pub api_base: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct GithubConfigureReq {
+        pub token: String,
+        #[serde(default)]
+        pub auth_mode: GithubAuthMode,
+        #[serde(default)]
+        pub app_id: Option<String>,
+        #[serde(default)]
+        pub installation_id: Option<String>,
+        #[serde(default)]
+        pub api_base: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct GithubStatusRes {
+        pub connected: bool,
+        #[serde(default)]
+        pub account: Option<String>,
+        #[serde(default)]
+        pub auth_mode: Option<GithubAuthMode>,
+        #[serde(default)]
+        pub app_id: Option<String>,
+        #[serde(default)]
+        pub installation_id: Option<String>,
+        pub api_base: String,
     }
 }
