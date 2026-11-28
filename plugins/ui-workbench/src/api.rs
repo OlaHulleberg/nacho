@@ -44,9 +44,28 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "set_drawer" => set_drawer(host, &request.payload).await?,
         "select_file" => select_file(host, &request.payload).await?,
         "toggle_changes" => toggle_changes(host).await?,
+        "toggle_previous_agents" => toggle_previous_agents(host).await?,
+        "show_all_previous_agents" => show_all_previous_agents(host).await?,
         other => failed(format!("unsupported action {other}")),
     };
     encode(&response)
+}
+
+async fn toggle_previous_agents<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let next = !state::load_prev_agents_expanded(host).await;
+    state::save_prev_agents_expanded(host, next).await?;
+    if !next {
+        let _ = state::save_prev_agents_all(host, false).await;
+    }
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "previous_agents_expanded": next })))
+}
+
+async fn show_all_previous_agents<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    state::save_prev_agents_expanded(host, true).await?;
+    state::save_prev_agents_all(host, true).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "previous_agents_all": true })))
 }
 
 async fn toggle_changes<H: Host>(host: &H) -> Result<UiActionRes, HostError> {

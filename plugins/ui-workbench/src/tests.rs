@@ -39,13 +39,14 @@ impl FakeHost {
             (services::SESSION, "list_sessions") => Ok(json!({
                 "sessions": [
                     { "id": "sess-1", "title": "Root thread", "parent_session_id": null, "forked_from_seq": null },
-                    { "id": "sess-2", "title": "Forked task", "parent_session_id": "sess-1", "forked_from_seq": 4 },
+                    { "id": "sess-2", "title": "Running worker", "parent_session_id": "sess-1", "forked_from_seq": 4, "kind": "subagent" },
+                    { "id": "sess-4", "title": "Finished worker", "parent_session_id": "sess-1", "forked_from_seq": 5, "kind": "subagent" },
                     { "id": "sess-3", "title": "Earlier run", "parent_session_id": null, "forked_from_seq": null }
                 ]
             })),
             (services::LOOP, "turn_status") => {
                 let running = input["session_id"] == "sess-2";
-                Ok(json!({ "session_id": input["session_id"], "running": running }))
+                Ok(json!({ "session_id": input["session_id"], "running": running, "step": 1 }))
             }
             (services::UI, "register_provider") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
@@ -271,20 +272,44 @@ fn changes_drawer_renders_branch_summary_and_real_diff() {
         "selected_file": "src/main.rs"
     }));
     let tree = render(&host);
-    assert!(tree.contains("\"width\":340"));
-    assert!(tree.contains("\"max_height_pct\":100"));
-    assert!(tree.contains("slide_left"));
-    assert!(tree.contains("Changes 1"));
-    assert!(tree.contains("main"));
-    assert!(tree.contains("+12"));
-    assert!(tree.contains("-3"));
-    assert!(tree.contains("src/main.rs"));
-    assert!(tree.contains("diff_view"));
-    assert!(tree.contains("\"kind\":\"add\""));
-    assert!(tree.contains("\"kind\":\"remove\""));
-    assert!(tree.contains("Subagents"));
-    assert!(tree.contains("Forked task"));
+    for needle in [
+        "\"width\":340",
+        "\"max_height_pct\":100",
+        "slide_left",
+        "Changes 1",
+        "main",
+        "+12",
+        "-3",
+        "src/main.rs",
+        "diff_view",
+        "\"kind\":\"add\"",
+        "\"kind\":\"remove\"",
+    ] {
+        assert!(tree.contains(needle), "missing {needle}");
+    }
+}
+
+#[test]
+fn subagents_section_shows_only_running_and_collapses_previous_agents() {
+    let host = host();
+    host.seed_studio(json!({
+        "selected_session_id": "sess-1",
+        "drawer": "changes"
+    }));
+    let tree = render(&host);
+    assert!(tree.contains("Subagents · 1 running"));
+    assert!(tree.contains("Running worker"));
+    assert!(tree.contains("Previous agents"));
+    assert!(!tree.contains("lineage-sess-1"));
+    assert!(!tree.contains("Root thread"));
+    assert!(!tree.contains("Finished worker"));
     assert!(!tree.contains("Earlier run"));
+
+    let expanded = action(&host, "toggle_previous_agents", json!({}));
+    assert!(expanded.ok);
+    let open_tree = render(&host);
+    assert!(open_tree.contains("Finished worker"));
+    assert!(open_tree.contains("Done"));
 }
 
 #[test]

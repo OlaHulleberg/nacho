@@ -101,11 +101,15 @@ async fn body<H: Host>(
     };
     if !studio.drawer_is("agents") {
         let lineage_view = lineage::load(host, studio).await;
-        if lineage_view.root.is_some() {
+        if lineage_view.has_any() {
+            let prev_open = state::load_prev_agents_expanded(host).await;
+            let show_all = state::load_prev_agents_all(host).await;
             children.push(UiNode::Divider);
             children.push(lineage::section(
                 &lineage_view,
                 studio.selected_session_id.is_some(),
+                prev_open,
+                show_all,
             ));
         }
     }

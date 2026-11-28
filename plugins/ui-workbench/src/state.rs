@@ -8,6 +8,8 @@ use crate::host::{Host, HostError, call_json, call_void, encode};
 pub(crate) const NAMESPACE: &str = "ui_state";
 pub(crate) const KEY: &str = "studio";
 pub(crate) const CHANGES_EXPANDED_KEY: &str = "workbench_changes_expanded";
+pub(crate) const PREV_AGENTS_EXPANDED_KEY: &str = "workbench_prev_agents_expanded";
+pub(crate) const PREV_AGENTS_ALL_KEY: &str = "workbench_prev_agents_all";
 pub(crate) const CLOSED: &str = "closed";
 pub(crate) const CHAT: &str = "chat";
 
@@ -74,9 +76,42 @@ pub(crate) async fn save<H: Host>(host: &H, state: &StudioState) -> Result<(), H
 }
 
 pub(crate) async fn load_changes_expanded<H: Host>(host: &H) -> bool {
+    load_flag(host, CHANGES_EXPANDED_KEY).await
+}
+
+pub(crate) async fn save_changes_expanded<H: Host>(
+    host: &H,
+    expanded: bool,
+) -> Result<(), HostError> {
+    save_flag(host, CHANGES_EXPANDED_KEY, expanded).await
+}
+
+pub(crate) async fn load_prev_agents_expanded<H: Host>(host: &H) -> bool {
+    load_flag(host, PREV_AGENTS_EXPANDED_KEY).await
+}
+
+pub(crate) async fn save_prev_agents_expanded<H: Host>(
+    host: &H,
+    expanded: bool,
+) -> Result<(), HostError> {
+    save_flag(host, PREV_AGENTS_EXPANDED_KEY, expanded).await
+}
+
+pub(crate) async fn load_prev_agents_all<H: Host>(host: &H) -> bool {
+    load_flag(host, PREV_AGENTS_ALL_KEY).await
+}
+
+pub(crate) async fn save_prev_agents_all<H: Host>(
+    host: &H,
+    show_all: bool,
+) -> Result<(), HostError> {
+    save_flag(host, PREV_AGENTS_ALL_KEY, show_all).await
+}
+
+async fn load_flag<H: Host>(host: &H, key: &str) -> bool {
     let request = KvGetReq {
         namespace: NAMESPACE.to_owned(),
-        key: CHANGES_EXPANDED_KEY.to_owned(),
+        key: key.to_owned(),
     };
     call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &request)
         .await
@@ -86,14 +121,11 @@ pub(crate) async fn load_changes_expanded<H: Host>(host: &H) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) async fn save_changes_expanded<H: Host>(
-    host: &H,
-    expanded: bool,
-) -> Result<(), HostError> {
+async fn save_flag<H: Host>(host: &H, key: &str, value: bool) -> Result<(), HostError> {
     let request = KvPutReq {
         namespace: NAMESPACE.to_owned(),
-        key: CHANGES_EXPANDED_KEY.to_owned(),
-        value: json!(expanded),
+        key: key.to_owned(),
+        value: json!(value),
     };
     call_void(host, services::STORAGE, "kv_put", &request).await
 }
