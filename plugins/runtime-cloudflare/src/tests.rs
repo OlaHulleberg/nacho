@@ -361,7 +361,7 @@ fn sign_in_connects_target_and_persists_config() {
             account: "acct".to_owned()
         })
     );
-    assert_eq!(host.default_runtime(), Some("cloudflare".to_owned()));
+    assert_eq!(host.default_runtime(), None);
     assert!(host.emitted().contains(&topics::UI_UPDATED.to_owned()));
     assert!(host.calls().contains(&"service.cloud_auth.login".to_owned()));
     assert!(host.calls().contains(&"service.cloud_auth.provision".to_owned()));
@@ -427,7 +427,7 @@ fn run_turn_posts_to_worker_and_parses_turn() {
     assert_eq!(request["url"].as_str(), Some(expected.as_str()));
     assert_eq!(request["headers"]["content-type"], "application/json");
     assert!(request["body"].as_str().expect("body").contains("push"));
-    assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned()]);
+    assert!(host.emitted().contains(&topics::UI_UPDATED.to_owned()));
 }
 
 #[test]

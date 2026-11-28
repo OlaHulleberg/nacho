@@ -60,7 +60,7 @@ struct CatalogReq<'a> {
 pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let catalog = load_catalog(host, studio).await;
     let live = load_live(host, studio).await;
-    let mut children = vec![header(&live), search(studio), pills(studio)];
+    let mut children = vec![header(studio, &live), search(studio), pills(studio)];
     if featured_visible(studio)
         && let Some(item) = featured(&catalog)
     {
@@ -142,12 +142,18 @@ fn installed(ids: &[String], id: &str) -> bool {
     ids.iter().any(|known| known == id)
 }
 
-fn header(live: &LiveRegistryRes) -> UiNode {
+fn header(studio: &StudioState, live: &LiveRegistryRes) -> UiNode {
     let status = if live.online {
         nodes::badge("Cloudflare Registry · Live", UiTone::Success)
     } else {
         nodes::badge("Registry Offline", UiTone::Warning)
     };
+    let mut title_row = Vec::new();
+    if let Some(toggle) = nodes::rail_toggle(studio) {
+        title_row.push(toggle);
+    }
+    title_row.push(nodes::bold("Marketplace", TextSize::Xl, UiTone::Default));
+    title_row.push(status);
     let title = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -155,13 +161,7 @@ fn header(live: &LiveRegistryRes) -> UiNode {
             ..NodeStyle::default()
         },
         vec![
-            nodes::row(
-                10,
-                vec![
-                    nodes::bold("Marketplace", TextSize::Xl, UiTone::Default),
-                    status,
-                ],
-            ),
+            nodes::row(10, title_row),
             nodes::text(
                 "Hot-load signed WASM Component plugins from Cloudflare Workers or install live themes & tools",
                 TextSize::Xs,

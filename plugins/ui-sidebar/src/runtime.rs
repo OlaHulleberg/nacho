@@ -113,21 +113,21 @@ pub(crate) fn icon(target: &RuntimeTarget) -> &str {
 }
 
 pub(crate) fn footer_label(onboarding: &CloudOnboardingState, target: &RuntimeTarget) -> String {
-    match onboarding {
-        CloudOnboardingState::Connected { .. } | CloudOnboardingState::Skipped => {
-            target.label.clone()
-        }
-        _ => "Cloudflare · Setup".to_owned(),
+    if target.id == "cloudflare"
+        && !matches!(onboarding, CloudOnboardingState::Connected { .. })
+    {
+        return "Cloudflare · Setup".to_owned();
     }
+    target.label.clone()
 }
 
 pub(crate) fn status_tone(onboarding: &CloudOnboardingState, target: &RuntimeTarget) -> UiTone {
-    if target.readiness == RuntimeReadiness::Ready
-        && matches!(
-            onboarding,
-            CloudOnboardingState::Connected { .. } | CloudOnboardingState::Skipped
-        )
+    if target.id == "cloudflare"
+        && !matches!(onboarding, CloudOnboardingState::Connected { .. })
     {
+        return UiTone::Warning;
+    }
+    if target.readiness == RuntimeReadiness::Ready {
         UiTone::Success
     } else {
         UiTone::Warning

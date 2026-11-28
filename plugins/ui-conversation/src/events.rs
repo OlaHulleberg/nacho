@@ -130,7 +130,7 @@ fn tool_call(event: &SessionEvent, results: &BTreeMap<String, ToolResult>) -> Ui
         .and_then(Value::as_str)
         .unwrap_or_default();
     let result = results.get(call_id);
-    let succeeded = result.map_or(true, is_ok);
+    let succeeded = result.is_none_or(is_ok);
     let tone = if succeeded {
         UiTone::Success
     } else {

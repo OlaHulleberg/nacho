@@ -431,6 +431,9 @@ fn catalog() -> Value {
 fn kernel() -> Value {
     json!({
         "plugins": [
+            {"id": "example.greeter", "version": "0.1.0", "provides": ["service.greeter"], "state": "Active"},
+            {"id": "nacho.provider.anthropic", "version": "0.1.0", "provides": ["service.provider.anthropic"], "state": "Active"},
+            {"id": "nacho.runtime.local", "version": "0.1.0", "provides": ["service.runtime.local"], "state": "Active"},
             {"id": "nacho.ui.sidebar", "version": "0.1.0", "provides": ["service.ui.sidebar"], "state": "Active"},
             {"id": "nacho.ui.shell", "version": "0.1.0", "provides": ["service.ui.shell"], "state": "Active"},
             {"id": "nacho.host.kernel-control", "version": "0.1.0", "provides": ["service.kernel_control"], "state": "Active"}
@@ -452,9 +455,11 @@ fn marketplace_page_renders_featured_hero_and_grid() {
         projects: Mutex::new(projects()),
         ..FakeHost::default()
     };
-    host.seed_studio(json!({ "active_view": "marketplace" }));
+    host.seed_studio(json!({ "active_view": "marketplace", "sidebar_open": false }));
     let tree = render(&host);
     assert!(tree.contains("Marketplace"));
+    assert!(tree.contains("page-rail-expand"));
+    assert!(tree.contains("toggle_sidebar"));
     assert!(tree.contains("FEATURED"));
     assert!(tree.contains("Tokyo Night"));
     assert!(tree.contains("\"columns\":2"));
@@ -470,24 +475,60 @@ fn marketplace_page_renders_featured_hero_and_grid() {
 fn plugins_page_separates_extensions_from_core() {
     let host = FakeHost {
         kernel: Mutex::new(kernel()),
+        catalog: Mutex::new(catalog()),
         providers: Mutex::new(provider_state(true)),
         runtimes: Mutex::new(runtimes(true)),
         projects: Mutex::new(projects()),
         ..FakeHost::default()
     };
-    host.seed_studio(json!({ "active_view": "plugins" }));
+    host.seed_studio(json!({ "active_view": "plugins", "sidebar_open": false }));
     let tree = render(&host);
     assert!(tree.contains("Plugins"));
-    assert!(tree.contains("Studio Extensions"));
-    assert!(tree.contains("Core Host & Kernel"));
-    assert!(tree.contains("nacho.ui.sidebar"));
+    assert!(tree.contains("page-rail-expand"));
+    assert!(tree.contains("Installed Extensions"));
+    assert!(tree.contains("Providers & Runtimes"));
+    assert!(tree.contains("System & Kernel"));
+    assert!(tree.contains("example.greeter"));
+    assert!(tree.contains("Web Fetch"));
+    assert!(tree.contains("Anthropic"));
+    assert!(tree.contains("This machine"));
     assert!(tree.contains("unload_plugin"));
     assert!(tree.contains("Core"));
     assert!(!tree.contains("plugin-nacho.ui.shell"));
+    assert!(!tree.contains("plugin-nacho.ui.sidebar"));
 }
 
 #[test]
-fn settings_page_renders_providers_models_and_cloud() {
+fn settings_page_renders_models_tab() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(false)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "active_view": "settings", "sidebar_open": false }));
+    let models_tree = render(&host);
+    for needle in [
+        "Settings",
+        "page-rail-expand",
+        "settings-tab-models",
+        "settings-tab-runtimes",
+        "settings-tab-workspaces",
+        "Active model",
+        "Anthropic",
+        "claude-sonnet-4-5",
+        "settings-model-dd",
+        "provider_api_key",
+        "\"masked\":true",
+        "Save & Activate",
+        "fade_in",
+    ] {
+        assert!(models_tree.contains(needle), "missing {needle}");
+    }
+}
+
+#[test]
+fn settings_page_switches_between_runtimes_and_workspaces_tabs() {
     let host = FakeHost {
         providers: Mutex::new(provider_state(true)),
         runtimes: Mutex::new(runtimes(false)),
@@ -495,17 +536,15 @@ fn settings_page_renders_providers_models_and_cloud() {
         ..FakeHost::default()
     };
     host.seed_studio(json!({ "active_view": "settings" }));
-    let tree = render(&host);
-    assert!(tree.contains("Settings"));
-    assert!(tree.contains("Anthropic"));
-    assert!(tree.contains("claude-sonnet-4-5"));
-    assert!(tree.contains("settings-model-dd"));
-    assert!(tree.contains("provider_api_key"));
-    assert!(tree.contains("\"masked\":true"));
-    assert!(tree.contains("Save & Activate"));
-    assert!(tree.contains("runtime-sign-in"));
-    assert!(tree.contains("workspace_path"));
-    assert!(tree.contains("fade_in"));
+    assert!(action(&host, "set_settings_tab", json!({ "tab": "runtimes" })).ok);
+    let runtimes_tree = render(&host);
+    assert!(runtimes_tree.contains("Execution Runtimes"));
+    assert!(runtimes_tree.contains("runtime-sign-in"));
+
+    assert!(action(&host, "set_settings_tab", json!({ "tab": "workspaces" })).ok);
+    let workspaces_tree = render(&host);
+    assert!(workspaces_tree.contains("Local Workspaces"));
+    assert!(workspaces_tree.contains("workspace_path"));
 }
 
 #[test]

@@ -24,6 +24,7 @@ pub(crate) async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<T
     store::start_turn(host, &checkpoint.session_id).await;
     let payload = json!({"role": "user", "content": request.prompt});
     store::append(host, &checkpoint.session_id, "user_message", payload).await?;
+    emit_ui(host, &checkpoint).await;
     let result = drive(host, checkpoint, request.step_budget).await;
     store::finish_turn(host, &request.session_id).await;
     result
@@ -42,6 +43,7 @@ pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Turn
         return Ok(machine::turn_response(&checkpoint, 0));
     }
     store::resume_turn(host, &checkpoint.session_id, checkpoint.step).await;
+    emit_ui(host, &checkpoint).await;
     let result = drive(host, checkpoint, request.step_budget).await;
     store::finish_turn(host, &request.session_id).await;
     result
@@ -339,11 +341,12 @@ async fn cancelled<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result
 
 async fn inject_system_prompt<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) {
     let project = session_project(host, &checkpoint.session_id).await;
+    let tools = tool_definitions(host).await;
     checkpoint.messages.insert(
         0,
         ChatMessage {
             role: "system".to_owned(),
-            content: system_prompt(project.as_ref()),
+            content: system_prompt(project.as_ref(), &tools),
             tool_calls: Vec::new(),
             tool_call_id: None,
         },
@@ -361,11 +364,22 @@ async fn session_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectI
     response.project
 }
 
-fn system_prompt(project: Option<&ProjectInfo>) -> String {
-    let mut prompt = String::from(
+fn system_prompt(project: Option<&ProjectInfo>, tools: &[ToolDef]) -> String {
+    let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    let has_shell = names.contains(&"run_command");
+    let verify = if has_shell {
+        "and use run_command to verify your work."
+    } else {
+        "and use code_exec when you need to run code."
+    };
+    let tool_list = if names.is_empty() {
+        "read_file, write_file, edit_file, list_files, search_files, code_exec".to_owned()
+    } else {
+        names.join(", ")
+    };
+    let mut prompt = format!(
         "You are Nacho, an autonomous coding agent. Inspect the project before changing it, \
-         prefer edit_file for surgical changes, and use run_command to verify your work. \
-         Tools: read_file, write_file, edit_file, list_files, search_files, run_command, code_exec.",
+         prefer edit_file for surgical changes, {verify} Available tools: {tool_list}."
     );
     if let Some(project) = project {
         prompt.push_str(&format!(

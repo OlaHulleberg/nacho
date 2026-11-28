@@ -31,6 +31,9 @@ pub(crate) async fn dispatch<H: Host>(
 
 async fn list_defs<H: Host>(host: &H) -> Result<Value, HostError> {
     let mut tools = builtin::definitions();
+    if !has_shell_service(host).await {
+        tools.retain(|tool| tool.name != builtin::RUN_COMMAND);
+    }
     let mut names: BTreeSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
     for stored in store::list_tools(host).await {
         if names.insert(stored.def.name.clone()) {
@@ -38,6 +41,28 @@ async fn list_defs<H: Host>(host: &H) -> Result<Value, HostError> {
         }
     }
     encode(&ListToolsRes { tools })
+}
+
+#[derive(Deserialize)]
+struct KernelServicesRes {
+    #[serde(default)]
+    active_services: Vec<String>,
+}
+
+async fn has_shell_service<H: Host>(host: &H) -> bool {
+    let Ok(value) = host
+        .call(services::KERNEL_CONTROL, "status", Value::Null)
+        .await
+    else {
+        return true;
+    };
+    let Ok(status) = serde_json::from_value::<KernelServicesRes>(value) else {
+        return true;
+    };
+    status
+        .active_services
+        .iter()
+        .any(|service| service == services::SHELL_LOCAL)
 }
 
 async fn register_tool<H: Host>(host: &H, request: RegisterToolReq) -> Result<Value, HostError> {

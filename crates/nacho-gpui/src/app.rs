@@ -508,7 +508,7 @@ impl NachoApp {
         if cmd && key.eq_ignore_ascii_case("b") {
             self.dispatch_shortcut_action("service.ui.shell", "toggle_sidebar", cx);
         } else if cmd && key.eq_ignore_ascii_case("n") {
-            self.dispatch_shortcut_action("service.ui.sidebar", "new_session", cx);
+            self.dispatch_shortcut_action("service.ui.sidebar", "new_thread", cx);
         }
     }
 }

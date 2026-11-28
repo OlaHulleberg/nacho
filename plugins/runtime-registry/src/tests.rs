@@ -241,7 +241,7 @@ fn register_persists_and_lists_sorted_targets() {
     let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
     let ids: Vec<String> = listed.runtimes.iter().map(|item| item.id.clone()).collect();
     assert_eq!(ids, vec!["cloudflare".to_owned(), "local".to_owned()]);
-    assert_eq!(listed.default_runtime_id, "cloudflare");
+    assert_eq!(listed.default_runtime_id, "local");
     assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned(); 2]);
 }
 
@@ -385,11 +385,11 @@ fn get_thread_runtime_prefers_assignment_then_default() {
         json!({ "session_id": "s1" }),
     ))
     .expect("runtime");
-    assert_eq!(defaulted.runtime_id, "cloudflare");
+    assert_eq!(defaulted.runtime_id, "local");
     let _ = ok(
         &host,
         "set_thread_runtime",
-        json!({ "session_id": "s1", "runtime_id": "local" }),
+        json!({ "session_id": "s1", "runtime_id": "cloudflare" }),
     );
     let assigned: ThreadRuntimeRes = decode(ok(
         &host,
@@ -397,7 +397,7 @@ fn get_thread_runtime_prefers_assignment_then_default() {
         json!({ "session_id": "s1" }),
     ))
     .expect("runtime");
-    assert_eq!(assigned.runtime_id, "local");
+    assert_eq!(assigned.runtime_id, "cloudflare");
 }
 
 #[test]
@@ -510,7 +510,7 @@ fn effective_default_honors_skipped_onboarding_and_explicit_selection() {
 }
 
 #[test]
-fn connected_onboarding_prefers_cloudflare_everywhere() {
+fn connected_onboarding_keeps_local_default_until_explicitly_switched() {
     let host = FakeHost::default();
     register_standard_pair(&host);
     let _ = ok(
@@ -519,14 +519,14 @@ fn connected_onboarding_prefers_cloudflare_everywhere() {
         json!({ "onboarding": { "state": "connected", "account": "acct" } }),
     );
     let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
-    assert_eq!(listed.default_runtime_id, "cloudflare");
+    assert_eq!(listed.default_runtime_id, "local");
     let thread: ThreadRuntimeRes = decode(ok(
         &host,
         "get_thread_runtime",
         json!({ "session_id": "unassigned" }),
     ))
     .expect("runtime");
-    assert_eq!(thread.runtime_id, "cloudflare");
+    assert_eq!(thread.runtime_id, "local");
 }
 
 #[test]

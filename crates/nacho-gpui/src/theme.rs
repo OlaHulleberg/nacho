@@ -179,8 +179,8 @@ pub fn apply_gpui_theme_with_patch(base_mode: NachoThemeMode, patch: &ThemePatch
         theme.colors.button_secondary_foreground = palette.text;
         theme.colors.button_secondary_hover = palette.border;
         theme.colors.button_secondary_active = palette.border;
-        theme.colors.accent = palette.accent;
-        theme.colors.accent_foreground = palette.accent_ink;
+        theme.colors.accent = palette.hover;
+        theme.colors.accent_foreground = palette.text;
         theme.colors.popover = palette.panel;
         theme.colors.popover_foreground = palette.text;
         theme.colors.list_hover = palette.hover;

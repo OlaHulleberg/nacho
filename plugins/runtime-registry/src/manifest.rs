@@ -9,5 +9,4 @@ pub(crate) const THREADS_NAMESPACE: &str = "runtime_threads";
 pub(crate) const TARGETS_KEY: &str = "targets";
 pub(crate) const DEFAULT_KEY: &str = "default";
 pub(crate) const ONBOARDING_KEY: &str = "onboarding";
-pub(crate) const CLOUDFLARE: &str = "cloudflare";
 pub(crate) const LOCAL: &str = "local";

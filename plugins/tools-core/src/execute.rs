@@ -365,7 +365,16 @@ async fn run_command_tool<H: Host>(
         language: "shell".to_owned(),
         backend: ExecBackendHint::Auto,
     };
-    let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &code).await?;
+    let response: CodeModeRunRes = match call_json(host, services::CODEMODE, "run", &code).await {
+        Ok(response) => response,
+        Err(error) if error.message.contains("SANDBOX_CONTAINER") => {
+            return Err(HostError::new(
+                "shell_unavailable",
+                "Shell commands are unavailable in this cloud runtime. Use code_exec or switch this thread to This machine.",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     Ok(code_result(&response))
 }
 

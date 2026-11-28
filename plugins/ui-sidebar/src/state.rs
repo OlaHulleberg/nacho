@@ -22,6 +22,7 @@ pub(crate) struct StudioState {
     pub market_query: String,
     pub market_category: String,
     pub selected_provider_id: String,
+    pub settings_tab: String,
     pub theme_mode: String,
     pub status_banner: Option<String>,
 }
@@ -38,6 +39,7 @@ impl Default for StudioState {
             market_query: String::new(),
             market_category: "All".to_owned(),
             selected_provider_id: String::new(),
+            settings_tab: "models".to_owned(),
             theme_mode: "dark".to_owned(),
             status_banner: None,
         }

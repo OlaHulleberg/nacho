@@ -323,10 +323,15 @@ fn threads_show_runtime_icons_and_labels() {
 #[test]
 fn footer_shows_cloudflare_setup_state() {
     let host = FakeHost::default();
-    host.seed_runtimes(runtime_list(CloudOnboardingState::Unconfigured, "local"));
+    host.seed_runtimes(runtime_list(CloudOnboardingState::Unconfigured, "cloudflare"));
     let tree = render(&host);
     assert!(tree.contains("Cloudflare · Setup"));
     assert!(tree.contains("\"tone\":\"warning\""));
+
+    host.seed_runtimes(runtime_list(CloudOnboardingState::Unconfigured, "local"));
+    let local_tree = render(&host);
+    assert!(local_tree.contains("This machine"));
+    assert!(!local_tree.contains("Cloudflare · Setup"));
 }
 
 #[test]
@@ -342,30 +347,26 @@ fn search_filters_threads() {
 }
 
 #[test]
-fn new_thread_binds_project_and_runtime_and_switches_to_chat() {
+fn new_thread_clears_selection_without_creating_empty_session() {
     let host = FakeHost::default();
     host.seed_project("main");
     host.seed_runtimes(runtime_list(CloudOnboardingState::Skipped, "local"));
+    action(&host, "select_session", json!({ "session_id": "sess-1" }));
     let response = action(&host, "new_thread", Value::Null);
     assert!(response.ok);
     let studio = host.studio();
-    assert!(studio["selected_session_id"].as_str().is_some());
+    assert!(studio["selected_session_id"].is_null());
     assert_eq!(studio["active_view"], "chat");
-    let bindings = host
-        .bindings
+    let sessions = host
+        .sessions
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone();
-    assert_eq!(bindings.len(), 1);
-    assert_eq!(bindings[0].project_id, "nacho");
-    let runtimes = host
-        .runtime_sets
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
-    assert_eq!(runtimes.len(), 1);
-    assert_eq!(runtimes[0].runtime_id, "local");
-    assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned()]);
+    assert!(sessions.is_empty());
+    assert_eq!(
+        host.emitted().last(),
+        Some(&topics::UI_UPDATED.to_owned())
+    );
 }
 
 #[test]

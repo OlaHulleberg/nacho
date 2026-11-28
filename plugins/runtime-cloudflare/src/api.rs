@@ -134,7 +134,6 @@ async fn finish_sign_in<H: Host>(
         account: config.account.clone(),
     };
     set_onboarding(host, onboarding).await?;
-    set_default(host, RUNTIME_ID).await?;
     emit_updated(host).await?;
     Ok(UiActionRes {
         ok: true,
@@ -166,10 +165,30 @@ async fn reset_onboarding<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
     let url = endpoint(host, &request.session_id, "turn").await?;
-    let response: TurnRes = post_json(host, &url, &request).await?;
+    let user_event = AppendEventReq {
+        session_id: request.session_id.clone(),
+        kind: "user_message".to_owned(),
+        payload: json!({ "content": request.prompt }),
+    };
+    let _ = call_void(host, services::SESSION, "append_event", &user_event).await;
+    set_loop_running(host, &request.session_id, true).await;
+    emit_updated(host).await?;
+    let result = post_json::<_, _, TurnRes>(host, &url, &request).await;
+    set_loop_running(host, &request.session_id, false).await;
+    let response = result?;
     sync_remote_events(host, &request.session_id).await;
     emit_updated(host).await?;
     encode(&response)
+}
+
+async fn set_loop_running<H: Host>(host: &H, session_id: &str, running: bool) {
+    let status = json!({
+        "running": running,
+        "cancel": false,
+        "step": 0,
+        "detail": if running { Some("Cloudflare") } else { None }
+    });
+    let _ = store::put(host, "loop_status", session_id, &status).await;
 }
 
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::{
-    CLOUDFLARE, DEFAULT_KEY, ID, LOCAL, NAMESPACE, ONBOARDING_KEY, TARGETS_KEY, THREADS_NAMESPACE,
+    DEFAULT_KEY, ID, LOCAL, NAMESPACE, ONBOARDING_KEY, TARGETS_KEY, THREADS_NAMESPACE,
 };
 use crate::store;
 
@@ -235,23 +235,15 @@ async fn active_plugins<H: Host>(host: &H) -> Option<BTreeSet<String>> {
 fn effective_default_runtime_id(
     runtimes: &[RuntimeTarget],
     stored: Option<&str>,
-    onboarding: &CloudOnboardingState,
+    _onboarding: &CloudOnboardingState,
 ) -> String {
     if let Some(stored) = stored
         && has_runtime(runtimes, stored)
     {
         return stored.to_owned();
     }
-    if matches!(onboarding, CloudOnboardingState::Connected { .. })
-        && has_runtime(runtimes, CLOUDFLARE)
-    {
-        return CLOUDFLARE.to_owned();
-    }
-    if matches!(onboarding, CloudOnboardingState::Skipped) && has_runtime(runtimes, LOCAL) {
+    if has_runtime(runtimes, LOCAL) {
         return LOCAL.to_owned();
-    }
-    if has_runtime(runtimes, CLOUDFLARE) {
-        return CLOUDFLARE.to_owned();
     }
     match runtimes.first() {
         Some(target) => target.id.clone(),

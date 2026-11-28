@@ -59,6 +59,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         | "clear_provider_key" | "set_model" => provider_action(host, &request).await?,
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
         "set_project" | "add_project" => project_action(host, &request).await?,
+        "set_settings_tab" => set_settings_tab(host, &request.payload).await?,
         "send_prompt" | "send_quick_prompt" | "stop_turn" | "resume" | "fork_session"
         | "open_file" => thread_action(host, &request).await?,
         "unload_plugin" => unload_plugin(host, &request.payload).await?,
@@ -140,6 +141,23 @@ async fn set_market_category<H: Host>(host: &H, payload: &Value) -> Result<UiAct
     };
     update(host, |studio| studio.market_category = category.clone()).await?;
     Ok(done(json!({ "market_category": category })))
+}
+
+async fn set_settings_tab<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(tab) = state::payload_string(payload, "tab") else {
+        return Ok(failed("missing tab".to_owned()));
+    };
+    let normalized = match tab.as_str() {
+        "runtimes" => "runtimes",
+        "workspaces" => "workspaces",
+        _ => "models",
+    };
+    update(host, |studio| {
+        studio.settings_tab = normalized.to_owned();
+        studio.active_view = "settings".to_owned();
+    })
+    .await?;
+    Ok(done(json!({ "settings_tab": normalized })))
 }
 
 async fn refresh<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
