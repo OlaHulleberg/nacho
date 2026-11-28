@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Mutex;
 
@@ -9,6 +9,7 @@ use nacho_contracts::runtime::{
 use nacho_contracts::services;
 use nacho_contracts::session::{CreateSessionReq, DeleteSessionReq, SessionKind, SessionMeta};
 use nacho_contracts::storage::{KvGetReq, KvPutReq};
+use nacho_contracts::tools::TurnStatusReq;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionRes, UiSlot, UiSurface};
 use serde_json::{Value, json};
@@ -21,6 +22,7 @@ use crate::manifest::SERVICE;
 struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
     sessions: Mutex<Vec<SessionMeta>>,
+    running: Mutex<BTreeSet<String>>,
     projects: Mutex<ListProjectsRes>,
     runtimes: Mutex<Option<ListRuntimesRes>>,
     accounts: Mutex<Option<Value>>,
@@ -39,6 +41,7 @@ impl FakeHost {
             (services::SESSION, "list_sessions") => self.list_sessions(),
             (services::SESSION, "create_session") => self.create_session(input),
             (services::SESSION, "delete_session") => self.delete_session(input),
+            (services::LOOP, "turn_status") => self.turn_status(input),
             (services::PROJECTS, "list") => self.list_projects(),
             (services::PROJECTS, "bind_session") => self.bind_session(input),
             (services::RUNTIMES, "list") => self.runtime_list(),
@@ -53,6 +56,28 @@ impl FakeHost {
             (services::UI, "register_provider") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
+    }
+
+    fn turn_status(&self, input: Value) -> Result<Value, HostError> {
+        let request: TurnStatusReq = decode(input)?;
+        let running = self
+            .running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&request.session_id);
+        Ok(json!({
+            "session_id": request.session_id,
+            "running": running,
+            "step": 0,
+            "detail": null
+        }))
+    }
+
+    fn mark_running(&self, id: &str) {
+        self.running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(id.to_owned());
     }
 
     fn kv_get(&self, input: Value) -> Result<Value, HostError> {
@@ -352,7 +377,7 @@ fn threads_show_runtime_icons_and_labels() {
     assert!(tree.contains("\"name\":\"laptop\""));
     assert!(tree.contains("\"name\":\"cloud\""));
     assert!(tree.contains("\"name\":\"git-branch\""));
-    assert!(tree.contains("+1"));
+    assert!(!tree.contains("+1"));
     assert!(tree.contains("Local thread"));
     assert!(tree.contains("Cloud thread"));
 }
@@ -494,16 +519,26 @@ fn account_sign_out_is_last_and_styled_danger() {
 }
 
 #[test]
-fn subagents_are_hidden_from_sidebar_and_counted_on_parent() {
+fn subagents_are_hidden_from_sidebar_and_only_counted_when_running() {
     let host = FakeHost::default();
     host.seed_session("root-1", "Main orchestration thread", None);
     host.seed_subagent("sub-1", "@alice · Smoke test", "root-1");
     host.seed_subagent("sub-2", "@bob · Smoke test", "root-1");
-    let tree = render(&host);
-    assert!(tree.contains("Main orchestration thread"));
-    assert!(tree.contains("+2"));
-    assert!(!tree.contains("@alice"));
-    assert!(!tree.contains("@bob"));
+    let idle_tree = render(&host);
+    assert!(idle_tree.contains("Main orchestration thread"));
+    assert!(!idle_tree.contains("+2"));
+    assert!(!idle_tree.contains("+1"));
+    assert!(!idle_tree.contains("@alice"));
+    assert!(!idle_tree.contains("@bob"));
+
+    host.mark_running("sub-1");
+    let one_running = render(&host);
+    assert!(one_running.contains("+1"));
+    assert!(!one_running.contains("+2"));
+
+    host.mark_running("sub-2");
+    let two_running = render(&host);
+    assert!(two_running.contains("+2"));
 }
 
 fn target(id: &str, label: &str, icon: &str, readiness: RuntimeReadiness) -> RuntimeTarget {

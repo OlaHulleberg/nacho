@@ -158,7 +158,7 @@ async fn load_provider_icon<H: Host>(host: &H) -> Option<String> {
 
 async fn load_running_sessions<H: Host>(host: &H, sessions: &[SessionMeta]) -> BTreeSet<String> {
     let mut running = BTreeSet::new();
-    for session in sessions.iter().take(12) {
+    for session in sessions.iter().take(64) {
         let req = TurnStatusReq {
             session_id: session.id.clone(),
         };
@@ -298,17 +298,16 @@ fn root_ancestor<'a>(session_id: &'a str, sessions: &'a [SessionMeta]) -> &'a st
     current
 }
 
-fn count_children(sessions: &[SessionMeta]) -> BTreeMap<String, usize> {
+fn count_running_subagents(
+    sessions: &[SessionMeta],
+    running_ids: &BTreeSet<String>,
+) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for session in sessions {
-        let Some(parent_id) = session.parent_session_id.as_deref() else {
+        if !session.is_subagent() || !running_ids.contains(&session.id) {
             continue;
-        };
-        let target = if session.is_subagent() {
-            root_ancestor(&session.id, sessions)
-        } else {
-            parent_id
-        };
+        }
+        let target = root_ancestor(&session.id, sessions);
         if target != session.id {
             *counts.entry(target.to_owned()).or_insert(0) += 1;
         }
@@ -335,7 +334,7 @@ fn threads(input: &ThreadListInput<'_>) -> UiNode {
         .iter()
         .filter(|session| !session.is_subagent() && matches(session, &query))
         .collect();
-    let child_counts = count_children(input.sessions);
+    let child_counts = count_running_subagents(input.sessions, input.running_ids);
     let effective_running = expand_running_to_roots(input.sessions, input.running_ids);
     let active_root = input
         .studio
