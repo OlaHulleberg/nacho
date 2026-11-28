@@ -44,34 +44,6 @@ pub(crate) async fn load<H: Host>(host: &H, selected_id: &str) -> ProvidersView 
     ProvidersView { state, selected }
 }
 
-pub(crate) async fn load_synced<H: Host>(host: &H, selected_id: &str) -> ProvidersView {
-    let initial = load(host, selected_id).await;
-    if let Some(target) = initial.selected.as_ref()
-        && should_sync(target)
-    {
-        sync_if_needed(host, &target.id).await;
-        return load(host, selected_id).await;
-    }
-    initial
-}
-
-fn should_sync(provider: &ProviderPreset) -> bool {
-    provider.models.len() <= 8 && (ready(provider) || provider.id == "openrouter")
-}
-
-pub(crate) async fn sync_if_needed<H: Host>(host: &H, provider_id: &str) {
-    if provider_id.trim().is_empty() {
-        return;
-    }
-    let _ = host
-        .call(
-            services::PROVIDERS,
-            "sync_models",
-            serde_json::json!({ "provider_id": provider_id }),
-        )
-        .await;
-}
-
 pub(crate) fn split_model_display(model: &str) -> (&str, Option<&str>) {
     match model.split_once('/') {
         Some((vendor, name)) if !vendor.is_empty() && !name.is_empty() => (name, Some(vendor)),

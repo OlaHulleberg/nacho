@@ -30,7 +30,10 @@ impl SqliteStoragePlugin {
     fn from_connection(connection: Connection) -> Result<Self, KernelError> {
         connection
             .execute_batch(
-                "CREATE TABLE IF NOT EXISTS kv (
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA temp_store = MEMORY;
+                 CREATE TABLE IF NOT EXISTS kv (
                     namespace TEXT NOT NULL,
                     key TEXT NOT NULL,
                     value TEXT NOT NULL,

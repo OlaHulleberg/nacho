@@ -9,6 +9,12 @@ use tokio::sync::mpsc;
 
 use crate::client::{ClientError, EndpointKind, NachoClient};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshSignal {
+    Event,
+    ActionFinished,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchMode {
     InProcess { db_path: Option<PathBuf> },
@@ -107,7 +113,7 @@ impl UiTransport {
 
 pub async fn boot_in_process(
     db_path: Option<PathBuf>,
-    notify_tx: mpsc::UnboundedSender<()>,
+    notify_tx: mpsc::UnboundedSender<RefreshSignal>,
 ) -> Result<UiTransport, ClientError> {
     let (kernel, rpc) = nacho_host_local::boot_full_kernel(db_path.as_deref())
         .await
@@ -117,7 +123,7 @@ pub async fn boot_in_process(
         loop {
             match notifications.recv().await {
                 Ok(_) => {
-                    if notify_tx.send(()).is_err() {
+                    if notify_tx.send(RefreshSignal::Event).is_err() {
                         break;
                     }
                 }

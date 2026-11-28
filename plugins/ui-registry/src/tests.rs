@@ -505,6 +505,41 @@ fn dynamic_provider_resolves_window_root_and_nested_slots() {
     assert_eq!(snapshot.surfaces.len(), 2);
 }
 
+#[test]
+fn unmounted_slot_provider_is_not_rendered() {
+    let host = FakeHost::default();
+    active(&host, "shell");
+    provider(&host, "root", "service.root", UiSlot::WindowRoot, 0);
+    provider(&host, "visible", "service.visible", named("visible"), 0);
+    provider(&host, "hidden", "service.hidden", named("hidden"), 0);
+    let root = UiNode::Column {
+        gap: 0,
+        children: vec![UiNode::SlotRef {
+            slot: "visible".to_owned(),
+        }],
+    };
+    render(
+        &host,
+        "service.root",
+        &slot_surface("root", "shell", UiSlot::WindowRoot, 0, root),
+    );
+    render(
+        &host,
+        "service.visible",
+        &slot_surface("visible", "shell", named("visible"), 0, text("shown")),
+    );
+    render(
+        &host,
+        "service.hidden",
+        &slot_surface("hidden", "shell", named("hidden"), 0, text("skipped")),
+    );
+    let _ = snapshot(&host);
+    let rendered = host.rendered_services();
+    assert!(rendered.contains(&"service.root".to_owned()));
+    assert!(rendered.contains(&"service.visible".to_owned()));
+    assert!(!rendered.contains(&"service.hidden".to_owned()));
+}
+
 #[allow(clippy::unwrap_used)]
 #[test]
 fn slot_resolution_stops_at_max_depth() {

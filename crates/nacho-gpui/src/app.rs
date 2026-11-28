@@ -21,7 +21,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::client::{ClientError, DEFAULT_LOCAL_RPC_URL, EndpointKind, NachoClient};
 use crate::theme::{NachoPalette, NachoThemeMode, apply_gpui_theme_with_patch};
-use crate::transport::{LaunchMode, UiTransport, boot_in_process};
+use crate::transport::{LaunchMode, RefreshSignal, UiTransport, boot_in_process};
 use crate::ui_renderer::render_ui_root;
 
 const NACHO_LOGO_BYTES: &[u8] = include_bytes!("../../../assets/nacho-logo.png");
@@ -123,7 +123,7 @@ pub struct NachoApp {
     pub focus_handle: FocusHandle,
     pub fallback_endpoint_input: Option<Entity<InputState>>,
     ws_target_tx: Option<watch::Sender<Option<WsTarget>>>,
-    notify_tx: mpsc::UnboundedSender<()>,
+    notify_tx: mpsc::UnboundedSender<RefreshSignal>,
     snapshot_gen: Arc<AtomicU64>,
     applied_gen: u64,
     action_in_flight: Arc<AtomicU64>,
@@ -292,6 +292,7 @@ impl NachoApp {
         let runtime = Arc::clone(&self.runtime);
         let snapshot_gen = Arc::clone(&self.snapshot_gen);
         let action_in_flight = Arc::clone(&self.action_in_flight);
+        let notify_tx = self.notify_tx.clone();
         let suppresses_burst = !matches!(
             req.action_id.as_str(),
             "send_prompt" | "send_quick_prompt" | "resume" | "sign_in"
@@ -309,6 +310,7 @@ impl NachoApp {
                     Err(err) => Err(err),
                 };
                 if suppresses_burst {
+                    let _ = notify_tx.send(RefreshSignal::ActionFinished);
                     action_in_flight.fetch_sub(1, Ordering::SeqCst);
                 }
                 snap
@@ -632,19 +634,22 @@ impl NachoApp {
 
     fn spawn_refresh_loop(
         &self,
-        mut notify_rx: mpsc::UnboundedReceiver<()>,
+        mut notify_rx: mpsc::UnboundedReceiver<RefreshSignal>,
         cx: &mut Context<Self>,
     ) {
         let runtime = Arc::clone(&self.runtime);
         let snapshot_gen = Arc::clone(&self.snapshot_gen);
         let action_in_flight = Arc::clone(&self.action_in_flight);
         cx.spawn(async move |this, cx| {
-            while notify_rx.recv().await.is_some() {
+            while let Some(first) = notify_rx.recv().await {
+                let mut needs_refresh = first == RefreshSignal::Event;
                 cx.background_executor()
                     .timer(Duration::from_millis(12))
                     .await;
-                while notify_rx.try_recv().is_ok() {}
-                if action_in_flight.load(Ordering::SeqCst) > 0 {
+                while let Ok(sig) = notify_rx.try_recv() {
+                    needs_refresh = sig == RefreshSignal::Event;
+                }
+                if !needs_refresh || action_in_flight.load(Ordering::SeqCst) > 0 {
                     continue;
                 }
                 let Ok(transport) = this.read_with(cx, |this, _| this.transport.clone()) else {
@@ -809,7 +814,7 @@ impl Render for NachoApp {
 fn setup_mode_transport(
     runtime: &tokio::runtime::Runtime,
     launch_mode: &LaunchMode,
-    notify_tx: &mpsc::UnboundedSender<()>,
+    notify_tx: &mpsc::UnboundedSender<RefreshSignal>,
     window: &mut Window,
     cx: &mut Context<NachoApp>,
 ) -> ModeSetup {
@@ -1000,7 +1005,7 @@ fn ws_target_for(endpoint: &EndpointKind) -> Option<WsTarget> {
 
 async fn run_ws_listener(
     mut target_rx: watch::Receiver<Option<WsTarget>>,
-    notify_tx: mpsc::UnboundedSender<()>,
+    notify_tx: mpsc::UnboundedSender<RefreshSignal>,
 ) {
     loop {
         let current = target_rx.borrow_and_update().clone();
@@ -1027,7 +1032,7 @@ async fn run_ws_listener(
 async fn listen_ws_until_change(
     ws_url: &str,
     target_rx: &mut watch::Receiver<Option<WsTarget>>,
-    notify_tx: &mpsc::UnboundedSender<()>,
+    notify_tx: &mpsc::UnboundedSender<RefreshSignal>,
 ) -> bool {
     let mut backoff_ms = 500_u64;
     loop {
@@ -1036,7 +1041,7 @@ async fn listen_ws_until_change(
             conn = tokio_tungstenite::connect_async(ws_url) => {
                 if let Ok((mut stream, _)) = conn {
                     backoff_ms = 500;
-                    let _ = notify_tx.send(());
+                    let _ = notify_tx.send(RefreshSignal::Event);
                     if !read_ws_frames(&mut stream, target_rx, notify_tx).await {
                         return false;
                     }
@@ -1058,7 +1063,7 @@ async fn listen_ws_until_change(
 async fn read_ws_frames<S>(
     stream: &mut S,
     target_rx: &mut watch::Receiver<Option<WsTarget>>,
-    notify_tx: &mpsc::UnboundedSender<()>,
+    notify_tx: &mpsc::UnboundedSender<RefreshSignal>,
 ) -> bool
 where
     S: futures_util::Stream<
@@ -1072,7 +1077,7 @@ where
                 match frame {
                     Some(Ok(Message::Text(text))) => {
                         if is_session_update(text.as_str()) {
-                            let _ = notify_tx.send(());
+                            let _ = notify_tx.send(RefreshSignal::Event);
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return true,
@@ -1085,13 +1090,13 @@ where
 
 async fn poll_until_change(
     target_rx: &mut watch::Receiver<Option<WsTarget>>,
-    notify_tx: &mpsc::UnboundedSender<()>,
+    notify_tx: &mpsc::UnboundedSender<RefreshSignal>,
 ) -> bool {
     loop {
         tokio::select! {
             changed = target_rx.changed() => return changed.is_ok(),
             _ = tokio::time::sleep(Duration::from_secs(3)) => {
-                let _ = notify_tx.send(());
+                let _ = notify_tx.send(RefreshSignal::Event);
             }
         }
     }

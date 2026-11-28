@@ -180,7 +180,6 @@ async fn set_provider<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes,
     let Some(provider_id) = state::payload_string(payload, "provider_id") else {
         return Ok(failed("missing provider_id".to_owned()));
     };
-    providers::sync_if_needed(host, &provider_id).await;
     update(host, |studio| studio.selected_provider_id = provider_id.clone()).await?;
     Ok(done(json!({ "provider_id": provider_id })))
 }

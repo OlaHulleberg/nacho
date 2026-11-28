@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, VecDeque};
 use nacho_contracts::providers::ProviderStateRes;
 use nacho_contracts::services;
 use nacho_contracts::session::{ListSessionsRes, SessionMeta};
+use nacho_contracts::storage::{KvListReq, KvListRes};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, DropdownItem, Justify, MenuDivider, NodeStyle, TextSize, UiNode,
@@ -67,6 +68,18 @@ async fn load_provider_icon<H: Host>(host: &H) -> Option<String> {
 }
 
 async fn load_running<H: Host>(host: &H, sessions: &[SessionMeta]) -> BTreeSet<String> {
+    let list_req = KvListReq {
+        namespace: "loop_status".to_owned(),
+        prefix: String::new(),
+    };
+    if let Ok(res) = call_json::<_, _, KvListRes>(host, services::STORAGE, "kv_list", &list_req).await {
+        return res
+            .entries
+            .into_iter()
+            .filter(|entry| entry.value.get("running").and_then(Value::as_bool) == Some(true))
+            .map(|entry| entry.key)
+            .collect();
+    }
     let mut running = BTreeSet::new();
     for session in sessions.iter().take(24) {
         let req = TurnStatusReq {

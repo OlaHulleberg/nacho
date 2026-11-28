@@ -24,7 +24,7 @@ const SECTIONS: [(&str, &str, &str); 4] = [
 
 pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let tab = active_tab(studio);
-    let providers = providers::load_synced(host, &studio.selected_provider_id).await;
+    let providers = providers::load(host, &studio.selected_provider_id).await;
     let runtimes = runtime::list(host).await;
     let projects = projects::load(host).await;
     let nav = settings_nav(tab, studio, &providers, &runtimes, &projects);

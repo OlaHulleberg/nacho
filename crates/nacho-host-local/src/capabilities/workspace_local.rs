@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -12,8 +12,8 @@ use nacho_contracts::projects::{
     LocalFsListRes, LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes,
     LocalFsWriteReq, SearchHit, ShellCancelReq, ShellRunReq, ShellRunRes,
 };
-use nacho_contracts::services;
 use nacho_contracts::ui::{DiffLine, DiffLineKind};
+use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -24,24 +24,41 @@ const DEFAULT_SEARCH_LIMIT: usize = 60;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;
-const GIT_CACHE_TTL: Duration = Duration::from_secs(2);
+const GIT_CACHE_TTL: Duration = Duration::from_secs(5);
 const SKIP_DIRS: [&str; 6] = [".git", "target", "node_modules", ".next", "dist", ".wrangler"];
 
 type ShellHandle = (u64, watch::Sender<bool>);
 
+struct GitCacheEntry {
+    status: GitStatusRes,
+    updated_at: Instant,
+    refreshing: bool,
+}
+
+type GitCacheMap = Arc<Mutex<HashMap<String, GitCacheEntry>>>;
+
 pub struct LocalWorkspacePlugin {
-    git_cache: Mutex<HashMap<String, (Instant, GitStatusRes)>>,
+    git_cache: GitCacheMap,
     active_shells: Mutex<HashMap<String, Vec<ShellHandle>>>,
     next_shell_id: AtomicU64,
+    ctx: Mutex<Option<Context>>,
 }
 
 impl LocalWorkspacePlugin {
     pub fn new() -> Self {
         Self {
-            git_cache: Mutex::new(HashMap::new()),
+            git_cache: Arc::new(Mutex::new(HashMap::new())),
             active_shells: Mutex::new(HashMap::new()),
             next_shell_id: AtomicU64::new(1),
+            ctx: Mutex::new(None),
         }
+    }
+
+    fn context(&self) -> Option<Context> {
+        self.ctx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn register_shell(&self, session_id: Option<&str>) -> (u64, watch::Receiver<bool>) {
@@ -85,26 +102,81 @@ impl LocalWorkspacePlugin {
         count
     }
 
-    fn cached_git_status(&self, root: &str) -> Option<GitStatusRes> {
-        let guard = self.git_cache.lock().unwrap_or_else(|e| e.into_inner());
-        let (ts, status) = guard.get(root)?;
-        (ts.elapsed() < GIT_CACHE_TTL).then(|| status.clone())
+    fn take_cached_git_status(&self, root: &str) -> Option<(GitStatusRes, bool)> {
+        let mut guard = self.git_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get_mut(root)?;
+        let stale = entry.updated_at.elapsed() >= GIT_CACHE_TTL;
+        let should_refresh = stale && !entry.refreshing;
+        if should_refresh {
+            entry.refreshing = true;
+        }
+        Some((entry.status.clone(), should_refresh))
     }
 
     fn store_git_status(&self, root: String, status: GitStatusRes) {
         self.git_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(root, (Instant::now(), status));
+            .insert(
+                root,
+                GitCacheEntry {
+                    status,
+                    updated_at: Instant::now(),
+                    refreshing: false,
+                },
+            );
     }
 
     fn invalidate_git_cache(&self, root: &str) {
-        let mut guard = self.git_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if root.trim().is_empty() {
-            guard.clear();
-        } else {
-            guard.remove(root);
+        let roots: Vec<String> = {
+            let mut guard = self.git_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut to_refresh = Vec::new();
+            let expired = Instant::now()
+                .checked_sub(GIT_CACHE_TTL)
+                .unwrap_or_else(Instant::now);
+            for (key, entry) in guard.iter_mut() {
+                if root.trim().is_empty() || key == root {
+                    entry.updated_at = expired;
+                    if !entry.refreshing {
+                        entry.refreshing = true;
+                        to_refresh.push(key.clone());
+                    }
+                }
+            }
+            to_refresh
+        };
+        for target in roots {
+            self.spawn_git_refresh(target);
         }
+    }
+
+    fn spawn_git_refresh(&self, root: String) {
+        let cache = Arc::clone(&self.git_cache);
+        let ctx = self.context();
+        tokio::spawn(async move {
+            let fresh = compute_git_status(&root).await;
+            let changed = {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                let changed = guard
+                    .get(&root)
+                    .is_none_or(|existing| existing.status != fresh);
+                guard.insert(
+                    root,
+                    GitCacheEntry {
+                        status: fresh,
+                        updated_at: Instant::now(),
+                        refreshing: false,
+                    },
+                );
+                changed
+            };
+            if changed
+                && let Some(ctx) = ctx
+                && let Ok(payload) = Payload::json(&serde_json::json!({ "kind": "git_status" }))
+            {
+                let _ = ctx.emit(topics::UI_UPDATED, payload).await;
+            }
+        });
     }
 }
 
@@ -137,6 +209,14 @@ impl PluginInstance for LocalWorkspacePlugin {
             for service in self.describe().provides {
                 ctx.provide_service(service)?;
             }
+            *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
+            Ok(())
+        })
+    }
+
+    fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            self.ctx.lock().unwrap_or_else(|e| e.into_inner()).take();
             Ok(())
         })
     }
@@ -223,7 +303,10 @@ impl LocalWorkspacePlugin {
     }
 
     async fn git_status(&self, req: GitStatusReq) -> Result<Payload, KernelError> {
-        if let Some(cached) = self.cached_git_status(&req.root) {
+        if let Some((cached, should_refresh)) = self.take_cached_git_status(&req.root) {
+            if should_refresh {
+                self.spawn_git_refresh(req.root);
+            }
             return Payload::json(&cached);
         }
         let status = compute_git_status(&req.root).await;

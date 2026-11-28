@@ -43,7 +43,7 @@ pub(crate) async fn build<H: Host>(host: &H) -> Result<UiSnapshot, HostError> {
     themes.sort_by(order_theme);
     layouts.sort_by(order_layout);
 
-    surfaces.extend(render_providers(host, &providers).await);
+    surfaces.extend(render_providers(host, &providers, &surfaces).await);
     surfaces.sort_by(order_surface);
 
     Ok(UiSnapshot {
@@ -57,19 +57,118 @@ pub(crate) async fn build<H: Host>(host: &H) -> Result<UiSnapshot, HostError> {
 async fn render_providers<H: Host>(
     host: &H,
     providers: &[RegisterUiProviderReq],
+    static_surfaces: &[UiSurface],
 ) -> Vec<UiSurface> {
     let mut rendered = Vec::new();
+    let mut window_roots = Vec::new();
+    let mut others = Vec::new();
     for provider in providers {
-        let request = UiRenderReq {
-            slot: Some(provider.slot.clone()),
-        };
-        let result: Result<UiSurface, HostError> =
-            call_json(host, &provider.service, "render_ui", &request).await;
-        if let Ok(surface) = result {
-            rendered.push(surface);
+        if provider.slot == UiSlot::WindowRoot {
+            window_roots.push(provider);
+        } else {
+            others.push(provider);
         }
     }
+    let mut root_surfaces = Vec::new();
+    for provider in window_roots {
+        if let Some(surface) = invoke_provider(host, provider).await {
+            root_surfaces.push(surface);
+        }
+    }
+    let mut mounted = BTreeSet::new();
+    for surface in static_surfaces
+        .iter()
+        .chain(root_surfaces.iter())
+        .filter(|s| s.slot == UiSlot::WindowRoot)
+    {
+        collect_slot_refs(&surface.root, &mut mounted);
+    }
+    rendered.extend(root_surfaces);
+    if mounted.is_empty() && rendered.is_empty() {
+        for provider in others {
+            if let Some(surface) = invoke_provider(host, provider).await {
+                rendered.push(surface);
+            }
+        }
+        return rendered;
+    }
+    render_mounted_slots(host, &others, &mut mounted, &mut rendered).await;
     rendered
+}
+
+async fn render_mounted_slots<H: Host>(
+    host: &H,
+    providers: &[&RegisterUiProviderReq],
+    mounted: &mut BTreeSet<String>,
+    rendered: &mut Vec<UiSurface>,
+) {
+    let mut done = BTreeSet::new();
+    for _ in 0..MAX_SLOT_DEPTH {
+        let mut progressed = false;
+        for provider in providers {
+            if done.contains(&provider.id) || !slot_is_mounted(&provider.slot, mounted) {
+                continue;
+            }
+            done.insert(provider.id.clone());
+            progressed = true;
+            if let Some(surface) = invoke_provider(host, provider).await {
+                collect_slot_refs(&surface.root, mounted);
+                rendered.push(surface);
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+}
+
+async fn invoke_provider<H: Host>(
+    host: &H,
+    provider: &RegisterUiProviderReq,
+) -> Option<UiSurface> {
+    let request = UiRenderReq {
+        slot: Some(provider.slot.clone()),
+    };
+    call_json(host, &provider.service, "render_ui", &request)
+        .await
+        .ok()
+}
+
+fn slot_is_mounted(slot: &UiSlot, mounted: &BTreeSet<String>) -> bool {
+    match slot {
+        UiSlot::Named { name } => mounted.contains(name),
+        _ => true,
+    }
+}
+
+fn collect_slot_refs(node: &UiNode, out: &mut BTreeSet<String>) {
+    match node {
+        UiNode::SlotRef { slot } => {
+            out.insert(slot.clone());
+        }
+        UiNode::Box { children, .. }
+        | UiNode::Clickable { children, .. }
+        | UiNode::Scroll { children, .. }
+        | UiNode::Column { children, .. }
+        | UiNode::Row { children, .. }
+        | UiNode::Grid { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Collapsible { children, .. } => {
+            for child in children {
+                collect_slot_refs(child, out);
+            }
+        }
+        UiNode::Composer {
+            bottom_left,
+            bottom_right,
+            ..
+        } => {
+            for child in bottom_left.iter().chain(bottom_right.iter()) {
+                collect_slot_refs(child, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 async fn active_plugins<H: Host>(host: &H) -> Result<Option<BTreeSet<String>>, HostError> {
