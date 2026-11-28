@@ -1049,6 +1049,8 @@ pub mod ui {
             #[serde(default)]
             icon: Option<String>,
             #[serde(default)]
+            tooltip: Option<String>,
+            #[serde(default)]
             variant: ButtonVariant,
             #[serde(default)]
             service: String,

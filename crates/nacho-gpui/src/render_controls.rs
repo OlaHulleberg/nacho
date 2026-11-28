@@ -9,6 +9,7 @@ use gpui::{
 use gpui_component::input::{Input, Textarea};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::switch::Switch;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{FocusableExt as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use nacho_contracts::ui::{
     ButtonVariant, DropdownItem, DropdownTriggerStyle, MenuDivider, MenuPlacement, UiActionReq,
@@ -144,6 +145,7 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
         id,
         label,
         icon,
+        tooltip,
         variant,
         service,
         plugin_id,
@@ -174,16 +176,13 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
         &style,
     );
     if let Some(icon_name) = icon {
-        let icon_px = if *variant == ButtonVariant::CompactIcon {
-            11.
-        } else {
-            14.
-        };
-        el = el.child(action_button_icon(icon_name, icon_px, style.icon_fg));
+        let px_size = if *variant == ButtonVariant::CompactIcon { 12. } else { 14. };
+        el = el.child(action_button_icon(icon_name, px_size, style.icon_fg));
     }
     if let Some(text) = label {
         el = el.child(div().truncate().child(text.clone()));
     }
+    el = apply_action_tooltip(el, tooltip.as_deref());
     if *disabled {
         return el.opacity(0.45).into_any_element();
     }
@@ -199,6 +198,19 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
             this.dispatch_ui_action(req, cx);
         }))
         .into_any_element()
+}
+
+fn apply_action_tooltip(
+    el: gpui::Stateful<gpui::Div>,
+    tooltip: Option<&str>,
+) -> gpui::Stateful<gpui::Div> {
+    match tooltip.filter(|t| !t.trim().is_empty()) {
+        Some(tip) => {
+            let tip_text = tip.to_owned();
+            el.tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
+        }
+        None => el,
+    }
 }
 
 fn action_button_icon(name: &str, size_px: f32, color: Hsla) -> AnyElement {
@@ -227,7 +239,7 @@ fn styled_action_shell(
         .font_weight(FontWeight::MEDIUM)
         .text_color(style.fg);
     el = if variant == ButtonVariant::CompactIcon {
-        el.size(px(18.)).rounded(px(5.))
+        el.size(px(20.)).rounded(px(6.))
     } else if icon_only {
         el.size(px(28.)).rounded(px(7.))
     } else if matches!(variant, ButtonVariant::Ghost | ButtonVariant::Icon) {
@@ -557,7 +569,7 @@ fn render_collapsible_header(
         .justify_between()
         .gap_2()
         .px_2()
-        .py_1()
+        .py_0p5()
         .rounded(px(6.))
         .cursor_pointer()
         .hover(move |s| s.bg(palette.hover))

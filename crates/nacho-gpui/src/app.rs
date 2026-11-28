@@ -225,6 +225,12 @@ impl NachoApp {
     }
 
     pub fn dispatch_ui_action(&mut self, req: UiActionReq, cx: &mut Context<Self>) {
+        if req.service == "client.clipboard" {
+            if let Some(text) = req.payload.get("text").and_then(Value::as_str) {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
+            }
+            return;
+        }
         let Some(transport) = self.transport.as_ref().map(Arc::clone) else {
             return;
         };

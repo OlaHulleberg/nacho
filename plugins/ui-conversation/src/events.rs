@@ -39,20 +39,190 @@ struct ToolResult {
 pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, String>) -> Vec<UiNode> {
     let results = collect_results(events);
     let mut nodes: Vec<UiNode> = Vec::new();
+    let mut pending_tools: Vec<&SessionEvent> = Vec::new();
     for event in events {
+        if event.kind == "tool_call" {
+            pending_tools.push(event);
+            continue;
+        }
+        if event.kind == "tool_result" {
+            continue;
+        }
+        flush_tool_run(&mut pending_tools, &results, &mut nodes);
         match event.kind.as_str() {
             "user_message" => nodes.push(user_message(event)),
             "assistant_message" => nodes.push(assistant_message(event)),
-            "tool_call" => nodes.push(tool_call(event, &results)),
             "cancelled" => nodes.push(cancelled_note()),
             "error" => nodes.push(error_note(event)),
             _ => {}
         }
     }
+    flush_tool_run(&mut pending_tools, &results, &mut nodes);
     if !files.is_empty() {
         nodes.push(changed_files(files));
     }
     nodes
+}
+
+fn flush_tool_run(
+    pending: &mut Vec<&SessionEvent>,
+    results: &BTreeMap<String, ToolResult>,
+    out: &mut Vec<UiNode>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let batch = std::mem::take(pending);
+    let mut rows = Vec::new();
+    let mut idx = 0;
+    while idx < batch.len() {
+        if is_file_rw(batch[idx]) {
+            let start = idx;
+            while idx < batch.len() && is_file_rw(batch[idx]) {
+                idx += 1;
+            }
+            let slice = &batch[start..idx];
+            if slice.len() > 1 {
+                rows.push(file_rw_group(slice, results));
+            } else {
+                rows.push(tool_call(slice[0], results));
+            }
+        } else {
+            rows.push(tool_call(batch[idx], results));
+            idx += 1;
+        }
+    }
+    out.push(nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(2),
+            ..NodeStyle::default()
+        },
+        rows,
+    ));
+}
+
+fn is_file_rw(event: &SessionEvent) -> bool {
+    matches!(
+        tool_name(event).as_str(),
+        "read_file" | "write_file" | "edit_file"
+    )
+}
+
+#[derive(Default)]
+struct RwGroupStats {
+    reads: usize,
+    writes: usize,
+    adds: u32,
+    dels: u32,
+    running: bool,
+    failed: bool,
+    names: Vec<String>,
+}
+
+impl RwGroupStats {
+    fn collect(group: &[&SessionEvent], results: &BTreeMap<String, ToolResult>) -> Self {
+        let mut stats = Self::default();
+        for event in group {
+            stats.record(event, results);
+        }
+        stats
+    }
+
+    fn record(&mut self, event: &SessionEvent, results: &BTreeMap<String, ToolResult>) {
+        if tool_name(event) == "read_file" {
+            self.reads += 1;
+        } else {
+            self.writes += 1;
+        }
+        let result = results.get(event_call_id(event));
+        match result {
+            None => self.running = true,
+            Some(item) => {
+                if !is_ok(item) {
+                    self.failed = true;
+                }
+                self.adds = self.adds.saturating_add(item.additions);
+                self.dels = self.dels.saturating_add(item.deletions);
+            }
+        }
+        if let Some(path) = arg_str(event, "path")
+            .or_else(|| result.and_then(|item| item.file_path.as_deref()))
+        {
+            let short = path.rsplit('/').next().unwrap_or(path).to_owned();
+            if !self.names.contains(&short) {
+                self.names.push(short);
+            }
+        }
+    }
+}
+
+fn file_rw_group(group: &[&SessionEvent], results: &BTreeMap<String, ToolResult>) -> UiNode {
+    let stats = RwGroupStats::collect(group, results);
+    let first_id = group.first().map_or("group", |e| event_call_id(e));
+    let children = group.iter().map(|e| tool_call(e, results)).collect();
+    let icon = if stats.writes > 0 {
+        "file-pen-line"
+    } else {
+        "eye"
+    };
+    let subtitle = (!stats.names.is_empty()).then(|| summarize_names(&stats.names));
+    let tone = if stats.failed {
+        UiTone::Danger
+    } else {
+        UiTone::Default
+    };
+    UiNode::Collapsible {
+        id: format!("tool-rw-group-{first_id}"),
+        title: file_rw_group_title(stats.reads, stats.writes),
+        subtitle,
+        trailing: Some(file_rw_group_trailing(&stats)),
+        icon: Some(icon.to_owned()),
+        tone,
+        default_open: false,
+        children,
+    }
+}
+
+fn event_call_id(event: &SessionEvent) -> &str {
+    event
+        .payload
+        .get("call_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn file_rw_group_title(reads: usize, writes: usize) -> String {
+    match (reads, writes) {
+        (r, 0) => format!("Read {r} files"),
+        (0, w) => format!("Updated {w} files"),
+        (r, w) => {
+            let w_label = if w == 1 { "1 write" } else { &format!("{w} writes") };
+            let r_label = if r == 1 { "1 read" } else { &format!("{r} reads") };
+            format!("{w_label}, {r_label}")
+        }
+    }
+}
+
+fn summarize_names(names: &[String]) -> String {
+    if names.len() <= 3 {
+        return names.join(", ");
+    }
+    let head = names[..3].join(", ");
+    format!("{head} +{}", names.len() - 3)
+}
+
+fn file_rw_group_trailing(stats: &RwGroupStats) -> String {
+    if stats.running {
+        return "running".to_owned();
+    }
+    if stats.failed {
+        return "failed".to_owned();
+    }
+    if stats.writes > 0 && stats.adds + stats.dels > 0 {
+        return format!("+{} -{}", stats.adds, stats.dels);
+    }
+    "ok".to_owned()
 }
 
 fn collect_results(events: &[SessionEvent]) -> BTreeMap<String, ToolResult> {
@@ -78,6 +248,7 @@ fn content(payload: &Value) -> String {
 
 fn user_message(event: &SessionEvent) -> UiNode {
     let group_id = format!("msg-{}", event.seq);
+    let text = content(&event.payload);
     let bubble = nodes::boxed(
         NodeStyle {
             max_width: Some(560),
@@ -87,11 +258,7 @@ fn user_message(event: &SessionEvent) -> UiNode {
             bg: Some(SurfaceBg::UserBubble),
             ..NodeStyle::default()
         },
-        vec![nodes::text(
-            content(&event.payload),
-            TextSize::Sm,
-            UiTone::Default,
-        )],
+        vec![nodes::text(text.clone(), TextSize::Sm, UiTone::Default)],
     );
     let row = nodes::boxed(
         NodeStyle {
@@ -101,7 +268,7 @@ fn user_message(event: &SessionEvent) -> UiNode {
         },
         vec![bubble],
     );
-    let actions = message_hover_actions(event.seq, &group_id, Justify::End);
+    let actions = user_hover_actions(event, &text, &group_id);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -115,9 +282,10 @@ fn user_message(event: &SessionEvent) -> UiNode {
 
 fn assistant_message(event: &SessionEvent) -> UiNode {
     let group_id = format!("msg-{}", event.seq);
+    let text = content(&event.payload);
     let markdown = UiNode::Markdown {
         id: format!("assistant-{}", event.seq),
-        content: content(&event.payload),
+        content: text.clone(),
     };
     let body = nodes::boxed(
         NodeStyle {
@@ -128,7 +296,7 @@ fn assistant_message(event: &SessionEvent) -> UiNode {
         },
         vec![nodes::avatar(18), markdown],
     );
-    let actions = message_hover_actions(event.seq, &group_id, Justify::Start);
+    let actions = assistant_hover_actions(event.seq, &text, &group_id);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -140,23 +308,58 @@ fn assistant_message(event: &SessionEvent) -> UiNode {
     )
 }
 
-fn message_hover_actions(seq: u64, group_id: &str, justify: Justify) -> UiNode {
+fn user_hover_actions(event: &SessionEvent, text: &str, group_id: &str) -> UiNode {
+    let copy = Action::new(&format!("msg-copy-{}", event.seq), "client.clipboard", "copy")
+        .icon("copy")
+        .tooltip("Copy message")
+        .variant(ButtonVariant::CompactIcon)
+        .payload(json!({ "text": text }))
+        .build();
+    let reference = format!("nacho://session/{}#seq-{}", event.session_id, event.seq);
+    let link = Action::new(&format!("msg-link-{}", event.seq), "client.clipboard", "copy")
+        .icon("link")
+        .tooltip("Copy message link")
+        .variant(ButtonVariant::CompactIcon)
+        .payload(json!({ "text": reference }))
+        .build();
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            justify: Some(Justify::End),
+            align: Some(Align::Center),
+            padding_x: Some(4),
+            gap: Some(4),
+            reveal_on_hover_group: Some(group_id.to_owned()),
+            ..NodeStyle::default()
+        },
+        vec![copy, link],
+    )
+}
+
+fn assistant_hover_actions(seq: u64, text: &str, group_id: &str) -> UiNode {
+    let copy = Action::new(&format!("msg-copy-{seq}"), "client.clipboard", "copy")
+        .icon("copy")
+        .tooltip("Copy response")
+        .variant(ButtonVariant::CompactIcon)
+        .payload(json!({ "text": text }))
+        .build();
     let fork = Action::new(&format!("msg-fork-{seq}"), SERVICE, "fork_session")
-        .icon("git-branch")
-        .label("Fork")
-        .variant(ButtonVariant::Ghost)
+        .icon("git-fork")
+        .tooltip("Fork from this response")
+        .variant(ButtonVariant::CompactIcon)
         .payload(json!({ "up_to_seq": seq }))
         .build();
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
-            justify: Some(justify),
+            justify: Some(Justify::Start),
+            align: Some(Align::Center),
             padding_x: Some(26),
             gap: Some(4),
             reveal_on_hover_group: Some(group_id.to_owned()),
             ..NodeStyle::default()
         },
-        vec![fork],
+        vec![copy, fork],
     )
 }
 

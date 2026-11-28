@@ -674,13 +674,22 @@ fn tool_rows_show_description_eye_and_write_diff() {
                 tool_event(4, "tool_result", json!({ "call_id": "c-read", "result": { "ok": true, "file_path": "src/main.rs", "output": "fn main() {}" } })),
                 tool_event(5, "tool_call", json!({ "call_id": "c-write", "name": "write_file", "arguments": { "path": "scratch.txt", "content": "a\nb\nc\n" } })),
                 tool_event(6, "tool_result", json!({ "call_id": "c-write", "result": { "ok": true, "file_path": "scratch.txt", "additions": 3, "deletions": 1 } })),
+                tool_event(7, "user_message", json!({ "content": "hello user" })),
+                tool_event(8, "assistant_message", json!({ "content": "hello assistant" })),
             ],
         );
     let tree = render(&host);
     assert!(tree.contains("Fetch Cloudflare egress IP"));
+    assert!(tree.contains("1 write, 1 read"));
+    assert!(tree.contains("main.rs, scratch.txt"));
     assert!(tree.contains("\"icon\":\"eye\""));
     assert!(tree.contains("\"title\":\"src/main.rs\""));
     assert!(tree.contains("\"icon\":\"file-pen-line\""));
     assert!(tree.contains("\"title\":\"scratch.txt\""));
     assert!(tree.contains("\"+3 -1\""));
+    assert!(tree.contains("Copy message"));
+    assert!(tree.contains("Copy message link"));
+    assert!(tree.contains("Fork from this response"));
+    assert!(!tree.contains("msg-fork-7"));
+    assert!(tree.contains("msg-fork-8"));
 }

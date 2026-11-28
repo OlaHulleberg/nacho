@@ -131,6 +131,7 @@ pub(crate) struct Action {
     variant: ButtonVariant,
     icon: Option<String>,
     label: Option<String>,
+    tooltip: Option<String>,
     payload: serde_json::Value,
     field_ids: Vec<String>,
     plugin_id: String,
@@ -146,6 +147,7 @@ impl Action {
             variant: ButtonVariant::Secondary,
             icon: None,
             label: None,
+            tooltip: None,
             payload: serde_json::Value::Null,
             field_ids: Vec::new(),
             plugin_id: ID.to_owned(),
@@ -160,6 +162,11 @@ impl Action {
 
     pub(crate) fn label(mut self, text: &str) -> Self {
         self.label = Some(text.to_owned());
+        self
+    }
+
+    pub(crate) fn tooltip(mut self, text: &str) -> Self {
+        self.tooltip = Some(text.to_owned());
         self
     }
 
@@ -193,6 +200,7 @@ impl Action {
             id: self.id,
             label: self.label,
             icon: self.icon,
+            tooltip: self.tooltip,
             variant: self.variant,
             service: self.service,
             plugin_id: self.plugin_id,

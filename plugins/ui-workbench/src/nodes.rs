@@ -149,6 +149,7 @@ impl Action {
             id: self.id,
             label: self.label,
             icon: self.icon,
+            tooltip: None,
             variant: self.variant,
             service: self.service,
             plugin_id: ID.to_owned(),
