@@ -1521,8 +1521,6 @@ pub mod providers {
         #[serde(default)]
         pub detected: Vec<DetectedEnvProvider>,
         #[serde(default)]
-        pub ollama_models: Vec<String>,
-        #[serde(default)]
         pub cwd: Option<String>,
     }
 

@@ -8,12 +8,12 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 pub const DEFAULT_LOCAL_RPC_URL: &str = "http://127.0.0.1:7420/rpc";
-pub const DEFAULT_CF_SESSION_ID: &str = "default";
+pub const DEFAULT_REMOTE_SESSION_ID: &str = "default";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointKind {
     Local(String),
-    Cloudflare { base_url: String, session_id: String },
+    RemoteHttp { base_url: String, session_id: String },
 }
 
 impl EndpointKind {
@@ -27,10 +27,11 @@ impl EndpointKind {
             return Self::default_local();
         }
         let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("workers.dev") && !lower.ends_with("/rpc") {
-            return Self::Cloudflare {
+        let is_loopback = lower.contains("127.0.0.1") || lower.contains("localhost");
+        if !is_loopback && !lower.ends_with("/rpc") && !lower.ends_with("/ws") {
+            return Self::RemoteHttp {
                 base_url: trimmed.to_owned(),
-                session_id: DEFAULT_CF_SESSION_ID.to_owned(),
+                session_id: DEFAULT_REMOTE_SESSION_ID.to_owned(),
             };
         }
         Self::Local(trimmed.to_owned())
@@ -39,14 +40,14 @@ impl EndpointKind {
     pub fn display_url(&self) -> &str {
         match self {
             Self::Local(url) => url,
-            Self::Cloudflare { base_url, .. } => base_url,
+            Self::RemoteHttp { base_url, .. } => base_url,
         }
     }
 
     pub fn ws_url(&self) -> Option<String> {
         match self {
             Self::Local(url) => ws_url_for_local(url),
-            Self::Cloudflare { .. } => None,
+            Self::RemoteHttp { .. } => None,
         }
     }
 }
@@ -121,11 +122,11 @@ impl NachoClient {
     pub async fn get_ui_snapshot(&self, endpoint: &EndpointKind) -> Result<UiSnapshot, ClientError> {
         match endpoint {
             EndpointKind::Local(url) => self.rpc_call(url, "nacho/ui/snapshot", json!({})).await,
-            EndpointKind::Cloudflare {
+            EndpointKind::RemoteHttp {
                 base_url,
                 session_id,
             } => {
-                let url = cf_url(base_url, session_id, "ui");
+                let url = remote_url(base_url, session_id, "ui");
                 self.get_json(&url).await
             }
         }
@@ -138,11 +139,11 @@ impl NachoClient {
     ) -> Result<UiActionRes, ClientError> {
         match endpoint {
             EndpointKind::Local(url) => self.rpc_call(url, "nacho/ui/action", req).await,
-            EndpointKind::Cloudflare {
+            EndpointKind::RemoteHttp {
                 base_url,
                 session_id,
             } => {
-                let url = cf_url(base_url, session_id, "ui/action");
+                let url = remote_url(base_url, session_id, "ui/action");
                 self.post_json(&url, req).await
             }
         }
@@ -224,7 +225,7 @@ pub fn parse_rpc_response<T: DeserializeOwned>(resp: RpcResponse) -> Result<T, C
     serde_json::from_value(result).map_err(|e| ClientError::Decode(e.to_string()))
 }
 
-pub fn cf_url(base_url: &str, session_id: &str, suffix: &str) -> String {
+pub fn remote_url(base_url: &str, session_id: &str, suffix: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
     let tail = suffix.trim_start_matches('/');
     format!("{trimmed}/sessions/{session_id}/{tail}")
@@ -314,7 +315,7 @@ mod tests {
 
         let client = NachoClient::new();
         let local = EndpointKind::Local(format!("http://{addr}/rpc"));
-        let cf = EndpointKind::Cloudflare {
+        let remote = EndpointKind::RemoteHttp {
             base_url: format!("http://{addr}"),
             session_id: "s1".to_owned(),
         };
@@ -332,11 +333,11 @@ mod tests {
         let local_act = client.dispatch_ui_action(&local, &req).await;
         assert!(matches!(local_act, Ok(ref r) if r.ok && r.message.as_deref() == Some("rpc-ok")));
 
-        let cf_snap = client.get_ui_snapshot(&cf).await;
-        assert!(matches!(cf_snap, Ok(ref s) if s.layout.show_sidebar == Some(false)));
+        let remote_snap = client.get_ui_snapshot(&remote).await;
+        assert!(matches!(remote_snap, Ok(ref s) if s.layout.show_sidebar == Some(false)));
 
-        let cf_act = client.dispatch_ui_action(&cf, &req).await;
-        assert!(matches!(cf_act, Ok(ref r) if r.ok && r.message.as_deref() == Some("cf-ok")));
+        let remote_act = client.dispatch_ui_action(&remote, &req).await;
+        assert!(matches!(remote_act, Ok(ref r) if r.ok && r.message.as_deref() == Some("cf-ok")));
 
         let _ = handle.join();
     }

@@ -448,8 +448,6 @@ fn fallback_icon(row: &PluginRow) -> &'static str {
     let id = row.id.as_str();
     if id.starts_with("nacho.provider.") || id == "nacho.providers" || id == "nacho.llm" {
         "zap"
-    } else if id == "nacho.runtime.cloudflare" {
-        "cloud"
     } else if id.starts_with("nacho.runtime.") {
         "laptop"
     } else if id.starts_with("nacho.ui.") {

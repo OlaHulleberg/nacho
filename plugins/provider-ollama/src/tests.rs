@@ -13,17 +13,16 @@ use crate::manifest::{ID, SERVICE};
 #[derive(Default)]
 struct FakeHost {
     calls: Mutex<Vec<(String, String, Value)>>,
-    detected: Mutex<Option<Value>>,
+    http_body: Mutex<Option<String>>,
 }
 
 impl FakeHost {
-    #[allow(dead_code)]
-    fn with_detected(detected: Value) -> Self {
+    fn with_tags(body: &str) -> Self {
         let host = Self::default();
         *host
-            .detected
+            .http_body
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(detected);
+            .unwrap_or_else(|error| error.into_inner()) = Some(body.to_owned());
         host
     }
 
@@ -65,14 +64,16 @@ impl Host for FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push((service.to_owned(), method.to_owned(), input));
-        let detected = self
-            .detected
+        let http_body = self
+            .http_body
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .clone()
-            .unwrap_or_else(|| json!({ "detected": [], "ollama_models": [], "cwd": null }));
+            .clone();
         let result = match (service, method) {
-            (services::ENV, "detect_providers") => Ok(detected),
+            (services::HTTP, "request") => match http_body {
+                Some(body) => Ok(json!({ "status": 200, "headers": {}, "body": body })),
+                None => Err(HostError::new("offline", "ollama not running")),
+            },
             (services::LLM, "complete") => Ok(json!({
                 "content": "ok",
                 "tool_calls": [],
@@ -165,13 +166,12 @@ fn unmount_unregisters_the_provider() {
 
 #[test]
 fn mount_includes_live_ollama_models() {
-    let host = FakeHost::with_detected(json!({
-        "detected": [],
-        "ollama_models": [ "custom-coder:7b", "llama3.3" ],
-        "cwd": null
-    }));
+    let host = FakeHost::with_tags(
+        r#"{"models":[{"name":"custom-coder:7b"},{"name":"llama3.3"}]}"#,
+    );
     block_on(api::mount(&host)).expect("mount");
     let preset = host.registered();
+    assert_eq!(preset.key_source, KeySource::NotRequired);
     assert!(preset.models.iter().any(|model| model == "custom-coder:7b"));
     assert_eq!(
         preset

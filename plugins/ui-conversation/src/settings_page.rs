@@ -192,7 +192,7 @@ fn providers_section(view: &ProvidersView) -> UiNode {
     let mut children = vec![
         section_title(
             "Models & Providers",
-            "Connect an API key or local Ollama endpoint and pick your default coding model.",
+            "Connect an API key or local endpoint and pick your default coding model.",
         ),
         active_model_group(view),
         providers_grid(view),

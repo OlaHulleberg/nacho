@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  workspace-and-guardrails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown,wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+      - name: Strict Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Core Architecture Guardrails & Workspace Tests
+        run: cargo test --workspace
+      - name: Strict Clippy & Tests (all native plugins)
+        run: |
+          for dir in plugins/*; do
+            if [ -f "$dir/Cargo.toml" ] && grep -q 'native = \[' "$dir/Cargo.toml"; then
+              echo "=== $dir ==="
+              cargo clippy --manifest-path "$dir/Cargo.toml" --features native --all-targets -- -D warnings
+              cargo test --manifest-path "$dir/Cargo.toml" --features native
+            fi
+          done
+      - name: Strict Clippy (Cloudflare Worker wasm32)
+        run: cargo clippy --manifest-path plugins/runtime-cloudflare/worker/Cargo.toml --target wasm32-unknown-unknown -- -D warnings

@@ -49,7 +49,7 @@ impl ConnectionStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WsTarget {
     LocalWs(String),
-    PollCloudflare,
+    PollRemote,
 }
 
 pub struct TextInputSpec<'a> {
@@ -994,7 +994,7 @@ fn render_fallback_form(
 fn ws_target_for(endpoint: &EndpointKind) -> Option<WsTarget> {
     match endpoint {
         EndpointKind::Local(_) => endpoint.ws_url().map(WsTarget::LocalWs),
-        EndpointKind::Cloudflare { .. } => Some(WsTarget::PollCloudflare),
+        EndpointKind::RemoteHttp { .. } => Some(WsTarget::PollRemote),
     }
 }
 
@@ -1015,7 +1015,7 @@ async fn run_ws_listener(
                     break;
                 }
             }
-            Some(WsTarget::PollCloudflare) => {
+            Some(WsTarget::PollRemote) => {
                 if !poll_until_change(&mut target_rx, &notify_tx).await {
                     break;
                 }

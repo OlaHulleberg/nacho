@@ -104,7 +104,6 @@ impl FakeHost {
     fn detect(&self) -> Result<Value, HostError> {
         encode(&DetectEnvRes {
             detected: Vec::new(),
-            ollama_models: Vec::new(),
             cwd: self.cwd.clone(),
         })
     }
