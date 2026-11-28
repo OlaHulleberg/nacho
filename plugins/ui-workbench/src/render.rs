@@ -22,11 +22,12 @@ pub(crate) const SURFACE_ID: &str = "nacho.ui.workbench.right-drawer";
 pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let studio = state::load(host).await?;
     let view = projects::load(host, studio.selected_session_id.as_deref()).await;
-    let dirty = match &view.active {
-        Some(project) => projects::git_status(host, project).await.files.len(),
-        None => 0,
+    let status = match &view.active {
+        Some(project) => Some(projects::git_status(host, project).await),
+        None => None,
     };
-    let body = body(host, &studio, &view).await;
+    let dirty = status.as_ref().map_or(0, |git| git.files.len());
+    let body = body(host, &studio, &view, status.as_ref()).await;
     let lineage_view = lineage::load(host, &studio).await;
     let lineage_block = lineage::section(&lineage_view, studio.selected_session_id.is_some());
     encode(&UiSurface {
@@ -81,11 +82,16 @@ fn tab(studio: &StudioState, name: &str, icon: &str, label: &str) -> UiNode {
         .build()
 }
 
-async fn body<H: Host>(host: &H, studio: &StudioState, view: &ProjectView) -> UiNode {
+async fn body<H: Host>(
+    host: &H,
+    studio: &StudioState,
+    view: &ProjectView,
+    status: Option<&GitStatusRes>,
+) -> UiNode {
     let children = if studio.drawer_is("files") {
         files_panel(host, studio, view).await
     } else {
-        changes_panel(host, studio, view).await
+        changes_panel(host, studio, view, status).await
     };
     UiNode::Scroll {
         id: "drawer-scroll".to_owned(),
@@ -105,12 +111,20 @@ async fn changes_panel<H: Host>(
     host: &H,
     studio: &StudioState,
     view: &ProjectView,
+    cached_status: Option<&GitStatusRes>,
 ) -> Vec<UiNode> {
     let Some(project) = &view.active else {
         return vec![hint("No workspace selected.")];
     };
-    let status = projects::git_status(host, project).await;
-    let mut children = vec![git_summary(project, &status)];
+    let owned_status;
+    let status = match cached_status {
+        Some(existing) => existing,
+        None => {
+            owned_status = projects::git_status(host, project).await;
+            &owned_status
+        }
+    };
+    let mut children = vec![git_summary(project, status)];
     if status.files.is_empty() {
         children.push(hint("Working tree clean."));
     }

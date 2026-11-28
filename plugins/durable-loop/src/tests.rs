@@ -535,6 +535,29 @@ fn assistant_prelude_is_preserved_before_tool_call() {
 }
 
 #[test]
+fn max_steps_after_tool_result_appends_error_event() {
+    let host = FakeHost::default();
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response(
+            "Probing environment.",
+            vec![tool_call("call-1", r#"{"code": "x"}"#)],
+        ));
+    host.execs
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(exec_result());
+    let turn = block_on(driver::run_turn(&host, request(2, None))).ok();
+    assert!(matches!(
+        turn.map(|item| item.phase),
+        Some(LoopPhase::Failed { .. })
+    ));
+    let kinds = event_kinds(&host);
+    assert!(kinds.iter().any(|k| k == "error"));
+}
+
+#[test]
 fn run_turn_respects_budget() {
     let host = scripted_host();
     let result = block_on(driver::run_turn(&host, request(4, Some(1)))).ok();

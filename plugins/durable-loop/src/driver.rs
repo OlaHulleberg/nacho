@@ -194,8 +194,16 @@ async fn on_done<H: Host>(
     checkpoint: &LoopCheckpoint,
     answer: String,
 ) -> Result<(), HostError> {
-    let event = json!({"role": "assistant", "content": &answer});
-    store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
+    if !answer.trim().is_empty() {
+        let event = json!({"role": "assistant", "content": &answer});
+        store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
+    } else {
+        let event = json!({
+            "role": "system",
+            "content": "Model finished without returning a response."
+        });
+        store::append(host, &checkpoint.session_id, "error", event).await?;
+    }
     let payload = json!({
         "session_id": &checkpoint.session_id,
         "turn_id": checkpoint.turn_id,
@@ -237,7 +245,7 @@ async fn exec_step<H: Host>(
         Err(error) => (failure_value(&error.message), false),
     };
     let serialized = serde_json::to_string(&result).unwrap_or_default();
-    machine::accept_tool_result(checkpoint, &call.call_id, &serialized);
+    let next_phase = machine::accept_tool_result(checkpoint, &call.call_id, &serialized);
     store::save(host, checkpoint).await?;
     let payload = json!({"call_id": call.call_id, "ok": ok, "result": result});
     store::append(host, &checkpoint.session_id, "tool_result", payload.clone()).await?;
@@ -245,6 +253,9 @@ async fn exec_step<H: Host>(
     let _ = host
         .emit(topics::AGENT_STEP, step_payload(checkpoint))
         .await;
+    if let LoopPhase::Failed { error } = next_phase {
+        return on_failure(host, checkpoint, error).await;
+    }
     emit_ui(host, checkpoint).await;
     Ok(())
 }

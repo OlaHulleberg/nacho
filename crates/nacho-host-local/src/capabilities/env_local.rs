@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use nacho_contracts::providers::{DetectEnvRes, ReadEnvKeyRes};
 use nacho_contracts::services;
@@ -6,9 +7,11 @@ use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginIns
 use serde_json::Value;
 
 const PLUGIN_ID: &str = "nacho.host.env-local";
+const CACHE_TTL: Duration = Duration::from_secs(10);
 
 pub struct LocalEnvPlugin {
     client: reqwest::Client,
+    cache: Mutex<Option<(Instant, DetectEnvRes)>>,
 }
 
 impl LocalEnvPlugin {
@@ -17,19 +20,33 @@ impl LocalEnvPlugin {
             .timeout(Duration::from_millis(250))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client }
+        Self {
+            client,
+            cache: Mutex::new(None),
+        }
     }
 
     async fn detect_providers(&self) -> Result<Payload, KernelError> {
+        if let Some(cached) = self.cached_detect() {
+            return Payload::json(&cached);
+        }
         let ollama_models = probe_ollama(&self.client).await;
         let cwd = std::env::current_dir()
             .ok()
             .and_then(|path| path.to_str().map(str::to_owned));
-        Payload::json(&DetectEnvRes {
+        let res = DetectEnvRes {
             detected: Vec::new(),
             ollama_models,
             cwd,
-        })
+        };
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), res.clone()));
+        Payload::json(&res)
+    }
+
+    fn cached_detect(&self) -> Option<DetectEnvRes> {
+        let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (ts, res) = guard.as_ref()?;
+        (ts.elapsed() < CACHE_TTL).then(|| res.clone())
     }
 
     fn read_env_key(&self) -> Result<Payload, KernelError> {

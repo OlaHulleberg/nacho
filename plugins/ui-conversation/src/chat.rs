@@ -29,7 +29,7 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let studio = state::load(host).await?;
     let sessions = load_sessions(host).await;
     let runtimes = runtime::view(host, studio.selected_session_id.as_deref()).await;
-    let providers = providers::load_synced(host, &studio.selected_provider_id).await;
+    let providers = providers::load(host, &studio.selected_provider_id).await;
     let projects = projects::load(host).await;
     let events = load_events(host, &studio).await?;
     let files = load_files(host, &studio).await?;
@@ -46,9 +46,8 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
         active: &runtimes.active,
         project: projects.active.as_ref(),
         git: &git,
+        studio: &studio,
         has_messages: !events.is_empty(),
-        sidebar_open: studio.sidebar_open,
-        drawer_open: matches!(studio.drawer.as_str(), "changes" | "files"),
     })];
     if let Some(message) = &studio.status_banner {
         children.push(nodes::boxed(
@@ -183,9 +182,8 @@ struct HeaderData<'a> {
     active: &'a RuntimeTarget,
     project: Option<&'a ProjectInfo>,
     git: &'a GitStatusRes,
+    studio: &'a StudioState,
     has_messages: bool,
-    sidebar_open: bool,
-    drawer_open: bool,
 }
 
 fn header(data: HeaderData<'_>) -> UiNode {
@@ -193,7 +191,7 @@ fn header(data: HeaderData<'_>) -> UiNode {
         .project
         .map_or("Workspace", |project| project.name.as_str());
     let mut left = Vec::new();
-    if !data.sidebar_open {
+    if !data.studio.sidebar_open {
         left.push(UiNode::WindowControls);
     }
     left.push(nodes::row(
@@ -208,11 +206,12 @@ fn header(data: HeaderData<'_>) -> UiNode {
     if data.has_messages {
         left.push(nodes::badge(data.active.label.as_str(), UiTone::Muted));
     }
+    let drawer_open = matches!(data.studio.drawer.as_str(), "changes" | "files");
     nodes::boxed(
         header_style(),
         vec![
             nodes::row(10, left),
-            right_actions(data.git, data.drawer_open),
+            right_actions(data.git, drawer_open),
         ],
     )
 }

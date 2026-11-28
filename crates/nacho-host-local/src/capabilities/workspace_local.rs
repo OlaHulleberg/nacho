@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use nacho_contracts::projects::{
     GitChangedFile, GitDiffReq, GitDiffRes, GitStatusReq, GitStatusRes, LocalFileEntry,
@@ -19,13 +20,40 @@ const DEFAULT_SEARCH_LIMIT: usize = 60;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;
+const GIT_CACHE_TTL: Duration = Duration::from_secs(2);
 const SKIP_DIRS: [&str; 6] = [".git", "target", "node_modules", ".next", "dist", ".wrangler"];
 
-pub struct LocalWorkspacePlugin;
+pub struct LocalWorkspacePlugin {
+    git_cache: Mutex<HashMap<String, (Instant, GitStatusRes)>>,
+}
 
 impl LocalWorkspacePlugin {
     pub fn new() -> Self {
-        Self
+        Self {
+            git_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn cached_git_status(&self, root: &str) -> Option<GitStatusRes> {
+        let guard = self.git_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (ts, status) = guard.get(root)?;
+        (ts.elapsed() < GIT_CACHE_TTL).then(|| status.clone())
+    }
+
+    fn store_git_status(&self, root: String, status: GitStatusRes) {
+        self.git_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(root, (Instant::now(), status));
+    }
+
+    fn invalidate_git_cache(&self, root: &str) {
+        let mut guard = self.git_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if root.trim().is_empty() {
+            guard.clear();
+        } else {
+            guard.remove(root);
+        }
     }
 }
 
@@ -70,44 +98,76 @@ impl PluginInstance for LocalWorkspacePlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             match service {
-                services::FS_LOCAL => dispatch_fs(method, input),
-                services::SHELL_LOCAL => dispatch_shell(method, input).await,
-                services::GIT_LOCAL => dispatch_git(method, input).await,
+                services::FS_LOCAL => self.dispatch_fs(method, input),
+                services::SHELL_LOCAL => self.dispatch_shell(method, input).await,
+                services::GIT_LOCAL => self.dispatch_git(method, input).await,
                 _ => Err(KernelError::ServiceNotFound(service.to_owned())),
             }
         })
     }
 }
 
-fn dispatch_fs(method: &str, input: Payload) -> Result<Payload, KernelError> {
-    match method {
-        "read" => fs_read(input.parse_json()?),
-        "write" => fs_write(input.parse_json()?),
-        "edit" => fs_edit(input.parse_json()?),
-        "list" => fs_list(input.parse_json()?),
-        "search" => fs_search(input.parse_json()?),
-        other => Err(KernelError::plugin("unknown_method", format!("unknown fs method: {other}"))),
+impl LocalWorkspacePlugin {
+    fn dispatch_fs(&self, method: &str, input: Payload) -> Result<Payload, KernelError> {
+        match method {
+            "read" => fs_read(input.parse_json()?),
+            "write" => {
+                let req: LocalFsWriteReq = input.parse_json()?;
+                let root = req.root.clone();
+                let res = fs_write(req)?;
+                self.invalidate_git_cache(&root);
+                Ok(res)
+            }
+            "edit" => {
+                let req: LocalFsEditReq = input.parse_json()?;
+                let root = req.root.clone();
+                let res = fs_edit(req)?;
+                self.invalidate_git_cache(&root);
+                Ok(res)
+            }
+            "list" => fs_list(input.parse_json()?),
+            "search" => fs_search(input.parse_json()?),
+            other => Err(KernelError::plugin(
+                "unknown_method",
+                format!("unknown fs method: {other}"),
+            )),
+        }
     }
-}
 
-async fn dispatch_shell(method: &str, input: Payload) -> Result<Payload, KernelError> {
-    match method {
-        "run" => shell_run(input.parse_json()?).await,
-        other => Err(KernelError::plugin(
-            "unknown_method",
-            format!("unknown shell method: {other}"),
-        )),
+    async fn dispatch_shell(&self, method: &str, input: Payload) -> Result<Payload, KernelError> {
+        match method {
+            "run" => {
+                let req: ShellRunReq = input.parse_json()?;
+                let cwd = req.cwd.clone();
+                let res = shell_run(req).await?;
+                self.invalidate_git_cache(&cwd);
+                Ok(res)
+            }
+            other => Err(KernelError::plugin(
+                "unknown_method",
+                format!("unknown shell method: {other}"),
+            )),
+        }
     }
-}
 
-async fn dispatch_git(method: &str, input: Payload) -> Result<Payload, KernelError> {
-    match method {
-        "status" => git_status(input.parse_json()?).await,
-        "diff" => git_diff(input.parse_json()?).await,
-        other => Err(KernelError::plugin(
-            "unknown_method",
-            format!("unknown git method: {other}"),
-        )),
+    async fn dispatch_git(&self, method: &str, input: Payload) -> Result<Payload, KernelError> {
+        match method {
+            "status" => self.git_status(input.parse_json()?).await,
+            "diff" => git_diff(input.parse_json()?).await,
+            other => Err(KernelError::plugin(
+                "unknown_method",
+                format!("unknown git method: {other}"),
+            )),
+        }
+    }
+
+    async fn git_status(&self, req: GitStatusReq) -> Result<Payload, KernelError> {
+        if let Some(cached) = self.cached_git_status(&req.root) {
+            return Payload::json(&cached);
+        }
+        let status = compute_git_status(&req.root).await;
+        self.store_git_status(req.root, status.clone());
+        Payload::json(&status)
     }
 }
 
@@ -292,32 +352,53 @@ async fn shell_run(req: ShellRunReq) -> Result<Payload, KernelError> {
     })
 }
 
-async fn git_status(req: GitStatusReq) -> Result<Payload, KernelError> {
-    let check = run_git(&req.root, &["rev-parse", "--is-inside-work-tree"]).await;
-    if check.as_deref().map(str::trim) != Some("true") {
-        return Payload::json(&GitStatusRes::default());
-    }
-    let branch = run_git(&req.root, &["branch", "--show-current"])
-        .await
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let porcelain = run_git(&req.root, &["status", "--porcelain"])
-        .await
-        .unwrap_or_default();
-    let numstat = run_git(&req.root, &["diff", "--numstat"])
-        .await
-        .unwrap_or_default();
-    let stats = parse_numstat(&numstat);
-    let files = parse_porcelain(&porcelain, &stats);
+async fn compute_git_status(root: &str) -> GitStatusRes {
+    let (porcelain_opt, numstat_opt) = tokio::join!(
+        run_git(root, &["status", "--porcelain=v1", "-b"]),
+        run_git(root, &["diff", "--numstat"]),
+    );
+    let Some(porcelain) = porcelain_opt else {
+        return GitStatusRes::default();
+    };
+    let (branch, body) = split_porcelain_branch(&porcelain);
+    let stats = parse_numstat(numstat_opt.as_deref().unwrap_or_default());
+    let files = parse_porcelain(body, &stats);
     let total_additions = files.iter().map(|f| f.additions).sum();
     let total_deletions = files.iter().map(|f| f.deletions).sum();
-    Payload::json(&GitStatusRes {
+    GitStatusRes {
         is_repo: true,
         branch,
         files,
         total_additions,
         total_deletions,
-    })
+    }
+}
+
+fn split_porcelain_branch(raw: &str) -> (Option<String>, &str) {
+    let Some((first, rest)) = raw.split_once('\n') else {
+        if let Some(header) = raw.strip_prefix("## ") {
+            return (parse_branch_header(header), "");
+        }
+        return (None, raw);
+    };
+    if let Some(header) = first.strip_prefix("## ") {
+        (parse_branch_header(header), rest)
+    } else {
+        (None, raw)
+    }
+}
+
+fn parse_branch_header(header: &str) -> Option<String> {
+    let trimmed = header.trim();
+    if trimmed.is_empty() || trimmed.starts_with("HEAD (") {
+        return None;
+    }
+    let clean = trimmed
+        .strip_prefix("No commits yet on ")
+        .or_else(|| trimmed.strip_prefix("Initial commit on "))
+        .unwrap_or(trimmed);
+    let name = clean.split("...").next().unwrap_or(clean).trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 async fn git_diff(req: GitDiffReq) -> Result<Payload, KernelError> {
@@ -499,5 +580,19 @@ mod tests {
     fn rejects_parent_directory_escape() {
         assert!(resolve_scoped(".", "../outside").is_err());
         assert!(resolve_scoped(".", "/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn parses_porcelain_branch_headers() {
+        let (b1, rest1) = split_porcelain_branch("## main...origin/main\n M Cargo.toml\n");
+        assert_eq!(b1.as_deref(), Some("main"));
+        assert_eq!(rest1, " M Cargo.toml\n");
+
+        let (b2, rest2) = split_porcelain_branch("## No commits yet on dev");
+        assert_eq!(b2.as_deref(), Some("dev"));
+        assert_eq!(rest2, "");
+
+        let (b3, _) = split_porcelain_branch("## HEAD (no branch)\n");
+        assert_eq!(b3, None);
     }
 }

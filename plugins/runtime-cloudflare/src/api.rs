@@ -254,10 +254,23 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     let result = post_turn_stream(host, &config, &stream_url, &fallback_url, &request).await;
     clear_loop_stream(host, &request.session_id).await;
     set_loop_running(host, &request.session_id, false).await;
-    let response = result?;
-    sync_remote_events(host, &config, &request.session_id).await;
-    emit_updated(host).await?;
-    encode(&response)
+    match result {
+        Ok(response) => {
+            sync_remote_events(host, &config, &request.session_id).await;
+            emit_updated(host).await?;
+            encode(&response)
+        }
+        Err(error) => {
+            let err_event = AppendEventReq {
+                session_id: request.session_id.clone(),
+                kind: "error".to_owned(),
+                payload: json!({ "role": "system", "content": error.message }),
+            };
+            let _ = call_void(host, services::SESSION, "append_event", &err_event).await;
+            emit_updated(host).await?;
+            Err(error)
+        }
+    }
 }
 
 const MAX_SYNC_FILES: usize = 64;

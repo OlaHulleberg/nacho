@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
@@ -98,6 +99,9 @@ pub struct NachoApp {
     pub fallback_endpoint_input: Option<Entity<InputState>>,
     ws_target_tx: Option<watch::Sender<Option<WsTarget>>>,
     notify_tx: mpsc::UnboundedSender<()>,
+    snapshot_gen: Arc<AtomicU64>,
+    applied_gen: u64,
+    action_in_flight: Arc<AtomicU64>,
 }
 
 impl NachoApp {
@@ -140,6 +144,9 @@ impl NachoApp {
             fallback_endpoint_input,
             ws_target_tx,
             notify_tx,
+            snapshot_gen: Arc::new(AtomicU64::new(0)),
+            applied_gen: 0,
+            action_in_flight: Arc::new(AtomicU64::new(0)),
         };
         app.spawn_refresh_loop(notify_rx, cx);
         match launch_mode {
@@ -219,6 +226,7 @@ impl NachoApp {
             return;
         };
         let runtime = Arc::clone(&self.runtime);
+        let seq = self.snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
 
         if self.ui.root.is_none() {
             self.connection = ConnectionStatus::Connecting;
@@ -229,7 +237,7 @@ impl NachoApp {
             let result =
                 run_on_tokio(&runtime, async move { transport.get_ui_snapshot().await }).await;
             let _ = this.update(cx, |this, cx| {
-                this.apply_snapshot_result(result, cx);
+                this.apply_snapshot_if_newer(seq, result, cx);
                 cx.notify();
             });
         })
@@ -247,15 +255,32 @@ impl NachoApp {
             return;
         };
         let runtime = Arc::clone(&self.runtime);
+        let snapshot_gen = Arc::clone(&self.snapshot_gen);
+        let action_in_flight = Arc::clone(&self.action_in_flight);
+        let suppresses_burst = !matches!(
+            req.action_id.as_str(),
+            "send_prompt" | "send_quick_prompt" | "resume" | "sign_in"
+        );
+        if suppresses_burst {
+            action_in_flight.fetch_add(1, Ordering::SeqCst);
+        }
 
         cx.spawn(async move |this, cx| {
+            let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
             let result = run_on_tokio(&runtime, async move {
-                let _ = transport.dispatch_ui_action(&req).await?;
-                transport.get_ui_snapshot().await
+                let res = transport.dispatch_ui_action(&req).await;
+                let snap = match res {
+                    Ok(_) => transport.get_ui_snapshot().await,
+                    Err(err) => Err(err),
+                };
+                if suppresses_burst {
+                    action_in_flight.fetch_sub(1, Ordering::SeqCst);
+                }
+                snap
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                this.apply_snapshot_result(result, cx);
+                this.apply_snapshot_if_newer(seq, result, cx);
                 cx.notify();
             });
         })
@@ -539,20 +564,29 @@ impl NachoApp {
         cx: &mut Context<Self>,
     ) {
         let runtime = Arc::clone(&self.runtime);
+        let snapshot_gen = Arc::clone(&self.snapshot_gen);
+        let action_in_flight = Arc::clone(&self.action_in_flight);
         cx.spawn(async move |this, cx| {
             while notify_rx.recv().await.is_some() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
                 while notify_rx.try_recv().is_ok() {}
+                if action_in_flight.load(Ordering::SeqCst) > 0 {
+                    continue;
+                }
                 let Ok(transport) = this.read_with(cx, |this, _| this.transport.clone()) else {
                     break;
                 };
                 let Some(transport) = transport else {
                     continue;
                 };
+                let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let result =
                     run_on_tokio(&runtime, async move { transport.get_ui_snapshot().await }).await;
                 if this
                     .update(cx, |this, cx| {
-                        this.apply_snapshot_result(result, cx);
+                        this.apply_snapshot_if_newer(seq, result, cx);
                         cx.notify();
                     })
                     .is_err()
@@ -562,6 +596,19 @@ impl NachoApp {
             }
         })
         .detach();
+    }
+
+    fn apply_snapshot_if_newer(
+        &mut self,
+        seq: u64,
+        result: Result<UiSnapshot, ClientError>,
+        cx: &mut Context<Self>,
+    ) {
+        if seq < self.applied_gen {
+            return;
+        }
+        self.applied_gen = seq;
+        self.apply_snapshot_result(result, cx);
     }
 
     fn apply_snapshot_result(
