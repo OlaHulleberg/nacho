@@ -21,6 +21,8 @@ struct FakeHost {
     status_override: Mutex<Option<Value>>,
     llm_reply: Mutex<Option<Result<CompleteRes, String>>>,
     llm_requests: Mutex<Vec<CompleteReq>>,
+    http_bodies: Mutex<BTreeMap<String, String>>,
+    http_calls: Mutex<Vec<String>>,
     emitted: Mutex<Vec<String>>,
 }
 
@@ -33,7 +35,30 @@ impl FakeHost {
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::KERNEL_CONTROL, "status") => Ok(self.status()),
             (services::LLM, "complete") => self.complete(input),
+            (services::HTTP, "request") => self.http_request(input),
             _ => Err(HostError::new("unknown", "unknown call")),
+        }
+    }
+
+    fn http_request(&self, input: Value) -> Result<Value, HostError> {
+        let url = input
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        self.http_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(url.clone());
+        let body = self
+            .http_bodies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&url)
+            .cloned();
+        match body {
+            Some(body) => Ok(json!({ "status": 200, "headers": {}, "body": body })),
+            None => Err(HostError::new("http", "not mocked")),
         }
     }
 
@@ -546,4 +571,55 @@ fn vision_support_tracks_active_model() {
     let resolved_text: ResolveModelRes =
         serde_json::from_value(dispatch(&host, "resolve_model", Value::Null)).expect("resolve");
     assert!(!resolved_text.supports_vision);
+}
+
+#[test]
+fn models_dev_catalog_drives_per_model_vision_support() {
+    let host = FakeHost::default();
+    let catalog_json = json!({
+        "alibaba-token-plan": {
+            "api": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+            "models": {
+                "deepseek-v4.1-flash-1017": {
+                    "attachment": true,
+                    "modalities": { "input": ["text", "image"], "output": ["text"] }
+                },
+                "qwen3.7-max": {
+                    "attachment": false,
+                    "modalities": { "input": ["text"], "output": ["text"] }
+                }
+            }
+        }
+    })
+    .to_string();
+    host.http_bodies
+        .lock()
+        .expect("http_bodies")
+        .insert("https://models.dev/api.json".to_owned(), catalog_json);
+    register(&host, preset("alibaba-token-plan", true));
+    save(
+        &host,
+        "alibaba-token-plan",
+        Some("sk-ali"),
+        None,
+        Some("deepseek-v4.1-flash-1017"),
+    );
+    assert!(state(&host).active_supports_vision);
+
+    let text_only: ProviderStateRes = serde_json::from_value(dispatch(
+        &host,
+        "select_model",
+        json!({ "provider_id": "alibaba-token-plan", "model": "qwen3.7-max" }),
+    ))
+    .expect("select qwen3.7-max");
+    assert!(!text_only.active_supports_vision);
+
+    let fetches = host
+        .http_calls
+        .lock()
+        .expect("http_calls")
+        .iter()
+        .filter(|url| url.as_str() == "https://models.dev/api.json")
+        .count();
+    assert_eq!(fetches, 1);
 }

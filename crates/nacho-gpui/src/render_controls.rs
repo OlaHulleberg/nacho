@@ -935,6 +935,7 @@ const DROPDOWN_VISIBLE_LIMIT: usize = 100;
 fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
     let UiNode::Dropdown {
         id,
+        label,
         items,
         placement,
         trigger_style,
@@ -943,15 +944,15 @@ fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
     else {
         return div().into_any_element();
     };
+    let full_width_profile =
+        matches!(trigger_style, DropdownTriggerStyle::Profile) && !label.trim().is_empty();
     let searchable = items.len() > DROPDOWN_SEARCH_THRESHOLD;
     let is_open = rctx.app.open_dropdown.as_deref() == Some(id.as_str());
     let trigger_bounds = Rc::new(Cell::new(Bounds::default()));
     let bounds_capture = Rc::clone(&trigger_bounds);
     let trigger = render_dropdown_trigger(rctx, node, path, is_open, searchable);
     let trigger_wrap = div()
-        .when(matches!(trigger_style, DropdownTriggerStyle::Profile), |el| {
-            el.w_full()
-        })
+        .when(full_width_profile, |el| el.w_full())
         .on_children_prepainted(move |bounds, _, _| {
             if let Some(first) = bounds.first() {
                 bounds_capture.set(*first);
@@ -964,10 +965,9 @@ fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         let menu = render_dropdown_menu(rctx, node, path, trigger_bounds, searchable);
         render_dropdown_anchor(menu, opens_up)
     });
-    let mut container = v_flex().relative().when(
-        matches!(trigger_style, DropdownTriggerStyle::Profile),
-        |el| el.w_full(),
-    );
+    let mut container = v_flex()
+        .relative()
+        .when(full_width_profile, |el| el.w_full());
     if opens_up && let Some(el) = popup {
         container = container.child(el).child(trigger_wrap);
     } else if let Some(el) = popup {

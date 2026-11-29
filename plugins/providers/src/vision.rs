@@ -1,10 +1,12 @@
 use nacho_contracts::providers::ProviderPreset;
 
+use crate::models_dev::{self, ModelsDevCatalog};
 use crate::store::ProviderConfig;
 
 pub(crate) fn supports_vision(
     preset: &ProviderPreset,
     config: Option<&ProviderConfig>,
+    catalog: &ModelsDevCatalog,
     model: &str,
 ) -> bool {
     let trimmed = model.trim();
@@ -15,6 +17,9 @@ pub(crate) fn supports_vision(
         return supported;
     }
     if let Some(&supported) = preset.model_vision.get(trimmed) {
+        return supported;
+    }
+    if let Some(supported) = models_dev::lookup(catalog, &preset.id, trimmed) {
         return supported;
     }
     infer_vision(trimmed, &preset.protocol)
@@ -83,18 +88,24 @@ fn infer_open_weights(base: &str) -> bool {
     {
         return true;
     }
-    if base.starts_with("kimi-k2.5")
+    if base.starts_with("deepseek-v4.1")
+        || base.starts_with("kimi-k2.5")
         || base.starts_with("kimi-k2.6")
+        || base.starts_with("kimi-k2.7")
         || base.starts_with("kimi-k3")
         || base.starts_with("qwen3.5")
         || base.starts_with("qwen3.6")
-        || base.starts_with("qwen3.7")
+        || base.starts_with("qwen3.7-plus")
         || base.starts_with("qwen3.8")
         || base.starts_with("qwen4")
         || base.starts_with("glm-4v")
         || base.starts_with("glm-4.5v")
         || base.starts_with("glm-4.6v")
         || base.starts_with("glm-5v")
+        || base.starts_with("glm-5.3-flash")
+        || base.starts_with("minimax-m3")
+        || base.starts_with("longcat-2.5")
+        || base.starts_with("mimo-v2.6")
         || base.starts_with("llama-4")
         || base.starts_with("gemma-3")
         || base.starts_with("gemma3")

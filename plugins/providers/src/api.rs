@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::SERVICE;
+use crate::models_dev;
 use crate::models_fetch;
 use crate::presets;
 use crate::reasoning;
@@ -141,6 +142,7 @@ async fn refresh_models<H: Host>(
     if force || !config.models_synced {
         let changed = sync_provider_models(host, preset, &mut config, force).await;
         store::save_config(host, &preset.id, &config).await?;
+        let _ = models_dev::ensure_catalog(host, &loaded.presets, &loaded.configs, force).await;
         migrate_stale_active(host, &preset.id, &config.fetched_models).await?;
         if changed || force {
             emit(host).await?;
@@ -306,7 +308,12 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
     let mut config = model_config(&loaded, preset, &model);
     let supported = reasoning::levels_for(preset, loaded.configs.get(&preset.id), &model);
     config.reasoning_effort = reasoning::clamp(reasoning_effort, &supported);
-    let supports_vision = vision::supports_vision(preset, loaded.configs.get(&preset.id), &model);
+    let supports_vision = vision::supports_vision(
+        preset,
+        loaded.configs.get(&preset.id),
+        &loaded.models_dev,
+        &model,
+    );
     let ready = preset.key_source != KeySource::Missing && !model.is_empty();
     Ok(ResolveModelRes {
         config,

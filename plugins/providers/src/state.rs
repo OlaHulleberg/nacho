@@ -4,6 +4,7 @@ use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes};
 
 use crate::host::{Host, HostError};
 use crate::kernel;
+use crate::models_dev::{self, ModelsDevCatalog};
 use crate::presets;
 use crate::reasoning;
 use crate::store::{self, ActiveChoice, ProviderConfig};
@@ -13,6 +14,7 @@ pub(crate) struct LoadedState {
     pub registered: BTreeMap<String, ProviderPreset>,
     pub presets: Vec<ProviderPreset>,
     pub configs: BTreeMap<String, ProviderConfig>,
+    pub models_dev: ModelsDevCatalog,
     pub active: ActiveChoice,
 }
 
@@ -28,11 +30,17 @@ pub(crate) async fn load<H: Host>(host: &H) -> Result<LoadedState, HostError> {
         presets.push(presets::respond(&entry, config.as_ref()));
         registered.insert(entry.id.clone(), entry);
     }
+    let models_dev = if presets.iter().any(is_connected) {
+        models_dev::ensure_catalog(host, &presets, &configs, false).await
+    } else {
+        models_dev::load_cached(host).await
+    };
     let active = choose_active(stored_active.as_ref(), &presets);
     Ok(LoadedState {
         registered,
         presets,
         configs,
+        models_dev,
         active,
     })
 }
@@ -102,7 +110,7 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
     let active_supports_vision = ready
         && active_preset.is_some_and(|preset| {
             let cfg = loaded.configs.get(&preset.id);
-            vision::supports_vision(preset, cfg, &active_model)
+            vision::supports_vision(preset, cfg, &loaded.models_dev, &active_model)
         });
     ProviderStateRes {
         providers,
