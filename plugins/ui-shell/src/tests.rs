@@ -152,17 +152,21 @@ fn mount_registers_window_root_provider() {
 }
 
 #[test]
-fn render_uses_all_three_stage_slots() {
+fn render_uses_shell_stage_slots_and_defaults_drawer_open() {
     let host = FakeHost::default();
-    action(&host, "toggle_drawer", json!({ "drawer": "changes" }));
     let root = render(&host);
-    assert_eq!(slots(&root), vec!["left_rail", "center_stage", "right_drawer"]);
+    assert_eq!(slots(&root), vec!["left_rail", "center_stage"]);
+    let closed = action(&host, "toggle_panel", Value::Null);
+    assert!(closed.ok);
+    assert_eq!(host.studio()["drawer"], "closed");
+    let reopened = action(&host, "toggle_panel", Value::Null);
+    assert!(reopened.ok);
+    assert_eq!(host.studio()["drawer"], "changes");
 }
 
 #[test]
-fn drawer_is_hidden_outside_chat_view() {
+fn set_view_persists_active_view() {
     let host = FakeHost::default();
-    action(&host, "toggle_drawer", json!({ "drawer": "files" }));
     action(&host, "set_view", json!({ "view": "plugins" }));
     let root = render(&host);
     assert_eq!(slots(&root), vec!["left_rail", "center_stage"]);
@@ -192,12 +196,11 @@ fn toggle_drawer_opens_and_closes_and_returns_to_chat() {
 #[test]
 fn close_drawer_and_dismiss_banner_reset_state() {
     let host = FakeHost::default();
-    action(&host, "toggle_drawer", json!({ "drawer": "changes" }));
     action(&host, "close_drawer", Value::Null);
     assert_eq!(host.studio()["drawer"], "closed");
     action(&host, "dismiss_banner", Value::Null);
     assert!(host.studio()["status_banner"].is_null());
-    assert_eq!(host.emitted().len(), 3);
+    assert_eq!(host.emitted().len(), 2);
 }
 
 #[test]

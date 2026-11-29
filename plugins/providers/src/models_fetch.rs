@@ -1,19 +1,26 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::http::{HttpRequest, HttpResponse};
+use nacho_contracts::llm::ReasoningEffort;
 use nacho_contracts::providers::ProviderPreset;
 use nacho_contracts::services;
 use serde_json::{Value, json};
 
 use crate::host::{Host, call_json};
 use crate::presets;
+use crate::reasoning;
 use crate::store::ProviderConfig;
+
+pub(crate) struct FetchedModels {
+    pub models: Vec<String>,
+    pub reasoning: BTreeMap<String, Vec<ReasoningEffort>>,
+}
 
 pub(crate) async fn fetch_live_models<H: Host>(
     host: &H,
     preset: &ProviderPreset,
     config: &ProviderConfig,
-) -> Option<Vec<String>> {
+) -> Option<FetchedModels> {
     let base = effective_base_url(preset, config);
     let key = presets::stored_key(Some(config));
     if let Some(custom) = try_plugin_list_models(host, preset, &base, key).await {
@@ -40,7 +47,7 @@ async fn try_plugin_list_models<H: Host>(
     preset: &ProviderPreset,
     base_url: &str,
     api_key: Option<&str>,
-) -> Option<Vec<String>> {
+) -> Option<FetchedModels> {
     if preset.service.trim().is_empty() {
         return None;
     }
@@ -48,10 +55,13 @@ async fn try_plugin_list_models<H: Host>(
     let val = host.call(&preset.service, "list_models", req).await.ok()?;
     let models = extract_string_array(val.get("models")?);
     if models.is_empty() {
-        None
-    } else {
-        Some(models)
+        return None;
     }
+    let reasoning = val
+        .get("reasoning_levels")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    Some(FetchedModels { models, reasoning })
 }
 
 async fn fetch_openai_models<H: Host>(
@@ -60,7 +70,7 @@ async fn fetch_openai_models<H: Host>(
     api_key: Option<&str>,
     provider_id: &str,
     is_openrouter: bool,
-) -> Option<Vec<String>> {
+) -> Option<FetchedModels> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let mut headers = BTreeMap::new();
     headers.insert("accept".to_owned(), "application/json".to_owned());
@@ -70,6 +80,11 @@ async fn fetch_openai_models<H: Host>(
     let resp = http_get(host, &url, headers).await?;
     let json: Value = serde_json::from_str(&resp.body).ok()?;
     let mut ids = extract_data_ids(&json);
+    let reasoning = if is_openrouter {
+        extract_openrouter_reasoning(&json)
+    } else {
+        BTreeMap::new()
+    };
     if provider_id == "openai" {
         ids.retain(|id| is_openai_chat_model(id));
     }
@@ -80,14 +95,21 @@ async fn fetch_openai_models<H: Host>(
         ids.sort();
         ids.dedup();
     }
-    if ids.is_empty() { None } else { Some(ids) }
+    if ids.is_empty() {
+        None
+    } else {
+        Some(FetchedModels {
+            models: ids,
+            reasoning,
+        })
+    }
 }
 
 async fn fetch_anthropic_models<H: Host>(
     host: &H,
     base_url: &str,
     api_key: &str,
-) -> Option<Vec<String>> {
+) -> Option<FetchedModels> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let mut headers = BTreeMap::new();
     headers.insert("x-api-key".to_owned(), api_key.to_owned());
@@ -96,31 +118,68 @@ async fn fetch_anthropic_models<H: Host>(
     let json: Value = serde_json::from_str(&resp.body).ok()?;
     let mut ids = extract_data_ids(&json);
     ids.dedup();
-    if ids.is_empty() { None } else { Some(ids) }
+    if ids.is_empty() {
+        None
+    } else {
+        Some(FetchedModels {
+            models: ids,
+            reasoning: BTreeMap::new(),
+        })
+    }
 }
 
 async fn fetch_gemini_models<H: Host>(
     host: &H,
     base_url: &str,
     api_key: &str,
-) -> Option<Vec<String>> {
+) -> Option<FetchedModels> {
     let url = format!("{}/models?key={api_key}", base_url.trim_end_matches('/'));
     let resp = http_get(host, &url, BTreeMap::new()).await?;
     let json: Value = serde_json::from_str(&resp.body).ok()?;
     let items = json.get("models")?.as_array()?;
-    let mut ids: Vec<String> = items
-        .iter()
-        .filter(|entry| supports_generate_content(entry))
-        .filter_map(|entry| entry.get("name").and_then(Value::as_str))
-        .map(|name| name.strip_prefix("models/").unwrap_or(name).to_owned())
-        .filter(|id| id.contains("gemini"))
-        .collect();
+    let mut ids = Vec::new();
+    let mut reasoning_map = BTreeMap::new();
+    for entry in items.iter().filter(|entry| supports_generate_content(entry)) {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let id = name.strip_prefix("models/").unwrap_or(name).to_owned();
+        if !id.contains("gemini") {
+            continue;
+        }
+        if let Some(thinking) = entry.get("thinking").and_then(Value::as_bool) {
+            let levels = if thinking {
+                let inferred = reasoning::infer_levels(&id);
+                if inferred.is_empty() {
+                    vec![
+                        ReasoningEffort::Off,
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                    ]
+                } else {
+                    inferred
+                }
+            } else {
+                Vec::new()
+            };
+            reasoning_map.insert(id.clone(), levels);
+        }
+        ids.push(id);
+    }
     ids.sort();
     ids.dedup();
-    if ids.is_empty() { None } else { Some(ids) }
+    if ids.is_empty() {
+        None
+    } else {
+        Some(FetchedModels {
+            models: ids,
+            reasoning: reasoning_map,
+        })
+    }
 }
 
-async fn fetch_ollama_models<H: Host>(host: &H, base_url: &str) -> Option<Vec<String>> {
+async fn fetch_ollama_models<H: Host>(host: &H, base_url: &str) -> Option<FetchedModels> {
     let root = base_url.trim_end_matches('/').trim_end_matches("/v1");
     let url = format!("{root}/api/tags");
     let resp = http_get(host, &url, BTreeMap::new()).await?;
@@ -133,7 +192,51 @@ async fn fetch_ollama_models<H: Host>(host: &H, base_url: &str) -> Option<Vec<St
         .collect();
     ids.sort();
     ids.dedup();
-    if ids.is_empty() { None } else { Some(ids) }
+    if ids.is_empty() {
+        None
+    } else {
+        Some(FetchedModels {
+            models: ids,
+            reasoning: BTreeMap::new(),
+        })
+    }
+}
+
+fn extract_openrouter_reasoning(json: &Value) -> BTreeMap<String, Vec<ReasoningEffort>> {
+    let mut map = BTreeMap::new();
+    let Some(items) = json.get("data").and_then(Value::as_array) else {
+        return map;
+    };
+    for entry in items {
+        let Some(id) = entry.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let Some(params) = entry.get("supported_parameters").and_then(Value::as_array) else {
+            continue;
+        };
+        let has_reasoning = params.iter().any(|p| {
+            matches!(
+                p.as_str(),
+                Some("reasoning" | "include_reasoning" | "reasoning_effort")
+            )
+        });
+        let levels = if has_reasoning {
+            let inferred = reasoning::infer_levels(id);
+            if inferred.is_empty() {
+                vec![
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                ]
+            } else {
+                inferred
+            }
+        } else {
+            Vec::new()
+        };
+        map.insert(id.to_owned(), levels);
+    }
+    map
 }
 
 async fn http_get<H: Host>(

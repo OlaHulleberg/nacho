@@ -1,6 +1,6 @@
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant, Justify,
-    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone, WindowRegion,
+    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 
 use crate::manifest::ID;
@@ -29,8 +29,8 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
             width: Some(340),
             full_height: true,
             justify: Some(Justify::Start),
-            padding_x: Some(10),
-            padding_y: Some(10),
+            padding_x: Some(12),
+            padding_y: Some(12),
             ..NodeStyle::default()
         },
         children: vec![card],
@@ -97,8 +97,7 @@ pub(crate) fn header_style() -> NodeStyle {
         padding_x: Some(10),
         border: Some(BorderSide::Bottom),
         align: Some(Align::Center),
-        justify: Some(Justify::Between),
-        window_region: WindowRegion::Drag,
+        justify: Some(Justify::Start),
         ..NodeStyle::default()
     }
 }

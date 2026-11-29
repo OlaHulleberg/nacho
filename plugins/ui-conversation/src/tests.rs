@@ -853,9 +853,10 @@ fn repositories_tab_renders_dynamic_auth_states_and_actions() {
 }
 
 #[test]
-fn model_dropdown_includes_reasoning_side_panel_and_dispatches_set_reasoning() {
+fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
     let mut state = provider_state(true);
     state["active_reasoning_effort"] = json!("high");
+    state["active_reasoning_levels"] = json!(["low", "medium", "high"]);
     let host = FakeHost {
         providers: Mutex::new(state),
         runtimes: Mutex::new(runtimes(true)),
@@ -868,16 +869,19 @@ fn model_dropdown_includes_reasoning_side_panel_and_dispatches_set_reasoning() {
         "\"title\":\"Reasoning\"",
         "\"subtitle\":\"claude-sonnet-4-5\"",
         "\"id\":\"reasoning-level-auto\"",
-        "\"id\":\"reasoning-level-off\"",
         "\"id\":\"reasoning-level-low\"",
         "\"id\":\"reasoning-level-medium\"",
         "\"id\":\"reasoning-level-high\"",
-        "\"id\":\"reasoning-level-extra\"",
         "\"action_id\":\"set_reasoning\"",
+        "\"slot\":\"right_drawer\"",
+        "\"id\":\"conv-toggle-panel\"",
+        "\"action_id\":\"toggle_panel\"",
     ] {
         assert!(tree.contains(needle), "missing {needle}");
     }
-    let res = action(&host, "set_reasoning", json!({ "reasoning_effort": "extra" }));
+    assert!(!tree.contains("\"id\":\"reasoning-level-off\""));
+    assert!(!tree.contains("\"id\":\"reasoning-level-extra\""));
+    let res = action(&host, "set_reasoning", json!({ "reasoning_effort": "high" }));
     assert!(res.ok);
     assert!(
         host.calls
@@ -886,4 +890,13 @@ fn model_dropdown_includes_reasoning_side_panel_and_dispatches_set_reasoning() {
             .iter()
             .any(|c| c == "service.providers.set_reasoning")
     );
+
+    let plain_host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    let plain_tree = render(&plain_host);
+    assert!(!plain_tree.contains("\"title\":\"Reasoning\""));
 }

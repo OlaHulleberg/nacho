@@ -48,5 +48,6 @@ pub(crate) fn preset() -> ProviderPreset {
         key_source: KeySource::Missing,
         base_url_override: None,
         masked_key: None,
+        model_reasoning_levels: Default::default(),
     }
 }

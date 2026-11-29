@@ -15,6 +15,8 @@ mod native;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod presets;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod reasoning;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod state;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod store;

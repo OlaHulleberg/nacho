@@ -10,7 +10,7 @@ pub(crate) const KEY: &str = "studio";
 pub(crate) const CHANGES_EXPANDED_KEY: &str = "workbench_changes_expanded";
 pub(crate) const PREV_AGENTS_EXPANDED_KEY: &str = "workbench_prev_agents_expanded";
 pub(crate) const PREV_AGENTS_ALL_KEY: &str = "workbench_prev_agents_all";
-pub(crate) const CLOSED: &str = "closed";
+pub(crate) const CHANGES: &str = "changes";
 pub(crate) const CHAT: &str = "chat";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +35,7 @@ impl Default for StudioState {
             selected_session_id: None,
             sidebar_open: true,
             active_view: CHAT.to_owned(),
-            drawer: CLOSED.to_owned(),
+            drawer: CHANGES.to_owned(),
             changes_expanded: false,
             selected_file: None,
             search_query: String::new(),

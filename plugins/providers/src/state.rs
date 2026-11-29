@@ -5,6 +5,7 @@ use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes};
 use crate::host::{Host, HostError};
 use crate::kernel;
 use crate::presets;
+use crate::reasoning;
 use crate::store::{self, ActiveChoice, ProviderConfig};
 
 pub(crate) struct LoadedState {
@@ -79,16 +80,30 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
     let mut providers = loaded.presets.clone();
     let active_model = active_model(loaded);
     ensure_active_model(&mut providers, &loaded.active.provider_id, &active_model);
-    let ready = providers
+    let active_preset = providers
         .iter()
-        .find(|preset| preset.id == loaded.active.provider_id)
+        .find(|preset| preset.id == loaded.active.provider_id);
+    let ready = active_preset
         .map(|preset| is_connected(preset) && !active_model.is_empty())
         .unwrap_or(false);
+    let active_reasoning_levels = if ready {
+        active_preset
+            .map(|preset| {
+                let cfg = loaded.configs.get(&preset.id);
+                reasoning::levels_for(preset, cfg, &active_model)
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let active_reasoning_effort =
+        reasoning::clamp(loaded.active.reasoning_effort, &active_reasoning_levels);
     ProviderStateRes {
         providers,
         active_provider_id: loaded.active.provider_id.clone(),
         active_model,
-        active_reasoning_effort: loaded.active.reasoning_effort,
+        active_reasoning_effort,
+        active_reasoning_levels,
         ready,
     }
 }

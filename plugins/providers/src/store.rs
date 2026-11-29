@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use nacho_contracts::llm::ReasoningEffort;
 use nacho_contracts::providers::ProviderPreset;
 use nacho_contracts::services;
@@ -27,6 +29,8 @@ pub(crate) struct ProviderConfig {
     pub base_url: Option<String>,
     pub custom_model: Option<String>,
     pub fetched_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fetched_reasoning: BTreeMap<String, Vec<ReasoningEffort>>,
     pub models_synced: bool,
     pub connected: bool,
 }

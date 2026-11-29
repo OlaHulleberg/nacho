@@ -207,6 +207,7 @@ fn preset(id: &str, requires_key: bool) -> ProviderPreset {
         },
         base_url_override: None,
         masked_key: None,
+        model_reasoning_levels: Default::default(),
     }
 }
 
@@ -462,26 +463,35 @@ fn clear_key_and_unregister_remove_persisted_state() {
 }
 
 #[test]
-fn set_reasoning_persists_across_model_switches_and_resolves() {
+fn set_reasoning_filters_and_clamps_by_model_capabilities() {
     let host = FakeHost::default();
     register(&host, preset("alpha", true));
-    save(&host, "alpha", Some("sk-alpha"), Some("m-one"), None);
+    save(&host, "alpha", Some("sk-alpha"), None, Some("claude-sonnet-4-5"));
     let updated: ProviderStateRes = serde_json::from_value(dispatch(
         &host,
         "set_reasoning",
-        json!({ "reasoning_effort": "high" }),
+        json!({ "reasoning_effort": "extra" }),
     ))
     .expect("state");
+    assert_eq!(updated.active_reasoning_levels.len(), 5);
     assert_eq!(
         updated.active_reasoning_effort,
-        Some(nacho_contracts::llm::ReasoningEffort::High)
+        Some(nacho_contracts::llm::ReasoningEffort::Extra)
     );
     let switched: ProviderStateRes = serde_json::from_value(dispatch(
         &host,
         "select_model",
-        json!({ "provider_id": "alpha", "model": "m-two" }),
+        json!({ "provider_id": "alpha", "model": "o3" }),
     ))
-    .expect("switched");
+    .expect("switched to o3");
+    assert_eq!(
+        switched.active_reasoning_levels,
+        vec![
+            nacho_contracts::llm::ReasoningEffort::Low,
+            nacho_contracts::llm::ReasoningEffort::Medium,
+            nacho_contracts::llm::ReasoningEffort::High,
+        ]
+    );
     assert_eq!(
         switched.active_reasoning_effort,
         Some(nacho_contracts::llm::ReasoningEffort::High)
@@ -492,11 +502,24 @@ fn set_reasoning_persists_across_model_switches_and_resolves() {
         resolved.config.reasoning_effort,
         Some(nacho_contracts::llm::ReasoningEffort::High)
     );
-    let cleared: ProviderStateRes = serde_json::from_value(dispatch(
+    let non_reasoning: ProviderStateRes = serde_json::from_value(dispatch(
         &host,
-        "set_reasoning",
-        json!({ "reasoning_effort": null }),
+        "select_model",
+        json!({ "provider_id": "alpha", "model": "gpt-4o" }),
     ))
-    .expect("cleared");
-    assert_eq!(cleared.active_reasoning_effort, None);
+    .expect("switched to gpt-4o");
+    assert!(non_reasoning.active_reasoning_levels.is_empty());
+    assert_eq!(non_reasoning.active_reasoning_effort, None);
+    let resolved_plain: ResolveModelRes =
+        serde_json::from_value(dispatch(&host, "resolve_model", Value::Null)).expect("resolve");
+    assert_eq!(resolved_plain.config.reasoning_effort, None);
+    assert!(
+        block_on(api::dispatch(
+            &host,
+            SERVICE,
+            "set_reasoning",
+            json!({ "reasoning_effort": "high" }),
+        ))
+        .is_err()
+    );
 }

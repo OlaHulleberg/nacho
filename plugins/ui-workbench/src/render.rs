@@ -55,7 +55,7 @@ fn header(studio: &StudioState, dirty: usize, active_agents: usize) -> UiNode {
     } else {
         "Agents".to_owned()
     };
-    let left = nodes::row(
+    let tabs = nodes::row(
         4,
         vec![
             tab(studio, "changes", "git-branch", changes_label.as_str()),
@@ -63,12 +63,7 @@ fn header(studio: &StudioState, dirty: usize, active_agents: usize) -> UiNode {
             tab(studio, "agents", "bot", agents_label.as_str()),
         ],
     );
-    let close = Action::new("drawer-close", "service.ui.shell", "close_drawer")
-        .icon("x")
-        .tooltip("Close drawer")
-        .variant(ButtonVariant::Icon)
-        .build();
-    nodes::boxed(nodes::header_style(), vec![left, close])
+    nodes::boxed(nodes::header_style(), vec![tabs])
 }
 
 fn tab(studio: &StudioState, name: &str, icon: &str, label: &str) -> UiNode {

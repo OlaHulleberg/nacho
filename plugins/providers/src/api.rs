@@ -14,6 +14,7 @@ use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::SERVICE;
 use crate::models_fetch;
 use crate::presets;
+use crate::reasoning;
 use crate::state::{self, LoadedState};
 use crate::store::{self, ActiveChoice, ProviderConfig};
 
@@ -184,12 +185,14 @@ async fn sync_provider_models<H: Host>(
         return false;
     }
     config.models_synced = true;
-    if let Some(models) = models_fetch::fetch_live_models(host, preset, config).await
-        && !models.is_empty()
-        && config.fetched_models != models
+    if let Some(fetched) = models_fetch::fetch_live_models(host, preset, config).await
+        && !fetched.models.is_empty()
     {
-        config.fetched_models = models;
-        return true;
+        let changed =
+            config.fetched_models != fetched.models || config.fetched_reasoning != fetched.reasoning;
+        config.fetched_models = fetched.models;
+        config.fetched_reasoning = fetched.reasoning;
+        return changed;
     }
     false
 }
@@ -227,6 +230,15 @@ async fn set_reasoning<H: Host>(
     request: SetReasoningReq,
 ) -> Result<ProviderStateRes, HostError> {
     let loaded = state::load(host).await?;
+    let built = state::build(&loaded);
+    if let Some(effort) = request.reasoning_effort
+        && !built.active_reasoning_levels.contains(&effort)
+    {
+        return Err(HostError::new(
+            "unsupported_reasoning",
+            format!("{} does not support that reasoning level.", built.active_model),
+        ));
+    }
     store::save_active(
         host,
         &ActiveChoice {
@@ -288,7 +300,8 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
             }
         });
     let mut config = model_config(&loaded, preset, &model);
-    config.reasoning_effort = reasoning_effort;
+    let supported = reasoning::levels_for(preset, loaded.configs.get(&preset.id), &model);
+    config.reasoning_effort = reasoning::clamp(reasoning_effort, &supported);
     let ready = preset.key_source != KeySource::Missing && !model.is_empty();
     Ok(ResolveModelRes {
         config,

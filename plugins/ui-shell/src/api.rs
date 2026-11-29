@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::render;
-use crate::state::{self, CHAT, CLOSED};
+use crate::state::{self, CHANGES, CHAT, CLOSED};
 
 pub(crate) const PRIORITY: i32 = 100;
 const VIEWS: [&str; 3] = ["chat", "plugins", "settings"];
@@ -49,6 +49,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "toggle_sidebar" => toggle_sidebar(host).await?,
         "set_view" => set_view(host, &request.payload).await?,
         "toggle_drawer" => toggle_drawer(host, &request.payload).await?,
+        "toggle_panel" => toggle_panel(host).await?,
         "close_drawer" => close_drawer(host).await?,
         "dismiss_banner" => dismiss_banner(host).await?,
         "set_system_titlebar" => set_system_titlebar(host, &request.payload).await?,
@@ -90,6 +91,18 @@ async fn toggle_drawer<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
         CLOSED.to_owned()
     } else {
         target
+    };
+    studio.active_view = CHAT.to_owned();
+    persist(host, &studio).await?;
+    Ok(done(json!({ "drawer": studio.drawer })))
+}
+
+async fn toggle_panel<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let mut studio = state::load(host).await?;
+    studio.drawer = if DRAWERS.contains(&studio.drawer.as_str()) {
+        CLOSED.to_owned()
+    } else {
+        CHANGES.to_owned()
     };
     studio.active_view = CHAT.to_owned();
     persist(host, &studio).await?;

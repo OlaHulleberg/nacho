@@ -41,7 +41,17 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let git = project_status(host, &projects).await;
     let title = thread_title(&studio, &sessions);
     let parent_link = subagent_parent(&studio, &sessions);
-    let mut children = vec![header(HeaderData {
+    let mut main = Vec::new();
+    if let Some(message) = &studio.status_banner {
+        main.push(banner_row(message));
+    }
+    if events.is_empty() && stream_draft.is_none() {
+        main.push(hero(&runtimes, &providers, &projects));
+    } else {
+        main.push(stream(&events, &files, running, stream_draft.as_deref()));
+        main.push(dock(&runtimes, &providers, &projects, running));
+    }
+    let top = header(HeaderData {
         title: &title,
         parent: parent_link.as_ref(),
         active: &runtimes.active,
@@ -49,24 +59,37 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
         git: &git,
         studio: &studio,
         has_messages: !events.is_empty(),
-    })];
-    if let Some(message) = &studio.status_banner {
-        children.push(nodes::boxed(
-            NodeStyle {
-                padding_x: Some(20),
-                padding_y: Some(10),
-                ..NodeStyle::default()
-            },
-            vec![banner(message)],
-        ));
+    });
+    Ok(nodes::stage(vec![top, stage_body(main, &studio.drawer)]))
+}
+
+fn banner_row(message: &str) -> UiNode {
+    nodes::boxed(
+        NodeStyle {
+            padding_x: Some(20),
+            padding_y: Some(10),
+            ..NodeStyle::default()
+        },
+        vec![banner(message)],
+    )
+}
+
+fn stage_body(main: Vec<UiNode>, drawer: &str) -> UiNode {
+    let mut cols = vec![nodes::stage(main)];
+    if matches!(drawer, "changes" | "files" | "agents") {
+        cols.push(UiNode::SlotRef {
+            slot: "right_drawer".to_owned(),
+        });
     }
-    if events.is_empty() && stream_draft.is_none() {
-        children.push(hero(&runtimes, &providers, &projects));
-    } else {
-        children.push(stream(&events, &files, running, stream_draft.as_deref()));
-        children.push(dock(&runtimes, &providers, &projects, running));
-    }
-    Ok(nodes::stage(children))
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            flex_grow: Some(1),
+            full_height: true,
+            ..NodeStyle::default()
+        },
+        cols,
+    )
 }
 
 async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
@@ -358,7 +381,20 @@ fn right_actions(git: &GitStatusRes, drawer: &str, drawer_open: bool) -> UiNode 
         .variant(ButtonVariant::Icon)
         .payload(json!({ "view": "settings" }))
         .build();
-    nodes::row(6, vec![agents, changes.build(), models])
+    let panel = Action::new("conv-toggle-panel", "service.ui.shell", "toggle_panel")
+        .icon("panel-right")
+        .tooltip(if drawer_open {
+            "Hide workbench panel"
+        } else {
+            "Show workbench panel"
+        })
+        .variant(if drawer_open {
+            ButtonVariant::Secondary
+        } else {
+            ButtonVariant::Icon
+        })
+        .build();
+    nodes::row(6, vec![agents, changes.build(), models, panel])
 }
 
 fn hero(runtimes: &RuntimeView, providers: &ProvidersView, projects: &ProjectsView) -> UiNode {
@@ -690,43 +726,57 @@ fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
     items
 }
 
-pub(crate) fn reasoning_side_panel(providers: &ProvidersView) -> DropdownSidePanel {
+pub(crate) fn reasoning_side_panel(providers: &ProvidersView) -> Option<DropdownSidePanel> {
+    let supported = &providers.state.active_reasoning_levels;
+    if supported.is_empty() {
+        return None;
+    }
     let active = providers.state.active_reasoning_effort;
     let subtitle = (!providers.state.active_model.is_empty())
         .then(|| providers::split_model_display(&providers.state.active_model).0.to_owned());
-    let levels = [
-        (None, "auto", "Auto"),
-        (Some(ReasoningEffort::Off), "off", "Off"),
-        (Some(ReasoningEffort::Low), "low", "Low"),
-        (Some(ReasoningEffort::Medium), "medium", "Medium"),
-        (Some(ReasoningEffort::High), "high", "High"),
-        (Some(ReasoningEffort::Extra), "extra", "Extra"),
-    ];
-    let items = levels
-        .into_iter()
-        .map(|(effort, key, label)| DropdownItem {
-            id: format!("reasoning-level-{key}"),
-            label: label.to_owned(),
-            subtitle: None,
-            icon: None,
-            badge: None,
-            group: None,
-            group_icon: None,
-            divider: MenuDivider::None,
-            active: active == effort,
-            disabled: false,
-            tone: UiTone::Default,
-            service: SERVICE.to_owned(),
-            plugin_id: ID.to_owned(),
-            action_id: "set_reasoning".to_owned(),
-            payload: json!({ "reasoning_effort": effort }),
-            pin: None,
-        })
-        .collect();
-    DropdownSidePanel {
+    let mut items = vec![reasoning_item(None, "auto", active)];
+    for &effort in supported {
+        items.push(reasoning_item(Some(effort), reasoning_key(effort), active));
+    }
+    Some(DropdownSidePanel {
         title: "Reasoning".to_owned(),
         subtitle,
         items,
+    })
+}
+
+fn reasoning_key(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Off => "off",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Extra => "extra",
+    }
+}
+
+fn reasoning_item(
+    effort: Option<ReasoningEffort>,
+    key: &str,
+    active: Option<ReasoningEffort>,
+) -> DropdownItem {
+    DropdownItem {
+        id: format!("reasoning-level-{key}"),
+        label: providers::reasoning_label(effort).to_owned(),
+        subtitle: None,
+        icon: None,
+        badge: None,
+        group: None,
+        group_icon: None,
+        divider: MenuDivider::None,
+        active: active == effort,
+        disabled: false,
+        tone: UiTone::Default,
+        service: SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "set_reasoning".to_owned(),
+        payload: json!({ "reasoning_effort": effort }),
+        pin: None,
     }
 }
 

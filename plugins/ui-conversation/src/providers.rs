@@ -31,6 +31,7 @@ pub(crate) fn fallback() -> ProviderStateRes {
         active_provider_id: String::new(),
         active_model: String::new(),
         active_reasoning_effort: None,
+        active_reasoning_levels: Vec::new(),
         ready: false,
     }
 }

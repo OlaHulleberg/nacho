@@ -7,7 +7,7 @@ use crate::host::{Host, HostError, call_json, call_void, encode};
 
 pub(crate) const NAMESPACE: &str = "ui_state";
 pub(crate) const KEY: &str = "studio";
-pub(crate) const CLOSED: &str = "closed";
+pub(crate) const CHANGES: &str = "changes";
 pub(crate) const CHAT: &str = "chat";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +31,7 @@ impl Default for StudioState {
             selected_session_id: None,
             sidebar_open: true,
             active_view: CHAT.to_owned(),
-            drawer: CLOSED.to_owned(),
+            drawer: CHANGES.to_owned(),
             selected_file: None,
             search_query: String::new(),
             selected_provider_id: String::new(),

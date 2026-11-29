@@ -1571,6 +1571,8 @@ pub mod providers {
         pub base_url_override: Option<String>,
         #[serde(default)]
         pub masked_key: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub model_reasoning_levels: BTreeMap<String, Vec<ReasoningEffort>>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1590,6 +1592,8 @@ pub mod providers {
         pub active_model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub active_reasoning_effort: Option<ReasoningEffort>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub active_reasoning_levels: Vec<ReasoningEffort>,
         pub ready: bool,
     }
 

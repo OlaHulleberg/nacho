@@ -10,7 +10,7 @@ pub(crate) const KEY: &str = "studio";
 pub(crate) const PLUGINS_VIEW_KEY: &str = "plugins_view";
 pub(crate) const PINNED_MODELS_KEY: &str = "pinned_models";
 pub(crate) const NONE_SELECTED: &str = "__none__";
-pub(crate) const CLOSED: &str = "closed";
+pub(crate) const CHANGES: &str = "changes";
 pub(crate) const CHAT: &str = "chat";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +35,7 @@ impl Default for StudioState {
             selected_session_id: None,
             sidebar_open: true,
             active_view: CHAT.to_owned(),
-            drawer: CLOSED.to_owned(),
+            drawer: CHANGES.to_owned(),
             selected_file: None,
             search_query: String::new(),
             selected_provider_id: String::new(),

@@ -379,10 +379,12 @@ fn acme_state() -> ProviderStateRes {
             key_source: KeySource::Stored,
             base_url_override: None,
             masked_key: None,
+            model_reasoning_levels: Default::default(),
         }],
         active_provider_id: "acme".to_owned(),
         active_model: "acme-1".to_owned(),
         active_reasoning_effort: None,
+        active_reasoning_levels: Vec::new(),
         ready: true,
     }
 }

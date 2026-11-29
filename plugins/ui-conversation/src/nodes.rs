@@ -256,8 +256,8 @@ impl Dropdown {
         self
     }
 
-    pub(crate) fn side_panel(mut self, panel: DropdownSidePanel) -> Self {
-        self.side_panel = Some(panel);
+    pub(crate) fn side_panel(mut self, panel: Option<DropdownSidePanel>) -> Self {
+        self.side_panel = panel;
         self
     }
 
