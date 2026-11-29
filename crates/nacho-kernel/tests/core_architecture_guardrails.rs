@@ -228,6 +228,15 @@ fn generic_registries_and_ui_plugins_avoid_vendor_hardcoding() {
         true,
         |_, _| false,
     ));
+    let mut all_generic_files = files;
+    all_generic_files.extend(provider_registry_files);
+    violations.extend(scan_forbidden(
+        &root,
+        &all_generic_files,
+        &["https://", "http://"],
+        true,
+        |_, line| line.contains("example.com") || line.contains("localhost"),
+    ));
     assert!(
         violations.is_empty(),
         "Vendor hardcoding in generic registry/UI plugin:\n{}",
