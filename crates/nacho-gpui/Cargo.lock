@@ -4523,11 +4523,13 @@ dependencies = [
  "nacho-kernel",
  "nacho-orchestration",
  "nacho-projects",
+ "nacho-provider-alibaba-token-plan",
  "nacho-provider-anthropic",
  "nacho-provider-deepseek",
  "nacho-provider-gemini",
  "nacho-provider-ollama",
  "nacho-provider-openai",
+ "nacho-provider-opencode-go",
  "nacho-provider-openrouter",
  "nacho-providers",
  "nacho-runtime-cloudflare",
@@ -4588,6 +4590,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-provider-alibaba-token-plan"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-provider-anthropic"
 version = "0.1.0"
 dependencies = [
@@ -4633,6 +4646,17 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-openai"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-provider-opencode-go"
 version = "0.1.0"
 dependencies = [
  "nacho-contracts",

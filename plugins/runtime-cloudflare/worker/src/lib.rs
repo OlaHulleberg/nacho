@@ -20,10 +20,12 @@ use nacho_github::GithubNativePlugin;
 use nacho_kernel::{Kernel, KernelError, Payload, PluginInstance};
 use nacho_orchestration::OrchestrationNativePlugin;
 use nacho_projects::ProjectsNativePlugin;
+use nacho_provider_alibaba_token_plan::ProviderAlibabaTokenPlanNativePlugin;
 use nacho_provider_anthropic::ProviderAnthropicNativePlugin;
 use nacho_provider_deepseek::ProviderDeepseekNativePlugin;
 use nacho_provider_gemini::ProviderGeminiNativePlugin;
 use nacho_provider_openai::ProviderOpenaiNativePlugin;
+use nacho_provider_opencode_go::ProviderOpencodeGoNativePlugin;
 use nacho_provider_openrouter::ProviderOpenrouterNativePlugin;
 use nacho_providers::ProvidersNativePlugin;
 use nacho_swarm::SwarmNativePlugin;
@@ -233,6 +235,8 @@ impl NachoSessionDo {
             Arc::new(ProviderOpenaiNativePlugin::new()),
             Arc::new(ProviderOpenrouterNativePlugin::new()),
             Arc::new(ProviderGeminiNativePlugin::new()),
+            Arc::new(ProviderAlibabaTokenPlanNativePlugin::new()),
+            Arc::new(ProviderOpencodeGoNativePlugin::new()),
             Arc::new(ThemeObsidianNativePlugin::new()),
             Arc::new(ShellNativePlugin::new()),
             Arc::new(SidebarNativePlugin::new()),

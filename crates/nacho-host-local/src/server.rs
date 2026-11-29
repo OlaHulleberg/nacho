@@ -91,6 +91,8 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_provider_openrouter::ProviderOpenrouterNativePlugin::new()),
         Arc::new(nacho_provider_gemini::ProviderGeminiNativePlugin::new()),
         Arc::new(nacho_provider_ollama::ProviderOllamaNativePlugin::new()),
+        Arc::new(nacho_provider_alibaba_token_plan::ProviderAlibabaTokenPlanNativePlugin::new()),
+        Arc::new(nacho_provider_opencode_go::ProviderOpencodeGoNativePlugin::new()),
         Arc::new(nacho_accounts::AccountsNativePlugin::new()),
         Arc::new(nacho_github::GithubNativePlugin::new()),
         Arc::new(nacho_runtime_registry::RuntimeRegistryNativePlugin::new()),

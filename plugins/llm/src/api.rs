@@ -47,17 +47,17 @@ async fn registered<T: Transport + Sync>(
     request: &mut CompleteReq,
     provider: &str,
 ) -> Result<CompleteRes, Fault> {
+    if provider.starts_with("service.") {
+        let input = codec::encode(request)?;
+        let value = transport.call(provider, "complete", &input).await?;
+        return Ok(serde_json::from_value(value)?);
+    }
     if let Some(preset) = find_preset(transport, provider).await {
         if request.config.base_url.is_none() && !preset.default_base_url.trim().is_empty() {
             request.config.base_url = Some(preset.default_base_url);
         }
         request.config.provider = preset.protocol;
         return dispatch_protocol(transport, request).await;
-    }
-    if provider.starts_with("service.") {
-        let input = codec::encode(request)?;
-        let value = transport.call(provider, "complete", &input).await?;
-        return Ok(serde_json::from_value(value)?);
     }
     Err(Fault::new(
         "unknown_provider",

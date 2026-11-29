@@ -59,7 +59,7 @@ pub fn build_request(request: &CompleteReq) -> HttpRequest {
     HttpRequest {
         method: "POST".to_owned(),
         url: endpoint(request),
-        headers: headers(),
+        headers: headers(request),
         body: Some(body(request).to_string()),
     }
 }
@@ -104,9 +104,18 @@ fn stream_query(api_key: &Option<String>) -> String {
     }
 }
 
-fn headers() -> BTreeMap<String, String> {
+fn headers(request: &CompleteReq) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::new();
     headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+    if let Some(key) = request
+        .config
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        headers.insert("x-goog-api-key".to_owned(), key.to_owned());
+    }
     headers
 }
 

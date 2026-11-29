@@ -22,9 +22,11 @@ nacho-orchestration = { path = "../../orchestration", features = ["native"] }
 nacho-swarm = { path = "../../swarm", features = ["native"] }
 nacho-github = { path = "../../github", features = ["native"] }
 nacho-providers = { path = "../../providers", features = ["native"] }
+nacho-provider-alibaba-token-plan = { path = "../../provider-alibaba-token-plan", features = ["native"] }
 nacho-provider-anthropic = { path = "../../provider-anthropic", features = ["native"] }
 nacho-provider-deepseek = { path = "../../provider-deepseek", features = ["native"] }
 nacho-provider-openai = { path = "../../provider-openai", features = ["native"] }
+nacho-provider-opencode-go = { path = "../../provider-opencode-go", features = ["native"] }
 nacho-provider-openrouter = { path = "../../provider-openrouter", features = ["native"] }
 nacho-provider-gemini = { path = "../../provider-gemini", features = ["native"] }
 nacho-ui-registry = { path = "../../ui-registry", features = ["native"] }

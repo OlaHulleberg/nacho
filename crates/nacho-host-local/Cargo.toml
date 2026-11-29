@@ -19,11 +19,13 @@ nacho-github = { path = "../../plugins/github", features = ["native"] }
 nacho-kernel = { workspace = true }
 nacho-orchestration = { path = "../../plugins/orchestration", features = ["native"] }
 nacho-projects = { path = "../../plugins/projects", features = ["native"] }
+nacho-provider-alibaba-token-plan = { path = "../../plugins/provider-alibaba-token-plan", features = ["native"] }
 nacho-provider-anthropic = { path = "../../plugins/provider-anthropic", features = ["native"] }
 nacho-provider-deepseek = { path = "../../plugins/provider-deepseek", features = ["native"] }
 nacho-provider-gemini = { path = "../../plugins/provider-gemini", features = ["native"] }
 nacho-provider-ollama = { path = "../../plugins/provider-ollama", features = ["native"] }
 nacho-provider-openai = { path = "../../plugins/provider-openai", features = ["native"] }
+nacho-provider-opencode-go = { path = "../../plugins/provider-opencode-go", features = ["native"] }
 nacho-provider-openrouter = { path = "../../plugins/provider-openrouter", features = ["native"] }
 nacho-providers = { path = "../../plugins/providers", features = ["native"] }
 nacho-runtime-cloudflare = { path = "../../plugins/runtime-cloudflare", features = ["native"] }
