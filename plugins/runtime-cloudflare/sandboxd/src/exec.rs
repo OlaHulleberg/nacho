@@ -73,11 +73,13 @@ async fn run_command(
             .unwrap_or(DEFAULT_TIMEOUT_MS)
             .clamp(1_000, MAX_TIMEOUT_MS),
     );
+    let path_env = build_path_env(&state.cargo_home);
     let mut cmd = Command::new("/bin/bash");
-    cmd.arg("-lc")
+    cmd.arg("-c")
         .arg(&req.command)
         .current_dir(&work_dir)
         .env("CARGO_HOME", &state.cargo_home)
+        .env("PATH", path_env)
         .env("TERM", "dumb")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -151,6 +153,17 @@ async fn pump_stream<R: AsyncRead + Unpin>(
         }
     }
     acc
+}
+
+fn build_path_env(cargo_home: &Path) -> String {
+    let base = std::env::var("PATH").unwrap_or_else(|_| {
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned()
+    });
+    let cargo_bin = cargo_home.join("bin");
+    format!(
+        "{}:/usr/local/cargo/bin:{base}",
+        cargo_bin.to_string_lossy()
+    )
 }
 
 fn resolve_work_dir(base: &Path, cwd: &str) -> PathBuf {
