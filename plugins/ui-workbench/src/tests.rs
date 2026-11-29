@@ -273,7 +273,7 @@ fn changes_drawer_renders_branch_summary_and_real_diff() {
     }));
     let tree = render(&host);
     for needle in [
-        "\"width\":340",
+        "\"width\":312",
         "\"max_height_pct\":100",
         "slide_left",
         "Changes 1",
@@ -309,7 +309,9 @@ fn subagents_section_shows_only_running_and_collapses_previous_agents() {
     assert!(expanded.ok);
     let open_tree = render(&host);
     assert!(open_tree.contains("Finished worker"));
-    assert!(open_tree.contains("Done"));
+    assert!(!open_tree.contains("\"Done\""));
+    assert!(!open_tree.contains("sparkles"));
+    assert!(!open_tree.contains("status_dot"));
 }
 
 #[test]

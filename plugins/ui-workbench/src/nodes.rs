@@ -26,7 +26,7 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
-            width: Some(340),
+            width: Some(312),
             full_height: true,
             justify: Some(Justify::Start),
             padding_x: Some(12),
@@ -93,8 +93,8 @@ pub(crate) fn badge(label: impl Into<String>, tone: UiTone) -> UiNode {
 pub(crate) fn header_style() -> NodeStyle {
     NodeStyle {
         axis: Axis::Horizontal,
-        height: Some(42),
-        padding_x: Some(10),
+        height: Some(40),
+        padding_x: Some(8),
         border: Some(BorderSide::Bottom),
         align: Some(Align::Center),
         justify: Some(Justify::Start),

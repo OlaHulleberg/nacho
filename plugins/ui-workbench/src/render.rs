@@ -102,7 +102,6 @@ async fn body<H: Host>(
             children.push(UiNode::Divider);
             children.push(lineage::section(
                 &lineage_view,
-                studio.selected_session_id.is_some(),
                 prev_open,
                 show_all,
             ));
@@ -174,11 +173,21 @@ fn changes_toggle_header(
             nodes::mono(branch_label, TextSize::Xs, UiTone::Muted),
         ],
     );
+    let add_tone = if status.total_additions > 0 {
+        UiTone::Success
+    } else {
+        UiTone::Muted
+    };
+    let del_tone = if status.total_deletions > 0 {
+        UiTone::Danger
+    } else {
+        UiTone::Muted
+    };
     let right = nodes::row(
-        4,
+        6,
         vec![
-            nodes::badge(format!("+{}", status.total_additions), UiTone::Success),
-            nodes::badge(format!("-{}", status.total_deletions), UiTone::Danger),
+            nodes::mono(format!("+{}", status.total_additions), TextSize::Xs, add_tone),
+            nodes::mono(format!("-{}", status.total_deletions), TextSize::Xs, del_tone),
         ],
     );
     UiNode::Clickable {

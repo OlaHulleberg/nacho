@@ -260,7 +260,7 @@ fn swarm_section(view: &AgentsView) -> Vec<UiNode> {
         nodes::row(
             6,
             vec![
-                nodes::icon("sparkles", 13, UiTone::Accent),
+                nodes::icon("users", 13, UiTone::Accent),
                 nodes::bold(&board.title, TextSize::Sm, UiTone::Default),
             ],
         ),

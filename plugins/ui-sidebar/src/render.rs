@@ -586,7 +586,7 @@ fn thread_card_top(
 
 fn child_badge(title: &str) -> (&'static str, &'static str) {
     if title.starts_with('@') {
-        ("sparkles", "Swarm")
+        ("users", "Swarm")
     } else if title.starts_with('[') {
         ("bot", "Subagent")
     } else {

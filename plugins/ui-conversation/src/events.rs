@@ -675,7 +675,7 @@ fn tool_icon(name: &str, result: Option<&ToolResult>) -> &'static str {
             "git-fork"
         }
         "swarm_title" | "swarm_add" | "swarm_post" | "swarm_read" | "swarm_status"
-        | "swarm_kill" => "sparkles",
+        | "swarm_kill" => "users",
         "run_command" | "code_exec" => "terminal",
         _ => match result {
             Some(item) if !item.files_modified.is_empty() || item.file_path.is_some() => {

@@ -6,14 +6,13 @@ use nacho_contracts::session::{ListSessionsRes, SessionMeta};
 use nacho_contracts::storage::{KvListReq, KvListRes};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, DropdownItem, Justify, MenuDivider, NodeStyle, TextSize, UiNode,
-    UiTone,
+    Align, Axis, DropdownItem, Justify, MenuDivider, NodeStyle, TextSize, UiNode, UiTone,
 };
 use serde_json::{Value, json};
 
 use crate::host::{Host, call_json};
 use crate::manifest::{ID, SERVICE};
-use crate::nodes::{self, Action};
+use crate::nodes;
 use crate::state::StudioState;
 
 const INITIAL_PREVIOUS_LIMIT: usize = 6;
@@ -32,7 +31,7 @@ impl LineageView {
 
 pub(crate) struct LineageEntry {
     pub session: SessionMeta,
-    pub tag: &'static str,
+    pub tag: Option<&'static str>,
     pub running: bool,
     pub selected: bool,
 }
@@ -169,25 +168,27 @@ fn partition(
     }
 }
 
-fn child_tag(running: bool, selected: bool) -> &'static str {
+fn child_tag(running: bool, selected: bool) -> Option<&'static str> {
     if running {
-        "Running"
+        Some("Running")
     } else if selected {
-        "Viewing"
+        Some("Viewing")
     } else {
-        "Done"
+        None
     }
 }
 
 pub(crate) fn section(
     view: &LineageView,
-    has_selected: bool,
     previous_expanded: bool,
     show_all: bool,
 ) -> UiNode {
-    let mut items = vec![section_header(view, has_selected)];
-    for entry in &view.running {
-        items.push(agent_row(entry, view.provider_icon.as_deref()));
+    let mut items = Vec::new();
+    if !view.running.is_empty() {
+        items.push(section_header(view));
+        for entry in &view.running {
+            items.push(agent_row(entry, view.provider_icon.as_deref()));
+        }
     }
     if !view.previous.is_empty() {
         let open = previous_expanded || view.previous.iter().any(|entry| entry.selected);
@@ -199,8 +200,8 @@ pub(crate) fn section(
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            padding_y: Some(4),
-            gap: Some(4),
+            padding_y: Some(2),
+            gap: Some(2),
             ..NodeStyle::default()
         },
         items,
@@ -227,31 +228,18 @@ fn append_previous_rows(
     }
 }
 
-fn section_header(view: &LineageView, has_selected: bool) -> UiNode {
-    let title = if view.running.is_empty() {
-        "Subagents".to_owned()
-    } else {
-        format!("Subagents · {} running", view.running.len())
-    };
-    let mut header_items = vec![nodes::text(title, TextSize::Xs, UiTone::Muted)];
-    if has_selected {
-        header_items.push(
-            Action::new("workbench-fork", "service.ui.conversation", "fork_session")
-                .icon("git-fork")
-                .tooltip("Fork current thread")
-                .variant(ButtonVariant::Icon)
-                .build(),
-        );
-    }
+fn section_header(view: &LineageView) -> UiNode {
+    let title = format!("Subagents · {} running", view.running.len());
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
             align: Some(Align::Center),
             justify: Some(Justify::Between),
-            padding_x: Some(4),
+            padding_x: Some(8),
+            padding_y: Some(2),
             ..NodeStyle::default()
         },
-        header_items,
+        vec![nodes::text(title, TextSize::Xs, UiTone::Muted)],
     )
 }
 
@@ -261,25 +249,18 @@ fn previous_toggle_row(count: usize, expanded: bool) -> UiNode {
     } else {
         "chevron-right"
     };
-    let left = nodes::row(
-        8,
-        vec![
-            nodes::icon("bot", 13, UiTone::Muted),
-            nodes::text("Previous agents", TextSize::Xs, UiTone::Muted),
-        ],
-    );
-    let mut right_items = Vec::new();
-    if !expanded {
-        right_items.push(nodes::text(count.to_string(), TextSize::Xs, UiTone::Muted));
-    }
-    right_items.push(nodes::icon(chevron, 12, UiTone::Muted));
+    let left = nodes::text("Previous agents", TextSize::Xs, UiTone::Muted);
+    let right_items = vec![
+        nodes::mono(count.to_string(), TextSize::Xs, UiTone::Muted),
+        nodes::icon(chevron, 12, UiTone::Muted),
+    ];
     UiNode::Clickable {
         id: "previous-agents-toggle".to_owned(),
         style: NodeStyle {
             axis: Axis::Horizontal,
             align: Some(Align::Center),
             justify: Some(Justify::Between),
-            padding_x: Some(6),
+            padding_x: Some(8),
             padding_y: Some(5),
             radius: Some(7),
             gap: Some(8),
@@ -322,9 +303,7 @@ fn show_more_row(remaining: usize) -> UiNode {
 }
 
 fn row_icon_name<'a>(entry: &LineageEntry, provider_icon: Option<&'a str>) -> &'a str {
-    if entry.session.title.starts_with('@') {
-        "sparkles"
-    } else if entry.session.is_subagent() {
+    if entry.session.is_subagent() || entry.session.title.starts_with('@') {
         provider_icon.unwrap_or("bot")
     } else {
         "git-branch"
@@ -343,22 +322,13 @@ fn agent_lead(entry: &LineageEntry, provider_icon: Option<&str>) -> UiNode {
     } else {
         UiTone::Muted
     };
-    nodes::row(
-        4,
-        vec![
-            nodes::icon(row_icon_name(entry, provider_icon), 13, icon_tone),
-            UiNode::StatusDot {
-                tone: UiTone::Success,
-                size: Some(5),
-            },
-        ],
-    )
+    nodes::icon(row_icon_name(entry, provider_icon), 13, icon_tone)
 }
 
 fn agent_row(entry: &LineageEntry, provider_icon: Option<&str>) -> UiNode {
     let lead = agent_lead(entry, provider_icon);
     let label = nodes::text(
-        truncate_title(&entry.session.title, 24),
+        truncate_title(&entry.session.title, 30),
         TextSize::Xs,
         if entry.running || entry.selected {
             UiTone::Default
@@ -366,18 +336,17 @@ fn agent_row(entry: &LineageEntry, provider_icon: Option<&str>) -> UiNode {
             UiTone::Muted
         },
     );
-    let trailing_tone = if entry.running {
-        UiTone::Accent
-    } else {
-        UiTone::Muted
-    };
+    let mut children = vec![nodes::row(8, vec![lead, label])];
+    if let Some(tag) = entry.tag {
+        children.push(nodes::text(tag, TextSize::Xs, UiTone::Accent));
+    }
     UiNode::Clickable {
         id: format!("lineage-{}", entry.session.id),
         style: NodeStyle {
             axis: Axis::Horizontal,
             align: Some(Align::Center),
             justify: Some(Justify::Between),
-            padding_x: Some(6),
+            padding_x: Some(8),
             padding_y: Some(5),
             radius: Some(7),
             gap: Some(8),
@@ -388,10 +357,7 @@ fn agent_row(entry: &LineageEntry, provider_icon: Option<&str>) -> UiNode {
         plugin_id: ID.to_owned(),
         action_id: "select_session".to_owned(),
         payload: json!({ "session_id": &entry.session.id }),
-        children: vec![
-            nodes::row(7, vec![lead, label]),
-            nodes::text(entry.tag, TextSize::Xs, trailing_tone),
-        ],
+        children,
         context_menu: vec![copy_id_item(&entry.session.id)],
     }
 }

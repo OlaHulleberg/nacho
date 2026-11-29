@@ -799,6 +799,22 @@ fn render_collapsible_header(
 }
 
 fn render_collapsible_trailing(meta: &str, palette: NachoPalette) -> AnyElement {
+    if meta == "ok" {
+        return Icon::empty()
+            .path("icons/check.svg")
+            .size(px(13.))
+            .text_color(palette.active_fg)
+            .flex_shrink_0()
+            .into_any_element();
+    }
+    if meta == "failed" {
+        return Icon::empty()
+            .path("icons/x.svg")
+            .size(px(13.))
+            .text_color(palette.failed_fg)
+            .flex_shrink_0()
+            .into_any_element();
+    }
     if let Some((add, del)) = parse_diff_trailing(meta) {
         return h_flex()
             .items_center()
