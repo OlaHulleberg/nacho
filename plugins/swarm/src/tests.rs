@@ -407,6 +407,7 @@ fn unready_providers_inherits_coordinator_checkpoint_for_workers() {
             base_url: None,
             api_key: Some("sk-remote".to_owned()),
             max_tokens: None,
+            reasoning_effort: None,
         },
         messages: Vec::new(),
     };

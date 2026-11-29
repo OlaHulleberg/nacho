@@ -382,6 +382,7 @@ fn acme_state() -> ProviderStateRes {
         }],
         active_provider_id: "acme".to_owned(),
         active_model: "acme-1".to_owned(),
+        active_reasoning_effort: None,
         ready: true,
     }
 }
@@ -581,4 +582,68 @@ fn gemini_streams_text_function_calls_and_usage() {
         )
     );
     assert!(transport.sent().is_empty());
+}
+
+fn sent_json(transport: &FakeTransport) -> Value {
+    let sent = transport.sent();
+    serde_json::from_str(sent[0].body.as_deref().unwrap_or_default()).expect("body json")
+}
+
+#[test]
+fn reasoning_effort_maps_across_openai_anthropic_and_gemini() {
+    let openai_req = json!({
+        "config": {
+            "provider": "openai-compatible",
+            "model": "o3",
+            "api_key": "sk-test",
+            "reasoning_effort": "high"
+        },
+        "messages": [{ "role": "user", "content": "solve" }]
+    });
+    let transport = FakeTransport::new(
+        200,
+        r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#,
+    );
+    let _ = call(&transport, &openai_req);
+    assert_eq!(sent_json(&transport)["reasoning_effort"], json!("high"));
+
+    let ant_req = json!({
+        "config": {
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-5",
+            "api_key": "sk-ant",
+            "reasoning_effort": "medium"
+        },
+        "messages": [{ "role": "user", "content": "solve" }]
+    });
+    let ant_transport = FakeTransport::new(
+        200,
+        r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#,
+    );
+    let _ = call(&ant_transport, &ant_req);
+    let ant_body = sent_json(&ant_transport);
+    assert_eq!(ant_body["thinking"]["type"], json!("enabled"));
+    assert_eq!(ant_body["thinking"]["budget_tokens"], json!(8192));
+    assert_eq!(ant_body["max_tokens"], json!(12288));
+
+    let gem_req = json!({
+        "config": {
+            "provider": "gemini",
+            "model": "gemini-2.5-pro",
+            "api_key": "gm-key",
+            "reasoning_effort": "extra"
+        },
+        "messages": [{ "role": "user", "content": "solve" }]
+    });
+    let gem_transport = FakeTransport::new(
+        200,
+        r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"secret"},{"text":"answer"}]},"finishReason":"STOP"}]}"#,
+    );
+    let gem_reply = call(&gem_transport, &gem_req);
+    assert_eq!(gem_reply["content"], json!("answer"));
+    let gem_body = sent_json(&gem_transport);
+    assert_eq!(
+        gem_body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        json!(24576)
+    );
 }

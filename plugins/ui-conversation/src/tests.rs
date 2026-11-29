@@ -851,3 +851,39 @@ fn repositories_tab_renders_dynamic_auth_states_and_actions() {
             .any(|c| c == "service.plugin_repos.start_auth")
     );
 }
+
+#[test]
+fn model_dropdown_includes_reasoning_side_panel_and_dispatches_set_reasoning() {
+    let mut state = provider_state(true);
+    state["active_reasoning_effort"] = json!("high");
+    let host = FakeHost {
+        providers: Mutex::new(state),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    let tree = render(&host);
+    for needle in [
+        "claude-sonnet-4-5 · High",
+        "\"title\":\"Reasoning\"",
+        "\"subtitle\":\"claude-sonnet-4-5\"",
+        "\"id\":\"reasoning-level-auto\"",
+        "\"id\":\"reasoning-level-off\"",
+        "\"id\":\"reasoning-level-low\"",
+        "\"id\":\"reasoning-level-medium\"",
+        "\"id\":\"reasoning-level-high\"",
+        "\"id\":\"reasoning-level-extra\"",
+        "\"action_id\":\"set_reasoning\"",
+    ] {
+        assert!(tree.contains(needle), "missing {needle}");
+    }
+    let res = action(&host, "set_reasoning", json!({ "reasoning_effort": "extra" }));
+    assert!(res.ok);
+    assert!(
+        host.calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .any(|c| c == "service.providers.set_reasoning")
+    );
+}

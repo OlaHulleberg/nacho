@@ -719,6 +719,7 @@ fn model_field(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
     let picker = Dropdown::new("settings-model-dd", current)
         .variant(ButtonVariant::Secondary)
         .items(items)
+        .side_panel(crate::chat::reasoning_side_panel(view))
         .build();
     let refresh = Action::new("provider-refresh-models", SERVICE, "refresh_models")
         .icon("refresh-cw")

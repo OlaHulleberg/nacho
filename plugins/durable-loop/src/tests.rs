@@ -28,6 +28,7 @@ fn model_config() -> ModelConfig {
         base_url: None,
         api_key: None,
         max_tokens: None,
+        reasoning_effort: None,
     }
 }
 

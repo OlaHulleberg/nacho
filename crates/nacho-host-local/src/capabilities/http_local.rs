@@ -553,6 +553,7 @@ fn gemini_delta(value: &Value) -> Option<String> {
         .and_then(Value::as_array)?;
     let text: String = parts
         .iter()
+        .filter(|part| part.get("thought").and_then(Value::as_bool) != Some(true))
         .filter_map(|part| part.get("text").and_then(Value::as_str))
         .collect();
     if text.is_empty() { None } else { Some(text) }

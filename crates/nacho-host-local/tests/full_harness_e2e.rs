@@ -358,6 +358,7 @@ async fn token_by_token_sse_streaming_emits_live_deltas_and_clears_draft()
             base_url: Some(format!("http://{addr}/v1")),
             api_key: Some("test-key".to_owned()),
             max_tokens: None,
+            reasoning_effort: None,
         },
         max_steps: 4,
         step_budget: None,

@@ -1,3 +1,4 @@
+use nacho_contracts::llm::ReasoningEffort;
 use nacho_contracts::providers::ProviderPreset;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
@@ -15,6 +16,8 @@ const ACTIVE: &str = "active";
 pub(crate) struct ActiveChoice {
     pub provider_id: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

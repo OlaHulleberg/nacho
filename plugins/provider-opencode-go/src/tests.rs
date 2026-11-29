@@ -84,6 +84,7 @@ fn request(model: &str, base_url: Option<&str>) -> CompleteReq {
             base_url: base_url.map(str::to_owned),
             api_key: Some("oc-test".to_owned()),
             max_tokens: None,
+            reasoning_effort: None,
         },
         messages: vec![ChatMessage {
             role: "user".to_owned(),

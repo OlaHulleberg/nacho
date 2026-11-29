@@ -764,6 +764,7 @@ fn profile_menu(
             repeat: false,
         }),
         items: profile_menu_items(studio, accounts, &runtime_label, runtime::icon(&target)),
+        side_panel: None,
     }
 }
 

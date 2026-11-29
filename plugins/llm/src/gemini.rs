@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
-use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, TokenUsage, ToolCall, ToolDef};
+use nacho_contracts::llm::{
+    ChatMessage, CompleteReq, CompleteRes, ReasoningEffort, TokenUsage, ToolCall, ToolDef,
+};
 use serde_json::{Map, Value, json};
 
 use crate::fault::Fault;
@@ -137,13 +139,30 @@ fn body(request: &CompleteReq) -> Value {
             json!([{ "functionDeclarations": declarations(&request.tools) }]),
         );
     }
+    let mut gen_cfg = Map::new();
     if let Some(max_tokens) = request.config.max_tokens {
-        body.insert(
-            "generationConfig".to_owned(),
-            json!({ "maxOutputTokens": max_tokens }),
+        gen_cfg.insert("maxOutputTokens".to_owned(), Value::from(max_tokens));
+    }
+    if let Some(effort) = request.config.reasoning_effort {
+        gen_cfg.insert(
+            "thinkingConfig".to_owned(),
+            json!({ "thinkingBudget": thinking_budget(effort) }),
         );
     }
+    if !gen_cfg.is_empty() {
+        body.insert("generationConfig".to_owned(), Value::Object(gen_cfg));
+    }
     Value::Object(body)
+}
+
+fn thinking_budget(effort: ReasoningEffort) -> u32 {
+    match effort {
+        ReasoningEffort::Off => 0,
+        ReasoningEffort::Low => 1024,
+        ReasoningEffort::Medium => 8192,
+        ReasoningEffort::High => 16384,
+        ReasoningEffort::Extra => 24576,
+    }
 }
 
 fn system_text(messages: &[ChatMessage]) -> Option<String> {
@@ -273,9 +292,14 @@ pub fn parse_response(raw: &str) -> Result<CompleteRes, Fault> {
     })
 }
 
+fn is_thought(part: &Value) -> bool {
+    part.get("thought").and_then(Value::as_bool) == Some(true)
+}
+
 fn text(parts: &[Value]) -> String {
     parts
         .iter()
+        .filter(|part| !is_thought(part))
         .filter_map(|part| part.get("text").and_then(Value::as_str))
         .collect::<Vec<_>>()
         .join("")
@@ -372,7 +396,9 @@ fn append_parts(state: &mut StreamState, candidate: &Value) {
         return;
     };
     for part in parts {
-        if let Some(text) = part.get("text").and_then(Value::as_str) {
+        if !is_thought(part)
+            && let Some(text) = part.get("text").and_then(Value::as_str)
+        {
             state.content.push_str(text);
         }
         let index = state.tool_calls.len();
@@ -397,6 +423,7 @@ mod tests {
                 base_url: None,
                 api_key: Some("gm-test".to_owned()),
                 max_tokens,
+                reasoning_effort: None,
             },
             messages: vec![
                 ChatMessage {

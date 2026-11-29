@@ -1,4 +1,4 @@
-use nacho_contracts::llm::ModelConfig;
+use nacho_contracts::llm::{ModelConfig, ReasoningEffort};
 use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes, ResolveModelRes};
 use nacho_contracts::services;
 use serde_json::Value;
@@ -30,6 +30,7 @@ pub(crate) fn fallback() -> ProviderStateRes {
         providers: Vec::new(),
         active_provider_id: String::new(),
         active_model: String::new(),
+        active_reasoning_effort: None,
         ready: false,
     }
 }
@@ -78,9 +79,24 @@ pub(crate) fn ready(provider: &ProviderPreset) -> bool {
     provider.key_source != KeySource::Missing
 }
 
+pub(crate) fn reasoning_label(effort: Option<ReasoningEffort>) -> &'static str {
+    match effort {
+        None => "Auto",
+        Some(ReasoningEffort::Off) => "Off",
+        Some(ReasoningEffort::Low) => "Low",
+        Some(ReasoningEffort::Medium) => "Medium",
+        Some(ReasoningEffort::High) => "High",
+        Some(ReasoningEffort::Extra) => "Extra",
+    }
+}
+
 pub(crate) fn model_label(state: &ProviderStateRes) -> String {
     if state.ready && !state.active_model.is_empty() {
-        split_model_display(&state.active_model).0.to_owned()
+        let base = split_model_display(&state.active_model).0;
+        match state.active_reasoning_effort {
+            Some(effort) => format!("{base} · {}", reasoning_label(Some(effort))),
+            None => base.to_owned(),
+        }
     } else {
         "Select model".to_owned()
     }
@@ -156,6 +172,7 @@ async fn fallback_resolve<H: Host>(host: &H) -> Resolved {
             base_url,
             api_key: None,
             max_tokens: None,
+            reasoning_effort: state.active_reasoning_effort,
         },
         ready,
     }
@@ -177,6 +194,7 @@ fn not_ready() -> Resolved {
             base_url: None,
             api_key: None,
             max_tokens: None,
+            reasoning_effort: None,
         },
         ready: false,
     }

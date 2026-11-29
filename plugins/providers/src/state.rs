@@ -36,25 +36,34 @@ pub(crate) async fn load<H: Host>(host: &H) -> Result<LoadedState, HostError> {
 }
 
 fn choose_active(stored: Option<&ActiveChoice>, presets: &[ProviderPreset]) -> ActiveChoice {
+    let reasoning = stored.and_then(|choice| choice.reasoning_effort);
     if let Some(choice) = stored.filter(|choice| !choice.provider_id.is_empty())
         && let Some(preset) = presets
             .iter()
             .find(|preset| preset.id == choice.provider_id && is_connected(preset))
     {
-        return choice_for(preset, Some(&choice.model));
+        return choice_for(preset, Some(&choice.model), reasoning);
     }
     presets
         .iter()
         .find(|preset| is_connected(preset))
-        .map(|preset| choice_for(preset, None))
-        .unwrap_or_default()
+        .map(|preset| choice_for(preset, None, reasoning))
+        .unwrap_or(ActiveChoice {
+            provider_id: String::new(),
+            model: String::new(),
+            reasoning_effort: reasoning,
+        })
 }
 
 fn is_connected(preset: &ProviderPreset) -> bool {
     preset.key_source != KeySource::Missing
 }
 
-fn choice_for(preset: &ProviderPreset, requested: Option<&str>) -> ActiveChoice {
+fn choice_for(
+    preset: &ProviderPreset,
+    requested: Option<&str>,
+    reasoning_effort: Option<nacho_contracts::llm::ReasoningEffort>,
+) -> ActiveChoice {
     let model = requested
         .and_then(|model| presets::non_empty(Some(model)))
         .or_else(|| preset.models.first().cloned())
@@ -62,6 +71,7 @@ fn choice_for(preset: &ProviderPreset, requested: Option<&str>) -> ActiveChoice 
     ActiveChoice {
         provider_id: preset.id.clone(),
         model,
+        reasoning_effort,
     }
 }
 
@@ -78,6 +88,7 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
         providers,
         active_provider_id: loaded.active.provider_id.clone(),
         active_model,
+        active_reasoning_effort: loaded.active.reasoning_effort,
         ready,
     }
 }

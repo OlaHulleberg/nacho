@@ -411,6 +411,7 @@ fn unready_providers_inherits_caller_checkpoint_for_delegate_and_launch() {
             base_url: None,
             api_key: Some("sk-remote".to_owned()),
             max_tokens: None,
+            reasoning_effort: None,
         },
         messages: Vec::new(),
     };

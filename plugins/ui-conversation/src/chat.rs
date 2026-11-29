@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use nacho_contracts::llm::ReasoningEffort;
 use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
 use nacho_contracts::runtime::RuntimeTarget;
 use nacho_contracts::runtime::RuntimeReadiness;
@@ -8,8 +9,8 @@ use nacho_contracts::session::{GetEventsReq, GetEventsRes, ListSessionsRes, Sess
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, DropdownItem, DropdownPin, Justify, MenuDivider,
-    MenuPlacement, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone, WindowRegion,
+    Align, Axis, BorderSide, ButtonVariant, DropdownItem, DropdownPin, DropdownSidePanel, Justify,
+    MenuDivider, MenuPlacement, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone, WindowRegion,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde_json::{Value, json};
@@ -452,6 +453,7 @@ fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
         .icon(icon.as_deref().unwrap_or("sparkles"))
         .placement(MenuPlacement::Top)
         .items(model_items(providers))
+        .side_panel(reasoning_side_panel(providers))
         .build();
     vec![model]
 }
@@ -686,6 +688,46 @@ fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
         pin: None,
     });
     items
+}
+
+pub(crate) fn reasoning_side_panel(providers: &ProvidersView) -> DropdownSidePanel {
+    let active = providers.state.active_reasoning_effort;
+    let subtitle = (!providers.state.active_model.is_empty())
+        .then(|| providers::split_model_display(&providers.state.active_model).0.to_owned());
+    let levels = [
+        (None, "auto", "Auto"),
+        (Some(ReasoningEffort::Off), "off", "Off"),
+        (Some(ReasoningEffort::Low), "low", "Low"),
+        (Some(ReasoningEffort::Medium), "medium", "Medium"),
+        (Some(ReasoningEffort::High), "high", "High"),
+        (Some(ReasoningEffort::Extra), "extra", "Extra"),
+    ];
+    let items = levels
+        .into_iter()
+        .map(|(effort, key, label)| DropdownItem {
+            id: format!("reasoning-level-{key}"),
+            label: label.to_owned(),
+            subtitle: None,
+            icon: None,
+            badge: None,
+            group: None,
+            group_icon: None,
+            divider: MenuDivider::None,
+            active: active == effort,
+            disabled: false,
+            tone: UiTone::Default,
+            service: SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "set_reasoning".to_owned(),
+            payload: json!({ "reasoning_effort": effort }),
+            pin: None,
+        })
+        .collect();
+    DropdownSidePanel {
+        title: "Reasoning".to_owned(),
+        subtitle,
+        items,
+    }
 }
 
 fn starters() -> UiNode {

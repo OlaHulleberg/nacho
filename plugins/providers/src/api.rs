@@ -1,7 +1,8 @@
-use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, ModelConfig};
+use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, ModelConfig, ReasoningEffort};
 use nacho_contracts::providers::{
     KeySource, ProviderPreset, ProviderStateRes, RegisterProviderReq, ResolveModelRes,
-    SaveProviderReq, SelectModelReq, TestProviderReq, TestProviderRes, UnregisterProviderReq,
+    SaveProviderReq, SelectModelReq, SetReasoningReq, TestProviderReq, TestProviderRes,
+    UnregisterProviderReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::topics;
@@ -40,6 +41,7 @@ pub(crate) async fn dispatch<H: Host>(
         "unregister_provider" => unregister_provider(host, decode(input)?).await,
         "save_provider" => encode(&save_provider(host, decode(input)?).await?),
         "select_model" | "set_model" => encode(&select_model(host, decode(input)?).await?),
+        "set_reasoning" => encode(&set_reasoning(host, decode(input)?).await?),
         "resolve_model" => encode(&resolve_model(host, input).await?),
         "test_provider" => encode(&test_provider(host, decode(input)?).await?),
         "refresh_models" => encode(&refresh_models(host, decode(input)?, true).await?),
@@ -113,6 +115,7 @@ async fn save_provider<H: Host>(
         &ActiveChoice {
             provider_id: preset.id.clone(),
             model,
+            reasoning_effort: loaded.active.reasoning_effort,
         },
     )
     .await?;
@@ -163,6 +166,7 @@ async fn migrate_stale_active<H: Host>(
             &ActiveChoice {
                 provider_id: provider_id.to_owned(),
                 model: first.clone(),
+                reasoning_effort: active.reasoning_effort,
             },
         )
         .await?;
@@ -210,6 +214,25 @@ async fn select_model<H: Host>(
         &ActiveChoice {
             provider_id: preset.id.clone(),
             model,
+            reasoning_effort: request.reasoning_effort.or(loaded.active.reasoning_effort),
+        },
+    )
+    .await?;
+    emit(host).await?;
+    reload(host).await
+}
+
+async fn set_reasoning<H: Host>(
+    host: &H,
+    request: SetReasoningReq,
+) -> Result<ProviderStateRes, HostError> {
+    let loaded = state::load(host).await?;
+    store::save_active(
+        host,
+        &ActiveChoice {
+            provider_id: loaded.active.provider_id,
+            model: loaded.active.model,
+            reasoning_effort: request.reasoning_effort,
         },
     )
     .await?;
@@ -223,12 +246,17 @@ struct ResolveModelReq {
     provider_id: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRes, HostError> {
     let override_req = serde_json::from_value::<ResolveModelReq>(input).unwrap_or_default();
     let loaded = state::load(host).await?;
     let built = state::build(&loaded);
+    let reasoning_effort = override_req
+        .reasoning_effort
+        .or(built.active_reasoning_effort);
     let target_provider = override_req
         .provider_id
         .as_deref()
@@ -242,6 +270,7 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
                 base_url: None,
                 api_key: None,
                 max_tokens: None,
+                reasoning_effort,
             },
             provider_label: String::new(),
             ready: false,
@@ -258,7 +287,8 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
                 test_model(preset, &loaded, None)
             }
         });
-    let config = model_config(&loaded, preset, &model);
+    let mut config = model_config(&loaded, preset, &model);
+    config.reasoning_effort = reasoning_effort;
     let ready = preset.key_source != KeySource::Missing && !model.is_empty();
     Ok(ResolveModelRes {
         config,
@@ -284,6 +314,7 @@ async fn test_provider<H: Host>(
         return Ok(failed_test(format!("Missing API key for {}", preset.label)));
     }
     config.max_tokens = Some(8);
+    config.reasoning_effort = None;
     match probe_completion(host, config).await {
         Ok(()) => Ok(TestProviderRes {
             ok: true,
@@ -299,6 +330,7 @@ async fn ui_action<H: Host>(
 ) -> Result<UiActionRes, HostError> {
     match request.action_id.as_str() {
         "select_model" | "set_model" => select_action(host, request.payload).await,
+        "set_reasoning" => reasoning_action(host, request.payload).await,
         "save_provider" => save_action(host, request.payload).await,
         "test_provider" => test_action(host, request.payload).await,
         "refresh_models" => refresh_action(host, request.payload).await,
@@ -311,6 +343,16 @@ async fn select_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes,
     match decode::<SelectModelReq>(payload) {
         Ok(request) => match select_model(host, request).await {
             Ok(state) => state_action("model selected", &state),
+            Err(error) => Ok(failed_action(error.message)),
+        },
+        Err(error) => Ok(failed_action(error.message)),
+    }
+}
+
+async fn reasoning_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
+    match decode::<SetReasoningReq>(payload) {
+        Ok(request) => match set_reasoning(host, request).await {
+            Ok(state) => state_action("reasoning updated", &state),
             Err(error) => Ok(failed_action(error.message)),
         },
         Err(error) => Ok(failed_action(error.message)),
@@ -392,6 +434,7 @@ fn next_connected_choice(loaded: &LoadedState, excluded_id: &str) -> ActiveChoic
         .map(|preset| ActiveChoice {
             provider_id: preset.id.clone(),
             model: presets::first_model(preset),
+            reasoning_effort: loaded.active.reasoning_effort,
         })
         .unwrap_or_default()
 }
@@ -461,6 +504,7 @@ fn model_config(
         base_url: Some(base_url(preset, config)),
         api_key: presets::stored_key(config).map(str::to_owned),
         max_tokens: None,
+        reasoning_effort: loaded.active.reasoning_effort,
     }
 }
 

@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
-use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, TokenUsage, ToolCall, ToolDef};
+use nacho_contracts::llm::{
+    ChatMessage, CompleteReq, CompleteRes, ReasoningEffort, TokenUsage, ToolCall, ToolDef,
+};
 use serde_json::{Map, Value, json};
 
 use crate::fault::Fault;
@@ -88,10 +90,11 @@ fn headers(request: &CompleteReq) -> BTreeMap<String, String> {
 fn body(request: &CompleteReq) -> Value {
     let mut body = Map::new();
     body.insert("model".to_owned(), Value::from(request.config.model.clone()));
-    body.insert(
-        "max_tokens".to_owned(),
-        Value::from(request.config.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)),
-    );
+    let mut max_tokens = request.config.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+    if let Some(effort) = request.config.reasoning_effort {
+        apply_thinking(&mut body, effort, &mut max_tokens);
+    }
+    body.insert("max_tokens".to_owned(), Value::from(max_tokens));
     if let Some(system) = system_text(request) {
         body.insert("system".to_owned(), Value::from(system));
     }
@@ -109,6 +112,24 @@ fn body(request: &CompleteReq) -> Value {
         body.insert("stream".to_owned(), Value::Bool(true));
     }
     Value::Object(body)
+}
+
+fn apply_thinking(body: &mut Map<String, Value>, effort: ReasoningEffort, max_tokens: &mut u32) {
+    let budget = match effort {
+        ReasoningEffort::Off => {
+            body.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+            return;
+        }
+        ReasoningEffort::Low => 2048_u32,
+        ReasoningEffort::Medium => 8192_u32,
+        ReasoningEffort::High => 16384_u32,
+        ReasoningEffort::Extra => 32768_u32,
+    };
+    *max_tokens = (*max_tokens).max(budget + DEFAULT_MAX_TOKENS);
+    body.insert(
+        "thinking".to_owned(),
+        json!({ "type": "enabled", "budget_tokens": budget }),
+    );
 }
 
 fn system_text(request: &CompleteReq) -> Option<String> {
@@ -401,6 +422,7 @@ mod tests {
                 base_url: None,
                 api_key: Some("sk-ant-test".to_owned()),
                 max_tokens,
+                reasoning_effort: None,
             },
             messages: vec![
                 ChatMessage {

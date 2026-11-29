@@ -460,3 +460,43 @@ fn clear_key_and_unregister_remove_persisted_state() {
     let _ = dispatch(&host, "unregister_provider", json!({ "id": "alpha" }));
     assert!(state(&host).providers.is_empty());
 }
+
+#[test]
+fn set_reasoning_persists_across_model_switches_and_resolves() {
+    let host = FakeHost::default();
+    register(&host, preset("alpha", true));
+    save(&host, "alpha", Some("sk-alpha"), Some("m-one"), None);
+    let updated: ProviderStateRes = serde_json::from_value(dispatch(
+        &host,
+        "set_reasoning",
+        json!({ "reasoning_effort": "high" }),
+    ))
+    .expect("state");
+    assert_eq!(
+        updated.active_reasoning_effort,
+        Some(nacho_contracts::llm::ReasoningEffort::High)
+    );
+    let switched: ProviderStateRes = serde_json::from_value(dispatch(
+        &host,
+        "select_model",
+        json!({ "provider_id": "alpha", "model": "m-two" }),
+    ))
+    .expect("switched");
+    assert_eq!(
+        switched.active_reasoning_effort,
+        Some(nacho_contracts::llm::ReasoningEffort::High)
+    );
+    let resolved: ResolveModelRes =
+        serde_json::from_value(dispatch(&host, "resolve_model", Value::Null)).expect("resolve");
+    assert_eq!(
+        resolved.config.reasoning_effort,
+        Some(nacho_contracts::llm::ReasoningEffort::High)
+    );
+    let cleared: ProviderStateRes = serde_json::from_value(dispatch(
+        &host,
+        "set_reasoning",
+        json!({ "reasoning_effort": null }),
+    ))
+    .expect("cleared");
+    assert_eq!(cleared.active_reasoning_effort, None);
+}

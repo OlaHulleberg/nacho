@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
-use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, TokenUsage, ToolCall, ToolDef};
+use nacho_contracts::llm::{
+    ChatMessage, CompleteReq, CompleteRes, ReasoningEffort, TokenUsage, ToolCall, ToolDef,
+};
 use serde_json::{Map, Value, json};
 
 use crate::fault::Fault;
@@ -98,10 +100,23 @@ fn body(request: &CompleteReq) -> Value {
     if let Some(max_tokens) = request.config.max_tokens {
         body.insert("max_tokens".to_owned(), Value::from(max_tokens));
     }
+    if let Some(effort) = request.config.reasoning_effort {
+        body.insert("reasoning_effort".to_owned(), Value::from(effort_str(effort)));
+    }
     if request.stream_session_id.is_some() {
         body.insert("stream".to_owned(), Value::Bool(true));
     }
     Value::Object(body)
+}
+
+fn effort_str(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Off => "none",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Extra => "xhigh",
+    }
 }
 
 fn message(message: &ChatMessage) -> Value {

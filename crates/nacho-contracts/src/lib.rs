@@ -295,6 +295,16 @@ pub mod llm {
         pub parameters: serde_json::Value,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ReasoningEffort {
+        Off,
+        Low,
+        Medium,
+        High,
+        Extra,
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct ModelConfig {
         pub provider: String,
@@ -305,6 +315,8 @@ pub mod llm {
         pub api_key: Option<String>,
         #[serde(default)]
         pub max_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reasoning_effort: Option<ReasoningEffort>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -885,6 +897,15 @@ pub mod ui {
         pub pin: Option<DropdownPin>,
     }
 
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct DropdownSidePanel {
+        pub title: String,
+        #[serde(default)]
+        pub subtitle: Option<String>,
+        #[serde(default)]
+        pub items: Vec<DropdownItem>,
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "kind", rename_all = "snake_case")]
     pub enum UiSlot {
@@ -983,6 +1004,8 @@ pub mod ui {
             menu_animation: Option<AnimationSpec>,
             #[serde(default)]
             items: Vec<DropdownItem>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            side_panel: Option<DropdownSidePanel>,
         },
         Card {
             #[serde(default)]
@@ -1514,7 +1537,7 @@ pub mod runtime {
 }
 
 pub mod providers {
-    use super::llm::ModelConfig;
+    use super::llm::{ModelConfig, ReasoningEffort};
     use super::*;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1565,6 +1588,8 @@ pub mod providers {
         pub providers: Vec<ProviderPreset>,
         pub active_provider_id: String,
         pub active_model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub active_reasoning_effort: Option<ReasoningEffort>,
         pub ready: bool,
     }
 
@@ -1583,6 +1608,14 @@ pub mod providers {
     pub struct SelectModelReq {
         pub provider_id: String,
         pub model: String,
+        #[serde(default)]
+        pub reasoning_effort: Option<ReasoningEffort>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SetReasoningReq {
+        #[serde(default)]
+        pub reasoning_effort: Option<ReasoningEffort>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

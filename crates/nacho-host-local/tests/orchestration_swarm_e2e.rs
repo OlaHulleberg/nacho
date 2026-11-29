@@ -255,6 +255,7 @@ async fn seed_remote_checkpoint(kernel: &Kernel, session_id: &str, model: &str) 
             base_url: None,
             api_key: Some("cf-turn-key".to_owned()),
             max_tokens: None,
+            reasoning_effort: None,
         },
         max_steps: 4,
         step_budget: None,

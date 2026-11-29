@@ -14,7 +14,8 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{FocusableExt as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use nacho_contracts::ui::{
     AnimationEasing, AnimationKind, AnimationSpec, ButtonVariant, DropdownItem, DropdownPin,
-    DropdownTriggerStyle, MenuDivider, MenuPlacement, UiActionReq, UiNode, UiTone,
+    DropdownSidePanel, DropdownTriggerStyle, MenuDivider, MenuPlacement, UiActionReq, UiNode,
+    UiTone,
 };
 use serde_json::{Value, json};
 
@@ -1272,6 +1273,14 @@ fn render_dropdown_trigger_left(
     .into_any_element()
 }
 
+struct DropdownMenuSpec<'a> {
+    id: &'a str,
+    path: &'a str,
+    items: &'a [DropdownItem],
+    side_panel: Option<&'a DropdownSidePanel>,
+    searchable: bool,
+}
+
 fn render_dropdown_menu(
     rctx: &mut RenderCtx<'_, '_>,
     node: &UiNode,
@@ -1284,13 +1293,24 @@ fn render_dropdown_menu(
         variant,
         menu_animation,
         items,
+        side_panel,
         ..
     } = node
     else {
         return div().into_any_element();
     };
     let palette = rctx.palette;
-    let (content, has_rail) = render_dropdown_menu_body(rctx, id, path, items, searchable);
+    let has_side = side_panel.as_ref().is_some_and(|panel| !panel.items.is_empty());
+    let (content, has_rail) = render_dropdown_menu_body(
+        rctx,
+        DropdownMenuSpec {
+            id,
+            path,
+            items,
+            side_panel: side_panel.as_ref().filter(|panel| !panel.items.is_empty()),
+            searchable,
+        },
+    );
     let menu = apply_dropdown_menu_width(
         v_flex()
             .id(SharedString::from(format!("dd-menu-{id}-{path}")))
@@ -1307,9 +1327,7 @@ fn render_dropdown_menu(
                 }
             }))
             .child(content),
-        *variant,
-        searchable,
-        has_rail,
+        dropdown_menu_width(*variant, searchable, has_rail, has_side),
     );
     apply_animation(
         menu,
@@ -1320,18 +1338,15 @@ fn render_dropdown_menu(
 
 fn render_dropdown_menu_body(
     rctx: &mut RenderCtx<'_, '_>,
-    id: &str,
-    path: &str,
-    items: &[DropdownItem],
-    searchable: bool,
+    spec: DropdownMenuSpec<'_>,
 ) -> (AnyElement, bool) {
-    let groups = collect_dropdown_groups(items);
-    let has_rail = searchable && !groups.is_empty();
-    let (body_items, footer_items) = split_footer_items(items, has_rail);
+    let groups = collect_dropdown_groups(spec.items);
+    let has_rail = spec.searchable && !groups.is_empty();
+    let (body_items, footer_items) = split_footer_items(spec.items, has_rail);
     let has_pinnable = body_items.iter().any(|item| item.pin.is_some());
     let selected_group =
-        resolve_dropdown_group(rctx.app, id, &groups, &body_items, has_pinnable);
-    let query = rctx.app.dropdown_query(id, rctx.cx);
+        resolve_dropdown_group(rctx.app, spec.id, &groups, &body_items, has_pinnable);
+    let query = rctx.app.dropdown_query(spec.id, rctx.cx);
     let filtered =
         filter_dropdown_items(&body_items, &query, selected_group.as_deref(), has_pinnable);
     let empty_hint = if query.is_empty() && has_pinnable && selected_group.is_none() {
@@ -1342,33 +1357,145 @@ fn render_dropdown_menu_body(
     let main_col = render_dropdown_main_col(
         rctx,
         DropdownMainCol {
-            id,
-            path,
+            id: spec.id,
+            path: spec.path,
             filtered: &filtered,
             footer_items: &footer_items,
             empty_hint,
         },
     );
-    if !has_rail {
+    if !has_rail && spec.side_panel.is_none() {
         return (main_col, false);
     }
-    let rail = render_dropdown_group_rail(
-        rctx,
-        DropdownRailData {
-            id,
-            path,
-            groups: &groups,
-            selected: selected_group.as_deref(),
-            has_pinnable,
-        },
-    );
-    let split = h_flex()
+    let mut split = h_flex().w_full().items_stretch();
+    if has_rail {
+        split = split.child(render_dropdown_group_rail(
+            rctx,
+            DropdownRailData {
+                id: spec.id,
+                path: spec.path,
+                groups: &groups,
+                selected: selected_group.as_deref(),
+                has_pinnable,
+            },
+        ));
+    }
+    split = split.child(main_col);
+    if let Some(panel) = spec.side_panel {
+        split = split.child(render_dropdown_side_panel(rctx, panel, spec.path));
+    }
+    (split.into_any_element(), has_rail)
+}
+
+fn render_dropdown_side_panel(
+    rctx: &mut RenderCtx<'_, '_>,
+    panel: &DropdownSidePanel,
+    path: &str,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let mut header = h_flex()
         .w_full()
-        .items_stretch()
-        .child(rail)
-        .child(main_col)
-        .into_any_element();
-    (split, true)
+        .h(px(37.))
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .border_b_1()
+        .border_color(palette.border)
+        .bg(palette.panel)
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.muted)
+                .flex_shrink_0()
+                .child(panel.title.clone()),
+        );
+    if let Some(subtitle) = panel.subtitle.as_deref().filter(|s| !s.is_empty()) {
+        header = header.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_right()
+                .text_xs()
+                .text_color(palette.muted)
+                .truncate()
+                .child(subtitle.to_owned()),
+        );
+    }
+    let rows: Vec<AnyElement> = panel
+        .items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| render_side_panel_item(rctx, item, path, idx))
+        .collect();
+    v_flex()
+        .w(px(196.))
+        .flex_shrink_0()
+        .border_l_1()
+        .border_color(palette.border)
+        .child(header)
+        .child(v_flex().w_full().p_1p5().gap_0p5().children(rows))
+        .into_any_element()
+}
+
+fn render_side_panel_item(
+    rctx: &mut RenderCtx<'_, '_>,
+    item: &DropdownItem,
+    path: &str,
+    idx: usize,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let (_, _, hover_bg, pressed_bg) = dropdown_item_colors(item, palette);
+    let mut row = h_flex()
+        .id(SharedString::from(format!("dd-side-{}-{path}-{idx}", item.id)))
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_2p5()
+        .py(px(7.))
+        .rounded(px(7.))
+        .bg(if item.active {
+            palette.hover
+        } else {
+            gpui::transparent_black()
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(13.))
+                .font_weight(if item.active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(palette.text)
+                .truncate()
+                .child(item.label.clone()),
+        );
+    if item.active {
+        row = row.child(
+            Icon::empty()
+                .path("icons/check.svg")
+                .size(px(13.))
+                .text_color(palette.accent)
+                .flex_shrink_0(),
+        );
+    }
+    if item.disabled {
+        return row.opacity(0.45).into_any_element();
+    }
+    let req = dropdown_item_req(item);
+    row.cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(pressed_bg))
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            this.dispatch_ui_action(req.clone(), cx);
+        }))
+        .into_any_element()
 }
 
 fn resolve_dropdown_group(
@@ -1443,26 +1570,43 @@ fn render_dropdown_main_col(
     main_col.into_any_element()
 }
 
-fn apply_dropdown_menu_width(
-    menu: gpui::Stateful<gpui::Div>,
+fn dropdown_menu_width(
     variant: ButtonVariant,
     searchable: bool,
     has_rail: bool,
-) -> gpui::Stateful<gpui::Div> {
+    has_side: bool,
+) -> Option<f32> {
+    let extra = if has_side { 196. } else { 0. };
     if has_rail {
-        menu.w(if matches!(variant, ButtonVariant::Secondary) {
-            px(460.)
-        } else {
-            px(400.)
-        })
+        Some(
+            if matches!(variant, ButtonVariant::Secondary) {
+                460.
+            } else {
+                400.
+            } + extra,
+        )
     } else if searchable {
-        menu.w(if matches!(variant, ButtonVariant::Secondary) {
-            px(440.)
-        } else {
-            px(360.)
-        })
+        Some(
+            if matches!(variant, ButtonVariant::Secondary) {
+                440.
+            } else {
+                360.
+            } + extra,
+        )
+    } else if has_side {
+        Some(280. + extra)
     } else {
-        menu.min_w(px(232.)).max_w(px(300.))
+        None
+    }
+}
+
+fn apply_dropdown_menu_width(
+    menu: gpui::Stateful<gpui::Div>,
+    fixed_width: Option<f32>,
+) -> gpui::Stateful<gpui::Div> {
+    match fixed_width {
+        Some(width) => menu.w(px(width)),
+        None => menu.min_w(px(232.)).max_w(px(300.)),
     }
 }
 
@@ -1636,10 +1780,10 @@ fn render_dropdown_search(
 ) -> AnyElement {
     h_flex()
         .w_full()
+        .h(px(37.))
         .items_center()
         .gap_2()
         .px_2p5()
-        .py_1p5()
         .border_b_1()
         .border_color(palette.border)
         .bg(palette.panel)
