@@ -270,11 +270,14 @@ impl LocalWorkspacePlugin {
             "run" => {
                 let req: ShellRunReq = input.parse_json()?;
                 let cwd = req.cwd.clone();
+                let read_only = is_read_only_shell(&req.command);
                 let session = req.session_id.clone();
                 let (shell_id, rx) = self.register_shell(session.as_deref());
                 let res = shell_run(req, rx).await;
                 self.unregister_shell(session.as_deref(), shell_id);
-                self.invalidate_git_cache(&cwd);
+                if !read_only {
+                    self.invalidate_git_cache(&cwd);
+                }
                 res
             }
             "cancel_session" => {
@@ -313,6 +316,19 @@ impl LocalWorkspacePlugin {
         self.store_git_status(req.root, status.clone());
         Payload::json(&status)
     }
+}
+
+fn is_read_only_shell(command: &str) -> bool {
+    let trimmed = command.trim();
+    const PREFIXES: [&str; 6] = [
+        "git status",
+        "git rev-parse",
+        "git diff",
+        "git ls-files",
+        "git remote",
+        "git rev-list",
+    ];
+    PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix))
 }
 
 fn resolve_scoped(root: &str, rel: &str) -> Result<PathBuf, KernelError> {

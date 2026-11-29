@@ -1,20 +1,24 @@
 use std::sync::Mutex;
 
+use nacho_contracts::runtime::{ComputeSessionReq, RemoteGitDiffReq};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
 use crate::api;
+use crate::cache::RemoteCache;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 
 pub struct RuntimeCloudflareNativePlugin {
     ctx: Mutex<Option<Context>>,
+    cache: RemoteCache,
 }
 
 impl RuntimeCloudflareNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            cache: RemoteCache::default(),
         }
     }
 
@@ -35,8 +39,14 @@ impl Default for RuntimeCloudflareNativePlugin {
     }
 }
 
-struct ContextHost {
+pub(crate) struct ContextHost {
     ctx: Context,
+}
+
+impl ContextHost {
+    pub(crate) fn new(ctx: Context) -> Self {
+        Self { ctx }
+    }
 }
 
 impl Host for ContextHost {
@@ -114,14 +124,82 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
-            let host = ContextHost { ctx };
             let value = request_json(&input)?;
+            if service == SERVICE
+                && let Some(cached) = self.try_cached(ctx.clone(), method, &value).await?
+            {
+                return Ok(cached);
+            }
+            let session_to_clear = session_for_invalidation(method, &value);
+            let clear_all = method == "sign_out" || method == "sleep_all";
+            let host = ContextHost { ctx };
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
+            if clear_all {
+                self.cache.clear();
+            } else if let Some(sid) = session_to_clear {
+                self.cache.invalidate(&sid);
+            }
             Payload::json(&output)
         })
     }
+}
+
+impl RuntimeCloudflareNativePlugin {
+    async fn try_cached(
+        &self,
+        ctx: Context,
+        method: &str,
+        value: &Value,
+    ) -> Result<Option<Payload>, KernelError> {
+        match method {
+            "compute_status" => {
+                let req: ComputeSessionReq = serde_json::from_value(value.clone())
+                    .map_err(|e| KernelError::Serialization(e.to_string()))?;
+                let res = self
+                    .cache
+                    .compute_status(ctx, &req.session_id)
+                    .await
+                    .map_err(|msg| KernelError::plugin("cloudflare_cache", msg))?;
+                Ok(Some(Payload::json(&res)?))
+            }
+            "remote_git_status" => {
+                let req: ComputeSessionReq = serde_json::from_value(value.clone())
+                    .map_err(|e| KernelError::Serialization(e.to_string()))?;
+                let res = self
+                    .cache
+                    .remote_git_status(ctx, &req.session_id)
+                    .await
+                    .map_err(|msg| KernelError::plugin("cloudflare_cache", msg))?;
+                Ok(Some(Payload::json(&res)?))
+            }
+            "remote_git_diff" => {
+                let req: RemoteGitDiffReq = serde_json::from_value(value.clone())
+                    .map_err(|e| KernelError::Serialization(e.to_string()))?;
+                let res = self
+                    .cache
+                    .remote_git_diff(ctx, &req.session_id, req.path.as_deref())
+                    .await
+                    .map_err(|msg| KernelError::plugin("cloudflare_cache", msg))?;
+                Ok(Some(Payload::json(&res)?))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+fn session_for_invalidation(method: &str, value: &Value) -> Option<String> {
+    if !matches!(
+        method,
+        "run_turn" | "resume" | "sleep_compute" | "pull_changes"
+    ) {
+        return None;
+    }
+    value
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 fn request_json(payload: &Payload) -> Result<Value, KernelError> {

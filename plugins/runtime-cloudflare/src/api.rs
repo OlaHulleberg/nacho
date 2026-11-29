@@ -624,7 +624,7 @@ async fn sync_remote_events<H: Host>(host: &H, config: &CloudflareConfig, sessio
     }
 }
 
-async fn load_config<H: Host>(host: &H) -> Result<CloudflareConfig, HostError> {
+pub(crate) async fn load_config<H: Host>(host: &H) -> Result<CloudflareConfig, HostError> {
     let config = store::get::<CloudflareConfig, _>(host, NAMESPACE, CONFIG_KEY).await?;
     config.ok_or_else(unconfigured)
 }

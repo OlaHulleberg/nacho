@@ -81,8 +81,10 @@ impl UiTransport {
     pub async fn get_ui_snapshot(&self) -> Result<UiSnapshot, ClientError> {
         match self {
             Self::InProcess { kernel } => {
+                let req = Payload::json(&serde_json::json!({ "include_surfaces": false }))
+                    .unwrap_or_else(|_| Payload::empty());
                 let payload = kernel
-                    .call_service(services::UI, "get_snapshot", Payload::empty())
+                    .call_service(services::UI, "get_snapshot", req)
                     .await
                     .map_err(|err| ClientError::Kernel(err.to_string()))?;
                 payload

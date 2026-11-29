@@ -78,9 +78,11 @@ async fn session_status(State(state): State<AppState>) -> Response {
 }
 
 async fn ui_snapshot(State(state): State<AppState>) -> Response {
+    let req = Payload::json(&json!({ "include_surfaces": false }))
+        .unwrap_or_else(|_| Payload::empty());
     let result = state
         .kernel
-        .call_service(services::UI, "get_snapshot", Payload::empty())
+        .call_service(services::UI, "get_snapshot", req)
         .await;
     payload_or_error(result)
 }

@@ -16,7 +16,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_component::{Disableable as _, Sizable as _, Size, h_flex, v_flex};
 use nacho_contracts::llm::ImageAttachment;
-use nacho_contracts::ui::{DropdownItem, UiActionReq, UiSnapshot};
+use nacho_contracts::ui::{DropdownItem, UiActionReq, UiNode, UiSnapshot};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
@@ -107,6 +107,7 @@ pub struct NachoApp {
     pub transport: Option<Arc<UiTransport>>,
     pub connection: ConnectionStatus,
     pub ui: UiSnapshot,
+    pub ui_root: Option<Arc<UiNode>>,
     pub logo_image: Arc<Image>,
     pub spinner_image: Arc<Image>,
     pub text_inputs: HashMap<String, Entity<InputState>>,
@@ -125,6 +126,7 @@ pub struct NachoApp {
     pub dropdown_group: HashMap<String, Option<String>>,
     pub open_context_menu: Option<ContextMenuState>,
     stream_target: String,
+    stream_total_chars: usize,
     stream_shown_chars: usize,
     stream_anim_active: bool,
     last_system_titlebar: Option<bool>,
@@ -167,6 +169,7 @@ impl NachoApp {
             transport,
             connection: ConnectionStatus::Connecting,
             ui: UiSnapshot::default(),
+            ui_root: None,
             logo_image,
             spinner_image,
             text_inputs: HashMap::new(),
@@ -185,6 +188,7 @@ impl NachoApp {
             dropdown_group: HashMap::new(),
             open_context_menu: None,
             stream_target: String::new(),
+            stream_total_chars: 0,
             stream_shown_chars: 0,
             stream_anim_active: false,
             last_system_titlebar: None,
@@ -288,8 +292,9 @@ impl NachoApp {
             let result =
                 run_on_tokio(&runtime, async move { transport.get_ui_snapshot().await }).await;
             let _ = this.update(cx, |this, cx| {
-                this.apply_snapshot_if_newer(seq, result, cx);
-                cx.notify();
+                if this.apply_snapshot_if_newer(seq, result, cx) {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -339,8 +344,9 @@ impl NachoApp {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                this.apply_snapshot_if_newer(seq, result, cx);
-                cx.notify();
+                if this.apply_snapshot_if_newer(seq, result, cx) {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -653,12 +659,16 @@ impl NachoApp {
 
     pub fn smooth_stream_text(&mut self, incoming: &str, cx: &mut Context<Self>) -> String {
         if incoming != self.stream_target {
-            if !incoming.starts_with(&self.stream_target) {
+            if incoming.starts_with(&self.stream_target) {
+                let added = incoming[self.stream_target.len()..].chars().count();
+                self.stream_total_chars += added;
+            } else {
                 self.stream_shown_chars = 0;
+                self.stream_total_chars = incoming.chars().count();
             }
             self.stream_target = incoming.to_owned();
         }
-        let total = self.stream_target.chars().count();
+        let total = self.stream_total_chars;
         if self.stream_shown_chars >= total {
             self.stream_shown_chars = total;
             return self.stream_target.clone();
@@ -677,7 +687,7 @@ impl NachoApp {
                     .timer(Duration::from_millis(16))
                     .await;
                 let keep_going = this.update(cx, |this, cx| {
-                    let total = this.stream_target.chars().count();
+                    let total = this.stream_total_chars;
                     if this.stream_shown_chars >= total {
                         this.stream_anim_active = false;
                         return false;
@@ -907,7 +917,7 @@ impl NachoApp {
             while let Some(first) = notify_rx.recv().await {
                 let mut needs_refresh = first == RefreshSignal::Event;
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(32))
                     .await;
                 while let Ok(sig) = notify_rx.try_recv() {
                     needs_refresh = sig == RefreshSignal::Event;
@@ -926,8 +936,9 @@ impl NachoApp {
                     run_on_tokio(&runtime, async move { transport.get_ui_snapshot().await }).await;
                 if this
                     .update(cx, |this, cx| {
-                        this.apply_snapshot_if_newer(seq, result, cx);
-                        cx.notify();
+                        if this.apply_snapshot_if_newer(seq, result, cx) {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -943,23 +954,30 @@ impl NachoApp {
         seq: u64,
         result: Result<UiSnapshot, ClientError>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if seq < self.applied_gen {
-            return;
+            return false;
         }
         self.applied_gen = seq;
-        self.apply_snapshot_result(result, cx);
+        self.apply_snapshot_result(result, cx)
     }
 
     fn apply_snapshot_result(
         &mut self,
         result: Result<UiSnapshot, ClientError>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         match result {
             Ok(snapshot) => {
+                if self.connection == ConnectionStatus::Connected && self.ui == snapshot {
+                    return false;
+                }
                 self.connection = ConnectionStatus::Connected;
                 let theme_changed = self.ui.root.is_none() || self.ui.theme != snapshot.theme;
+                let root_changed = self.ui.root != snapshot.root;
+                if root_changed {
+                    self.ui_root = snapshot.root.clone().map(Arc::new);
+                }
                 self.ui = snapshot;
                 if theme_changed {
                     let mode = resolve_theme_mode(&self.ui);
@@ -970,9 +988,15 @@ impl NachoApp {
                 {
                     handle.scroll_to_bottom();
                 }
+                true
             }
             Err(err) => {
-                self.connection = ConnectionStatus::Error(err.to_string());
+                let next = ConnectionStatus::Error(err.to_string());
+                if self.connection == next {
+                    return false;
+                }
+                self.connection = next;
+                true
             }
         }
     }
@@ -1057,7 +1081,7 @@ impl Render for NachoApp {
         }
         let mode = resolve_theme_mode(&self.ui);
         let palette = NachoPalette::for_mode(mode).apply_patch(&self.ui.theme);
-        let content = if let Some(root) = self.ui.root.clone() {
+        let content = if let Some(root) = self.ui_root.clone() {
             render_ui_root(self, &root, palette, window, cx)
         } else {
             match &self.launch_mode {

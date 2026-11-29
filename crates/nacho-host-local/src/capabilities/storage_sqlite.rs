@@ -1,5 +1,6 @@
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use nacho_contracts::services;
 use nacho_contracts::storage::{
@@ -7,13 +8,31 @@ use nacho_contracts::storage::{
     LogAppendRes, LogEntry, LogReadReq, LogReadRes,
 };
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
+use serde_json::Value;
 
 const PLUGIN_ID: &str = "nacho.host.storage-sqlite";
 const DEFAULT_LOG_LIMIT: usize = 1_000;
+const JSON_CT: &str = "application/json";
+
+#[derive(Default)]
+struct MemoryCache {
+    kv: HashMap<String, BTreeMap<String, Value>>,
+    kv_get_bytes: HashMap<(String, String), Arc<[u8]>>,
+    kv_list_bytes: HashMap<(String, String), Arc<[u8]>>,
+    logs: HashMap<String, Vec<LogEntry>>,
+    log_full_bytes: HashMap<String, Arc<[u8]>>,
+}
+
+impl MemoryCache {
+    fn invalidate_namespace_lists(&mut self, namespace: &str) {
+        self.kv_list_bytes.retain(|(ns, _), _| ns != namespace);
+    }
+}
 
 pub struct SqliteStoragePlugin {
     connection: Mutex<Connection>,
+    cache: RwLock<MemoryCache>,
 }
 
 impl SqliteStoragePlugin {
@@ -33,6 +52,9 @@ impl SqliteStoragePlugin {
                 "PRAGMA journal_mode = WAL;
                  PRAGMA synchronous = NORMAL;
                  PRAGMA temp_store = MEMORY;
+                 PRAGMA mmap_size = 268435456;
+                 PRAGMA cache_size = -32000;
+                 PRAGMA busy_timeout = 5000;
                  CREATE TABLE IF NOT EXISTS kv (
                     namespace TEXT NOT NULL,
                     key TEXT NOT NULL,
@@ -49,6 +71,7 @@ impl SqliteStoragePlugin {
             .map_err(storage_err)?;
         Ok(Self {
             connection: Mutex::new(connection),
+            cache: RwLock::new(MemoryCache::default()),
         })
     }
 
@@ -58,122 +81,228 @@ impl SqliteStoragePlugin {
             .map_err(|_| KernelError::plugin("storage", "sqlite mutex is poisoned"))
     }
 
+    fn ensure_namespace(&self, namespace: &str) -> Result<(), KernelError> {
+        {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if guard.kv.contains_key(namespace) {
+                return Ok(());
+            }
+        }
+        let loaded = {
+            let connection = self.connection()?;
+            let mut stmt = connection
+                .prepare_cached("SELECT key, value FROM kv WHERE namespace = ?1 ORDER BY key")
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map(params![namespace], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(storage_err)?;
+            let mut map = BTreeMap::new();
+            for row in rows {
+                let (key, text) = row.map_err(storage_err)?;
+                map.insert(key, serde_json::from_str(&text).map_err(json_err)?);
+            }
+            map
+        };
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.kv.entry(namespace.to_owned()).or_insert(loaded);
+        Ok(())
+    }
+
+    fn ensure_stream(&self, stream: &str) -> Result<(), KernelError> {
+        {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if guard.logs.contains_key(stream) {
+                return Ok(());
+            }
+        }
+        let loaded = {
+            let connection = self.connection()?;
+            let mut stmt = connection
+                .prepare_cached("SELECT seq, data FROM logs WHERE stream = ?1 ORDER BY seq")
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map(params![stream], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(storage_err)?;
+            let mut entries = Vec::new();
+            for row in rows {
+                let (seq, data) = row.map_err(storage_err)?;
+                entries.push(LogEntry {
+                    seq: seq as u64,
+                    data: serde_json::from_str(&data).map_err(json_err)?,
+                });
+            }
+            entries
+        };
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.logs.entry(stream.to_owned()).or_insert(loaded);
+        Ok(())
+    }
+
     fn kv_get(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: KvGetReq = input.parse_json()?;
-        let connection = self.connection()?;
-        let stored: Option<String> = connection
-            .query_row(
-                "SELECT value FROM kv WHERE namespace = ?1 AND key = ?2",
-                params![req.namespace, req.key],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(storage_err)?;
-        let value = match stored {
-            Some(text) => Some(serde_json::from_str(&text).map_err(json_err)?),
-            None => None,
+        let cache_key = (req.namespace.clone(), req.key.clone());
+        {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(bytes) = guard.kv_get_bytes.get(&cache_key) {
+                return Ok(json_payload(bytes));
+            }
+        }
+        self.ensure_namespace(&req.namespace)?;
+        let value = {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .kv
+                .get(&req.namespace)
+                .and_then(|ns| ns.get(&req.key))
+                .cloned()
         };
-        Payload::json(&KvGetRes { value })
+        let payload = Payload::json(&KvGetRes { value })?;
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        guard
+            .kv_get_bytes
+            .insert(cache_key, Arc::from(payload.body.as_slice()));
+        Ok(payload)
     }
 
     fn kv_put(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: KvPutReq = input.parse_json()?;
         let text = serde_json::to_string(&req.value).map_err(json_err)?;
-        let connection = self.connection()?;
-        connection
-            .execute(
-                "INSERT INTO kv (namespace, key, value) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
-                params![req.namespace, req.key, text],
-            )
-            .map_err(storage_err)?;
+        {
+            let connection = self.connection()?;
+            let mut stmt = connection
+                .prepare_cached(
+                    "INSERT INTO kv (namespace, key, value) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
+                )
+                .map_err(storage_err)?;
+            stmt.execute(params![req.namespace, req.key, text])
+                .map_err(storage_err)?;
+        }
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(ns) = guard.kv.get_mut(&req.namespace) {
+            ns.insert(req.key.clone(), req.value);
+        }
+        guard.kv_get_bytes.remove(&(req.namespace.clone(), req.key));
+        guard.invalidate_namespace_lists(&req.namespace);
         ok_payload()
     }
 
     fn kv_delete(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: KvDeleteReq = input.parse_json()?;
-        let connection = self.connection()?;
-        connection
-            .execute(
-                "DELETE FROM kv WHERE namespace = ?1 AND key = ?2",
-                params![req.namespace, req.key],
-            )
-            .map_err(storage_err)?;
+        {
+            let connection = self.connection()?;
+            let mut stmt = connection
+                .prepare_cached("DELETE FROM kv WHERE namespace = ?1 AND key = ?2")
+                .map_err(storage_err)?;
+            stmt.execute(params![req.namespace, req.key])
+                .map_err(storage_err)?;
+        }
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(ns) = guard.kv.get_mut(&req.namespace) {
+            ns.remove(&req.key);
+        }
+        guard.kv_get_bytes.remove(&(req.namespace.clone(), req.key));
+        guard.invalidate_namespace_lists(&req.namespace);
         ok_payload()
     }
 
     fn kv_list(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: KvListReq = input.parse_json()?;
-        let connection = self.connection()?;
-        let mut statement = connection
-            .prepare("SELECT key, value FROM kv WHERE namespace = ?1 ORDER BY key")
-            .map_err(storage_err)?;
-        let rows = statement
-            .query_map(params![req.namespace], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(storage_err)?;
-        let mut entries = Vec::new();
-        for row in rows {
-            let (key, text) = row.map_err(storage_err)?;
-            if key.starts_with(&req.prefix) {
-                entries.push(KvEntry {
-                    key,
-                    value: serde_json::from_str(&text).map_err(json_err)?,
-                });
+        let cache_key = (req.namespace.clone(), req.prefix.clone());
+        {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(bytes) = guard.kv_list_bytes.get(&cache_key) {
+                return Ok(json_payload(bytes));
             }
         }
-        Payload::json(&KvListRes { entries })
+        self.ensure_namespace(&req.namespace)?;
+        let entries: Vec<KvEntry> = {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .kv
+                .get(&req.namespace)
+                .map(|ns| {
+                    ns.iter()
+                        .filter(|(k, _)| k.starts_with(&req.prefix))
+                        .map(|(k, v)| KvEntry {
+                            key: k.clone(),
+                            value: v.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let payload = Payload::json(&KvListRes { entries })?;
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        guard
+            .kv_list_bytes
+            .insert(cache_key, Arc::from(payload.body.as_slice()));
+        Ok(payload)
     }
 
     fn log_append(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: LogAppendReq = input.parse_json()?;
-        let data = serde_json::to_string(&req.data).map_err(json_err)?;
-        let connection = self.connection()?;
-        let seq: i64 = connection
-            .query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM logs WHERE stream = ?1",
-                params![req.stream],
-                |row| row.get(0),
-            )
-            .map_err(storage_err)?;
-        connection
-            .execute(
-                "INSERT INTO logs (stream, seq, data) VALUES (?1, ?2, ?3)",
-                params![req.stream, seq, data],
-            )
-            .map_err(storage_err)?;
-        Payload::json(&LogAppendRes {
-            seq: seq as u64,
-        })
+        let data_text = serde_json::to_string(&req.data).map_err(json_err)?;
+        let seq = {
+            let connection = self.connection()?;
+            let mut max_stmt = connection
+                .prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM logs WHERE stream = ?1")
+                .map_err(storage_err)?;
+            let seq: i64 = max_stmt
+                .query_row(params![req.stream], |row| row.get(0))
+                .map_err(storage_err)?;
+            let mut ins_stmt = connection
+                .prepare_cached("INSERT INTO logs (stream, seq, data) VALUES (?1, ?2, ?3)")
+                .map_err(storage_err)?;
+            ins_stmt
+                .execute(params![req.stream, seq, data_text])
+                .map_err(storage_err)?;
+            seq as u64
+        };
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = guard.logs.get_mut(&req.stream) {
+            entries.push(LogEntry {
+                seq,
+                data: req.data,
+            });
+        }
+        guard.log_full_bytes.remove(&req.stream);
+        Payload::json(&LogAppendRes { seq })
     }
 
     fn log_read(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: LogReadReq = input.parse_json()?;
-        let limit = req.limit.unwrap_or(DEFAULT_LOG_LIMIT);
-        let after = i64::try_from(req.after_seq).unwrap_or(i64::MAX);
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let connection = self.connection()?;
-        let mut statement = connection
-            .prepare(
-                "SELECT seq, data FROM logs
-                 WHERE stream = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
-            )
-            .map_err(storage_err)?;
-        let rows = statement
-            .query_map(params![req.stream, after, limit], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(storage_err)?;
-        let mut entries = Vec::new();
-        for row in rows {
-            let (seq, data) = row.map_err(storage_err)?;
-            entries.push(LogEntry {
-                seq: seq as u64,
-                data: serde_json::from_str(&data).map_err(json_err)?,
-            });
+        let cacheable = req.after_seq == 0 && req.limit.is_none();
+        if cacheable {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(bytes) = guard.log_full_bytes.get(&req.stream) {
+                return Ok(json_payload(bytes));
+            }
         }
-        Payload::json(&LogReadRes { entries })
+        self.ensure_stream(&req.stream)?;
+        let limit = req.limit.unwrap_or(DEFAULT_LOG_LIMIT);
+        let entries: Vec<LogEntry> = {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            match guard.logs.get(&req.stream) {
+                Some(all) => {
+                    let start = all.partition_point(|entry| entry.seq <= req.after_seq);
+                    all[start..].iter().take(limit).cloned().collect()
+                }
+                None => Vec::new(),
+            }
+        };
+        let payload = Payload::json(&LogReadRes { entries })?;
+        if cacheable {
+            let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            guard
+                .log_full_bytes
+                .insert(req.stream, Arc::from(payload.body.as_slice()));
+        }
+        Ok(payload)
     }
 
     fn dispatch(&self, method: &str, input: Payload) -> Result<Payload, KernelError> {
@@ -227,6 +356,13 @@ impl PluginInstance for SqliteStoragePlugin {
             }
             self.dispatch(method, input)
         })
+    }
+}
+
+fn json_payload(bytes: &[u8]) -> Payload {
+    Payload {
+        content_type: JSON_CT.to_owned(),
+        body: bytes.to_vec(),
     }
 }
 

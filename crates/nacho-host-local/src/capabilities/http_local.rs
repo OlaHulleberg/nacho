@@ -395,22 +395,19 @@ async fn apply_sync_op(ctx: &Context, op: SyncOp) {
         SyncOp::LogAppend { stream, seq, data } => {
             let read_req = LogReadReq {
                 stream: stream.clone(),
-                after_seq: 0,
-                limit: None,
+                after_seq: seq.saturating_sub(1),
+                limit: Some(1),
             };
-            let existing = Payload::json(&read_req)
-                .ok()
-                .map(|p| ctx.call_service(services::STORAGE, "log_read", p));
-            let local_max = match existing {
-                Some(fut) => fut
+            let exists = match Payload::json(&read_req) {
+                Ok(p) => ctx
+                    .call_service(services::STORAGE, "log_read", p)
                     .await
                     .ok()
                     .and_then(|out| out.parse_json::<LogReadRes>().ok())
-                    .and_then(|res| res.entries.last().map(|entry| entry.seq))
-                    .unwrap_or(0),
-                None => 0,
+                    .is_some_and(|res| !res.entries.is_empty()),
+                Err(_) => false,
             };
-            if seq > local_max {
+            if !exists {
                 let req = LogAppendReq { stream, data };
                 if let Ok(payload) = Payload::json(&req) {
                     let _ = ctx.call_service(services::STORAGE, "log_append", payload).await;

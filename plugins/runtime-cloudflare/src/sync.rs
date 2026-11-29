@@ -26,16 +26,16 @@ const MAX_BUNDLE_B64_BYTES: usize = 6 * 1024 * 1024;
 const MAX_PATCH_BYTES: usize = 512 * 1024;
 const GIT_TIMEOUT_MS: u64 = 25_000;
 
-#[derive(Debug, Default, Deserialize)]
-struct RemoteChangesPayload {
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct RemoteChangesPayload {
     #[serde(default)]
-    files: BTreeMap<String, String>,
+    pub files: BTreeMap<String, String>,
     #[serde(default)]
-    deleted_files: Vec<String>,
+    pub deleted_files: Vec<String>,
     #[serde(default)]
-    status: GitStatusRes,
+    pub status: GitStatusRes,
     #[serde(default)]
-    diffs: BTreeMap<String, GitDiffRes>,
+    pub diffs: BTreeMap<String, GitDiffRes>,
 }
 
 pub(crate) async fn sync_project_workspace<H: Host>(
@@ -46,29 +46,76 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     let Some(project) = active_project(host, session_id).await else {
         return;
     };
-    let hydration = collect_git_hydration(host, &project).await;
-    if let Some(ref info) = hydration {
-        let url = worker_endpoint(config, session_id, "hydrate");
-        let _ = post_json::<_, _, Value>(host, config, &url, info).await;
+    let fp_key = format!("sync_fp:{session_id}");
+    let current_fp = compute_repo_fingerprint(host, &project).await;
+    if fingerprint_matches(host, &fp_key, current_fp.as_deref()).await {
+        return;
     }
-    let commit = hydration
-        .as_ref()
-        .and_then(|h| h.commit.as_deref())
-        .unwrap_or("nogit");
+    let commit = push_hydration(host, config, session_id, &project).await;
     let marker_key = format!("synced:{session_id}");
     let marker_val = format!("{}:{commit}", project.id);
-    let already = store::get::<String, _>(host, NAMESPACE, &marker_key)
-        .await
-        .ok()
-        .flatten();
-    if already.as_deref() == Some(marker_val.as_str()) {
+    if marker_matches(host, &marker_key, &marker_val).await {
         sync_dirty_files(host, config, session_id, &project).await;
+        save_fingerprint(host, &fp_key, current_fp.as_deref()).await;
         return;
     }
     let paths = collect_project_paths(host, &project).await;
     if push_file_batches(host, config, session_id, &project, &paths).await {
         let _ = store::put(host, NAMESPACE, &marker_key, &marker_val).await;
+        save_fingerprint(host, &fp_key, current_fp.as_deref()).await;
     }
+}
+
+async fn push_hydration<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    project: &ProjectInfo,
+) -> String {
+    let Some(info) = collect_git_hydration(host, project).await else {
+        return "nogit".to_owned();
+    };
+    let url = worker_endpoint(config, session_id, "hydrate");
+    let _ = post_json::<_, _, Value>(host, config, &url, &info).await;
+    info.commit.unwrap_or_else(|| "nogit".to_owned())
+}
+
+async fn fingerprint_matches<H: Host>(host: &H, key: &str, fp: Option<&str>) -> bool {
+    let Some(fp) = fp else {
+        return false;
+    };
+    marker_matches(host, key, fp).await
+}
+
+async fn marker_matches<H: Host>(host: &H, key: &str, expected: &str) -> bool {
+    store::get::<String, _>(host, NAMESPACE, key)
+        .await
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(expected)
+}
+
+async fn save_fingerprint<H: Host>(host: &H, key: &str, fp: Option<&str>) {
+    if let Some(fp) = fp {
+        let _ = store::put(host, NAMESPACE, key, &fp.to_owned()).await;
+    }
+}
+
+async fn compute_repo_fingerprint<H: Host>(host: &H, project: &ProjectInfo) -> Option<String> {
+    let raw = run_git(
+        host,
+        &project.root_path,
+        "git rev-parse HEAD 2>/dev/null; printf '\\n--\\n'; git status --porcelain -uall 2>/dev/null",
+    )
+    .await
+    .ok()?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in project.id.as_bytes().iter().chain(raw.as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(format!("{}:{hash:016x}", project.id))
 }
 
 async fn sync_dirty_files<H: Host>(
@@ -365,15 +412,23 @@ pub(crate) async fn sleep_compute<H: Host>(
     post_json(host, config, &url, &json!({})).await
 }
 
+pub(crate) async fn fetch_remote_changes<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) -> RemoteChangesPayload {
+    let url = worker_endpoint(config, session_id, "changes");
+    get_json::<_, RemoteChangesPayload>(host, config, &url)
+        .await
+        .unwrap_or_default()
+}
+
 pub(crate) async fn remote_git_status<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     session_id: &str,
 ) -> GitStatusRes {
-    let url = worker_endpoint(config, session_id, "changes");
-    get_json::<_, RemoteChangesPayload>(host, config, &url)
-        .await
-        .map_or_else(|_| GitStatusRes::default(), |payload| payload.status)
+    fetch_remote_changes(host, config, session_id).await.status
 }
 
 pub(crate) async fn remote_git_diff<H: Host>(
@@ -385,11 +440,10 @@ pub(crate) async fn remote_git_diff<H: Host>(
     let Some(path) = path else {
         return GitDiffRes::default();
     };
-    let url = worker_endpoint(config, session_id, "changes");
-    get_json::<_, RemoteChangesPayload>(host, config, &url)
+    fetch_remote_changes(host, config, session_id)
         .await
-        .ok()
-        .and_then(|mut payload| payload.diffs.remove(path))
+        .diffs
+        .remove(path)
         .unwrap_or_default()
 }
 

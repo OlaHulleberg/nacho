@@ -1,5 +1,8 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use nacho_contracts::services;
 use nacho_contracts::ui::{
@@ -25,7 +28,10 @@ struct PluginStatusEntry {
     state: Value,
 }
 
-pub(crate) async fn build<H: Host>(host: &H) -> Result<UiSnapshot, HostError> {
+pub(crate) async fn build<H: Host>(
+    host: &H,
+    include_surfaces: bool,
+) -> Result<UiSnapshot, HostError> {
     let mut surfaces: Vec<UiSurface> = store::list(host, store::SURFACES).await?;
     let mut providers: Vec<RegisterUiProviderReq> = store::list(host, store::PROVIDERS).await?;
     let mut themes: Vec<SetThemePatchReq> = store::list(host, store::THEMES).await?;
@@ -46,8 +52,13 @@ pub(crate) async fn build<H: Host>(host: &H) -> Result<UiSnapshot, HostError> {
     surfaces.extend(render_providers(host, &providers, &surfaces).await);
     surfaces.sort_by(order_surface);
 
+    let root = resolve_root(&surfaces);
+    if !include_surfaces && root.is_some() {
+        surfaces.clear();
+    }
+
     Ok(UiSnapshot {
-        root: resolve_root(&surfaces),
+        root,
         surfaces,
         theme: merge_themes(&themes),
         layout: merge_layouts(&layouts),
@@ -104,21 +115,68 @@ async fn render_mounted_slots<H: Host>(
 ) {
     let mut done = BTreeSet::new();
     for _ in 0..MAX_SLOT_DEPTH {
-        let mut progressed = false;
+        let mut wave = Vec::new();
         for provider in providers {
-            if done.contains(&provider.id) || !slot_is_mounted(&provider.slot, mounted) {
-                continue;
-            }
-            done.insert(provider.id.clone());
-            progressed = true;
-            if let Some(surface) = invoke_provider(host, provider).await {
-                collect_slot_refs(&surface.root, mounted);
-                rendered.push(surface);
+            if !done.contains(&provider.id) && slot_is_mounted(&provider.slot, mounted) {
+                done.insert(provider.id.clone());
+                wave.push(*provider);
             }
         }
-        if !progressed {
+        if wave.is_empty() {
             break;
         }
+        let futures: Vec<_> = wave
+            .into_iter()
+            .map(|provider| Box::pin(invoke_provider(host, provider)))
+            .collect();
+        for surface in join_all(futures).await.into_iter().flatten() {
+            collect_slot_refs(&surface.root, mounted);
+            rendered.push(surface);
+        }
+    }
+}
+
+struct JoinAll<F: Future> {
+    futures: Vec<Option<Pin<Box<F>>>>,
+    results: Vec<Option<F::Output>>,
+}
+
+impl<F: Future> Unpin for JoinAll<F> {}
+
+impl<F: Future> Future for JoinAll<F> {
+    type Output = Vec<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut pending = false;
+        let len = self.futures.len();
+        for idx in 0..len {
+            if let Some(fut) = self.futures[idx].as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(out) => {
+                        self.results[idx] = Some(out);
+                        self.futures[idx] = None;
+                    }
+                    Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            return Poll::Pending;
+        }
+        let out = self
+            .results
+            .iter_mut()
+            .filter_map(Option::take)
+            .collect();
+        Poll::Ready(out)
+    }
+}
+
+fn join_all<F: Future>(futures: Vec<Pin<Box<F>>>) -> JoinAll<F> {
+    let len = futures.len();
+    JoinAll {
+        futures: futures.into_iter().map(Some).collect(),
+        results: (0..len).map(|_| None).collect(),
     }
 }
 

@@ -31,20 +31,12 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let providers = providers::load(host, &studio.selected_provider_id).await;
     let projects = projects::load(host).await;
     let events = load_events(host, &studio).await?;
-    let files = load_files(host, &studio).await?;
     let running = turn_running(host, studio.selected_session_id.as_deref()).await;
-    let (stream_draft, exec_draft) = if running {
-        (
-            load_stream_draft(host, studio.selected_session_id.as_deref()).await,
-            load_exec_stream(host, studio.selected_session_id.as_deref()).await,
-        )
-    } else {
-        (None, None)
-    };
-    let git = project_status(host, &projects).await;
+    let (stream_draft, exec_draft) = load_live_drafts(host, &studio, running).await;
+    let has_messages = !events.is_empty() || stream_draft.is_some();
+    let (files, git) = load_thread_extras(host, &studio, &projects, has_messages).await?;
     let title = thread_title(&studio, &sessions);
     let parent_link = subagent_parent(&studio, &sessions);
-    let has_messages = !events.is_empty() || stream_draft.is_some();
     let mut main = Vec::new();
     if let Some(message) = &studio.status_banner {
         main.push(banner_row(message));
@@ -74,6 +66,35 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
         top,
         stage_body(main, &studio.drawer, has_messages),
     ]))
+}
+
+async fn load_live_drafts<H: Host>(
+    host: &H,
+    studio: &StudioState,
+    running: bool,
+) -> (Option<String>, Option<ExecStreamDraft>) {
+    if !running {
+        return (None, None);
+    }
+    let sid = studio.selected_session_id.as_deref();
+    (
+        load_stream_draft(host, sid).await,
+        load_exec_stream(host, sid).await,
+    )
+}
+
+async fn load_thread_extras<H: Host>(
+    host: &H,
+    studio: &StudioState,
+    projects: &ProjectsView,
+    has_messages: bool,
+) -> Result<(BTreeMap<String, String>, GitStatusRes), HostError> {
+    if !has_messages {
+        return Ok((BTreeMap::new(), GitStatusRes::default()));
+    }
+    let files = load_files(host, studio).await?;
+    let git = project_status(host, projects).await;
+    Ok((files, git))
 }
 
 fn banner_row(message: &str) -> UiNode {

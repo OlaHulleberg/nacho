@@ -25,7 +25,7 @@ pub(crate) async fn dispatch<H: Host>(
         "set_theme_patch" => set_theme_patch(host, decode(input)?).await,
         "set_layout_patch" => set_layout_patch(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
-        "get_snapshot" => get_snapshot(host).await,
+        "get_snapshot" => get_snapshot(host, &input).await,
         "dispatch_action" => dispatch_action(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
@@ -103,8 +103,12 @@ async fn unregister_plugin<H: Host>(
     Ok(Value::Null)
 }
 
-async fn get_snapshot<H: Host>(host: &H) -> Result<Value, HostError> {
-    encode(&snapshot::build(host).await?)
+async fn get_snapshot<H: Host>(host: &H, input: &Value) -> Result<Value, HostError> {
+    let include_surfaces = input
+        .get("include_surfaces")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    encode(&snapshot::build(host, include_surfaces).await?)
 }
 
 async fn dispatch_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
