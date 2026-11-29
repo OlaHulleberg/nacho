@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use futures_util::StreamExt;
 use js_sys::{Array, Function, Promise, Reflect};
-use nacho_contracts::exec::{ExecRequest, ExecResult, RepoHydration};
+use nacho_contracts::exec::{ExecRequest, ExecResult};
 use nacho_contracts::runtime::{ComputeState, ComputeStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -65,6 +65,16 @@ pub struct ExecContext<'a> {
     pub cwd: &'a str,
     pub env_vars: &'a BTreeMap<String, String>,
     pub pending_deletes: &'a [String],
+    pub synced_hashes: &'a BTreeMap<String, u64>,
+}
+
+pub fn content_hash(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 pub async fn is_available(env: &Env, session_id: &str) -> bool {
@@ -234,54 +244,69 @@ pub async fn fetch_changes(env: &Env, session_id: &str) -> Result<Option<Value>,
 
 async fn ensure_hydrated(
     env: &Env,
-    session_id: &str,
-    hydration: Option<&RepoHydration>,
-    workspace_files: &BTreeMap<String, String>,
-    deleted_files: &[String],
+    req: &ExecRequest,
+    ctx: &ExecContext<'_>,
 ) -> Result<(), String> {
-    let stub = container_stub(env, session_id)?;
-    let current = status(env, session_id).await;
+    let stub = container_stub(env, &req.session_id)?;
+    let current = status(env, &req.session_id).await;
     let already_hydrated = current.state == ComputeState::Awake
         && current
             .detail
             .as_deref()
             .is_some_and(|d| d.contains("hydrated") || d.contains("Hydrated"));
     if !already_hydrated {
-        let mut merged = workspace_files.clone();
-        if let Some(h) = hydration {
-            for (k, v) in &h.untracked_files {
-                merged.entry(k.clone()).or_insert_with(|| v.clone());
-            }
+        return post_full_hydrate(&stub, req, ctx.pending_deletes).await;
+    }
+    let delta: BTreeMap<String, String> = req
+        .workspace_files
+        .iter()
+        .filter(|(k, v)| ctx.synced_hashes.get(*k) != Some(&content_hash(v)))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if delta.is_empty() && ctx.pending_deletes.is_empty() {
+        return Ok(());
+    }
+    let sync = SyncBody {
+        files: &delta,
+        deleted_files: ctx.pending_deletes,
+    };
+    let payload = serde_json::to_string(&sync).map_err(|e| e.to_string())?;
+    let http_req = build_request(Method::Post, "/sync", Some(payload))?;
+    let mut resp = stub_fetch(&stub, http_req).await?;
+    if resp.status_code() >= 400 {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("container sync failed ({}): {text}", resp.status_code()));
+    }
+    Ok(())
+}
+
+async fn post_full_hydrate(
+    stub: &Stub,
+    req: &ExecRequest,
+    deleted_files: &[String],
+) -> Result<(), String> {
+    let mut merged = req.workspace_files.clone();
+    if let Some(h) = req.hydration.as_ref() {
+        for (k, v) in &h.untracked_files {
+            merged.entry(k.clone()).or_insert_with(|| v.clone());
         }
-        let body = HydrateBody {
-            session_id,
-            remote_url: hydration.and_then(|h| h.remote_url.as_deref()),
-            branch: hydration.and_then(|h| h.branch.as_deref()),
-            commit: hydration.and_then(|h| h.commit.as_deref()),
-            bundle_base64: hydration.and_then(|h| h.bundle_base64.as_deref()),
-            patch: hydration.and_then(|h| h.patch.as_deref()),
-            files: &merged,
-            deleted_files,
-        };
-        let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
-        let req = build_request(Method::Post, "/hydrate", Some(payload))?;
-        let mut resp = stub_fetch(&stub, req).await?;
-        if resp.status_code() >= 400 {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!("container hydrate failed ({}): {text}", resp.status_code()));
-        }
-    } else if !workspace_files.is_empty() || !deleted_files.is_empty() {
-        let sync = SyncBody {
-            files: workspace_files,
-            deleted_files,
-        };
-        let payload = serde_json::to_string(&sync).map_err(|e| e.to_string())?;
-        let req = build_request(Method::Post, "/sync", Some(payload))?;
-        let mut resp = stub_fetch(&stub, req).await?;
-        if resp.status_code() >= 400 {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!("container sync failed ({}): {text}", resp.status_code()));
-        }
+    }
+    let body = HydrateBody {
+        session_id: &req.session_id,
+        remote_url: req.hydration.as_ref().and_then(|h| h.remote_url.as_deref()),
+        branch: req.hydration.as_ref().and_then(|h| h.branch.as_deref()),
+        commit: req.hydration.as_ref().and_then(|h| h.commit.as_deref()),
+        bundle_base64: req.hydration.as_ref().and_then(|h| h.bundle_base64.as_deref()),
+        patch: req.hydration.as_ref().and_then(|h| h.patch.as_deref()),
+        files: &merged,
+        deleted_files,
+    };
+    let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
+    let http_req = build_request(Method::Post, "/hydrate", Some(payload))?;
+    let mut resp = stub_fetch(stub, http_req).await?;
+    if resp.status_code() >= 400 {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("container hydrate failed ({}): {text}", resp.status_code()));
     }
     Ok(())
 }
@@ -292,14 +317,7 @@ pub async fn exec_streaming(
     req: &ExecRequest,
     ctx: &ExecContext<'_>,
 ) -> Result<ExecResult, String> {
-    ensure_hydrated(
-        env,
-        &req.session_id,
-        req.hydration.as_ref(),
-        &req.workspace_files,
-        ctx.pending_deletes,
-    )
-    .await?;
+    ensure_hydrated(env, req, ctx).await?;
     let stub = container_stub(env, &req.session_id)?;
     let body = ContainerExecBody {
         session_id: &req.session_id,
@@ -311,6 +329,10 @@ pub async fn exec_streaming(
     let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
     let http_req = build_request(Method::Post, "/exec/stream", Some(payload))?;
     let mut resp = stub_fetch(&stub, http_req).await?;
+    if resp.status_code() >= 400 {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("container exec failed ({}): {text}", resp.status_code()));
+    }
     stream_sse_response(&req.session_id, &mut resp, hub).await
 }
 
@@ -347,7 +369,11 @@ async fn stream_sse_response(
     if let Some(res) = final_result {
         return Ok(res);
     }
-    let mut parsed: ExecResult = serde_json::from_str(&raw_body).map_err(|e| e.to_string())?;
+    if raw_body.trim().is_empty() {
+        return Err("container command stream closed before completion".to_owned());
+    }
+    let mut parsed: ExecResult = serde_json::from_str(&raw_body)
+        .map_err(|_| "container command stream interrupted before completion".to_owned())?;
     parsed.backend_used = CONTAINER_BACKEND.to_owned();
     Ok(parsed)
 }

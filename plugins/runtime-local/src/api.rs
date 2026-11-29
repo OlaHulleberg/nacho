@@ -55,6 +55,8 @@ fn target() -> RuntimeTarget {
         connect_action: None,
         connect_label: None,
         disconnect_action: None,
+        deploy_plan: None,
+        inventory: None,
     }
 }
 

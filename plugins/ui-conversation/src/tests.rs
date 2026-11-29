@@ -375,6 +375,8 @@ fn target(
         connect_action: connect.map(str::to_owned),
         connect_label: connect.map(|_| "Sign in".to_owned()),
         disconnect_action: connect.map(|_| "sign_out".to_owned()),
+        deploy_plan: None,
+        inventory: None,
     }
 }
 

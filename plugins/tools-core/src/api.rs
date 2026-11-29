@@ -62,7 +62,7 @@ async fn has_shell_service<H: Host>(host: &H) -> bool {
     status
         .active_services
         .iter()
-        .any(|service| service == services::SHELL_LOCAL)
+        .any(|service| service == services::SHELL_LOCAL || service == services::EXEC)
 }
 
 async fn register_tool<H: Host>(host: &H, request: RegisterToolReq) -> Result<Value, HostError> {

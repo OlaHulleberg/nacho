@@ -113,6 +113,7 @@ fn read_result(path: &str, response: LocalFsReadRes) -> InvokeToolRes {
         additions: 0,
         deletions: 0,
         backend_used: None,
+        exit_code: None,
     }
 }
 
@@ -181,6 +182,7 @@ fn write_result(path: &str, bytes: usize, additions: u32, deletions: u32) -> Inv
         additions,
         deletions,
         backend_used: None,
+        exit_code: None,
     }
 }
 
@@ -239,6 +241,7 @@ fn edit_result(path: &str, additions: u32, deletions: u32) -> InvokeToolRes {
         additions,
         deletions,
         backend_used: None,
+        exit_code: None,
     }
 }
 
@@ -299,6 +302,7 @@ async fn list_files_tool<H: Host>(
         additions: 0,
         deletions: 0,
         backend_used: None,
+        exit_code: None,
     })
 }
 
@@ -319,6 +323,7 @@ fn list_result(path: &str, entries: &[LocalFileEntry]) -> InvokeToolRes {
         additions: 0,
         deletions: 0,
         backend_used: None,
+        exit_code: None,
     }
 }
 
@@ -388,6 +393,7 @@ fn search_result(query: &str, hits: &[SearchHit]) -> InvokeToolRes {
         additions: 0,
         deletions: 0,
         backend_used: None,
+        exit_code: None,
     }
 }
 
@@ -446,6 +452,7 @@ fn command_result(response: &ShellRunRes, description: Option<&str>) -> InvokeTo
         additions: 0,
         deletions: 0,
         backend_used: Some("local".to_owned()),
+        exit_code: Some(response.exit_code),
     }
 }
 
@@ -459,7 +466,7 @@ async fn code_exec_tool<H: Host>(
         code: args.code,
         language: args.language.unwrap_or_else(|| "nacho-script".to_owned()),
         backend: parse_backend(args.backend.as_deref()),
-        timeout_ms: None,
+        timeout_ms: args.timeout_ms,
     };
     let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &code).await?;
     Ok(code_result(&response, args.description.as_deref()))
@@ -481,6 +488,7 @@ fn code_result(response: &CodeModeRunRes, description: Option<&str>) -> InvokeTo
         additions: 0,
         deletions: 0,
         backend_used: (!response.backend_used.is_empty()).then(|| response.backend_used.clone()),
+        exit_code: Some(response.exit_code),
     }
 }
 
@@ -523,6 +531,7 @@ async fn external_tool<H: Host>(
                 additions: 0,
                 deletions: 0,
                 backend_used: None,
+                exit_code: None,
             },
         },
     )
@@ -537,6 +546,7 @@ pub(crate) fn failure(message: impl Into<String>) -> InvokeToolRes {
         additions: 0,
         deletions: 0,
         backend_used: None,
+        exit_code: None,
     }
 }
 

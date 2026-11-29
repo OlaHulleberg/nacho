@@ -95,6 +95,9 @@ impl ShellState {
 }
 
 pub fn command_needs_container(script: &str) -> Option<String> {
+    if let Some(reason) = needs_bash_syntax(script) {
+        return Some(reason.to_owned());
+    }
     let env = BTreeMap::new();
     let files = BTreeMap::new();
     for (_, chain) in split_chains(script) {
@@ -106,9 +109,51 @@ pub fn command_needs_container(script: &str) -> Option<String> {
             if !is_builtin(cmd) {
                 return Some(cmd.clone());
             }
+            if parsed.argv[1..].iter().any(|arg| is_host_abs_path(arg)) {
+                return Some("host-fs".to_owned());
+            }
         }
     }
     None
+}
+
+fn needs_bash_syntax(script: &str) -> Option<&'static str> {
+    let mut single = false;
+    let mut chars = script.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if single {
+            if ch == '\'' {
+                single = false;
+            }
+            continue;
+        }
+        if ch == '\'' {
+            single = true;
+        } else if ch == '`' || (ch == '$' && chars.peek() == Some(&'(')) {
+            return Some("command-sub");
+        } else if ch == '<' && chars.peek() == Some(&'<') {
+            return Some("heredoc");
+        } else if matches!(ch, '<' | '>') && chars.peek() == Some(&'(') {
+            return Some("process-sub");
+        }
+    }
+    None
+}
+
+fn is_host_abs_path(arg: &str) -> bool {
+    if !arg.starts_with('/') {
+        return false;
+    }
+    if arg == "/workspace" || arg.starts_with("/workspace/") || arg == "/dev/null" {
+        return false;
+    }
+    arg == "/"
+        || [
+            "/tmp", "/etc", "/usr", "/proc", "/sys", "/var", "/opt", "/home", "/root", "/bin",
+            "/sbin", "/lib", "/dev", "/cache",
+        ]
+        .iter()
+        .any(|prefix| arg == *prefix || arg.starts_with(&format!("{prefix}/")))
 }
 
 pub fn is_builtin(cmd: &str) -> bool {
@@ -163,6 +208,7 @@ pub async fn run_stateful(
     req: &ExecRequest,
     cwd: String,
     env: BTreeMap<String, String>,
+    abort_on_missing: bool,
 ) -> ShellRunOutcome {
     let mut state = ShellState::new(&req.workspace_files, cwd, env);
     for (op, segment) in split_chains(&req.code) {
@@ -172,8 +218,8 @@ pub async fn run_stateful(
             ChainOp::Or => state.exit_code != 0,
         };
         if should_run {
-            run_pipeline(&mut state, &segment).await;
-            if state.missing_command.is_some() {
+            run_pipeline(&mut state, &segment, abort_on_missing).await;
+            if abort_on_missing && state.missing_command.is_some() {
                 break;
             }
         }
@@ -181,7 +227,7 @@ pub async fn run_stateful(
     state.finish()
 }
 
-async fn run_pipeline(state: &mut ShellState, pipeline: &str) {
+async fn run_pipeline(state: &mut ShellState, pipeline: &str, abort_on_missing: bool) {
     let stages = split_pipes(pipeline);
     let mut stdin = String::new();
     for (idx, stage) in stages.iter().enumerate() {
@@ -208,6 +254,9 @@ async fn run_pipeline(state: &mut ShellState, pipeline: &str) {
         }
         if !err.is_empty() {
             state.stderr.push(err);
+        }
+        if abort_on_missing && state.missing_command.is_some() {
+            return;
         }
         if let Some((target, append)) = parsed.redirects.stdout_path {
             write_redirect(state, &target, append, out);

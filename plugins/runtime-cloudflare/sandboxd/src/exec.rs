@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
-use axum::response::sse::{Event, Sse};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -59,20 +59,15 @@ pub async fn exec_stream(
         let frame = json!({ "type": "done", "result": res });
         let _ = tx.send(Ok(Event::default().data(frame.to_string()))).await;
     });
-    Sse::new(ReceiverStream::new(rx))
+    Sse::new(ReceiverStream::new(rx)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(10))
+            .text("keepalive"),
+    )
 }
 
-async fn run_command(
-    state: &AppState,
-    req: &ExecReq,
-    sse: Option<mpsc::Sender<Result<Event, Infallible>>>,
-) -> ExecRes {
+fn build_shell_command(state: &AppState, req: &ExecReq) -> Command {
     let work_dir = resolve_work_dir(&state.workspace_dir, &req.cwd);
-    let timeout = Duration::from_millis(
-        req.timeout_ms
-            .unwrap_or(DEFAULT_TIMEOUT_MS)
-            .clamp(1_000, MAX_TIMEOUT_MS),
-    );
     let path_env = build_path_env(&state.cargo_home);
     let mut cmd = Command::new("/bin/bash");
     cmd.arg("-c")
@@ -86,6 +81,20 @@ async fn run_command(
     for (k, v) in &req.env {
         cmd.env(k, v);
     }
+    cmd
+}
+
+async fn run_command(
+    state: &AppState,
+    req: &ExecReq,
+    sse: Option<mpsc::Sender<Result<Event, Infallible>>>,
+) -> ExecRes {
+    let timeout = Duration::from_millis(
+        req.timeout_ms
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .clamp(1_000, MAX_TIMEOUT_MS),
+    );
+    let mut cmd = build_shell_command(state, req);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => return failed_exec(format!("failed to spawn shell: {err}")),
@@ -95,21 +104,24 @@ async fn run_command(
     let out_task = tokio::spawn(pump_stream(stdout_pipe, "stdout", sse.clone()));
     let err_task = tokio::spawn(pump_stream(stderr_pipe, "stderr", sse));
     let status = tokio::time::timeout(timeout, child.wait()).await;
-    let (exit_code, timed_out) = match status {
-        Ok(Ok(exit)) => (exit.code().unwrap_or(1), false),
-        Ok(Err(_)) => (1, false),
+    let (exit_code, timed_out, signal_note) = match status {
+        Ok(Ok(exit)) => interpret_exit(exit),
+        Ok(Err(err)) => (1, false, Some(format!("process wait failed: {err}"))),
         Err(_) => {
             let _ = child.kill().await;
-            (124, true)
+            (124, true, None)
         }
     };
     let stdout = out_task.await.unwrap_or_default();
     let mut stderr = err_task.await.unwrap_or_default();
+    if let Some(note) = signal_note {
+        append_stderr(&mut stderr, &note);
+    }
     if timed_out {
-        if !stderr.is_empty() {
-            stderr.push('\n');
-        }
-        stderr.push_str(&format!("command timed out after {}ms", timeout.as_millis()));
+        append_stderr(
+            &mut stderr,
+            &format!("command timed out after {}ms", timeout.as_millis()),
+        );
     }
     let (file_changes, deleted_files) = collect_delta(state).await;
     if !state.workspace_dir.join(".git").exists() {
@@ -176,6 +188,35 @@ fn resolve_work_dir(base: &Path, cwd: &str) -> PathBuf {
     } else {
         base.to_path_buf()
     }
+}
+
+fn append_stderr(stderr: &mut String, line: &str) {
+    if !stderr.is_empty() {
+        stderr.push('\n');
+    }
+    stderr.push_str(line);
+}
+
+#[cfg(unix)]
+fn interpret_exit(exit: std::process::ExitStatus) -> (i32, bool, Option<String>) {
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(code) = exit.code() {
+        return (code, false, None);
+    }
+    if let Some(sig) = exit.signal() {
+        let hint = if sig == 9 { " (SIGKILL / possible OOM)" } else { "" };
+        return (
+            128 + sig,
+            false,
+            Some(format!("process terminated by signal {sig}{hint}")),
+        );
+    }
+    (1, false, Some("process terminated unexpectedly".to_owned()))
+}
+
+#[cfg(not(unix))]
+fn interpret_exit(exit: std::process::ExitStatus) -> (i32, bool, Option<String>) {
+    (exit.code().unwrap_or(1), false, None)
 }
 
 fn failed_exec(stderr: String) -> ExecRes {

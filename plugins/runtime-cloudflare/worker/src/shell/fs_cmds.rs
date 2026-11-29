@@ -34,17 +34,60 @@ pub fn dir_exists(files: &BTreeMap<String, String>, dir: &str) -> bool {
 pub fn cmd_ls(state: &ShellState, args: &[String]) -> (String, String, i32) {
     let long = args.iter().any(|a| a.starts_with('-') && a.contains('l'));
     let recursive = args.iter().any(|a| a.starts_with('-') && a.contains('R'));
-    let raw_target = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
-    let target = raw_target
-        .map(|s| resolve_path(&state.cwd, s))
-        .unwrap_or_else(|| state.cwd.clone());
-    if !target.is_empty() && let Some(body) = state.files.get(&target) {
-        let line = if long {
-            format!("-rw-r--r-- {:>8} {target}", body.len())
-        } else {
-            target
-        };
-        return (line, String::new(), 0);
+    let dir_only = args.iter().any(|a| a.starts_with('-') && a.contains('d'));
+    let targets: Vec<&str> = args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    if targets.is_empty() {
+        return ls_single(state, &state.cwd, long, recursive, dir_only);
+    }
+    if targets.len() == 1 {
+        let target = resolve_path(&state.cwd, targets[0]);
+        return ls_single(state, &target, long, recursive, dir_only);
+    }
+    let mut lines = Vec::new();
+    let mut errs = Vec::new();
+    let mut code = 0;
+    for raw in targets {
+        let target = resolve_path(&state.cwd, raw);
+        let (out, err, c) = ls_single(state, &target, long, recursive, dir_only);
+        if !out.is_empty() {
+            lines.push(out);
+        }
+        if !err.is_empty() {
+            errs.push(err);
+        }
+        if c != 0 {
+            code = c;
+        }
+    }
+    (lines.join("\n"), errs.join("\n"), code)
+}
+
+fn ls_single(
+    state: &ShellState,
+    target: &str,
+    long: bool,
+    recursive: bool,
+    dir_only: bool,
+) -> (String, String, i32) {
+    if !target.is_empty()
+        && let Some(body) = state.files.get(target)
+    {
+        return (format_ls_entry(target, false, body.len(), long), String::new(), 0);
+    }
+    if dir_only {
+        if target.is_empty() || dir_exists(&state.files, target) {
+            let label = if target.is_empty() { "." } else { target };
+            return (format_ls_entry(label, true, 0, long), String::new(), 0);
+        }
+        return (
+            String::new(),
+            format!("ls: cannot access '{target}': No such file or directory"),
+            2,
+        );
     }
     let prefix = if target.is_empty() {
         String::new()

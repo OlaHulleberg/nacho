@@ -41,13 +41,29 @@ fn supports_globs_cd_and_env_vars() {
             ("README.md", "hi"),
         ],
     );
-    let outcome = block_on(run_stateful(&request, String::new(), BTreeMap::new()));
+    let outcome = block_on(run_stateful(&request, String::new(), BTreeMap::new(), true));
     assert_eq!(outcome.result.exit_code, 0);
     assert_eq!(outcome.cwd, "src");
     assert_eq!(outcome.env.get("GREET").map(String::as_str), Some("hello"));
     assert!(outcome.result.stdout.contains("lib.rs"));
+    assert!(outcome.result.stdout.contains("main.rs"));
     assert!(outcome.result.stdout.contains("/workspace/src"));
     assert!(outcome.missing_command.is_none());
+}
+
+#[test]
+fn supports_dir_glob_and_ls_d() {
+    let request = req(
+        "ls -d */",
+        vec![
+            ("crates/a/Cargo.toml", ""),
+            ("plugins/b/Cargo.toml", ""),
+            (".gitignore", "target/"),
+        ],
+    );
+    let outcome = block_on(run_stateful(&request, String::new(), BTreeMap::new(), true));
+    assert_eq!(outcome.result.exit_code, 0);
+    assert_eq!(outcome.result.stdout, "crates/\nplugins/");
 }
 
 #[test]
@@ -61,6 +77,7 @@ fn supports_sed_awk_jq_sort_uniq_cut_tr_diff_xargs_and_test() {
         &req("jq -r '.items[].name' data.json | sort | uniq -c", files.clone()),
         String::new(),
         BTreeMap::new(),
+        true,
     ));
     assert_eq!(jq_out.result.exit_code, 0);
     assert!(jq_out.result.stdout.contains("2 a"));
@@ -70,6 +87,7 @@ fn supports_sed_awk_jq_sort_uniq_cut_tr_diff_xargs_and_test() {
         &req("sed 's/two/2/g' a.txt | awk '{print NR,$1}' | cut -d' ' -f2 | tr 'a-z' 'A-Z'", files.clone()),
         String::new(),
         BTreeMap::new(),
+        true,
     ));
     assert_eq!(sed_awk.result.exit_code, 0);
     assert_eq!(sed_awk.result.stdout, "ONE\n2\nTHREE");
@@ -78,6 +96,7 @@ fn supports_sed_awk_jq_sort_uniq_cut_tr_diff_xargs_and_test() {
         &req("diff -u a.txt b.txt", files.clone()),
         String::new(),
         BTreeMap::new(),
+        true,
     ));
     assert_eq!(diff_out.result.exit_code, 1);
     assert!(diff_out.result.stdout.contains("-two"));
@@ -87,6 +106,7 @@ fn supports_sed_awk_jq_sort_uniq_cut_tr_diff_xargs_and_test() {
         &req("[ -f a.txt ] && basename src/a.rs .rs && dirname src/a.rs && realpath a.txt", files.clone()),
         String::new(),
         BTreeMap::new(),
+        true,
     ));
     assert_eq!(test_out.result.exit_code, 0);
     assert_eq!(test_out.result.stdout, "a\nsrc\n/workspace/a.txt");
@@ -95,29 +115,51 @@ fn supports_sed_awk_jq_sort_uniq_cut_tr_diff_xargs_and_test() {
         &req("printf 'a.txt\\nb.txt' | xargs -I{} wc -l {}", files),
         String::new(),
         BTreeMap::new(),
+        true,
     ));
     assert_eq!(xargs_out.result.exit_code, 0);
     assert_eq!(xargs_out.result.stdout, "3\n3");
 }
 
 #[test]
-fn detects_container_escalation_for_cargo() {
+fn detects_container_escalation_for_cargo_bash_and_host_paths() {
     assert_eq!(
         command_needs_container("cd crates && cargo test --workspace"),
         Some("cargo".to_owned())
     );
     assert_eq!(
+        command_needs_container("cat <<'EOF' > a.rs\nfn main(){}\nEOF"),
+        Some("heredoc".to_owned())
+    );
+    assert_eq!(
+        command_needs_container("echo $(uname -a)"),
+        Some("command-sub".to_owned())
+    );
+    assert_eq!(
+        command_needs_container("cd /tmp && ls"),
+        Some("host-fs".to_owned())
+    );
+    assert_eq!(
+        command_needs_container("cat /etc/os-release"),
+        Some("host-fs".to_owned())
+    );
+    assert_eq!(
         command_needs_container("find src -name '*.rs' | sort | wc -l"),
         None
     );
+    assert_eq!(
+        command_needs_container("ls -d */ 2>/dev/null | head"),
+        None
+    );
     let outcome = block_on(run_stateful(
-        &req("cargo test", vec![]),
+        &req("timeout 120 cargo test | tail -25", vec![]),
         String::new(),
         BTreeMap::new(),
+        true,
     ));
     assert!(outcome.missing_command.is_some());
     assert_eq!(outcome.result.exit_code, 127);
-    assert_eq!(outcome.missing_command.as_deref(), Some("cargo"));
+    assert_eq!(outcome.missing_command.as_deref(), Some("timeout"));
 }
 
 #[test]
@@ -126,6 +168,7 @@ fn handles_stderr_redirection() {
         &req("cat missing.txt 2>&1", vec![]),
         String::new(),
         BTreeMap::new(),
+        true,
     ));
     assert!(merged.result.stdout.contains("No such file"));
     assert!(merged.result.stderr.is_empty());
@@ -134,6 +177,7 @@ fn handles_stderr_redirection() {
         &req("cat missing.txt 2>/dev/null", vec![]),
         String::new(),
         BTreeMap::new(),
+        true,
     ));
     assert!(silenced.result.stderr.is_empty());
 }

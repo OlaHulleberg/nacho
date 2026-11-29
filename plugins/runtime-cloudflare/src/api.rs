@@ -4,8 +4,9 @@ use nacho_contracts::accounts::{AccountProvider, AccountStatus, RegisterAccountR
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::runtime::{
-    ComputeSessionReq, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeReadiness, RuntimeTarget,
-    SetDefaultRuntimeReq, UnregisterRuntimeReq,
+    ComputeSessionReq, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeDeployPlan,
+    RuntimeDeploymentInventory, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq,
+    UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{AppendEventReq, GetEventsReq, GetEventsRes};
@@ -17,7 +18,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
-use crate::manifest::{CONFIG_KEY, ID, LOCAL, NAMESPACE, RUNTIME_ID, SERVICE};
+use crate::inventory;
+use crate::manifest::{CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, RUNTIME_ID, SERVICE};
 use crate::provision;
 use crate::store;
 use crate::sync;
@@ -50,10 +52,17 @@ pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
 }
 
 async fn mount_connected<H: Host>(host: &H, config: CloudflareConfig) -> Result<(), HostError> {
-    register_target(
+    let cached = store::get::<RuntimeDeploymentInventory, _>(host, NAMESPACE, INVENTORY_KEY)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| inventory::baseline_inventory(&config));
+    register_target_full(
         host,
         RuntimeReadiness::Ready,
         Some(format!("Connected ({})", config.account)),
+        None,
+        Some(cached),
     )
     .await?;
     register_account(
@@ -75,12 +84,40 @@ pub(crate) async fn dispatch<H: Host>(
     if service != SERVICE {
         return Err(unknown(service, method));
     }
+    if method == "ui_action" {
+        return ui_action(host, decode(input)?).await;
+    }
+    if let Some(res) = dispatch_lifecycle(host, method).await? {
+        return encode(&res);
+    }
+    dispatch_runtime(host, method, input).await
+}
+
+async fn dispatch_lifecycle<H: Host>(
+    host: &H,
+    method: &str,
+) -> Result<Option<UiActionRes>, HostError> {
+    let res = match method {
+        "preview_deploy" => preview_deploy(host).await?,
+        "confirm_deploy" => confirm_deploy(host).await?,
+        "cancel_deploy" => cancel_deploy(host).await?,
+        "refresh_deployments" => refresh_deployments(host).await?,
+        "sleep_all" => sleep_all(host).await?,
+        "sign_in" => sign_in(host).await?,
+        "sign_out" => sign_out(host).await?,
+        "skip" => skip(host).await?,
+        "reset_onboarding" => reset_onboarding(host).await?,
+        _ => return Ok(None),
+    };
+    Ok(Some(res))
+}
+
+async fn dispatch_runtime<H: Host>(
+    host: &H,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
     match method {
-        "ui_action" => ui_action(host, decode(input)?).await,
-        "sign_in" => encode(&sign_in(host).await?),
-        "sign_out" => encode(&sign_out(host).await?),
-        "skip" => encode(&skip(host).await?),
-        "reset_onboarding" => encode(&reset_onboarding(host).await?),
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
         "compute_status" => compute_status(host, decode(input)?).await,
@@ -88,19 +125,96 @@ pub(crate) async fn dispatch<H: Host>(
         "pull_changes" => pull_changes(host, decode(input)?).await,
         "remote_git_status" => remote_git_status(host, decode(input)?).await,
         "remote_git_diff" => remote_git_diff(host, decode(input)?).await,
-        _ => Err(unknown(service, method)),
+        _ => Err(unknown(SERVICE, method)),
     }
 }
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
-    let response = match request.action_id.as_str() {
-        "sign_in" => sign_in(host).await?,
-        "sign_out" => sign_out(host).await?,
-        "skip" => skip(host).await?,
-        "reset_onboarding" => reset_onboarding(host).await?,
-        other => failed(format!("unsupported action {other}")),
+    let response = match dispatch_lifecycle(host, &request.action_id).await? {
+        Some(res) => res,
+        None => failed(format!("unsupported action {}", request.action_id)),
     };
     encode(&response)
+}
+
+async fn preview_deploy<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    register_target_full(
+        host,
+        RuntimeReadiness::NeedsAuth,
+        Some("Review resources and estimated costs before deploying".to_owned()),
+        Some(inventory::deploy_plan()),
+        None,
+    )
+    .await?;
+    emit_updated(host).await?;
+    Ok(done(json!({ "reviewing_deploy": true })))
+}
+
+async fn cancel_deploy<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
+    emit_updated(host).await?;
+    Ok(done(json!({ "cancelled": true })))
+}
+
+async fn confirm_deploy<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    sign_in(host).await
+}
+
+async fn refresh_deployments<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let Ok(config) = load_config(host).await else {
+        return Ok(failed(
+            "Connect Cloudflare first to inspect deployments.".to_owned(),
+        ));
+    };
+    let inv = inventory::fetch_inventory(host, &config).await;
+    let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
+    register_target_full(
+        host,
+        RuntimeReadiness::Ready,
+        Some(format!("Connected ({})", config.account)),
+        None,
+        Some(inv.clone()),
+    )
+    .await?;
+    emit_updated(host).await?;
+    Ok(UiActionRes {
+        ok: true,
+        message: Some(format!(
+            "Refreshed Nacho deployments ({} active, {} standby)",
+            inv.active_instances, inv.standby_instances
+        )),
+        data: json!({ "inventory": inv }),
+    })
+}
+
+async fn sleep_all<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let Ok(config) = load_config(host).await else {
+        return Ok(failed("Connect Cloudflare first.".to_owned()));
+    };
+    let current = inventory::fetch_inventory(host, &config).await;
+    let active_names = inventory::active_sandbox_names(&current);
+    let mut slept = 0_usize;
+    for name in &active_names {
+        if sync::sleep_compute(host, &config, name).await.is_ok() {
+            slept += 1;
+        }
+    }
+    let updated = inventory::fetch_inventory(host, &config).await;
+    let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &updated).await;
+    register_target_full(
+        host,
+        RuntimeReadiness::Ready,
+        Some(format!("Connected ({})", config.account)),
+        None,
+        Some(updated.clone()),
+    )
+    .await?;
+    emit_updated(host).await?;
+    Ok(UiActionRes {
+        ok: true,
+        message: Some(format!("Put {slept} active sandbox(es) to sleep")),
+        data: json!({ "slept": slept, "inventory": updated }),
+    })
 }
 
 async fn sign_in<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
@@ -147,10 +261,14 @@ async fn finish_sign_in<H: Host>(
     config: CloudflareConfig,
 ) -> Result<UiActionRes, HostError> {
     store::put(host, NAMESPACE, CONFIG_KEY, &config).await?;
-    register_target(
+    let inv = inventory::baseline_inventory(&config);
+    let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
+    register_target_full(
         host,
         RuntimeReadiness::Ready,
         Some(format!("Connected ({})", config.account)),
+        None,
+        Some(inv),
     )
     .await?;
     register_account(
@@ -169,11 +287,13 @@ async fn finish_sign_in<H: Host>(
 }
 
 async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    let del = KvDeleteReq {
-        namespace: NAMESPACE.to_owned(),
-        key: CONFIG_KEY.to_owned(),
-    };
-    let _ = call_void(host, services::STORAGE, "kv_delete", &del).await;
+    for key in [CONFIG_KEY, INVENTORY_KEY] {
+        let del = KvDeleteReq {
+            namespace: NAMESPACE.to_owned(),
+            key: key.to_owned(),
+        };
+        let _ = call_void(host, services::STORAGE, "kv_delete", &del).await;
+    }
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
     register_account(host, AccountStatus::SignedOut, None, None).await;
     set_default(host, LOCAL).await?;
@@ -499,7 +619,17 @@ async fn register_target<H: Host>(
     readiness: RuntimeReadiness,
     status_detail: Option<String>,
 ) -> Result<(), HostError> {
-    let target = target(readiness, status_detail);
+    register_target_full(host, readiness, status_detail, None, None).await
+}
+
+async fn register_target_full<H: Host>(
+    host: &H,
+    readiness: RuntimeReadiness,
+    status_detail: Option<String>,
+    deploy_plan: Option<RuntimeDeployPlan>,
+    inventory: Option<RuntimeDeploymentInventory>,
+) -> Result<(), HostError> {
+    let target = target(readiness, status_detail, deploy_plan, inventory);
     let request = RegisterRuntimeReq { target };
     call_void(host, services::RUNTIMES, "register", &request).await
 }
@@ -516,7 +646,12 @@ async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
     host.emit(topics::UI_UPDATED, data).await
 }
 
-fn target(readiness: RuntimeReadiness, status_detail: Option<String>) -> RuntimeTarget {
+fn target(
+    readiness: RuntimeReadiness,
+    status_detail: Option<String>,
+    deploy_plan: Option<RuntimeDeployPlan>,
+    inventory: Option<RuntimeDeploymentInventory>,
+) -> RuntimeTarget {
     RuntimeTarget {
         id: RUNTIME_ID.to_owned(),
         plugin_id: ID.to_owned(),
@@ -528,9 +663,11 @@ fn target(readiness: RuntimeReadiness, status_detail: Option<String>) -> Runtime
         priority: 100,
         readiness,
         status_detail,
-        connect_action: Some("sign_in".to_owned()),
-        connect_label: Some("Sign in".to_owned()),
+        connect_action: Some("preview_deploy".to_owned()),
+        connect_label: Some("Review & deploy".to_owned()),
         disconnect_action: Some("sign_out".to_owned()),
+        deploy_plan,
+        inventory,
     }
 }
 

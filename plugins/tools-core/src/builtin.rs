@@ -66,6 +66,8 @@ pub(crate) struct CodeArgs {
     #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
     pub backend: Option<String>,
 }
 
@@ -189,6 +191,7 @@ fn code_definition() -> ToolDef {
                 "code": { "type": "string", "description": "Code or shell script to run" },
                 "description": { "type": "string", "description": "Short 3-7 word description of what this execution does" },
                 "language": { "type": "string", "description": "Use \"js\" for JavaScript isolate or \"sh\" for shell" },
+                "timeout_ms": { "type": "integer", "description": "Optional timeout in milliseconds (up to 600000 for builds)" },
                 "backend": {
                     "type": "string",
                     "enum": ["auto", "isolate", "container", "local_wasm"]

@@ -76,6 +76,7 @@ struct SessionShellCtx {
     cwd: String,
     env: BTreeMap<String, String>,
     pending_deletes: BTreeSet<String>,
+    synced_hashes: BTreeMap<String, u64>,
 }
 
 pub struct CfExecRouterPlugin {
@@ -176,7 +177,15 @@ impl CfExecRouterPlugin {
         }
     }
 
-    fn session_ctx(&self, session_id: &str) -> (String, BTreeMap<String, String>, Vec<String>) {
+    fn session_ctx(
+        &self,
+        session_id: &str,
+    ) -> (
+        String,
+        BTreeMap<String, String>,
+        Vec<String>,
+        BTreeMap<String, u64>,
+    ) {
         let guard = self
             .sessions
             .lock()
@@ -188,6 +197,7 @@ impl CfExecRouterPlugin {
                     ctx.cwd.clone(),
                     ctx.env.clone(),
                     ctx.pending_deletes.iter().cloned().collect(),
+                    ctx.synced_hashes.clone(),
                 )
             })
             .unwrap_or_default()
@@ -209,13 +219,29 @@ impl CfExecRouterPlugin {
         }
     }
 
-    fn clear_pending_deletes(&self, session_id: &str) {
+    fn record_container_sync(
+        &self,
+        session_id: &str,
+        workspace_files: &BTreeMap<String, String>,
+        res: &ExecResult,
+    ) {
         let mut guard = self
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = guard.get_mut(session_id) {
-            entry.pending_deletes.clear();
+        let entry = guard.entry(session_id.to_owned()).or_default();
+        entry.pending_deletes.clear();
+        entry.synced_hashes = workspace_files
+            .iter()
+            .map(|(k, v)| (k.clone(), container_cf::content_hash(v)))
+            .collect();
+        for (path, content) in &res.file_changes {
+            entry
+                .synced_hashes
+                .insert(path.clone(), container_cf::content_hash(content));
+        }
+        for path in &res.deleted_files {
+            entry.synced_hashes.remove(path);
         }
     }
 
@@ -273,15 +299,16 @@ impl CfExecRouterPlugin {
                 CONTAINER_BACKEND,
             ));
         }
-        let (cwd, env_vars, pending_deletes) = self.session_ctx(&req.session_id);
+        let (cwd, env_vars, pending_deletes, synced_hashes) = self.session_ctx(&req.session_id);
         let exec_ctx = ExecContext {
             cwd: &cwd,
             env_vars: &env_vars,
             pending_deletes: &pending_deletes,
+            synced_hashes: &synced_hashes,
         };
         match container_cf::exec_streaming(&self.env, &self.hub, req, &exec_ctx).await {
             Ok(res) => {
-                self.clear_pending_deletes(&req.session_id);
+                self.record_container_sync(&req.session_id, &req.workspace_files, &res);
                 Ok(res)
             }
             Err(err) => Ok(error_exec_result(err, CONTAINER_BACKEND)),
@@ -309,8 +336,9 @@ impl CfExecRouterPlugin {
                 backend_used: "cf-shell".to_owned(),
             });
         }
-        let (cwd, env_vars, _) = self.session_ctx(&req.session_id);
-        let outcome = shell::run_stateful(&req, cwd, env_vars).await;
+        let (cwd, env_vars, _, _) = self.session_ctx(&req.session_id);
+        let abort_on_missing = req.backend == ExecBackendHint::Auto;
+        let outcome = shell::run_stateful(&req, cwd, env_vars, abort_on_missing).await;
         if outcome.missing_command.is_some()
             && req.backend == ExecBackendHint::Auto
             && is_available(&self.env, &req.session_id).await

@@ -315,24 +315,56 @@ pub fn has_glob(token: &str) -> bool {
 }
 
 pub fn expand_glob(pattern: &str, cwd: &str, files: &BTreeMap<String, String>) -> Vec<String> {
-    let full_pat = resolve_path(cwd, pattern);
+    let dir_only = pattern.ends_with('/');
+    let trimmed = pattern.trim_end_matches('/');
+    let full_pat = resolve_path(cwd, trimmed);
     let prefix = if cwd.is_empty() {
         String::new()
     } else {
         format!("{cwd}/")
     };
     let mut hits = BTreeSet::new();
+    if dir_only {
+        for dir in collect_virtual_dirs(files) {
+            if glob_match(&full_pat, &dir) {
+                let display = strip_cwd_prefix(&dir, &prefix, pattern);
+                hits.insert(format!("{display}/"));
+            }
+        }
+        return hits.into_iter().collect();
+    }
     for path in files.keys() {
         if glob_match(&full_pat, path) {
-            let display = if !pattern.starts_with('/') && !prefix.is_empty() {
-                path.strip_prefix(&prefix).unwrap_or(path).to_owned()
-            } else {
-                path.clone()
-            };
-            hits.insert(display);
+            hits.insert(strip_cwd_prefix(path, &prefix, pattern));
         }
     }
     hits.into_iter().collect()
+}
+
+fn strip_cwd_prefix(path: &str, prefix: &str, pattern: &str) -> String {
+    if !pattern.starts_with('/') && !prefix.is_empty() {
+        path.strip_prefix(prefix).unwrap_or(path).to_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
+fn collect_virtual_dirs(files: &BTreeMap<String, String>) -> BTreeSet<String> {
+    let mut dirs = BTreeSet::new();
+    for path in files.keys() {
+        let mut cur = String::new();
+        let parts: Vec<&str> = path.split('/').collect();
+        for seg in parts.iter().take(parts.len().saturating_sub(1)) {
+            if cur.is_empty() {
+                cur.push_str(seg);
+            } else {
+                cur.push('/');
+                cur.push_str(seg);
+            }
+            dirs.insert(cur.clone());
+        }
+    }
+    dirs
 }
 
 pub fn glob_match(pattern: &str, text: &str) -> bool {

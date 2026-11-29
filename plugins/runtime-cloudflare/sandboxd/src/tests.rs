@@ -28,15 +28,19 @@ async fn call_json(app: &axum::Router, method: Method, uri: &str, body: Option<V
     (status, parsed)
 }
 
-#[tokio::test]
-async fn hydrates_execs_streams_and_reports_changes() {
+fn new_test_app() -> (tempfile::TempDir, axum::Router) {
     let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
     let ws = dir.path().join("workspace");
     let cargo_home = dir.path().join("cargo");
     std::fs::create_dir_all(&ws).unwrap_or_else(|_| unreachable!());
     std::fs::create_dir_all(&cargo_home).unwrap_or_else(|_| unreachable!());
     let app = router(AppState::new(ws, cargo_home));
+    (dir, app)
+}
 
+#[tokio::test]
+async fn hydrates_execs_streams_and_reports_changes() {
+    let (_dir, app) = new_test_app();
     let (status, health) = call_json(&app, Method::GET, "/health", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(health["hydrated"], json!(false));
@@ -62,7 +66,7 @@ async fn hydrates_execs_streams_and_reports_changes() {
         Method::POST,
         "/exec",
         Some(json!({
-            "command": "git init -q && git config user.email t@t && git config user.name t && git add . && git commit -qm init && echo 'pub fn mul(a: i32, b: i32) -> i32 { a * b }' >> src/lib.rs && cargo test --offline"
+            "command": "echo 'pub fn mul(a: i32, b: i32) -> i32 { a * b }' >> src/lib.rs && cargo test --offline"
         })),
     )
     .await;
@@ -87,4 +91,50 @@ async fn hydrates_execs_streams_and_reports_changes() {
     let raw = stream_val.as_str().unwrap_or_default();
     assert!(raw.contains("streamed-ok"));
     assert!(raw.contains("\"type\":\"done\""));
+}
+
+#[tokio::test]
+async fn sync_skips_unchanged_files() {
+    let (_dir, app) = new_test_app();
+    let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let _ = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({ "files": { "Cargo.toml": manifest } })),
+    )
+    .await;
+    let (status, sync_res) = call_json(
+        &app,
+        Method::POST,
+        "/sync",
+        Some(json!({ "files": { "Cargo.toml": manifest }, "deleted_files": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sync_res["files_written"], json!(0));
+}
+
+#[tokio::test]
+async fn failed_remote_hydrate_without_files_does_not_mark_hydrated() {
+    let (_dir, app) = new_test_app();
+
+    let (status, res) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({
+            "remote_url": "file:///definitely-does-not-exist-repo",
+            "files": {},
+            "deleted_files": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(res["ok"], json!(false));
+    assert_eq!(res["hydrated"], json!(false));
+
+    let (status, health) = call_json(&app, Method::GET, "/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["hydrated"], json!(false));
 }

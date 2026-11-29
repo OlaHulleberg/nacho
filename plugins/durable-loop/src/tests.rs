@@ -333,6 +333,7 @@ impl FakeHost {
             additions: 0,
             deletions: 0,
             backend_used: None,
+            exit_code: None,
         })
     }
 

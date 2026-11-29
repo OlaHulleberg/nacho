@@ -29,7 +29,7 @@ struct ToolResult {
     #[serde(default)]
     stderr: String,
     #[serde(default)]
-    exit_code: i32,
+    exit_code: Option<i32>,
     #[serde(default)]
     backend_used: String,
     #[serde(default)]
@@ -521,7 +521,9 @@ fn spawned_thread_links(name: &str, result: Option<&ToolResult>, call_id: &str) 
 }
 
 fn is_ok(result: &ToolResult) -> bool {
-    result.ok.unwrap_or(result.exit_code == 0)
+    result
+        .ok
+        .unwrap_or_else(|| result.exit_code.is_none_or(|code| code == 0))
 }
 
 fn call_input(event: &SessionEvent) -> Vec<UiNode> {
@@ -672,10 +674,12 @@ fn tool_subtitle(
         if let Some(item) = result
             && !is_ok(item)
         {
-            return Some(match tier {
-                Some(label) => format!("{label} · exit {}", item.exit_code),
-                None => format!("exit {}", item.exit_code),
-            });
+            return match (tier, item.exit_code.filter(|&code| code != 0)) {
+                (Some(label), Some(code)) => Some(format!("{label} · exit {code}")),
+                (None, Some(code)) => Some(format!("exit {code}")),
+                (Some(label), None) => Some(label.to_owned()),
+                (None, None) => None,
+            };
         }
         return tier.map(str::to_owned);
     }
@@ -715,7 +719,10 @@ fn tool_trailing(name: &str, result: Option<&ToolResult>) -> String {
     if item.ok.is_some() {
         return if is_ok(item) { "ok" } else { "failed" }.to_owned();
     }
-    format!("exit {}", item.exit_code)
+    match item.exit_code {
+        Some(0) | None => "ok".to_owned(),
+        Some(code) => format!("exit {code}"),
+    }
 }
 
 fn tool_icon(name: &str, result: Option<&ToolResult>) -> &'static str {

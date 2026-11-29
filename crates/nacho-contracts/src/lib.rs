@@ -1498,6 +1498,62 @@ pub mod runtime {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RuntimeDeployResource {
+        pub kind: String,
+        pub name: String,
+        pub spec: String,
+        pub cost_estimate: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RuntimeDeployPlan {
+        pub title: String,
+        pub summary: String,
+        #[serde(default)]
+        pub resources: Vec<RuntimeDeployResource>,
+        #[serde(default)]
+        pub cost_notes: Vec<String>,
+        pub confirm_label: String,
+        pub confirm_action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub cancel_action: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RuntimeDeployedResource {
+        pub kind: String,
+        pub name: String,
+        pub status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub detail: Option<String>,
+        #[serde(default)]
+        pub tone: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    pub struct RuntimeDeploymentInventory {
+        pub runtime_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub account: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub endpoint: Option<String>,
+        #[serde(default)]
+        pub active_instances: u32,
+        #[serde(default)]
+        pub standby_instances: u32,
+        #[serde(default)]
+        pub total_instances: u32,
+        #[serde(default)]
+        pub resources: Vec<RuntimeDeployedResource>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub refresh_action: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub sleep_all_action: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub note: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct RuntimeTarget {
         pub id: String,
         pub plugin_id: String,
@@ -1517,6 +1573,10 @@ pub mod runtime {
         pub connect_label: Option<String>,
         #[serde(default)]
         pub disconnect_action: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub deploy_plan: Option<RuntimeDeployPlan>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub inventory: Option<RuntimeDeploymentInventory>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2012,6 +2072,8 @@ pub mod tools {
         pub deletions: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub backend_used: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub exit_code: Option<i32>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]

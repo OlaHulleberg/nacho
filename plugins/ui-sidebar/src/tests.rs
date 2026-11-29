@@ -555,6 +555,8 @@ fn target(id: &str, label: &str, icon: &str, readiness: RuntimeReadiness) -> Run
         connect_action: None,
         connect_label: None,
         disconnect_action: None,
+        deploy_plan: None,
+        inventory: None,
     }
 }
 

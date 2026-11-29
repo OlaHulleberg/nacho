@@ -334,7 +334,10 @@ fn mount_without_config_needs_auth() {
     assert_eq!(request.target.priority, 100);
     assert_eq!(request.target.readiness, RuntimeReadiness::NeedsAuth);
     assert_eq!(request.target.status_detail, None);
-    assert_eq!(request.target.connect_action.as_deref(), Some("sign_in"));
+    assert_eq!(
+        request.target.connect_action.as_deref(),
+        Some("preview_deploy")
+    );
     assert_eq!(
         request.target.disconnect_action.as_deref(),
         Some("sign_out")
@@ -351,6 +354,54 @@ fn mount_with_config_registers_ready() {
         request.target.status_detail,
         Some("Connected (acct)".to_owned())
     );
+    assert!(request.target.inventory.is_some());
+}
+
+#[test]
+fn preview_deploy_shows_consent_plan_and_cancel_clears_it() {
+    let host = FakeHost::default();
+    let res = ui_action(&host, "preview_deploy");
+    assert!(res.ok);
+    let target = host.last_registered().target;
+    let plan = target.deploy_plan.expect("deploy plan");
+    assert_eq!(plan.confirm_action, "confirm_deploy");
+    assert_eq!(plan.resources.len(), 4);
+    assert!(!plan.cost_notes.is_empty());
+    let cancel = ui_action(&host, "cancel_deploy");
+    assert!(cancel.ok);
+    assert!(host.last_registered().target.deploy_plan.is_none());
+}
+
+#[test]
+fn refresh_deployments_filters_only_nacho_resources() {
+    let list_table = "\
+│ ID                                   │ NAME                           │ STATE │ LIVE INSTANCES │ LAST MODIFIED │
+│ a03c7795-eb16-4e3e-ae58-c0a9f7e1007f │ nacho-host-cf-sandboxcontainer │ ready │ 1              │ 2026-11-29    │
+│ 8ea3fe242d704a33808740d156bf8227     │ sbx-sandbox                    │ ready │ 3              │ 2026-10-30    │";
+    let info_json = r#"{"version":4,"max_instances":10,"configuration":{"vcpu":2,"memory":"8GiB","disk":{"size":"16GB"}},"health":{"instances":{"active":1,"assigned":1,"healthy":4,"starting":0}}}"#;
+    let instances_table = "\
+│ INSTANCE │ NAME        │ STATE    │ LOCATION │ VERSION │ CREATED │
+│ abc      │ thread-123  │ running  │ arn09    │ 4       │ 2026-11 │
+│ def      │ thread-456  │ inactive │ -        │ -       │ 2026-11 │";
+    let host = with_config();
+    *host
+        .shell_responses
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = vec![
+        shell_ok(list_table),
+        shell_ok(info_json),
+        shell_ok(instances_table),
+    ]
+    .into();
+    let res = ui_action(&host, "refresh_deployments");
+    assert!(res.ok);
+    let inv = host.last_registered().target.inventory.expect("inventory");
+    assert_eq!(inv.active_instances, 1);
+    assert_eq!(inv.standby_instances, 4);
+    assert_eq!(inv.total_instances, 2);
+    assert!(inv.resources.iter().any(|r| r.name == "nacho-host-cf-sandboxcontainer"));
+    assert!(inv.resources.iter().any(|r| r.name == "thread-123" && r.status == "running"));
+    assert!(!inv.resources.iter().any(|r| r.name == "sbx-sandbox"));
 }
 
 #[test]

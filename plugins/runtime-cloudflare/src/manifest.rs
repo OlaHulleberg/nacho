@@ -8,4 +8,5 @@ pub(crate) const PROVIDES: [&str; 1] = [SERVICE];
 pub(crate) const REQUIRES: [&str; 3] = [services::STORAGE, services::RUNTIMES, services::HTTP];
 pub(crate) const NAMESPACE: &str = "runtime_cf";
 pub(crate) const CONFIG_KEY: &str = "config";
+pub(crate) const INVENTORY_KEY: &str = "inventory";
 pub(crate) const LOCAL: &str = "local";

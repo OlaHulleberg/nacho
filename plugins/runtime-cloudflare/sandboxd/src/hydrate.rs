@@ -50,36 +50,86 @@ pub struct HydrateRes {
 pub async fn hydrate(
     State(state): State<AppState>,
     Json(req): Json<HydrateReq>,
-) -> Result<Json<HydrateRes>, (StatusCode, String)> {
+) -> Result<(StatusCode, Json<HydrateRes>), (StatusCode, String)> {
     fs::create_dir_all(&state.workspace_dir).map_err(internal_err)?;
-    let mut warning = None;
-    if let Some(bundle) = req.bundle_base64.as_deref().filter(|s| !s.trim().is_empty()) {
-        if let Err(err) = unpack_bundle(&state.workspace_dir, bundle, req.branch.as_deref(), req.commit.as_deref()).await {
-            warning = Some(err);
-        }
-    } else if let Some(remote) = req.remote_url.as_deref().filter(|s| !s.trim().is_empty())
-        && let Err(err) = clone_remote(&state.workspace_dir, remote, req.branch.as_deref(), req.commit.as_deref()).await
-    {
-        warning = Some(err);
-    }
+    let (source_ok, mut warning) = hydrate_git_source(&state.workspace_dir, &req).await;
     if let Some(patch) = req.patch.as_deref().filter(|s| !s.trim().is_empty())
         && let Err(err) = apply_patch(&state.workspace_dir, patch).await
     {
-        warning = Some(match warning {
-            Some(prev) => format!("{prev}; {err}"),
-            None => err,
-        });
+        append_warning(&mut warning, err);
     }
     let (written, deleted) = apply_overlay(&state.workspace_dir, &req.files, &req.deleted_files)
         .map_err(internal_err)?;
+    let has_files = workspace_has_entries(&state.workspace_dir);
+    if !source_ok && !has_files && warning.is_some() {
+        return Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(HydrateRes {
+                ok: false,
+                hydrated: false,
+                files_written: written,
+                files_deleted: deleted,
+                warning,
+            }),
+        ));
+    }
+    if has_files && !state.workspace_dir.join(".git").exists() {
+        let _ = init_baseline_git(&state.workspace_dir, req.branch.as_deref()).await;
+    }
     state.mark_hydrated().await;
-    Ok(Json(HydrateRes {
-        ok: true,
-        hydrated: true,
-        files_written: written,
-        files_deleted: deleted,
-        warning,
-    }))
+    Ok((
+        StatusCode::OK,
+        Json(HydrateRes {
+            ok: true,
+            hydrated: true,
+            files_written: written,
+            files_deleted: deleted,
+            warning,
+        }),
+    ))
+}
+
+async fn hydrate_git_source(root: &Path, req: &HydrateReq) -> (bool, Option<String>) {
+    if let Some(bundle) = req.bundle_base64.as_deref().filter(|s| !s.trim().is_empty()) {
+        return match unpack_bundle(root, bundle, req.branch.as_deref(), req.commit.as_deref()).await
+        {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(err)),
+        };
+    }
+    if let Some(remote) = req.remote_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        return match clone_remote(root, remote, req.branch.as_deref(), req.commit.as_deref()).await
+        {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(err)),
+        };
+    }
+    (false, None)
+}
+
+fn append_warning(warning: &mut Option<String>, next: String) {
+    *warning = Some(match warning.take() {
+        Some(prev) => format!("{prev}; {next}"),
+        None => next,
+    });
+}
+
+fn workspace_has_entries(root: &Path) -> bool {
+    fs::read_dir(root)
+        .ok()
+        .is_some_and(|mut entries| entries.next().is_some())
+}
+
+async fn init_baseline_git(root: &Path, branch: Option<&str>) -> Result<(), String> {
+    let target_branch = branch
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && *b != "HEAD")
+        .unwrap_or("main");
+    run_git(root, &["init", "-q", "-b", target_branch]).await?;
+    run_git(root, &["config", "user.name", "Nacho"]).await?;
+    run_git(root, &["config", "user.email", "nacho@local"]).await?;
+    run_git(root, &["add", "-A"]).await?;
+    run_git(root, &["commit", "-q", "--allow-empty", "-m", "workspace baseline"]).await
 }
 
 pub async fn sync(
@@ -89,6 +139,9 @@ pub async fn sync(
     fs::create_dir_all(&state.workspace_dir).map_err(internal_err)?;
     let (written, deleted) = apply_overlay(&state.workspace_dir, &req.files, &req.deleted_files)
         .map_err(internal_err)?;
+    if !state.workspace_dir.join(".git").exists() && (written > 0 || deleted > 0) {
+        state.refresh_baseline().await;
+    }
     Ok(Json(HydrateRes {
         ok: true,
         hydrated: state.is_hydrated().await,
@@ -138,6 +191,12 @@ fn apply_overlay(
             continue;
         };
         let target = root.join(rel);
+        if fs::read(&target)
+            .ok()
+            .is_some_and(|existing| existing == content.as_bytes())
+        {
+            continue;
+        }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }

@@ -35,6 +35,16 @@ pub(crate) async fn dispatch<H: Host>(
         "get_thread_runtime" => get_thread_runtime(host, decode(input)?).await,
         "set_thread_runtime" => set_thread_runtime(host, decode(input)?).await,
         "list_thread_runtimes" => list_thread_runtimes(host).await,
+        _ => dispatch_compute(host, method, input).await,
+    }
+}
+
+async fn dispatch_compute<H: Host>(
+    host: &H,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    match method {
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
         "compute_status" => compute_status(host, decode(input)?).await,
@@ -42,7 +52,7 @@ pub(crate) async fn dispatch<H: Host>(
         "pull_changes" => pull_changes(host, decode(input)?).await,
         "remote_git_status" => remote_git_status(host, decode(input)?).await,
         "remote_git_diff" => remote_git_diff(host, decode(input)?).await,
-        _ => Err(unknown(service, method)),
+        _ => Err(unknown(services::RUNTIMES, method)),
     }
 }
 
