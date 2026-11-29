@@ -265,7 +265,11 @@ async fn ensure_hydrated(
         };
         let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
         let req = build_request(Method::Post, "/hydrate", Some(payload))?;
-        let _ = stub_fetch(&stub, req).await?;
+        let mut resp = stub_fetch(&stub, req).await?;
+        if resp.status_code() >= 400 {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("container hydrate failed ({}): {text}", resp.status_code()));
+        }
     } else if !workspace_files.is_empty() || !deleted_files.is_empty() {
         let sync = SyncBody {
             files: workspace_files,
@@ -273,7 +277,11 @@ async fn ensure_hydrated(
         };
         let payload = serde_json::to_string(&sync).map_err(|e| e.to_string())?;
         let req = build_request(Method::Post, "/sync", Some(payload))?;
-        let _ = stub_fetch(&stub, req).await?;
+        let mut resp = stub_fetch(&stub, req).await?;
+        if resp.status_code() >= 400 {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("container sync failed ({}): {text}", resp.status_code()));
+        }
     }
     Ok(())
 }

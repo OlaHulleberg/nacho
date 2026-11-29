@@ -39,8 +39,9 @@ struct ToolResult {
 pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, String>) -> Vec<UiNode> {
     let results = collect_results(events);
     let mut nodes: Vec<UiNode> = Vec::new();
+    let mut turn_items: Vec<UiNode> = Vec::new();
     let mut pending_tools: Vec<&SessionEvent> = Vec::new();
-    for event in events {
+    for (idx, event) in events.iter().enumerate() {
         if event.kind == "tool_call" {
             pending_tools.push(event);
             continue;
@@ -48,20 +49,54 @@ pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, String>) -
         if event.kind == "tool_result" {
             continue;
         }
-        flush_tool_run(&mut pending_tools, &results, &mut nodes);
+        flush_tool_run(&mut pending_tools, &results, &mut turn_items);
         match event.kind.as_str() {
-            "user_message" => nodes.push(user_message(event)),
-            "assistant_message" => nodes.push(assistant_message(event)),
-            "cancelled" => nodes.push(cancelled_note()),
-            "error" => nodes.push(error_note(event)),
+            "user_message" => {
+                flush_assistant_turn(&mut turn_items, &mut nodes);
+                nodes.push(user_message(event));
+            }
+            "assistant_message" => {
+                let show_actions = !next_in_same_turn(&events[idx + 1..]);
+                turn_items.push(assistant_message(event, show_actions));
+            }
+            "cancelled" => turn_items.push(cancelled_note()),
+            "error" => turn_items.push(error_note(event)),
             _ => {}
         }
     }
-    flush_tool_run(&mut pending_tools, &results, &mut nodes);
+    flush_tool_run(&mut pending_tools, &results, &mut turn_items);
+    flush_assistant_turn(&mut turn_items, &mut nodes);
     if !files.is_empty() {
         nodes.push(changed_files(files));
     }
     nodes
+}
+
+fn next_in_same_turn(rest: &[SessionEvent]) -> bool {
+    for event in rest {
+        match event.kind.as_str() {
+            "tool_result" => continue,
+            "user_message" => return false,
+            "tool_call" | "assistant_message" | "cancelled" | "error" => return true,
+            _ => continue,
+        }
+    }
+    false
+}
+
+fn flush_assistant_turn(turn_items: &mut Vec<UiNode>, out: &mut Vec<UiNode>) {
+    if turn_items.is_empty() {
+        return;
+    }
+    let items = std::mem::take(turn_items);
+    out.push(nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(6),
+            ..NodeStyle::default()
+        },
+        items,
+    ));
 }
 
 fn flush_tool_run(
@@ -289,7 +324,7 @@ fn user_message(event: &SessionEvent) -> UiNode {
     )
 }
 
-fn assistant_message(event: &SessionEvent) -> UiNode {
+fn assistant_message(event: &SessionEvent, show_actions: bool) -> UiNode {
     let group_id = format!("msg-{}", event.seq);
     let text = content(&event.payload);
     let markdown = UiNode::Markdown {
@@ -305,7 +340,10 @@ fn assistant_message(event: &SessionEvent) -> UiNode {
         },
         vec![nodes::avatar(18), markdown],
     );
-    let actions = assistant_hover_actions(event.seq, &text, &group_id);
+    let mut children = vec![body];
+    if show_actions {
+        children.push(assistant_hover_actions(event.seq, &text, &group_id));
+    }
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -314,7 +352,7 @@ fn assistant_message(event: &SessionEvent) -> UiNode {
             animation: Some(nodes::slide_up()),
             ..NodeStyle::default()
         },
-        vec![body, actions],
+        children,
     )
 }
 
@@ -743,20 +781,34 @@ fn output(result: &ToolResult) -> Vec<UiNode> {
 }
 
 fn error_note(event: &SessionEvent) -> UiNode {
-    let settings = Action::new("error-model-settings", "service.ui.shell", "set_view")
-        .icon("sliders-horizontal")
-        .label("Open Model Settings")
-        .variant(ButtonVariant::Secondary)
-        .payload(json!({ "view": "settings" }))
-        .build();
+    let message = content(&event.payload);
+    let mut children = vec![nodes::text(&message, TextSize::Sm, UiTone::Danger)];
+    if is_model_config_error(&message) {
+        children.push(
+            Action::new("error-model-settings", "service.ui.shell", "set_view")
+                .icon("sliders-horizontal")
+                .label("Open Model Settings")
+                .variant(ButtonVariant::Secondary)
+                .payload(json!({ "view": "settings" }))
+                .build(),
+        );
+    }
     UiNode::Card {
         title: Some("Request failed".to_owned()),
         tone: UiTone::Danger,
-        children: vec![
-            nodes::text(content(&event.payload), TextSize::Sm, UiTone::Danger),
-            settings,
-        ],
+        children,
     }
+}
+
+fn is_model_config_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("api key")
+        || lower.contains("unauthorized")
+        || lower.contains("provider")
+        || lower.contains("model")
+        || lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("429")
 }
 
 fn changed_files(files: &BTreeMap<String, String>) -> UiNode {

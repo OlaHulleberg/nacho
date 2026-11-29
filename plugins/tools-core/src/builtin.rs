@@ -59,6 +59,7 @@ pub(crate) struct RunArgs {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CodeArgs {
+    #[serde(alias = "command")]
     pub code: String,
     #[serde(default)]
     pub description: Option<String>,

@@ -29,7 +29,8 @@ pub(crate) enum Advance {
 
 #[derive(Deserialize)]
 struct ToolArgs {
-    code: String,
+    #[serde(default, alias = "command")]
+    code: Option<String>,
     #[serde(default)]
     language: Option<String>,
     #[serde(default)]
@@ -132,13 +133,16 @@ pub(crate) fn exec_call(call: &ToolCall) -> Result<ExecCall, String> {
     let arguments: Value = serde_json::from_str(&call.arguments)
         .map_err(|error| format!("invalid {} arguments: {error}", call.name))?;
     if call.name == CODE_EXEC {
-        let parsed: ToolArgs = serde_json::from_value(arguments.clone())
-            .map_err(|error| format!("invalid code_exec arguments: {error}"))?;
+        let parsed: ToolArgs = serde_json::from_value(arguments.clone()).unwrap_or(ToolArgs {
+            code: None,
+            language: None,
+            backend: None,
+        });
         return Ok(ExecCall {
             call_id: call.id.clone(),
             name: call.name.clone(),
             arguments,
-            code: parsed.code,
+            code: parsed.code.unwrap_or_default(),
             language: parsed
                 .language
                 .unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned()),

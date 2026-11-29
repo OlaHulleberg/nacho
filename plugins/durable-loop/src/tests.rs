@@ -154,9 +154,17 @@ fn model_response_honors_language_and_backend() {
 #[test]
 fn model_response_invalid_args_fails() {
     let mut state = checkpoint(4);
-    let advance = machine::accept_model(&mut state, response("", vec![tool_call("c", "{}")]));
+    let advance = machine::accept_model(&mut state, response("", vec![tool_call("c", "{invalid")]));
     assert!(matches!(advance, machine::Advance::Failed(_)));
     assert!(matches!(state.phase, LoopPhase::Failed { .. }));
+}
+
+#[test]
+fn code_exec_missing_code_stays_recoverable_for_tool_error() {
+    let mut state = checkpoint(4);
+    let advance = machine::accept_model(&mut state, response("", vec![tool_call("c", "{}")]));
+    assert!(matches!(advance, machine::Advance::Exec(_)));
+    assert!(matches!(state.phase, LoopPhase::PendingExec { .. }));
 }
 
 #[test]

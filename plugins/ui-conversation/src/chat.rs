@@ -836,14 +836,18 @@ fn stream(
     exec_draft: Option<&ExecStreamDraft>,
 ) -> UiNode {
     let mut children = events::build(events, files);
+    let mut live_items = Vec::new();
     if let Some(exec) = exec_draft {
-        children.push(live_exec_output(exec));
+        live_items.push(live_exec_output(exec));
     }
     if let Some(text) = draft {
-        children.push(live_draft(text));
+        live_items.push(live_draft(text));
     }
     if running {
-        children.push(running_row(draft.is_some(), exec_draft.is_some()));
+        live_items.push(running_row(draft.is_some(), exec_draft.is_some()));
+    }
+    if !live_items.is_empty() {
+        append_live_items(&mut children, live_items);
     }
     let inner = nodes::centered(736, 18, children);
     UiNode::Scroll {
@@ -858,6 +862,27 @@ fn stream(
         },
         children: vec![inner],
     }
+}
+
+fn append_live_items(children: &mut Vec<UiNode>, live_items: Vec<UiNode>) {
+    if let Some(UiNode::Box {
+        style,
+        children: last_children,
+    }) = children.last_mut()
+        && style.gap == Some(6)
+        && style.hover_group.is_none()
+    {
+        last_children.extend(live_items);
+        return;
+    }
+    children.push(nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(6),
+            ..NodeStyle::default()
+        },
+        live_items,
+    ));
 }
 
 fn live_exec_output(exec: &ExecStreamDraft) -> UiNode {

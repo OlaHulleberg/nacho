@@ -8,12 +8,14 @@ mod tests;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
 
 use crate::state::AppState;
+
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Serialize)]
 struct HealthRes {
@@ -41,6 +43,7 @@ pub fn router(state: AppState) -> Router {
         .route("/exec", post(exec::exec_sync))
         .route("/exec/stream", post(exec::exec_stream))
         .route("/changes", get(changes::get_changes))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
 
