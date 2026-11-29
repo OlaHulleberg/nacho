@@ -44,6 +44,28 @@ pub(crate) async fn load_active<H: Host>(host: &H) -> Result<Option<ActiveChoice
     }
 }
 
+pub(crate) async fn load_all<H: Host>(
+    host: &H,
+) -> Result<(Option<ActiveChoice>, BTreeMap<String, ProviderConfig>), HostError> {
+    let request = KvListReq {
+        namespace: NAMESPACE.to_owned(),
+        prefix: String::new(),
+    };
+    let response: KvListRes = call_json(host, services::STORAGE, "kv_list", &request).await?;
+    let mut active = None;
+    let mut configs = BTreeMap::new();
+    for entry in response.entries {
+        if entry.key == ACTIVE {
+            active = serde_json::from_value(entry.value).ok();
+        } else if let Some(provider_id) = entry.key.strip_prefix("cfg:")
+            && let Ok(cfg) = serde_json::from_value(entry.value)
+        {
+            configs.insert(provider_id.to_owned(), cfg);
+        }
+    }
+    Ok((active, configs))
+}
+
 pub(crate) async fn save_active<H: Host>(
     host: &H,
     choice: &ActiveChoice,

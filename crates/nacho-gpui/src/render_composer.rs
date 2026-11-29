@@ -38,9 +38,11 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
         plugin_id,
         action_id,
     };
-    rctx.app
-        .composer_supports_attachments
-        .insert(field_id.clone(), *supports_attachments);
+    if rctx.app.composer_supports_attachments.get(field_id) != Some(supports_attachments) {
+        rctx.app
+            .composer_supports_attachments
+            .insert(field_id.clone(), *supports_attachments);
+    }
     let state = rctx.app.ensure_composer(&spec, rctx.window, rctx.cx);
     let focused = state.focus_handle(rctx.cx).is_focused(rctx.window);
     let palette = rctx.palette;
@@ -48,6 +50,7 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
         .app
         .composer_attachments
         .get(field_id)
+        .filter(|items| !items.is_empty())
         .cloned()
         .unwrap_or_default();
     let mut left_nodes = vec![render_attach_button(
@@ -114,38 +117,41 @@ fn render_composer_textarea(
     pending: &[PendingImage],
 ) -> AnyElement {
     let palette = rctx.palette;
-    let token_lookup: HashMap<String, TokenImageMeta> = pending
-        .iter()
-        .map(|item| {
-            (
-                item.attachment.id.clone(),
-                TokenImageMeta {
-                    name: item.attachment.name.clone(),
-                    size_bytes: item.attachment.size_bytes,
-                    image: item.image.clone(),
-                },
-            )
-        })
-        .collect();
     let paste_view = rctx.cx.entity().clone();
     let paste_fid = field_id.to_owned();
-    let click_view = rctx.cx.entity().clone();
-    let click_fid = field_id.to_owned();
-    let textarea = Textarea::new(state)
+    let mut textarea = Textarea::new(state)
         .appearance(false)
         .bordered(false)
         .on_paste(move |clipboard, window, cx| {
             paste_view.update(cx, |this, cx| {
                 this.handle_composer_paste(&paste_fid, clipboard, window, cx)
             })
-        })
-        .token(move |token_ctx, _, _| render_inline_token_chip(token_ctx, &token_lookup, palette))
-        .on_token_click(move |event, _, cx| {
-            let token_id = event.token().id().to_string();
-            click_view.update(cx, |this, cx| {
-                this.open_composer_lightbox_by_id(&click_fid, &token_id, cx);
-            });
         });
+    if !pending.is_empty() {
+        let token_lookup: HashMap<String, TokenImageMeta> = pending
+            .iter()
+            .map(|item| {
+                (
+                    item.attachment.id.clone(),
+                    TokenImageMeta {
+                        name: item.attachment.name.clone(),
+                        size_bytes: item.attachment.size_bytes,
+                        image: item.image.clone(),
+                    },
+                )
+            })
+            .collect();
+        let click_view = rctx.cx.entity().clone();
+        let click_fid = field_id.to_owned();
+        textarea = textarea
+            .token(move |token_ctx, _, _| render_inline_token_chip(token_ctx, &token_lookup, palette))
+            .on_token_click(move |event, _, cx| {
+                let token_id = event.token().id().to_string();
+                click_view.update(cx, |this, cx| {
+                    this.open_composer_lightbox_by_id(&click_fid, &token_id, cx);
+                });
+            });
+    }
     div().w_full().min_h(px(56.)).child(textarea).into_any_element()
 }
 

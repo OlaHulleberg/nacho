@@ -1,6 +1,8 @@
-use std::sync::{Mutex, MutexGuard};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use nacho_contracts::services;
+use nacho_contracts::session::{GetEventsReq, GetEventsRes};
 use nacho_contracts::storage::{
     KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq, LogAppendReq,
     LogAppendRes, LogEntry, LogReadReq, LogReadRes,
@@ -11,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::api;
+use crate::codec;
 use crate::fault::Fault;
 use crate::store::Store;
 
@@ -108,12 +111,14 @@ impl Store for NativeStore<'_> {
 
 pub struct SessionLogNativePlugin {
     context: Mutex<Option<Context>>,
+    events_cache: RwLock<HashMap<String, Arc<[u8]>>>,
 }
 
 impl SessionLogNativePlugin {
     pub fn new() -> Self {
         Self {
             context: Mutex::new(None),
+            events_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -127,6 +132,60 @@ impl SessionLogNativePlugin {
         self.recovered().clone().ok_or_else(|| {
             KernelError::plugin("not_mounted", "session-log native plugin is not mounted")
         })
+    }
+
+    async fn cached_get_events(
+        &self,
+        store: &NativeStore<'_>,
+        body: &[u8],
+    ) -> Result<Payload, KernelError> {
+        let req: GetEventsReq = codec::decode(body)?;
+        let cacheable = req.after_seq == 0 && req.limit.is_none();
+        if cacheable {
+            let guard = self.events_cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(bytes) = guard.get(&req.session_id) {
+                return Ok(json_payload(bytes));
+            }
+        }
+        let entries = store
+            .log_read(&codec::stream(&req.session_id), req.after_seq, req.limit)
+            .await?;
+        let events = entries
+            .iter()
+            .map(|entry| codec::event_from_record(entry.seq, &req.session_id, &entry.data))
+            .collect();
+        let payload = Payload::json(&GetEventsRes { events })?;
+        if cacheable {
+            let mut guard = self.events_cache.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(req.session_id, Arc::from(payload.body.as_slice()));
+        }
+        Ok(payload)
+    }
+
+    fn invalidate_from_input(&self, method: &str, body: &[u8]) {
+        if !matches!(method, "append_event" | "delete_session" | "fork_session") {
+            return;
+        }
+        let mut guard = self.events_cache.write().unwrap_or_else(|e| e.into_inner());
+        let parsed = serde_json::from_slice::<Value>(body).ok();
+        let target = parsed.as_ref().and_then(|v| {
+            v.get("session_id")
+                .or_else(|| v.get("id"))
+                .or_else(|| v.get("new_session_id"))
+                .and_then(Value::as_str)
+        });
+        if let Some(id) = target {
+            guard.remove(id);
+        } else {
+            guard.clear();
+        }
+    }
+}
+
+fn json_payload(bytes: &[u8]) -> Payload {
+    Payload {
+        content_type: "application/json".to_owned(),
+        body: bytes.to_vec(),
     }
 }
 
@@ -156,6 +215,10 @@ impl PluginInstance for SessionLogNativePlugin {
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             self.recovered().take();
+            self.events_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             Ok(())
         })
     }
@@ -175,7 +238,11 @@ impl PluginInstance for SessionLogNativePlugin {
             }
             let context = self.mounted()?;
             let store = NativeStore::new(&context);
+            if method == "get_events" {
+                return self.cached_get_events(&store, &input.body).await;
+            }
             let output = api::handle(&store, method, &input.body).await?;
+            self.invalidate_from_input(method, &input.body);
             Payload::json(&output)
         })
     }

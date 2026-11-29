@@ -105,6 +105,22 @@ pub(crate) async fn snapshot<H: Host>(
         .collect())
 }
 
+pub(crate) async fn file_sizes<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<BTreeMap<String, usize>, HostError> {
+    let request = KvListReq {
+        namespace: namespace(session_id),
+        prefix: String::new(),
+    };
+    let response: KvListRes = call_json(host, services::STORAGE, "kv_list", &request).await?;
+    Ok(response
+        .entries
+        .into_iter()
+        .filter_map(|entry| entry.value.as_str().map(|s| (entry.key, s.len())))
+        .collect())
+}
+
 pub(crate) async fn commit<H: Host>(
     host: &H,
     session_id: &str,

@@ -31,25 +31,37 @@ pub struct ChatListData {
     pub metrics: ChatListMetrics,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChatSyncOutcome {
+    Unchanged,
+    Updated,
+    Reset,
+}
+
 pub fn new_chat_list_state() -> ListState {
     let state = ListState::new(0, ListAlignment::Top, px(280.));
     state.set_follow_mode(FollowMode::Tail);
     state
 }
 
-pub fn extract_chat_list(root: &UiNode) -> Option<ChatListData> {
-    let (style, children) = find_chat_scroll(root)?;
-    Some(build_chat_list_data(style, children))
+pub fn take_chat_list(root: &mut UiNode) -> Option<ChatListData> {
+    let (style, children) = find_chat_scroll_mut(root)?;
+    let taken = std::mem::take(children);
+    Some(build_chat_list_data_owned(style, taken))
 }
 
 pub fn build_chat_list_data(style: &NodeStyle, children: &[UiNode]) -> ChatListData {
+    build_chat_list_data_owned(style, children.to_vec())
+}
+
+fn build_chat_list_data_owned(style: &NodeStyle, children: Vec<UiNode>) -> ChatListData {
     let pad_x = style.padding_x.unwrap_or(24);
     let pad_y = style.padding_y.unwrap_or(24).max(24);
-    let (turns, max_width, turn_gap) = unwrap_centered(children);
+    let (turns, max_width, turn_gap) = unwrap_centered_owned(children);
     let mut rows = Vec::with_capacity(turns.len());
-    for (turn_idx, turn) in turns.iter().enumerate() {
+    for (turn_idx, turn) in turns.into_iter().enumerate() {
         let first_gap = if turn_idx == 0 { 0 } else { turn_gap };
-        push_turn_rows(turn, first_gap, &mut rows);
+        push_turn_rows_owned(turn, first_gap, &mut rows);
     }
     ChatListData {
         rows: Arc::new(rows),
@@ -65,21 +77,21 @@ pub fn sync_chat_list_state(
     prev: Option<&ChatListData>,
     next: Option<&ChatListData>,
     state: &ListState,
-) -> bool {
+) -> ChatSyncOutcome {
     let Some(next) = next else {
         if prev.is_some() {
             state.reset(0);
             state.set_follow_mode(FollowMode::Tail);
-            return true;
+            return ChatSyncOutcome::Reset;
         }
-        return false;
+        return ChatSyncOutcome::Unchanged;
     };
     let next_len = next.rows.len();
     let Some(prev) = prev else {
         state.reset(next_len);
         state.set_follow_mode(FollowMode::Tail);
         state.scroll_to_end();
-        return true;
+        return ChatSyncOutcome::Reset;
     };
     let prev_len = prev.rows.len();
     let first_diff = prev
@@ -88,20 +100,23 @@ pub fn sync_chat_list_state(
         .zip(next.rows.iter())
         .position(|(a, b)| a != b)
         .unwrap_or_else(|| prev_len.min(next_len));
-    let thread_switched = first_diff == 0 && prev_len > 0;
-    if thread_switched {
+    if first_diff == 0 && prev_len > 0 {
         state.reset(next_len);
         state.set_follow_mode(FollowMode::Tail);
         state.scroll_to_end();
-        return true;
+        return ChatSyncOutcome::Reset;
     }
     if first_diff < prev_len || next_len != prev_len {
         state.splice(first_diff..prev_len, next_len - first_diff);
         if state.is_following_tail() {
             state.scroll_to_end();
         }
+        return ChatSyncOutcome::Updated;
     }
-    false
+    if prev.metrics != next.metrics {
+        return ChatSyncOutcome::Updated;
+    }
+    ChatSyncOutcome::Unchanged
 }
 
 pub fn render_virtual_chat_scroll(
@@ -204,17 +219,17 @@ fn render_chat_row(
         .into_any_element()
 }
 
-fn unwrap_centered(children: &[UiNode]) -> (&[UiNode], u16, u16) {
-    if let [
-        UiNode::Box {
+fn unwrap_centered_owned(mut children: Vec<UiNode>) -> (Vec<UiNode>, u16, u16) {
+    if children.len() == 1
+        && let Some(UiNode::Box { style, .. }) = children.first()
+        && style.center_x
+        && let Some(UiNode::Box {
             style,
             children: inner,
-        },
-    ] = children
-        && style.center_x
+        }) = children.pop()
     {
         return (
-            inner.as_slice(),
+            inner,
             style.max_width.unwrap_or(736),
             style.gap.unwrap_or(18),
         );
@@ -222,26 +237,35 @@ fn unwrap_centered(children: &[UiNode]) -> (&[UiNode], u16, u16) {
     (children, 736, 18)
 }
 
-fn push_turn_rows(turn: &UiNode, first_gap: u16, out: &mut Vec<ChatListRow>) {
-    if let UiNode::Box { style, children } = turn
-        && is_flattenable_turn_box(style)
-        && !children.is_empty()
-    {
-        let item_gap = style.gap.unwrap_or(6);
-        for (idx, item) in children.iter().enumerate() {
-            let gap_above = if idx == 0 { first_gap } else { item_gap };
-            out.push(ChatListRow {
-                node: item.clone(),
-                gap_above,
-                animate: is_live_node(item),
-            });
+fn push_turn_rows_owned(turn: UiNode, first_gap: u16, out: &mut Vec<ChatListRow>) {
+    if let UiNode::Box { style, children } = turn {
+        if is_flattenable_turn_box(&style) && !children.is_empty() {
+            let item_gap = style.gap.unwrap_or(6);
+            for (idx, item) in children.into_iter().enumerate() {
+                let gap_above = if idx == 0 { first_gap } else { item_gap };
+                let animate = is_live_node(&item);
+                out.push(ChatListRow {
+                    node: item,
+                    gap_above,
+                    animate,
+                });
+            }
+            return;
         }
+        let wrapped = UiNode::Box { style, children };
+        let animate = is_live_node(&wrapped);
+        out.push(ChatListRow {
+            node: wrapped,
+            gap_above: first_gap,
+            animate,
+        });
         return;
     }
+    let animate = is_live_node(&turn);
     out.push(ChatListRow {
-        node: turn.clone(),
+        node: turn,
         gap_above: first_gap,
-        animate: is_live_node(turn),
+        animate,
     });
 }
 
@@ -265,22 +289,31 @@ fn is_live_node(node: &UiNode) -> bool {
     }
 }
 
-fn find_chat_scroll(node: &UiNode) -> Option<(&NodeStyle, &[UiNode])> {
+fn find_chat_scroll_mut(node: &mut UiNode) -> Option<(&NodeStyle, &mut Vec<UiNode>)> {
     match node {
         UiNode::Scroll {
             id,
             style,
             children,
-        } if id == "chat-scroll" => Some((style, children.as_slice())),
+        } => {
+            if id == "chat-scroll" {
+                return Some((style, children));
+            }
+            for child in children {
+                if let Some(found) = find_chat_scroll_mut(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
         UiNode::Box { children, .. }
         | UiNode::Clickable { children, .. }
-        | UiNode::Scroll { children, .. }
         | UiNode::Column { children, .. }
         | UiNode::Row { children, .. }
         | UiNode::Grid { children, .. }
         | UiNode::Card { children, .. } => {
             for child in children {
-                if let Some(found) = find_chat_scroll(child) {
+                if let Some(found) = find_chat_scroll_mut(child) {
                     return Some(found);
                 }
             }
@@ -361,8 +394,8 @@ mod tests {
                 },
             ],
         };
-        let tree = sample_chat(vec![user, assistant_turn]);
-        let data = extract_chat_list(&tree).expect("chat list extracted");
+        let mut tree = sample_chat(vec![user, assistant_turn]);
+        let data = take_chat_list(&mut tree).expect("chat list extracted");
         assert_eq!(data.metrics.max_width, 736);
         assert_eq!(data.metrics.pad_x, 24);
         assert_eq!(data.metrics.pad_y, 24);
@@ -382,30 +415,36 @@ mod tests {
     #[test]
     fn sync_splices_incremental_tail_and_resets_on_thread_switch() {
         let state = new_chat_list_state();
-        let initial = extract_chat_list(&sample_chat(vec![
-            markdown_box("t1-msg-1"),
-            markdown_box("t1-msg-2"),
-        ]))
-        .expect("initial");
-        assert!(sync_chat_list_state(None, Some(&initial), &state));
+        let mut t1 = sample_chat(vec![markdown_box("t1-msg-1"), markdown_box("t1-msg-2")]);
+        let initial = take_chat_list(&mut t1).expect("initial");
+        assert_eq!(
+            sync_chat_list_state(None, Some(&initial), &state),
+            ChatSyncOutcome::Reset
+        );
         assert_eq!(state.item_count(), 2);
+        assert_eq!(
+            sync_chat_list_state(Some(&initial), Some(&initial), &state),
+            ChatSyncOutcome::Unchanged
+        );
 
-        let appended = extract_chat_list(&sample_chat(vec![
+        let mut t1_app = sample_chat(vec![
             markdown_box("t1-msg-1"),
             markdown_box("t1-msg-2"),
             markdown_box("t1-msg-3"),
-        ]))
-        .expect("appended");
-        assert!(!sync_chat_list_state(Some(&initial), Some(&appended), &state));
+        ]);
+        let appended = take_chat_list(&mut t1_app).expect("appended");
+        assert_eq!(
+            sync_chat_list_state(Some(&initial), Some(&appended), &state),
+            ChatSyncOutcome::Updated
+        );
         assert_eq!(state.item_count(), 3);
 
-        let other_thread = extract_chat_list(&sample_chat(vec![markdown_box("t2-msg-1")]))
-            .expect("other thread");
-        assert!(sync_chat_list_state(
-            Some(&appended),
-            Some(&other_thread),
-            &state
-        ));
+        let mut t2 = sample_chat(vec![markdown_box("t2-msg-1")]);
+        let other_thread = take_chat_list(&mut t2).expect("other thread");
+        assert_eq!(
+            sync_chat_list_state(Some(&appended), Some(&other_thread), &state),
+            ChatSyncOutcome::Reset
+        );
         assert_eq!(state.item_count(), 1);
     }
 }

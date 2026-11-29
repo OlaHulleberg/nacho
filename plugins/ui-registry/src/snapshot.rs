@@ -12,7 +12,7 @@ use nacho_contracts::ui::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::host::{Host, HostError, call_json};
+use crate::host::{Host, HostError, call_json, join2};
 use crate::store;
 
 pub(crate) const MAX_SLOT_DEPTH: usize = 8;
@@ -32,12 +32,26 @@ pub(crate) async fn build<H: Host>(
     host: &H,
     include_surfaces: bool,
 ) -> Result<UiSnapshot, HostError> {
-    let mut surfaces: Vec<UiSurface> = store::list(host, store::SURFACES).await?;
-    let mut providers: Vec<RegisterUiProviderReq> = store::list(host, store::PROVIDERS).await?;
-    let mut themes: Vec<SetThemePatchReq> = store::list(host, store::THEMES).await?;
-    let mut layouts: Vec<SetLayoutPatchReq> = store::list(host, store::LAYOUTS).await?;
+    let (((surfaces, providers), (themes, layouts)), active) = join2(
+        join2(
+            join2(
+                store::list::<_, UiSurface>(host, store::SURFACES),
+                store::list::<_, RegisterUiProviderReq>(host, store::PROVIDERS),
+            ),
+            join2(
+                store::list::<_, SetThemePatchReq>(host, store::THEMES),
+                store::list::<_, SetLayoutPatchReq>(host, store::LAYOUTS),
+            ),
+        ),
+        active_plugins(host),
+    )
+    .await;
+    let mut surfaces = surfaces?;
+    let mut providers = providers?;
+    let mut themes = themes?;
+    let mut layouts = layouts?;
 
-    if let Some(active) = active_plugins(host).await? {
+    if let Some(active) = active? {
         surfaces.retain(|surface| active.contains(&surface.plugin_id));
         providers.retain(|provider| active.contains(&provider.plugin_id));
         themes.retain(|theme| active.contains(&theme.plugin_id));

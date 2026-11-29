@@ -37,7 +37,7 @@ struct ToolResult {
     files_modified: Vec<String>,
 }
 
-pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, String>) -> Vec<UiNode> {
+pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, usize>) -> Vec<UiNode> {
     let results = collect_results(events);
     let mut seen_calls = std::collections::HashSet::<String>::new();
     let mut nodes: Vec<UiNode> = Vec::new();
@@ -874,10 +874,10 @@ fn is_model_config_error(message: &str) -> bool {
         || lower.contains("429")
 }
 
-fn changed_files(files: &BTreeMap<String, String>) -> UiNode {
+fn changed_files(files: &BTreeMap<String, usize>) -> UiNode {
     let rows = files
         .iter()
-        .map(|(path, body)| file_row(path, body.len()))
+        .map(|(path, len)| file_row(path, *len))
         .collect();
     UiNode::Collapsible {
         id: "chat-changed-files".to_owned(),

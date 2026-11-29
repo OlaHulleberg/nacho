@@ -34,6 +34,25 @@ pub(crate) trait Host: Sync {
         input: Value,
     ) -> HostFuture<'a, Result<Value, HostError>>;
 
+    fn call_bytes<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Vec<u8>,
+    ) -> HostFuture<'a, Result<Vec<u8>, HostError>> {
+        Box::pin(async move {
+            let value = if input.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&input)
+                    .map_err(|error| HostError::new("deserialize", error.to_string()))?
+            };
+            let output = self.call(service, method, value).await?;
+            serde_json::to_vec(&output)
+                .map_err(|error| HostError::new("serialize", error.to_string()))
+        })
+    }
+
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>>;
 }
 
@@ -48,10 +67,16 @@ where
     Req: Serialize,
     Res: DeserializeOwned,
 {
-    let input = serde_json::to_value(request)
+    let input = serde_json::to_vec(request)
         .map_err(|error| HostError::new("serialize", error.to_string()))?;
-    let output = host.call(service, method, input).await?;
-    serde_json::from_value(output).map_err(|error| HostError::new("deserialize", error.to_string()))
+    let bytes = host.call_bytes(service, method, input).await?;
+    if bytes.is_empty() {
+        serde_json::from_value(Value::Null)
+            .map_err(|error| HostError::new("deserialize", error.to_string()))
+    } else {
+        serde_json::from_slice(&bytes)
+            .map_err(|error| HostError::new("deserialize", error.to_string()))
+    }
 }
 
 pub(crate) async fn call_void<H, Req>(
@@ -64,9 +89,9 @@ where
     H: Host,
     Req: Serialize,
 {
-    let input = serde_json::to_value(request)
+    let input = serde_json::to_vec(request)
         .map_err(|error| HostError::new("serialize", error.to_string()))?;
-    let _ = host.call(service, method, input).await?;
+    let _ = host.call_bytes(service, method, input).await?;
     Ok(())
 }
 

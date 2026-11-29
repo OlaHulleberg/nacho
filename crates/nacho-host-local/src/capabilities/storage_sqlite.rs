@@ -170,6 +170,17 @@ impl SqliteStoragePlugin {
 
     fn kv_put(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: KvPutReq = input.parse_json()?;
+        {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .kv
+                .get(&req.namespace)
+                .and_then(|ns| ns.get(&req.key))
+                == Some(&req.value)
+            {
+                return ok_payload();
+            }
+        }
         let text = serde_json::to_string(&req.value).map_err(json_err)?;
         {
             let connection = self.connection()?;

@@ -3,7 +3,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 use gpui::{
@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::client::{ClientError, DEFAULT_LOCAL_RPC_URL, EndpointKind, NachoClient};
 use crate::media::{self, LightboxEntry, LightboxState, MAX_ATTACHMENTS_PER_MESSAGE, PendingImage};
 use crate::render_chat_list::{
-    ChatListData, extract_chat_list, new_chat_list_state, sync_chat_list_state,
+    ChatListData, ChatSyncOutcome, new_chat_list_state, sync_chat_list_state, take_chat_list,
 };
 use crate::render_content::{build_markdown_style, escape_plain_html};
 use crate::theme::{NachoPalette, NachoThemeMode, apply_gpui_theme_with_patch};
@@ -999,11 +999,16 @@ impl NachoApp {
         let snapshot_gen = Arc::clone(&self.snapshot_gen);
         let action_in_flight = Arc::clone(&self.action_in_flight);
         cx.spawn(async move |this, cx| {
+            let min_gap = Duration::from_millis(24);
+            let mut last_fetch: Option<Instant> = None;
             while let Some(first) = notify_rx.recv().await {
                 let mut needs_refresh = first == RefreshSignal::Event;
-                cx.background_executor()
-                    .timer(Duration::from_millis(32))
-                    .await;
+                if let Some(prev) = last_fetch {
+                    let elapsed = prev.elapsed();
+                    if elapsed < min_gap {
+                        cx.background_executor().timer(min_gap - elapsed).await;
+                    }
+                }
                 while let Ok(sig) = notify_rx.try_recv() {
                     needs_refresh = sig == RefreshSignal::Event;
                 }
@@ -1016,6 +1021,7 @@ impl NachoApp {
                 let Some(transport) = transport else {
                     continue;
                 };
+                last_fetch = Some(Instant::now());
                 let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let result =
                     run_on_tokio(&runtime, async move { transport.get_ui_snapshot().await }).await;
@@ -1054,14 +1060,21 @@ impl NachoApp {
     ) -> bool {
         match result {
             Ok(mut snapshot) => {
-                let next_root = snapshot.root.take();
+                let mut next_root = snapshot.root.take();
+                let next_chat = next_root.as_mut().and_then(take_chat_list);
                 let theme_changed = self.ui_root.is_none() || self.ui.theme != snapshot.theme;
                 let root_changed = self.ui_root.as_deref() != next_root.as_ref();
+                let chat_sync = sync_chat_list_state(
+                    self.chat_list.as_ref(),
+                    next_chat.as_ref(),
+                    &self.chat_list_state,
+                );
                 let meta_changed =
                     self.ui.layout != snapshot.layout || self.ui.surfaces != snapshot.surfaces;
                 if self.connection == ConnectionStatus::Connected
                     && !theme_changed
                     && !root_changed
+                    && chat_sync == ChatSyncOutcome::Unchanged
                     && !meta_changed
                 {
                     return false;
@@ -1074,16 +1087,13 @@ impl NachoApp {
                     self.markdown_style = build_markdown_style(self.palette);
                     apply_gpui_theme_with_patch(mode, &self.ui.theme, cx);
                 }
-                if root_changed {
-                    let next_chat = next_root.as_ref().and_then(extract_chat_list);
-                    if sync_chat_list_state(
-                        self.chat_list.as_ref(),
-                        next_chat.as_ref(),
-                        &self.chat_list_state,
-                    ) {
-                        self.text_view_states.clear();
-                    }
+                if chat_sync == ChatSyncOutcome::Reset {
+                    self.text_view_states.clear();
+                }
+                if chat_sync != ChatSyncOutcome::Unchanged {
                     self.chat_list = next_chat;
+                }
+                if root_changed {
                     self.ui_root = next_root.map(Arc::new);
                 }
                 true

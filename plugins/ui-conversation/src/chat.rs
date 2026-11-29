@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 
 use nacho_contracts::llm::ReasoningEffort;
 use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
@@ -16,7 +17,7 @@ use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde_json::{Value, json};
 
 use crate::events;
-use crate::host::{Host, HostError, call_json};
+use crate::host::{Host, HostError, call_json, join2};
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action, Dropdown};
 use crate::projects::{self, ProjectsView};
@@ -24,16 +25,129 @@ use crate::providers::{self, ProvidersView};
 use crate::runtime::{self, RuntimeView};
 use crate::state::{self, StudioState};
 
+struct CachedEventUi {
+    session_id: String,
+    fingerprint: (usize, u64),
+    has_events: bool,
+    files: BTreeMap<String, usize>,
+    nodes: Vec<UiNode>,
+}
+
+enum LoadedEvents {
+    Empty,
+    Cached {
+        session_id: String,
+        fingerprint: (usize, u64),
+        has_events: bool,
+        files: BTreeMap<String, usize>,
+        nodes: Vec<UiNode>,
+        raw: Vec<u8>,
+    },
+    Fresh {
+        session_id: String,
+        fingerprint: (usize, u64),
+        events: Vec<SessionEvent>,
+    },
+}
+
+impl LoadedEvents {
+    fn has_events(&self) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Cached { has_events, .. } => *has_events,
+            Self::Fresh { events, .. } => !events.is_empty(),
+        }
+    }
+
+    fn into_nodes(self, files: &BTreeMap<String, usize>) -> Vec<UiNode> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Cached {
+                session_id,
+                fingerprint,
+                has_events,
+                files: cached_files,
+                nodes,
+                raw,
+            } => {
+                if &cached_files == files {
+                    return nodes;
+                }
+                let events = parse_events_bytes(&raw);
+                let built = events::build(&events, files);
+                store_events_cache(CachedEventUi {
+                    session_id,
+                    fingerprint,
+                    has_events,
+                    files: files.clone(),
+                    nodes: built.clone(),
+                });
+                built
+            }
+            Self::Fresh {
+                session_id,
+                fingerprint,
+                events,
+            } => {
+                let has_events = !events.is_empty();
+                let built = events::build(&events, files);
+                store_events_cache(CachedEventUi {
+                    session_id,
+                    fingerprint,
+                    has_events,
+                    files: files.clone(),
+                    nodes: built.clone(),
+                });
+                built
+            }
+        }
+    }
+}
+
+fn events_cache() -> &'static Mutex<Option<CachedEventUi>> {
+    static CACHE: OnceLock<Mutex<Option<CachedEventUi>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn store_events_cache(entry: CachedEventUi) {
+    *events_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn parse_events_bytes(bytes: &[u8]) -> Vec<SessionEvent> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_slice::<GetEventsRes>(bytes)
+        .map(|res| res.events)
+        .unwrap_or_default()
+}
+
 pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let studio = state::load(host).await?;
-    let sessions = load_sessions(host).await;
-    let runtimes = runtime::view(host, studio.selected_session_id.as_deref()).await;
-    let providers = providers::load(host, &studio.selected_provider_id).await;
-    let projects = projects::load(host).await;
-    let events = load_events(host, &studio).await?;
-    let running = turn_running(host, studio.selected_session_id.as_deref()).await;
+    let sid = studio.selected_session_id.as_deref();
+    let (((sessions, runtimes), (providers, projects)), (loaded_events, running)) = join2(
+        join2(
+            join2(load_sessions(host), runtime::view(host, sid)),
+            join2(
+                providers::load(host, &studio.selected_provider_id),
+                projects::load(host),
+            ),
+        ),
+        join2(load_events(host, &studio), turn_running(host, sid)),
+    )
+    .await;
+    let loaded_events = loaded_events?;
     let (stream_draft, exec_draft) = load_live_drafts(host, &studio, running).await;
-    let has_messages = !events.is_empty() || stream_draft.is_some();
+    let has_messages = loaded_events.has_events() || stream_draft.is_some();
     let (files, git) = load_thread_extras(host, &studio, &projects, has_messages).await?;
     let title = thread_title(&studio, &sessions);
     let parent_link = subagent_parent(&studio, &sessions);
@@ -44,9 +158,9 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     if !has_messages {
         main.push(hero(&runtimes, &providers, &projects));
     } else {
+        let event_nodes = loaded_events.into_nodes(&files);
         main.push(stream(
-            &events,
-            &files,
+            event_nodes,
             running,
             stream_draft.as_deref(),
             exec_draft.as_ref(),
@@ -77,10 +191,12 @@ async fn load_live_drafts<H: Host>(
         return (None, None);
     }
     let sid = studio.selected_session_id.as_deref();
-    (
-        load_stream_draft(host, sid).await,
-        load_exec_stream(host, sid).await,
-    )
+    join2(load_stream_draft(host, sid), load_exec_stream(host, sid)).await
+}
+
+#[derive(serde::Deserialize)]
+struct FileSizesRes {
+    files: BTreeMap<String, usize>,
 }
 
 async fn load_thread_extras<H: Host>(
@@ -88,13 +204,12 @@ async fn load_thread_extras<H: Host>(
     studio: &StudioState,
     projects: &ProjectsView,
     has_messages: bool,
-) -> Result<(BTreeMap<String, String>, GitStatusRes), HostError> {
+) -> Result<(BTreeMap<String, usize>, GitStatusRes), HostError> {
     if !has_messages {
         return Ok((BTreeMap::new(), GitStatusRes::default()));
     }
-    let files = load_files(host, studio).await?;
-    let git = project_status(host, projects).await;
-    Ok((files, git))
+    let (files, git) = join2(load_files(host, studio), project_status(host, projects)).await;
+    Ok((files?, git))
 }
 
 fn banner_row(message: &str) -> UiNode {
@@ -135,31 +250,65 @@ async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
 async fn load_events<H: Host>(
     host: &H,
     studio: &StudioState,
-) -> Result<Vec<SessionEvent>, HostError> {
+) -> Result<LoadedEvents, HostError> {
     let Some(session_id) = studio.selected_session_id.clone() else {
-        return Ok(Vec::new());
+        return Ok(LoadedEvents::Empty);
     };
     let request = GetEventsReq {
-        session_id,
+        session_id: session_id.clone(),
         after_seq: 0,
         limit: None,
     };
-    match call_json::<_, _, GetEventsRes>(host, services::SESSION, "get_events", &request).await {
-        Ok(response) => Ok(response.events),
-        Err(_) => Ok(Vec::new()),
+    let Ok(input) = serde_json::to_vec(&request) else {
+        return Ok(LoadedEvents::Empty);
+    };
+    let Ok(raw) = host.call_bytes(services::SESSION, "get_events", input).await else {
+        return Ok(LoadedEvents::Empty);
+    };
+    let fingerprint = (raw.len(), fnv1a_64(&raw));
+    {
+        let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref()
+            && cached.session_id == session_id
+            && cached.fingerprint == fingerprint
+        {
+            return Ok(LoadedEvents::Cached {
+                session_id,
+                fingerprint,
+                has_events: cached.has_events,
+                files: cached.files.clone(),
+                nodes: cached.nodes.clone(),
+                raw,
+            });
+        }
     }
+    let events = parse_events_bytes(&raw);
+    Ok(LoadedEvents::Fresh {
+        session_id,
+        fingerprint,
+        events,
+    })
 }
 
 async fn load_files<H: Host>(
     host: &H,
     studio: &StudioState,
-) -> Result<BTreeMap<String, String>, HostError> {
+) -> Result<BTreeMap<String, usize>, HostError> {
     let Some(session_id) = studio.selected_session_id.clone() else {
         return Ok(BTreeMap::new());
     };
     let request = SnapshotReq { session_id };
+    if let Ok(response) =
+        call_json::<_, _, FileSizesRes>(host, services::WORKSPACE, "file_sizes", &request).await
+    {
+        return Ok(response.files);
+    }
     match call_json::<_, _, SnapshotRes>(host, services::WORKSPACE, "snapshot", &request).await {
-        Ok(response) => Ok(response.files),
+        Ok(response) => Ok(response
+            .files
+            .into_iter()
+            .map(|(path, body)| (path, body.len()))
+            .collect()),
         Err(_) => Ok(BTreeMap::new()),
     }
 }
@@ -861,13 +1010,11 @@ fn starters() -> UiNode {
 }
 
 fn stream(
-    events: &[SessionEvent],
-    files: &BTreeMap<String, String>,
+    mut children: Vec<UiNode>,
     running: bool,
     draft: Option<&str>,
     exec_draft: Option<&ExecStreamDraft>,
 ) -> UiNode {
-    let mut children = events::build(events, files);
     let mut live_items = Vec::new();
     if let Some(exec) = exec_draft {
         live_items.push(live_exec_output(exec));

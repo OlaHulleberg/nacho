@@ -117,20 +117,17 @@ pub(crate) fn active_provider_icon(state: &ProviderStateRes) -> Option<String> {
 }
 
 pub(crate) fn choices(state: &ProviderStateRes) -> Vec<ModelChoice> {
+    let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
     let mut choices: Vec<ModelChoice> = Vec::new();
     for provider in state.providers.iter().filter(|provider| ready(provider)) {
         for model in &provider.models {
-            let choice = ModelChoice {
-                provider_id: provider.id.clone(),
-                provider_label: provider.label.clone(),
-                provider_icon: provider.icon.clone(),
-                model: model.clone(),
-            };
-            if !choices
-                .iter()
-                .any(|known| known.provider_id == choice.provider_id && known.model == choice.model)
-            {
-                choices.push(choice);
+            if seen.insert((provider.id.as_str(), model.as_str())) {
+                choices.push(ModelChoice {
+                    provider_id: provider.id.clone(),
+                    provider_label: provider.label.clone(),
+                    provider_icon: provider.icon.clone(),
+                    model: model.clone(),
+                });
             }
         }
     }

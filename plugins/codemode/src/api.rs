@@ -43,6 +43,7 @@ pub(crate) async fn dispatch<H: Host>(
         (services::WORKSPACE, "delete_file") => delete_file(host, input).await,
         (services::WORKSPACE, "list_files") => list_files(host, input).await,
         (services::WORKSPACE, "snapshot") => snapshot(host, input).await,
+        (services::WORKSPACE, "file_sizes") => file_sizes(host, input).await,
         (services::WORKSPACE, "set_hydration") => set_hydration(host, input).await,
         (services::WORKSPACE, "get_hydration") => get_hydration(host, input).await,
         (services::CODEMODE, "tool_def") => tool_def(),
@@ -116,6 +117,12 @@ async fn snapshot<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: SnapshotReq = decode(input)?;
     let files = vfs::snapshot(host, &request.session_id).await?;
     encode(&SnapshotRes { files })
+}
+
+async fn file_sizes<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let request: SnapshotReq = decode(input)?;
+    let files = vfs::file_sizes(host, &request.session_id).await?;
+    Ok(json!({ "files": files }))
 }
 
 fn tool_def() -> Result<Value, HostError> {

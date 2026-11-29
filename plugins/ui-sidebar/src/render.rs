@@ -14,7 +14,7 @@ use nacho_contracts::ui::{
 use serde_json::{Value, json};
 
 use crate::api::PRIORITY;
-use crate::host::{Host, HostError, call_json, encode};
+use crate::host::{Host, HostError, call_json, encode, join2};
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
 use crate::projects::{self, ProjectView};
@@ -43,13 +43,19 @@ struct ThreadListInput<'a> {
 }
 
 pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
-    let studio = state::load(host).await?;
-    let runtimes = runtime::load(host).await;
-    let accounts = load_accounts(host).await;
+    encode(&surface(host).await?)
+}
+
+pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
+    let (studio, (runtimes, accounts)) =
+        join2(state::load(host), join2(runtime::load(host), load_accounts(host))).await;
+    let studio = studio?;
     let root = if studio.sidebar_open {
-        let sessions = load_sessions(host).await;
-        let projects = projects::load(host).await;
-        let provider_icon = load_provider_icon(host).await;
+        let ((sessions, projects), provider_icon) = join2(
+            join2(load_sessions(host), projects::load(host)),
+            load_provider_icon(host),
+        )
+        .await;
         let running_ids = load_running_sessions(host, &sessions).await;
         let list_input = ThreadListInput {
             studio: &studio,
@@ -69,7 +75,7 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     } else {
         compact_rail(&studio, &runtimes, &accounts)
     };
-    encode(&UiSurface {
+    Ok(UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),

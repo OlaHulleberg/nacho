@@ -1,21 +1,26 @@
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
 
 use nacho_contracts::services;
+use nacho_contracts::workspace::SnapshotReq;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
+use crate::vfs;
 
 pub struct CodeModeNativePlugin {
     ctx: Mutex<Option<Context>>,
+    sizes_cache: RwLock<HashMap<String, Arc<[u8]>>>,
 }
 
 impl CodeModeNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            sizes_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -25,6 +30,45 @@ impl CodeModeNativePlugin {
             .unwrap_or_else(|error| error.into_inner())
             .clone()
             .ok_or_else(|| KernelError::plugin("not_mounted", "codemode plugin is not mounted"))
+    }
+
+    async fn cached_file_sizes(
+        &self,
+        host: &ContextHost,
+        input: &Payload,
+    ) -> Result<Payload, KernelError> {
+        let req: SnapshotReq = input.parse_json()?;
+        {
+            let guard = self.sizes_cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(bytes) = guard.get(&req.session_id) {
+                return Ok(Payload {
+                    content_type: "application/json".to_owned(),
+                    body: bytes.to_vec(),
+                });
+            }
+        }
+        let sizes = vfs::file_sizes(host, &req.session_id)
+            .await
+            .map_err(kernel_error)?;
+        let payload = Payload::json(&json!({ "files": sizes }))?;
+        let mut guard = self.sizes_cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(req.session_id, Arc::from(payload.body.as_slice()));
+        Ok(payload)
+    }
+
+    fn invalidate_sizes(&self, service: &str, method: &str, value: &Value) {
+        let mutates = (service == services::WORKSPACE
+            && matches!(method, "write_file" | "delete_file"))
+            || (service == services::CODEMODE && method == "run");
+        if !mutates {
+            return;
+        }
+        let mut guard = self.sizes_cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(sid) = value.get("session_id").and_then(Value::as_str) {
+            guard.remove(sid);
+        } else {
+            guard.clear();
+        }
     }
 }
 
@@ -83,6 +127,10 @@ impl PluginInstance for CodeModeNativePlugin {
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
+            self.sizes_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             Ok(())
         })
     }
@@ -96,10 +144,14 @@ impl PluginInstance for CodeModeNativePlugin {
         Box::pin(async move {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
+            if service == services::WORKSPACE && method == "file_sizes" {
+                return self.cached_file_sizes(&host, &input).await;
+            }
             let value = request_json(&input)?;
-            let output = api::dispatch(&host, service, method, value)
+            let output = api::dispatch(&host, service, method, value.clone())
                 .await
                 .map_err(kernel_error)?;
+            self.invalidate_sizes(service, method, &value);
             Payload::json(&output)
         })
     }

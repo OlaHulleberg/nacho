@@ -6,6 +6,7 @@ use serde_json::Value;
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
+use crate::render;
 
 pub struct ConversationNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -54,6 +55,26 @@ impl Host for ContextHost {
                 .await
                 .map_err(host_error)?;
             response_json(&response)
+        })
+    }
+
+    fn call_bytes<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Vec<u8>,
+    ) -> HostFuture<'a, Result<Vec<u8>, HostError>> {
+        let ctx = self.ctx.clone();
+        Box::pin(async move {
+            let payload = Payload {
+                content_type: "application/json".to_owned(),
+                body: input,
+            };
+            let response = ctx
+                .call_service(service, method, payload)
+                .await
+                .map_err(host_error)?;
+            Ok(response.body)
         })
     }
 
@@ -107,6 +128,10 @@ impl PluginInstance for ConversationNativePlugin {
         Box::pin(async move {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
+            if service == SERVICE && method == "render_ui" {
+                let surface = render::surface(&host).await.map_err(kernel_error)?;
+                return Payload::json(&surface);
+            }
             let value = request_json(&input)?;
             let output = api::dispatch(&host, service, method, value)
                 .await

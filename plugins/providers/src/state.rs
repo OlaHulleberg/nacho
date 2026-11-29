@@ -21,14 +21,14 @@ pub(crate) struct LoadedState {
 
 pub(crate) async fn load<H: Host>(host: &H) -> Result<LoadedState, HostError> {
     let visible = kernel::visible(host, store::list_presets(host).await?).await;
-    let stored_active = store::load_active(host).await?;
+    let (stored_active, mut raw_configs) = store::load_all(host).await?;
     let mut registered = BTreeMap::new();
     let mut configs = BTreeMap::new();
-    let mut presets = Vec::new();
+    let mut presets = Vec::with_capacity(visible.len());
     for entry in visible {
-        let config = store::load_config(host, &entry.id).await?;
-        configs.insert(entry.id.clone(), config.clone().unwrap_or_default());
+        let config = raw_configs.remove(&entry.id);
         presets.push(presets::respond(&entry, config.as_ref()));
+        configs.insert(entry.id.clone(), config.unwrap_or_default());
         registered.insert(entry.id.clone(), entry);
     }
     let active = choose_active(stored_active.as_ref(), &presets);

@@ -16,7 +16,7 @@ use nacho_contracts::ui::{DiffLine, DiffLineKind};
 use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 const PLUGIN_ID: &str = "nacho.host.workspace-local";
 const DEFAULT_LIST_LIMIT: usize = 200;
@@ -36,9 +36,11 @@ struct GitCacheEntry {
 }
 
 type GitCacheMap = Arc<Mutex<HashMap<String, GitCacheEntry>>>;
+type InFlightGitMap = Mutex<HashMap<String, Arc<Notify>>>;
 
 pub struct LocalWorkspacePlugin {
     git_cache: GitCacheMap,
+    git_inflight: InFlightGitMap,
     active_shells: Mutex<HashMap<String, Vec<ShellHandle>>>,
     next_shell_id: AtomicU64,
     ctx: Mutex<Option<Context>>,
@@ -48,6 +50,7 @@ impl LocalWorkspacePlugin {
     pub fn new() -> Self {
         Self {
             git_cache: Arc::new(Mutex::new(HashMap::new())),
+            git_inflight: Mutex::new(HashMap::new()),
             active_shells: Mutex::new(HashMap::new()),
             next_shell_id: AtomicU64::new(1),
             ctx: Mutex::new(None),
@@ -312,8 +315,31 @@ impl LocalWorkspacePlugin {
             }
             return Payload::json(&cached);
         }
+        let existing_wait = {
+            let mut inflight = self.git_inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(notify) = inflight.get(&req.root) {
+                Some(Arc::clone(notify))
+            } else {
+                inflight.insert(req.root.clone(), Arc::new(Notify::new()));
+                None
+            }
+        };
+        if let Some(notify) = existing_wait {
+            notify.notified().await;
+            if let Some((cached, _)) = self.take_cached_git_status(&req.root) {
+                return Payload::json(&cached);
+            }
+        }
         let status = compute_git_status(&req.root).await;
-        self.store_git_status(req.root, status.clone());
+        self.store_git_status(req.root.clone(), status.clone());
+        if let Some(notify) = self
+            .git_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&req.root)
+        {
+            notify.notify_waiters();
+        }
         Payload::json(&status)
     }
 }
