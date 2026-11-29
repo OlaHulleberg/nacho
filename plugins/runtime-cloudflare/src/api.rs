@@ -365,10 +365,15 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
 }
 
 async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(), HostError> {
+    let payload = if request.images.is_empty() {
+        json!({ "role": "user", "content": request.prompt })
+    } else {
+        json!({ "role": "user", "content": request.prompt, "images": request.images })
+    };
     let user_event = AppendEventReq {
         session_id: request.session_id.clone(),
         kind: "user_message".to_owned(),
-        payload: json!({ "content": request.prompt }),
+        payload,
     };
     let _ = call_void(host, services::SESSION, "append_event", &user_event).await;
     set_loop_running(host, &request.session_id, true).await;

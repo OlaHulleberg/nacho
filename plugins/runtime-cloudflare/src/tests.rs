@@ -30,6 +30,7 @@ struct FakeHost {
     http: Mutex<Option<Value>>,
     http_responses: Mutex<VecDeque<Value>>,
     http_requests: Mutex<Vec<Value>>,
+    appended_events: Mutex<Vec<Value>>,
 }
 
 impl FakeHost {
@@ -38,6 +39,13 @@ impl FakeHost {
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
+            (services::SESSION, "append_event") => {
+                self.appended_events
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(input);
+                Ok(Value::Null)
+            }
             (services::RUNTIMES, "register") => self.register(input),
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "list") => Ok(self.runtimes_list()),
@@ -625,6 +633,35 @@ fn run_turn_auto_resumes_after_durable_object_reset() {
         .collect();
     assert!(urls.iter().any(|url| url.ends_with("/sessions/s-reset/turn/stream")));
     assert!(urls.iter().any(|url| url.ends_with("/sessions/s-reset/resume/stream")));
+}
+
+#[test]
+fn run_turn_persists_user_images_in_local_session_event() {
+    let host = with_http(turn_body("s-img"));
+    let input = json!({
+        "session_id": "s-img",
+        "prompt": "sorry! continue [Image: image.png; ref=img_1]",
+        "images": [{
+            "id": "img_1",
+            "name": "image.png",
+            "mime_type": "image/png",
+            "size_bytes": 123,
+            "data_base64": "AAAA"
+        }],
+        "model_config": { "provider": "p", "model": "m" }
+    });
+    let _ = dispatch(&host, "run_turn", input).expect("turn");
+    let events = host
+        .appended_events
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let user_msg = events
+        .iter()
+        .find(|ev| ev["kind"] == "user_message")
+        .expect("user_message event");
+    assert_eq!(user_msg["payload"]["images"][0]["id"], "img_1");
+    assert_eq!(user_msg["payload"]["images"][0]["name"], "image.png");
+    assert_eq!(user_msg["payload"]["images"][0]["data_base64"], "AAAA");
 }
 
 #[test]
