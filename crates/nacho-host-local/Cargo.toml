@@ -18,6 +18,7 @@ nacho-durable-loop = { path = "../../plugins/durable-loop", features = ["native"
 nacho-github = { path = "../../plugins/github", features = ["native"] }
 nacho-kernel = { workspace = true }
 nacho-orchestration = { path = "../../plugins/orchestration", features = ["native"] }
+nacho-plugin-repos = { path = "../../plugins/plugin-repos", features = ["native"] }
 nacho-projects = { path = "../../plugins/projects", features = ["native"] }
 nacho-provider-alibaba-token-plan = { path = "../../plugins/provider-alibaba-token-plan", features = ["native"] }
 nacho-provider-anthropic = { path = "../../plugins/provider-anthropic", features = ["native"] }
@@ -45,6 +46,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 session-log = { path = "../../plugins/session-log", features = ["native"] }
+sha2 = "0.10"
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

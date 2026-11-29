@@ -436,3 +436,55 @@ async fn provider_refresh_models_fetches_live_openrouter_catalog() -> Result<(),
     server.abort();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_repos_and_wasm_persistence_survive_kernel_restart() -> Result<(), Box<dyn Error>> {
+    let db_path = std::env::temp_dir().join(format!("nacho-wasm-persist-{}.sqlite", std::process::id()));
+    let _ = fs::remove_file(&db_path);
+    let (kernel, _rpc) = boot_full_kernel(Some(&db_path)).await?;
+
+    let status: Value = call_json(&kernel, services::KERNEL_CONTROL, "status", &Value::Null).await?;
+    assert_eq!(
+        status["contracts_version"].as_str(),
+        Some(nacho_contracts::CONTRACTS_VERSION)
+    );
+    let repos_state: Value =
+        call_json(&kernel, services::PLUGIN_REPOS, "get_state", &Value::Null).await?;
+    assert_eq!(repos_state["sources"][0]["id"].as_str(), Some("nacho-official"));
+
+    let wasm_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/wasm-plugins/nacho_accounts.wasm");
+    if wasm_path.is_file() {
+        use base64::Engine as _;
+        let bytes = fs::read(&wasm_path)?;
+        let req = json!({
+            "wasm_base64": base64::engine::general_purpose::STANDARD.encode(&bytes)
+        });
+        let loaded: Value =
+            call_json(&kernel, services::KERNEL_CONTROL, "load_plugin", &req).await?;
+        assert_eq!(loaded["plugin_id"].as_str(), Some("nacho.accounts"));
+        assert_eq!(loaded["reloaded"].as_bool(), Some(true));
+
+        let persisted: nacho_contracts::protocol::PersistedPluginsRes = call_json(
+            &kernel,
+            services::KERNEL_CONTROL,
+            "list_persisted",
+            &Value::Null,
+        )
+        .await?;
+        assert!(persisted.plugins.iter().any(|p| p.plugin_id == "nacho.accounts"));
+        drop(kernel);
+
+        let (rebooted, _rpc2) = boot_full_kernel(Some(&db_path)).await?;
+        let after: nacho_contracts::protocol::PersistedPluginsRes = call_json(
+            &rebooted,
+            services::KERNEL_CONTROL,
+            "list_persisted",
+            &Value::Null,
+        )
+        .await?;
+        assert!(after.plugins.iter().any(|p| p.plugin_id == "nacho.accounts"));
+    }
+    let _ = fs::remove_file(&db_path);
+    Ok(())
+}

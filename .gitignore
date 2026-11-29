@@ -10,3 +10,4 @@ worker/build/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+*.key

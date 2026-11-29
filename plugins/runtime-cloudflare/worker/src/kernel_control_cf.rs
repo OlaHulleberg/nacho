@@ -1,9 +1,8 @@
 use std::collections::BTreeSet;
 
-use nacho_contracts::protocol::{PluginToggleReq, PluginUnloadReq};
-use nacho_contracts::services;
+use nacho_contracts::protocol::{PersistedPluginsRes, PluginToggleReq, PluginUnloadReq};
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
-use nacho_contracts::topics;
+use nacho_contracts::{CONTRACTS_VERSION, services, topics};
 use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::json;
 
@@ -81,7 +80,21 @@ impl PluginInstance for CfKernelControlPlugin {
                 ));
             }
             match method {
-                "status" => Payload::json(&self.kernel.status()),
+                "status" => {
+                    let mut value = serde_json::to_value(self.kernel.status())
+                        .map_err(|error| KernelError::plugin("encode", error.to_string()))?;
+                    if let Some(map) = value.as_object_mut() {
+                        map.insert(
+                            "contracts_version".to_owned(),
+                            serde_json::Value::String(CONTRACTS_VERSION.to_owned()),
+                        );
+                    }
+                    Payload::json(&value)
+                }
+                "list_persisted" => Payload::json(&PersistedPluginsRes {
+                    contracts_version: CONTRACTS_VERSION.to_owned(),
+                    plugins: Vec::new(),
+                }),
                 "enable_plugin" => self.enable_plugin(input).await,
                 "disable_plugin" => self.disable_plugin(input).await,
                 "unload_plugin" => self.unload_plugin(input).await,

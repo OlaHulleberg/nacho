@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "nacho-plugin-publisher"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Ed25519 repo index builder, signer, and verifier for Nacho WASM plugins."
+
+[dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+getrandom = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+too_many_arguments = "deny"
+struct_excessive_bools = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"

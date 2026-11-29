@@ -1,0 +1,18 @@
+mod api;
+mod crypto;
+mod host;
+mod manifest;
+mod model;
+mod store;
+
+#[cfg(target_arch = "wasm32")]
+mod guest;
+
+#[cfg(feature = "native")]
+mod native;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(feature = "native")]
+pub use native::PluginReposNativePlugin;

@@ -49,6 +49,7 @@ pub async fn boot_full_kernel(
             Payload::empty(),
         )
         .await?;
+    crate::capabilities::kernel_control::apply_persisted_wasm(&kernel).await;
     crate::capabilities::kernel_control::apply_persisted_disabled(&kernel).await;
     Ok((kernel, rpc))
 }
@@ -95,6 +96,7 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_provider_opencode_go::ProviderOpencodeGoNativePlugin::new()),
         Arc::new(nacho_accounts::AccountsNativePlugin::new()),
         Arc::new(nacho_github::GithubNativePlugin::new()),
+        Arc::new(nacho_plugin_repos::PluginReposNativePlugin::new()),
         Arc::new(nacho_runtime_registry::RuntimeRegistryNativePlugin::new()),
         Arc::new(nacho_runtime_local::RuntimeLocalNativePlugin::new()),
         Arc::new(nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::new()),

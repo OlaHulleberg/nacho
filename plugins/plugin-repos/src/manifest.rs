@@ -1,0 +1,16 @@
+use nacho_contracts::services;
+
+pub(crate) const ID: &str = "nacho.plugin-repos";
+pub(crate) const VERSION: &str = "0.1.0";
+pub(crate) const SERVICE: &str = services::PLUGIN_REPOS;
+pub(crate) const PROVIDES: [&str; 1] = [SERVICE];
+pub(crate) const REQUIRES: [&str; 3] = [
+    services::STORAGE,
+    services::HTTP,
+    services::KERNEL_CONTROL,
+];
+pub(crate) const OFFICIAL_REPO_ID: &str = "nacho-official";
+pub(crate) const OFFICIAL_REPO_NAME: &str = "Nacho Official";
+pub(crate) const OFFICIAL_REPO_URL: &str = "https://nacho-plugins.ola-hulleberg.workers.dev";
+pub(crate) const OFFICIAL_PUBLIC_KEY: &str =
+    "1b24f9fd88abab3632a782a8ab034cc4106cdb441680d4464c6509d301154067";

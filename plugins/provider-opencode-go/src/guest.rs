@@ -83,7 +83,7 @@ fn response_json(payload: &Payload) -> Result<Value, HostError> {
 }
 
 fn host_error(error: PluginError) -> HostError {
-    HostError::new("kernel", error.to_string())
+    HostError::new(error.code, error.message)
 }
 
 fn plugin_error(error: HostError) -> PluginError {

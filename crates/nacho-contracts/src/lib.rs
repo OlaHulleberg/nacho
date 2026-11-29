@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub const CONTRACTS_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod services {
     pub const STORAGE: &str = "service.storage";
     pub const HTTP: &str = "service.http";
@@ -26,6 +28,7 @@ pub mod services {
     pub const FS_LOCAL: &str = "service.fs_local";
     pub const SHELL_LOCAL: &str = "service.shell_local";
     pub const GIT_LOCAL: &str = "service.git_local";
+    pub const PLUGIN_REPOS: &str = "service.plugin_repos";
 }
 
 pub mod topics {
@@ -595,6 +598,25 @@ pub mod protocol {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct PluginLoadFileReq {
         pub path: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct PluginRevertReq {
+        pub plugin_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PersistedPluginEntry {
+        pub plugin_id: String,
+        pub sha256: String,
+        pub size_bytes: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PersistedPluginsRes {
+        pub contracts_version: String,
+        #[serde(default)]
+        pub plugins: Vec<PersistedPluginEntry>,
     }
 }
 

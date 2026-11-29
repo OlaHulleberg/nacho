@@ -10,9 +10,11 @@ use nacho_contracts::ui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::chat;
 use crate::host::Host;
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
+use crate::repos_view::{self, CatalogItemView, ReposState};
 use crate::state::{self, PluginsViewState, StudioState};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -37,6 +39,7 @@ struct PluginRow {
 struct PluginContext {
     providers: BTreeMap<String, ProviderPreset>,
     runtimes: BTreeMap<String, RuntimeTarget>,
+    catalog: BTreeMap<String, CatalogItemView>,
 }
 
 enum ConfigureLink {
@@ -47,20 +50,24 @@ enum ConfigureLink {
 pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let status = status(host).await;
     let view = state::load_plugins_view(host).await;
-    let ctx = load_context(host).await;
+    let repos = repos_view::load(host).await;
+    let ctx = load_context(host, repos.as_ref()).await;
     let total = status.plugins.len();
     let active_count = status.plugins.iter().filter(|row| is_active(row)).count();
-    let inactive_count = total.saturating_sub(active_count);
-    let filtered: Vec<&PluginRow> = status
-        .plugins
-        .iter()
-        .filter(|row| matches_filter(row, &view))
-        .collect();
-    let children = vec![
-        toolbar(&view, total, active_count, inactive_count),
-        load_wasm_card(),
-        plugins_list(&filtered, &ctx),
-    ];
+    let mut children = Vec::new();
+    if let Some(message) = &studio.status_banner {
+        children.push(chat::banner(message));
+    }
+    if let Some(repo_state) = repos.as_ref() {
+        children.push(repos_view::tabs_bar(&view, total, repo_state));
+        match repos_view::active_tab(&view) {
+            "browse" => children.extend(repos_view::browse_section(&view, repo_state)),
+            "repos" => children.extend(repos_view::repos_section(repo_state)),
+            _ => children.extend(installed_section(&status, &view, &ctx, total, active_count)),
+        }
+    } else {
+        children.extend(installed_section(&status, &view, &ctx, total, active_count));
+    }
     let scroll = UiNode::Scroll {
         id: "plugins-scroll".to_owned(),
         style: NodeStyle {
@@ -79,6 +86,26 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     ])
 }
 
+fn installed_section(
+    status: &KernelStatus,
+    view: &PluginsViewState,
+    ctx: &PluginContext,
+    total: usize,
+    active_count: usize,
+) -> Vec<UiNode> {
+    let inactive_count = total.saturating_sub(active_count);
+    let filtered: Vec<&PluginRow> = status
+        .plugins
+        .iter()
+        .filter(|row| matches_filter(row, view))
+        .collect();
+    vec![
+        toolbar(view, total, active_count, inactive_count),
+        load_wasm_card(),
+        plugins_list(&filtered, ctx),
+    ]
+}
+
 async fn status<H: Host>(host: &H) -> KernelStatus {
     host.call(services::KERNEL_CONTROL, "status", Value::Null)
         .await
@@ -87,7 +114,7 @@ async fn status<H: Host>(host: &H) -> KernelStatus {
         .unwrap_or_default()
 }
 
-async fn load_context<H: Host>(host: &H) -> PluginContext {
+async fn load_context<H: Host>(host: &H, repos: Option<&ReposState>) -> PluginContext {
     let providers = host
         .call(services::PROVIDERS, "get_state", Value::Null)
         .await
@@ -116,9 +143,19 @@ async fn load_context<H: Host>(host: &H) -> PluginContext {
                 .collect()
         })
         .unwrap_or_default();
+    let catalog = repos
+        .map(|state| {
+            state
+                .catalog
+                .iter()
+                .map(|item| (item.id.clone(), item.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
     PluginContext {
         providers,
         runtimes,
+        catalog,
     }
 }
 
@@ -365,15 +402,54 @@ fn plugin_row(row: &PluginRow, ctx: &PluginContext) -> UiNode {
         },
         info_lines,
     );
-    let controls = row_controls(row, configure_link);
+    let controls = row_controls(row, configure_link, ctx.catalog.get(&row.id));
     nodes::boxed(
         row_style(16, 12),
         vec![icon_tile(&icon_name), info, controls],
     )
 }
 
-fn row_controls(row: &PluginRow, configure_link: Option<ConfigureLink>) -> UiNode {
+fn row_repo_controls(row: &PluginRow, catalog: Option<&CatalogItemView>, items: &mut Vec<UiNode>) {
+    let Some(entry) = catalog else {
+        return;
+    };
+    if entry.status == "update_available" {
+        items.push(
+            Action::new(
+                &format!("plugin-update-{}", row.id),
+                SERVICE,
+                "install_repo_plugin",
+            )
+            .icon("download")
+            .label(&format!("Update v{}", entry.version))
+            .variant(ButtonVariant::Primary)
+            .payload(json!({ "plugin_id": &row.id, "repo_id": &entry.repo_id }))
+            .build(),
+        );
+    }
+    if entry.persisted_wasm {
+        items.push(
+            Action::new(
+                &format!("plugin-revert-{}", row.id),
+                SERVICE,
+                "revert_plugin",
+            )
+            .icon("rotate-ccw")
+            .tooltip("Clear persisted WASM override")
+            .variant(ButtonVariant::Icon)
+            .payload(json!({ "plugin_id": &row.id }))
+            .build(),
+        );
+    }
+}
+
+fn row_controls(
+    row: &PluginRow,
+    configure_link: Option<ConfigureLink>,
+    catalog: Option<&CatalogItemView>,
+) -> UiNode {
     let mut items = Vec::new();
+    row_repo_controls(row, catalog, &mut items);
     if let Some(link) = configure_link {
         let payload = match link {
             ConfigureLink::Provider(provider_id) => {

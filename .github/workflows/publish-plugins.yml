@@ -1,0 +1,73 @@
+name: Publish Signed Plugin Repository
+
+on:
+  push:
+    tags:
+      - "plugins-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "GitHub Release tag for plugin WASM artifacts"
+        required: true
+        default: "plugins-v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2,wasm32-unknown-unknown
+
+      - name: Build all WASM plugins
+        run: bash scripts/build-wasm-plugins.sh target/wasm-plugins
+
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish WASM artifacts to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.tag.outputs.name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" target/wasm-plugins/*.wasm --clobber
+          else
+            gh release create "$TAG" target/wasm-plugins/*.wasm \
+              --title "Nacho Plugins $TAG" \
+              --notes "Signed wasm32-wasip2 components for the Nacho decentralized plugin repository."
+          fi
+
+      - name: Build and sign repo-index.json
+        env:
+          NACHO_REPO_SIGNING_KEY: ${{ secrets.NACHO_REPO_SIGNING_KEY }}
+        run: |
+          TAG="${{ steps.tag.outputs.name }}"
+          cargo run --manifest-path plugins/plugin-repos/publisher/Cargo.toml --release -- \
+            build-index \
+            --plugins-dir plugins \
+            --artifacts-dir target/wasm-plugins \
+            --release-base-url "https://github.com/${{ github.repository }}/releases/download/${TAG}" \
+            --repo-url "https://nacho-plugins.ola-hulleberg.workers.dev" \
+            --out plugins/plugin-repos/worker/repo-index.json
+          cargo run --manifest-path plugins/plugin-repos/publisher/Cargo.toml --release -- \
+            verify plugins/plugin-repos/worker/repo-index.json
+
+      - name: Deploy Rust Cloudflare Worker
+        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        working-directory: plugins/plugin-repos/worker
+        run: npx --yes wrangler deploy

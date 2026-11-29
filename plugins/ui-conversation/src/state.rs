@@ -52,6 +52,8 @@ impl Default for StudioState {
 pub(crate) struct PluginsViewState {
     pub query: String,
     pub filter: String,
+    pub tab: String,
+    pub category: String,
 }
 
 impl Default for PluginsViewState {
@@ -59,6 +61,8 @@ impl Default for PluginsViewState {
         Self {
             query: String::new(),
             filter: "all".to_owned(),
+            tab: "installed".to_owned(),
+            category: "all".to_owned(),
         }
     }
 }

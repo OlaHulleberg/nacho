@@ -48,7 +48,7 @@ impl LocalHttpPlugin {
             .map_err(http_err)?;
         let status = response.status().as_u16();
         let headers = collect_headers(response.headers());
-        let body = if is_binary_content_type(&headers) {
+        let body = if is_binary_response(&headers, &request.url) {
             let bytes = response.bytes().await.map_err(http_err)?;
             base64::engine::general_purpose::STANDARD.encode(bytes)
         } else {
@@ -558,14 +558,16 @@ fn gemini_delta(value: &Value) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
-fn is_binary_content_type(headers: &BTreeMap<String, String>) -> bool {
+fn is_binary_response(headers: &BTreeMap<String, String>, url: &str) -> bool {
+    let url_path = url.split('?').next().unwrap_or(url);
+    if url_path.ends_with(".wasm") {
+        return true;
+    }
     headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .map(|(_, value)| value.to_ascii_lowercase())
-        .is_some_and(|ct| {
-            ct.starts_with("application/wasm") || ct.starts_with("application/octet-stream")
-        })
+        .is_some_and(|ct| ct.contains("wasm") || ct.contains("octet-stream"))
 }
 
 fn collect_headers(headers: &reqwest::header::HeaderMap) -> BTreeMap<String, String> {

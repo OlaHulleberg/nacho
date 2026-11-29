@@ -1,0 +1,556 @@
+{
+  "format_version": 1,
+  "repo": {
+    "name": "Nacho Official",
+    "description": "Official signed WASM plugin repository for Nacho.",
+    "url": "https://nacho-plugins.ola-hulleberg.workers.dev",
+    "public_key": "1b24f9fd88abab3632a782a8ab034cc4106cdb441680d4464c6509d301154067"
+  },
+  "generated_at": "1795970134",
+  "plugins": [
+    {
+      "id": "nacho.accounts",
+      "name": "Accounts",
+      "version": "0.1.0",
+      "summary": "Pluggable account and identity registry for Nacho harness plugins.",
+      "category": "core",
+      "provides": [
+        "service.accounts"
+      ],
+      "requires": [
+        "service.storage"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_accounts.wasm",
+      "sha256": "8ab459d55c8fcb85ff460a18d1051764ee511c40e787bd4932bb0b5071b3d7ae",
+      "size_bytes": 289241,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/accounts"
+    },
+    {
+      "id": "nacho.codemode",
+      "name": "Codemode",
+      "version": "0.1.0",
+      "summary": "",
+      "category": "tools",
+      "provides": [
+        "service.workspace",
+        "service.codemode"
+      ],
+      "requires": [
+        "service.storage",
+        "service.exec"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_codemode.wasm",
+      "sha256": "7a119e02b75c27fc4b8e5f171cdda2b5d3484810708adf357710307e29fcfe35",
+      "size_bytes": 362100,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/codemode"
+    },
+    {
+      "id": "nacho.durable-loop",
+      "name": "Durable Loop",
+      "version": "0.1.0",
+      "summary": "",
+      "category": "core",
+      "provides": [
+        "service.loop"
+      ],
+      "requires": [
+        "service.session",
+        "service.llm",
+        "service.codemode"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_durable_loop.wasm",
+      "sha256": "eeec474ad6c7817f8cde7858caab26337700282c25b477833c6492277131567d",
+      "size_bytes": 604455,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/durable-loop"
+    },
+    {
+      "id": "nacho.github",
+      "name": "GitHub",
+      "version": "0.1.0",
+      "summary": "Independent GitHub REST & GitHub App integration plugin for Nacho.",
+      "category": "tools",
+      "provides": [
+        "service.github"
+      ],
+      "requires": [
+        "service.storage",
+        "service.http",
+        "service.tools"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_github.wasm",
+      "sha256": "7d5a621163675ebb0d1be0b6f186f5718e3f087255850ed1aa1488c31a4f185b",
+      "size_bytes": 592385,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/github"
+    },
+    {
+      "id": "llm",
+      "name": "LLM",
+      "version": "0.1.0",
+      "summary": "",
+      "category": "providers",
+      "provides": [],
+      "requires": [],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/llm.wasm",
+      "sha256": "c112044ee6e575167b1b5c5ee7deacffa43f042b95764232dbd437ae9390e764",
+      "size_bytes": 492662,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/llm"
+    },
+    {
+      "id": "nacho.orchestration",
+      "name": "Orchestration",
+      "version": "0.1.0",
+      "summary": "Independent subagent delegation and multi-thread orchestration plugin for Nacho.",
+      "category": "core",
+      "provides": [
+        "service.orchestration"
+      ],
+      "requires": [
+        "service.storage",
+        "service.session",
+        "service.tools"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_orchestration.wasm",
+      "sha256": "742235051c9271b50390d0859bfdcdf3b514e33b9fda7c240914bc90e7a57975",
+      "size_bytes": 838478,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/orchestration"
+    },
+    {
+      "id": "nacho.plugin-repos",
+      "name": "Plugin Repos",
+      "version": "0.1.0",
+      "summary": "Decentralized F-Droid-style plugin repository client with Ed25519 signature and SHA-256 verification.",
+      "category": "core",
+      "provides": [],
+      "requires": [
+        "service.storage",
+        "service.http",
+        "service.kernel_control"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_plugin_repos.wasm",
+      "sha256": "5bea89bf05cfaf949ab14eb9871aaa95562d4b3cf5c8c3ffb6fed93122d9a30d",
+      "size_bytes": 672164,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/plugin-repos"
+    },
+    {
+      "id": "nacho.projects",
+      "name": "Projects",
+      "version": "0.1.0",
+      "summary": "Project registry and local workspace routing for Nacho.",
+      "category": "core",
+      "provides": [
+        "service.projects"
+      ],
+      "requires": [
+        "service.storage"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_projects.wasm",
+      "sha256": "ac53ed1c1ac7b7a9eb584007c9bdef57beeb1d829c5f9ec87b506050a7198655",
+      "size_bytes": 483462,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/projects"
+    },
+    {
+      "id": "nacho.provider.alibaba-token-plan",
+      "name": "Provider Alibaba Token Plan",
+      "version": "0.1.0",
+      "summary": "Alibaba Token Plan provider plugin for Nacho.",
+      "category": "providers",
+      "provides": [
+        "service.provider.alibaba-token-plan"
+      ],
+      "requires": [
+        "service.providers",
+        "service.llm"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_provider_alibaba_token_plan.wasm",
+      "sha256": "2a1a4410c883e71e20daff88bfbf5d4a139e5a1297c095b3cd49373cb052c429",
+      "size_bytes": 300605,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/provider-alibaba-token-plan"
+    },
+    {
+      "id": "nacho.provider.anthropic",
+      "name": "Provider Anthropic",
+      "version": "0.1.0",
+      "summary": "Anthropic provider plugin for Nacho.",
+      "category": "providers",
+      "provides": [
+        "service.provider.anthropic"
+      ],
+      "requires": [
+        "service.providers",
+        "service.llm"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_provider_anthropic.wasm",
+      "sha256": "24d502abaf4b6ffd6c2a978314d94e553d72a4b0acc351dc9c9ab916a251a35e",
+      "size_bytes": 300082,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/provider-anthropic"
+    },
+    {
+      "id": "nacho.provider.deepseek",
+      "name": "Provider DeepSeek",
+      "version": "0.1.0",
+      "summary": "DeepSeek provider plugin for Nacho.",
+      "category": "providers",
+      "provides": [
+        "service.provider.deepseek"
+      ],
+      "requires": [
+        "service.providers",
+        "service.llm"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_provider_deepseek.wasm",
+      "sha256": "1df5732fb63b99c176cf3b15c8bd653190cb3922f6c342b18d51a710ffe6e5b7",
+      "size_bytes": 298759,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/provider-deepseek"
+    },
+    {
+      "id": "nacho.provider.gemini",
+      "name": "Provider Gemini",
+      "version": "0.1.0",
+      "summary": "Google Gemini provider plugin for Nacho.",
+      "category": "providers",
+      "provides": [
+        "service.provider.gemini"
+      ],
+      "requires": [
+        "service.providers",
+        "service.llm"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_provider_gemini.wasm",
+      "sha256": "44219e9db5645ca6ac042943871b8e0d99db53562d61085c4c73cab03d59692b",
+      "size_bytes": 298016,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/provider-gemini"
+    },
+    {
+      "id": "nacho.provider.ollama",
+      "name": "Provider Ollama",
+      "version": "0.1.0",
+      "summary": "Local Ollama provider plugin for Nacho.",
+      "category": "providers",
+      "provides": [
+        "service.provider.ollama"
+      ],
+      "requires": [
+        "service.providers",
+        "service.llm"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_provider_ollama.wasm",
+      "sha256": "a58ed9ebabc9131a4e768957349fad1ba247c86cf7ef24c394c75ea88680c68c",
+      "size_bytes": 354618,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/provider-ollama"
+    },
+    {
+      "id": "nacho.provider.openai",
+      "name": "Provider OpenAI",
+      "version": "0.1.0",
+      "summary": "OpenAI provider plugin for Nacho.",
+      "category": "providers",
+      "provides": [
+        "service.provider.openai"
+      ],
+      "requires": [
+        "service.providers",
+        "service.llm"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_provider_openai.wasm",
+      "sha256": "1a65bedea1e175dd1bb39633804a20a2f807590613ec143518181b28b4b2bfe9",
+      "size_bytes": 299710,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/provider-openai"
+    },
+    {
+      "id": "nacho.provider.opencode-go",
+      "name": "Provider OpenCode Go",
+      "version": "0.1.0",
+      "summary": "OpenCode Go provider plugin for Nacho.",
+      "category": "providers",
+      "provides": [
+        "service.provider.opencode-go"
+      ],
+      "requires": [
+        "service.providers",
+        "service.llm"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_provider_opencode_go.wasm",
+      "sha256": "6c3b3b5b1be83ad9d04ccc5ed2f0f9a61d54270b356807757bb8c5732b4acb97",
+      "size_bytes": 307341,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/provider-opencode-go"
+    },
+    {
+      "id": "nacho.provider.openrouter",
+      "name": "Provider OpenRouter",
+      "version": "0.1.0",
+      "summary": "OpenRouter provider plugin for Nacho.",
+      "category": "providers",
+      "provides": [
+        "service.provider.openrouter"
+      ],
+      "requires": [
+        "service.providers",
+        "service.llm"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_provider_openrouter.wasm",
+      "sha256": "983d31568df7801a6559422a267e01c0067c534c030ba792fe476ec2529db1de",
+      "size_bytes": 300459,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/provider-openrouter"
+    },
+    {
+      "id": "nacho.providers",
+      "name": "Providers",
+      "version": "0.1.0",
+      "summary": "Stateless multi-provider credentials, catalog, and model routing for Nacho.",
+      "category": "providers",
+      "provides": [],
+      "requires": [
+        "service.storage"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_providers.wasm",
+      "sha256": "1669444585035c3280cb2d7924b5280f21d087de57f9d124053fda3863222764",
+      "size_bytes": 573902,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/providers"
+    },
+    {
+      "id": "nacho.runtime.cloudflare",
+      "name": "Runtime Cloudflare",
+      "version": "0.1.0",
+      "summary": "Stateless Cloudflare Workers runtime provider for Nacho's per-thread runtime selection.",
+      "category": "runtimes",
+      "provides": [
+        "service.runtime.cloudflare"
+      ],
+      "requires": [
+        "service.storage",
+        "service.runtimes",
+        "service.http"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_runtime_cloudflare.wasm",
+      "sha256": "df46c6b8b21eb354d2de34e4afc23fbe5c680610391277d86ac9ae5b3642ff8e",
+      "size_bytes": 602160,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/runtime-cloudflare"
+    },
+    {
+      "id": "nacho.runtime.local",
+      "name": "Runtime Local",
+      "version": "0.1.0",
+      "summary": "Stateless local machine runtime provider for Nacho's per-thread runtime selection.",
+      "category": "runtimes",
+      "provides": [
+        "service.runtime.local"
+      ],
+      "requires": [
+        "service.runtimes",
+        "service.loop"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_runtime_local.wasm",
+      "sha256": "ca1ed6fb42a49681534ae6088f480e2c292f1a9f7180989e97757203a5d5a3b6",
+      "size_bytes": 166363,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/runtime-local"
+    },
+    {
+      "id": "nacho.runtime.registry",
+      "name": "Runtime Registry",
+      "version": "0.1.0",
+      "summary": "Stateless runtime target registry for Nacho's per-thread runtime selection.",
+      "category": "runtimes",
+      "provides": [
+        "service.runtimes"
+      ],
+      "requires": [
+        "service.storage"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_runtime_registry.wasm",
+      "sha256": "c5379bf4eaf3df93e308dacce5a0ac6b2ebfcf452ab2ad42664c1ba2219557c7",
+      "size_bytes": 451770,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/runtime-registry"
+    },
+    {
+      "id": "session-log",
+      "name": "Session Log",
+      "version": "0.1.0",
+      "summary": "",
+      "category": "core",
+      "provides": [],
+      "requires": [],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/session_log.wasm",
+      "sha256": "46e160867330b46862fbf1b00d6e73b823ddf6ed0c4af0d04d94a77153ce0b21",
+      "size_bytes": 386041,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/session-log"
+    },
+    {
+      "id": "nacho.swarm",
+      "name": "Swarm",
+      "version": "0.1.0",
+      "summary": "Independent shared-board multi-agent swarm plugin for Nacho.",
+      "category": "core",
+      "provides": [
+        "service.swarm"
+      ],
+      "requires": [
+        "service.storage",
+        "service.session",
+        "service.tools"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_swarm.wasm",
+      "sha256": "2002ed4bcedbc610a4a959f9cb115dc0ac11fdce7f702928023db5b4045b642a",
+      "size_bytes": 828821,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/swarm"
+    },
+    {
+      "id": "nacho.tools.core",
+      "name": "Tools Core",
+      "version": "0.1.0",
+      "summary": "Built-in coding agent tools for Nacho with local filesystem and workspace fallbacks.",
+      "category": "tools",
+      "provides": [
+        "service.tools"
+      ],
+      "requires": [
+        "service.storage"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_tools_core.wasm",
+      "sha256": "ed87e46cc07ebc0890083b54eb7ff3fde77ff40ba864e1e47c9cf1ac1a1194eb",
+      "size_bytes": 583580,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/tools-core"
+    },
+    {
+      "id": "nacho.ui.conversation",
+      "name": "UI Conversation",
+      "version": "0.1.0",
+      "summary": "Stateless centered conversation stream and composer provider for Nacho Studio.",
+      "category": "ui",
+      "provides": [
+        "service.ui.conversation"
+      ],
+      "requires": [
+        "service.storage",
+        "service.session",
+        "service.loop",
+        "service.ui"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_ui_conversation.wasm",
+      "sha256": "84bfcbd6c46144e11a8d60d4058af14f9c7fcb33f183ea10113dae0854c69f43",
+      "size_bytes": 1180164,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/ui-conversation"
+    },
+    {
+      "id": "nacho.ui-registry",
+      "name": "UI Registry",
+      "version": "0.1.0",
+      "summary": "Stateless declarative UI, theme, and layout registry for the Nacho kernel.",
+      "category": "ui",
+      "provides": [
+        "service.ui"
+      ],
+      "requires": [
+        "service.storage"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_ui_registry.wasm",
+      "sha256": "918343caee661a47c26ae643c8ba8284a216c13e44ce1de9552dd57d9241f933",
+      "size_bytes": 1051649,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/ui-registry"
+    },
+    {
+      "id": "nacho.ui.shell",
+      "name": "UI Shell",
+      "version": "0.1.0",
+      "summary": "Stateless window shell layout provider for Nacho Studio.",
+      "category": "ui",
+      "provides": [
+        "service.ui.shell"
+      ],
+      "requires": [
+        "service.storage",
+        "service.ui"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_ui_shell.wasm",
+      "sha256": "c31ab65fbcf8518b0ba70d7ef139738d92cd0f88aab9979796ea27e6cbfd1d3e",
+      "size_bytes": 360301,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/ui-shell"
+    },
+    {
+      "id": "nacho.ui.sidebar",
+      "name": "UI Sidebar",
+      "version": "0.1.0",
+      "summary": "Stateless DeepSeek Harness x T3 Code left rail provider for Nacho Studio.",
+      "category": "ui",
+      "provides": [
+        "service.ui.sidebar"
+      ],
+      "requires": [
+        "service.storage",
+        "service.session",
+        "service.ui"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_ui_sidebar.wasm",
+      "sha256": "3e430b614b3a17bee28c1da58be9a508a49d2bc28dccc56b9fac8d404da7de59",
+      "size_bytes": 583143,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/ui-sidebar"
+    },
+    {
+      "id": "nacho.ui.theme-obsidian",
+      "name": "UI Theme Obsidian",
+      "version": "0.1.0",
+      "summary": "Stateless DeepSeek Harness x T3 Code obsidian theme provider for Nacho Studio.",
+      "category": "ui",
+      "provides": [
+        "service.ui.theme"
+      ],
+      "requires": [
+        "service.storage",
+        "service.ui"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_ui_theme_obsidian.wasm",
+      "sha256": "16a356b1dc7124911cb2f4eed9ce3bd210dcdfdc083e7490556c5617143eb181",
+      "size_bytes": 275791,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/ui-theme-obsidian"
+    },
+    {
+      "id": "nacho.ui.workbench",
+      "name": "UI Workbench",
+      "version": "0.1.0",
+      "summary": "Stateless changes, files, agents, and lineage drawer provider for Nacho Studio.",
+      "category": "ui",
+      "provides": [
+        "service.ui.workbench"
+      ],
+      "requires": [
+        "service.storage",
+        "service.workspace",
+        "service.projects",
+        "service.ui"
+      ],
+      "min_contracts_version": "0.1.0",
+      "wasm_url": "https://github.com/OlaHulleberg/nacho/releases/download/plugins-v0.1.0/nacho_ui_workbench.wasm",
+      "sha256": "272ea1e89bbe39248baa8622d27041a4a3ee7e0b6febd499a1e3770c30be3e6a",
+      "size_bytes": 712723,
+      "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/ui-workbench"
+    }
+  ],
+  "signature": "ebd93af33f6f42e29efd9f7da27c23b117c12e14c67ec2ac3276cc40b587c2f6f16ae7d30ff57b7b51f25789b6fff5d5a974c88484feb226538482aba7d70a0b"
+}
