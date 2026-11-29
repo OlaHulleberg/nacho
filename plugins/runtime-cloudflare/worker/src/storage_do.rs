@@ -205,7 +205,14 @@ impl DoSqliteStoragePlugin {
 fn is_syncable_kv(namespace: &str) -> bool {
     !matches!(
         namespace,
-        "checkpoints" | "ui_state" | "loop_stream" | "orchestration_meta" | "swarm_meta"
+        "checkpoints"
+            | "ui_state"
+            | "loop_stream"
+            | "exec_stream"
+            | "repo_hydration"
+            | "sandbox_meta"
+            | "orchestration_meta"
+            | "swarm_meta"
     ) && !namespace.starts_with("providers_")
         && !namespace.starts_with("cloud_")
         && !namespace.starts_with("runtime_")

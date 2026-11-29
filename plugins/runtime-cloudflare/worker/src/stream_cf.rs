@@ -108,6 +108,7 @@ impl PluginInstance for CfStreamBridgePlugin {
             ctx.provide_service(services::KERNEL_CONTROL)?;
             ctx.subscribe(topics::AGENT_DELTA)?;
             ctx.subscribe(topics::SESSION_EVENT)?;
+            ctx.subscribe(topics::EXEC_OUTPUT)?;
             Ok(())
         })
     }
@@ -150,6 +151,16 @@ impl PluginInstance for CfStreamBridgePlugin {
                         "type": "delta",
                         "session_id": session_id,
                         "delta": delta
+                    }));
+                }
+            } else if topic == topics::EXEC_OUTPUT {
+                if let Some(chunk) = value.get("chunk").and_then(Value::as_str) {
+                    self.hub.broadcast_all(&json!({
+                        "type": "exec_output",
+                        "session_id": session_id,
+                        "stream": value.get("stream").and_then(Value::as_str).unwrap_or("stdout"),
+                        "chunk": chunk,
+                        "backend": value.get("backend").cloned().unwrap_or(Value::Null),
                     }));
                 }
             } else if topic == topics::SESSION_EVENT {

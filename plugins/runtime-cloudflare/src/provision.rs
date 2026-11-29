@@ -33,7 +33,10 @@ pub(crate) async fn provision<H: Host>(
     fallback_account: String,
 ) -> Result<ProvisionedWorker, HostError> {
     let dir = resolve_worker_dir(host).await?;
-    let deploy = run_wrangler(host, &dir, "deploy", None).await?;
+    let mut deploy = run_wrangler(host, &dir, "deploy", None).await?;
+    if deploy.exit_code != 0 && should_fallback_isolate(&combined(&deploy)) {
+        deploy = run_wrangler(host, &dir, "deploy -c wrangler.isolate.toml", None).await?;
+    }
     if deploy.exit_code != 0 {
         return Err(HostError::new(
             "cloudflare_provision",
@@ -146,6 +149,15 @@ async fn run_shell<H: Host>(
         stdin,
     };
     call_json(host, services::SHELL_LOCAL, "run", &req).await
+}
+
+fn should_fallback_isolate(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("container")
+        || lower.contains("paid plan")
+        || lower.contains("workers paid")
+        || lower.contains("docker")
+        || lower.contains("registry")
 }
 
 fn combined(res: &ShellRunRes) -> String {

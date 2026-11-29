@@ -1,0 +1,90 @@
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::router;
+use crate::state::AppState;
+
+async fn call_json(app: &axum::Router, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let req_body = match body {
+        Some(v) => Body::from(v.to_string()),
+        None => Body::empty(),
+    };
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(req_body)
+        .unwrap_or_else(|_| unreachable!());
+    let resp = app.clone().oneshot(req).await.unwrap_or_else(|_| unreachable!());
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::String(
+        String::from_utf8_lossy(&bytes).into_owned(),
+    ));
+    (status, parsed)
+}
+
+#[tokio::test]
+async fn hydrates_execs_streams_and_reports_changes() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let ws = dir.path().join("workspace");
+    let cargo_home = dir.path().join("cargo");
+    std::fs::create_dir_all(&ws).unwrap_or_else(|_| unreachable!());
+    std::fs::create_dir_all(&cargo_home).unwrap_or_else(|_| unreachable!());
+    let app = router(AppState::new(ws, cargo_home));
+
+    let (status, health) = call_json(&app, Method::GET, "/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["hydrated"], json!(false));
+
+    let (status, hydrated) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({
+            "files": {
+                "Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                "src/lib.rs": "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[test]\nfn works() { assert_eq!(add(2, 3), 5); }\n"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hydrated["hydrated"], json!(true));
+    assert_eq!(hydrated["files_written"], json!(2));
+
+    let (status, exec_res) = call_json(
+        &app,
+        Method::POST,
+        "/exec",
+        Some(json!({
+            "command": "git init -q && git config user.email t@t && git config user.name t && git add . && git commit -qm init && echo 'pub fn mul(a: i32, b: i32) -> i32 { a * b }' >> src/lib.rs && cargo test --offline"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(exec_res["exit_code"], json!(0), "stderr: {}", exec_res["stderr"]);
+    assert!(exec_res["stdout"].as_str().unwrap_or_default().contains("test works ... ok"));
+    assert!(exec_res["file_changes"]["src/lib.rs"].as_str().unwrap_or_default().contains("pub fn mul"));
+
+    let (status, changes) = call_json(&app, Method::GET, "/changes", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(changes["source"], json!("container_git"));
+    assert_eq!(changes["status"]["files"][0]["path"], json!("src/lib.rs"));
+
+    let (status, stream_val) = call_json(
+        &app,
+        Method::POST,
+        "/exec/stream",
+        Some(json!({ "command": "echo streamed-ok" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let raw = stream_val.as_str().unwrap_or_default();
+    assert!(raw.contains("streamed-ok"));
+    assert!(raw.contains("\"type\":\"done\""));
+}

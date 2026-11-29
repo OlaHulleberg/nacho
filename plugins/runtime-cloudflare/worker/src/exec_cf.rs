@@ -1,31 +1,34 @@
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
-use js_sys::{Array, Function, Object, Promise, Reflect};
+use js_sys::{Array, Object, Reflect};
 use nacho_contracts::exec::{ExecBackendHint, ExecRequest, ExecResult};
 use nacho_contracts::services;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Serialize;
-use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::JsFuture;
+use wasm_bindgen::JsValue;
 use worker::{Env, Headers, Method, Request, RequestInit};
 
+use crate::container_cf::{
+    self, CONTAINER_BACKEND, await_js, call_js, is_available, js_message, lookup_binding,
+};
+use crate::shell;
+use crate::stream_cf::StreamHub;
+
 const PLUGIN_ID: &str = "nacho.cf.exec";
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
 const LOADER_BINDING: &str = "LOADER";
-const CONTAINER_BINDING: &str = "SANDBOX_CONTAINER";
 const ISOLATE_BACKEND: &str = "cf-isolate";
-const CONTAINER_BACKEND: &str = "cf-container";
-const COMPATIBILITY_DATE: &str = "2026-06-01";
+const COMPATIBILITY_DATE: &str = "2026-11-01";
 const MAIN_MODULE: &str = "nacho-exec.js";
 const USER_MODULE: &str = "user-code.js";
 const EXEC_URL: &str = "https://nacho.internal/exec";
-const CONTAINER_URL: &str = "https://sandbox.internal/exec";
-const FILES_PLACEHOLDER: &str = "__NACHO_FILES__";
 
-const ISOLATE_TEMPLATE: &str = r#"import runUser from "./user-code.js";
-const NACHO_FILES = __NACHO_FILES__;
+const ISOLATE_MAIN_JS: &str = r#"import runUser from "./user-code.js";
 export default {
-  async fetch() {
+  async fetch(request) {
+    const body = await request.json();
+    const files = Object.assign({}, body.files || {});
     const stdout = [];
     const stderr = [];
     const fileChanges = {};
@@ -33,14 +36,23 @@ export default {
     const capture = (sink) => (...items) => sink.push(items.map((item) => String(item)).join(" "));
     const outConsole = { log: capture(stdout), info: capture(stdout), error: capture(stderr), warn: capture(stderr) };
     const fs = {
-      read: (path) => NACHO_FILES[path] ?? "",
-      write: (path, content) => { fileChanges[path] = String(content); },
-      remove: (path) => { deletedFiles.push(path); },
-      list: () => Object.keys(NACHO_FILES),
+      read: (path) => files[path] ?? "",
+      exists: (path) => Object.prototype.hasOwnProperty.call(files, path),
+      write: (path, content) => {
+        const text = String(content);
+        files[path] = text;
+        fileChanges[path] = text;
+      },
+      remove: (path) => {
+        delete files[path];
+        delete fileChanges[path];
+        deletedFiles.push(path);
+      },
+      list: (prefix = "") => Object.keys(files).filter((k) => !prefix || k.startsWith(prefix)).sort(),
     };
     let exitCode = 0;
     try {
-      const value = await runUser(fs, NACHO_FILES, outConsole);
+      const value = await runUser(fs, files, outConsole);
       if (value !== undefined) stdout.push(String(value));
     } catch (error) {
       exitCode = 1;
@@ -58,108 +70,40 @@ export default {
 };
 "#;
 
+#[derive(Default)]
+struct SessionShellCtx {
+    cwd: String,
+    env: BTreeMap<String, String>,
+}
+
 pub struct CfExecRouterPlugin {
     env: Env,
+    hub: StreamHub,
+    sessions: Mutex<BTreeMap<String, SessionShellCtx>>,
 }
 
 #[derive(Serialize)]
-struct ContainerCommand<'a> {
-    session_id: &'a str,
-    command: &'a str,
-    workspace_files: &'a BTreeMap<String, String>,
-    timeout_ms: u64,
+struct IsolateBody<'a> {
+    files: &'a BTreeMap<String, String>,
 }
 
 fn json_failure(error: serde_json::Error) -> KernelError {
     KernelError::Serialization(error.to_string())
 }
 
-fn js_message(value: &JsValue) -> String {
-    if let Some(message) = value.as_string() {
-        return message;
-    }
-    if let Ok(stack) = Reflect::get(value, &JsValue::from_str("stack"))
-        && let Some(text) = stack.as_string()
-        && !text.trim().is_empty()
-    {
-        return text;
-    }
-    if let Ok(msg) = Reflect::get(value, &JsValue::from_str("message"))
-        && let Some(text) = msg.as_string()
-        && !text.trim().is_empty()
-    {
-        return text;
-    }
-    if let Ok(text) = call(value, "toString", &Array::new())
-        && let Some(rendered) = text.as_string()
-        && rendered != "[object Object]"
-    {
-        return rendered;
-    }
-    js_sys::JSON::stringify(value)
-        .ok()
-        .and_then(|text| text.as_string())
-        .filter(|text| text != "{}")
-        .unwrap_or_else(|| "javascript execution error".to_owned())
-}
-
-fn js_failure(value: JsValue) -> KernelError {
-    KernelError::plugin("exec_javascript", js_message(&value))
-}
-
-fn worker_failure(error: worker::Error) -> KernelError {
-    KernelError::plugin("exec_worker", error.to_string())
-}
-
-fn function(target: &JsValue, name: &str) -> Result<Function, KernelError> {
-    Reflect::get(target, &JsValue::from_str(name))
-        .map_err(js_failure)?
-        .dyn_into::<Function>()
-        .map_err(|_| KernelError::plugin("exec_javascript", format!("missing function: {name}")))
-}
-
-fn call(target: &JsValue, name: &str, args: &Array) -> Result<JsValue, KernelError> {
-    function(target, name)?
-        .apply(target, args)
-        .map_err(js_failure)
+fn plugin_err(code: &str, message: impl Into<String>) -> KernelError {
+    KernelError::plugin(code, message.into())
 }
 
 fn set(target: &Object, name: &str, value: &JsValue) -> Result<(), KernelError> {
-    Reflect::set(target, &JsValue::from_str(name), value).map_err(js_failure)?;
+    Reflect::set(target, &JsValue::from_str(name), value)
+        .map_err(|e| plugin_err("exec_javascript", js_message(&e)))?;
     Ok(())
 }
 
-fn lookup_binding(env: &JsValue, name: &str) -> Result<JsValue, KernelError> {
-    let value = Reflect::get(env, &JsValue::from_str(name)).map_err(js_failure)?;
-    if value.is_undefined() || value.is_null() {
-        return Err(KernelError::plugin(
-            "binding_missing",
-            format!("missing binding: {name}"),
-        ));
-    }
-    Ok(value)
-}
-
-async fn await_js(value: JsValue) -> Result<JsValue, KernelError> {
-    match value.dyn_into::<Promise>() {
-        Ok(promise) => JsFuture::from(promise).await.map_err(js_failure),
-        Err(value) => Ok(value),
-    }
-}
-
-fn isolate_sources(req: &ExecRequest) -> Result<(String, String), KernelError> {
-    let files = serde_json::to_string(&req.workspace_files).map_err(json_failure)?;
-    let main = ISOLATE_TEMPLATE.replace(FILES_PLACEHOLDER, &files);
-    let user = format!(
-        "export default async function(fs, files, console) {{\n{}\n}}\n",
-        req.code
-    );
-    Ok((main, user))
-}
-
-fn loader_options(main: &str, user: &str) -> Result<JsValue, KernelError> {
+fn loader_options(user: &str) -> Result<JsValue, KernelError> {
     let modules = Object::new();
-    set(&modules, MAIN_MODULE, &JsValue::from_str(main))?;
+    set(&modules, MAIN_MODULE, &JsValue::from_str(ISOLATE_MAIN_JS))?;
     set(&modules, USER_MODULE, &JsValue::from_str(user))?;
     let options = Object::new();
     set(
@@ -172,46 +116,17 @@ fn loader_options(main: &str, user: &str) -> Result<JsValue, KernelError> {
     Ok(options.into())
 }
 
-fn exec_request(url: &str) -> Result<Request, KernelError> {
-    Request::new(url, Method::Get).map_err(worker_failure)
-}
-
-fn container_request(req: &ExecRequest) -> Result<Request, KernelError> {
-    let command = ContainerCommand {
-        session_id: &req.session_id,
-        command: &req.code,
-        workspace_files: &req.workspace_files,
-        timeout_ms: req.timeout_ms,
-    };
-    let body = serde_json::to_string(&command).map_err(json_failure)?;
+fn isolate_post_request(files: &BTreeMap<String, String>) -> Result<Request, KernelError> {
+    let body = serde_json::to_string(&IsolateBody { files }).map_err(json_failure)?;
     let headers = Headers::new();
     headers
         .set("content-type", "application/json")
-        .map_err(worker_failure)?;
+        .map_err(|e| plugin_err("exec_worker", e.to_string()))?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post);
     init.with_headers(headers);
     init.with_body(Some(JsValue::from_str(&body)));
-    Request::new_with_init(CONTAINER_URL, &init).map_err(worker_failure)
-}
-
-fn container_target(binding: &JsValue, session_id: &str) -> Result<JsValue, KernelError> {
-    match function(binding, "idFromName") {
-        Ok(id_from_name) => {
-            let id = id_from_name
-                .call1(binding, &JsValue::from_str(session_id))
-                .map_err(js_failure)?;
-            call(binding, "get", &Array::of1(&id))
-        }
-        Err(_) => Ok(binding.clone()),
-    }
-}
-
-async fn response_text(response: &JsValue) -> Result<String, KernelError> {
-    let value = await_js(call(response, "text", &Array::new())?).await?;
-    value.as_string().ok_or_else(|| {
-        KernelError::plugin("exec_response", "sandbox returned a non-text response")
-    })
+    Request::new_with_init(EXEC_URL, &init).map_err(|e| plugin_err("exec_worker", e.to_string()))
 }
 
 fn parse_result(text: &str, backend: &str) -> Result<ExecResult, KernelError> {
@@ -251,39 +166,125 @@ fn error_exec_result(stderr: String, backend: &str) -> ExecResult {
 }
 
 impl CfExecRouterPlugin {
-    pub fn new(env: Env) -> Self {
-        Self { env }
+    pub fn new(env: Env, hub: StreamHub) -> Self {
+        Self {
+            env,
+            hub,
+            sessions: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn session_ctx(&self, session_id: &str) -> (String, BTreeMap<String, String>) {
+        let guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(session_id)
+            .map(|ctx| (ctx.cwd.clone(), ctx.env.clone()))
+            .unwrap_or_default()
+    }
+
+    fn save_session_ctx(&self, session_id: &str, cwd: String, env: BTreeMap<String, String>) {
+        let mut guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(session_id.to_owned(), SessionShellCtx { cwd, env });
     }
 
     async fn run_isolate(&self, req: ExecRequest) -> Result<ExecResult, KernelError> {
-        let (main, user) = isolate_sources(&req)?;
+        let user = format!(
+            "export default async function(fs, files, console) {{\n{}\n}}\n",
+            req.code
+        );
         let env = JsValue::from(self.env.clone());
-        let loader = lookup_binding(&env, LOADER_BINDING)?;
-        let options = loader_options(&main, &user)?;
-        let worker = match await_js(call(&loader, "load", &Array::of1(&options))?).await {
+        let loader = lookup_binding(&env, LOADER_BINDING)
+            .map_err(|e| plugin_err("binding_missing", e))?;
+        let options = loader_options(&user)?;
+        let worker = match await_js(
+            call_js(&loader, "load", &Array::of1(&options))
+                .map_err(|e| plugin_err("exec_javascript", e))?,
+        )
+        .await
+        {
             Ok(worker) => worker,
-            Err(err) => return Ok(error_exec_result(err.to_string(), ISOLATE_BACKEND)),
+            Err(err) => return Ok(error_exec_result(err, ISOLATE_BACKEND)),
         };
-        let entry = await_js(call(&worker, "getEntrypoint", &Array::new())?).await?;
-        let request = exec_request(EXEC_URL)?;
-        let request = JsValue::from(request.inner().to_owned());
-        let response = match await_js(call(&entry, "fetch", &Array::of1(&request))?).await {
+        let entry = await_js(
+            call_js(&worker, "getEntrypoint", &Array::new())
+                .map_err(|e| plugin_err("exec_javascript", e))?,
+        )
+        .await
+        .map_err(|e| plugin_err("exec_javascript", e))?;
+        let request = isolate_post_request(&req.workspace_files)?;
+        let request_js = JsValue::from(request.inner().to_owned());
+        let response = match await_js(
+            call_js(&entry, "fetch", &Array::of1(&request_js))
+                .map_err(|e| plugin_err("exec_javascript", e))?,
+        )
+        .await
+        {
             Ok(resp) => resp,
-            Err(err) => return Ok(error_exec_result(err.to_string(), ISOLATE_BACKEND)),
+            Err(err) => return Ok(error_exec_result(err, ISOLATE_BACKEND)),
         };
-        parse_result(&response_text(&response).await?, ISOLATE_BACKEND)
+        let text_js = await_js(
+            call_js(&response, "text", &Array::new())
+                .map_err(|e| plugin_err("exec_response", e))?,
+        )
+        .await
+        .map_err(|e| plugin_err("exec_response", e))?;
+        let text = text_js
+            .as_string()
+            .ok_or_else(|| plugin_err("exec_response", "isolate returned non-text response"))?;
+        parse_result(&text, ISOLATE_BACKEND)
     }
 
-    async fn run_container(&self, req: ExecRequest) -> Result<ExecResult, KernelError> {
-        let env = JsValue::from(self.env.clone());
-        let Ok(binding) = lookup_binding(&env, CONTAINER_BINDING) else {
-            return Ok(crate::shell_cf::run(&req).await);
-        };
-        let target = container_target(&binding, &req.session_id)?;
-        let request = container_request(&req)?;
-        let request = JsValue::from(request.inner().to_owned());
-        let response = await_js(call(&target, "fetch", &Array::of1(&request))?).await?;
-        parse_result(&response_text(&response).await?, CONTAINER_BACKEND)
+    async fn run_container(&self, req: &ExecRequest) -> Result<ExecResult, KernelError> {
+        if !is_available(&self.env, &req.session_id).await {
+            return Ok(error_exec_result(
+                "Linux build container is not enabled on this Cloudflare Worker. Start Docker and run `wrangler deploy` in plugins/runtime-cloudflare/worker (with [[containers]]) to enable on-demand Linux containers, or use Tier 1 POSIX/JS isolate tools.".to_owned(),
+                CONTAINER_BACKEND,
+            ));
+        }
+        let (cwd, env_vars) = self.session_ctx(&req.session_id);
+        match container_cf::exec_streaming(&self.env, &self.hub, req, &cwd, &env_vars).await {
+            Ok(res) => Ok(res),
+            Err(err) => Ok(error_exec_result(err, CONTAINER_BACKEND)),
+        }
+    }
+
+    async fn run_shell_tiered(&self, req: ExecRequest) -> Result<ExecResult, KernelError> {
+        if req.backend == ExecBackendHint::Container {
+            return self.run_container(&req).await;
+        }
+        if req.backend == ExecBackendHint::Auto
+            && let Some(missing) = shell::command_needs_container(&req.code)
+        {
+            if is_available(&self.env, &req.session_id).await {
+                return self.run_container(&req).await;
+            }
+            return Ok(ExecResult {
+                stdout: String::new(),
+                stderr: format!(
+                    "cf-shell: {missing}: requires full Linux container (not yet attached to this Worker). Available in zero-container isolate: ls, cd, pwd, find, cat, head, tail, wc, grep, sed, awk, jq, sort, uniq, cut, tr, diff, xargs, test, printf, basename, dirname, realpath, stat, touch, rm, cp, mv, mkdir, echo, tee, seq, export, env, curl; or use code_exec with JavaScript."
+                ),
+                exit_code: 127,
+                file_changes: BTreeMap::new(),
+                deleted_files: Vec::new(),
+                backend_used: "cf-shell".to_owned(),
+            });
+        }
+        let (cwd, env_vars) = self.session_ctx(&req.session_id);
+        let outcome = shell::run_stateful(&req, cwd, env_vars).await;
+        if outcome.missing_command.is_some()
+            && req.backend == ExecBackendHint::Auto
+            && is_available(&self.env, &req.session_id).await
+        {
+            return self.run_container(&req).await;
+        }
+        self.save_session_ctx(&req.session_id, outcome.cwd, outcome.env);
+        Ok(outcome.result)
     }
 }
 
@@ -295,15 +296,17 @@ async fn dispatch(
     match method {
         "exec" => {
             let req: ExecRequest = input.parse_json()?;
-            let result = if is_shell(&req.language) || req.backend == ExecBackendHint::Container {
-                plugin.run_container(req).await?
+            let result = if req.backend == ExecBackendHint::Container {
+                plugin.run_container(&req).await?
+            } else if is_shell(&req.language) {
+                plugin.run_shell_tiered(req).await?
             } else if is_javascript(&req.language) {
                 plugin.run_isolate(req).await?
             } else {
                 let lang = req.language;
                 error_exec_result(
                     format!(
-                        "Cloudflare sandbox runs JavaScript (language: \"js\") via code_exec or shell commands (ls, cat, grep, find, head, tail, wc, echo, ...) via run_command. Unsupported language: {lang}"
+                        "Cloudflare sandbox runs JavaScript (language: \"js\") via code_exec or POSIX shell commands via run_command. Unsupported language: {lang}"
                     ),
                     ISOLATE_BACKEND,
                 )

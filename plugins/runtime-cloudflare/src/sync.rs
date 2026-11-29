@@ -1,0 +1,479 @@
+use std::collections::BTreeMap;
+
+use nacho_contracts::exec::RepoHydration;
+use nacho_contracts::http::{HttpRequest, HttpResponse};
+use nacho_contracts::projects::{
+    GetSessionProjectReq, GitDiffRes, GitStatusRes, ListProjectsRes, LocalFsListReq,
+    LocalFsListRes, LocalFsReadReq, LocalFsReadRes, LocalFsWriteReq, ProjectInfo,
+    SessionProjectRes, ShellRunReq, ShellRunRes,
+};
+use nacho_contracts::runtime::{ComputeState, ComputeStatus, PullChangesRes};
+use nacho_contracts::services;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::api::{CloudflareConfig, auth_headers, post_json, worker_endpoint};
+use crate::host::{Host, HostError, call_json, call_void};
+use crate::manifest::NAMESPACE;
+use crate::store;
+
+const MAX_TOTAL_FILES: usize = 1_500;
+const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SINGLE_FILE_BYTES: u64 = 256 * 1024;
+const BATCH_MAX_FILES: usize = 48;
+const BATCH_MAX_BYTES: usize = 256 * 1024;
+const MAX_BUNDLE_B64_BYTES: usize = 6 * 1024 * 1024;
+const MAX_PATCH_BYTES: usize = 512 * 1024;
+const GIT_TIMEOUT_MS: u64 = 25_000;
+
+#[derive(Debug, Default, Deserialize)]
+struct RemoteChangesPayload {
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+    #[serde(default)]
+    deleted_files: Vec<String>,
+    #[serde(default)]
+    status: GitStatusRes,
+    #[serde(default)]
+    diffs: BTreeMap<String, GitDiffRes>,
+}
+
+pub(crate) async fn sync_project_workspace<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) {
+    let Some(project) = active_project(host, session_id).await else {
+        return;
+    };
+    let hydration = collect_git_hydration(host, &project).await;
+    if let Some(ref info) = hydration {
+        let url = worker_endpoint(config, session_id, "hydrate");
+        let _ = post_json::<_, _, Value>(host, config, &url, info).await;
+    }
+    let commit = hydration
+        .as_ref()
+        .and_then(|h| h.commit.as_deref())
+        .unwrap_or("nogit");
+    let marker_key = format!("synced:{session_id}");
+    let marker_val = format!("{}:{commit}", project.id);
+    let already = store::get::<String, _>(host, NAMESPACE, &marker_key)
+        .await
+        .ok()
+        .flatten();
+    if already.as_deref() == Some(marker_val.as_str()) {
+        sync_dirty_files(host, config, session_id, &project).await;
+        return;
+    }
+    let paths = collect_project_paths(host, &project).await;
+    if push_file_batches(host, config, session_id, &project, &paths).await {
+        let _ = store::put(host, NAMESPACE, &marker_key, &marker_val).await;
+    }
+}
+
+async fn sync_dirty_files<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    project: &ProjectInfo,
+) {
+    let Ok(out) = run_git(
+        host,
+        &project.root_path,
+        "git status --porcelain -uall | awk '{print $NF}'",
+    )
+    .await
+    else {
+        return;
+    };
+    let dirty: Vec<String> = out
+        .lines()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && is_syncable_path(p))
+        .map(str::to_owned)
+        .collect();
+    if !dirty.is_empty() {
+        let _ = push_file_batches(host, config, session_id, project, &dirty).await;
+    }
+}
+
+async fn collect_git_hydration<H: Host>(
+    host: &H,
+    project: &ProjectInfo,
+) -> Option<RepoHydration> {
+    let root = &project.root_path;
+    let commit = run_git(host, root, "git rev-parse HEAD").await.ok()?;
+    let commit = commit.trim().to_owned();
+    if commit.is_empty() {
+        return None;
+    }
+    let branch = run_git(host, root, "git rev-parse --abbrev-ref HEAD")
+        .await
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let remote_url = run_git(host, root, "git remote get-url origin")
+        .await
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+    let needs_bundle = remote_url.is_none() || has_unpushed_commits(host, root).await;
+    let bundle_base64 = if needs_bundle {
+        create_git_bundle(host, root).await
+    } else {
+        None
+    };
+    let patch = run_git(host, root, "git diff HEAD")
+        .await
+        .ok()
+        .filter(|p| !p.is_empty() && p.len() <= MAX_PATCH_BYTES);
+    let untracked_files = collect_untracked_files(host, project).await;
+    Some(RepoHydration {
+        remote_url,
+        branch,
+        commit: Some(commit),
+        bundle_base64,
+        patch,
+        untracked_files,
+    })
+}
+
+async fn has_unpushed_commits<H: Host>(host: &H, root: &str) -> bool {
+    match run_git(host, root, "git rev-list --count @{u}..HEAD").await {
+        Ok(text) => text.trim().parse::<u64>().unwrap_or(1) > 0,
+        Err(_) => true,
+    }
+}
+
+async fn create_git_bundle<H: Host>(host: &H, root: &str) -> Option<String> {
+    let cmd = "tmp=$(mktemp) && git bundle create \"$tmp\" HEAD >/dev/null 2>&1 && base64 -w0 \"$tmp\"; code=$?; rm -f \"$tmp\"; exit $code";
+    let encoded = run_git(host, root, cmd).await.ok()?;
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_BUNDLE_B64_BYTES {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+async fn collect_untracked_files<H: Host>(
+    host: &H,
+    project: &ProjectInfo,
+) -> BTreeMap<String, String> {
+    let Ok(raw) = run_git(
+        host,
+        &project.root_path,
+        "git ls-files --others --exclude-standard",
+    )
+    .await
+    else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    let mut bytes = 0_usize;
+    for path in raw.lines().map(str::trim).filter(|p| !p.is_empty() && is_syncable_path(p)) {
+        if let Some(content) = read_local_file(host, &project.root_path, path).await {
+            if content.len() as u64 > MAX_SINGLE_FILE_BYTES || bytes + content.len() > BATCH_MAX_BYTES {
+                continue;
+            }
+            bytes += content.len();
+            out.insert(path.to_owned(), content);
+        }
+    }
+    out
+}
+
+async fn collect_project_paths<H: Host>(host: &H, project: &ProjectInfo) -> Vec<String> {
+    if let Ok(raw) = run_git(
+        host,
+        &project.root_path,
+        "git ls-files --cached --others --exclude-standard",
+    )
+    .await
+    {
+        let paths: Vec<String> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && is_syncable_path(p))
+            .take(MAX_TOTAL_FILES)
+            .map(str::to_owned)
+            .collect();
+        if !paths.is_empty() {
+            return paths;
+        }
+    }
+    let list_req = LocalFsListReq {
+        root: project.root_path.clone(),
+        path: String::new(),
+        limit: Some(MAX_TOTAL_FILES),
+    };
+    let Ok(listed) =
+        call_json::<_, _, LocalFsListRes>(host, services::FS_LOCAL, "list", &list_req).await
+    else {
+        return Vec::new();
+    };
+    listed
+        .entries
+        .into_iter()
+        .filter(|e| !e.is_dir && e.size_bytes <= MAX_SINGLE_FILE_BYTES && is_syncable_path(&e.path))
+        .map(|e| e.path)
+        .collect()
+}
+
+async fn push_file_batches<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    project: &ProjectInfo,
+    paths: &[String],
+) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let url = worker_endpoint(config, session_id, "workspace");
+    let mut batch = BTreeMap::new();
+    let mut batch_bytes = 0_usize;
+    let mut total_bytes = 0_usize;
+    let mut pushed_any = false;
+    for path in paths {
+        let Some(content) = read_local_file(host, &project.root_path, path).await else {
+            continue;
+        };
+        if content.len() as u64 > MAX_SINGLE_FILE_BYTES {
+            continue;
+        }
+        if total_bytes + content.len() > MAX_TOTAL_BYTES {
+            break;
+        }
+        if !batch.is_empty()
+            && (batch.len() >= BATCH_MAX_FILES || batch_bytes + content.len() > BATCH_MAX_BYTES)
+        {
+            if post_json::<_, _, Value>(host, config, &url, &json!({ "files": batch }))
+                .await
+                .is_ok()
+            {
+                pushed_any = true;
+            }
+            batch.clear();
+            batch_bytes = 0;
+        }
+        batch_bytes += content.len();
+        total_bytes += content.len();
+        batch.insert(path.clone(), content);
+    }
+    if !batch.is_empty()
+        && post_json::<_, _, Value>(host, config, &url, &json!({ "files": batch }))
+            .await
+            .is_ok()
+    {
+        pushed_any = true;
+    }
+    pushed_any
+}
+
+async fn read_local_file<H: Host>(host: &H, root: &str, path: &str) -> Option<String> {
+    let req = LocalFsReadReq {
+        root: root.to_owned(),
+        path: path.to_owned(),
+        start_line: None,
+        end_line: None,
+    };
+    call_json::<_, _, LocalFsReadRes>(host, services::FS_LOCAL, "read", &req)
+        .await
+        .ok()
+        .map(|res| res.content)
+}
+
+async fn run_git<H: Host>(host: &H, root: &str, command: &str) -> Result<String, HostError> {
+    let req = ShellRunReq {
+        cwd: root.to_owned(),
+        command: command.to_owned(),
+        timeout_ms: Some(GIT_TIMEOUT_MS),
+        session_id: None,
+        stdin: None,
+    };
+    let res: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &req).await?;
+    if res.exit_code == 0 {
+        Ok(res.stdout)
+    } else {
+        Err(HostError::new("git_failed", res.stderr))
+    }
+}
+
+pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
+    let req = GetSessionProjectReq {
+        session_id: session_id.to_owned(),
+    };
+    if let Ok(res) =
+        call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)
+            .await
+        && let Some(project) = res.project
+    {
+        return Some(project);
+    }
+    let list: ListProjectsRes =
+        call_json(host, services::PROJECTS, "list", &Value::Null)
+            .await
+            .ok()?;
+    let active_id = list.active_project_id.as_deref()?;
+    list.projects.into_iter().find(|p| p.id == active_id)
+}
+
+pub(crate) fn is_syncable_path(path: &str) -> bool {
+    let skip_dirs = ["target/", ".git/", "node_modules/", "build/", "dist/"];
+    if skip_dirs
+        .iter()
+        .any(|dir| path.starts_with(dir) || path.contains(&format!("/{dir}")))
+    {
+        return false;
+    }
+    let skip_exts = [
+        ".wasm", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".sqlite", ".db", ".pdf", ".zip",
+        ".tar", ".gz", ".rlib", ".so", ".dylib", ".dll", ".exe",
+    ];
+    !skip_exts.iter().any(|ext| path.ends_with(ext))
+}
+
+pub(crate) async fn compute_status<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) -> ComputeStatus {
+    let url = worker_endpoint(config, session_id, "compute/status");
+    match get_json::<_, ComputeStatus>(host, config, &url).await {
+        Ok(status) => status,
+        Err(_) => ComputeStatus {
+            session_id: session_id.to_owned(),
+            runtime_id: "cloudflare".to_owned(),
+            state: ComputeState::IsolateOnly,
+            tier: Some("isolate".to_owned()),
+            instance_size: None,
+            detail: None,
+            can_sleep: false,
+            can_pull_changes: false,
+        },
+    }
+}
+
+pub(crate) async fn sleep_compute<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) -> Result<ComputeStatus, HostError> {
+    let url = worker_endpoint(config, session_id, "compute/sleep");
+    post_json(host, config, &url, &json!({})).await
+}
+
+pub(crate) async fn remote_git_status<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) -> GitStatusRes {
+    let url = worker_endpoint(config, session_id, "changes");
+    get_json::<_, RemoteChangesPayload>(host, config, &url)
+        .await
+        .map_or_else(|_| GitStatusRes::default(), |payload| payload.status)
+}
+
+pub(crate) async fn remote_git_diff<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    path: Option<&str>,
+) -> GitDiffRes {
+    let Some(path) = path else {
+        return GitDiffRes::default();
+    };
+    let url = worker_endpoint(config, session_id, "changes");
+    get_json::<_, RemoteChangesPayload>(host, config, &url)
+        .await
+        .ok()
+        .and_then(|mut payload| payload.diffs.remove(path))
+        .unwrap_or_default()
+}
+
+pub(crate) async fn pull_changes<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) -> Result<PullChangesRes, HostError> {
+    let Some(project) = active_project(host, session_id).await else {
+        return Err(HostError::new(
+            "no_project",
+            "No active local project to pull cloud changes into",
+        ));
+    };
+    let url = worker_endpoint(config, session_id, "changes");
+    let payload: RemoteChangesPayload = get_json(host, config, &url).await?;
+    let mut applied = Vec::new();
+    for (path, content) in payload.files {
+        if !is_safe_rel(&path) {
+            continue;
+        }
+        let req = LocalFsWriteReq {
+            root: project.root_path.clone(),
+            path: path.clone(),
+            content,
+        };
+        call_void(host, services::FS_LOCAL, "write", &req).await?;
+        applied.push(path);
+    }
+    let mut deleted = Vec::new();
+    for path in payload.deleted_files {
+        if !is_safe_rel(&path) {
+            continue;
+        }
+        let escaped = path.replace('\'', "'\\''");
+        let cmd = format!("rm -f -- '{escaped}'");
+        if run_git(host, &project.root_path, &cmd).await.is_ok() {
+            deleted.push(path);
+        }
+    }
+    let message = if applied.is_empty() && deleted.is_empty() {
+        Some("Cloud workspace has no changes to pull.".to_owned())
+    } else {
+        Some(format!(
+            "Pulled {} modified and {} deleted file(s) from cloud.",
+            applied.len(),
+            deleted.len()
+        ))
+    };
+    Ok(PullChangesRes {
+        applied_files: applied,
+        deleted_files: deleted,
+        message,
+    })
+}
+
+fn is_safe_rel(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.starts_with('\\')
+        && !path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+async fn get_json<H, Res>(
+    host: &H,
+    config: &CloudflareConfig,
+    url: &str,
+) -> Result<Res, HostError>
+where
+    H: Host,
+    Res: serde::de::DeserializeOwned,
+{
+    let req = HttpRequest {
+        method: "GET".to_owned(),
+        url: url.to_owned(),
+        headers: auth_headers(config),
+        body: None,
+    };
+    let response: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
+    if response.status >= 400 {
+        return Err(HostError::new(
+            "cloudflare_http",
+            format!("GET {url} returned status {}", response.status),
+        ));
+    }
+    serde_json::from_str(&response.body)
+        .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))
+}

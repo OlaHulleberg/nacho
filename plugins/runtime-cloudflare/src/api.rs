@@ -3,13 +3,9 @@ use std::collections::BTreeMap;
 use nacho_contracts::accounts::{AccountProvider, AccountStatus, RegisterAccountReq};
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
-use nacho_contracts::projects::{
-    GetSessionProjectReq, ListProjectsRes, LocalFsListReq, LocalFsListRes, LocalFsReadReq,
-    LocalFsReadRes, ProjectInfo, SessionProjectRes,
-};
 use nacho_contracts::runtime::{
-    RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq,
-    UnregisterRuntimeReq,
+    ComputeSessionReq, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeReadiness, RuntimeTarget,
+    SetDefaultRuntimeReq, UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{AppendEventReq, GetEventsReq, GetEventsRes};
@@ -24,6 +20,7 @@ use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::manifest::{CONFIG_KEY, ID, LOCAL, NAMESPACE, RUNTIME_ID, SERVICE};
 use crate::provision;
 use crate::store;
+use crate::sync;
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub(crate) struct CloudflareConfig {
@@ -86,6 +83,11 @@ pub(crate) async fn dispatch<H: Host>(
         "reset_onboarding" => encode(&reset_onboarding(host).await?),
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
+        "compute_status" => compute_status(host, decode(input)?).await,
+        "sleep_compute" => sleep_compute(host, decode(input)?).await,
+        "pull_changes" => pull_changes(host, decode(input)?).await,
+        "remote_git_status" => remote_git_status(host, decode(input)?).await,
+        "remote_git_diff" => remote_git_diff(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
 }
@@ -233,9 +235,10 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     let _ = call_void(host, services::SESSION, "append_event", &user_event).await;
     set_loop_running(host, &request.session_id, true).await;
     emit_updated(host).await?;
-    sync_local_workspace(host, &config, &request.session_id).await;
+    sync::sync_project_workspace(host, &config, &request.session_id).await;
     let result = post_turn_stream(host, &config, &stream_url, &fallback_url, &request).await;
     clear_loop_stream(host, &request.session_id).await;
+    clear_exec_stream(host, &request.session_id).await;
     set_loop_running(host, &request.session_id, false).await;
     match result {
         Ok(response) => {
@@ -256,114 +259,66 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     }
 }
 
-const MAX_SYNC_FILES: usize = 64;
-const MAX_SYNC_BYTES: usize = 320 * 1024;
-const MAX_FILE_BYTES: u64 = 48 * 1024;
-
-async fn sync_local_workspace<H: Host>(host: &H, config: &CloudflareConfig, session_id: &str) {
-    let Some(project) = active_project(host, session_id).await else {
-        return;
-    };
-    let marker_key = format!("synced:{session_id}");
-    let already = store::get::<String, _>(host, NAMESPACE, &marker_key)
-        .await
-        .ok()
-        .flatten();
-    if already.as_deref() == Some(project.id.as_str()) {
-        return;
-    }
-    let files = collect_sync_files(host, &project).await;
-    if files.is_empty() {
-        return;
-    }
-    let url = worker_endpoint(config, session_id, "workspace");
-    if post_json::<_, _, Value>(host, config, &url, &json!({ "files": files }))
-        .await
-        .is_ok()
-    {
-        let _ = store::put(host, NAMESPACE, &marker_key, &project.id).await;
-    }
-}
-
-async fn active_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
-    let req = GetSessionProjectReq {
-        session_id: session_id.to_owned(),
-    };
-    if let Ok(res) =
-        call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)
-            .await
-        && let Some(project) = res.project
-    {
-        return Some(project);
-    }
-    let list: ListProjectsRes =
-        call_json(host, services::PROJECTS, "list", &Value::Null)
-            .await
-            .ok()?;
-    let active_id = list.active_project_id.as_deref()?;
-    list.projects.into_iter().find(|p| p.id == active_id)
-}
-
-async fn collect_sync_files<H: Host>(
-    host: &H,
-    project: &ProjectInfo,
-) -> BTreeMap<String, String> {
-    let list_req = LocalFsListReq {
-        root: project.root_path.clone(),
-        path: String::new(),
-        limit: Some(256),
-    };
-    let Ok(listed) =
-        call_json::<_, _, LocalFsListRes>(host, services::FS_LOCAL, "list", &list_req).await
-    else {
-        return BTreeMap::new();
-    };
-    let mut files = BTreeMap::new();
-    let mut total = 0_usize;
-    for entry in listed.entries {
-        if entry.is_dir || entry.size_bytes > MAX_FILE_BYTES || !is_syncable_path(&entry.path) {
-            continue;
-        }
-        let read_req = LocalFsReadReq {
-            root: project.root_path.clone(),
-            path: entry.path.clone(),
-            start_line: None,
-            end_line: None,
-        };
-        let Ok(res) =
-            call_json::<_, _, LocalFsReadRes>(host, services::FS_LOCAL, "read", &read_req).await
-        else {
-            continue;
-        };
-        if total + res.content.len() > MAX_SYNC_BYTES {
-            break;
-        }
-        total += res.content.len();
-        files.insert(entry.path, res.content);
-        if files.len() >= MAX_SYNC_FILES {
-            break;
-        }
-    }
-    files
-}
-
-fn is_syncable_path(path: &str) -> bool {
-    let skip_dirs = ["target/", ".git/", "node_modules/", "build/", "dist/"];
-    if skip_dirs.iter().any(|dir| path.starts_with(dir) || path.contains(&format!("/{dir}"))) {
-        return false;
-    }
-    let skip_exts = [
-        ".wasm", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".sqlite", ".db", ".lock", ".pdf", ".zip",
-    ];
-    !skip_exts.iter().any(|ext| path.ends_with(ext))
-}
-
 async fn clear_loop_stream<H: Host>(host: &H, session_id: &str) {
     let req = KvDeleteReq {
         namespace: "loop_stream".to_owned(),
         key: session_id.to_owned(),
     };
     let _ = call_void(host, services::STORAGE, "kv_delete", &req).await;
+}
+
+async fn clear_exec_stream<H: Host>(host: &H, session_id: &str) {
+    let req = KvDeleteReq {
+        namespace: "exec_stream".to_owned(),
+        key: session_id.to_owned(),
+    };
+    let _ = call_void(host, services::STORAGE, "kv_delete", &req).await;
+}
+
+async fn compute_status<H: Host>(
+    host: &H,
+    request: ComputeSessionReq,
+) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    encode(&sync::compute_status(host, &config, &request.session_id).await)
+}
+
+async fn sleep_compute<H: Host>(
+    host: &H,
+    request: ComputeSessionReq,
+) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    let status = sync::sleep_compute(host, &config, &request.session_id).await?;
+    emit_updated(host).await?;
+    encode(&status)
+}
+
+async fn pull_changes<H: Host>(
+    host: &H,
+    request: ComputeSessionReq,
+) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    let res = sync::pull_changes(host, &config, &request.session_id).await?;
+    emit_updated(host).await?;
+    encode(&res)
+}
+
+async fn remote_git_status<H: Host>(
+    host: &H,
+    request: ComputeSessionReq,
+) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    encode(&sync::remote_git_status(host, &config, &request.session_id).await)
+}
+
+async fn remote_git_diff<H: Host>(
+    host: &H,
+    request: RemoteGitDiffReq,
+) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    encode(
+        &sync::remote_git_diff(host, &config, &request.session_id, request.path.as_deref()).await,
+    )
 }
 
 async fn post_turn_stream<H: Host>(
@@ -488,14 +443,14 @@ async fn load_config<H: Host>(host: &H) -> Result<CloudflareConfig, HostError> {
     config.ok_or_else(unconfigured)
 }
 
-fn worker_endpoint(config: &CloudflareConfig, session_id: &str, action: &str) -> String {
+pub(crate) fn worker_endpoint(config: &CloudflareConfig, session_id: &str, action: &str) -> String {
     format!(
         "{}/sessions/{session_id}/{action}",
         config.worker_url.trim_end_matches('/')
     )
 }
 
-fn auth_headers(config: &CloudflareConfig) -> BTreeMap<String, String> {
+pub(crate) fn auth_headers(config: &CloudflareConfig) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::new();
     if let Some(token) = config
         .api_token
@@ -507,7 +462,7 @@ fn auth_headers(config: &CloudflareConfig) -> BTreeMap<String, String> {
     headers
 }
 
-async fn post_json<H, Req, Res>(
+pub(crate) async fn post_json<H, Req, Res>(
     host: &H,
     config: &CloudflareConfig,
     url: &str,

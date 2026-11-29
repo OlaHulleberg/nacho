@@ -1,0 +1,27 @@
+name = "nacho-host-cf"
+main = "entry.mjs"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[build]
+command = "(command -v worker-build >/dev/null 2>&1 || cargo install -q worker-build) && worker-build --release"
+
+[observability]
+enabled = true
+
+[durable_objects]
+bindings = [
+  { name = "NACHO_SESSION", class_name = "NachoSessionDo" },
+  { name = "SANDBOX_CONTAINER", class_name = "SandboxContainer" },
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["NachoSessionDo"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["SandboxContainer"]
+
+[[worker_loaders]]
+binding = "LOADER"
