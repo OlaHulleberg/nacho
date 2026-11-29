@@ -17,7 +17,9 @@ const PLUGIN_ID: &str = "nacho.host.http-local";
 const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 const STREAM_NS: &str = "loop_stream";
+const EXEC_STREAM_NS: &str = "exec_stream";
 const STATUS_NS: &str = "loop_status";
+const MAX_EXEC_STREAM_BYTES: usize = 16_384;
 
 pub struct LocalHttpPlugin {
     client: reqwest::Client,
@@ -199,6 +201,8 @@ struct StreamTracker {
     line_buf: String,
     drafts: BTreeMap<String, String>,
     pending_deltas: BTreeMap<String, String>,
+    exec_drafts: BTreeMap<String, (String, Option<String>)>,
+    pending_exec: BTreeMap<String, (String, String, Option<String>)>,
     pending_events: Vec<(String, String, Value)>,
     pending_sync: Vec<SyncOp>,
     last_flush: Instant,
@@ -213,6 +217,8 @@ impl StreamTracker {
             line_buf: String::new(),
             drafts: BTreeMap::new(),
             pending_deltas: BTreeMap::new(),
+            exec_drafts: BTreeMap::new(),
+            pending_exec: BTreeMap::new(),
             pending_events: Vec::new(),
             pending_sync: Vec::new(),
             last_flush: now.checked_sub(FLUSH_INTERVAL).unwrap_or(now),
@@ -232,21 +238,7 @@ impl StreamTracker {
 
     fn handle_line(&mut self, line: &str, protocol: &str, default_session: &str) {
         if protocol == "nacho-turn" {
-            if let Some(op) = extract_nacho_sync(line) {
-                self.pending_sync.push(op);
-                return;
-            }
-            if let Some((sid, kind, payload)) = extract_nacho_event(line, default_session) {
-                self.drafts.remove(&sid);
-                self.pending_deltas.remove(&sid);
-                self.pending_events.push((sid, kind, payload));
-                return;
-            }
-            if let Some((sid, delta)) = extract_nacho_delta(line, default_session) {
-                self.drafts.entry(sid.clone()).or_default().push_str(&delta);
-                self.pending_deltas.entry(sid).or_default().push_str(&delta);
-                return;
-            }
+            self.handle_nacho_line(line, default_session);
             return;
         }
         if let Some(delta) = extract_sse_delta(line, protocol) {
@@ -260,6 +252,54 @@ impl StreamTracker {
                 .push_str(&delta);
         }
     }
+
+    fn handle_nacho_line(&mut self, line: &str, default_session: &str) {
+        if let Some(op) = extract_nacho_sync(line) {
+            self.pending_sync.push(op);
+        } else if let Some((sid, stream, chunk, backend)) =
+            extract_nacho_exec_output(line, default_session)
+        {
+            let entry = self
+                .exec_drafts
+                .entry(sid.clone())
+                .or_insert_with(|| (String::new(), None));
+            entry.0.push_str(&chunk);
+            trim_head(&mut entry.0, MAX_EXEC_STREAM_BYTES);
+            if backend.is_some() {
+                entry.1 = backend.clone();
+            }
+            let pending = self
+                .pending_exec
+                .entry(sid)
+                .or_insert_with(|| (stream, String::new(), backend.clone()));
+            pending.1.push_str(&chunk);
+            if backend.is_some() {
+                pending.2 = backend;
+            }
+        } else if let Some((sid, kind, payload)) = extract_nacho_event(line, default_session) {
+            self.drafts.remove(&sid);
+            self.pending_deltas.remove(&sid);
+            if kind == "tool_result" || kind == "tool_call" {
+                self.exec_drafts.remove(&sid);
+                self.pending_exec.remove(&sid);
+            }
+            self.pending_events.push((sid, kind, payload));
+        } else if let Some((sid, delta)) = extract_nacho_delta(line, default_session) {
+            self.drafts.entry(sid.clone()).or_default().push_str(&delta);
+            self.pending_deltas.entry(sid).or_default().push_str(&delta);
+        }
+    }
+}
+
+fn trim_head(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut start = text.len() - max_bytes;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text.drain(..start);
 }
 
 async fn stream_body(
@@ -292,8 +332,11 @@ async fn tick_stream(ctx: &Context, session_id: &str, tracker: &mut StreamTracke
     if !tracker.pending_events.is_empty() {
         flush_events(ctx, tracker).await;
     }
-    if !tracker.pending_deltas.is_empty() && tracker.last_flush.elapsed() >= FLUSH_INTERVAL {
+    if (!tracker.pending_deltas.is_empty() || !tracker.pending_exec.is_empty())
+        && tracker.last_flush.elapsed() >= FLUSH_INTERVAL
+    {
         flush_deltas(ctx, tracker).await;
+        flush_exec_output(ctx, tracker).await;
     }
     if tracker.last_cancel_check.elapsed() >= CANCEL_CHECK_INTERVAL {
         tracker.last_cancel_check = Instant::now();
@@ -311,6 +354,9 @@ async fn flush_final(ctx: &Context, tracker: &mut StreamTracker) {
     }
     if !tracker.pending_deltas.is_empty() {
         flush_deltas(ctx, tracker).await;
+    }
+    if !tracker.pending_exec.is_empty() {
+        flush_exec_output(ctx, tracker).await;
     }
 }
 
@@ -385,6 +431,15 @@ async fn flush_events(ctx: &Context, tracker: &mut StreamTracker) {
         if let Ok(body) = Payload::json(&del) {
             let _ = ctx.call_service(services::STORAGE, "kv_delete", body).await;
         }
+        if kind == "tool_result" || kind == "tool_call" {
+            let clear_exec = KvDeleteReq {
+                namespace: EXEC_STREAM_NS.to_owned(),
+                key: sid.clone(),
+            };
+            if let Ok(body) = Payload::json(&clear_exec) {
+                let _ = ctx.call_service(services::STORAGE, "kv_delete", body).await;
+            }
+        }
         let req = AppendEventReq {
             session_id: sid.clone(),
             kind,
@@ -422,6 +477,41 @@ async fn flush_deltas(ctx: &Context, tracker: &mut StreamTracker) {
             let _ = ctx.emit(topics::AGENT_DELTA, payload).await;
         }
         if let Ok(payload) = Payload::json(&json!({ "kind": "stream", "session_id": &sid })) {
+            let _ = ctx.emit(topics::UI_UPDATED, payload).await;
+        }
+    }
+}
+
+async fn flush_exec_output(ctx: &Context, tracker: &mut StreamTracker) {
+    let pending = std::mem::take(&mut tracker.pending_exec);
+    tracker.last_flush = Instant::now();
+    for (sid, (stream, chunk, backend)) in pending {
+        let (text, stored_backend) = tracker
+            .exec_drafts
+            .get(&sid)
+            .cloned()
+            .unwrap_or_else(|| (chunk.clone(), backend.clone()));
+        let put = KvPutReq {
+            namespace: EXEC_STREAM_NS.to_owned(),
+            key: sid.clone(),
+            value: json!({
+                "text": text,
+                "backend": stored_backend,
+            }),
+        };
+        if let Ok(payload) = Payload::json(&put) {
+            let _ = ctx.call_service(services::STORAGE, "kv_put", payload).await;
+        }
+        let event = json!({
+            "session_id": &sid,
+            "stream": stream,
+            "chunk": chunk,
+            "backend": backend,
+        });
+        if let Ok(payload) = Payload::json(&event) {
+            let _ = ctx.emit(topics::EXEC_OUTPUT, payload).await;
+        }
+        if let Ok(payload) = Payload::json(&json!({ "kind": "exec_stream", "session_id": &sid })) {
             let _ = ctx.emit(topics::UI_UPDATED, payload).await;
         }
     }
@@ -501,6 +591,37 @@ fn extract_nacho_event(line: &str, default_session: &str) -> Option<(String, Str
     }
     let payload = event.get("payload").cloned().unwrap_or(Value::Null);
     Some((sid.to_owned(), kind.to_owned(), payload))
+}
+
+fn extract_nacho_exec_output(
+    line: &str,
+    default_session: &str,
+) -> Option<(String, String, String, Option<String>)> {
+    let data = line.trim().strip_prefix("data:")?.trim();
+    let value: Value = serde_json::from_str(data).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("exec_output") {
+        return None;
+    }
+    let chunk = value.get("chunk").and_then(Value::as_str)?.to_owned();
+    if chunk.is_empty() {
+        return None;
+    }
+    let sid = value
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_session)
+        .to_owned();
+    let stream = value
+        .get("stream")
+        .and_then(Value::as_str)
+        .unwrap_or("stdout")
+        .to_owned();
+    let backend = value
+        .get("backend")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some((sid, stream, chunk, backend))
 }
 
 fn extract_nacho_sync(line: &str) -> Option<SyncOp> {

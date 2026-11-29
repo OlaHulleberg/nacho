@@ -21,6 +21,8 @@ struct FakeHost {
     files: Mutex<Value>,
     contents: Mutex<BTreeMap<String, String>>,
     snapshot: Mutex<Value>,
+    compute: Mutex<Value>,
+    remote_status: Mutex<Value>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -49,6 +51,20 @@ impl FakeHost {
                 Ok(json!({ "session_id": input["session_id"], "running": running, "step": 1 }))
             }
             (services::UI, "register_provider") => Ok(Value::Null),
+            (services::RUNTIMES, "compute_status") => Ok(self.get(&self.compute)),
+            (services::RUNTIMES, "sleep_compute") => Ok(json!({
+                "session_id": input["session_id"],
+                "runtime_id": "remote",
+                "state": "sleeping",
+                "can_sleep": false,
+                "can_pull_changes": true
+            })),
+            (services::RUNTIMES, "remote_git_status") => Ok(self.get(&self.remote_status)),
+            (services::RUNTIMES, "pull_changes") => Ok(json!({
+                "applied_files": ["src/main.rs"],
+                "deleted_files": [],
+                "message": "Pulled 1 modified file"
+            })),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -403,4 +419,36 @@ fn render_returns_right_drawer_surface() {
         }
     );
     assert_eq!(surface.priority, 100);
+}
+
+#[test]
+fn compute_section_renders_awake_container_with_sleep_and_pull_actions() {
+    let host = FakeHost {
+        projects: Mutex::new(projects()),
+        status: Mutex::new(json!({"is_repo": true, "branch": "main", "files": [], "total_additions": 0, "total_deletions": 0})),
+        compute: Mutex::new(json!({
+            "session_id": "sess-1",
+            "runtime_id": "remote",
+            "state": "awake",
+            "tier": "container",
+            "instance_size": "standard-3",
+            "can_sleep": true,
+            "can_pull_changes": true
+        })),
+        remote_status: Mutex::new(status()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({
+        "selected_session_id": "sess-1",
+        "drawer": "changes"
+    }));
+    let tree = render(&host);
+    assert!(tree.contains("Container · Awake"));
+    assert!(tree.contains("standard-3"));
+    assert!(tree.contains("compute-sleep"));
+    assert!(tree.contains("compute-pull-changes"));
+    let slept = action(&host, "sleep_compute", json!({"session_id": "sess-1"}));
+    assert!(slept.ok);
+    let pulled = action(&host, "pull_changes", json!({"session_id": "sess-1"}));
+    assert!(pulled.ok);
 }

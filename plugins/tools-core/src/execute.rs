@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes, ExecBackendHint};
+use nacho_contracts::exec::CodeModeRunReq;
+use nacho_contracts::exec::CodeModeRunRes;
 use nacho_contracts::projects::{
     GetSessionProjectReq, LocalFileEntry, LocalFsEditReq, LocalFsListReq, LocalFsListRes,
     LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes, LocalFsWriteReq,
@@ -111,6 +112,7 @@ fn read_result(path: &str, response: LocalFsReadRes) -> InvokeToolRes {
         file_path: Some(path.to_owned()),
         additions: 0,
         deletions: 0,
+        backend_used: None,
     }
 }
 
@@ -178,6 +180,7 @@ fn write_result(path: &str, bytes: usize, additions: u32, deletions: u32) -> Inv
         file_path: Some(path.to_owned()),
         additions,
         deletions,
+        backend_used: None,
     }
 }
 
@@ -235,6 +238,7 @@ fn edit_result(path: &str, additions: u32, deletions: u32) -> InvokeToolRes {
         file_path: Some(path.to_owned()),
         additions,
         deletions,
+        backend_used: None,
     }
 }
 
@@ -294,6 +298,7 @@ async fn list_files_tool<H: Host>(
         file_path: None,
         additions: 0,
         deletions: 0,
+        backend_used: None,
     })
 }
 
@@ -313,6 +318,7 @@ fn list_result(path: &str, entries: &[LocalFileEntry]) -> InvokeToolRes {
         file_path: None,
         additions: 0,
         deletions: 0,
+        backend_used: None,
     }
 }
 
@@ -381,6 +387,7 @@ fn search_result(query: &str, hits: &[SearchHit]) -> InvokeToolRes {
         file_path: None,
         additions: 0,
         deletions: 0,
+        backend_used: None,
     }
 }
 
@@ -407,14 +414,15 @@ async fn run_command_tool<H: Host>(
         session_id: request.session_id.clone(),
         code: args.command,
         language: "shell".to_owned(),
-        backend: ExecBackendHint::Auto,
+        backend: parse_backend(args.backend.as_deref()),
+        timeout_ms: args.timeout_ms,
     };
     let response: CodeModeRunRes = match call_json(host, services::CODEMODE, "run", &code).await {
         Ok(response) => response,
         Err(error) if error.message.contains("SANDBOX_CONTAINER") => {
             return Err(HostError::new(
                 "shell_unavailable",
-                "Shell commands are unavailable in this cloud runtime. Use code_exec or switch this thread to This machine.",
+                "Container compute is not configured on this cloud runtime. Use isolate commands, code_exec, or switch this thread to This machine.",
             ));
         }
         Err(error) => return Err(error),
@@ -437,6 +445,7 @@ fn command_result(response: &ShellRunRes, description: Option<&str>) -> InvokeTo
         file_path: None,
         additions: 0,
         deletions: 0,
+        backend_used: Some("local".to_owned()),
     }
 }
 
@@ -450,6 +459,7 @@ async fn code_exec_tool<H: Host>(
         code: args.code,
         language: args.language.unwrap_or_else(|| "nacho-script".to_owned()),
         backend: parse_backend(args.backend.as_deref()),
+        timeout_ms: None,
     };
     let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &code).await?;
     Ok(code_result(&response, args.description.as_deref()))
@@ -470,6 +480,7 @@ fn code_result(response: &CodeModeRunRes, description: Option<&str>) -> InvokeTo
         file_path: None,
         additions: 0,
         deletions: 0,
+        backend_used: (!response.backend_used.is_empty()).then(|| response.backend_used.clone()),
     }
 }
 
@@ -511,6 +522,7 @@ async fn external_tool<H: Host>(
                 file_path: None,
                 additions: 0,
                 deletions: 0,
+                backend_used: None,
             },
         },
     )
@@ -524,6 +536,7 @@ pub(crate) fn failure(message: impl Into<String>) -> InvokeToolRes {
         file_path: None,
         additions: 0,
         deletions: 0,
+        backend_used: None,
     }
 }
 

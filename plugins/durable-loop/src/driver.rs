@@ -316,6 +316,7 @@ async fn run_code<H: Host>(
         code: call.code.clone(),
         language: call.language.clone(),
         backend: call.backend,
+        timeout_ms: None,
     };
     let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &request).await?;
     let ok = response.exit_code == 0;
@@ -405,7 +406,11 @@ fn system_prompt(project: Option<&ProjectInfo>, tools: &[ToolDef]) -> String {
     };
     let mut prompt = format!(
         "You are Nacho, an autonomous coding agent. Inspect the project before changing it, \
-         prefer edit_file for surgical changes, {verify} Available tools: {tool_list}."
+         prefer edit_file for surgical changes, {verify} Available tools: {tool_list}. \
+         On remote runtimes, fast file and POSIX shell commands run instantly in a lightweight \
+         isolate; compilers, test suites, and native toolchains (cargo, npm, pytest, git) \
+         escalate automatically to an on-demand Linux container (or pass backend: \"container\" \
+         with an optional timeout_ms)."
     );
     if let Some(project) = project {
         prompt.push_str(&format!(

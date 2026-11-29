@@ -288,6 +288,7 @@ mod tests {
             workspace_files: BTreeMap::new(),
             backend: ExecBackendHint::LocalWasm,
             timeout_ms: 1_000,
+            hydration: None,
         }
     }
 

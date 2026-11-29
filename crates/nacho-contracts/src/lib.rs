@@ -39,6 +39,7 @@ pub mod topics {
     pub const AGENT_DELTA: &str = "agent.delta";
     pub const AGENT_TOOL_CALL: &str = "agent.tool_call";
     pub const AGENT_TOOL_RESULT: &str = "agent.tool_result";
+    pub const EXEC_OUTPUT: &str = "exec.output";
     pub const AGENT_DONE: &str = "agent.done";
     pub const AGENT_CANCELLED: &str = "agent.cancelled";
     pub const UI_UPDATED: &str = "ui.updated";
@@ -409,6 +410,22 @@ pub mod exec {
         LocalWasm,
     }
 
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RepoHydration {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub remote_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub bundle_base64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub patch: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub untracked_files: BTreeMap<String, String>,
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct ExecRequest {
         pub session_id: String,
@@ -421,6 +438,8 @@ pub mod exec {
         pub backend: ExecBackendHint,
         #[serde(default = "default_timeout_ms")]
         pub timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub hydration: Option<RepoHydration>,
     }
 
     fn default_language() -> String {
@@ -444,6 +463,15 @@ pub mod exec {
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct ExecOutputChunk {
+        pub session_id: String,
+        pub stream: String,
+        pub chunk: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub backend: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct CodeModeRunReq {
         pub session_id: String,
         pub code: String,
@@ -451,6 +479,8 @@ pub mod exec {
         pub language: String,
         #[serde(default)]
         pub backend: ExecBackendHint,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub timeout_ms: Option<u64>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1534,6 +1564,58 @@ pub mod runtime {
         #[serde(default)]
         pub assignments: BTreeMap<String, String>,
     }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ComputeState {
+        #[default]
+        None,
+        IsolateOnly,
+        Sleeping,
+        Waking,
+        Awake,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    pub struct ComputeStatus {
+        pub session_id: String,
+        #[serde(default)]
+        pub runtime_id: String,
+        #[serde(default)]
+        pub state: ComputeState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub instance_size: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub detail: Option<String>,
+        #[serde(default)]
+        pub can_sleep: bool,
+        #[serde(default)]
+        pub can_pull_changes: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ComputeSessionReq {
+        pub session_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RemoteGitDiffReq {
+        pub session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub path: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    pub struct PullChangesRes {
+        #[serde(default)]
+        pub applied_files: Vec<String>,
+        #[serde(default)]
+        pub deleted_files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub message: Option<String>,
+    }
 }
 
 pub mod providers {
@@ -1928,6 +2010,8 @@ pub mod tools {
         pub additions: u32,
         #[serde(default)]
         pub deletions: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub backend_used: Option<String>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]

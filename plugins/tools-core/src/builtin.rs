@@ -53,6 +53,8 @@ pub(crate) struct RunArgs {
     pub description: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub backend: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,13 +159,18 @@ fn search_definition() -> ToolDef {
 fn run_definition() -> ToolDef {
     ToolDef {
         name: RUN_COMMAND.to_owned(),
-        description: "Run a shell command in the project root and return its output. Always provide a concise human-readable description.".to_owned(),
+        description: "Run a shell command in the project or cloud workspace and return its output. On cloud runtimes, fast POSIX commands run instantly in the lightweight isolate while heavy builds/compilers (cargo, npm, pytest, git, etc.) escalate automatically or when backend is set to \"container\". Always provide a concise human-readable description.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "Shell command to execute" },
                 "description": { "type": "string", "description": "Short 3-7 word description of what this command does" },
-                "timeout_ms": { "type": "integer" }
+                "timeout_ms": { "type": "integer", "description": "Optional timeout in milliseconds (up to 600000 for builds)" },
+                "backend": {
+                    "type": "string",
+                    "enum": ["auto", "isolate", "container"],
+                    "description": "Execution tier on cloud runtimes: auto (isolate-first with container escalation), isolate (fast zero-container POSIX), or container (full Linux build environment)"
+                }
             },
             "required": ["command", "description"]
         }),

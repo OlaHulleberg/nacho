@@ -2,6 +2,7 @@ use nacho_contracts::services;
 use nacho_contracts::ui::{RegisterUiProviderReq, UiActionReq, UiActionRes, UiSlot};
 use serde_json::{Value, json};
 
+use crate::compute;
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::render;
@@ -46,6 +47,8 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "toggle_changes" => toggle_changes(host).await?,
         "toggle_previous_agents" => toggle_previous_agents(host).await?,
         "show_all_previous_agents" => show_all_previous_agents(host).await?,
+        "sleep_compute" => sleep_compute(host, &request.payload).await?,
+        "pull_changes" => pull_changes(host, &request.payload).await?,
         other => failed(format!("unsupported action {other}")),
     };
     encode(&response)
@@ -104,6 +107,47 @@ async fn select_file<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, 
     state::save(host, &studio).await?;
     state::emit_updated(host).await?;
     Ok(done(json!({ "path": path })))
+}
+
+async fn sleep_compute<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let session_id = match state::payload_string(payload, "session_id") {
+        Some(sid) => sid,
+        None => match state::load(host).await?.selected_session_id {
+            Some(sid) => sid,
+            None => return Ok(failed("no active session".to_owned())),
+        },
+    };
+    match compute::sleep(host, &session_id).await {
+        Ok(status) => {
+            state::emit_updated(host).await?;
+            Ok(done(json!({ "state": status.state })))
+        }
+        Err(err) => Ok(failed(err.message)),
+    }
+}
+
+async fn pull_changes<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let session_id = match state::payload_string(payload, "session_id") {
+        Some(sid) => sid,
+        None => match state::load(host).await?.selected_session_id {
+            Some(sid) => sid,
+            None => return Ok(failed("no active session".to_owned())),
+        },
+    };
+    match compute::pull_changes(host, &session_id).await {
+        Ok(res) => {
+            state::emit_updated(host).await?;
+            Ok(UiActionRes {
+                ok: true,
+                message: res.message,
+                data: json!({
+                    "applied_files": res.applied_files,
+                    "deleted_files": res.deleted_files,
+                }),
+            })
+        }
+        Err(err) => Ok(failed(err.message)),
+    }
 }
 
 fn done(data: Value) -> UiActionRes {

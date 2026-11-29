@@ -235,6 +235,7 @@ fn ok_json<T: serde::Serialize>(summary: String, value: &T) -> InvokeToolRes {
         file_path: None,
         additions: 0,
         deletions: 0,
+        backend_used: None,
     }
 }
 

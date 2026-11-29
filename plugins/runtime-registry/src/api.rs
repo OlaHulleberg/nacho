@@ -2,10 +2,11 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
+use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
 use nacho_contracts::runtime::{
-    GetThreadRuntimeReq, ListRuntimesRes, ListThreadRuntimesRes, RegisterRuntimeReq,
-    RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes,
-    UnregisterRuntimeReq,
+    ComputeSessionReq, ComputeStatus, GetThreadRuntimeReq, ListRuntimesRes, ListThreadRuntimesRes,
+    PullChangesRes, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeReadiness, RuntimeTarget,
+    SetDefaultRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes, UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::topics;
@@ -36,6 +37,11 @@ pub(crate) async fn dispatch<H: Host>(
         "list_thread_runtimes" => list_thread_runtimes(host).await,
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
+        "compute_status" => compute_status(host, decode(input)?).await,
+        "sleep_compute" => sleep_compute(host, decode(input)?).await,
+        "pull_changes" => pull_changes(host, decode(input)?).await,
+        "remote_git_status" => remote_git_status(host, decode(input)?).await,
+        "remote_git_diff" => remote_git_diff(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
 }
@@ -115,6 +121,69 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
     let target = target_for_thread(host, &request.session_id).await?;
     forward(host, &target.service, "resume", &request).await
+}
+
+async fn compute_status<H: Host>(
+    host: &H,
+    request: ComputeSessionReq,
+) -> Result<Value, HostError> {
+    let Ok(target) = target_for_thread(host, &request.session_id).await else {
+        return encode(&ComputeStatus::default());
+    };
+    match forward(host, &target.service, "compute_status", &request).await {
+        Ok(value) => Ok(value),
+        Err(_) => encode(&ComputeStatus {
+            session_id: request.session_id,
+            runtime_id: target.id,
+            ..ComputeStatus::default()
+        }),
+    }
+}
+
+async fn sleep_compute<H: Host>(
+    host: &H,
+    request: ComputeSessionReq,
+) -> Result<Value, HostError> {
+    let target = target_for_thread(host, &request.session_id).await?;
+    forward(host, &target.service, "sleep_compute", &request).await
+}
+
+async fn pull_changes<H: Host>(
+    host: &H,
+    request: ComputeSessionReq,
+) -> Result<Value, HostError> {
+    let target = target_for_thread(host, &request.session_id).await?;
+    match forward(host, &target.service, "pull_changes", &request).await {
+        Ok(value) => Ok(value),
+        Err(error) if error.code == "unknown_method" => encode(&PullChangesRes::default()),
+        Err(error) => Err(error),
+    }
+}
+
+async fn remote_git_status<H: Host>(
+    host: &H,
+    request: ComputeSessionReq,
+) -> Result<Value, HostError> {
+    let Ok(target) = target_for_thread(host, &request.session_id).await else {
+        return encode(&GitStatusRes::default());
+    };
+    match forward(host, &target.service, "remote_git_status", &request).await {
+        Ok(value) => Ok(value),
+        Err(_) => encode(&GitStatusRes::default()),
+    }
+}
+
+async fn remote_git_diff<H: Host>(
+    host: &H,
+    request: RemoteGitDiffReq,
+) -> Result<Value, HostError> {
+    let Ok(target) = target_for_thread(host, &request.session_id).await else {
+        return encode(&GitDiffRes::default());
+    };
+    match forward(host, &target.service, "remote_git_diff", &request).await {
+        Ok(value) => Ok(value),
+        Err(_) => encode(&GitDiffRes::default()),
+    }
 }
 
 async fn forward<H, Req>(

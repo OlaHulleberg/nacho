@@ -33,10 +33,13 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let events = load_events(host, &studio).await?;
     let files = load_files(host, &studio).await?;
     let running = turn_running(host, studio.selected_session_id.as_deref()).await;
-    let stream_draft = if running {
-        load_stream_draft(host, studio.selected_session_id.as_deref()).await
+    let (stream_draft, exec_draft) = if running {
+        (
+            load_stream_draft(host, studio.selected_session_id.as_deref()).await,
+            load_exec_stream(host, studio.selected_session_id.as_deref()).await,
+        )
     } else {
-        None
+        (None, None)
     };
     let git = project_status(host, &projects).await;
     let title = thread_title(&studio, &sessions);
@@ -49,7 +52,13 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     if !has_messages {
         main.push(hero(&runtimes, &providers, &projects));
     } else {
-        main.push(stream(&events, &files, running, stream_draft.as_deref()));
+        main.push(stream(
+            &events,
+            &files,
+            running,
+            stream_draft.as_deref(),
+            exec_draft.as_ref(),
+        ));
         main.push(dock(&runtimes, &providers, &projects, running));
     }
     let top = header(HeaderData {
@@ -147,6 +156,32 @@ async fn load_stream_draft<H: Host>(host: &H, session_id: Option<&str>) -> Optio
         .value
         .and_then(|val| val.as_str().map(str::to_owned))
         .filter(|text| !text.is_empty())
+}
+
+struct ExecStreamDraft {
+    text: String,
+    backend: Option<String>,
+}
+
+async fn load_exec_stream<H: Host>(host: &H, session_id: Option<&str>) -> Option<ExecStreamDraft> {
+    let session_id = session_id?;
+    let request = KvGetReq {
+        namespace: "exec_stream".to_owned(),
+        key: session_id.to_owned(),
+    };
+    let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request)
+        .await
+        .ok()?;
+    let val = response.value?;
+    let text = val.get("text").and_then(Value::as_str)?.to_owned();
+    if text.trim().is_empty() {
+        return None;
+    }
+    let backend = val
+        .get("backend")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some(ExecStreamDraft { text, backend })
 }
 
 async fn turn_running<H: Host>(host: &H, session_id: Option<&str>) -> bool {
@@ -798,13 +833,17 @@ fn stream(
     files: &BTreeMap<String, String>,
     running: bool,
     draft: Option<&str>,
+    exec_draft: Option<&ExecStreamDraft>,
 ) -> UiNode {
     let mut children = events::build(events, files);
+    if let Some(exec) = exec_draft {
+        children.push(live_exec_output(exec));
+    }
     if let Some(text) = draft {
         children.push(live_draft(text));
     }
     if running {
-        children.push(running_row(draft.is_some()));
+        children.push(running_row(draft.is_some(), exec_draft.is_some()));
     }
     let inner = nodes::centered(736, 18, children);
     UiNode::Scroll {
@@ -818,6 +857,31 @@ fn stream(
             ..NodeStyle::default()
         },
         children: vec![inner],
+    }
+}
+
+fn live_exec_output(exec: &ExecStreamDraft) -> UiNode {
+    let subtitle = exec.backend.as_deref().and_then(|b| {
+        if b.contains("container") {
+            Some("container".to_owned())
+        } else if b.contains("shell") || b.contains("isolate") {
+            Some("isolate".to_owned())
+        } else {
+            None
+        }
+    });
+    UiNode::Collapsible {
+        id: "exec-live-stream".to_owned(),
+        title: "Live output".to_owned(),
+        subtitle,
+        trailing: Some("running".to_owned()),
+        icon: Some("terminal".to_owned()),
+        tone: UiTone::Default,
+        default_open: true,
+        children: vec![UiNode::Code {
+            value: exec.text.clone(),
+            language: None,
+        }],
     }
 }
 
@@ -846,9 +910,16 @@ fn live_draft(text: &str) -> UiNode {
     )
 }
 
-fn running_row(streaming: bool) -> UiNode {
+fn running_row(streaming: bool, exec_streaming: bool) -> UiNode {
+    let label = if exec_streaming {
+        "Running command..."
+    } else if streaming {
+        "Streaming..."
+    } else {
+        "Thinking..."
+    };
     UiNode::Spinner {
-        label: Some(if streaming { "Streaming..." } else { "Thinking..." }.to_owned()),
+        label: Some(label.to_owned()),
         size: None,
     }
 }

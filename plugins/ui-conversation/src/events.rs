@@ -630,12 +630,16 @@ fn tool_subtitle(
         return None;
     }
     if matches!(name, "run_command" | "code_exec") {
+        let tier = result.and_then(|item| backend_tier(&item.backend_used));
         if let Some(item) = result
             && !is_ok(item)
         {
-            return Some(format!("exit {}", item.exit_code));
+            return Some(match tier {
+                Some(label) => format!("{label} · exit {}", item.exit_code),
+                None => format!("exit {}", item.exit_code),
+            });
         }
-        return None;
+        return tier.map(str::to_owned);
     }
     let item = result?;
     if !item.summary.is_empty() {
@@ -645,6 +649,19 @@ fn tool_subtitle(
         return Some(item.backend_used.clone());
     }
     item.file_path.clone()
+}
+
+fn backend_tier(backend: &str) -> Option<&'static str> {
+    let lower = backend.to_ascii_lowercase();
+    if lower.contains("container") {
+        Some("container")
+    } else if lower.contains("shell") || lower.contains("isolate") {
+        Some("isolate")
+    } else if lower.contains("wasm") {
+        Some("wasm")
+    } else {
+        None
+    }
 }
 
 fn tool_trailing(name: &str, result: Option<&ToolResult>) -> String {

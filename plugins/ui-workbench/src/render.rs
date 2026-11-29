@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use nacho_contracts::projects::{
     GitChangedFile, GitDiffRes, GitStatusRes, LocalFileEntry, ProjectInfo,
 };
+use nacho_contracts::runtime::ComputeStatus;
 use nacho_contracts::ui::{
     Axis, ButtonVariant, DiffLine, DiffLineKind, NodeStyle, TextSize, UiNode, UiSlot, UiSurface,
     UiTone,
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::agents::{self, AgentsView};
 use crate::api::PRIORITY;
+use crate::compute;
 use crate::host::{Host, HostError, encode};
 use crate::lineage;
 use crate::manifest::{ID, SERVICE};
@@ -20,18 +22,22 @@ use crate::state::{self, StudioState};
 
 pub(crate) const SURFACE_ID: &str = "nacho.ui.workbench.right-drawer";
 
+struct DrawerContext {
+    view: ProjectView,
+    status: Option<GitStatusRes>,
+    compute: ComputeStatus,
+    remote_dirty: usize,
+    use_remote_diff: bool,
+    agents_view: AgentsView,
+}
+
 pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let mut studio = state::load(host).await?;
     studio.changes_expanded = state::load_changes_expanded(host).await;
-    let view = projects::load(host, studio.selected_session_id.as_deref()).await;
-    let status = match &view.active {
-        Some(project) => Some(projects::git_status(host, project).await),
-        None => None,
-    };
-    let dirty = status.as_ref().map_or(0, |git| git.files.len());
-    let agents_view = agents::load(host, &studio).await;
-    let body = body(host, &studio, &view, status.as_ref(), &agents_view).await;
-    let frame_children = vec![header(&studio, dirty, agents_view.active_count), body];
+    let ctx = load_drawer_context(host, &studio).await;
+    let dirty = ctx.status.as_ref().map_or(0, |git| git.files.len());
+    let body = body(host, &studio, &ctx).await;
+    let frame_children = vec![header(&studio, dirty, ctx.agents_view.active_count), body];
     encode(&UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),
@@ -42,6 +48,40 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
         priority: PRIORITY,
         root: nodes::frame(frame_children),
     })
+}
+
+async fn load_drawer_context<H: Host>(host: &H, studio: &StudioState) -> DrawerContext {
+    let view = projects::load(host, studio.selected_session_id.as_deref()).await;
+    let compute_status = compute::load_status(host, studio.selected_session_id.as_deref()).await;
+    let local_status = match &view.active {
+        Some(project) => Some(projects::git_status(host, project).await),
+        None => None,
+    };
+    let mut remote_dirty = 0;
+    let mut use_remote_diff = false;
+    let status = if compute::is_visible(&compute_status)
+        && let Some(sid) = studio.selected_session_id.as_deref()
+    {
+        let remote = compute::remote_git_status(host, sid).await;
+        remote_dirty = remote.files.len();
+        if !remote.files.is_empty() {
+            use_remote_diff = true;
+            Some(remote)
+        } else {
+            local_status
+        }
+    } else {
+        local_status
+    };
+    let agents_view = agents::load(host, studio).await;
+    DrawerContext {
+        view,
+        status,
+        compute: compute_status,
+        remote_dirty,
+        use_remote_diff,
+        agents_view,
+    }
 }
 
 fn header(studio: &StudioState, dirty: usize, active_agents: usize) -> UiNode {
@@ -80,31 +120,25 @@ fn tab(studio: &StudioState, name: &str, icon: &str, label: &str) -> UiNode {
         .build()
 }
 
-async fn body<H: Host>(
-    host: &H,
-    studio: &StudioState,
-    view: &ProjectView,
-    status: Option<&GitStatusRes>,
-    agents_view: &AgentsView,
-) -> UiNode {
+async fn body<H: Host>(host: &H, studio: &StudioState, ctx: &DrawerContext) -> UiNode {
     let mut children = if studio.drawer_is("files") {
-        files_panel(host, studio, view).await
+        files_panel(host, studio, &ctx.view).await
     } else if studio.drawer_is("agents") {
-        agents::panel(agents_view, studio)
+        agents::panel(&ctx.agents_view, studio)
     } else {
-        changes_panel(host, studio, view, status).await
+        changes_panel(host, studio, ctx).await
     };
+    if compute::is_visible(&ctx.compute) && !studio.drawer_is("agents") {
+        children.push(UiNode::Divider);
+        children.push(compute::section(&ctx.compute, ctx.remote_dirty));
+    }
     if !studio.drawer_is("agents") {
         let lineage_view = lineage::load(host, studio).await;
         if lineage_view.has_any() {
             let prev_open = state::load_prev_agents_expanded(host).await;
             let show_all = state::load_prev_agents_all(host).await;
             children.push(UiNode::Divider);
-            children.push(lineage::section(
-                &lineage_view,
-                prev_open,
-                show_all,
-            ));
+            children.push(lineage::section(&lineage_view, prev_open, show_all));
         }
     }
     UiNode::Scroll {
@@ -123,14 +157,13 @@ async fn body<H: Host>(
 async fn changes_panel<H: Host>(
     host: &H,
     studio: &StudioState,
-    view: &ProjectView,
-    cached_status: Option<&GitStatusRes>,
+    ctx: &DrawerContext,
 ) -> Vec<UiNode> {
-    let Some(project) = &view.active else {
+    let Some(project) = &ctx.view.active else {
         return vec![hint("No workspace selected.")];
     };
     let owned_status;
-    let status = match cached_status {
+    let status = match ctx.status.as_ref() {
         Some(existing) => existing,
         None => {
             owned_status = projects::git_status(host, project).await;
@@ -148,7 +181,14 @@ async fn changes_panel<H: Host>(
     if expanded {
         children.extend(status.files.iter().map(|file| change_item(studio, file)));
         if let Some(path) = &studio.selected_file {
-            children.push(diff_block(host, project, path).await);
+            let diff = if ctx.use_remote_diff
+                && let Some(sid) = studio.selected_session_id.as_deref()
+            {
+                compute::remote_git_diff(host, sid, path).await
+            } else {
+                projects::git_diff(host, project, path).await
+            };
+            children.push(diff_node(&diff));
         }
     }
     children
@@ -223,11 +263,6 @@ fn change_item(studio: &StudioState, file: &GitChangedFile) -> UiNode {
         .action(SERVICE, "select_file")
         .payload(json!({ "path": &file.path }))
         .build()
-}
-
-async fn diff_block<H: Host>(host: &H, project: &ProjectInfo, path: &str) -> UiNode {
-    let diff = projects::git_diff(host, project, path).await;
-    diff_node(&diff)
 }
 
 fn diff_node(diff: &GitDiffRes) -> UiNode {

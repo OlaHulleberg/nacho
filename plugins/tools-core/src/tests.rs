@@ -562,9 +562,14 @@ fn run_command_uses_local_shell() {
 #[test]
 fn run_command_falls_back_to_codemode() {
     let host = FakeHost::without_shell();
-    let response = invoke(&host, "run_command", json!({"command": "ls"}));
+    let response = invoke(
+        &host,
+        "run_command",
+        json!({"command": "cargo test", "backend": "container", "timeout_ms": 240_000}),
+    );
     assert!(response.ok);
     assert_eq!(response.output, "code-ok");
+    assert_eq!(response.backend_used.as_deref(), Some("isolate"));
 }
 
 #[test]
