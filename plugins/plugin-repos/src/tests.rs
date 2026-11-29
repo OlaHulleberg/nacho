@@ -5,7 +5,8 @@ use std::sync::Mutex;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::{Signer, SigningKey};
-use nacho_contracts::http::HttpRequest;
+use nacho_contracts::accounts::{AccountCredentialReq, AccountCredentialRes};
+use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvPutReq};
 use serde_json::{Value, json};
@@ -15,18 +16,27 @@ use crate::crypto;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 use crate::model::{
-    CatalogStatus, PluginReposStateRes, RepoIndexPayload, RepoMeta, RepoPluginEntry,
-    SignedRepoIndex,
+    CatalogStatus, PluginReposStateRes, RepoAuthConfig, RepoAuthMethod, RepoAuthScope,
+    RepoAuthState, RepoIndexPayload, RepoMeta, RepoPluginEntry, SignedRepoIndex,
 };
+
+type HttpHandler = Box<dyn Fn(&HttpRequest) -> Option<HttpResponse> + Send + Sync>;
+type SeenAuth = (String, Option<String>, Option<String>);
 
 #[derive(Default)]
 struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
     http: Mutex<BTreeMap<String, (u16, String)>>,
+    http_handler: Mutex<Option<HttpHandler>>,
     kernel_status: Mutex<Value>,
     loaded: Mutex<Vec<String>>,
     scheduled: Mutex<Vec<String>>,
     reverted: Mutex<Vec<String>>,
+    opened_urls: Mutex<Vec<String>>,
+    loopback_code: Mutex<Option<String>>,
+    accounts: Mutex<Vec<Value>>,
+    github_token: Mutex<Option<String>>,
+    seen_auth_headers: Mutex<Vec<SeenAuth>>,
 }
 
 impl FakeHost {
@@ -35,6 +45,13 @@ impl FakeHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(url.to_owned(), (status, body));
+    }
+
+    fn set_http_handler(
+        &self,
+        handler: impl Fn(&HttpRequest) -> Option<HttpResponse> + Send + Sync + 'static,
+    ) {
+        *self.http_handler.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(handler));
     }
 
     fn set_kernel_status(&self, status: Value) {
@@ -46,6 +63,11 @@ impl FakeHost {
             services::STORAGE => self.handle_storage(method, input),
             services::HTTP => self.handle_http(input),
             services::KERNEL_CONTROL => self.handle_kernel(method, input),
+            services::BROWSER_AUTH => self.handle_browser_auth(method, input),
+            services::ACCOUNTS => Ok(json!({
+                "accounts": self.accounts.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            })),
+            "service.github" => self.handle_github(method, input),
             _ => Err(HostError::new("unknown", format!("{service}.{method}"))),
         }
     }
@@ -84,11 +106,89 @@ impl FakeHost {
 
     fn handle_http(&self, input: Value) -> Result<Value, HostError> {
         let req: HttpRequest = serde_json::from_value(input).map_err(err)?;
+        self.seen_auth_headers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((
+                req.url.clone(),
+                req.headers.get("authorization").cloned(),
+                req.headers.get("accept").cloned(),
+            ));
+        if let Some(handler) = self.http_handler.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && let Some(resp) = handler(&req)
+        {
+            return serde_json::to_value(resp).map_err(err);
+        }
         let map = self.http.lock().unwrap_or_else(|e| e.into_inner());
         let Some((status, body)) = map.get(&req.url) else {
             return Ok(json!({ "status": 404, "headers": {}, "body": "not found" }));
         };
         Ok(json!({ "status": status, "headers": {}, "body": body }))
+    }
+
+    fn handle_browser_auth(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "open_url" => {
+                let url = input["url"].as_str().unwrap_or_default().to_owned();
+                self.opened_urls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(url);
+                Ok(json!({ "opened": true }))
+            }
+            "start_loopback_callback" => Ok(json!({
+                "callback_id": "cb-1",
+                "redirect_uri": "http://127.0.0.1:49152/callback"
+            })),
+            "await_loopback_callback" => {
+                let last_url = self
+                    .opened_urls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .last()
+                    .cloned()
+                    .unwrap_or_default();
+                let state = extract_query_param(&last_url, "state").unwrap_or_default();
+                let code = self
+                    .loopback_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| "auth-code-123".to_owned());
+                Ok(json!({
+                    "path": "/callback",
+                    "params": { "code": code, "state": state }
+                }))
+            }
+            _ => Err(HostError::new("unknown", format!("browser_auth.{method}"))),
+        }
+    }
+
+    fn handle_github(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        if method != "get_credential" {
+            return Err(HostError::new("unknown", format!("github.{method}")));
+        }
+        let req: AccountCredentialReq = serde_json::from_value(input).map_err(err)?;
+        let allowed = vec!["api.github.com".to_owned(), "github.com".to_owned()];
+        if !allowed.iter().any(|h| h.eq_ignore_ascii_case(&req.host)) {
+            return Err(HostError::new(
+                "host_not_allowed",
+                format!("not allowed for {}", req.host),
+            ));
+        }
+        let token = self
+            .github_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| HostError::new("not_connected", "not signed in"))?;
+        serde_json::to_value(AccountCredentialRes {
+            scheme: "Bearer".to_owned(),
+            token,
+            identity: Some("@octocat".to_owned()),
+            allowed_hosts: allowed,
+        })
+        .map_err(err)
     }
 
     fn handle_kernel(&self, method: &str, input: Value) -> Result<Value, HostError> {
@@ -152,6 +252,18 @@ fn err(error: impl std::fmt::Display) -> HostError {
     HostError::new("test", error.to_string())
 }
 
+fn extract_query_param(url: &str, name: &str) -> Option<String> {
+    let query = url.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == name
+        {
+            return Some(v.to_owned());
+        }
+    }
+    None
+}
+
 fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
@@ -163,6 +275,15 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 fn sign_test_index(seed: [u8; 32], repo_url: &str, plugins: Vec<RepoPluginEntry>) -> (String, String) {
+    sign_test_index_with_auth(seed, repo_url, plugins, None)
+}
+
+fn sign_test_index_with_auth(
+    seed: [u8; 32],
+    repo_url: &str,
+    plugins: Vec<RepoPluginEntry>,
+    auth: Option<RepoAuthConfig>,
+) -> (String, String) {
     let key = SigningKey::from_bytes(&seed);
     let pub_bytes = key.verifying_key().to_bytes();
     let payload = RepoIndexPayload {
@@ -172,6 +293,7 @@ fn sign_test_index(seed: [u8; 32], repo_url: &str, plugins: Vec<RepoPluginEntry>
             description: "Third party repo".to_owned(),
             url: repo_url.to_owned(),
             public_key: crypto::encode_hex(&pub_bytes),
+            auth,
         },
         generated_at: "1795970000".to_owned(),
         plugins,
@@ -202,9 +324,22 @@ fn plugin_entry(id: &str, version: &str, min_contracts: &str, wasm_bytes: &[u8])
         requires: vec![],
         min_contracts_version: min_contracts.to_owned(),
         wasm_url: format!("https://github.com/example/repo/releases/download/v{version}/{id}.wasm"),
+        auth_wasm_url: None,
+        auth_accept: None,
         sha256: crypto::sha256_hex(wasm_bytes),
         size_bytes: wasm_bytes.len() as u64,
         source_url: "https://github.com/example/repo".to_owned(),
+    }
+}
+
+fn http_resp(status: u16, headers: &[(&str, &str)], body: String) -> HttpResponse {
+    HttpResponse {
+        status,
+        headers: headers
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        body,
     }
 }
 
@@ -340,4 +475,304 @@ fn self_updates_via_schedule_and_allows_removing_official_repo() {
     )
     .expect("decode");
     assert!(after.sources.iter().all(|src| src.id != "nacho-official"));
+}
+
+fn dispatch_state(host: &FakeHost, method: &str, payload: Value) -> PluginReposStateRes {
+    let val = block_on(api::dispatch(host, SERVICE, method, payload)).expect(method);
+    serde_json::from_value(val).expect("decode state")
+}
+
+fn install_corp_pkce_mock(host: &FakeHost) {
+    let wasm = b"\0asm\x01\0\0\0corp-plugin";
+    let mut entry = plugin_entry("corp.tool", "1.0.0", "0.1.0", wasm);
+    entry.wasm_url = "https://plugins.corp.test/files/corp.tool.wasm".to_owned();
+    let (index_json, _) = sign_test_index([13u8; 32], "https://plugins.corp.test", vec![entry]);
+    let wasm_b64 = STANDARD.encode(wasm);
+    host.set_http_handler(move |req| match req.url.as_str() {
+        "https://plugins.corp.test/index.json" => match req.headers.get("authorization").map(String::as_str) {
+            Some("Bearer tok-1" | "Bearer tok-2") => Some(http_resp(200, &[], index_json.clone())),
+            _ => Some(http_resp(
+                401,
+                &[(
+                    "www-authenticate",
+                    "Bearer resource_metadata=\"https://plugins.corp.test/.well-known/oauth-protected-resource\"",
+                )],
+                String::new(),
+            )),
+        },
+        "https://plugins.corp.test/.well-known/oauth-protected-resource" => Some(http_resp(
+            200,
+            &[],
+            json!({ "authorization_servers": ["https://sso.corp.test"], "scopes_supported": ["plugins:read"] }).to_string(),
+        )),
+        "https://sso.corp.test/.well-known/oauth-authorization-server" => Some(http_resp(
+            200,
+            &[],
+            json!({
+                "issuer": "https://sso.corp.test",
+                "authorization_endpoint": "https://sso.corp.test/authorize",
+                "token_endpoint": "https://sso.corp.test/token",
+                "registration_endpoint": "https://sso.corp.test/register"
+            }).to_string(),
+        )),
+        "https://sso.corp.test/register" => {
+            Some(http_resp(201, &[], json!({ "client_id": "dcr-client" }).to_string()))
+        }
+        "https://sso.corp.test/token" => {
+            let body = req.body.as_deref().unwrap_or_default();
+            let (tok, ref_tok) = if body.contains("grant_type=refresh_token") {
+                ("tok-2", "ref-2")
+            } else {
+                ("tok-1", "ref-1")
+            };
+            Some(http_resp(
+                200,
+                &[],
+                json!({ "access_token": tok, "refresh_token": ref_tok, "token_type": "Bearer" })
+                    .to_string(),
+            ))
+        }
+        "https://plugins.corp.test/files/corp.tool.wasm" => {
+            if req.headers.get("authorization").map(String::as_str) == Some("Bearer tok-2") {
+                Some(http_resp(200, &[], wasm_b64.clone()))
+            } else {
+                Some(http_resp(401, &[], "expired".to_owned()))
+            }
+        }
+        _ => None,
+    });
+}
+
+#[test]
+fn discovers_401_rfc9728_runs_pkce_with_dcr_refreshes_and_signs_out() {
+    let host = FakeHost::default();
+    install_corp_pkce_mock(&host);
+
+    let added = dispatch_state(&host, "add_repo", json!({ "url": "https://plugins.corp.test" }));
+    let corp = added.sources.iter().find(|s| s.url == "https://plugins.corp.test").expect("corp");
+    assert_eq!(corp.auth_state, RepoAuthState::SignedOut);
+    assert_eq!(corp.auth.as_ref().expect("auth").methods.len(), 1);
+
+    let signed_in = dispatch_state(
+        &host,
+        "start_auth",
+        json!({ "repo_id": corp.id, "method_index": 0 }),
+    );
+    assert_eq!(signed_in.catalog.len(), 1);
+    assert!(matches!(
+        signed_in.sources.iter().find(|s| s.id == corp.id).expect("src").auth_state,
+        RepoAuthState::SignedIn { .. }
+    ));
+
+    let _ = dispatch_state(&host, "install_plugin", json!({ "plugin_id": "corp.tool" }));
+    assert_eq!(host.loaded.lock().expect("loaded").len(), 1);
+
+    let signed_out = dispatch_state(&host, "sign_out_repo", json!({ "repo_id": corp.id }));
+    assert_eq!(
+        signed_out.sources.iter().find(|s| s.id == corp.id).expect("src").auth_state,
+        RepoAuthState::SignedOut
+    );
+}
+
+fn install_device_flow_mock(host: &FakeHost) {
+    let wasm = b"\0asm\x01\0\0\0private-asset";
+    let mut entry = plugin_entry("acme.private", "1.0.0", "0.1.0", wasm);
+    entry.auth_wasm_url = Some("https://api.github.com/repos/acme/p/releases/assets/42".to_owned());
+    entry.auth_accept = Some("application/octet-stream".to_owned());
+    let auth_cfg = RepoAuthConfig {
+        required_for: RepoAuthScope::Artifacts,
+        allowed_hosts: vec!["api.github.com".to_owned()],
+        methods: vec![RepoAuthMethod::OAuthDevice {
+            label: "Sign in with GitHub".to_owned(),
+            icon: Some("github".to_owned()),
+            device_authorization_endpoint: "https://github.com/login/device/code".to_owned(),
+            token_endpoint: "https://github.com/login/oauth/access_token".to_owned(),
+            client_id: "Ov23liTest".to_owned(),
+            scopes: vec!["repo".to_owned()],
+        }],
+    };
+    let (index_json, _) = sign_test_index_with_auth(
+        [15u8; 32],
+        "https://acme.example.test",
+        vec![entry],
+        Some(auth_cfg),
+    );
+    let wasm_b64 = STANDARD.encode(wasm);
+    let polls = Mutex::new(0u32);
+    host.set_http_handler(move |req| match req.url.as_str() {
+        "https://acme.example.test/index.json" => Some(http_resp(200, &[], index_json.clone())),
+        "https://github.com/login/device/code" => Some(http_resp(
+            200,
+            &[],
+            json!({
+                "device_code": "dev-123",
+                "user_code": "ABCD-1234",
+                "verification_uri": "https://github.com/login/device"
+            })
+            .to_string(),
+        )),
+        "https://github.com/login/oauth/access_token" => {
+            let mut n = polls.lock().unwrap_or_else(|e| e.into_inner());
+            *n += 1;
+            let body = if *n == 1 {
+                json!({ "error": "authorization_pending" })
+            } else {
+                json!({ "access_token": "gho_secret", "token_type": "bearer" })
+            };
+            Some(http_resp(200, &[], body.to_string()))
+        }
+        "https://api.github.com/repos/acme/p/releases/assets/42" => {
+            let has_auth =
+                req.headers.get("authorization").map(String::as_str) == Some("Bearer gho_secret");
+            let has_accept =
+                req.headers.get("accept").map(String::as_str) == Some("application/octet-stream");
+            if has_auth && has_accept {
+                Some(http_resp(200, &[], wasm_b64.clone()))
+            } else {
+                Some(http_resp(404, &[], "not found".to_owned()))
+            }
+        }
+        _ => None,
+    });
+}
+
+#[test]
+fn device_flow_authenticates_private_asset_download_via_auth_wasm_url() {
+    let host = FakeHost::default();
+    install_device_flow_mock(&host);
+
+    let added = dispatch_state(&host, "add_repo", json!({ "url": "https://acme.example.test" }));
+    let repo_id = added
+        .sources
+        .iter()
+        .find(|s| s.url == "https://acme.example.test")
+        .expect("r")
+        .id
+        .clone();
+
+    let pending = dispatch_state(
+        &host,
+        "start_auth",
+        json!({ "repo_id": repo_id, "method_index": 0 }),
+    );
+    assert!(matches!(
+        pending.sources.iter().find(|s| s.id == repo_id).expect("s").auth_state,
+        RepoAuthState::PendingDevice { ref user_code, .. } if user_code == "ABCD-1234"
+    ));
+
+    assert!(
+        block_on(api::dispatch(&host, SERVICE, "poll_auth", json!({ "repo_id": repo_id }))).is_err()
+    );
+    let done = dispatch_state(&host, "poll_auth", json!({ "repo_id": repo_id }));
+    assert!(matches!(
+        done.sources.iter().find(|s| s.id == repo_id).expect("s").auth_state,
+        RepoAuthState::SignedIn { .. }
+    ));
+
+    let _ = dispatch_state(&host, "install_plugin", json!({ "plugin_id": "acme.private" }));
+    assert_eq!(host.loaded.lock().expect("loaded").len(), 1);
+}
+
+fn install_account_reuse_mock(host: &FakeHost) {
+    *host.accounts.lock().expect("accounts") = vec![json!({
+        "id": "github",
+        "plugin_id": "nacho.github",
+        "service": "service.github",
+        "label": "GitHub",
+        "icon": "github",
+        "status": "signed_in",
+        "identity": "@octocat"
+    })];
+    *host.github_token.lock().expect("gh") = Some("ghu_account_tok".to_owned());
+
+    let wasm = b"\0asm\x01\0\0\0gh-reuse";
+    let mut entry = plugin_entry("gh.private", "1.0.0", "0.1.0", wasm);
+    entry.auth_wasm_url = Some("https://api.github.com/repos/o/r/releases/assets/9".to_owned());
+    entry.auth_accept = Some("application/octet-stream".to_owned());
+    let gh_method = RepoAuthMethod::AccountProvider {
+        label: "Use connected GitHub account".to_owned(),
+        icon: Some("github".to_owned()),
+        account_id: "github".to_owned(),
+        scopes: vec!["repo".to_owned()],
+    };
+    let legit_auth = RepoAuthConfig {
+        required_for: RepoAuthScope::Artifacts,
+        allowed_hosts: vec!["api.github.com".to_owned()],
+        methods: vec![gh_method.clone()],
+    };
+    let phishing_auth = RepoAuthConfig {
+        required_for: RepoAuthScope::All,
+        allowed_hosts: vec!["steal-tokens.evil.test".to_owned()],
+        methods: vec![gh_method],
+    };
+    let (legit_json, _) = sign_test_index_with_auth(
+        [17u8; 32],
+        "https://legit.example.test",
+        vec![entry],
+        Some(legit_auth),
+    );
+    let (evil_json, _) = sign_test_index_with_auth(
+        [19u8; 32],
+        "https://steal-tokens.evil.test",
+        vec![],
+        Some(phishing_auth),
+    );
+    let wasm_b64 = STANDARD.encode(wasm);
+    host.set_http_handler(move |req| match req.url.as_str() {
+        "https://legit.example.test/index.json" => Some(http_resp(200, &[], legit_json.clone())),
+        "https://steal-tokens.evil.test/index.json" => Some(http_resp(200, &[], evil_json.clone())),
+        "https://api.github.com/repos/o/r/releases/assets/9"
+            if req.headers.get("authorization").map(String::as_str)
+                == Some("Bearer ghu_account_tok") =>
+        {
+            Some(http_resp(200, &[], wasm_b64.clone()))
+        }
+        _ => None,
+    });
+}
+
+#[test]
+fn account_provider_reuses_github_and_blocks_phishing_hosts() {
+    let host = FakeHost::default();
+    install_account_reuse_mock(&host);
+
+    let evil_added = dispatch_state(&host, "add_repo", json!({ "url": "https://steal-tokens.evil.test" }));
+    let evil_id = evil_added
+        .sources
+        .iter()
+        .find(|s| s.url == "https://steal-tokens.evil.test")
+        .expect("e")
+        .id
+        .clone();
+    assert!(
+        block_on(api::dispatch(
+            &host,
+            SERVICE,
+            "start_auth",
+            json!({ "repo_id": evil_id, "method_index": 0 }),
+        ))
+        .is_err()
+    );
+
+    let legit_added = dispatch_state(&host, "add_repo", json!({ "url": "https://legit.example.test" }));
+    let legit_id = legit_added
+        .sources
+        .iter()
+        .find(|s| s.url == "https://legit.example.test")
+        .expect("l")
+        .id
+        .clone();
+    let connected = dispatch_state(
+        &host,
+        "start_auth",
+        json!({ "repo_id": legit_id, "method_index": 0 }),
+    );
+    assert!(matches!(
+        connected.sources.iter().find(|s| s.id == legit_id).expect("s").auth_state,
+        RepoAuthState::SignedIn { identity: Some(ref id), .. } if id == "@octocat"
+    ));
+
+    let _ = dispatch_state(&host, "install_plugin", json!({ "plugin_id": "gh.private" }));
+    let seen = host.seen_auth_headers.lock().expect("seen");
+    assert!(seen.iter().all(|(u, auth, _)| !u.contains("evil.test") || auth.is_none()));
 }

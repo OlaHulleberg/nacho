@@ -1,5 +1,117 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RepoAuthScope {
+    Index,
+    #[default]
+    Artifacts,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum RepoAuthMethod {
+    OAuthDevice {
+        label: String,
+        #[serde(default)]
+        icon: Option<String>,
+        device_authorization_endpoint: String,
+        token_endpoint: String,
+        client_id: String,
+        #[serde(default)]
+        scopes: Vec<String>,
+    },
+    OAuthPkce {
+        label: String,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default)]
+        issuer: String,
+        #[serde(default)]
+        authorization_endpoint: String,
+        #[serde(default)]
+        token_endpoint: String,
+        #[serde(default)]
+        registration_endpoint: Option<String>,
+        #[serde(default)]
+        client_id: String,
+        #[serde(default)]
+        scopes: Vec<String>,
+    },
+    AccountProvider {
+        label: String,
+        #[serde(default)]
+        icon: Option<String>,
+        account_id: String,
+        #[serde(default)]
+        scopes: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct RepoAuthConfig {
+    pub required_for: RepoAuthScope,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<RepoAuthMethod>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum RepoAuthState {
+    #[default]
+    None,
+    SignedOut,
+    PendingDevice {
+        method_label: String,
+        user_code: String,
+        verification_uri: String,
+        #[serde(default)]
+        verification_uri_complete: Option<String>,
+    },
+    SignedIn {
+        method_label: String,
+        #[serde(default)]
+        identity: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredAuthToken {
+    pub scheme: String,
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    pub method_label: String,
+    #[serde(default)]
+    pub identity: Option<String>,
+    #[serde(default)]
+    pub account_service: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingDeviceAuth {
+    pub method_label: String,
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    #[serde(default)]
+    pub verification_uri_complete: Option<String>,
+    pub token_endpoint: String,
+    pub client_id: String,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RepoMeta {
     pub name: String,
@@ -7,6 +119,8 @@ pub(crate) struct RepoMeta {
     pub description: String,
     pub url: String,
     pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<RepoAuthConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +139,10 @@ pub(crate) struct RepoPluginEntry {
     #[serde(default)]
     pub min_contracts_version: String,
     pub wasm_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_wasm_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_accept: Option<String>,
     pub sha256: String,
     #[serde(default)]
     pub size_bytes: u64,
@@ -64,6 +182,8 @@ pub(crate) struct RepoSource {
     pub last_synced_at: Option<String>,
     pub last_error: Option<String>,
     pub plugin_count: usize,
+    pub auth: Option<RepoAuthConfig>,
+    pub auth_state: RepoAuthState,
 }
 
 impl Default for RepoSource {
@@ -79,6 +199,8 @@ impl Default for RepoSource {
             last_synced_at: None,
             last_error: None,
             plugin_count: 0,
+            auth: None,
+            auth_state: RepoAuthState::None,
         }
     }
 }
@@ -177,4 +299,11 @@ pub(crate) struct PluginIdReq {
 #[derive(Debug, Deserialize)]
 pub(crate) struct AutoUpdateReq {
     pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct StartAuthReq {
+    pub repo_id: String,
+    #[serde(default)]
+    pub method_index: usize,
 }

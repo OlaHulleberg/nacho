@@ -210,3 +210,30 @@ fn auto_discovers_gh_cli_token_on_mount() {
     assert_eq!(status.account.as_deref(), Some("octocat"));
     assert_eq!(status.auth_mode, Some(GithubAuthMode::GhCli));
 }
+
+#[test]
+fn get_credential_enforces_strict_host_allowlist() {
+    let host = FakeHost::default();
+    *host.gh_token.lock().unwrap() = Some("gho_secret_123".to_owned());
+    let ok: nacho_contracts::accounts::AccountCredentialRes = serde_json::from_value(
+        run(api::dispatch(
+            &host,
+            services::GITHUB,
+            "get_credential",
+            json!({ "host": "api.github.com", "scopes": ["repo"] }),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ok.scheme, "Bearer");
+    assert_eq!(ok.token, "gho_secret_123");
+    assert_eq!(ok.identity.as_deref(), Some("octocat"));
+
+    let blocked = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "get_credential",
+        json!({ "host": "evil.example.com", "scopes": ["repo"] }),
+    ));
+    assert!(blocked.is_err());
+}

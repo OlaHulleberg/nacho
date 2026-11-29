@@ -9,6 +9,8 @@ pub struct RepoMeta {
     pub description: String,
     pub url: String,
     pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +29,10 @@ pub struct RepoPluginEntry {
     #[serde(default)]
     pub min_contracts_version: String,
     pub wasm_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_wasm_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_accept: Option<String>,
     pub sha256: String,
     #[serde(default)]
     pub size_bytes: u64,
@@ -158,5 +164,66 @@ fn hex_nibble(ch: u8) -> Result<u8, String> {
         b'a'..=b'f' => Ok(ch - b'a' + 10),
         b'A'..=b'F' => Ok(ch - b'A' + 10),
         _ => Err(format!("invalid hex char: {}", ch as char)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signs_and_verifies_auth_metadata_and_omits_none_fields() {
+        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let pub_hex = encode_hex(key.verifying_key().as_bytes());
+        let plain = RepoIndexPayload {
+            format_version: 1,
+            repo: RepoMeta {
+                name: "Public".to_owned(),
+                description: String::new(),
+                url: "https://pub.test".to_owned(),
+                public_key: pub_hex.clone(),
+                auth: None,
+            },
+            generated_at: "1".to_owned(),
+            plugins: vec![],
+        };
+        let signed_plain = sign_payload(plain, &key).expect("sign plain");
+        let plain_json = serde_json::to_string(&signed_plain).expect("json");
+        assert!(!plain_json.contains("\"auth\""));
+        verify_signed(&signed_plain).expect("verify plain");
+
+        let authed = RepoIndexPayload {
+            format_version: 1,
+            repo: RepoMeta {
+                name: "Private".to_owned(),
+                description: String::new(),
+                url: "https://priv.test".to_owned(),
+                public_key: pub_hex,
+                auth: Some(serde_json::json!({
+                    "required_for": "artifacts",
+                    "allowed_hosts": ["api.github.com"],
+                    "methods": [{ "kind": "account_provider", "label": "GitHub", "account_id": "github" }]
+                })),
+            },
+            generated_at: "1".to_owned(),
+            plugins: vec![RepoPluginEntry {
+                id: "acme.p".to_owned(),
+                name: "P".to_owned(),
+                version: "1.0.0".to_owned(),
+                summary: String::new(),
+                category: "tools".to_owned(),
+                provides: vec![],
+                requires: vec![],
+                min_contracts_version: "0.1.0".to_owned(),
+                wasm_url: "https://github.com/a/b/releases/download/v1/p.wasm".to_owned(),
+                auth_wasm_url: Some("https://api.github.com/repos/a/b/releases/assets/1".to_owned()),
+                auth_accept: Some("application/octet-stream".to_owned()),
+                sha256: sha256_hex(b"wasm"),
+                size_bytes: 4,
+                source_url: String::new(),
+            }],
+        };
+        let signed_authed = sign_payload(authed, &key).expect("sign authed");
+        verify_signed(&signed_authed).expect("verify authed");
     }
 }

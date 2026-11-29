@@ -29,6 +29,7 @@ pub mod services {
     pub const SHELL_LOCAL: &str = "service.shell_local";
     pub const GIT_LOCAL: &str = "service.git_local";
     pub const PLUGIN_REPOS: &str = "service.plugin_repos";
+    pub const BROWSER_AUTH: &str = "service.browser_auth";
 }
 
 pub mod topics {
@@ -1366,6 +1367,67 @@ pub mod accounts {
         pub accounts: Vec<AccountProvider>,
         #[serde(default)]
         pub primary_id: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AccountCredentialReq {
+        pub host: String,
+        #[serde(default)]
+        pub scopes: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AccountCredentialRes {
+        pub scheme: String,
+        pub token: String,
+        #[serde(default)]
+        pub allowed_hosts: Vec<String>,
+        #[serde(default)]
+        pub identity: Option<String>,
+    }
+}
+
+pub mod browser_auth {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct OpenUrlReq {
+        pub url: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct OpenUrlRes {
+        pub opened: bool,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct StartLoopbackReq {
+        #[serde(default)]
+        pub path: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct StartLoopbackRes {
+        pub callback_id: String,
+        pub redirect_uri: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AwaitLoopbackReq {
+        pub callback_id: String,
+        #[serde(default)]
+        pub timeout_ms: Option<u64>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AwaitLoopbackRes {
+        #[serde(default)]
+        pub params: BTreeMap<String, String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CancelLoopbackReq {
+        pub callback_id: String,
     }
 }
 

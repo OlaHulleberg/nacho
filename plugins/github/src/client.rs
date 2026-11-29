@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::accounts::{AccountProvider, AccountStatus, RegisterAccountReq};
+use nacho_contracts::accounts::{
+    AccountCredentialReq, AccountCredentialRes, AccountProvider, AccountStatus, RegisterAccountReq,
+};
 use nacho_contracts::github::{GithubAuthMode, GithubConfig, GithubConfigureReq, GithubStatusRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{ShellRunReq, ShellRunRes};
@@ -72,6 +74,48 @@ pub(crate) async fn sign_out<H: Host>(host: &H) -> Result<GithubStatusRes, HostE
     register_account(host, &status).await;
     emit_updated(host, &status).await;
     Ok(status)
+}
+
+pub(crate) async fn get_credential<H: Host>(
+    host: &H,
+    req: AccountCredentialReq,
+) -> Result<AccountCredentialRes, HostError> {
+    let cfg = require_config(host).await?;
+    let allowed = allowed_hosts_for(&cfg);
+    let wanted = req.host.trim().to_ascii_lowercase();
+    if wanted.is_empty() || !allowed.iter().any(|h| h == &wanted) {
+        return Err(HostError::new(
+            "host_not_allowed",
+            format!("GitHub credentials cannot be sent to host `{wanted}`."),
+        ));
+    }
+    Ok(AccountCredentialRes {
+        scheme: "Bearer".to_owned(),
+        token: cfg.token,
+        allowed_hosts: allowed,
+        identity: cfg.account,
+    })
+}
+
+fn allowed_hosts_for(cfg: &GithubConfig) -> Vec<String> {
+    let mut hosts = vec!["api.github.com".to_owned(), "github.com".to_owned()];
+    if let Some(base) = cfg.api_base.as_deref()
+        && let Some(host) = extract_url_host(base)
+        && !hosts.iter().any(|known| known == &host)
+    {
+        hosts.push(host);
+    }
+    hosts
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let without_scheme = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))?;
+    let authority = without_scheme.split('/').next()?;
+    let host = authority.split(':').next()?.trim().to_ascii_lowercase();
+    if host.is_empty() { None } else { Some(host) }
 }
 
 pub(crate) async fn require_config<H: Host>(host: &H) -> Result<GithubConfig, HostError> {

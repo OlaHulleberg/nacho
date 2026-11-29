@@ -66,7 +66,10 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         | "toggle_plugin" | "unload_plugin" | "load_plugin_file" | "refresh_plugin_repos"
         | "add_plugin_repo" | "remove_plugin_repo" | "toggle_plugin_repo"
         | "set_plugin_auto_update" | "install_repo_plugin" | "update_all_plugins"
-        | "revert_plugin" => plugin_action(host, &request).await?,
+        | "revert_plugin" | "start_plugin_repo_auth" | "poll_plugin_repo_auth"
+        | "cancel_plugin_repo_auth" | "sign_out_plugin_repo" | "open_repo_auth_url" => {
+            plugin_action(host, &request).await?
+        }
         other => failed(format!("unsupported action {other}")),
     };
     encode(&response)
@@ -100,7 +103,21 @@ async fn plugin_repo_action<H: Host>(
         "set_plugin_auto_update" => set_plugin_auto_update(host, &request.payload).await,
         "install_repo_plugin" => install_repo_plugin(host, &request.payload).await,
         "update_all_plugins" => update_all_plugins(host).await,
-        _ => revert_plugin(host, &request.payload).await,
+        "revert_plugin" => revert_plugin(host, &request.payload).await,
+        _ => plugin_repo_auth_action(host, request).await,
+    }
+}
+
+async fn plugin_repo_auth_action<H: Host>(
+    host: &H,
+    request: &UiActionReq,
+) -> Result<UiActionRes, HostError> {
+    match request.action_id.as_str() {
+        "start_plugin_repo_auth" => start_plugin_repo_auth(host, &request.payload).await,
+        "poll_plugin_repo_auth" => poll_plugin_repo_auth(host, &request.payload).await,
+        "cancel_plugin_repo_auth" => cancel_plugin_repo_auth(host, &request.payload).await,
+        "sign_out_plugin_repo" => sign_out_plugin_repo(host, &request.payload).await,
+        _ => open_repo_auth_url(host, &request.payload).await,
     }
 }
 
@@ -354,6 +371,95 @@ async fn revert_plugin<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
         "Cleared persisted WASM override.",
     )
     .await
+}
+
+async fn start_plugin_repo_auth<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(repo_id) = state::payload_string(payload, "repo_id") else {
+        return Ok(failed("missing repo_id".to_owned()));
+    };
+    let method_index = payload
+        .get("method_index")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    call_plugin_repos(
+        host,
+        "start_auth",
+        json!({ "repo_id": repo_id, "method_index": method_index }),
+        "Repository authentication updated.",
+    )
+    .await
+}
+
+async fn poll_plugin_repo_auth<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(repo_id) = state::payload_string(payload, "repo_id") else {
+        return Ok(failed("missing repo_id".to_owned()));
+    };
+    call_plugin_repos(
+        host,
+        "poll_auth",
+        json!({ "repo_id": repo_id }),
+        "Signed in and synced repository.",
+    )
+    .await
+}
+
+async fn cancel_plugin_repo_auth<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(repo_id) = state::payload_string(payload, "repo_id") else {
+        return Ok(failed("missing repo_id".to_owned()));
+    };
+    call_plugin_repos(
+        host,
+        "cancel_auth",
+        json!({ "repo_id": repo_id }),
+        "Cancelled repository sign-in.",
+    )
+    .await
+}
+
+async fn sign_out_plugin_repo<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(repo_id) = state::payload_string(payload, "repo_id") else {
+        return Ok(failed("missing repo_id".to_owned()));
+    };
+    call_plugin_repos(
+        host,
+        "sign_out_repo",
+        json!({ "repo_id": repo_id }),
+        "Signed out of repository.",
+    )
+    .await
+}
+
+async fn open_repo_auth_url<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(url) = state::payload_string(payload, "url") else {
+        return Ok(failed("missing url".to_owned()));
+    };
+    match host
+        .call(services::BROWSER_AUTH, "open_url", json!({ "url": url }))
+        .await
+    {
+        Ok(data) => Ok(done(data)),
+        Err(error) => {
+            let res = failure(error);
+            let msg = res.message.clone();
+            let _ = update(host, |studio| studio.status_banner = msg).await;
+            Ok(res)
+        }
+    }
 }
 
 async fn set_settings_tab<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

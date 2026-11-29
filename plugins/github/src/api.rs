@@ -32,6 +32,7 @@ pub(crate) async fn dispatch<H: Host>(
         "configure" => encode(&client::configure(host, decode(input)?).await?),
         "sign_in" => encode(&client::sign_in_gh_cli(host).await?),
         "sign_out" => encode(&client::sign_out(host).await?),
+        "get_credential" => encode(&client::get_credential(host, decode(input)?).await?),
         "whoami" => encode(&ops::whoami(host).await?),
         "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
         "ui_action" => encode(&ui_action(host, decode(input)?).await?),

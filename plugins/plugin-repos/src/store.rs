@@ -9,9 +9,13 @@ use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::manifest::{
     OFFICIAL_PUBLIC_KEY, OFFICIAL_REPO_ID, OFFICIAL_REPO_NAME, OFFICIAL_REPO_URL,
 };
-use crate::model::{InstalledRecord, RepoSettings, RepoSource, SignedRepoIndex};
+use crate::model::{
+    InstalledRecord, PendingDeviceAuth, RepoAuthState, RepoSettings, RepoSource, SignedRepoIndex,
+    StoredAuthToken,
+};
 
 const NAMESPACE: &str = "plugin_repos";
+const AUTH_NAMESPACE: &str = "plugin_repos_auth";
 const SOURCES_KEY: &str = "sources";
 const SETTINGS_KEY: &str = "settings";
 const INSTALLED_KEY: &str = "installed";
@@ -90,6 +94,53 @@ pub(crate) async fn save_installed<H: Host>(
     kv_put(host, INSTALLED_KEY, encode(installed)?).await
 }
 
+pub(crate) async fn load_token<H: Host>(
+    host: &H,
+    repo_id: &str,
+) -> Result<Option<StoredAuthToken>, HostError> {
+    match kv_get_ns(host, AUTH_NAMESPACE, &token_key(repo_id)).await? {
+        Some(value) => decode(value).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn save_token<H: Host>(
+    host: &H,
+    repo_id: &str,
+    token: &StoredAuthToken,
+) -> Result<(), HostError> {
+    kv_put_ns(host, AUTH_NAMESPACE, &token_key(repo_id), encode(token)?).await
+}
+
+pub(crate) async fn delete_token<H: Host>(host: &H, repo_id: &str) -> Result<(), HostError> {
+    kv_delete_ns(host, AUTH_NAMESPACE, &token_key(repo_id)).await
+}
+
+pub(crate) async fn load_pending_device<H: Host>(
+    host: &H,
+    repo_id: &str,
+) -> Result<Option<PendingDeviceAuth>, HostError> {
+    match kv_get_ns(host, AUTH_NAMESPACE, &device_key(repo_id)).await? {
+        Some(value) => decode(value).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn save_pending_device<H: Host>(
+    host: &H,
+    repo_id: &str,
+    pending: &PendingDeviceAuth,
+) -> Result<(), HostError> {
+    kv_put_ns(host, AUTH_NAMESPACE, &device_key(repo_id), encode(pending)?).await
+}
+
+pub(crate) async fn delete_pending_device<H: Host>(
+    host: &H,
+    repo_id: &str,
+) -> Result<(), HostError> {
+    kv_delete_ns(host, AUTH_NAMESPACE, &device_key(repo_id)).await
+}
+
 fn default_official_source() -> RepoSource {
     RepoSource {
         id: OFFICIAL_REPO_ID.to_owned(),
@@ -102,6 +153,8 @@ fn default_official_source() -> RepoSource {
         last_synced_at: None,
         last_error: None,
         plugin_count: 0,
+        auth: None,
+        auth_state: RepoAuthState::None,
     }
 }
 
@@ -109,20 +162,53 @@ fn index_key(repo_id: &str) -> String {
     format!("idx:{repo_id}")
 }
 
+fn token_key(repo_id: &str) -> String {
+    format!("tok:{repo_id}")
+}
+
+fn device_key(repo_id: &str) -> String {
+    format!("dev:{repo_id}")
+}
+
 async fn kv_get<H: Host>(host: &H, key: &str) -> Result<Option<Value>, HostError> {
+    kv_get_ns(host, NAMESPACE, key).await
+}
+
+async fn kv_put<H: Host>(host: &H, key: &str, value: Value) -> Result<(), HostError> {
+    kv_put_ns(host, NAMESPACE, key, value).await
+}
+
+async fn kv_get_ns<H: Host>(
+    host: &H,
+    namespace: &str,
+    key: &str,
+) -> Result<Option<Value>, HostError> {
     let req = KvGetReq {
-        namespace: NAMESPACE.to_owned(),
+        namespace: namespace.to_owned(),
         key: key.to_owned(),
     };
     let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
     Ok(res.value)
 }
 
-async fn kv_put<H: Host>(host: &H, key: &str, value: Value) -> Result<(), HostError> {
+async fn kv_put_ns<H: Host>(
+    host: &H,
+    namespace: &str,
+    key: &str,
+    value: Value,
+) -> Result<(), HostError> {
     let req = KvPutReq {
-        namespace: NAMESPACE.to_owned(),
+        namespace: namespace.to_owned(),
         key: key.to_owned(),
         value,
     };
     call_void(host, services::STORAGE, "kv_put", &req).await
+}
+
+async fn kv_delete_ns<H: Host>(host: &H, namespace: &str, key: &str) -> Result<(), HostError> {
+    let req = KvDeleteReq {
+        namespace: namespace.to_owned(),
+        key: key.to_owned(),
+    };
+    call_void(host, services::STORAGE, "kv_delete", &req).await
 }

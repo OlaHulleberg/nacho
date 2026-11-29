@@ -27,6 +27,7 @@ struct FakeHost {
     providers: Mutex<Value>,
     projects: Mutex<Value>,
     kernel: Mutex<Value>,
+    plugin_repos: Mutex<Value>,
     runtimes: Mutex<ListRuntimesRes>,
     assignments: Mutex<BTreeMap<String, String>>,
     runtime_turns: Mutex<Vec<RunTurnReq>>,
@@ -73,6 +74,11 @@ impl FakeHost {
             (services::RUNTIMES, "run_turn") => self.run_turn(input),
             (services::LOOP, "turn_status") => Ok(json!({"session_id":"", "running": false})),
             (services::UI, "register_provider") => Ok(Value::Null),
+            (services::PLUGIN_REPOS, "get_state") => {
+                Ok(self.plugin_repos.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            }
+            (services::PLUGIN_REPOS, _) => Ok(Value::Null),
+            (services::BROWSER_AUTH, "open_url") => Ok(json!({ "opened": true })),
             _ => Err(HostError::new("unknown", format!("unknown call {service}.{method}"))),
         }
     }
@@ -753,4 +759,95 @@ fn tool_rows_show_description_eye_and_write_diff() {
     assert!(tree.contains("Fork from this response"));
     assert!(!tree.contains("msg-fork-7"));
     assert!(tree.contains("msg-fork-8"));
+}
+
+fn mock_auth_repos_state() -> Value {
+    json!({
+        "auto_update": true,
+        "contracts_version": "0.1.0",
+        "updates_available": 0,
+        "catalog": [],
+        "sources": [
+            {
+                "id": "corp",
+                "name": "Corp Plugins",
+                "url": "https://plugins.corp.test",
+                "enabled": true,
+                "fingerprint": "AAAA BBBB",
+                "plugin_count": 0,
+                "auth": {
+                    "allowed_hosts": ["plugins.corp.test"],
+                    "methods": [
+                        { "kind": "oauth_pkce", "label": "Sign in with Corp SSO", "icon": "shield", "scopes": ["plugins:read"] }
+                    ]
+                },
+                "auth_state": { "state": "signed_out" }
+            },
+            {
+                "id": "gh-pending",
+                "name": "Private GH",
+                "url": "https://gh.example.test",
+                "enabled": true,
+                "plugin_count": 2,
+                "auth_state": {
+                    "state": "pending_device",
+                    "method_label": "Sign in with GitHub",
+                    "user_code": "WXYZ-9999",
+                    "verification_uri": "https://github.com/login/device"
+                }
+            },
+            {
+                "id": "gh-connected",
+                "name": "Team Repo",
+                "url": "https://team.example.test",
+                "enabled": true,
+                "plugin_count": 5,
+                "auth_state": {
+                    "state": "signed_in",
+                    "method_label": "GitHub",
+                    "identity": "@octocat"
+                }
+            }
+        ]
+    })
+}
+
+#[test]
+fn repositories_tab_renders_dynamic_auth_states_and_actions() {
+    let host = FakeHost {
+        kernel: Mutex::new(kernel()),
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        plugin_repos: Mutex::new(mock_auth_repos_state()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "active_view": "plugins" }));
+    assert!(action(&host, "set_plugin_tab", json!({ "tab": "repos" })).ok);
+    let tree = render(&host);
+    for needle in [
+        "Sign in with Corp SSO",
+        "Hosts: plugins.corp.test · Scopes: plugins:read",
+        "WXYZ-9999",
+        "Complete sign-in",
+        "Open browser",
+        "Signed in · @octocat",
+        "Authenticated via GitHub",
+        "Sign out",
+    ] {
+        assert!(tree.contains(needle), "missing {needle}");
+    }
+    let res = action(
+        &host,
+        "start_plugin_repo_auth",
+        json!({ "repo_id": "corp", "method_index": 0 }),
+    );
+    assert!(res.ok);
+    assert!(
+        host.calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .any(|c| c == "service.plugin_repos.start_auth")
+    );
 }

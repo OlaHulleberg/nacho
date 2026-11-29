@@ -607,4 +607,85 @@ mod tests {
         assert_eq!(extract_sse_delta(gem, "gemini").as_deref(), Some("!"));
         assert_eq!(extract_sse_delta("data: [DONE]", "openai-compatible"), None);
     }
+
+    async fn spawn_redirect_pair() -> (u16, tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+        use axum::Router;
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        let target_app = Router::new().route(
+            "/asset.wasm",
+            get(|headers: HeaderMap| async move {
+                let body = if headers.contains_key(header::AUTHORIZATION) {
+                    "LEAKED"
+                } else {
+                    "SAFE_BINARY"
+                };
+                ([(header::CONTENT_TYPE, "application/octet-stream")], body)
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind target");
+        let target_port = target_listener.local_addr().expect("addr").port();
+        let target_srv = tokio::spawn(async move {
+            let _ = axum::serve(target_listener, target_app).await;
+        });
+        let redirect_url = format!("http://localhost:{target_port}/asset.wasm");
+        let origin_app = Router::new().route(
+            "/api/asset",
+            get(move |headers: HeaderMap| {
+                let loc = redirect_url.clone();
+                async move {
+                    if headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+                        != Some("Bearer secret-token")
+                    {
+                        return (StatusCode::UNAUTHORIZED, HeaderMap::new()).into_response();
+                    }
+                    let mut out = HeaderMap::new();
+                    if let Ok(val) = header::HeaderValue::from_str(&loc) {
+                        out.insert(header::LOCATION, val);
+                    }
+                    (StatusCode::FOUND, out).into_response()
+                }
+            }),
+        );
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind origin");
+        let origin_port = origin_listener.local_addr().expect("addr").port();
+        let origin_srv = tokio::spawn(async move {
+            let _ = axum::serve(origin_listener, origin_app).await;
+        });
+        (origin_port, origin_srv, target_srv)
+    }
+
+    #[tokio::test]
+    async fn strips_authorization_header_on_cross_origin_redirect() {
+        let (origin_port, origin_srv, target_srv) = spawn_redirect_pair().await;
+        let plugin = LocalHttpPlugin::new();
+        let mut headers = BTreeMap::new();
+        headers.insert("authorization".to_owned(), "Bearer secret-token".to_owned());
+        headers.insert("accept".to_owned(), "application/octet-stream".to_owned());
+        let req = HttpRequest {
+            method: "GET".to_owned(),
+            url: format!("http://127.0.0.1:{origin_port}/api/asset"),
+            headers,
+            body: None,
+        };
+        let res: HttpResponse = plugin
+            .request(Payload::json(&req).expect("req"))
+            .await
+            .expect("http")
+            .parse_json()
+            .expect("resp");
+        assert_eq!(res.status, 200);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(res.body.trim())
+            .expect("b64");
+        assert_eq!(decoded, b"SAFE_BINARY");
+        origin_srv.abort();
+        target_srv.abort();
+    }
 }

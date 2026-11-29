@@ -1,6 +1,7 @@
 mod crypto;
 mod scan;
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::process;
@@ -57,6 +58,8 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
     let min_contracts_version =
         flag(args, "--min-contracts-version").unwrap_or_else(|| "0.1.0".to_owned());
     let out_path = flag(args, "--out").ok_or_else(|| "missing --out".to_owned())?;
+    let auth = load_auth_config(args)?;
+    let (auth_asset_urls, auth_accept) = load_github_release_assets(args)?;
     let key_hex = load_signing_key(args)?;
     let signing_key = signing_key_from_hex(&key_hex)?;
     let pub_bytes = signing_key.verifying_key().to_bytes();
@@ -66,6 +69,8 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
         release_base_url,
         source_base_url,
         min_contracts_version,
+        auth_asset_urls,
+        auth_accept,
     };
     let plugins = scan_plugins(&cfg)?;
     let payload = RepoIndexPayload {
@@ -75,6 +80,7 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
             description: repo_desc,
             url: repo_url,
             public_key: encode_hex(&pub_bytes),
+            auth,
         },
         generated_at: iso_timestamp(),
         plugins,
@@ -106,6 +112,43 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         fp
     );
     Ok(())
+}
+
+fn load_auth_config(args: &[String]) -> Result<Option<serde_json::Value>, String> {
+    let Some(path) = flag(args, "--auth-config") else {
+        return Ok(None);
+    };
+    let raw = fs::read_to_string(&path).map_err(|err| format!("read {path}: {err}"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|err| format!("parse {path}: {err}"))?;
+    Ok(Some(val))
+}
+
+fn load_github_release_assets(
+    args: &[String],
+) -> Result<(BTreeMap<String, String>, Option<String>), String> {
+    let Some(path) = flag(args, "--github-release-json") else {
+        return Ok((BTreeMap::new(), None));
+    };
+    let raw = fs::read_to_string(&path).map_err(|err| format!("read {path}: {err}"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|err| format!("parse {path}: {err}"))?;
+    let mut map = BTreeMap::new();
+    if let Some(assets) = val.get("assets").and_then(serde_json::Value::as_array) {
+        for asset in assets {
+            let name = asset.get("name").and_then(serde_json::Value::as_str);
+            let api_url = asset
+                .get("apiUrl")
+                .or_else(|| asset.get("url"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|u| u.contains("/releases/assets/"));
+            if let (Some(n), Some(u)) = (name, api_url) {
+                map.insert(n.to_owned(), u.to_owned());
+            }
+        }
+    }
+    let accept = (!map.is_empty()).then(|| "application/octet-stream".to_owned());
+    Ok((map, accept))
 }
 
 fn load_signing_key(args: &[String]) -> Result<String, String> {

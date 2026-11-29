@@ -19,8 +19,8 @@ use tokio::sync::mpsc;
 
 use crate::WasmtimeLoader;
 use crate::capabilities::{
-    KernelControlPlugin, LocalEnvPlugin, LocalHttpPlugin, LocalWasmExecPlugin,
-    LocalWorkspacePlugin, SqliteStoragePlugin,
+    KernelControlPlugin, LocalBrowserAuthPlugin, LocalEnvPlugin, LocalHttpPlugin,
+    LocalWasmExecPlugin, LocalWorkspacePlugin, SqliteStoragePlugin,
 };
 
 const PARSE_ERROR: i32 = -32700;
@@ -67,6 +67,9 @@ async fn mount_host_capabilities(kernel: &Kernel, db_path: Option<&Path>) -> Res
         .await?;
     kernel
         .register_plugin(Arc::new(LocalWorkspacePlugin::new()), Payload::empty())
+        .await?;
+    kernel
+        .register_plugin(Arc::new(LocalBrowserAuthPlugin::new()), Payload::empty())
         .await?;
     kernel
         .register_plugin(Arc::new(KernelControlPlugin::new(kernel.clone())), Payload::empty())

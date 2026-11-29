@@ -1,3 +1,4 @@
+pub mod browser_auth;
 pub mod env_local;
 pub mod exec_local_wasm;
 pub mod http_local;
@@ -5,6 +6,7 @@ pub mod kernel_control;
 pub mod storage_sqlite;
 pub mod workspace_local;
 
+pub use browser_auth::LocalBrowserAuthPlugin;
 pub use env_local::LocalEnvPlugin;
 pub use exec_local_wasm::LocalWasmExecPlugin;
 pub use http_local::LocalHttpPlugin;

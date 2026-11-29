@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -9,6 +10,8 @@ pub struct ScanConfig {
     pub release_base_url: String,
     pub source_base_url: String,
     pub min_contracts_version: String,
+    pub auth_asset_urls: BTreeMap<String, String>,
+    pub auth_accept: Option<String>,
 }
 
 pub fn scan_plugins(cfg: &ScanConfig) -> Result<Vec<RepoPluginEntry>, String> {
@@ -59,6 +62,8 @@ fn inspect_plugin_dir(dir: &Path, cfg: &ScanConfig) -> Result<Option<RepoPluginE
     let requires = extract_const_array(&manifest_src, "REQUIRES");
     let release_base = cfg.release_base_url.trim_end_matches('/');
     let source_base = cfg.source_base_url.trim_end_matches('/');
+    let auth_wasm_url = cfg.auth_asset_urls.get(&artifact_name).cloned();
+    let auth_accept = auth_wasm_url.as_ref().and_then(|_| cfg.auth_accept.clone());
     Ok(Some(RepoPluginEntry {
         id,
         name: human_name(dir_name),
@@ -69,6 +74,8 @@ fn inspect_plugin_dir(dir: &Path, cfg: &ScanConfig) -> Result<Option<RepoPluginE
         requires,
         min_contracts_version: cfg.min_contracts_version.clone(),
         wasm_url: format!("{release_base}/{artifact_name}"),
+        auth_wasm_url,
+        auth_accept,
         sha256: sha256_hex(&bytes),
         size_bytes: bytes.len() as u64,
         source_url: format!("{source_base}/{dir_name}"),
@@ -179,6 +186,7 @@ fn resolve_service_const(token: &str) -> Option<&'static str> {
         "SHELL_LOCAL" => Some("service.shell_local"),
         "GIT_LOCAL" => Some("service.git_local"),
         "PLUGIN_REPOS" => Some("service.plugin_repos"),
+        "BROWSER_AUTH" => Some("service.browser_auth"),
         _ => None,
     }
 }

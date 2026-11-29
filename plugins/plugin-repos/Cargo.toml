@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 base64 = "0.22"
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+getrandom = "0.3"
 nacho-contracts = { path = "../../crates/nacho-contracts" }
 nacho-kernel = { path = "../../crates/nacho-kernel", optional = true }
 nacho-sdk = { path = "../../crates/nacho-sdk" }

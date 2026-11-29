@@ -26,6 +26,46 @@ pub(crate) struct ReposState {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct RepoAuthMethodView {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct RepoAuthView {
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub methods: Vec<RepoAuthMethodView>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum RepoAuthStateView {
+    #[default]
+    None,
+    SignedOut,
+    PendingDevice {
+        #[serde(default)]
+        user_code: String,
+        #[serde(default)]
+        verification_uri: String,
+        #[serde(default)]
+        verification_uri_complete: Option<String>,
+    },
+    SignedIn {
+        #[serde(default)]
+        method_label: String,
+        #[serde(default)]
+        identity: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct RepoSourceView {
     pub id: String,
     pub name: String,
@@ -38,6 +78,10 @@ pub(crate) struct RepoSourceView {
     pub last_error: Option<String>,
     #[serde(default)]
     pub plugin_count: usize,
+    #[serde(default)]
+    pub auth: Option<RepoAuthView>,
+    #[serde(default)]
+    pub auth_state: RepoAuthStateView,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -461,7 +505,7 @@ fn add_repo_card() -> UiNode {
             vec![
                 nodes::bold("Add repository source", TextSize::Sm, UiTone::Default),
                 nodes::text(
-                    "Add any F-Droid-style Nacho repository URL. Indexes are verified with Ed25519 and binaries are downloaded directly from each plugin's release URL.",
+                    "Add any F-Droid-style Nacho repository URL. Indexes are verified with Ed25519, binaries download directly from release URLs, and private repos advertise browser or account sign-in automatically.",
                     TextSize::Xs,
                     UiTone::Muted,
                 ),
@@ -515,6 +559,174 @@ fn source_controls(src: &RepoSourceView) -> UiNode {
     )
 }
 
+fn source_auth_badge(src: &RepoSourceView) -> Option<UiNode> {
+    match &src.auth_state {
+        RepoAuthStateView::SignedIn { identity, .. } => {
+            let label = match identity.as_deref().filter(|s| !s.is_empty()) {
+                Some(id) => format!("Signed in · {id}"),
+                None => "Signed in".to_owned(),
+            };
+            Some(nodes::badge(label, UiTone::Success))
+        }
+        RepoAuthStateView::PendingDevice { .. } => {
+            Some(nodes::badge("Waiting for approval", UiTone::Warning))
+        }
+        RepoAuthStateView::SignedOut
+            if src.auth.as_ref().is_some_and(|a| !a.methods.is_empty()) =>
+        {
+            Some(nodes::badge("Sign in required", UiTone::Accent))
+        }
+        _ => None,
+    }
+}
+
+fn source_auth_section(src: &RepoSourceView) -> Option<UiNode> {
+    match &src.auth_state {
+        RepoAuthStateView::SignedIn { method_label, .. } => {
+            let detail = if method_label.is_empty() {
+                "Authenticated session active".to_owned()
+            } else {
+                format!("Authenticated via {method_label}")
+            };
+            Some(nodes::row(
+                8,
+                vec![
+                    nodes::text(detail, TextSize::Xs, UiTone::Muted),
+                    Action::new(
+                        &format!("repo-sign-out-{}", src.id),
+                        SERVICE,
+                        "sign_out_plugin_repo",
+                    )
+                    .icon("log-out")
+                    .label("Sign out")
+                    .variant(ButtonVariant::Ghost)
+                    .payload(json!({ "repo_id": &src.id }))
+                    .build(),
+                ],
+            ))
+        }
+        RepoAuthStateView::PendingDevice {
+            user_code,
+            verification_uri,
+            verification_uri_complete,
+        } => Some(pending_device_box(
+            &src.id,
+            user_code,
+            verification_uri_complete.as_deref().unwrap_or(verification_uri),
+        )),
+        RepoAuthStateView::SignedOut => src.auth.as_ref().and_then(|cfg| sign_in_methods_box(&src.id, cfg)),
+        RepoAuthStateView::None => None,
+    }
+}
+
+fn pending_device_box(repo_id: &str, user_code: &str, open_url: &str) -> UiNode {
+    let actions = nodes::row(
+        8,
+        vec![
+            Action::new(&format!("repo-poll-auth-{repo_id}"), SERVICE, "poll_plugin_repo_auth")
+                .icon("check")
+                .label("Complete sign-in")
+                .variant(ButtonVariant::Primary)
+                .payload(json!({ "repo_id": repo_id }))
+                .build(),
+            Action::new(&format!("repo-open-auth-{repo_id}"), SERVICE, "open_repo_auth_url")
+                .icon("external-link")
+                .label("Open browser")
+                .variant(ButtonVariant::Secondary)
+                .payload(json!({ "url": open_url }))
+                .build(),
+            Action::new(&format!("repo-cancel-auth-{repo_id}"), SERVICE, "cancel_plugin_repo_auth")
+                .label("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .payload(json!({ "repo_id": repo_id }))
+                .build(),
+        ],
+    );
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(8),
+            padding_x: Some(12),
+            padding_y: Some(10),
+            radius: Some(8),
+            bg: Some(SurfaceBg::Hover),
+            border: Some(BorderSide::All),
+            ..NodeStyle::default()
+        },
+        vec![
+            nodes::text(
+                "Enter this verification code in your browser, then click Complete sign-in:",
+                TextSize::Xs,
+                UiTone::Muted,
+            ),
+            UiNode::RichText {
+                value: user_code.to_owned(),
+                size: TextSize::Lg,
+                tone: UiTone::Default,
+                bold: true,
+                mono: true,
+            },
+            actions,
+        ],
+    )
+}
+
+fn sign_in_methods_box(repo_id: &str, cfg: &RepoAuthView) -> Option<UiNode> {
+    if cfg.methods.is_empty() {
+        return None;
+    }
+    let buttons: Vec<UiNode> = cfg
+        .methods
+        .iter()
+        .enumerate()
+        .map(|(idx, method)| {
+            let variant = if idx == 0 {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Secondary
+            };
+            Action::new(
+                &format!("repo-auth-{repo_id}-{idx}"),
+                SERVICE,
+                "start_plugin_repo_auth",
+            )
+            .icon(method.icon.as_deref().unwrap_or("log-in"))
+            .label(&method.label)
+            .variant(variant)
+            .payload(json!({ "repo_id": repo_id, "method_index": idx }))
+            .build()
+        })
+        .collect();
+    let mut children = vec![nodes::row(8, buttons)];
+    if let Some(consent) = auth_consent_summary(cfg) {
+        children.push(nodes::text(consent, TextSize::Xs, UiTone::Muted));
+    }
+    Some(nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(6),
+            ..NodeStyle::default()
+        },
+        children,
+    ))
+}
+
+fn auth_consent_summary(cfg: &RepoAuthView) -> Option<String> {
+    let mut parts = Vec::new();
+    if !cfg.allowed_hosts.is_empty() {
+        parts.push(format!("Hosts: {}", cfg.allowed_hosts.join(", ")));
+    }
+    let scopes: Vec<&str> = cfg
+        .methods
+        .iter()
+        .flat_map(|m| m.scopes.iter().map(String::as_str))
+        .collect();
+    if !scopes.is_empty() {
+        parts.push(format!("Scopes: {}", scopes.join(", ")));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 fn source_row(src: &RepoSourceView) -> UiNode {
     let dot_tone = if src.last_error.is_some() {
         UiTone::Danger
@@ -523,18 +735,21 @@ fn source_row(src: &RepoSourceView) -> UiNode {
     } else {
         UiTone::Muted
     };
-    let title = nodes::row(
-        6,
-        vec![
-            UiNode::StatusDot {
-                tone: dot_tone,
-                size: Some(6),
-            },
-            nodes::bold(&src.name, TextSize::Sm, UiTone::Default),
-            nodes::badge(format!("{} plugins", src.plugin_count), UiTone::Muted),
-        ],
-    );
-    let mut lines = vec![title, nodes::text(&src.url, TextSize::Xs, UiTone::Muted)];
+    let mut title_items = vec![
+        UiNode::StatusDot {
+            tone: dot_tone,
+            size: Some(6),
+        },
+        nodes::bold(&src.name, TextSize::Sm, UiTone::Default),
+        nodes::badge(format!("{} plugins", src.plugin_count), UiTone::Muted),
+    ];
+    if let Some(badge) = source_auth_badge(src) {
+        title_items.push(badge);
+    }
+    let mut lines = vec![
+        nodes::row(6, title_items),
+        nodes::text(&src.url, TextSize::Xs, UiTone::Muted),
+    ];
     if !src.fingerprint.is_empty() {
         lines.push(UiNode::RichText {
             value: format!("Ed25519 · {}", src.fingerprint),
@@ -547,10 +762,13 @@ fn source_row(src: &RepoSourceView) -> UiNode {
     if let Some(err) = src.last_error.as_deref() {
         lines.push(nodes::text(format!("Sync error: {err}"), TextSize::Xs, UiTone::Danger));
     }
+    if let Some(auth_ui) = source_auth_section(src) {
+        lines.push(auth_ui);
+    }
     let info = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(3),
+            gap: Some(5),
             flex_grow: Some(1),
             ..NodeStyle::default()
         },
