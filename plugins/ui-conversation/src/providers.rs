@@ -4,10 +4,12 @@ use nacho_contracts::services;
 use serde_json::Value;
 
 use crate::host::{Host, call_json};
+use crate::state;
 
 pub(crate) struct ProvidersView {
     pub state: ProviderStateRes,
     pub selected: Option<ProviderPreset>,
+    pub pinned: Vec<String>,
 }
 
 pub(crate) struct Resolved {
@@ -41,7 +43,17 @@ pub(crate) async fn get_state<H: Host>(host: &H) -> ProviderStateRes {
 pub(crate) async fn load<H: Host>(host: &H, selected_id: &str) -> ProvidersView {
     let state = get_state(host).await;
     let selected = pick(&state, selected_id);
-    ProvidersView { state, selected }
+    let pinned = state::load_pinned_models(host).await;
+    ProvidersView {
+        state,
+        selected,
+        pinned,
+    }
+}
+
+pub(crate) fn is_pinned(pinned: &[String], provider_id: &str, model: &str) -> bool {
+    let key = state::model_pin_key(provider_id, model);
+    pinned.iter().any(|item| item == &key)
 }
 
 pub(crate) fn split_model_display(model: &str) -> (&str, Option<&str>) {
@@ -52,22 +64,13 @@ pub(crate) fn split_model_display(model: &str) -> (&str, Option<&str>) {
 }
 
 fn pick(state: &ProviderStateRes, selected_id: &str) -> Option<ProviderPreset> {
-    let wanted = if selected_id.is_empty() {
-        state.active_provider_id.as_str()
-    } else {
-        selected_id
-    };
+    if selected_id.is_empty() || selected_id == state::NONE_SELECTED {
+        return None;
+    }
     state
         .providers
         .iter()
-        .find(|provider| provider.id == wanted)
-        .or_else(|| {
-            state
-                .providers
-                .iter()
-                .find(|provider| provider.id == state.active_provider_id)
-        })
-        .or_else(|| state.providers.first())
+        .find(|provider| provider.id == selected_id)
         .cloned()
 }
 
@@ -133,11 +136,17 @@ pub(crate) async fn resolve<H: Host>(host: &H) -> Resolved {
 }
 
 async fn fallback_resolve<H: Host>(host: &H) -> Resolved {
-    let view = load(host, "").await;
-    let Some(provider) = view.selected else {
+    let state = get_state(host).await;
+    let Some(provider) = state
+        .providers
+        .iter()
+        .find(|provider| provider.id == state.active_provider_id)
+        .or_else(|| state.providers.iter().find(|provider| ready(provider)))
+        .cloned()
+    else {
         return not_ready();
     };
-    let model = active_model(&view.state, &provider);
+    let model = active_model(&state, &provider);
     let base_url = provider.base_url_override.clone();
     let ready = ready(&provider) && !model.is_empty();
     Resolved {

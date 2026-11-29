@@ -518,24 +518,84 @@ fn settings_page_renders_models_tab() {
         projects: Mutex::new(projects()),
         ..FakeHost::default()
     };
-    host.seed_studio(json!({ "active_view": "settings" }));
+    host.seed_studio(json!({
+        "active_view": "settings",
+        "selected_provider_id": "anthropic"
+    }));
     let models_tree = render(&host);
     for needle in [
         "Settings",
         "settings-tab-models",
         "settings-tab-runtimes",
         "settings-tab-workspaces",
-        "Active model",
+        "Default model",
+        "settings-default-model-dd",
+        "CONNECTED · 2",
         "Anthropic",
         "claude-sonnet-4-5",
         "settings-model-dd",
-        "provider_api_key",
+        "provider_api_key_anthropic",
         "\"masked\":true",
-        "Save & Activate",
+        "Test connection",
+        "Disconnect",
+        "\"icon\":\"trash\"",
         "fade_in",
     ] {
         assert!(models_tree.contains(needle), "missing {needle}");
     }
+    assert!(!models_tree.contains("trash-2"));
+}
+
+#[test]
+fn disconnected_provider_hides_models_until_connected_and_banner_is_semantic() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(false)),
+        runtimes: Mutex::new(runtimes(false)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({
+        "active_view": "settings",
+        "selected_provider_id": "anthropic",
+        "status_banner": "Connected — claude-sonnet-4-5"
+    }));
+    let tree = render(&host);
+    assert!(tree.contains("AVAILABLE"));
+    assert!(tree.contains("Paste API key..."));
+    assert!(tree.contains("Connect"));
+    assert!(!tree.contains("settings-model-dd"));
+    assert!(tree.contains("circle-check"));
+    assert!(tree.contains("success_soft"));
+}
+
+#[test]
+fn toggle_pin_model_persists_pin_state_in_dropdowns() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    let before = render(&host);
+    assert!(before.contains("\"action_id\":\"toggle_pin_model\""));
+    assert!(before.contains("\"pinned\":false"));
+    assert!(!before.contains("\"pinned\":true"));
+    let res = action(
+        &host,
+        "toggle_pin_model",
+        json!({ "provider_id": "anthropic", "model": "claude-sonnet-4-5" }),
+    );
+    assert!(res.ok);
+    let after = render(&host);
+    assert!(after.contains("\"pinned\":true"));
+    let res_unpin = action(
+        &host,
+        "toggle_pin_model",
+        json!({ "provider_id": "anthropic", "model": "claude-sonnet-4-5" }),
+    );
+    assert!(res_unpin.ok);
+    let after_unpin = render(&host);
+    assert!(!after_unpin.contains("\"pinned\":true"));
 }
 
 #[test]

@@ -4,24 +4,14 @@ use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::llm::{CompleteReq, CompleteRes};
 use nacho_contracts::providers::RegisterProviderReq;
 use nacho_contracts::services;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::SERVICE;
 use crate::preset;
 
-const TAGS_URL: &str = "http://127.0.0.1:11434/api/tags";
-
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
-    let mut preset = preset::preset();
-    let (models, running) = live_models(host, preset.models).await;
-    preset.models = models;
-    preset.key_source = if running {
-        nacho_contracts::providers::KeySource::NotRequired
-    } else {
-        nacho_contracts::providers::KeySource::Missing
-    };
-    register(host, preset).await
+    register(host, preset::preset()).await
 }
 
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
@@ -43,27 +33,28 @@ pub(crate) async fn dispatch<H: Host>(
     }
     match method {
         "complete" => complete(host, decode(input)?).await,
+        "list_models" => list_models(host, input).await,
         _ => Err(unknown(service, method)),
     }
 }
 
-async fn live_models<H: Host>(host: &H, base: Vec<String>) -> (Vec<String>, bool) {
-    let discovered = probe_ollama_tags(host).await;
-    let running = !discovered.is_empty();
-    let mut models = base;
-    for model in discovered {
-        let model = model.trim().to_owned();
-        if !model.is_empty() && !models.iter().any(|known| known == &model) {
-            models.push(model);
-        }
-    }
-    (models, running)
+async fn list_models<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let base = input
+        .get("base_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("http://127.0.0.1:11434/v1");
+    let root = base.trim_end_matches('/').trim_end_matches("/v1");
+    let url = format!("{root}/api/tags");
+    let models = probe_ollama_tags(host, &url).await;
+    Ok(json!({ "models": models }))
 }
 
-async fn probe_ollama_tags<H: Host>(host: &H) -> Vec<String> {
+async fn probe_ollama_tags<H: Host>(host: &H, url: &str) -> Vec<String> {
     let req = HttpRequest {
         method: "GET".to_owned(),
-        url: TAGS_URL.to_owned(),
+        url: url.to_owned(),
         headers: BTreeMap::new(),
         body: None,
     };
@@ -79,7 +70,10 @@ async fn probe_ollama_tags<H: Host>(host: &H) -> Vec<String> {
     if !(200..300).contains(&resp.status) {
         return Vec::new();
     }
-    parse_ollama_tags(&resp.body)
+    let mut models = parse_ollama_tags(&resp.body);
+    models.sort();
+    models.dedup();
+    models
 }
 
 pub(crate) fn parse_ollama_tags(body: &str) -> Vec<String> {

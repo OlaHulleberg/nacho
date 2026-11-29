@@ -8,6 +8,8 @@ use crate::host::{Host, HostError, call_json, call_void, encode};
 pub(crate) const NAMESPACE: &str = "ui_state";
 pub(crate) const KEY: &str = "studio";
 pub(crate) const PLUGINS_VIEW_KEY: &str = "plugins_view";
+pub(crate) const PINNED_MODELS_KEY: &str = "pinned_models";
+pub(crate) const NONE_SELECTED: &str = "__none__";
 pub(crate) const CLOSED: &str = "closed";
 pub(crate) const CHAT: &str = "chat";
 
@@ -106,6 +108,46 @@ pub(crate) async fn save_plugins_view<H: Host>(
         value: encode(view)?,
     };
     call_void(host, services::STORAGE, "kv_put", &request).await
+}
+
+pub(crate) fn model_pin_key(provider_id: &str, model: &str) -> String {
+    format!("{provider_id}::{model}")
+}
+
+pub(crate) async fn load_pinned_models<H: Host>(host: &H) -> Vec<String> {
+    let request = KvGetReq {
+        namespace: NAMESPACE.to_owned(),
+        key: PINNED_MODELS_KEY.to_owned(),
+    };
+    call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &request)
+        .await
+        .ok()
+        .and_then(|response| response.value)
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) async fn toggle_pinned_model<H: Host>(
+    host: &H,
+    provider_id: &str,
+    model: &str,
+) -> Result<bool, HostError> {
+    let key = model_pin_key(provider_id, model);
+    let mut pinned = load_pinned_models(host).await;
+    let now_pinned = if let Some(pos) = pinned.iter().position(|item| item == &key) {
+        pinned.remove(pos);
+        false
+    } else {
+        pinned.push(key);
+        true
+    };
+    let request = KvPutReq {
+        namespace: NAMESPACE.to_owned(),
+        key: PINNED_MODELS_KEY.to_owned(),
+        value: encode(&pinned)?,
+    };
+    call_void(host, services::STORAGE, "kv_put", &request).await?;
+    Ok(now_pinned)
 }
 
 pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {

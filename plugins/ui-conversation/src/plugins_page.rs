@@ -408,7 +408,7 @@ fn row_controls(row: &PluginRow, configure_link: Option<ConfigureLink>) -> UiNod
             SERVICE,
             "unload_plugin",
         )
-        .icon("trash-2")
+        .icon("trash")
         .tooltip("Unload plugin")
         .variant(ButtonVariant::Icon)
         .payload(json!({ "plugin_id": &row.id }))

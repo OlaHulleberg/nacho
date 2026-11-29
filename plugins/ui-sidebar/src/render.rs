@@ -516,6 +516,7 @@ fn thread_context_menu(session: &SessionMeta) -> Vec<DropdownItem> {
             plugin_id: ID.to_owned(),
             action_id: "copy".to_owned(),
             payload: json!({ "text": &session.id }),
+            pin: None,
         },
         DropdownItem {
             id: format!("ctx-del-thread-{}", session.id),
@@ -533,6 +534,7 @@ fn thread_context_menu(session: &SessionMeta) -> Vec<DropdownItem> {
             plugin_id: ID.to_owned(),
             action_id: "delete_session".to_owned(),
             payload: json!({ "session_id": &session.id }),
+            pin: None,
         },
     ]
 }
@@ -778,66 +780,73 @@ fn profile_menu_items(
 }
 
 fn account_menu_items(accounts: &ListAccountsRes) -> Vec<DropdownItem> {
-    let mut items = Vec::new();
-    for (idx, provider) in accounts.accounts.iter().enumerate() {
-        let divider = if idx == 0 {
-            MenuDivider::Before
-        } else {
-            MenuDivider::None
-        };
-        match provider.status {
-            AccountStatus::SignedIn => {
-                if let Some(action) = provider.sign_out_action.as_deref() {
-                    let sub = provider
-                        .identity
-                        .as_deref()
-                        .unwrap_or("Disconnect account");
-                    items.push(DropdownItem {
-                        id: format!("account-signout-{}", provider.id),
-                        label: format!("Sign out of {}", provider.label),
-                        subtitle: Some(sub.to_owned()),
-                        icon: Some("log-out".to_owned()),
-                        badge: None,
-                        group: Some("Account".to_owned()),
-                        group_icon: None,
-                        divider,
-                        active: false,
-                        disabled: false,
-                        tone: UiTone::Danger,
-                        service: provider.service.clone(),
-                        plugin_id: provider.plugin_id.clone(),
-                        action_id: action.to_owned(),
-                        payload: Value::Null,
-                    });
-                }
-            }
-            AccountStatus::SignedOut | AccountStatus::Error | AccountStatus::SigningIn => {
-                if let Some(action) = provider.sign_in_action.as_deref() {
-                    items.push(DropdownItem {
-                        id: format!("account-signin-{}", provider.id),
-                        label: format!("Sign in to {}", provider.label),
-                        subtitle: provider
-                            .detail
-                            .clone()
-                            .or_else(|| Some("Connect account".to_owned())),
-                        icon: Some("log-in".to_owned()),
-                        badge: None,
-                        group: Some("Account".to_owned()),
-                        group_icon: None,
-                        divider,
-                        active: false,
-                        disabled: provider.status == AccountStatus::SigningIn,
-                        tone: UiTone::Accent,
-                        service: provider.service.clone(),
-                        plugin_id: provider.plugin_id.clone(),
-                        action_id: action.to_owned(),
-                        payload: Value::Null,
-                    });
-                }
-            }
+    accounts
+        .accounts
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, provider)| {
+            let divider = if idx == 0 {
+                MenuDivider::Before
+            } else {
+                MenuDivider::None
+            };
+            account_menu_item(provider, divider)
+        })
+        .collect()
+}
+
+fn account_menu_item(provider: &AccountProvider, divider: MenuDivider) -> Option<DropdownItem> {
+    match provider.status {
+        AccountStatus::SignedIn => {
+            let action = provider.sign_out_action.as_deref()?;
+            let sub = provider
+                .identity
+                .as_deref()
+                .unwrap_or("Disconnect account");
+            Some(DropdownItem {
+                id: format!("account-signout-{}", provider.id),
+                label: format!("Sign out of {}", provider.label),
+                subtitle: Some(sub.to_owned()),
+                icon: Some("log-out".to_owned()),
+                badge: None,
+                group: Some("Account".to_owned()),
+                group_icon: None,
+                divider,
+                active: false,
+                disabled: false,
+                tone: UiTone::Danger,
+                service: provider.service.clone(),
+                plugin_id: provider.plugin_id.clone(),
+                action_id: action.to_owned(),
+                payload: Value::Null,
+                pin: None,
+            })
+        }
+        AccountStatus::SignedOut | AccountStatus::Error | AccountStatus::SigningIn => {
+            let action = provider.sign_in_action.as_deref()?;
+            Some(DropdownItem {
+                id: format!("account-signin-{}", provider.id),
+                label: format!("Sign in to {}", provider.label),
+                subtitle: provider
+                    .detail
+                    .clone()
+                    .or_else(|| Some("Connect account".to_owned())),
+                icon: Some("log-in".to_owned()),
+                badge: None,
+                group: Some("Account".to_owned()),
+                group_icon: None,
+                divider,
+                active: false,
+                disabled: provider.status == AccountStatus::SigningIn,
+                tone: UiTone::Accent,
+                service: provider.service.clone(),
+                plugin_id: provider.plugin_id.clone(),
+                action_id: action.to_owned(),
+                payload: Value::Null,
+                pin: None,
+            })
         }
     }
-    items
 }
 
 fn studio_menu_items(studio: &StudioState) -> Vec<DropdownItem> {
@@ -956,6 +965,7 @@ impl MenuItemSpec<'_> {
             plugin_id: ID.to_owned(),
             action_id: self.action_id.to_owned(),
             payload: self.payload,
+            pin: None,
         }
     }
 }

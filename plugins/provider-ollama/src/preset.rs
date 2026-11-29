@@ -15,12 +15,8 @@ pub(crate) fn preset() -> ProviderPreset {
         default_base_url: "http://127.0.0.1:11434/v1".to_owned(),
         requires_key: false,
         env_var: None,
-        models: vec![
-            "qwen2.5-coder:14b".to_owned(),
-            "llama3.3".to_owned(),
-            "deepseek-r1:14b".to_owned()
-        ],
-        key_source: KeySource::NotRequired,
+        models: Vec::new(),
+        key_source: KeySource::Missing,
         base_url_override: None,
         masked_key: None,
     }

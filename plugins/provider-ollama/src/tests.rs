@@ -127,7 +127,7 @@ fn mount_registers_the_provider_preset() {
     assert_eq!(preset.default_base_url, "http://127.0.0.1:11434/v1");
     assert!(!preset.requires_key);
     assert_eq!(preset.key_source, KeySource::Missing);
-    assert!(preset.models.contains(&"qwen2.5-coder:14b".to_owned()));
+    assert!(preset.models.is_empty());
     let registrations = host
         .calls()
         .into_iter()
@@ -165,20 +165,19 @@ fn unmount_unregisters_the_provider() {
 }
 
 #[test]
-fn mount_includes_live_ollama_models() {
+fn list_models_returns_live_ollama_models() {
     let host = FakeHost::with_tags(
-        r#"{"models":[{"name":"custom-coder:7b"},{"name":"llama3.3"}]}"#,
+        r#"{"models":[{"name":"custom-coder:7b"},{"name":"llama3.3"},{"name":"llama3.3"}]}"#,
     );
-    block_on(api::mount(&host)).expect("mount");
-    let preset = host.registered();
-    assert_eq!(preset.key_source, KeySource::NotRequired);
-    assert!(preset.models.iter().any(|model| model == "custom-coder:7b"));
-    assert_eq!(
-        preset
-            .models
-            .iter()
-            .filter(|model| *model == "llama3.3")
-            .count(),
-        1
-    );
+    let value = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "list_models",
+        json!({ "base_url": "http://127.0.0.1:11434/v1" }),
+    ))
+    .expect("list_models");
+    let models = value["models"].as_array().expect("models array");
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0], json!("custom-coder:7b"));
+    assert_eq!(models[1], json!("llama3.3"));
 }

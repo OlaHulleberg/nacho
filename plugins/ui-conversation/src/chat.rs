@@ -8,8 +8,8 @@ use nacho_contracts::session::{GetEventsReq, GetEventsRes, ListSessionsRes, Sess
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, DropdownItem, Justify, MenuDivider, MenuPlacement,
-    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone, WindowRegion,
+    Align, Axis, BorderSide, ButtonVariant, DropdownItem, DropdownPin, Justify, MenuDivider,
+    MenuPlacement, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone, WindowRegion,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde_json::{Value, json};
@@ -154,7 +154,48 @@ fn thread_title(studio: &StudioState, sessions: &[SessionMeta]) -> String {
     }
 }
 
+fn banner_style(message: &str) -> (&'static str, UiTone, SurfaceBg) {
+    let lower = message.to_ascii_lowercase();
+    let is_error = [
+        "error",
+        "failed",
+        "invalid",
+        "missing",
+        "could not",
+        "enter an api key",
+        "unauthorized",
+        "forbidden",
+        "unreachable",
+        "timed out",
+        "http 4",
+        "http 5",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if is_error {
+        return ("circle-alert", UiTone::Danger, SurfaceBg::DangerSoft);
+    }
+    let is_success = [
+        "connected",
+        "saved",
+        "synced",
+        "updated",
+        "disconnected",
+        "activated",
+        "removed",
+        "cleared",
+        "loaded",
+    ]
+    .iter()
+    .any(|needle| lower.starts_with(needle));
+    if is_success {
+        return ("circle-check", UiTone::Success, SurfaceBg::SuccessSoft);
+    }
+    ("triangle-alert", UiTone::Warning, SurfaceBg::WarningSoft)
+}
+
 pub(crate) fn banner(message: &str) -> UiNode {
+    let (icon_name, tone, bg) = banner_style(message);
     let dismiss = Action::new("conv-banner-dismiss", "service.ui.shell", "dismiss_banner")
         .icon("x")
         .tooltip("Dismiss")
@@ -163,7 +204,7 @@ pub(crate) fn banner(message: &str) -> UiNode {
     let left = nodes::row(
         8,
         vec![
-            nodes::icon("triangle-alert", 14, UiTone::Warning),
+            nodes::icon(icon_name, 14, tone),
             nodes::text(message, TextSize::Xs, UiTone::Default),
         ],
     );
@@ -175,7 +216,7 @@ pub(crate) fn banner(message: &str) -> UiNode {
         padding_x: Some(14),
         padding_y: Some(10),
         radius: Some(10),
-        bg: Some(SurfaceBg::WarningSoft),
+        bg: Some(bg),
         border: Some(BorderSide::All),
         animation: Some(nodes::menu_slide_down()),
         ..NodeStyle::default()
@@ -534,6 +575,7 @@ fn runtime_items(runtimes: &RuntimeView) -> Vec<DropdownItem> {
             plugin_id: ID.to_owned(),
             action_id: "set_runtime".to_owned(),
             payload: json!({ "runtime_id": &target.id }),
+            pin: None,
         })
         .collect()
 }
@@ -558,6 +600,7 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
             plugin_id: ID.to_owned(),
             action_id: "set_project".to_owned(),
             payload: json!({ "project_id": &project.id }),
+            pin: None,
         })
         .collect();
     items.push(DropdownItem {
@@ -576,12 +619,13 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
         plugin_id: ID.to_owned(),
         action_id: "set_view".to_owned(),
         payload: json!({ "view": "settings" }),
+        pin: None,
     });
     items
 }
 
-fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
-    let mut items: Vec<DropdownItem> = providers::choices(&providers.state)
+pub(crate) fn model_choice_items(providers: &ProvidersView, prefix: &str) -> Vec<DropdownItem> {
+    providers::choices(&providers.state)
         .into_iter()
         .map(|choice| {
             let (short, vendor) = providers::split_model_display(&choice.model);
@@ -589,8 +633,13 @@ fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
                 .provider_icon
                 .clone()
                 .or_else(|| Some("sparkles".to_owned()));
+            let pinned = providers::is_pinned(&providers.pinned, &choice.provider_id, &choice.model);
+            let payload = json!({
+                "provider_id": &choice.provider_id,
+                "model": &choice.model
+            });
             DropdownItem {
-                id: format!("composer-model-{}-{}", choice.provider_id, choice.model),
+                id: format!("{prefix}-{}-{}", choice.provider_id, choice.model),
                 label: short.to_owned(),
                 subtitle: None,
                 icon: icon.clone(),
@@ -605,10 +654,19 @@ fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
                 service: SERVICE.to_owned(),
                 plugin_id: ID.to_owned(),
                 action_id: "set_model".to_owned(),
-                payload: json!({ "provider_id": &choice.provider_id, "model": &choice.model }),
+                payload: payload.clone(),
+                pin: Some(DropdownPin {
+                    pinned,
+                    action_id: "toggle_pin_model".to_owned(),
+                    payload,
+                }),
             }
         })
-        .collect();
+        .collect()
+}
+
+fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
+    let mut items = model_choice_items(providers, "composer-model");
     items.push(DropdownItem {
         id: "composer-model-configure".to_owned(),
         label: "Configure models...".to_owned(),
@@ -625,6 +683,7 @@ fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
         plugin_id: ID.to_owned(),
         action_id: "set_view".to_owned(),
         payload: json!({ "view": "settings" }),
+        pin: None,
     });
     items
 }

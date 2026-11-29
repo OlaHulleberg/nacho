@@ -328,10 +328,51 @@ fn save_provider_adds_custom_models_to_the_catalog() {
 }
 
 #[test]
+fn unconfigured_providers_hide_models_until_connected() {
+    let host = FakeHost::default();
+    register(&host, preset("alpha", true));
+    let before = state(&host);
+    assert_eq!(find(&before, "alpha").key_source, KeySource::Missing);
+    assert!(find(&before, "alpha").models.is_empty());
+    assert!(!before.ready);
+    assert_eq!(before.active_provider_id, "");
+    let after = save(&host, "alpha", Some("sk-test-1234"), None, None);
+    assert_eq!(find(&after, "alpha").key_source, KeySource::Stored);
+    assert!(!find(&after, "alpha").models.is_empty());
+    assert!(after.ready);
+}
+
+#[test]
+fn unconfigured_keyless_provider_stays_disconnected_on_refresh() {
+    let host = FakeHost::default();
+    let mut offline = preset("local-offline", false);
+    offline.key_source = KeySource::Missing;
+    offline.models = Vec::new();
+    register(&host, offline);
+    let _ = dispatch(
+        &host,
+        "refresh_models",
+        json!({ "provider_id": "local-offline" }),
+    );
+    let current = state(&host);
+    assert_eq!(find(&current, "local-offline").key_source, KeySource::Missing);
+    assert!(find(&current, "local-offline").models.is_empty());
+    assert!(!current.ready);
+    let err = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "save_provider",
+        json!({ "provider_id": "local-offline" }),
+    ));
+    assert!(err.is_err());
+}
+
+#[test]
 fn select_model_updates_active_model() {
     let host = FakeHost::default();
     register(&host, preset("alpha", true));
     register(&host, preset("beta", true));
+    save(&host, "beta", Some("sk-beta-1234"), None, None);
     let request = json!({ "provider_id": "beta", "model": "m-two" });
     let state: ProviderStateRes =
         serde_json::from_value(dispatch(&host, "select_model", request)).expect("state");

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -105,6 +105,7 @@ pub struct NachoApp {
     pub ui: UiSnapshot,
     pub logo_image: Arc<Image>,
     pub text_inputs: HashMap<String, Entity<InputState>>,
+    pub masked_text_inputs: HashSet<String>,
     pub composers: HashMap<String, Entity<TextareaState>>,
     pub disclosures: HashMap<String, bool>,
     pub disclosure_epochs: HashMap<String, u64>,
@@ -154,6 +155,7 @@ impl NachoApp {
             ui: UiSnapshot::default(),
             logo_image,
             text_inputs: HashMap::new(),
+            masked_text_inputs: HashSet::new(),
             composers: HashMap::new(),
             disclosures: HashMap::new(),
             disclosure_epochs: HashMap::new(),
@@ -353,6 +355,23 @@ impl NachoApp {
         }
     }
 
+    pub fn clear_masked_fields(
+        &self,
+        field_ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for field_id in field_ids {
+            if self.masked_text_inputs.contains(field_id)
+                && let Some(entity) = self.text_inputs.get(field_id)
+            {
+                entity.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+            }
+        }
+    }
+
     pub fn scroll_handle_for(&mut self, id: &str) -> ScrollHandle {
         self.scroll_handles
             .entry(id.to_owned())
@@ -528,10 +547,10 @@ impl NachoApp {
             .unwrap_or_default()
     }
 
-    pub fn dropdown_selected_group(&self, id: &str) -> Option<&str> {
+    pub fn dropdown_group_choice(&self, id: &str) -> Option<Option<&str>> {
         self.dropdown_group
             .get(id)
-            .and_then(|group| group.as_deref())
+            .map(|group| group.as_deref())
     }
 
     pub fn set_dropdown_group(
@@ -556,6 +575,9 @@ impl NachoApp {
         let placeholder = spec.placeholder.to_owned();
         let initial_value = spec.initial_value.to_owned();
         let masked = spec.masked;
+        if masked {
+            self.masked_text_inputs.insert(spec.field_id.to_owned());
+        }
         let state = cx.new(|cx| {
             let mut input = InputState::new(window, cx)
                 .placeholder(placeholder)
@@ -570,9 +592,12 @@ impl NachoApp {
             let service = spec.service.to_owned();
             let plugin_id = spec.plugin_id.to_owned();
             let action = action_id.to_owned();
-            cx.subscribe_in(&state, window, move |this, entity, event, _, cx| {
+            cx.subscribe_in(&state, window, move |this, entity, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     let text = entity.read(cx).value().to_string();
+                    if masked {
+                        entity.update(cx, |s, cx| s.set_value("", window, cx));
+                    }
                     let req = UiActionReq {
                         surface_id: field_id.clone(),
                         plugin_id: plugin_id.clone(),

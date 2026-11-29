@@ -8,23 +8,27 @@ use crate::presets;
 use crate::store::{self, ActiveChoice, ProviderConfig};
 
 pub(crate) struct LoadedState {
+    pub registered: BTreeMap<String, ProviderPreset>,
     pub presets: Vec<ProviderPreset>,
     pub configs: BTreeMap<String, ProviderConfig>,
     pub active: ActiveChoice,
 }
 
 pub(crate) async fn load<H: Host>(host: &H) -> Result<LoadedState, HostError> {
-    let registered = kernel::visible(host, store::list_presets(host).await?).await;
+    let visible = kernel::visible(host, store::list_presets(host).await?).await;
     let stored_active = store::load_active(host).await?;
+    let mut registered = BTreeMap::new();
     let mut configs = BTreeMap::new();
     let mut presets = Vec::new();
-    for registered in registered {
-        let config = store::load_config(host, &registered.id).await?;
-        configs.insert(registered.id.clone(), config.clone().unwrap_or_default());
-        presets.push(presets::respond(&registered, config.as_ref()));
+    for entry in visible {
+        let config = store::load_config(host, &entry.id).await?;
+        configs.insert(entry.id.clone(), config.clone().unwrap_or_default());
+        presets.push(presets::respond(&entry, config.as_ref()));
+        registered.insert(entry.id.clone(), entry);
     }
     let active = choose_active(stored_active.as_ref(), &presets);
     Ok(LoadedState {
+        registered,
         presets,
         configs,
         active,
@@ -35,17 +39,19 @@ fn choose_active(stored: Option<&ActiveChoice>, presets: &[ProviderPreset]) -> A
     if let Some(choice) = stored.filter(|choice| !choice.provider_id.is_empty())
         && let Some(preset) = presets
             .iter()
-            .find(|preset| preset.id == choice.provider_id)
+            .find(|preset| preset.id == choice.provider_id && is_connected(preset))
     {
         return choice_for(preset, Some(&choice.model));
     }
-    let preset = presets
+    presets
         .iter()
-        .find(|preset| preset.key_source != KeySource::Missing)
-        .or_else(|| presets.first());
-    preset
+        .find(|preset| is_connected(preset))
         .map(|preset| choice_for(preset, None))
         .unwrap_or_default()
+}
+
+fn is_connected(preset: &ProviderPreset) -> bool {
+    preset.key_source != KeySource::Missing
 }
 
 fn choice_for(preset: &ProviderPreset, requested: Option<&str>) -> ActiveChoice {
@@ -66,7 +72,7 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
     let ready = providers
         .iter()
         .find(|preset| preset.id == loaded.active.provider_id)
-        .map(|preset| preset.key_source != KeySource::Missing && !active_model.is_empty())
+        .map(|preset| is_connected(preset) && !active_model.is_empty())
         .unwrap_or(false);
     ProviderStateRes {
         providers,
@@ -93,6 +99,7 @@ fn ensure_active_model(providers: &mut [ProviderPreset], provider_id: &str, mode
         return;
     }
     if let Some(preset) = providers.iter_mut().find(|preset| preset.id == provider_id)
+        && is_connected(preset)
         && !preset.models.iter().any(|known| known == model)
     {
         preset.models.push(model.to_owned());
@@ -107,4 +114,11 @@ pub(crate) fn find<'a>(
         .presets
         .iter()
         .find(|preset| preset.id == provider_id)
+}
+
+pub(crate) fn find_registered<'a>(
+    loaded: &'a LoadedState,
+    provider_id: &str,
+) -> Option<&'a ProviderPreset> {
+    loaded.registered.get(provider_id)
 }

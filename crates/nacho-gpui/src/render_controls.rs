@@ -13,7 +13,7 @@ use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{FocusableExt as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use nacho_contracts::ui::{
-    AnimationEasing, AnimationKind, AnimationSpec, ButtonVariant, DropdownItem,
+    AnimationEasing, AnimationKind, AnimationSpec, ButtonVariant, DropdownItem, DropdownPin,
     DropdownTriggerStyle, MenuDivider, MenuPlacement, UiActionReq, UiNode, UiTone,
 };
 use serde_json::{Value, json};
@@ -309,16 +309,26 @@ fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str)
     if *disabled {
         return el.opacity(0.45).into_any_element();
     }
-    let field_ids = field_ids.clone();
+    bind_action_click(rctx, el, style, base_req, field_ids.clone())
+}
+
+fn bind_action_click(
+    rctx: &mut RenderCtx<'_, '_>,
+    el: gpui::Stateful<gpui::Div>,
+    style: ButtonStyle,
+    base_req: UiActionReq,
+    field_ids: Vec<String>,
+) -> AnyElement {
     apply_button_interactions(el, style)
         .on_mouse_down(MouseButton::Left, |_, window, _| {
             window.prevent_default();
         })
-        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+        .on_click(rctx.cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
             let mut req = base_req.clone();
             if !field_ids.is_empty() {
                 req.payload = inject_fields(this, &req.payload, &field_ids, cx);
+                this.clear_masked_fields(&field_ids, window, cx);
             }
             this.dispatch_ui_action(req, cx);
         }))
@@ -1280,29 +1290,7 @@ fn render_dropdown_menu(
         return div().into_any_element();
     };
     let palette = rctx.palette;
-    let groups = collect_dropdown_groups(items);
-    let has_rail = searchable && !groups.is_empty();
-    let selected_group = rctx
-        .app
-        .dropdown_selected_group(id)
-        .filter(|name| groups.iter().any(|(group, _)| group == name))
-        .map(str::to_owned);
-    let (body_items, footer_items) = split_footer_items(items, has_rail);
-    let query = rctx.app.dropdown_query(id, rctx.cx);
-    let filtered = filter_dropdown_items(&body_items, &query, selected_group.as_deref());
-    let main_col = render_dropdown_main_col(
-        rctx,
-        id,
-        path,
-        &filtered,
-        &footer_items,
-    );
-    let content: AnyElement = if has_rail {
-        let rail = render_dropdown_group_rail(rctx, id, path, &groups, selected_group.as_deref());
-        h_flex().w_full().items_stretch().child(rail).child(main_col).into_any_element()
-    } else {
-        main_col
-    };
+    let (content, has_rail) = render_dropdown_menu_body(rctx, id, path, items, searchable);
     let menu = apply_dropdown_menu_width(
         v_flex()
             .id(SharedString::from(format!("dd-menu-{id}-{path}")))
@@ -1330,24 +1318,127 @@ fn render_dropdown_menu(
     )
 }
 
-fn render_dropdown_main_col(
+fn render_dropdown_menu_body(
     rctx: &mut RenderCtx<'_, '_>,
     id: &str,
     path: &str,
-    filtered: &[&DropdownItem],
-    footer_items: &[&DropdownItem],
+    items: &[DropdownItem],
+    searchable: bool,
+) -> (AnyElement, bool) {
+    let groups = collect_dropdown_groups(items);
+    let has_rail = searchable && !groups.is_empty();
+    let (body_items, footer_items) = split_footer_items(items, has_rail);
+    let has_pinnable = body_items.iter().any(|item| item.pin.is_some());
+    let selected_group =
+        resolve_dropdown_group(rctx.app, id, &groups, &body_items, has_pinnable);
+    let query = rctx.app.dropdown_query(id, rctx.cx);
+    let filtered =
+        filter_dropdown_items(&body_items, &query, selected_group.as_deref(), has_pinnable);
+    let empty_hint = if query.is_empty() && has_pinnable && selected_group.is_none() {
+        "Click the star on any item to pin it here."
+    } else {
+        "No matches found"
+    };
+    let main_col = render_dropdown_main_col(
+        rctx,
+        DropdownMainCol {
+            id,
+            path,
+            filtered: &filtered,
+            footer_items: &footer_items,
+            empty_hint,
+        },
+    );
+    if !has_rail {
+        return (main_col, false);
+    }
+    let rail = render_dropdown_group_rail(
+        rctx,
+        DropdownRailData {
+            id,
+            path,
+            groups: &groups,
+            selected: selected_group.as_deref(),
+            has_pinnable,
+        },
+    );
+    let split = h_flex()
+        .w_full()
+        .items_stretch()
+        .child(rail)
+        .child(main_col)
+        .into_any_element();
+    (split, true)
+}
+
+fn resolve_dropdown_group(
+    app: &NachoApp,
+    id: &str,
+    groups: &[(String, Option<String>)],
+    body_items: &[&DropdownItem],
+    has_pinnable: bool,
+) -> Option<String> {
+    if let Some(choice) = app.dropdown_group_choice(id) {
+        return match choice {
+            None => None,
+            Some(name) if groups.iter().any(|(group, _)| group == name) => Some(name.to_owned()),
+            Some(_) => default_dropdown_group(groups, body_items, has_pinnable),
+        };
+    }
+    default_dropdown_group(groups, body_items, has_pinnable)
+}
+
+fn default_dropdown_group(
+    groups: &[(String, Option<String>)],
+    body_items: &[&DropdownItem],
+    has_pinnable: bool,
+) -> Option<String> {
+    if !has_pinnable {
+        return None;
+    }
+    if body_items
+        .iter()
+        .any(|item| item.pin.as_ref().is_some_and(|pin| pin.pinned))
+    {
+        return None;
+    }
+    body_items
+        .iter()
+        .find(|item| item.active)
+        .and_then(|item| item.group.clone())
+        .filter(|name| groups.iter().any(|(group, _)| group == name))
+        .or_else(|| groups.first().map(|(group, _)| group.clone()))
+}
+
+struct DropdownMainCol<'a> {
+    id: &'a str,
+    path: &'a str,
+    filtered: &'a [&'a DropdownItem],
+    footer_items: &'a [&'a DropdownItem],
+    empty_hint: &'a str,
+}
+
+fn render_dropdown_main_col(
+    rctx: &mut RenderCtx<'_, '_>,
+    data: DropdownMainCol<'_>,
 ) -> AnyElement {
     let mut main_col = v_flex().flex_1().min_w_0();
-    if let Some(search_entity) = rctx.app.dropdown_search_entity(id) {
+    if let Some(search_entity) = rctx.app.dropdown_search_entity(data.id) {
         main_col = main_col.child(render_dropdown_search(
             search_entity,
-            filtered.len(),
+            data.filtered.len(),
             rctx.palette,
         ));
     }
-    main_col = main_col.child(render_dropdown_list(rctx, id, path, filtered));
-    if !footer_items.is_empty() {
-        main_col = main_col.child(render_dropdown_footer(rctx, footer_items, path));
+    main_col = main_col.child(render_dropdown_list(
+        rctx,
+        data.id,
+        data.path,
+        data.filtered,
+        data.empty_hint,
+    ));
+    if !data.footer_items.is_empty() {
+        main_col = main_col.child(render_dropdown_footer(rctx, data.footer_items, data.path));
     }
     main_col.into_any_element()
 }
@@ -1407,33 +1498,41 @@ fn split_footer_items(
     (body, footer)
 }
 
+struct DropdownRailData<'a> {
+    id: &'a str,
+    path: &'a str,
+    groups: &'a [(String, Option<String>)],
+    selected: Option<&'a str>,
+    has_pinnable: bool,
+}
+
 fn render_dropdown_group_rail(
     rctx: &mut RenderCtx<'_, '_>,
-    id: &str,
-    path: &str,
-    groups: &[(String, Option<String>)],
-    selected: Option<&str>,
+    data: DropdownRailData<'_>,
 ) -> AnyElement {
     let palette = rctx.palette;
+    let star_tip = if data.has_pinnable { "Pinned" } else { "All" };
     let mut buttons = vec![render_rail_tab(
         rctx,
         RailTabData {
-            dropdown_id: id,
-            tab_key: &format!("rail-all-{id}-{path}"),
+            dropdown_id: data.id,
+            tab_key: &format!("rail-all-{}-{}", data.id, data.path),
             group: None,
+            tooltip: star_tip,
             icon: "star",
-            active: selected.is_none(),
+            active: data.selected.is_none(),
         },
     )];
-    for (idx, (group, icon)) in groups.iter().enumerate() {
+    for (idx, (group, icon)) in data.groups.iter().enumerate() {
         buttons.push(render_rail_tab(
             rctx,
             RailTabData {
-                dropdown_id: id,
-                tab_key: &format!("rail-g{idx}-{id}-{path}"),
+                dropdown_id: data.id,
+                tab_key: &format!("rail-g{idx}-{}-{}", data.id, data.path),
                 group: Some(group.as_str()),
+                tooltip: group.as_str(),
                 icon: icon.as_deref().unwrap_or("sparkles"),
-                active: selected == Some(group.as_str()),
+                active: data.selected == Some(group.as_str()),
             },
         ));
     }
@@ -1454,6 +1553,7 @@ struct RailTabData<'a> {
     dropdown_id: &'a str,
     tab_key: &'a str,
     group: Option<&'a str>,
+    tooltip: &'a str,
     icon: &'a str,
     active: bool,
 }
@@ -1462,7 +1562,7 @@ fn render_rail_tab(rctx: &mut RenderCtx<'_, '_>, data: RailTabData<'_>) -> AnyEl
     let palette = rctx.palette;
     let dd_id = data.dropdown_id.to_owned();
     let group_val = data.group.map(str::to_owned);
-    let tip_text = data.group.unwrap_or("All models").to_owned();
+    let tip_text = data.tooltip.to_owned();
     let group_id = SharedString::from(format!("rail-grp-{}", data.tab_key));
     let icon_color = if data.active {
         palette.text
@@ -1575,6 +1675,7 @@ fn render_dropdown_list(
     id: &str,
     path: &str,
     filtered: &[&DropdownItem],
+    empty_hint: &str,
 ) -> AnyElement {
     let palette = rctx.palette;
     if filtered.is_empty() {
@@ -1583,7 +1684,7 @@ fn render_dropdown_list(
             .py_4()
             .text_xs()
             .text_color(palette.muted)
-            .child("No matches found")
+            .child(empty_hint.to_owned())
             .into_any_element();
     }
     let mut rows = build_dropdown_rows(rctx, path, filtered);
@@ -1700,6 +1801,7 @@ fn filter_dropdown_items<'a>(
     items: &[&'a DropdownItem],
     query: &str,
     selected_group: Option<&str>,
+    has_pinnable: bool,
 ) -> Vec<&'a DropdownItem> {
     let tokens: Vec<&str> = query.split_whitespace().collect();
     items
@@ -1712,32 +1814,39 @@ fn filter_dropdown_items<'a>(
                 return false;
             }
             if tokens.is_empty() {
+                if selected_group.is_none() && has_pinnable {
+                    return item.pin.as_ref().is_some_and(|pin| pin.pinned);
+                }
                 return true;
             }
-            let label = item.label.to_ascii_lowercase();
-            let sub = item
-                .subtitle
-                .as_deref()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let badge = item
-                .badge
-                .as_deref()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let group = item
-                .group
-                .as_deref()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            tokens.iter().all(|tok| {
-                label.contains(tok)
-                    || sub.contains(tok)
-                    || badge.contains(tok)
-                    || group.contains(tok)
-            })
+            item_matches_tokens(item, &tokens)
         })
         .collect()
+}
+
+fn item_matches_tokens(item: &DropdownItem, tokens: &[&str]) -> bool {
+    let label = item.label.to_ascii_lowercase();
+    let sub = item
+        .subtitle
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let badge = item
+        .badge
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let group = item
+        .group
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    tokens.iter().all(|tok| {
+        label.contains(tok)
+            || sub.contains(tok)
+            || badge.contains(tok)
+            || group.contains(tok)
+    })
 }
 
 fn dropdown_item_colors(item: &DropdownItem, palette: NachoPalette) -> (Hsla, Hsla, Hsla, Hsla) {
@@ -1792,6 +1901,9 @@ fn render_dropdown_item(
         ));
     }
     row = append_dropdown_item_meta(row.child(render_dropdown_item_text(item, palette)), item, palette);
+    if let Some(pin) = &item.pin {
+        row = row.child(render_dropdown_pin_button(rctx, item, pin, path, idx));
+    }
     if item.disabled {
         return row.opacity(0.45).into_any_element();
     }
@@ -1803,6 +1915,52 @@ fn render_dropdown_item(
             this.close_dropdown(cx);
             this.dispatch_ui_action(req.clone(), cx);
         }))
+        .into_any_element()
+}
+
+fn render_dropdown_pin_button(
+    rctx: &mut RenderCtx<'_, '_>,
+    item: &DropdownItem,
+    pin: &DropdownPin,
+    path: &str,
+    idx: usize,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let tip = if pin.pinned { "Unpin" } else { "Pin" };
+    let color = if pin.pinned {
+        palette.pending_fg
+    } else {
+        Hsla {
+            a: 0.45,
+            ..palette.muted
+        }
+    };
+    let req = UiActionReq {
+        surface_id: format!("pin-{}", item.id),
+        plugin_id: item.plugin_id.clone(),
+        service: item.service.clone(),
+        action_id: pin.action_id.clone(),
+        payload: pin.payload.clone(),
+    };
+    h_flex()
+        .id(SharedString::from(format!("dd-pin-{}-{path}-{idx}", item.id)))
+        .size(px(22.))
+        .rounded(px(5.))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(color)
+        .hover(move |s| s.bg(palette.pressed).text_color(palette.pending_fg))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.dispatch_ui_action(req.clone(), cx);
+        }))
+        .child(Icon::empty().path(resolve_icon_path("star")).size(px(12.)))
         .into_any_element()
 }
 

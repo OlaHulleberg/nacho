@@ -18,6 +18,9 @@ pub(crate) fn models(
     registered: &ProviderPreset,
     config: Option<&ProviderConfig>,
 ) -> Vec<String> {
+    if key_source(registered, config) == KeySource::Missing {
+        return Vec::new();
+    }
     let mut models = match config {
         Some(cfg) if !cfg.fetched_models.is_empty() => cfg.fetched_models.clone(),
         _ => registered.models.clone(),
@@ -48,7 +51,7 @@ pub(crate) fn key_source(
     if registered.requires_key {
         return KeySource::Missing;
     }
-    if config.is_some() {
+    if config.is_some_and(|cfg| cfg.connected) {
         KeySource::NotRequired
     } else {
         registered.key_source

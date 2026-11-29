@@ -413,6 +413,7 @@ fn copy_id_item(session_id: &str) -> DropdownItem {
         plugin_id: ID.to_owned(),
         action_id: "copy".to_owned(),
         payload: json!({ "text": session_id }),
+        pin: None,
     }
 }
 

@@ -1,7 +1,7 @@
 use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, ModelConfig};
 use nacho_contracts::providers::{
-    ProviderPreset, ProviderStateRes, RegisterProviderReq, ResolveModelRes, SaveProviderReq,
-    SelectModelReq, TestProviderReq, TestProviderRes, UnregisterProviderReq,
+    KeySource, ProviderPreset, ProviderStateRes, RegisterProviderReq, ResolveModelRes,
+    SaveProviderReq, SelectModelReq, TestProviderReq, TestProviderRes, UnregisterProviderReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::topics;
@@ -82,13 +82,30 @@ async fn save_provider<H: Host>(
     request: SaveProviderReq,
 ) -> Result<ProviderStateRes, HostError> {
     let loaded = state::load(host).await?;
-    let preset = required(&loaded, &request.provider_id)?;
+    let preset = required_registered(&loaded, &request.provider_id)?;
     let mut config = store::load_config(host, &preset.id)
         .await?
         .unwrap_or_default();
     apply_secret(&mut config, request.api_key);
     apply_url(&mut config, request.base_url);
+    if preset.requires_key && presets::stored_key(Some(&config)).is_none() {
+        return Err(HostError::new(
+            "missing_key",
+            format!("Enter an API key to connect {}.", preset.label),
+        ));
+    }
     let _ = sync_provider_models(host, preset, &mut config, true).await;
+    if !preset.requires_key && config.fetched_models.is_empty() && preset.models.is_empty() {
+        return Err(HostError::new(
+            "unreachable",
+            format!(
+                "Could not reach {} at {}.",
+                preset.label,
+                base_url(preset, Some(&config))
+            ),
+        ));
+    }
+    config.connected = true;
     let model = choose_model(preset, &mut config, request.model.as_deref());
     store::save_config(host, &preset.id, &config).await?;
     store::save_active(
@@ -109,10 +126,13 @@ async fn refresh_models<H: Host>(
     force: bool,
 ) -> Result<ProviderStateRes, HostError> {
     let loaded = state::load(host).await?;
-    let preset = required(&loaded, &request.provider_id)?;
+    let preset = required_registered(&loaded, &request.provider_id)?;
     let mut config = store::load_config(host, &preset.id)
         .await?
         .unwrap_or_default();
+    if presets::key_source(preset, Some(&config)) == KeySource::Missing {
+        return reload(host).await;
+    }
     if force || !config.models_synced {
         let changed = sync_provider_models(host, preset, &mut config, force).await;
         store::save_config(host, &preset.id, &config).await?;
@@ -176,6 +196,12 @@ async fn select_model<H: Host>(
 ) -> Result<ProviderStateRes, HostError> {
     let loaded = state::load(host).await?;
     let preset = required(&loaded, &request.provider_id)?;
+    if preset.key_source == KeySource::Missing {
+        return Err(HostError::new(
+            "not_connected",
+            format!("Connect {} before selecting a model.", preset.label),
+        ));
+    }
     let model = presets::non_empty(Some(request.model.as_str()))
         .ok_or_else(|| HostError::new("invalid_model", "model must not be empty"))?;
     remember_model(host, preset, &model).await?;
@@ -233,7 +259,7 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
             }
         });
     let config = model_config(&loaded, preset, &model);
-    let ready = (!preset.requires_key || config.api_key.is_some()) && !model.is_empty();
+    let ready = preset.key_source != KeySource::Missing && !model.is_empty();
     Ok(ResolveModelRes {
         config,
         provider_label: preset.label.clone(),
@@ -344,11 +370,30 @@ async fn clear_key<H: Host>(
     let mut config = store::load_config(host, &preset.id)
         .await?
         .unwrap_or_default();
-    if config.api_key.take().is_some() {
-        store::save_config(host, &preset.id, &config).await?;
+    config.api_key = None;
+    config.connected = false;
+    config.fetched_models.clear();
+    config.models_synced = false;
+    config.custom_model = None;
+    store::save_config(host, &preset.id, &config).await?;
+    if loaded.active.provider_id == preset.id {
+        let fallback = next_connected_choice(&loaded, &preset.id);
+        store::save_active(host, &fallback).await?;
     }
     emit(host).await?;
     reload(host).await
+}
+
+fn next_connected_choice(loaded: &LoadedState, excluded_id: &str) -> ActiveChoice {
+    loaded
+        .presets
+        .iter()
+        .find(|preset| preset.id != excluded_id && preset.key_source != KeySource::Missing)
+        .map(|preset| ActiveChoice {
+            provider_id: preset.id.clone(),
+            model: presets::first_model(preset),
+        })
+        .unwrap_or_default()
 }
 
 async fn remember_model<H: Host>(
@@ -465,6 +510,14 @@ fn required<'a>(
     provider_id: &str,
 ) -> Result<&'a ProviderPreset, HostError> {
     state::find(loaded, provider_id)
+        .ok_or_else(|| HostError::new("unknown_provider", format!("unknown provider {provider_id}")))
+}
+
+fn required_registered<'a>(
+    loaded: &'a LoadedState,
+    provider_id: &str,
+) -> Result<&'a ProviderPreset, HostError> {
+    state::find_registered(loaded, provider_id)
         .ok_or_else(|| HostError::new("unknown_provider", format!("unknown provider {provider_id}")))
 }
 

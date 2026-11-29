@@ -819,6 +819,16 @@ pub mod ui {
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct DropdownPin {
+        #[serde(default)]
+        pub pinned: bool,
+        #[serde(default)]
+        pub action_id: String,
+        #[serde(default)]
+        pub payload: serde_json::Value,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct DropdownItem {
         pub id: String,
         pub label: String,
@@ -848,6 +858,8 @@ pub mod ui {
         pub action_id: String,
         #[serde(default)]
         pub payload: serde_json::Value,
+        #[serde(default)]
+        pub pin: Option<DropdownPin>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
