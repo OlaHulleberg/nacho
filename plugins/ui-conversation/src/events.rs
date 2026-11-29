@@ -331,16 +331,7 @@ fn assistant_message(event: &SessionEvent, show_actions: bool) -> UiNode {
         id: format!("assistant-{}", event.seq),
         content: text.clone(),
     };
-    let body = nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            gap: Some(10),
-            align: Some(Align::Start),
-            ..NodeStyle::default()
-        },
-        vec![nodes::avatar(18), markdown],
-    );
-    let mut children = vec![body];
+    let mut children = vec![markdown];
     if show_actions {
         children.push(assistant_hover_actions(event.seq, &text, &group_id));
     }
@@ -402,7 +393,6 @@ fn assistant_hover_actions(seq: u64, text: &str, group_id: &str) -> UiNode {
             axis: Axis::Horizontal,
             justify: Some(Justify::Start),
             align: Some(Align::Center),
-            padding_x: Some(26),
             gap: Some(4),
             reveal_on_hover_group: Some(group_id.to_owned()),
             ..NodeStyle::default()

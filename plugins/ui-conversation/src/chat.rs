@@ -911,27 +911,17 @@ fn live_exec_output(exec: &ExecStreamDraft) -> UiNode {
 }
 
 fn live_draft(text: &str) -> UiNode {
-    let markdown = nodes::boxed(
+    nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            flex_grow: Some(1),
+            hover_group: Some("assistant-live-stream".to_owned()),
+            animation: Some(nodes::fade_in()),
             ..NodeStyle::default()
         },
         vec![UiNode::Markdown {
             id: "assistant-live-stream".to_owned(),
             content: text.to_owned(),
         }],
-    );
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            gap: Some(10),
-            align: Some(Align::Start),
-            hover_group: Some("assistant-live-stream".to_owned()),
-            animation: Some(nodes::fade_in()),
-            ..NodeStyle::default()
-        },
-        vec![nodes::avatar(18), markdown],
     )
 }
 

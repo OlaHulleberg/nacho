@@ -25,6 +25,7 @@ use crate::transport::{LaunchMode, RefreshSignal, UiTransport, boot_in_process};
 use crate::ui_renderer::render_ui_root;
 
 const NACHO_LOGO_BYTES: &[u8] = include_bytes!("../../../assets/nacho-logo.png");
+const NACHO_SPINNER_BYTES: &[u8] = include_bytes!("../../../assets/nacho-spinner.webp");
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ConnectionStatus {
@@ -104,6 +105,7 @@ pub struct NachoApp {
     pub connection: ConnectionStatus,
     pub ui: UiSnapshot,
     pub logo_image: Arc<Image>,
+    pub spinner_image: Arc<Image>,
     pub text_inputs: HashMap<String, Entity<InputState>>,
     pub masked_text_inputs: HashSet<String>,
     pub composers: HashMap<String, Entity<TextareaState>>,
@@ -142,6 +144,10 @@ impl NachoApp {
             ImageFormat::Png,
             NACHO_LOGO_BYTES.to_vec(),
         ));
+        let spinner_image = Arc::new(Image::from_bytes(
+            ImageFormat::Webp,
+            NACHO_SPINNER_BYTES.to_vec(),
+        ));
         let (transport, fallback_endpoint_input, ws_target_tx) =
             setup_mode_transport(&runtime, &launch_mode, &notify_tx, window, cx);
         let focus_handle = cx.focus_handle();
@@ -154,6 +160,7 @@ impl NachoApp {
             connection: ConnectionStatus::Connecting,
             ui: UiSnapshot::default(),
             logo_image,
+            spinner_image,
             text_inputs: HashMap::new(),
             masked_text_inputs: HashSet::new(),
             composers: HashMap::new(),
@@ -1172,5 +1179,15 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"other/event","params":{}}"#
         ));
         assert!(!is_session_update("not-json"));
+    }
+
+    #[test]
+    fn spinner_webp_decodes_as_multi_frame_animation() {
+        let image = Image::from_bytes(ImageFormat::Webp, NACHO_SPINNER_BYTES.to_vec());
+        let render = image.to_image_data(gpui::SvgRenderer::new(Arc::new(())));
+        assert!(render.is_ok());
+        if let Ok(data) = render {
+            assert_eq!(data.frame_count(), 60);
+        }
     }
 }

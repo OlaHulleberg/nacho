@@ -2,9 +2,8 @@ use gpui::{
     AnyElement, FontWeight, HighlightStyle, Hsla, IntoElement, ParentElement as _, SharedString,
     StyleRefinement, Styled as _, div, img, px, relative, rems, rgba,
 };
-use gpui_component::spinner::Spinner;
 use gpui_component::text::{TextView, TextViewStyle};
-use gpui_component::{Icon, Sizable as _, Size, h_flex, v_flex};
+use gpui_component::{Icon, h_flex, v_flex};
 use nacho_contracts::ui::{
     AnimationEasing, AnimationKind, AnimationSpec, DiffLine, DiffLineKind, TextSize, UiNode, UiTone,
 };
@@ -44,7 +43,7 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyEl
         UiNode::Progress { value, max, label } => {
             render_progress(*value, *max, label.as_deref(), palette)
         }
-        UiNode::Spinner { label, size } => render_spinner(label.as_deref(), *size, palette),
+        UiNode::Spinner { label, size } => render_spinner(rctx, label.as_deref(), *size, palette),
         _ => div().into_any_element(),
     }
 }
@@ -480,9 +479,16 @@ fn render_progress(
         .into_any_element()
 }
 
-fn render_spinner(label: Option<&str>, size: Option<u16>, palette: NachoPalette) -> AnyElement {
-    let spinner_size = size.map_or(Size::Small, |sz| Size::Size(px(f32::from(sz.max(10)))));
-    let spinner = Spinner::new().with_size(spinner_size).color(palette.accent);
+fn render_spinner(
+    rctx: &RenderCtx<'_, '_>,
+    label: Option<&str>,
+    size: Option<u16>,
+    palette: NachoPalette,
+) -> AnyElement {
+    let icon_px = px(f32::from(size.unwrap_or(20).max(14)));
+    let spinner = img(rctx.app.spinner_image.clone())
+        .size(icon_px)
+        .flex_shrink_0();
     let mut row = h_flex().items_center().gap_2().child(spinner);
     if let Some(text) = label.filter(|l| !l.trim().is_empty()) {
         let pulse = AnimationSpec {
