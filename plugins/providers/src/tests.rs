@@ -21,8 +21,7 @@ struct FakeHost {
     status_override: Mutex<Option<Value>>,
     llm_reply: Mutex<Option<Result<CompleteRes, String>>>,
     llm_requests: Mutex<Vec<CompleteReq>>,
-    http_bodies: Mutex<BTreeMap<String, String>>,
-    http_calls: Mutex<Vec<String>>,
+    catalog_vision: Mutex<BTreeMap<(String, String), bool>>,
     emitted: Mutex<Vec<String>>,
 }
 
@@ -35,31 +34,30 @@ impl FakeHost {
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::KERNEL_CONTROL, "status") => Ok(self.status()),
             (services::LLM, "complete") => self.complete(input),
-            (services::HTTP, "request") => self.http_request(input),
+            (services::MODEL_CATALOG, "lookup") => self.catalog_lookup(input),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
 
-    fn http_request(&self, input: Value) -> Result<Value, HostError> {
-        let url = input
-            .get("url")
+    fn catalog_lookup(&self, input: Value) -> Result<Value, HostError> {
+        let provider_id = input
+            .get("provider_id")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        self.http_calls
+        let model = input
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let map = self
+            .catalog_vision
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(url.clone());
-        let body = self
-            .http_bodies
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&url)
-            .cloned();
-        match body {
-            Some(body) => Ok(json!({ "status": 200, "headers": {}, "body": body })),
-            None => Err(HostError::new("http", "not mocked")),
-        }
+            .unwrap_or_else(|e| e.into_inner());
+        let capabilities = map
+            .get(&(provider_id, model))
+            .map(|&v| json!({ "vision": v }));
+        Ok(json!({ "capabilities": capabilities }))
     }
 
     fn kv_get(&self, input: Value) -> Result<Value, HostError> {
@@ -574,52 +572,40 @@ fn vision_support_tracks_active_model() {
 }
 
 #[test]
-fn models_dev_catalog_drives_per_model_vision_support() {
+fn model_catalog_service_drives_per_model_vision_support() {
     let host = FakeHost::default();
-    let catalog_json = json!({
-        "alibaba-token-plan": {
-            "api": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
-            "models": {
-                "deepseek-v4.1-flash-1017": {
-                    "attachment": true,
-                    "modalities": { "input": ["text", "image"], "output": ["text"] }
-                },
-                "qwen3.7-max": {
-                    "attachment": false,
-                    "modalities": { "input": ["text"], "output": ["text"] }
-                }
-            }
-        }
-    })
-    .to_string();
-    host.http_bodies
-        .lock()
-        .expect("http_bodies")
-        .insert("https://models.dev/api.json".to_owned(), catalog_json);
-    register(&host, preset("alibaba-token-plan", true));
+    {
+        let mut map = host.catalog_vision.lock().expect("catalog_vision");
+        map.insert(
+            (
+                "custom-provider".to_owned(),
+                "opaque-vision-model".to_owned(),
+            ),
+            true,
+        );
+        map.insert(
+            (
+                "custom-provider".to_owned(),
+                "opaque-text-model".to_owned(),
+            ),
+            false,
+        );
+    }
+    register(&host, preset("custom-provider", true));
     save(
         &host,
-        "alibaba-token-plan",
-        Some("sk-ali"),
+        "custom-provider",
+        Some("sk-custom"),
         None,
-        Some("deepseek-v4.1-flash-1017"),
+        Some("opaque-vision-model"),
     );
     assert!(state(&host).active_supports_vision);
 
     let text_only: ProviderStateRes = serde_json::from_value(dispatch(
         &host,
         "select_model",
-        json!({ "provider_id": "alibaba-token-plan", "model": "qwen3.7-max" }),
+        json!({ "provider_id": "custom-provider", "model": "opaque-text-model" }),
     ))
-    .expect("select qwen3.7-max");
+    .expect("select text model");
     assert!(!text_only.active_supports_vision);
-
-    let fetches = host
-        .http_calls
-        .lock()
-        .expect("http_calls")
-        .iter()
-        .filter(|url| url.as_str() == "https://models.dev/api.json")
-        .count();
-    assert_eq!(fetches, 1);
 }

@@ -1,23 +1,22 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::http::{HttpRequest, HttpResponse};
-use nacho_contracts::providers::ProviderPreset;
+use nacho_contracts::model_catalog::{CatalogProviderRef, ModelCapabilities};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use serde::{Deserialize, Serialize};
 
 use crate::host::{Host, call_json, call_void, encode};
-use crate::presets;
-use crate::store::{NAMESPACE, ProviderConfig};
 
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
-const CATALOG_KEY: &str = "models_dev_vision";
+const NAMESPACE: &str = "catalog_models_dev";
+const CATALOG_KEY: &str = "capabilities";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct ModelsDevCatalog {
+pub(crate) struct StoredCatalog {
     pub fetched: bool,
-    pub providers: BTreeMap<String, BTreeMap<String, bool>>,
+    pub providers: BTreeMap<String, BTreeMap<String, ModelCapabilities>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +32,8 @@ struct RawModel {
     #[serde(default)]
     attachment: bool,
     #[serde(default)]
+    reasoning: Option<bool>,
+    #[serde(default)]
     modalities: Option<RawModalities>,
 }
 
@@ -42,7 +43,7 @@ struct RawModalities {
     input: Vec<String>,
 }
 
-pub(crate) async fn load_cached<H: Host>(host: &H) -> ModelsDevCatalog {
+pub(crate) async fn load_cached<H: Host>(host: &H) -> StoredCatalog {
     let request = KvGetReq {
         namespace: NAMESPACE.to_owned(),
         key: CATALOG_KEY.to_owned(),
@@ -55,44 +56,53 @@ pub(crate) async fn load_cached<H: Host>(host: &H) -> ModelsDevCatalog {
         .unwrap_or_default()
 }
 
-pub(crate) async fn ensure_catalog<H: Host>(
+pub(crate) async fn refresh<H: Host>(
     host: &H,
-    registered: &[ProviderPreset],
-    configs: &BTreeMap<String, ProviderConfig>,
+    providers: &[CatalogProviderRef],
     force: bool,
-) -> ModelsDevCatalog {
+) -> StoredCatalog {
     let cached = load_cached(host).await;
-    if !force && cached.fetched {
+    if !force && cached.fetched && all_present(&cached, providers) {
         return cached;
     }
     let Some(raw) = fetch_raw(host).await else {
         return cached;
     };
-    let catalog = extract_catalog(&raw, registered, configs);
+    let catalog = extract(&raw, providers);
     save_cached(host, &catalog).await;
     catalog
 }
 
-pub(crate) fn lookup(catalog: &ModelsDevCatalog, provider_id: &str, model: &str) -> Option<bool> {
+pub(crate) fn lookup(
+    catalog: &StoredCatalog,
+    provider_id: &str,
+    model: &str,
+) -> Option<ModelCapabilities> {
     let models = catalog.providers.get(provider_id)?;
-    if let Some(&supported) = models.get(model) {
-        return Some(supported);
+    if let Some(caps) = models.get(model) {
+        return Some(caps.clone());
     }
     let lower = model.to_ascii_lowercase();
-    if let Some((_, &supported)) = models
+    if let Some((_, caps)) = models
         .iter()
         .find(|(key, _)| key.to_ascii_lowercase() == lower)
     {
-        return Some(supported);
+        return Some(caps.clone());
     }
     let stripped = lower.rsplit('/').next().unwrap_or(&lower);
     models
         .iter()
         .find(|(key, _)| key.rsplit('/').next().unwrap_or(key).to_ascii_lowercase() == stripped)
-        .map(|(_, &supported)| supported)
+        .map(|(_, caps)| caps.clone())
 }
 
-async fn save_cached<H: Host>(host: &H, catalog: &ModelsDevCatalog) {
+fn all_present(catalog: &StoredCatalog, providers: &[CatalogProviderRef]) -> bool {
+    providers
+        .iter()
+        .all(|p| catalog.providers.contains_key(&p.id))
+}
+
+async fn save_cached<H: Host>(host: &H, catalog: &StoredCatalog) {
     let Ok(value) = encode(catalog) else {
         return;
     };
@@ -123,33 +133,28 @@ async fn fetch_raw<H: Host>(host: &H) -> Option<BTreeMap<String, RawProvider>> {
     serde_json::from_str(&resp.body).ok()
 }
 
-fn extract_catalog(
+fn extract(
     raw: &BTreeMap<String, RawProvider>,
-    registered: &[ProviderPreset],
-    configs: &BTreeMap<String, ProviderConfig>,
-) -> ModelsDevCatalog {
+    requested: &[CatalogProviderRef],
+) -> StoredCatalog {
     let mut providers = BTreeMap::new();
-    for preset in registered {
-        let base_url = configs
-            .get(&preset.id)
-            .and_then(|cfg| presets::non_empty(cfg.base_url.as_deref()))
-            .unwrap_or_else(|| preset.default_base_url.clone());
-        let mut vision_map = BTreeMap::new();
-        for key in candidate_keys(&preset.id) {
+    for item in requested {
+        let mut models = BTreeMap::new();
+        for key in candidate_keys(&item.id) {
             if let Some(entry) = raw.get(key) {
-                merge_provider_models(&mut vision_map, entry);
+                merge_models(&mut models, entry);
             }
         }
-        if vision_map.is_empty()
-            && let Some(entry) = match_by_api_url(raw, &base_url)
+        if models.is_empty()
+            && let Some(entry) = match_by_api_url(raw, &item.base_url)
         {
-            merge_provider_models(&mut vision_map, entry);
+            merge_models(&mut models, entry);
         }
-        if !vision_map.is_empty() {
-            providers.insert(preset.id.clone(), vision_map);
+        if !models.is_empty() {
+            providers.insert(item.id.clone(), models);
         }
     }
-    ModelsDevCatalog {
+    StoredCatalog {
         fetched: true,
         providers,
     }
@@ -181,22 +186,27 @@ fn match_by_api_url<'a>(
     })
 }
 
-fn merge_provider_models(target: &mut BTreeMap<String, bool>, source: &RawProvider) {
+fn merge_models(target: &mut BTreeMap<String, ModelCapabilities>, source: &RawProvider) {
     for (model_id, info) in &source.models {
         target
             .entry(model_id.clone())
-            .or_insert_with(|| model_supports_image(info));
+            .or_insert_with(|| to_capabilities(info));
     }
 }
 
-fn model_supports_image(info: &RawModel) -> bool {
-    if let Some(modalities) = &info.modalities
+fn to_capabilities(info: &RawModel) -> ModelCapabilities {
+    let vision = if let Some(modalities) = &info.modalities
         && !modalities.input.is_empty()
     {
-        return modalities
+        modalities
             .input
             .iter()
-            .any(|item| item.eq_ignore_ascii_case("image"));
+            .any(|item| item.eq_ignore_ascii_case("image"))
+    } else {
+        info.attachment
+    };
+    ModelCapabilities {
+        vision: Some(vision),
+        reasoning: info.reasoning,
     }
-    info.attachment
 }

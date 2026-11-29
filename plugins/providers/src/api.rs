@@ -1,4 +1,5 @@
 use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, ModelConfig, ReasoningEffort};
+use nacho_contracts::model_catalog::{CatalogProviderRef, CatalogRefreshReq, CatalogRefreshRes};
 use nacho_contracts::providers::{
     KeySource, ProviderPreset, ProviderStateRes, RegisterProviderReq, ResolveModelRes,
     SaveProviderReq, SelectModelReq, SetReasoningReq, TestProviderReq, TestProviderRes,
@@ -12,7 +13,6 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::SERVICE;
-use crate::models_dev;
 use crate::models_fetch;
 use crate::presets;
 use crate::reasoning;
@@ -142,13 +142,32 @@ async fn refresh_models<H: Host>(
     if force || !config.models_synced {
         let changed = sync_provider_models(host, preset, &mut config, force).await;
         store::save_config(host, &preset.id, &config).await?;
-        let _ = models_dev::ensure_catalog(host, &loaded.presets, &loaded.configs, force).await;
+        refresh_catalog(host, &loaded, force).await;
         migrate_stale_active(host, &preset.id, &config.fetched_models).await?;
         if changed || force {
             emit(host).await?;
         }
     }
     reload(host).await
+}
+
+async fn refresh_catalog<H: Host>(host: &H, loaded: &LoadedState, force: bool) {
+    let providers = loaded
+        .presets
+        .iter()
+        .map(|preset| CatalogProviderRef {
+            id: preset.id.clone(),
+            base_url: base_url(preset, loaded.configs.get(&preset.id)),
+        })
+        .collect();
+    let req = CatalogRefreshReq { providers, force };
+    let _ = crate::host::call_json::<_, _, CatalogRefreshRes>(
+        host,
+        services::MODEL_CATALOG,
+        "refresh",
+        &req,
+    )
+    .await;
 }
 
 async fn migrate_stale_active<H: Host>(
@@ -308,10 +327,11 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
     let mut config = model_config(&loaded, preset, &model);
     let supported = reasoning::levels_for(preset, loaded.configs.get(&preset.id), &model);
     config.reasoning_effort = reasoning::clamp(reasoning_effort, &supported);
+    let catalog_vision = resolve_catalog_vision(host, &loaded, &built, &preset.id, &config).await;
     let supports_vision = vision::supports_vision(
         preset,
         loaded.configs.get(&preset.id),
-        &loaded.models_dev,
+        catalog_vision,
         &model,
     );
     let ready = preset.key_source != KeySource::Missing && !model.is_empty();
@@ -321,6 +341,21 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
         supports_vision,
         ready,
     })
+}
+
+async fn resolve_catalog_vision<H: Host>(
+    host: &H,
+    loaded: &LoadedState,
+    built: &ProviderStateRes,
+    provider_id: &str,
+    config: &ModelConfig,
+) -> Option<bool> {
+    if provider_id == built.active_provider_id && config.model == built.active_model {
+        return loaded.active_caps.as_ref().and_then(|caps| caps.vision);
+    }
+    state::lookup_catalog_caps(host, provider_id, &config.model, config.base_url.clone())
+        .await
+        .and_then(|caps| caps.vision)
 }
 
 async fn test_provider<H: Host>(

@@ -1866,6 +1866,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-catalog-models-dev"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-codemode"
 version = "0.1.0"
 dependencies = [
@@ -1918,6 +1929,7 @@ dependencies = [
  "futures-util",
  "llm",
  "nacho-accounts",
+ "nacho-catalog-models-dev",
  "nacho-codemode",
  "nacho-contracts",
  "nacho-durable-loop",

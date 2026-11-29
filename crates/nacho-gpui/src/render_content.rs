@@ -1,6 +1,7 @@
 use gpui::{
-    AnyElement, FontWeight, HighlightStyle, Hsla, IntoElement, ParentElement as _, SharedString,
-    StyleRefinement, Styled as _, div, img, px, relative, rems, rgba,
+    AnyElement, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StyleRefinement, Styled as _, div, img, px, relative, rems,
+    rgba,
 };
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{Icon, h_flex, v_flex};
@@ -492,6 +493,7 @@ fn render_spinner(
 ) -> AnyElement {
     let icon_px = px(f32::from(size.unwrap_or(20).max(14)));
     let spinner = img(rctx.app.spinner_image.clone())
+        .id("nacho-spinner-img")
         .size(icon_px)
         .flex_shrink_0();
     let mut row = h_flex().items_center().gap_2().child(spinner);

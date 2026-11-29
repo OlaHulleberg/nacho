@@ -14,6 +14,7 @@ These rules are mandatory for all humans and coding agents working in this repos
 - **Never add vendor, cloud, host, provider, or feature crates under `crates/`.**
   - Adding a new remote host (Hetzner, Fly, Docker, SSH, Cloudflare, etc.) MUST be a plugin under `plugins/runtime-<name>/` (with any target-specific worker/daemon code nested inside that plugin directory).
   - Adding a new model provider MUST be a plugin under `plugins/provider-<name>/`.
+  - Adding an external directory, catalog, or third-party metadata source (e.g., `models.dev`) MUST be a standalone plugin under `plugins/catalog-<name>/` behind a generic service contract (e.g., `service.model_catalog`), NEVER baked into a registry or core crate.
   - Never add marketplaces, example plugins, placeholder plugins, or demo subcommands.
 - **Zero vendor/cloud/provider/marketplace leakage in core crates:**
   - `crates/nacho-wit`, `crates/nacho-contracts`, `crates/nacho-kernel`, `crates/nacho-sdk`, `crates/nacho-gpui`, and `crates/nacho-host-local/src/capabilities/` MUST NOT reference cloud/host vendors (`cloudflare`, `wrangler`, `hetzner`, `digitalocean`, `vercel`), marketplaces, or provider-specific probing (`ollama`, etc.).
@@ -29,16 +30,18 @@ These rules are mandatory for all humans and coding agents working in this repos
 
 ## 3. Registries & UI Plugins Stay Vendor-Agnostic
 
-- `plugins/runtime-registry`, `plugins/ui-shell`, `plugins/ui-sidebar`, `plugins/ui-conversation`, and `plugins/ui-workbench` MUST NOT branch on vendor or runtime IDs (e.g., `if target.id == "cloudflare"`).
-- Render everything dynamically from generic contract metadata (`RuntimeTarget`, `ProviderInfo`, `AccountProvider`, `PluginInfo`).
+- `plugins/runtime-registry`, `plugins/providers`, `plugins/accounts`, `plugins/ui-shell`, `plugins/ui-sidebar`, `plugins/ui-conversation`, and `plugins/ui-workbench` MUST NOT hardcode external catalog URLs (`models.dev`, etc.) or branch on cloud/runtime vendor IDs (e.g., `if target.id == "cloudflare"`).
+- Consume optional enrichment services (such as `service.model_catalog`) through generic `nacho-contracts` traits/payloads and degrade cleanly when those plugins are disabled or unloaded.
+- Render everything dynamically from generic contract metadata (`RuntimeTarget`, `ProviderPreset`, `AccountProvider`, `PluginInfo`).
 
 ## 4. Strict Code Hygiene
 
 - **Zero comments** (`//` or `/*`) in `.rs` files. Keep code self-documenting through clear naming and small functions.
+- Keep modules focused by concern (e.g., split distinct renderer features into dedicated modules like `media.rs` and `render_composer.rs` instead of growing monolith files).
 - **Zero Clippy warnings** with `-D warnings` and `clippy.toml` limits:
   - `cognitive_complexity <= 15`
   - `too_many_lines <= 60`
   - `too_many_arguments <= 5`
   - `max_struct_bools <= 2`
   - `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` denied outside tests
-- Always run plugin tests with `--features native` when touching plugins, plus `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`.
+- Always run plugin tests with `--features native` when touching plugins, `crates/nacho-gpui` Clippy + tests when touching GPUI, plus `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`.

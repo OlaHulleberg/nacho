@@ -26,6 +26,7 @@ exclude = [
     "plugins/runtime-local",
     "plugins/runtime-cloudflare",
     "plugins/providers",
+    "plugins/catalog-models-dev",
     "plugins/provider-anthropic",
     "plugins/provider-openai",
     "plugins/provider-deepseek",

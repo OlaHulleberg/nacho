@@ -13,7 +13,7 @@ const ALLOWED_CORE_CRATES: [&str; 6] = [
     "nacho-wit",
 ];
 
-const FORBIDDEN_VENDOR_TOKENS: [&str; 9] = [
+const FORBIDDEN_VENDOR_TOKENS: [&str; 10] = [
     "cloudflare",
     "wrangler",
     "hetzner",
@@ -23,6 +23,7 @@ const FORBIDDEN_VENDOR_TOKENS: [&str; 9] = [
     "cloud_auth",
     "cloudonboarding",
     "workers.dev",
+    "models.dev",
 ];
 
 const FORBIDDEN_PROVIDER_TOKENS: [&str; 6] = [
@@ -205,6 +206,7 @@ fn generic_registries_and_ui_plugins_avoid_vendor_hardcoding() {
     let root = repo_root();
     let dirs = [
         "plugins/runtime-registry/src",
+        "plugins/accounts/src",
         "plugins/ui-shell/src",
         "plugins/ui-sidebar/src",
         "plugins/ui-conversation/src",
@@ -216,7 +218,16 @@ fn generic_registries_and_ui_plugins_avoid_vendor_hardcoding() {
     }
     let mut tokens = FORBIDDEN_VENDOR_TOKENS.to_vec();
     tokens.push("ollama");
-    let violations = scan_forbidden(&root, &files, &tokens, true, |_, _| false);
+    let mut violations = scan_forbidden(&root, &files, &tokens, true, |_, _| false);
+    let mut provider_registry_files = Vec::new();
+    collect_rs_files(&root.join("plugins/providers/src"), &mut provider_registry_files);
+    violations.extend(scan_forbidden(
+        &root,
+        &provider_registry_files,
+        &FORBIDDEN_VENDOR_TOKENS,
+        true,
+        |_, _| false,
+    ));
     assert!(
         violations.is_empty(),
         "Vendor hardcoding in generic registry/UI plugin:\n{}",

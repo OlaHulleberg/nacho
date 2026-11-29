@@ -1,12 +1,11 @@
 use nacho_contracts::providers::ProviderPreset;
 
-use crate::models_dev::{self, ModelsDevCatalog};
 use crate::store::ProviderConfig;
 
 pub(crate) fn supports_vision(
     preset: &ProviderPreset,
     config: Option<&ProviderConfig>,
-    catalog: &ModelsDevCatalog,
+    catalog_vision: Option<bool>,
     model: &str,
 ) -> bool {
     let trimmed = model.trim();
@@ -19,7 +18,7 @@ pub(crate) fn supports_vision(
     if let Some(&supported) = preset.model_vision.get(trimmed) {
         return supported;
     }
-    if let Some(supported) = models_dev::lookup(catalog, &preset.id, trimmed) {
+    if let Some(supported) = catalog_vision {
         return supported;
     }
     infer_vision(trimmed, &preset.protocol)

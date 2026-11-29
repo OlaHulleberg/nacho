@@ -29,6 +29,7 @@ nacho-provider-openai = { path = "../../plugins/provider-openai", features = ["n
 nacho-provider-opencode-go = { path = "../../plugins/provider-opencode-go", features = ["native"] }
 nacho-provider-openrouter = { path = "../../plugins/provider-openrouter", features = ["native"] }
 nacho-providers = { path = "../../plugins/providers", features = ["native"] }
+nacho-catalog-models-dev = { path = "../../plugins/catalog-models-dev", features = ["native"] }
 nacho-runtime-cloudflare = { path = "../../plugins/runtime-cloudflare", features = ["native"] }
 nacho-runtime-local = { path = "../../plugins/runtime-local", features = ["native"] }
 nacho-runtime-registry = { path = "../../plugins/runtime-registry", features = ["native"] }

@@ -20,6 +20,7 @@ pub mod services {
     pub const ACCOUNTS: &str = "service.accounts";
     pub const ENV: &str = "service.env";
     pub const PROVIDERS: &str = "service.providers";
+    pub const MODEL_CATALOG: &str = "service.model_catalog";
     pub const PROJECTS: &str = "service.projects";
     pub const TOOLS: &str = "service.tools";
     pub const ORCHESTRATION: &str = "service.orchestration";
@@ -1839,6 +1840,55 @@ pub mod providers {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ReadEnvKeyRes {
         pub value: Option<String>,
+    }
+}
+
+pub mod model_catalog {
+    use super::*;
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ModelCapabilities {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub vision: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reasoning: Option<bool>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CatalogProviderRef {
+        pub id: String,
+        #[serde(default)]
+        pub base_url: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CatalogLookupReq {
+        pub provider_id: String,
+        pub model: String,
+        #[serde(default)]
+        pub base_url: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CatalogLookupRes {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub capabilities: Option<ModelCapabilities>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CatalogRefreshReq {
+        #[serde(default)]
+        pub providers: Vec<CatalogProviderRef>,
+        #[serde(default)]
+        pub force: bool,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CatalogRefreshRes {
+        #[serde(default)]
+        pub fetched: bool,
+        #[serde(default)]
+        pub provider_count: usize,
     }
 }
 

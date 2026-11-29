@@ -24,6 +24,7 @@ use nacho_provider_openai::ProviderOpenaiNativePlugin;
 use nacho_provider_opencode_go::ProviderOpencodeGoNativePlugin;
 use nacho_provider_openrouter::ProviderOpenrouterNativePlugin;
 use nacho_providers::ProvidersNativePlugin;
+use nacho_catalog_models_dev::CatalogModelsDevNativePlugin;
 use nacho_swarm::SwarmNativePlugin;
 use nacho_tools_core::ToolsCoreNativePlugin;
 use nacho_ui_conversation::ConversationNativePlugin;
@@ -226,6 +227,7 @@ impl NachoSessionDo {
             Arc::new(AccountsNativePlugin::new()),
             Arc::new(GithubNativePlugin::new()),
             Arc::new(ProvidersNativePlugin::new()),
+            Arc::new(CatalogModelsDevNativePlugin::new()),
             Arc::new(ProviderAnthropicNativePlugin::new()),
             Arc::new(ProviderDeepseekNativePlugin::new()),
             Arc::new(ProviderOpenaiNativePlugin::new()),
