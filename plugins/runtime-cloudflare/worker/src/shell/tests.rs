@@ -151,6 +151,10 @@ fn detects_container_escalation_for_cargo_bash_and_host_paths() {
         command_needs_container("ls -d */ 2>/dev/null | head"),
         None
     );
+    assert_eq!(
+        command_needs_container("curl -sS -o /dev/null -w 'status=%{http_code}\\n' https://example.com; getent hosts google.com || nslookup google.com"),
+        None
+    );
     let outcome = block_on(run_stateful(
         &req("timeout 120 cargo test | tail -25", vec![]),
         String::new(),
@@ -180,4 +184,36 @@ fn handles_stderr_redirection() {
         true,
     ));
     assert!(silenced.result.stderr.is_empty());
+}
+
+#[test]
+fn parses_curl_flags_and_dns_targets() {
+    let args: Vec<String> = [
+        "-sSI",
+        "-o",
+        "/dev/null",
+        "-w",
+        "status=%{http_code}\\n",
+        "https://example.com",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let spec = super::net::parse_curl_args(&args).expect("curl spec");
+    assert_eq!(spec.url, "https://example.com");
+    assert_eq!(spec.method, "HEAD");
+    assert!(spec.flags.head_only);
+    assert_eq!(spec.output_path.as_deref(), Some("/dev/null"));
+    assert_eq!(
+        super::net::format_write_out("status=%{http_code}\\n", 204, 0, "https://example.com", 42.0),
+        "status=204"
+    );
+    assert_eq!(
+        super::net::extract_dns_target("getent", &["hosts".to_owned(), "google.com".to_owned()]),
+        Some(("google.com".to_owned(), "A".to_owned()))
+    );
+    assert_eq!(
+        super::net::extract_dns_target("nslookup", &["google.com".to_owned()]),
+        Some(("google.com".to_owned(), "A".to_owned()))
+    );
 }

@@ -572,3 +572,45 @@ fn compare_ints(left: &str, right: &str, pred: impl FnOnce(i64, i64) -> bool) ->
         _ => false,
     }
 }
+
+pub fn cmd_du(state: &ShellState, args: &[String]) -> (String, String, i32) {
+    let human = args.iter().any(|a| a.starts_with('-') && a.contains('h'));
+    let targets: Vec<&str> = args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    let list = if targets.is_empty() { vec!["."] } else { targets };
+    let mut lines = Vec::new();
+    for raw in list {
+        let key = resolve_path(&state.cwd, raw);
+        let prefix = if key.is_empty() {
+            String::new()
+        } else {
+            format!("{key}/")
+        };
+        let bytes: usize = state
+            .files
+            .iter()
+            .filter(|(k, _)| key.is_empty() || *k == &key || k.starts_with(&prefix))
+            .map(|(_, v)| v.len())
+            .sum();
+        let size = if human {
+            format_human_bytes(bytes)
+        } else {
+            bytes.div_ceil(1024).to_string()
+        };
+        lines.push(format!("{size}\t{raw}"));
+    }
+    (lines.join("\n"), String::new(), 0)
+}
+
+fn format_human_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1}M", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1}K", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes}B")
+    }
+}

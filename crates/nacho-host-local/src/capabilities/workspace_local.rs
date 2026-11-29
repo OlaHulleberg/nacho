@@ -336,11 +336,25 @@ fn resolve_scoped(root: &str, rel: &str) -> Result<PathBuf, KernelError> {
     Ok(base.join(rel_path))
 }
 
+const MAX_FULL_READ_BYTES: usize = 512 * 1024;
+
 fn fs_read(req: LocalFsReadReq) -> Result<Payload, KernelError> {
     let target = resolve_scoped(&req.root, &req.path)?;
     let raw = fs::read_to_string(&target).map_err(io_err)?;
+    let total_lines = raw.lines().count() as u32;
+    if req.full && req.start_line.is_none() && req.end_line.is_none() {
+        if raw.len() > MAX_FULL_READ_BYTES {
+            return Err(KernelError::plugin(
+                "file_too_large",
+                format!("{} exceeds {MAX_FULL_READ_BYTES} bytes", req.path),
+            ));
+        }
+        return Payload::json(&LocalFsReadRes {
+            content: raw,
+            total_lines,
+        });
+    }
     let all_lines: Vec<&str> = raw.lines().collect();
-    let total_lines = all_lines.len() as u32;
     let start = req.start_line.unwrap_or(1).max(1) as usize - 1;
     let end = req
         .end_line

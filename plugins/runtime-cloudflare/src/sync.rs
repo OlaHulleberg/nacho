@@ -277,6 +277,7 @@ async fn read_local_file<H: Host>(host: &H, root: &str, path: &str) -> Option<St
         path: path.to_owned(),
         start_line: None,
         end_line: None,
+        full: true,
     };
     call_json::<_, _, LocalFsReadRes>(host, services::FS_LOCAL, "read", &req)
         .await

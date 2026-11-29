@@ -76,6 +76,7 @@ async fn read_file_tool<H: Host>(
             path: args.path.clone(),
             start_line: args.start_line,
             end_line: args.end_line,
+            full: false,
         };
         match call_json::<_, _, LocalFsReadRes>(host, services::FS_LOCAL, "read", &local).await {
             Ok(response) => return Ok(read_result(&args.path, response)),
@@ -167,6 +168,7 @@ async fn read_local_optional<H: Host>(host: &H, root: &str, path: &str) -> Strin
         path: path.to_owned(),
         start_line: None,
         end_line: None,
+        full: false,
     };
     call_json::<_, _, LocalFsReadRes>(host, services::FS_LOCAL, "read", &local)
         .await

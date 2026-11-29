@@ -633,3 +633,37 @@ pub fn cmd_env(state: &ShellState, args: &[String]) -> (String, String, i32) {
     let lines: Vec<String> = state.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     (lines.join("\n"), String::new(), 0)
 }
+
+pub fn cmd_nl(state: &ShellState, args: &[String], stdin: &str) -> (String, String, i32) {
+    let path = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+    let Ok(text) = read_input(state, path, stdin) else {
+        return (String::new(), "nl: file not found".to_owned(), 1);
+    };
+    let lines: Vec<String> = text
+        .lines()
+        .enumerate()
+        .map(|(i, line)| format!("{:>6}\t{line}", i + 1))
+        .collect();
+    (lines.join("\n"), String::new(), 0)
+}
+
+pub fn cmd_tac(state: &ShellState, args: &[String], stdin: &str) -> (String, String, i32) {
+    let path = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+    let Ok(text) = read_input(state, path, stdin) else {
+        return (String::new(), "tac: file not found".to_owned(), 1);
+    };
+    let lines: Vec<&str> = text.lines().rev().collect();
+    (lines.join("\n"), String::new(), 0)
+}
+
+pub fn cmd_rev(state: &ShellState, args: &[String], stdin: &str) -> (String, String, i32) {
+    let path = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+    let Ok(text) = read_input(state, path, stdin) else {
+        return (String::new(), "rev: file not found".to_owned(), 1);
+    };
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| line.chars().rev().collect())
+        .collect();
+    (lines.join("\n"), String::new(), 0)
+}

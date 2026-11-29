@@ -284,6 +284,7 @@ async fn read_file<H: Host>(host: &H, input: ReadFileInput) -> Result<Value, Hos
         path: input.path,
         start_line: None,
         end_line: None,
+        full: false,
     };
     let response: LocalFsReadRes = call_json(host, services::FS_LOCAL, "read", &request).await?;
     encode(&response)

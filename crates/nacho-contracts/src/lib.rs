@@ -1876,6 +1876,8 @@ pub mod projects {
         pub start_line: Option<u32>,
         #[serde(default)]
         pub end_line: Option<u32>,
+        #[serde(default)]
+        pub full: bool,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -178,6 +178,9 @@ pub fn is_builtin(cmd: &str) -> bool {
             | "tail"
             | "wc"
             | "grep"
+            | "egrep"
+            | "fgrep"
+            | "rg"
             | "sed"
             | "awk"
             | "jq"
@@ -185,6 +188,9 @@ pub fn is_builtin(cmd: &str) -> bool {
             | "uniq"
             | "cut"
             | "tr"
+            | "nl"
+            | "tac"
+            | "rev"
             | "diff"
             | "xargs"
             | "test"
@@ -194,13 +200,20 @@ pub fn is_builtin(cmd: &str) -> bool {
             | "basename"
             | "dirname"
             | "realpath"
+            | "readlink"
             | "stat"
+            | "du"
             | "touch"
             | "rm"
+            | "rmdir"
             | "cp"
             | "mv"
             | "mkdir"
             | "curl"
+            | "nslookup"
+            | "dig"
+            | "host"
+            | "getent"
     )
 }
 
@@ -398,24 +411,28 @@ async fn execute_command(
     stdin: &str,
 ) -> (String, String, i32) {
     match cmd {
-        "pwd" => fs_cmds::cmd_pwd(state),
-        "cd" => fs_cmds::cmd_cd(state, args),
-        "whoami" => ("nacho-cf".to_owned(), String::new(), 0),
-        "uname" => ("Cloudflare-Workers-Isolate".to_owned(), String::new(), 0),
-        "true" => (String::new(), String::new(), 0),
-        "false" => (String::new(), String::new(), 1),
-        "export" => cmd_export(state, args),
-        "unset" => cmd_unset(state, args),
+        "curl" => return net::cmd_curl(state, args).await,
+        "nslookup" | "dig" | "host" | "getent" => return net::cmd_dns(cmd, args).await,
+        _ => {}
+    }
+    if let Some(res) = execute_text_cmd(state, cmd, args, stdin) {
+        return res;
+    }
+    execute_fs_or_meta_cmd(state, cmd, args, stdin)
+}
+
+fn execute_text_cmd(
+    state: &mut ShellState,
+    cmd: &str,
+    args: &[String],
+    stdin: &str,
+) -> Option<(String, String, i32)> {
+    let res = match cmd {
         "env" | "printenv" => text::cmd_env(state, args),
         "echo" => text::cmd_echo(args),
         "printf" => text::cmd_printf(args),
-        "ls" => fs_cmds::cmd_ls(state, args),
-        "find" => fs_cmds::cmd_find(state, args),
-        "cat" => fs_cmds::cmd_cat(state, args, stdin),
-        "head" => fs_cmds::cmd_head(state, args, stdin),
-        "tail" => fs_cmds::cmd_tail(state, args, stdin),
         "wc" => text::cmd_wc(state, args, stdin),
-        "grep" => text::cmd_grep(state, args, stdin),
+        "grep" | "egrep" | "fgrep" | "rg" => text::cmd_grep(state, args, stdin),
         "sed" => text::cmd_sed(state, args, stdin),
         "awk" => text::cmd_awk(state, args, stdin),
         "jq" => {
@@ -427,21 +444,49 @@ async fn execute_command(
         "uniq" => text::cmd_uniq(state, args, stdin),
         "cut" => text::cmd_cut(state, args, stdin),
         "tr" => text::cmd_tr(args, stdin),
+        "nl" => text::cmd_nl(state, args, stdin),
+        "tac" => text::cmd_tac(state, args, stdin),
+        "rev" => text::cmd_rev(state, args, stdin),
         "diff" => text::cmd_diff(state, args),
+        "seq" => text::cmd_seq(args),
+        _ => return None,
+    };
+    Some(res)
+}
+
+fn execute_fs_or_meta_cmd(
+    state: &mut ShellState,
+    cmd: &str,
+    args: &[String],
+    stdin: &str,
+) -> (String, String, i32) {
+    match cmd {
+        "pwd" => fs_cmds::cmd_pwd(state),
+        "cd" => fs_cmds::cmd_cd(state, args),
+        "whoami" => ("nacho-cf".to_owned(), String::new(), 0),
+        "uname" => ("Cloudflare-Workers-Isolate".to_owned(), String::new(), 0),
+        "true" => (String::new(), String::new(), 0),
+        "false" => (String::new(), String::new(), 1),
+        "export" => cmd_export(state, args),
+        "unset" => cmd_unset(state, args),
+        "ls" => fs_cmds::cmd_ls(state, args),
+        "find" => fs_cmds::cmd_find(state, args),
+        "cat" => fs_cmds::cmd_cat(state, args, stdin),
+        "head" => fs_cmds::cmd_head(state, args, stdin),
+        "tail" => fs_cmds::cmd_tail(state, args, stdin),
         "test" => fs_cmds::cmd_test(state, args, false),
         "[" => fs_cmds::cmd_test(state, args, true),
-        "seq" => text::cmd_seq(args),
         "tee" => fs_cmds::cmd_tee(state, args, stdin),
         "basename" => fs_cmds::cmd_basename(args),
         "dirname" => fs_cmds::cmd_dirname(args),
-        "realpath" => fs_cmds::cmd_realpath(state, args),
+        "realpath" | "readlink" => fs_cmds::cmd_realpath(state, args),
         "stat" => fs_cmds::cmd_stat(state, args),
+        "du" => fs_cmds::cmd_du(state, args),
         "touch" => fs_cmds::cmd_touch(state, args),
-        "rm" => fs_cmds::cmd_rm(state, args),
+        "rm" | "rmdir" => fs_cmds::cmd_rm(state, args),
         "cp" => fs_cmds::cmd_cp(state, args),
         "mv" => fs_cmds::cmd_mv(state, args),
         "mkdir" => (String::new(), String::new(), 0),
-        "curl" => net::cmd_curl(args).await,
         other => {
             state.missing_command = Some(other.to_owned());
             (
