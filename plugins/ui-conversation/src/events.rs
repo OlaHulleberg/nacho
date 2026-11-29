@@ -279,7 +279,7 @@ fn collect_results(events: &[SessionEvent]) -> BTreeMap<String, ToolResult> {
         .filter_map(|event| {
             let call_id = event.payload.get("call_id").and_then(Value::as_str)?;
             let result = event.payload.get("result")?;
-            let parsed = serde_json::from_value::<ToolResult>(result.clone()).ok()?;
+            let parsed = ToolResult::deserialize(result).ok()?;
             Some((call_id.to_owned(), parsed))
         })
         .collect()
@@ -296,7 +296,7 @@ fn content(payload: &Value) -> String {
 fn user_images(payload: &Value) -> Vec<ImageAttachment> {
     payload
         .get("images")
-        .and_then(|value| serde_json::from_value::<Vec<ImageAttachment>>(value.clone()).ok())
+        .and_then(|value| Vec::<ImageAttachment>::deserialize(value).ok())
         .unwrap_or_default()
 }
 

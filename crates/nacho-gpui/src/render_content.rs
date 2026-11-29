@@ -22,7 +22,7 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyEl
             value,
             size,
             tone,
-        } => render_selectable_text(id, value, *size, *tone, palette),
+        } => render_selectable_text(rctx, id, value, *size, *tone),
         UiNode::RichText { .. } => render_rich_text(node, palette),
         UiNode::Markdown { id, content } => render_markdown(rctx, id, content),
         UiNode::Icon { name, size, tone } => render_icon(name, *size, *tone, palette),
@@ -95,13 +95,13 @@ fn render_rich_text(node: &UiNode, palette: NachoPalette) -> AnyElement {
 }
 
 fn render_selectable_text(
+    rctx: &mut RenderCtx<'_, '_>,
     id: &str,
     value: &str,
     size: TextSize,
     tone: UiTone,
-    palette: NachoPalette,
 ) -> AnyElement {
-    let mut el = div().min_w_0().text_color(tone_fg(tone, palette));
+    let mut el = div().min_w_0().text_color(tone_fg(tone, rctx.palette));
     el = match size {
         TextSize::Xs => el.text_size(px(12.)).line_height(px(17.)),
         TextSize::Sm => el.text_size(px(13.)).line_height(px(19.)),
@@ -109,12 +109,12 @@ fn render_selectable_text(
         TextSize::Lg => el.text_size(px(17.)).line_height(px(23.)),
         TextSize::Xl => el.text_size(px(26.)).line_height(px(32.)),
     };
-    let html = escape_plain_html(value);
-    el.child(TextView::html(SharedString::from(format!("sel-{id}")), html).selectable(true))
+    let state = rctx.app.cached_text_view(id, value, false, rctx.cx);
+    el.child(TextView::new(&state).selectable(true))
         .into_any_element()
 }
 
-fn escape_plain_html(text: &str) -> String {
+pub fn escape_plain_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 16);
     for ch in text.chars() {
         match ch {
@@ -129,7 +129,7 @@ fn escape_plain_html(text: &str) -> String {
     out
 }
 
-fn markdown_style(palette: NachoPalette) -> TextViewStyle {
+pub fn build_markdown_style(palette: NachoPalette) -> TextViewStyle {
     let mut code_block = StyleRefinement::default();
     code_block.text.font_size = Some(px(12.).into());
     code_block.text.line_height = Some(px(18.).into());
@@ -154,12 +154,15 @@ fn markdown_style(palette: NachoPalette) -> TextViewStyle {
 }
 
 fn render_markdown(rctx: &mut RenderCtx<'_, '_>, id: &str, content: &str) -> AnyElement {
+    let streamed;
     let displayed = if id == "assistant-live-stream" {
-        rctx.app.smooth_stream_text(content, rctx.cx)
+        streamed = rctx.app.smooth_stream_text(content, rctx.cx);
+        streamed.as_str()
     } else {
-        content.to_owned()
+        content
     };
-    let style = markdown_style(rctx.palette);
+    let style = rctx.app.markdown_style.clone();
+    let state = rctx.app.cached_text_view(id, displayed, true, rctx.cx);
     div()
         .w_full()
         .min_w_0()
@@ -167,11 +170,7 @@ fn render_markdown(rctx: &mut RenderCtx<'_, '_>, id: &str, content: &str) -> Any
         .text_size(px(13.5))
         .line_height(px(20.5))
         .text_color(rctx.palette.text)
-        .child(
-            TextView::markdown(SharedString::from(format!("md-{id}")), displayed)
-                .style(style)
-                .selectable(true),
-        )
+        .child(TextView::new(&state).style(style).selectable(true))
         .into_any_element()
 }
 

@@ -7,13 +7,14 @@ use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use gpui::{
-    App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle, FontWeight,
-    Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    PathPromptOptions, Pixels, Point, Render, ScrollHandle, Styled as _, Window, WindowDecorations,
-    div, img, px,
+    App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle, FollowMode,
+    FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ListState,
+    ParentElement as _, PathPromptOptions, Pixels, Point, Render, Styled as _, Window,
+    WindowDecorations, div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_component::text::{TextViewState, TextViewStyle};
 use gpui_component::{Disableable as _, Sizable as _, Size, h_flex, v_flex};
 use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::ui::{DropdownItem, UiActionReq, UiNode, UiSnapshot};
@@ -23,6 +24,10 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::client::{ClientError, DEFAULT_LOCAL_RPC_URL, EndpointKind, NachoClient};
 use crate::media::{self, LightboxEntry, LightboxState, MAX_ATTACHMENTS_PER_MESSAGE, PendingImage};
+use crate::render_chat_list::{
+    ChatListData, extract_chat_list, new_chat_list_state, sync_chat_list_state,
+};
+use crate::render_content::{build_markdown_style, escape_plain_html};
 use crate::theme::{NachoPalette, NachoThemeMode, apply_gpui_theme_with_patch};
 use crate::transport::{LaunchMode, RefreshSignal, UiTransport, boot_in_process};
 use crate::ui_renderer::render_ui_root;
@@ -87,18 +92,18 @@ pub enum DragState {
     Armed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ScrollFollow {
-    #[default]
-    Bottom,
-    Manual,
-}
-
 #[derive(Debug, Clone)]
 pub struct ContextMenuState {
     pub id: String,
     pub position: Point<Pixels>,
     pub items: Vec<DropdownItem>,
+}
+
+struct CachedTextView {
+    raw_text: String,
+    is_markdown: bool,
+    last_used: u64,
+    entity: Entity<TextViewState>,
 }
 
 pub struct NachoApp {
@@ -108,6 +113,12 @@ pub struct NachoApp {
     pub connection: ConnectionStatus,
     pub ui: UiSnapshot,
     pub ui_root: Option<Arc<UiNode>>,
+    pub palette: NachoPalette,
+    pub markdown_style: TextViewStyle,
+    text_view_states: HashMap<String, CachedTextView>,
+    text_view_tick: u64,
+    pub chat_list: Option<ChatListData>,
+    pub chat_list_state: ListState,
     pub logo_image: Arc<Image>,
     pub spinner_image: Arc<Image>,
     pub text_inputs: HashMap<String, Entity<InputState>>,
@@ -131,8 +142,6 @@ pub struct NachoApp {
     stream_anim_active: bool,
     last_system_titlebar: Option<bool>,
     pub window_drag: DragState,
-    pub scroll_handles: HashMap<String, ScrollHandle>,
-    pub chat_follow: ScrollFollow,
     pub focus_handle: FocusHandle,
     pub fallback_endpoint_input: Option<Entity<InputState>>,
     ws_target_tx: Option<watch::Sender<Option<WsTarget>>>,
@@ -150,19 +159,12 @@ impl NachoApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let (notify_tx, notify_rx) = mpsc::unbounded_channel();
-        let logo_image = Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            NACHO_LOGO_BYTES.to_vec(),
-        ));
-        let spinner_image = Arc::new(Image::from_bytes(
-            ImageFormat::Webp,
-            NACHO_SPINNER_BYTES.to_vec(),
-        ));
+        let (logo_image, spinner_image) = load_brand_images();
         let (transport, fallback_endpoint_input, ws_target_tx) =
             setup_mode_transport(&runtime, &launch_mode, &notify_tx, window, cx);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-
+        let palette = NachoPalette::for_mode(NachoThemeMode::Dark);
         let mut app = Self {
             runtime,
             launch_mode: launch_mode.clone(),
@@ -170,6 +172,12 @@ impl NachoApp {
             connection: ConnectionStatus::Connecting,
             ui: UiSnapshot::default(),
             ui_root: None,
+            palette,
+            markdown_style: build_markdown_style(palette),
+            text_view_states: HashMap::new(),
+            text_view_tick: 0,
+            chat_list: None,
+            chat_list_state: new_chat_list_state(),
             logo_image,
             spinner_image,
             text_inputs: HashMap::new(),
@@ -193,8 +201,6 @@ impl NachoApp {
             stream_anim_active: false,
             last_system_titlebar: None,
             window_drag: DragState::Idle,
-            scroll_handles: HashMap::new(),
-            chat_follow: ScrollFollow::Bottom,
             focus_handle,
             fallback_endpoint_input,
             ws_target_tx,
@@ -204,11 +210,15 @@ impl NachoApp {
             action_in_flight: Arc::new(AtomicU64::new(0)),
         };
         app.spawn_refresh_loop(notify_rx, cx);
-        match launch_mode {
-            LaunchMode::InProcess { db_path } => app.start_in_process_boot(db_path, cx),
-            LaunchMode::Remote(_) => app.refresh_snapshot(cx),
-        }
+        app.begin_initial_sync(launch_mode, cx);
         app
+    }
+
+    fn begin_initial_sync(&mut self, launch_mode: LaunchMode, cx: &mut Context<Self>) {
+        match launch_mode {
+            LaunchMode::InProcess { db_path } => self.start_in_process_boot(db_path, cx),
+            LaunchMode::Remote(_) => self.refresh_snapshot(cx),
+        }
     }
 
     fn start_in_process_boot(&mut self, db_path: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -283,7 +293,7 @@ impl NachoApp {
         let runtime = Arc::clone(&self.runtime);
         let seq = self.snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
 
-        if self.ui.root.is_none() {
+        if self.ui_root.is_none() {
             self.connection = ConnectionStatus::Connecting;
             cx.notify();
         }
@@ -605,18 +615,68 @@ impl NachoApp {
         }
     }
 
-    pub fn scroll_handle_for(&mut self, id: &str) -> ScrollHandle {
-        self.scroll_handles
-            .entry(id.to_owned())
-            .or_default()
-            .clone()
+    pub fn cached_text_view(
+        &mut self,
+        key: &str,
+        raw_text: &str,
+        is_markdown: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextViewState> {
+        self.text_view_tick = self.text_view_tick.wrapping_add(1);
+        let tick = self.text_view_tick;
+        if let Some(entry) = self.text_view_states.get_mut(key)
+            && entry.is_markdown == is_markdown
+        {
+            entry.last_used = tick;
+            if entry.raw_text != raw_text {
+                entry.raw_text = raw_text.to_owned();
+                let content = format_text_view_content(raw_text, is_markdown);
+                entry.entity.update(cx, |s, cx| s.set_text(&content, cx));
+            }
+            return entry.entity.clone();
+        }
+        self.evict_stale_text_views();
+        let content = format_text_view_content(raw_text, is_markdown);
+        let entity = cx.new(|cx| {
+            if is_markdown {
+                TextViewState::markdown(&content, cx)
+            } else {
+                TextViewState::html(&content, cx)
+            }
+        });
+        if content.len() > 4096 {
+            cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+        }
+        self.text_view_states.insert(
+            key.to_owned(),
+            CachedTextView {
+                raw_text: raw_text.to_owned(),
+                is_markdown,
+                last_used: tick,
+                entity: entity.clone(),
+            },
+        );
+        entity
+    }
+
+    fn evict_stale_text_views(&mut self) {
+        if self.text_view_states.len() < 384 {
+            return;
+        }
+        let mut ticks: Vec<u64> = self
+            .text_view_states
+            .values()
+            .map(|entry| entry.last_used)
+            .collect();
+        ticks.sort_unstable();
+        let cutoff = ticks[ticks.len() / 2];
+        self.text_view_states
+            .retain(|_, entry| entry.last_used >= cutoff);
     }
 
     pub fn arm_chat_follow(&mut self) {
-        self.chat_follow = ScrollFollow::Bottom;
-        if let Some(handle) = self.scroll_handles.get("chat-scroll") {
-            handle.scroll_to_bottom();
-        }
+        self.chat_list_state.set_follow_mode(FollowMode::Tail);
+        self.chat_list_state.scroll_to_end();
     }
 
     pub fn is_disclosure_open(&self, id: &str, default_open: bool) -> bool {
@@ -629,6 +689,22 @@ impl NachoApp {
 
     pub fn is_disclosure_collapsing(&self, id: &str) -> bool {
         self.collapsing_disclosures.contains_key(id)
+    }
+
+    fn remeasure_visible_chat(&self) {
+        let count = self.chat_list_state.item_count();
+        if count == 0 {
+            return;
+        }
+        let top = self.chat_list_state.logical_scroll_top().item_ix;
+        let (start, end) = if top >= count {
+            (count.saturating_sub(32), count)
+        } else {
+            (top.saturating_sub(4), (top + 48).min(count))
+        };
+        if start < end {
+            self.chat_list_state.remeasure_items(start..end);
+        }
     }
 
     pub fn toggle_disclosure(&mut self, id: &str, default_open: bool, cx: &mut Context<Self>) {
@@ -648,12 +724,14 @@ impl NachoApp {
                 let _ = this.update(cx, |this, cx| {
                     if this.collapsing_disclosures.get(&target_id) == Some(&epoch) {
                         this.collapsing_disclosures.remove(&target_id);
+                        this.remeasure_visible_chat();
                         cx.notify();
                     }
                 });
             })
             .detach();
         }
+        self.remeasure_visible_chat();
         cx.notify();
     }
 
@@ -695,6 +773,13 @@ impl NachoApp {
                     let remaining = total - this.stream_shown_chars;
                     let step = (remaining / 4).clamp(2, 24).min(remaining);
                     this.stream_shown_chars += step;
+                    if let Some(data) = &this.chat_list {
+                        let count = data.rows.len();
+                        if count > 0 {
+                            this.chat_list_state
+                                .remeasure_items(count.saturating_sub(2)..count);
+                        }
+                    }
                     cx.notify();
                     if this.stream_shown_chars >= total {
                         this.stream_anim_active = false;
@@ -968,25 +1053,38 @@ impl NachoApp {
         cx: &mut Context<Self>,
     ) -> bool {
         match result {
-            Ok(snapshot) => {
-                if self.connection == ConnectionStatus::Connected && self.ui == snapshot {
+            Ok(mut snapshot) => {
+                let next_root = snapshot.root.take();
+                let theme_changed = self.ui_root.is_none() || self.ui.theme != snapshot.theme;
+                let root_changed = self.ui_root.as_deref() != next_root.as_ref();
+                let meta_changed =
+                    self.ui.layout != snapshot.layout || self.ui.surfaces != snapshot.surfaces;
+                if self.connection == ConnectionStatus::Connected
+                    && !theme_changed
+                    && !root_changed
+                    && !meta_changed
+                {
                     return false;
                 }
                 self.connection = ConnectionStatus::Connected;
-                let theme_changed = self.ui.root.is_none() || self.ui.theme != snapshot.theme;
-                let root_changed = self.ui.root != snapshot.root;
-                if root_changed {
-                    self.ui_root = snapshot.root.clone().map(Arc::new);
-                }
                 self.ui = snapshot;
                 if theme_changed {
                     let mode = resolve_theme_mode(&self.ui);
+                    self.palette = NachoPalette::for_mode(mode).apply_patch(&self.ui.theme);
+                    self.markdown_style = build_markdown_style(self.palette);
                     apply_gpui_theme_with_patch(mode, &self.ui.theme, cx);
                 }
-                if self.chat_follow == ScrollFollow::Bottom
-                    && let Some(handle) = self.scroll_handles.get("chat-scroll")
-                {
-                    handle.scroll_to_bottom();
+                if root_changed {
+                    let next_chat = next_root.as_ref().and_then(extract_chat_list);
+                    if sync_chat_list_state(
+                        self.chat_list.as_ref(),
+                        next_chat.as_ref(),
+                        &self.chat_list_state,
+                    ) {
+                        self.text_view_states.clear();
+                    }
+                    self.chat_list = next_chat;
+                    self.ui_root = next_root.map(Arc::new);
                 }
                 true
             }
@@ -1061,6 +1159,26 @@ pub fn resolve_theme_mode(snapshot: &UiSnapshot) -> NachoThemeMode {
     }
 }
 
+fn load_brand_images() -> (Arc<Image>, Arc<Image>) {
+    let logo = Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        NACHO_LOGO_BYTES.to_vec(),
+    ));
+    let spinner = Arc::new(Image::from_bytes(
+        ImageFormat::Webp,
+        NACHO_SPINNER_BYTES.to_vec(),
+    ));
+    (logo, spinner)
+}
+
+fn format_text_view_content(raw_text: &str, is_markdown: bool) -> std::borrow::Cow<'_, str> {
+    if is_markdown {
+        std::borrow::Cow::Borrowed(raw_text)
+    } else {
+        std::borrow::Cow::Owned(escape_plain_html(raw_text))
+    }
+}
+
 fn take_char_prefix(text: &str, count: usize) -> String {
     match text.char_indices().nth(count) {
         Some((byte_idx, _)) => text[..byte_idx].to_owned(),
@@ -1079,8 +1197,7 @@ impl Render for NachoApp {
                 WindowDecorations::Client
             });
         }
-        let mode = resolve_theme_mode(&self.ui);
-        let palette = NachoPalette::for_mode(mode).apply_patch(&self.ui.theme);
+        let palette = self.palette;
         let content = if let Some(root) = self.ui_root.clone() {
             render_ui_root(self, &root, palette, window, cx)
         } else {

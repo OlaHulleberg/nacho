@@ -3,6 +3,7 @@ mod assets;
 mod client;
 mod media;
 mod render_anim;
+mod render_chat_list;
 mod render_composer;
 mod render_content;
 mod render_controls;

@@ -12,6 +12,7 @@ pub struct RenderCtx<'a, 'b> {
     pub window: &'a mut Window,
     pub cx: &'a mut Context<'b, NachoApp>,
     pub palette: NachoPalette,
+    pub suppress_animations: bool,
 }
 
 pub fn render_ui_root(
@@ -26,6 +27,7 @@ pub fn render_ui_root(
         window,
         cx,
         palette,
+        suppress_animations: false,
     };
     div()
         .size_full()

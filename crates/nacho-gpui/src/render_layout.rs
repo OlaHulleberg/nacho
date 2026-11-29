@@ -1,6 +1,6 @@
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement as _, ScrollEvent, SharedString, Stateful,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, WindowControlArea, div, px, relative, svg,
 };
 use gpui_component::scroll::ScrollableElement as _;
@@ -10,7 +10,7 @@ use nacho_contracts::ui::{
     MenuDivider, NodeStyle, SurfaceBg, UiActionReq, UiNode, UiTone, WindowRegion,
 };
 
-use crate::app::{ContextMenuState, DragState, NachoApp, ScrollFollow};
+use crate::app::{ContextMenuState, DragState, NachoApp};
 use crate::assets::resolve_icon_path;
 use crate::render_anim::apply_animation;
 use crate::theme::NachoPalette;
@@ -78,19 +78,33 @@ fn render_box(
     }
     if style.window_region == WindowRegion::Drag {
         let drag_el = wrap_drag_region(rctx, el, path, rendered);
-        let anim_key = style.hover_group.as_deref().unwrap_or(path);
-        return apply_animation(
-            drag_el,
-            SharedString::from(format!("anim-box-{anim_key}")),
-            style.animation.as_ref(),
-        );
+        return maybe_animate_box(drag_el, style, path, rctx.suppress_animations);
     }
-    let el = el.children(rendered);
+    maybe_animate_box(
+        el.children(rendered),
+        style,
+        path,
+        rctx.suppress_animations,
+    )
+}
+
+fn maybe_animate_box<E: gpui::Styled + IntoElement + 'static>(
+    el: E,
+    style: &NodeStyle,
+    path: &str,
+    suppress_animations: bool,
+) -> AnyElement {
+    if suppress_animations {
+        return el.into_any_element();
+    }
+    let Some(anim) = style.animation.as_ref() else {
+        return el.into_any_element();
+    };
     let anim_key = style.hover_group.as_deref().unwrap_or(path);
     apply_animation(
         el,
         SharedString::from(format!("anim-box-{anim_key}")),
-        style.animation.as_ref(),
+        Some(anim),
     )
 }
 
@@ -213,10 +227,13 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
             this.dispatch_ui_action(req.clone(), cx);
         }));
     let el = bind_context_menu(rctx, el, id, context_menu).children(rendered);
+    let anim = (!rctx.suppress_animations)
+        .then_some(style.animation.as_ref())
+        .flatten();
     apply_animation(
         el,
         SharedString::from(format!("anim-click-{id}-{path}")),
-        style.animation.as_ref(),
+        anim,
     )
 }
 
@@ -396,60 +413,12 @@ fn render_scroll(
 
 fn render_chat_scroll(
     rctx: &mut RenderCtx<'_, '_>,
-    id: &str,
+    _id: &str,
     style: &NodeStyle,
     children: &[UiNode],
-    path: &str,
+    _path: &str,
 ) -> AnyElement {
-    let rendered = render_children(rctx, children, path, "s");
-    let handle = rctx.app.scroll_handle_for(id);
-    if rctx.app.chat_follow == ScrollFollow::Bottom {
-        handle.scroll_to_bottom();
-    }
-    let wheel_handle = handle.clone();
-    let bottom_pad = f32::from(style.padding_y.unwrap_or(0)).max(24.0);
-    let inner = apply_node_style(div().flex(), style, rctx.palette)
-        .w_full()
-        .flex_none()
-        .pb(px(bottom_pad))
-        .children(rendered);
-    let scroll_area = div()
-        .id(SharedString::from(format!("scroll-{id}")))
-        .size_full()
-        .flex()
-        .flex_col()
-        .min_h_0()
-        .min_w_0()
-        .overflow_y_scroll()
-        .track_scroll(&handle)
-        .on_scroll(rctx.cx.listener(move |this, ev: &ScrollEvent, _, _| {
-            let dy = ev.delta.pixel_delta(px(20.)).y;
-            if dy > px(0.) {
-                this.chat_follow = ScrollFollow::Manual;
-            } else if dy < px(0.) {
-                let dist = wheel_handle.offset().y + wheel_handle.max_offset().y;
-                if dist <= px(48.) || wheel_handle.max_offset().y <= px(0.) {
-                    this.chat_follow = ScrollFollow::Bottom;
-                }
-            }
-        }))
-        .child(inner);
-    let wrapper = div()
-        .relative()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .w_full()
-        .min_h_0()
-        .min_w_0()
-        .overflow_hidden()
-        .child(scroll_area)
-        .vertical_scrollbar(&handle);
-    apply_animation(
-        wrapper,
-        SharedString::from(format!("anim-scroll-{id}-{path}")),
-        style.animation.as_ref(),
-    )
+    crate::render_chat_list::render_virtual_chat_scroll(rctx, style, children)
 }
 
 fn render_column(
@@ -543,6 +512,9 @@ fn render_card(
         );
     }
     let card = card.children(rendered);
+    if rctx.suppress_animations {
+        return card.into_any_element();
+    }
     let fade = AnimationSpec {
         kind: AnimationKind::FadeIn,
         duration_ms: 150,
