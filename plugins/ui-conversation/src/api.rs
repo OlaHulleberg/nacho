@@ -1,4 +1,5 @@
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
+use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::projects::{AddProjectReq, ProjectInfo, SelectProjectReq};
 use nacho_contracts::protocol::{PluginLoadFileReq, PluginToggleReq, PluginUnloadReq};
 use nacho_contracts::providers::{
@@ -805,17 +806,26 @@ fn field(payload: &Value, key: &str) -> Option<String> {
 }
 
 async fn send_prompt<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let Some(prompt) = prompt_text(payload) else {
+    let prompt = prompt_text(payload).unwrap_or_default();
+    let images = prompt_images(payload);
+    if prompt.is_empty() && images.is_empty() {
         return Ok(failed("empty prompt".to_owned()));
-    };
-    run_prompt(host, &prompt).await
+    }
+    run_prompt(host, &prompt, images).await
 }
 
 async fn quick_prompt<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let Some(prompt) = state::payload_string(payload, "prompt") else {
         return Ok(failed("missing prompt".to_owned()));
     };
-    run_prompt(host, &prompt).await
+    run_prompt(host, &prompt, Vec::new()).await
+}
+
+fn prompt_images(payload: &Value) -> Vec<ImageAttachment> {
+    payload
+        .get("images")
+        .and_then(|value| serde_json::from_value::<Vec<ImageAttachment>>(value.clone()).ok())
+        .unwrap_or_default()
 }
 
 fn prompt_text(payload: &Value) -> Option<String> {
@@ -830,13 +840,32 @@ fn prompt_text(payload: &Value) -> Option<String> {
     }
 }
 
-async fn run_prompt<H: Host>(host: &H, prompt: &str) -> Result<UiActionRes, HostError> {
+async fn run_prompt<H: Host>(
+    host: &H,
+    prompt: &str,
+    images: Vec<ImageAttachment>,
+) -> Result<UiActionRes, HostError> {
     let resolved = providers::resolve(host).await;
     if !resolved.ready {
         return needs_provider(host).await;
     }
     let mut studio = state::load(host).await?;
-    let session_id = prepare_session(host, &mut studio, prompt).await?;
+    if !images.is_empty() && !resolved.supports_vision {
+        let model = providers::split_model_display(&resolved.config.model).0;
+        let msg = format!(
+            "Model {model} does not support image attachments. Switch to a vision-capable model or remove the images."
+        );
+        return report_prompt_error(host, &mut studio, msg).await;
+    }
+    let title_seed = if prompt.is_empty() {
+        images
+            .first()
+            .map(|img| format!("Image: {}", img.name))
+            .unwrap_or_else(|| "Image".to_owned())
+    } else {
+        prompt.to_owned()
+    };
+    let session_id = prepare_session(host, &mut studio, &title_seed).await?;
     let effective_prompt = match maybe_prepare_swarm(host, &mut studio, &session_id, prompt).await {
         Ok(expanded) => expanded,
         Err(message) => return report_prompt_error(host, &mut studio, message).await,
@@ -847,6 +876,7 @@ async fn run_prompt<H: Host>(host: &H, prompt: &str) -> Result<UiActionRes, Host
     let request = RunTurnReq {
         session_id,
         prompt: effective_prompt,
+        images,
         model_config: resolved.config,
         max_steps: 200,
         step_budget: None,

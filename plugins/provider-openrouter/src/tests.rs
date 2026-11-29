@@ -107,6 +107,7 @@ fn request() -> CompleteReq {
         messages: vec![ChatMessage {
             role: "user".to_owned(),
             content: "hi".to_owned(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }],
@@ -127,7 +128,7 @@ fn mount_registers_the_provider_preset() {
     assert_eq!(preset.default_base_url, "https://openrouter.ai/api/v1");
     assert!(preset.requires_key);
     assert_eq!(preset.key_source, KeySource::Missing);
-    assert!(preset.models.contains(&"anthropic/claude-sonnet-4".to_owned()));
+    assert!(preset.models.contains(&"anthropic/claude-haiku-4.5".to_owned()));
     let registrations = host
         .calls()
         .into_iter()

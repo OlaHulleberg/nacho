@@ -60,7 +60,8 @@ pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         | UiNode::DiffView { .. }
         | UiNode::KeyValue { .. }
         | UiNode::Progress { .. }
-        | UiNode::Spinner { .. } => render_content_node(rctx, node),
+        | UiNode::Spinner { .. }
+        | UiNode::ImageGallery { .. } => render_content_node(rctx, node),
         UiNode::Dropdown { .. }
         | UiNode::Button { .. }
         | UiNode::ActionButton { .. }

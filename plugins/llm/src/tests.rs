@@ -380,11 +380,13 @@ fn acme_state() -> ProviderStateRes {
             base_url_override: None,
             masked_key: None,
             model_reasoning_levels: Default::default(),
+            model_vision: Default::default(),
         }],
         active_provider_id: "acme".to_owned(),
         active_model: "acme-1".to_owned(),
         active_reasoning_effort: None,
         active_reasoning_levels: Vec::new(),
+        active_supports_vision: false,
         ready: true,
     }
 }
@@ -648,4 +650,61 @@ fn reasoning_effort_maps_across_openai_anthropic_and_gemini() {
         gem_body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
         json!(24576)
     );
+}
+
+fn sample_image_message() -> Value {
+    json!({
+        "role": "user",
+        "content": "Before [Image: b.png; ref=img_2] after",
+        "images": [
+            { "id": "img_1", "name": "a.png", "mime_type": "image/png", "size_bytes": 4, "data_base64": "AAAA" },
+            { "id": "img_2", "name": "b.png", "mime_type": "image/jpeg", "size_bytes": 4, "data_base64": "BBBB" }
+        ]
+    })
+}
+
+#[test]
+fn encodes_multimodal_images_across_protocols() {
+    let message = sample_image_message();
+    let oai = FakeTransport::new(
+        200,
+        r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#,
+    );
+    let _ = call(
+        &oai,
+        &json!({ "config": { "provider": "openai", "model": "gpt-4.1", "api_key": "sk" }, "messages": [message.clone()] }),
+    );
+    let oai_parts = &sent_json(&oai)["messages"][0]["content"];
+    assert_eq!(oai_parts[0]["image_url"]["url"], json!("data:image/png;base64,AAAA"));
+    assert_eq!(oai_parts[1]["text"], json!("Before "));
+    assert_eq!(oai_parts[2]["image_url"]["url"], json!("data:image/jpeg;base64,BBBB"));
+    assert_eq!(oai_parts[3]["text"], json!(" after"));
+
+    let ant = FakeTransport::new(
+        200,
+        r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#,
+    );
+    let _ = call(
+        &ant,
+        &json!({ "config": { "provider": "anthropic", "model": "claude-sonnet-4-5", "api_key": "sk" }, "messages": [message.clone()] }),
+    );
+    let ant_parts = &sent_json(&ant)["messages"][0]["content"];
+    assert_eq!(ant_parts[0]["type"], json!("image"));
+    assert_eq!(ant_parts[0]["source"]["media_type"], json!("image/png"));
+    assert_eq!(ant_parts[0]["source"]["data"], json!("AAAA"));
+    assert_eq!(ant_parts[2]["source"]["data"], json!("BBBB"));
+
+    let gem = FakeTransport::new(
+        200,
+        r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#,
+    );
+    let _ = call(
+        &gem,
+        &json!({ "config": { "provider": "gemini", "model": "gemini-2.5-pro", "api_key": "gk" }, "messages": [message] }),
+    );
+    let gem_parts = &sent_json(&gem)["contents"][0]["parts"];
+    assert_eq!(gem_parts[0]["inlineData"]["mimeType"], json!("image/png"));
+    assert_eq!(gem_parts[0]["inlineData"]["data"], json!("AAAA"));
+    assert_eq!(gem_parts[1]["text"], json!("Before "));
+    assert_eq!(gem_parts[2]["inlineData"]["data"], json!("BBBB"));
 }

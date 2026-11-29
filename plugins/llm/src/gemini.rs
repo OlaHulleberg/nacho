@@ -7,6 +7,7 @@ use nacho_contracts::llm::{
 use serde_json::{Map, Value, json};
 
 use crate::fault::Fault;
+use crate::multimodal::{self, MessagePart};
 use crate::sse;
 use crate::transport::Transport;
 
@@ -190,7 +191,21 @@ fn contents(messages: &[ChatMessage]) -> Vec<Value> {
 }
 
 fn user_parts(message: &ChatMessage) -> Vec<Value> {
-    vec![json!({ "text": message.content })]
+    if message.images.is_empty() {
+        return vec![json!({ "text": message.content })];
+    }
+    multimodal::parts(message)
+        .into_iter()
+        .map(|part| match part {
+            MessagePart::Text(text) => json!({ "text": text }),
+            MessagePart::Image(img) => json!({
+                "inlineData": {
+                    "mimeType": img.mime_type,
+                    "data": img.data_base64
+                }
+            }),
+        })
+        .collect()
 }
 
 fn assistant_parts(message: &ChatMessage) -> Vec<Value> {
@@ -429,12 +444,14 @@ mod tests {
                 ChatMessage {
                     role: "system".to_owned(),
                     content: "be terse".to_owned(),
+                    images: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                 },
                 ChatMessage {
                     role: "user".to_owned(),
                     content: "hello".to_owned(),
+                    images: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                 },
@@ -478,6 +495,7 @@ mod tests {
         request.messages.push(ChatMessage {
             role: "assistant".to_owned(),
             content: String::new(),
+            images: Vec::new(),
             tool_calls: vec![ToolCall {
                 id: "call_2".to_owned(),
                 name: "code_exec".to_owned(),
@@ -488,6 +506,7 @@ mod tests {
         request.messages.push(ChatMessage {
             role: "tool".to_owned(),
             content: "a.txt".to_owned(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some("call_2".to_owned()),
         });

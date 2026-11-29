@@ -1,6 +1,7 @@
 mod app;
 mod assets;
 mod client;
+mod media;
 mod render_anim;
 mod render_content;
 mod render_controls;

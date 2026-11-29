@@ -17,6 +17,7 @@ use crate::presets;
 use crate::reasoning;
 use crate::state::{self, LoadedState};
 use crate::store::{self, ActiveChoice, ProviderConfig};
+use crate::vision;
 
 #[derive(Debug, Deserialize)]
 struct ProviderKeyReq {
@@ -188,10 +189,12 @@ async fn sync_provider_models<H: Host>(
     if let Some(fetched) = models_fetch::fetch_live_models(host, preset, config).await
         && !fetched.models.is_empty()
     {
-        let changed =
-            config.fetched_models != fetched.models || config.fetched_reasoning != fetched.reasoning;
+        let changed = config.fetched_models != fetched.models
+            || config.fetched_reasoning != fetched.reasoning
+            || config.fetched_vision != fetched.vision;
         config.fetched_models = fetched.models;
         config.fetched_reasoning = fetched.reasoning;
+        config.fetched_vision = fetched.vision;
         return changed;
     }
     false
@@ -285,6 +288,7 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
                 reasoning_effort,
             },
             provider_label: String::new(),
+            supports_vision: false,
             ready: false,
         });
     };
@@ -302,10 +306,12 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
     let mut config = model_config(&loaded, preset, &model);
     let supported = reasoning::levels_for(preset, loaded.configs.get(&preset.id), &model);
     config.reasoning_effort = reasoning::clamp(reasoning_effort, &supported);
+    let supports_vision = vision::supports_vision(preset, loaded.configs.get(&preset.id), &model);
     let ready = preset.key_source != KeySource::Missing && !model.is_empty();
     Ok(ResolveModelRes {
         config,
         provider_label: preset.label.clone(),
+        supports_vision,
         ready,
     })
 }
@@ -549,6 +555,7 @@ async fn probe_completion<H: Host>(host: &H, config: ModelConfig) -> Result<(), 
         messages: vec![ChatMessage {
             role: "user".to_owned(),
             content: "Say OK".to_owned(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }],

@@ -89,6 +89,7 @@ fn request(model: &str, base_url: Option<&str>) -> CompleteReq {
         messages: vec![ChatMessage {
             role: "user".to_owned(),
             content: "hi".to_owned(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }],

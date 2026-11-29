@@ -465,12 +465,23 @@ struct ComposerData<'a> {
 }
 
 fn composer_surface(data: ComposerData<'_>) -> UiNode {
+    let supports_attachments = data.providers.state.active_supports_vision;
+    let attachment_hint = if !data.providers.state.ready {
+        Some("Connect a vision-capable model to attach images".to_owned())
+    } else if supports_attachments {
+        Some("Attach images (or paste / drop)".to_owned())
+    } else {
+        let model = providers::split_model_display(&data.providers.state.active_model).0;
+        Some(format!("{model} does not support image attachments"))
+    };
     let card = UiNode::Composer {
         field_id: "prompt".to_owned(),
         placeholder: "Ask anything, @ to mention files, / for commands".to_owned(),
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "send_prompt".to_owned(),
+        supports_attachments,
+        attachment_hint,
         bottom_left: composer_left(data.providers),
         bottom_right: composer_right(data.running),
     };

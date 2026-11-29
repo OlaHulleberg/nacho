@@ -36,6 +36,7 @@ fn request(max_steps: u32, step_budget: Option<u32>) -> RunTurnReq {
     RunTurnReq {
         session_id: "session".to_owned(),
         prompt: "hello".to_owned(),
+        images: Vec::new(),
         model_config: model_config(),
         max_steps,
         step_budget,
@@ -424,6 +425,7 @@ fn json_message(role: &str, content: &str) -> nacho_contracts::llm::ChatMessage 
     nacho_contracts::llm::ChatMessage {
         role: role.to_owned(),
         content: content.to_owned(),
+        images: Vec::new(),
         tool_calls: Vec::new(),
         tool_call_id: None,
     }

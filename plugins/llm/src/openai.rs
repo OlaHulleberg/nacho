@@ -7,6 +7,7 @@ use nacho_contracts::llm::{
 use serde_json::{Map, Value, json};
 
 use crate::fault::Fault;
+use crate::multimodal::{self, MessagePart};
 use crate::sse;
 use crate::transport::Transport;
 
@@ -122,7 +123,7 @@ fn effort_str(effort: ReasoningEffort) -> &'static str {
 fn message(message: &ChatMessage) -> Value {
     let mut body = Map::new();
     body.insert("role".to_owned(), Value::from(message.role.clone()));
-    body.insert("content".to_owned(), Value::from(message.content.clone()));
+    body.insert("content".to_owned(), message_content(message));
     if !message.tool_calls.is_empty() {
         body.insert(
             "tool_calls".to_owned(),
@@ -133,6 +134,25 @@ fn message(message: &ChatMessage) -> Value {
         body.insert("tool_call_id".to_owned(), Value::from(call_id.clone()));
     }
     Value::Object(body)
+}
+
+fn message_content(message: &ChatMessage) -> Value {
+    if message.images.is_empty() {
+        return Value::from(message.content.clone());
+    }
+    let parts = multimodal::parts(message)
+        .into_iter()
+        .map(|part| match part {
+            MessagePart::Text(text) => json!({ "type": "text", "text": text }),
+            MessagePart::Image(img) => json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": format!("data:{};base64,{}", img.mime_type, img.data_base64)
+                }
+            }),
+        })
+        .collect();
+    Value::Array(parts)
 }
 
 fn call(call: &ToolCall) -> Value {

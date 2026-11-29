@@ -165,6 +165,7 @@ pub(crate) async fn run_session_turn<H: Host>(
     let request = RunTurnReq {
         session_id: session_id.to_owned(),
         prompt,
+        images: Vec::new(),
         model_config,
         max_steps: DEFAULT_MAX_STEPS,
         step_budget: None,

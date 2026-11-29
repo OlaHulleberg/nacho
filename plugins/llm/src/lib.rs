@@ -7,6 +7,7 @@ pub mod codec;
 pub mod fault;
 pub mod gemini;
 pub mod mock;
+pub mod multimodal;
 pub mod openai;
 pub mod rt;
 pub mod sse;

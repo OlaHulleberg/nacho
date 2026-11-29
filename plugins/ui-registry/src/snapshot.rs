@@ -315,6 +315,8 @@ fn resolve_composite_node(surfaces: &[UiSurface], node: &UiNode, depth: usize) -
             service,
             plugin_id,
             action_id,
+            supports_attachments,
+            attachment_hint,
             bottom_left,
             bottom_right,
         } => UiNode::Composer {
@@ -323,6 +325,8 @@ fn resolve_composite_node(surfaces: &[UiSurface], node: &UiNode, depth: usize) -
             service: service.clone(),
             plugin_id: plugin_id.clone(),
             action_id: action_id.clone(),
+            supports_attachments: *supports_attachments,
+            attachment_hint: attachment_hint.clone(),
             bottom_left: resolve_children(surfaces, bottom_left, depth),
             bottom_right: resolve_children(surfaces, bottom_right, depth),
         },

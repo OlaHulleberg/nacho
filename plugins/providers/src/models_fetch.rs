@@ -14,6 +14,7 @@ use crate::store::ProviderConfig;
 pub(crate) struct FetchedModels {
     pub models: Vec<String>,
     pub reasoning: BTreeMap<String, Vec<ReasoningEffort>>,
+    pub vision: BTreeMap<String, bool>,
 }
 
 pub(crate) async fn fetch_live_models<H: Host>(
@@ -61,7 +62,15 @@ async fn try_plugin_list_models<H: Host>(
         .get("reasoning_levels")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
-    Some(FetchedModels { models, reasoning })
+    let vision = val
+        .get("vision")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    Some(FetchedModels {
+        models,
+        reasoning,
+        vision,
+    })
 }
 
 async fn fetch_openai_models<H: Host>(
@@ -80,10 +89,13 @@ async fn fetch_openai_models<H: Host>(
     let resp = http_get(host, &url, headers).await?;
     let json: Value = serde_json::from_str(&resp.body).ok()?;
     let mut ids = extract_data_ids(&json);
-    let reasoning = if is_openrouter {
-        extract_openrouter_reasoning(&json)
+    let (reasoning, vision) = if is_openrouter {
+        (
+            extract_openrouter_reasoning(&json),
+            extract_openrouter_vision(&json),
+        )
     } else {
-        BTreeMap::new()
+        (BTreeMap::new(), BTreeMap::new())
     };
     if provider_id == "openai" {
         ids.retain(|id| is_openai_chat_model(id));
@@ -101,6 +113,7 @@ async fn fetch_openai_models<H: Host>(
         Some(FetchedModels {
             models: ids,
             reasoning,
+            vision,
         })
     }
 }
@@ -124,6 +137,7 @@ async fn fetch_anthropic_models<H: Host>(
         Some(FetchedModels {
             models: ids,
             reasoning: BTreeMap::new(),
+            vision: BTreeMap::new(),
         })
     }
 }
@@ -175,6 +189,7 @@ async fn fetch_gemini_models<H: Host>(
         Some(FetchedModels {
             models: ids,
             reasoning: reasoning_map,
+            vision: BTreeMap::new(),
         })
     }
 }
@@ -198,6 +213,7 @@ async fn fetch_ollama_models<H: Host>(host: &H, base_url: &str) -> Option<Fetche
         Some(FetchedModels {
             models: ids,
             reasoning: BTreeMap::new(),
+            vision: BTreeMap::new(),
         })
     }
 }
@@ -235,6 +251,29 @@ fn extract_openrouter_reasoning(json: &Value) -> BTreeMap<String, Vec<ReasoningE
             Vec::new()
         };
         map.insert(id.to_owned(), levels);
+    }
+    map
+}
+
+fn extract_openrouter_vision(json: &Value) -> BTreeMap<String, bool> {
+    let mut map = BTreeMap::new();
+    let Some(items) = json.get("data").and_then(Value::as_array) else {
+        return map;
+    };
+    for entry in items {
+        let Some(id) = entry.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let Some(arch) = entry.get("architecture") else {
+            continue;
+        };
+        if let Some(mods) = arch.get("input_modalities").and_then(Value::as_array) {
+            let has_image = mods.iter().any(|m| m.as_str() == Some("image"));
+            map.insert(id.to_owned(), has_image);
+        } else if let Some(mod_str) = arch.get("modality").and_then(Value::as_str) {
+            let input_part = mod_str.split("->").next().unwrap_or(mod_str);
+            map.insert(id.to_owned(), input_part.contains("image"));
+        }
     }
     map
 }

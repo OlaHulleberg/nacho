@@ -7,6 +7,7 @@ use crate::kernel;
 use crate::presets;
 use crate::reasoning;
 use crate::store::{self, ActiveChoice, ProviderConfig};
+use crate::vision;
 
 pub(crate) struct LoadedState {
     pub registered: BTreeMap<String, ProviderPreset>,
@@ -98,12 +99,18 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
     };
     let active_reasoning_effort =
         reasoning::clamp(loaded.active.reasoning_effort, &active_reasoning_levels);
+    let active_supports_vision = ready
+        && active_preset.is_some_and(|preset| {
+            let cfg = loaded.configs.get(&preset.id);
+            vision::supports_vision(preset, cfg, &active_model)
+        });
     ProviderStateRes {
         providers,
         active_provider_id: loaded.active.provider_id.clone(),
         active_model,
         active_reasoning_effort,
         active_reasoning_levels,
+        active_supports_vision,
         ready,
     }
 }

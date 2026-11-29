@@ -22,7 +22,11 @@ pub(crate) async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<T
     }
     store::save(host, &checkpoint).await?;
     store::start_turn(host, &checkpoint.session_id).await;
-    let payload = json!({"role": "user", "content": request.prompt});
+    let payload = if request.images.is_empty() {
+        json!({"role": "user", "content": request.prompt})
+    } else {
+        json!({"role": "user", "content": request.prompt, "images": request.images})
+    };
     store::append(host, &checkpoint.session_id, "user_message", payload).await?;
     emit_ui(host, &checkpoint).await;
     let result = drive(host, checkpoint, request.step_budget).await;
@@ -374,6 +378,7 @@ async fn inject_system_prompt<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint
         ChatMessage {
             role: "system".to_owned(),
             content: system_prompt(project.as_ref(), &tools),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         },

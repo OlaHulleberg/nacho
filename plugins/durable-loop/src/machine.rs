@@ -56,6 +56,7 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
     checkpoint.messages.push(ChatMessage {
         role: "user".to_owned(),
         content: request.prompt.clone(),
+        images: request.images.clone(),
         tool_calls: Vec::new(),
         tool_call_id: None,
     });
@@ -97,6 +98,7 @@ pub(crate) fn accept_tool_result(
     checkpoint.messages.push(ChatMessage {
         role: "tool".to_owned(),
         content: output.to_owned(),
+        images: Vec::new(),
         tool_calls: Vec::new(),
         tool_call_id: Some(call_id.to_owned()),
     });
@@ -203,6 +205,7 @@ fn assistant_message(response: &CompleteRes) -> ChatMessage {
     ChatMessage {
         role: "assistant".to_owned(),
         content: response.content.clone(),
+        images: Vec::new(),
         tool_calls: response.tool_calls.clone(),
         tool_call_id: None,
     }

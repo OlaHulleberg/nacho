@@ -279,10 +279,21 @@ pub mod llm {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ImageAttachment {
+        pub id: String,
+        pub name: String,
+        pub mime_type: String,
+        pub size_bytes: u64,
+        pub data_base64: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ChatMessage {
         pub role: String,
         #[serde(default)]
         pub content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub images: Vec<ImageAttachment>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub tool_calls: Vec<ToolCall>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -533,6 +544,8 @@ pub mod agent {
     pub struct RunTurnReq {
         pub session_id: String,
         pub prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub images: Vec<super::llm::ImageAttachment>,
         pub model_config: ModelConfig,
         #[serde(default = "default_max_steps")]
         pub max_steps: u32,
@@ -611,6 +624,8 @@ pub mod protocol {
     pub struct SessionPromptReq {
         pub session_id: String,
         pub prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub images: Vec<super::llm::ImageAttachment>,
         #[serde(default)]
         pub model_config: Option<ModelConfig>,
         #[serde(default)]
@@ -1223,9 +1238,20 @@ pub mod ui {
             plugin_id: String,
             action_id: String,
             #[serde(default)]
+            supports_attachments: bool,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            attachment_hint: Option<String>,
+            #[serde(default)]
             bottom_left: Vec<UiNode>,
             #[serde(default)]
             bottom_right: Vec<UiNode>,
+        },
+        ImageGallery {
+            id: String,
+            #[serde(default)]
+            images: Vec<super::llm::ImageAttachment>,
+            #[serde(default)]
+            thumb_size: Option<u16>,
         },
         KeyValue {
             key: String,
@@ -1715,6 +1741,8 @@ pub mod providers {
         pub masked_key: Option<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pub model_reasoning_levels: BTreeMap<String, Vec<ReasoningEffort>>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub model_vision: BTreeMap<String, bool>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1736,6 +1764,8 @@ pub mod providers {
         pub active_reasoning_effort: Option<ReasoningEffort>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub active_reasoning_levels: Vec<ReasoningEffort>,
+        #[serde(default)]
+        pub active_supports_vision: bool,
         pub ready: bool,
     }
 
@@ -1781,6 +1811,8 @@ pub mod providers {
     pub struct ResolveModelRes {
         pub config: ModelConfig,
         pub provider_label: String,
+        #[serde(default)]
+        pub supports_vision: bool,
         pub ready: bool,
     }
 

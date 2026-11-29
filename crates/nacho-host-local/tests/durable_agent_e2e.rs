@@ -196,6 +196,7 @@ async fn durable_loop_survives_full_kernel_restart_and_hot_swap() -> Result<(), 
         &RunTurnReq {
             session_id: "s1".into(),
             prompt: "Create hello.txt".into(),
+            images: Vec::new(),
             model_config: mock_model(),
             max_steps: 8,
             step_budget: Some(1),

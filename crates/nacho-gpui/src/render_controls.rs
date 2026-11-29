@@ -1,11 +1,12 @@
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, AnyElement, App, Bounds, Focusable as _, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels, SharedString,
-    StatefulInteractiveElement as _, Styled as _, anchored, deferred, div, img, point,
-    prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, App, Bounds, ExternalPaths, Focusable as _, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
+    SharedString, StatefulInteractiveElement as _, Styled as _, anchored, deferred, div, img,
+    point, prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{Input, Textarea};
 use gpui_component::scroll::ScrollableElement as _;
@@ -485,8 +486,11 @@ fn render_circle_action(
                 cx.stop_propagation();
                 let mut req = base_req.clone();
                 if !field_ids.is_empty() {
+                    let images = this.collect_composer_images(&field_ids);
                     req.payload = inject_fields(this, &req.payload, &field_ids, cx);
-                    this.clear_composer_fields(&field_ids, window, cx);
+                    if images.is_empty() || this.composer_allows_images(&field_ids) {
+                        this.clear_composer_fields(&field_ids, window, cx);
+                    }
                 }
                 this.dispatch_ui_action(req, cx);
             }));
@@ -501,14 +505,18 @@ fn inject_fields(
     cx: &App,
 ) -> Value {
     let fields = app.collect_field_values(field_ids, cx);
-    match base_payload {
-        Value::Object(map) => {
-            let mut merged = map.clone();
-            merged.insert("fields".to_owned(), Value::Object(fields));
-            Value::Object(merged)
-        }
-        _ => json!({ "fields": fields }),
+    let images = app.collect_composer_images(field_ids);
+    let mut merged = match base_payload {
+        Value::Object(map) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    merged.insert("fields".to_owned(), Value::Object(fields));
+    if !images.is_empty()
+        && let Ok(val) = serde_json::to_value(&images)
+    {
+        merged.insert("images".to_owned(), val);
     }
+    Value::Object(merged)
 }
 
 fn list_item_shell(
@@ -2296,6 +2304,8 @@ fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         service,
         plugin_id,
         action_id,
+        supports_attachments,
+        attachment_hint,
         bottom_left,
         bottom_right,
     } = node
@@ -2309,13 +2319,49 @@ fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         plugin_id,
         action_id,
     };
+    rctx.app
+        .composer_supports_attachments
+        .insert(field_id.clone(), *supports_attachments);
     let state = rctx.app.ensure_composer(&spec, rctx.window, rctx.cx);
     let focused = state.focus_handle(rctx.cx).is_focused(rctx.window);
     let palette = rctx.palette;
-    let left_nodes = render_children(rctx, bottom_left, path, "cl");
+    let pending = rctx
+        .app
+        .composer_attachments
+        .get(field_id)
+        .cloned()
+        .unwrap_or_default();
+    let mut left_nodes = vec![render_attach_button(
+        rctx,
+        field_id,
+        *supports_attachments,
+        attachment_hint.as_deref(),
+    )];
+    left_nodes.extend(render_children(rctx, bottom_left, path, "cl"));
     let right_nodes = render_children(rctx, bottom_right, path, "cr");
 
-    let mut box_el = v_flex()
+    let mut box_el = composer_shell(focused, field_id, palette, rctx.cx);
+    if !pending.is_empty() {
+        box_el = box_el.child(crate::media::render_composer_tray(rctx, field_id, &pending));
+        if !*supports_attachments {
+            box_el = box_el.child(render_vision_warning(attachment_hint.as_deref(), palette));
+        }
+    }
+    box_el = box_el.child(render_composer_textarea(rctx, &state, field_id, &pending));
+    if !left_nodes.is_empty() || !right_nodes.is_empty() {
+        box_el = box_el.child(render_composer_footer(left_nodes, right_nodes));
+    }
+    box_el.into_any_element()
+}
+
+fn composer_shell(
+    focused: bool,
+    field_id: &str,
+    palette: NachoPalette,
+    cx: &mut gpui::Context<'_, NachoApp>,
+) -> gpui::Div {
+    let drop_fid = field_id.to_owned();
+    v_flex()
         .w_full()
         .rounded(px(16.))
         .bg(palette.card)
@@ -2337,17 +2383,120 @@ fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         .pt_3p5()
         .pb_2p5()
         .gap_3()
+        .on_drop::<ExternalPaths>(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+            this.attach_image_paths(&drop_fid, &paths.0, window, cx);
+        }))
+}
+
+fn render_composer_textarea(
+    rctx: &mut RenderCtx<'_, '_>,
+    state: &gpui::Entity<gpui_component::input::TextareaState>,
+    field_id: &str,
+    pending: &[crate::media::PendingImage],
+) -> AnyElement {
+    let palette = rctx.palette;
+    let token_lookup: HashMap<String, crate::media::TokenImageMeta> = pending
+        .iter()
+        .map(|item| {
+            (
+                item.attachment.id.clone(),
+                crate::media::TokenImageMeta {
+                    name: item.attachment.name.clone(),
+                    size_bytes: item.attachment.size_bytes,
+                    image: item.image.clone(),
+                },
+            )
+        })
+        .collect();
+    let paste_view = rctx.cx.entity().clone();
+    let paste_fid = field_id.to_owned();
+    let click_view = rctx.cx.entity().clone();
+    let click_fid = field_id.to_owned();
+    let textarea = Textarea::new(state)
+        .appearance(false)
+        .bordered(false)
+        .on_paste(move |clipboard, window, cx| {
+            paste_view.update(cx, |this, cx| {
+                this.handle_composer_paste(&paste_fid, clipboard, window, cx)
+            })
+        })
+        .token(move |token_ctx, _, _| {
+            crate::media::render_inline_token_chip(token_ctx, &token_lookup, palette)
+        })
+        .on_token_click(move |event, _, cx| {
+            let token_id = event.token().id().to_string();
+            click_view.update(cx, |this, cx| {
+                this.open_composer_lightbox_by_id(&click_fid, &token_id, cx);
+            });
+        });
+    div().w_full().min_h(px(56.)).child(textarea).into_any_element()
+}
+
+fn render_attach_button(
+    rctx: &mut RenderCtx<'_, '_>,
+    field_id: &str,
+    enabled: bool,
+    hint: Option<&str>,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let fid = field_id.to_owned();
+    let hover_group = SharedString::from(format!("attach-btn-{field_id}"));
+    let mut btn = h_flex()
+        .id(SharedString::from(format!("composer-attach-{field_id}")))
+        .group(hover_group.clone())
+        .size(px(28.))
+        .rounded(px(7.))
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(action_button_icon(
+            "paperclip",
+            14.,
+            palette.muted,
+            palette.text,
+            hover_group,
+        ));
+    btn = apply_action_tooltip(btn, hint);
+    if !enabled {
+        return btn.opacity(0.45).into_any_element();
+    }
+    btn.cursor_pointer()
+        .hover(move |s| s.bg(palette.hover))
+        .active(move |s| s.bg(palette.pressed))
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.prevent_default();
+        })
+        .on_click(rctx.cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.prompt_attach_images(fid.clone(), window, cx);
+        }))
+        .into_any_element()
+}
+
+fn render_vision_warning(hint: Option<&str>, palette: NachoPalette) -> AnyElement {
+    let msg = hint.unwrap_or("Selected model does not support images");
+    h_flex()
+        .items_center()
+        .gap_1p5()
+        .px_2p5()
+        .py_1()
+        .rounded(px(7.))
+        .bg(palette.pending_bg)
+        .border_1()
+        .border_color(palette.pending_fg)
+        .child(
+            Icon::empty()
+                .path(resolve_icon_path("triangle-alert"))
+                .size(px(12.))
+                .text_color(palette.pending_fg),
+        )
         .child(
             div()
-                .w_full()
-                .min_h(px(56.))
-                .child(Textarea::new(&state).appearance(false).bordered(false)),
-        );
-
-    if !left_nodes.is_empty() || !right_nodes.is_empty() {
-        box_el = box_el.child(render_composer_footer(left_nodes, right_nodes));
-    }
-    box_el.into_any_element()
+                .text_xs()
+                .text_color(palette.pending_fg)
+                .child(msg.to_owned()),
+        )
+        .into_any_element()
 }
 
 fn render_composer_footer(

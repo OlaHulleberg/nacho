@@ -164,6 +164,7 @@ impl FakeHost {
                 "max_tokens": null
             },
             "provider_label": "Anthropic",
+            "supports_vision": state["active_supports_vision"].as_bool().unwrap_or(false),
             "ready": state["ready"]
         })
     }
@@ -924,4 +925,57 @@ fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
     };
     let plain_tree = render(&plain_host);
     assert!(!plain_tree.contains("\"title\":\"Reasoning\""));
+}
+
+#[test]
+fn sends_images_to_vision_models_and_rejects_text_only_models() {
+    let image = json!({
+        "id": "img_1",
+        "name": "shot.png",
+        "mime_type": "image/png",
+        "size_bytes": 1200,
+        "data_base64": "AAAA"
+    });
+    let mut text_state = provider_state(true);
+    text_state["active_supports_vision"] = json!(false);
+    let text_host = FakeHost {
+        providers: Mutex::new(text_state),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    let rejected = action(&text_host, "send_prompt", json!({ "text": "hi", "images": [image.clone()] }));
+    assert!(!rejected.ok);
+    assert!(rejected.message.unwrap_or_default().contains("does not support image attachments"));
+
+    let mut vision_state = provider_state(true);
+    vision_state["active_supports_vision"] = json!(true);
+    let vision_host = FakeHost {
+        providers: Mutex::new(vision_state),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    let ok = action(
+        &vision_host,
+        "send_prompt",
+        json!({ "text": "See [Image: shot.png; ref=img_1]", "images": [image.clone()] }),
+    );
+    assert!(ok.ok);
+    let turns = vision_host.runtime_turns.lock().expect("turns");
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].images.len(), 1);
+    assert_eq!(turns[0].images[0].id, "img_1");
+
+    vision_host.events.lock().expect("events").insert(
+        turns[0].session_id.clone(),
+        vec![tool_event(
+            1,
+            "user_message",
+            json!({ "content": "See [Image: shot.png; ref=img_1]", "images": [image] }),
+        )],
+    );
+    let tree = render(&vision_host);
+    assert!(tree.contains("\"type\":\"image_gallery\""));
+    assert!(tree.contains("See [shot.png]"));
 }

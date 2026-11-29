@@ -31,6 +31,8 @@ pub(crate) struct ProviderConfig {
     pub fetched_models: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fetched_reasoning: BTreeMap<String, Vec<ReasoningEffort>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fetched_vision: BTreeMap<String, bool>,
     pub models_synced: bool,
     pub connected: bool,
 }

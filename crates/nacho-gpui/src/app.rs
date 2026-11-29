@@ -7,19 +7,22 @@ use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, FontWeight, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Point, Render,
-    ScrollHandle, Styled as _, Window, WindowDecorations, div, img, px,
+    App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle, FontWeight,
+    Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    PathPromptOptions, Pixels, Point, Render, ScrollHandle, Styled as _, Window, WindowDecorations,
+    div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_component::{Disableable as _, Sizable as _, Size, h_flex, v_flex};
+use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::ui::{DropdownItem, UiActionReq, UiSnapshot};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::client::{ClientError, DEFAULT_LOCAL_RPC_URL, EndpointKind, NachoClient};
+use crate::media::{self, LightboxEntry, LightboxState, MAX_ATTACHMENTS_PER_MESSAGE, PendingImage};
 use crate::theme::{NachoPalette, NachoThemeMode, apply_gpui_theme_with_patch};
 use crate::transport::{LaunchMode, RefreshSignal, UiTransport, boot_in_process};
 use crate::ui_renderer::render_ui_root;
@@ -109,6 +112,11 @@ pub struct NachoApp {
     pub text_inputs: HashMap<String, Entity<InputState>>,
     pub masked_text_inputs: HashSet<String>,
     pub composers: HashMap<String, Entity<TextareaState>>,
+    pub composer_attachments: HashMap<String, Vec<PendingImage>>,
+    pub composer_supports_attachments: HashMap<String, bool>,
+    pub image_cache: HashMap<String, Arc<Image>>,
+    pub lightbox: Option<LightboxState>,
+    next_attachment_id: u64,
     pub disclosures: HashMap<String, bool>,
     pub disclosure_epochs: HashMap<String, u64>,
     pub collapsing_disclosures: HashMap<String, u64>,
@@ -164,6 +172,11 @@ impl NachoApp {
             text_inputs: HashMap::new(),
             masked_text_inputs: HashSet::new(),
             composers: HashMap::new(),
+            composer_attachments: HashMap::new(),
+            composer_supports_attachments: HashMap::new(),
+            image_cache: HashMap::new(),
+            lightbox: None,
+            next_attachment_id: 1,
             disclosures: HashMap::new(),
             disclosure_epochs: HashMap::new(),
             collapsing_disclosures: HashMap::new(),
@@ -359,7 +372,214 @@ impl NachoApp {
                     state.set_value("", window, cx);
                 });
             }
+            self.composer_attachments.remove(field_id);
         }
+    }
+
+    pub fn collect_composer_images(&self, field_ids: &[String]) -> Vec<ImageAttachment> {
+        let mut out = Vec::new();
+        for field_id in field_ids {
+            if let Some(items) = self.composer_attachments.get(field_id) {
+                out.extend(items.iter().map(|item| item.attachment.clone()));
+            }
+        }
+        out
+    }
+
+    pub fn composer_allows_images(&self, field_ids: &[String]) -> bool {
+        field_ids
+            .iter()
+            .all(|id| self.composer_supports_attachments.get(id).copied().unwrap_or(false))
+    }
+
+    pub fn next_image_id(&mut self) -> String {
+        let seq = self.next_attachment_id;
+        self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
+        format!("img_{seq}")
+    }
+
+    pub fn attach_pending_image(
+        &mut self,
+        field_id: &str,
+        pending: PendingImage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list = self
+            .composer_attachments
+            .entry(field_id.to_owned())
+            .or_default();
+        if list.len() >= MAX_ATTACHMENTS_PER_MESSAGE {
+            return;
+        }
+        let token = media::inline_token_for(&pending.attachment);
+        self.image_cache
+            .insert(pending.attachment.id.clone(), pending.image.clone());
+        list.push(pending);
+        if let Some(composer) = self.composers.get(field_id).cloned() {
+            composer.update(cx, |state, cx| {
+                let _ = state.replace_with_token(token, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn handle_composer_paste(
+        &mut self,
+        field_id: &str,
+        clipboard: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut consumed = false;
+        for entry in clipboard.entries() {
+            match entry {
+                ClipboardEntry::Image(source) => {
+                    let id = self.next_image_id();
+                    if let Some(pending) = media::from_clipboard_image(source, id) {
+                        self.attach_pending_image(field_id, pending, window, cx);
+                        consumed = true;
+                    }
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    if self.attach_image_paths(field_id, &paths.0, window, cx) > 0 {
+                        consumed = true;
+                    }
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        consumed
+    }
+
+    pub fn attach_image_paths(
+        &mut self,
+        field_id: &str,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let mut attached = 0;
+        for path in paths {
+            let id = self.next_image_id();
+            if let Some(pending) = media::from_path(path, id) {
+                self.attach_pending_image(field_id, pending, window, cx);
+                attached += 1;
+            }
+        }
+        attached
+    }
+
+    pub fn prompt_attach_images(
+        &mut self,
+        field_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach images".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.attach_image_paths(&field_id, &paths, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn remove_composer_image(
+        &mut self,
+        field_id: &str,
+        attachment_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(items) = self.composer_attachments.get_mut(field_id) {
+            items.retain(|item| item.attachment.id != attachment_id);
+        }
+        if let Some(composer) = self.composers.get(field_id).cloned() {
+            composer.update(cx, |state, cx| {
+                media::strip_token_id(state, attachment_id, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn open_composer_lightbox_by_id(
+        &mut self,
+        field_id: &str,
+        attachment_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(items) = self.composer_attachments.get(field_id) else {
+            return;
+        };
+        let entries: Vec<LightboxEntry> = items
+            .iter()
+            .map(|item| LightboxEntry {
+                name: item.attachment.name.clone(),
+                size_bytes: item.attachment.size_bytes,
+                image: item.image.clone(),
+            })
+            .collect();
+        if let Some(idx) = items
+            .iter()
+            .position(|item| item.attachment.id == attachment_id)
+        {
+            self.open_lightbox(entries, idx, cx);
+        }
+    }
+
+    pub fn open_lightbox(
+        &mut self,
+        images: Vec<LightboxEntry>,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if images.is_empty() {
+            return;
+        }
+        self.open_dropdown = None;
+        self.open_context_menu = None;
+        self.lightbox = Some(LightboxState {
+            index: index.min(images.len() - 1),
+            images,
+        });
+        cx.notify();
+    }
+
+    pub fn close_lightbox(&mut self, cx: &mut Context<Self>) {
+        if self.lightbox.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn step_lightbox(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(state) = self.lightbox.as_mut() else {
+            return;
+        };
+        if state.images.len() <= 1 {
+            return;
+        }
+        let len = state.images.len() as isize;
+        let next = (state.index as isize + delta).rem_euclid(len);
+        state.index = next as usize;
+        cx.notify();
+    }
+
+    pub fn cached_attachment_image(&mut self, attachment: &ImageAttachment) -> Option<Arc<Image>> {
+        if let Some(existing) = self.image_cache.get(&attachment.id) {
+            return Some(existing.clone());
+        }
+        let decoded = media::decode_attachment_image(attachment)?;
+        self.image_cache
+            .insert(attachment.id.clone(), decoded.clone());
+        Some(decoded)
     }
 
     pub fn clear_masked_fields(
@@ -644,16 +864,27 @@ impl NachoApp {
         cx.subscribe_in(&state, window, move |this, entity, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                 let text = entity.read(cx).value().trim().to_owned();
-                if text.is_empty() {
+                let ids = [field_id.clone()];
+                let images = this.collect_composer_images(&ids);
+                if text.is_empty() && images.is_empty() {
                     return;
                 }
-                entity.update(cx, |s, cx| s.set_value("", window, cx));
+                if images.is_empty() || this.composer_allows_images(&ids) {
+                    this.clear_composer_fields(&ids, window, cx);
+                }
+                let mut payload = Map::new();
+                payload.insert("text".to_owned(), Value::String(text));
+                if !images.is_empty()
+                    && let Ok(val) = serde_json::to_value(&images)
+                {
+                    payload.insert("images".to_owned(), val);
+                }
                 let req = UiActionReq {
                     surface_id: field_id.clone(),
                     plugin_id: plugin_id.clone(),
                     service: service.clone(),
                     action_id: action_id.clone(),
-                    payload: json!({ "text": text }),
+                    payload: Value::Object(payload),
                 };
                 this.dispatch_ui_action(req, cx);
             }
@@ -771,6 +1002,16 @@ impl NachoApp {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let cmd = (mods.control || mods.platform) && !mods.alt && !mods.shift;
+        if self.lightbox.is_some() {
+            if key.eq_ignore_ascii_case("escape") {
+                self.close_lightbox(cx);
+            } else if key.eq_ignore_ascii_case("left") {
+                self.step_lightbox(-1, cx);
+            } else if key.eq_ignore_ascii_case("right") {
+                self.step_lightbox(1, cx);
+            }
+            return;
+        }
         if key.eq_ignore_ascii_case("escape") {
             if self.open_context_menu.is_some() {
                 self.close_context_menu(cx);
@@ -838,6 +1079,9 @@ impl Render for NachoApp {
             root = root.child(crate::render_layout::render_context_menu_overlay(
                 &menu, palette, cx,
             ));
+        }
+        if let Some(lb) = self.lightbox.clone() {
+            root = root.child(media::render_lightbox_overlay(&lb, palette, cx));
         }
         root
     }

@@ -208,6 +208,7 @@ fn preset(id: &str, requires_key: bool) -> ProviderPreset {
         base_url_override: None,
         masked_key: None,
         model_reasoning_levels: Default::default(),
+        model_vision: Default::default(),
     }
 }
 
@@ -522,4 +523,27 @@ fn set_reasoning_filters_and_clamps_by_model_capabilities() {
         ))
         .is_err()
     );
+}
+
+#[test]
+fn vision_support_tracks_active_model() {
+    let host = FakeHost::default();
+    register(&host, preset("alpha", true));
+    save(&host, "alpha", Some("sk-alpha"), None, Some("claude-sonnet-4-5"));
+    let vision_state = state(&host);
+    assert!(vision_state.active_supports_vision);
+    let resolved: ResolveModelRes =
+        serde_json::from_value(dispatch(&host, "resolve_model", Value::Null)).expect("resolve");
+    assert!(resolved.supports_vision);
+
+    let text_only: ProviderStateRes = serde_json::from_value(dispatch(
+        &host,
+        "select_model",
+        json!({ "provider_id": "alpha", "model": "deepseek-reasoner" }),
+    ))
+    .expect("select text-only");
+    assert!(!text_only.active_supports_vision);
+    let resolved_text: ResolveModelRes =
+        serde_json::from_value(dispatch(&host, "resolve_model", Value::Null)).expect("resolve");
+    assert!(!resolved_text.supports_vision);
 }

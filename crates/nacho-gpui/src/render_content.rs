@@ -44,6 +44,11 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyEl
             render_progress(*value, *max, label.as_deref(), palette)
         }
         UiNode::Spinner { label, size } => render_spinner(rctx, label.as_deref(), *size, palette),
+        UiNode::ImageGallery {
+            id,
+            images,
+            thumb_size,
+        } => crate::media::render_image_gallery(rctx, id, images, *thumb_size),
         _ => div().into_any_element(),
     }
 }

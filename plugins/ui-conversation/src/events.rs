@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::session::SessionEvent;
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
@@ -284,11 +285,73 @@ fn content(payload: &Value) -> String {
         .to_owned()
 }
 
+fn user_images(payload: &Value) -> Vec<ImageAttachment> {
+    payload
+        .get("images")
+        .and_then(|value| serde_json::from_value::<Vec<ImageAttachment>>(value.clone()).ok())
+        .unwrap_or_default()
+}
+
+fn format_user_display_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let Some(rel_start) = text[cursor..].find("[Image:") else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+        let start = cursor + rel_start;
+        let Some(rel_end) = text[start..].find(']') else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+        let end = start + rel_end + 1;
+        out.push_str(&text[cursor..start]);
+        let token = &text[start..end];
+        if let Some(name) = mention_display_name(token) {
+            out.push('[');
+            out.push_str(name);
+            out.push(']');
+        } else {
+            out.push_str(token);
+        }
+        cursor = end;
+    }
+    out
+}
+
+fn mention_display_name(token: &str) -> Option<&str> {
+    let inner = token.strip_prefix("[Image:")?.strip_suffix(']')?;
+    let (name_part, _ref_part) = inner.rsplit_once("; ref=")?;
+    let name = name_part.trim();
+    (!name.is_empty()).then_some(name)
+}
+
 fn user_message(event: &SessionEvent) -> UiNode {
     let group_id = format!("msg-{}", event.seq);
-    let text = content(&event.payload);
+    let raw_text = content(&event.payload);
+    let display_text = format_user_display_text(&raw_text);
+    let images = user_images(&event.payload);
+    let mut bubble_children = Vec::new();
+    if !images.is_empty() {
+        bubble_children.push(UiNode::ImageGallery {
+            id: format!("user-imgs-{}", event.seq),
+            images,
+            thumb_size: Some(72),
+        });
+    }
+    if !display_text.trim().is_empty() {
+        bubble_children.push(UiNode::SelectableText {
+            id: format!("user-{}", event.seq),
+            value: display_text.clone(),
+            size: TextSize::Sm,
+            tone: UiTone::Default,
+        });
+    }
     let bubble = nodes::boxed(
         NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(8),
             max_width: Some(560),
             padding_x: Some(14),
             padding_y: Some(10),
@@ -296,12 +359,7 @@ fn user_message(event: &SessionEvent) -> UiNode {
             bg: Some(SurfaceBg::UserBubble),
             ..NodeStyle::default()
         },
-        vec![UiNode::SelectableText {
-            id: format!("user-{}", event.seq),
-            value: text.clone(),
-            size: TextSize::Sm,
-            tone: UiTone::Default,
-        }],
+        bubble_children,
     );
     let row = nodes::boxed(
         NodeStyle {
@@ -311,7 +369,7 @@ fn user_message(event: &SessionEvent) -> UiNode {
         },
         vec![bubble],
     );
-    let actions = user_hover_actions(event, &text, &group_id);
+    let actions = user_hover_actions(event, &display_text, &group_id);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,

@@ -20,5 +20,6 @@ pub(crate) fn preset() -> ProviderPreset {
         base_url_override: None,
         masked_key: None,
         model_reasoning_levels: Default::default(),
+        model_vision: Default::default(),
     }
 }
