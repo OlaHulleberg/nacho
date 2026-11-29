@@ -21,6 +21,7 @@ pub(crate) fn stage(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
+            flex_grow: Some(1),
             full_height: true,
             bg: Some(SurfaceBg::Canvas),
             ..NodeStyle::default()

@@ -41,11 +41,12 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let git = project_status(host, &projects).await;
     let title = thread_title(&studio, &sessions);
     let parent_link = subagent_parent(&studio, &sessions);
+    let has_messages = !events.is_empty() || stream_draft.is_some();
     let mut main = Vec::new();
     if let Some(message) = &studio.status_banner {
         main.push(banner_row(message));
     }
-    if events.is_empty() && stream_draft.is_none() {
+    if !has_messages {
         main.push(hero(&runtimes, &providers, &projects));
     } else {
         main.push(stream(&events, &files, running, stream_draft.as_deref()));
@@ -58,9 +59,12 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
         project: projects.active.as_ref(),
         git: &git,
         studio: &studio,
-        has_messages: !events.is_empty(),
+        has_messages,
     });
-    Ok(nodes::stage(vec![top, stage_body(main, &studio.drawer)]))
+    Ok(nodes::stage(vec![
+        top,
+        stage_body(main, &studio.drawer, has_messages),
+    ]))
 }
 
 fn banner_row(message: &str) -> UiNode {
@@ -74,9 +78,9 @@ fn banner_row(message: &str) -> UiNode {
     )
 }
 
-fn stage_body(main: Vec<UiNode>, drawer: &str) -> UiNode {
+fn stage_body(main: Vec<UiNode>, drawer: &str, has_messages: bool) -> UiNode {
     let mut cols = vec![nodes::stage(main)];
-    if matches!(drawer, "changes" | "files" | "agents") {
+    if has_messages && matches!(drawer, "changes" | "files" | "agents") {
         cols.push(UiNode::SlotRef {
             slot: "right_drawer".to_owned(),
         });
@@ -320,14 +324,12 @@ fn header(data: HeaderData<'_>) -> UiNode {
     if data.has_messages {
         left.push(nodes::badge(data.active.label.as_str(), UiTone::Muted));
     }
-    let drawer_open = matches!(data.studio.drawer.as_str(), "changes" | "files" | "agents");
-    nodes::boxed(
-        header_style(),
-        vec![
-            nodes::row(10, left),
-            right_actions(data.git, data.studio.drawer.as_str(), drawer_open),
-        ],
-    )
+    let mut bar_children = vec![nodes::row(10, left)];
+    if data.has_messages {
+        let drawer_open = matches!(data.studio.drawer.as_str(), "changes" | "files" | "agents");
+        bar_children.push(right_actions(data.git, drawer_open));
+    }
+    nodes::boxed(header_style(), bar_children)
 }
 
 fn header_style() -> NodeStyle {
@@ -343,58 +345,24 @@ fn header_style() -> NodeStyle {
     }
 }
 
-fn right_actions(git: &GitStatusRes, drawer: &str, drawer_open: bool) -> UiNode {
+fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {
     let dirty = git.total_additions + git.total_deletions > 0;
-    let agents = Action::new("conv-drawer-agents", "service.ui.shell", "toggle_drawer")
-        .icon("bot")
-        .tooltip(if drawer == "agents" {
-            "Hide agents & swarm"
-        } else {
-            "Show agents & swarm"
-        })
-        .variant(if drawer == "agents" {
-            ButtonVariant::Secondary
-        } else {
-            ButtonVariant::Icon
-        })
-        .payload(json!({ "drawer": "agents" }))
-        .build();
-    let mut changes = Action::new("conv-drawer-changes", "service.ui.shell", "toggle_drawer")
+    let mut toggle = Action::new("conv-drawer-changes", "service.ui.shell", "toggle_panel")
         .icon(if dirty { "file-diff" } else { "file-code" })
         .tooltip(if drawer_open {
-            "Hide workspace drawer"
+            "Hide workbench"
         } else {
-            "Show workspace drawer"
+            "Show workbench"
         })
-        .variant(if dirty || matches!(drawer, "changes" | "files") {
+        .variant(if dirty || drawer_open {
             ButtonVariant::Secondary
         } else {
             ButtonVariant::Icon
-        })
-        .payload(json!({ "drawer": "changes" }));
+        });
     if dirty {
-        changes = changes.label(&format!("+{} -{}", git.total_additions, git.total_deletions));
+        toggle = toggle.label(&format!("+{} -{}", git.total_additions, git.total_deletions));
     }
-    let models = Action::new("conv-jump-settings", "service.ui.shell", "set_view")
-        .icon("sliders-horizontal")
-        .tooltip("Settings")
-        .variant(ButtonVariant::Icon)
-        .payload(json!({ "view": "settings" }))
-        .build();
-    let panel = Action::new("conv-toggle-panel", "service.ui.shell", "toggle_panel")
-        .icon("panel-right")
-        .tooltip(if drawer_open {
-            "Hide workbench panel"
-        } else {
-            "Show workbench panel"
-        })
-        .variant(if drawer_open {
-            ButtonVariant::Secondary
-        } else {
-            ButtonVariant::Icon
-        })
-        .build();
-    nodes::row(6, vec![agents, changes.build(), models, panel])
+    toggle.build()
 }
 
 fn hero(runtimes: &RuntimeView, providers: &ProvidersView, projects: &ProjectsView) -> UiNode {

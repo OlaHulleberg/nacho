@@ -156,7 +156,7 @@ fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
             icon_fg: palette.muted,
             hover_fg: palette.text,
         },
-        ButtonVariant::Ghost | ButtonVariant::Icon | ButtonVariant::CompactIcon => ButtonStyle {
+        ButtonVariant::Ghost | ButtonVariant::Icon => ButtonStyle {
             bg: gpui::transparent_black(),
             hover_bg: palette.hover,
             pressed_bg: palette.pressed,
@@ -166,28 +166,42 @@ fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
             icon_fg: palette.muted,
             hover_fg: palette.text,
         },
-        ButtonVariant::Danger | ButtonVariant::CircleStop => ButtonStyle {
-            bg: palette.failed_bg,
-            hover_bg: Hsla {
-                a: 0.26,
-                ..palette.failed_fg
-            },
-            pressed_bg: Hsla {
-                a: 0.34,
-                ..palette.failed_fg
-            },
-            border: Some(Hsla {
-                a: 0.32,
-                ..palette.failed_fg
-            }),
-            hover_border: Some(Hsla {
-                a: 0.55,
-                ..palette.failed_fg
-            }),
-            fg: palette.failed_fg,
-            icon_fg: palette.failed_fg,
-            hover_fg: palette.failed_fg,
+        ButtonVariant::CompactIcon => ButtonStyle {
+            bg: gpui::transparent_black(),
+            hover_bg: palette.pressed,
+            pressed_bg: palette.border_strong,
+            border: Some(gpui::transparent_black()),
+            hover_border: Some(palette.border_strong),
+            fg: palette.muted,
+            icon_fg: palette.muted,
+            hover_fg: palette.text,
         },
+        ButtonVariant::Danger | ButtonVariant::CircleStop => danger_button_style(palette),
+    }
+}
+
+fn danger_button_style(palette: NachoPalette) -> ButtonStyle {
+    ButtonStyle {
+        bg: palette.failed_bg,
+        hover_bg: Hsla {
+            a: 0.26,
+            ..palette.failed_fg
+        },
+        pressed_bg: Hsla {
+            a: 0.34,
+            ..palette.failed_fg
+        },
+        border: Some(Hsla {
+            a: 0.32,
+            ..palette.failed_fg
+        }),
+        hover_border: Some(Hsla {
+            a: 0.55,
+            ..palette.failed_fg
+        }),
+        fg: palette.failed_fg,
+        icon_fg: palette.failed_fg,
+        hover_fg: palette.failed_fg,
     }
 }
 
@@ -394,7 +408,7 @@ fn styled_action_shell(
         .font_weight(FontWeight::MEDIUM)
         .text_color(style.fg);
     el = if variant == ButtonVariant::CompactIcon {
-        el.size(px(20.)).rounded(px(6.))
+        el.size(px(22.)).rounded(px(6.))
     } else if icon_only {
         el.size(px(28.)).rounded(px(7.))
     } else if matches!(variant, ButtonVariant::Ghost | ButtonVariant::Icon) {

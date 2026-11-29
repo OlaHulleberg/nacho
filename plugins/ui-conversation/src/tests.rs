@@ -645,17 +645,29 @@ fn chat_composer_exposes_runtime_project_and_model_dropdowns() {
 }
 
 #[test]
-fn chat_header_shows_real_git_totals() {
+fn chat_header_shows_real_git_totals_only_in_active_threads() {
     let host = FakeHost {
         providers: Mutex::new(provider_state(true)),
         runtimes: Mutex::new(runtimes(true)),
         projects: Mutex::new(projects()),
         ..FakeHost::default()
     };
+    let empty_tree = render(&host);
+    assert!(!empty_tree.contains("conv-drawer-changes"));
+    assert!(!empty_tree.contains("\"slot\":\"right_drawer\""));
+
     host.seed_studio(json!({ "selected_session_id": "sess-1" }));
+    host.events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            "sess-1".to_owned(),
+            vec![tool_event(1, "user_message", json!({ "content": "hi" }))],
+        );
     let tree = render(&host);
     assert!(tree.contains("file-diff"));
     assert!(tree.contains("+7 -2"));
+    assert!(tree.contains("\"slot\":\"right_drawer\""));
 }
 
 #[test]
@@ -863,6 +875,14 @@ fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
         projects: Mutex::new(projects()),
         ..FakeHost::default()
     };
+    host.seed_studio(json!({ "selected_session_id": "sess-r" }));
+    host.events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            "sess-r".to_owned(),
+            vec![tool_event(1, "user_message", json!({ "content": "hi" }))],
+        );
     let tree = render(&host);
     for needle in [
         "claude-sonnet-4-5 · High",
@@ -874,11 +894,14 @@ fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
         "\"id\":\"reasoning-level-high\"",
         "\"action_id\":\"set_reasoning\"",
         "\"slot\":\"right_drawer\"",
-        "\"id\":\"conv-toggle-panel\"",
+        "\"id\":\"conv-drawer-changes\"",
         "\"action_id\":\"toggle_panel\"",
     ] {
         assert!(tree.contains(needle), "missing {needle}");
     }
+    assert!(!tree.contains("conv-toggle-panel"));
+    assert!(!tree.contains("conv-drawer-agents"));
+    assert!(!tree.contains("conv-jump-settings"));
     assert!(!tree.contains("\"id\":\"reasoning-level-off\""));
     assert!(!tree.contains("\"id\":\"reasoning-level-extra\""));
     let res = action(&host, "set_reasoning", json!({ "reasoning_effort": "high" }));
