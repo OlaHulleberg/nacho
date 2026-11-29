@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use js_sys::{Array, Object, Reflect};
@@ -10,7 +10,8 @@ use wasm_bindgen::JsValue;
 use worker::{Env, Headers, Method, Request, RequestInit};
 
 use crate::container_cf::{
-    self, CONTAINER_BACKEND, await_js, call_js, is_available, js_message, lookup_binding,
+    self, CONTAINER_BACKEND, ExecContext, await_js, call_js, is_available, js_message,
+    lookup_binding,
 };
 use crate::shell;
 use crate::stream_cf::StreamHub;
@@ -74,6 +75,7 @@ export default {
 struct SessionShellCtx {
     cwd: String,
     env: BTreeMap<String, String>,
+    pending_deletes: BTreeSet<String>,
 }
 
 pub struct CfExecRouterPlugin {
@@ -174,23 +176,47 @@ impl CfExecRouterPlugin {
         }
     }
 
-    fn session_ctx(&self, session_id: &str) -> (String, BTreeMap<String, String>) {
+    fn session_ctx(&self, session_id: &str) -> (String, BTreeMap<String, String>, Vec<String>) {
         let guard = self
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
             .get(session_id)
-            .map(|ctx| (ctx.cwd.clone(), ctx.env.clone()))
+            .map(|ctx| {
+                (
+                    ctx.cwd.clone(),
+                    ctx.env.clone(),
+                    ctx.pending_deletes.iter().cloned().collect(),
+                )
+            })
             .unwrap_or_default()
     }
 
-    fn save_session_ctx(&self, session_id: &str, cwd: String, env: BTreeMap<String, String>) {
+    fn save_session_ctx(&self, session_id: &str, outcome: &shell::ShellRunOutcome) {
         let mut guard = self
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(session_id.to_owned(), SessionShellCtx { cwd, env });
+        let entry = guard.entry(session_id.to_owned()).or_default();
+        entry.cwd = outcome.cwd.clone();
+        entry.env = outcome.env.clone();
+        for path in outcome.result.file_changes.keys() {
+            entry.pending_deletes.remove(path);
+        }
+        for path in &outcome.result.deleted_files {
+            entry.pending_deletes.insert(path.clone());
+        }
+    }
+
+    fn clear_pending_deletes(&self, session_id: &str) {
+        let mut guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get_mut(session_id) {
+            entry.pending_deletes.clear();
+        }
     }
 
     async fn run_isolate(&self, req: ExecRequest) -> Result<ExecResult, KernelError> {
@@ -247,9 +273,17 @@ impl CfExecRouterPlugin {
                 CONTAINER_BACKEND,
             ));
         }
-        let (cwd, env_vars) = self.session_ctx(&req.session_id);
-        match container_cf::exec_streaming(&self.env, &self.hub, req, &cwd, &env_vars).await {
-            Ok(res) => Ok(res),
+        let (cwd, env_vars, pending_deletes) = self.session_ctx(&req.session_id);
+        let exec_ctx = ExecContext {
+            cwd: &cwd,
+            env_vars: &env_vars,
+            pending_deletes: &pending_deletes,
+        };
+        match container_cf::exec_streaming(&self.env, &self.hub, req, &exec_ctx).await {
+            Ok(res) => {
+                self.clear_pending_deletes(&req.session_id);
+                Ok(res)
+            }
             Err(err) => Ok(error_exec_result(err, CONTAINER_BACKEND)),
         }
     }
@@ -275,7 +309,7 @@ impl CfExecRouterPlugin {
                 backend_used: "cf-shell".to_owned(),
             });
         }
-        let (cwd, env_vars) = self.session_ctx(&req.session_id);
+        let (cwd, env_vars, _) = self.session_ctx(&req.session_id);
         let outcome = shell::run_stateful(&req, cwd, env_vars).await;
         if outcome.missing_command.is_some()
             && req.backend == ExecBackendHint::Auto
@@ -283,7 +317,7 @@ impl CfExecRouterPlugin {
         {
             return self.run_container(&req).await;
         }
-        self.save_session_ctx(&req.session_id, outcome.cwd, outcome.env);
+        self.save_session_ctx(&req.session_id, &outcome);
         Ok(outcome.result)
     }
 }

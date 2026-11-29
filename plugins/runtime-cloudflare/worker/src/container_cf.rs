@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use futures_util::StreamExt;
 use js_sys::{Array, Function, Promise, Reflect};
 use nacho_contracts::exec::{ExecRequest, ExecResult, RepoHydration};
 use nacho_contracts::runtime::{ComputeState, ComputeStatus};
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use worker::{Env, Headers, Method, Request, RequestInit};
+use worker::{Env, Headers, Method, Request, RequestInit, Response, Stub};
 
 use crate::stream_cf::StreamHub;
 
@@ -30,12 +31,13 @@ struct HydrateBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     patch: Option<&'a str>,
     files: &'a BTreeMap<String, String>,
+    deleted_files: &'a [String],
 }
 
 #[derive(Serialize)]
 struct SyncBody<'a> {
     files: &'a BTreeMap<String, String>,
-    deleted_files: Vec<String>,
+    deleted_files: &'a [String],
 }
 
 #[derive(Serialize)]
@@ -59,6 +61,12 @@ struct SandboxStatusPayload {
     detail: Option<String>,
 }
 
+pub struct ExecContext<'a> {
+    pub cwd: &'a str,
+    pub env_vars: &'a BTreeMap<String, String>,
+    pub pending_deletes: &'a [String],
+}
+
 pub async fn is_available(env: &Env, session_id: &str) -> bool {
     if !has_container_binding(env) {
         return false;
@@ -67,8 +75,7 @@ pub async fn is_available(env: &Env, session_id: &str) -> bool {
 }
 
 pub fn has_container_binding(env: &Env) -> bool {
-    let val = JsValue::from(env.clone());
-    lookup_binding(&val, CONTAINER_BINDING).is_ok()
+    env.durable_object(CONTAINER_BINDING).is_ok()
 }
 
 pub fn lookup_binding(env: &JsValue, name: &str) -> Result<JsValue, String> {
@@ -113,21 +120,12 @@ pub fn call_js(target: &JsValue, name: &str, args: &Array) -> Result<JsValue, St
     func.apply(target, args).map_err(|e| js_message(&e))
 }
 
-fn container_stub(env: &Env, session_id: &str) -> Result<JsValue, String> {
-    let env_js = JsValue::from(env.clone());
-    let binding = lookup_binding(&env_js, CONTAINER_BINDING)?;
-    match Reflect::get(&binding, &JsValue::from_str("idFromName"))
-        .ok()
-        .and_then(|v| v.dyn_into::<Function>().ok())
-    {
-        Some(id_from_name) => {
-            let id = id_from_name
-                .call1(&binding, &JsValue::from_str(session_id))
-                .map_err(|e| js_message(&e))?;
-            call_js(&binding, "get", &Array::of1(&id))
-        }
-        None => Ok(binding),
-    }
+fn container_stub(env: &Env, session_id: &str) -> Result<Stub, String> {
+    let ns = env
+        .durable_object(CONTAINER_BINDING)
+        .map_err(|e| e.to_string())?;
+    let id = ns.id_from_name(session_id).map_err(|e| e.to_string())?;
+    id.get_stub().map_err(|e| e.to_string())
 }
 
 fn build_request(method: Method, path: &str, body: Option<String>) -> Result<Request, String> {
@@ -143,37 +141,23 @@ fn build_request(method: Method, path: &str, body: Option<String>) -> Result<Req
     Request::new_with_init(&url, &init).map_err(|e| e.to_string())
 }
 
-async fn stub_fetch(stub: &JsValue, req: Request) -> Result<JsValue, String> {
-    let req_js = JsValue::from(req.inner().to_owned());
-    await_js(call_js(stub, "fetch", &Array::of1(&req_js))?).await
-}
-
-async fn response_text(response: &JsValue) -> Result<String, String> {
-    let val = await_js(call_js(response, "text", &Array::new())?).await?;
-    val.as_string()
-        .ok_or_else(|| "sandbox returned non-text response".to_owned())
+async fn stub_fetch(stub: &Stub, req: Request) -> Result<Response, String> {
+    stub.fetch_with_request(req)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
     let Ok(stub) = container_stub(env, session_id) else {
-        return ComputeStatus {
-            session_id: session_id.to_owned(),
-            runtime_id: "cloudflare".to_owned(),
-            state: ComputeState::IsolateOnly,
-            tier: Some("isolate".to_owned()),
-            instance_size: None,
-            detail: Some("Zero-container isolate (container binding not enabled)".to_owned()),
-            can_sleep: false,
-            can_pull_changes: true,
-        };
+        return isolate_only_status(session_id);
     };
     let Ok(req) = build_request(Method::Get, "/__sandbox/status", None) else {
         return sleeping_status(session_id, None);
     };
-    let Ok(resp) = stub_fetch(&stub, req).await else {
+    let Ok(mut resp) = stub_fetch(&stub, req).await else {
         return sleeping_status(session_id, None);
     };
-    let Ok(text) = response_text(&resp).await else {
+    let Ok(text) = resp.text().await else {
         return sleeping_status(session_id, None);
     };
     let parsed: SandboxStatusPayload = serde_json::from_str(&text).unwrap_or_default();
@@ -198,6 +182,19 @@ pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
             })
         }),
         can_sleep: awake,
+        can_pull_changes: true,
+    }
+}
+
+fn isolate_only_status(session_id: &str) -> ComputeStatus {
+    ComputeStatus {
+        session_id: session_id.to_owned(),
+        runtime_id: "cloudflare".to_owned(),
+        state: ComputeState::IsolateOnly,
+        tier: Some("isolate".to_owned()),
+        instance_size: None,
+        detail: Some("Zero-container isolate (container binding not enabled)".to_owned()),
+        can_sleep: false,
         can_pull_changes: true,
     }
 }
@@ -229,17 +226,18 @@ pub async fn fetch_changes(env: &Env, session_id: &str) -> Result<Option<Value>,
     }
     let stub = container_stub(env, session_id)?;
     let req = build_request(Method::Get, "/changes", None)?;
-    let resp = stub_fetch(&stub, req).await?;
-    let text = response_text(&resp).await?;
+    let mut resp = stub_fetch(&stub, req).await?;
+    let text = resp.text().await.map_err(|e| e.to_string())?;
     let val: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     Ok(Some(val))
 }
 
-pub async fn ensure_hydrated(
+async fn ensure_hydrated(
     env: &Env,
     session_id: &str,
     hydration: Option<&RepoHydration>,
     workspace_files: &BTreeMap<String, String>,
+    deleted_files: &[String],
 ) -> Result<(), String> {
     let stub = container_stub(env, session_id)?;
     let current = status(env, session_id).await;
@@ -263,14 +261,15 @@ pub async fn ensure_hydrated(
             bundle_base64: hydration.and_then(|h| h.bundle_base64.as_deref()),
             patch: hydration.and_then(|h| h.patch.as_deref()),
             files: &merged,
+            deleted_files,
         };
         let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
         let req = build_request(Method::Post, "/hydrate", Some(payload))?;
         let _ = stub_fetch(&stub, req).await?;
-    } else if !workspace_files.is_empty() {
+    } else if !workspace_files.is_empty() || !deleted_files.is_empty() {
         let sync = SyncBody {
             files: workspace_files,
-            deleted_files: Vec::new(),
+            deleted_files,
         };
         let payload = serde_json::to_string(&sync).map_err(|e| e.to_string())?;
         let req = build_request(Method::Post, "/sync", Some(payload))?;
@@ -283,59 +282,77 @@ pub async fn exec_streaming(
     env: &Env,
     hub: &StreamHub,
     req: &ExecRequest,
-    cwd: &str,
-    env_vars: &BTreeMap<String, String>,
+    ctx: &ExecContext<'_>,
 ) -> Result<ExecResult, String> {
-    ensure_hydrated(env, &req.session_id, req.hydration.as_ref(), &req.workspace_files).await?;
+    ensure_hydrated(
+        env,
+        &req.session_id,
+        req.hydration.as_ref(),
+        &req.workspace_files,
+        ctx.pending_deletes,
+    )
+    .await?;
     let stub = container_stub(env, &req.session_id)?;
     let body = ContainerExecBody {
         session_id: &req.session_id,
         command: &req.code,
-        cwd,
+        cwd: ctx.cwd,
         timeout_ms: req.timeout_ms,
-        env: env_vars,
+        env: ctx.env_vars,
     };
     let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
     let http_req = build_request(Method::Post, "/exec/stream", Some(payload))?;
-    let resp = stub_fetch(&stub, http_req).await?;
-    let raw = response_text(&resp).await?;
-    parse_stream_or_json(&req.session_id, &raw, hub)
+    let mut resp = stub_fetch(&stub, http_req).await?;
+    stream_sse_response(&req.session_id, &mut resp, hub).await
 }
 
-fn parse_stream_or_json(
+async fn stream_sse_response(
+    session_id: &str,
+    resp: &mut Response,
+    hub: &StreamHub,
+) -> Result<ExecResult, String> {
+    let Ok(mut stream) = resp.stream() else {
+        let raw = resp.text().await.map_err(|e| e.to_string())?;
+        return parse_fallback_response(session_id, &raw, hub);
+    };
+    let mut raw_body = String::new();
+    let mut line_buf = String::new();
+    let mut final_result: Option<ExecResult> = None;
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&bytes);
+        raw_body.push_str(&text);
+        line_buf.push_str(&text);
+        while let Some(pos) = line_buf.find('\n') {
+            let line = line_buf[..pos].trim_end_matches('\r').to_owned();
+            line_buf.drain(..=pos);
+            if let Some(done) = handle_sse_line(session_id, &line, hub) {
+                final_result = Some(done);
+            }
+        }
+    }
+    if !line_buf.trim().is_empty()
+        && let Some(done) = handle_sse_line(session_id, line_buf.trim(), hub)
+    {
+        final_result = Some(done);
+    }
+    if let Some(res) = final_result {
+        return Ok(res);
+    }
+    let mut parsed: ExecResult = serde_json::from_str(&raw_body).map_err(|e| e.to_string())?;
+    parsed.backend_used = CONTAINER_BACKEND.to_owned();
+    Ok(parsed)
+}
+
+fn parse_fallback_response(
     session_id: &str,
     raw: &str,
     hub: &StreamHub,
 ) -> Result<ExecResult, String> {
-    let mut final_result: Option<ExecResult> = None;
+    let mut final_result = None;
     for line in raw.lines() {
-        let Some(data) = line.trim().strip_prefix("data:") else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
-            continue;
-        };
-        match value.get("type").and_then(Value::as_str) {
-            Some("chunk") => {
-                if let Some(chunk) = value.get("chunk").and_then(Value::as_str) {
-                    hub.broadcast_all(&json!({
-                        "type": "exec_output",
-                        "session_id": session_id,
-                        "stream": value.get("stream").and_then(Value::as_str).unwrap_or("stdout"),
-                        "chunk": chunk,
-                        "backend": CONTAINER_BACKEND,
-                    }));
-                }
-            }
-            Some("done") => {
-                if let Some(res_val) = value.get("result")
-                    && let Ok(mut parsed) = serde_json::from_value::<ExecResult>(res_val.clone())
-                {
-                    parsed.backend_used = CONTAINER_BACKEND.to_owned();
-                    final_result = Some(parsed);
-                }
-            }
-            _ => {}
+        if let Some(done) = handle_sse_line(session_id, line, hub) {
+            final_result = Some(done);
         }
     }
     if let Some(res) = final_result {
@@ -344,4 +361,30 @@ fn parse_stream_or_json(
     let mut parsed: ExecResult = serde_json::from_str(raw).map_err(|e| e.to_string())?;
     parsed.backend_used = CONTAINER_BACKEND.to_owned();
     Ok(parsed)
+}
+
+fn handle_sse_line(session_id: &str, line: &str, hub: &StreamHub) -> Option<ExecResult> {
+    let data = line.trim().strip_prefix("data:")?;
+    let value: Value = serde_json::from_str(data.trim()).ok()?;
+    match value.get("type").and_then(Value::as_str) {
+        Some("chunk") => {
+            if let Some(chunk) = value.get("chunk").and_then(Value::as_str) {
+                hub.broadcast_all(&json!({
+                    "type": "exec_output",
+                    "session_id": session_id,
+                    "stream": value.get("stream").and_then(Value::as_str).unwrap_or("stdout"),
+                    "chunk": chunk,
+                    "backend": CONTAINER_BACKEND,
+                }));
+            }
+            None
+        }
+        Some("done") => {
+            let res_val = value.get("result")?;
+            let mut parsed: ExecResult = serde_json::from_value(res_val.clone()).ok()?;
+            parsed.backend_used = CONTAINER_BACKEND.to_owned();
+            Some(parsed)
+        }
+        _ => None,
+    }
 }
