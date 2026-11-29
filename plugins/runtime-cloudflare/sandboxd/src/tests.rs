@@ -32,9 +32,11 @@ fn new_test_app() -> (tempfile::TempDir, axum::Router) {
     let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
     let ws = dir.path().join("workspace");
     let cargo_home = dir.path().join("cargo");
+    let persist_dir = dir.path().join("persist");
     std::fs::create_dir_all(&ws).unwrap_or_else(|_| unreachable!());
     std::fs::create_dir_all(&cargo_home).unwrap_or_else(|_| unreachable!());
-    let app = router(AppState::new(ws, cargo_home));
+    std::fs::create_dir_all(&persist_dir).unwrap_or_else(|_| unreachable!());
+    let app = router(AppState::new(ws, cargo_home, persist_dir));
     (dir, app)
 }
 
@@ -137,4 +139,51 @@ async fn failed_remote_hydrate_without_files_does_not_mark_hydrated() {
     let (status, health) = call_json(&app, Method::GET, "/health", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(health["hydrated"], json!(false));
+}
+
+#[tokio::test]
+async fn storage_export_and_import_roundtrips_persist_scope() {
+    let (dir, app) = new_test_app();
+    let (empty_status, _) = call_json(&app, Method::GET, "/storage/export?scope=persist", None).await;
+    assert_eq!(empty_status, StatusCode::NO_CONTENT);
+
+    let (bad_status, _) = call_json(&app, Method::GET, "/storage/export?scope=unknown", None).await;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+
+    let persist_file = dir.path().join("persist").join("notes.txt");
+    std::fs::write(&persist_file, "survives-sleep-via-r2").unwrap_or_else(|_| unreachable!());
+
+    let export_req = Request::builder()
+        .method(Method::GET)
+        .uri("/storage/export?scope=persist")
+        .body(Body::empty())
+        .unwrap_or_else(|_| unreachable!());
+    let export_resp = app
+        .clone()
+        .oneshot(export_req)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    assert!(export_resp.headers().contains_key("content-length"));
+    let archive = to_bytes(export_resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    assert!(!archive.is_empty());
+
+    let (dir2, app2) = new_test_app();
+    let import_req = Request::builder()
+        .method(Method::POST)
+        .uri("/storage/import?scope=persist")
+        .header("content-type", "application/zstd")
+        .body(Body::from(archive))
+        .unwrap_or_else(|_| unreachable!());
+    let import_resp = app2
+        .clone()
+        .oneshot(import_req)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(import_resp.status(), StatusCode::OK);
+    let restored = std::fs::read_to_string(dir2.path().join("persist").join("notes.txt"))
+        .unwrap_or_default();
+    assert_eq!(restored, "survives-sleep-via-r2");
 }

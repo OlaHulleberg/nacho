@@ -343,10 +343,28 @@ async fn reset_onboarding<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     Ok(done(Value::Null))
 }
 
+const MAX_DO_RESET_RETRIES: usize = 2;
+
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
-    let stream_url = worker_endpoint(&config, &request.session_id, "turn/stream");
-    let fallback_url = worker_endpoint(&config, &request.session_id, "turn");
+    begin_turn_local(host, &request).await?;
+    sync::sync_project_workspace(host, &config, &request.session_id).await;
+    let result = execute_turn_with_recovery(host, &config, &request).await;
+    finish_turn_local(host, &request.session_id).await;
+    sync_remote_events(host, &config, &request.session_id).await;
+    match result {
+        Ok(response) => {
+            emit_updated(host).await?;
+            encode(&response)
+        }
+        Err(error) => {
+            record_turn_error(host, &request.session_id, &error).await?;
+            Err(error)
+        }
+    }
+}
+
+async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(), HostError> {
     let user_event = AppendEventReq {
         session_id: request.session_id.clone(),
         kind: "user_message".to_owned(),
@@ -354,29 +372,59 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     };
     let _ = call_void(host, services::SESSION, "append_event", &user_event).await;
     set_loop_running(host, &request.session_id, true).await;
-    emit_updated(host).await?;
-    sync::sync_project_workspace(host, &config, &request.session_id).await;
-    let result = post_turn_stream(host, &config, &stream_url, &fallback_url, &request).await;
-    clear_loop_stream(host, &request.session_id).await;
-    clear_exec_stream(host, &request.session_id).await;
-    set_loop_running(host, &request.session_id, false).await;
-    match result {
-        Ok(response) => {
-            sync_remote_events(host, &config, &request.session_id).await;
-            emit_updated(host).await?;
-            encode(&response)
+    emit_updated(host).await
+}
+
+async fn finish_turn_local<H: Host>(host: &H, session_id: &str) {
+    clear_loop_stream(host, session_id).await;
+    clear_exec_stream(host, session_id).await;
+    set_loop_running(host, session_id, false).await;
+}
+
+async fn record_turn_error<H: Host>(
+    host: &H,
+    session_id: &str,
+    error: &HostError,
+) -> Result<(), HostError> {
+    let err_event = AppendEventReq {
+        session_id: session_id.to_owned(),
+        kind: "error".to_owned(),
+        payload: json!({ "role": "system", "content": error.message }),
+    };
+    let _ = call_void(host, services::SESSION, "append_event", &err_event).await;
+    emit_updated(host).await
+}
+
+async fn execute_turn_with_recovery<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    request: &RunTurnReq,
+) -> Result<TurnRes, HostError> {
+    let mut result = post_stream(host, config, &request.session_id, "turn", request).await;
+    let resume_req = ResumeReq {
+        session_id: request.session_id.clone(),
+        step_budget: request.step_budget,
+    };
+    let mut attempt = 0;
+    while let Err(ref error) = result {
+        if attempt >= MAX_DO_RESET_RETRIES || !is_transient_do_reset(error) {
+            break;
         }
-        Err(error) => {
-            let err_event = AppendEventReq {
-                session_id: request.session_id.clone(),
-                kind: "error".to_owned(),
-                payload: json!({ "role": "system", "content": error.message }),
-            };
-            let _ = call_void(host, services::SESSION, "append_event", &err_event).await;
-            emit_updated(host).await?;
-            Err(error)
-        }
+        attempt += 1;
+        sync_remote_events(host, config, &request.session_id).await;
+        result = post_stream(host, config, &request.session_id, "resume", &resume_req).await;
     }
+    result
+}
+
+pub(crate) fn is_transient_do_reset(error: &HostError) -> bool {
+    let lower = error.message.to_ascii_lowercase();
+    lower.contains("durable object reset")
+        || lower.contains("code was updated")
+        || lower.contains("durable object is overloaded")
+        || lower.contains("unexpected eof")
+        || lower.contains("connection reset")
+        || lower.contains("stream closed before completion")
 }
 
 async fn clear_loop_stream<H: Host>(host: &H, session_id: &str) {
@@ -441,38 +489,51 @@ async fn remote_git_diff<H: Host>(
     )
 }
 
-async fn post_turn_stream<H: Host>(
+async fn post_stream<H, Req>(
     host: &H,
     config: &CloudflareConfig,
-    stream_url: &str,
-    fallback_url: &str,
-    request: &RunTurnReq,
-) -> Result<TurnRes, HostError> {
+    session_id: &str,
+    action: &str,
+    request: &Req,
+) -> Result<TurnRes, HostError>
+where
+    H: Host,
+    Req: Serialize,
+{
+    let stream_url = worker_endpoint(config, session_id, &format!("{action}/stream"));
+    let fallback_url = worker_endpoint(config, session_id, action);
     let body = serde_json::to_string(request)
         .map_err(|error| HostError::new("serialize", error.to_string()))?;
     let mut headers = auth_headers(config);
     headers.insert("content-type".to_owned(), "application/json".to_owned());
     let stream_req = HttpStreamReq {
         method: "POST".to_owned(),
-        url: stream_url.to_owned(),
+        url: stream_url.clone(),
         headers,
         body: Some(body),
-        session_id: request.session_id.clone(),
+        session_id: session_id.to_owned(),
         protocol: "nacho-turn".to_owned(),
     };
     match call_json::<_, _, HttpResponse>(host, services::HTTP, "request_stream", &stream_req).await
     {
         Ok(resp) if resp.status < 400 => parse_stream_turn(&resp.body),
-        Ok(resp) if resp.status == 404 => post_json(host, config, fallback_url, request).await,
-        Ok(resp) => Err(HostError::new(
-            "cloudflare_http",
-            format!("POST {stream_url} returned status {}", resp.status),
-        )),
+        Ok(resp) if resp.status == 404 => post_json(host, config, &fallback_url, request).await,
+        Ok(resp) => Err(http_status_error(&stream_url, resp.status, &resp.body)),
         Err(err) if err.code == "unknown_method" || err.code == "unknown" => {
-            post_json(host, config, fallback_url, request).await
+            post_json(host, config, &fallback_url, request).await
         }
         Err(err) => Err(err),
     }
+}
+
+fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
+    let snippet: String = body.trim().chars().take(240).collect();
+    let msg = if snippet.is_empty() {
+        format!("POST {url} returned status {status}")
+    } else {
+        format!("POST {url} returned status {status}: {snippet}")
+    };
+    HostError::new("cloudflare_http", msg)
 }
 
 fn parse_stream_turn(body: &str) -> Result<TurnRes, HostError> {
@@ -605,10 +666,7 @@ where
     };
     let response: HttpResponse = call_json(host, services::HTTP, "request", &http_request).await?;
     if response.status >= 400 {
-        return Err(HostError::new(
-            "cloudflare_http",
-            format!("POST {url} returned status {}", response.status),
-        ));
+        return Err(http_status_error(url, response.status, &response.body));
     }
     serde_json::from_str(&response.body)
         .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))

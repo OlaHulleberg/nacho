@@ -39,12 +39,20 @@ struct ToolResult {
 
 pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, String>) -> Vec<UiNode> {
     let results = collect_results(events);
+    let mut seen_calls = std::collections::HashSet::<String>::new();
     let mut nodes: Vec<UiNode> = Vec::new();
     let mut turn_items: Vec<UiNode> = Vec::new();
     let mut pending_tools: Vec<&SessionEvent> = Vec::new();
     for (idx, event) in events.iter().enumerate() {
         if event.kind == "tool_call" {
-            pending_tools.push(event);
+            let call_id = event
+                .payload
+                .get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if call_id.is_empty() || seen_calls.insert(call_id.to_owned()) {
+                pending_tools.push(event);
+            }
             continue;
         }
         if event.kind == "tool_result" {

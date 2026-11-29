@@ -979,3 +979,41 @@ fn sends_images_to_vision_models_and_rejects_text_only_models() {
     assert!(tree.contains("\"type\":\"image_gallery\""));
     assert!(tree.contains("See [shot.png]"));
 }
+
+#[test]
+fn deduplicates_resumed_tool_calls_by_call_id() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-dedup" }));
+    host.events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            "sess-dedup".to_owned(),
+            vec![
+                tool_event(1, "user_message", json!({ "content": "build" })),
+                tool_event(
+                    2,
+                    "tool_call",
+                    json!({ "call_id": "call-1", "name": "run_command", "arguments": { "command": "cargo test", "description": "Run workspace tests" } }),
+                ),
+                tool_event(
+                    3,
+                    "tool_call",
+                    json!({ "call_id": "call-1", "name": "run_command", "arguments": { "command": "cargo test", "description": "Run workspace tests" } }),
+                ),
+                tool_event(
+                    4,
+                    "tool_result",
+                    json!({ "call_id": "call-1", "ok": true, "result": { "ok": true, "output": "ok" } }),
+                ),
+            ],
+        );
+    let tree = render(&host);
+    assert_eq!(tree.matches("\"id\":\"tool-call-1\"").count(), 1);
+    assert!(tree.contains("Run workspace tests"));
+}

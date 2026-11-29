@@ -138,10 +138,16 @@ fn container_stub(env: &Env, session_id: &str) -> Result<Stub, String> {
     id.get_stub().map_err(|e| e.to_string())
 }
 
-fn build_request(method: Method, path: &str, body: Option<String>) -> Result<Request, String> {
+fn build_request(
+    session_id: &str,
+    method: Method,
+    path: &str,
+    body: Option<String>,
+) -> Result<Request, String> {
     let url = format!("{CONTAINER_BASE_URL}{path}");
     let headers = Headers::new();
     let _ = headers.set("content-type", "application/json");
+    let _ = headers.set("x-nacho-session-id", session_id);
     let mut init = RequestInit::new();
     init.with_method(method);
     init.with_headers(headers);
@@ -161,7 +167,7 @@ pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
     let Ok(stub) = container_stub(env, session_id) else {
         return isolate_only_status(session_id);
     };
-    let Ok(req) = build_request(Method::Get, "/__sandbox/status", None) else {
+    let Ok(req) = build_request(session_id, Method::Get, "/__sandbox/status", None) else {
         return sleeping_status(session_id, None);
     };
     let Ok(mut resp) = stub_fetch(&stub, req).await else {
@@ -224,7 +230,12 @@ fn sleeping_status(session_id: &str, size: Option<String>) -> ComputeStatus {
 
 pub async fn sleep(env: &Env, session_id: &str) -> Result<ComputeStatus, String> {
     let stub = container_stub(env, session_id)?;
-    let req = build_request(Method::Post, "/__sandbox/sleep", Some("{}".to_owned()))?;
+    let req = build_request(
+        session_id,
+        Method::Post,
+        "/__sandbox/sleep",
+        Some("{}".to_owned()),
+    )?;
     let _ = stub_fetch(&stub, req).await?;
     Ok(status(env, session_id).await)
 }
@@ -235,7 +246,7 @@ pub async fn fetch_changes(env: &Env, session_id: &str) -> Result<Option<Value>,
         return Ok(None);
     }
     let stub = container_stub(env, session_id)?;
-    let req = build_request(Method::Get, "/changes", None)?;
+    let req = build_request(session_id, Method::Get, "/changes", None)?;
     let mut resp = stub_fetch(&stub, req).await?;
     let text = resp.text().await.map_err(|e| e.to_string())?;
     let val: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
@@ -271,7 +282,7 @@ async fn ensure_hydrated(
         deleted_files: ctx.pending_deletes,
     };
     let payload = serde_json::to_string(&sync).map_err(|e| e.to_string())?;
-    let http_req = build_request(Method::Post, "/sync", Some(payload))?;
+    let http_req = build_request(&req.session_id, Method::Post, "/sync", Some(payload))?;
     let mut resp = stub_fetch(&stub, http_req).await?;
     if resp.status_code() >= 400 {
         let text = resp.text().await.unwrap_or_default();
@@ -302,7 +313,7 @@ async fn post_full_hydrate(
         deleted_files,
     };
     let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
-    let http_req = build_request(Method::Post, "/hydrate", Some(payload))?;
+    let http_req = build_request(&req.session_id, Method::Post, "/hydrate", Some(payload))?;
     let mut resp = stub_fetch(stub, http_req).await?;
     if resp.status_code() >= 400 {
         let text = resp.text().await.unwrap_or_default();
@@ -327,7 +338,7 @@ pub async fn exec_streaming(
         env: ctx.env_vars,
     };
     let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
-    let http_req = build_request(Method::Post, "/exec/stream", Some(payload))?;
+    let http_req = build_request(&req.session_id, Method::Post, "/exec/stream", Some(payload))?;
     let mut resp = stub_fetch(&stub, http_req).await?;
     if resp.status_code() >= 400 {
         let text = resp.text().await.unwrap_or_default();

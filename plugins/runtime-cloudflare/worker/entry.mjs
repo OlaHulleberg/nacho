@@ -6,24 +6,61 @@ const SLEEP_AFTER_MS = 10 * 60 * 1000;
 const RENEW_INTERVAL_MS = 60 * 1000;
 const READY_TIMEOUT_MS = 20_000;
 const READY_POLL_MS = 150;
+const SESSION_ID_KEY = "session_id";
+const CARGO_CACHE_KEY = "cache/cargo.tar.zst";
+
+function sanitizeKeyPart(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .slice(0, 128);
+}
 
 export class SandboxContainer extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.hydrated = false;
     this.inFlight = 0;
+    this.sessionId = null;
     const container = ctx.container;
-    if (container && container.running && typeof container.setInactivityTimeout === "function") {
-      ctx.blockConcurrencyWhile(async () => {
+    ctx.blockConcurrencyWhile(async () => {
+      try {
+        const stored = await ctx.storage.get(SESSION_ID_KEY);
+        if (typeof stored === "string" && stored.length > 0) {
+          this.sessionId = stored;
+        }
+      } catch (_) {}
+      if (container && container.running && typeof container.setInactivityTimeout === "function") {
         try {
           await container.setInactivityTimeout(SLEEP_AFTER_MS);
         } catch (_) {}
-      });
-    }
+      }
+    });
   }
 
   instanceSize() {
-    return this.env?.NACHO_CONTAINER_SIZE || "standard-3";
+    return this.env?.NACHO_CONTAINER_SIZE || "2 vCPU / 8 GiB / 20 GB";
+  }
+
+  r2Bucket() {
+    return this.env?.NACHO_STORAGE || null;
+  }
+
+  persistKey() {
+    const clean = sanitizeKeyPart(this.sessionId);
+    return clean ? `sessions/${clean}/persist.tar.zst` : null;
+  }
+
+  async rememberSession(request) {
+    const raw = request.headers.get("x-nacho-session-id");
+    const clean = sanitizeKeyPart(raw);
+    if (!clean || clean === this.sessionId) {
+      return;
+    }
+    this.sessionId = clean;
+    try {
+      await this.ctx.storage.put(SESSION_ID_KEY, clean);
+    } catch (_) {}
   }
 
   async renewTimeout(container) {
@@ -37,6 +74,90 @@ export class SandboxContainer extends DurableObject {
     } catch (_) {}
   }
 
+  async restoreScope(port, key, scope) {
+    const bucket = this.r2Bucket();
+    if (!bucket || !key) {
+      return false;
+    }
+    try {
+      const obj = await bucket.get(key);
+      if (!obj || !obj.body) {
+        return false;
+      }
+      const init = {
+        method: "POST",
+        headers: {
+          "content-type": "application/zstd",
+          "content-length": String(obj.size),
+        },
+        body: obj.size <= 8 * 1024 * 1024 ? await obj.arrayBuffer() : obj.body,
+        duplex: "half",
+      };
+      const resp = await port.fetch(
+        new Request(`http://sandbox.internal/storage/import?scope=${scope}`, init)
+      );
+      return resp.ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async snapshotScope(port, key, scope, onlyIfLarger) {
+    const bucket = this.r2Bucket();
+    if (!bucket || !key) {
+      return false;
+    }
+    try {
+      const resp = await port.fetch(
+        new Request(`http://sandbox.internal/storage/export?scope=${scope}`)
+      );
+      if (resp.status !== 200 || !resp.body) {
+        return false;
+      }
+      const len = Number(resp.headers.get("content-length") || "0");
+      if (!Number.isFinite(len) || len <= 0) {
+        return false;
+      }
+      if (onlyIfLarger) {
+        const existing = await bucket.head(key);
+        if (existing && existing.size >= len) {
+          try {
+            await resp.body.cancel();
+          } catch (_) {}
+          return false;
+        }
+      }
+      const fls = new FixedLengthStream(len);
+      await Promise.all([
+        resp.body.pipeTo(fls.writable),
+        bucket.put(key, fls.readable, {
+          httpMetadata: { contentType: "application/zstd" },
+        }),
+      ]);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async restoreFromR2(container) {
+    if (!this.r2Bucket()) {
+      return;
+    }
+    const port = container.getTcpPort(SANDBOX_PORT);
+    await this.restoreScope(port, CARGO_CACHE_KEY, "cargo");
+    await this.restoreScope(port, this.persistKey(), "persist");
+  }
+
+  async snapshotToR2(container) {
+    if (!this.r2Bucket() || !container || !container.running) {
+      return;
+    }
+    const port = container.getTcpPort(SANDBOX_PORT);
+    await this.snapshotScope(port, this.persistKey(), "persist", false);
+    await this.snapshotScope(port, CARGO_CACHE_KEY, "cargo", true);
+  }
+
   async ensureRunning() {
     const container = this.ctx.container;
     if (!container) {
@@ -47,6 +168,7 @@ export class SandboxContainer extends DurableObject {
       await container.start({ enableInternet: true });
       await this.renewTimeout(container);
       await this.waitUntilReady(container);
+      await this.restoreFromR2(container);
     } else {
       await this.renewTimeout(container);
     }
@@ -75,6 +197,7 @@ export class SandboxContainer extends DurableObject {
       return;
     }
     if (container && container.running) {
+      await this.snapshotToR2(container);
       try {
         await container.destroy();
       } catch (_) {}
@@ -83,6 +206,7 @@ export class SandboxContainer extends DurableObject {
   }
 
   async fetch(request) {
+    await this.rememberSession(request);
     const url = new URL(request.url);
     if (url.pathname === "/__sandbox/status") {
       if (!this.ctx.container) {
@@ -90,6 +214,7 @@ export class SandboxContainer extends DurableObject {
           state: "isolate_only",
           instance_size: null,
           hydrated: false,
+          r2_enabled: Boolean(this.r2Bucket()),
           detail: "Zero-container isolate (deploy with [[containers]] to enable Linux builds)",
         });
       }
@@ -97,20 +222,23 @@ export class SandboxContainer extends DurableObject {
       if (!running) {
         this.hydrated = false;
       }
+      const r2Tag = this.r2Bucket() ? " · R2 persist" : "";
       return Response.json({
         state: running ? "awake" : "sleeping",
         instance_size: this.instanceSize(),
         hydrated: running && this.hydrated,
+        r2_enabled: Boolean(this.r2Bucket()),
         detail: running
           ? this.hydrated
-            ? `Container awake (${this.instanceSize()}) · hydrated`
-            : `Container awake (${this.instanceSize()})`
-          : `Container sleeping (${this.instanceSize()}, wakes on demand)`,
+            ? `Container awake (${this.instanceSize()}) · hydrated${r2Tag}`
+            : `Container awake (${this.instanceSize()})${r2Tag}`
+          : `Container sleeping (${this.instanceSize()}, wakes on demand)${r2Tag}`,
       });
     }
     if (url.pathname === "/__sandbox/sleep") {
       const container = this.ctx.container;
       if (container && container.running) {
+        await this.snapshotToR2(container);
         await container.destroy();
       }
       this.hydrated = false;

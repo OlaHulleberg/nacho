@@ -10,7 +10,7 @@ command = "(command -v worker-build >/dev/null 2>&1 || cargo install -q worker-b
 enabled = true
 
 [vars]
-NACHO_CONTAINER_SIZE = "standard-3"
+NACHO_CONTAINER_SIZE = "2 vCPU / 8 GiB / 20 GB"
 
 [durable_objects]
 bindings = [
@@ -21,8 +21,12 @@ bindings = [
 [[containers]]
 class_name = "SandboxContainer"
 image = "../sandboxd/Dockerfile"
-instance_type = "standard-3"
+instance_type = { vcpu = 2, memory_mib = 8192, disk_mb = 20000 }
 max_instances = 10
+
+[[r2_buckets]]
+binding = "NACHO_STORAGE"
+bucket_name = "nacho-storage"
 
 [[migrations]]
 tag = "v1"

@@ -4,6 +4,7 @@ use nacho_contracts::services;
 use crate::host::{Host, HostError, call_json};
 
 const WORKER_DIR: &str = "plugins/runtime-cloudflare/worker";
+const R2_BUCKET: &str = "nacho-storage";
 const SHELL_TIMEOUT_MS: u64 = 180_000;
 
 pub(crate) struct ProvisionedWorker {
@@ -33,6 +34,7 @@ pub(crate) async fn provision<H: Host>(
     fallback_account: String,
 ) -> Result<ProvisionedWorker, HostError> {
     let dir = resolve_worker_dir(host).await?;
+    ensure_r2_storage(host, &dir).await;
     let mut deploy = run_wrangler(host, &dir, "deploy", None).await?;
     if deploy.exit_code != 0 && should_fallback_isolate(&combined(&deploy)) {
         deploy = run_wrangler(host, &dir, "deploy -c wrangler.isolate.toml", None).await?;
@@ -151,6 +153,16 @@ async fn run_shell<H: Host>(
     call_json(host, services::SHELL_LOCAL, "run", &req).await
 }
 
+async fn ensure_r2_storage<H: Host>(host: &H, cwd: &str) {
+    let cmd = format!(
+        "W=$(command -v wrangler || echo 'npx --yes wrangler'); \
+         $W r2 bucket create {R2_BUCKET} >/dev/null 2>&1 || true; \
+         $W r2 bucket lifecycle add {R2_BUCKET} nacho-sessions-ttl sessions/ --expire-days 7 --abort-multipart-days 1 -y >/dev/null 2>&1 || true; \
+         $W r2 bucket lifecycle add {R2_BUCKET} nacho-cache-ttl cache/ --expire-days 14 --abort-multipart-days 1 -y >/dev/null 2>&1 || true"
+    );
+    let _ = run_shell(host, cwd, &cmd, None).await;
+}
+
 fn should_fallback_isolate(output: &str) -> bool {
     let lower = output.to_ascii_lowercase();
     lower.contains("container")
@@ -158,6 +170,7 @@ fn should_fallback_isolate(output: &str) -> bool {
         || lower.contains("workers paid")
         || lower.contains("docker")
         || lower.contains("registry")
+        || lower.contains("r2")
 }
 
 fn combined(res: &ShellRunRes) -> String {

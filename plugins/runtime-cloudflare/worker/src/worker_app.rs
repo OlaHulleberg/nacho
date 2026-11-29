@@ -289,20 +289,19 @@ impl NachoSessionDo {
         payload_response(output)
     }
 
-    async fn run_turn_stream(
+    async fn stream_loop_call(
         &self,
         kernel: &Kernel,
         session_id: &str,
-        req: &mut Request,
+        method: &'static str,
+        payload: Result<Payload, KernelError>,
     ) -> Result<Response, KernelError> {
-        let mut turn: RunTurnReq = read_json(req).await?;
-        turn.session_id = session_id.to_owned();
         let (sink_id, tx, rx) = self.hub.open(session_id);
         let kernel = kernel.clone();
         let hub = self.hub.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let frame = match Payload::json(&turn) {
-                Ok(input) => match kernel.call_service(services::LOOP, "run_turn", input).await {
+            let frame = match payload {
+                Ok(input) => match kernel.call_service(services::LOOP, method, input).await {
                     Ok(out) => match out.parse_json::<Value>() {
                         Ok(val) => json!({ "type": "done", "turn": val }),
                         Err(err) => json!({ "type": "error", "message": err.to_string() }),
@@ -325,6 +324,30 @@ impl NachoSessionDo {
             .set("cache-control", "no-cache")
             .map_err(worker_failure)?;
         Ok(response)
+    }
+
+    async fn run_turn_stream(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let mut turn: RunTurnReq = read_json(req).await?;
+        turn.session_id = session_id.to_owned();
+        self.stream_loop_call(kernel, session_id, "run_turn", Payload::json(&turn))
+            .await
+    }
+
+    async fn resume_stream(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let mut resume: ResumeReq = read_json(req).await?;
+        resume.session_id = session_id.to_owned();
+        self.stream_loop_call(kernel, session_id, "resume", Payload::json(&resume))
+            .await
     }
 
     async fn resume(
@@ -511,20 +534,32 @@ impl NachoSessionDo {
             return json_response(&json!({ "error": NOT_FOUND }), 404);
         };
         let kernel = self.kernel().await?;
+        self.dispatch_session(&kernel, session_id, endpoint, req)
+            .await
+    }
+
+    async fn dispatch_session(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+        endpoint: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
         match (req.method().as_ref(), endpoint) {
-            ("GET", "status") => self.status(&kernel),
-            ("POST", "turn") => self.run_turn(&kernel, session_id, req).await,
-            ("POST", "turn/stream") => self.run_turn_stream(&kernel, session_id, req).await,
-            ("POST", "resume") => self.resume(&kernel, session_id, req).await,
-            ("GET", "events") => self.get_events(&kernel, session_id, req).await,
-            ("GET", "workspace") => self.get_workspace(&kernel, session_id).await,
-            ("POST", "workspace") => self.sync_workspace(&kernel, session_id, req).await,
-            ("POST", "hydrate") => self.set_hydration(&kernel, session_id, req).await,
+            ("GET", "status") => self.status(kernel),
+            ("POST", "turn") => self.run_turn(kernel, session_id, req).await,
+            ("POST", "turn/stream") => self.run_turn_stream(kernel, session_id, req).await,
+            ("POST", "resume") => self.resume(kernel, session_id, req).await,
+            ("POST", "resume/stream") => self.resume_stream(kernel, session_id, req).await,
+            ("GET", "events") => self.get_events(kernel, session_id, req).await,
+            ("GET", "workspace") => self.get_workspace(kernel, session_id).await,
+            ("POST", "workspace") => self.sync_workspace(kernel, session_id, req).await,
+            ("POST", "hydrate") => self.set_hydration(kernel, session_id, req).await,
             ("GET", "compute/status") => self.compute_status(session_id).await,
             ("POST", "compute/sleep") => self.compute_sleep(session_id).await,
-            ("GET", "changes") => self.remote_changes(&kernel, session_id).await,
+            ("GET", "changes") => self.remote_changes(kernel, session_id).await,
             ("POST", service_path) if service_path.starts_with("service/") => {
-                self.call_service(&kernel, service_path, req).await
+                self.call_service(kernel, service_path, req).await
             }
             _ => json_response(&json!({ "error": NOT_FOUND }), 404),
         }

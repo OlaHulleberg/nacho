@@ -28,6 +28,7 @@ struct FakeHost {
     shell_responses: Mutex<VecDeque<Value>>,
     shell_requests: Mutex<Vec<ShellRunReq>>,
     http: Mutex<Option<Value>>,
+    http_responses: Mutex<VecDeque<Value>>,
     http_requests: Mutex<Vec<Value>>,
 }
 
@@ -43,6 +44,7 @@ impl FakeHost {
             (services::ACCOUNTS, "register") => Ok(Value::Null),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
             (services::HTTP, "request") => self.http_request(input),
+            (services::HTTP, "request_stream") => self.http_stream(input),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -104,7 +106,31 @@ impl FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(input);
+        if let Some(next) = self
+            .http_responses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pop_front()
+        {
+            return Ok(next);
+        }
         take(&self.http)
+    }
+
+    fn http_stream(&self, input: Value) -> Result<Value, HostError> {
+        if let Some(next) = self
+            .http_responses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pop_front()
+        {
+            self.http_requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(input);
+            return Ok(next);
+        }
+        Err(HostError::new("unknown", "unknown call"))
     }
 
     fn runtimes_list(&self) -> Value {
@@ -365,7 +391,8 @@ fn preview_deploy_shows_consent_plan_and_cancel_clears_it() {
     let target = host.last_registered().target;
     let plan = target.deploy_plan.expect("deploy plan");
     assert_eq!(plan.confirm_action, "confirm_deploy");
-    assert_eq!(plan.resources.len(), 4);
+    assert_eq!(plan.resources.len(), 5);
+    assert!(plan.resources.iter().any(|r| r.name == "nacho-storage"));
     assert!(!plan.cost_notes.is_empty());
     let cancel = ui_action(&host, "cancel_deploy");
     assert!(cancel.ok);
@@ -383,6 +410,7 @@ fn refresh_deployments_filters_only_nacho_resources() {
 │ INSTANCE │ NAME        │ STATE    │ LOCATION │ VERSION │ CREATED │
 │ abc      │ thread-123  │ running  │ arn09    │ 4       │ 2026-11 │
 │ def      │ thread-456  │ inactive │ -        │ -       │ 2026-11 │";
+    let r2_list = "name:           bot-data\ncreation_date:  2026-01-01\n\nname:           nacho-storage\ncreation_date:  2026-11-29\n";
     let host = with_config();
     *host
         .shell_responses
@@ -391,6 +419,7 @@ fn refresh_deployments_filters_only_nacho_resources() {
         shell_ok(list_table),
         shell_ok(info_json),
         shell_ok(instances_table),
+        shell_ok(r2_list),
     ]
     .into();
     let res = ui_action(&host, "refresh_deployments");
@@ -401,6 +430,8 @@ fn refresh_deployments_filters_only_nacho_resources() {
     assert_eq!(inv.total_instances, 2);
     assert!(inv.resources.iter().any(|r| r.name == "nacho-host-cf-sandboxcontainer"));
     assert!(inv.resources.iter().any(|r| r.name == "thread-123" && r.status == "running"));
+    assert!(inv.resources.iter().any(|r| r.name == "nacho-storage"));
+    assert!(!inv.resources.iter().any(|r| r.name == "bot-data"));
     assert!(!inv.resources.iter().any(|r| r.name == "sbx-sandbox"));
 }
 
@@ -428,6 +459,7 @@ fn sign_in_provisions_via_shell_and_persists_config() {
     let host = with_shell(vec![
         shell_ok("You are logged in with an OAuth Token, associated with the email user@example.com."),
         shell_ok("plugins/runtime-cloudflare/worker"),
+        shell_ok("Created bucket nacho-storage"),
         shell_ok(&format!("Published nacho-host-cf\n  {}", worker_url())),
         shell_ok(&token),
         shell_ok("Success! Uploaded secret NACHO_API_TOKEN"),
@@ -447,7 +479,10 @@ fn sign_in_provisions_via_shell_and_persists_config() {
         Some("Connected (user@example.com)".to_owned())
     );
     let shell_calls = host.shell_requests();
-    assert_eq!(shell_calls[4].stdin.as_deref(), Some(token.as_str()));
+    assert!(shell_calls[2].command.contains("nacho-storage"));
+    assert!(shell_calls[2].command.contains("--expire-days 7"));
+    assert!(shell_calls[2].command.contains("--expire-days 14"));
+    assert_eq!(shell_calls[5].stdin.as_deref(), Some(token.as_str()));
     assert!(host.emitted().contains(&topics::UI_UPDATED.to_owned()));
     assert!(host.calls().contains(&"service.shell_local.run".to_owned()));
 }
@@ -472,6 +507,7 @@ fn provisioning_failure_marks_runtime_error() {
     let host = with_shell(vec![
         shell_ok("│ acct │ 1234 │"),
         shell_ok("plugins/runtime-cloudflare/worker"),
+        shell_ok("Created bucket nacho-storage"),
         shell_err("[ERROR] quota exceeded"),
     ]);
     let response = ui_action(&host, "sign_in");
@@ -550,6 +586,45 @@ fn resume_posts_to_resume_endpoint() {
     let requests = host.http_requests();
     let expected = format!("{}/sessions/s2/resume", worker_url());
     assert_eq!(requests[0]["url"].as_str(), Some(expected.as_str()));
+}
+
+#[test]
+fn run_turn_auto_resumes_after_durable_object_reset() {
+    let host = with_config();
+    let reset_sse = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "error",
+            "message": "plugin error [storage]: Error: Durable Object reset because its code was updated."
+        })
+    );
+    let done_sse = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "done",
+            "turn": turn_body("s-reset")
+        })
+    );
+    *host
+        .http_responses
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = vec![
+        json!({ "status": 200, "headers": {}, "body": reset_sse }),
+        json!({ "status": 200, "headers": {}, "body": "{\"events\":[]}" }),
+        json!({ "status": 200, "headers": {}, "body": done_sse }),
+        json!({ "status": 200, "headers": {}, "body": "{\"events\":[]}" }),
+    ]
+    .into();
+    let value = dispatch(&host, "run_turn", run_input("s-reset")).expect("recovered turn");
+    let response: TurnRes = decode(value).expect("turn");
+    assert_eq!(response.session_id, "s-reset");
+    let requests = host.http_requests();
+    let urls: Vec<&str> = requests
+        .iter()
+        .filter_map(|req| req["url"].as_str())
+        .collect();
+    assert!(urls.iter().any(|url| url.ends_with("/sessions/s-reset/turn/stream")));
+    assert!(urls.iter().any(|url| url.ends_with("/sessions/s-reset/resume/stream")));
 }
 
 #[test]

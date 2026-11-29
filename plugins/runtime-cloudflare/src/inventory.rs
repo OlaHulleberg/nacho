@@ -10,6 +10,7 @@ use crate::host::{Host, call_json};
 use crate::manifest::RUNTIME_ID;
 
 const NACHO_PREFIX: &str = "nacho-host-cf";
+const R2_BUCKET: &str = "nacho-storage";
 const WRANGLER_TIMEOUT_MS: u64 = 30_000;
 const MAX_SANDBOX_ROWS: usize = 8;
 
@@ -94,8 +95,14 @@ pub(crate) fn deploy_plan() -> RuntimeDeployPlan {
             RuntimeDeployResource {
                 kind: "Container App".to_owned(),
                 name: "nacho-host-cf-sandboxcontainer".to_owned(),
-                spec: "standard-3 Linux microVM (2 vCPU, 8 GiB RAM, 16 GB disk) · auto-sleeps after 10m idle".to_owned(),
+                spec: "Linux microVM (2 vCPU, 8 GiB RAM, 20 GB local disk) · auto-sleeps after 10m idle".to_owned(),
                 cost_estimate: "~$0.0001/sec active (~$0.36/hr) · $0 sleeping".to_owned(),
+            },
+            RuntimeDeployResource {
+                kind: "R2 Bucket".to_owned(),
+                name: R2_BUCKET.to_owned(),
+                spec: "Expiring /persist snapshots (7d TTL) & shared Cargo cache (14d TTL)".to_owned(),
+                cost_estimate: "$0 up to 10 GB/mo ($0.015/GB-mo after, $0 egress)".to_owned(),
             },
             RuntimeDeployResource {
                 kind: "Secret".to_owned(),
@@ -151,6 +158,9 @@ pub(crate) async fn fetch_inventory<H: Host>(
         total_instances = total_instances.saturating_add(instances.len() as u32);
         resources.push(container_app_resource(app, info.as_ref(), active, standby));
         append_sandbox_rows(&mut resources, &instances);
+    }
+    if let Some(bucket) = fetch_nacho_r2_bucket(host).await {
+        resources.push(bucket);
     }
     RuntimeDeploymentInventory {
         runtime_id: RUNTIME_ID.to_owned(),
@@ -356,6 +366,22 @@ async fn list_nacho_containers<H: Host>(host: &H) -> Vec<ContainerAppRow> {
         return Vec::new();
     };
     parse_containers_list(&output)
+}
+
+async fn fetch_nacho_r2_bucket<H: Host>(host: &H) -> Option<RuntimeDeployedResource> {
+    let output = run_wrangler(host, "r2 bucket list").await?;
+    let present = output.lines().any(|line| {
+        line.trim()
+            .strip_prefix("name:")
+            .is_some_and(|val| val.trim() == R2_BUCKET)
+    });
+    present.then(|| RuntimeDeployedResource {
+        kind: "R2 Bucket".to_owned(),
+        name: R2_BUCKET.to_owned(),
+        status: "active · 7d/14d TTL".to_owned(),
+        detail: Some("/persist (7d expiry) & shared Cargo cache (14d expiry)".to_owned()),
+        tone: "success".to_owned(),
+    })
 }
 
 async fn container_info<H: Host>(host: &H, id: &str) -> Option<ContainerInfoJson> {
