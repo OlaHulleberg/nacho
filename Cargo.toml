@@ -27,6 +27,7 @@ exclude = [
     "plugins/runtime-registry",
     "plugins/runtime-local",
     "plugins/runtime-cloudflare",
+    "plugins/runtime-podman",
     "plugins/providers",
     "plugins/catalog-models-dev",
     "plugins/provider-anthropic",
