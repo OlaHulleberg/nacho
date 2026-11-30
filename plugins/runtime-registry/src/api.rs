@@ -9,6 +9,7 @@ use nacho_contracts::runtime::{
     SetDefaultRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes, UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
+use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq};
 use nacho_contracts::topics;
 use serde::Deserialize;
 use serde::Serialize;
@@ -47,6 +48,8 @@ async fn dispatch_compute<H: Host>(
     match method {
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
+        "cancel_turn" => cancel_turn(host, decode(input)?).await,
+        "turn_status" => turn_status(host, decode(input)?).await,
         "compute_status" => compute_status(host, decode(input)?).await,
         "sleep_compute" => sleep_compute(host, decode(input)?).await,
         "pull_changes" => pull_changes(host, decode(input)?).await,
@@ -131,6 +134,36 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
     let target = target_for_thread(host, &request.session_id).await?;
     forward(host, &target.service, "resume", &request).await
+}
+
+async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
+    forward_turn_call(host, &request.session_id, "cancel_turn", &request).await
+}
+
+async fn turn_status<H: Host>(host: &H, request: TurnStatusReq) -> Result<Value, HostError> {
+    forward_turn_call(host, &request.session_id, "turn_status", &request).await
+}
+
+async fn forward_turn_call<H, Req>(
+    host: &H,
+    session_id: &str,
+    method: &str,
+    request: &Req,
+) -> Result<Value, HostError>
+where
+    H: Host,
+    Req: Serialize,
+{
+    let routed = match target_for_thread(host, session_id).await {
+        Ok(target) => forward(host, &target.service, method, request).await,
+        Err(error) => Err(error),
+    };
+    match routed {
+        Err(error) if error.code == "unknown_method" || error.code == "no_runtimes" => {
+            forward(host, services::LOOP, method, request).await
+        }
+        other => other,
+    }
 }
 
 async fn compute_status<H: Host>(

@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::cancel;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::inventory;
 use crate::manifest::{CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, RUNTIME_ID, SERVICE};
@@ -120,6 +121,7 @@ async fn dispatch_runtime<H: Host>(
     match method {
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
+        "cancel_turn" => cancel::cancel_turn(host, decode(input)?).await,
         "compute_status" => compute_status(host, decode(input)?).await,
         "sleep_compute" => sleep_compute(host, decode(input)?).await,
         "pull_changes" => pull_changes(host, decode(input)?).await,

@@ -377,16 +377,23 @@ async fn load_exec_stream<H: Host>(host: &H, session_id: Option<&str>) -> Option
     Some(ExecStreamDraft { text, backend })
 }
 
-async fn turn_running<H: Host>(host: &H, session_id: Option<&str>) -> bool {
+pub(crate) async fn turn_running<H: Host>(host: &H, session_id: Option<&str>) -> bool {
     let Some(session_id) = session_id else {
         return false;
     };
     let request = TurnStatusReq {
         session_id: session_id.to_owned(),
     };
-    call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &request)
-        .await
-        .is_ok_and(|response| response.running)
+    match call_json::<_, _, TurnStatusRes>(host, services::RUNTIMES, "turn_status", &request).await
+    {
+        Ok(response) => response.running,
+        Err(error) if runtime::unavailable(&error) => {
+            call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &request)
+                .await
+                .is_ok_and(|response| response.running)
+        }
+        Err(_) => false,
+    }
 }
 
 async fn project_status<H: Host>(host: &H, projects: &ProjectsView) -> GitStatusRes {

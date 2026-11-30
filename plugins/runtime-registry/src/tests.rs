@@ -18,6 +18,8 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::ID;
 use crate::native::RuntimeRegistryNativePlugin;
 
+mod lifecycle;
+
 #[derive(Default)]
 struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
@@ -40,6 +42,21 @@ impl FakeHost {
                 Ok(turn_response(input))
             }
             ("service.runtime.local", "resume") => Ok(turn_response(input)),
+            ("service.runtime.local" | "service.runtime.remote", "cancel_turn") => Ok(Value::Null),
+            ("service.runtime.local" | "service.runtime.remote", "turn_status") => Ok(json!({
+                "session_id": input["session_id"],
+                "running": service == "service.runtime.remote",
+                "step": 0
+            })),
+            ("service.runtime.bare", "cancel_turn" | "turn_status") => {
+                Err(HostError::new("unknown_method", "unsupported call"))
+            }
+            (services::LOOP, "cancel_turn") => Ok(Value::Null),
+            (services::LOOP, "turn_status") => Ok(json!({
+                "session_id": input["session_id"],
+                "running": true,
+                "step": 0
+            })),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }

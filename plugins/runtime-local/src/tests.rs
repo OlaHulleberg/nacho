@@ -30,6 +30,12 @@ impl FakeHost {
                 Ok(Value::Null)
             }
             (services::LOOP, "run_turn" | "resume") => Ok(turn_response(input)),
+            (services::LOOP, "cancel_turn") => Ok(Value::Null),
+            (services::LOOP, "turn_status") => Ok(json!({
+                "session_id": input["session_id"],
+                "running": true,
+                "step": 2
+            })),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -135,6 +141,22 @@ fn resume_forwards_to_loop_service() {
     let response: TurnRes = decode(call(&host, "resume", input).expect("turn")).expect("turn");
     assert_eq!(response.session_id, "s2");
     assert_eq!(host.calls(), vec!["service.loop.resume".to_owned()]);
+}
+
+#[test]
+fn cancel_turn_forwards_to_loop_service() {
+    let host = FakeHost::default();
+    call(&host, "cancel_turn", json!({ "session_id": "s3" })).expect("cancel");
+    assert_eq!(host.calls(), vec!["service.loop.cancel_turn".to_owned()]);
+}
+
+#[test]
+fn turn_status_forwards_to_loop_service() {
+    let host = FakeHost::default();
+    let status = call(&host, "turn_status", json!({ "session_id": "s4" })).expect("status");
+    assert_eq!(status["running"], json!(true));
+    assert_eq!(status["step"], json!(2));
+    assert_eq!(host.calls(), vec!["service.loop.turn_status".to_owned()]);
 }
 
 #[test]

@@ -18,11 +18,14 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
+mod remote;
+
 #[derive(Default)]
 struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
     sessions: Mutex<Vec<SessionMeta>>,
     running: Mutex<BTreeSet<String>>,
+    remote_running: Mutex<BTreeSet<String>>,
     projects: Mutex<ListProjectsRes>,
     runtimes: Mutex<Option<ListRuntimesRes>>,
     accounts: Mutex<Option<Value>>,
@@ -41,6 +44,9 @@ impl FakeHost {
             (services::SESSION, "list_sessions") => self.list_sessions(),
             (services::SESSION, "create_session") => self.create_session(input),
             (services::SESSION, "delete_session") => self.delete_session(input),
+            (services::RUNTIMES, "turn_status") if self.remote_mounted() => {
+                self.remote_turn_status(&input)
+            }
             (services::LOOP, "turn_status") => self.turn_status(input),
             (services::PROJECTS, "list") => self.list_projects(),
             (services::PROJECTS, "bind_session") => self.bind_session(input),
@@ -59,6 +65,23 @@ impl FakeHost {
             (services::UI, "register_keybindings") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
+    }
+
+    fn remote_mounted(&self) -> bool {
+        !self
+            .remote_running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty()
+    }
+
+    fn remote_turn_status(&self, input: &Value) -> Result<Value, HostError> {
+        let running = self
+            .remote_running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(input["session_id"].as_str().unwrap_or_default());
+        Ok(json!({ "session_id": input["session_id"], "running": running, "step": 0 }))
     }
 
     fn turn_status(&self, input: Value) -> Result<Value, HostError> {

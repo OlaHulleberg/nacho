@@ -10,7 +10,7 @@ use nacho_contracts::ui::{
 };
 use serde_json::{Value, json};
 
-use crate::host::{Host, call_json};
+use crate::host::{Host, call_json, service_unavailable};
 use crate::manifest::{ID, SERVICE};
 use crate::nodes;
 use crate::state::StudioState;
@@ -81,17 +81,27 @@ async fn load_running<H: Host>(host: &H, sessions: &[SessionMeta]) -> BTreeSet<S
     }
     let mut running = BTreeSet::new();
     for session in sessions.iter().take(24) {
-        let req = TurnStatusReq {
-            session_id: session.id.clone(),
-        };
-        if call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &req)
-            .await
-            .is_ok_and(|res| res.running)
-        {
+        if turn_running(host, &session.id).await {
             running.insert(session.id.clone());
         }
     }
     running
+}
+
+pub(crate) async fn turn_running<H: Host>(host: &H, session_id: &str) -> bool {
+    let request = TurnStatusReq {
+        session_id: session_id.to_owned(),
+    };
+    match call_json::<_, _, TurnStatusRes>(host, services::RUNTIMES, "turn_status", &request).await
+    {
+        Ok(response) => response.running,
+        Err(error) if service_unavailable(&error) => {
+            call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &request)
+                .await
+                .is_ok_and(|response| response.running)
+        }
+        Err(_) => false,
+    }
 }
 
 fn root_of<'a>(selected_id: &'a str, sessions: &'a [SessionMeta]) -> &'a str {

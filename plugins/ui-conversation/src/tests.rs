@@ -19,6 +19,8 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
+mod remote;
+
 #[derive(Default)]
 struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
@@ -37,6 +39,7 @@ struct FakeHost {
     calls: Mutex<Vec<String>>,
     running: Mutex<bool>,
     steers: Mutex<Vec<Value>>,
+    remote_running: Mutex<Vec<String>>,
 }
 
 impl FakeHost {
@@ -75,6 +78,15 @@ impl FakeHost {
             (services::RUNTIMES, "set_thread_runtime") => self.set_thread_runtime(input),
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "run_turn") => self.run_turn(input),
+            (services::RUNTIMES, "cancel_turn") => Ok(Value::Null),
+            (services::RUNTIMES, "turn_status") if self.remote_mounted() => {
+                let running = self
+                    .remote_running
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .contains(&input["session_id"].as_str().unwrap_or_default().to_owned());
+                Ok(json!({ "session_id": input["session_id"], "running": running, "step": 0 }))
+            }
             (services::LOOP, m) => self.handle_loop(m, input),
             ("service.ui.shell", m) => self.handle_shell(m, input),
             (services::PLUGIN_REPOS, "get_state") => {
@@ -120,6 +132,14 @@ impl FakeHost {
             "list_extensions" => Ok(json!({ "settings_sections": [] })),
             _ => Err(HostError::new("unknown", format!("shell.{method}"))),
         }
+    }
+
+    fn remote_mounted(&self) -> bool {
+        !self
+            .remote_running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty()
     }
 
     fn kv_get(&self, input: Value) -> Result<Value, HostError> {

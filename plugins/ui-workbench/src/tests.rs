@@ -12,6 +12,8 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
+mod remote;
+
 #[derive(Default)]
 struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
@@ -23,6 +25,7 @@ struct FakeHost {
     snapshot: Mutex<Value>,
     compute: Mutex<Value>,
     remote_status: Mutex<Value>,
+    remote_running: Mutex<Vec<String>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -46,6 +49,18 @@ impl FakeHost {
                     { "id": "sess-3", "title": "Earlier run", "parent_session_id": null, "forked_from_seq": null }
                 ]
             })),
+            (services::RUNTIMES, "turn_status") if self.remote_mounted() => {
+                let running = self
+                    .remote_running
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .contains(&input["session_id"].as_str().unwrap_or_default().to_owned());
+                Ok(json!({ "session_id": input["session_id"], "running": running, "step": 0 }))
+            }
+            (services::RUNTIMES, "turn_status") => Err(HostError::new(
+                "service_not_found",
+                "service 'service.runtimes' not found",
+            )),
             (services::LOOP, "turn_status") => {
                 let running = input["session_id"] == "sess-2";
                 Ok(json!({ "session_id": input["session_id"], "running": running, "step": 1 }))
@@ -69,6 +84,14 @@ impl FakeHost {
             })),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
+    }
+
+    fn remote_mounted(&self) -> bool {
+        !self
+            .remote_running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty()
     }
 
     fn get(&self, cell: &Mutex<Value>) -> Value {

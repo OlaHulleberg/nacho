@@ -268,7 +268,12 @@ pub(super) async fn stop_turn<H: Host>(host: &H) -> Result<UiActionRes, HostErro
         return Ok(failed("no session selected".to_owned()));
     };
     let request = CancelTurnReq { session_id };
-    let _ = call_json::<_, _, Value>(host, services::LOOP, "cancel_turn", &request).await;
+    if let Err(error) =
+        call_json::<_, _, Value>(host, services::RUNTIMES, "cancel_turn", &request).await
+        && runtime::unavailable(&error)
+    {
+        let _ = call_json::<_, _, Value>(host, services::LOOP, "cancel_turn", &request).await;
+    }
     state::emit_updated(host).await?;
     Ok(done(Value::Null))
 }

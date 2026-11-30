@@ -585,6 +585,28 @@ fn run_turn_posts_to_worker_and_parses_turn() {
 }
 
 #[test]
+fn cancel_turn_posts_to_the_worker_loop_service() {
+    let host = with_http(Value::Null);
+    let value = dispatch(&host, "cancel_turn", json!({ "session_id": "s5" })).expect("cancel");
+    assert_eq!(value, Value::Null);
+    let requests = host.http_requests();
+    assert_eq!(requests[0]["method"], "POST");
+    let expected = format!(
+        "{}/sessions/s5/service/service.loop/cancel_turn",
+        worker_url()
+    );
+    assert_eq!(requests[0]["url"].as_str(), Some(expected.as_str()));
+    assert!(requests[0]["body"].as_str().expect("body").contains("s5"));
+}
+
+#[test]
+fn cancel_turn_without_config_requires_sign_in() {
+    let host = FakeHost::default();
+    let error = dispatch(&host, "cancel_turn", json!({ "session_id": "s5" })).expect_err("error");
+    assert_eq!(error.code, "cloudflare_unconfigured");
+}
+
+#[test]
 fn resume_posts_to_resume_endpoint() {
     let host = with_http(turn_body("s2"));
     let input = json!({ "session_id": "s2", "step_budget": 3 });
