@@ -23,6 +23,7 @@ function renderSidebar(activeSlug) {
         <a class="docs-nav-item" href="/docs/plugins.md"><span>plugins.md</span><span class="docs-nav-badge">md</span></a>
         <a class="docs-nav-item" href="/docs/ui-guide.md"><span>ui-guide.md</span><span class="docs-nav-badge">md</span></a>
         <a class="docs-nav-item" href="/docs/architecture.md"><span>architecture.md</span><span class="docs-nav-badge">md</span></a>
+        <a class="docs-nav-item" href="/docs/primitives.md"><span>primitives.md</span><span class="docs-nav-badge">md</span></a>
       </div>
     </div>
   </aside>`;

@@ -81,6 +81,9 @@ function rewriteDocLink(href) {
     "./docs/ARCHITECTURE.md": "/docs/architecture/",
     "./docs/PLUGINS.md": "/docs/plugins/",
     "./docs/UI_GUIDE.md": "/docs/ui-guide/",
+    "./PLATFORM_PRIMITIVES.md": "/docs/primitives/",
+    "PLATFORM_PRIMITIVES.md": "/docs/primitives/",
+    "./docs/PLATFORM_PRIMITIVES.md": "/docs/primitives/",
   };
   const [base, hash] = href.split("#");
   if (map[base]) {

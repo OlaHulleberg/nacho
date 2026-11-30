@@ -154,6 +154,7 @@ writeOut(
   <url><loc>https://getnacho.app/docs/plugins/</loc></url>
   <url><loc>https://getnacho.app/docs/ui-guide/</loc></url>
   <url><loc>https://getnacho.app/docs/architecture/</loc></url>
+  <url><loc>https://getnacho.app/docs/primitives/</loc></url>
 </urlset>
 `
 );

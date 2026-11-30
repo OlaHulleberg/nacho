@@ -43,6 +43,16 @@ export const DOC_NAV = [
     description: "Pure Cordis microkernel, WIT contracts, durable agent loop, and remote hosts.",
     badge: "Deep Dive",
   },
+  {
+    slug: "primitives",
+    href: "/docs/primitives/",
+    raw: "/docs/primitives.md",
+    source: "docs/PLATFORM_PRIMITIVES.md",
+    title: "Platform Primitives RFC",
+    short: "Primitives RFC",
+    description: "Direction & spec for timers, keybindings, virtual scroll, images, overlays, and drag-and-drop.",
+    badge: "RFC",
+  },
 ];
 
 export function renderPage({
