@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::convert::Infallible;
 
 use axum::body::{Body, Bytes};
@@ -11,7 +12,7 @@ use futures_util::stream;
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
 use nacho_contracts::protocol::RpcNotification;
 use nacho_contracts::services;
-use nacho_contracts::session::GetEventsReq;
+use nacho_contracts::session::{GetEventsReq, ListSessionsRes, SessionMeta};
 use nacho_contracts::topics;
 use nacho_contracts::workspace::{SnapshotReq, WriteFileReq};
 use nacho_kernel::{KernelError, Payload};
@@ -144,6 +145,7 @@ async fn stream_turn_task(
     mut notifications: broadcast::Receiver<RpcNotification>,
     tx: mpsc::UnboundedSender<Result<Bytes, Infallible>>,
 ) {
+    let mut scope = StreamScope::new(kernel.clone(), &session_id);
     let turn_fut = kernel.call_service(services::LOOP, "run_turn", input);
     tokio::pin!(turn_fut);
     let mut open = true;
@@ -151,14 +153,14 @@ async fn stream_turn_task(
         tokio::select! {
             res = &mut turn_fut => break res,
             msg = notifications.recv(), if open => match msg {
-                Ok(notif) => forward_notification(&notif, &session_id, &tx),
+                Ok(notif) => forward_notification(&notif, &mut scope, &tx).await,
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => open = false,
             }
         }
     };
     while let Ok(notif) = notifications.try_recv() {
-        forward_notification(&notif, &session_id, &tx);
+        forward_notification(&notif, &mut scope, &tx).await;
     }
     let terminal = match result {
         Ok(out) => match out.parse_json::<Value>() {
@@ -170,9 +172,70 @@ async fn stream_turn_task(
     let _ = tx.send(Ok(sse_bytes(&terminal)));
 }
 
-fn forward_notification(
+struct StreamScope {
+    kernel: nacho_kernel::Kernel,
+    root: String,
+    members: HashSet<String>,
+    outsiders: HashSet<String>,
+}
+
+impl StreamScope {
+    fn new(kernel: nacho_kernel::Kernel, root: &str) -> Self {
+        Self {
+            kernel,
+            root: root.to_owned(),
+            members: HashSet::from([root.to_owned()]),
+            outsiders: HashSet::new(),
+        }
+    }
+
+    async fn includes(&mut self, session_id: &str) -> bool {
+        if !self.members.contains(session_id) && !self.outsiders.contains(session_id) {
+            self.learn().await;
+        }
+        self.members.contains(session_id)
+    }
+
+    async fn learn(&mut self) {
+        let Ok(sessions) = list_sessions(&self.kernel).await else {
+            return;
+        };
+        for meta in sessions.iter().filter(|meta| meta.id != self.root) {
+            let inside = descends_from(&sessions, &meta.id, &self.root);
+            let known = if inside { &mut self.members } else { &mut self.outsiders };
+            known.insert(meta.id.clone());
+        }
+    }
+}
+
+async fn list_sessions(kernel: &nacho_kernel::Kernel) -> Result<Vec<SessionMeta>, KernelError> {
+    let out = kernel
+        .call_service(services::SESSION, "list_sessions", Payload::empty())
+        .await?;
+    Ok(out.parse_json::<ListSessionsRes>()?.sessions)
+}
+
+fn descends_from(sessions: &[SessionMeta], session_id: &str, root: &str) -> bool {
+    let mut current = session_id;
+    for _ in 0..sessions.len() {
+        let Some(meta) = sessions.iter().find(|meta| meta.id == current) else {
+            return false;
+        };
+        let parent = meta.parent_session_id.as_deref().filter(|_| meta.is_subagent());
+        let Some(parent) = parent else {
+            return false;
+        };
+        if parent == root {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+async fn forward_notification(
     notification: &RpcNotification,
-    root_session_id: &str,
+    scope: &mut StreamScope,
     tx: &mpsc::UnboundedSender<Result<Bytes, Infallible>>,
 ) {
     let Some(topic) = notification.params.get("topic").and_then(Value::as_str) else {
@@ -184,6 +247,9 @@ fn forward_notification(
     let Some(sid) = data.get("session_id").and_then(Value::as_str) else {
         return;
     };
+    if !scope.includes(sid).await {
+        return;
+    }
     if topic == topics::AGENT_DELTA {
         if let Some(delta) = data.get("delta").and_then(Value::as_str) {
             let frame = json!({ "type": "delta", "session_id": sid, "delta": delta });
@@ -191,7 +257,7 @@ fn forward_notification(
         }
     } else if topic == topics::SESSION_EVENT {
         let kind = data.get("kind").and_then(Value::as_str);
-        if !(kind == Some("user_message") && sid == root_session_id) {
+        if !(kind == Some("user_message") && sid == scope.root) {
             let frame = json!({ "type": "event", "event": data });
             let _ = tx.send(Ok(sse_bytes(&frame)));
         }
@@ -343,4 +409,50 @@ fn parse_query_usize(query: &str, key: &str) -> Option<usize> {
         .filter_map(|pair| pair.split_once('='))
         .find(|(name, _)| *name == key)
         .and_then(|(_, val)| val.parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use nacho_contracts::session::{SessionKind, SessionMeta};
+
+    use super::descends_from;
+
+    fn meta(id: &str, parent: Option<&str>, kind: SessionKind, forked: Option<u64>) -> SessionMeta {
+        SessionMeta {
+            id: id.to_owned(),
+            title: String::new(),
+            parent_session_id: parent.map(str::to_owned),
+            forked_from_seq: forked,
+            kind,
+        }
+    }
+
+    #[test]
+    fn a_stream_takes_its_subagents_and_no_other_thread() {
+        let sessions = vec![
+            meta("root", None, SessionKind::Thread, None),
+            meta("child", Some("root"), SessionKind::Subagent, None),
+            meta("grandchild", Some("child"), SessionKind::Subagent, None),
+            meta("legacy-child", Some("root"), SessionKind::Thread, None),
+            meta("fork", Some("root"), SessionKind::Fork, Some(3)),
+            meta("other", None, SessionKind::Thread, None),
+            meta("other-child", Some("other"), SessionKind::Subagent, None),
+        ];
+        assert!(descends_from(&sessions, "child", "root"));
+        assert!(descends_from(&sessions, "grandchild", "root"));
+        assert!(descends_from(&sessions, "legacy-child", "root"));
+        assert!(!descends_from(&sessions, "fork", "root"));
+        assert!(!descends_from(&sessions, "other", "root"));
+        assert!(!descends_from(&sessions, "other-child", "root"));
+        assert!(!descends_from(&sessions, "unknown", "root"));
+    }
+
+    #[test]
+    fn a_parent_loop_ends() {
+        let sessions = vec![
+            meta("a", Some("b"), SessionKind::Subagent, None),
+            meta("b", Some("a"), SessionKind::Subagent, None),
+        ];
+        assert!(!descends_from(&sessions, "a", "root"));
+    }
 }
