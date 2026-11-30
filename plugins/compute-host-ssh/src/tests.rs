@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use nacho_contracts::compute_hosts::{ComputeHost, HostExecRes};
 use nacho_contracts::projects::{ShellRunReq, ShellRunRes};
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvGetReq, KvPutReq};
+use nacho_contracts::storage::{KvBatchOp, KvBatchReq, KvBatchRes, KvConflict, KvGetReq, KvPutReq};
 use nacho_contracts::topics;
 use serde_json::{Value, json};
 
@@ -19,7 +19,7 @@ use crate::shell;
 
 #[derive(Default)]
 struct FakeHost {
-    store: Mutex<BTreeMap<(String, String), Value>>,
+    store: Mutex<BTreeMap<(String, String), (Value, u64)>>,
     registered: Mutex<BTreeMap<String, ComputeHost>>,
     shell_commands: Mutex<Vec<ShellRunReq>>,
     emitted: Mutex<Vec<(String, Value)>>,
@@ -32,6 +32,7 @@ impl FakeHost {
         match (service, method) {
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
+            (services::STORAGE, "kv_batch") => self.kv_batch(input),
             (services::COMPUTE_HOSTS, "register") => {
                 let host: ComputeHost = decode(input.get("host").cloned().unwrap_or(Value::Null))?;
                 self.registered
@@ -57,17 +58,70 @@ impl FakeHost {
     fn kv_get(&self, input: Value) -> Result<Value, HostError> {
         let request: KvGetReq = decode(input)?;
         let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
-        let value = store.get(&(request.namespace, request.key)).cloned();
-        Ok(json!({ "value": value }))
+        let (value, version) = store
+            .get(&(request.namespace, request.key))
+            .cloned()
+            .map_or((None, 0), |(val, ver)| (Some(val), ver));
+        Ok(json!({ "value": value, "version": version }))
     }
 
     fn kv_put(&self, input: Value) -> Result<Value, HostError> {
         let request: KvPutReq = decode(input)?;
-        self.store
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert((request.namespace, request.key), request.value);
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let next = store
+            .get(&(request.namespace.clone(), request.key.clone()))
+            .map_or(1, |(_, v)| v + 1);
+        store.insert((request.namespace, request.key), (request.value, next));
         Ok(Value::Null)
+    }
+
+    fn kv_batch(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvBatchReq = decode(input)?;
+        let mut store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let mut versions = Vec::with_capacity(request.ops.len());
+        for op in &request.ops {
+            let (ns, key, expected) = match op {
+                KvBatchOp::Put { namespace, key, expected_version, .. }
+                | KvBatchOp::Delete { namespace, key, expected_version } => {
+                    (namespace, key, *expected_version)
+                }
+            };
+            let actual = store.get(&(ns.clone(), key.clone())).map_or(0, |(_, v)| *v);
+            if let Some(exp) = expected
+                && exp != actual
+            {
+                return Ok(serde_json::to_value(KvBatchRes {
+                    applied: false,
+                    versions: Vec::new(),
+                    conflicts: vec![KvConflict {
+                        namespace: ns.clone(),
+                        key: key.clone(),
+                        expected_version: exp,
+                        actual_version: actual,
+                    }],
+                })
+                .expect("serialize"));
+            }
+        }
+        for op in request.ops {
+            match op {
+                KvBatchOp::Put { namespace, key, value, .. } => {
+                    let next = store.get(&(namespace.clone(), key.clone())).map_or(1, |(_, v)| v + 1);
+                    store.insert((namespace, key), (value, next));
+                    versions.push(next);
+                }
+                KvBatchOp::Delete { namespace, key, .. } => {
+                    store.remove(&(namespace, key));
+                    versions.push(0);
+                }
+            }
+        }
+        Ok(serde_json::to_value(KvBatchRes {
+            applied: true,
+            versions,
+            conflicts: Vec::new(),
+        })
+        .expect("serialize"))
     }
 
     fn shell_run(&self, input: Value) -> Result<Value, HostError> {
@@ -157,11 +211,11 @@ fn shell_quoting_escapes_spaces_single_quotes_and_metacharacters() {
     assert_eq!(shell::quote("a b; $(rm -rf /)"), "'a b; $(rm -rf /)'");
     assert_eq!(shell::quote("it's"), "'it'\\''s'");
     let cmd = shell::ssh_command(
-        "aria@arch",
+        "ops@worker-1",
         &["echo".to_owned(), "it's $HOME".to_owned()],
     );
     assert!(cmd.starts_with("ssh -o BatchMode=yes "));
-    assert!(cmd.contains("'aria@arch' -- "));
+    assert!(cmd.contains("'ops@worker-1' -- "));
 }
 
 #[test]
@@ -215,7 +269,7 @@ fn mount_is_inert_until_configured_and_handles_unreachable_and_unknown_capacity(
     host.fail_ssh_targets
         .lock()
         .unwrap()
-        .push("aria@offline".to_owned());
+        .push("ops@offline".to_owned());
 
     block_on(api::mount(&host)).expect("inert mount");
     assert!(host.shell_commands.lock().unwrap().is_empty());
@@ -233,7 +287,7 @@ fn mount_is_inert_until_configured_and_handles_unreachable_and_unknown_capacity(
         call(
             &host,
             "add_host",
-            json!({ "id": "offline", "label": "Offline", "ssh_target": "aria@offline" }),
+            json!({ "id": "offline", "label": "Offline", "ssh_target": "ops@offline" }),
         )
         .expect("add offline"),
     )
@@ -246,7 +300,7 @@ fn mount_is_inert_until_configured_and_handles_unreachable_and_unknown_capacity(
         call(
             &host,
             "add_host",
-            json!({ "id": "bsd", "label": "BSD", "ssh_target": "aria@bsd" }),
+            json!({ "id": "bsd", "label": "BSD", "ssh_target": "ops@bsd" }),
         )
         .expect("add bsd"),
     )
@@ -262,9 +316,9 @@ fn exec_runs_local_and_ssh_and_emits_exec_output() {
     let _ = call(
         &host,
         "add_host",
-        json!({ "id": "arch", "label": "Arch", "ssh_target": "aria@arch" }),
+        json!({ "id": "worker-1", "label": "Worker 1", "ssh_target": "ops@worker-1" }),
     )
-    .expect("add arch");
+    .expect("add worker-1");
 
     let local_res: HostExecRes = decode(
         call(
@@ -288,7 +342,7 @@ fn exec_runs_local_and_ssh_and_emits_exec_output() {
             &host,
             "exec",
             json!({
-                "host_id": "arch",
+                "host_id": "worker-1",
                 "argv": ["podman", "ps"]
             }),
         )
@@ -300,7 +354,7 @@ fn exec_runs_local_and_ssh_and_emits_exec_output() {
     let cmds = host.shell_commands.lock().unwrap();
     let last_cmd = &cmds[cmds.len() - 1].command;
     assert!(last_cmd.starts_with("ssh -o BatchMode=yes "));
-    assert!(last_cmd.contains("'aria@arch' -- "));
+    assert!(last_cmd.contains("'ops@worker-1' -- "));
 
     let emitted = host.emitted.lock().unwrap();
     assert_eq!(emitted.len(), 2);
@@ -315,17 +369,17 @@ fn get_target_returns_none_for_local_and_some_for_ssh() {
     let _ = call(
         &host,
         "add_host",
-        json!({ "id": "arch", "label": "Arch", "ssh_target": "aria@arch" }),
+        json!({ "id": "worker-1", "label": "Worker 1", "ssh_target": "ops@worker-1" }),
     )
-    .expect("add arch");
+    .expect("add worker-1");
 
     let local = call(&host, "get_target", json!({ "host_id": "local" })).expect("local");
     assert!(local.get("ssh_target").is_none());
 
-    let arch = call(&host, "get_target", json!({ "host_id": "arch" })).expect("arch");
+    let worker = call(&host, "get_target", json!({ "host_id": "worker-1" })).expect("worker");
     assert_eq!(
-        arch.get("ssh_target").and_then(Value::as_str),
-        Some("aria@arch")
+        worker.get("ssh_target").and_then(Value::as_str),
+        Some("ops@worker-1")
     );
 }
 

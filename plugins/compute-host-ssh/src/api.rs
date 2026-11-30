@@ -140,14 +140,25 @@ async fn enable_local<H: Host>(host: &H, request: EnableLocalReq) -> Result<Valu
     }
 }
 
+const MAX_CAS_RETRIES: usize = 8;
+
 async fn add_host<H: Host>(host: &H, config: SshHostConfig) -> Result<Value, HostError> {
     let config = validate_config(config)?;
-    let mut configs = load_configs(host).await?;
-    configs.insert(config.id.clone(), config.clone());
-    store::put(host, NAMESPACE, CONFIGS_KEY, &configs).await?;
-    let entry = probe_and_build(host, &config.id, &config.label, Some(&config.ssh_target)).await;
-    register_host(host, entry.clone()).await?;
-    encode(&entry)
+    for _ in 0..MAX_CAS_RETRIES {
+        let (mut configs, ver) = load_configs_versioned(host).await?;
+        configs.insert(config.id.clone(), config.clone());
+        let op = store::put_op(NAMESPACE, CONFIGS_KEY, &configs, ver)?;
+        if store::cas_batch(host, vec![op]).await? {
+            let entry =
+                probe_and_build(host, &config.id, &config.label, Some(&config.ssh_target)).await;
+            register_host(host, entry.clone()).await?;
+            return encode(&entry);
+        }
+    }
+    Err(HostError::new(
+        "cas_conflict",
+        "compute-host-ssh.add_host exceeded CAS retry budget",
+    ))
 }
 
 async fn remove_host<H: Host>(host: &H, request: RemoveHostReq) -> Result<Value, HostError> {
@@ -156,11 +167,19 @@ async fn remove_host<H: Host>(host: &H, request: RemoveHostReq) -> Result<Value,
         unregister_host(host, LOCAL_ID).await;
         return Ok(Value::Null);
     }
-    let mut configs = load_configs(host).await?;
-    configs.remove(&request.id);
-    store::put(host, NAMESPACE, CONFIGS_KEY, &configs).await?;
-    unregister_host(host, &request.id).await;
-    Ok(Value::Null)
+    for _ in 0..MAX_CAS_RETRIES {
+        let (mut configs, ver) = load_configs_versioned(host).await?;
+        configs.remove(&request.id);
+        let op = store::put_op(NAMESPACE, CONFIGS_KEY, &configs, ver)?;
+        if store::cas_batch(host, vec![op]).await? {
+            unregister_host(host, &request.id).await;
+            return Ok(Value::Null);
+        }
+    }
+    Err(HostError::new(
+        "cas_conflict",
+        "compute-host-ssh.remove_host exceeded CAS retry budget",
+    ))
 }
 
 async fn list_configs<H: Host>(host: &H) -> Result<Value, HostError> {
@@ -373,10 +392,15 @@ async fn unregister_host<H: Host>(host: &H, id: &str) {
     .await;
 }
 
+async fn load_configs_versioned<H: Host>(
+    host: &H,
+) -> Result<(BTreeMap<String, SshHostConfig>, u64), HostError> {
+    let (value, version) = store::get_versioned(host, NAMESPACE, CONFIGS_KEY).await?;
+    Ok((value.unwrap_or_default(), version))
+}
+
 async fn load_configs<H: Host>(host: &H) -> Result<BTreeMap<String, SshHostConfig>, HostError> {
-    Ok(store::get(host, NAMESPACE, CONFIGS_KEY)
-        .await?
-        .unwrap_or_default())
+    Ok(load_configs_versioned(host).await?.0)
 }
 
 fn validate_config(config: SshHostConfig) -> Result<SshHostConfig, HostError> {

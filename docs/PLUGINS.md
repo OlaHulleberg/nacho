@@ -138,6 +138,7 @@ All service keys are defined in `nacho_contracts::services`:
 | `service.projects` | `list`, `add`, `select`, `remove`, `git_status`, `git_diff`, `list_files`, `read_file` | Local project directories & git status/diffs. |
 | `service.runtimes` | `list`, `set_default`, `get_thread_runtime`, `set_thread_runtime`, `run_turn`, `compute_status` | Local & remote compute runtime targets. |
 | `service.compute_hosts` | `register`, `unregister`, `list`, `set_agents`, `reserve`, `renew`, `release`, `list_reservations`, `exec` | Optional compute-host registry with atomic CAS capacity reservations & TTL leases. |
+| `service.compute_host.ssh` | `add_host`, `add_local`, `enable_local`, `remove_host`, `list_configs`, `get_target`, `refresh`, `exec` | Optional SSH & opt-in local compute-host provider (inert on mount; Linux & macOS probing). |
 | `service.workspace` | `read_file`, `write_file`, `delete_file`, `list_files`, `snapshot`, `file_sizes` | Session virtual filesystem. |
 | `service.http` | `request` | Generic outbound HTTP client. |
 | `service.fs_local` | `read`, `write`, `edit`, `list`, `search` | Scoped local filesystem operations. |
@@ -160,7 +161,7 @@ All standard topic names live in `nacho_contracts::topics`:
 - `session.event` — emitted whenever an event is appended to a thread.
 - `agent.step`, `agent.thinking`, `agent.delta`, `agent.tool_call`, `agent.tool_result`, `agent.done`, `agent.cancelled` — durable agent loop lifecycle.
 - `exec.output` — live command output chunks.
-- `orchestration.updated`, `swarm.updated`, `github.updated` — subsystem updates.
+- `orchestration.updated`, `swarm.updated`, `github.updated`, `compute_hosts.updated` — subsystem updates.
 
 ### Background Polling & OS Notifications (Plugin Patterns)
 - **Recurring polling / cron via `service.timer`:** Subscribe to a custom topic in `mount()`, call `service.timer` → `"schedule"` with `{ "delay_ms": 30000, "topic": "my_plugin.poll", "payload": {}, "owner_plugin_id": ID }`, and re-schedule inside `on_event` after each poll. When your plugin is disabled, unloaded, or hot-swapped, the host automatically cancels all active timers for `owner_plugin_id`.
