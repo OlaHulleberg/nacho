@@ -107,6 +107,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
     let response = match request.action_id.as_str() {
         "toggle_sidebar" => toggle_sidebar(host).await?,
         "set_view" => set_view(host, &request.payload).await?,
+        "select_session" => select_session(host, &request.payload).await?,
         "toggle_drawer" => toggle_drawer(host, &request.payload).await?,
         "toggle_panel" => toggle_panel(host).await?,
         "close_drawer" => close_drawer(host).await?,
@@ -136,6 +137,17 @@ async fn set_view<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Hos
     studio.selected_file = None;
     persist(host, &studio).await?;
     Ok(done(json!({ "active_view": view })))
+}
+
+async fn select_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(id) = state::payload_string(payload, "session_id") else {
+        return Ok(failed("missing session_id".to_owned()));
+    };
+    let mut studio = state::load(host).await?;
+    studio.selected_session_id = Some(id.clone());
+    studio.active_view = state::CHAT.to_owned();
+    persist(host, &studio).await?;
+    Ok(done(json!({ "session_id": id })))
 }
 
 async fn is_valid_view<H: Host>(host: &H, view: &str) -> bool {

@@ -356,3 +356,18 @@ fn render_returns_pure_root_ui_surface() {
     let surface: UiSurface = serde_json::from_value(value).expect("surface");
     assert_eq!(surface.priority, 100);
 }
+
+#[test]
+fn select_session_shows_it_in_chat_and_refuses_a_missing_id() {
+    let host = FakeHost::default();
+    action(&host, "set_view", json!({ "view": "plugins" }));
+    let response = action(&host, "select_session", json!({ "session_id": "sess-9" }));
+    assert!(response.ok);
+    assert_eq!(host.studio()["selected_session_id"], "sess-9");
+    assert_eq!(host.studio()["active_view"], "chat");
+    assert_eq!(host.emitted().last(), Some(&topics::UI_UPDATED.to_owned()));
+
+    let missing = action(&host, "select_session", Value::Null);
+    assert!(!missing.ok);
+    assert_eq!(host.studio()["selected_session_id"], "sess-9");
+}

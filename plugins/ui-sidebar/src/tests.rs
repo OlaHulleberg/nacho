@@ -192,6 +192,16 @@ impl FakeHost {
             .unwrap_or(Value::Null)
     }
 
+    fn select(&self, id: &str) {
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                ("ui_state".to_owned(), "studio".to_owned()),
+                json!({ "selected_session_id": id }),
+            );
+    }
+
     fn seed_session(&self, id: &str, title: &str, parent: Option<&str>) {
         self.sessions
             .lock()
@@ -442,7 +452,7 @@ fn new_thread_clears_selection_without_creating_empty_session() {
     let host = FakeHost::default();
     host.seed_project("main");
     host.seed_runtimes(runtime_list(RuntimeReadiness::Ready, "local"));
-    action(&host, "select_session", json!({ "session_id": "sess-1" }));
+    host.select("sess-1");
     let response = action(&host, "new_thread", Value::Null);
     assert!(response.ok);
     let studio = host.studio();
@@ -461,19 +471,11 @@ fn new_thread_clears_selection_without_creating_empty_session() {
 }
 
 #[test]
-fn select_session_switches_back_to_chat() {
-    let host = FakeHost::default();
-    action(&host, "select_session", json!({ "session_id": "sess-9" }));
-    assert_eq!(host.studio()["selected_session_id"], "sess-9");
-    assert_eq!(host.studio()["active_view"], "chat");
-}
-
-#[test]
 fn delete_session_removes_thread_and_clears_selection() {
     let host = FakeHost::default();
     host.seed_session("sess-1", "First", None);
     host.seed_session("sess-2", "Second", None);
-    action(&host, "select_session", json!({ "session_id": "sess-1" }));
+    host.select("sess-1");
     let res = action(&host, "delete_session", json!({ "session_id": "sess-1" }));
     assert!(res.ok);
     assert!(host.studio()["selected_session_id"].is_null());

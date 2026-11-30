@@ -102,7 +102,7 @@ fn spawned_thread_links(name: &str, result: Option<&ToolResult>, call_id: &str) 
         .map(|(label, sid)| {
             Action::new(
                 &format!("watch-{call_id}-{sid}"),
-                "service.ui.sidebar",
+                "service.ui.shell",
                 "select_session",
             )
             .icon("arrow-up-right")

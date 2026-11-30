@@ -363,7 +363,7 @@ fn agent_row(entry: &LineageEntry, provider_icon: Option<&str>) -> UiNode {
             ..NodeStyle::default()
         },
         active: entry.selected,
-        service: "service.ui.sidebar".to_owned(),
+        service: "service.ui.shell".to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "select_session".to_owned(),
         payload: json!({ "session_id": &entry.session.id }),

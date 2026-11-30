@@ -57,7 +57,6 @@ pub(crate) async fn dispatch<H: Host>(
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
     let response = match request.action_id.as_str() {
         "new_thread" => new_thread(host).await?,
-        "select_session" => select_session(host, &request.payload).await?,
         "delete_session" => delete_session(host, &request.payload).await?,
         "set_search" => set_search(host, &request.payload).await?,
         other => failed(format!("unsupported action {other}")),
@@ -73,18 +72,6 @@ async fn new_thread<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     state::save(host, &studio).await?;
     state::emit_updated(host).await?;
     Ok(done(json!({ "session_id": Value::Null })))
-}
-
-async fn select_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let Some(id) = state::payload_string(payload, "session_id") else {
-        return Ok(failed("missing session_id".to_owned()));
-    };
-    let mut studio = state::load(host).await?;
-    studio.selected_session_id = Some(id.clone());
-    studio.active_view = state::CHAT.to_owned();
-    state::save(host, &studio).await?;
-    state::emit_updated(host).await?;
-    Ok(done(json!({ "session_id": id })))
 }
 
 async fn delete_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
