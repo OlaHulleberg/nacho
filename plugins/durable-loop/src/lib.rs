@@ -12,6 +12,8 @@ mod machine;
 mod manifest;
 #[cfg(feature = "native")]
 mod native;
+#[cfg(all(test, feature = "native"))]
+mod status_tests;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod store;
 #[cfg(all(test, feature = "native"))]
