@@ -129,7 +129,7 @@ async fn compact_checkpoint<H: Host>(
     })
 }
 
-fn busy(session_id: &str) -> HostError {
+pub(crate) fn busy(session_id: &str) -> HostError {
     HostError::new(
         "session_busy",
         format!("session {session_id} has a turn in progress"),

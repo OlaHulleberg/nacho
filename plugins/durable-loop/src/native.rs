@@ -9,6 +9,8 @@ use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginIns
 use serde_json::Value;
 
 use crate::api;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::compact;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
@@ -38,6 +40,26 @@ impl DurableLoopNativePlugin {
                 .entry(session_id.to_owned())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn session_guard(
+        &self,
+        method: &str,
+        value: &Value,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, KernelError> {
+        let Some(session_id) = value.get("session_id").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let lock = self.session_lock(session_id);
+        match method {
+            "run_turn" | "resume" => Ok(Some(lock.lock_owned().await)),
+            "compact" => lock
+                .try_lock_owned()
+                .map(Some)
+                .map_err(|_| kernel_error(compact::busy(session_id))),
+            _ => Ok(None),
+        }
     }
 
     fn context(&self) -> Result<Context, KernelError> {
@@ -127,16 +149,7 @@ impl PluginInstance for DurableLoopNativePlugin {
             let host = ContextHost { ctx };
             let value = request_json(&input)?;
             #[cfg(not(target_arch = "wasm32"))]
-            let _guard = if matches!(method, "run_turn" | "resume") {
-                if let Some(sid) = value.get("session_id").and_then(Value::as_str) {
-                    let lock = self.session_lock(sid);
-                    Some(lock.lock_owned().await)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let _guard = self.session_guard(method, &value).await?;
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
@@ -166,3 +179,6 @@ fn host_error(error: KernelError) -> HostError {
 fn kernel_error(error: HostError) -> KernelError {
     KernelError::plugin(error.code, error.message)
 }
+
+#[cfg(test)]
+mod lock_tests;
