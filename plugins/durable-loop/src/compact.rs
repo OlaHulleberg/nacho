@@ -12,6 +12,13 @@ use crate::store;
 const TAIL_TOKENS: u32 = 16_000;
 const IMAGE_TOKENS: u32 = 8_192;
 const SUMMARY_MAX_TOKENS: u32 = 4_096;
+const OVERFLOW_PHRASES: [&str; 5] = [
+    "context",
+    "too long",
+    "maximum number of tokens",
+    "token limit",
+    "too many tokens",
+];
 
 const SUMMARY_PROMPT: &str = "Summarize the earlier conversation into a concise, factual \
      handoff covering: (1) user goal and constraints, (2) completed work and files changed, \
@@ -148,6 +155,7 @@ async fn request_summary<H: Host>(
 ) -> Result<String, HostError> {
     let mut config = model.clone();
     config.max_tokens = Some(SUMMARY_MAX_TOKENS);
+    config.reasoning_effort = None;
     let request = CompleteReq {
         config,
         messages: vec![
@@ -191,7 +199,10 @@ fn transcript(messages: &[ChatMessage]) -> String {
 }
 
 fn is_context_overflow(error: &HostError) -> bool {
-    error.message.to_ascii_lowercase().contains("context")
+    let message = error.message.to_ascii_lowercase();
+    OVERFLOW_PHRASES
+        .iter()
+        .any(|phrase| message.contains(phrase))
 }
 
 fn drop_oldest_half(older: &[ChatMessage]) -> &[ChatMessage] {

@@ -1,5 +1,5 @@
 use nacho_contracts::agent::{CompactReq, CompactRes};
-use nacho_contracts::llm::ChatMessage;
+use nacho_contracts::llm::{ChatMessage, ReasoningEffort};
 
 use super::*;
 use crate::compact;
@@ -238,4 +238,57 @@ fn a_tail_that_starts_with_a_user_message_follows_the_summary_unchanged() {
     assert!(stored.messages[1].content.contains("compacted"));
     assert_eq!(stored.messages[2].role, "user");
     assert!(stored.messages[2].content.starts_with("m6-"));
+}
+
+#[test]
+fn each_providers_overflow_wording_triggers_the_retry() {
+    let phrases = [
+        "This model's maximum context length is 128000 tokens",
+        "prompt is too long: 250000 tokens > 200000 maximum",
+        "The input exceeds the maximum number of tokens allowed",
+        "request exceeds the token limit",
+        "too many tokens in the prompt",
+    ];
+    for phrase in phrases {
+        let host = FakeHost::default();
+        host.complete_errors
+            .lock()
+            .unwrap()
+            .push_back(HostError::new("provider", phrase));
+        queue_completions(&host, &["short summary"]);
+        seeded(&host, long_conversation(), LoopPhase::Idle);
+        let result = block_on(compact::compact(&host, compact_request())).unwrap();
+        assert!(result.compacted, "{phrase}");
+        assert_eq!(host.requests.lock().unwrap().len(), 2, "{phrase}");
+    }
+}
+
+#[test]
+fn an_unrelated_error_is_not_retried() {
+    let host = FakeHost::default();
+    host.complete_errors
+        .lock()
+        .unwrap()
+        .push_back(HostError::new("provider", "invalid api key"));
+    seeded(&host, long_conversation(), LoopPhase::Idle);
+    let error = block_on(compact::compact(&host, compact_request())).unwrap_err();
+    assert_eq!(error.message, "invalid api key");
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn the_summary_request_turns_reasoning_off() {
+    let host = FakeHost::default();
+    queue_completions(&host, &["s"]);
+    seeded(&host, long_conversation(), LoopPhase::Idle);
+    host.checkpoint
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .model_config
+        .reasoning_effort = Some(ReasoningEffort::High);
+    block_on(compact::compact(&host, compact_request())).unwrap();
+    let requests = host.requests.lock().unwrap();
+    assert_eq!(requests[0].config.reasoning_effort, None);
 }
