@@ -52,6 +52,8 @@ impl NachoPlugin for DurableLoopPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(services::LOOP)?;
+        let host = WasmHost { ctx };
+        block_on(api::mount(&host)).map_err(plugin_error)?;
         Ok(())
     }
 

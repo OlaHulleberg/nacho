@@ -178,6 +178,8 @@ All standard topic names live in `nacho_contracts::topics`:
 
 The conversation treats a leading `/word` as a command only when the word is followed by whitespace or the end of the text, so paths like `/etc/hosts` go to the model untouched. Text for an unregistered command is sent unchanged; an error from a registered command's handler is shown and the text is not sent.
 
+`nacho.durable-loop` registers `/compact`, which compacts the conversation and shows the message count before and after. It answers `session_busy` while a turn is running.
+
 ---
 
 ## 6. Agent Self-Editing Permissions & Recovery
