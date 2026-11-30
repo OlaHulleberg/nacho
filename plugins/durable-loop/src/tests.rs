@@ -2,7 +2,10 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Mutex;
 
-use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, ResumeReq, RunTurnReq, TurnRes};
+use nacho_contracts::agent::{
+    LoopCheckpoint, LoopPhase, PreModelPayload, PreModelPhase, ResumeReq, RunTurnReq, SteerReq,
+    TurnRes,
+};
 use nacho_contracts::exec::{CodeModeRunRes, ExecBackendHint};
 use nacho_contracts::llm::{CompleteReq, CompleteRes, ModelConfig, ToolCall, ToolDef};
 use nacho_contracts::projects::{GetSessionProjectReq, ProjectInfo, SessionProjectRes};
@@ -10,7 +13,10 @@ use nacho_contracts::services;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
 };
-use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{
+    KvDeleteReq, KvGetReq, KvGetRes, KvPutReq, LogAppendReq, LogAppendRes, LogEntry, LogReadReq,
+    LogReadRes,
+};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, TurnStatusRes};
 use nacho_contracts::topics;
 use serde_json::{Value, json};
@@ -19,7 +25,13 @@ use crate::api;
 use crate::driver;
 use crate::host::{Host, HostError, HostFuture, decode, encode};
 use crate::machine;
+use crate::steer;
 use crate::store;
+
+mod pre_model_tests;
+mod steer_tests;
+
+type InterceptFn = Box<dyn Fn(&FakeHost, PreModelPayload) -> PreModelPayload + Send + Sync>;
 
 fn model_config() -> ModelConfig {
     ModelConfig {
@@ -52,6 +64,8 @@ fn checkpoint(max_steps: u32) -> LoopCheckpoint {
         phase: LoopPhase::Idle,
         messages: Vec::new(),
         model_config: model_config(),
+        steer_seq: 0,
+        drained_step: None,
     }
 }
 
@@ -216,6 +230,10 @@ struct FakeHost {
     tools: bool,
     extra_tools: Vec<String>,
     project: Option<ProjectInfo>,
+    logs: Mutex<std::collections::BTreeMap<String, Vec<LogEntry>>>,
+    interceptor: Option<InterceptFn>,
+    fail_intercept: bool,
+    seen_phases: Mutex<Vec<PreModelPhase>>,
 }
 
 impl FakeHost {
@@ -233,6 +251,8 @@ impl FakeHost {
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
+            (services::STORAGE, "log_append") => self.log_append(input),
+            (services::STORAGE, "log_read") => self.log_read(input),
             _ => Err(HostError::new("unknown", "unknown method")),
         }
     }
@@ -370,6 +390,51 @@ impl FakeHost {
         Ok(Value::Null)
     }
 
+    fn log_append(&self, input: Value) -> Result<Value, HostError> {
+        let request: LogAppendReq = decode(input)?;
+        let mut logs = self.logs.lock().unwrap_or_else(|error| error.into_inner());
+        let entries = logs.entry(request.stream).or_default();
+        let seq = entries.len() as u64 + 1;
+        entries.push(LogEntry {
+            seq,
+            data: request.data,
+        });
+        encode(&LogAppendRes { seq })
+    }
+
+    fn log_read(&self, input: Value) -> Result<Value, HostError> {
+        let request: LogReadReq = decode(input)?;
+        let entries = self
+            .logs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&request.stream)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.seq > request.after_seq)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        encode(&LogReadRes { entries })
+    }
+
+    fn intercept(&self, data: Value) -> Result<Value, HostError> {
+        if self.fail_intercept {
+            return Err(HostError::new("hook", "interceptor failed"));
+        }
+        let payload: PreModelPayload = decode(data)?;
+        self.seen_phases
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(payload.phase);
+        match &self.interceptor {
+            Some(hook) => encode(&hook(self, payload)),
+            None => encode(&payload),
+        }
+    }
+
     fn kv_put(&self, input: Value) -> Result<Value, HostError> {
         let request: KvPutReq = decode(input)?;
         self.storage
@@ -398,6 +463,54 @@ impl Host for FakeHost {
             .push(topic.to_owned());
         Box::pin(async { Ok(()) })
     }
+
+    fn emit_intercept<'a>(
+        &'a self,
+        _topic: &'a str,
+        data: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        let result = self.intercept(data);
+        Box::pin(async move { result })
+    }
+}
+
+fn steer_text(host: &FakeHost, text: &str) -> Result<(), HostError> {
+    let request = SteerReq {
+        session_id: "session".to_owned(),
+        prompt: text.to_owned(),
+        images: Vec::new(),
+    };
+    block_on(steer::enqueue(host, request))
+}
+
+fn queue_completions(host: &FakeHost, contents: &[&str]) {
+    let mut queue = host
+        .completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for content in contents {
+        queue.push_back(response(content, Vec::new()));
+    }
+}
+
+fn request_texts(host: &FakeHost, index: usize) -> Vec<String> {
+    let requests = host
+        .requests
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    requests[index]
+        .messages
+        .iter()
+        .filter(|message| message.role != "system")
+        .map(|message| message.content.clone())
+        .collect()
+}
+
+fn seen_phases(host: &FakeHost) -> Vec<PreModelPhase> {
+    host.seen_phases
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
 }
 
 fn tool_definition() -> Result<Value, HostError> {

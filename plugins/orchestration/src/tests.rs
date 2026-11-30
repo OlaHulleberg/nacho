@@ -414,6 +414,8 @@ fn unready_providers_inherits_caller_checkpoint_for_delegate_and_launch() {
             reasoning_effort: None,
         },
         messages: Vec::new(),
+        steer_seq: 0,
+        drained_step: None,
     };
     host.checkpoints
         .lock()

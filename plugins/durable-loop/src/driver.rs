@@ -1,4 +1,6 @@
-use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, ResumeReq, RunTurnReq, TurnRes};
+use nacho_contracts::agent::{
+    LoopCheckpoint, LoopPhase, PreModelPhase, ResumeReq, RunTurnReq, TurnRes,
+};
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, ToolDef};
 use nacho_contracts::projects::{GetSessionProjectReq, ProjectInfo, SessionProjectRes};
@@ -8,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json};
 use crate::machine::{self, Advance, ExecCall};
+use crate::pre_model;
 use crate::store;
 
 const CODE_EXEC: &str = "code_exec";
@@ -64,7 +67,8 @@ async fn drive<H: Host>(
             cancelled(host, &mut checkpoint).await?;
             break;
         }
-        if !step_once(host, &mut checkpoint).await? {
+        let within_next_budget = within_budget(budget, steps + 1);
+        if !step_once(host, &mut checkpoint, within_next_budget).await? {
             break;
         }
         steps += 1;
@@ -81,9 +85,13 @@ fn within_budget(budget: Option<u32>, steps: u32) -> bool {
     budget.is_none_or(|limit| steps < limit)
 }
 
-async fn step_once<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result<bool, HostError> {
+async fn step_once<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    within_next_budget: bool,
+) -> Result<bool, HostError> {
     match checkpoint.phase.clone() {
-        LoopPhase::PendingModel => model_step(host, checkpoint).await?,
+        LoopPhase::PendingModel => model_step(host, checkpoint, within_next_budget).await?,
         LoopPhase::PendingExec { call_id, .. } => {
             let call = pending_exec(checkpoint, &call_id)?;
             exec_step(host, checkpoint, call).await?;
@@ -103,7 +111,14 @@ fn pending_exec(checkpoint: &LoopCheckpoint, call_id: &str) -> Result<ExecCall, 
     machine::exec_call(&call).map_err(|error| HostError::new("invalid_tool_call", error))
 }
 
-async fn model_step<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result<(), HostError> {
+async fn model_step<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    within_next_budget: bool,
+) -> Result<(), HostError> {
+    if checkpoint.drained_step != Some(checkpoint.step) {
+        let _ = pre_model::drain(host, checkpoint, PreModelPhase::BeforeStep).await?;
+    }
     emit_thinking(host, checkpoint).await;
     store::clear_stream(host, &checkpoint.session_id).await;
     let request = CompleteReq {
@@ -117,7 +132,7 @@ async fn model_step<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Resul
     match result {
         Ok(response) => {
             let advance = machine::accept_model(checkpoint, response);
-            persist_model(host, checkpoint, advance).await
+            persist_model(host, checkpoint, advance, within_next_budget).await
         }
         Err(error) => recover_model_error(host, checkpoint, error.message).await,
     }
@@ -148,14 +163,15 @@ async fn tool_definitions<H: Host>(host: &H) -> Vec<ToolDef> {
 
 async fn persist_model<H: Host>(
     host: &H,
-    checkpoint: &LoopCheckpoint,
+    checkpoint: &mut LoopCheckpoint,
     advance: Advance,
+    within_next_budget: bool,
 ) -> Result<(), HostError> {
     store::save(host, checkpoint).await?;
     match advance {
         Advance::Exec(Some(text)) => on_assistant_prelude(host, checkpoint, text).await,
         Advance::Exec(None) => Ok(()),
-        Advance::Done(answer) => on_done(host, checkpoint, answer).await,
+        Advance::Done(answer) => on_done(host, checkpoint, answer, within_next_budget).await,
         Advance::Failed(error) => on_failure(host, checkpoint, error).await,
     }
 }
@@ -195,18 +211,30 @@ async fn emit_tool_call<H: Host>(
 
 async fn on_done<H: Host>(
     host: &H,
-    checkpoint: &LoopCheckpoint,
+    checkpoint: &mut LoopCheckpoint,
     answer: String,
+    within_next_budget: bool,
 ) -> Result<(), HostError> {
-    if !answer.trim().is_empty() {
+    let can_drain_finish = within_next_budget
+        && checkpoint.step < checkpoint.max_steps
+        && !store::is_cancelled(host, &checkpoint.session_id).await;
+    let has_answer = !answer.trim().is_empty();
+    if has_answer {
         let event = json!({"role": "assistant", "content": &answer});
         store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
-    } else {
+    }
+    let continued =
+        can_drain_finish && pre_model::drain(host, checkpoint, PreModelPhase::BeforeFinish).await?;
+    if !has_answer && !continued {
         let event = json!({
             "role": "system",
             "content": "Model finished without returning a response."
         });
         store::append(host, &checkpoint.session_id, "error", event).await?;
+    }
+    if continued {
+        emit_ui(host, checkpoint).await;
+        return Ok(());
     }
     let payload = json!({
         "session_id": &checkpoint.session_id,

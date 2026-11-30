@@ -41,6 +41,7 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
     let turn_id = previous
         .as_ref()
         .map_or(1, |checkpoint| checkpoint.turn_id + 1);
+    let steer_seq = previous.as_ref().map_or(0, |checkpoint| checkpoint.steer_seq);
     let messages = previous
         .map(|checkpoint| checkpoint.messages)
         .unwrap_or_default();
@@ -52,6 +53,8 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
         phase: LoopPhase::PendingModel,
         messages,
         model_config: request.model_config.clone(),
+        steer_seq,
+        drained_step: None,
     };
     checkpoint.messages.push(ChatMessage {
         role: "user".to_owned(),

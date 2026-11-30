@@ -35,6 +35,17 @@ pub(crate) trait Host: Sync {
     ) -> HostFuture<'a, Result<Value, HostError>>;
 
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>>;
+
+    fn emit_intercept<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move {
+            self.emit(topic, data.clone()).await?;
+            Ok(data)
+        })
+    }
 }
 
 pub(crate) async fn call_json<H, Req, Res>(

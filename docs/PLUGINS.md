@@ -134,6 +134,7 @@ All service keys are defined in `nacho_contracts::services`:
 | `service.kernel_control` | `status`, `load_plugin`, `load_plugin_file`, `reload_plugin`, `schedule_reload_plugin`, `enable_plugin`, `disable_plugin`, `unload_plugin`, `revert_plugin`, `list_persisted` | Live plugin lifecycle & WASM persistence. |
 | `service.plugin_repos` | `get_state`, `add_repo`, `remove_repo`, `toggle_repo`, `refresh_repos`, `install_plugin`, `update_plugin`, `update_all`, `revert_plugin` | Signed plugin repository catalog & installs. |
 | `service.session` | `create_session`, `create_child_session`, `delete_session`, `append_event`, `get_events`, `fork_session`, `list_sessions`, `get_checkpoint`, `save_checkpoint` | Conversation threads & durable checkpoints. |
+| `service.loop` | `run_turn`, `resume`, `steer`, `cancel_turn`, `turn_status` | Durable agent execution loop with a per-session steer queue (`steer`, returns `{}`) and the `agent.pre_model` hook. |
 | `service.providers` | `get_state`, `register_provider`, `unregister_provider`, `save_provider`, `select_model`, `set_reasoning`, `resolve_model`, `refresh_models` | Model provider registry & active model selection. |
 | `service.projects` | `list`, `add`, `select`, `remove`, `git_status`, `git_diff`, `list_files`, `read_file` | Local project directories & git status/diffs. |
 | `service.runtimes` | `list`, `set_default`, `get_thread_runtime`, `set_thread_runtime`, `run_turn`, `compute_status` | Local & remote compute runtime targets. |
@@ -152,9 +153,14 @@ All standard topic names live in `nacho_contracts::topics`:
 - `ui.updated` — triggers live GPUI snapshot refresh (always emit after mutating UI state in `service.storage`!).
 - `kernel.plugin.deactivated` — emitted by the kernel (`{ "plugin_id": "..." }`) whenever a plugin is disabled, unloaded, or hot-swapped.
 - `session.event` — emitted whenever an event is appended to a thread.
-- `agent.step`, `agent.thinking`, `agent.delta`, `agent.tool_call`, `agent.tool_result`, `agent.done`, `agent.cancelled` — durable agent loop lifecycle.
+- `agent.step`, `agent.pre_model`, `agent.thinking`, `agent.delta`, `agent.tool_call`, `agent.tool_result`, `agent.done`, `agent.cancelled` — durable agent loop lifecycle.
 - `exec.output` — live command output chunks.
 - `orchestration.updated`, `swarm.updated`, `github.updated` — subsystem updates.
+
+### Pre-Model Hook (`agent.pre_model`) & Steer Queue (`service.loop.steer`)
+- **Hook:** Before each model call (`phase: "before_step"`) and once before a turn finishes (`phase: "before_finish"`, only when the turn is not cancelled and still within `max_steps` and `step_budget`), `durable-loop` emits `agent.pre_model` with `{ session_id, turn_id, step, phase, append }`. An interceptor pushes `{ content, images, visible }` onto `append`; each message is added at the tail as a `user` message, so the system prompt and the cached prefix stay unchanged. A failing interceptor adds nothing.
+- **Steer queue:** `service.loop.steer { session_id, prompt, images }` appends to the `loop_steer/{session_id}` log in `service.storage` and returns `{}`. Before the next model call the loop reads the entries after the checkpoint's `steer_seq`, appends them after any hook messages (so the user's steer is the last thing the model sees), and saves the checkpoint with the new `steer_seq` in one write. A steer sent between turns is injected after that turn's new prompt, at its first model call. If a steer arrives while the model is finishing, the turn continues instead of ending: the answer so far is still logged, but no empty-answer error and no `agent.done`. Delivered log entries are not trimmed. The cursor and the injected messages are saved in one checkpoint write, so a crash can neither lose nor repeat a steer; the same write records `drained_step`, so a step resumed after that save does not run the hook or the steer drain again; only the visible session log may miss it.
+- **Visibility:** steers are logged as `user_message`; hook messages with `visible: false` are logged as `context_message`. Plugins that diff context should ignore `phase: "before_finish"`.
 
 ### Background Polling & OS Notifications (Plugin Patterns)
 - **Recurring polling / cron via `service.timer`:** Subscribe to a custom topic in `mount()`, call `service.timer` → `"schedule"` with `{ "delay_ms": 30000, "topic": "my_plugin.poll", "payload": {}, "owner_plugin_id": ID }`, and re-schedule inside `on_event` after each poll. When your plugin is disabled, unloaded, or hot-swapped, the host automatically cancels all active timers for `owner_plugin_id`.

@@ -410,6 +410,8 @@ fn unready_providers_inherits_coordinator_checkpoint_for_workers() {
             reasoning_effort: None,
         },
         messages: Vec::new(),
+        steer_seq: 0,
+        drained_step: None,
     };
     host.checkpoints
         .lock()
