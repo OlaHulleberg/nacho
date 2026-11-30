@@ -104,3 +104,16 @@ pub struct SteerReq {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::llm::ImageAttachment>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemPromptSection {
+    pub plugin_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemPromptPayload {
+    pub session_id: String,
+    #[serde(default)]
+    pub sections: Vec<SystemPromptSection>,
+}

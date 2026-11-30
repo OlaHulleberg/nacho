@@ -270,3 +270,12 @@ fn scaffolds_wasm_plugin_crate_with_valid_nacho_plugin_boilerplate() {
     assert!(lib.contains("export_plugin!(WidgetPlugin)"));
     assert!(lib.contains("header_extra"));
 }
+
+#[test]
+fn nacho_docs_description_carries_the_self_extensibility_guidance() {
+    let defs = crate::tools::inspect_defs();
+    let docs = defs.iter().find(|tool| tool.name == "nacho_docs").unwrap();
+    assert!(docs.description.contains("call this first"));
+    assert!(docs.description.contains("https://github.com/OlaHulleberg/nacho/tree/main/docs"));
+    assert!(docs.description.contains("plugin_scaffold"));
+}

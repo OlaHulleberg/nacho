@@ -268,7 +268,7 @@ fn title_def() -> ToolDef {
 fn add_def() -> ToolDef {
     ToolDef {
         name: "swarm_add".to_owned(),
-        description: "Spawn one worker, n homogeneous workers (<name>-1..n), or sharded workers for tasks (<name>-1..k) on the shared swarm board and post their public brief.".to_owned(),
+        description: "Spawn one worker, n homogeneous workers (<name>-1..n), or sharded workers for tasks (<name>-1..k) on the shared swarm board and post their public brief. When coordinating a multi-agent swarm, name the goal with swarm_title first, communicate with swarm_post (@mentions or @all), check progress with swarm_read and swarm_status, and retire finished workers with swarm_kill.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {

@@ -220,7 +220,7 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
 fn delegate_tool_def() -> ToolDef {
     ToolDef {
         name: "delegate_task".to_owned(),
-        description: "Spawn an isolated child subagent with its own context and task. Use mode 'async' to run in parallel or 'wait' to await completion. Optionally pick another provider_id, model, or runtime_id.".to_owned(),
+        description: "Spawn an isolated child subagent with its own context and task. Use mode 'async' to run in parallel or 'wait' to await completion. Optionally pick another provider_id, model, or runtime_id. Manage subagents with task_status and task_cancel; coordinate across top-level threads with launch_thread, list_threads, read_thread, send_to_thread, and wait_thread.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {

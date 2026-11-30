@@ -117,7 +117,7 @@ fn write_definition() -> ToolDef {
 fn edit_definition() -> ToolDef {
     ToolDef {
         name: EDIT_FILE.to_owned(),
-        description: "Replace an exact snippet in a file without rewriting the whole file."
+        description: "Replace an exact snippet in a file without rewriting the whole file. Prefer it over write_file for surgical changes."
             .to_owned(),
         parameters: json!({
             "type": "object",
@@ -183,7 +183,7 @@ fn run_definition() -> ToolDef {
 fn code_definition() -> ToolDef {
     ToolDef {
         name: CODE_EXEC.to_owned(),
-        description: "Execute JavaScript (language: \"js\", with globals fs, files, console, and internet fetch()) or shell commands (language: \"sh\") against the session workspace. Always provide a concise human-readable description."
+        description: "Execute JavaScript (language: \"js\", with globals fs, files, console, and internet fetch()) or shell commands (language: \"sh\") against the session workspace. Use it to run code when run_command is not available. Always provide a concise human-readable description."
             .to_owned(),
         parameters: json!({
             "type": "object",

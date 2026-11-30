@@ -203,11 +203,11 @@ fn tool(name: &str, description: &str, parameters: Value) -> ToolDef {
     }
 }
 
-fn inspect_defs() -> Vec<ToolDef> {
+pub(crate) fn inspect_defs() -> Vec<ToolDef> {
     vec![
         tool(
             "nacho_docs",
-            "Read Nacho plugin authoring, WIT SDK, services, UiNode, slots, themes, and live UI recipes.",
+            "Read Nacho plugin authoring, WIT SDK, services, UiNode, slots, themes, and live UI recipes. You are running inside Nacho, a live hot-swappable Cordis microkernel where UI surfaces, themes, layouts, tools, and integrations are equal plugins (docs: https://github.com/OlaHulleberg/nacho/tree/main/docs). When asked to customize Nacho, live-edit the UI or theme, or build, load, toggle, or install plugins, call this first for exact contracts and recipes, use ui_* tools for instant live edits, or plugin_scaffold, a wasm32-wasip2 build, and plugin_load_file or plugin_load_wasm for stateful WASM plugins.",
             json!({
                 "type": "object",
                 "properties": {

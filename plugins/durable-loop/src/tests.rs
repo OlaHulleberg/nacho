@@ -4,11 +4,10 @@ use std::sync::Mutex;
 
 use nacho_contracts::agent::{
     LoopCheckpoint, LoopPhase, PreModelPayload, PreModelPhase, ResumeReq, RunTurnReq, SteerReq,
-    TurnRes,
+    SystemPromptPayload, SystemPromptSection, TurnRes,
 };
 use nacho_contracts::exec::{CodeModeRunRes, ExecBackendHint};
 use nacho_contracts::llm::{CompleteReq, CompleteRes, ModelConfig, ToolCall, ToolDef};
-use nacho_contracts::projects::{GetSessionProjectReq, ProjectInfo, SessionProjectRes};
 use nacho_contracts::services;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
@@ -228,10 +227,9 @@ struct FakeHost {
     storage: Mutex<std::collections::BTreeMap<(String, String), Value>>,
     invocations: Mutex<Vec<String>>,
     tools: bool,
-    extra_tools: Vec<String>,
-    project: Option<ProjectInfo>,
     logs: Mutex<std::collections::BTreeMap<String, Vec<LogEntry>>>,
     interceptor: Option<InterceptFn>,
+    system_sections: Vec<SystemPromptSection>,
     fail_intercept: bool,
     seen_phases: Mutex<Vec<PreModelPhase>>,
 }
@@ -247,7 +245,6 @@ impl FakeHost {
             (services::CODEMODE, "run") => self.run_code(),
             (services::TOOLS, "list_defs") => self.list_defs(),
             (services::TOOLS, "invoke") => self.invoke_tool(input),
-            (services::PROJECTS, "get_session_project") => self.session_project(input),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
@@ -328,14 +325,11 @@ impl FakeHost {
                 "service 'service.tools' not found",
             ));
         }
-        let mut tools = vec![
+        let tools = vec![
             named_tool("read_file"),
             named_tool("write_file"),
             named_tool("run_command"),
         ];
-        for name in &self.extra_tools {
-            tools.push(named_tool(name));
-        }
         encode(&ListToolsRes { tools })
     }
 
@@ -359,14 +353,6 @@ impl FakeHost {
             deletions: 0,
             backend_used: None,
             exit_code: None,
-        })
-    }
-
-    fn session_project(&self, input: Value) -> Result<Value, HostError> {
-        let request: GetSessionProjectReq = decode(input)?;
-        encode(&SessionProjectRes {
-            session_id: request.session_id,
-            project: self.project.clone(),
         })
     }
 
@@ -420,7 +406,12 @@ impl FakeHost {
         encode(&LogReadRes { entries })
     }
 
-    fn intercept(&self, data: Value) -> Result<Value, HostError> {
+    fn intercept(&self, topic: &str, data: Value) -> Result<Value, HostError> {
+        if topic == topics::AGENT_SYSTEM_PROMPT {
+            let mut payload: SystemPromptPayload = decode(data)?;
+            payload.sections.extend(self.system_sections.iter().cloned());
+            return encode(&payload);
+        }
         if self.fail_intercept {
             return Err(HostError::new("hook", "interceptor failed"));
         }
@@ -466,10 +457,10 @@ impl Host for FakeHost {
 
     fn emit_intercept<'a>(
         &'a self,
-        _topic: &'a str,
+        topic: &'a str,
         data: Value,
     ) -> HostFuture<'a, Result<Value, HostError>> {
-        let result = self.intercept(data);
+        let result = self.intercept(topic, data);
         Box::pin(async move { result })
     }
 }
@@ -526,16 +517,6 @@ fn named_tool(name: &str) -> ToolDef {
         name: name.to_owned(),
         description: String::new(),
         parameters: json!({}),
-    }
-}
-
-fn project() -> ProjectInfo {
-    ProjectInfo {
-        id: "p1".to_owned(),
-        name: "demo".to_owned(),
-        root_path: "/work/demo".to_owned(),
-        git_branch: Some("main".to_owned()),
-        changed_count: 2,
     }
 }
 
@@ -1020,7 +1001,10 @@ fn cancel_survives_a_status_update_and_clears_with_the_turn() {
 #[test]
 fn new_conversation_injects_coding_system_prompt() {
     let host = FakeHost {
-        project: Some(project()),
+        system_sections: vec![SystemPromptSection {
+            plugin_id: "nacho.projects".to_owned(),
+            text: "Active project: demo at /work/demo.".to_owned(),
+        }],
         ..FakeHost::default()
     };
     host.completions
@@ -1035,17 +1019,19 @@ fn new_conversation_injects_coding_system_prompt() {
         return;
     };
     assert_eq!(first.messages[0].role, "system");
-    assert!(first.messages[0].content.contains("/work/demo"));
-    assert!(first.messages[0].content.contains("main"));
+    assert_eq!(
+        first.messages[0].content,
+        format!(
+            "{}\nActive project: demo at /work/demo.",
+            crate::system_prompt::BASE_PROMPT
+        )
+    );
     assert!(first.tools.iter().any(|tool| tool.name == "code_exec"));
 }
 
 #[test]
 fn mock_provider_keeps_history_deterministic() {
-    let host = FakeHost {
-        project: Some(project()),
-        ..FakeHost::default()
-    };
+    let host = FakeHost::default();
     host.completions
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -1071,39 +1057,4 @@ fn real_provider_requests_stream_for_session() {
         return;
     };
     assert_eq!(first.stream_session_id.as_deref(), Some("session"));
-}
-
-#[test]
-fn self_extensibility_hint_only_appears_when_devtools_tools_are_active() {
-    let without = FakeHost {
-        tools: true,
-        project: Some(project()),
-        ..FakeHost::default()
-    };
-    without
-        .completions
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(response("ok", Vec::new()));
-    let mut req = request(4, None);
-    req.model_config.provider = "openai-compatible".to_owned();
-    let _ = block_on(driver::run_turn(&without, req.clone()));
-    let without_prompt = requests(&without)[0].messages[0].content.clone();
-    assert!(!without_prompt.contains("nacho_docs"));
-
-    let with_devtools = FakeHost {
-        tools: true,
-        extra_tools: vec!["nacho_docs".to_owned()],
-        project: Some(project()),
-        ..FakeHost::default()
-    };
-    with_devtools
-        .completions
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(response("ok", Vec::new()));
-    let _ = block_on(driver::run_turn(&with_devtools, req));
-    let with_prompt = requests(&with_devtools)[0].messages[0].content.clone();
-    assert!(with_prompt.contains("nacho_docs"));
-    assert!(with_prompt.contains("https://github.com/OlaHulleberg/nacho/tree/main/docs"));
 }

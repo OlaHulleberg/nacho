@@ -153,7 +153,8 @@ All standard topic names live in `nacho_contracts::topics`:
 - `ui.updated` — triggers live GPUI snapshot refresh (always emit after mutating UI state in `service.storage`!).
 - `kernel.plugin.deactivated` — emitted by the kernel (`{ "plugin_id": "..." }`) whenever a plugin is disabled, unloaded, or hot-swapped.
 - `session.event` — emitted whenever an event is appended to a thread.
-- `agent.step`, `agent.pre_model`, `agent.thinking`, `agent.delta`, `agent.tool_call`, `agent.tool_result`, `agent.done`, `agent.cancelled` — durable agent loop lifecycle.
+- `agent.step`, `agent.system_prompt`, `agent.pre_model`, `agent.thinking`, `agent.delta`, `agent.tool_call`, `agent.tool_result`, `agent.done`, `agent.cancelled` — durable agent loop lifecycle.
+- `agent.system_prompt` — emitted once by `durable-loop` when it builds a thread's first system message, with `{ session_id, sections: [] }`. Interceptors push `{ plugin_id, text }` sections in priority order; the loop joins its base text and the non-empty trimmed sections with `"\n"`. The prompt is not rebuilt on later steps. `nacho.projects` (priority `10`) contributes the active project name and path.
 - `exec.output` — live command output chunks.
 - `orchestration.updated`, `swarm.updated`, `github.updated` — subsystem updates.
 
