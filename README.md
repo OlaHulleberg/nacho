@@ -10,9 +10,13 @@
 </p>
 
 <p align="center">
-  <a href="#highlights">Highlights</a> ·
-  <a href="#quick-start">Quick Start</a> ·
-  <a href="./docs/ARCHITECTURE.md">Architecture</a>
+  <a href="https://getnacho.app">Website</a> ·
+  <a href="https://getnacho.app/download/">Download</a> ·
+  <a href="https://repo.nachoapp.dev">Plugin Store</a> ·
+  <a href="./docs/ARCHITECTURE.md">Architecture</a> ·
+  <a href="./docs/PLUGINS.md">Plugins</a> ·
+  <a href="./docs/UI_GUIDE.md">UI Guide</a> ·
+  <a href="./docs/PLATFORM_PRIMITIVES.md">Primitives</a>
 </p>
 
 <p align="center">
@@ -43,7 +47,18 @@ cargo run -p nacho-host-local -- acp --db ./nacho.sqlite
 cargo run -p nacho-host-local -- serve --port 7420 --db ./nacho.sqlite
 ```
 
-For developers diving into the Cordis microkernel, WIT plugin contracts, and Cloudflare Durable Object host, see **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)**.
+For developers building plugins or diving into the Cordis microkernel, WIT contracts, and platform primitives:
+
+- **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)** — Cordis microkernel, WIT contracts, and Cloudflare Durable Object host
+- **[docs/PLUGINS.md](./docs/PLUGINS.md)** — Authoring, compiling, and hot-reloading `wasm32-wasip2` plugins live
+- **[docs/UI_GUIDE.md](./docs/UI_GUIDE.md)** — Slots, themes, layouts, keybindings, and `UiNode` primitives
+- **[docs/PLATFORM_PRIMITIVES.md](./docs/PLATFORM_PRIMITIVES.md)** — Complete blank-canvas primitive specification
+
+---
+
+### License
+
+MIT © [Ola Hulleberg](./LICENSE)
 
 ---
 
