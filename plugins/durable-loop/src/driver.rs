@@ -21,14 +21,12 @@ pub(crate) async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<T
     if fresh && request.model_config.provider != MOCK_PROVIDER {
         inject_system_prompt(host, &mut checkpoint).await;
     }
-    store::save(host, &checkpoint).await?;
-    store::start_turn(host, &checkpoint.session_id).await;
     let payload = if request.images.is_empty() {
         json!({"role": "user", "content": request.prompt})
     } else {
         json!({"role": "user", "content": request.prompt, "images": request.images})
     };
-    store::append(host, &checkpoint.session_id, "user_message", payload).await?;
+    inbox::save_turn_with_inbox(host, &mut checkpoint, payload).await?;
     emit_ui(host, &checkpoint).await;
     let result = drive(host, checkpoint, request.step_budget).await;
     store::finish_turn(host, &request.session_id).await;
@@ -352,6 +350,7 @@ async fn recover_model_error<H: Host>(
     });
     let _ = host.emit(topics::AGENT_DONE, payload).await;
     emit_ui(host, checkpoint).await;
+    store::finish_turn(host, &checkpoint.session_id).await;
     Ok(())
 }
 

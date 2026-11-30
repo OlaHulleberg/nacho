@@ -37,6 +37,48 @@ pub(crate) async fn peek<H: Host>(
     Ok(read_inbox(host, session_id).await?.0)
 }
 
+pub(crate) async fn save_turn_with_inbox<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    prompt_payload: Value,
+) -> Result<(), HostError> {
+    let (steers, version) = read_inbox(host, &checkpoint.session_id).await?;
+    let count = steers.len();
+    let steer_payloads = insert_before_prompt(checkpoint, steers);
+    store::save(host, checkpoint).await?;
+    store::start_turn(host, &checkpoint.session_id).await;
+    for payload in steer_payloads {
+        store::append(host, &checkpoint.session_id, "user_message", payload).await?;
+    }
+    store::append(host, &checkpoint.session_id, "user_message", prompt_payload).await?;
+    if count > 0 {
+        remove_prefix_cas(host, &checkpoint.session_id, count, version).await?;
+    }
+    Ok(())
+}
+
+fn insert_before_prompt(checkpoint: &mut LoopCheckpoint, steers: Vec<SteerItem>) -> Vec<Value> {
+    if steers.is_empty() {
+        return Vec::new();
+    }
+    let prompt = checkpoint.messages.pop();
+    let mut payloads = Vec::with_capacity(steers.len());
+    for item in steers {
+        payloads.push(user_message_payload(&item.prompt, &item.images));
+        checkpoint.messages.push(ChatMessage {
+            role: "user".to_owned(),
+            content: item.prompt,
+            images: item.images,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        });
+    }
+    if let Some(prompt_msg) = prompt {
+        checkpoint.messages.push(prompt_msg);
+    }
+    payloads
+}
+
 pub(crate) async fn drain_and_persist<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,

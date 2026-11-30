@@ -415,3 +415,45 @@ fn cas_conflict_during_drain_retains_newly_arrived_steer() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].prompt, "concurrent steer");
 }
+
+#[test]
+fn queued_steer_between_turns_lands_before_next_turn_prompt() {
+    let host = SteerHost::default();
+    let mut completions = host
+        .completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    completions.push_back(CompleteRes {
+        content: "first reply".to_owned(),
+        tool_calls: Vec::new(),
+        finish_reason: "stop".to_owned(),
+        usage: None,
+    });
+    completions.push_back(CompleteRes {
+        content: "second reply".to_owned(),
+        tool_calls: Vec::new(),
+        finish_reason: "stop".to_owned(),
+        usage: None,
+    });
+    drop(completions);
+
+    let _ = block_on(driver::run_turn(&host, turn_req(None))).unwrap();
+    assert_eq!(dispatch_steer(&host, "older steer", Some("s1")).queued, 1);
+
+    let mut second_req = turn_req(None);
+    second_req.prompt = "newer prompt".to_owned();
+    let _ = block_on(driver::run_turn(&host, second_req)).unwrap();
+
+    let requests = host
+        .requests
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let user_texts: Vec<&str> = requests[1]
+        .messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(user_texts, vec!["hello", "older steer", "newer prompt"]);
+    assert!(block_on(inbox::peek(&host, "session")).unwrap().is_empty());
+}
