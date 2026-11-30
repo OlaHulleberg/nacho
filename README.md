@@ -28,7 +28,7 @@
 ### Highlights
 
 - **Malleable at runtime** — Every capability (agent loop, providers, sandboxes, accounts, themes, and the Studio UI itself) is a hot-swappable plugin with atomic rollback.
-- **Native GPU desktop app** — Built on GPUI with a frameless workspace, smooth 60fps token streaming, grouped file & command rows, and a floating Git diff & thread-lineage drawer.
+- **Native GPU desktop & Ratatui terminal renderers** — Run the frameless GPUI desktop app or the full-featured `ratatui` TUI against the exact same live plugin tree (`service.ui`), with smooth 60fps streaming, true-color theming, mouse & keyboard navigation, and zero domain logic in either renderer.
 - **Bring any model or runtime** — Switch across Anthropic, OpenRouter, OpenAI, DeepSeek, Google Gemini, and local Ollama from the split model picker, and run threads locally or in isolated Cloudflare Worker sandboxes.
 - **Zero-lockout plugin control** — Inspect, disable, re-enable, unload, or hot-load any local `wasm32-wasip2` plugin at runtime with zero special-cased protected modules.
 
@@ -39,8 +39,11 @@
 Requires Rust with the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
 
 ```bash
-# Launch the native desktop app
+# Launch the native desktop app (GPUI)
 cargo run --manifest-path crates/nacho-gpui/Cargo.toml
+
+# Or launch the terminal UI (Ratatui)
+cargo run -p nacho-tui
 
 # Or run headless over stdio (ACP) or HTTP/WebSocket RPC
 cargo run -p nacho-host-local -- acp --db ./nacho.sqlite

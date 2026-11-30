@@ -1,0 +1,24 @@
+[package]
+name = "nacho-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure primitive Ratatui terminal renderer for Nacho."
+
+[dependencies]
+nacho-contracts = { workspace = true }
+nacho-kernel = { workspace = true }
+nacho-host-local = { path = "../nacho-host-local" }
+ratatui = "0.29"
+crossterm = { version = "0.28", features = ["event-stream"] }
+unicode-width = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+tokio = { workspace = true }
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
+
+[lints]
+workspace = true

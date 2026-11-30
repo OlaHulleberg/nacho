@@ -4,12 +4,13 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ALLOWED_CORE_CRATES: [&str; 6] = [
+const ALLOWED_CORE_CRATES: [&str; 7] = [
     "nacho-contracts",
     "nacho-gpui",
     "nacho-host-local",
     "nacho-kernel",
     "nacho-sdk",
+    "nacho-tui",
     "nacho-wit",
 ];
 
@@ -170,6 +171,7 @@ fn core_crates_and_capabilities_contain_no_vendor_or_marketplace_leakage() {
         "crates/nacho-kernel/src",
         "crates/nacho-sdk/src",
         "crates/nacho-gpui/src",
+        "crates/nacho-tui/src",
         "crates/nacho-host-local/src/capabilities",
     ];
     let mut files = Vec::new();
@@ -268,6 +270,26 @@ fn gpui_renderer_has_no_domain_or_plugin_id_coupling() {
     assert!(
         violations.is_empty(),
         "GPUI renderer must not hardcode domain or plugin IDs:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn tui_renderer_has_no_domain_or_plugin_id_coupling() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates/nacho-tui/src"), &mut files);
+    let forbidden_ids = [
+        "chat-scroll",
+        "assistant-live-stream",
+        "exec-live-stream",
+        "service.ui.",
+        "nacho.ui.",
+    ];
+    let violations = scan_forbidden(&root, &files, &forbidden_ids, true, |_, _| false);
+    assert!(
+        violations.is_empty(),
+        "TUI renderer must not hardcode domain or plugin IDs:\n{}",
         violations.join("\n")
     );
 }
