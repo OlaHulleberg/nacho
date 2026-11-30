@@ -191,19 +191,23 @@ impl StreamScope {
 
     async fn includes(&mut self, session_id: &str) -> bool {
         if !self.members.contains(session_id) && !self.outsiders.contains(session_id) {
-            self.learn().await;
+            self.learn(session_id).await;
         }
         self.members.contains(session_id)
     }
 
-    async fn learn(&mut self) {
+    async fn learn(&mut self, session_id: &str) {
         let Ok(sessions) = list_sessions(&self.kernel).await else {
             return;
         };
+        self.outsiders.insert(session_id.to_owned());
         for meta in sessions.iter().filter(|meta| meta.id != self.root) {
-            let inside = descends_from(&sessions, &meta.id, &self.root);
-            let known = if inside { &mut self.members } else { &mut self.outsiders };
-            known.insert(meta.id.clone());
+            if descends_from(&sessions, &meta.id, &self.root) {
+                self.outsiders.remove(&meta.id);
+                self.members.insert(meta.id.clone());
+            } else {
+                self.outsiders.insert(meta.id.clone());
+            }
         }
     }
 }
