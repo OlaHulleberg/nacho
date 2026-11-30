@@ -207,6 +207,7 @@ fn generic_registries_and_ui_plugins_avoid_vendor_hardcoding() {
     let dirs = [
         "plugins/runtime-registry/src",
         "plugins/accounts/src",
+        "plugins/ui-registry/src",
         "plugins/ui-shell/src",
         "plugins/ui-sidebar/src",
         "plugins/ui-conversation/src",
@@ -228,6 +229,13 @@ fn generic_registries_and_ui_plugins_avoid_vendor_hardcoding() {
         true,
         |_, _| false,
     ));
+    violations.extend(scan_forbidden(
+        &root,
+        &provider_registry_files,
+        &FORBIDDEN_PROVIDER_TOKENS,
+        true,
+        |_, _| false,
+    ));
     let mut all_generic_files = files;
     all_generic_files.extend(provider_registry_files);
     violations.extend(scan_forbidden(
@@ -240,6 +248,26 @@ fn generic_registries_and_ui_plugins_avoid_vendor_hardcoding() {
     assert!(
         violations.is_empty(),
         "Vendor hardcoding in generic registry/UI plugin:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn gpui_renderer_has_no_domain_or_plugin_id_coupling() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates/nacho-gpui/src"), &mut files);
+    let forbidden_ids = [
+        "chat-scroll",
+        "assistant-live-stream",
+        "exec-live-stream",
+        "service.ui.",
+        "nacho.ui.",
+    ];
+    let violations = scan_forbidden(&root, &files, &forbidden_ids, true, |_, _| false);
+    assert!(
+        violations.is_empty(),
+        "GPUI renderer must not hardcode domain or plugin IDs:\n{}",
         violations.join("\n")
     );
 }
@@ -261,10 +289,11 @@ fn zero_protected_plugin_lockouts_in_kernel_and_control() {
 }
 
 #[test]
-fn zero_comments_in_core_rust_sources() {
+fn zero_comments_in_all_rust_sources() {
     let root = repo_root();
     let mut files = Vec::new();
     collect_rs_files(&root.join("crates"), &mut files);
+    collect_rs_files(&root.join("plugins"), &mut files);
     let mut violations = Vec::new();
     for path in files {
         let rel = rel_path(&root, &path);
@@ -278,7 +307,7 @@ fn zero_comments_in_core_rust_sources() {
     }
     assert!(
         violations.is_empty(),
-        "Comments are disallowed in core Rust files:\n{}",
+        "Comments are disallowed in Rust files:\n{}",
         violations.join("\n")
     );
 }
