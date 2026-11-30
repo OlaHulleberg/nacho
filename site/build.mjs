@@ -47,8 +47,7 @@ writeOut(
   "download/index.html",
   renderPage({
     title: "Download",
-    description:
-      "Download Nacho directly from GitHub Releases for macOS, Linux, and Windows — zero proxying, zero caching.",
+    description: "Download Nacho for macOS, Linux, and Windows from GitHub Releases.",
     activeNav: "download",
     canonicalPath: "/download/",
     content: renderDownloadPage(),

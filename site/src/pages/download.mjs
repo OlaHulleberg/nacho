@@ -5,22 +5,22 @@ export function renderDownloadPage() {
 <section class="dl-hero">
   <div class="hero-glow" aria-hidden="true"></div>
   <div class="container dl-hero-inner">
-    <span class="section-kicker">Direct GitHub Releases</span>
+    <span class="section-kicker">Downloads</span>
     <h1 class="dl-title">Download Nacho</h1>
     <p class="dl-subtitle">
-      Every button below links straight to the latest GitHub Release asset for your platform &mdash; instant browser download with zero proxying, zero caching, and zero intermediate redirects.
+      Prebuilt desktop releases for macOS, Linux, and Windows from GitHub Releases.
     </p>
 
     <div class="dl-spotlight" data-download-spotlight>
       <div class="dl-spotlight-left">
         <div class="dl-detected-row">
           <span class="pulse-dot"></span>
-          <span data-detected-os-text>Detecting your operating system...</span>
+          <span data-detected-os-text>Detecting platform...</span>
           <span class="dl-version-tag" data-release-version-tag>Latest</span>
         </div>
         <h2 class="dl-spotlight-heading" data-spotlight-heading>Nacho Desktop</h2>
         <p class="dl-spotlight-meta" data-spotlight-meta>
-          Checking GitHub Releases for the latest binary matching your platform...
+          Checking latest release...
         </p>
       </div>
       <div class="dl-spotlight-actions">
@@ -29,14 +29,9 @@ export function renderDownloadPage() {
           <span data-primary-download-label>Download Latest Release</span>
         </a>
         <div class="dl-sub-links">
-          <a data-release-notes-link href="${RELEASES_URL}" target="_blank" rel="noopener noreferrer">Release notes on GitHub &rarr;</a>
+          <a data-release-notes-link href="${RELEASES_URL}" target="_blank" rel="noopener noreferrer">Release notes &rarr;</a>
         </div>
       </div>
-    </div>
-
-    <div class="dl-notice" data-dl-notice hidden>
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>
-      <span data-dl-notice-text></span>
     </div>
   </div>
 </section>
@@ -45,7 +40,7 @@ export function renderDownloadPage() {
   <div class="container">
     <div class="section-head section-head-left">
       <h2>All Platforms</h2>
-      <p>Choose your operating system and architecture. Links resolve live from <code>api.github.com/repos/OlaHulleberg/nacho/releases</code> directly in your browser.</p>
+      <p>Choose your operating system and architecture.</p>
     </div>
 
     <div class="platform-grid" data-platform-grid>
@@ -56,7 +51,7 @@ export function renderDownloadPage() {
           </div>
           <div>
             <h3>macOS</h3>
-            <p class="platform-req">macOS 13 Ventura or later</p>
+            <p class="platform-req">macOS 13 or later</p>
           </div>
         </div>
         <div class="platform-downloads" data-platform-links="macos">
@@ -84,14 +79,14 @@ export function renderDownloadPage() {
           </div>
           <div>
             <h3>Linux</h3>
-            <p class="platform-req">Wayland &amp; X11 &middot; Vulkan / OpenGL</p>
+            <p class="platform-req">Wayland &amp; X11</p>
           </div>
         </div>
         <div class="platform-downloads" data-platform-links="linux">
           <a class="dl-row" data-asset-slot="linux-x64-appimage" href="${RELEASES_URL}">
             <div>
               <strong>Linux x86_64 (AppImage / tar.gz)</strong>
-              <span data-asset-meta="linux-x64-appimage">Portable universal binary</span>
+              <span data-asset-meta="linux-x64-appimage">Portable binary</span>
             </div>
             <span class="dl-row-action">Download</span>
           </a>
@@ -143,7 +138,7 @@ export function renderDownloadPage() {
 
     <div class="all-assets-box" data-extra-assets-box hidden>
       <div class="all-assets-head">
-        <h3>All Release Assets (<span data-extra-assets-tag></span>)</h3>
+        <h3>Release Assets (<span data-extra-assets-tag></span>)</h3>
         <a data-release-notes-link href="${RELEASES_URL}" target="_blank" rel="noopener noreferrer">View on GitHub &rarr;</a>
       </div>
       <div class="all-assets-list" data-extra-assets-list></div>
@@ -156,7 +151,7 @@ export function renderDownloadPage() {
     <div class="two-col">
       <div class="info-card">
         <h3>Build from Source</h3>
-        <p>Nacho is 100% Rust with a self-contained workspace. Requires Rust stable and the <code>wasm32-wasip2</code> target.</p>
+        <p>Requires Rust stable and the <code>wasm32-wasip2</code> target.</p>
         <div class="code-block">
           <div class="code-header">
             <span class="code-lang">bash</span>
@@ -173,8 +168,8 @@ cargo build --manifest-path crates/nacho-gpui/Cargo.toml --release</code></pre>
       </div>
 
       <div class="info-card">
-        <h3>Safe Mode &amp; Headless CLI</h3>
-        <p>Experiment freely with live UI and WASM plugins. If a custom plugin ever misbehaves, boot in safe mode to bypass third-party plugins cleanly.</p>
+        <h3>Safe Mode &amp; CLI</h3>
+        <p>If a custom plugin breaks startup, boot in safe mode to skip third-party plugins and persisted disable states.</p>
         <div class="code-block">
           <div class="code-header">
             <span class="code-lang">bash</span>
@@ -183,10 +178,10 @@ cargo build --manifest-path crates/nacho-gpui/Cargo.toml --release</code></pre>
               <span>Copy</span>
             </button>
           </div>
-          <pre><code># Recovery boot (ignores third-party WASM &amp; disabled state)
+          <pre><code># Skip third-party WASM plugins &amp; disabled state
 nacho-gpui --safe-mode
 
-# Headless ACP or HTTP/SSE + WebSocket server
+# Run headless HTTP/SSE + WebSocket server
 nacho-host-local serve --port 7420 --db ./nacho.sqlite</code></pre>
         </div>
       </div>

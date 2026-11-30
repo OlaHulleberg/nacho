@@ -46,9 +46,9 @@ export function renderDocsIndex() {
     <div class="docs-main docs-overview-main">
       <div class="docs-content">
         <span class="section-kicker">Documentation</span>
-        <h1>Build with &amp; reshape Nacho</h1>
+        <h1>Nacho Docs</h1>
         <p class="docs-lead">
-          Everything in Nacho &mdash; agent loops, model providers, sandboxes, tools, themes, and the GPUI interface itself &mdash; is an equal, hot-swappable plugin over a pure Cordis microkernel.
+          How the Cordis microkernel works, how to write and hot-swap WASM plugins, and how to edit the GPUI interface live.
         </p>
 
         <div class="doc-index-grid">
@@ -57,9 +57,9 @@ export function renderDocsIndex() {
 
         <div class="agent-docs-callout">
           <div>
-            <h3>Machine-Readable Docs for Nacho &amp; AI Agents</h3>
+            <h3>Raw Markdown for Agents</h3>
             <p>
-              Every guide is also published as clean Markdown so Nacho (via <code>nacho_docs</code>) or any external coding agent can read it directly with zero HTML noise.
+              Every guide is also served as plain Markdown so Nacho (via <code>nacho_docs</code>) or other coding agents can read it directly.
             </p>
           </div>
           <div class="agent-docs-links">

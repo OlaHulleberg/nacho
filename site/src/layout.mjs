@@ -53,8 +53,8 @@ export function renderPage({
   bodyClass = "",
   content,
 }) {
-  const fullTitle = title === "Nacho" ? "Nacho — The Malleable AI Coding Workspace" : `${title} — Nacho`;
-  const desc = description || "A native 100% Rust AI coding workspace built on a Cordis microkernel, hot-swappable WASM plugins, and GPUI. Reshape models, sandboxes, themes, and UI live.";
+  const fullTitle = title === "Nacho" ? "Nacho — Native AI Coding Workspace" : `${title} — Nacho`;
+  const desc = description || "Native Rust AI coding workspace with a GPUI desktop app and hot-swappable WASM plugins.";
 
   const navLink = (key, href, label) => {
     const cls = activeNav === key ? "nav-link is-active" : "nav-link";
@@ -154,7 +154,7 @@ export function renderPage({
           <img src="/assets/nacho-logo.png" alt="Nacho" width="26" height="26" />
           <strong>Nacho</strong>
         </div>
-        <p class="footer-tagline">A native Rust AI coding workspace you can reshape while it's running.</p>
+        <p class="footer-tagline">A native Rust AI coding workspace you can edit while it runs.</p>
         <p class="footer-sub">Powered by one shared orange cat braincell.</p>
       </div>
       <div class="footer-cols">
@@ -183,7 +183,7 @@ export function renderPage({
     </div>
     <div class="footer-bottom">
       <span>getnacho.app &middot; nachobot.dev</span>
-      <span>Downloads link directly to GitHub Releases &mdash; zero proxying, zero caching.</span>
+      <span>Built in Rust &middot; MIT</span>
     </div>
   </footer>
 

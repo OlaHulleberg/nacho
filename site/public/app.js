@@ -157,14 +157,7 @@
       const spotlightMeta = document.querySelector("[data-spotlight-meta]");
       if (spotlightMeta) {
         spotlightMeta.textContent =
-          "No desktop release binary is published on GitHub Releases yet. Build directly from source below, or visit GitHub Releases once the first v* tag is cut.";
-      }
-      const notice = document.querySelector("[data-dl-notice]");
-      const noticeText = document.querySelector("[data-dl-notice-text]");
-      if (notice && noticeText) {
-        notice.hidden = false;
-        noticeText.textContent =
-          "Direct download links populate automatically from GitHub Releases the moment a desktop release (v*) is published on OlaHulleberg/nacho.";
+          "No prebuilt desktop release is published yet. Build from source below or check GitHub Releases.";
       }
       return;
     }
@@ -199,13 +192,13 @@
         a.setAttribute("download", bestAsset.name);
       });
       document.querySelectorAll("[data-release-meta-text]").forEach((el) => {
-        el.textContent = `${version} · ${bestAsset.name}${sizeStr ? ` (${sizeStr})` : ""} · Direct from GitHub`;
+        el.textContent = `${version} · ${bestAsset.name}${sizeStr ? ` (${sizeStr})` : ""}`;
       });
       const heading = document.querySelector("[data-spotlight-heading]");
       if (heading) heading.textContent = `Nacho ${version} for ${platform.label}`;
       const meta = document.querySelector("[data-spotlight-meta]");
       if (meta) {
-        meta.textContent = `${bestAsset.name}${sizeStr ? ` · ${sizeStr}` : ""} — downloads straight from github.com without redirecting.`;
+        meta.textContent = `${bestAsset.name}${sizeStr ? ` · ${sizeStr}` : ""}`;
       }
     }
 
