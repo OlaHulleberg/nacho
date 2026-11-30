@@ -1,0 +1,57 @@
+use crate::llm::ToolDef;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterToolReq {
+    pub plugin_id: String,
+    pub service: String,
+    pub def: ToolDef,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListToolsRes {
+    pub tools: Vec<ToolDef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvokeToolReq {
+    pub session_id: String,
+    pub tool_name: String,
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvokeToolRes {
+    pub ok: bool,
+    pub summary: String,
+    pub output: String,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub additions: u32,
+    #[serde(default)]
+    pub deletions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_used: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancelTurnReq {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnStatusReq {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TurnStatusRes {
+    pub session_id: String,
+    pub running: bool,
+    pub step: u32,
+    #[serde(default)]
+    pub detail: Option<String>,
+}

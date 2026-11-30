@@ -1,0 +1,222 @@
+use crate::session::{SessionEvent, SessionMeta};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskRole {
+    Implementation,
+    Research,
+    Review,
+    Design,
+    Test,
+    #[default]
+    General,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskMode {
+    #[default]
+    Async,
+    Wait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkState {
+    Working,
+    WaitingForChildren,
+    ResultAvailable,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadSendMode {
+    #[default]
+    Auto,
+    Queue,
+    Restart,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceIsolation {
+    #[default]
+    Shared,
+    Worktree,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegatedTask {
+    pub task_id: String,
+    pub parent_session_id: String,
+    pub child_session_id: String,
+    pub title: String,
+    pub role: TaskRole,
+    pub task: String,
+    pub depth: u32,
+    pub work_state: WorkState,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub runtime_id: Option<String>,
+    #[serde(default)]
+    pub isolation: WorkspaceIsolation,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub delivered: bool,
+    pub created_seq: u64,
+    pub updated_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegateTaskReq {
+    pub parent_session_id: String,
+    pub task: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub role: TaskRole,
+    #[serde(default)]
+    pub mode: TaskMode,
+    #[serde(default)]
+    pub isolation: WorkspaceIsolation,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub runtime_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegateTaskRes {
+    pub task: DelegatedTask,
+    pub next: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskStatusReq {
+    pub task_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskStatusRes {
+    pub task: DelegatedTask,
+    pub active_children: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskCancelReq {
+    pub task_id: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskCancelRes {
+    pub task: DelegatedTask,
+    pub cancelled_descendants: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListTasksReq {
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListTasksRes {
+    pub tasks: Vec<DelegatedTask>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaunchThreadReq {
+    pub title: String,
+    #[serde(default)]
+    pub caller_session_id: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub runtime_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub mode: TaskMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaunchThreadRes {
+    pub session: SessionMeta,
+    pub started: bool,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadThreadReq {
+    pub thread_id: String,
+    #[serde(default)]
+    pub after_seq: u64,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadThreadRes {
+    pub session: Option<SessionMeta>,
+    pub events: Vec<SessionEvent>,
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendThreadReq {
+    pub thread_id: String,
+    pub message: String,
+    #[serde(default)]
+    pub mode: ThreadSendMode,
+    #[serde(default)]
+    pub wait: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendThreadRes {
+    pub thread_id: String,
+    pub dispatched: bool,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitThreadReq {
+    pub thread_id: String,
+    #[serde(default)]
+    pub until_delegated_work_settled: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitThreadRes {
+    pub thread_id: String,
+    pub settled: bool,
+    pub running: bool,
+    pub active_children: usize,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
