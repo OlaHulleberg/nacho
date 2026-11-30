@@ -129,7 +129,9 @@ All service keys are defined in `nacho_contracts::services`:
 |---|---|---|
 | `service.storage` | `kv_get`, `kv_put`, `kv_delete`, `kv_list`, `log_append`, `log_read` | Persistent SQLite KV store (namespaced) & append-only event logs. |
 | `service.timer` | `schedule`, `cancel`, `cancel_owner` | Bounded one-shot wakeups (`50ms..24h`, max `64` per owner) emitting events onto the kernel bus; auto-cancelled when the owning plugin is disabled, unloaded, or hot-swapped. |
-| `service.ui` | `register_surface`, `register_provider`, `register_keybindings`, `set_theme_patch`, `set_layout_patch`, `unregister_plugin`, `get_snapshot`, `dispatch_action` | Declarative UI composition, keyboard shortcuts, themes, layouts, and interactive actions. |
+| `service.ui` | `register_surface`, `register_provider`, `register_keybindings`, `set_theme_patch`, `set_layout_patch`, `unregister_plugin`, `get_snapshot`, `dispatch_action` | Pure replace window-root UI registry, keyboard shortcuts, themes, and window chrome (`use_system_titlebar`). |
+| `service.ui.shell` | `register_slot_provider`, `register_slot_surface`, `register_view`, `register_settings_section`, `register_drawer_tab`, `unregister_plugin`, `list_extensions`, `render_slot`, `get_state` | Optional, replaceable UI Framework plugin (`nacho.ui.shell`) used by bundled & external UI plugins alike. |
+| `service.loop` | `run_turn`, `resume`, `steer`, `cancel_turn`, `turn_status` | Optional, replaceable Agent Loop Framework plugin (`nacho.durable-loop`). |
 | `service.tools` | `list_defs`, `register_tool`, `unregister_plugin`, `invoke` | Dynamic LLM agent tool registry. |
 | `service.kernel_control` | `status`, `load_plugin`, `load_plugin_file`, `reload_plugin`, `schedule_reload_plugin`, `enable_plugin`, `disable_plugin`, `unload_plugin`, `revert_plugin`, `list_persisted` | Live plugin lifecycle & WASM persistence. |
 | `service.plugin_repos` | `get_state`, `add_repo`, `remove_repo`, `toggle_repo`, `refresh_repos`, `install_plugin`, `update_plugin`, `update_all`, `revert_plugin` | Signed plugin repository catalog & installs. |
@@ -152,6 +154,8 @@ All standard topic names live in `nacho_contracts::topics`:
 - `ui.updated` — triggers live GPUI snapshot refresh (always emit after mutating UI state in `service.storage`!).
 - `kernel.plugin.deactivated` — emitted by the kernel (`{ "plugin_id": "..." }`) whenever a plugin is disabled, unloaded, or hot-swapped.
 - `session.event` — emitted whenever an event is appended to a thread.
+- `agent.system_prompt` — waterfall interceptor emitted once on turn 1 (`SystemPromptPayload { session_id, base, sections }`) so plugins (such as `nacho.projects` or custom memory/persona plugins) can append priority-sorted `SystemPromptSection` blocks without modifying `durable-loop`.
+- `agent.pre_model` — waterfall interceptor emitted before each model call and before `agent.done` (`PreModelPayload { session_id, turn_id, step, messages }`), populated with any queued `service.loop.steer` follow-ups; plugins can inspect or append visible (`user_message`) or hidden (`context_message`) messages.
 - `agent.step`, `agent.thinking`, `agent.delta`, `agent.tool_call`, `agent.tool_result`, `agent.done`, `agent.cancelled` — durable agent loop lifecycle.
 - `exec.output` — live command output chunks.
 - `orchestration.updated`, `swarm.updated`, `github.updated` — subsystem updates.

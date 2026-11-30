@@ -8,7 +8,7 @@ This document sets the architectural direction for evolving Nacho from an **AI c
 
 ## 1. The North Star
 
-Anyone (or Nacho itself) should be able to disable every built-in UI and coding plugin (`nacho.ui.shell`, `nacho.ui.sidebar`, `nacho.ui.conversation`, `nacho.ui.workbench`), register a custom `UiSlot::WindowRoot` plugin, and reinvent 100% of the application — with **zero edits to `crates/`**.
+Anyone (or Nacho itself) should be able to disable every built-in UI and coding plugin (`nacho.ui.shell`, `nacho.ui.sidebar`, `nacho.ui.conversation`, `nacho.ui.workbench`), register a custom root provider on `service.ui`, and reinvent 100% of the application — with **zero edits to `crates/`**.
 
 ### Two Stress Tests
 We evaluate every proposed primitive against two completely non-coding target apps:
@@ -32,7 +32,7 @@ Audited directly against `nacho-contracts`, `nacho-wit`, `nacho-host-local`, and
 
 | Capability | Today | Physical Boundary? | Where It Belongs |
 | :--- | :--- | :--- | :--- |
-| Full window takeover | `UiSlot::WindowRoot` renders full-bleed in `ui_renderer.rs` | Already solved | Plugins |
+| Full window takeover | `service.ui` renders the highest-priority active root full-bleed in `ui_renderer.rs` | Already solved | Plugins |
 | HTTP / Storage / Shell / Git / Exec | Generic host capabilities in `nacho-host-local` | Already solved | Host primitives |
 | OS Desktop Notifications | Can invoke `notify-send` / `osascript` / PowerShell via `service.shell_local` | **No** | Standalone plugin (`service.notifications`) |
 | Background wakeup for WASM | `wasm32-wasip2` cannot spawn persistent threads inside `mount()` | **Yes (WASM lifecycle)** | Tiny host syscall (`service.timer` one-shot) + plugin scheduler |

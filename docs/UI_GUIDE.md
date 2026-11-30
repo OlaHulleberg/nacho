@@ -8,15 +8,28 @@ You can edit Nacho's UI **live** in two ways:
 
 ---
 
-## 1. Slots & Priority Composition
+## 1. Core `service.ui` vs Framework `service.ui.shell`
 
-`nacho.ui-registry` renders `UiSlot::WindowRoot` first, then recursively resolves every `UiNode::SlotRef { slot }` to all active surfaces/providers targeting `UiSlot::Named { name }`:
+Nacho splits UI ownership into two clean layers:
 
-| Slot Name | Where it renders | Behavior |
+1. **Core Window Registry (`service.ui`, `nacho.ui-registry`) — Pure Replace:**
+   - Has **zero slot or shell layout concepts**.
+   - Renders the highest-priority active window-root provider/surface (falling back to the next active root if one fails), plus merged `ThemePatch`, `LayoutPatch` (`use_system_titlebar`), and `UiKeybinding`s.
+   - Because Core is pure replace, any plugin can disable `nacho.ui.shell` (or register a higher-priority root provider—even a tab host running multiple UI frameworks side-by-side) and take over 100% of the window.
+
+2. **UI Framework Plugin (`service.ui.shell`, `nacho.ui.shell`) — Composable Slots & Extensions:**
+   - `nacho.ui.shell` is an ordinary, 100% replaceable Framework plugin registered on `service.ui` at priority `0`.
+   - Both bundled plugins (`ui-sidebar`, `ui-conversation`, `ui-workbench`) and external plugins extend it through the exact same `service.ui.shell` methods:
+     - `register_slot_provider` / `register_slot_surface` — attach dynamic or static nodes to a named slot.
+     - `register_view` — add a top-level view (automatically appears in the Workspace switcher and renders its slot when selected).
+     - `register_settings_section` — add a custom tab inside the Settings page.
+     - `register_drawer_tab` — add a custom tab inside the right workbench drawer.
+     - `list_extensions`, `render_slot`, `unregister_plugin`, `get_state` — active-plugin filtered via `service.kernel_control`.
+
+| Shell Slot Name (`service.ui.shell`) | Where it renders | Behavior |
 |---|---|---|
-| `WindowRoot` (`{"kind":"window_root"}`) | Entire window frame (`ui-shell`, priority `0`) | Highest priority wins (replaces whole shell). |
-| `left_rail` | Left sidebar (`ui-sidebar`, priority `10`) | Stacked vertically if multiple surfaces target it. |
-| `center_stage` | Main workspace (`ui-conversation`, priority `10`) | Stacked vertically if multiple surfaces target it. |
+| `left_rail` | Left sidebar (`ui-sidebar`, priority `10`) | Stacked vertically if multiple providers target it. |
+| `center_stage` | Main workspace (`ui-conversation`, priority `10`) | Default active view slot when `active_view == "chat" \| "plugins" \| "settings"`. |
 | `right_drawer` | Slide-out workbench drawer (`ui-workbench`, priority `10`) | Shown when drawer is open. |
 | `sidebar_top` | Inside expanded sidebar, right below top bar | Additive extension slot (zero-height when empty). |
 | `sidebar_footer` | Inside expanded sidebar, above profile dock | Additive extension slot (zero-height when empty). |
@@ -24,7 +37,7 @@ You can edit Nacho's UI **live** in two ways:
 | `composer_top` | Directly above the chat composer card | Additive extension slot (zero-height when empty). |
 | `status_bar` | Thin bottom bar below main workspace | Additive extension slot (zero-height when empty). |
 
-**Tip:** To **add** a widget without touching existing panels, target one of the additive slots (`header_extra`, `sidebar_top`, `sidebar_footer`, `composer_top`, `status_bar`). To **replace** an existing UI plugin completely, either hot-swap its plugin ID (`nacho.ui.sidebar`, `nacho.ui.conversation`, `nacho.ui.shell`) or disable it and mount your own provider for `left_rail` / `center_stage` / `WindowRoot`.
+**Tip:** To **add** a widget without touching existing panels, register on `service.ui.shell` using one of the additive slots (`header_extra`, `sidebar_top`, `sidebar_footer`, `composer_top`, `status_bar`) or register a custom view/settings section/drawer tab. To **replace** the entire UI, disable `nacho.ui.shell` (or out-prioritize it on `service.ui`).
 
 ---
 
@@ -52,7 +65,7 @@ Higher `priority` patches overlay lower-priority ones (`ui-theme-obsidian` uses 
 | `radius` | `10` | Base corner radius in px |
 
 ### `LayoutPatch` (via `ui_set_layout` or `service.ui` → `"set_layout_patch"`)
-Fields (all optional): `show_sidebar` (bool), `show_inspector` (bool), `show_status_bar` (bool), `sidebar_width` (u16 px), `inspector_width` (u16 px), `use_system_titlebar` (bool).
+Window chrome options (all optional): `use_system_titlebar` (bool). Shell layout state (sidebar collapse, active view, drawer) lives inside `service.ui.shell`, not Core.
 
 ---
 
@@ -70,7 +83,6 @@ Every `UiNode` uses `#[serde(tag = "type", rename_all = "snake_case")]`:
 - `overlay`: `{ "type": "overlay", "id": "my-modal", "dim_backdrop": true, "dismiss": UiActionTarget?, "children": [UiNode] }` — renders in a top-level deferred modal layer with backdrop occlusion and click-outside dismiss.
 - `split_pane`: `{ "type": "split_pane", "id": "main-split", "axis": "horizontal"|"vertical", "initial_ratio_pct": 35, "min_first_px": 220, "min_second_px": 320, "first": UiNode, "second": UiNode }` — smooth 60fps draggable split panes with per-ID client state.
 - `clickable`: `{ "type": "clickable", "id": "...", "style": NodeStyle, "active": false, "service": "...", "plugin_id": "...", "action_id": "...", "payload": {}, "children": [UiNode] }`
-- `slot_ref`: `{ "type": "slot_ref", "slot": "header_extra" }`
 - `spacer`: `{ "type": "spacer" }`
 - `divider`: `{ "type": "divider" }`
 - `window_controls`: `{ "type": "window_controls" }`
@@ -210,6 +222,6 @@ Call `ui_register_surface`:
 4. The kernel hot-swaps `nacho.ui.sidebar` live without restarting Nacho! Call `plugin_revert` with `plugin_id: "nacho.ui.sidebar"` anytime to revert to the bundled build.
 
 ### Recipe E: Blank-Canvas Full Application Takeover (Zero Core Edits)
-1. Disable all 4 default UI plugins (`nacho.ui.shell`, `nacho.ui.sidebar`, `nacho.ui.conversation`, `nacho.ui.workbench`) via `plugin_disable` or `service.kernel_control`.
-2. Mount a standalone WASM plugin that registers a `UiSlot::WindowRoot` provider (`priority: 100`), registers its own `UiKeybinding`s, schedules background polls via `service.timer`, and renders a full custom desktop UI using `split_pane`, `scroll` (`virtualized_top`), `image`, `overlay`, `colors`, `position`, and `drag`/`drop`.
+1. Disable `nacho.ui.shell` (which cascades `nacho.ui.sidebar`, `nacho.ui.conversation`, and `nacho.ui.workbench` to `Pending` automatically) or disable all 4 UI plugins via `plugin_disable` / `service.kernel_control`.
+2. Mount a standalone WASM plugin that registers a root provider on `service.ui` (`priority: 100`), registers its own `UiKeybinding`s, schedules background polls via `service.timer`, and renders a full custom desktop UI using `split_pane`, `scroll` (`virtualized_top`), `image`, `overlay`, `colors`, `position`, and `drag`/`drop`.
 3. Every default sidebar, header, chat panel, and shortcut vanishes cleanly — Nacho becomes your bespoke native GPUI application.

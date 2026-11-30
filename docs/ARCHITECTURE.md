@@ -4,15 +4,23 @@ Nacho is a 100% Rust, microkernel-first AI agent harness built on **Cordis** pri
 
 ---
 
-## 1. Core Principles
+## 1. Core Principles & 3-Layer Model
 
-1. **Kernel-only core (`nacho-kernel`).** Zero agent loop logic, zero LLM code, zero tool code, zero UI code. The core is strictly a Cordis microkernel.
-2. **Everything is a hot-swappable Rust plugin.** Agent loops, model providers, code-mode tools, sandbox executors, session logs, ACP/RPC servers, and UI panels are all equal plugins that can be toggled, unloaded, or hot-swapped live.
-3. **Spatiotemporal composability (Cordis).**
-   - *Temporal (Revertible Effects):* Every plugin mounts in its own `Fork` / `EffectScope`. Every registration (service, listener, interceptor, background task, child plugin) records a cleanup disposable. Unloading or hot-swapping unwinds in LIFO order with zero leaks.
-   - *Spatial (Reactive DI):* Plugins declare `provides` and `requires` service keys. Dependents activate automatically when dependencies appear and cleanly suspend/rebind when a provider unloads or hot-swaps.
-4. **Perfect UI / Core split.** Renderers have zero harness logic and talk to any local or remote kernel over the same wire protocol.
-5. **Pragmatic sandboxing, no over-engineering.** WASI capabilities provide clean memory and permission boundaries out of the box without building a heavy custom security engine.
+Nacho separates cleanly into three layers so the out-of-the-box experience is great on day one **and** 100% replaceable:
+
+1. **Core (`crates/*` — Linux / JavaScript):** Strictly minimal, vendor-free primitives:
+   - `nacho-kernel` (Cordis microkernel: `Context`, `EffectScope`, LIFO disposables, reactive DI, event bus + waterfall interceptors, plugin lifecycle).
+   - `nacho-contracts` (zero-logic JSON contracts & UI primitives — zero slot/shell opinions).
+   - `nacho-wit`, `nacho-sdk`, `nacho-host-local`, `nacho-gpui` (pure primitive GPU renderer).
+   - `service.ui` (`plugins/ui-registry`) is pure **replace**: the highest-priority active window-root provider renders the window, plus merged `ThemePatch`, `LayoutPatch` (OS window chrome), and `UiKeybinding`s.
+2. **Framework Plugins (`plugins/ui-shell`, `plugins/durable-loop` — Qt / React):** Ordinary, zero-privilege, 100% replaceable plugins that provide ergonomic extension hooks:
+   - `plugins/ui-shell` (`service.ui.shell`) owns shell layout, named slots (`left_rail`, `center_stage`, `right_drawer`, `sidebar_top`, `sidebar_footer`, `header_extra`, `composer_top`, `status_bar`), custom views (`register_view`), custom settings sections (`register_settings_section`), and custom drawer tabs (`register_drawer_tab`). You can extend it, run multiple UI frameworks side-by-side inside a tab-host root plugin, or disable it completely and render directly on `service.ui`.
+   - `plugins/durable-loop` (`service.loop`) is a decoupled, environment-less agent loop with `agent.system_prompt` (turn-1 waterfall), `agent.pre_model` (per-step waterfall), and `service.loop.steer` (mid-turn follow-ups).
+3. **Feature Plugins (Bundled & External — Apps on Qt / React):** Bundled OOB plugins (`ui-sidebar`, `ui-conversation`, `ui-workbench`, `projects`, `tools-core`, `plugin-devtools`, providers, runtimes) use the **exact same** Framework extension APIs as third-party plugins. There are zero protected or special-cased plugins.
+4. **Spatiotemporal composability (Cordis):**
+   - *Temporal (Revertible Effects):* Every plugin mounts in its own `Fork` / `EffectScope`. Every registration records a cleanup disposable unwound in LIFO order on unload or hot-swap.
+   - *Spatial (Reactive DI):* Plugins declare `provides` and `requires` service keys. Dependents activate automatically when dependencies appear and suspend cleanly when a provider unloads or hot-swaps.
+5. **Perfect UI / Core split & pragmatic sandboxing:** Renderers have zero harness logic and talk to any local or remote kernel over the same wire protocol; WASI components isolate plugins cleanly.
 
 ---
 
@@ -132,8 +140,9 @@ nacho/
     ├── codemode/             # Code-mode VFS & ephemeral sandbox runner
     ├── runtime-{registry,local,cloudflare}/  # Pluggable host targets (incl. runtime-cloudflare/worker/)
     ├── rpc-acp/              # ACP + Nacho kernel control RPC bridge
-    ├── ui-registry/          # Dynamic UI provider & recursive WindowRoot/SlotRef composer
-    └── ui-{theme-obsidian,shell,sidebar,conversation,workbench}/  # Bundled Studio UI plugins
+    ├── ui-registry/          # Pure replace window-root UI registry, theme, chrome, and keybindings
+    ├── ui-shell/             # Replaceable UI Framework plugin (service.ui.shell: slots, views, settings, drawers)
+    └── ui-{theme-obsidian,sidebar,conversation,workbench}/  # Bundled OOB Studio feature plugins on ui-shell
 ```
 
 ---
