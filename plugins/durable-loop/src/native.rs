@@ -54,7 +54,7 @@ impl DurableLoopNativePlugin {
         let lock = self.session_lock(session_id);
         match method {
             "run_turn" | "resume" => Ok(Some(lock.lock_owned().await)),
-            "compact" => lock
+            "compact" | "run_command" => lock
                 .try_lock_owned()
                 .map(Some)
                 .map_err(|_| kernel_error(compact::busy(session_id))),
@@ -126,13 +126,18 @@ impl PluginInstance for DurableLoopNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(services::LOOP)?;
-            *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
-            Ok(())
+            *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
+            let host = ContextHost { ctx };
+            api::mount(&host).await.map_err(kernel_error)
         })
     }
 
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
+            if let Ok(ctx) = self.context() {
+                let host = ContextHost { ctx };
+                let _ = api::unmount(&host).await;
+            }
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
             Ok(())
         })

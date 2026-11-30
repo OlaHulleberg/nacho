@@ -20,6 +20,7 @@ use nacho_contracts::topics;
 use serde_json::{Value, json};
 
 mod auto_compact_tests;
+mod command_tests;
 mod compact_tests;
 
 use crate::api;
@@ -233,6 +234,8 @@ struct FakeHost {
     extra_tools: Vec<String>,
     prompt_sections: Vec<SystemPromptSection>,
     pre_model_inject: Mutex<VecDeque<Vec<PreModelMessage>>>,
+    command_calls: Mutex<Vec<(String, Value)>>,
+    commands_fail: bool,
 }
 
 impl FakeHost {
@@ -249,8 +252,23 @@ impl FakeHost {
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
+            (services::COMMANDS, _) => self.record_command(method, input),
             _ => Err(HostError::new("unknown", "unknown method")),
         }
+    }
+
+    fn record_command(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        self.command_calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((method.to_owned(), input));
+        if self.commands_fail {
+            return Err(HostError::new(
+                "kernel",
+                "service 'service.commands' not found",
+            ));
+        }
+        Ok(Value::Null)
     }
 
     fn get_checkpoint(&self, input: Value) -> Result<Value, HostError> {

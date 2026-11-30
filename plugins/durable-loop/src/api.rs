@@ -4,10 +4,21 @@ use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use nacho_contracts::topics;
 use serde_json::{Value, json};
 
+use crate::commands;
 use crate::compact;
 use crate::driver;
 use crate::host::{Host, HostError, decode, encode};
 use crate::store;
+
+pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    commands::register_commands(host).await;
+    Ok(())
+}
+
+pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    commands::unregister_commands(host).await;
+    Ok(())
+}
 
 pub(crate) async fn dispatch<H: Host>(
     host: &H,
@@ -23,6 +34,7 @@ pub(crate) async fn dispatch<H: Host>(
         "resume" => resume(host, decode(input)?).await,
         "steer" => steer(host, decode(input)?).await,
         "compact" => compact_session(host, decode(input)?).await,
+        "run_command" => encode(&commands::run_command(host, decode(input)?).await?),
         "cancel_turn" => cancel_turn(host, decode(input)?).await,
         "turn_status" => turn_status(host, decode(input)?).await,
         _ => Err(unknown(service, method)),

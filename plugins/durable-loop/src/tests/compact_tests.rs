@@ -4,7 +4,7 @@ use nacho_contracts::llm::{ChatMessage, ReasoningEffort};
 use super::*;
 use crate::compact;
 
-fn queue_completions(host: &FakeHost, contents: &[&str]) {
+pub(super) fn queue_completions(host: &FakeHost, contents: &[&str]) {
     let mut queue = host
         .completions
         .lock()
@@ -18,7 +18,7 @@ fn big(role: &str, label: &str) -> ChatMessage {
     json_message(role, &format!("{label}{}", "x".repeat(20_000)))
 }
 
-fn seeded(host: &FakeHost, messages: Vec<ChatMessage>, phase: LoopPhase) {
+pub(super) fn seeded(host: &FakeHost, messages: Vec<ChatMessage>, phase: LoopPhase) {
     let mut state = checkpoint(4);
     state.messages = messages;
     state.phase = phase;
@@ -29,7 +29,7 @@ fn seeded(host: &FakeHost, messages: Vec<ChatMessage>, phase: LoopPhase) {
 }
 
 #[allow(clippy::unwrap_used)]
-fn stored_checkpoint(host: &FakeHost) -> LoopCheckpoint {
+pub(super) fn stored_checkpoint(host: &FakeHost) -> LoopCheckpoint {
     host.checkpoint
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -43,7 +43,7 @@ fn compact_request() -> CompactReq {
     }
 }
 
-fn long_conversation() -> Vec<ChatMessage> {
+pub(super) fn long_conversation() -> Vec<ChatMessage> {
     let mut messages = vec![json_message("system", "old head")];
     for index in 0..10 {
         let role = if index % 2 == 0 { "user" } else { "assistant" };
