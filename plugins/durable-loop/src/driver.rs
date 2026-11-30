@@ -7,6 +7,7 @@ use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json};
+use crate::inbox;
 use crate::machine::{self, Advance, ExecCall};
 use crate::store;
 
@@ -106,6 +107,7 @@ fn pending_exec(checkpoint: &LoopCheckpoint, call_id: &str) -> Result<ExecCall, 
 async fn model_step<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result<(), HostError> {
     emit_thinking(host, checkpoint).await;
     store::clear_stream(host, &checkpoint.session_id).await;
+    inbox::drain_and_persist(host, checkpoint).await?;
     let request = CompleteReq {
         config: checkpoint.model_config.clone(),
         messages: checkpoint.messages.clone(),
@@ -350,7 +352,6 @@ async fn recover_model_error<H: Host>(
     });
     let _ = host.emit(topics::AGENT_DONE, payload).await;
     emit_ui(host, checkpoint).await;
-    store::finish_turn(host, &checkpoint.session_id).await;
     Ok(())
 }
 

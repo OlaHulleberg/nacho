@@ -3,7 +3,9 @@ use nacho_contracts::services;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
 };
-use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{
+    KvBatchOp, KvBatchReq, KvBatchRes, KvDeleteReq, KvGetReq, KvGetRes,
+};
 use nacho_contracts::tools::TurnStatusRes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,6 +14,7 @@ use crate::host::{Host, HostError, call_json, call_void};
 
 const STATUS_NS: &str = "loop_status";
 const STREAM_NS: &str = "loop_stream";
+const MAX_CAS_ATTEMPTS: usize = 8;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct LoopStatus {
@@ -67,35 +70,39 @@ pub(crate) async fn append<H: Host>(
 }
 
 pub(crate) async fn start_turn<H: Host>(host: &H, session_id: &str) {
-    let status = LoopStatus {
-        running: true,
-        cancel: false,
-        step: 0,
-        detail: None,
-    };
-    let _ = put_status(host, session_id, &status).await;
+    let _ = update_status_cas(host, session_id, |status| {
+        status.running = true;
+        status.cancel = false;
+        status.step = 0;
+        status.detail = None;
+    })
+    .await;
 }
 
 pub(crate) async fn resume_turn<H: Host>(host: &H, session_id: &str, step: u32) {
-    let mut status = load_status(host, session_id).await;
-    status.running = true;
-    status.step = step;
-    let _ = put_status(host, session_id, &status).await;
+    let _ = update_status_cas(host, session_id, |status| {
+        status.running = true;
+        status.step = step;
+    })
+    .await;
 }
 
 pub(crate) async fn touch<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {
-    let mut status = load_status(host, &checkpoint.session_id).await;
-    status.running = true;
-    status.step = checkpoint.step;
-    let _ = put_status(host, &checkpoint.session_id, &status).await;
+    let step = checkpoint.step;
+    let _ = update_status_cas(host, &checkpoint.session_id, |status| {
+        status.running = true;
+        status.step = step;
+    })
+    .await;
 }
 
 pub(crate) async fn finish_turn<H: Host>(host: &H, session_id: &str) {
     clear_stream(host, session_id).await;
-    let mut status = load_status(host, session_id).await;
-    status.running = false;
-    status.cancel = false;
-    let _ = put_status(host, session_id, &status).await;
+    let _ = update_status_cas(host, session_id, |status| {
+        status.running = false;
+        status.cancel = false;
+    })
+    .await;
 }
 
 pub(crate) async fn clear_stream<H: Host>(host: &H, session_id: &str) {
@@ -111,17 +118,19 @@ pub(crate) async fn is_cancelled<H: Host>(host: &H, session_id: &str) -> bool {
 }
 
 pub(crate) async fn cancel<H: Host>(host: &H, session_id: &str) -> Result<(), HostError> {
-    let mut status = get_status(host, session_id).await?.unwrap_or_default();
-    status.cancel = true;
-    status.detail = Some("cancel requested".to_owned());
-    put_status(host, session_id, &status).await
+    update_status_cas(host, session_id, |status| {
+        status.cancel = true;
+        status.detail = Some("cancel requested".to_owned());
+    })
+    .await
 }
 
 pub(crate) async fn status<H: Host>(
     host: &H,
     session_id: &str,
 ) -> Result<TurnStatusRes, HostError> {
-    let status = get_status(host, session_id).await?.unwrap_or_default();
+    let (status, _) = get_status_versioned(host, session_id).await?;
+    let status = status.unwrap_or_default();
     Ok(TurnStatusRes {
         session_id: session_id.to_owned(),
         running: status.running,
@@ -130,39 +139,58 @@ pub(crate) async fn status<H: Host>(
     })
 }
 
-async fn get_status<H: Host>(host: &H, session_id: &str) -> Result<Option<LoopStatus>, HostError> {
+async fn update_status_cas<H, F>(host: &H, session_id: &str, mut mutate: F) -> Result<(), HostError>
+where
+    H: Host,
+    F: FnMut(&mut LoopStatus),
+{
+    for _ in 0..MAX_CAS_ATTEMPTS {
+        let (current, version) = get_status_versioned(host, session_id).await?;
+        let mut next = current.unwrap_or_default();
+        mutate(&mut next);
+        let value = serde_json::to_value(&next)
+            .map_err(|error| HostError::new("status_encode", error.to_string()))?;
+        let request = KvBatchReq {
+            ops: vec![KvBatchOp::Put {
+                namespace: STATUS_NS.to_owned(),
+                key: session_id.to_owned(),
+                value,
+                expected_version: Some(version),
+            }],
+        };
+        let response: KvBatchRes = call_json(host, services::STORAGE, "kv_batch", &request).await?;
+        if response.applied {
+            return Ok(());
+        }
+    }
+    Err(HostError::new(
+        "status_conflict",
+        format!("too many conflicts updating status for {session_id}"),
+    ))
+}
+
+async fn get_status_versioned<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<(Option<LoopStatus>, u64), HostError> {
     let request = KvGetReq {
         namespace: STATUS_NS.to_owned(),
         key: session_id.to_owned(),
     };
     let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
-    match response.value {
+    let status = match response.value {
         Some(value) => serde_json::from_value(value)
             .map(Some)
-            .map_err(|error| HostError::new("status_decode", error.to_string())),
-        None => Ok(None),
-    }
+            .map_err(|error| HostError::new("status_decode", error.to_string()))?,
+        None => None,
+    };
+    Ok((status, response.version))
 }
 
 async fn load_status<H: Host>(host: &H, session_id: &str) -> LoopStatus {
-    get_status(host, session_id)
+    get_status_versioned(host, session_id)
         .await
         .ok()
-        .flatten()
+        .and_then(|(status, _)| status)
         .unwrap_or_default()
-}
-
-async fn put_status<H: Host>(
-    host: &H,
-    session_id: &str,
-    status: &LoopStatus,
-) -> Result<(), HostError> {
-    let value = serde_json::to_value(status)
-        .map_err(|error| HostError::new("status_encode", error.to_string()))?;
-    let request = KvPutReq {
-        namespace: STATUS_NS.to_owned(),
-        key: session_id.to_owned(),
-        value,
-    };
-    call_void(host, services::STORAGE, "kv_put", &request).await
 }

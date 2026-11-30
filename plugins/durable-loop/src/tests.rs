@@ -10,7 +10,9 @@ use nacho_contracts::services;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
 };
-use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{
+    KvBatchOp, KvBatchReq, KvBatchRes, KvConflict, KvGetReq, KvGetRes, KvPutReq,
+};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, TurnStatusRes};
 use nacho_contracts::topics;
 use serde_json::{Value, json};
@@ -211,7 +213,7 @@ struct FakeHost {
     complete_errors: Mutex<VecDeque<HostError>>,
     requests: Mutex<Vec<CompleteReq>>,
     execs: Mutex<VecDeque<CodeModeRunRes>>,
-    storage: Mutex<std::collections::BTreeMap<(String, String), Value>>,
+    storage: Mutex<std::collections::BTreeMap<(String, String), (Value, u64)>>,
     invocations: Mutex<Vec<String>>,
     tools: bool,
     extra_tools: Vec<String>,
@@ -232,6 +234,7 @@ impl FakeHost {
             (services::PROJECTS, "get_session_project") => self.session_project(input),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
+            (services::STORAGE, "kv_batch") => self.kv_batch(input),
             _ => Err(HostError::new("unknown", "unknown method")),
         }
     }
@@ -351,24 +354,99 @@ impl FakeHost {
 
     fn kv_get(&self, input: Value) -> Result<Value, HostError> {
         let request: KvGetReq = decode(input)?;
-        let value = self
+        let entry = self
             .storage
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(&(request.namespace, request.key))
             .cloned();
-        let version = u64::from(value.is_some());
+        let (value, version) = match entry {
+            Some((val, ver)) => (Some(val), ver),
+            None => (None, 0),
+        };
         encode(&KvGetRes { value, version })
     }
 
     fn kv_put(&self, input: Value) -> Result<Value, HostError> {
         let request: KvPutReq = decode(input)?;
-        self.storage
+        let mut guard = self
+            .storage
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert((request.namespace, request.key), request.value);
+            .unwrap_or_else(|error| error.into_inner());
+        let key = (request.namespace, request.key);
+        let next = guard.get(&key).map_or(1, |(_, ver)| ver + 1);
+        guard.insert(key, (request.value, next));
         Ok(Value::Null)
     }
+
+    fn kv_batch(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvBatchReq = decode(input)?;
+        let mut guard = self
+            .storage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let conflicts = batch_conflicts(&guard, &request.ops);
+        if !conflicts.is_empty() {
+            return encode(&KvBatchRes {
+                applied: false,
+                versions: Vec::new(),
+                conflicts,
+            });
+        }
+        let versions = apply_batch(&mut guard, request.ops);
+        encode(&KvBatchRes {
+            applied: true,
+            versions,
+            conflicts: Vec::new(),
+        })
+    }
+}
+
+fn batch_conflicts(
+    store: &std::collections::BTreeMap<(String, String), (Value, u64)>,
+    ops: &[KvBatchOp],
+) -> Vec<KvConflict> {
+    let mut conflicts = Vec::new();
+    for op in ops {
+        let (ns, key, expected) = match op {
+            KvBatchOp::Put { namespace, key, expected_version, .. }
+            | KvBatchOp::Delete { namespace, key, expected_version } => (namespace, key, expected_version),
+        };
+        if let Some(exp) = expected {
+            let actual = store.get(&(ns.clone(), key.clone())).map_or(0, |(_, v)| *v);
+            if actual != *exp {
+                conflicts.push(KvConflict {
+                    namespace: ns.clone(),
+                    key: key.clone(),
+                    expected_version: *exp,
+                    actual_version: actual,
+                });
+            }
+        }
+    }
+    conflicts
+}
+
+fn apply_batch(
+    store: &mut std::collections::BTreeMap<(String, String), (Value, u64)>,
+    ops: Vec<KvBatchOp>,
+) -> Vec<u64> {
+    let mut versions = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            KvBatchOp::Put { namespace, key, value, .. } => {
+                let k = (namespace, key);
+                let next = store.get(&k).map_or(1, |(_, v)| v + 1);
+                store.insert(k, (value, next));
+                versions.push(next);
+            }
+            KvBatchOp::Delete { namespace, key, .. } => {
+                store.remove(&(namespace, key));
+                versions.push(0);
+            }
+        }
+    }
+    versions
 }
 
 impl Host for FakeHost {
