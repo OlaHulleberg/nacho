@@ -137,6 +137,7 @@ All service keys are defined in `nacho_contracts::services`:
 | `service.providers` | `get_state`, `register_provider`, `unregister_provider`, `save_provider`, `select_model`, `set_reasoning`, `resolve_model`, `refresh_models` | Model provider registry & active model selection. |
 | `service.projects` | `list`, `add`, `select`, `remove`, `git_status`, `git_diff`, `list_files`, `read_file` | Local project directories & git status/diffs. |
 | `service.runtimes` | `list`, `set_default`, `get_thread_runtime`, `set_thread_runtime`, `run_turn`, `compute_status` | Local & remote compute runtime targets. |
+| `service.compute_hosts` | `register`, `unregister`, `list`, `set_agents`, `reserve`, `renew`, `release`, `list_reservations`, `exec` | Optional compute-host registry with atomic CAS capacity reservations & TTL leases. |
 | `service.workspace` | `read_file`, `write_file`, `delete_file`, `list_files`, `snapshot`, `file_sizes` | Session virtual filesystem. |
 | `service.http` | `request` | Generic outbound HTTP client. |
 | `service.fs_local` | `read`, `write`, `edit`, `list`, `search` | Scoped local filesystem operations. |
@@ -169,6 +170,11 @@ All standard topic names live in `nacho_contracts::topics`:
 1. Call `service.tools` → `"register_tool"` with `RegisterToolReq { plugin_id, service, def: ToolDef { name, description, parameters } }` in `mount()`.
 2. Handle `method == "invoke_tool"` on your plugin's service, decoding `InvokeToolReq { session_id, tool_name, arguments }` and returning `InvokeToolRes { ok, summary, output, file_path, additions, deletions, backend_used, exit_code }`.
 3. Call `service.tools` → `"unregister_plugin"` with `{ "plugin_id": ID }` in `unmount()`.
+
+### Compute Hosts (`compute-hosts` & `compute-host-ssh`)
+- Both `plugins/compute-hosts` (`service.compute_hosts`) and `plugins/compute-host-ssh` (`service.compute_host.ssh`) are optional plugins not mounted by default.
+- `service.compute_hosts` uses `service.storage` `kv_batch` CAS (`expected_version`) for atomic mutations across both WASM and native writers. Capacity reservations carry a TTL lease (`ttl_secs`, default `300s`, stored as `expires_at` unix seconds); callers extend active leases with `renew` and expired leases are ignored on read and swept on write.
+- `compute-host-ssh` is inert on mount (zero shell or SSH probes until a host is added via `add_host` or local execution is opted in via `enable_local` / `add_local`). Its capacity probe supports both Linux (`/proc/meminfo` + `nproc`) and macOS (`sysctl` + `vm_stat`), reporting `reachable: true` with unknown (`0`) capacity when a host answers SSH/shell but its OS metrics cannot be parsed.
 
 ---
 

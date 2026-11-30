@@ -29,6 +29,7 @@ pub mod services {
     pub const BROWSER_AUTH: &str = "service.browser_auth";
     pub const DEVTOOLS: &str = "service.devtools";
     pub const TIMER: &str = "service.timer";
+    pub const COMPUTE_HOSTS: &str = "service.compute_hosts";
 }
 
 pub mod topics {
@@ -45,6 +46,7 @@ pub mod topics {
     pub const ORCHESTRATION_UPDATED: &str = "orchestration.updated";
     pub const SWARM_UPDATED: &str = "swarm.updated";
     pub const GITHUB_UPDATED: &str = "github.updated";
+    pub const COMPUTE_HOSTS_UPDATED: &str = "compute_hosts.updated";
     pub const PLUGIN_DEACTIVATED: &str = "kernel.plugin.deactivated";
 }
 
@@ -68,3 +70,4 @@ pub mod tools;
 pub mod orchestration;
 pub mod swarm;
 pub mod github;
+pub mod compute_hosts;
