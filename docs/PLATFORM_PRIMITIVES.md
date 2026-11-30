@@ -1,5 +1,7 @@
 # Nacho Platform Primitives — Architectural Direction & RFC
 
+> **Status: Implemented.** All 7 platform primitives (`P1`–`P7`) below are shipped across `nacho-contracts`, `nacho-kernel`, `nacho-host-local`, `nacho-gpui`, and `plugins/ui-*`, and verified by end-to-end blank-canvas tests (`crates/nacho-host-local/tests/platform_primitives_e2e.rs`).
+
 This document sets the architectural direction for evolving Nacho from an **AI coding workspace with plugins** into a **native Rust/GPUI shell for any malleable AI-native application** — while keeping `crates/` strictly limited to the 6 core primitives.
 
 ---

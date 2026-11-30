@@ -2,12 +2,14 @@ use serde_json::{Value, json};
 
 const PLUGINS_DOC: &str = include_str!("../../../docs/PLUGINS.md");
 const UI_GUIDE_DOC: &str = include_str!("../../../docs/UI_GUIDE.md");
+const PRIMITIVES_DOC: &str = include_str!("../../../docs/PLATFORM_PRIMITIVES.md");
 const REPO_DOCS_URL: &str = "https://github.com/OlaHulleberg/nacho/tree/main/docs";
 
-const TOPICS: [&str; 9] = [
+const TOPICS: [&str; 10] = [
     "overview",
     "plugins",
     "ui",
+    "primitives",
     "wit-sdk",
     "services",
     "events",
@@ -22,6 +24,9 @@ pub(crate) fn read_topic(topic: &str) -> Value {
         "" | "overview" => ("overview", overview_text()),
         "plugins" | "build-reload" | "permissions" => ("plugins", PLUGINS_DOC.to_owned()),
         "ui" | "ui-guide" => ("ui", UI_GUIDE_DOC.to_owned()),
+        "primitives" | "platform-primitives" | "blank-canvas" => {
+            ("primitives", PRIMITIVES_DOC.to_owned())
+        }
         "wit-sdk" | "wit" | "sdk" => ("wit-sdk", section(PLUGINS_DOC, "## 2.", "## 4.")),
         "services" => ("services", section(PLUGINS_DOC, "## 4.", "## 5.")),
         "events" | "interceptors" => ("events", section(PLUGINS_DOC, "## 5.", "## 6.")),
@@ -45,7 +50,7 @@ fn overview_text() -> String {
         "Nacho is a Cordis microkernel where UI surfaces, themes, layouts, tools, providers, \
          and runtimes are equal hot-swappable WASM Component (wasm32-wasip2) plugins.\n\
          Canonical docs: {REPO_DOCS_URL}\n\
-         Topics: overview, plugins, ui, wit-sdk, services, events, slots-themes, ui-nodes, recipes.\n\
+         Topics: overview, plugins, ui, primitives, wit-sdk, services, events, slots-themes, ui-nodes, recipes.\n\
          Fast workflow:\n\
          - Instant live UI/theme changes (zero compile): call ui_inspect, then ui_set_theme, \
            ui_set_layout, or ui_register_surface.\n\

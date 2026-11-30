@@ -128,7 +128,8 @@ All service keys are defined in `nacho_contracts::services`:
 | Service Key | Key Methods | Purpose |
 |---|---|---|
 | `service.storage` | `kv_get`, `kv_put`, `kv_delete`, `kv_list`, `log_append`, `log_read` | Persistent SQLite KV store (namespaced) & append-only event logs. |
-| `service.ui` | `register_surface`, `register_provider`, `set_theme_patch`, `set_layout_patch`, `unregister_plugin`, `get_snapshot`, `dispatch_action` | Declarative UI composition, themes, layouts, and interactive actions. |
+| `service.timer` | `schedule`, `cancel`, `cancel_owner` | Bounded one-shot wakeups (`50ms..24h`, max `64` per owner) emitting events onto the kernel bus; auto-cancelled when the owning plugin is disabled, unloaded, or hot-swapped. |
+| `service.ui` | `register_surface`, `register_provider`, `register_keybindings`, `set_theme_patch`, `set_layout_patch`, `unregister_plugin`, `get_snapshot`, `dispatch_action` | Declarative UI composition, keyboard shortcuts, themes, layouts, and interactive actions. |
 | `service.tools` | `list_defs`, `register_tool`, `unregister_plugin`, `invoke` | Dynamic LLM agent tool registry. |
 | `service.kernel_control` | `status`, `load_plugin`, `load_plugin_file`, `reload_plugin`, `schedule_reload_plugin`, `enable_plugin`, `disable_plugin`, `unload_plugin`, `revert_plugin`, `list_persisted` | Live plugin lifecycle & WASM persistence. |
 | `service.plugin_repos` | `get_state`, `add_repo`, `remove_repo`, `toggle_repo`, `refresh_repos`, `install_plugin`, `update_plugin`, `update_all`, `revert_plugin` | Signed plugin repository catalog & installs. |
@@ -149,10 +150,15 @@ All service keys are defined in `nacho_contracts::services`:
 
 All standard topic names live in `nacho_contracts::topics`:
 - `ui.updated` — triggers live GPUI snapshot refresh (always emit after mutating UI state in `service.storage`!).
+- `kernel.plugin.deactivated` — emitted by the kernel (`{ "plugin_id": "..." }`) whenever a plugin is disabled, unloaded, or hot-swapped.
 - `session.event` — emitted whenever an event is appended to a thread.
 - `agent.step`, `agent.thinking`, `agent.delta`, `agent.tool_call`, `agent.tool_result`, `agent.done`, `agent.cancelled` — durable agent loop lifecycle.
 - `exec.output` — live command output chunks.
 - `orchestration.updated`, `swarm.updated`, `github.updated` — subsystem updates.
+
+### Background Polling & OS Notifications (Plugin Patterns)
+- **Recurring polling / cron via `service.timer`:** Subscribe to a custom topic in `mount()`, call `service.timer` → `"schedule"` with `{ "delay_ms": 30000, "topic": "my_plugin.poll", "payload": {}, "owner_plugin_id": ID }`, and re-schedule inside `on_event` after each poll. When your plugin is disabled, unloaded, or hot-swapped, the host automatically cancels all active timers for `owner_plugin_id`.
+- **OS desktop notifications via `service.shell_local`:** Plugins can trigger native notifications without any core bloat by invoking `notify-send` (Linux), `osascript -e 'display notification ...'` (macOS), or PowerShell toast APIs (Windows) through `service.shell_local`.
 
 ### Registering a Custom Agent Tool Plugin
 1. Call `service.tools` → `"register_tool"` with `RegisterToolReq { plugin_id, service, def: ToolDef { name, description, parameters } }` in `mount()`.

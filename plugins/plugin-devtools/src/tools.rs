@@ -213,7 +213,7 @@ fn inspect_defs() -> Vec<ToolDef> {
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "description": "overview | plugins | ui | wit-sdk | services | events | slots-themes | ui-nodes | recipes"
+                        "description": "overview | plugins | ui | primitives | wit-sdk | services | events | slots-themes | ui-nodes | recipes"
                     }
                 }
             }),
