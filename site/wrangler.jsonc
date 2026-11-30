@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "nacho-site",
+  "main": "worker.js",
+  "compatibility_date": "2025-04-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  },
+  "routes": [
+    { "pattern": "getnacho.app", "custom_domain": true },
+    { "pattern": "www.getnacho.app", "custom_domain": true },
+    { "pattern": "nachobot.dev", "custom_domain": true },
+    { "pattern": "www.nachobot.dev", "custom_domain": true }
+  ]
+}

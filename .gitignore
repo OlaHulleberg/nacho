@@ -11,3 +11,5 @@ worker/build/
 *.sqlite-wal
 *.sqlite-shm
 *.key
+site/dist/
+site/node_modules/
