@@ -144,11 +144,11 @@ async fn set_view<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Hos
 }
 
 async fn back<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let mut studio = state::load(host).await?;
     let target = match state::load_previous_view(host).await? {
-        Some(view) if is_valid_view(host, &view).await => view,
+        Some(view) if view != studio.active_view && is_valid_view(host, &view).await => view,
         _ => CHAT.to_owned(),
     };
-    let mut studio = state::load(host).await?;
     studio.active_view = target.clone();
     studio.selected_file = None;
     state::save_previous_view(host, None).await?;
