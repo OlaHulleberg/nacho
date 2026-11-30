@@ -292,3 +292,18 @@ fn the_summary_request_turns_reasoning_off() {
     let requests = host.requests.lock().unwrap();
     assert_eq!(requests[0].config.reasoning_effort, None);
 }
+
+#[test]
+fn a_zero_window_does_not_shrink_the_tail_to_nothing() {
+    let host = FakeHost::default();
+    queue_completions(&host, &["s"]);
+    seeded(&host, long_conversation(), LoopPhase::Idle);
+    host.checkpoint
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .context_window = Some(0);
+    let result = block_on(compact::compact(&host, compact_request())).unwrap();
+    assert_eq!(result.messages_after, 5);
+}

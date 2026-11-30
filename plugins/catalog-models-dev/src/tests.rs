@@ -241,3 +241,57 @@ fn a_cache_from_before_context_windows_is_refetched() {
     .expect("refresh");
     assert_eq!(*host.http_calls.lock().expect("calls"), 1);
 }
+
+#[test]
+fn an_old_cache_is_still_used_when_the_catalog_cannot_be_fetched() {
+    let host = FakeHost::default();
+    host.store.lock().expect("store").insert(
+        ("catalog_models_dev".to_owned(), "capabilities".to_owned()),
+        json!({
+            "fetched": true,
+            "providers": {
+                "alibaba-token-plan": { "qwen3.7-max": { "vision": false, "reasoning": true } }
+            }
+        }),
+    );
+
+    block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "refresh",
+        alibaba_refresh(false),
+    ))
+    .expect("refresh");
+
+    let qwen_max = lookup_caps(&host, "alibaba-token-plan", "qwen3.7-max");
+    let caps = qwen_max.capabilities.expect("capabilities");
+    assert_eq!(caps.vision, Some(false));
+    assert_eq!(caps.reasoning, Some(true));
+    assert_eq!(caps.context_window, None);
+}
+
+#[test]
+fn a_zero_context_limit_is_not_a_window() {
+    let host = FakeHost::default();
+    *host.http_body.lock().expect("body") = Some(
+        json!({
+            "alibaba-token-plan": {
+                "api": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+                "models": { "zero-limit": { "limit": { "context": 0 } } }
+            }
+        })
+        .to_string(),
+    );
+    block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "refresh",
+        alibaba_refresh(false),
+    ))
+    .expect("refresh");
+    let found = lookup_caps(&host, "alibaba-token-plan", "zero-limit");
+    assert_eq!(
+        found.capabilities.as_ref().and_then(|c| c.context_window),
+        None
+    );
+}

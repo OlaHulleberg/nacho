@@ -11,7 +11,7 @@ use crate::host::{Host, call_json, call_void, encode};
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const NAMESPACE: &str = "catalog_models_dev";
 const CATALOG_KEY: &str = "capabilities";
-const SCHEMA: u32 = 1;
+pub(crate) const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -63,7 +63,6 @@ pub(crate) async fn load_cached<H: Host>(host: &H) -> StoredCatalog {
         .ok()
         .and_then(|res| res.value)
         .and_then(|val| serde_json::from_value::<StoredCatalog>(val).ok())
-        .filter(|catalog| catalog.schema == SCHEMA)
         .unwrap_or_default()
 }
 
@@ -73,7 +72,11 @@ pub(crate) async fn refresh<H: Host>(
     force: bool,
 ) -> StoredCatalog {
     let cached = load_cached(host).await;
-    if !force && cached.fetched && all_present(&cached, providers) {
+    if !force
+        && cached.schema == SCHEMA
+        && cached.fetched
+        && all_present(&cached, providers)
+    {
         return cached;
     }
     let Some(raw) = fetch_raw(host).await else {
@@ -220,6 +223,10 @@ fn to_capabilities(info: &RawModel) -> ModelCapabilities {
     ModelCapabilities {
         vision: Some(vision),
         reasoning: info.reasoning,
-        context_window: info.limit.as_ref().and_then(|limit| limit.context),
+        context_window: info
+            .limit
+            .as_ref()
+            .and_then(|limit| limit.context)
+            .filter(|&window| window > 0),
     }
 }

@@ -262,3 +262,39 @@ fn a_small_window_caps_the_recent_tail() {
     assert!(sent[1].content.contains("the summary"));
     assert_eq!(sent[2].content, "hello");
 }
+
+#[test]
+fn a_zero_window_never_compacts() {
+    let host = FakeHost::default();
+    seeded(
+        &host,
+        Some(PromptUsage {
+            prompt_tokens: u32::MAX,
+            message_count: 0,
+        }),
+    );
+    queue(&host, vec![response("final", Vec::new())]);
+    block_on(driver::run_turn(&host, windowed(Some(0)))).unwrap();
+    assert_eq!(request_count(&host), 1);
+    assert_eq!(sent_messages(&host, 0).len(), 12);
+}
+
+#[test]
+fn a_small_window_is_not_rounded_down_to_nothing() {
+    let host = FakeHost::default();
+    let mut state = checkpoint(4);
+    state.messages = vec![
+        json_message("system", "head"),
+        json_message("user", &"a".repeat(40)),
+        json_message("assistant", &"b".repeat(40)),
+        json_message("user", &"c".repeat(40)),
+        json_message("assistant", &"d".repeat(40)),
+    ];
+    *host
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(state);
+    queue(&host, vec![response("final", Vec::new())]);
+    block_on(driver::run_turn(&host, windowed(Some(99)))).unwrap();
+    assert_eq!(request_count(&host), 1);
+}

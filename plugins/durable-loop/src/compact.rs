@@ -56,10 +56,10 @@ pub(crate) async fn compact_if_needed<H: Host>(
     if *failed {
         return;
     }
-    let Some(window) = checkpoint.context_window else {
+    let Some(window) = checkpoint.context_window.filter(|&window| window > 0) else {
         return;
     };
-    if u64::from(estimate(checkpoint)) < u64::from(window) / 100 * 75 {
+    if u64::from(estimate(checkpoint)) < u64::from(window) * 75 / 100 {
         return;
     }
     let mut candidate = checkpoint.clone();
@@ -93,6 +93,7 @@ async fn compact_checkpoint<H: Host>(
     let messages_before = count(&checkpoint.messages);
     let tail_budget = checkpoint
         .context_window
+        .filter(|&window| window > 0)
         .map_or(TAIL_TOKENS, |window| TAIL_TOKENS.min(window / 4));
     let Some(split) = split_messages(&checkpoint.messages, tail_budget) else {
         return Ok(CompactRes {

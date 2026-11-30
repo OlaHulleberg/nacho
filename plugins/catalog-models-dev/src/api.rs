@@ -25,7 +25,7 @@ pub(crate) async fn dispatch<H: Host>(
 
 async fn lookup<H: Host>(host: &H, request: CatalogLookupReq) -> CatalogLookupRes {
     let mut stored = catalog::load_cached(host).await;
-    if !stored.fetched {
+    if !stored.fetched || stored.schema != catalog::SCHEMA {
         let single = [CatalogProviderRef {
             id: request.provider_id.clone(),
             base_url: request.base_url.clone().unwrap_or_default(),
