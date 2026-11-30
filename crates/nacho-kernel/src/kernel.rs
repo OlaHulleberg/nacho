@@ -629,6 +629,9 @@ impl Kernel {
                 warn!(plugin = plugin_id, error = %err, "plugin unmount error");
             }
             self.inner.dispose_scope(scope_id);
+            if let Ok(payload) = Payload::json(&serde_json::json!({ "plugin_id": plugin_id })) {
+                let _ = self.inner.emit("kernel.plugin.deactivated", payload).await;
+            }
         }
     }
 

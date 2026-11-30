@@ -32,6 +32,7 @@ pub mod services {
     pub const PLUGIN_REPOS: &str = "service.plugin_repos";
     pub const BROWSER_AUTH: &str = "service.browser_auth";
     pub const DEVTOOLS: &str = "service.devtools";
+    pub const TIMER: &str = "service.timer";
 }
 
 pub mod topics {
@@ -48,6 +49,48 @@ pub mod topics {
     pub const ORCHESTRATION_UPDATED: &str = "orchestration.updated";
     pub const SWARM_UPDATED: &str = "swarm.updated";
     pub const GITHUB_UPDATED: &str = "github.updated";
+    pub const PLUGIN_DEACTIVATED: &str = "kernel.plugin.deactivated";
+}
+
+pub mod timer {
+    use super::*;
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct ScheduleTimerReq {
+        #[serde(default)]
+        pub timer_id: Option<String>,
+        pub delay_ms: u64,
+        pub topic: String,
+        #[serde(default)]
+        pub payload: serde_json::Value,
+        pub owner_plugin_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ScheduleTimerRes {
+        pub timer_id: String,
+        pub delay_ms: u64,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct CancelTimerReq {
+        pub timer_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CancelTimerRes {
+        pub cancelled: bool,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct CancelOwnerTimersReq {
+        pub owner_plugin_id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CancelOwnerTimersRes {
+        pub cancelled: u32,
+    }
 }
 
 pub mod storage {

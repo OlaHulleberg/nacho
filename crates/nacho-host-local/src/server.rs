@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 
 use crate::WasmtimeLoader;
 use crate::capabilities::{
-    KernelControlPlugin, LocalBrowserAuthPlugin, LocalEnvPlugin, LocalHttpPlugin,
+    KernelControlPlugin, LocalBrowserAuthPlugin, LocalEnvPlugin, LocalHttpPlugin, LocalTimerPlugin,
     LocalWasmExecPlugin, LocalWorkspacePlugin, SqliteStoragePlugin,
 };
 
@@ -79,6 +79,9 @@ async fn mount_host_capabilities(kernel: &Kernel, db_path: Option<&Path>) -> Res
         .await?;
     kernel
         .register_plugin(Arc::new(LocalBrowserAuthPlugin::new()), Payload::empty())
+        .await?;
+    kernel
+        .register_plugin(Arc::new(LocalTimerPlugin::new(kernel.clone())), Payload::empty())
         .await?;
     kernel
         .register_plugin(Arc::new(KernelControlPlugin::new(kernel.clone())), Payload::empty())
