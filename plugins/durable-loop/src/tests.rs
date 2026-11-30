@@ -25,6 +25,8 @@ use crate::host::{Host, HostError, HostFuture, decode, encode};
 use crate::machine;
 use crate::store;
 
+mod pairing;
+
 fn model_config() -> ModelConfig {
     ModelConfig {
         provider: "provider".to_owned(),

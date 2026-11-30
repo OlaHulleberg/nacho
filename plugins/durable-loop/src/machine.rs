@@ -11,6 +11,10 @@ use serde_json::Value;
 const CODE_EXEC: &str = "code_exec";
 const DEFAULT_LANGUAGE: &str = "nacho-script";
 const MAX_STEPS_ERROR: &str = "max steps exceeded";
+const NOT_RUN_STEP_LIMIT: &str = "not run: step limit reached";
+const NOT_RUN_INVALID_CALL: &str = "not run: invalid tool call";
+const NO_RESULT_FAILED: &str = "no result: turn failed";
+const NO_RESULT_STOPPED: &str = "no result: turn stopped";
 
 pub(crate) struct ExecCall {
     pub call_id: String,
@@ -96,15 +100,10 @@ pub(crate) fn accept_tool_result(
     call_id: &str,
     output: &str,
 ) -> LoopPhase {
-    checkpoint.messages.push(ChatMessage {
-        role: "tool".to_owned(),
-        content: output.to_owned(),
-        images: Vec::new(),
-        tool_calls: Vec::new(),
-        tool_call_id: Some(call_id.to_owned()),
-    });
+    checkpoint.messages.push(tool_message(call_id, output));
     checkpoint.step += 1;
     if checkpoint.step >= checkpoint.max_steps {
+        answer_pending_calls(checkpoint, NOT_RUN_STEP_LIMIT);
         checkpoint.phase = LoopPhase::Failed {
             error: MAX_STEPS_ERROR.to_owned(),
         };
@@ -115,7 +114,10 @@ pub(crate) fn accept_tool_result(
             Ok(exec) => {
                 checkpoint.phase = pending_phase(&exec);
             }
-            Err(error) => checkpoint.phase = failed_phase(error),
+            Err(error) => {
+                answer_pending_calls(checkpoint, NOT_RUN_INVALID_CALL);
+                checkpoint.phase = failed_phase(error);
+            }
         },
         None => checkpoint.phase = LoopPhase::PendingModel,
     }
@@ -174,13 +176,31 @@ pub(crate) fn pending_call(checkpoint: &LoopCheckpoint, call_id: &str) -> Option
 }
 
 pub(crate) fn set_failed(checkpoint: &mut LoopCheckpoint, error: &str) {
+    answer_pending_calls(checkpoint, NO_RESULT_FAILED);
     checkpoint.phase = failed_phase(error.to_owned());
 }
 
 pub(crate) fn set_completed(checkpoint: &mut LoopCheckpoint, answer: &str) {
+    answer_pending_calls(checkpoint, NO_RESULT_STOPPED);
     checkpoint.phase = LoopPhase::Completed {
         answer: answer.to_owned(),
     };
+}
+
+fn tool_message(call_id: &str, content: &str) -> ChatMessage {
+    ChatMessage {
+        role: "tool".to_owned(),
+        content: content.to_owned(),
+        images: Vec::new(),
+        tool_calls: Vec::new(),
+        tool_call_id: Some(call_id.to_owned()),
+    }
+}
+
+fn answer_pending_calls(checkpoint: &mut LoopCheckpoint, reason: &str) {
+    while let Some(call) = next_pending_call(checkpoint) {
+        checkpoint.messages.push(tool_message(&call.id, reason));
+    }
 }
 
 fn next_pending_call(checkpoint: &LoopCheckpoint) -> Option<ToolCall> {
@@ -243,6 +263,7 @@ fn complete(checkpoint: &mut LoopCheckpoint, answer: String) -> Advance {
 }
 
 fn fail(checkpoint: &mut LoopCheckpoint, error: String) -> Advance {
+    answer_pending_calls(checkpoint, NOT_RUN_INVALID_CALL);
     checkpoint.phase = failed_phase(error.clone());
     Advance::Failed(error)
 }
