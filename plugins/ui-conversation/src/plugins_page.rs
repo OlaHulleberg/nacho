@@ -200,11 +200,10 @@ fn top_bar(active: usize, total: usize, sidebar_open: bool) -> UiNode {
         UiTone::Muted
     };
     left_items.push(nodes::badge(format!("{active} / {total} active"), badge_tone));
-    let back = Action::new("plugins-back", "service.ui.shell", "set_view")
+    let back = Action::new("plugins-back", "service.ui.shell", "back")
         .icon("x")
-        .tooltip("Back to conversation")
+        .tooltip("Back")
         .variant(ButtonVariant::Icon)
-        .payload(json!({ "view": "chat" }))
         .build();
     nodes::boxed(
         NodeStyle {

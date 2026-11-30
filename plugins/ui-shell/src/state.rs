@@ -7,6 +7,7 @@ use crate::host::{Host, HostError, call_json, call_void, encode};
 
 pub(crate) const NAMESPACE: &str = "ui_state";
 pub(crate) const KEY: &str = "studio";
+pub(crate) const PREVIOUS_VIEW_KEY: &str = "previous_view";
 pub(crate) const CLOSED: &str = "closed";
 pub(crate) const CHANGES: &str = "changes";
 pub(crate) const CHAT: &str = "chat";
@@ -63,6 +64,31 @@ pub(crate) async fn save<H: Host>(host: &H, state: &StudioState) -> Result<(), H
         namespace: NAMESPACE.to_owned(),
         key: KEY.to_owned(),
         value: encode(state)?,
+    };
+    call_void(host, services::STORAGE, "kv_put", &request).await
+}
+
+pub(crate) async fn load_previous_view<H: Host>(host: &H) -> Result<Option<String>, HostError> {
+    let request = KvGetReq {
+        namespace: NAMESPACE.to_owned(),
+        key: PREVIOUS_VIEW_KEY.to_owned(),
+    };
+    let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
+    match response.value {
+        Some(value) => serde_json::from_value(value)
+            .map_err(|error| HostError::new("decode", error.to_string())),
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn save_previous_view<H: Host>(
+    host: &H,
+    view: Option<&str>,
+) -> Result<(), HostError> {
+    let request = KvPutReq {
+        namespace: NAMESPACE.to_owned(),
+        key: PREVIOUS_VIEW_KEY.to_owned(),
+        value: encode(&view)?,
     };
     call_void(host, services::STORAGE, "kv_put", &request).await
 }

@@ -192,11 +192,10 @@ fn top_bar(label: &str, sidebar_open: bool) -> UiNode {
             nodes::bold(label, TextSize::Sm, UiTone::Default),
         ],
     ));
-    let back = Action::new("settings-back", "service.ui.shell", "set_view")
+    let back = Action::new("settings-back", "service.ui.shell", "back")
         .icon("x")
-        .tooltip("Back to conversation")
+        .tooltip("Back")
         .variant(ButtonVariant::Icon)
-        .payload(json!({ "view": "chat" }))
         .build();
     nodes::boxed(
         NodeStyle {
