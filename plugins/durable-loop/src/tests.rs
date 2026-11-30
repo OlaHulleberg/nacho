@@ -10,7 +10,7 @@ use nacho_contracts::services;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
 };
-use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, TurnStatusRes};
 use nacho_contracts::topics;
 use serde_json::{Value, json};
@@ -232,6 +232,7 @@ impl FakeHost {
             (services::PROJECTS, "get_session_project") => self.session_project(input),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
+            (services::STORAGE, "kv_delete") => self.kv_delete(input),
             _ => Err(HostError::new("unknown", "unknown method")),
         }
     }
@@ -358,6 +359,15 @@ impl FakeHost {
             .get(&(request.namespace, request.key))
             .cloned();
         encode(&KvGetRes { value })
+    }
+
+    fn kv_delete(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvDeleteReq = decode(input)?;
+        self.storage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(request.namespace, request.key));
+        Ok(Value::Null)
     }
 
     fn kv_put(&self, input: Value) -> Result<Value, HostError> {
@@ -878,6 +888,20 @@ fn cancel_turn_and_turn_status_methods() {
     assert_eq!(status.session_id, "session");
     assert!(!status.running);
     assert!(status.detail.is_some());
+}
+
+#[test]
+fn cancel_survives_a_status_update_and_clears_with_the_turn() {
+    let host = FakeHost::default();
+    block_on(store::start_turn(&host, "session"));
+    block_on(store::cancel(&host, "session")).unwrap();
+    block_on(store::touch(&host, &checkpoint(2)));
+    assert!(block_on(store::is_cancelled(&host, "session")));
+    block_on(store::finish_turn(&host, "session"));
+    assert!(!block_on(store::is_cancelled(&host, "session")));
+    block_on(store::cancel(&host, "session")).unwrap();
+    block_on(store::start_turn(&host, "session"));
+    assert!(!block_on(store::is_cancelled(&host, "session")));
 }
 
 #[test]

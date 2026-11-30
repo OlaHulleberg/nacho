@@ -573,7 +573,6 @@ fn parse_stream_turn(body: &str) -> Result<TurnRes, HostError> {
 async fn set_loop_running<H: Host>(host: &H, session_id: &str, running: bool) {
     let status = json!({
         "running": running,
-        "cancel": false,
         "step": 0,
         "detail": if running { Some("Cloudflare") } else { None }
     });

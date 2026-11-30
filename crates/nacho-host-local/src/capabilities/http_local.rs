@@ -18,7 +18,7 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 const STREAM_NS: &str = "loop_stream";
 const EXEC_STREAM_NS: &str = "exec_stream";
-const STATUS_NS: &str = "loop_status";
+const CANCEL_NS: &str = "loop_cancel";
 const MAX_EXEC_STREAM_BYTES: usize = 16_384;
 
 pub struct LocalHttpPlugin {
@@ -520,7 +520,7 @@ async fn flush_exec_output(ctx: &Context, tracker: &mut StreamTracker) {
 
 async fn is_cancelled(ctx: &Context, session_id: &str) -> bool {
     let req = KvGetReq {
-        namespace: STATUS_NS.to_owned(),
+        namespace: CANCEL_NS.to_owned(),
         key: session_id.to_owned(),
     };
     let Ok(payload) = Payload::json(&req) else {
@@ -530,10 +530,7 @@ async fn is_cancelled(ctx: &Context, session_id: &str) -> bool {
         return false;
     };
     out.parse_json::<KvGetRes>()
-        .ok()
-        .and_then(|res| res.value)
-        .and_then(|val| val.get("cancel").and_then(Value::as_bool))
-        .unwrap_or(false)
+        .is_ok_and(|res| res.value.is_some())
 }
 
 fn nacho_turn_delta(value: &Value) -> Option<String> {
@@ -785,5 +782,41 @@ mod tests {
         assert_eq!(decoded, b"SAFE_BINARY");
         origin_srv.abort();
         target_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_stop_reads_the_loop_cancel_key() {
+        let kernel = nacho_kernel::Kernel::new();
+        kernel
+            .register_plugin(
+                std::sync::Arc::new(crate::SqliteStoragePlugin::in_memory().expect("storage")),
+                Payload::empty(),
+            )
+            .await
+            .expect("mount storage");
+        let plugin = std::sync::Arc::new(LocalHttpPlugin::new());
+        kernel
+            .register_plugin(plugin.clone(), Payload::empty())
+            .await
+            .expect("mount http");
+        let ctx = plugin.context().expect("context");
+        assert!(!is_cancelled(&ctx, "s1").await);
+        let put = |namespace: &str, value: Value| KvPutReq {
+            namespace: namespace.to_owned(),
+            key: "s1".to_owned(),
+            value,
+        };
+        let stale = put("loop_status", json!({ "cancel": true }));
+        kernel
+            .call_service(services::STORAGE, "kv_put", Payload::json(&stale).expect("stale"))
+            .await
+            .expect("put status");
+        assert!(!is_cancelled(&ctx, "s1").await);
+        let cancel = put("loop_cancel", Value::Bool(true));
+        kernel
+            .call_service(services::STORAGE, "kv_put", Payload::json(&cancel).expect("cancel"))
+            .await
+            .expect("put cancel");
+        assert!(is_cancelled(&ctx, "s1").await);
     }
 }
