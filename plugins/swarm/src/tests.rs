@@ -30,6 +30,7 @@ struct FakeHost {
     checkpoints: Mutex<BTreeMap<String, Value>>,
     providers_unready: Mutex<bool>,
     registered_tools: Mutex<Vec<String>>,
+    registered_commands: Mutex<Vec<String>>,
     turns_run: Mutex<Vec<String>>,
     running_sessions: Mutex<Vec<String>>,
     mid_turn_posts: Mutex<Vec<(String, String, String)>>,
@@ -226,6 +227,19 @@ impl Host for FakeHost {
                 self.registered_tools.lock().unwrap().clear();
                 Ok(Value::Null)
             }
+            services::COMMANDS if method == "register_command" => {
+                if let Some(name) = input["def"]["name"].as_str() {
+                    self.registered_commands
+                        .lock()
+                        .unwrap()
+                        .push(name.to_owned());
+                }
+                Ok(Value::Null)
+            }
+            services::COMMANDS if method == "unregister_plugin" => {
+                self.registered_commands.lock().unwrap().clear();
+                Ok(Value::Null)
+            }
             _ => Err(HostError::new("service_not_found", format!("not found: {service}"))),
         };
         Box::pin(async move { out })
@@ -243,6 +257,8 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
         .unwrap()
         .block_on(future)
 }
+
+mod commands;
 
 #[test]
 fn parse_mentions_extracts_unique_lowercase_handles() {

@@ -37,6 +37,7 @@ exclude = [
     "plugins/provider-opencode-go",
     "plugins/projects",
     "plugins/tools-core",
+    "plugins/commands",
     "plugins/orchestration",
     "plugins/swarm",
     "plugins/github",

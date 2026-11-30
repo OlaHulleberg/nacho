@@ -6,6 +6,7 @@ use crate::{container_cf, exec_cf, http_cf, kernel_control_cf, storage_do, strea
 use llm::LlmNativePlugin;
 use nacho_accounts::AccountsNativePlugin;
 use nacho_codemode::CodeModeNativePlugin;
+use nacho_commands::CommandsNativePlugin;
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
 use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::services;
@@ -220,6 +221,7 @@ impl NachoSessionDo {
             Arc::new(CodeModeNativePlugin::new()),
             Arc::new(ProjectsNativePlugin::new()),
             Arc::new(ToolsCoreNativePlugin::new()),
+            Arc::new(CommandsNativePlugin::new()),
             Arc::new(DurableLoopNativePlugin::new()),
             Arc::new(OrchestrationNativePlugin::new()),
             Arc::new(SwarmNativePlugin::new()),

@@ -136,6 +136,7 @@ nacho/
     ├── provider-{anthropic,deepseek,openai,openrouter,gemini,ollama}/  # 1 plugin per provider
     ├── projects/             # Local workspace folders, Git status/diff, session bindings
     ├── tools-core/           # Pluggable coding tools (read/write/edit/list/search/run/code_exec)
+    ├── commands/             # Slash command registry (plugins register /commands the conversation runs)
     ├── durable-loop/         # Cancellable multi-tool pi-durable state machine
     ├── codemode/             # Code-mode VFS & ephemeral sandbox runner
     ├── runtime-{registry,local,cloudflare}/  # Pluggable host targets (incl. runtime-cloudflare/worker/)

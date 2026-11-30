@@ -4,16 +4,19 @@ use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::Value;
 
 use crate::board;
+use crate::commands;
 use crate::host::{Host, HostError, decode, encode};
 use crate::tools;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     tools::register_tools(host).await;
+    commands::register_commands(host).await;
     Ok(())
 }
 
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
     tools::unregister_tools(host).await;
+    commands::unregister_commands(host).await;
     Ok(())
 }
 
@@ -44,6 +47,7 @@ pub(crate) async fn dispatch<H: Host>(
             board::wake_member(host, decode(input)?).await?;
             Ok(Value::Null)
         }
+        "run_command" => encode(&commands::run_command(host, decode(input)?).await?),
         "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
         "ui_action" => encode(&ui_action(host, decode(input)?).await?),
         _ => Err(unknown(service, method)),

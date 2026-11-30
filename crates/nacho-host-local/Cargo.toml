@@ -36,6 +36,7 @@ nacho-runtime-local = { path = "../../plugins/runtime-local", features = ["nativ
 nacho-runtime-registry = { path = "../../plugins/runtime-registry", features = ["native"] }
 nacho-swarm = { path = "../../plugins/swarm", features = ["native"] }
 nacho-tools-core = { path = "../../plugins/tools-core", features = ["native"] }
+nacho-commands = { path = "../../plugins/commands", features = ["native"] }
 nacho-ui-conversation = { path = "../../plugins/ui-conversation", features = ["native"] }
 nacho-ui-registry = { path = "../../plugins/ui-registry", features = ["native"] }
 nacho-ui-shell = { path = "../../plugins/ui-shell", features = ["native"] }
