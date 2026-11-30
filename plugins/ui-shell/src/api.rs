@@ -107,6 +107,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
     let response = match request.action_id.as_str() {
         "toggle_sidebar" => toggle_sidebar(host).await?,
         "set_view" => set_view(host, &request.payload).await?,
+        "back" => back(host).await?,
         "select_session" => select_session(host, &request.payload).await?,
         "toggle_drawer" => toggle_drawer(host, &request.payload).await?,
         "toggle_panel" => toggle_panel(host).await?,
@@ -133,10 +134,26 @@ async fn set_view<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Hos
         return Ok(failed(format!("unknown view {view}")));
     }
     let mut studio = state::load(host).await?;
+    if studio.active_view != view {
+        state::save_previous_view(host, Some(&studio.active_view)).await?;
+    }
     studio.active_view = view.clone();
     studio.selected_file = None;
     persist(host, &studio).await?;
     Ok(done(json!({ "active_view": view })))
+}
+
+async fn back<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let mut studio = state::load(host).await?;
+    let target = match state::load_previous_view(host).await? {
+        Some(view) if view != studio.active_view && is_valid_view(host, &view).await => view,
+        _ => CHAT.to_owned(),
+    };
+    studio.active_view = target.clone();
+    studio.selected_file = None;
+    state::save_previous_view(host, None).await?;
+    persist(host, &studio).await?;
+    Ok(done(json!({ "active_view": target })))
 }
 
 async fn select_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

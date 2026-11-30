@@ -113,6 +113,25 @@ impl FakeHost {
             .unwrap_or(Value::Null)
     }
 
+    fn set_direct_view(&self, view: &str) {
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                ("ui_state".to_owned(), "studio".to_owned()),
+                json!({ "active_view": view }),
+            );
+    }
+
+    fn previous_view(&self) -> Value {
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&("ui_state".to_owned(), "previous_view".to_owned()))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
     fn calls(&self) -> Vec<String> {
         self.calls
             .lock()
@@ -371,3 +390,5 @@ fn select_session_shows_it_in_chat_and_refuses_a_missing_id() {
     assert!(!missing.ok);
     assert_eq!(host.studio()["selected_session_id"], "sess-9");
 }
+
+mod back;
