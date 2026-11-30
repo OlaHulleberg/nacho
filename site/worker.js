@@ -12,6 +12,9 @@ export default {
     if (url.hostname === "nachoapp.dev" && url.pathname === "/") {
       return Response.redirect("https://getnacho.app/download/", 302);
     }
+    if (url.hostname === "nachobot.dev" && url.pathname === "/") {
+      return Response.redirect("https://getnacho.app/", 302);
+    }
 
     const response = await env.ASSETS.fetch(request);
     const headers = new Headers(response.headers);
