@@ -54,6 +54,7 @@ impl FakeHost {
                 .clone()
                 .unwrap_or_else(|| json!({ "accounts": [], "primary_id": null }))),
             (services::UI, "register_provider") => Ok(Value::Null),
+            (services::UI, "register_keybindings") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -330,7 +331,10 @@ fn mount_registers_left_rail_provider() {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone(),
-        vec!["service.ui.register_provider".to_owned()]
+        vec![
+            "service.ui.register_provider".to_owned(),
+            "service.ui.register_keybindings".to_owned(),
+        ]
     );
 }
 

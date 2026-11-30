@@ -25,6 +25,7 @@ impl FakeHost {
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::UI, "register_provider") => Ok(Value::Null),
+            (services::UI, "register_keybindings") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }

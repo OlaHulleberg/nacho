@@ -676,3 +676,33 @@ fn empty_additive_slot_refs_are_omitted_until_populated() {
         other => panic!("unexpected root: {other:?}"),
     }
 }
+
+#[test]
+fn keybindings_sort_by_priority_and_filter_inactive_plugins() {
+    let host = FakeHost::default();
+    host.active_plugins(BTreeMap::from([
+        ("low".to_owned(), json!("Active")),
+        ("high".to_owned(), json!("Active")),
+        ("off".to_owned(), json!("Disabled")),
+    ]));
+    for (plugin, priority) in [("low", 1), ("high", 10), ("off", 50)] {
+        let req = nacho_contracts::ui::RegisterKeybindingsReq {
+            plugin_id: plugin.to_owned(),
+            bindings: vec![nacho_contracts::ui::UiKeybinding {
+                id: format!("{plugin}-kb"),
+                plugin_id: String::new(),
+                chord: "j".to_owned(),
+                scope: nacho_contracts::ui::KeybindingScope::OutsideInputs,
+                service: format!("service.{plugin}"),
+                action_id: "next".to_owned(),
+                payload: json!({}),
+                priority,
+            }],
+        };
+        call(&host, "register_keybindings", encode(&req));
+    }
+    let snap = snapshot(&host);
+    assert_eq!(snap.keybindings.len(), 2);
+    assert_eq!(snap.keybindings[0].id, "high-kb");
+    assert_eq!(snap.keybindings[1].id, "low-kb");
+}

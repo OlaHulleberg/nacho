@@ -9,6 +9,7 @@ pub(crate) const SURFACES: &str = "ui_surfaces";
 pub(crate) const PROVIDERS: &str = "ui_providers";
 pub(crate) const THEMES: &str = "ui_themes";
 pub(crate) const LAYOUTS: &str = "ui_layouts";
+pub(crate) const KEYBINDINGS: &str = "ui_keybindings";
 
 pub(crate) async fn list<H, T>(host: &H, namespace: &str) -> Result<Vec<T>, HostError>
 where

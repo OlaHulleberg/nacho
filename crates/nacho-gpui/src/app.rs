@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 use gpui::{
-    App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle, FollowMode,
-    FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ListState,
-    ParentElement as _, PathPromptOptions, Pixels, Point, Render, Styled as _, Window,
-    WindowDecorations, div, img, px,
+    App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle,
+    Focusable as _, FollowMode, FontWeight, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ListState, ParentElement as _, PathPromptOptions, Pixels, Point,
+    Render, Styled as _, Window, WindowDecorations, div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
@@ -1116,31 +1116,24 @@ impl NachoApp {
         }
     }
 
-    fn dispatch_shortcut_action(
-        &mut self,
-        service: &str,
-        action_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let req = UiActionReq {
-            surface_id: "keyboard-shortcut".to_owned(),
-            plugin_id: String::new(),
-            service: service.to_owned(),
-            action_id: action_id.to_owned(),
-            payload: json!({}),
-        };
-        self.dispatch_ui_action(req, cx);
+    fn any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.text_inputs
+            .values()
+            .any(|state| state.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .composers
+                .values()
+                .any(|state| state.read(cx).focus_handle(cx).is_focused(window))
     }
 
     fn on_root_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
-        let cmd = (mods.control || mods.platform) && !mods.alt && !mods.shift;
         if self.lightbox.is_some() {
             if key.eq_ignore_ascii_case("escape") {
                 self.close_lightbox(cx);
@@ -1154,17 +1147,25 @@ impl NachoApp {
         if key.eq_ignore_ascii_case("escape") {
             if self.open_context_menu.is_some() {
                 self.close_context_menu(cx);
-            } else if self.open_dropdown.is_some() {
-                self.close_dropdown(cx);
-            } else {
-                self.dispatch_shortcut_action("service.ui.shell", "close_drawer", cx);
+                return;
             }
-            return;
+            if self.open_dropdown.is_some() {
+                self.close_dropdown(cx);
+                return;
+            }
         }
-        if cmd && key.eq_ignore_ascii_case("b") {
-            self.dispatch_shortcut_action("service.ui.shell", "toggle_sidebar", cx);
-        } else if cmd && key.eq_ignore_ascii_case("n") {
-            self.dispatch_shortcut_action("service.ui.sidebar", "new_thread", cx);
+        let input_focused = self.any_text_input_focused(window, cx);
+        if let Some(binding) =
+            crate::keybindings::match_keybinding(&self.ui.keybindings, key, mods, input_focused)
+        {
+            let req = UiActionReq {
+                surface_id: binding.id.clone(),
+                plugin_id: binding.plugin_id.clone(),
+                service: binding.service.clone(),
+                action_id: binding.action_id.clone(),
+                payload: binding.payload.clone(),
+            };
+            self.dispatch_ui_action(req, cx);
         }
     }
 }

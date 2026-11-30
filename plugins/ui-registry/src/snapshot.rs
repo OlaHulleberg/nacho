@@ -6,8 +6,8 @@ use std::task::{Context, Poll};
 
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    LayoutPatch, NodeStyle, RegisterUiProviderReq, SetLayoutPatchReq, SetThemePatchReq, ThemePatch,
-    UiNode, UiRenderReq, UiSlot, UiSnapshot, UiSurface,
+    LayoutPatch, NodeStyle, RegisterKeybindingsReq, RegisterUiProviderReq, SetLayoutPatchReq,
+    SetThemePatchReq, ThemePatch, UiKeybinding, UiNode, UiRenderReq, UiSlot, UiSnapshot, UiSurface,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -32,7 +32,7 @@ pub(crate) async fn build<H: Host>(
     host: &H,
     include_surfaces: bool,
 ) -> Result<UiSnapshot, HostError> {
-    let (((surfaces, providers), (themes, layouts)), active) = join2(
+    let (((surfaces, providers), (themes, layouts)), (keybinding_sets, active)) = join2(
         join2(
             join2(
                 store::list::<_, UiSurface>(host, store::SURFACES),
@@ -43,19 +43,24 @@ pub(crate) async fn build<H: Host>(
                 store::list::<_, SetLayoutPatchReq>(host, store::LAYOUTS),
             ),
         ),
-        active_plugins(host),
+        join2(
+            store::list::<_, RegisterKeybindingsReq>(host, store::KEYBINDINGS),
+            active_plugins(host),
+        ),
     )
     .await;
     let mut surfaces = surfaces?;
     let mut providers = providers?;
     let mut themes = themes?;
     let mut layouts = layouts?;
+    let mut keybinding_sets = keybinding_sets?;
 
     if let Some(active) = active? {
         surfaces.retain(|surface| active.contains(&surface.plugin_id));
         providers.retain(|provider| active.contains(&provider.plugin_id));
         themes.retain(|theme| active.contains(&theme.plugin_id));
         layouts.retain(|layout| active.contains(&layout.plugin_id));
+        keybinding_sets.retain(|set| active.contains(&set.plugin_id));
     }
 
     surfaces.sort_by(order_surface);
@@ -76,7 +81,20 @@ pub(crate) async fn build<H: Host>(
         surfaces,
         theme: merge_themes(&themes),
         layout: merge_layouts(&layouts),
+        keybindings: merge_keybindings(keybinding_sets),
     })
+}
+
+fn merge_keybindings(sets: Vec<RegisterKeybindingsReq>) -> Vec<UiKeybinding> {
+    let mut bindings: Vec<UiKeybinding> = sets.into_iter().flat_map(|set| set.bindings).collect();
+    bindings.sort_by(|left, right| {
+        right
+            .priority
+            .cmp(&left.priority)
+            .then_with(|| left.chord.cmp(&right.chord))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    bindings
 }
 
 async fn render_providers<H: Host>(

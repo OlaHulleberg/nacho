@@ -1,8 +1,8 @@
 use nacho_contracts::services;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{
-    RegisterUiProviderReq, SetLayoutPatchReq, SetThemePatchReq, UiActionReq, UiActionRes,
-    UiSurface, UnregisterPluginUiReq,
+    RegisterKeybindingsReq, RegisterUiProviderReq, SetLayoutPatchReq, SetThemePatchReq,
+    UiActionReq, UiActionRes, UiSurface, UnregisterPluginUiReq,
 };
 use serde_json::{Value, json};
 
@@ -24,6 +24,7 @@ pub(crate) async fn dispatch<H: Host>(
         "register_provider" => register_provider(host, decode(input)?).await,
         "set_theme_patch" => set_theme_patch(host, decode(input)?).await,
         "set_layout_patch" => set_layout_patch(host, decode(input)?).await,
+        "register_keybindings" => register_keybindings(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
         "get_snapshot" => get_snapshot(host, &input).await,
         "dispatch_action" => dispatch_action(host, decode(input)?).await,
@@ -77,6 +78,24 @@ async fn set_layout_patch<H: Host>(
     Ok(Value::Null)
 }
 
+async fn register_keybindings<H: Host>(
+    host: &H,
+    mut request: RegisterKeybindingsReq,
+) -> Result<Value, HostError> {
+    for binding in &mut request.bindings {
+        if binding.plugin_id.is_empty() {
+            binding.plugin_id = request.plugin_id.clone();
+        }
+    }
+    store::put(host, store::KEYBINDINGS, &request.plugin_id, &request).await?;
+    emit_updated(
+        host,
+        json!({ "kind": "keybindings", "plugin_id": request.plugin_id }),
+    )
+    .await?;
+    Ok(Value::Null)
+}
+
 async fn unregister_plugin<H: Host>(
     host: &H,
     request: UnregisterPluginUiReq,
@@ -95,6 +114,7 @@ async fn unregister_plugin<H: Host>(
     }
     store::delete(host, store::THEMES, &request.plugin_id).await?;
     store::delete(host, store::LAYOUTS, &request.plugin_id).await?;
+    store::delete(host, store::KEYBINDINGS, &request.plugin_id).await?;
     emit_updated(
         host,
         json!({ "kind": "unregister", "plugin_id": request.plugin_id }),

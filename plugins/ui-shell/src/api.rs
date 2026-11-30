@@ -1,6 +1,7 @@
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    LayoutPatch, RegisterUiProviderReq, SetLayoutPatchReq, UiActionReq, UiActionRes, UiSlot,
+    KeybindingScope, LayoutPatch, RegisterKeybindingsReq, RegisterUiProviderReq,
+    SetLayoutPatchReq, UiActionReq, UiActionRes, UiKeybinding, UiSlot,
 };
 use serde_json::{Value, json};
 
@@ -22,6 +23,32 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         priority: PRIORITY,
     };
     let _ = call_void(host, services::UI, "register_provider", &request).await;
+    let keybindings = RegisterKeybindingsReq {
+        plugin_id: ID.to_owned(),
+        bindings: vec![
+            UiKeybinding {
+                id: "nacho.ui.shell.toggle-sidebar".to_owned(),
+                plugin_id: ID.to_owned(),
+                chord: "cmd+b".to_owned(),
+                scope: KeybindingScope::Global,
+                service: SERVICE.to_owned(),
+                action_id: "toggle_sidebar".to_owned(),
+                payload: json!({}),
+                priority: 0,
+            },
+            UiKeybinding {
+                id: "nacho.ui.shell.close-drawer".to_owned(),
+                plugin_id: ID.to_owned(),
+                chord: "escape".to_owned(),
+                scope: KeybindingScope::Global,
+                service: SERVICE.to_owned(),
+                action_id: "close_drawer".to_owned(),
+                payload: json!({}),
+                priority: 0,
+            },
+        ],
+    };
+    let _ = call_void(host, services::UI, "register_keybindings", &keybindings).await;
     if let Ok(studio) = state::load(host).await {
         push_layout_patch(host, studio.use_system_titlebar).await;
     }

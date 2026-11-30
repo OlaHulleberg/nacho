@@ -1406,6 +1406,37 @@ pub mod ui {
         pub patch: LayoutPatch,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum KeybindingScope {
+        Global,
+        #[default]
+        OutsideInputs,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct UiKeybinding {
+        pub id: String,
+        #[serde(default)]
+        pub plugin_id: String,
+        pub chord: String,
+        #[serde(default)]
+        pub scope: KeybindingScope,
+        pub service: String,
+        pub action_id: String,
+        #[serde(default)]
+        pub payload: serde_json::Value,
+        #[serde(default)]
+        pub priority: i32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct RegisterKeybindingsReq {
+        pub plugin_id: String,
+        #[serde(default)]
+        pub bindings: Vec<UiKeybinding>,
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct UnregisterPluginUiReq {
         pub plugin_id: String,
@@ -1421,6 +1452,8 @@ pub mod ui {
         pub theme: ThemePatch,
         #[serde(default)]
         pub layout: LayoutPatch,
+        #[serde(default)]
+        pub keybindings: Vec<UiKeybinding>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]

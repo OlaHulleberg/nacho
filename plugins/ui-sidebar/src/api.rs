@@ -1,6 +1,9 @@
 use nacho_contracts::services;
 use nacho_contracts::session::DeleteSessionReq;
-use nacho_contracts::ui::{RegisterUiProviderReq, UiActionReq, UiActionRes, UiSlot};
+use nacho_contracts::ui::{
+    KeybindingScope, RegisterKeybindingsReq, RegisterUiProviderReq, UiActionReq, UiActionRes,
+    UiKeybinding, UiSlot,
+};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_void, decode, encode};
@@ -21,6 +24,20 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         priority: PRIORITY,
     };
     let _ = call_void(host, services::UI, "register_provider", &request).await;
+    let keybindings = RegisterKeybindingsReq {
+        plugin_id: ID.to_owned(),
+        bindings: vec![UiKeybinding {
+            id: "nacho.ui.sidebar.new-thread".to_owned(),
+            plugin_id: ID.to_owned(),
+            chord: "cmd+n".to_owned(),
+            scope: KeybindingScope::Global,
+            service: SERVICE.to_owned(),
+            action_id: "new_thread".to_owned(),
+            payload: json!({}),
+            priority: 0,
+        }],
+    };
+    let _ = call_void(host, services::UI, "register_keybindings", &keybindings).await;
     Ok(())
 }
 

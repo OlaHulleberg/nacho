@@ -1,6 +1,7 @@
 mod app;
 mod assets;
 mod client;
+mod keybindings;
 mod media;
 mod render_anim;
 mod render_chat_list;
