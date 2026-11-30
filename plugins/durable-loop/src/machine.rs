@@ -46,6 +46,9 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
     let turn_id = previous
         .as_ref()
         .map_or(1, |checkpoint| checkpoint.turn_id + 1);
+    let prompt_usage = previous
+        .as_ref()
+        .and_then(|checkpoint| checkpoint.prompt_usage);
     let mut messages = previous
         .map(|checkpoint| checkpoint.messages)
         .unwrap_or_default();
@@ -59,6 +62,8 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
         messages,
         model_config: request.model_config.clone(),
         supports_vision: request.supports_vision,
+        context_window: request.context_window,
+        prompt_usage,
     };
     checkpoint.messages.push(ChatMessage {
         role: "user".to_owned(),

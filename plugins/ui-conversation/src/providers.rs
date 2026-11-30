@@ -15,6 +15,7 @@ pub(crate) struct ProvidersView {
 pub(crate) struct Resolved {
     pub config: ModelConfig,
     pub supports_vision: bool,
+    pub context_window: Option<u32>,
     pub ready: bool,
 }
 
@@ -146,6 +147,7 @@ pub(crate) async fn resolve<H: Host>(host: &H) -> Resolved {
         return Resolved {
             config: response.config,
             supports_vision: response.supports_vision,
+            context_window: response.context_window,
             ready: response.ready,
         };
     }
@@ -176,6 +178,7 @@ async fn fallback_resolve<H: Host>(host: &H) -> Resolved {
             reasoning_effort: state.active_reasoning_effort,
         },
         supports_vision: state.active_supports_vision,
+        context_window: None,
         ready,
     }
 }
@@ -199,6 +202,7 @@ fn not_ready() -> Resolved {
             reasoning_effort: None,
         },
         supports_vision: false,
+        context_window: None,
         ready: false,
     }
 }

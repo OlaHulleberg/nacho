@@ -337,6 +337,7 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
         config,
         provider_label: preset.label.clone(),
         supports_vision,
+        context_window: catalog_caps.as_ref().and_then(|caps| caps.context_window),
         ready,
     })
 }
@@ -353,6 +354,7 @@ fn unready_resolve(model: String, reasoning_effort: Option<ReasoningEffort>) -> 
         },
         provider_label: String::new(),
         supports_vision: false,
+        context_window: None,
         ready: false,
     }
 }

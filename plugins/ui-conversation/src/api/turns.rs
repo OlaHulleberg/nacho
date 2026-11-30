@@ -91,6 +91,7 @@ async fn run_prompt<H: Host>(
         max_steps: 200,
         step_budget: None,
         supports_vision: Some(resolved.supports_vision),
+        context_window: resolved.context_window,
     };
     finish_turn_dispatch(host, &mut studio, &request).await
 }

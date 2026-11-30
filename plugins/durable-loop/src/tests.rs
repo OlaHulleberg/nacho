@@ -19,6 +19,7 @@ use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, TurnSta
 use nacho_contracts::topics;
 use serde_json::{Value, json};
 
+mod auto_compact_tests;
 mod compact_tests;
 
 use crate::api;
@@ -51,6 +52,7 @@ fn request(max_steps: u32, step_budget: Option<u32>) -> RunTurnReq {
         max_steps,
         step_budget,
         supports_vision: None,
+        context_window: None,
     }
 }
 
@@ -64,6 +66,8 @@ fn checkpoint(max_steps: u32) -> LoopCheckpoint {
         messages: Vec::new(),
         model_config: model_config(),
         supports_vision: None,
+        context_window: None,
+        prompt_usage: None,
     }
 }
 

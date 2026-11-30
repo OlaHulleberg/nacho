@@ -1,10 +1,13 @@
-use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, ResumeReq, RunTurnReq, TurnRes};
+use nacho_contracts::agent::{
+    LoopCheckpoint, LoopPhase, PromptUsage, ResumeReq, RunTurnReq, TurnRes,
+};
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::{CompleteReq, CompleteRes, ToolDef};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
+use crate::compact;
 use crate::hooks;
 use crate::host::{Host, HostError, call_json};
 use crate::machine::{self, Advance, ExecCall};
@@ -60,12 +63,20 @@ async fn drive<H: Host>(
 ) -> Result<TurnRes, HostError> {
     let mut steps = 0;
     let mut last_pre_model_step = None;
+    let mut compact_failed = false;
     while !machine::terminal(&checkpoint.phase) && within_budget(budget, steps) {
         if store::is_cancelled(host, &checkpoint.session_id).await {
             cancelled(host, &mut checkpoint).await?;
             break;
         }
-        if !step_once(host, &mut checkpoint, &mut last_pre_model_step).await? {
+        if !step_once(
+            host,
+            &mut checkpoint,
+            &mut last_pre_model_step,
+            &mut compact_failed,
+        )
+        .await?
+        {
             break;
         }
         steps += 1;
@@ -86,9 +97,12 @@ async fn step_once<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
     last_pre_model_step: &mut Option<u32>,
+    compact_failed: &mut bool,
 ) -> Result<bool, HostError> {
     match checkpoint.phase.clone() {
-        LoopPhase::PendingModel => model_step(host, checkpoint, last_pre_model_step).await?,
+        LoopPhase::PendingModel => {
+            model_step(host, checkpoint, last_pre_model_step, compact_failed).await?
+        }
         LoopPhase::PendingExec { call_id, .. } => match pending_exec(checkpoint, &call_id) {
             Ok(call) => exec_step(host, checkpoint, call).await?,
             Err(error) => abandon_call(host, checkpoint, error).await?,
@@ -118,11 +132,20 @@ fn pending_exec(checkpoint: &LoopCheckpoint, call_id: &str) -> Result<ExecCall, 
     machine::exec_call(&call).map_err(|error| HostError::new("invalid_tool_call", error))
 }
 
+fn prompt_usage(request: &CompleteReq, response: &CompleteRes) -> Option<PromptUsage> {
+    response.usage.as_ref().map(|usage| PromptUsage {
+        prompt_tokens: usage.prompt_tokens,
+        message_count: compact::count(&request.messages),
+    })
+}
+
 async fn model_step<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
     last_pre_model_step: &mut Option<u32>,
+    compact_failed: &mut bool,
 ) -> Result<(), HostError> {
+    compact::compact_if_needed(host, checkpoint, compact_failed).await;
     if *last_pre_model_step != Some(checkpoint.step) {
         *last_pre_model_step = Some(checkpoint.step);
         let pending = hooks::collect_pre_model(host, checkpoint).await?;
@@ -143,7 +166,9 @@ async fn model_step<H: Host>(
     store::clear_stream(host, &checkpoint.session_id).await;
     match result {
         Ok(response) => {
+            let usage = prompt_usage(&request, &response);
             let advance = machine::accept_model(checkpoint, response);
+            checkpoint.prompt_usage = usage.or(checkpoint.prompt_usage);
             persist_model(host, checkpoint, advance, last_pre_model_step).await
         }
         Err(error) => recover_model_error(host, checkpoint, error.message).await,

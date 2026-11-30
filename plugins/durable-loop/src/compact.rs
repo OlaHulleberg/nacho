@@ -45,8 +45,56 @@ pub(crate) async fn compact<H: Host>(
     ) {
         return Err(busy(&session_id));
     }
+    compact_checkpoint(host, &mut checkpoint).await
+}
+
+pub(crate) async fn compact_if_needed<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    failed: &mut bool,
+) {
+    if *failed {
+        return;
+    }
+    let Some(window) = checkpoint.context_window else {
+        return;
+    };
+    if u64::from(estimate(checkpoint)) < u64::from(window) / 100 * 75 {
+        return;
+    }
+    let mut candidate = checkpoint.clone();
+    match compact_checkpoint(host, &mut candidate).await {
+        Ok(_) => *checkpoint = candidate,
+        Err(_) => *failed = true,
+    }
+}
+
+pub(crate) fn estimate(checkpoint: &LoopCheckpoint) -> u32 {
+    let (known, seen) = checkpoint.prompt_usage.map_or((0, 0), |usage| {
+        (
+            usage.prompt_tokens,
+            usize::try_from(usage.message_count).unwrap_or(usize::MAX),
+        )
+    });
+    checkpoint
+        .messages
+        .iter()
+        .skip(seen)
+        .fold(known, |total, message| {
+            total.saturating_add(estimate_tokens(message))
+        })
+}
+
+async fn compact_checkpoint<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+) -> Result<CompactRes, HostError> {
+    let session_id = checkpoint.session_id.clone();
     let messages_before = count(&checkpoint.messages);
-    let Some(split) = split_messages(&checkpoint.messages) else {
+    let tail_budget = checkpoint
+        .context_window
+        .map_or(TAIL_TOKENS, |window| TAIL_TOKENS.min(window / 4));
+    let Some(split) = split_messages(&checkpoint.messages, tail_budget) else {
         return Ok(CompactRes {
             session_id,
             compacted: false,
@@ -68,9 +116,10 @@ pub(crate) async fn compact<H: Host>(
     };
     let tail = checkpoint.messages.split_off(split.tail_start);
     checkpoint.messages = assemble(head, &summary, tail);
-    store::save(host, &checkpoint).await?;
+    checkpoint.prompt_usage = None;
+    store::save(host, checkpoint).await?;
     let messages_after = count(&checkpoint.messages);
-    announce(host, &checkpoint, messages_before, messages_after, summary).await;
+    announce(host, checkpoint, messages_before, messages_after, summary).await;
     Ok(CompactRes {
         session_id,
         compacted: true,
@@ -86,7 +135,7 @@ fn busy(session_id: &str) -> HostError {
     )
 }
 
-fn count(messages: &[ChatMessage]) -> u32 {
+pub(crate) fn count(messages: &[ChatMessage]) -> u32 {
     u32::try_from(messages.len()).unwrap_or(u32::MAX)
 }
 
@@ -95,13 +144,13 @@ struct Split {
     tail_start: usize,
 }
 
-fn split_messages(messages: &[ChatMessage]) -> Option<Split> {
+fn split_messages(messages: &[ChatMessage], tail_budget: u32) -> Option<Split> {
     let head_end = messages.iter().take_while(|m| m.role == "system").count();
     let mut tail_start = messages.len();
     let mut tail_tokens = 0u32;
     while tail_start > head_end {
         let next = estimate_tokens(&messages[tail_start - 1]);
-        if tail_start < messages.len() && tail_tokens.saturating_add(next) > TAIL_TOKENS {
+        if tail_start < messages.len() && tail_tokens.saturating_add(next) > tail_budget {
             break;
         }
         tail_start -= 1;

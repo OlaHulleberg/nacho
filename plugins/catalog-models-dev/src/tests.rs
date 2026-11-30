@@ -93,7 +93,8 @@ fn sample_catalog_json() -> String {
                 "qwen3.7-max": {
                     "attachment": false,
                     "reasoning": true,
-                    "modalities": { "input": ["text"], "output": ["text"] }
+                    "modalities": { "input": ["text"], "output": ["text"] },
+                    "limit": { "context": 262144, "output": 32768 }
                 }
             }
         }
@@ -156,5 +157,87 @@ fn refresh_caches_and_lookup_resolves_vision_and_reasoning() {
         qwen_max.capabilities.as_ref().and_then(|c| c.vision),
         Some(false)
     );
+    assert_eq!(*host.http_calls.lock().expect("calls"), 1);
+}
+
+#[allow(clippy::expect_used)]
+fn alibaba_refresh(force: bool) -> Value {
+    encode(&CatalogRefreshReq {
+        providers: vec![CatalogProviderRef {
+            id: "alibaba-token-plan".to_owned(),
+            base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+                .to_owned(),
+        }],
+        force,
+    })
+    .expect("encode")
+}
+
+#[test]
+fn lookup_reports_the_context_window_when_the_catalog_has_one() {
+    let host = FakeHost::default();
+    *host.http_body.lock().expect("body") = Some(sample_catalog_json());
+    block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "refresh",
+        alibaba_refresh(false),
+    ))
+    .expect("refresh");
+
+    let qwen_max = lookup_caps(&host, "alibaba-token-plan", "qwen3.7-max");
+    assert_eq!(
+        qwen_max
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.context_window),
+        Some(262_144)
+    );
+    let flash = lookup_caps(&host, "alibaba-token-plan", "deepseek-v4.1-flash-1017");
+    assert_eq!(
+        flash.capabilities.as_ref().and_then(|c| c.context_window),
+        None
+    );
+}
+
+#[test]
+fn a_cache_from_before_context_windows_is_refetched() {
+    let host = FakeHost::default();
+    host.store.lock().expect("store").insert(
+        ("catalog_models_dev".to_owned(), "capabilities".to_owned()),
+        json!({
+            "fetched": true,
+            "providers": {
+                "alibaba-token-plan": { "qwen3.7-max": { "vision": false, "reasoning": true } }
+            }
+        }),
+    );
+    *host.http_body.lock().expect("body") = Some(sample_catalog_json());
+
+    block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "refresh",
+        alibaba_refresh(false),
+    ))
+    .expect("refresh");
+
+    assert_eq!(*host.http_calls.lock().expect("calls"), 1);
+    let qwen_max = lookup_caps(&host, "alibaba-token-plan", "qwen3.7-max");
+    assert_eq!(
+        qwen_max
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.context_window),
+        Some(262_144)
+    );
+
+    block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "refresh",
+        alibaba_refresh(false),
+    ))
+    .expect("refresh");
     assert_eq!(*host.http_calls.lock().expect("calls"), 1);
 }

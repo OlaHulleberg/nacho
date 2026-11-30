@@ -11,10 +11,12 @@ use crate::host::{Host, call_json, call_void, encode};
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const NAMESPACE: &str = "catalog_models_dev";
 const CATALOG_KEY: &str = "capabilities";
+const SCHEMA: u32 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct StoredCatalog {
+    pub schema: u32,
     pub fetched: bool,
     pub providers: BTreeMap<String, BTreeMap<String, ModelCapabilities>>,
 }
@@ -35,6 +37,14 @@ struct RawModel {
     reasoning: Option<bool>,
     #[serde(default)]
     modalities: Option<RawModalities>,
+    #[serde(default)]
+    limit: Option<RawLimit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawLimit {
+    #[serde(default)]
+    context: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,7 +62,8 @@ pub(crate) async fn load_cached<H: Host>(host: &H) -> StoredCatalog {
         .await
         .ok()
         .and_then(|res| res.value)
-        .and_then(|val| serde_json::from_value(val).ok())
+        .and_then(|val| serde_json::from_value::<StoredCatalog>(val).ok())
+        .filter(|catalog| catalog.schema == SCHEMA)
         .unwrap_or_default()
 }
 
@@ -155,6 +166,7 @@ fn extract(
         }
     }
     StoredCatalog {
+        schema: SCHEMA,
         fetched: true,
         providers,
     }
@@ -208,5 +220,6 @@ fn to_capabilities(info: &RawModel) -> ModelCapabilities {
     ModelCapabilities {
         vision: Some(vision),
         reasoning: info.reasoning,
+        context_window: info.limit.as_ref().and_then(|limit| limit.context),
     }
 }
