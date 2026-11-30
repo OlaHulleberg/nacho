@@ -530,7 +530,7 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
             ..NodeStyle::default()
         },
         active: selected,
-        service: SERVICE.to_owned(),
+        service: "service.ui.shell".to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "select_session".to_owned(),
         payload: json!({ "session_id": &session.id }),

@@ -194,7 +194,7 @@ fn task_card(task: &DelegatedTask, selected_session: Option<&str>) -> UiNode {
             ..NodeStyle::default()
         },
         active,
-        service: "service.ui.sidebar".to_owned(),
+        service: "service.ui.shell".to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "select_session".to_owned(),
         payload: json!({ "session_id": &task.child_session_id }),
@@ -328,7 +328,7 @@ fn member_row(board: &SwarmBoard, member: &SwarmMember) -> UiNode {
             ..NodeStyle::default()
         },
         active: false,
-        service: "service.ui.sidebar".to_owned(),
+        service: "service.ui.shell".to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "select_session".to_owned(),
         payload: json!({ "session_id": &member.session_id }),

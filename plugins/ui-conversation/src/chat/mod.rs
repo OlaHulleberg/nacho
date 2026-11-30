@@ -530,7 +530,7 @@ fn header(data: HeaderData<'_>) -> UiNode {
         left.push(UiNode::WindowControls);
     }
     if let Some((parent_id, parent_title)) = data.parent {
-        let back = Action::new("conv-back-parent", "service.ui.sidebar", "select_session")
+        let back = Action::new("conv-back-parent", "service.ui.shell", "select_session")
             .icon("arrow-left")
             .label(parent_title)
             .tooltip("Back to parent thread")
