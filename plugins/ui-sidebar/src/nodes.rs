@@ -55,6 +55,9 @@ pub(crate) fn label(value: impl Into<String>, size: TextSize, tone: UiTone, bold
         tone,
         bold,
         mono: false,
+        color: None,
+        size_px: None,
+        weight: None,
     }
 }
 
@@ -63,6 +66,7 @@ pub(crate) fn icon(name: &str, size: u16, tone: UiTone) -> UiNode {
         name: name.to_owned(),
         size: Some(size),
         tone,
+        color: None,
     }
 }
 

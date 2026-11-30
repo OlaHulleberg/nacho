@@ -3,6 +3,7 @@ mod assets;
 mod client;
 mod keybindings;
 mod media;
+mod remote_image;
 mod render_anim;
 mod render_chat_list;
 mod render_composer;

@@ -55,6 +55,7 @@ pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         | UiNode::RichText { .. }
         | UiNode::Markdown { .. }
         | UiNode::Icon { .. }
+        | UiNode::Image { .. }
         | UiNode::Avatar { .. }
         | UiNode::StatusDot { .. }
         | UiNode::Badge { .. }

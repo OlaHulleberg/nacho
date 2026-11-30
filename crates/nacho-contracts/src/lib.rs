@@ -857,6 +857,50 @@ pub mod ui {
         Drag,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum FontWeightSpec {
+        #[default]
+        Normal,
+        Medium,
+        Semibold,
+        Bold,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    pub struct NodeColors {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub bg: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub border: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub hover_bg: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub hover_border: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub hover_text: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    pub enum ImageSourceSpec {
+        Url { url: String },
+        Asset { name: String },
+        Base64 { mime_type: String, data_base64: String },
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ImageFit {
+        #[default]
+        Contain,
+        Cover,
+        Fill,
+        ScaleDown,
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
     pub struct NodeStyle {
         #[serde(default)]
@@ -899,6 +943,8 @@ pub mod ui {
         pub reveal_on_hover_group: Option<String>,
         #[serde(default)]
         pub window_region: WindowRegion,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub colors: Option<NodeColors>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1155,6 +1201,12 @@ pub mod ui {
             bold: bool,
             #[serde(default)]
             mono: bool,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            color: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            size_px: Option<u16>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            weight: Option<FontWeightSpec>,
         },
         Markdown {
             id: String,
@@ -1166,6 +1218,24 @@ pub mod ui {
             size: Option<u16>,
             #[serde(default)]
             tone: UiTone,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            color: Option<String>,
+        },
+        Image {
+            id: String,
+            source: ImageSourceSpec,
+            #[serde(default)]
+            width: Option<u16>,
+            #[serde(default)]
+            height: Option<u16>,
+            #[serde(default)]
+            radius: Option<u16>,
+            #[serde(default)]
+            fit: ImageFit,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            alt: Option<String>,
+            #[serde(default)]
+            lightbox: bool,
         },
         Avatar {
             asset: String,

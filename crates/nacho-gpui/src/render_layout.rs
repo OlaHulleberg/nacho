@@ -77,6 +77,7 @@ fn render_box(
 ) -> AnyElement {
     let rendered = render_children(rctx, children, path, "b");
     let mut el = apply_node_style(div().flex().min_w_0(), style, rctx.palette);
+    el = apply_custom_hover(el, style.colors.as_ref());
     if style.width.is_some() || style.border.is_some() || style.radius.is_some() {
         el = el.overflow_hidden();
     }
@@ -195,6 +196,14 @@ fn apply_clickable_states(
         .active(move |s| s.bg(palette.pressed).border_color(palette.border_strong))
 }
 
+fn style_has_bg(style: &NodeStyle) -> bool {
+    style.bg.is_some() || style.colors.as_ref().is_some_and(|c| c.bg.is_some())
+}
+
+fn style_has_border(style: &NodeStyle) -> bool {
+    style.border.is_some() || style.colors.as_ref().is_some_and(|c| c.border.is_some())
+}
+
 fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
     let UiNode::Clickable {
         id,
@@ -224,13 +233,7 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
     if style.border.is_some() || style.radius.is_some() || style.width.is_some() {
         el = el.overflow_hidden();
     }
-    if let Some(group) = style.hover_group.as_deref() {
-        el = el.group(SharedString::from(group.to_owned()));
-    }
-    if let Some(group) = style.reveal_on_hover_group.as_deref() {
-        let group_name = SharedString::from(group.to_owned());
-        el = el.opacity(0.0).group_hover(group_name, |s| s.opacity(1.0));
-    }
+    el = apply_hover_groups(el, style);
     let req = UiActionReq {
         surface_id: id.clone(),
         plugin_id: plugin_id.clone(),
@@ -238,20 +241,35 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
         action_id: action_id.clone(),
         payload: payload.clone(),
     };
-    let el = apply_clickable_states(el, *active, style.bg.is_some(), style.border.is_some(), palette)
-        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+    let el = apply_clickable_states(
+        el,
+        *active,
+        style_has_bg(style),
+        style_has_border(style),
+        palette,
+    );
+    let el = apply_custom_hover(el, style.colors.as_ref()).on_click(rctx.cx.listener(
+        move |this, _, _, cx| {
             this.close_context_menu(cx);
             this.dispatch_ui_action(req.clone(), cx);
-        }));
+        },
+    ));
     let el = bind_context_menu(rctx, el, id, context_menu).children(rendered);
     let anim = (!rctx.suppress_animations)
         .then_some(style.animation.as_ref())
         .flatten();
-    apply_animation(
-        el,
-        SharedString::from(format!("anim-click-{id}-{path}")),
-        anim,
-    )
+    apply_animation(el, SharedString::from(format!("anim-click-{id}-{path}")), anim)
+}
+
+fn apply_hover_groups<E: gpui::InteractiveElement + gpui::Styled>(mut el: E, style: &NodeStyle) -> E {
+    if let Some(group) = style.hover_group.as_deref() {
+        el = el.group(SharedString::from(group.to_owned()));
+    }
+    if let Some(group) = style.reveal_on_hover_group.as_deref() {
+        let group_name = SharedString::from(group.to_owned());
+        el = el.opacity(0.0).group_hover(group_name, |s| s.opacity(1.0));
+    }
+    el
 }
 
 fn bind_context_menu(
@@ -619,7 +637,71 @@ fn apply_flex_and_box_style<E: gpui::Styled>(
     if style.full_height {
         el = el.h_full();
     }
+    if let Some(colors) = style.colors.as_ref() {
+        el = apply_custom_colors(el, colors, style.border);
+    }
     el
+}
+
+fn apply_custom_colors<E: gpui::Styled>(
+    mut el: E,
+    colors: &nacho_contracts::ui::NodeColors,
+    border: Option<BorderSide>,
+) -> E {
+    if let Some(bg) = colors.bg.as_deref().and_then(crate::theme::parse_hex_color) {
+        el = el.bg(bg);
+    }
+    if let Some(bc) = colors
+        .border
+        .as_deref()
+        .and_then(crate::theme::parse_hex_color)
+    {
+        el = apply_border_side(el, border.unwrap_or(BorderSide::All), bc);
+    }
+    if let Some(tc) = colors
+        .text
+        .as_deref()
+        .and_then(crate::theme::parse_hex_color)
+    {
+        el = el.text_color(tc);
+    }
+    el
+}
+
+fn apply_custom_hover<E: gpui::InteractiveElement + gpui::Styled>(
+    el: E,
+    colors: Option<&nacho_contracts::ui::NodeColors>,
+) -> E {
+    let Some(colors) = colors else {
+        return el;
+    };
+    let h_bg = colors
+        .hover_bg
+        .as_deref()
+        .and_then(crate::theme::parse_hex_color);
+    let h_border = colors
+        .hover_border
+        .as_deref()
+        .and_then(crate::theme::parse_hex_color);
+    let h_text = colors
+        .hover_text
+        .as_deref()
+        .and_then(crate::theme::parse_hex_color);
+    if h_bg.is_none() && h_border.is_none() && h_text.is_none() {
+        return el;
+    }
+    el.hover(move |mut s| {
+        if let Some(c) = h_bg {
+            s = s.bg(c);
+        }
+        if let Some(c) = h_border {
+            s = s.border_color(c);
+        }
+        if let Some(c) = h_text {
+            s = s.text_color(c);
+        }
+        s
+    })
 }
 
 fn surface_bg_color(kind: SurfaceBg, palette: NachoPalette) -> Option<Hsla> {

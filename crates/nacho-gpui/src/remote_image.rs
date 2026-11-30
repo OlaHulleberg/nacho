@@ -1,0 +1,400 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use gpui::{
+    AnyElement, Image, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, div, img, px,
+};
+use gpui_component::Icon;
+use nacho_contracts::ui::{ImageFit, ImageSourceSpec, UiNode};
+
+use crate::assets::resolve_icon_path;
+use crate::media::{LightboxEntry, image_format_from_mime};
+use crate::theme::NachoPalette;
+use crate::ui_renderer::RenderCtx;
+
+const MAX_REMOTE_ENTRIES: usize = 256;
+const MAX_REMOTE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SINGLE_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+pub enum RemoteImageState {
+    Loading,
+    Ready(Arc<Image>),
+    Failed,
+}
+
+struct CachedRemoteImage {
+    state: RemoteImageState,
+    byte_len: usize,
+    last_used: u64,
+}
+
+pub struct RemoteImageCache {
+    entries: HashMap<String, CachedRemoteImage>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl RemoteImageCache {
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            tick: 0,
+        }
+    }
+
+    pub fn lookup(&mut self, url: &str) -> Option<RemoteImageState> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(url)?;
+        entry.last_used = tick;
+        Some(entry.state.clone())
+    }
+
+    pub fn mark_loading(&mut self, url: &str) {
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(
+            url.to_owned(),
+            CachedRemoteImage {
+                state: RemoteImageState::Loading,
+                byte_len: 0,
+                last_used: self.tick,
+            },
+        );
+    }
+
+    pub fn store_result(&mut self, url: &str, image: Option<Arc<Image>>) {
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(prev) = self.entries.remove(url) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.byte_len);
+        }
+        let (state, byte_len) = match image {
+            Some(img) => {
+                let len = img.bytes().len();
+                (RemoteImageState::Ready(img), len)
+            }
+            None => (RemoteImageState::Failed, 0),
+        };
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
+        self.entries.insert(
+            url.to_owned(),
+            CachedRemoteImage {
+                state,
+                byte_len,
+                last_used: self.tick,
+            },
+        );
+        self.evict_if_needed();
+    }
+
+    fn evict_if_needed(&mut self) {
+        while self.entries.len() > MAX_REMOTE_ENTRIES || self.total_bytes > MAX_REMOTE_BYTES {
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| !matches!(entry.state, RemoteImageState::Loading))
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(key) = oldest else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len);
+            }
+        }
+    }
+}
+
+impl Default for RemoteImageCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn validate_remote_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("https://") || trimmed.starts_with("http://")
+}
+
+pub fn detect_image_format(content_type: Option<&str>, bytes: &[u8]) -> Option<ImageFormat> {
+    if let Some(ct) = content_type {
+        let base = ct.split(';').next().unwrap_or(ct).trim();
+        if base.eq_ignore_ascii_case("image/svg+xml") {
+            return Some(ImageFormat::Svg);
+        }
+        if let Some(fmt) = image_format_from_mime(base) {
+            return Some(fmt);
+        }
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(ImageFormat::Png);
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(ImageFormat::Jpeg);
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(ImageFormat::Gif);
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(ImageFormat::Webp);
+    }
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(64)]).ok()?.trim();
+    if head.starts_with("<svg") || head.starts_with("<?xml") {
+        return Some(ImageFormat::Svg);
+    }
+    None
+}
+
+async fn fetch_remote_image(url: String) -> Option<Arc<Image>> {
+    let client = reqwest::Client::builder()
+        .timeout(FETCH_TIMEOUT)
+        .build()
+        .ok()?;
+    let response = client.get(&url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    if let Some(len) = response.content_length()
+        && len as usize > MAX_SINGLE_IMAGE_BYTES
+    {
+        return None;
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes = response.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_SINGLE_IMAGE_BYTES {
+        return None;
+    }
+    let format = detect_image_format(content_type.as_deref(), &bytes)?;
+    Some(Arc::new(Image::from_bytes(format, bytes.to_vec())))
+}
+
+struct ImageRenderSpec<'a> {
+    id: &'a str,
+    width: Option<u16>,
+    height: Option<u16>,
+    radius: Option<u16>,
+    fit: ImageFit,
+    alt: Option<&'a str>,
+    lightbox: bool,
+}
+
+pub fn render_image_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElement {
+    let UiNode::Image {
+        id,
+        source,
+        width,
+        height,
+        radius,
+        fit,
+        alt,
+        lightbox,
+    } = node
+    else {
+        return div().into_any_element();
+    };
+    let spec = ImageRenderSpec {
+        id,
+        width: *width,
+        height: *height,
+        radius: *radius,
+        fit: *fit,
+        alt: alt.as_deref(),
+        lightbox: *lightbox,
+    };
+    let state = resolve_image_source(rctx, id, source);
+    match state {
+        RemoteImageState::Ready(image) => render_ready_image(rctx, &spec, image),
+        RemoteImageState::Loading => render_placeholder(&spec, rctx.palette, false),
+        RemoteImageState::Failed => render_placeholder(&spec, rctx.palette, true),
+    }
+}
+
+fn resolve_image_source(
+    rctx: &mut RenderCtx<'_, '_>,
+    id: &str,
+    source: &ImageSourceSpec,
+) -> RemoteImageState {
+    match source {
+        ImageSourceSpec::Asset { name } => {
+            if name == "nacho-spinner" {
+                RemoteImageState::Ready(Arc::clone(&rctx.app.spinner_image))
+            } else {
+                RemoteImageState::Ready(Arc::clone(&rctx.app.logo_image))
+            }
+        }
+        ImageSourceSpec::Base64 {
+            mime_type,
+            data_base64,
+        } => {
+            let cache_key = format!("img-b64:{id}:{}", data_base64.len());
+            if let Some(cached) = rctx.app.image_cache.get(&cache_key) {
+                return RemoteImageState::Ready(Arc::clone(cached));
+            }
+            let Ok(bytes) = BASE64.decode(data_base64.trim()) else {
+                return RemoteImageState::Failed;
+            };
+            let Some(format) = detect_image_format(Some(mime_type), &bytes) else {
+                return RemoteImageState::Failed;
+            };
+            let image = Arc::new(Image::from_bytes(format, bytes));
+            rctx.app.image_cache.insert(cache_key, Arc::clone(&image));
+            RemoteImageState::Ready(image)
+        }
+        ImageSourceSpec::Url { url } => resolve_remote_url(rctx, url),
+    }
+}
+
+fn resolve_remote_url(rctx: &mut RenderCtx<'_, '_>, url: &str) -> RemoteImageState {
+    if !validate_remote_url(url) {
+        return RemoteImageState::Failed;
+    }
+    if let Some(state) = rctx.app.remote_images.lookup(url) {
+        return state;
+    }
+    rctx.app.remote_images.mark_loading(url);
+    let url_owned = url.to_owned();
+    let runtime = Arc::clone(&rctx.app.runtime);
+    rctx.cx
+        .spawn(async move |this, cx| {
+            let url_fetch = url_owned.clone();
+            let result = runtime
+                .spawn(async move { fetch_remote_image(url_fetch).await })
+                .await
+                .ok()
+                .flatten();
+            let _ = this.update(cx, |app, cx| {
+                app.remote_images.store_result(&url_owned, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    RemoteImageState::Loading
+}
+
+fn to_object_fit(fit: ImageFit) -> ObjectFit {
+    match fit {
+        ImageFit::Contain => ObjectFit::Contain,
+        ImageFit::Cover => ObjectFit::Cover,
+        ImageFit::Fill => ObjectFit::Fill,
+        ImageFit::ScaleDown => ObjectFit::ScaleDown,
+    }
+}
+
+fn render_ready_image(
+    rctx: &mut RenderCtx<'_, '_>,
+    spec: &ImageRenderSpec<'_>,
+    image: Arc<Image>,
+) -> AnyElement {
+    let mut el = img(Arc::clone(&image))
+        .object_fit(to_object_fit(spec.fit))
+        .flex_shrink_0();
+    if let Some(w) = spec.width {
+        el = el.w(px(f32::from(w)));
+    } else {
+        el = el.w_full();
+    }
+    if let Some(h) = spec.height {
+        el = el.h(px(f32::from(h)));
+    }
+    if let Some(r) = spec.radius {
+        el = el.rounded(px(f32::from(r)));
+    }
+    if !spec.lightbox {
+        return el.into_any_element();
+    }
+    let name = spec.alt.unwrap_or(spec.id).to_owned();
+    let size_bytes = image.bytes().len() as u64;
+    let entry = LightboxEntry {
+        name,
+        size_bytes,
+        image,
+    };
+    div()
+        .id(SharedString::from(format!("img-lb-{}", spec.id)))
+        .cursor_pointer()
+        .flex_shrink_0()
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            this.open_lightbox(vec![entry.clone()], 0, cx);
+        }))
+        .child(el)
+        .into_any_element()
+}
+
+fn render_placeholder(
+    spec: &ImageRenderSpec<'_>,
+    palette: NachoPalette,
+    failed: bool,
+) -> AnyElement {
+    let mut box_el = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(palette.card)
+        .border_1()
+        .border_color(palette.border)
+        .flex_shrink_0();
+    if let Some(w) = spec.width {
+        box_el = box_el.w(px(f32::from(w)));
+    } else {
+        box_el = box_el.w_full();
+    }
+    box_el = box_el.h(px(f32::from(spec.height.unwrap_or(120))));
+    if let Some(r) = spec.radius {
+        box_el = box_el.rounded(px(f32::from(r)));
+    }
+    let icon_name = if failed { "image-off" } else { "image" };
+    box_el
+        .child(
+            Icon::empty()
+                .path(resolve_icon_path(icon_name))
+                .size(px(18.))
+                .text_color(palette.muted),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_remote_urls_and_detects_magic_bytes() {
+        assert!(validate_remote_url("https://cdn.example.com/avatar.png"));
+        assert!(validate_remote_url("http://127.0.0.1:8080/a.jpg"));
+        assert!(!validate_remote_url("file:///etc/passwd"));
+        assert!(!validate_remote_url("javascript:alert(1)"));
+
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0];
+        assert_eq!(detect_image_format(None, &png), Some(ImageFormat::Png));
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0];
+        assert_eq!(detect_image_format(None, &jpeg), Some(ImageFormat::Jpeg));
+        assert_eq!(
+            detect_image_format(Some("image/webp"), b"xxxx"),
+            Some(ImageFormat::Webp)
+        );
+    }
+
+    #[test]
+    fn lru_cache_evicts_oldest_entries_above_limit() {
+        let mut cache = RemoteImageCache::new();
+        for idx in 0..(MAX_REMOTE_ENTRIES + 8) {
+            let url = format!("https://example.com/{idx}.png");
+            let img = Arc::new(Image::from_bytes(ImageFormat::Png, vec![1, 2, 3, 4]));
+            cache.store_result(&url, Some(img));
+        }
+        assert_eq!(cache.entries.len(), MAX_REMOTE_ENTRIES);
+        assert!(cache.lookup("https://example.com/0.png").is_none());
+        assert!(cache.lookup("https://example.com/260.png").is_some());
+    }
+}

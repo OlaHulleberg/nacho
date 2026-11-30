@@ -665,6 +665,9 @@ fn pending_device_box(repo_id: &str, user_code: &str, open_url: &str) -> UiNode 
                 tone: UiTone::Default,
                 bold: true,
                 mono: true,
+                color: None,
+                size_px: None,
+                weight: None,
             },
             actions,
         ],
@@ -757,6 +760,9 @@ fn source_row(src: &RepoSourceView) -> UiNode {
             tone: UiTone::Muted,
             bold: false,
             mono: true,
+            color: None,
+            size_px: None,
+            weight: None,
         });
     }
     if let Some(err) = src.last_error.as_deref() {

@@ -6,7 +6,8 @@ use gpui::{
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{Icon, h_flex, v_flex};
 use nacho_contracts::ui::{
-    AnimationEasing, AnimationKind, AnimationSpec, DiffLine, DiffLineKind, TextSize, UiNode, UiTone,
+    AnimationEasing, AnimationKind, AnimationSpec, DiffLine, DiffLineKind, FontWeightSpec,
+    TextSize, UiNode, UiTone,
 };
 
 use crate::render_anim::apply_animation;
@@ -25,7 +26,13 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyEl
         } => render_selectable_text(rctx, id, value, *size, *tone),
         UiNode::RichText { .. } => render_rich_text(node, palette),
         UiNode::Markdown { id, content } => render_markdown(rctx, id, content),
-        UiNode::Icon { name, size, tone } => render_icon(name, *size, *tone, palette),
+        UiNode::Icon {
+            name,
+            size,
+            tone,
+            color,
+        } => render_icon(name, *size, *tone, color.as_deref(), palette),
+        UiNode::Image { .. } => crate::remote_image::render_image_node(rctx, node),
         UiNode::Avatar {
             asset,
             size,
@@ -69,19 +76,38 @@ fn render_rich_text(node: &UiNode, palette: NachoPalette) -> AnyElement {
         tone,
         bold,
         mono,
+        color,
+        size_px,
+        weight,
     } = node
     else {
         return div().into_any_element();
     };
-    let mut el = div().min_w_0().text_color(tone_fg(*tone, palette));
-    el = match size {
-        TextSize::Xs => el.text_size(px(12.)).line_height(px(16.)),
-        TextSize::Sm => el.text_size(px(13.)).line_height(px(18.)),
-        TextSize::Base => el.text_size(px(14.)).line_height(px(20.)),
-        TextSize::Lg => el.text_size(px(18.)).line_height(px(24.)),
-        TextSize::Xl => el.text_size(px(28.)).line_height(px(34.)),
+    let fg = color
+        .as_deref()
+        .and_then(crate::theme::parse_hex_color)
+        .unwrap_or_else(|| tone_fg(*tone, palette));
+    let mut el = div().min_w_0().text_color(fg);
+    el = if let Some(custom_px) = size_px {
+        let px_val = f32::from(*custom_px).clamp(8.0, 96.0);
+        el.text_size(px(px_val)).line_height(px(px_val * 1.35))
+    } else {
+        match size {
+            TextSize::Xs => el.text_size(px(12.)).line_height(px(16.)),
+            TextSize::Sm => el.text_size(px(13.)).line_height(px(18.)),
+            TextSize::Base => el.text_size(px(14.)).line_height(px(20.)),
+            TextSize::Lg => el.text_size(px(18.)).line_height(px(24.)),
+            TextSize::Xl => el.text_size(px(28.)).line_height(px(34.)),
+        }
     };
-    if *bold {
+    if let Some(spec) = weight {
+        el = el.font_weight(match spec {
+            FontWeightSpec::Normal => FontWeight::NORMAL,
+            FontWeightSpec::Medium => FontWeight::MEDIUM,
+            FontWeightSpec::Semibold => FontWeight::SEMIBOLD,
+            FontWeightSpec::Bold => FontWeight::BOLD,
+        });
+    } else if *bold {
         el = el.font_weight(if matches!(size, TextSize::Xl) {
             FontWeight::MEDIUM
         } else {
@@ -178,13 +204,17 @@ fn render_icon(
     name: &str,
     size: Option<u16>,
     tone: UiTone,
+    color: Option<&str>,
     palette: NachoPalette,
 ) -> AnyElement {
     let px_size = px(f32::from(size.unwrap_or(16)));
+    let fg = color
+        .and_then(crate::theme::parse_hex_color)
+        .unwrap_or_else(|| tone_fg(tone, palette));
     Icon::empty()
         .path(crate::assets::resolve_icon_path(name))
         .size(px_size)
-        .text_color(tone_fg(tone, palette))
+        .text_color(fg)
         .into_any_element()
 }
 
