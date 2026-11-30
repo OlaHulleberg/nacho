@@ -4,8 +4,7 @@ use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::InvokeToolRes;
 use nacho_contracts::ui::{
-    LayoutPatch, SetLayoutPatchReq, SetThemePatchReq, ThemePatch, UiNode, UiSlot, UiSnapshot,
-    UiSurface,
+    LayoutPatch, SetLayoutPatchReq, SetThemePatchReq, ThemePatch, UiNode, UiSnapshot, UiSurface,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,13 +15,20 @@ use crate::tools_plugin::ok_res;
 
 const NAMESPACE: &str = "devtools";
 const OVERRIDES_KEY: &str = "ui_overrides";
+const UI_SHELL_SERVICE: &str = "service.ui.shell";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredSurface {
+    slot: String,
+    surface: UiSurface,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct StoredOverrides {
     theme: Option<SetThemePatchReq>,
     layout: Option<SetLayoutPatchReq>,
-    surfaces: BTreeMap<String, UiSurface>,
+    surfaces: BTreeMap<String, StoredSurface>,
 }
 
 pub(crate) async fn restore_overrides<H: Host>(host: &H) {
@@ -32,9 +38,7 @@ pub(crate) async fn restore_overrides<H: Host>(host: &H) {
 
 pub(crate) async fn reset_overrides<H: Host>(host: &H) -> Result<Value, HostError> {
     save_overrides(host, &StoredOverrides::default()).await?;
-    let _ = host
-        .call(services::UI, "unregister_plugin", json!({ "plugin_id": ID }))
-        .await;
+    unregister_all(host).await;
     Ok(json!({ "reset": true }))
 }
 
@@ -54,19 +58,26 @@ pub(crate) async fn ui_inspect<H: Host>(host: &H) -> Result<InvokeToolRes, HostE
                 "id": s.id,
                 "plugin_id": s.plugin_id,
                 "service": s.service,
-                "slot": s.slot,
                 "priority": s.priority
             })
         })
         .collect();
+    let shell_extensions = host
+        .call(UI_SHELL_SERVICE, "list_extensions", Value::Null)
+        .await
+        .ok();
     let count = surfaces.len();
     Ok(ok_res(
-        format!("Inspected {count} UI surfaces"),
+        format!("Inspected {count} root UI surfaces"),
         json!({
             "theme": snap.theme,
             "layout": snap.layout,
             "surfaces": surfaces,
-            "additive_slots": [
+            "shell_extensions": shell_extensions,
+            "shell_slots": [
+                "left_rail",
+                "center_stage",
+                "right_drawer",
                 "sidebar_top",
                 "sidebar_footer",
                 "header_extra",
@@ -155,22 +166,27 @@ pub(crate) async fn ui_register_surface<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let args: RegisterSurfaceArgs = decode(arguments)?;
-    let slot = parse_slot(&args.slot);
+    let slot = args.slot.trim().to_owned();
     let surface = UiSurface {
         id: args.surface_id.clone(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
-        slot,
         priority: args.priority,
         root: args.root,
     };
+    let stored = StoredSurface {
+        slot: slot.clone(),
+        surface,
+    };
     let mut overrides = load_overrides(host).await;
-    overrides.surfaces.insert(args.surface_id.clone(), surface.clone());
+    overrides
+        .surfaces
+        .insert(args.surface_id.clone(), stored.clone());
     save_overrides(host, &overrides).await?;
-    call_void(host, services::UI, "register_surface", &surface).await?;
+    register_stored_surface(host, &stored).await?;
     Ok(ok_res(
         format!("Registered live UI surface {}", args.surface_id),
-        json!({ "surface_id": args.surface_id, "slot": args.slot }),
+        json!({ "surface_id": args.surface_id, "slot": slot }),
     ))
 }
 
@@ -187,9 +203,7 @@ pub(crate) async fn ui_remove_surface<H: Host>(
     let mut overrides = load_overrides(host).await;
     let removed = overrides.surfaces.remove(&args.surface_id).is_some();
     save_overrides(host, &overrides).await?;
-    let _ = host
-        .call(services::UI, "unregister_plugin", json!({ "plugin_id": ID }))
-        .await;
+    unregister_all(host).await;
     apply_overrides(host, &overrides).await;
     Ok(ok_res(
         format!("Removed live UI surface {}", args.surface_id),
@@ -197,14 +211,32 @@ pub(crate) async fn ui_remove_surface<H: Host>(
     ))
 }
 
-fn parse_slot(name: &str) -> UiSlot {
-    if name.eq_ignore_ascii_case("window_root") {
-        UiSlot::WindowRoot
-    } else {
-        UiSlot::Named {
-            name: name.trim().to_owned(),
-        }
+async fn unregister_all<H: Host>(host: &H) {
+    let payload = json!({ "plugin_id": ID });
+    let _ = host
+        .call(services::UI, "unregister_plugin", payload.clone())
+        .await;
+    let _ = host
+        .call(UI_SHELL_SERVICE, "unregister_plugin", payload)
+        .await;
+}
+
+async fn register_stored_surface<H: Host>(
+    host: &H,
+    stored: &StoredSurface,
+) -> Result<(), HostError> {
+    if stored.slot.is_empty() || stored.slot.eq_ignore_ascii_case("window_root") {
+        return call_void(host, services::UI, "register_surface", &stored.surface).await;
     }
+    let req = json!({
+        "id": stored.surface.id,
+        "plugin_id": stored.surface.plugin_id,
+        "service": stored.surface.service,
+        "slot": stored.slot,
+        "priority": stored.surface.priority,
+        "root": stored.surface.root,
+    });
+    call_void(host, UI_SHELL_SERVICE, "register_slot_surface", &req).await
 }
 
 async fn apply_overrides<H: Host>(host: &H, overrides: &StoredOverrides) {
@@ -214,8 +246,8 @@ async fn apply_overrides<H: Host>(host: &H, overrides: &StoredOverrides) {
     if let Some(layout) = &overrides.layout {
         let _ = call_void(host, services::UI, "set_layout_patch", layout).await;
     }
-    for surface in overrides.surfaces.values() {
-        let _ = call_void(host, services::UI, "register_surface", surface).await;
+    for stored in overrides.surfaces.values() {
+        let _ = register_stored_surface(host, stored).await;
     }
 }
 

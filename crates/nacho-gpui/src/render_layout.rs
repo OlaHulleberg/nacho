@@ -50,7 +50,6 @@ pub fn render_layout_node(
         }
         UiNode::Overlay { .. } => render_overlay(rctx, node, path),
         UiNode::SplitPane { .. } => crate::render_dnd::render_split_pane(rctx, node, path),
-        UiNode::SlotRef { .. } => div().into_any_element(),
         UiNode::Spacer => div().flex_1().into_any_element(),
         UiNode::Column { gap, children } => render_column(rctx, *gap, children, path),
         UiNode::Row { gap, children } => render_row(rctx, *gap, children, path),

@@ -6,8 +6,8 @@ use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvEntry, KvListReq, KvListRes, KvPutReq};
 use nacho_contracts::topics;
 use nacho_contracts::ui::{
-    LayoutPatch, NodeStyle, RegisterUiProviderReq, SetLayoutPatchReq, SetThemePatchReq, ThemePatch,
-    UiNode, UiSlot, UiSnapshot, UiSurface, UiTone,
+    LayoutPatch, RegisterUiProviderReq, SetLayoutPatchReq, SetThemePatchReq, ThemePatch, UiNode,
+    UiSnapshot, UiSurface, UiTone,
 };
 use serde_json::{Value, json};
 
@@ -197,7 +197,6 @@ fn surface(id: &str, plugin_id: &str, priority: i32) -> UiSurface {
         id: id.to_owned(),
         plugin_id: plugin_id.to_owned(),
         service: "service.demo".to_owned(),
-        slot: UiSlot::StatusBar,
         priority,
         root: UiNode::Text {
             value: "hello".to_owned(),
@@ -211,12 +210,11 @@ fn register(host: &FakeHost, item: &UiSurface) {
     call(host, "register_surface", encode(item));
 }
 
-fn slot_surface(id: &str, plugin_id: &str, slot: UiSlot, priority: i32, root: UiNode) -> UiSurface {
+fn root_surface(id: &str, plugin_id: &str, priority: i32, root: UiNode) -> UiSurface {
     UiSurface {
         id: id.to_owned(),
         plugin_id: plugin_id.to_owned(),
         service: "service.demo".to_owned(),
-        slot,
         priority,
         root,
     }
@@ -230,18 +228,11 @@ fn text(value: &str) -> UiNode {
     }
 }
 
-fn named(name: &str) -> UiSlot {
-    UiSlot::Named {
-        name: name.to_owned(),
-    }
-}
-
-fn provider(host: &FakeHost, id: &str, service: &str, slot: UiSlot, priority: i32) {
+fn provider(host: &FakeHost, id: &str, service: &str, priority: i32) {
     let request = RegisterUiProviderReq {
         id: id.to_owned(),
         plugin_id: "shell".to_owned(),
         service: service.to_owned(),
-        slot,
         priority,
     };
     call(host, "register_provider", encode(&request));
@@ -253,28 +244,6 @@ fn render(host: &FakeHost, service: &str, surface: &UiSurface) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .insert(service.to_owned(), encode(surface));
-}
-
-fn node_depth(node: &UiNode) -> usize {
-    let children: &[UiNode] = match node {
-        UiNode::Box { children, .. }
-        | UiNode::Scroll { children, .. }
-        | UiNode::Column { children, .. }
-        | UiNode::Row { children, .. }
-        | UiNode::Card { children, .. }
-        | UiNode::Collapsible { children, .. } => children,
-        UiNode::Composer {
-            bottom_left,
-            bottom_right,
-            ..
-        } => {
-            let left = bottom_left.iter().map(node_depth).max().unwrap_or(0);
-            let right = bottom_right.iter().map(node_depth).max().unwrap_or(0);
-            return 1 + left.max(right);
-        }
-        _ => return 1,
-    };
-    1 + children.iter().map(node_depth).max().unwrap_or(0)
 }
 
 fn theme(host: &FakeHost, plugin_id: &str, priority: i32, patch: ThemePatch) {
@@ -356,9 +325,7 @@ fn layout_patches_merge_in_priority_order() {
         "low",
         0,
         LayoutPatch {
-            show_sidebar: Some(true),
-            sidebar_width: Some(200),
-            ..LayoutPatch::default()
+            use_system_titlebar: Some(false),
         },
     );
     layout(
@@ -366,15 +333,11 @@ fn layout_patches_merge_in_priority_order() {
         "high",
         10,
         LayoutPatch {
-            sidebar_width: Some(320),
-            show_inspector: Some(true),
-            ..LayoutPatch::default()
+            use_system_titlebar: Some(true),
         },
     );
     let snapshot = snapshot(&host);
-    assert_eq!(snapshot.layout.show_sidebar, Some(true));
-    assert_eq!(snapshot.layout.show_inspector, Some(true));
-    assert_eq!(snapshot.layout.sidebar_width, Some(320));
+    assert_eq!(snapshot.layout.use_system_titlebar, Some(true));
 }
 
 #[test]
@@ -393,8 +356,7 @@ fn unregister_removes_surfaces_and_patches() {
         "demo",
         0,
         LayoutPatch {
-            show_inspector: Some(true),
-            ..LayoutPatch::default()
+            use_system_titlebar: Some(true),
         },
     );
     let request = nacho_contracts::ui::UnregisterPluginUiReq {
@@ -405,7 +367,7 @@ fn unregister_removes_surfaces_and_patches() {
     assert_eq!(snapshot.surfaces.len(), 1);
     assert_eq!(snapshot.surfaces[0].id, "other-1");
     assert_eq!(snapshot.theme.accent, None);
-    assert_eq!(snapshot.layout.show_inspector, None);
+    assert_eq!(snapshot.layout.use_system_titlebar, None);
 }
 
 #[test]
@@ -463,132 +425,42 @@ fn dispatch_action_forwards_and_emits() {
 
 #[allow(clippy::unwrap_used)]
 #[test]
-fn dynamic_provider_resolves_window_root_and_nested_slots() {
+fn highest_priority_root_provider_replaces_lower_priority_root() {
     let host = FakeHost::default();
     active(&host, "shell");
-    provider(&host, "root", "service.root", UiSlot::WindowRoot, 0);
-    provider(&host, "inner", "service.inner", named("inner"), 0);
-    let root = UiNode::Column {
-        gap: 0,
-        children: vec![UiNode::SlotRef {
-            slot: "inner".to_owned(),
-        }],
-    };
-    render(
-        &host,
-        "service.root",
-        &slot_surface("root", "shell", UiSlot::WindowRoot, 0, root),
-    );
-    let inner = UiNode::Column {
-        gap: 2,
-        children: vec![text("nested")],
-    };
-    render(
-        &host,
-        "service.inner",
-        &slot_surface("inner", "shell", named("inner"), 0, inner),
-    );
-    let snapshot = snapshot(&host);
-    assert_eq!(
-        snapshot.root,
-        Some(UiNode::Column {
-            gap: 0,
-            children: vec![UiNode::Column {
-                gap: 2,
-                children: vec![text("nested")],
-            }],
-        })
-    );
-    let rendered = host.rendered_services();
-    assert!(rendered.contains(&"service.root".to_owned()));
-    assert!(rendered.contains(&"service.inner".to_owned()));
-    assert_eq!(snapshot.surfaces.len(), 2);
+    provider(&host, "low", "service.low", 10);
+    provider(&host, "high", "service.high", 100);
+    render(&host, "service.low", &root_surface("low", "shell", 10, text("low")));
+    render(&host, "service.high", &root_surface("high", "shell", 100, text("high")));
+    let fast: UiSnapshot =
+        serde_json::from_value(call(&host, "get_snapshot", json!({ "include_surfaces": false })))
+            .unwrap();
+    assert_eq!(fast.root, Some(text("high")));
+    assert_eq!(host.rendered_services(), vec!["service.high".to_owned()]);
 }
 
 #[test]
-fn unmounted_slot_provider_is_not_rendered() {
+fn failing_provider_falls_back_to_next_active_root() {
     let host = FakeHost::default();
     active(&host, "shell");
-    provider(&host, "root", "service.root", UiSlot::WindowRoot, 0);
-    provider(&host, "visible", "service.visible", named("visible"), 0);
-    provider(&host, "hidden", "service.hidden", named("hidden"), 0);
-    let root = UiNode::Column {
-        gap: 0,
-        children: vec![UiNode::SlotRef {
-            slot: "visible".to_owned(),
-        }],
-    };
+    provider(&host, "broken", "service.broken", 100);
+    provider(&host, "fallback", "service.fallback", 10);
     render(
         &host,
-        "service.root",
-        &slot_surface("root", "shell", UiSlot::WindowRoot, 0, root),
+        "service.fallback",
+        &root_surface("fallback", "shell", 10, text("ok")),
     );
-    render(
-        &host,
-        "service.visible",
-        &slot_surface("visible", "shell", named("visible"), 0, text("shown")),
-    );
-    render(
-        &host,
-        "service.hidden",
-        &slot_surface("hidden", "shell", named("hidden"), 0, text("skipped")),
-    );
-    let _ = snapshot(&host);
-    let rendered = host.rendered_services();
-    assert!(rendered.contains(&"service.root".to_owned()));
-    assert!(rendered.contains(&"service.visible".to_owned()));
-    assert!(!rendered.contains(&"service.hidden".to_owned()));
-}
-
-#[allow(clippy::unwrap_used)]
-#[test]
-fn slot_resolution_stops_at_max_depth() {
-    let host = FakeHost::default();
-    active(&host, "shell");
-    provider(&host, "root", "service.root", UiSlot::WindowRoot, 0);
-    let root = UiNode::SlotRef {
-        slot: "loop".to_owned(),
-    };
-    render(
-        &host,
-        "service.root",
-        &slot_surface("root", "shell", UiSlot::WindowRoot, 0, root),
-    );
-    let loop_root = UiNode::Box {
-        style: NodeStyle::default(),
-        children: vec![UiNode::SlotRef {
-            slot: "loop".to_owned(),
-        }],
-    };
-    register(
-        &host,
-        &slot_surface("loop", "shell", named("loop"), 0, loop_root),
-    );
-    let snapshot = snapshot(&host);
-    let root = snapshot.root.as_ref().unwrap();
-    assert_eq!(node_depth(root), crate::snapshot::MAX_SLOT_DEPTH + 1);
-}
-
-#[test]
-fn failing_provider_is_isolated() {
-    let host = FakeHost::default();
-    active(&host, "shell");
-    provider(&host, "broken", "service.broken", UiSlot::WindowRoot, 0);
-    provider(&host, "good", "service.good", named("panel"), 0);
-    let good = slot_surface("good", "shell", named("panel"), 0, text("ok"));
-    render(&host, "service.good", &good);
-    register(&host, &surface("static", "shell", 1));
-    let snapshot = snapshot(&host);
-    assert_eq!(snapshot.surfaces.len(), 2);
-    assert_eq!(snapshot.root, None);
+    let snap = snapshot(&host);
+    assert_eq!(snap.root, Some(text("ok")));
+    assert_eq!(snap.surfaces.len(), 1);
 }
 
 #[test]
 fn unregister_removes_provider_and_rendered_surface() {
     let host = FakeHost::default();
     active(&host, "shell");
-    provider(&host, "root", "service.root", UiSlot::WindowRoot, 0);
-    let root = slot_surface("root", "shell", UiSlot::WindowRoot, 0, text("root"));
+    provider(&host, "root", "service.root", 0);
+    let root = root_surface("root", "shell", 0, text("root"));
     render(&host, "service.root", &root);
     assert_eq!(snapshot(&host).surfaces.len(), 1);
     let request = nacho_contracts::ui::UnregisterPluginUiReq {
@@ -604,8 +476,8 @@ fn unregister_removes_provider_and_rendered_surface() {
 fn inactive_provider_is_not_rendered() {
     let host = FakeHost::default();
     host.active_plugins(BTreeMap::from([("shell".to_owned(), json!("Inactive"))]));
-    provider(&host, "root", "service.root", UiSlot::WindowRoot, 0);
-    let root = slot_surface("root", "shell", UiSlot::WindowRoot, 0, text("root"));
+    provider(&host, "root", "service.root", 0);
+    let root = root_surface("root", "shell", 0, text("root"));
     render(&host, "service.root", &root);
     let snapshot = snapshot(&host);
     assert!(snapshot.surfaces.is_empty());
@@ -645,36 +517,6 @@ fn theme_patches_merge_extended_fields() {
     assert_eq!(snapshot.theme.hover.as_deref(), Some("#aaaaaa"));
     assert_eq!(snapshot.theme.code_bg.as_deref(), Some("#222222"));
     assert_eq!(snapshot.theme.user_bubble.as_deref(), Some("#bbbbbb"));
-}
-
-#[test]
-fn empty_additive_slot_refs_are_omitted_until_populated() {
-    let host = FakeHost::default();
-    active(&host, "shell");
-    let root = UiNode::Column {
-        gap: 4,
-        children: vec![
-            text("body"),
-            UiNode::SlotRef {
-                slot: "status_bar".to_owned(),
-            },
-        ],
-    };
-    register(&host, &slot_surface("root", "shell", UiSlot::WindowRoot, 0, root));
-    let before = snapshot(&host);
-    match before.root {
-        Some(UiNode::Column { children, .. }) => assert_eq!(children.len(), 1),
-        other => panic!("unexpected root: {other:?}"),
-    }
-    register(
-        &host,
-        &slot_surface("bar", "shell", named("status_bar"), 0, text("ready")),
-    );
-    let after = snapshot(&host);
-    match after.root {
-        Some(UiNode::Column { children, .. }) => assert_eq!(children.len(), 2),
-        other => panic!("unexpected root: {other:?}"),
-    }
 }
 
 #[test]

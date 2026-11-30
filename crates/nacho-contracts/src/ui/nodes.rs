@@ -2,20 +2,6 @@ use serde::{Deserialize, Serialize};
 
 use super::style::*;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum UiSlot {
-    WindowRoot,
-    Named { name: String },
-    Sidebar,
-    TopBar,
-    StatusBar,
-    InspectorTab { title: String },
-    TimelineCard { event_kind: String },
-    ComposerAction,
-    MainView,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScrollMode {
@@ -100,9 +86,6 @@ pub enum UiNode {
         min_second_px: u16,
         first: Box<UiNode>,
         second: Box<UiNode>,
-    },
-    SlotRef {
-        slot: String,
     },
     Spacer,
     Column {
@@ -433,18 +416,6 @@ pub struct ThemePatch {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LayoutPatch {
-    #[serde(default)]
-    pub show_sidebar: Option<bool>,
-    #[serde(default)]
-    pub show_inspector: Option<bool>,
-    #[serde(default)]
-    pub show_status_bar: Option<bool>,
-    #[serde(default)]
-    pub sidebar_width: Option<u16>,
-    #[serde(default)]
-    pub inspector_width: Option<u16>,
-    #[serde(default)]
-    pub replace_main_surface: Option<String>,
     #[serde(default)]
     pub use_system_titlebar: Option<bool>,
 }

@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use nacho_contracts::projects::{GetSessionProjectReq, SessionProjectRes};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvPutReq};
-use nacho_contracts::ui::{UiActionRes, UiSlot, UiSurface};
+use nacho_contracts::ui::{UiActionRes, UiSurface};
 use serde_json::{Value, json};
 
 use crate::api;
@@ -50,7 +50,9 @@ impl FakeHost {
                 let running = input["session_id"] == "sess-2";
                 Ok(json!({ "session_id": input["session_id"], "running": running, "step": 1 }))
             }
-            (services::UI, "register_provider") => Ok(Value::Null),
+            ("service.ui.shell", "register_slot_provider") => Ok(Value::Null),
+            ("service.ui.shell", "list_extensions") => Ok(json!({ "drawer_tabs": [] })),
+            ("service.ui.shell", "render_slot") => Ok(json!({ "nodes": [] })),
             (services::RUNTIMES, "compute_status") => Ok(self.get(&self.compute)),
             (services::RUNTIMES, "sleep_compute") => Ok(json!({
                 "session_id": input["session_id"],
@@ -275,7 +277,7 @@ fn mount_registers_right_drawer() {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone(),
-        vec!["service.ui.register_provider".to_owned()]
+        vec!["service.ui.shell.register_slot_provider".to_owned()]
     );
 }
 
@@ -412,12 +414,7 @@ fn render_returns_right_drawer_surface() {
     let host = host();
     let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
     let surface: UiSurface = serde_json::from_value(value).expect("surface");
-    assert_eq!(
-        surface.slot,
-        UiSlot::Named {
-            name: "right_drawer".to_owned()
-        }
-    );
+    assert_eq!(surface.id, "nacho.ui.workbench.right-drawer");
     assert_eq!(surface.priority, 100);
 }
 

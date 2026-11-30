@@ -296,7 +296,7 @@ mod tests {
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
                 let body = if req_text.starts_with("GET /sessions/s1/ui ") {
-                    r##"{"surfaces":[],"theme":{"accent":"#112233"},"layout":{"show_sidebar":false}}"##
+                    r##"{"surfaces":[],"theme":{"accent":"#112233"},"layout":{"use_system_titlebar":true}}"##
                 } else if req_text.starts_with("POST /sessions/s1/ui/action ") {
                     r#"{"ok":true,"message":"cf-ok","data":{"n":1}}"#
                 } else if req_text.contains("nacho/ui/snapshot") {
@@ -334,7 +334,7 @@ mod tests {
         assert!(matches!(local_act, Ok(ref r) if r.ok && r.message.as_deref() == Some("rpc-ok")));
 
         let remote_snap = client.get_ui_snapshot(&remote).await;
-        assert!(matches!(remote_snap, Ok(ref s) if s.layout.show_sidebar == Some(false)));
+        assert!(matches!(remote_snap, Ok(ref s) if s.layout.use_system_titlebar == Some(true)));
 
         let remote_act = client.dispatch_ui_action(&remote, &req).await;
         assert!(matches!(remote_act, Ok(ref r) if r.ok && r.message.as_deref() == Some("cf-ok")));

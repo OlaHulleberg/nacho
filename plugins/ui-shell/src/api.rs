@@ -1,25 +1,29 @@
 use nacho_contracts::services;
 use nacho_contracts::ui::{
     KeybindingScope, LayoutPatch, RegisterKeybindingsReq, RegisterUiProviderReq,
-    SetLayoutPatchReq, UiActionReq, UiActionRes, UiKeybinding, UiSlot,
+    SetLayoutPatchReq, UiActionReq, UiActionRes, UiKeybinding,
 };
 use serde_json::{Value, json};
 
+use crate::extensions::{
+    self, DrawerTabExtension, NS_DRAWERS, NS_SETTINGS, NS_SLOT_PROVIDERS, NS_SLOT_SURFACES,
+    NS_VIEWS, RenderSlotReq, RenderSlotRes, SettingsSectionExtension, SlotProvider, SlotSurface,
+    ViewExtension,
+};
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::render;
 use crate::state::{self, CHANGES, CHAT, CLOSED};
 
 pub(crate) const PRIORITY: i32 = 100;
-const VIEWS: [&str; 3] = ["chat", "plugins", "settings"];
-const DRAWERS: [&str; 3] = ["changes", "files", "agents"];
+const BUILTIN_VIEWS: [&str; 3] = ["chat", "plugins", "settings"];
+const BUILTIN_DRAWERS: [&str; 3] = ["changes", "files", "agents"];
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let request = RegisterUiProviderReq {
         id: "nacho.ui.shell.window-root".to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
-        slot: UiSlot::WindowRoot,
         priority: PRIORITY,
     };
     let _ = call_void(host, services::UI, "register_provider", &request).await;
@@ -67,6 +71,34 @@ pub(crate) async fn dispatch<H: Host>(
     match method {
         "render_ui" => render::render(host).await,
         "ui_action" => ui_action(host, decode(input)?).await,
+        "get_state" => encode(&state::load(host).await?),
+        "register_slot_provider" => {
+            let item: SlotProvider = decode(input)?;
+            extensions::put_record(host, NS_SLOT_PROVIDERS, &item.id, &item).await
+        }
+        "register_slot_surface" => {
+            let item: SlotSurface = decode(input)?;
+            extensions::put_record(host, NS_SLOT_SURFACES, &item.id, &item).await
+        }
+        "register_view" => {
+            let item: ViewExtension = decode(input)?;
+            extensions::put_record(host, NS_VIEWS, &item.id, &item).await
+        }
+        "register_settings_section" => {
+            let item: SettingsSectionExtension = decode(input)?;
+            extensions::put_record(host, NS_SETTINGS, &item.id, &item).await
+        }
+        "register_drawer_tab" => {
+            let item: DrawerTabExtension = decode(input)?;
+            extensions::put_record(host, NS_DRAWERS, &item.id, &item).await
+        }
+        "unregister_plugin" => extensions::unregister_plugin(host, decode(input)?).await,
+        "list_extensions" => encode(&extensions::list_extensions(host).await?),
+        "render_slot" => {
+            let req: RenderSlotReq = decode(input)?;
+            let nodes = extensions::render_slot(host, &req.slot).await?;
+            encode(&RenderSlotRes { nodes })
+        }
         _ => Err(unknown(service, method)),
     }
 }
@@ -96,7 +128,7 @@ async fn set_view<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Hos
     let Some(view) = state::payload_string(payload, "view") else {
         return Ok(failed("missing view".to_owned()));
     };
-    if !VIEWS.contains(&view.as_str()) {
+    if !is_valid_view(host, &view).await {
         return Ok(failed(format!("unknown view {view}")));
     }
     let mut studio = state::load(host).await?;
@@ -106,11 +138,20 @@ async fn set_view<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Hos
     Ok(done(json!({ "active_view": view })))
 }
 
+async fn is_valid_view<H: Host>(host: &H, view: &str) -> bool {
+    if BUILTIN_VIEWS.contains(&view) {
+        return true;
+    }
+    extensions::list_extensions(host)
+        .await
+        .is_ok_and(|ext| ext.views.iter().any(|item| item.id == view))
+}
+
 async fn toggle_drawer<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let Some(target) = state::payload_string(payload, "drawer") else {
         return Ok(failed("missing drawer".to_owned()));
     };
-    if !DRAWERS.contains(&target.as_str()) {
+    if !is_valid_drawer(host, &target).await {
         return Ok(failed(format!("unknown drawer {target}")));
     }
     let mut studio = state::load(host).await?;
@@ -124,9 +165,19 @@ async fn toggle_drawer<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
     Ok(done(json!({ "drawer": studio.drawer })))
 }
 
+async fn is_valid_drawer<H: Host>(host: &H, target: &str) -> bool {
+    if BUILTIN_DRAWERS.contains(&target) {
+        return true;
+    }
+    extensions::list_extensions(host)
+        .await
+        .is_ok_and(|ext| ext.drawer_tabs.iter().any(|item| item.id == target))
+}
+
 async fn toggle_panel<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut studio = state::load(host).await?;
-    studio.drawer = if DRAWERS.contains(&studio.drawer.as_str()) {
+    let is_open = !studio.drawer.is_empty() && studio.drawer != CLOSED;
+    studio.drawer = if is_open {
         CLOSED.to_owned()
     } else {
         CHANGES.to_owned()
@@ -169,7 +220,6 @@ async fn push_layout_patch<H: Host>(host: &H, use_system_titlebar: bool) {
         priority: PRIORITY,
         patch: LayoutPatch {
             use_system_titlebar: Some(use_system_titlebar),
-            ..LayoutPatch::default()
         },
     };
     let _ = call_void(host, services::UI, "set_layout_patch", &req).await;

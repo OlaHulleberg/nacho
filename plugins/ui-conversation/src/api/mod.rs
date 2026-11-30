@@ -7,7 +7,8 @@ use nacho_contracts::providers::{
 };
 use nacho_contracts::runtime::{SetDefaultRuntimeReq, SetThreadRuntimeReq};
 use nacho_contracts::services;
-use nacho_contracts::ui::{RegisterUiProviderReq, UiActionReq, UiActionRes, UiSlot};
+use nacho_contracts::ui::{UiActionReq, UiActionRes};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
@@ -21,17 +22,26 @@ use self::turns::{fork_session, open_file, quick_prompt, resume, send_prompt, st
 
 pub(crate) const PRIORITY: i32 = 100;
 
+#[derive(Debug, Default, Deserialize)]
+struct ShellSectionExt {
+    id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ShellExtRes {
+    #[serde(default)]
+    settings_sections: Vec<ShellSectionExt>,
+}
+
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
-    let request = RegisterUiProviderReq {
-        id: "nacho.ui.conversation.center-stage".to_owned(),
-        plugin_id: ID.to_owned(),
-        service: SERVICE.to_owned(),
-        slot: UiSlot::Named {
-            name: "center_stage".to_owned(),
-        },
-        priority: PRIORITY,
-    };
-    let _ = call_void(host, services::UI, "register_provider", &request).await;
+    let request = json!({
+        "id": "nacho.ui.conversation.center-stage",
+        "plugin_id": ID,
+        "service": SERVICE,
+        "slot": "center_stage",
+        "priority": PRIORITY
+    });
+    let _ = call_void(host, "service.ui.shell", "register_slot_provider", &request).await;
     Ok(())
 }
 
@@ -133,16 +143,10 @@ async fn set_settings_tab<H: Host>(host: &H, payload: &Value) -> Result<UiAction
     let Some(tab) = state::payload_string(payload, "tab") else {
         return Ok(failed("missing tab".to_owned()));
     };
-    let normalized = match tab.as_str() {
-        "runtimes" => "runtimes",
-        "workspaces" => "workspaces",
-        "appearance" => "appearance",
-        "permissions" => "permissions",
-        _ => "models",
-    };
+    let normalized = resolve_settings_tab(host, &tab).await;
     let provider_id = state::payload_string(payload, "provider_id");
     update(host, |studio| {
-        studio.settings_tab = normalized.to_owned();
+        studio.settings_tab = normalized.clone();
         studio.active_view = "settings".to_owned();
         if let Some(id) = provider_id {
             studio.selected_provider_id = id;
@@ -150,6 +154,28 @@ async fn set_settings_tab<H: Host>(host: &H, payload: &Value) -> Result<UiAction
     })
     .await?;
     Ok(done(json!({ "settings_tab": normalized })))
+}
+
+async fn resolve_settings_tab<H: Host>(host: &H, tab: &str) -> String {
+    if matches!(
+        tab,
+        "models" | "runtimes" | "workspaces" | "appearance" | "permissions"
+    ) {
+        return tab.to_owned();
+    }
+    let found = call_json::<_, _, ShellExtRes>(
+        host,
+        "service.ui.shell",
+        "list_extensions",
+        &Value::Null,
+    )
+    .await
+    .is_ok_and(|ext| ext.settings_sections.iter().any(|s| s.id == tab));
+    if found {
+        tab.to_owned()
+    } else {
+        "models".to_owned()
+    }
 }
 
 async fn set_provider<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

@@ -11,7 +11,7 @@ use nacho_contracts::session::{CreateSessionReq, DeleteSessionReq, SessionKind, 
 use nacho_contracts::storage::{KvGetReq, KvPutReq};
 use nacho_contracts::tools::TurnStatusReq;
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiActionRes, UiSlot, UiSurface};
+use nacho_contracts::ui::{UiActionRes, UiSurface};
 use serde_json::{Value, json};
 
 use crate::api;
@@ -53,7 +53,9 @@ impl FakeHost {
                 .unwrap_or_else(|error| error.into_inner())
                 .clone()
                 .unwrap_or_else(|| json!({ "accounts": [], "primary_id": null }))),
-            (services::UI, "register_provider") => Ok(Value::Null),
+            ("service.ui.shell", "register_slot_provider") => Ok(Value::Null),
+            ("service.ui.shell", "render_slot") => Ok(json!({ "nodes": [] })),
+            ("service.ui.shell", "list_extensions") => Ok(json!({ "views": [] })),
             (services::UI, "register_keybindings") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
@@ -332,7 +334,7 @@ fn mount_registers_left_rail_provider() {
             .unwrap_or_else(|error| error.into_inner())
             .clone(),
         vec![
-            "service.ui.register_provider".to_owned(),
+            "service.ui.shell.register_slot_provider".to_owned(),
             "service.ui.register_keybindings".to_owned(),
         ]
     );
@@ -483,12 +485,7 @@ fn render_returns_ui_surface() {
     let host = FakeHost::default();
     let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
     let surface: UiSurface = serde_json::from_value(value).expect("surface");
-    assert_eq!(
-        surface.slot,
-        UiSlot::Named {
-            name: "left_rail".to_owned()
-        }
-    );
+    assert_eq!(surface.id, "nacho.ui.sidebar.left-rail");
     assert_eq!(surface.priority, 100);
 }
 

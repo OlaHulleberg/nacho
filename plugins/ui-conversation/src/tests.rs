@@ -12,7 +12,7 @@ use nacho_contracts::session::{
     CreateSessionReq, ForkSessionReq, SessionEvent, SessionKind, SessionMeta,
 };
 use nacho_contracts::storage::{KvGetReq, KvPutReq};
-use nacho_contracts::ui::{UiActionRes, UiSlot, UiSurface};
+use nacho_contracts::ui::{UiActionRes, UiSurface};
 use serde_json::{Value, json};
 
 use crate::api;
@@ -74,7 +74,15 @@ impl FakeHost {
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "run_turn") => self.run_turn(input),
             (services::LOOP, "turn_status") => Ok(json!({"session_id":"", "running": false})),
-            (services::UI, "register_provider") => Ok(Value::Null),
+            ("service.ui.shell", "register_slot_provider") => Ok(Value::Null),
+            ("service.ui.shell", "render_slot") => {
+                if input.get("slot").and_then(Value::as_str) == Some("right_drawer") {
+                    Ok(json!({ "nodes": [{ "type": "text", "value": "mock-right-drawer" }] }))
+                } else {
+                    Ok(json!({ "nodes": [] }))
+                }
+            }
+            ("service.ui.shell", "list_extensions") => Ok(json!({ "settings_sections": [] })),
             (services::PLUGIN_REPOS, "get_state") => {
                 Ok(self.plugin_repos.lock().unwrap_or_else(|e| e.into_inner()).clone())
             }
@@ -664,7 +672,7 @@ fn chat_header_shows_real_git_totals_only_in_active_threads() {
     };
     let empty_tree = render(&host);
     assert!(!empty_tree.contains("conv-drawer-changes"));
-    assert!(!empty_tree.contains("\"slot\":\"right_drawer\""));
+    assert!(!empty_tree.contains("mock-right-drawer"));
 
     host.seed_studio(json!({ "selected_session_id": "sess-1" }));
     host.events
@@ -677,7 +685,7 @@ fn chat_header_shows_real_git_totals_only_in_active_threads() {
     let tree = render(&host);
     assert!(tree.contains("file-diff"));
     assert!(tree.contains("+7 -2"));
-    assert!(tree.contains("\"slot\":\"right_drawer\""));
+    assert!(tree.contains("mock-right-drawer"));
 }
 
 #[test]
@@ -724,12 +732,7 @@ fn render_returns_center_stage_surface() {
     };
     let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
     let surface: UiSurface = serde_json::from_value(value).expect("surface");
-    assert_eq!(
-        surface.slot,
-        UiSlot::Named {
-            name: "center_stage".to_owned()
-        }
-    );
+    assert_eq!(surface.id, "nacho.ui.conversation.center-stage");
     assert_eq!(surface.priority, 100);
 }
 
@@ -903,7 +906,7 @@ fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
         "\"id\":\"reasoning-level-medium\"",
         "\"id\":\"reasoning-level-high\"",
         "\"action_id\":\"set_reasoning\"",
-        "\"slot\":\"right_drawer\"",
+        "mock-right-drawer",
         "\"id\":\"conv-drawer-changes\"",
         "\"action_id\":\"toggle_panel\"",
     ] {

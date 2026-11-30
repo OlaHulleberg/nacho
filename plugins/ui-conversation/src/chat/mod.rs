@@ -14,6 +14,7 @@ use nacho_contracts::ui::{
     UiTone, WindowRegion,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::events;
@@ -133,6 +134,22 @@ fn parse_events_bytes(bytes: &[u8]) -> Vec<SessionEvent> {
         .unwrap_or_default()
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RenderSlotRes {
+    #[serde(default)]
+    nodes: Vec<UiNode>,
+}
+
+pub(crate) async fn shell_slot<H: Host>(host: &H, slot: &str) -> Vec<UiNode> {
+    call_json::<_, _, RenderSlotRes>(host, "service.ui.shell", "render_slot", &json!({ "slot": slot }))
+        .await
+        .map_or_else(|_| Vec::new(), |res| res.nodes)
+}
+
+fn is_drawer_open(drawer: &str) -> bool {
+    !drawer.is_empty() && drawer != "closed"
+}
+
 pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let studio = state::load(host).await?;
     let sid = studio.selected_session_id.as_deref();
@@ -151,6 +168,16 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let (stream_draft, exec_draft) = load_live_drafts(host, &studio, running).await;
     let has_messages = loaded_events.has_events() || stream_draft.is_some();
     let (files, git) = load_thread_extras(host, &studio, &projects, has_messages).await?;
+    let (header_extra, composer_top) = join2(
+        shell_slot(host, "header_extra"),
+        shell_slot(host, "composer_top"),
+    )
+    .await;
+    let drawer_nodes = if has_messages && is_drawer_open(&studio.drawer) {
+        shell_slot(host, "right_drawer").await
+    } else {
+        Vec::new()
+    };
     let title = thread_title(&studio, &sessions);
     let parent_link = subagent_parent(&studio, &sessions);
     let mut main = Vec::new();
@@ -167,7 +194,7 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
             stream_draft.as_deref(),
             exec_draft.as_ref(),
         ));
-        main.push(dock(&runtimes, &providers, &projects, running));
+        main.push(dock(&runtimes, &providers, &projects, running, composer_top));
     }
     let top = header(HeaderData {
         title: &title,
@@ -177,11 +204,9 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
         git: &git,
         studio: &studio,
         has_messages,
+        header_extra,
     });
-    Ok(nodes::stage(vec![
-        top,
-        stage_body(main, &studio.drawer, has_messages),
-    ]))
+    Ok(nodes::stage(vec![top, stage_body(main, drawer_nodes)]))
 }
 
 async fn load_live_drafts<H: Host>(
@@ -225,13 +250,9 @@ fn banner_row(message: &str) -> UiNode {
     )
 }
 
-fn stage_body(main: Vec<UiNode>, drawer: &str, has_messages: bool) -> UiNode {
+fn stage_body(main: Vec<UiNode>, drawer_nodes: Vec<UiNode>) -> UiNode {
     let mut cols = vec![nodes::stage(main)];
-    if has_messages && matches!(drawer, "changes" | "files" | "agents") {
-        cols.push(UiNode::SlotRef {
-            slot: "right_drawer".to_owned(),
-        });
-    }
+    cols.extend(drawer_nodes);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -490,6 +511,7 @@ struct HeaderData<'a> {
     git: &'a GitStatusRes,
     studio: &'a StudioState,
     has_messages: bool,
+    header_extra: Vec<UiNode>,
 }
 
 fn header(data: HeaderData<'_>) -> UiNode {
@@ -531,11 +553,9 @@ fn header(data: HeaderData<'_>) -> UiNode {
     if data.has_messages {
         left.push(nodes::badge(data.active.label.as_str(), UiTone::Muted));
     }
-    let mut right = vec![UiNode::SlotRef {
-        slot: "header_extra".to_owned(),
-    }];
+    let mut right = data.header_extra;
     if data.has_messages {
-        let drawer_open = matches!(data.studio.drawer.as_str(), "changes" | "files" | "agents");
+        let drawer_open = is_drawer_open(&data.studio.drawer);
         right.push(right_actions(data.git, drawer_open));
     }
     let bar_children = vec![nodes::row(10, left), nodes::row(8, right)];
@@ -697,6 +717,7 @@ fn dock(
     providers: &ProvidersView,
     projects: &ProjectsView,
     running: bool,
+    composer_top: Vec<UiNode>,
 ) -> UiNode {
     let surface = composer_surface(ComposerData {
         runtimes,
@@ -704,16 +725,9 @@ fn dock(
         projects,
         running,
     });
-    let inner = nodes::centered(
-        736,
-        8,
-        vec![
-            UiNode::SlotRef {
-                slot: "composer_top".to_owned(),
-            },
-            surface,
-        ],
-    );
+    let mut children = composer_top;
+    children.push(surface);
+    let inner = nodes::centered(736, 8, children);
     nodes::boxed(
         NodeStyle {
             padding_x: Some(24),

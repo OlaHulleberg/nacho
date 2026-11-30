@@ -11,7 +11,6 @@ pub struct UiSurface {
     pub id: String,
     pub plugin_id: String,
     pub service: String,
-    pub slot: UiSlot,
     #[serde(default)]
     pub priority: i32,
     pub root: UiNode,
@@ -22,15 +21,12 @@ pub struct RegisterUiProviderReq {
     pub id: String,
     pub plugin_id: String,
     pub service: String,
-    pub slot: UiSlot,
     #[serde(default)]
     pub priority: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct UiRenderReq {
-    pub slot: Option<UiSlot>,
-}
+pub struct UiRenderReq {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetThemePatchReq {

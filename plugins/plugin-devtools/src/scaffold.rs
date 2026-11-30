@@ -189,8 +189,8 @@ fn render_template(
 const UI_WIDGET_TEMPLATE: &str = r#"use nacho_contracts::{services, topics};
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, Justify, NodeStyle, RegisterUiProviderReq, SurfaceBg,
-    UiActionReq, UiActionRes, UiNode, UiSlot, UiSurface, UiTone,
+    Align, Axis, ButtonVariant, Justify, NodeStyle, SurfaceBg, UiActionReq, UiActionRes, UiNode,
+    UiSurface, UiTone,
 };
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError, export_plugin};
 use serde_json::json;
@@ -198,6 +198,7 @@ use serde_json::json;
 const ID: &str = "__PLUGIN_ID__";
 const SERVICE: &str = "__SERVICE__";
 const SLOT: &str = "__SLOT__";
+const UI_SHELL: &str = "service.ui.shell";
 
 #[derive(Default)]
 struct WidgetPlugin;
@@ -208,25 +209,25 @@ impl NachoPlugin for WidgetPlugin {
             id: ID.to_owned(),
             version: "0.1.0".to_owned(),
             provides: vec![SERVICE.to_owned()],
-            requires: vec![services::STORAGE.to_owned(), services::UI.to_owned()],
+            requires: vec![services::STORAGE.to_owned(), UI_SHELL.to_owned()],
         }
     }
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         ctx.provide_service(SERVICE)?;
-        let reg = RegisterUiProviderReq {
-            id: format!("{ID}.widget"),
-            plugin_id: ID.to_owned(),
-            service: SERVICE.to_owned(),
-            slot: UiSlot::Named { name: SLOT.to_owned() },
-            priority: 10,
-        };
-        ctx.call_service(services::UI, "register_provider", Payload::json(&reg)?)?;
+        let reg = json!({
+            "id": format!("{ID}.widget"),
+            "plugin_id": ID,
+            "service": SERVICE,
+            "slot": SLOT,
+            "priority": 10
+        });
+        ctx.call_service(UI_SHELL, "register_slot_provider", Payload::json(&reg)?)?;
         Ok(())
     }
 
     fn unmount(&self, ctx: PluginCtx) -> Result<(), PluginError> {
-        let _ = ctx.call_service(services::UI, "unregister_plugin", Payload::json(&json!({ "plugin_id": ID }))?);
+        let _ = ctx.call_service(UI_SHELL, "unregister_plugin", Payload::json(&json!({ "plugin_id": ID }))?);
         Ok(())
     }
 
@@ -297,7 +298,6 @@ fn render_widget(ctx: PluginCtx) -> Result<Payload, PluginError> {
         id: format!("{ID}.surface"),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
-        slot: UiSlot::Named { name: SLOT.to_owned() },
         priority: 10,
         root,
     })

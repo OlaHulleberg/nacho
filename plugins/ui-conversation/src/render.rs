@@ -1,4 +1,4 @@
-use nacho_contracts::ui::{UiNode, UiSlot, UiSurface};
+use nacho_contracts::ui::{UiNode, UiSurface};
 use serde_json::Value;
 
 use crate::api::PRIORITY;
@@ -24,9 +24,6 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
-        slot: UiSlot::Named {
-            name: "center_stage".to_owned(),
-        },
         priority: PRIORITY,
         root,
     })

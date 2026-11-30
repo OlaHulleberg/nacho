@@ -5,15 +5,15 @@ use nacho_contracts::projects::{
 };
 use nacho_contracts::runtime::ComputeStatus;
 use nacho_contracts::ui::{
-    Axis, ButtonVariant, DiffLine, DiffLineKind, NodeStyle, TextSize, UiNode, UiSlot, UiSurface,
-    UiTone,
+    Axis, ButtonVariant, DiffLine, DiffLineKind, NodeStyle, TextSize, UiNode, UiSurface, UiTone,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::agents::{self, AgentsView};
 use crate::api::PRIORITY;
 use crate::compute;
-use crate::host::{Host, HostError, encode};
+use crate::host::{Host, HostError, call_json, encode};
 use crate::lineage;
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action, ListEntry};
@@ -31,23 +31,53 @@ struct DrawerContext {
     agents_view: AgentsView,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct DrawerTabExt {
+    id: String,
+    label: String,
+    icon: String,
+    slot: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ShellExtRes {
+    #[serde(default)]
+    drawer_tabs: Vec<DrawerTabExt>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RenderSlotRes {
+    #[serde(default)]
+    nodes: Vec<UiNode>,
+}
+
 pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let mut studio = state::load(host).await?;
     studio.changes_expanded = state::load_changes_expanded(host).await;
     let ctx = load_drawer_context(host, &studio).await;
+    let extra_tabs = load_extra_tabs(host).await;
     let dirty = ctx.status.as_ref().map_or(0, |git| git.files.len());
-    let body = body(host, &studio, &ctx).await;
-    let frame_children = vec![header(&studio, dirty, ctx.agents_view.active_count), body];
+    let body = body(host, &studio, &ctx, &extra_tabs).await;
+    let frame_children = vec![
+        header(&studio, dirty, ctx.agents_view.active_count, &extra_tabs),
+        body,
+    ];
     encode(&UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
-        slot: UiSlot::Named {
-            name: "right_drawer".to_owned(),
-        },
         priority: PRIORITY,
         root: nodes::frame(frame_children),
     })
+}
+
+async fn load_extra_tabs<H: Host>(host: &H) -> Vec<DrawerTabExt> {
+    call_json::<_, _, ShellExtRes>(host, "service.ui.shell", "list_extensions", &Value::Null)
+        .await
+        .map_or_else(|_| Vec::new(), |ext| ext.drawer_tabs)
+        .into_iter()
+        .filter(|t| !matches!(t.id.as_str(), "changes" | "files" | "agents"))
+        .collect()
 }
 
 async fn load_drawer_context<H: Host>(host: &H, studio: &StudioState) -> DrawerContext {
@@ -84,7 +114,12 @@ async fn load_drawer_context<H: Host>(host: &H, studio: &StudioState) -> DrawerC
     }
 }
 
-fn header(studio: &StudioState, dirty: usize, active_agents: usize) -> UiNode {
+fn header(
+    studio: &StudioState,
+    dirty: usize,
+    active_agents: usize,
+    extra_tabs: &[DrawerTabExt],
+) -> UiNode {
     let changes_label = if dirty > 0 {
         format!("Changes {dirty}")
     } else {
@@ -95,14 +130,15 @@ fn header(studio: &StudioState, dirty: usize, active_agents: usize) -> UiNode {
     } else {
         "Agents".to_owned()
     };
-    let tabs = nodes::row(
-        4,
-        vec![
-            tab(studio, "changes", "git-branch", changes_label.as_str()),
-            tab(studio, "files", "file-code", "Files"),
-            tab(studio, "agents", "bot", agents_label.as_str()),
-        ],
-    );
+    let mut buttons = vec![
+        tab(studio, "changes", "git-branch", changes_label.as_str()),
+        tab(studio, "files", "file-code", "Files"),
+        tab(studio, "agents", "bot", agents_label.as_str()),
+    ];
+    for extra in extra_tabs {
+        buttons.push(tab(studio, &extra.id, &extra.icon, &extra.label));
+    }
+    let tabs = nodes::row(4, buttons);
     nodes::boxed(nodes::header_style(), vec![tabs])
 }
 
@@ -120,19 +156,34 @@ fn tab(studio: &StudioState, name: &str, icon: &str, label: &str) -> UiNode {
         .build()
 }
 
-async fn body<H: Host>(host: &H, studio: &StudioState, ctx: &DrawerContext) -> UiNode {
-    let mut children = if studio.drawer_is("files") {
+async fn body<H: Host>(
+    host: &H,
+    studio: &StudioState,
+    ctx: &DrawerContext,
+    extra_tabs: &[DrawerTabExt],
+) -> UiNode {
+    let custom_tab = extra_tabs.iter().find(|t| studio.drawer_is(&t.id));
+    let mut children = if let Some(extra) = custom_tab {
+        call_json::<_, _, RenderSlotRes>(
+            host,
+            "service.ui.shell",
+            "render_slot",
+            &json!({ "slot": extra.slot }),
+        )
+        .await
+        .map_or_else(|_| Vec::new(), |res| res.nodes)
+    } else if studio.drawer_is("files") {
         files_panel(host, studio, &ctx.view).await
     } else if studio.drawer_is("agents") {
         agents::panel(&ctx.agents_view, studio)
     } else {
         changes_panel(host, studio, ctx).await
     };
-    if compute::is_visible(&ctx.compute) && !studio.drawer_is("agents") {
+    if custom_tab.is_none() && compute::is_visible(&ctx.compute) && !studio.drawer_is("agents") {
         children.push(UiNode::Divider);
         children.push(compute::section(&ctx.compute, ctx.remote_dirty));
     }
-    if !studio.drawer_is("agents") {
+    if custom_tab.is_none() && !studio.drawer_is("agents") {
         let lineage_view = lineage::load(host, studio).await;
         if lineage_view.has_any() {
             let prev_open = state::load_prev_agents_expanded(host).await;

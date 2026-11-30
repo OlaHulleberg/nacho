@@ -25,8 +25,13 @@ pub(crate) fn stage(children: Vec<UiNode>) -> UiNode {
     }
 }
 
-pub(crate) fn slot(name: &str) -> UiNode {
-    UiNode::SlotRef {
-        slot: name.to_owned(),
+pub(crate) fn wrap_nodes(nodes: Vec<UiNode>) -> Option<UiNode> {
+    match nodes.len() {
+        0 => None,
+        1 => nodes.into_iter().next(),
+        _ => Some(UiNode::Column {
+            gap: 8,
+            children: nodes,
+        }),
     }
 }

@@ -49,24 +49,59 @@ async fn load_permissions<H: Host>(host: &H) -> Option<PermissionsView> {
         .ok()
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct ExtraSection {
+    id: String,
+    label: String,
+    icon: String,
+    slot: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ShellExtRes {
+    #[serde(default)]
+    settings_sections: Vec<ExtraSection>,
+}
+
+async fn load_extra_sections<H: Host>(host: &H) -> Vec<ExtraSection> {
+    call_json::<_, _, ShellExtRes>(host, "service.ui.shell", "list_extensions", &Value::Null)
+        .await
+        .map_or_else(|_| Vec::new(), |ext| ext.settings_sections)
+        .into_iter()
+        .filter(|s| !SECTIONS.iter().any(|(id, _, _)| *id == s.id))
+        .collect()
+}
+
 pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
-    let tab = active_tab(studio);
+    let extras = load_extra_sections(host).await;
+    let tab = active_tab(studio, &extras);
+    let label = tab_label(&tab, &extras);
     let providers = crate::providers::load(host, &studio.selected_provider_id).await;
     let runtimes = runtime::list(host).await;
     let projects = projects::load(host).await;
     let perms = load_permissions(host).await;
-    let nav = settings_nav(tab, studio, &providers, &runtimes, &projects);
-    let mut pane_children = Vec::new();
-    if let Some(message) = &studio.status_banner {
-        pane_children.push(chat::banner(message));
-    }
-    pane_children.push(match tab {
-        "runtimes" => runtimes_section(&runtimes),
-        "workspaces" => projects_section(&projects),
-        "appearance" => appearance_section(studio),
-        "permissions" => permissions_section(perms.as_ref()),
-        _ => providers_section(&providers),
-    });
+    let view = NavView {
+        current: &tab,
+        studio,
+        providers: &providers,
+        runtimes: &runtimes,
+        projects: &projects,
+        extras: &extras,
+    };
+    let nav = settings_nav(view);
+    let pane_children = pane_content(
+        host,
+        &NavView {
+            current: &tab,
+            studio,
+            providers: &providers,
+            runtimes: &runtimes,
+            projects: &projects,
+            extras: &extras,
+        },
+        perms.as_ref(),
+    )
+    .await;
     let pane = UiNode::Scroll {
         id: "settings-scroll".to_owned(),
         style: NodeStyle {
@@ -90,20 +125,50 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
         },
         vec![nav, pane],
     );
-    nodes::stage(vec![top_bar(tab, studio.sidebar_open), split])
+    nodes::stage(vec![top_bar(&label, studio.sidebar_open), split])
 }
 
-fn active_tab(studio: &StudioState) -> &str {
-    match studio.settings_tab.as_str() {
-        "runtimes" => "runtimes",
-        "workspaces" => "workspaces",
-        "appearance" => "appearance",
-        "permissions" => "permissions",
-        _ => "models",
+async fn pane_content<H: Host>(
+    host: &H,
+    view: &NavView<'_>,
+    perms: Option<&PermissionsView>,
+) -> Vec<UiNode> {
+    let mut children = Vec::new();
+    if let Some(message) = &view.studio.status_banner {
+        children.push(chat::banner(message));
+    }
+    if let Some(extra) = view.extras.iter().find(|s| s.id == view.current) {
+        let extra_nodes = chat::shell_slot(host, &extra.slot).await;
+        if extra_nodes.is_empty() {
+            children.push(section_title(&extra.label, "No content rendered."));
+        } else {
+            children.extend(extra_nodes);
+        }
+        return children;
+    }
+    children.push(match view.current {
+        "runtimes" => runtimes_section(view.runtimes),
+        "workspaces" => projects_section(view.projects),
+        "appearance" => appearance_section(view.studio),
+        "permissions" => permissions_section(perms),
+        _ => providers_section(view.providers),
+    });
+    children
+}
+
+fn active_tab(studio: &StudioState, extras: &[ExtraSection]) -> String {
+    let tab = studio.settings_tab.as_str();
+    if SECTIONS.iter().any(|(id, _, _)| *id == tab) || extras.iter().any(|s| s.id == tab) {
+        tab.to_owned()
+    } else {
+        "models".to_owned()
     }
 }
 
-fn tab_label(tab: &str) -> &'static str {
+fn tab_label(tab: &str, extras: &[ExtraSection]) -> String {
+    if let Some(extra) = extras.iter().find(|s| s.id == tab) {
+        return extra.label.clone();
+    }
     match tab {
         "runtimes" => "Runtimes",
         "workspaces" => "Workspaces",
@@ -111,9 +176,10 @@ fn tab_label(tab: &str) -> &'static str {
         "permissions" => "Permissions",
         _ => "Models",
     }
+    .to_owned()
 }
 
-fn top_bar(tab: &str, sidebar_open: bool) -> UiNode {
+fn top_bar(label: &str, sidebar_open: bool) -> UiNode {
     let mut left = Vec::new();
     if !sidebar_open {
         left.push(UiNode::WindowControls);
@@ -123,7 +189,7 @@ fn top_bar(tab: &str, sidebar_open: bool) -> UiNode {
         vec![
             nodes::text("Settings", TextSize::Sm, UiTone::Muted),
             nodes::text("/", TextSize::Sm, UiTone::Muted),
-            nodes::bold(tab_label(tab), TextSize::Sm, UiTone::Default),
+            nodes::bold(label, TextSize::Sm, UiTone::Default),
         ],
     ));
     let back = Action::new("settings-back", "service.ui.shell", "set_view")
@@ -147,13 +213,16 @@ fn top_bar(tab: &str, sidebar_open: bool) -> UiNode {
     )
 }
 
-fn settings_nav(
-    current: &str,
-    studio: &StudioState,
-    providers: &ProvidersView,
-    runtimes: &ListRuntimesRes,
-    projects: &ProjectsView,
-) -> UiNode {
+struct NavView<'a> {
+    current: &'a str,
+    studio: &'a StudioState,
+    providers: &'a ProvidersView,
+    runtimes: &'a ListRuntimesRes,
+    projects: &'a ProjectsView,
+    extras: &'a [ExtraSection],
+}
+
+fn settings_nav(view: NavView<'_>) -> UiNode {
     let mut items = vec![nodes::boxed(
         NodeStyle {
             padding_x: Some(8),
@@ -164,33 +233,30 @@ fn settings_nav(
     )];
     for (id, label, icon) in SECTIONS {
         let badge = match id {
-            "models" => Some(if providers.state.ready { "Ready" } else { "Setup" }.to_owned()),
-            "runtimes" => Some(if runtimes.default_runtime_id == "local" {
+            "models" => Some(if view.providers.state.ready { "Ready" } else { "Setup" }.to_owned()),
+            "runtimes" => Some(if view.runtimes.default_runtime_id == "local" {
                 "Local".to_owned()
             } else {
                 "Cloud".to_owned()
             }),
-            "workspaces" => Some(projects.projects.len().to_string()),
-            "appearance" => Some(if studio.theme_mode == "light" {
+            "workspaces" => Some(view.projects.projects.len().to_string()),
+            "appearance" => Some(if view.studio.theme_mode == "light" {
                 "Light".to_owned()
             } else {
                 "Dark".to_owned()
             }),
             _ => None,
         };
-        items.push(UiNode::ListItem {
-            id: format!("settings-tab-{id}"),
-            icon: Some(icon.to_owned()),
-            title: label.to_owned(),
-            subtitle: None,
-            trailing: None,
-            badge,
-            active: current == id,
-            service: SERVICE.to_owned(),
-            plugin_id: ID.to_owned(),
-            action_id: "set_settings_tab".to_owned(),
-            payload: json!({ "tab": id }),
-        });
+        items.push(settings_nav_item(id, label, icon, badge, view.current == id));
+    }
+    for extra in view.extras {
+        items.push(settings_nav_item(
+            &extra.id,
+            &extra.label,
+            &extra.icon,
+            None,
+            view.current == extra.id,
+        ));
     }
     nodes::boxed(
         NodeStyle {
@@ -206,6 +272,28 @@ fn settings_nav(
         },
         items,
     )
+}
+
+fn settings_nav_item(
+    id: &str,
+    label: &str,
+    icon: &str,
+    badge: Option<String>,
+    active: bool,
+) -> UiNode {
+    UiNode::ListItem {
+        id: format!("settings-tab-{id}"),
+        icon: Some(icon.to_owned()),
+        title: label.to_owned(),
+        subtitle: None,
+        trailing: None,
+        badge,
+        active,
+        service: SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "set_settings_tab".to_owned(),
+        payload: json!({ "tab": id }),
+    }
 }
 
 pub(super) fn section_title(title: &str, subtitle: &str) -> UiNode {

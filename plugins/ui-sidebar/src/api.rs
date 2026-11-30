@@ -1,8 +1,7 @@
 use nacho_contracts::services;
 use nacho_contracts::session::DeleteSessionReq;
 use nacho_contracts::ui::{
-    KeybindingScope, RegisterKeybindingsReq, RegisterUiProviderReq, UiActionReq, UiActionRes,
-    UiKeybinding, UiSlot,
+    KeybindingScope, RegisterKeybindingsReq, UiActionReq, UiActionRes, UiKeybinding,
 };
 use serde_json::{Value, json};
 
@@ -14,16 +13,14 @@ use crate::state;
 pub(crate) const PRIORITY: i32 = 100;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
-    let request = RegisterUiProviderReq {
-        id: "nacho.ui.sidebar.left-rail".to_owned(),
-        plugin_id: ID.to_owned(),
-        service: SERVICE.to_owned(),
-        slot: UiSlot::Named {
-            name: "left_rail".to_owned(),
-        },
-        priority: PRIORITY,
-    };
-    let _ = call_void(host, services::UI, "register_provider", &request).await;
+    let request = json!({
+        "id": "nacho.ui.sidebar.left-rail",
+        "plugin_id": ID,
+        "service": SERVICE,
+        "slot": "left_rail",
+        "priority": PRIORITY
+    });
+    let _ = call_void(host, "service.ui.shell", "register_slot_provider", &request).await;
     let keybindings = RegisterKeybindingsReq {
         plugin_id: ID.to_owned(),
         bindings: vec![UiKeybinding {

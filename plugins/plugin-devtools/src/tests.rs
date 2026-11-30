@@ -27,7 +27,7 @@ impl FakeHost {
             services::STORAGE => self.handle_storage(method, input),
             services::TOOLS => self.handle_tools(method, input),
             services::KERNEL_CONTROL => self.handle_kernel(method, input),
-            services::UI => self.handle_ui(method, input),
+            services::UI | "service.ui.shell" => self.handle_ui(method, input),
             services::WORKSPACE if method == "write_file" => self.handle_write(input),
             _ => Err(HostError::new("unsupported", format!("{service}.{method}"))),
         }
@@ -240,7 +240,7 @@ fn docs_and_live_ui_overrides_work_and_reset_cleanly() {
     let _ = run(api::dispatch(&host, SERVICE, "reset_overrides", Value::Null)).expect("reset");
     let calls = host.ui_calls.lock().expect("lock");
     assert!(calls.iter().any(|(m, _)| m == "set_theme_patch"));
-    assert!(calls.iter().any(|(m, _)| m == "register_surface"));
+    assert!(calls.iter().any(|(m, _)| m == "register_slot_surface"));
     assert!(calls.iter().any(|(m, _)| m == "unregister_plugin"));
 }
 

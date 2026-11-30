@@ -1,21 +1,16 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    LayoutPatch, NodeStyle, RegisterKeybindingsReq, RegisterUiProviderReq, SetLayoutPatchReq,
-    SetThemePatchReq, ThemePatch, UiKeybinding, UiNode, UiRenderReq, UiSlot, UiSnapshot, UiSurface,
+    LayoutPatch, RegisterKeybindingsReq, RegisterUiProviderReq, SetLayoutPatchReq,
+    SetThemePatchReq, ThemePatch, UiKeybinding, UiNode, UiRenderReq, UiSnapshot, UiSurface,
 };
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::host::{Host, HostError, call_json, join2};
 use crate::store;
-
-pub(crate) const MAX_SLOT_DEPTH: usize = 8;
 
 #[derive(Deserialize)]
 struct KernelStatusRes {
@@ -68,7 +63,7 @@ pub(crate) async fn build<H: Host>(
     themes.sort_by(order_theme);
     layouts.sort_by(order_layout);
 
-    surfaces.extend(render_providers(host, &providers, &surfaces).await);
+    surfaces.extend(render_providers(host, &providers, &surfaces, include_surfaces).await);
     surfaces.sort_by(order_surface);
 
     let root = resolve_root(&surfaces);
@@ -101,169 +96,38 @@ async fn render_providers<H: Host>(
     host: &H,
     providers: &[RegisterUiProviderReq],
     static_surfaces: &[UiSurface],
+    include_all: bool,
 ) -> Vec<UiSurface> {
-    let mut rendered = Vec::new();
-    let mut window_roots = Vec::new();
-    let mut others = Vec::new();
-    for provider in providers {
-        if provider.slot == UiSlot::WindowRoot {
-            window_roots.push(provider);
-        } else {
-            others.push(provider);
-        }
-    }
-    let mut root_surfaces = Vec::new();
-    for provider in window_roots {
-        if let Some(surface) = invoke_provider(host, provider).await {
-            root_surfaces.push(surface);
-        }
-    }
-    let mut mounted = BTreeSet::new();
-    for surface in static_surfaces
-        .iter()
-        .chain(root_surfaces.iter())
-        .filter(|s| s.slot == UiSlot::WindowRoot)
-    {
-        collect_slot_refs(&surface.root, &mut mounted);
-    }
-    rendered.extend(root_surfaces);
-    if mounted.is_empty() && rendered.is_empty() {
-        for provider in others {
+    if include_all {
+        let mut rendered = Vec::with_capacity(providers.len());
+        for provider in providers {
             if let Some(surface) = invoke_provider(host, provider).await {
                 rendered.push(surface);
             }
         }
         return rendered;
     }
-    render_mounted_slots(host, &others, &mut mounted, &mut rendered).await;
-    rendered
-}
-
-async fn render_mounted_slots<H: Host>(
-    host: &H,
-    providers: &[&RegisterUiProviderReq],
-    mounted: &mut BTreeSet<String>,
-    rendered: &mut Vec<UiSurface>,
-) {
-    let mut done = BTreeSet::new();
-    for _ in 0..MAX_SLOT_DEPTH {
-        let mut wave = Vec::new();
-        for provider in providers {
-            if !done.contains(&provider.id) && slot_is_mounted(&provider.slot, mounted) {
-                done.insert(provider.id.clone());
-                wave.push(*provider);
-            }
-        }
-        if wave.is_empty() {
+    let highest_static = static_surfaces.last();
+    for provider in providers.iter().rev() {
+        if let Some(best) = highest_static
+            && provider.priority < best.priority
+        {
             break;
         }
-        let futures: Vec<_> = wave
-            .into_iter()
-            .map(|provider| Box::pin(invoke_provider(host, provider)))
-            .collect();
-        for surface in join_all(futures).await.into_iter().flatten() {
-            collect_slot_refs(&surface.root, mounted);
-            rendered.push(surface);
+        if let Some(surface) = invoke_provider(host, provider).await {
+            return vec![surface];
         }
     }
-}
-
-struct JoinAll<F: Future> {
-    futures: Vec<Option<Pin<Box<F>>>>,
-    results: Vec<Option<F::Output>>,
-}
-
-impl<F: Future> Unpin for JoinAll<F> {}
-
-impl<F: Future> Future for JoinAll<F> {
-    type Output = Vec<F::Output>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut pending = false;
-        let len = self.futures.len();
-        for idx in 0..len {
-            if let Some(fut) = self.futures[idx].as_mut() {
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready(out) => {
-                        self.results[idx] = Some(out);
-                        self.futures[idx] = None;
-                    }
-                    Poll::Pending => pending = true,
-                }
-            }
-        }
-        if pending {
-            return Poll::Pending;
-        }
-        let out = self
-            .results
-            .iter_mut()
-            .filter_map(Option::take)
-            .collect();
-        Poll::Ready(out)
-    }
-}
-
-fn join_all<F: Future>(futures: Vec<Pin<Box<F>>>) -> JoinAll<F> {
-    let len = futures.len();
-    JoinAll {
-        futures: futures.into_iter().map(Some).collect(),
-        results: (0..len).map(|_| None).collect(),
-    }
+    Vec::new()
 }
 
 async fn invoke_provider<H: Host>(
     host: &H,
     provider: &RegisterUiProviderReq,
 ) -> Option<UiSurface> {
-    let request = UiRenderReq {
-        slot: Some(provider.slot.clone()),
-    };
-    call_json(host, &provider.service, "render_ui", &request)
+    call_json(host, &provider.service, "render_ui", &UiRenderReq::default())
         .await
         .ok()
-}
-
-fn slot_is_mounted(slot: &UiSlot, mounted: &BTreeSet<String>) -> bool {
-    match slot {
-        UiSlot::Named { name } => mounted.contains(name),
-        _ => true,
-    }
-}
-
-fn collect_slot_refs(node: &UiNode, out: &mut BTreeSet<String>) {
-    match node {
-        UiNode::SlotRef { slot } => {
-            out.insert(slot.clone());
-        }
-        UiNode::Box { children, .. }
-        | UiNode::Clickable { children, .. }
-        | UiNode::Scroll { children, .. }
-        | UiNode::Overlay { children, .. }
-        | UiNode::Column { children, .. }
-        | UiNode::Row { children, .. }
-        | UiNode::Grid { children, .. }
-        | UiNode::Card { children, .. }
-        | UiNode::Collapsible { children, .. } => {
-            for child in children {
-                collect_slot_refs(child, out);
-            }
-        }
-        UiNode::SplitPane { first, second, .. } => {
-            collect_slot_refs(first, out);
-            collect_slot_refs(second, out);
-        }
-        UiNode::Composer {
-            bottom_left,
-            bottom_right,
-            ..
-        } => {
-            for child in bottom_left.iter().chain(bottom_right.iter()) {
-                collect_slot_refs(child, out);
-            }
-        }
-        _ => {}
-    }
 }
 
 async fn active_plugins<H: Host>(host: &H) -> Result<Option<BTreeSet<String>>, HostError> {
@@ -309,95 +173,10 @@ fn order_layout(left: &SetLayoutPatchReq, right: &SetLayoutPatchReq) -> Ordering
 }
 
 fn resolve_root(surfaces: &[UiSurface]) -> Option<UiNode> {
-    let window = surfaces
+    surfaces
         .iter()
-        .filter(|surface| surface.slot == UiSlot::WindowRoot)
-        .max_by(|left, right| order_surface(left, right))?;
-    Some(resolve_node(surfaces, &window.root, 0))
-}
-
-fn resolve_node(surfaces: &[UiSurface], node: &UiNode, depth: usize) -> UiNode {
-    if let UiNode::SlotRef { slot } = node {
-        return resolve_slot(surfaces, slot, depth);
-    }
-    let mut out = node.clone();
-    match &mut out {
-        UiNode::Box { children, .. }
-        | UiNode::Clickable { children, .. }
-        | UiNode::Scroll { children, .. }
-        | UiNode::Overlay { children, .. }
-        | UiNode::Column { children, .. }
-        | UiNode::Row { children, .. }
-        | UiNode::Grid { children, .. }
-        | UiNode::Card { children, .. }
-        | UiNode::Collapsible { children, .. } => {
-            *children = resolve_children(surfaces, children, depth);
-        }
-        UiNode::SplitPane { first, second, .. } => {
-            **first = resolve_node(surfaces, first, depth);
-            **second = resolve_node(surfaces, second, depth);
-        }
-        UiNode::Composer {
-            bottom_left,
-            bottom_right,
-            ..
-        } => {
-            *bottom_left = resolve_children(surfaces, bottom_left, depth);
-            *bottom_right = resolve_children(surfaces, bottom_right, depth);
-        }
-        _ => {}
-    }
-    out
-}
-
-fn resolve_children(surfaces: &[UiSurface], children: &[UiNode], depth: usize) -> Vec<UiNode> {
-    let mut out = Vec::with_capacity(children.len());
-    for child in children {
-        if let UiNode::SlotRef { slot } = child {
-            if !matching_surfaces(surfaces, slot).is_empty() {
-                out.push(resolve_slot(surfaces, slot, depth));
-            }
-        } else {
-            out.push(resolve_node(surfaces, child, depth));
-        }
-    }
-    out
-}
-
-fn resolve_slot(surfaces: &[UiSurface], name: &str, depth: usize) -> UiNode {
-    if depth >= MAX_SLOT_DEPTH {
-        return empty_box();
-    }
-    let matching = matching_surfaces(surfaces, name);
-    if matching.is_empty() {
-        return empty_box();
-    }
-    if let [surface] = matching.as_slice() {
-        return resolve_node(surfaces, &surface.root, depth + 1);
-    }
-    UiNode::Column {
-        gap: 8,
-        children: matching
-            .iter()
-            .map(|surface| resolve_node(surfaces, &surface.root, depth + 1))
-            .collect(),
-    }
-}
-
-fn matching_surfaces<'a>(surfaces: &'a [UiSurface], name: &str) -> Vec<&'a UiSurface> {
-    let mut matching: Vec<&UiSurface> = surfaces
-        .iter()
-        .filter(|surface| matches!(&surface.slot, UiSlot::Named { name: slot } if slot == name))
-        .collect();
-    matching.sort_by(|left, right| order_surface(left, right));
-    matching
-}
-
-fn empty_box() -> UiNode {
-    UiNode::Box {
-        style: NodeStyle::default(),
-        children: Vec::new(),
-    }
+        .max_by(|left, right| order_surface(left, right))
+        .map(|surface| surface.root.clone())
 }
 
 fn merge_themes(patches: &[SetThemePatchReq]) -> ThemePatch {
@@ -435,19 +214,7 @@ fn overlay_theme(target: &mut ThemePatch, patch: &ThemePatch) {
 }
 
 fn overlay_layout(target: &mut LayoutPatch, patch: &LayoutPatch) {
-    overlay(&mut target.show_sidebar, &patch.show_sidebar);
-    overlay(&mut target.show_inspector, &patch.show_inspector);
-    overlay(&mut target.show_status_bar, &patch.show_status_bar);
-    overlay(&mut target.sidebar_width, &patch.sidebar_width);
-    overlay(&mut target.inspector_width, &patch.inspector_width);
-    overlay(
-        &mut target.replace_main_surface,
-        &patch.replace_main_surface,
-    );
-    overlay(
-        &mut target.use_system_titlebar,
-        &patch.use_system_titlebar,
-    );
+    overlay(&mut target.use_system_titlebar, &patch.use_system_titlebar);
 }
 
 fn overlay<T: Clone>(target: &mut Option<T>, incoming: &Option<T>) {

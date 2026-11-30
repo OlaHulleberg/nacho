@@ -3,18 +3,21 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvGetReq, KvPutReq};
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvListReq, KvPutReq};
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiActionRes, UiSlot, UiSurface};
+use nacho_contracts::ui::{UiActionRes, UiNode, UiSurface, UiTone};
 use serde_json::{Value, json};
 
 use crate::api;
+use crate::extensions::{ListExtensionsRes, RenderSlotRes};
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
 #[derive(Default)]
 struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
+    renders: Mutex<BTreeMap<String, Value>>,
+    active: Mutex<Option<BTreeMap<String, Value>>>,
     calls: Mutex<Vec<String>>,
     emitted: Mutex<Vec<String>>,
 }
@@ -24,8 +27,19 @@ impl FakeHost {
         match (service, method) {
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
+            (services::STORAGE, "kv_delete") => self.kv_delete(input),
+            (services::STORAGE, "kv_list") => self.kv_list(input),
+            (services::KERNEL_CONTROL, "status") => self.kernel_status(),
             (services::UI, "register_provider") => Ok(Value::Null),
             (services::UI, "register_keybindings") => Ok(Value::Null),
+            (services::UI, "set_layout_patch") => Ok(Value::Null),
+            (svc, "render_ui") => self
+                .renders
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(svc)
+                .cloned()
+                .ok_or_else(|| HostError::new("render_failed", format!("no mock for {svc}"))),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -44,6 +58,50 @@ impl FakeHost {
             .unwrap_or_else(|error| error.into_inner())
             .insert((request.namespace, request.key), request.value);
         Ok(Value::Null)
+    }
+
+    fn kv_delete(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvDeleteReq = decode(input)?;
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(request.namespace, request.key));
+        Ok(Value::Null)
+    }
+
+    fn kv_list(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvListReq = decode(input)?;
+        let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let entries: Vec<Value> = store
+            .iter()
+            .filter(|((ns, key), _)| ns == &request.namespace && key.starts_with(&request.prefix))
+            .map(|((_, key), value)| json!({ "key": key, "value": value }))
+            .collect();
+        Ok(json!({ "entries": entries }))
+    }
+
+    fn kernel_status(&self) -> Result<Value, HostError> {
+        let active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(map) = active.as_ref() else {
+            return Err(HostError::new("service_not_found", "no kernel_control"));
+        };
+        let plugins: Vec<Value> = map
+            .iter()
+            .map(|(id, state)| json!({ "id": id, "state": state }))
+            .collect();
+        Ok(json!({ "plugins": plugins }))
+    }
+
+    fn set_active(&self, entries: BTreeMap<String, Value>) {
+        *self.active.lock().unwrap_or_else(|error| error.into_inner()) = Some(entries);
+    }
+
+    fn mock_render(&self, service: &str, surface: &UiSurface) {
+        let val = serde_json::to_value(surface).unwrap_or(Value::Null);
+        self.renders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(service.to_owned(), val);
     }
 
     fn studio(&self) -> Value {
@@ -109,8 +167,8 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, HostError> 
 }
 
 #[allow(clippy::unwrap_used)]
-fn render(host: &FakeHost) -> Value {
-    block_on(api::dispatch(host, SERVICE, "render_ui", Value::Null)).unwrap()
+fn call_shell(host: &FakeHost, method: &str, input: Value) -> Value {
+    block_on(api::dispatch(host, SERVICE, method, input)).unwrap()
 }
 
 #[allow(clippy::unwrap_used)]
@@ -122,24 +180,15 @@ fn action(host: &FakeHost, action_id: &str, payload: Value) -> UiActionRes {
         "action_id": action_id,
         "payload": payload,
     });
-    let value = block_on(api::dispatch(host, SERVICE, "ui_action", request)).unwrap();
+    let value = call_shell(host, "ui_action", request);
     serde_json::from_value(value).unwrap()
 }
 
-fn slots(root: &Value) -> Vec<String> {
-    let mut found = Vec::new();
-    collect_slots(&root["root"], &mut found);
-    found
-}
-
-fn collect_slots(node: &Value, found: &mut Vec<String>) {
-    if let Some(slot) = node.get("slot").and_then(Value::as_str) {
-        found.push(slot.to_owned());
-    }
-    if let Some(children) = node.get("children").and_then(Value::as_array) {
-        for child in children {
-            collect_slots(child, found);
-        }
+fn text_node(value: &str) -> UiNode {
+    UiNode::Text {
+        value: value.to_owned(),
+        tone: UiTone::Default,
+        bold: false,
     }
 }
 
@@ -153,10 +202,44 @@ fn mount_registers_window_root_provider() {
 }
 
 #[test]
-fn render_uses_shell_stage_slots_and_defaults_drawer_open() {
+fn render_composes_registered_slots_and_toggles_panel() {
     let host = FakeHost::default();
-    let root = render(&host);
-    assert_eq!(slots(&root), vec!["left_rail", "center_stage", "status_bar"]);
+    call_shell(
+        &host,
+        "register_slot_provider",
+        json!({
+            "id": "left",
+            "plugin_id": "sidebar",
+            "service": "service.sidebar",
+            "slot": "left_rail",
+            "priority": 10
+        }),
+    );
+    host.mock_render(
+        "service.sidebar",
+        &UiSurface {
+            id: "left".to_owned(),
+            plugin_id: "sidebar".to_owned(),
+            service: "service.sidebar".to_owned(),
+            priority: 10,
+            root: text_node("sidebar-body"),
+        },
+    );
+    call_shell(
+        &host,
+        "register_slot_surface",
+        json!({
+            "id": "bar",
+            "plugin_id": "status",
+            "service": "service.status",
+            "slot": "status_bar",
+            "priority": 10,
+            "root": { "type": "text", "value": "status-ready" }
+        }),
+    );
+    let rendered = call_shell(&host, "render_ui", Value::Null).to_string();
+    assert!(rendered.contains("sidebar-body"));
+    assert!(rendered.contains("status-ready"));
     let closed = action(&host, "toggle_panel", Value::Null);
     assert!(closed.ok);
     assert_eq!(host.studio()["drawer"], "closed");
@@ -166,56 +249,110 @@ fn render_uses_shell_stage_slots_and_defaults_drawer_open() {
 }
 
 #[test]
-fn set_view_persists_active_view() {
+fn custom_view_renders_and_slot_rendering_returns_nodes() {
     let host = FakeHost::default();
-    action(&host, "set_view", json!({ "view": "plugins" }));
-    let root = render(&host);
-    assert_eq!(slots(&root), vec!["left_rail", "center_stage", "status_bar"]);
-    assert_eq!(host.studio()["active_view"], "plugins");
+    host.set_active(BTreeMap::from([("ext-a".to_owned(), json!("Active"))]));
+    call_shell(
+        &host,
+        "register_view",
+        json!({
+            "id": "rooms",
+            "plugin_id": "ext-a",
+            "title": "Rooms",
+            "icon": "message-square",
+            "slot": "view:rooms",
+            "order": 50
+        }),
+    );
+    call_shell(
+        &host,
+        "register_slot_surface",
+        json!({
+            "id": "rooms-surface",
+            "plugin_id": "ext-a",
+            "slot": "view:rooms",
+            "priority": 10,
+            "root": { "type": "text", "value": "Rooms View Active" }
+        }),
+    );
+    let sw = action(&host, "set_view", json!({ "view": "rooms" }));
+    assert!(sw.ok);
+    let rendered = call_shell(&host, "render_ui", Value::Null).to_string();
+    assert!(rendered.contains("Rooms View Active"));
+
+    let slot_res: RenderSlotRes = serde_json::from_value(call_shell(
+        &host,
+        "render_slot",
+        json!({ "slot": "view:rooms" }),
+    ))
+    .expect("slot");
+    assert_eq!(slot_res.nodes.len(), 1);
 }
 
 #[test]
-fn toggle_sidebar_persists_and_emits() {
+fn list_extensions_filters_inactive_plugins() {
+    let host = FakeHost::default();
+    host.set_active(BTreeMap::from([
+        ("ext-a".to_owned(), json!("Active")),
+        ("ext-off".to_owned(), json!("Disabled")),
+    ]));
+    call_shell(
+        &host,
+        "register_settings_section",
+        json!({
+            "id": "pool",
+            "plugin_id": "ext-a",
+            "label": "Model Pool",
+            "icon": "layers",
+            "slot": "settings:pool",
+            "order": 60
+        }),
+    );
+    call_shell(
+        &host,
+        "register_drawer_tab",
+        json!({
+            "id": "logs",
+            "plugin_id": "ext-off",
+            "label": "Logs",
+            "icon": "terminal",
+            "slot": "drawer:logs",
+            "order": 40
+        }),
+    );
+    let ext: ListExtensionsRes =
+        serde_json::from_value(call_shell(&host, "list_extensions", Value::Null)).expect("ext");
+    assert_eq!(ext.settings_sections.len(), 1);
+    assert!(ext.drawer_tabs.is_empty());
+}
+
+#[test]
+fn toggle_sidebar_and_drawer_and_reject_unknown_view() {
     let host = FakeHost::default();
     let response = action(&host, "toggle_sidebar", Value::Null);
     assert!(response.ok);
     assert_eq!(host.studio()["sidebar_open"], json!(false));
     assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned()]);
-}
 
-#[test]
-fn toggle_drawer_opens_and_closes_and_returns_to_chat() {
-    let host = FakeHost::default();
     action(&host, "set_view", json!({ "view": "plugins" }));
     action(&host, "toggle_drawer", json!({ "drawer": "files" }));
     assert_eq!(host.studio()["drawer"], "files");
     assert_eq!(host.studio()["active_view"], "chat");
     action(&host, "toggle_drawer", json!({ "drawer": "files" }));
     assert_eq!(host.studio()["drawer"], "closed");
-}
 
-#[test]
-fn close_drawer_and_dismiss_banner_reset_state() {
-    let host = FakeHost::default();
     action(&host, "close_drawer", Value::Null);
-    assert_eq!(host.studio()["drawer"], "closed");
     action(&host, "dismiss_banner", Value::Null);
     assert!(host.studio()["status_banner"].is_null());
-    assert_eq!(host.emitted().len(), 2);
+
+    let bad = action(&host, "set_view", json!({ "view": "nope" }));
+    assert!(!bad.ok);
 }
 
 #[test]
-fn reject_unknown_view() {
+fn render_returns_pure_root_ui_surface() {
     let host = FakeHost::default();
-    let response = action(&host, "set_view", json!({ "view": "nope" }));
-    assert!(!response.ok);
-}
-
-#[test]
-fn render_returns_ui_surface() {
-    let host = FakeHost::default();
-    let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
+    let value = call_shell(&host, "render_ui", Value::Null);
     let surface: UiSurface = serde_json::from_value(value).expect("surface");
-    assert_eq!(surface.slot, UiSlot::WindowRoot);
     assert_eq!(surface.priority, 100);
 }

@@ -64,7 +64,6 @@ impl PluginInstance for UiSurfacePlugin {
                 "id": "test.ui.surface",
                 "plugin_id": "test.ui",
                 "service": "service.test.ui",
-                "slot": { "kind": "status_bar" },
                 "priority": 5,
                 "root": { "type": "text", "value": "ui test" }
             });

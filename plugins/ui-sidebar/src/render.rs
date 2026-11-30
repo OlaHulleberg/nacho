@@ -9,8 +9,9 @@ use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant,
     DropdownItem, DropdownTriggerStyle, Justify, MenuDivider, MenuPlacement, NodeStyle, SurfaceBg,
-    TextSize, UiNode, UiSlot, UiSurface, UiTone, WindowRegion,
+    TextSize, UiNode, UiSurface, UiTone, WindowRegion,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api::PRIORITY;
@@ -46,10 +47,32 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     encode(&surface(host).await?)
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ShellViewExt {
+    id: String,
+    title: String,
+    #[serde(default)]
+    subtitle: Option<String>,
+    icon: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ShellExtRes {
+    #[serde(default)]
+    views: Vec<ShellViewExt>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RenderSlotRes {
+    #[serde(default)]
+    nodes: Vec<UiNode>,
+}
+
 pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
     let (studio, (runtimes, accounts)) =
         join2(state::load(host), join2(runtime::load(host), load_accounts(host))).await;
     let studio = studio?;
+    let views = load_shell_views(host).await;
     let root = if studio.sidebar_open {
         let ((sessions, projects), provider_icon) = join2(
             join2(load_sessions(host), projects::load(host)),
@@ -65,32 +88,41 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
             provider_icon: provider_icon.as_deref(),
             running_ids: &running_ids,
         };
-        nodes::panel(vec![
-            top_bar(),
-            UiNode::SlotRef {
-                slot: "sidebar_top".to_owned(),
-            },
-            search(&studio),
-            project_shelf(&projects),
-            threads(&list_input),
-            UiNode::SlotRef {
-                slot: "sidebar_footer".to_owned(),
-            },
-            profile_dock(&studio, &runtimes, &accounts),
-        ])
+        let (top_ext, footer_ext) = join2(
+            load_shell_slot(host, "sidebar_top"),
+            load_shell_slot(host, "sidebar_footer"),
+        )
+        .await;
+        let mut children = vec![top_bar()];
+        children.extend(top_ext);
+        children.push(search(&studio));
+        children.push(project_shelf(&projects));
+        children.push(threads(&list_input));
+        children.extend(footer_ext);
+        children.push(profile_dock(&studio, &runtimes, &accounts, &views));
+        nodes::panel(children)
     } else {
-        compact_rail(&studio, &runtimes, &accounts)
+        compact_rail(&studio, &runtimes, &accounts, &views)
     };
     Ok(UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
-        slot: UiSlot::Named {
-            name: "left_rail".to_owned(),
-        },
         priority: PRIORITY,
         root,
     })
+}
+
+async fn load_shell_slot<H: Host>(host: &H, slot: &str) -> Vec<UiNode> {
+    call_json::<_, _, RenderSlotRes>(host, "service.ui.shell", "render_slot", &json!({ "slot": slot }))
+        .await
+        .map_or_else(|_| Vec::new(), |res| res.nodes)
+}
+
+async fn load_shell_views<H: Host>(host: &H) -> Vec<ShellViewExt> {
+    call_json::<_, _, ShellExtRes>(host, "service.ui.shell", "list_extensions", &Value::Null)
+        .await
+        .map_or_else(|_| Vec::new(), |res| res.views)
 }
 
 async fn load_accounts<H: Host>(host: &H) -> ListAccountsRes {
@@ -103,6 +135,7 @@ fn compact_rail(
     studio: &StudioState,
     runtimes: &RuntimeView,
     accounts: &ListAccountsRes,
+    views: &[ShellViewExt],
 ) -> UiNode {
     let expand_bar = nodes::boxed(
         NodeStyle {
@@ -146,7 +179,7 @@ fn compact_rail(
             border: Some(BorderSide::Top),
             ..NodeStyle::default()
         },
-        vec![profile_menu(studio, runtimes, accounts, true)],
+        vec![profile_menu(studio, runtimes, accounts, views, true)],
     );
     nodes::compact_panel(vec![expand_bar, top_actions, UiNode::Spacer, bottom])
 }
@@ -684,6 +717,7 @@ fn profile_dock(
     studio: &StudioState,
     runtimes: &RuntimeView,
     accounts: &ListAccountsRes,
+    views: &[ShellViewExt],
 ) -> UiNode {
     nodes::boxed(
         NodeStyle {
@@ -693,7 +727,7 @@ fn profile_dock(
             border: Some(BorderSide::Top),
             ..NodeStyle::default()
         },
-        vec![profile_menu(studio, runtimes, accounts, false)],
+        vec![profile_menu(studio, runtimes, accounts, views, false)],
     )
 }
 
@@ -756,6 +790,7 @@ fn profile_menu(
     studio: &StudioState,
     runtimes: &RuntimeView,
     accounts: &ListAccountsRes,
+    views: &[ShellViewExt],
     compact: bool,
 ) -> UiNode {
     let target = runtimes.default_target();
@@ -779,7 +814,13 @@ fn profile_menu(
             repeat: false,
             live: false,
         }),
-        items: profile_menu_items(studio, accounts, &runtime_label, runtime::icon(&target)),
+        items: profile_menu_items(
+            studio,
+            accounts,
+            views,
+            &runtime_label,
+            runtime::icon(&target),
+        ),
         side_panel: None,
     }
 }
@@ -787,10 +828,11 @@ fn profile_menu(
 fn profile_menu_items(
     studio: &StudioState,
     accounts: &ListAccountsRes,
+    views: &[ShellViewExt],
     runtime_label: &str,
     runtime_icon: &str,
 ) -> Vec<DropdownItem> {
-    let mut items = studio_menu_items(studio);
+    let mut items = studio_menu_items(studio, views);
     items.extend(preference_menu_items(studio, runtime_label, runtime_icon));
     items.extend(account_menu_items(accounts));
     items
@@ -866,8 +908,8 @@ fn account_menu_item(provider: &AccountProvider, divider: MenuDivider) -> Option
     }
 }
 
-fn studio_menu_items(studio: &StudioState) -> Vec<DropdownItem> {
-    let entries = [
+fn studio_menu_items(studio: &StudioState, views: &[ShellViewExt]) -> Vec<DropdownItem> {
+    let mut items: Vec<DropdownItem> = [
         (
             "nav-settings",
             "Settings",
@@ -882,26 +924,48 @@ fn studio_menu_items(studio: &StudioState) -> Vec<DropdownItem> {
             "puzzle",
             "plugins",
         ),
-    ];
-    entries
-        .into_iter()
-        .map(|(id, label, subtitle, icon, view)| {
+    ]
+    .into_iter()
+    .map(|(id, label, subtitle, icon, view)| {
+        MenuItemSpec {
+            id,
+            label,
+            subtitle: Some(subtitle),
+            icon,
+            badge: None,
+            group: Some("Workspace"),
+            separator_before: false,
+            active: studio.active_view == view,
+            service: "service.ui.shell",
+            action_id: "set_view",
+            payload: json!({ "view": view }),
+        }
+        .build()
+    })
+    .collect();
+    for view in views {
+        if matches!(view.id.as_str(), "chat" | "settings" | "plugins") {
+            continue;
+        }
+        let item_id = format!("nav-{}", view.id);
+        items.push(
             MenuItemSpec {
-                id,
-                label,
-                subtitle: Some(subtitle),
-                icon,
+                id: &item_id,
+                label: &view.title,
+                subtitle: view.subtitle.as_deref(),
+                icon: &view.icon,
                 badge: None,
                 group: Some("Workspace"),
                 separator_before: false,
-                active: studio.active_view == view,
+                active: studio.active_view == view.id,
                 service: "service.ui.shell",
                 action_id: "set_view",
-                payload: json!({ "view": view }),
+                payload: json!({ "view": view.id }),
             }
-            .build()
-        })
-        .collect()
+            .build(),
+        );
+    }
+    items
 }
 
 fn preference_menu_items(

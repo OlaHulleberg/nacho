@@ -297,16 +297,11 @@ fn theme_def() -> ToolDef {
 fn layout_def() -> ToolDef {
     tool(
         "ui_set_layout",
-        "Apply a live LayoutPatch (sidebar_width, show_sidebar, show_inspector, use_system_titlebar) immediately.",
+        "Apply a live window chrome LayoutPatch (use_system_titlebar) immediately.",
         json!({
             "type": "object",
             "properties": {
                 "priority": { "type": "integer" },
-                "show_sidebar": { "type": "boolean" },
-                "show_inspector": { "type": "boolean" },
-                "show_status_bar": { "type": "boolean" },
-                "sidebar_width": { "type": "integer" },
-                "inspector_width": { "type": "integer" },
                 "use_system_titlebar": { "type": "boolean" }
             }
         }),

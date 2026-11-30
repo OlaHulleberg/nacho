@@ -1,26 +1,35 @@
-use nacho_contracts::services;
-use nacho_contracts::ui::{RegisterUiProviderReq, UiActionReq, UiActionRes, UiSlot};
+use nacho_contracts::ui::{UiActionReq, UiActionRes};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::compute;
-use crate::host::{Host, HostError, call_void, decode, encode};
+use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::render;
 use crate::state::{self, CHAT};
 
 pub(crate) const PRIORITY: i32 = 100;
 
+#[derive(Debug, Default, Deserialize)]
+struct ShellDrawerExt {
+    id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ShellExtRes {
+    #[serde(default)]
+    drawer_tabs: Vec<ShellDrawerExt>,
+}
+
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
-    let request = RegisterUiProviderReq {
-        id: "nacho.ui.workbench.right-drawer".to_owned(),
-        plugin_id: ID.to_owned(),
-        service: SERVICE.to_owned(),
-        slot: UiSlot::Named {
-            name: "right_drawer".to_owned(),
-        },
-        priority: PRIORITY,
-    };
-    let _ = call_void(host, services::UI, "register_provider", &request).await;
+    let request = json!({
+        "id": "nacho.ui.workbench.right-drawer",
+        "plugin_id": ID,
+        "service": SERVICE,
+        "slot": "right_drawer",
+        "priority": PRIORITY
+    });
+    let _ = call_void(host, "service.ui.shell", "register_slot_provider", &request).await;
     Ok(())
 }
 
@@ -87,7 +96,7 @@ async fn set_drawer<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, H
     let Some(drawer) = state::payload_string(payload, "drawer") else {
         return Ok(failed("missing drawer".to_owned()));
     };
-    if !matches!(drawer.as_str(), "changes" | "files" | "agents") {
+    if !is_valid_drawer(host, &drawer).await {
         return Ok(failed(format!("unknown drawer {drawer}")));
     }
     let mut studio = state::load(host).await?;
@@ -96,6 +105,15 @@ async fn set_drawer<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, H
     state::save(host, &studio).await?;
     state::emit_updated(host).await?;
     Ok(done(json!({ "drawer": drawer })))
+}
+
+async fn is_valid_drawer<H: Host>(host: &H, drawer: &str) -> bool {
+    if matches!(drawer, "changes" | "files" | "agents") {
+        return true;
+    }
+    call_json::<_, _, ShellExtRes>(host, "service.ui.shell", "list_extensions", &Value::Null)
+        .await
+        .is_ok_and(|ext| ext.drawer_tabs.iter().any(|tab| tab.id == drawer))
 }
 
 async fn select_file<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

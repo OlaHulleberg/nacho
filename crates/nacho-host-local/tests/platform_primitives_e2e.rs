@@ -10,7 +10,7 @@ use nacho_contracts::ui::{
     Axis, DragSpec, DropSpec, FontWeightSpec, ImageFit, ImageSourceSpec, KeybindingScope,
     NodeColors, NodeStyle, OverflowMode, PositionSpec, RegisterKeybindingsReq,
     RegisterUiProviderReq, ScrollMode, ShadowSize, TextSize, UiActionTarget, UiKeybinding, UiNode,
-    UiSlot, UiSnapshot, UiSurface, UiTone,
+    UiSnapshot, UiSurface, UiTone,
 };
 use nacho_host_local::boot_full_kernel;
 use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance};
@@ -46,7 +46,6 @@ impl PluginInstance for BlankCanvasPlugin {
             let provider = RegisterUiProviderReq {
                 id: "blank-canvas-root".to_owned(),
                 plugin_id: CUSTOM_PLUGIN_ID.to_owned(),
-                slot: UiSlot::WindowRoot,
                 service: CUSTOM_SERVICE.to_owned(),
                 priority: 100,
             };
@@ -136,7 +135,6 @@ fn build_blank_canvas_surface() -> UiSurface {
         id: "blank-canvas-root".to_owned(),
         plugin_id: CUSTOM_PLUGIN_ID.to_owned(),
         service: CUSTOM_SERVICE.to_owned(),
-        slot: UiSlot::WindowRoot,
         priority: 100,
         root: UiNode::Box {
             style: NodeStyle {
