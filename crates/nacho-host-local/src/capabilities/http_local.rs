@@ -783,4 +783,40 @@ mod tests {
         origin_srv.abort();
         target_srv.abort();
     }
+
+    #[tokio::test]
+    async fn streaming_stop_reads_the_loop_cancel_key() {
+        let kernel = nacho_kernel::Kernel::new();
+        kernel
+            .register_plugin(
+                std::sync::Arc::new(crate::SqliteStoragePlugin::in_memory().expect("storage")),
+                Payload::empty(),
+            )
+            .await
+            .expect("mount storage");
+        let plugin = std::sync::Arc::new(LocalHttpPlugin::new());
+        kernel
+            .register_plugin(plugin.clone(), Payload::empty())
+            .await
+            .expect("mount http");
+        let ctx = plugin.context().expect("context");
+        assert!(!is_cancelled(&ctx, "s1").await);
+        let put = |namespace: &str, value: Value| KvPutReq {
+            namespace: namespace.to_owned(),
+            key: "s1".to_owned(),
+            value,
+        };
+        let stale = put("loop_status", json!({ "cancel": true }));
+        kernel
+            .call_service(services::STORAGE, "kv_put", Payload::json(&stale).expect("stale"))
+            .await
+            .expect("put status");
+        assert!(!is_cancelled(&ctx, "s1").await);
+        let cancel = put("loop_cancel", Value::Bool(true));
+        kernel
+            .call_service(services::STORAGE, "kv_put", Payload::json(&cancel).expect("cancel"))
+            .await
+            .expect("put cancel");
+        assert!(is_cancelled(&ctx, "s1").await);
+    }
 }
