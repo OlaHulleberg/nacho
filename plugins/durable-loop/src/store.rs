@@ -11,14 +11,13 @@ use serde_json::Value;
 use crate::host::{Host, HostError, call_json, call_void};
 
 const STATUS_NS: &str = "loop_status";
+const CANCEL_NS: &str = "loop_cancel";
 const STREAM_NS: &str = "loop_stream";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct LoopStatus {
     #[serde(default)]
     pub running: bool,
-    #[serde(default)]
-    pub cancel: bool,
     #[serde(default)]
     pub step: u32,
     #[serde(default)]
@@ -67,9 +66,9 @@ pub(crate) async fn append<H: Host>(
 }
 
 pub(crate) async fn start_turn<H: Host>(host: &H, session_id: &str) {
+    clear_cancel(host, session_id).await;
     let status = LoopStatus {
         running: true,
-        cancel: false,
         step: 0,
         detail: None,
     };
@@ -92,9 +91,9 @@ pub(crate) async fn touch<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {
 
 pub(crate) async fn finish_turn<H: Host>(host: &H, session_id: &str) {
     clear_stream(host, session_id).await;
+    clear_cancel(host, session_id).await;
     let mut status = load_status(host, session_id).await;
     status.running = false;
-    status.cancel = false;
     let _ = put_status(host, session_id, &status).await;
 }
 
@@ -106,15 +105,35 @@ pub(crate) async fn clear_stream<H: Host>(host: &H, session_id: &str) {
     let _ = call_void(host, services::STORAGE, "kv_delete", &request).await;
 }
 
+async fn clear_cancel<H: Host>(host: &H, session_id: &str) {
+    let request = KvDeleteReq {
+        namespace: CANCEL_NS.to_owned(),
+        key: session_id.to_owned(),
+    };
+    let _ = call_void(host, services::STORAGE, "kv_delete", &request).await;
+}
+
+async fn cancel_requested<H: Host>(host: &H, session_id: &str) -> bool {
+    let request = KvGetReq {
+        namespace: CANCEL_NS.to_owned(),
+        key: session_id.to_owned(),
+    };
+    call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &request)
+        .await
+        .is_ok_and(|response| response.value.is_some())
+}
+
 pub(crate) async fn is_cancelled<H: Host>(host: &H, session_id: &str) -> bool {
-    load_status(host, session_id).await.cancel
+    cancel_requested(host, session_id).await
 }
 
 pub(crate) async fn cancel<H: Host>(host: &H, session_id: &str) -> Result<(), HostError> {
-    let mut status = get_status(host, session_id).await?.unwrap_or_default();
-    status.cancel = true;
-    status.detail = Some("cancel requested".to_owned());
-    put_status(host, session_id, &status).await
+    let request = KvPutReq {
+        namespace: CANCEL_NS.to_owned(),
+        key: session_id.to_owned(),
+        value: Value::Bool(true),
+    };
+    call_void(host, services::STORAGE, "kv_put", &request).await
 }
 
 pub(crate) async fn status<H: Host>(
@@ -122,11 +141,16 @@ pub(crate) async fn status<H: Host>(
     session_id: &str,
 ) -> Result<TurnStatusRes, HostError> {
     let status = get_status(host, session_id).await?.unwrap_or_default();
+    let detail = if cancel_requested(host, session_id).await {
+        Some("cancel requested".to_owned())
+    } else {
+        status.detail
+    };
     Ok(TurnStatusRes {
         session_id: session_id.to_owned(),
         running: status.running,
         step: status.step,
-        detail: status.detail,
+        detail,
     })
 }
 
