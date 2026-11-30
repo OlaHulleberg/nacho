@@ -19,6 +19,8 @@ use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, TurnSta
 use nacho_contracts::topics;
 use serde_json::{Value, json};
 
+mod compact_tests;
+
 use crate::api;
 use crate::driver;
 use crate::host::{Host, HostError, HostFuture, decode, encode};

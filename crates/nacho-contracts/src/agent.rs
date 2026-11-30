@@ -121,3 +121,25 @@ pub struct TurnRes {
     pub phase: LoopPhase,
     pub steps_executed: u32,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactReq {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactRes {
+    pub session_id: String,
+    pub compacted: bool,
+    pub messages_before: u32,
+    pub messages_after: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostCompactPayload {
+    pub session_id: String,
+    pub turn_id: u64,
+    pub messages_before: u32,
+    pub messages_after: u32,
+    pub summary: String,
+}
