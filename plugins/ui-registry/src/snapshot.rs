@@ -239,6 +239,7 @@ fn collect_slot_refs(node: &UiNode, out: &mut BTreeSet<String>) {
         UiNode::Box { children, .. }
         | UiNode::Clickable { children, .. }
         | UiNode::Scroll { children, .. }
+        | UiNode::Overlay { children, .. }
         | UiNode::Column { children, .. }
         | UiNode::Row { children, .. }
         | UiNode::Grid { children, .. }
@@ -320,6 +321,7 @@ fn resolve_node(surfaces: &[UiSurface], node: &UiNode, depth: usize) -> UiNode {
         UiNode::Box { children, .. }
         | UiNode::Clickable { children, .. }
         | UiNode::Scroll { children, .. }
+        | UiNode::Overlay { children, .. }
         | UiNode::Column { children, .. }
         | UiNode::Row { children, .. }
         | UiNode::Grid { children, .. }

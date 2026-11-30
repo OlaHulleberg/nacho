@@ -901,6 +901,43 @@ pub mod ui {
         ScaleDown,
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    pub enum PositionSpec {
+        Relative,
+        Absolute {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            top: Option<i16>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            right: Option<i16>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            bottom: Option<i16>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            left: Option<i16>,
+        },
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum OverflowMode {
+        #[default]
+        Auto,
+        Visible,
+        Hidden,
+        ScrollX,
+        ScrollY,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ShadowSize {
+        #[default]
+        None,
+        Sm,
+        Md,
+        Lg,
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
     pub struct NodeStyle {
         #[serde(default)]
@@ -945,6 +982,16 @@ pub mod ui {
         pub window_region: WindowRegion,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub colors: Option<NodeColors>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub position: Option<PositionSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub overflow: Option<OverflowMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub z_index: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub opacity: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub shadow: Option<ShadowSize>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1112,6 +1159,15 @@ pub mod ui {
             on_near_start: Option<UiActionTarget>,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             on_near_end: Option<UiActionTarget>,
+            #[serde(default)]
+            children: Vec<UiNode>,
+        },
+        Overlay {
+            id: String,
+            #[serde(default)]
+            dim_backdrop: bool,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            dismiss: Option<UiActionTarget>,
             #[serde(default)]
             children: Vec<UiNode>,
         },

@@ -466,6 +466,7 @@ fn collect_virtual_scrolls_mut(node: &mut UiNode, out: &mut HashMap<String, Virt
         }
         UiNode::Box { children, .. }
         | UiNode::Clickable { children, .. }
+        | UiNode::Overlay { children, .. }
         | UiNode::Column { children, .. }
         | UiNode::Row { children, .. }
         | UiNode::Grid { children, .. }

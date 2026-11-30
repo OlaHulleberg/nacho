@@ -43,6 +43,7 @@ pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         UiNode::Box { .. }
         | UiNode::Clickable { .. }
         | UiNode::Scroll { .. }
+        | UiNode::Overlay { .. }
         | UiNode::SlotRef { .. }
         | UiNode::Spacer
         | UiNode::Column { .. }

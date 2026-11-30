@@ -1,13 +1,15 @@
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement as _, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, WindowControlArea, div, px, relative, svg,
+    StatefulInteractiveElement as _, Styled as _, WindowControlArea, deferred, div, px, relative,
+    rgba, svg,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, DropdownItem, Justify,
-    MenuDivider, NodeStyle, SurfaceBg, UiActionReq, UiNode, UiTone, WindowRegion,
+    MenuDivider, NodeStyle, OverflowMode, PositionSpec, ShadowSize, SurfaceBg, UiActionReq,
+    UiNode, UiTone, WindowRegion,
 };
 
 use crate::app::{ContextMenuState, DragState, NachoApp};
@@ -46,6 +48,7 @@ pub fn render_layout_node(
                 render_scroll(rctx, id, style, children, path)
             }
         }
+        UiNode::Overlay { .. } => render_overlay(rctx, node, path),
         UiNode::SlotRef { .. } => div().into_any_element(),
         UiNode::Spacer => div().flex_1().into_any_element(),
         UiNode::Column { gap, children } => render_column(rctx, *gap, children, path),
@@ -78,32 +81,111 @@ fn render_box(
     let rendered = render_children(rctx, children, path, "b");
     let mut el = apply_node_style(div().flex().min_w_0(), style, rctx.palette);
     el = apply_custom_hover(el, style.colors.as_ref());
-    if style.width.is_some() || style.border.is_some() || style.radius.is_some() {
-        el = el.overflow_hidden();
-    }
+    el = apply_overflow_mode(
+        el,
+        style.overflow.unwrap_or(OverflowMode::Auto),
+        style.width.is_some() || style.border.is_some() || style.radius.is_some(),
+    );
     if style.width.is_none()
         && style.flex_grow.is_none()
         && style.justify == Some(Justify::Between)
     {
         el = el.w_full();
     }
-    if let Some(group) = style.hover_group.as_deref() {
-        el = el.group(SharedString::from(group.to_owned()));
-    }
-    if let Some(group) = style.reveal_on_hover_group.as_deref() {
-        let group_name = SharedString::from(group.to_owned());
-        el = el.opacity(0.0).group_hover(group_name, |s| s.opacity(1.0));
-    }
-    if style.window_region == WindowRegion::Drag {
+    el = apply_hover_groups(el, style);
+    let out = if style.window_region == WindowRegion::Drag {
         let drag_el = wrap_drag_region(rctx, el, path, rendered);
-        return maybe_animate_box(drag_el, style, path, rctx.suppress_animations);
+        maybe_animate_box(drag_el, style, path, rctx.suppress_animations)
+    } else if matches!(
+        style.overflow,
+        Some(OverflowMode::ScrollX | OverflowMode::ScrollY)
+    ) {
+        let scroll_id = SharedString::from(format!("box-scroll-{path}"));
+        let stateful = match style.overflow {
+            Some(OverflowMode::ScrollX) => el.id(scroll_id).overflow_x_scroll(),
+            _ => el.id(scroll_id).overflow_y_scroll(),
+        };
+        maybe_animate_box(
+            stateful.children(rendered),
+            style,
+            path,
+            rctx.suppress_animations,
+        )
+    } else {
+        maybe_animate_box(
+            el.children(rendered),
+            style,
+            path,
+            rctx.suppress_animations,
+        )
+    };
+    wrap_z_index(out, style.z_index)
+}
+
+fn wrap_z_index(el: AnyElement, z_index: Option<u16>) -> AnyElement {
+    match z_index {
+        Some(z) => deferred(el).with_priority(usize::from(z)).into_any_element(),
+        None => el,
     }
-    maybe_animate_box(
-        el.children(rendered),
-        style,
-        path,
-        rctx.suppress_animations,
-    )
+}
+
+fn apply_overflow_mode<E: gpui::Styled>(el: E, mode: OverflowMode, auto_clip: bool) -> E {
+    match mode {
+        OverflowMode::Auto => {
+            if auto_clip {
+                el.overflow_hidden()
+            } else {
+                el
+            }
+        }
+        OverflowMode::Visible => el,
+        OverflowMode::Hidden => el.overflow_hidden(),
+        OverflowMode::ScrollX => el.overflow_x_hidden(),
+        OverflowMode::ScrollY => el.overflow_y_hidden(),
+    }
+}
+
+fn render_overlay(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
+    let UiNode::Overlay {
+        id,
+        dim_backdrop,
+        dismiss,
+        children,
+    } = node
+    else {
+        return div().into_any_element();
+    };
+    let rendered = render_children(rctx, children, path, "ov");
+    let content = div()
+        .id(SharedString::from(format!("overlay-content-{id}")))
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .children(rendered);
+    let mut backdrop = div()
+        .id(SharedString::from(format!("overlay-backdrop-{id}")))
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .occlude();
+    if *dim_backdrop {
+        backdrop = backdrop.bg(rgba(0x0000_0088));
+    }
+    if let Some(target) = dismiss {
+        let req = UiActionReq {
+            surface_id: id.clone(),
+            plugin_id: target.plugin_id.clone(),
+            service: target.service.clone(),
+            action_id: target.action_id.clone(),
+            payload: target.payload.clone(),
+        };
+        backdrop = backdrop.on_click(rctx.cx.listener(move |this, _, _, cx| {
+            this.dispatch_ui_action(req.clone(), cx);
+        }));
+    }
+    deferred(backdrop.child(content))
+        .with_priority(200)
+        .into_any_element()
 }
 
 fn maybe_animate_box<E: gpui::Styled + IntoElement + 'static>(
@@ -230,9 +312,11 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
         style,
         palette,
     );
-    if style.border.is_some() || style.radius.is_some() || style.width.is_some() {
-        el = el.overflow_hidden();
-    }
+    el = apply_overflow_mode(
+        el,
+        style.overflow.unwrap_or(OverflowMode::Auto),
+        style.border.is_some() || style.radius.is_some() || style.width.is_some(),
+    );
     el = apply_hover_groups(el, style);
     let req = UiActionReq {
         surface_id: id.clone(),
@@ -258,7 +342,8 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
     let anim = (!rctx.suppress_animations)
         .then_some(style.animation.as_ref())
         .flatten();
-    apply_animation(el, SharedString::from(format!("anim-click-{id}-{path}")), anim)
+    let out = apply_animation(el, SharedString::from(format!("anim-click-{id}-{path}")), anim);
+    wrap_z_index(out, style.z_index)
 }
 
 fn apply_hover_groups<E: gpui::InteractiveElement + gpui::Styled>(mut el: E, style: &NodeStyle) -> E {
@@ -639,6 +724,47 @@ fn apply_flex_and_box_style<E: gpui::Styled>(
     }
     if let Some(colors) = style.colors.as_ref() {
         el = apply_custom_colors(el, colors, style.border);
+    }
+    apply_position_and_layer_style(el, style)
+}
+
+fn apply_position_and_layer_style<E: gpui::Styled>(mut el: E, style: &NodeStyle) -> E {
+    if let Some(pos) = style.position.as_ref() {
+        el = match pos {
+            PositionSpec::Relative => el.relative(),
+            PositionSpec::Absolute {
+                top,
+                right,
+                bottom,
+                left,
+            } => {
+                let mut abs = el.absolute();
+                if let Some(v) = top {
+                    abs = abs.top(px(f32::from(*v)));
+                }
+                if let Some(v) = right {
+                    abs = abs.right(px(f32::from(*v)));
+                }
+                if let Some(v) = bottom {
+                    abs = abs.bottom(px(f32::from(*v)));
+                }
+                if let Some(v) = left {
+                    abs = abs.left(px(f32::from(*v)));
+                }
+                abs
+            }
+        };
+    }
+    if let Some(op) = style.opacity {
+        el = el.opacity(f32::from(op.min(100)) / 100.0);
+    }
+    if let Some(shadow) = style.shadow {
+        el = match shadow {
+            ShadowSize::None => el,
+            ShadowSize::Sm => el.shadow_sm(),
+            ShadowSize::Md => el.shadow_md(),
+            ShadowSize::Lg => el.shadow_lg(),
+        };
     }
     el
 }
