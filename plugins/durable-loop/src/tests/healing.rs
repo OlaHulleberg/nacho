@@ -78,3 +78,17 @@ fn ending_a_turn_never_answers_calls_behind_a_later_message() {
     machine::set_completed(&mut state, "done");
     assert_eq!(state.messages.len(), before);
 }
+
+#[test]
+fn a_partially_answered_tail_answers_only_the_open_call() {
+    let mut state = checkpoint(8);
+    state.messages = vec![
+        message("user", "first"),
+        assistant_with_calls(),
+        tool_result("c1"),
+    ];
+    machine::set_failed(&mut state, "boom");
+    assert_paired(&state.messages);
+    assert_eq!(state.messages.len(), 4);
+    assert_eq!(state.messages[3].tool_call_id.as_deref(), Some("c2"));
+}
