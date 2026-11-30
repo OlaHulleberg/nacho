@@ -9,7 +9,7 @@ use crate::driver;
 use crate::machine;
 use crate::store;
 
-fn assert_paired(messages: &[ChatMessage]) {
+pub(super) fn assert_paired(messages: &[ChatMessage]) {
     for (index, message) in messages.iter().enumerate() {
         if message.role != "assistant" || message.tool_calls.is_empty() {
             continue;

@@ -26,6 +26,7 @@ use crate::machine;
 use crate::store;
 
 mod pairing;
+mod resume;
 
 fn model_config() -> ModelConfig {
     ModelConfig {

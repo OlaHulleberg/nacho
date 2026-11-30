@@ -89,13 +89,23 @@ async fn step_once<H: Host>(
 ) -> Result<bool, HostError> {
     match checkpoint.phase.clone() {
         LoopPhase::PendingModel => model_step(host, checkpoint, last_pre_model_step).await?,
-        LoopPhase::PendingExec { call_id, .. } => {
-            let call = pending_exec(checkpoint, &call_id)?;
-            exec_step(host, checkpoint, call).await?;
-        }
+        LoopPhase::PendingExec { call_id, .. } => match pending_exec(checkpoint, &call_id) {
+            Ok(call) => exec_step(host, checkpoint, call).await?,
+            Err(error) => abandon_call(host, checkpoint, error).await?,
+        },
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+async fn abandon_call<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    error: HostError,
+) -> Result<(), HostError> {
+    machine::set_failed(checkpoint, &error.message);
+    store::save(host, checkpoint).await?;
+    on_failure(host, checkpoint, error.message).await
 }
 
 fn pending_exec(checkpoint: &LoopCheckpoint, call_id: &str) -> Result<ExecCall, HostError> {
