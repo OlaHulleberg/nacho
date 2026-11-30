@@ -29,6 +29,7 @@ pub(crate) async fn enqueue<H: Host>(host: &H, request: &SteerReq) -> Result<usi
     ))
 }
 
+#[cfg(test)]
 pub(crate) async fn peek<H: Host>(
     host: &H,
     session_id: &str,
