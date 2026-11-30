@@ -11,7 +11,7 @@ use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
 };
 use nacho_contracts::storage::{
-    KvBatchOp, KvBatchReq, KvBatchRes, KvConflict, KvGetReq, KvGetRes,
+    KvBatchOp, KvBatchReq, KvBatchRes, KvConflict, KvGetReq, KvGetRes, KvPutReq,
 };
 use serde_json::{Value, json};
 
@@ -79,6 +79,7 @@ impl SteerHost {
             (services::LLM, "complete") => self.complete(input),
             (services::CODEMODE, "run") => self.run_code(),
             (services::STORAGE, "kv_get") => self.kv_get(input),
+            (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_batch") => self.kv_batch(input),
             (services::STORAGE, "kv_delete") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown method")),
@@ -120,7 +121,6 @@ impl SteerHost {
             items.push(SteerItem {
                 prompt: "concurrent steer".to_owned(),
                 images: Vec::new(),
-                id: Some("late".to_owned()),
             });
             if let Ok(val) = serde_json::to_value(&items) {
                 guard.insert(key, (val, ver + 1));
@@ -176,6 +176,18 @@ impl SteerHost {
             None => (None, 0),
         };
         encode(&KvGetRes { value, version })
+    }
+
+    fn kv_put(&self, input: Value) -> Result<Value, HostError> {
+        let req: KvPutReq = decode(input)?;
+        let mut guard = self
+            .storage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let key = (req.namespace, req.key);
+        let next = guard.get(&key).map_or(1, |(_, v)| v + 1);
+        guard.insert(key, (req.value, next));
+        Ok(Value::Null)
     }
 
     fn kv_batch(&self, input: Value) -> Result<Value, HostError> {
@@ -292,11 +304,8 @@ fn turn_req(step_budget: Option<u32>) -> RunTurnReq {
     }
 }
 
-fn dispatch_steer(host: &SteerHost, prompt: &str, id: Option<&str>) -> SteerRes {
-    let payload = match id {
-        Some(id) => json!({"session_id": "session", "prompt": prompt, "id": id}),
-        None => json!({"session_id": "session", "prompt": prompt}),
-    };
+fn dispatch_steer(host: &SteerHost, prompt: &str) -> SteerRes {
+    let payload = json!({"session_id": "session", "prompt": prompt});
     let Ok(output) = block_on(api::dispatch(host, services::LOOP, "steer", payload)) else {
         return SteerRes { queued: 0 };
     };
@@ -315,8 +324,8 @@ fn steer_queued_mid_turn_is_drained_before_next_model_step() {
         },
     ))
     .unwrap();
-    assert_eq!(dispatch_steer(&host, "focus on tests", None).queued, 1);
-    assert_eq!(dispatch_steer(&host, "keep it short", Some("s2")).queued, 2);
+    assert_eq!(dispatch_steer(&host, "focus on tests").queued, 1);
+    assert_eq!(dispatch_steer(&host, "keep it short").queued, 2);
 
     let done = block_on(driver::resume(
         &host,
@@ -360,14 +369,14 @@ fn unconsumed_steer_remains_queued_after_completion_and_cancel() {
             usage: None,
         });
     let _ = block_on(driver::run_turn(&host, turn_req(None))).unwrap();
-    assert_eq!(dispatch_steer(&host, "after done", None).queued, 1);
+    assert_eq!(dispatch_steer(&host, "after done").queued, 1);
     let remaining = block_on(inbox::peek(&host, "session")).unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].prompt, "after done");
 
     let host2 = SteerHost::scripted();
     let _ = block_on(driver::run_turn(&host2, turn_req(Some(1)))).unwrap();
-    assert_eq!(dispatch_steer(&host2, "queued before cancel", None).queued, 1);
+    assert_eq!(dispatch_steer(&host2, "queued before cancel").queued, 1);
     block_on(store::cancel(&host2, "session")).unwrap();
     let _ = block_on(driver::resume(
         &host2,
@@ -394,7 +403,7 @@ fn cas_conflict_during_drain_retains_newly_arrived_steer() {
         },
     ))
     .unwrap();
-    assert_eq!(dispatch_steer(&host, "first steer", None).queued, 1);
+    assert_eq!(dispatch_steer(&host, "first steer").queued, 1);
     host.inject_on_save.store(true, Ordering::SeqCst);
 
     let done = block_on(driver::resume(
@@ -438,7 +447,7 @@ fn queued_steer_between_turns_lands_before_next_turn_prompt() {
     drop(completions);
 
     let _ = block_on(driver::run_turn(&host, turn_req(None))).unwrap();
-    assert_eq!(dispatch_steer(&host, "older steer", Some("s1")).queued, 1);
+    assert_eq!(dispatch_steer(&host, "older steer").queued, 1);
 
     let mut second_req = turn_req(None);
     second_req.prompt = "newer prompt".to_owned();

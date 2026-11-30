@@ -16,7 +16,6 @@ pub(crate) async fn enqueue<H: Host>(host: &H, request: &SteerReq) -> Result<usi
         items.push(SteerItem {
             prompt: request.prompt.clone(),
             images: request.images.clone(),
-            id: request.id.clone(),
         });
         let queued = items.len();
         if write_inbox_cas(host, &request.session_id, &items, version).await? {
