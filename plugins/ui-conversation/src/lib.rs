@@ -31,6 +31,8 @@ mod settings_page;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod state;
 #[cfg(all(test, feature = "native"))]
+mod steer_tests;
+#[cfg(all(test, feature = "native"))]
 mod tests;
 
 #[cfg(feature = "native")]

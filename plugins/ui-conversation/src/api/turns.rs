@@ -1,4 +1,4 @@
-use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
+use nacho_contracts::agent::{ResumeReq, RunTurnReq, SteerReq, TurnRes};
 use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::runtime::SetThreadRuntimeReq;
 use nacho_contracts::services;
@@ -8,7 +8,8 @@ use nacho_contracts::tools::CancelTurnReq;
 use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
 
-use crate::host::{Host, HostError, call_json, encode};
+use crate::chat::turn_running;
+use crate::host::{Host, HostError, call_json, call_void, encode};
 use crate::nodes::hash_id;
 use crate::projects;
 use crate::providers;
@@ -62,44 +63,113 @@ async fn run_prompt<H: Host>(
         return needs_provider(host).await;
     }
     let mut studio = state::load(host).await?;
-    if !images.is_empty() && !resolved.supports_vision {
-        let model = providers::split_model_display(&resolved.config.model).0;
-        let msg = format!(
-            "Model {model} does not support image attachments. Switch to a vision-capable model or remove the images."
-        );
-        return report_prompt_error(host, &mut studio, msg).await;
+    if let Some(err) = vision_error(&images, &resolved) {
+        return report_prompt_error(host, &mut studio, err).await;
     }
-    let title_seed = if prompt.is_empty() {
-        images
-            .first()
-            .map(|img| format!("Image: {}", img.name))
-            .unwrap_or_else(|| "Image".to_owned())
-    } else {
-        prompt.to_owned()
-    };
-    let session_id = prepare_session(host, &mut studio, &title_seed).await?;
-    let effective_prompt = match maybe_prepare_swarm(host, &mut studio, &session_id, prompt).await {
+    if let Some(session_id) = active_session_id(host, &studio).await {
+        return steer_turn(host, &mut studio, session_id, prompt, images).await;
+    }
+    start_new_turn(host, &mut studio, prompt, images, resolved.config).await
+}
+
+async fn start_new_turn<H: Host>(
+    host: &H,
+    studio: &mut StudioState,
+    prompt: &str,
+    images: Vec<ImageAttachment>,
+    model_config: nacho_contracts::llm::ModelConfig,
+) -> Result<UiActionRes, HostError> {
+    let title_seed = prompt_title_seed(prompt, &images);
+    let session_id = prepare_session(host, studio, &title_seed).await?;
+    let effective_prompt = match maybe_prepare_swarm(host, studio, &session_id, prompt).await {
         Ok(expanded) => expanded,
-        Err(message) => return report_prompt_error(host, &mut studio, message).await,
+        Err(message) => return report_prompt_error(host, studio, message).await,
     };
     studio.status_banner = None;
-    state::save(host, &studio).await?;
+    state::save(host, studio).await?;
     state::emit_updated(host).await?;
     let request = RunTurnReq {
         session_id,
         prompt: effective_prompt,
         images,
-        model_config: resolved.config,
+        model_config,
         max_steps: 200,
         step_budget: None,
     };
     let response = dispatch_turn(host, &request).await?;
     if !response.ok {
         studio.status_banner = response.message.clone();
-        state::save(host, &studio).await?;
+        state::save(host, studio).await?;
     }
     state::emit_updated(host).await?;
     Ok(response)
+}
+
+fn vision_error(images: &[ImageAttachment], resolved: &providers::Resolved) -> Option<String> {
+    if images.is_empty() || resolved.supports_vision {
+        return None;
+    }
+    let model = providers::split_model_display(&resolved.config.model).0;
+    Some(format!(
+        "Model {model} does not support image attachments. Switch to a vision-capable model or remove the images."
+    ))
+}
+
+async fn active_session_id<H: Host>(host: &H, studio: &StudioState) -> Option<String> {
+    let session_id = studio.selected_session_id.as_deref()?;
+    if turn_running(host, Some(session_id)).await {
+        Some(session_id.to_owned())
+    } else {
+        None
+    }
+}
+
+fn prompt_title_seed(prompt: &str, images: &[ImageAttachment]) -> String {
+    if !prompt.is_empty() {
+        return prompt.to_owned();
+    }
+    images
+        .first()
+        .map(|img| format!("Image: {}", img.name))
+        .unwrap_or_else(|| "Image".to_owned())
+}
+
+async fn steer_turn<H: Host>(
+    host: &H,
+    studio: &mut StudioState,
+    session_id: String,
+    prompt: &str,
+    images: Vec<ImageAttachment>,
+) -> Result<UiActionRes, HostError> {
+    let request = SteerReq {
+        session_id,
+        prompt: prompt.to_owned(),
+        images,
+    };
+    let local = runtime::is_local(&runtime::view(host, Some(&request.session_id)).await.active);
+    let result = if local {
+        call_void(host, services::LOOP, "steer", &request).await
+    } else {
+        Err(HostError::new(
+            "unsupported",
+            "follow-up messages are only available on the local runtime",
+        ))
+    };
+    match result {
+        Ok(()) => {
+            studio.status_banner = None;
+            state::save(host, studio).await?;
+            state::emit_updated(host).await?;
+            Ok(done(Value::Null))
+        }
+        Err(error) => {
+            let response = failure(error);
+            studio.status_banner = response.message.clone();
+            state::save(host, studio).await?;
+            state::emit_updated(host).await?;
+            Ok(response)
+        }
+    }
 }
 
 async fn prepare_session<H: Host>(

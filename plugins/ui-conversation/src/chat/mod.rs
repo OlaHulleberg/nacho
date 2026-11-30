@@ -356,7 +356,7 @@ async fn load_exec_stream<H: Host>(host: &H, session_id: Option<&str>) -> Option
     Some(ExecStreamDraft { text, backend })
 }
 
-async fn turn_running<H: Host>(host: &H, session_id: Option<&str>) -> bool {
+pub(crate) async fn turn_running<H: Host>(host: &H, session_id: Option<&str>) -> bool {
     let Some(session_id) = session_id else {
         return false;
     };

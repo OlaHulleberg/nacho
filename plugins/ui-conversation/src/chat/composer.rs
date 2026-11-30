@@ -95,7 +95,7 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
         supports_attachments,
         attachment_hint,
         bottom_left: composer_left(data.providers),
-        bottom_right: composer_right(data.running),
+        bottom_right: composer_right(data.running, runtime::is_local(&data.runtimes.active)),
     };
     let strip = context_strip(data.runtimes, data.providers, data.projects);
     nodes::boxed(
@@ -120,22 +120,29 @@ fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
     vec![model]
 }
 
-fn composer_right(running: bool) -> Vec<UiNode> {
-    let send = if running {
-        Action::new("conv-stop", SERVICE, "stop_turn")
-            .icon("square")
-            .tooltip("Stop generating")
-            .variant(ButtonVariant::CircleStop)
-            .build()
+fn composer_right(running: bool, steerable: bool) -> Vec<UiNode> {
+    if !running {
+        return vec![send_button("Send message (Enter)")];
+    }
+    let stop = Action::new("conv-stop", SERVICE, "stop_turn")
+        .icon("square")
+        .tooltip("Stop generating")
+        .variant(ButtonVariant::CircleStop)
+        .build();
+    if steerable {
+        vec![stop, send_button("Send follow-up message (Enter)")]
     } else {
-        Action::new("conv-send", SERVICE, "send_prompt")
-            .icon("arrow-up")
-            .tooltip("Send message (Enter)")
-            .variant(ButtonVariant::CircleSend)
-            .fields(&["prompt"])
-            .build()
-    };
-    vec![send]
+        vec![stop]
+    }
+}
+
+fn send_button(tooltip: &str) -> UiNode {
+    Action::new("conv-send", SERVICE, "send_prompt")
+        .icon("arrow-up")
+        .tooltip(tooltip)
+        .variant(ButtonVariant::CircleSend)
+        .fields(&["prompt"])
+        .build()
 }
 
 pub(super) fn context_strip(

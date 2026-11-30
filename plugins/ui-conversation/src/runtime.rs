@@ -41,6 +41,10 @@ pub(crate) fn fallback_list() -> ListRuntimesRes {
     }
 }
 
+pub(crate) fn is_local(target: &RuntimeTarget) -> bool {
+    target.id == DEFAULT_ID
+}
+
 pub(crate) fn unavailable(error: &HostError) -> bool {
     error.code == "unknown"
         || error.code == "service_not_found"
