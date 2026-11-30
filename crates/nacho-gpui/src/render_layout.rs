@@ -49,6 +49,7 @@ pub fn render_layout_node(
             }
         }
         UiNode::Overlay { .. } => render_overlay(rctx, node, path),
+        UiNode::SplitPane { .. } => crate::render_dnd::render_split_pane(rctx, node, path),
         UiNode::SlotRef { .. } => div().into_any_element(),
         UiNode::Spacer => div().flex_1().into_any_element(),
         UiNode::Column { gap, children } => render_column(rctx, *gap, children, path),
@@ -93,18 +94,24 @@ fn render_box(
         el = el.w_full();
     }
     el = apply_hover_groups(el, style);
+    let has_scroll = matches!(
+        style.overflow,
+        Some(OverflowMode::ScrollX | OverflowMode::ScrollY)
+    );
+    let has_dnd = style.drag.is_some() || style.drop.is_some();
     let out = if style.window_region == WindowRegion::Drag {
         let drag_el = wrap_drag_region(rctx, el, path, rendered);
         maybe_animate_box(drag_el, style, path, rctx.suppress_animations)
-    } else if matches!(
-        style.overflow,
-        Some(OverflowMode::ScrollX | OverflowMode::ScrollY)
-    ) {
-        let scroll_id = SharedString::from(format!("box-scroll-{path}"));
-        let stateful = match style.overflow {
-            Some(OverflowMode::ScrollX) => el.id(scroll_id).overflow_x_scroll(),
-            _ => el.id(scroll_id).overflow_y_scroll(),
-        };
+    } else if has_scroll || has_dnd {
+        let mut stateful = el.id(SharedString::from(format!("box-state-{path}")));
+        if style.overflow == Some(OverflowMode::ScrollX) {
+            stateful = stateful.overflow_x_scroll();
+        } else if style.overflow == Some(OverflowMode::ScrollY) {
+            stateful = stateful.overflow_y_scroll();
+        }
+        if has_dnd {
+            stateful = crate::render_dnd::attach_drag_and_drop(rctx, stateful, style, path);
+        }
         maybe_animate_box(
             stateful.children(rendered),
             style,
@@ -338,7 +345,8 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
             this.dispatch_ui_action(req.clone(), cx);
         },
     ));
-    let el = bind_context_menu(rctx, el, id, context_menu).children(rendered);
+    let el = bind_context_menu(rctx, el, id, context_menu);
+    let el = crate::render_dnd::attach_drag_and_drop(rctx, el, style, id).children(rendered);
     let anim = (!rctx.suppress_animations)
         .then_some(style.animation.as_ref())
         .flatten();

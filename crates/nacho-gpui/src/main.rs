@@ -9,6 +9,7 @@ mod render_chat_list;
 mod render_composer;
 mod render_content;
 mod render_controls;
+mod render_dnd;
 mod render_layout;
 mod theme;
 mod transport;

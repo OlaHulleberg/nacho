@@ -44,6 +44,7 @@ pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         | UiNode::Clickable { .. }
         | UiNode::Scroll { .. }
         | UiNode::Overlay { .. }
+        | UiNode::SplitPane { .. }
         | UiNode::SlotRef { .. }
         | UiNode::Spacer
         | UiNode::Column { .. }

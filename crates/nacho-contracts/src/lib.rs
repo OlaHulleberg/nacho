@@ -938,7 +938,27 @@ pub mod ui {
         Lg,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct DragSpec {
+        pub channel: String,
+        #[serde(default)]
+        pub payload: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub preview_label: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct DropSpec {
+        pub channel: String,
+        pub service: String,
+        #[serde(default)]
+        pub plugin_id: String,
+        pub action_id: String,
+        #[serde(default)]
+        pub payload: serde_json::Value,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
     pub struct NodeStyle {
         #[serde(default)]
         pub axis: Axis,
@@ -992,6 +1012,10 @@ pub mod ui {
         pub opacity: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub shadow: Option<ShadowSize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub drag: Option<DragSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub drop: Option<DropSpec>,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1122,6 +1146,10 @@ pub mod ui {
         pub payload: serde_json::Value,
     }
 
+    fn default_split_ratio() -> u8 {
+        50
+    }
+
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum UiNode {
@@ -1170,6 +1198,19 @@ pub mod ui {
             dismiss: Option<UiActionTarget>,
             #[serde(default)]
             children: Vec<UiNode>,
+        },
+        SplitPane {
+            id: String,
+            #[serde(default)]
+            axis: Axis,
+            #[serde(default = "default_split_ratio")]
+            initial_ratio_pct: u8,
+            #[serde(default)]
+            min_first_px: u16,
+            #[serde(default)]
+            min_second_px: u16,
+            first: Box<UiNode>,
+            second: Box<UiNode>,
         },
         SlotRef {
             slot: String,

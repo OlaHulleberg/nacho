@@ -249,6 +249,10 @@ fn collect_slot_refs(node: &UiNode, out: &mut BTreeSet<String>) {
                 collect_slot_refs(child, out);
             }
         }
+        UiNode::SplitPane { first, second, .. } => {
+            collect_slot_refs(first, out);
+            collect_slot_refs(second, out);
+        }
         UiNode::Composer {
             bottom_left,
             bottom_right,
@@ -328,6 +332,10 @@ fn resolve_node(surfaces: &[UiSurface], node: &UiNode, depth: usize) -> UiNode {
         | UiNode::Card { children, .. }
         | UiNode::Collapsible { children, .. } => {
             *children = resolve_children(surfaces, children, depth);
+        }
+        UiNode::SplitPane { first, second, .. } => {
+            **first = resolve_node(surfaces, first, depth);
+            **second = resolve_node(surfaces, second, depth);
         }
         UiNode::Composer {
             bottom_left,

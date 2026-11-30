@@ -435,6 +435,8 @@ fn is_flattenable_turn_box(style: &NodeStyle) -> bool {
         && style.animation.is_none()
         && style.padding_x.is_none()
         && style.padding_y.is_none()
+        && style.drag.is_none()
+        && style.drop.is_none()
 }
 
 fn is_live_node(node: &UiNode) -> bool {
@@ -474,6 +476,10 @@ fn collect_virtual_scrolls_mut(node: &mut UiNode, out: &mut HashMap<String, Virt
             for child in children {
                 collect_virtual_scrolls_mut(child, out);
             }
+        }
+        UiNode::SplitPane { first, second, .. } => {
+            collect_virtual_scrolls_mut(first, out);
+            collect_virtual_scrolls_mut(second, out);
         }
         _ => {}
     }
