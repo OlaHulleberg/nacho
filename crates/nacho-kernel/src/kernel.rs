@@ -4,6 +4,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+use crate::caller::run_with_caller;
 use crate::context::Context;
 use crate::plugin::{PluginInstance, PluginLoader};
 use crate::scope::{DisposeFn, ScopeId, ScopeTree};
@@ -245,9 +246,10 @@ impl KernelInner {
             .get(service)
             .map(|e| Arc::clone(&e.instance))
             .ok_or_else(|| KernelError::ServiceNotFound(service.to_owned()))?;
-        instance
-            .invoke_service_from(caller, service, method, input)
-            .await
+        run_with_caller(caller, || {
+            instance.invoke_service_from(caller, service, method, input)
+        })
+        .await
     }
 
     pub(crate) async fn emit(

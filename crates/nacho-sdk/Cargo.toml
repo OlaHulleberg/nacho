@@ -10,5 +10,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 wit-bindgen = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+nacho-kernel = { workspace = true }
+
 [lints]
 workspace = true

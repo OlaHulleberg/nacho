@@ -121,7 +121,12 @@ impl PluginCtx {
         bindings::nacho::kernel::host::caller_id()
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn caller_id(&self) -> Option<String> {
+        nacho_kernel::current_caller_id()
+    }
+
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     pub fn caller_id(&self) -> Option<String> {
         None
     }

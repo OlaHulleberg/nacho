@@ -113,11 +113,14 @@ Every plugin imports `host` and exports `lifecycle` (generated automatically by 
 |---|---|
 | `provide_service(service)` | Expose `service` routed to `invoke_service`. |
 | `call_service(service, method, payload)` / `call_json(...)` | Call any active kernel or plugin service. |
+| `caller_id()` | Return the calling plugin ID (`Some(plugin_id)`) during a plugin-to-plugin `call_service` invocation, or `None` for non-plugin calls (identical on native and WASM). |
 | `subscribe(topic)` | Subscribe to broadcast events dispatched to `on_event`. |
 | `intercept(topic, priority)` | Register a waterfall interceptor dispatched to `on_intercept` (lower priority runs first; return `InterceptOutcome::Pass(payload)` or `InterceptOutcome::Halt(payload)`). |
 | `emit(topic, payload)` | Emit a topic event through interceptors and subscribers. |
 | `dispose(handle)` | Release a registration handle early. |
 | `log(level, message)` | Emit a host log line. |
+
+> **Caller identity & trust boundary (`caller_id()`):** During a plugin-to-plugin `call_service` call, the kernel propagates the caller's plugin ID on both native (`Context::caller_id()` / `PluginCtx::caller_id()`) and WASM (`PluginCtx::caller_id()`). Host, RPC, and HTTP calls — including `/sessions/{id}/service/{service}/{method}` — arrive with `caller_id() == None`. Policy or access-control plugins should treat `None` as **untrusted** by default unless explicitly allowed.
 
 ---
 

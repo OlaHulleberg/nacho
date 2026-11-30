@@ -22,6 +22,10 @@ impl Context {
         &self.owner
     }
 
+    pub fn caller_id(&self) -> Option<String> {
+        crate::caller::current_caller_id()
+    }
+
     pub fn fork(&self) -> Result<Context, KernelError> {
         let child_scope = self.inner.fork_scope(self.scope)?;
         Ok(Context {
