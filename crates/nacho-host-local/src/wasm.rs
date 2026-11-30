@@ -421,11 +421,11 @@ mod tests {
         let mut state = HostState::new();
         assert_eq!(Host::caller_id(&mut state).await, None);
 
-        let outer_prev = std::mem::replace(&mut state.caller_id, Some("plugin-a".into()));
+        let outer_prev = state.caller_id.replace("plugin-a".into());
         assert_eq!(outer_prev, None);
         assert_eq!(Host::caller_id(&mut state).await, Some("plugin-a".into()));
 
-        let inner_prev = std::mem::replace(&mut state.caller_id, Some("plugin-b".into()));
+        let inner_prev = state.caller_id.replace("plugin-b".into());
         assert_eq!(inner_prev, Some("plugin-a".into()));
         assert_eq!(Host::caller_id(&mut state).await, Some("plugin-b".into()));
 
