@@ -92,6 +92,7 @@ async fn run_prompt<H: Host>(
         model_config: resolved.config,
         max_steps: 200,
         step_budget: None,
+        supports_vision: resolved.supports_vision,
     };
     let response = dispatch_turn(host, &request).await?;
     if !response.ok {

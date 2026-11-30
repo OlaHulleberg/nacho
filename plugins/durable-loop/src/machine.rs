@@ -8,6 +8,8 @@ use nacho_contracts::llm::{ChatMessage, CompleteRes, ToolCall};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::images;
+
 const CODE_EXEC: &str = "code_exec";
 const DEFAULT_LANGUAGE: &str = "nacho-script";
 const MAX_STEPS_ERROR: &str = "max steps exceeded";
@@ -41,9 +43,12 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
     let turn_id = previous
         .as_ref()
         .map_or(1, |checkpoint| checkpoint.turn_id + 1);
-    let messages = previous
+    let mut messages = previous
         .map(|checkpoint| checkpoint.messages)
         .unwrap_or_default();
+    if !request.supports_vision {
+        images::replace_with_notes(&mut messages);
+    }
     let mut checkpoint = LoopCheckpoint {
         session_id: request.session_id.clone(),
         turn_id,

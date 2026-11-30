@@ -169,6 +169,7 @@ pub(crate) async fn run_session_turn<H: Host>(
         model_config,
         max_steps: DEFAULT_MAX_STEPS,
         step_budget: None,
+        supports_vision: true,
     };
     match call_json::<_, _, TurnRes>(host, services::RUNTIMES, "run_turn", &request).await {
         Ok(turn) => Ok(turn),

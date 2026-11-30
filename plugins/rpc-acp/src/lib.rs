@@ -192,6 +192,7 @@ impl RpcAcpPlugin {
             model_config,
             max_steps: request.max_steps.unwrap_or(DEFAULT_MAX_STEPS),
             step_budget: None,
+            supports_vision: true,
         };
         self.call(services::LOOP, "run_turn", json!(turn)).await
     }

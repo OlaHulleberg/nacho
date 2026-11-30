@@ -7,6 +7,8 @@ mod guest;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod host;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod images;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod machine;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod manifest;

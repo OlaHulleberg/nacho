@@ -363,6 +363,7 @@ async fn token_by_token_sse_streaming_emits_live_deltas_and_clears_draft()
         },
         max_steps: 4,
         step_budget: None,
+        supports_vision: true,
     };
     let turn: TurnRes = call_json(
         &kernel,

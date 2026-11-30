@@ -43,10 +43,16 @@ pub struct RunTurnReq {
     pub max_steps: u32,
     #[serde(default)]
     pub step_budget: Option<u32>,
+    #[serde(default = "default_supports_vision")]
+    pub supports_vision: bool,
 }
 
 fn default_max_steps() -> u32 {
     12
+}
+
+fn default_supports_vision() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -40,6 +40,7 @@ fn request(max_steps: u32, step_budget: Option<u32>) -> RunTurnReq {
         model_config: model_config(),
         max_steps,
         step_budget,
+        supports_vision: true,
     }
 }
 
