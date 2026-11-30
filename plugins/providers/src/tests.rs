@@ -486,11 +486,40 @@ fn clear_key_and_unregister_remove_persisted_state() {
     assert!(state(&host).providers.is_empty());
 }
 
+fn reasoning_preset() -> ProviderPreset {
+    use nacho_contracts::llm::ReasoningEffort;
+    let mut alpha = preset("alpha", true);
+    alpha.model_reasoning_levels.insert(
+        "pro-reasoning".to_owned(),
+        vec![
+            ReasoningEffort::Off,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Extra,
+        ],
+    );
+    alpha.model_reasoning_levels.insert(
+        "std-reasoning".to_owned(),
+        vec![
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+        ],
+    );
+    alpha
+        .model_reasoning_levels
+        .insert("plain-chat".to_owned(), Vec::new());
+    alpha
+}
+
 #[test]
 fn set_reasoning_filters_and_clamps_by_model_capabilities() {
+    use nacho_contracts::llm::ReasoningEffort;
+
     let host = FakeHost::default();
-    register(&host, preset("alpha", true));
-    save(&host, "alpha", Some("sk-alpha"), None, Some("claude-sonnet-4-5"));
+    register(&host, reasoning_preset());
+    save(&host, "alpha", Some("sk-alpha"), None, Some("pro-reasoning"));
     let updated: ProviderStateRes = serde_json::from_value(dispatch(
         &host,
         "set_reasoning",
@@ -498,40 +527,31 @@ fn set_reasoning_filters_and_clamps_by_model_capabilities() {
     ))
     .expect("state");
     assert_eq!(updated.active_reasoning_levels.len(), 5);
-    assert_eq!(
-        updated.active_reasoning_effort,
-        Some(nacho_contracts::llm::ReasoningEffort::Extra)
-    );
+    assert_eq!(updated.active_reasoning_effort, Some(ReasoningEffort::Extra));
     let switched: ProviderStateRes = serde_json::from_value(dispatch(
         &host,
         "select_model",
-        json!({ "provider_id": "alpha", "model": "o3" }),
+        json!({ "provider_id": "alpha", "model": "std-reasoning" }),
     ))
-    .expect("switched to o3");
+    .expect("switched to std-reasoning");
     assert_eq!(
         switched.active_reasoning_levels,
         vec![
-            nacho_contracts::llm::ReasoningEffort::Low,
-            nacho_contracts::llm::ReasoningEffort::Medium,
-            nacho_contracts::llm::ReasoningEffort::High,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
         ]
     );
-    assert_eq!(
-        switched.active_reasoning_effort,
-        Some(nacho_contracts::llm::ReasoningEffort::High)
-    );
+    assert_eq!(switched.active_reasoning_effort, Some(ReasoningEffort::High));
     let resolved: ResolveModelRes =
         serde_json::from_value(dispatch(&host, "resolve_model", Value::Null)).expect("resolve");
-    assert_eq!(
-        resolved.config.reasoning_effort,
-        Some(nacho_contracts::llm::ReasoningEffort::High)
-    );
+    assert_eq!(resolved.config.reasoning_effort, Some(ReasoningEffort::High));
     let non_reasoning: ProviderStateRes = serde_json::from_value(dispatch(
         &host,
         "select_model",
-        json!({ "provider_id": "alpha", "model": "gpt-4o" }),
+        json!({ "provider_id": "alpha", "model": "plain-chat" }),
     ))
-    .expect("switched to gpt-4o");
+    .expect("switched to plain-chat");
     assert!(non_reasoning.active_reasoning_levels.is_empty());
     assert_eq!(non_reasoning.active_reasoning_effort, None);
     let resolved_plain: ResolveModelRes =
@@ -551,8 +571,11 @@ fn set_reasoning_filters_and_clamps_by_model_capabilities() {
 #[test]
 fn vision_support_tracks_active_model() {
     let host = FakeHost::default();
-    register(&host, preset("alpha", true));
-    save(&host, "alpha", Some("sk-alpha"), None, Some("claude-sonnet-4-5"));
+    let mut alpha = preset("alpha", true);
+    alpha.model_vision.insert("multimodal-pro".to_owned(), true);
+    alpha.model_vision.insert("text-only-fast".to_owned(), false);
+    register(&host, alpha);
+    save(&host, "alpha", Some("sk-alpha"), None, Some("multimodal-pro"));
     let vision_state = state(&host);
     assert!(vision_state.active_supports_vision);
     let resolved: ResolveModelRes =
@@ -562,7 +585,7 @@ fn vision_support_tracks_active_model() {
     let text_only: ProviderStateRes = serde_json::from_value(dispatch(
         &host,
         "select_model",
-        json!({ "provider_id": "alpha", "model": "deepseek-reasoner" }),
+        json!({ "provider_id": "alpha", "model": "text-only-fast" }),
     ))
     .expect("select text-only");
     assert!(!text_only.active_supports_vision);

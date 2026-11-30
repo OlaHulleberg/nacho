@@ -1,5 +1,7 @@
 use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, ModelConfig, ReasoningEffort};
-use nacho_contracts::model_catalog::{CatalogProviderRef, CatalogRefreshReq, CatalogRefreshRes};
+use nacho_contracts::model_catalog::{
+    CatalogProviderRef, CatalogRefreshReq, CatalogRefreshRes, ModelCapabilities,
+};
 use nacho_contracts::providers::{
     KeySource, ProviderPreset, ProviderStateRes, RegisterProviderReq, ResolveModelRes,
     SaveProviderReq, SelectModelReq, SetReasoningReq, TestProviderReq, TestProviderRes,
@@ -299,19 +301,10 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
         .and_then(|id| presets::non_empty(Some(id)))
         .unwrap_or_else(|| built.active_provider_id.clone());
     let Some(preset) = state::find(&loaded, &target_provider) else {
-        return Ok(ResolveModelRes {
-            config: ModelConfig {
-                provider: String::new(),
-                model: override_req.model.unwrap_or(built.active_model),
-                base_url: None,
-                api_key: None,
-                max_tokens: None,
-                reasoning_effort,
-            },
-            provider_label: String::new(),
-            supports_vision: false,
-            ready: false,
-        });
+        return Ok(unready_resolve(
+            override_req.model.unwrap_or(built.active_model),
+            reasoning_effort,
+        ));
     };
     let model = override_req
         .model
@@ -325,13 +318,18 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
             }
         });
     let mut config = model_config(&loaded, preset, &model);
-    let supported = reasoning::levels_for(preset, loaded.configs.get(&preset.id), &model);
+    let catalog_caps = resolve_catalog_caps(host, &loaded, &built, &preset.id, &config).await;
+    let supported = reasoning::levels_for(
+        preset,
+        loaded.configs.get(&preset.id),
+        catalog_caps.as_ref().and_then(|caps| caps.reasoning),
+        &model,
+    );
     config.reasoning_effort = reasoning::clamp(reasoning_effort, &supported);
-    let catalog_vision = resolve_catalog_vision(host, &loaded, &built, &preset.id, &config).await;
     let supports_vision = vision::supports_vision(
         preset,
         loaded.configs.get(&preset.id),
-        catalog_vision,
+        catalog_caps.as_ref().and_then(|caps| caps.vision),
         &model,
     );
     let ready = preset.key_source != KeySource::Missing && !model.is_empty();
@@ -343,19 +341,33 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
     })
 }
 
-async fn resolve_catalog_vision<H: Host>(
+fn unready_resolve(model: String, reasoning_effort: Option<ReasoningEffort>) -> ResolveModelRes {
+    ResolveModelRes {
+        config: ModelConfig {
+            provider: String::new(),
+            model,
+            base_url: None,
+            api_key: None,
+            max_tokens: None,
+            reasoning_effort,
+        },
+        provider_label: String::new(),
+        supports_vision: false,
+        ready: false,
+    }
+}
+
+async fn resolve_catalog_caps<H: Host>(
     host: &H,
     loaded: &LoadedState,
     built: &ProviderStateRes,
     provider_id: &str,
     config: &ModelConfig,
-) -> Option<bool> {
+) -> Option<ModelCapabilities> {
     if provider_id == built.active_provider_id && config.model == built.active_model {
-        return loaded.active_caps.as_ref().and_then(|caps| caps.vision);
+        return loaded.active_caps.clone();
     }
-    state::lookup_catalog_caps(host, provider_id, &config.model, config.base_url.clone())
-        .await
-        .and_then(|caps| caps.vision)
+    state::lookup_catalog_caps(host, provider_id, &config.model, config.base_url.clone()).await
 }
 
 async fn test_provider<H: Host>(

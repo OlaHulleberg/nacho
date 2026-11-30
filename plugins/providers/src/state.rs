@@ -128,11 +128,12 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
     let ready = active_preset
         .map(|preset| is_connected(preset) && !active_model.is_empty())
         .unwrap_or(false);
+    let catalog_reasoning = loaded.active_caps.as_ref().and_then(|caps| caps.reasoning);
     let active_reasoning_levels = if ready {
         active_preset
             .map(|preset| {
                 let cfg = loaded.configs.get(&preset.id);
-                reasoning::levels_for(preset, cfg, &active_model)
+                reasoning::levels_for(preset, cfg, catalog_reasoning, &active_model)
             })
             .unwrap_or_default()
     } else {
