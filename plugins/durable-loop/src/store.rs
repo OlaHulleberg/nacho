@@ -12,9 +12,10 @@ use serde_json::Value;
 
 use crate::host::{Host, HostError, call_json, call_void};
 
+pub(crate) const CHECKPOINTS_NS: &str = "checkpoints";
+pub(crate) const MAX_CAS_ATTEMPTS: usize = 16;
 const STATUS_NS: &str = "loop_status";
 const STREAM_NS: &str = "loop_stream";
-const MAX_CAS_ATTEMPTS: usize = 8;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct LoopStatus {
@@ -43,6 +44,51 @@ pub(crate) async fn load<H: Host>(
             .map_err(|error| HostError::new("checkpoint_decode", error.to_string())),
         None => Ok(None),
     }
+}
+
+pub(crate) async fn load_versioned<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<(Option<LoopCheckpoint>, u64), HostError> {
+    let request = KvGetReq {
+        namespace: CHECKPOINTS_NS.to_owned(),
+        key: session_id.to_owned(),
+    };
+    let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
+    match response.value {
+        Some(value) => {
+            let parsed = serde_json::from_value(value)
+                .map_err(|error| HostError::new("checkpoint_decode", error.to_string()))?;
+            Ok((Some(parsed), response.version))
+        }
+        None => Ok((None, 0)),
+    }
+}
+
+pub(crate) fn checkpoint_put_op(
+    checkpoint: &LoopCheckpoint,
+    expected_version: u64,
+) -> Result<KvBatchOp, HostError> {
+    let value = serde_json::to_value(checkpoint)
+        .map_err(|error| HostError::new("checkpoint_encode", error.to_string()))?;
+    Ok(KvBatchOp::Put {
+        namespace: CHECKPOINTS_NS.to_owned(),
+        key: checkpoint.session_id.clone(),
+        value,
+        expected_version: Some(expected_version),
+    })
+}
+
+pub(crate) async fn commit_batch<H: Host>(
+    host: &H,
+    ops: Vec<KvBatchOp>,
+) -> Result<bool, HostError> {
+    if ops.is_empty() {
+        return Ok(true);
+    }
+    let response: KvBatchRes =
+        call_json(host, services::STORAGE, "kv_batch", &KvBatchReq { ops }).await?;
+    Ok(response.applied)
 }
 
 pub(crate) async fn save<H: Host>(host: &H, checkpoint: &LoopCheckpoint) -> Result<(), HostError> {

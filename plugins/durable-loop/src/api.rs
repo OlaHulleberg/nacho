@@ -1,4 +1,4 @@
-use nacho_contracts::agent::{ResumeReq, RunTurnReq};
+use nacho_contracts::agent::{ResumeReq, RunTurnReq, SteerReq};
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use nacho_contracts::topics;
@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::driver;
 use crate::host::{Host, HostError, decode, encode};
+use crate::inbox;
 use crate::store;
 
 pub(crate) async fn dispatch<H: Host>(
@@ -20,10 +21,16 @@ pub(crate) async fn dispatch<H: Host>(
     match method {
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
+        "steer" => steer(host, decode(input)?).await,
         "cancel_turn" => cancel_turn(host, decode(input)?).await,
         "turn_status" => turn_status(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
+}
+
+async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError> {
+    let response = inbox::enqueue(host, request).await?;
+    encode(&response)
 }
 
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {

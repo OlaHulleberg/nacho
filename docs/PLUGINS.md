@@ -134,6 +134,7 @@ All service keys are defined in `nacho_contracts::services`:
 | `service.kernel_control` | `status`, `load_plugin`, `load_plugin_file`, `reload_plugin`, `schedule_reload_plugin`, `enable_plugin`, `disable_plugin`, `unload_plugin`, `revert_plugin`, `list_persisted` | Live plugin lifecycle & WASM persistence. |
 | `service.plugin_repos` | `get_state`, `add_repo`, `remove_repo`, `toggle_repo`, `refresh_repos`, `install_plugin`, `update_plugin`, `update_all`, `revert_plugin` | Signed plugin repository catalog & installs. |
 | `service.session` | `create_session`, `create_child_session`, `delete_session`, `append_event`, `get_events`, `fork_session`, `list_sessions`, `get_checkpoint`, `save_checkpoint` | Conversation threads & durable checkpoints. |
+| `service.loop` | `run_turn`, `resume`, `steer`, `cancel_turn`, `turn_status` | Durable agent execution loop with per-session steer inbox (`steer`) and `agent.pre_model` injection. |
 | `service.providers` | `get_state`, `register_provider`, `unregister_provider`, `save_provider`, `select_model`, `set_reasoning`, `resolve_model`, `refresh_models` | Model provider registry & active model selection. |
 | `service.projects` | `list`, `add`, `select`, `remove`, `git_status`, `git_diff`, `list_files`, `read_file` | Local project directories & git status/diffs. |
 | `service.runtimes` | `list`, `set_default`, `get_thread_runtime`, `set_thread_runtime`, `run_turn`, `compute_status` | Local & remote compute runtime targets. |
@@ -157,7 +158,12 @@ All standard topic names live in `nacho_contracts::topics`:
 - `ui.updated` — triggers live GPUI snapshot refresh (always emit after mutating UI state in `service.storage`!).
 - `kernel.plugin.deactivated` — emitted by the kernel (`{ "plugin_id": "..." }`) whenever a plugin is disabled, unloaded, or hot-swapped.
 - `session.event` — emitted whenever an event is appended to a thread.
-- `agent.step`, `agent.thinking`, `agent.delta`, `agent.tool_call`, `agent.tool_result`, `agent.done`, `agent.cancelled` — durable agent loop lifecycle.
+- `agent.step`, `agent.pre_model`, `agent.thinking`, `agent.delta`, `agent.tool_call`, `agent.tool_result`, `agent.done`, `agent.cancelled` — durable agent loop lifecycle.
+
+### Pre-Model Hook (`agent.pre_model`) & Steer Inbox (`service.loop.steer`)
+- **Cache-safe tail injection:** Before each `model_step` (`phase: "before_step"`) and before a turn finishes (`phase: "before_finish"` when not cancelled and within `max_steps`/`step_budget`), `durable-loop` emits `agent.pre_model` with `PreModelPayload { session_id, turn_id, step, phase, head_system_prompt, append, kv_ops }`. Each `PreModelMessage { content, images, visible }` has no `role` field and is always appended at the tail as `role: "user"`, preserving the leading system prompt and prompt-cache prefix.
+- **Stateless atomic `kv_ops`:** Interceptors must stay stateless during the hook: read versioned keys with `kv_get` and append state updates/deletes (with `expected_version`) to `payload.kv_ops`. `durable-loop` rejects external `kv_ops` targeting its reserved namespaces (`checkpoints`, `loop_checkpoints`, `loop_status`, `loop_stream`, `loop_inbox`), appends any queued `service.loop.steer` follow-ups (`visible: true`) at the tail, and commits the updated checkpoint plus all `kv_ops` in one atomic `kv_batch` CAS (rerunning contributors on conflict).
+- **Priority & visibility:** External `agent.pre_model` interceptors run first in kernel priority order (typically `visible: false`, logged as `context_message`), followed by `service.loop.steer` follow-ups (`visible: true`, logged as `user_message`) so user steers are always the final message the model sees. Context-diff plugins should ignore `phase: "before_finish"`.
 - `exec.output` — live command output chunks.
 - `orchestration.updated`, `swarm.updated`, `github.updated` — subsystem updates.
 

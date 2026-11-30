@@ -354,6 +354,16 @@ impl FakeHost {
 
     fn kv_get(&self, input: Value) -> Result<Value, HostError> {
         let request: KvGetReq = decode(input)?;
+        if request.namespace == store::CHECKPOINTS_NS {
+            let value = self
+                .checkpoint
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+                .and_then(|state| serde_json::to_value(state).ok());
+            let version = u64::from(value.is_some());
+            return encode(&KvGetRes { value, version });
+        }
         let entry = self
             .storage
             .lock()
@@ -385,7 +395,12 @@ impl FakeHost {
             .storage
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let conflicts = batch_conflicts(&guard, &request.ops);
+        let has_cp = self
+            .checkpoint
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some();
+        let conflicts = batch_conflicts(&guard, has_cp, &request.ops);
         if !conflicts.is_empty() {
             return encode(&KvBatchRes {
                 applied: false,
@@ -393,7 +408,7 @@ impl FakeHost {
                 conflicts,
             });
         }
-        let versions = apply_batch(&mut guard, request.ops);
+        let versions = apply_batch(&mut guard, &self.checkpoint, request.ops)?;
         encode(&KvBatchRes {
             applied: true,
             versions,
@@ -404,6 +419,7 @@ impl FakeHost {
 
 fn batch_conflicts(
     store: &std::collections::BTreeMap<(String, String), (Value, u64)>,
+    has_cp: bool,
     ops: &[KvBatchOp],
 ) -> Vec<KvConflict> {
     let mut conflicts = Vec::new();
@@ -413,7 +429,11 @@ fn batch_conflicts(
             | KvBatchOp::Delete { namespace, key, expected_version } => (namespace, key, expected_version),
         };
         if let Some(exp) = expected {
-            let actual = store.get(&(ns.clone(), key.clone())).map_or(0, |(_, v)| *v);
+            let actual = if ns == store::CHECKPOINTS_NS {
+                u64::from(has_cp)
+            } else {
+                store.get(&(ns.clone(), key.clone())).map_or(0, |(_, v)| *v)
+            };
             if actual != *exp {
                 conflicts.push(KvConflict {
                     namespace: ns.clone(),
@@ -429,24 +449,35 @@ fn batch_conflicts(
 
 fn apply_batch(
     store: &mut std::collections::BTreeMap<(String, String), (Value, u64)>,
+    checkpoint: &Mutex<Option<LoopCheckpoint>>,
     ops: Vec<KvBatchOp>,
-) -> Vec<u64> {
+) -> Result<Vec<u64>, HostError> {
     let mut versions = Vec::with_capacity(ops.len());
     for op in ops {
         match op {
             KvBatchOp::Put { namespace, key, value, .. } => {
-                let k = (namespace, key);
-                let next = store.get(&k).map_or(1, |(_, v)| v + 1);
-                store.insert(k, (value, next));
-                versions.push(next);
+                if namespace == store::CHECKPOINTS_NS {
+                    let parsed: LoopCheckpoint = decode(value)?;
+                    *checkpoint.lock().unwrap_or_else(|error| error.into_inner()) = Some(parsed);
+                    versions.push(1);
+                } else {
+                    let k = (namespace, key);
+                    let next = store.get(&k).map_or(1, |(_, v)| v + 1);
+                    store.insert(k, (value, next));
+                    versions.push(next);
+                }
             }
             KvBatchOp::Delete { namespace, key, .. } => {
-                store.remove(&(namespace, key));
+                if namespace == store::CHECKPOINTS_NS {
+                    *checkpoint.lock().unwrap_or_else(|error| error.into_inner()) = None;
+                } else {
+                    store.remove(&(namespace, key));
+                }
                 versions.push(0);
             }
         }
     }
-    versions
+    Ok(versions)
 }
 
 impl Host for FakeHost {

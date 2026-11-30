@@ -1,37 +1,88 @@
-use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, ResumeReq, RunTurnReq, TurnRes};
+use nacho_contracts::agent::{
+    LoopCheckpoint, LoopPhase, PreModelPhase, ResumeReq, RunTurnReq, SteerItem, TurnRes,
+};
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
-use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, ToolDef};
+use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, ImageAttachment, ToolDef};
 use nacho_contracts::projects::{GetSessionProjectReq, ProjectInfo, SessionProjectRes};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json};
+use crate::inbox;
 use crate::machine::{self, Advance, ExecCall};
+use crate::pre_model;
 use crate::store;
 
 const CODE_EXEC: &str = "code_exec";
 const MOCK_PROVIDER: &str = "mock";
 
 pub(crate) async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<TurnRes, HostError> {
-    let previous = store::load(host, &request.session_id).await?;
-    let fresh = previous.is_none();
-    let mut checkpoint = machine::new_turn(previous, &request);
-    if fresh && request.model_config.provider != MOCK_PROVIDER {
-        inject_system_prompt(host, &mut checkpoint).await;
-    }
-    store::save(host, &checkpoint).await?;
+    let (checkpoint, drained_steers) = init_turn_checkpoint(host, &request).await?;
     store::start_turn(host, &checkpoint.session_id).await;
-    let payload = if request.images.is_empty() {
-        json!({"role": "user", "content": request.prompt})
-    } else {
-        json!({"role": "user", "content": request.prompt, "images": request.images})
-    };
-    store::append(host, &checkpoint.session_id, "user_message", payload).await?;
+    for steer in &drained_steers {
+        append_user_event(host, &checkpoint.session_id, &steer.prompt, &steer.images).await?;
+    }
+    append_user_event(host, &checkpoint.session_id, &request.prompt, &request.images).await?;
     emit_ui(host, &checkpoint).await;
     let result = drive(host, checkpoint, request.step_budget).await;
     store::finish_turn(host, &request.session_id).await;
     result
+}
+
+async fn init_turn_checkpoint<H: Host>(
+    host: &H,
+    request: &RunTurnReq,
+) -> Result<(LoopCheckpoint, Vec<SteerItem>), HostError> {
+    for _ in 0..store::MAX_CAS_ATTEMPTS {
+        let (previous, cp_ver) = store::load_versioned(host, &request.session_id).await?;
+        let (steers, inbox_ver) = inbox::load_raw(host, &request.session_id).await?;
+        let fresh = previous.is_none();
+        let mut checkpoint = machine::new_turn(previous, request);
+        if !steers.is_empty() {
+            let prompt_msg = checkpoint.messages.pop();
+            for steer in &steers {
+                checkpoint.messages.push(ChatMessage {
+                    role: "user".to_owned(),
+                    content: steer.prompt.clone(),
+                    images: steer.images.clone(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                });
+            }
+            if let Some(msg) = prompt_msg {
+                checkpoint.messages.push(msg);
+            }
+        }
+        if fresh && request.model_config.provider != MOCK_PROVIDER {
+            inject_system_prompt(host, &mut checkpoint).await;
+        }
+        let mut ops = vec![store::checkpoint_put_op(&checkpoint, cp_ver)?];
+        if !steers.is_empty() {
+            ops.push(inbox::delete_op(&request.session_id, inbox_ver));
+        }
+        if store::commit_batch(host, ops).await? {
+            return Ok((checkpoint, steers));
+        }
+    }
+    Err(HostError::new(
+        "cas_conflict",
+        "run_turn checkpoint exceeded CAS retry attempts",
+    ))
+}
+
+async fn append_user_event<H: Host>(
+    host: &H,
+    session_id: &str,
+    content: &str,
+    images: &[ImageAttachment],
+) -> Result<(), HostError> {
+    let payload = if images.is_empty() {
+        json!({"role": "user", "content": content})
+    } else {
+        json!({"role": "user", "content": content, "images": images})
+    };
+    store::append(host, session_id, "user_message", payload).await
 }
 
 pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, HostError> {
@@ -64,7 +115,8 @@ async fn drive<H: Host>(
             cancelled(host, &mut checkpoint).await?;
             break;
         }
-        if !step_once(host, &mut checkpoint).await? {
+        let within_next_budget = within_budget(budget, steps + 1);
+        if !step_once(host, &mut checkpoint, within_next_budget).await? {
             break;
         }
         steps += 1;
@@ -81,9 +133,13 @@ fn within_budget(budget: Option<u32>, steps: u32) -> bool {
     budget.is_none_or(|limit| steps < limit)
 }
 
-async fn step_once<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result<bool, HostError> {
+async fn step_once<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    within_next_budget: bool,
+) -> Result<bool, HostError> {
     match checkpoint.phase.clone() {
-        LoopPhase::PendingModel => model_step(host, checkpoint).await?,
+        LoopPhase::PendingModel => model_step(host, checkpoint, within_next_budget).await?,
         LoopPhase::PendingExec { call_id, .. } => {
             let call = pending_exec(checkpoint, &call_id)?;
             exec_step(host, checkpoint, call).await?;
@@ -103,7 +159,12 @@ fn pending_exec(checkpoint: &LoopCheckpoint, call_id: &str) -> Result<ExecCall, 
     machine::exec_call(&call).map_err(|error| HostError::new("invalid_tool_call", error))
 }
 
-async fn model_step<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result<(), HostError> {
+async fn model_step<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    within_next_budget: bool,
+) -> Result<(), HostError> {
+    let _ = pre_model::drain(host, checkpoint, PreModelPhase::BeforeStep).await?;
     emit_thinking(host, checkpoint).await;
     store::clear_stream(host, &checkpoint.session_id).await;
     let request = CompleteReq {
@@ -117,7 +178,7 @@ async fn model_step<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Resul
     match result {
         Ok(response) => {
             let advance = machine::accept_model(checkpoint, response);
-            persist_model(host, checkpoint, advance).await
+            persist_model(host, checkpoint, advance, within_next_budget).await
         }
         Err(error) => recover_model_error(host, checkpoint, error.message).await,
     }
@@ -148,14 +209,15 @@ async fn tool_definitions<H: Host>(host: &H) -> Vec<ToolDef> {
 
 async fn persist_model<H: Host>(
     host: &H,
-    checkpoint: &LoopCheckpoint,
+    checkpoint: &mut LoopCheckpoint,
     advance: Advance,
+    within_next_budget: bool,
 ) -> Result<(), HostError> {
     store::save(host, checkpoint).await?;
     match advance {
         Advance::Exec(Some(text)) => on_assistant_prelude(host, checkpoint, text).await,
         Advance::Exec(None) => Ok(()),
-        Advance::Done(answer) => on_done(host, checkpoint, answer).await,
+        Advance::Done(answer) => on_done(host, checkpoint, answer, within_next_budget).await,
         Advance::Failed(error) => on_failure(host, checkpoint, error).await,
     }
 }
@@ -195,8 +257,9 @@ async fn emit_tool_call<H: Host>(
 
 async fn on_done<H: Host>(
     host: &H,
-    checkpoint: &LoopCheckpoint,
+    checkpoint: &mut LoopCheckpoint,
     answer: String,
+    within_next_budget: bool,
 ) -> Result<(), HostError> {
     if !answer.trim().is_empty() {
         let event = json!({"role": "assistant", "content": &answer});
@@ -207,6 +270,13 @@ async fn on_done<H: Host>(
             "content": "Model finished without returning a response."
         });
         store::append(host, &checkpoint.session_id, "error", event).await?;
+    }
+    let can_drain_finish = within_next_budget
+        && checkpoint.step < checkpoint.max_steps
+        && !store::is_cancelled(host, &checkpoint.session_id).await;
+    if can_drain_finish && pre_model::drain(host, checkpoint, PreModelPhase::BeforeFinish).await? {
+        emit_ui(host, checkpoint).await;
+        return Ok(());
     }
     let payload = json!({
         "session_id": &checkpoint.session_id,
