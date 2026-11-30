@@ -504,6 +504,49 @@ fn reservation_ttl_expires_and_renew_extends_lease() {
 }
 
 #[test]
+fn reserve_workload_any_allows_agents_disabled_host_with_checks() {
+    let host = FakeHost::default();
+    let mut runner = make_host("ci-box", 4000, 8192, true);
+    runner.agents_enabled = false;
+    register(&host, runner);
+    let mut down = make_host("down-box", 4000, 8192, false);
+    down.agents_enabled = false;
+    register(&host, down);
+
+    for req in [
+        json!({ "reservation_id": "r-def", "host_id": "ci-box", "cpu_milli": 2000, "memory_mb": 4096 }),
+        json!({ "reservation_id": "r-ag", "host_id": "ci-box", "cpu_milli": 2000, "memory_mb": 4096, "workload": "agents" }),
+        json!({ "reservation_id": "r-auto", "cpu_milli": 2000, "memory_mb": 4096 }),
+    ] {
+        assert!(call(&host, "reserve", req).is_err());
+    }
+
+    let ok_res: HostReservation = decode(ok(
+        &host,
+        "reserve",
+        json!({ "reservation_id": "r-ci-1", "host_id": "ci-box", "cpu_milli": 3000, "memory_mb": 4096, "workload": "any" }),
+    ))
+    .expect("any workload succeeds");
+    assert_eq!(ok_res.host_id, "ci-box");
+
+    let overbook = call(
+        &host,
+        "reserve",
+        json!({ "reservation_id": "r-ci-2", "host_id": "ci-box", "cpu_milli": 2000, "memory_mb": 2048, "workload": "any" }),
+    )
+    .expect_err("capacity enforced");
+    assert_eq!(overbook.code, "insufficient_capacity");
+
+    let unreachable = call(
+        &host,
+        "reserve",
+        json!({ "reservation_id": "r-down", "host_id": "down-box", "cpu_milli": 1000, "memory_mb": 1024, "workload": "any" }),
+    )
+    .expect_err("reachability enforced");
+    assert_eq!(unreachable.code, "host_unavailable");
+}
+
+#[test]
 fn native_manifest_matches_contract() {
     use nacho_kernel::PluginInstance;
     let plugin = ComputeHostsNativePlugin::new();

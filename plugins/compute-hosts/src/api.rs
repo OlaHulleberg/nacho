@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::compute_hosts::{
     ComputeHost, HostExecReq, HostReservation, ListComputeHostsRes, ListReservationsRes,
-    RegisterComputeHostReq, ReleaseHostReq, RenewHostReq, ReserveHostReq, SetHostAgentsReq,
-    UnregisterComputeHostReq,
+    RegisterComputeHostReq, ReleaseHostReq, RenewHostReq, ReserveHostReq, ReserveWorkload,
+    SetHostAgentsReq, UnregisterComputeHostReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::topics;
@@ -234,6 +234,7 @@ async fn exec<H: Host>(host: &H, request: HostExecReq) -> Result<Value, HostErro
 }
 
 fn select_host(hosts: &[ComputeHost], request: &ReserveHostReq) -> Result<String, HostError> {
+    let require_agents = request.workload == ReserveWorkload::Agents;
     if let Some(requested_id) = request.host_id.as_deref() {
         let Some(entry) = hosts.iter().find(|h| h.id == requested_id) else {
             return Err(HostError::new(
@@ -241,7 +242,7 @@ fn select_host(hosts: &[ComputeHost], request: &ReserveHostReq) -> Result<String
                 format!("compute host {requested_id} is not registered"),
             ));
         };
-        if !entry.reachable || !entry.agents_enabled {
+        if !entry.reachable || (require_agents && !entry.agents_enabled) {
             return Err(HostError::new(
                 "host_unavailable",
                 format!("compute host {requested_id} is unavailable for reservations"),
@@ -259,7 +260,7 @@ fn select_host(hosts: &[ComputeHost], request: &ReserveHostReq) -> Result<String
         .iter()
         .filter(|h| {
             h.reachable
-                && h.agents_enabled
+                && (!require_agents || h.agents_enabled)
                 && h.cpu_milli_free >= request.cpu_milli
                 && h.memory_mb_free >= request.memory_mb
         })

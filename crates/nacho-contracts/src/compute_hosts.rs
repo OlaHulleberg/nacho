@@ -65,6 +65,14 @@ pub struct HostExecRes {
     pub exit_code: i32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReserveWorkload {
+    #[default]
+    Agents,
+    Any,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReserveHostReq {
     pub reservation_id: String,
@@ -74,6 +82,8 @@ pub struct ReserveHostReq {
     pub memory_mb: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub workload: ReserveWorkload,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
