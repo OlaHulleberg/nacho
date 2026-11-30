@@ -1,11 +1,11 @@
 use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
-use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, ToolDef};
-use nacho_contracts::projects::{GetSessionProjectReq, ProjectInfo, SessionProjectRes};
+use nacho_contracts::llm::{CompleteReq, CompleteRes, ToolDef};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
+use crate::hooks;
 use crate::host::{Host, HostError, call_json};
 use crate::machine::{self, Advance, ExecCall};
 use crate::store;
@@ -18,7 +18,7 @@ pub(crate) async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<T
     let fresh = previous.is_none();
     let mut checkpoint = machine::new_turn(previous, &request);
     if fresh && request.model_config.provider != MOCK_PROVIDER {
-        inject_system_prompt(host, &mut checkpoint).await;
+        hooks::inject_system_prompt(host, &mut checkpoint).await;
     }
     store::save(host, &checkpoint).await?;
     store::start_turn(host, &checkpoint.session_id).await;
@@ -59,12 +59,13 @@ async fn drive<H: Host>(
     budget: Option<u32>,
 ) -> Result<TurnRes, HostError> {
     let mut steps = 0;
+    let mut last_pre_model_step = None;
     while !machine::terminal(&checkpoint.phase) && within_budget(budget, steps) {
         if store::is_cancelled(host, &checkpoint.session_id).await {
             cancelled(host, &mut checkpoint).await?;
             break;
         }
-        if !step_once(host, &mut checkpoint).await? {
+        if !step_once(host, &mut checkpoint, &mut last_pre_model_step).await? {
             break;
         }
         steps += 1;
@@ -81,9 +82,13 @@ fn within_budget(budget: Option<u32>, steps: u32) -> bool {
     budget.is_none_or(|limit| steps < limit)
 }
 
-async fn step_once<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result<bool, HostError> {
+async fn step_once<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    last_pre_model_step: &mut Option<u32>,
+) -> Result<bool, HostError> {
     match checkpoint.phase.clone() {
-        LoopPhase::PendingModel => model_step(host, checkpoint).await?,
+        LoopPhase::PendingModel => model_step(host, checkpoint, last_pre_model_step).await?,
         LoopPhase::PendingExec { call_id, .. } => {
             let call = pending_exec(checkpoint, &call_id)?;
             exec_step(host, checkpoint, call).await?;
@@ -103,12 +108,24 @@ fn pending_exec(checkpoint: &LoopCheckpoint, call_id: &str) -> Result<ExecCall, 
     machine::exec_call(&call).map_err(|error| HostError::new("invalid_tool_call", error))
 }
 
-async fn model_step<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result<(), HostError> {
+async fn model_step<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    last_pre_model_step: &mut Option<u32>,
+) -> Result<(), HostError> {
+    if *last_pre_model_step != Some(checkpoint.step) {
+        *last_pre_model_step = Some(checkpoint.step);
+        let pending = hooks::collect_pre_model(host, checkpoint).await?;
+        if !pending.is_empty() {
+            hooks::commit_pre_model(host, checkpoint, pending).await?;
+            emit_ui(host, checkpoint).await;
+        }
+    }
     emit_thinking(host, checkpoint).await;
     store::clear_stream(host, &checkpoint.session_id).await;
     let request = CompleteReq {
         config: checkpoint.model_config.clone(),
-        messages: checkpoint.messages.clone(),
+        messages: hooks::messages_for_model(checkpoint),
         tools: tool_definitions(host).await,
         stream_session_id: stream_session(checkpoint),
     };
@@ -117,7 +134,7 @@ async fn model_step<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Resul
     match result {
         Ok(response) => {
             let advance = machine::accept_model(checkpoint, response);
-            persist_model(host, checkpoint, advance).await
+            persist_model(host, checkpoint, advance, last_pre_model_step).await
         }
         Err(error) => recover_model_error(host, checkpoint, error.message).await,
     }
@@ -148,14 +165,15 @@ async fn tool_definitions<H: Host>(host: &H) -> Vec<ToolDef> {
 
 async fn persist_model<H: Host>(
     host: &H,
-    checkpoint: &LoopCheckpoint,
+    checkpoint: &mut LoopCheckpoint,
     advance: Advance,
+    last_pre_model_step: &mut Option<u32>,
 ) -> Result<(), HostError> {
     store::save(host, checkpoint).await?;
     match advance {
         Advance::Exec(Some(text)) => on_assistant_prelude(host, checkpoint, text).await,
         Advance::Exec(None) => Ok(()),
-        Advance::Done(answer) => on_done(host, checkpoint, answer).await,
+        Advance::Done(answer) => on_done(host, checkpoint, answer, last_pre_model_step).await,
         Advance::Failed(error) => on_failure(host, checkpoint, error).await,
     }
 }
@@ -195,13 +213,28 @@ async fn emit_tool_call<H: Host>(
 
 async fn on_done<H: Host>(
     host: &H,
-    checkpoint: &LoopCheckpoint,
+    checkpoint: &mut LoopCheckpoint,
     answer: String,
+    last_pre_model_step: &mut Option<u32>,
 ) -> Result<(), HostError> {
     if !answer.trim().is_empty() {
         let event = json!({"role": "assistant", "content": &answer});
         store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
-    } else {
+    }
+    if !store::is_cancelled(host, &checkpoint.session_id).await
+        && checkpoint.step < checkpoint.max_steps
+        && *last_pre_model_step != Some(checkpoint.step)
+    {
+        *last_pre_model_step = Some(checkpoint.step);
+        let pending = hooks::collect_pre_model(host, checkpoint).await?;
+        if !pending.is_empty() {
+            checkpoint.phase = LoopPhase::PendingModel;
+            hooks::commit_pre_model(host, checkpoint, pending).await?;
+            emit_ui(host, checkpoint).await;
+            return Ok(());
+        }
+    }
+    if answer.trim().is_empty() {
         let event = json!({
             "role": "system",
             "content": "Model finished without returning a response."
@@ -358,6 +391,7 @@ async fn cancelled<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result
     machine::set_completed(checkpoint, "Stopped.");
     store::save(host, checkpoint).await?;
     store::clear_stream(host, &checkpoint.session_id).await;
+    store::clear_steer(host, &checkpoint.session_id).await;
     let payload = json!({
         "session_id": &checkpoint.session_id,
         "turn_id": checkpoint.turn_id,
@@ -368,102 +402,6 @@ async fn cancelled<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result
     let _ = host.emit(topics::AGENT_DONE, payload).await;
     emit_ui(host, checkpoint).await;
     Ok(())
-}
-
-async fn inject_system_prompt<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) {
-    let project = session_project(host, &checkpoint.session_id).await;
-    let tools = tool_definitions(host).await;
-    checkpoint.messages.insert(
-        0,
-        ChatMessage {
-            role: "system".to_owned(),
-            content: system_prompt(project.as_ref(), &tools),
-            images: Vec::new(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        },
-    );
-}
-
-async fn session_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
-    let request = GetSessionProjectReq {
-        session_id: session_id.to_owned(),
-    };
-    let response: SessionProjectRes =
-        call_json(host, services::PROJECTS, "get_session_project", &request)
-            .await
-            .ok()?;
-    response.project
-}
-
-fn system_prompt(project: Option<&ProjectInfo>, tools: &[ToolDef]) -> String {
-    let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
-    let has_shell = names.contains(&"run_command");
-    let verify = if has_shell {
-        "and use run_command to verify your work."
-    } else {
-        "and use code_exec when you need to run code."
-    };
-    let tool_list = if names.is_empty() {
-        "read_file, write_file, edit_file, list_files, search_files, code_exec".to_owned()
-    } else {
-        names.join(", ")
-    };
-    let mut prompt = format!(
-        "You are Nacho, an autonomous coding agent. Inspect the project before changing it, \
-         prefer edit_file for surgical changes, {verify} Available tools: {tool_list}. \
-         On remote runtimes, fast file and POSIX shell commands run instantly in a lightweight \
-         isolate; compilers, test suites, and native toolchains (cargo, npm, pytest, git) \
-         escalate automatically to an on-demand Linux container (or pass backend: \"container\" \
-         with an optional timeout_ms)."
-    );
-    if let Some(project) = project {
-        prompt.push_str(&format!(
-            "\nActive project: {} at {}.",
-            project.name, project.root_path
-        ));
-        if let Some(branch) = &project.git_branch {
-            prompt.push_str(&format!(" Git branch: {branch}."));
-        }
-        if project.changed_count > 0 {
-            prompt.push_str(&format!(" {} files changed.", project.changed_count));
-        }
-    }
-    append_orchestration_hints(&mut prompt, &names);
-    prompt
-}
-
-fn append_orchestration_hints(prompt: &mut String, names: &[&str]) {
-    if names.contains(&"delegate_task") {
-        prompt.push_str(
-            "\nOrchestration: use delegate_task (with role and async/wait mode) to spawn \
-             isolated subagents, task_status/task_cancel to manage them, and launch_thread, \
-             list_threads, read_thread, send_to_thread, and wait_thread to coordinate across \
-             top-level threads.",
-        );
-    }
-    if names.contains(&"swarm_add") {
-        prompt.push_str(
-            "\nSwarm: when coordinating a multi-agent swarm, use swarm_title to name the goal, \
-             swarm_add to spawn named workers (or n copies / sharded tasks), swarm_post with \
-             @mentions or @all to communicate on the shared board, swarm_read and swarm_status \
-             to check progress, and swarm_kill to retire finished workers.",
-        );
-    }
-    if names.contains(&"nacho_docs")
-        || names.contains(&"plugin_list")
-        || names.contains(&"ui_set_theme")
-    {
-        prompt.push_str(
-            "\nSelf-extensibility: you are running inside Nacho, a live hot-swappable Cordis \
-             microkernel where UI surfaces, themes, layouts, tools, and integrations are equal \
-             plugins (docs: https://github.com/OlaHulleberg/nacho/tree/main/docs). When asked \
-             to customize Nacho, live-edit the UI/theme, or build/load/toggle/install plugins, \
-             call nacho_docs first for exact contracts and recipes, use ui_* tools for instant \
-             live edits, or plugin_scaffold + wasm32-wasip2 build + plugin_load_file/wasm for \
-             stateful WASM plugins.",
-        );
-    }
 }
 
 async fn emit_thinking<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {

@@ -30,6 +30,8 @@ pub struct LoopCheckpoint {
     pub phase: LoopPhase,
     pub messages: Vec<ChatMessage>,
     pub model_config: ModelConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,10 +45,65 @@ pub struct RunTurnReq {
     pub max_steps: u32,
     #[serde(default)]
     pub step_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
 }
 
 fn default_max_steps() -> u32 {
     12
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemPromptSection {
+    pub id: String,
+    #[serde(default)]
+    pub priority: i32,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemPromptPayload {
+    pub session_id: String,
+    pub base: String,
+    #[serde(default)]
+    pub sections: Vec<SystemPromptSection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreModelMessage {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::llm::ImageAttachment>,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreModelPayload {
+    pub session_id: String,
+    pub turn_id: u64,
+    pub step: u32,
+    #[serde(default)]
+    pub messages: Vec<PreModelMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SteerReq {
+    pub session_id: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::llm::ImageAttachment>,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SteerRes {
+    pub queued: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

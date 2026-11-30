@@ -304,6 +304,29 @@ fn bind_session_and_resolve_project() {
 }
 
 #[test]
+fn intercept_system_prompt_injects_stable_project_without_git_state() {
+    let host = FakeHost::new();
+    let info = add(&host, "/work/nacho", Some("Nacho"));
+    let project_id = info["id"].as_str().unwrap().to_owned();
+    let bind = ProjectSessionReq {
+        session_id: "s-prompt".to_owned(),
+        project_id,
+    };
+    call(&host, "bind_session", encode(&bind).unwrap()).unwrap();
+    let payload = json!({
+        "session_id": "s-prompt",
+        "base": "Base prompt.",
+        "sections": []
+    });
+    let updated = block_on(api::intercept_system_prompt(&host, payload)).unwrap();
+    let sections = updated["sections"].as_array().unwrap();
+    assert_eq!(sections.len(), 1);
+    let content = sections[0]["content"].as_str().unwrap();
+    assert!(content.contains("Active project: Nacho at /work/nacho."));
+    assert!(!content.contains("Git branch"));
+}
+
+#[test]
 fn get_session_project_falls_back_to_active() {
     let host = FakeHost::new();
     block_on(api::mount(&host)).unwrap();

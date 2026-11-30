@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use nacho_contracts::agent::{SystemPromptPayload, SystemPromptSection};
 use nacho_contracts::projects::{
     AddProjectReq, GetSessionProjectReq, GitDiffReq, GitDiffRes, GitStatusReq, GitStatusRes,
     ListProjectsRes, ListSessionProjectsRes, LocalFsListReq, LocalFsListRes, LocalFsReadReq,
@@ -20,6 +21,43 @@ use crate::store::{self, StoredProject};
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let _ = ensure_initial(host).await;
     Ok(())
+}
+
+pub(crate) async fn intercept_system_prompt<H: Host>(
+    host: &H,
+    input: Value,
+) -> Result<Value, HostError> {
+    let Ok(mut payload) = decode::<SystemPromptPayload>(input.clone()) else {
+        return Ok(input);
+    };
+    let Some(project) = resolve_session_project_raw(host, &payload.session_id).await? else {
+        return Ok(input);
+    };
+    payload.sections.push(SystemPromptSection {
+        id: "nacho.projects".to_owned(),
+        priority: 10,
+        content: format!("Active project: {} at {}.", project.name, project.root_path),
+    });
+    encode(&payload)
+}
+
+async fn resolve_session_project_raw<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<Option<StoredProject>, HostError> {
+    let mut project = resolve_project(host, None, Some(session_id)).await?;
+    if let Some(root_override) = store::session_root(host, session_id).await? {
+        if let Some(ref mut item) = project {
+            item.root_path = root_override;
+        } else {
+            project = Some(StoredProject {
+                id: format!("wt-{session_id}"),
+                name: paths::project_name(&root_override),
+                root_path: root_override,
+            });
+        }
+    }
+    Ok(project)
 }
 
 pub(crate) async fn dispatch<H: Host>(

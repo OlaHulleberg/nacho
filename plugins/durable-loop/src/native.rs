@@ -77,12 +77,12 @@ impl Host for ContextHost {
         })
     }
 
-    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<Value, HostError>> {
         let ctx = self.ctx.clone();
         Box::pin(async move {
             let payload = Payload::json(&data).map_err(host_error)?;
-            let _ = ctx.emit(topic, payload).await.map_err(host_error)?;
-            Ok(())
+            let out = ctx.emit(topic, payload).await.map_err(host_error)?;
+            response_json(&out)
         })
     }
 }

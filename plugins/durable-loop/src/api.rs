@@ -1,4 +1,4 @@
-use nacho_contracts::agent::{ResumeReq, RunTurnReq};
+use nacho_contracts::agent::{ResumeReq, RunTurnReq, SteerReq, SteerRes};
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use nacho_contracts::topics;
@@ -20,6 +20,7 @@ pub(crate) async fn dispatch<H: Host>(
     match method {
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
+        "steer" => steer(host, decode(input)?).await,
         "cancel_turn" => cancel_turn(host, decode(input)?).await,
         "turn_status" => turn_status(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
@@ -34,6 +35,20 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
     let response = driver::resume(host, request).await?;
     encode(&response)
+}
+
+async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError> {
+    if request.content.trim().is_empty() && request.images.is_empty() {
+        return Err(HostError::new("empty_steer", "steer message is empty"));
+    }
+    let queued = store::enqueue_steer(host, &request).await?;
+    let payload = json!({
+        "session_id": &request.session_id,
+        "action": "steer",
+        "queued": queued
+    });
+    let _ = host.emit(topics::UI_UPDATED, payload).await;
+    encode(&SteerRes { queued })
 }
 
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {

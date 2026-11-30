@@ -207,7 +207,7 @@ fn inspect_defs() -> Vec<ToolDef> {
     vec![
         tool(
             "nacho_docs",
-            "Read Nacho plugin authoring, WIT SDK, services, UiNode, slots, themes, and live UI recipes.",
+            "Call first when customizing Nacho, live-editing UI/themes, or building/loading/toggling plugins. Reads Nacho Core/Framework/Plugin architecture, WIT SDK, services, ui-shell extensions, and recipes.",
             json!({
                 "type": "object",
                 "properties": {
@@ -230,7 +230,7 @@ fn inspect_defs() -> Vec<ToolDef> {
         ),
         tool(
             "ui_inspect",
-            "Inspect active Nacho UI surfaces, slots, additive extension slots, merged ThemePatch, and LayoutPatch.",
+            "Inspect active Nacho root UI surfaces, ui-shell extensions and slots, merged ThemePatch, and LayoutPatch.",
             json!({ "type": "object", "properties": {} }),
         ),
     ]

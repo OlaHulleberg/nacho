@@ -1,4 +1,9 @@
-use nacho_contracts::agent::LoopCheckpoint;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex, OnceLock};
+
+use nacho_contracts::agent::{LoopCheckpoint, PreModelMessage, SteerReq};
 use nacho_contracts::services;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
@@ -13,6 +18,7 @@ use crate::host::{Host, HostError, call_json, call_void};
 const STATUS_NS: &str = "loop_status";
 const CANCEL_NS: &str = "loop_cancel";
 const STREAM_NS: &str = "loop_stream";
+const INBOX_NS: &str = "loop_inbox";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct LoopStatus {
@@ -189,4 +195,91 @@ async fn put_status<H: Host>(
         value,
     };
     call_void(host, services::STORAGE, "kv_put", &request).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn inbox_lock(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|error| error.into_inner());
+    Arc::clone(
+        guard
+            .entry(session_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+pub(crate) async fn enqueue_steer<H: Host>(
+    host: &H,
+    request: &SteerReq,
+) -> Result<usize, HostError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _guard = inbox_lock(&request.session_id).lock_owned().await;
+    let mut items = load_inbox(host, &request.session_id).await?;
+    items.push(PreModelMessage {
+        content: request.content.clone(),
+        images: request.images.clone(),
+        visible: request.visible,
+    });
+    let count = items.len();
+    save_inbox(host, &request.session_id, &items).await?;
+    Ok(count)
+}
+
+pub(crate) async fn drain_steer<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<Vec<PreModelMessage>, HostError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _guard = inbox_lock(session_id).lock_owned().await;
+    let items = load_inbox(host, session_id).await?;
+    if !items.is_empty() {
+        let req = KvDeleteReq {
+            namespace: INBOX_NS.to_owned(),
+            key: session_id.to_owned(),
+        };
+        let _ = call_void(host, services::STORAGE, "kv_delete", &req).await;
+    }
+    Ok(items)
+}
+
+pub(crate) async fn clear_steer<H: Host>(host: &H, session_id: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _guard = inbox_lock(session_id).lock_owned().await;
+    let req = KvDeleteReq {
+        namespace: INBOX_NS.to_owned(),
+        key: session_id.to_owned(),
+    };
+    let _ = call_void(host, services::STORAGE, "kv_delete", &req).await;
+}
+
+async fn load_inbox<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<Vec<PreModelMessage>, HostError> {
+    let req = KvGetReq {
+        namespace: INBOX_NS.to_owned(),
+        key: session_id.to_owned(),
+    };
+    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
+    match res.value {
+        Some(value) => serde_json::from_value(value)
+            .map_err(|error| HostError::new("inbox_decode", error.to_string())),
+        None => Ok(Vec::new()),
+    }
+}
+
+async fn save_inbox<H: Host>(
+    host: &H,
+    session_id: &str,
+    items: &[PreModelMessage],
+) -> Result<(), HostError> {
+    let value = serde_json::to_value(items)
+        .map_err(|error| HostError::new("inbox_encode", error.to_string()))?;
+    let req = KvPutReq {
+        namespace: INBOX_NS.to_owned(),
+        key: session_id.to_owned(),
+        value,
+    };
+    call_void(host, services::STORAGE, "kv_put", &req).await
 }

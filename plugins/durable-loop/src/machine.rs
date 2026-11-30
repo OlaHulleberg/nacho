@@ -52,6 +52,7 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
         phase: LoopPhase::PendingModel,
         messages,
         model_config: request.model_config.clone(),
+        supports_vision: request.supports_vision,
     };
     checkpoint.messages.push(ChatMessage {
         role: "user".to_owned(),

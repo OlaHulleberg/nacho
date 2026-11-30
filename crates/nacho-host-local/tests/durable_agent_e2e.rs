@@ -200,6 +200,7 @@ async fn durable_loop_survives_full_kernel_restart_and_hot_swap() -> Result<(), 
             model_config: mock_model(),
             max_steps: 8,
             step_budget: Some(1),
+            supports_vision: None,
         },
     )
     .await?;

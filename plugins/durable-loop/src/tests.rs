@@ -2,10 +2,14 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Mutex;
 
-use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, ResumeReq, RunTurnReq, TurnRes};
+use nacho_contracts::agent::{
+    LoopCheckpoint, LoopPhase, PreModelMessage, PreModelPayload, ResumeReq, RunTurnReq, SteerRes,
+    SystemPromptPayload, SystemPromptSection, TurnRes,
+};
 use nacho_contracts::exec::{CodeModeRunRes, ExecBackendHint};
-use nacho_contracts::llm::{CompleteReq, CompleteRes, ModelConfig, ToolCall, ToolDef};
-use nacho_contracts::projects::{GetSessionProjectReq, ProjectInfo, SessionProjectRes};
+use nacho_contracts::llm::{
+    CompleteReq, CompleteRes, ImageAttachment, ModelConfig, ToolCall, ToolDef,
+};
 use nacho_contracts::services;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
@@ -40,6 +44,7 @@ fn request(max_steps: u32, step_budget: Option<u32>) -> RunTurnReq {
         model_config: model_config(),
         max_steps,
         step_budget,
+        supports_vision: None,
     }
 }
 
@@ -52,6 +57,7 @@ fn checkpoint(max_steps: u32) -> LoopCheckpoint {
         phase: LoopPhase::Idle,
         messages: Vec::new(),
         model_config: model_config(),
+        supports_vision: None,
     }
 }
 
@@ -215,7 +221,8 @@ struct FakeHost {
     invocations: Mutex<Vec<String>>,
     tools: bool,
     extra_tools: Vec<String>,
-    project: Option<ProjectInfo>,
+    prompt_sections: Vec<SystemPromptSection>,
+    pre_model_inject: Mutex<VecDeque<Vec<PreModelMessage>>>,
 }
 
 impl FakeHost {
@@ -229,7 +236,6 @@ impl FakeHost {
             (services::CODEMODE, "run") => self.run_code(),
             (services::TOOLS, "list_defs") => self.list_defs(),
             (services::TOOLS, "invoke") => self.invoke_tool(input),
-            (services::PROJECTS, "get_session_project") => self.session_project(input),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
@@ -342,14 +348,6 @@ impl FakeHost {
         })
     }
 
-    fn session_project(&self, input: Value) -> Result<Value, HostError> {
-        let request: GetSessionProjectReq = decode(input)?;
-        encode(&SessionProjectRes {
-            session_id: request.session_id,
-            project: self.project.clone(),
-        })
-    }
-
     fn kv_get(&self, input: Value) -> Result<Value, HostError> {
         let request: KvGetReq = decode(input)?;
         let value = self
@@ -391,12 +389,37 @@ impl Host for FakeHost {
         Box::pin(async move { result })
     }
 
-    fn emit<'a>(&'a self, topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<Value, HostError>> {
         self.emitted
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(topic.to_owned());
-        Box::pin(async { Ok(()) })
+        let out = self.intercept_event(topic, data);
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+impl FakeHost {
+    fn intercept_event(&self, topic: &str, data: Value) -> Value {
+        if topic == topics::AGENT_SYSTEM_PROMPT
+            && !self.prompt_sections.is_empty()
+            && let Ok(mut payload) = serde_json::from_value::<SystemPromptPayload>(data.clone())
+        {
+            payload.sections.extend(self.prompt_sections.clone());
+            return serde_json::to_value(payload).unwrap_or(data);
+        }
+        if topic == topics::AGENT_PRE_MODEL
+            && let Some(extra) = self
+                .pre_model_inject
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pop_front()
+            && let Ok(mut payload) = serde_json::from_value::<PreModelPayload>(data.clone())
+        {
+            payload.messages.extend(extra);
+            return serde_json::to_value(payload).unwrap_or(data);
+        }
+        data
     }
 }
 
@@ -413,16 +436,6 @@ fn named_tool(name: &str) -> ToolDef {
         name: name.to_owned(),
         description: String::new(),
         parameters: json!({}),
-    }
-}
-
-fn project() -> ProjectInfo {
-    ProjectInfo {
-        id: "p1".to_owned(),
-        name: "demo".to_owned(),
-        root_path: "/work/demo".to_owned(),
-        git_branch: Some("main".to_owned()),
-        changed_count: 2,
     }
 }
 
@@ -905,43 +918,49 @@ fn cancel_survives_a_status_update_and_clears_with_the_turn() {
 }
 
 #[test]
-fn new_conversation_injects_coding_system_prompt() {
+fn new_conversation_composes_system_prompt_via_hook_sorted_by_priority() {
     let host = FakeHost {
-        project: Some(project()),
+        prompt_sections: vec![
+            SystemPromptSection {
+                id: "late".to_owned(),
+                priority: 50,
+                content: "Second section.".to_owned(),
+            },
+            SystemPromptSection {
+                id: "early".to_owned(),
+                priority: 10,
+                content: "First section.".to_owned(),
+            },
+        ],
         ..FakeHost::default()
     };
     host.completions
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .push_back(response("ok", Vec::new()));
-    let mut request = request(4, None);
-    request.model_config.provider = "openai-compatible".to_owned();
-    let _ = block_on(driver::run_turn(&host, request));
-    let requests = requests(&host);
-    let Some(first) = requests.first() else {
-        return;
-    };
-    assert_eq!(first.messages[0].role, "system");
-    assert!(first.messages[0].content.contains("/work/demo"));
-    assert!(first.messages[0].content.contains("main"));
-    assert!(first.tools.iter().any(|tool| tool.name == "code_exec"));
+    let mut req = request(4, None);
+    req.model_config.provider = "openai-compatible".to_owned();
+    let _ = block_on(driver::run_turn(&host, req));
+    let reqs = requests(&host);
+    let content = &reqs[0].messages[0].content;
+    assert_eq!(reqs[0].messages[0].role, "system");
+    let first_idx = content.find("First section.").unwrap();
+    let second_idx = content.find("Second section.").unwrap();
+    assert!(first_idx < second_idx);
 }
 
 #[test]
 fn mock_provider_keeps_history_deterministic() {
-    let host = FakeHost {
-        project: Some(project()),
-        ..FakeHost::default()
-    };
+    let host = FakeHost::default();
     host.completions
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .push_back(response("ok", Vec::new()));
-    let mut request = request(4, None);
-    request.model_config.provider = "mock".to_owned();
-    let _ = block_on(driver::run_turn(&host, request));
-    let requests = requests(&host);
-    let Some(first) = requests.first() else {
+    let mut req = request(4, None);
+    req.model_config.provider = "mock".to_owned();
+    let _ = block_on(driver::run_turn(&host, req));
+    let reqs = requests(&host);
+    let Some(first) = reqs.first() else {
         return;
     };
     assert_eq!(first.messages[0].role, "user");
@@ -953,44 +972,93 @@ fn mock_provider_keeps_history_deterministic() {
 fn real_provider_requests_stream_for_session() {
     let host = scripted_host();
     let _ = block_on(driver::run_turn(&host, request(4, Some(1))));
-    let requests = requests(&host);
-    let Some(first) = requests.first() else {
+    let reqs = requests(&host);
+    let Some(first) = reqs.first() else {
         return;
     };
     assert_eq!(first.stream_session_id.as_deref(), Some("session"));
 }
 
 #[test]
-fn self_extensibility_hint_only_appears_when_devtools_tools_are_active() {
-    let without = FakeHost {
-        tools: true,
-        project: Some(project()),
-        ..FakeHost::default()
-    };
-    without
-        .completions
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(response("ok", Vec::new()));
-    let mut req = request(4, None);
-    req.model_config.provider = "openai-compatible".to_owned();
-    let _ = block_on(driver::run_turn(&without, req.clone()));
-    let without_prompt = requests(&without)[0].messages[0].content.clone();
-    assert!(!without_prompt.contains("nacho_docs"));
+fn steer_queues_and_drains_into_pre_model_and_pre_done_continues_turn() {
+    let host = FakeHost::default();
+    let steer_val = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "steer",
+        json!({ "session_id": "session", "content": "actually use rust" }),
+    ))
+    .unwrap();
+    let steer_res: SteerRes = decode(steer_val).unwrap();
+    assert_eq!(steer_res.queued, 1);
 
-    let with_devtools = FakeHost {
-        tools: true,
-        extra_tools: vec!["nacho_docs".to_owned()],
-        project: Some(project()),
-        ..FakeHost::default()
-    };
-    with_devtools
-        .completions
+    host.pre_model_inject
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(vec![PreModelMessage {
+            content: "internal note".to_owned(),
+            images: Vec::new(),
+            visible: false,
+        }]);
+    host.pre_model_inject
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(vec![PreModelMessage {
+            content: "one more thing".to_owned(),
+            images: Vec::new(),
+            visible: true,
+        }]);
+    host.completions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend([
+            response("first answer", Vec::new()),
+            response("final answer", Vec::new()),
+        ]);
+
+    let turn = block_on(driver::run_turn(&host, request(6, None))).unwrap();
+    assert_eq!(
+        turn.phase,
+        LoopPhase::Completed {
+            answer: "final answer".to_owned()
+        }
+    );
+    let reqs = requests(&host);
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0].messages.iter().any(|m| m.content == "actually use rust"));
+    assert!(reqs[0].messages.iter().any(|m| m.content == "internal note"));
+    assert!(reqs[1].messages.iter().any(|m| m.content == "one more thing"));
+    assert!(event_kinds(&host).iter().any(|k| k == "context_message"));
+}
+
+#[test]
+fn non_vision_model_strips_historical_images_in_request_copy() {
+    let host = FakeHost::default();
+    let mut prev = checkpoint(4);
+    prev.messages.push(nacho_contracts::llm::ChatMessage {
+        role: "user".to_owned(),
+        content: "see screenshot".to_owned(),
+        images: vec![ImageAttachment {
+            id: "img-1".to_owned(),
+            name: "shot.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            data_base64: "AAAA".to_owned(),
+            size_bytes: 3,
+        }],
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+    });
+    *host.checkpoint.lock().unwrap_or_else(|e| e.into_inner()) = Some(prev);
+    host.completions
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back(response("ok", Vec::new()));
-    let _ = block_on(driver::run_turn(&with_devtools, req));
-    let with_prompt = requests(&with_devtools)[0].messages[0].content.clone();
-    assert!(with_prompt.contains("nacho_docs"));
-    assert!(with_prompt.contains("https://github.com/OlaHulleberg/nacho/tree/main/docs"));
+
+    let mut req = request(4, None);
+    req.supports_vision = Some(false);
+    let _ = block_on(driver::run_turn(&host, req)).unwrap();
+    let reqs = requests(&host);
+    let first_user = &reqs[0].messages[0];
+    assert!(first_user.images.is_empty());
+    assert!(first_user.content.contains("[image omitted]"));
 }
