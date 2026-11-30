@@ -1,9 +1,16 @@
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.hostname === "www.getnacho.app" || url.hostname === "www.nachobot.dev") {
+    if (
+      url.hostname === "www.getnacho.app" ||
+      url.hostname === "www.nachobot.dev" ||
+      url.hostname === "www.nachoapp.dev"
+    ) {
       url.hostname = url.hostname.slice(4);
       return Response.redirect(url.toString(), 301);
+    }
+    if (url.hostname === "nachoapp.dev" && url.pathname === "/") {
+      return Response.redirect("https://getnacho.app/download/", 302);
     }
 
     const response = await env.ASSETS.fetch(request);

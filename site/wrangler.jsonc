@@ -7,12 +7,15 @@
     "directory": "./dist",
     "binding": "ASSETS",
     "html_handling": "auto-trailing-slash",
-    "not_found_handling": "404-page"
+    "not_found_handling": "404-page",
+    "run_worker_first": ["/"]
   },
   "routes": [
     { "pattern": "getnacho.app", "custom_domain": true },
     { "pattern": "www.getnacho.app", "custom_domain": true },
     { "pattern": "nachobot.dev", "custom_domain": true },
-    { "pattern": "www.nachobot.dev", "custom_domain": true }
+    { "pattern": "www.nachobot.dev", "custom_domain": true },
+    { "pattern": "nachoapp.dev", "custom_domain": true },
+    { "pattern": "www.nachoapp.dev", "custom_domain": true }
   ]
 }

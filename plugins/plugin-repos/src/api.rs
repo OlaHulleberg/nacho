@@ -204,6 +204,7 @@ async fn build_added_source<H: Host>(
             let src = RepoSource {
                 id: meta.repo_id.clone(),
                 name: meta.custom_name.unwrap_or_else(|| index.repo.name.clone()),
+                owner: index.repo.owner.clone(),
                 description: index.repo.description.clone(),
                 url: meta.url,
                 enabled: true,
@@ -224,6 +225,7 @@ async fn build_added_source<H: Host>(
                 .custom_name
                 .or_else(|| auth::extract_url_host(&meta.url))
                 .unwrap_or(meta.repo_id),
+            owner: String::new(),
             description: "Sign in to load signed plugin catalog.".to_owned(),
             url: meta.url,
             enabled: true,
@@ -369,6 +371,7 @@ async fn sync_source_in_place<H: Host>(host: &H, source: &mut RepoSource) -> Res
     match fetch_index_outcome(host, Some(&source.id), &source.url, pinned, expected_fp).await {
         Ok(IndexFetch::Verified { index, pub_hex, fp }) => {
             source.name = index.repo.name.clone();
+            source.owner = index.repo.owner.clone();
             source.description = index.repo.description.clone();
             source.public_key = pub_hex;
             source.fingerprint = fp;
@@ -758,6 +761,7 @@ fn build_catalog_item(
         source_url: entry.source_url,
         repo_id: source.id.clone(),
         repo_name: source.name.clone(),
+        repo_owner: source.owner.clone(),
         installed_version,
         status,
         persisted_wasm,

@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoMeta {
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
     #[serde(default)]
     pub description: String,
     pub url: String,
@@ -179,6 +181,7 @@ mod tests {
             format_version: 1,
             repo: RepoMeta {
                 name: "Public".to_owned(),
+                owner: String::new(),
                 description: String::new(),
                 url: "https://pub.test".to_owned(),
                 public_key: pub_hex.clone(),
@@ -196,6 +199,7 @@ mod tests {
             format_version: 1,
             repo: RepoMeta {
                 name: "Private".to_owned(),
+                owner: "Acme Corp".to_owned(),
                 description: String::new(),
                 url: "https://priv.test".to_owned(),
                 public_key: pub_hex,

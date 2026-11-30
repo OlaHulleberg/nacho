@@ -7,8 +7,8 @@ use serde_json::Value;
 use crate::crypto;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::manifest::{
-    LEGACY_OFFICIAL_REPO_URL, OFFICIAL_PUBLIC_KEY, OFFICIAL_REPO_ID, OFFICIAL_REPO_NAME,
-    OFFICIAL_REPO_URL,
+    LEGACY_OFFICIAL_REPO_URLS, OFFICIAL_PUBLIC_KEY, OFFICIAL_REPO_ID, OFFICIAL_REPO_NAME,
+    OFFICIAL_REPO_OWNER, OFFICIAL_REPO_URL,
 };
 use crate::model::{
     InstalledRecord, PendingDeviceAuth, RepoAuthState, RepoSettings, RepoSource, SignedRepoIndex,
@@ -41,11 +41,15 @@ pub(crate) async fn load_sources<H: Host>(host: &H) -> Result<Vec<RepoSource>, H
 fn migrate_official_url(sources: &mut [RepoSource]) -> bool {
     let mut changed = false;
     for source in sources {
-        if source.id == OFFICIAL_REPO_ID
-            && source.url.trim_end_matches('/') == LEGACY_OFFICIAL_REPO_URL
-        {
-            source.url = OFFICIAL_REPO_URL.to_owned();
-            changed = true;
+        if source.id == OFFICIAL_REPO_ID {
+            if LEGACY_OFFICIAL_REPO_URLS.contains(&source.url.trim_end_matches('/')) {
+                source.url = OFFICIAL_REPO_URL.to_owned();
+                changed = true;
+            }
+            if source.owner.trim().is_empty() {
+                source.owner = OFFICIAL_REPO_OWNER.to_owned();
+                changed = true;
+            }
         }
     }
     changed
@@ -165,6 +169,7 @@ fn default_official_source() -> RepoSource {
     RepoSource {
         id: OFFICIAL_REPO_ID.to_owned(),
         name: OFFICIAL_REPO_NAME.to_owned(),
+        owner: OFFICIAL_REPO_OWNER.to_owned(),
         description: "Official signed WASM plugin repository for Nacho.".to_owned(),
         url: OFFICIAL_REPO_URL.to_owned(),
         enabled: true,

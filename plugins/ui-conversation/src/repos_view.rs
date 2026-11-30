@@ -1,7 +1,7 @@
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode,
-    UiTone,
+    Align, Axis, BorderSide, ButtonVariant, FontWeightSpec, Justify, NodeColors, NodeStyle,
+    SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -69,6 +69,8 @@ pub(crate) enum RepoAuthStateView {
 pub(crate) struct RepoSourceView {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub owner: String,
     pub url: String,
     #[serde(default)]
     pub enabled: bool,
@@ -101,6 +103,8 @@ pub(crate) struct CatalogItemView {
     pub repo_id: String,
     #[serde(default)]
     pub repo_name: String,
+    #[serde(default)]
+    pub repo_owner: String,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -176,9 +180,9 @@ pub(crate) fn browse_section(view: &PluginsViewState, repos: &ReposState) -> Vec
     } else if items.is_empty() {
         empty_box("No plugins match the current search or category.")
     } else {
-        catalog_list(&items)
+        catalog_grid(&items)
     };
-    vec![browse_toolbar(view, repos), list]
+    vec![storefront_banner(repos), browse_toolbar(view, repos), list]
 }
 
 pub(crate) fn repos_section(repos: &ReposState) -> Vec<UiNode> {
@@ -221,7 +225,7 @@ fn browse_toolbar(view: &PluginsViewState, repos: &ReposState) -> UiNode {
             submit_action: Some("set_plugin_search".to_owned()),
         }],
     );
-    let categories = ["all", "providers", "runtimes", "ui", "tools", "core"];
+    let categories = ["all", "providers", "ui", "runtimes", "tools", "core", "themes"];
     let pills: Vec<UiNode> = categories
         .iter()
         .map(|cat| category_button(cat, &view.category))
@@ -251,6 +255,7 @@ fn category_button(cat: &str, current: &str) -> UiNode {
         "ui" => "UI",
         "tools" => "Tools",
         "core" => "Core",
+        "themes" => "Themes",
         _ => "All",
     };
     Action::new(&format!("plugins-cat-{cat}"), SERVICE, "set_plugin_category")
@@ -277,6 +282,7 @@ fn matches_browse(item: &CatalogItemView, view: &PluginsViewState) -> bool {
         || item.name.to_ascii_lowercase().contains(&query)
         || item.summary.to_ascii_lowercase().contains(&query)
         || item.repo_name.to_ascii_lowercase().contains(&query)
+        || item.repo_owner.to_ascii_lowercase().contains(&query)
 }
 
 fn empty_catalog_card() -> UiNode {
@@ -320,47 +326,279 @@ fn empty_catalog_card() -> UiNode {
     )
 }
 
-fn catalog_list(items: &[&CatalogItemView]) -> UiNode {
-    let mut rows = Vec::new();
-    for (idx, item) in items.iter().enumerate() {
-        if idx > 0 {
-            rows.push(UiNode::Divider);
-        }
-        rows.push(catalog_row(item));
-    }
-    nodes::boxed(group_style(), rows)
+struct CategoryTheme {
+    icon: &'static str,
+    label: &'static str,
+    bg: &'static str,
+    border: &'static str,
+    fg: &'static str,
+    card_hover: &'static str,
 }
 
-fn catalog_row(item: &CatalogItemView) -> UiNode {
-    let mut title_items = vec![
-        nodes::bold(&item.name, TextSize::Sm, UiTone::Default),
-        nodes::badge(format!("v{}", item.version), UiTone::Muted),
-        nodes::badge(&item.repo_name, UiTone::Accent),
-    ];
-    if item.size_bytes > 0 {
-        let kb = item.size_bytes.div_ceil(1024);
-        title_items.push(nodes::text(format!("{kb} KB"), TextSize::Xs, UiTone::Muted));
+fn category_theme(category: &str) -> CategoryTheme {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "providers" => CategoryTheme {
+            icon: "cpu",
+            label: "Providers",
+            bg: "#f59e0b26",
+            border: "#f59e0b55",
+            fg: "#fbbf24",
+            card_hover: "#f59e0b14",
+        },
+        "ui" => CategoryTheme {
+            icon: "layout-grid",
+            label: "UI",
+            bg: "#8b5cf626",
+            border: "#a78bfa55",
+            fg: "#c4b5fd",
+            card_hover: "#8b5cf614",
+        },
+        "runtimes" => CategoryTheme {
+            icon: "cloud",
+            label: "Runtimes",
+            bg: "#06b6d426",
+            border: "#22d3ee55",
+            fg: "#67e8f9",
+            card_hover: "#06b6d414",
+        },
+        "tools" => CategoryTheme {
+            icon: "wrench",
+            label: "Tools",
+            bg: "#10b98126",
+            border: "#34d39955",
+            fg: "#6ee7b7",
+            card_hover: "#10b98114",
+        },
+        "core" => CategoryTheme {
+            icon: "layers",
+            label: "Core",
+            bg: "#3b82f626",
+            border: "#60a5fa55",
+            fg: "#93c5fd",
+            card_hover: "#3b82f614",
+        },
+        "themes" => CategoryTheme {
+            icon: "palette",
+            label: "Themes",
+            bg: "#ec489926",
+            border: "#f472b655",
+            fg: "#f9a8d4",
+            card_hover: "#ec489914",
+        },
+        _ => CategoryTheme {
+            icon: "package",
+            label: "Plugin",
+            bg: "#6366f124",
+            border: "#818cf850",
+            fg: "#a5b4fc",
+            card_hover: "#6366f112",
+        },
     }
-    let summary = if item.summary.trim().is_empty() {
-        item.id.clone()
-    } else {
-        format!("{} · {}", item.id, item.summary)
+}
+
+fn storefront_banner(repos: &ReposState) -> UiNode {
+    let active_repos = repos.sources.iter().filter(|s| s.enabled).count();
+    let subtitle = format!(
+        "{} signed WASM plugins across {} active repositories · Ed25519 verified",
+        repos.catalog.len(),
+        active_repos
+    );
+    let badge = color_pill("OFFICIAL STORE", "#ff6b2c2a", "#ff6b2c66", "#ffb088");
+    let title = UiNode::RichText {
+        value: "Discover Plugins".to_owned(),
+        size: TextSize::Lg,
+        tone: UiTone::Default,
+        bold: true,
+        mono: false,
+        color: None,
+        size_px: Some(18),
+        weight: Some(FontWeightSpec::Bold),
     };
-    let info = nodes::boxed(
+    nodes::boxed(
         NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(3),
-            flex_grow: Some(1),
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            justify: Some(Justify::Between),
+            gap: Some(14),
+            padding_x: Some(18),
+            padding_y: Some(16),
+            radius: Some(14),
+            border: Some(BorderSide::All),
+            colors: Some(NodeColors {
+                bg: Some("#1c1732".to_owned()),
+                border: Some("#8b5cf648".to_owned()),
+                hover_bg: None,
+                hover_border: None,
+                text: None,
+                hover_text: None,
+            }),
             ..NodeStyle::default()
         },
         vec![
-            nodes::row(6, title_items),
-            nodes::text(summary, TextSize::Xs, UiTone::Muted),
+            nodes::boxed(
+                NodeStyle {
+                    axis: Axis::Vertical,
+                    gap: Some(5),
+                    flex_grow: Some(1),
+                    ..NodeStyle::default()
+                },
+                vec![
+                    nodes::row(8, vec![badge, title]),
+                    nodes::text(subtitle, TextSize::Xs, UiTone::Muted),
+                ],
+            ),
+            colored_icon_tile("sparkles", "#ff6b2c2e", "#ff6b2c66", "#ff8b52", 42),
+        ],
+    )
+}
+
+fn catalog_grid(items: &[&CatalogItemView]) -> UiNode {
+    UiNode::Grid {
+        columns: 2,
+        gap: 12,
+        children: items.iter().map(|item| catalog_card(item)).collect(),
+    }
+}
+
+fn catalog_card_head(item: &CatalogItemView, theme: &CategoryTheme) -> UiNode {
+    let byline = if !item.repo_owner.trim().is_empty() {
+        format!("by {} · {}", item.repo_owner.trim(), item.repo_name)
+    } else {
+        item.repo_name.clone()
+    };
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(11),
+            ..NodeStyle::default()
+        },
+        vec![
+            colored_icon_tile(theme.icon, theme.bg, theme.border, theme.fg, 40),
+            nodes::boxed(
+                NodeStyle {
+                    axis: Axis::Vertical,
+                    gap: Some(2),
+                    flex_grow: Some(1),
+                    ..NodeStyle::default()
+                },
+                vec![
+                    nodes::bold(&item.name, TextSize::Sm, UiTone::Default),
+                    nodes::text(byline, TextSize::Xs, UiTone::Muted),
+                ],
+            ),
+            color_pill(theme.label, theme.bg, theme.border, theme.fg),
+        ],
+    )
+}
+
+fn catalog_card(item: &CatalogItemView) -> UiNode {
+    let theme = category_theme(&item.category);
+    let summary = if item.summary.trim().is_empty() {
+        item.id.clone()
+    } else {
+        item.summary.clone()
+    };
+    let size_label = if item.size_bytes > 0 {
+        format!("v{} · {} KB", item.version, item.size_bytes.div_ceil(1024))
+    } else {
+        format!("v{}", item.version)
+    };
+    let foot = nodes::justify_row(
+        8,
+        Justify::Between,
+        vec![
+            nodes::text(size_label, TextSize::Xs, UiTone::Muted),
+            catalog_action(item),
         ],
     );
     nodes::boxed(
-        row_style(16, 12),
-        vec![icon_tile("package"), info, catalog_action(item)],
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(11),
+            padding_x: Some(15),
+            padding_y: Some(14),
+            radius: Some(14),
+            bg: Some(SurfaceBg::Card),
+            border: Some(BorderSide::All),
+            full_height: true,
+            colors: Some(NodeColors {
+                bg: None,
+                border: Some(theme.border.to_owned()),
+                hover_bg: Some(theme.card_hover.to_owned()),
+                hover_border: Some(theme.fg.to_owned()),
+                text: None,
+                hover_text: None,
+            }),
+            ..NodeStyle::default()
+        },
+        vec![
+            catalog_card_head(item, &theme),
+            nodes::text(summary, TextSize::Xs, UiTone::Muted),
+            UiNode::Spacer,
+            foot,
+        ],
+    )
+}
+
+fn colored_icon_tile(icon: &str, bg: &str, border: &str, fg: &str, size: u16) -> UiNode {
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            width: Some(size),
+            height: Some(size),
+            radius: Some(11),
+            border: Some(BorderSide::All),
+            align: Some(Align::Center),
+            justify: Some(Justify::Center),
+            colors: Some(NodeColors {
+                bg: Some(bg.to_owned()),
+                border: Some(border.to_owned()),
+                hover_bg: None,
+                hover_border: None,
+                text: None,
+                hover_text: None,
+            }),
+            ..NodeStyle::default()
+        },
+        vec![UiNode::Icon {
+            name: icon.to_owned(),
+            size: Some(size / 2 - 2),
+            tone: UiTone::Default,
+            color: Some(fg.to_owned()),
+        }],
+    )
+}
+
+fn color_pill(label: &str, bg: &str, border: &str, fg: &str) -> UiNode {
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            padding_x: Some(8),
+            padding_y: Some(2),
+            radius: Some(99),
+            border: Some(BorderSide::All),
+            colors: Some(NodeColors {
+                bg: Some(bg.to_owned()),
+                border: Some(border.to_owned()),
+                hover_bg: None,
+                hover_border: None,
+                text: None,
+                hover_text: None,
+            }),
+            ..NodeStyle::default()
+        },
+        vec![UiNode::RichText {
+            value: label.to_owned(),
+            size: TextSize::Xs,
+            tone: UiTone::Default,
+            bold: true,
+            mono: false,
+            color: Some(fg.to_owned()),
+            size_px: Some(10),
+            weight: Some(FontWeightSpec::Semibold),
+        }],
     )
 }
 
@@ -730,7 +968,7 @@ fn auth_consent_summary(cfg: &RepoAuthView) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-fn source_row(src: &RepoSourceView) -> UiNode {
+fn source_row_title(src: &RepoSourceView) -> UiNode {
     let dot_tone = if src.last_error.is_some() {
         UiTone::Danger
     } else if src.enabled {
@@ -738,19 +976,34 @@ fn source_row(src: &RepoSourceView) -> UiNode {
     } else {
         UiTone::Muted
     };
-    let mut title_items = vec![
+    let mut items = vec![
         UiNode::StatusDot {
             tone: dot_tone,
             size: Some(6),
         },
         nodes::bold(&src.name, TextSize::Sm, UiTone::Default),
-        nodes::badge(format!("{} plugins", src.plugin_count), UiTone::Muted),
     ];
-    if let Some(badge) = source_auth_badge(src) {
-        title_items.push(badge);
+    if !src.owner.trim().is_empty() {
+        items.push(color_pill(
+            &format!("by {}", src.owner.trim()),
+            "#8b5cf624",
+            "#a78bfa55",
+            "#c4b5fd",
+        ));
     }
+    items.push(nodes::badge(
+        format!("{} plugins", src.plugin_count),
+        UiTone::Muted,
+    ));
+    if let Some(badge) = source_auth_badge(src) {
+        items.push(badge);
+    }
+    nodes::row(6, items)
+}
+
+fn source_row(src: &RepoSourceView) -> UiNode {
     let mut lines = vec![
-        nodes::row(6, title_items),
+        source_row_title(src),
         nodes::text(&src.url, TextSize::Xs, UiTone::Muted),
     ];
     if !src.fingerprint.is_empty() {
@@ -782,7 +1035,11 @@ fn source_row(src: &RepoSourceView) -> UiNode {
     );
     nodes::boxed(
         row_style(16, 13),
-        vec![icon_tile("globe"), info, source_controls(src)],
+        vec![
+            colored_icon_tile("globe", "#06b6d424", "#22d3ee55", "#67e8f9", 36),
+            info,
+            source_controls(src),
+        ],
     )
 }
 
@@ -815,21 +1072,4 @@ fn row_style(padding_x: u16, padding_y: u16) -> NodeStyle {
         padding_y: Some(padding_y),
         ..NodeStyle::default()
     }
-}
-
-fn icon_tile(name: &str) -> UiNode {
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            width: Some(32),
-            height: Some(32),
-            radius: Some(8),
-            bg: Some(SurfaceBg::Hover),
-            border: Some(BorderSide::All),
-            align: Some(Align::Center),
-            justify: Some(Justify::Center),
-            ..NodeStyle::default()
-        },
-        vec![nodes::icon(name, 14, UiTone::Muted)],
-    )
 }

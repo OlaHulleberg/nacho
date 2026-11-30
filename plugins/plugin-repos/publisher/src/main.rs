@@ -49,8 +49,9 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
     let release_base_url = flag(args, "--release-base-url")
         .ok_or_else(|| "missing --release-base-url".to_owned())?;
     let repo_url = flag(args, "--repo-url")
-        .unwrap_or_else(|| "https://nachoapp.dev".to_owned());
+        .unwrap_or_else(|| "https://repo.nachoapp.dev".to_owned());
     let repo_name = flag(args, "--repo-name").unwrap_or_else(|| "Nacho Official".to_owned());
+    let repo_owner = flag(args, "--repo-owner").unwrap_or_else(|| "Ola Hulleberg".to_owned());
     let repo_desc = flag(args, "--repo-description").unwrap_or_else(|| {
         "Official signed WASM plugin repository for Nacho.".to_owned()
     });
@@ -78,6 +79,7 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
         format_version: 1,
         repo: RepoMeta {
             name: repo_name,
+            owner: repo_owner,
             description: repo_desc,
             url: repo_url,
             public_key: encode_hex(&pub_bytes),
@@ -111,6 +113,9 @@ fn cmd_resign(args: &[String]) -> Result<(), String> {
     let mut repo = index.repo;
     if let Some(url) = flag(&args[1..], "--repo-url") {
         repo.url = url;
+    }
+    if let Some(owner) = flag(&args[1..], "--repo-owner") {
+        repo.owner = owner;
     }
     repo.public_key = encode_hex(&pub_bytes);
     let payload = RepoIndexPayload {

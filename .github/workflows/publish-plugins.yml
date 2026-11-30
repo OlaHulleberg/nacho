@@ -59,7 +59,8 @@ jobs:
             --plugins-dir plugins \
             --artifacts-dir target/wasm-plugins \
             --release-base-url "https://github.com/${{ github.repository }}/releases/download/${TAG}" \
-            --repo-url "https://nachoapp.dev" \
+            --repo-url "https://repo.nachoapp.dev" \
+            --repo-owner "Ola Hulleberg" \
             --out plugins/plugin-repos/worker/repo-index.json
           cargo run --manifest-path plugins/plugin-repos/publisher/Cargo.toml --release -- \
             verify plugins/plugin-repos/worker/repo-index.json

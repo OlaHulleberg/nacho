@@ -115,6 +115,8 @@ pub(crate) struct PendingDeviceAuth {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RepoMeta {
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
     #[serde(default)]
     pub description: String,
     pub url: String,
@@ -174,6 +176,7 @@ pub(crate) struct SignedRepoIndex {
 pub(crate) struct RepoSource {
     pub id: String,
     pub name: String,
+    pub owner: String,
     pub description: String,
     pub url: String,
     pub enabled: bool,
@@ -191,6 +194,7 @@ impl Default for RepoSource {
         Self {
             id: String::new(),
             name: String::new(),
+            owner: String::new(),
             description: String::new(),
             url: String::new(),
             enabled: true,
@@ -244,6 +248,8 @@ pub(crate) struct CatalogPlugin {
     pub source_url: String,
     pub repo_id: String,
     pub repo_name: String,
+    #[serde(default)]
+    pub repo_owner: String,
     pub installed_version: Option<String>,
     pub status: CatalogStatus,
     pub persisted_wasm: bool,

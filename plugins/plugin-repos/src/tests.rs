@@ -290,6 +290,7 @@ fn sign_test_index_with_auth(
         format_version: 1,
         repo: RepoMeta {
             name: "Community Repo".to_owned(),
+            owner: "Community Maintainers".to_owned(),
             description: "Third party repo".to_owned(),
             url: repo_url.to_owned(),
             public_key: crypto::encode_hex(&pub_bytes),
