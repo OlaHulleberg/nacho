@@ -107,6 +107,8 @@ pub struct ResolveModelRes {
     pub provider_label: String,
     #[serde(default)]
     pub supports_vision: bool,
+    #[serde(default)]
+    pub context_window: Option<u32>,
     pub ready: bool,
 }
 

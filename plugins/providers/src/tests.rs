@@ -22,6 +22,7 @@ struct FakeHost {
     llm_reply: Mutex<Option<Result<CompleteRes, String>>>,
     llm_requests: Mutex<Vec<CompleteReq>>,
     catalog_vision: Mutex<BTreeMap<(String, String), bool>>,
+    catalog_windows: Mutex<BTreeMap<(String, String), u32>>,
     emitted: Mutex<Vec<String>>,
 }
 
@@ -54,9 +55,15 @@ impl FakeHost {
             .catalog_vision
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let capabilities = map
-            .get(&(provider_id, model))
-            .map(|&v| json!({ "vision": v }));
+        let key = (provider_id, model);
+        let window = self
+            .catalog_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied();
+        let capabilities = (map.contains_key(&key) || window.is_some())
+            .then(|| json!({ "vision": map.get(&key), "context_window": window }));
         Ok(json!({ "capabilities": capabilities }))
     }
 
@@ -631,4 +638,36 @@ fn model_catalog_service_drives_per_model_vision_support() {
     ))
     .expect("select text model");
     assert!(!text_only.active_supports_vision);
+}
+#[test]
+fn resolve_model_reports_the_catalog_context_window() {
+    let host = FakeHost::default();
+    host.catalog_windows
+        .lock()
+        .expect("catalog_windows")
+        .insert(
+            ("custom-provider".to_owned(), "windowed-model".to_owned()),
+            200_000,
+        );
+    register(&host, preset("custom-provider", true));
+    save(
+        &host,
+        "custom-provider",
+        Some("sk-custom"),
+        None,
+        Some("windowed-model"),
+    );
+    let resolved: ResolveModelRes =
+        serde_json::from_value(dispatch(&host, "resolve_model", Value::Null)).expect("resolve");
+    assert_eq!(resolved.context_window, Some(200_000));
+
+    let _unknown: ProviderStateRes = serde_json::from_value(dispatch(
+        &host,
+        "select_model",
+        json!({ "provider_id": "custom-provider", "model": "other-model" }),
+    ))
+    .expect("select other model");
+    let resolved: ResolveModelRes =
+        serde_json::from_value(dispatch(&host, "resolve_model", Value::Null)).expect("resolve");
+    assert_eq!(resolved.context_window, None);
 }

@@ -261,6 +261,7 @@ async fn seed_remote_checkpoint(kernel: &Kernel, session_id: &str, model: &str) 
         max_steps: 4,
         step_budget: None,
         supports_vision: None,
+        context_window: None,
     };
     let _ = kernel
         .call_service(services::LOOP, "run_turn", Payload::json(&turn_req).unwrap())

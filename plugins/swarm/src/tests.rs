@@ -454,6 +454,8 @@ fn unready_providers_inherits_coordinator_checkpoint_for_workers() {
         },
         messages: Vec::new(),
         supports_vision: None,
+        context_window: None,
+        prompt_usage: None,
     };
     host.checkpoints
         .lock()
