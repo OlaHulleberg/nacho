@@ -18,7 +18,7 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 const STREAM_NS: &str = "loop_stream";
 const EXEC_STREAM_NS: &str = "exec_stream";
-const STATUS_NS: &str = "loop_status";
+const CANCEL_NS: &str = "loop_cancel";
 const MAX_EXEC_STREAM_BYTES: usize = 16_384;
 
 pub struct LocalHttpPlugin {
@@ -520,7 +520,7 @@ async fn flush_exec_output(ctx: &Context, tracker: &mut StreamTracker) {
 
 async fn is_cancelled(ctx: &Context, session_id: &str) -> bool {
     let req = KvGetReq {
-        namespace: STATUS_NS.to_owned(),
+        namespace: CANCEL_NS.to_owned(),
         key: session_id.to_owned(),
     };
     let Ok(payload) = Payload::json(&req) else {
@@ -530,10 +530,7 @@ async fn is_cancelled(ctx: &Context, session_id: &str) -> bool {
         return false;
     };
     out.parse_json::<KvGetRes>()
-        .ok()
-        .and_then(|res| res.value)
-        .and_then(|val| val.get("cancel").and_then(Value::as_bool))
-        .unwrap_or(false)
+        .is_ok_and(|res| res.value.is_some())
 }
 
 fn nacho_turn_delta(value: &Value) -> Option<String> {
