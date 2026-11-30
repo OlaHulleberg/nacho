@@ -36,17 +36,17 @@ Never review a PR purely by asking *"does this code work?"*. Follow this order:
    - Do not reject a clean structural refactor just because a small patch exists—if flipping a boundary makes the whole system cleaner, do the flip.
    - Accept small, bounded, recoverable runtime risks (such as isolating a misbehaving plugin per-call and relying on Safe Mode / one-click disable) rather than locking down the harness with rigid static constraints.
 
-## 2. The 3-Layer Boundary ("Linux / Qt / App")
+## 2. The 3-Layer Architecture ("Linux / Qt / App")
 
-Every proposal must land in the right layer:
+Bundled plugins and external plugins are **architecturally identical**—there are no privileged tiers. The 3 layers are about **abstraction role**, not where a repo lives:
 
-| Layer | Analogy | Lives In | Belongs Here | Does NOT Belong Here |
+| Layer | Analogy | Role | Belongs Here | Does NOT Belong Here |
 |---|---|---|---|---|
-| **Core** | Linux / JavaScript | `crates/*` (`nacho-wit`, `nacho-contracts`, `nacho-kernel`, `nacho-sdk`, `nacho-host-local`, `nacho-gpui`) | Minimal, generic, vendor-free primitives; pure **replace** semantics for UI; clean kernel lifecycle & host I/O. | Domain-specific `UiNode` fields, shell tab/slot opinions, vendor/provider logic, protected plugins, speculative unused contract fields, cross-layer dep creep (e.g. `nacho-sdk` depending on `nacho-kernel`). |
-| **Bundled Plugins** | Qt / React | `plugins/*` | Default, vendor-agnostic, 100% replaceable experience; optional plugin-to-plugin extensibility conventions owned by the bundled plugin (never enforced by core). | Hardcoded knowledge of optional plugins, distributed-systems infra for single-host state, niche workflows only one external project needs. |
-| **External Plugins** | Apps on Qt / Linux | External repos (e.g. userland plugin repos) | Specialized agent behaviors, custom remote runtimes, org-specific credential/quota pools, experimental diffing or workflow plugins. | Should not be pushed into `mount_standard_plugins` when a small generic upstream hook lets them live externally. |
+| **Core (`crates/*`)** | Linux / JavaScript | Minimal kernel + generic, vendor-free primitives (`nacho-wit`, `nacho-contracts`, `nacho-kernel`, `nacho-sdk`, `nacho-host-local`, `nacho-gpui`). Pure **replace** semantics. | Primitives that cannot live in a plugin (window/renderer, lifecycle, storage, HTTP, exec). | Domain-specific `UiNode` fields, shell tab/slot opinions, vendor/provider logic, protected plugins, speculative unused contract fields, cross-layer dep creep (e.g. `nacho-sdk` depending on `nacho-kernel`). |
+| **Framework Plugins** | Qt / React | Ordinary, 100% replaceable plugins that provide reusable composition & extensibility (e.g. UI shell/layout framework, agent loop, registries). | Clean, generic extension points so feature plugins can compose without replacing the whole app—while anyone can still disable the framework and swap in their own ("Angular" / "GTK"). | Kernel privileges, hardcoded knowledge of specific feature plugins, distributed-systems infra for single-host state. |
+| **Feature / App Plugins** | Apps on Qt / React | **Both** Nacho's own out-of-the-box plugins (chat, sidebar, settings, providers, tools) **and** third-party plugins. Everyone eats the exact same dogfood on top of the framework plugins—or talks straight to Core. | Concrete views, providers, runtimes, tools, and specialized workflows. | Special-case hooks in Core just for one feature plugin. |
 
-When a PR adds a new bundled plugin to `mount_standard_plugins`, default to asking: *"Should this live in an external plugin repo consuming a small generic hook from Nacho instead?"*
+**Out-of-the-box curation vs. architecture:** Whether a feature plugin ships in Nacho's default bundle (`mount_standard_plugins`) or in an external repo is purely a **product/OOB curation** decision (keep the default experience lean, fast, and broadly useful)—never a difference in plugin privilege. When a PR proposes adding a niche plugin to the default bundle, ask: *"Does every Nacho user need this OOB, or should it live in an external plugin repo built on the same framework hooks?"*
 
 ## 3. Skeptical Anti-Pattern Checklist
 
