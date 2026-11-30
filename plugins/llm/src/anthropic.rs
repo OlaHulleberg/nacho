@@ -295,10 +295,32 @@ fn parse_call(block: &Value) -> Option<ToolCall> {
 
 fn usage(value: &Value) -> Option<TokenUsage> {
     let usage = value.get("usage")?;
+    let input = input_usage(usage);
     Some(TokenUsage {
-        prompt_tokens: tokens(usage.get("input_tokens")),
+        prompt_tokens: input.total,
         completion_tokens: tokens(usage.get("output_tokens")),
+        cache_read: input.cache_read,
+        cache_write: input.cache_write,
     })
+}
+
+#[derive(Clone, Copy, Default)]
+struct InputUsage {
+    total: u32,
+    cache_read: u32,
+    cache_write: u32,
+}
+
+fn input_usage(usage: &Value) -> InputUsage {
+    let cache_read = tokens(usage.get("cache_read_input_tokens"));
+    let cache_write = tokens(usage.get("cache_creation_input_tokens"));
+    InputUsage {
+        total: tokens(usage.get("input_tokens"))
+            .saturating_add(cache_read)
+            .saturating_add(cache_write),
+        cache_read,
+        cache_write,
+    }
 }
 
 fn tokens(value: Option<&Value>) -> u32 {
@@ -313,7 +335,7 @@ struct StreamState {
     content: String,
     blocks: BTreeMap<u64, StreamBlock>,
     finish_reason: Option<String>,
-    input_tokens: Option<u32>,
+    input: Option<InputUsage>,
     output_tokens: Option<u32>,
 }
 
@@ -326,12 +348,17 @@ struct StreamBlock {
 
 impl StreamState {
     fn finish(self) -> CompleteRes {
-        let usage = match (self.input_tokens, self.output_tokens) {
+        let usage = match (self.input, self.output_tokens) {
             (None, None) => None,
-            (prompt, completion) => Some(TokenUsage {
-                prompt_tokens: prompt.unwrap_or(0),
-                completion_tokens: completion.unwrap_or(0),
-            }),
+            (input, completion) => {
+                let input = input.unwrap_or_default();
+                Some(TokenUsage {
+                    prompt_tokens: input.total,
+                    completion_tokens: completion.unwrap_or(0),
+                    cache_read: input.cache_read,
+                    cache_write: input.cache_write,
+                })
+            }
         };
         CompleteRes {
             content: self.content,
@@ -376,7 +403,7 @@ fn apply_event(state: &mut StreamState, event: &Value) {
 }
 
 fn start_message(state: &mut StreamState, event: &Value) {
-    state.input_tokens = count(event.pointer("/message/usage/input_tokens"));
+    state.input = event.pointer("/message/usage").map(input_usage);
 }
 
 fn start_block(state: &mut StreamState, event: &Value) {

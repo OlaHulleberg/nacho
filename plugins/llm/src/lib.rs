@@ -23,6 +23,9 @@ mod anthropic_cache_tests;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod usage_tests;
+
 pub const ID: &str = "nacho.llm";
 pub const VERSION: &str = "0.1.0";
 

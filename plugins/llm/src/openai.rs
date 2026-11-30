@@ -233,6 +233,12 @@ fn usage(value: &Value) -> Option<TokenUsage> {
     Some(TokenUsage {
         prompt_tokens: tokens(usage.get("prompt_tokens")),
         completion_tokens: tokens(usage.get("completion_tokens")),
+        cache_read: tokens(
+            usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .or_else(|| usage.get("prompt_cache_hit_tokens")),
+        ),
+        cache_write: 0,
     })
 }
 

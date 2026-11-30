@@ -350,6 +350,8 @@ fn usage(value: &Value) -> Option<TokenUsage> {
     Some(TokenUsage {
         prompt_tokens: tokens(usage.get("promptTokenCount")),
         completion_tokens: tokens(usage.get("candidatesTokenCount")),
+        cache_read: tokens(usage.get("cachedContentTokenCount")),
+        cache_write: 0,
     })
 }
 
