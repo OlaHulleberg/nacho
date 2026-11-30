@@ -3,7 +3,6 @@ use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::runtime::SetThreadRuntimeReq;
 use nacho_contracts::services;
 use nacho_contracts::session::{CreateSessionReq, ForkSessionReq, ListSessionsRes, SessionMeta};
-use nacho_contracts::swarm::SwarmTitleReq;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
@@ -15,6 +14,7 @@ use crate::providers;
 use crate::runtime;
 use crate::state::{self, StudioState};
 
+use super::commands::{self, SlashOutcome};
 use super::{done, failed, failure, field, update};
 
 pub(super) async fn send_prompt<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
@@ -76,9 +76,14 @@ async fn run_prompt<H: Host>(
     }
     let seed = title_seed(prompt, &images);
     let session_id = prepare_session(host, &mut studio, &seed).await?;
-    let effective_prompt = match maybe_prepare_swarm(host, &mut studio, &session_id, prompt).await {
-        Ok(expanded) => expanded,
-        Err(message) => return report_prompt_error(host, &mut studio, message).await,
+    let effective_prompt = match commands::run(host, &session_id, prompt).await {
+        SlashOutcome::Send(text) => text,
+        SlashOutcome::Failed(message) => {
+            return report_prompt_error(host, &mut studio, message).await;
+        }
+        SlashOutcome::Handled(banner) => {
+            return finish_handled_command(host, &mut studio, session_id, banner).await;
+        }
     };
     studio.status_banner = None;
     state::save(host, &studio).await?;
@@ -180,41 +185,16 @@ async fn report_prompt_error<H: Host>(
     Ok(failed(message))
 }
 
-async fn maybe_prepare_swarm<H: Host>(
+async fn finish_handled_command<H: Host>(
     host: &H,
     studio: &mut StudioState,
-    session_id: &str,
-    prompt: &str,
-) -> Result<String, String> {
-    let trimmed = prompt.trim();
-    let rest = if trimmed == "/swarm" {
-        Some("")
-    } else {
-        trimmed.strip_prefix("/swarm ")
-    };
-    let Some(raw_goal) = rest else {
-        return Ok(prompt.to_owned());
-    };
-    let goal = if raw_goal.trim().is_empty() {
-        "Swarm session"
-    } else {
-        raw_goal.trim()
-    };
-    let title: String = goal.chars().take(60).collect();
-    let req = SwarmTitleReq {
-        session_id: session_id.to_owned(),
-        title,
-    };
-    if let Err(error) = call_json::<_, _, Value>(host, services::SWARM, "title", &req).await {
-        return Err(format!("Swarm unavailable: {}", error.message));
-    }
-    studio.drawer = "agents".to_owned();
-    Ok(format!(
-        "Start a multi-agent swarm as @coordinator for this goal:\n{goal}\n\n\
-         Break the work into clear roles, spawn workers with swarm_add, coordinate on the \
-         shared board using swarm_post with @mentions, inspect progress with swarm_read and \
-         swarm_status, and synthesize the final result."
-    ))
+    session_id: String,
+    banner: Option<String>,
+) -> Result<UiActionRes, HostError> {
+    studio.status_banner = banner;
+    state::save(host, studio).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "session_id": session_id })))
 }
 
 async fn needs_provider<H: Host>(host: &H) -> Result<UiActionRes, HostError> {

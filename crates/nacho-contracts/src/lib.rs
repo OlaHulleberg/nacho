@@ -19,6 +19,7 @@ pub mod services {
     pub const MODEL_CATALOG: &str = "service.model_catalog";
     pub const PROJECTS: &str = "service.projects";
     pub const TOOLS: &str = "service.tools";
+    pub const COMMANDS: &str = "service.commands";
     pub const ORCHESTRATION: &str = "service.orchestration";
     pub const SWARM: &str = "service.swarm";
     pub const GITHUB: &str = "service.github";
@@ -68,6 +69,7 @@ pub mod providers;
 pub mod model_catalog;
 pub mod projects;
 pub mod tools;
+pub mod commands;
 pub mod orchestration;
 pub mod swarm;
 pub mod github;

@@ -179,6 +179,7 @@ fn resolve_service_const(token: &str) -> Option<&'static str> {
         "PROVIDERS" => Some("service.providers"),
         "PROJECTS" => Some("service.projects"),
         "TOOLS" => Some("service.tools"),
+        "COMMANDS" => Some("service.commands"),
         "ORCHESTRATION" => Some("service.orchestration"),
         "SWARM" => Some("service.swarm"),
         "GITHUB" => Some("service.github"),

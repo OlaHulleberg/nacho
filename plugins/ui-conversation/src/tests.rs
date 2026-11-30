@@ -40,6 +40,8 @@ struct FakeHost {
     running: Mutex<bool>,
     steers: Mutex<Vec<Value>>,
     remote_running: Mutex<Vec<String>>,
+    command_reply: Mutex<Option<Result<Value, HostError>>>,
+    command_requests: Mutex<Vec<Value>>,
 }
 
 impl FakeHost {
@@ -87,6 +89,7 @@ impl FakeHost {
                     .contains(&input["session_id"].as_str().unwrap_or_default().to_owned());
                 Ok(json!({ "session_id": input["session_id"], "running": running, "step": 0 }))
             }
+            (services::COMMANDS, "run") => self.run_command(input),
             (services::LOOP, m) => self.handle_loop(m, input),
             ("service.ui.shell", m) => self.handle_shell(m, input),
             (services::PLUGIN_REPOS, "get_state") => {
@@ -117,6 +120,23 @@ impl FakeHost {
             }
             _ => Err(HostError::new("unknown", format!("loop.{method}"))),
         }
+    }
+
+    fn run_command(&self, input: Value) -> Result<Value, HostError> {
+        self.command_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(input);
+        self.command_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| {
+                Err(HostError::new(
+                    "service_not_found",
+                    "service.commands not found",
+                ))
+            })
     }
 
     fn handle_shell(&self, method: &str, input: Value) -> Result<Value, HostError> {
@@ -490,6 +510,8 @@ fn kernel() -> Value {
         "active_handles": 0
     })
 }
+
+mod commands;
 
 #[test]
 fn plugins_page_exposes_all_plugins_uniformly_with_controls() {

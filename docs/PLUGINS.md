@@ -133,6 +133,7 @@ All service keys are defined in `nacho_contracts::services`:
 | `service.ui.shell` | `register_slot_provider`, `register_slot_surface`, `register_view`, `register_settings_section`, `register_drawer_tab`, `unregister_plugin`, `list_extensions`, `render_slot`, `get_state` | Optional, replaceable UI Framework plugin (`nacho.ui.shell`) used by bundled & external UI plugins alike. |
 | `service.loop` | `run_turn`, `resume`, `steer`, `compact`, `cancel_turn`, `turn_status` | Optional, replaceable Agent Loop Framework plugin (`nacho.durable-loop`). `compact { session_id }` returns `{ session_id, compacted, messages_before, messages_after }`: it keeps the leading system messages and a recent tail of about 16k estimated tokens (4 bytes per token, 8192 per image) without splitting a tool call from its result, summarises the older turns with `service.llm.complete` (retrying once with the oldest half dropped on a context overflow), rebuilds the system message through `agent.system_prompt`, and saves the checkpoint once. It answers `session_busy` when `loop_status` says a turn is running or the checkpoint is `PendingModel` or `PendingExec`, and leaves the checkpoint untouched when the summary fails or is empty. |
 | `service.tools` | `list_defs`, `register_tool`, `unregister_plugin`, `invoke` | Dynamic LLM agent tool registry. |
+| `service.commands` | `register_command`, `unregister_plugin`, `run` | Slash command registry (`nacho.commands`): `run` finds a command by name and calls its owner's `run_command`. |
 | `service.kernel_control` | `status`, `load_plugin`, `load_plugin_file`, `reload_plugin`, `schedule_reload_plugin`, `enable_plugin`, `disable_plugin`, `unload_plugin`, `revert_plugin`, `list_persisted` | Live plugin lifecycle & WASM persistence. |
 | `service.plugin_repos` | `get_state`, `add_repo`, `remove_repo`, `toggle_repo`, `refresh_repos`, `install_plugin`, `update_plugin`, `update_all`, `revert_plugin` | Signed plugin repository catalog & installs. |
 | `service.session` | `create_session`, `create_child_session`, `delete_session`, `append_event`, `get_events`, `fork_session`, `list_sessions`, `get_checkpoint`, `save_checkpoint` | Conversation threads & durable checkpoints. |
@@ -169,6 +170,13 @@ All standard topic names live in `nacho_contracts::topics`:
 1. Call `service.tools` → `"register_tool"` with `RegisterToolReq { plugin_id, service, def: ToolDef { name, description, parameters } }` in `mount()`.
 2. Handle `method == "invoke_tool"` on your plugin's service, decoding `InvokeToolReq { session_id, tool_name, arguments }` and returning `InvokeToolRes { ok, summary, output, file_path, additions, deletions, backend_used, exit_code }`.
 3. Call `service.tools` → `"unregister_plugin"` with `{ "plugin_id": ID }` in `unmount()`.
+
+### Registering a Slash Command
+1. Call `service.commands` → `"register_command"` with `RegisterCommandReq { plugin_id, service, def: CommandDef { name, description } }` in `mount()`, ignoring failure: do not list `service.commands` in `requires`, and tolerate the registry being absent. The registry (`nacho.commands`) must be mounted before your plugin. `name` is lowercased and a leading `/` is dropped; it may not be empty or contain `/`, whitespace or `::`, and a name held by another plugin is refused.
+2. Handle `method == "run_command"` on your plugin's service, decoding `RunCommandReq { session_id, name, args }` and returning `CommandOutcome { prompt, banner }`. A `prompt` is sent as the user's message; without one the command is handled, nothing is sent, and `banner` is shown. An error is shown to the user.
+3. Call `service.commands` → `"unregister_plugin"` with `{ "plugin_id": ID }` in `unmount()`. The registry also drops a plugin's commands when it sees `kernel.plugin.deactivated` for it.
+
+The conversation treats a leading `/word` as a command only when the word is followed by whitespace or the end of the text, so paths like `/etc/hosts` go to the model untouched. Text for an unregistered command is sent unchanged; an error from a registered command's handler is shown and the text is not sent.
 
 ---
 
