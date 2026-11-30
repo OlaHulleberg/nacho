@@ -2,6 +2,7 @@ use nacho_contracts::services;
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
 
 pub mod anthropic;
+pub mod anthropic_cache;
 pub mod api;
 pub mod codec;
 pub mod fault;
@@ -15,6 +16,9 @@ pub mod transport;
 
 #[cfg(feature = "native")]
 pub mod native;
+
+#[cfg(test)]
+mod anthropic_cache_tests;
 
 #[cfg(test)]
 mod tests;

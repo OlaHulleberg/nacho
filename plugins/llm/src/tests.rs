@@ -12,7 +12,7 @@ use crate::fault::Fault;
 use crate::rt::block_on;
 use crate::transport::Transport;
 
-struct FakeTransport {
+pub(crate) struct FakeTransport {
     requests: Mutex<Vec<HttpRequest>>,
     calls: Mutex<Vec<(String, String)>>,
     direct: Mutex<Vec<CompleteReq>>,
@@ -24,7 +24,7 @@ struct FakeTransport {
 }
 
 impl FakeTransport {
-    fn new(status: u16, body: &str) -> Self {
+    pub(crate) fn new(status: u16, body: &str) -> Self {
         Self {
             requests: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
@@ -57,7 +57,7 @@ impl FakeTransport {
             .clone()
     }
 
-    fn streamed(&self) -> Vec<Value> {
+    pub(crate) fn streamed(&self) -> Vec<Value> {
         self.streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -145,7 +145,7 @@ impl Transport for FakeTransport {
     }
 }
 
-fn call(transport: &FakeTransport, body: &Value) -> Value {
+pub(crate) fn call(transport: &FakeTransport, body: &Value) -> Value {
     let bytes = serde_json::to_vec(body).expect("encode request");
     block_on(api::handle(transport, "complete", &bytes)).expect("complete succeeds")
 }
@@ -456,7 +456,7 @@ fn streamed(transport: &FakeTransport) -> Value {
     transport.streamed().into_iter().next().unwrap_or(Value::Null)
 }
 
-fn body_of(value: &Value) -> Value {
+pub(crate) fn body_of(value: &Value) -> Value {
     let raw = value.get("body").and_then(Value::as_str).unwrap_or_default();
     serde_json::from_str(raw).unwrap_or(Value::Null)
 }
@@ -474,7 +474,7 @@ data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3}}
 data: [DONE]
 "#;
 
-const ANTHROPIC_SSE: &str = r#"event: message_start
+pub(crate) const ANTHROPIC_SSE: &str = r#"event: message_start
 data: {"type":"message_start","message":{"usage":{"input_tokens":11,"output_tokens":1}}}
 
 event: content_block_start

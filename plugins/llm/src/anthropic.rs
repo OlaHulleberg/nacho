@@ -8,6 +8,7 @@ use nacho_contracts::llm::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::anthropic_cache;
 use crate::fault::Fault;
 use crate::multimodal::{self, MessagePart};
 use crate::sse;
@@ -112,17 +113,15 @@ fn body(request: &CompleteReq) -> Value {
     }
     body.insert("max_tokens".to_owned(), Value::from(max_tokens));
     if let Some(system) = system_text(request) {
-        body.insert("system".to_owned(), Value::from(system));
+        body.insert("system".to_owned(), anthropic_cache::cached_system(&system));
     }
-    body.insert(
-        "messages".to_owned(),
-        Value::Array(messages(&request.messages)),
-    );
+    let mut built_messages = messages(&request.messages);
+    anthropic_cache::mark_last_message_block(&mut built_messages);
+    body.insert("messages".to_owned(), Value::Array(built_messages));
     if !request.tools.is_empty() {
-        body.insert(
-            "tools".to_owned(),
-            Value::Array(request.tools.iter().map(tool).collect()),
-        );
+        let mut tools: Vec<Value> = request.tools.iter().map(tool).collect();
+        anthropic_cache::mark_last_tool(&mut tools);
+        body.insert("tools".to_owned(), Value::Array(tools));
     }
     if request.stream_session_id.is_some() {
         body.insert("stream".to_owned(), Value::Bool(true));
@@ -502,7 +501,14 @@ mod tests {
         let body = body(built.body.as_deref().unwrap_or_default());
         assert_eq!(body["model"], json!("claude-sonnet-4-5"));
         assert_eq!(body["max_tokens"], json!(4096));
-        assert_eq!(body["system"], json!("be terse"));
+        assert_eq!(
+            body["system"],
+            json!([{
+                "type": "text",
+                "text": "be terse",
+                "cache_control": { "type": "ephemeral" }
+            }])
+        );
         assert_eq!(body["messages"][0]["role"], json!("user"));
         assert_eq!(body["messages"][0]["content"][0]["type"], json!("text"));
         assert_eq!(body["tools"][0]["name"], json!("code_exec"));
