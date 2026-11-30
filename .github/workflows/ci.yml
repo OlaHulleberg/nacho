@@ -7,6 +7,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   workspace-and-guardrails:
@@ -24,6 +25,7 @@ jobs:
         run: cargo test --workspace
       - name: Strict Clippy & Tests (all native plugins)
         run: |
+          export CARGO_TARGET_DIR="${{ github.workspace }}/target-plugins"
           for dir in plugins/*; do
             if [ -f "$dir/Cargo.toml" ] && grep -q 'native = \[' "$dir/Cargo.toml"; then
               echo "=== $dir ==="
@@ -31,5 +33,6 @@ jobs:
               cargo test --manifest-path "$dir/Cargo.toml" --features native
             fi
           done
+          rm -rf "$CARGO_TARGET_DIR"
       - name: Strict Clippy (Cloudflare Worker wasm32)
         run: cargo clippy --manifest-path plugins/runtime-cloudflare/worker/Cargo.toml --target wasm32-unknown-unknown -- -D warnings

@@ -3,6 +3,11 @@ main = "build/worker/shim.mjs"
 compatibility_date = "2026-06-01"
 compatibility_flags = ["nodejs_compat"]
 
+routes = [
+  { pattern = "nachoapp.dev", custom_domain = true },
+  { pattern = "www.nachoapp.dev", custom_domain = true },
+]
+
 [build]
 command = "(command -v worker-build >/dev/null 2>&1 || cargo install -q worker-build) && worker-build --release"
 

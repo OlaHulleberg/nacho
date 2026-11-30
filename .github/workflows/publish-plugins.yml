@@ -59,15 +59,19 @@ jobs:
             --plugins-dir plugins \
             --artifacts-dir target/wasm-plugins \
             --release-base-url "https://github.com/${{ github.repository }}/releases/download/${TAG}" \
-            --repo-url "https://nacho-plugins.ola-hulleberg.workers.dev" \
+            --repo-url "https://nachoapp.dev" \
             --out plugins/plugin-repos/worker/repo-index.json
           cargo run --manifest-path plugins/plugin-repos/publisher/Cargo.toml --release -- \
             verify plugins/plugin-repos/worker/repo-index.json
 
       - name: Deploy Rust Cloudflare Worker
-        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         working-directory: plugins/plugin-repos/worker
-        run: npx --yes wrangler deploy
+        run: |
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "CLOUDFLARE_API_TOKEN not configured; skipping deploy."
+            exit 0
+          fi
+          npx --yes wrangler deploy

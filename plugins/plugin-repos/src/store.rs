@@ -7,7 +7,8 @@ use serde_json::Value;
 use crate::crypto;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::manifest::{
-    OFFICIAL_PUBLIC_KEY, OFFICIAL_REPO_ID, OFFICIAL_REPO_NAME, OFFICIAL_REPO_URL,
+    LEGACY_OFFICIAL_REPO_URL, OFFICIAL_PUBLIC_KEY, OFFICIAL_REPO_ID, OFFICIAL_REPO_NAME,
+    OFFICIAL_REPO_URL,
 };
 use crate::model::{
     InstalledRecord, PendingDeviceAuth, RepoAuthState, RepoSettings, RepoSource, SignedRepoIndex,
@@ -22,13 +23,32 @@ const INSTALLED_KEY: &str = "installed";
 
 pub(crate) async fn load_sources<H: Host>(host: &H) -> Result<Vec<RepoSource>, HostError> {
     match kv_get(host, SOURCES_KEY).await? {
-        Some(value) => decode(value),
+        Some(value) => {
+            let mut sources: Vec<RepoSource> = decode(value)?;
+            if migrate_official_url(&mut sources) {
+                save_sources(host, &sources).await?;
+            }
+            Ok(sources)
+        }
         None => {
             let defaults = vec![default_official_source()];
             save_sources(host, &defaults).await?;
             Ok(defaults)
         }
     }
+}
+
+fn migrate_official_url(sources: &mut [RepoSource]) -> bool {
+    let mut changed = false;
+    for source in sources {
+        if source.id == OFFICIAL_REPO_ID
+            && source.url.trim_end_matches('/') == LEGACY_OFFICIAL_REPO_URL
+        {
+            source.url = OFFICIAL_REPO_URL.to_owned();
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub(crate) async fn save_sources<H: Host>(

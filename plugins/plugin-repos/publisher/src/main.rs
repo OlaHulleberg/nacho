@@ -18,8 +18,9 @@ fn main() {
     let result = match args.get(1).map(String::as_str) {
         Some("keygen") => cmd_keygen(),
         Some("build-index") => cmd_build_index(&args[2..]),
+        Some("resign") => cmd_resign(&args[2..]),
         Some("verify") => cmd_verify(&args[2..]),
-        _ => Err("usage: nacho-plugin-publisher <keygen|build-index|verify>".to_owned()),
+        _ => Err("usage: nacho-plugin-publisher <keygen|build-index|resign|verify>".to_owned()),
     };
     if let Err(err) = result {
         eprintln!("error: {err}");
@@ -48,7 +49,7 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
     let release_base_url = flag(args, "--release-base-url")
         .ok_or_else(|| "missing --release-base-url".to_owned())?;
     let repo_url = flag(args, "--repo-url")
-        .unwrap_or_else(|| "https://nacho-plugins.ola-hulleberg.workers.dev".to_owned());
+        .unwrap_or_else(|| "https://nachoapp.dev".to_owned());
     let repo_name = flag(args, "--repo-name").unwrap_or_else(|| "Nacho Official".to_owned());
     let repo_desc = flag(args, "--repo-description").unwrap_or_else(|| {
         "Official signed WASM plugin repository for Nacho.".to_owned()
@@ -92,6 +93,40 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
         "signed {} plugins -> {} (fingerprint: {})",
         signed.plugins.len(),
         out_path,
+        fingerprint(&pub_bytes)
+    );
+    Ok(())
+}
+
+fn cmd_resign(args: &[String]) -> Result<(), String> {
+    let path = args
+        .first()
+        .ok_or_else(|| "usage: nacho-plugin-publisher resign <index.json> [--repo-url URL]".to_owned())?;
+    let raw = fs::read_to_string(path).map_err(|err| format!("read {path}: {err}"))?;
+    let index: SignedRepoIndex =
+        serde_json::from_str(&raw).map_err(|err| format!("parse {path}: {err}"))?;
+    let key_hex = load_signing_key(&args[1..])?;
+    let signing_key = signing_key_from_hex(&key_hex)?;
+    let pub_bytes = signing_key.verifying_key().to_bytes();
+    let mut repo = index.repo;
+    if let Some(url) = flag(&args[1..], "--repo-url") {
+        repo.url = url;
+    }
+    repo.public_key = encode_hex(&pub_bytes);
+    let payload = RepoIndexPayload {
+        format_version: index.format_version,
+        repo,
+        generated_at: iso_timestamp(),
+        plugins: index.plugins,
+    };
+    let signed = sign_payload(payload, &signing_key)?;
+    let json = serde_json::to_string_pretty(&signed).map_err(|err| err.to_string())?;
+    fs::write(path, json).map_err(|err| format!("write {path}: {err}"))?;
+    println!(
+        "resigned {} plugins -> {} (url: {}, fingerprint: {})",
+        signed.plugins.len(),
+        path,
+        signed.repo.url,
         fingerprint(&pub_bytes)
     );
     Ok(())

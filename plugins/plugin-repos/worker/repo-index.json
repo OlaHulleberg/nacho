@@ -3,10 +3,10 @@
   "repo": {
     "name": "Nacho Official",
     "description": "Official signed WASM plugin repository for Nacho.",
-    "url": "https://nacho-plugins.ola-hulleberg.workers.dev",
+    "url": "https://nachoapp.dev",
     "public_key": "1b24f9fd88abab3632a782a8ab034cc4106cdb441680d4464c6509d301154067"
   },
-  "generated_at": "1795970134",
+  "generated_at": "1796004758",
   "plugins": [
     {
       "id": "nacho.accounts",
@@ -552,5 +552,5 @@
       "source_url": "https://github.com/OlaHulleberg/nacho/tree/main/plugins/ui-workbench"
     }
   ],
-  "signature": "ebd93af33f6f42e29efd9f7da27c23b117c12e14c67ec2ac3276cc40b587c2f6f16ae7d30ff57b7b51f25789b6fff5d5a974c88484feb226538482aba7d70a0b"
+  "signature": "47ec0f331bf7b08cb6d75855ba2a22a73dd10bb58edb8ff01db2c3ea89d9559c66d5f261ce6eea8b4bdbfebea2fb952378cc1f1230dd4ce1a41d251679012c0c"
 }
