@@ -46,6 +46,9 @@ interface host {
     /// Call any currently active service in the kernel.
     call-service: func(service: string, method: string, input: payload) -> result<payload, plugin-error>;
 
+    /// Return the calling plugin's ID during `invoke-service`, or none when invoked by the host.
+    caller-id: func() -> option<string>;
+
     /// Subscribe to broadcast events on `topic` (dispatched to `on-event`).
     subscribe: func(topic: string) -> result<handle, plugin-error>;
 

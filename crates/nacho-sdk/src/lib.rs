@@ -117,6 +117,16 @@ impl PluginCtx {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub fn caller_id(&self) -> Option<String> {
+        bindings::nacho::kernel::host::caller_id()
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    pub fn caller_id(&self) -> Option<String> {
+        None
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub fn subscribe(&self, topic: &str) -> Result<u64, PluginError> {
         bindings::nacho::kernel::host::subscribe(topic).map_err(Into::into)
     }

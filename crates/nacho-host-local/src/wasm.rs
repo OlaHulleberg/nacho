@@ -26,6 +26,18 @@ struct HostState {
     wasi: WasiCtx,
     table: ResourceTable,
     ctx: Option<Context>,
+    caller_id: Option<String>,
+}
+
+impl HostState {
+    fn new() -> Self {
+        Self {
+            wasi: WasiCtxBuilder::new().inherit_stdio().build(),
+            table: ResourceTable::new(),
+            ctx: None,
+            caller_id: None,
+        }
+    }
 }
 
 impl WasiView for HostState {
@@ -64,6 +76,10 @@ impl Host for HostState {
             .await
             .map(payload_to_wit)
             .map_err(kernel_err_to_wit)
+    }
+
+    async fn caller_id(&mut self) -> Option<String> {
+        self.caller_id.clone()
     }
 
     async fn subscribe(&mut self, topic: String) -> Result<u64, wit::PluginError> {
@@ -127,6 +143,27 @@ struct WasmRuntime {
     instance: bindings::Plugin,
 }
 
+struct CallerGuard<'a> {
+    rt: tokio::sync::MutexGuard<'a, WasmRuntime>,
+    prev: Option<String>,
+}
+
+impl<'a> CallerGuard<'a> {
+    fn enter(mut rt: tokio::sync::MutexGuard<'a, WasmRuntime>, caller: Option<&str>) -> Self {
+        let prev = std::mem::replace(
+            &mut rt.store.data_mut().caller_id,
+            caller.map(str::to_owned),
+        );
+        Self { rt, prev }
+    }
+}
+
+impl Drop for CallerGuard<'_> {
+    fn drop(&mut self) {
+        self.rt.store.data_mut().caller_id = self.prev.take();
+    }
+}
+
 pub struct WasmPluginInstance {
     manifest: Manifest,
     runtime: Mutex<WasmRuntime>,
@@ -179,9 +216,19 @@ impl PluginInstance for WasmPluginInstance {
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        self.invoke_service_from(None, service, method, input)
+    }
+
+    fn invoke_service_from<'a>(
+        &'a self,
+        caller: Option<&'a str>,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
-            let mut rt = self.runtime.lock().await;
-            let WasmRuntime { store, instance } = &mut *rt;
+            let mut guard = CallerGuard::enter(self.runtime.lock().await, caller);
+            let WasmRuntime { store, instance } = &mut *guard.rt;
             let res = instance
                 .nacho_kernel_lifecycle()
                 .call_invoke_service(&mut *store, service, method, &payload_to_wit(input))
@@ -259,15 +306,7 @@ impl WasmtimeLoader {
         let component = Component::from_binary(&self.engine, bytes)
             .map_err(|e| KernelError::Loader(format!("invalid wasm component: {e}")))?;
 
-        let wasi = WasiCtxBuilder::new().inherit_stdio().build();
-        let mut store = Store::new(
-            &self.engine,
-            HostState {
-                wasi,
-                table: ResourceTable::new(),
-                ctx: None,
-            },
-        );
+        let mut store = Store::new(&self.engine, HostState::new());
 
         let instance = bindings::Plugin::instantiate_async(&mut store, &component, &self.linker)
             .await
@@ -304,15 +343,7 @@ impl PluginLoader for WasmtimeLoader {
             handle.block_on(async move {
                 let component = Component::from_binary(&engine, &bytes)
                     .map_err(|e| KernelError::Loader(format!("invalid wasm component: {e}")))?;
-                let wasi = WasiCtxBuilder::new().inherit_stdio().build();
-                let mut store = Store::new(
-                    &engine,
-                    HostState {
-                        wasi,
-                        table: ResourceTable::new(),
-                        ctx: None,
-                    },
-                );
+                let mut store = Store::new(&engine, HostState::new());
                 let instance =
                     bindings::Plugin::instantiate_async(&mut store, &component, &linker)
                         .await
@@ -378,5 +409,30 @@ fn trap_to_kernel_err(e: impl std::fmt::Display) -> KernelError {
     KernelError::Plugin {
         code: "wasm_trap".into(),
         message: e.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn host_state_caller_id_tracks_and_restores_caller() {
+        let mut state = HostState::new();
+        assert_eq!(Host::caller_id(&mut state).await, None);
+
+        let outer_prev = std::mem::replace(&mut state.caller_id, Some("plugin-a".into()));
+        assert_eq!(outer_prev, None);
+        assert_eq!(Host::caller_id(&mut state).await, Some("plugin-a".into()));
+
+        let inner_prev = std::mem::replace(&mut state.caller_id, Some("plugin-b".into()));
+        assert_eq!(inner_prev, Some("plugin-a".into()));
+        assert_eq!(Host::caller_id(&mut state).await, Some("plugin-b".into()));
+
+        state.caller_id = inner_prev;
+        assert_eq!(Host::caller_id(&mut state).await, Some("plugin-a".into()));
+
+        state.caller_id = outer_prev;
+        assert_eq!(Host::caller_id(&mut state).await, None);
     }
 }

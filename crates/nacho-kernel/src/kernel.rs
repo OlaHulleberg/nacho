@@ -234,6 +234,7 @@ impl KernelInner {
 
     pub(crate) async fn call_service(
         &self,
+        caller: Option<&str>,
         service: &str,
         method: &str,
         input: Payload,
@@ -244,7 +245,9 @@ impl KernelInner {
             .get(service)
             .map(|e| Arc::clone(&e.instance))
             .ok_or_else(|| KernelError::ServiceNotFound(service.to_owned()))?;
-        instance.invoke_service(service, method, input).await
+        instance
+            .invoke_service_from(caller, service, method, input)
+            .await
     }
 
     pub(crate) async fn emit(
@@ -494,7 +497,7 @@ impl Kernel {
         method: &str,
         input: Payload,
     ) -> Result<Payload, KernelError> {
-        self.inner.call_service(service, method, input).await
+        self.inner.call_service(None, service, method, input).await
     }
 
     pub async fn emit(&self, topic: &str, data: Payload) -> Result<Payload, KernelError> {
@@ -1128,6 +1131,156 @@ mod tests {
                 .plugins
                 .iter()
                 .all(|p| p.state == PluginState::Active)
+        );
+    }
+
+    struct CallerChainPlugin {
+        id: String,
+        service: String,
+        next_service: Option<String>,
+        ctx_cell: Mutex<Option<Context>>,
+        observed: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl CallerChainPlugin {
+        fn new(
+            id: &str,
+            service: &str,
+            next_service: Option<&str>,
+            observed: Arc<Mutex<Vec<Option<String>>>>,
+        ) -> Self {
+            Self {
+                id: id.into(),
+                service: service.into(),
+                next_service: next_service.map(str::to_owned),
+                ctx_cell: Mutex::new(None),
+                observed,
+            }
+        }
+    }
+
+    impl PluginInstance for CallerChainPlugin {
+        fn describe(&self) -> Manifest {
+            Manifest {
+                id: self.id.clone(),
+                version: "0.1.0".into(),
+                provides: vec![self.service.clone()],
+                requires: self.next_service.iter().cloned().collect(),
+            }
+        }
+
+        fn mount<'a>(
+            &'a self,
+            ctx: Context,
+            _config: Payload,
+        ) -> crate::BoxFuture<'a, Result<(), KernelError>> {
+            Box::pin(async move {
+                ctx.provide_service(&self.service)?;
+                *self.ctx_cell.lock().unwrap() = Some(ctx);
+                Ok(())
+            })
+        }
+
+        fn invoke_service_from<'a>(
+            &'a self,
+            caller: Option<&'a str>,
+            _service: &'a str,
+            _method: &'a str,
+            input: Payload,
+        ) -> crate::BoxFuture<'a, Result<Payload, KernelError>> {
+            Box::pin(async move {
+                let seen = caller.map(str::to_owned);
+                self.observed.lock().unwrap().push(seen.clone());
+                let mut chain = vec![(self.id.clone(), seen)];
+                if let Some(next) = &self.next_service {
+                    let ctx = self.ctx_cell.lock().unwrap().clone().unwrap();
+                    let res = ctx.call_service(next, "ping", input).await?;
+                    let downstream: Vec<(String, Option<String>)> = res.parse_json()?;
+                    chain.extend(downstream);
+                }
+                Payload::json(&chain)
+            })
+        }
+    }
+
+    async fn register_chain_plugin(
+        kernel: &Kernel,
+        id: &str,
+        service: &str,
+        next_service: Option<&str>,
+    ) -> Arc<Mutex<Vec<Option<String>>>> {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        kernel
+            .register_plugin(
+                Arc::new(CallerChainPlugin::new(
+                    id,
+                    service,
+                    next_service,
+                    Arc::clone(&observed),
+                )),
+                Payload::empty(),
+            )
+            .await
+            .unwrap();
+        observed
+    }
+
+    async fn call_chain(kernel: &Kernel, service: &str) -> Vec<(String, Option<String>)> {
+        kernel
+            .call_service(service, "ping", Payload::empty())
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn caller_id_direct_and_plugin_to_plugin() {
+        let kernel = Kernel::new();
+        let observed_b = register_chain_plugin(&kernel, "plugin-b", "service.b", None).await;
+        let _observed_a =
+            register_chain_plugin(&kernel, "plugin-a", "service.a", Some("service.b")).await;
+
+        assert_eq!(call_chain(&kernel, "service.b").await, vec![("plugin-b".into(), None)]);
+        assert_eq!(
+            call_chain(&kernel, "service.a").await,
+            vec![
+                ("plugin-a".into(), None),
+                ("plugin-b".into(), Some("plugin-a".into())),
+            ]
+        );
+        assert_eq!(*observed_b.lock().unwrap(), vec![None, Some("plugin-a".into())]);
+    }
+
+    #[tokio::test]
+    async fn caller_id_nested_chain_does_not_leak() {
+        let kernel = Kernel::new();
+        let observed_c = register_chain_plugin(&kernel, "plugin-c", "service.c", None).await;
+        let observed_b =
+            register_chain_plugin(&kernel, "plugin-b", "service.b", Some("service.c")).await;
+        let _observed_a =
+            register_chain_plugin(&kernel, "plugin-a", "service.a", Some("service.b")).await;
+
+        assert_eq!(
+            call_chain(&kernel, "service.a").await,
+            vec![
+                ("plugin-a".into(), None),
+                ("plugin-b".into(), Some("plugin-a".into())),
+                ("plugin-c".into(), Some("plugin-b".into())),
+            ]
+        );
+        assert_eq!(
+            call_chain(&kernel, "service.b").await,
+            vec![
+                ("plugin-b".into(), None),
+                ("plugin-c".into(), Some("plugin-b".into())),
+            ]
+        );
+        assert_eq!(call_chain(&kernel, "service.c").await, vec![("plugin-c".into(), None)]);
+        assert_eq!(*observed_b.lock().unwrap(), vec![Some("plugin-a".into()), None]);
+        assert_eq!(
+            *observed_c.lock().unwrap(),
+            vec![Some("plugin-b".into()), Some("plugin-b".into()), None]
         );
     }
 }

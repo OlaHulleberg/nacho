@@ -1,13 +1,48 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nacho_contracts::accounts::ListAccountsRes;
 use nacho_contracts::services;
 use nacho_host_local::WasmtimeLoader;
 use nacho_host_local::capabilities::SqliteStoragePlugin;
-use nacho_kernel::{Kernel, Payload, PluginState};
+use nacho_kernel::{
+    BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance, PluginState,
+};
+
+struct RecordingStorage {
+    inner: SqliteStoragePlugin,
+    callers: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl PluginInstance for RecordingStorage {
+    fn describe(&self) -> Manifest {
+        self.inner.describe()
+    }
+
+    fn mount<'a>(&'a self, ctx: Context, config: Payload) -> BoxFuture<'a, Result<(), KernelError>> {
+        self.inner.mount(ctx, config)
+    }
+
+    fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
+        self.inner.unmount()
+    }
+
+    fn invoke_service_from<'a>(
+        &'a self,
+        caller: Option<&'a str>,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        self.callers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(caller.map(str::to_owned));
+        self.inner.invoke_service_from(caller, service, method, input)
+    }
+}
 
 fn repo_root() -> Result<PathBuf, Box<dyn Error>> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -73,10 +108,17 @@ async fn wasm_reactive_di_hotswap_toggle_and_zero_leak() -> Result<(), Box<dyn E
         }
     );
 
+    let storage_callers = Arc::new(Mutex::new(Vec::new()));
+    let storage = RecordingStorage {
+        inner: SqliteStoragePlugin::in_memory()?,
+        callers: Arc::clone(&storage_callers),
+    };
     let storage_id = kernel
-        .register_plugin(Arc::new(SqliteStoragePlugin::in_memory()?), Payload::empty())
+        .register_plugin(Arc::new(storage), Payload::empty())
         .await?;
     assert!(list_accounts(&kernel).await?.accounts.is_empty());
+    let seen = storage_callers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(!seen.is_empty() && seen.iter().all(|c| c.as_deref() == Some("nacho.accounts")));
 
     kernel
         .reload_bytes(&plugin_id, &accounts_wasm, None)
