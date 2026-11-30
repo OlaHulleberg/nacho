@@ -25,6 +25,7 @@ use crate::host::{Host, HostError, HostFuture, decode, encode};
 use crate::machine;
 use crate::store;
 
+mod healing;
 mod pairing;
 mod resume;
 
@@ -450,7 +451,7 @@ fn named_call(id: &str, name: &str, arguments: Value) -> ToolCall {
     }
 }
 
-fn json_message(role: &str, content: &str) -> nacho_contracts::llm::ChatMessage {
+pub(super) fn json_message(role: &str, content: &str) -> nacho_contracts::llm::ChatMessage {
     nacho_contracts::llm::ChatMessage {
         role: role.to_owned(),
         content: content.to_owned(),

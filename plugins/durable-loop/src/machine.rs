@@ -15,6 +15,7 @@ const NOT_RUN_STEP_LIMIT: &str = "not run: step limit reached";
 const NOT_RUN_INVALID_CALL: &str = "not run: invalid tool call";
 const NO_RESULT_FAILED: &str = "no result: turn failed";
 const NO_RESULT_STOPPED: &str = "no result: turn stopped";
+const NO_RESULT_INTERRUPTED: &str = "no result: previous turn was interrupted";
 
 pub(crate) struct ExecCall {
     pub call_id: String,
@@ -45,9 +46,10 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
     let turn_id = previous
         .as_ref()
         .map_or(1, |checkpoint| checkpoint.turn_id + 1);
-    let messages = previous
+    let mut messages = previous
         .map(|checkpoint| checkpoint.messages)
         .unwrap_or_default();
+    answer_pending_calls(&mut messages, NO_RESULT_INTERRUPTED);
     let mut checkpoint = LoopCheckpoint {
         session_id: request.session_id.clone(),
         turn_id,
@@ -103,19 +105,19 @@ pub(crate) fn accept_tool_result(
     checkpoint.messages.push(tool_message(call_id, output));
     checkpoint.step += 1;
     if checkpoint.step >= checkpoint.max_steps {
-        answer_pending_calls(checkpoint, NOT_RUN_STEP_LIMIT);
+        answer_pending_calls(&mut checkpoint.messages, NOT_RUN_STEP_LIMIT);
         checkpoint.phase = LoopPhase::Failed {
             error: MAX_STEPS_ERROR.to_owned(),
         };
         return checkpoint.phase.clone();
     }
-    match next_pending_call(checkpoint) {
+    match next_pending_call(&checkpoint.messages) {
         Some(call) => match exec_call(&call) {
             Ok(exec) => {
                 checkpoint.phase = pending_phase(&exec);
             }
             Err(error) => {
-                answer_pending_calls(checkpoint, NOT_RUN_INVALID_CALL);
+                answer_pending_calls(&mut checkpoint.messages, NOT_RUN_INVALID_CALL);
                 checkpoint.phase = failed_phase(error);
             }
         },
@@ -176,12 +178,12 @@ pub(crate) fn pending_call(checkpoint: &LoopCheckpoint, call_id: &str) -> Option
 }
 
 pub(crate) fn set_failed(checkpoint: &mut LoopCheckpoint, error: &str) {
-    answer_pending_calls(checkpoint, NO_RESULT_FAILED);
+    answer_pending_calls(&mut checkpoint.messages, NO_RESULT_FAILED);
     checkpoint.phase = failed_phase(error.to_owned());
 }
 
 pub(crate) fn set_completed(checkpoint: &mut LoopCheckpoint, answer: &str) {
-    answer_pending_calls(checkpoint, NO_RESULT_STOPPED);
+    answer_pending_calls(&mut checkpoint.messages, NO_RESULT_STOPPED);
     checkpoint.phase = LoopPhase::Completed {
         answer: answer.to_owned(),
     };
@@ -197,28 +199,28 @@ fn tool_message(call_id: &str, content: &str) -> ChatMessage {
     }
 }
 
-fn answer_pending_calls(checkpoint: &mut LoopCheckpoint, reason: &str) {
-    while let Some(call) = next_pending_call(checkpoint) {
-        checkpoint.messages.push(tool_message(&call.id, reason));
+fn answer_pending_calls(messages: &mut Vec<ChatMessage>, reason: &str) {
+    while let Some(call) = next_pending_call(messages) {
+        messages.push(tool_message(&call.id, reason));
     }
 }
 
-fn next_pending_call(checkpoint: &LoopCheckpoint) -> Option<ToolCall> {
-    let assistant = checkpoint
-        .messages
+fn next_pending_call(messages: &[ChatMessage]) -> Option<ToolCall> {
+    let results = messages
         .iter()
         .rev()
-        .find(|message| message.role == "assistant" && !message.tool_calls.is_empty())?;
-    let completed: HashSet<&str> = checkpoint
-        .messages
+        .take_while(|message| message.role == "tool")
+        .count();
+    let split = messages.len() - results;
+    let assistant = messages.get(split.checked_sub(1)?)?;
+    let answered: HashSet<&str> = messages[split..]
         .iter()
-        .filter(|message| message.role == "tool")
         .filter_map(|message| message.tool_call_id.as_deref())
         .collect();
     assistant
         .tool_calls
         .iter()
-        .find(|call| !completed.contains(call.id.as_str()))
+        .find(|call| !answered.contains(call.id.as_str()))
         .cloned()
 }
 
@@ -263,7 +265,7 @@ fn complete(checkpoint: &mut LoopCheckpoint, answer: String) -> Advance {
 }
 
 fn fail(checkpoint: &mut LoopCheckpoint, error: String) -> Advance {
-    answer_pending_calls(checkpoint, NOT_RUN_INVALID_CALL);
+    answer_pending_calls(&mut checkpoint.messages, NOT_RUN_INVALID_CALL);
     checkpoint.phase = failed_phase(error.clone());
     Advance::Failed(error)
 }
