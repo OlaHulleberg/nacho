@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 
+mod remote;
+
 #[derive(Default)]
 struct FakeHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
@@ -29,6 +31,9 @@ struct FakeHost {
     providers_unready: Mutex<bool>,
     registered_tools: Mutex<Vec<String>>,
     cancelled: Mutex<Vec<String>>,
+    running_sessions: Mutex<Vec<String>>,
+    remote_running: Mutex<Option<Vec<String>>>,
+    remote_cancelled: Mutex<Vec<String>>,
 }
 
 impl FakeHost {
@@ -116,6 +121,26 @@ impl FakeHost {
         }
     }
 
+    fn handle_remote(&self, method: &str, input: &Value) -> Result<Value, HostError> {
+        let sid = input["session_id"].as_str().unwrap_or_default().to_owned();
+        match method {
+            "turn_status" => {
+                let running = self
+                    .remote_running
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|sessions| sessions.contains(&sid));
+                Ok(json!({ "session_id": sid, "running": running, "step": 0 }))
+            }
+            "cancel_turn" => {
+                self.remote_cancelled.lock().unwrap().push(sid);
+                Ok(Value::Null)
+            }
+            _ => Err(HostError::new("unknown_method", method)),
+        }
+    }
+
     fn handle_loop(&self, method: &str, input: Value) -> Result<Value, HostError> {
         match method {
             "run_turn" => {
@@ -141,9 +166,10 @@ impl FakeHost {
             }
             "turn_status" => {
                 let session_id = input["session_id"].as_str().unwrap_or_default().to_owned();
+                let running = self.running_sessions.lock().unwrap().contains(&session_id);
                 Ok(serde_json::to_value(TurnStatusRes {
                     session_id,
-                    running: false,
+                    running,
                     step: 0,
                     detail: None,
                 })
@@ -177,6 +203,9 @@ impl Host for FakeHost {
                     "provider_label": "",
                     "ready": false
                 }))
+            }
+            services::RUNTIMES if self.remote_running.lock().unwrap().is_some() => {
+                self.handle_remote(method, &input)
             }
             services::TOOLS if method == "register_tool" => {
                 if let Some(name) = input["def"]["name"].as_str() {

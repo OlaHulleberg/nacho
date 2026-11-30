@@ -5,7 +5,6 @@ use nacho_contracts::providers::ProviderStateRes;
 use nacho_contracts::services;
 use nacho_contracts::session::{ListSessionsRes, SessionMeta};
 use nacho_contracts::storage::{KvListReq, KvListRes};
-use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant,
     DropdownItem, DropdownTriggerStyle, Justify, MenuDivider, MenuPlacement, NodeStyle, SurfaceBg,
@@ -217,13 +216,7 @@ async fn load_running_sessions<H: Host>(host: &H, sessions: &[SessionMeta]) -> B
     }
     let mut running = BTreeSet::new();
     for session in sessions.iter().take(64) {
-        let req = TurnStatusReq {
-            session_id: session.id.clone(),
-        };
-        if call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &req)
-            .await
-            .is_ok_and(|res| res.running)
-        {
+        if runtime::turn_running(host, &session.id).await {
             running.insert(session.id.clone());
         }
     }

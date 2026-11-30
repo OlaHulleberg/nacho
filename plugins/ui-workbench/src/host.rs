@@ -37,6 +37,13 @@ pub(crate) trait Host: Sync {
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>>;
 }
 
+pub(crate) fn service_unavailable(error: &HostError) -> bool {
+    error.code == "unknown_service"
+        || error.code == "service_not_found"
+        || error.message.contains("service not found")
+        || error.message.contains("not found")
+}
+
 pub(crate) async fn call_json<H, Req, Res>(
     host: &H,
     service: &str,

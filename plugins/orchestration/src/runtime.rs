@@ -281,16 +281,27 @@ pub(crate) async fn cancel_session_turn<H: Host>(host: &H, session_id: &str) {
     let req = CancelTurnReq {
         session_id: session_id.to_owned(),
     };
-    let _ = call_json::<_, _, Value>(host, services::LOOP, "cancel_turn", &req).await;
+    if let Err(error) =
+        call_json::<_, _, Value>(host, services::RUNTIMES, "cancel_turn", &req).await
+        && service_unavailable(&error)
+    {
+        let _ = call_json::<_, _, Value>(host, services::LOOP, "cancel_turn", &req).await;
+    }
 }
 
 pub(crate) async fn is_session_running<H: Host>(host: &H, session_id: &str) -> bool {
     let req = TurnStatusReq {
         session_id: session_id.to_owned(),
     };
-    call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &req)
-        .await
-        .is_ok_and(|res| res.running)
+    match call_json::<_, _, TurnStatusRes>(host, services::RUNTIMES, "turn_status", &req).await {
+        Ok(res) => res.running,
+        Err(error) if service_unavailable(&error) => {
+            call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &req)
+                .await
+                .is_ok_and(|res| res.running)
+        }
+        Err(_) => false,
+    }
 }
 
 pub(crate) async fn latest_summary<H: Host>(host: &H, session_id: &str) -> Option<String> {

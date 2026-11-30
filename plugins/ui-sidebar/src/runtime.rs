@@ -4,10 +4,11 @@ use nacho_contracts::runtime::{
     ListRuntimesRes, ListThreadRuntimesRes, RuntimeReadiness, RuntimeTarget,
 };
 use nacho_contracts::services;
+use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::UiTone;
 use serde_json::Value;
 
-use crate::host::{Host, call_json};
+use crate::host::{Host, HostError, call_json};
 
 pub(crate) const DEFAULT_ID: &str = "local";
 pub(crate) const DEFAULT_LABEL: &str = "This machine";
@@ -129,5 +130,27 @@ pub(crate) fn status_tone(target: &RuntimeTarget) -> UiTone {
         RuntimeReadiness::Ready => UiTone::Success,
         RuntimeReadiness::Error => UiTone::Danger,
         RuntimeReadiness::NeedsAuth | RuntimeReadiness::SettingUp => UiTone::Warning,
+    }
+}
+
+fn unavailable(error: &HostError) -> bool {
+    error.code == "unknown"
+        || error.code == "service_not_found"
+        || error.message.contains("not found")
+}
+
+pub(crate) async fn turn_running<H: Host>(host: &H, session_id: &str) -> bool {
+    let request = TurnStatusReq {
+        session_id: session_id.to_owned(),
+    };
+    match call_json::<_, _, TurnStatusRes>(host, services::RUNTIMES, "turn_status", &request).await
+    {
+        Ok(response) => response.running,
+        Err(error) if unavailable(&error) => {
+            call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &request)
+                .await
+                .is_ok_and(|response| response.running)
+        }
+        Err(_) => false,
     }
 }

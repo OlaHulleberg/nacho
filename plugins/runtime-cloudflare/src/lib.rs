@@ -2,6 +2,8 @@
 mod api;
 #[cfg(feature = "native")]
 mod cache;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod cancel;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 mod guest;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
