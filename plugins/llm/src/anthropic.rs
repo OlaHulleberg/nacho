@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
+use nacho_contracts::http::{
+    HttpRequest, HttpResponse, HttpStreamReq, SseDeltaExtractor, SseMatchClause,
+};
 use nacho_contracts::llm::{
     ChatMessage, CompleteReq, CompleteRes, ReasoningEffort, TokenUsage, ToolCall, ToolDef,
 };
@@ -41,6 +43,19 @@ async fn complete_stream<T: Transport + Sync>(
         body: plain.body,
         session_id: request.stream_session_id.clone().unwrap_or_default(),
         protocol: PROVIDER.to_owned(),
+        delta_extractor: Some(SseDeltaExtractor::Pointer {
+            matches: vec![
+                SseMatchClause {
+                    pointer: "/type".to_owned(),
+                    equals: "content_block_delta".to_owned(),
+                },
+                SseMatchClause {
+                    pointer: "/delta/type".to_owned(),
+                    equals: "text_delta".to_owned(),
+                },
+            ],
+            pointer: "/delta/text".to_owned(),
+        }),
     };
     let response = transport.request_stream(&stream).await?;
     check_status(&response)?;

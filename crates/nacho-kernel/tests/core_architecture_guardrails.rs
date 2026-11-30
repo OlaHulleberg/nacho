@@ -191,7 +191,7 @@ fn core_crates_and_capabilities_contain_no_vendor_or_marketplace_leakage() {
         &files,
         &FORBIDDEN_PROVIDER_TOKENS,
         false,
-        |rel, _| rel == "crates/nacho-host-local/src/capabilities/http_local.rs",
+        |_, _| false,
     );
     violations.extend(provider_violations);
     assert!(

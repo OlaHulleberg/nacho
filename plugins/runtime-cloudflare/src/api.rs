@@ -518,6 +518,7 @@ where
         body: Some(body),
         session_id: session_id.to_owned(),
         protocol: "nacho-turn".to_owned(),
+        delta_extractor: None,
     };
     match call_json::<_, _, HttpResponse>(host, services::HTTP, "request_stream", &stream_req).await
     {

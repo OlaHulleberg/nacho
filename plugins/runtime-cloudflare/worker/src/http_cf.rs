@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use futures_util::StreamExt;
 use nacho_contracts::{http, services, topics};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
-use serde_json::{Value, json};
+use serde_json::json;
 use worker::{Fetch, Headers, Method, Request, RequestInit};
 
 const PLUGIN_ID: &str = "nacho.cf.http";
@@ -72,52 +72,6 @@ fn collect_headers(headers: &Headers) -> BTreeMap<String, String> {
     headers.entries().collect()
 }
 
-fn extract_sse_delta(line: &str, protocol: &str) -> Option<String> {
-    let data = line.trim().strip_prefix("data:")?.trim();
-    if data.is_empty() || data == "[DONE]" {
-        return None;
-    }
-    let value: Value = serde_json::from_str(data).ok()?;
-    match protocol {
-        "anthropic" => anthropic_delta(&value),
-        "gemini" => gemini_delta(&value),
-        _ => openai_delta(&value),
-    }
-}
-
-fn openai_delta(value: &Value) -> Option<String> {
-    value
-        .pointer("/choices/0/delta/content")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
-}
-
-fn anthropic_delta(value: &Value) -> Option<String> {
-    if value.get("type").and_then(Value::as_str) != Some("content_block_delta") {
-        return None;
-    }
-    if value.pointer("/delta/type").and_then(Value::as_str) != Some("text_delta") {
-        return None;
-    }
-    value
-        .pointer("/delta/text")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
-}
-
-fn gemini_delta(value: &Value) -> Option<String> {
-    let parts = value
-        .pointer("/candidates/0/content/parts")
-        .and_then(Value::as_array)?;
-    let text: String = parts
-        .iter()
-        .filter_map(|part| part.get("text").and_then(Value::as_str))
-        .collect();
-    if text.is_empty() { None } else { Some(text) }
-}
-
 impl CfHttpPlugin {
     fn context(&self) -> Option<Context> {
         self.ctx
@@ -183,7 +137,7 @@ impl CfHttpPlugin {
             &mut response,
             self.context(),
             &req.session_id,
-            &req.protocol,
+            req.delta_extractor.as_ref(),
         )
         .await?;
         Ok(http::HttpResponse {
@@ -198,7 +152,7 @@ async fn read_sse_stream(
     response: &mut worker::Response,
     ctx: Option<Context>,
     session_id: &str,
-    protocol: &str,
+    extractor: Option<&http::SseDeltaExtractor>,
 ) -> Result<String, KernelError> {
     let Ok(mut stream) = response.stream() else {
         return response.text().await.map_err(request_failure);
@@ -213,7 +167,7 @@ async fn read_sse_stream(
         while let Some(pos) = line_buf.find('\n') {
             let line = line_buf[..pos].trim_end_matches('\r').to_owned();
             line_buf.drain(..=pos);
-            if let Some(delta) = extract_sse_delta(&line, protocol)
+            if let Some(delta) = extractor.and_then(|ext| ext.extract_line(&line))
                 && let Some(ref ctx) = ctx
             {
                 let event = json!({ "session_id": session_id, "delta": delta });

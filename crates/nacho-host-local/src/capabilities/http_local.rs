@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures_util::StreamExt;
-use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
+use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq, SseDeltaExtractor};
 use nacho_contracts::session::AppendEventReq;
 use nacho_contracts::storage::{
     KvDeleteReq, KvGetReq, KvGetRes, KvPutReq, LogAppendReq, LogReadReq, LogReadRes,
@@ -80,13 +80,12 @@ impl LocalHttpPlugin {
                 body,
             });
         }
-        let body = stream_body(
-            response,
-            self.context(),
-            &req.session_id,
-            &req.protocol,
-        )
-        .await?;
+        let spec = StreamSpec {
+            session_id: &req.session_id,
+            protocol: &req.protocol,
+            extractor: req.delta_extractor.as_ref(),
+        };
+        let body = stream_body(response, self.context(), &spec).await?;
         Payload::json(&HttpResponse {
             status,
             headers,
@@ -196,6 +195,12 @@ enum SyncOp {
     },
 }
 
+struct StreamSpec<'a> {
+    session_id: &'a str,
+    protocol: &'a str,
+    extractor: Option<&'a SseDeltaExtractor>,
+}
+
 struct StreamTracker {
     raw_body: String,
     line_buf: String,
@@ -226,28 +231,28 @@ impl StreamTracker {
         }
     }
 
-    fn push_chunk(&mut self, text: &str, protocol: &str, default_session: &str) {
+    fn push_chunk(&mut self, text: &str, spec: &StreamSpec<'_>) {
         self.raw_body.push_str(text);
         self.line_buf.push_str(text);
         while let Some(pos) = self.line_buf.find('\n') {
             let line = self.line_buf[..pos].trim_end_matches('\r').to_owned();
             self.line_buf.drain(..=pos);
-            self.handle_line(&line, protocol, default_session);
+            self.handle_line(&line, spec);
         }
     }
 
-    fn handle_line(&mut self, line: &str, protocol: &str, default_session: &str) {
-        if protocol == "nacho-turn" {
-            self.handle_nacho_line(line, default_session);
+    fn handle_line(&mut self, line: &str, spec: &StreamSpec<'_>) {
+        if spec.protocol == "nacho-turn" {
+            self.handle_nacho_line(line, spec.session_id);
             return;
         }
-        if let Some(delta) = extract_sse_delta(line, protocol) {
+        if let Some(delta) = spec.extractor.and_then(|ext| ext.extract_line(line)) {
             self.drafts
-                .entry(default_session.to_owned())
+                .entry(spec.session_id.to_owned())
                 .or_default()
                 .push_str(&delta);
             self.pending_deltas
-                .entry(default_session.to_owned())
+                .entry(spec.session_id.to_owned())
                 .or_default()
                 .push_str(&delta);
         }
@@ -305,16 +310,15 @@ fn trim_head(text: &mut String, max_bytes: usize) {
 async fn stream_body(
     response: reqwest::Response,
     ctx: Option<Context>,
-    session_id: &str,
-    protocol: &str,
+    spec: &StreamSpec<'_>,
 ) -> Result<String, KernelError> {
     let mut stream = response.bytes_stream();
     let mut tracker = StreamTracker::new();
     while let Some(next) = stream.next().await {
         let bytes = next.map_err(http_err)?;
-        tracker.push_chunk(&String::from_utf8_lossy(&bytes), protocol, session_id);
+        tracker.push_chunk(&String::from_utf8_lossy(&bytes), spec);
         if let Some(ref ctx) = ctx
-            && tick_stream(ctx, session_id, &mut tracker).await
+            && tick_stream(ctx, spec.session_id, &mut tracker).await
         {
             break;
         }
@@ -532,20 +536,6 @@ async fn is_cancelled(ctx: &Context, session_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn extract_sse_delta(line: &str, protocol: &str) -> Option<String> {
-    let data = line.trim().strip_prefix("data:")?.trim();
-    if data.is_empty() || data == "[DONE]" {
-        return None;
-    }
-    let value: Value = serde_json::from_str(data).ok()?;
-    match protocol {
-        "anthropic" => anthropic_delta(&value),
-        "gemini" => gemini_delta(&value),
-        "nacho-turn" => nacho_turn_delta(&value),
-        _ => openai_delta(&value),
-    }
-}
-
 fn nacho_turn_delta(value: &Value) -> Option<String> {
     if value.get("type").and_then(Value::as_str) != Some("delta") {
         return None;
@@ -643,40 +633,6 @@ fn extract_nacho_sync(line: &str) -> Option<SyncOp> {
     }
 }
 
-fn openai_delta(value: &Value) -> Option<String> {
-    value
-        .pointer("/choices/0/delta/content")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
-}
-
-fn anthropic_delta(value: &Value) -> Option<String> {
-    if value.get("type").and_then(Value::as_str) != Some("content_block_delta") {
-        return None;
-    }
-    if value.pointer("/delta/type").and_then(Value::as_str) != Some("text_delta") {
-        return None;
-    }
-    value
-        .pointer("/delta/text")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
-}
-
-fn gemini_delta(value: &Value) -> Option<String> {
-    let parts = value
-        .pointer("/candidates/0/content/parts")
-        .and_then(Value::as_array)?;
-    let text: String = parts
-        .iter()
-        .filter(|part| part.get("thought").and_then(Value::as_bool) != Some(true))
-        .filter_map(|part| part.get("text").and_then(Value::as_str))
-        .collect();
-    if text.is_empty() { None } else { Some(text) }
-}
-
 fn is_binary_response(headers: &BTreeMap<String, String>, url: &str) -> bool {
     let url_path = url.split('?').next().unwrap_or(url);
     if url_path.ends_with(".wasm") {
@@ -714,17 +670,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_live_sse_deltas_for_all_protocols() {
-        let oa = r#"data: {"choices":[{"delta":{"content":"Hello "}}]}"#;
-        assert_eq!(
-            extract_sse_delta(oa, "openai-compatible").as_deref(),
-            Some("Hello ")
-        );
-        let ant = r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"world"}}"#;
-        assert_eq!(extract_sse_delta(ant, "anthropic").as_deref(), Some("world"));
-        let gem = r#"data: {"candidates":[{"content":{"parts":[{"text":"!"}]}}]}"#;
-        assert_eq!(extract_sse_delta(gem, "gemini").as_deref(), Some("!"));
-        assert_eq!(extract_sse_delta("data: [DONE]", "openai-compatible"), None);
+    fn extracts_live_sse_deltas_generically() {
+        use nacho_contracts::http::SseMatchClause;
+
+        let simple = SseDeltaExtractor::Pointer {
+            matches: Vec::new(),
+            pointer: "/choices/0/delta/content".to_owned(),
+        };
+        let chunk = r#"data: {"choices":[{"delta":{"content":"Hello "}}]}"#;
+        assert_eq!(simple.extract_line(chunk).as_deref(), Some("Hello "));
+        assert_eq!(simple.extract_line("data: [DONE]"), None);
+
+        let filtered = SseDeltaExtractor::Pointer {
+            matches: vec![
+                SseMatchClause {
+                    pointer: "/type".to_owned(),
+                    equals: "content_block_delta".to_owned(),
+                },
+                SseMatchClause {
+                    pointer: "/delta/type".to_owned(),
+                    equals: "text_delta".to_owned(),
+                },
+            ],
+            pointer: "/delta/text".to_owned(),
+        };
+        let typed = r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"world"}}"#;
+        assert_eq!(filtered.extract_line(typed).as_deref(), Some("world"));
+
+        let parts = SseDeltaExtractor::ArrayConcat {
+            array_pointer: "/candidates/0/content/parts".to_owned(),
+            text_field: "text".to_owned(),
+            skip_true_field: Some("thought".to_owned()),
+        };
+        let arr = r#"data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"hmm"},{"text":"!"}]}}]}"#;
+        assert_eq!(parts.extract_line(arr).as_deref(), Some("!"));
     }
 
     async fn spawn_redirect_pair() -> (u16, tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
