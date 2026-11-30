@@ -1,6 +1,8 @@
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod api;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod compact;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod driver;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 mod guest;

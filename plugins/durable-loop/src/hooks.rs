@@ -12,14 +12,18 @@ const BASE_SYSTEM_PROMPT: &str = "You are Nacho, an autonomous coding agent. Ins
 before changing it, prefer edit_file for surgical changes, and use available tools to verify your \
 work.";
 
-pub(crate) async fn inject_system_prompt<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) {
+pub(crate) async fn build_system_prompt<H: Host>(host: &H, session_id: &str) -> String {
     let initial = SystemPromptPayload {
-        session_id: checkpoint.session_id.clone(),
+        session_id: session_id.to_owned(),
         base: BASE_SYSTEM_PROMPT.to_owned(),
         sections: Vec::new(),
     };
     let resolved = emit_system_prompt(host, initial).await;
-    let content = compose_system_prompt(resolved);
+    compose_system_prompt(resolved)
+}
+
+pub(crate) async fn inject_system_prompt<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) {
+    let content = build_system_prompt(host, &checkpoint.session_id).await;
     checkpoint.messages.insert(
         0,
         ChatMessage {
