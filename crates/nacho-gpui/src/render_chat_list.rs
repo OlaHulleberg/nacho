@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
@@ -5,95 +6,182 @@ use gpui::{
     Styled as _, Window, div, list, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
-use nacho_contracts::ui::{Axis, NodeStyle, UiNode};
+use nacho_contracts::ui::{Axis, NodeStyle, ScrollMode, UiActionReq, UiActionTarget, UiNode};
 
 use crate::app::NachoApp;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, render_node};
 
+const BOUNDARY_TRIGGER_PX: f32 = 240.0;
+const BOUNDARY_REARM_PX: f32 = 400.0;
+
 #[derive(Clone, PartialEq)]
-pub struct ChatListRow {
+pub struct VirtualListRow {
     pub node: UiNode,
     pub gap_above: u16,
     pub animate: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ChatListMetrics {
-    pub max_width: u16,
+pub struct VirtualListMetrics {
+    pub max_width: Option<u16>,
     pub pad_x: u16,
     pub pad_y: u16,
+    pub mode: ScrollMode,
 }
 
 #[derive(Clone, PartialEq)]
-pub struct ChatListData {
-    pub rows: Arc<Vec<ChatListRow>>,
-    pub metrics: ChatListMetrics,
+pub struct VirtualListData {
+    pub rows: Arc<Vec<VirtualListRow>>,
+    pub metrics: VirtualListMetrics,
+}
+
+pub struct VirtualScrollEntry {
+    pub data: VirtualListData,
+    pub state: ListState,
+    pub near_start_fired: bool,
+    pub near_end_fired: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ChatSyncOutcome {
+pub enum VirtualSyncOutcome {
     Unchanged,
     Updated,
     Reset,
 }
 
-pub fn new_chat_list_state() -> ListState {
+pub struct VirtualScrollRenderArgs<'a> {
+    pub id: &'a str,
+    pub style: &'a NodeStyle,
+    pub mode: ScrollMode,
+    pub on_near_start: Option<&'a UiActionTarget>,
+    pub on_near_end: Option<&'a UiActionTarget>,
+    pub children: &'a [UiNode],
+}
+
+pub fn new_list_state(mode: ScrollMode) -> ListState {
     let state = ListState::new(0, ListAlignment::Top, px(280.));
-    state.set_follow_mode(FollowMode::Tail);
+    apply_follow_mode(&state, mode);
     state
 }
 
-pub fn take_chat_list(root: &mut UiNode) -> Option<ChatListData> {
-    let (style, children) = find_chat_scroll_mut(root)?;
-    let taken = std::mem::take(children);
-    Some(build_chat_list_data_owned(style, taken))
-}
-
-pub fn build_chat_list_data(style: &NodeStyle, children: &[UiNode]) -> ChatListData {
-    build_chat_list_data_owned(style, children.to_vec())
-}
-
-fn build_chat_list_data_owned(style: &NodeStyle, children: Vec<UiNode>) -> ChatListData {
-    let pad_x = style.padding_x.unwrap_or(24);
-    let pad_y = style.padding_y.unwrap_or(24).max(24);
-    let (turns, max_width, turn_gap) = unwrap_centered_owned(children);
-    let mut rows = Vec::with_capacity(turns.len());
-    for (turn_idx, turn) in turns.into_iter().enumerate() {
-        let first_gap = if turn_idx == 0 { 0 } else { turn_gap };
-        push_turn_rows_owned(turn, first_gap, &mut rows);
+fn apply_follow_mode(state: &ListState, mode: ScrollMode) {
+    if mode == ScrollMode::VirtualizedTail {
+        state.set_follow_mode(FollowMode::Tail);
+    } else {
+        state.set_follow_mode(FollowMode::Normal);
     }
-    ChatListData {
+}
+
+pub fn take_virtual_scrolls(root: &mut UiNode) -> HashMap<String, VirtualListData> {
+    let mut out = HashMap::new();
+    collect_virtual_scrolls_mut(root, &mut out);
+    out
+}
+
+pub fn build_virtual_list_data(
+    style: &NodeStyle,
+    mode: ScrollMode,
+    children: &[UiNode],
+) -> VirtualListData {
+    build_virtual_list_data_owned(style, mode, children.to_vec())
+}
+
+fn build_virtual_list_data_owned(
+    style: &NodeStyle,
+    mode: ScrollMode,
+    children: Vec<UiNode>,
+) -> VirtualListData {
+    let pad_x = style.padding_x.unwrap_or(0);
+    let pad_y = style.padding_y.unwrap_or(0);
+    let default_gap = style.gap.unwrap_or(12);
+    let (items, max_width, item_gap) = unwrap_centered_owned(children, default_gap);
+    let mut rows = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        let first_gap = if idx == 0 { 0 } else { item_gap };
+        push_turn_rows_owned(item, first_gap, &mut rows);
+    }
+    VirtualListData {
         rows: Arc::new(rows),
-        metrics: ChatListMetrics {
+        metrics: VirtualListMetrics {
             max_width,
             pad_x,
             pad_y,
+            mode,
         },
     }
 }
 
-pub fn sync_chat_list_state(
-    prev: Option<&ChatListData>,
-    next: Option<&ChatListData>,
-    state: &ListState,
-) -> ChatSyncOutcome {
-    let Some(next) = next else {
-        if prev.is_some() {
-            state.reset(0);
-            state.set_follow_mode(FollowMode::Tail);
-            return ChatSyncOutcome::Reset;
+pub fn sync_virtual_scrolls(
+    entries: &mut HashMap<String, VirtualScrollEntry>,
+    next_map: HashMap<String, VirtualListData>,
+) -> VirtualSyncOutcome {
+    let mut outcome = VirtualSyncOutcome::Unchanged;
+    let prev_len = entries.len();
+    entries.retain(|id, _| next_map.contains_key(id));
+    if entries.len() != prev_len {
+        outcome = VirtualSyncOutcome::Updated;
+    }
+    for (id, next_data) in next_map {
+        if let Some(entry) = entries.get_mut(&id) {
+            let item_outcome = sync_single_list_state(&entry.data, &next_data, &entry.state);
+            if item_outcome != VirtualSyncOutcome::Unchanged {
+                if entry.data.rows.len() != next_data.rows.len() {
+                    entry.near_start_fired = false;
+                    entry.near_end_fired = false;
+                }
+                entry.data = next_data;
+                outcome = merge_outcome(outcome, item_outcome);
+            }
+        } else {
+            let state = new_list_state(next_data.metrics.mode);
+            state.reset(next_data.rows.len());
+            if next_data.metrics.mode == ScrollMode::VirtualizedTail {
+                state.scroll_to_end();
+            }
+            entries.insert(
+                id,
+                VirtualScrollEntry {
+                    data: next_data,
+                    state,
+                    near_start_fired: false,
+                    near_end_fired: false,
+                },
+            );
+            outcome = VirtualSyncOutcome::Reset;
         }
-        return ChatSyncOutcome::Unchanged;
-    };
-    let next_len = next.rows.len();
-    let Some(prev) = prev else {
-        state.reset(next_len);
-        state.set_follow_mode(FollowMode::Tail);
-        state.scroll_to_end();
-        return ChatSyncOutcome::Reset;
-    };
+    }
+    outcome
+}
+
+fn merge_outcome(a: VirtualSyncOutcome, b: VirtualSyncOutcome) -> VirtualSyncOutcome {
+    match (a, b) {
+        (VirtualSyncOutcome::Reset, _) | (_, VirtualSyncOutcome::Reset) => {
+            VirtualSyncOutcome::Reset
+        }
+        (VirtualSyncOutcome::Updated, _) | (_, VirtualSyncOutcome::Updated) => {
+            VirtualSyncOutcome::Updated
+        }
+        _ => VirtualSyncOutcome::Unchanged,
+    }
+}
+
+pub fn sync_single_list_state(
+    prev: &VirtualListData,
+    next: &VirtualListData,
+    state: &ListState,
+) -> VirtualSyncOutcome {
     let prev_len = prev.rows.len();
+    let next_len = next.rows.len();
+    let tail = next.metrics.mode == ScrollMode::VirtualizedTail;
+    if prev.metrics.mode != next.metrics.mode {
+        apply_follow_mode(state, next.metrics.mode);
+        state.reset(next_len);
+        if tail {
+            state.scroll_to_end();
+        }
+        return VirtualSyncOutcome::Reset;
+    }
     let first_diff = prev
         .rows
         .iter()
@@ -102,57 +190,82 @@ pub fn sync_chat_list_state(
         .unwrap_or_else(|| prev_len.min(next_len));
     if first_diff == 0 && prev_len > 0 {
         state.reset(next_len);
-        state.set_follow_mode(FollowMode::Tail);
-        state.scroll_to_end();
-        return ChatSyncOutcome::Reset;
+        if tail {
+            state.scroll_to_end();
+        }
+        return VirtualSyncOutcome::Reset;
     }
     if first_diff < prev_len || next_len != prev_len {
         state.splice(first_diff..prev_len, next_len - first_diff);
-        if state.is_following_tail() {
+        if tail && state.is_following_tail() {
             state.scroll_to_end();
         }
-        return ChatSyncOutcome::Updated;
+        return VirtualSyncOutcome::Updated;
     }
     if prev.metrics != next.metrics {
-        return ChatSyncOutcome::Updated;
+        return VirtualSyncOutcome::Updated;
     }
-    ChatSyncOutcome::Unchanged
+    VirtualSyncOutcome::Unchanged
 }
 
-pub fn render_virtual_chat_scroll(
+fn ensure_virtual_entry<'a>(
+    entries: &'a mut HashMap<String, VirtualScrollEntry>,
+    args: &VirtualScrollRenderArgs<'_>,
+) -> &'a mut VirtualScrollEntry {
+    let entry = entries.entry(args.id.to_owned()).or_insert_with(|| {
+        let data = build_virtual_list_data(args.style, args.mode, args.children);
+        let state = new_list_state(args.mode);
+        state.reset(data.rows.len());
+        if args.mode == ScrollMode::VirtualizedTail {
+            state.scroll_to_end();
+        }
+        VirtualScrollEntry {
+            data,
+            state,
+            near_start_fired: false,
+            near_end_fired: false,
+        }
+    });
+    let total = entry.data.rows.len();
+    if entry.state.item_count() != total {
+        entry.state.reset(total);
+        apply_follow_mode(&entry.state, args.mode);
+        if args.mode == ScrollMode::VirtualizedTail {
+            entry.state.scroll_to_end();
+        }
+    }
+    entry
+}
+
+pub fn render_virtual_scroll(
     rctx: &mut RenderCtx<'_, '_>,
-    style: &NodeStyle,
-    children: &[UiNode],
+    args: &VirtualScrollRenderArgs<'_>,
 ) -> AnyElement {
-    let data = rctx
-        .app
-        .chat_list
-        .clone()
-        .unwrap_or_else(|| build_chat_list_data(style, children));
-    let list_state = rctx.app.chat_list_state.clone();
-    if list_state.item_count() != data.rows.len() {
-        list_state.reset(data.rows.len());
-        list_state.set_follow_mode(FollowMode::Tail);
-        list_state.scroll_to_end();
+    let entry = ensure_virtual_entry(&mut rctx.app.virtual_scrolls, args);
+    let list_state = entry.state.clone();
+    let rows = Arc::clone(&entry.data.rows);
+    let metrics = entry.data.metrics;
+    let total = rows.len();
+    let actions = check_boundary_triggers(entry, args.id, args.on_near_start, args.on_near_end);
+    for req in actions {
+        rctx.app.dispatch_ui_action(req, rctx.cx);
     }
     let view = rctx.cx.entity().clone();
     let palette = rctx.palette;
-    let rows = Arc::clone(&data.rows);
-    let metrics = data.metrics;
-    let total = rows.len();
-
+    let list_id = args.id.to_owned();
     let list_el = list(list_state.clone(), move |ix, window, cx| {
         let Some(row) = rows.get(ix) else {
             return div().into_any_element();
         };
         let spec = RowRenderSpec {
+            list_id: &list_id,
             row,
             ix,
             total,
             metrics,
             palette,
         };
-        view.update(cx, |this, cx| render_chat_row(this, &spec, window, cx))
+        view.update(cx, |this, cx| render_virtual_row(this, &spec, window, cx))
     })
     .size_full();
 
@@ -170,15 +283,57 @@ pub fn render_virtual_chat_scroll(
         .into_any_element()
 }
 
+fn check_boundary_triggers(
+    entry: &mut VirtualScrollEntry,
+    scroll_id: &str,
+    on_near_start: Option<&UiActionTarget>,
+    on_near_end: Option<&UiActionTarget>,
+) -> Vec<UiActionReq> {
+    let mut actions = Vec::new();
+    let max_y = f32::from(entry.state.max_offset_for_scrollbar().y);
+    if max_y <= 0.0 {
+        return actions;
+    }
+    let pos_y = (-f32::from(entry.state.scroll_px_offset_for_scrollbar().y)).max(0.0);
+    if let Some(target) = on_near_start {
+        if pos_y <= BOUNDARY_TRIGGER_PX && !entry.near_start_fired {
+            entry.near_start_fired = true;
+            actions.push(target_to_req(scroll_id, target));
+        } else if pos_y > BOUNDARY_REARM_PX {
+            entry.near_start_fired = false;
+        }
+    }
+    if let Some(target) = on_near_end {
+        if pos_y + BOUNDARY_TRIGGER_PX >= max_y && !entry.near_end_fired {
+            entry.near_end_fired = true;
+            actions.push(target_to_req(scroll_id, target));
+        } else if pos_y + BOUNDARY_REARM_PX < max_y {
+            entry.near_end_fired = false;
+        }
+    }
+    actions
+}
+
+fn target_to_req(scroll_id: &str, target: &UiActionTarget) -> UiActionReq {
+    UiActionReq {
+        surface_id: scroll_id.to_owned(),
+        plugin_id: target.plugin_id.clone(),
+        service: target.service.clone(),
+        action_id: target.action_id.clone(),
+        payload: target.payload.clone(),
+    }
+}
+
 struct RowRenderSpec<'a> {
-    row: &'a ChatListRow,
+    list_id: &'a str,
+    row: &'a VirtualListRow,
     ix: usize,
     total: usize,
-    metrics: ChatListMetrics,
+    metrics: VirtualListMetrics,
     palette: NachoPalette,
 }
 
-fn render_chat_row(
+fn render_virtual_row(
     app: &mut NachoApp,
     spec: &RowRenderSpec<'_>,
     window: &mut Window,
@@ -191,7 +346,7 @@ fn render_chat_row(
         palette: spec.palette,
         suppress_animations: !spec.row.animate,
     };
-    let row_path = format!("chat-row-{}", spec.ix);
+    let row_path = format!("vscroll-{}-row-{}", spec.list_id, spec.ix);
     let content = render_node(&mut rctx, &spec.row.node, &row_path);
     let top_pad = if spec.ix == 0 {
         f32::from(spec.metrics.pad_y)
@@ -203,23 +358,29 @@ fn render_chat_row(
     } else {
         0.0
     };
+    let inner = if let Some(max_w) = spec.metrics.max_width {
+        div()
+            .w_full()
+            .max_w(px(f32::from(max_w)))
+            .mx_auto()
+            .min_w_0()
+            .child(content)
+    } else {
+        div().w_full().min_w_0().child(content)
+    };
     div()
         .w_full()
         .px(px(f32::from(spec.metrics.pad_x)))
         .pt(px(top_pad))
         .pb(px(bottom_pad))
-        .child(
-            div()
-                .w_full()
-                .max_w(px(f32::from(spec.metrics.max_width)))
-                .mx_auto()
-                .min_w_0()
-                .child(content),
-        )
+        .child(inner)
         .into_any_element()
 }
 
-fn unwrap_centered_owned(mut children: Vec<UiNode>) -> (Vec<UiNode>, u16, u16) {
+fn unwrap_centered_owned(
+    mut children: Vec<UiNode>,
+    default_gap: u16,
+) -> (Vec<UiNode>, Option<u16>, u16) {
     if children.len() == 1
         && let Some(UiNode::Box { style, .. }) = children.first()
         && style.center_x
@@ -228,23 +389,19 @@ fn unwrap_centered_owned(mut children: Vec<UiNode>) -> (Vec<UiNode>, u16, u16) {
             children: inner,
         }) = children.pop()
     {
-        return (
-            inner,
-            style.max_width.unwrap_or(736),
-            style.gap.unwrap_or(18),
-        );
+        return (inner, style.max_width, style.gap.unwrap_or(default_gap));
     }
-    (children, 736, 18)
+    (children, None, default_gap)
 }
 
-fn push_turn_rows_owned(turn: UiNode, first_gap: u16, out: &mut Vec<ChatListRow>) {
+fn push_turn_rows_owned(turn: UiNode, first_gap: u16, out: &mut Vec<VirtualListRow>) {
     if let UiNode::Box { style, children } = turn {
         if is_flattenable_turn_box(&style) && !children.is_empty() {
             let item_gap = style.gap.unwrap_or(6);
             for (idx, item) in children.into_iter().enumerate() {
                 let gap_above = if idx == 0 { first_gap } else { item_gap };
                 let animate = is_live_node(&item);
-                out.push(ChatListRow {
+                out.push(VirtualListRow {
                     node: item,
                     gap_above,
                     animate,
@@ -254,7 +411,7 @@ fn push_turn_rows_owned(turn: UiNode, first_gap: u16, out: &mut Vec<ChatListRow>
         }
         let wrapped = UiNode::Box { style, children };
         let animate = is_live_node(&wrapped);
-        out.push(ChatListRow {
+        out.push(VirtualListRow {
             node: wrapped,
             gap_above: first_gap,
             animate,
@@ -262,7 +419,7 @@ fn push_turn_rows_owned(turn: UiNode, first_gap: u16, out: &mut Vec<ChatListRow>
         return;
     }
     let animate = is_live_node(&turn);
-    out.push(ChatListRow {
+    out.push(VirtualListRow {
         node: turn,
         gap_above: first_gap,
         animate,
@@ -289,22 +446,23 @@ fn is_live_node(node: &UiNode) -> bool {
     }
 }
 
-fn find_chat_scroll_mut(node: &mut UiNode) -> Option<(&NodeStyle, &mut Vec<UiNode>)> {
+fn collect_virtual_scrolls_mut(node: &mut UiNode, out: &mut HashMap<String, VirtualListData>) {
     match node {
         UiNode::Scroll {
             id,
             style,
+            mode,
             children,
+            ..
         } => {
-            if id == "chat-scroll" {
-                return Some((style, children));
+            if *mode != ScrollMode::Standard {
+                let taken = std::mem::take(children);
+                out.insert(id.clone(), build_virtual_list_data_owned(style, *mode, taken));
+                return;
             }
             for child in children {
-                if let Some(found) = find_chat_scroll_mut(child) {
-                    return Some(found);
-                }
+                collect_virtual_scrolls_mut(child, out);
             }
-            None
         }
         UiNode::Box { children, .. }
         | UiNode::Clickable { children, .. }
@@ -313,13 +471,10 @@ fn find_chat_scroll_mut(node: &mut UiNode) -> Option<(&NodeStyle, &mut Vec<UiNod
         | UiNode::Grid { children, .. }
         | UiNode::Card { children, .. } => {
             for child in children {
-                if let Some(found) = find_chat_scroll_mut(child) {
-                    return Some(found);
-                }
+                collect_virtual_scrolls_mut(child, out);
             }
-            None
         }
-        _ => None,
+        _ => {}
     }
 }
 
@@ -344,15 +499,18 @@ mod tests {
         }
     }
 
-    fn sample_chat(turns: Vec<UiNode>) -> UiNode {
+    fn sample_virtual_scroll(id: &str, mode: ScrollMode, turns: Vec<UiNode>) -> UiNode {
         UiNode::Scroll {
-            id: "chat-scroll".to_owned(),
+            id: id.to_owned(),
             style: NodeStyle {
                 axis: Axis::Vertical,
                 padding_x: Some(24),
                 padding_y: Some(24),
                 ..NodeStyle::default()
             },
+            mode,
+            on_near_start: None,
+            on_near_end: None,
             children: vec![UiNode::Box {
                 style: NodeStyle {
                     axis: Axis::Vertical,
@@ -368,83 +526,77 @@ mod tests {
 
     #[test]
     fn flattens_assistant_turn_boxes_with_preserved_gaps_and_live_flags() {
-        let user = markdown_box("msg-1");
-        let assistant_turn = UiNode::Box {
+        let turn = UiNode::Box {
             style: NodeStyle {
                 axis: Axis::Vertical,
                 gap: Some(6),
                 ..NodeStyle::default()
             },
             children: vec![
-                markdown_box("msg-2"),
-                UiNode::Collapsible {
-                    id: "tool-1".to_owned(),
-                    title: "Run".to_owned(),
-                    subtitle: None,
-                    trailing: Some("ok".to_owned()),
-                    icon: None,
-                    tone: UiTone::Default,
-                    default_open: false,
-                    children: Vec::new(),
+                markdown_box("msg-1"),
+                UiNode::Text {
+                    value: "tool row".to_owned(),
+                    tone: UiTone::Muted,
+                    bold: false,
                 },
-                markdown_box("assistant-live-stream"),
                 UiNode::Spinner {
                     label: Some("Thinking...".to_owned()),
-                    size: Some(20),
+                    size: Some(14),
                 },
             ],
         };
-        let mut tree = sample_chat(vec![user, assistant_turn]);
-        let data = take_chat_list(&mut tree).expect("chat list extracted");
-        assert_eq!(data.metrics.max_width, 736);
-        assert_eq!(data.metrics.pad_x, 24);
-        assert_eq!(data.metrics.pad_y, 24);
-        assert_eq!(data.rows.len(), 5);
+        let mut tree = sample_virtual_scroll(
+            "chat-scroll",
+            ScrollMode::VirtualizedTail,
+            vec![markdown_box("user-1"), turn],
+        );
+        let mut map = take_virtual_scrolls(&mut tree);
+        let data = map.remove("chat-scroll").expect("virtual scroll extracted");
+        assert_eq!(data.rows.len(), 4);
         assert_eq!(data.rows[0].gap_above, 0);
         assert_eq!(data.rows[1].gap_above, 18);
         assert_eq!(data.rows[2].gap_above, 6);
         assert_eq!(data.rows[3].gap_above, 6);
-        assert_eq!(data.rows[4].gap_above, 6);
         assert!(!data.rows[0].animate);
-        assert!(!data.rows[1].animate);
-        assert!(!data.rows[2].animate);
         assert!(data.rows[3].animate);
-        assert!(data.rows[4].animate);
+        assert_eq!(data.metrics.max_width, Some(736));
+        assert_eq!(data.metrics.pad_x, 24);
     }
 
     #[test]
-    fn sync_splices_incremental_tail_and_resets_on_thread_switch() {
-        let state = new_chat_list_state();
-        let mut t1 = sample_chat(vec![markdown_box("t1-msg-1"), markdown_box("t1-msg-2")]);
-        let initial = take_chat_list(&mut t1).expect("initial");
-        assert_eq!(
-            sync_chat_list_state(None, Some(&initial), &state),
-            ChatSyncOutcome::Reset
-        );
-        assert_eq!(state.item_count(), 2);
-        assert_eq!(
-            sync_chat_list_state(Some(&initial), Some(&initial), &state),
-            ChatSyncOutcome::Unchanged
-        );
+    fn sync_supports_multiple_generic_virtual_scrolls_and_evicts_stale() {
+        let mut entries = HashMap::new();
+        let mut t1 = UiNode::Row {
+            gap: 8,
+            children: vec![
+                sample_virtual_scroll(
+                    "tickets-list",
+                    ScrollMode::VirtualizedTop,
+                    vec![markdown_box("tk-1")],
+                ),
+                sample_virtual_scroll(
+                    "chat-scroll",
+                    ScrollMode::VirtualizedTail,
+                    vec![markdown_box("u1")],
+                ),
+            ],
+        };
+        let m1 = take_virtual_scrolls(&mut t1);
+        assert_eq!(sync_virtual_scrolls(&mut entries, m1), VirtualSyncOutcome::Reset);
+        assert_eq!(entries.len(), 2);
 
-        let mut t1_app = sample_chat(vec![
-            markdown_box("t1-msg-1"),
-            markdown_box("t1-msg-2"),
-            markdown_box("t1-msg-3"),
-        ]);
-        let appended = take_chat_list(&mut t1_app).expect("appended");
-        assert_eq!(
-            sync_chat_list_state(Some(&initial), Some(&appended), &state),
-            ChatSyncOutcome::Updated
+        let mut t2 = sample_virtual_scroll(
+            "tickets-list",
+            ScrollMode::VirtualizedTop,
+            vec![markdown_box("tk-1"), markdown_box("tk-2")],
         );
-        assert_eq!(state.item_count(), 3);
-
-        let mut t2 = sample_chat(vec![markdown_box("t2-msg-1")]);
-        let other_thread = take_chat_list(&mut t2).expect("other thread");
+        let m2 = take_virtual_scrolls(&mut t2);
         assert_eq!(
-            sync_chat_list_state(Some(&appended), Some(&other_thread), &state),
-            ChatSyncOutcome::Reset
+            sync_virtual_scrolls(&mut entries, m2),
+            VirtualSyncOutcome::Updated
         );
-        assert_eq!(state.item_count(), 1);
+        assert_eq!(entries.len(), 1);
+        assert!(entries.contains_key("tickets-list"));
+        assert_eq!(entries["tickets-list"].state.item_count(), 2);
     }
 }

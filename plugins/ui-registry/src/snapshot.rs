@@ -312,116 +312,32 @@ fn resolve_root(surfaces: &[UiSurface]) -> Option<UiNode> {
 }
 
 fn resolve_node(surfaces: &[UiSurface], node: &UiNode, depth: usize) -> UiNode {
-    match node {
-        UiNode::SlotRef { slot } => resolve_slot(surfaces, slot, depth),
-        UiNode::Box { style, children } => UiNode::Box {
-            style: style.clone(),
-            children: resolve_children(surfaces, children, depth),
-        },
-        UiNode::Clickable {
-            id,
-            style,
-            active,
-            service,
-            plugin_id,
-            action_id,
-            payload,
-            children,
-            context_menu,
-        } => UiNode::Clickable {
-            id: id.clone(),
-            style: style.clone(),
-            active: *active,
-            service: service.clone(),
-            plugin_id: plugin_id.clone(),
-            action_id: action_id.clone(),
-            payload: payload.clone(),
-            children: resolve_children(surfaces, children, depth),
-            context_menu: context_menu.clone(),
-        },
-        UiNode::Scroll {
-            id,
-            style,
-            children,
-        } => UiNode::Scroll {
-            id: id.clone(),
-            style: style.clone(),
-            children: resolve_children(surfaces, children, depth),
-        },
-        UiNode::Column { gap, children } => UiNode::Column {
-            gap: *gap,
-            children: resolve_children(surfaces, children, depth),
-        },
-        UiNode::Row { gap, children } => UiNode::Row {
-            gap: *gap,
-            children: resolve_children(surfaces, children, depth),
-        },
-        UiNode::Grid {
-            columns,
-            gap,
-            children,
-        } => UiNode::Grid {
-            columns: *columns,
-            gap: *gap,
-            children: resolve_children(surfaces, children, depth),
-        },
-        other => resolve_composite_node(surfaces, other, depth),
+    if let UiNode::SlotRef { slot } = node {
+        return resolve_slot(surfaces, slot, depth);
     }
-}
-
-fn resolve_composite_node(surfaces: &[UiSurface], node: &UiNode, depth: usize) -> UiNode {
-    match node {
-        UiNode::Card {
-            title,
-            tone,
-            children,
-        } => UiNode::Card {
-            title: title.clone(),
-            tone: *tone,
-            children: resolve_children(surfaces, children, depth),
-        },
-        UiNode::Collapsible {
-            id,
-            title,
-            subtitle,
-            trailing,
-            icon,
-            tone,
-            default_open,
-            children,
-        } => UiNode::Collapsible {
-            id: id.clone(),
-            title: title.clone(),
-            subtitle: subtitle.clone(),
-            trailing: trailing.clone(),
-            icon: icon.clone(),
-            tone: *tone,
-            default_open: *default_open,
-            children: resolve_children(surfaces, children, depth),
-        },
+    let mut out = node.clone();
+    match &mut out {
+        UiNode::Box { children, .. }
+        | UiNode::Clickable { children, .. }
+        | UiNode::Scroll { children, .. }
+        | UiNode::Column { children, .. }
+        | UiNode::Row { children, .. }
+        | UiNode::Grid { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Collapsible { children, .. } => {
+            *children = resolve_children(surfaces, children, depth);
+        }
         UiNode::Composer {
-            field_id,
-            placeholder,
-            service,
-            plugin_id,
-            action_id,
-            supports_attachments,
-            attachment_hint,
             bottom_left,
             bottom_right,
-        } => UiNode::Composer {
-            field_id: field_id.clone(),
-            placeholder: placeholder.clone(),
-            service: service.clone(),
-            plugin_id: plugin_id.clone(),
-            action_id: action_id.clone(),
-            supports_attachments: *supports_attachments,
-            attachment_hint: attachment_hint.clone(),
-            bottom_left: resolve_children(surfaces, bottom_left, depth),
-            bottom_right: resolve_children(surfaces, bottom_right, depth),
-        },
-        other => other.clone(),
+            ..
+        } => {
+            *bottom_left = resolve_children(surfaces, bottom_left, depth);
+            *bottom_right = resolve_children(surfaces, bottom_right, depth);
+        }
+        _ => {}
     }
+    out
 }
 
 fn resolve_children(surfaces: &[UiSurface], children: &[UiNode], depth: usize) -> Vec<UiNode> {

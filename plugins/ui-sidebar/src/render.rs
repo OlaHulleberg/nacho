@@ -398,6 +398,9 @@ fn threads(input: &ThreadListInput<'_>) -> UiNode {
             gap: Some(6),
             ..NodeStyle::default()
         },
+        mode: nacho_contracts::ui::ScrollMode::Standard,
+        on_near_start: None,
+        on_near_end: None,
         children,
     }
 }

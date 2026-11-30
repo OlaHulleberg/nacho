@@ -76,6 +76,9 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
             animation: Some(nodes::fade_in()),
             ..NodeStyle::default()
         },
+        mode: nacho_contracts::ui::ScrollMode::Standard,
+        on_near_start: None,
+        on_near_end: None,
         children: vec![nodes::centered(660, 18, pane_children)],
     };
     let split = nodes::boxed(

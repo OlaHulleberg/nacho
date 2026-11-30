@@ -1010,6 +1010,25 @@ pub mod ui {
         MainView,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ScrollMode {
+        #[default]
+        Standard,
+        VirtualizedTop,
+        VirtualizedTail,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct UiActionTarget {
+        pub service: String,
+        #[serde(default)]
+        pub plugin_id: String,
+        pub action_id: String,
+        #[serde(default)]
+        pub payload: serde_json::Value,
+    }
+
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum UiNode {
@@ -1041,6 +1060,12 @@ pub mod ui {
             id: String,
             #[serde(default)]
             style: NodeStyle,
+            #[serde(default)]
+            mode: ScrollMode,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            on_near_start: Option<UiActionTarget>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            on_near_end: Option<UiActionTarget>,
             #[serde(default)]
             children: Vec<UiNode>,
         },

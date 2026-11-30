@@ -9,8 +9,8 @@ use futures_util::StreamExt as _;
 use gpui::{
     App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle,
     Focusable as _, FollowMode, FontWeight, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ListState, ParentElement as _, PathPromptOptions, Pixels, Point,
-    Render, Styled as _, Window, WindowDecorations, div, img, px,
+    IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions, Pixels, Point, Render,
+    Styled as _, Window, WindowDecorations, div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, TextareaState};
@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::client::{ClientError, DEFAULT_LOCAL_RPC_URL, EndpointKind, NachoClient};
 use crate::media::{self, LightboxEntry, LightboxState, MAX_ATTACHMENTS_PER_MESSAGE, PendingImage};
 use crate::render_chat_list::{
-    ChatListData, ChatSyncOutcome, new_chat_list_state, sync_chat_list_state, take_chat_list,
+    VirtualScrollEntry, VirtualSyncOutcome, sync_virtual_scrolls, take_virtual_scrolls,
 };
 use crate::render_content::{build_markdown_style, escape_plain_html};
 use crate::theme::{NachoPalette, NachoThemeMode, apply_gpui_theme_with_patch};
@@ -117,8 +117,7 @@ pub struct NachoApp {
     pub markdown_style: TextViewStyle,
     text_view_states: HashMap<String, CachedTextView>,
     text_view_tick: u64,
-    pub chat_list: Option<ChatListData>,
-    pub chat_list_state: ListState,
+    pub virtual_scrolls: HashMap<String, VirtualScrollEntry>,
     pub logo_image: Arc<Image>,
     pub spinner_image: Arc<Image>,
     pub text_inputs: HashMap<String, Entity<InputState>>,
@@ -176,8 +175,7 @@ impl NachoApp {
             markdown_style: build_markdown_style(palette),
             text_view_states: HashMap::new(),
             text_view_tick: 0,
-            chat_list: None,
-            chat_list_state: new_chat_list_state(),
+            virtual_scrolls: HashMap::new(),
             logo_image,
             spinner_image,
             text_inputs: HashMap::new(),
@@ -682,8 +680,12 @@ impl NachoApp {
     }
 
     pub fn arm_chat_follow(&mut self) {
-        self.chat_list_state.set_follow_mode(FollowMode::Tail);
-        self.chat_list_state.scroll_to_end();
+        for entry in self.virtual_scrolls.values() {
+            if entry.data.metrics.mode == nacho_contracts::ui::ScrollMode::VirtualizedTail {
+                entry.state.set_follow_mode(FollowMode::Tail);
+                entry.state.scroll_to_end();
+            }
+        }
     }
 
     pub fn is_disclosure_open(&self, id: &str, default_open: bool) -> bool {
@@ -699,18 +701,20 @@ impl NachoApp {
     }
 
     fn remeasure_visible_chat(&self) {
-        let count = self.chat_list_state.item_count();
-        if count == 0 {
-            return;
-        }
-        let top = self.chat_list_state.logical_scroll_top().item_ix;
-        let (start, end) = if top >= count {
-            (count.saturating_sub(32), count)
-        } else {
-            (top.saturating_sub(4), (top + 48).min(count))
-        };
-        if start < end {
-            self.chat_list_state.remeasure_items(start..end);
+        for entry in self.virtual_scrolls.values() {
+            let count = entry.state.item_count();
+            if count == 0 {
+                continue;
+            }
+            let top = entry.state.logical_scroll_top().item_ix;
+            let (start, end) = if top >= count {
+                (count.saturating_sub(32), count)
+            } else {
+                (top.saturating_sub(4), (top + 48).min(count))
+            };
+            if start < end {
+                entry.state.remeasure_items(start..end);
+            }
         }
     }
 
@@ -780,11 +784,15 @@ impl NachoApp {
                     let remaining = total - this.stream_shown_chars;
                     let step = (remaining / 4).clamp(2, 24).min(remaining);
                     this.stream_shown_chars += step;
-                    if let Some(data) = &this.chat_list {
-                        let count = data.rows.len();
-                        if count > 0 {
-                            this.chat_list_state
-                                .remeasure_items(count.saturating_sub(2)..count);
+                    for entry in this.virtual_scrolls.values() {
+                        if entry.data.metrics.mode == nacho_contracts::ui::ScrollMode::VirtualizedTail
+                        {
+                            let count = entry.data.rows.len();
+                            if count > 0 {
+                                entry
+                                    .state
+                                    .remeasure_items(count.saturating_sub(2)..count);
+                            }
                         }
                     }
                     cx.notify();
@@ -1068,20 +1076,20 @@ impl NachoApp {
         match result {
             Ok(mut snapshot) => {
                 let mut next_root = snapshot.root.take();
-                let next_chat = next_root.as_mut().and_then(take_chat_list);
+                let next_scrolls = next_root
+                    .as_mut()
+                    .map(take_virtual_scrolls)
+                    .unwrap_or_default();
                 let theme_changed = self.ui_root.is_none() || self.ui.theme != snapshot.theme;
                 let root_changed = self.ui_root.as_deref() != next_root.as_ref();
-                let chat_sync = sync_chat_list_state(
-                    self.chat_list.as_ref(),
-                    next_chat.as_ref(),
-                    &self.chat_list_state,
-                );
-                let meta_changed =
-                    self.ui.layout != snapshot.layout || self.ui.surfaces != snapshot.surfaces;
+                let scroll_sync = sync_virtual_scrolls(&mut self.virtual_scrolls, next_scrolls);
+                let meta_changed = self.ui.layout != snapshot.layout
+                    || self.ui.surfaces != snapshot.surfaces
+                    || self.ui.keybindings != snapshot.keybindings;
                 if self.connection == ConnectionStatus::Connected
                     && !theme_changed
                     && !root_changed
-                    && chat_sync == ChatSyncOutcome::Unchanged
+                    && scroll_sync == VirtualSyncOutcome::Unchanged
                     && !meta_changed
                 {
                     return false;
@@ -1094,11 +1102,8 @@ impl NachoApp {
                     self.markdown_style = build_markdown_style(self.palette);
                     apply_gpui_theme_with_patch(mode, &self.ui.theme, cx);
                 }
-                if chat_sync == ChatSyncOutcome::Reset {
+                if scroll_sync == VirtualSyncOutcome::Reset {
                     self.text_view_states.clear();
-                }
-                if chat_sync != ChatSyncOutcome::Unchanged {
-                    self.chat_list = next_chat;
                 }
                 if root_changed {
                     self.ui_root = next_root.map(Arc::new);

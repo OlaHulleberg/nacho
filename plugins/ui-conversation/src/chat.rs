@@ -1042,6 +1042,9 @@ fn stream(
             animation: Some(nodes::fade_in()),
             ..NodeStyle::default()
         },
+        mode: nacho_contracts::ui::ScrollMode::VirtualizedTail,
+        on_near_start: None,
+        on_near_end: None,
         children: vec![inner],
     }
 }

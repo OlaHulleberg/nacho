@@ -27,8 +27,25 @@ pub fn render_layout_node(
         UiNode::Scroll {
             id,
             style,
+            mode,
+            on_near_start,
+            on_near_end,
             children,
-        } => render_scroll(rctx, id, style, children, path),
+        } => {
+            if *mode != nacho_contracts::ui::ScrollMode::Standard {
+                let args = crate::render_chat_list::VirtualScrollRenderArgs {
+                    id,
+                    style,
+                    mode: *mode,
+                    on_near_start: on_near_start.as_ref(),
+                    on_near_end: on_near_end.as_ref(),
+                    children,
+                };
+                crate::render_chat_list::render_virtual_scroll(rctx, &args)
+            } else {
+                render_scroll(rctx, id, style, children, path)
+            }
+        }
         UiNode::SlotRef { .. } => div().into_any_element(),
         UiNode::Spacer => div().flex_1().into_any_element(),
         UiNode::Column { gap, children } => render_column(rctx, *gap, children, path),
@@ -379,9 +396,6 @@ fn render_scroll(
     children: &[UiNode],
     path: &str,
 ) -> AnyElement {
-    if id == "chat-scroll" {
-        return render_chat_scroll(rctx, id, style, children, path);
-    }
     let rendered = render_children(rctx, children, path, "s");
     let scroll_id = SharedString::from(format!("scroll-{id}"));
     let base: Stateful<Div> = div().id(SharedString::from(format!("scroll-inner-{id}-{path}")));
@@ -409,16 +423,6 @@ fn render_scroll(
         SharedString::from(format!("anim-scroll-{id}-{path}")),
         style.animation.as_ref(),
     )
-}
-
-fn render_chat_scroll(
-    rctx: &mut RenderCtx<'_, '_>,
-    _id: &str,
-    style: &NodeStyle,
-    children: &[UiNode],
-    _path: &str,
-) -> AnyElement {
-    crate::render_chat_list::render_virtual_chat_scroll(rctx, style, children)
 }
 
 fn render_column(
