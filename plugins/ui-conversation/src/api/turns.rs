@@ -1,10 +1,10 @@
-use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
+use nacho_contracts::agent::{ResumeReq, RunTurnReq, SteerReq, SteerRes, TurnRes};
 use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::runtime::SetThreadRuntimeReq;
 use nacho_contracts::services;
 use nacho_contracts::session::{CreateSessionReq, ForkSessionReq, ListSessionsRes, SessionMeta};
 use nacho_contracts::swarm::SwarmTitleReq;
-use nacho_contracts::tools::CancelTurnReq;
+use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
 
@@ -69,15 +69,13 @@ async fn run_prompt<H: Host>(
         );
         return report_prompt_error(host, &mut studio, msg).await;
     }
-    let title_seed = if prompt.is_empty() {
-        images
-            .first()
-            .map(|img| format!("Image: {}", img.name))
-            .unwrap_or_else(|| "Image".to_owned())
-    } else {
-        prompt.to_owned()
-    };
-    let session_id = prepare_session(host, &mut studio, &title_seed).await?;
+    if let Some(session_id) = studio.selected_session_id.clone()
+        && is_turn_running(host, &session_id).await
+    {
+        return steer_running_turn(host, &mut studio, session_id, prompt, images).await;
+    }
+    let seed = title_seed(prompt, &images);
+    let session_id = prepare_session(host, &mut studio, &seed).await?;
     let effective_prompt = match maybe_prepare_swarm(host, &mut studio, &session_id, prompt).await {
         Ok(expanded) => expanded,
         Err(message) => return report_prompt_error(host, &mut studio, message).await,
@@ -94,11 +92,65 @@ async fn run_prompt<H: Host>(
         step_budget: None,
         supports_vision: Some(resolved.supports_vision),
     };
-    let response = dispatch_turn(host, &request).await?;
+    finish_turn_dispatch(host, &mut studio, &request).await
+}
+
+fn title_seed(prompt: &str, images: &[ImageAttachment]) -> String {
+    if !prompt.is_empty() {
+        return prompt.to_owned();
+    }
+    images
+        .first()
+        .map(|img| format!("Image: {}", img.name))
+        .unwrap_or_else(|| "Image".to_owned())
+}
+
+async fn finish_turn_dispatch<H: Host>(
+    host: &H,
+    studio: &mut StudioState,
+    request: &RunTurnReq,
+) -> Result<UiActionRes, HostError> {
+    let response = dispatch_turn(host, request).await?;
     if !response.ok {
         studio.status_banner = response.message.clone();
-        state::save(host, &studio).await?;
+        state::save(host, studio).await?;
     }
+    state::emit_updated(host).await?;
+    Ok(response)
+}
+
+async fn is_turn_running<H: Host>(host: &H, session_id: &str) -> bool {
+    let req = TurnStatusReq {
+        session_id: session_id.to_owned(),
+    };
+    call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &req)
+        .await
+        .is_ok_and(|status| status.running)
+}
+
+async fn steer_running_turn<H: Host>(
+    host: &H,
+    studio: &mut StudioState,
+    session_id: String,
+    prompt: &str,
+    images: Vec<ImageAttachment>,
+) -> Result<UiActionRes, HostError> {
+    let req = SteerReq {
+        session_id: session_id.clone(),
+        content: prompt.to_owned(),
+        images,
+        visible: true,
+    };
+    let response = match call_json::<_, _, SteerRes>(host, services::LOOP, "steer", &req).await {
+        Ok(res) => done(json!({ "session_id": session_id, "queued": res.queued })),
+        Err(error) => failure(error),
+    };
+    studio.status_banner = if response.ok {
+        None
+    } else {
+        response.message.clone()
+    };
+    state::save(host, studio).await?;
     state::emit_updated(host).await?;
     Ok(response)
 }

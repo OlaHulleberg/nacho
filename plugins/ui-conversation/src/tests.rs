@@ -35,6 +35,8 @@ struct FakeHost {
     bindings: Mutex<Vec<Value>>,
     runtime_sets: Mutex<Vec<SetThreadRuntimeReq>>,
     calls: Mutex<Vec<String>>,
+    running: Mutex<bool>,
+    steers: Mutex<Vec<Value>>,
 }
 
 impl FakeHost {
@@ -73,16 +75,8 @@ impl FakeHost {
             (services::RUNTIMES, "set_thread_runtime") => self.set_thread_runtime(input),
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "run_turn") => self.run_turn(input),
-            (services::LOOP, "turn_status") => Ok(json!({"session_id":"", "running": false})),
-            ("service.ui.shell", "register_slot_provider") => Ok(Value::Null),
-            ("service.ui.shell", "render_slot") => {
-                if input.get("slot").and_then(Value::as_str) == Some("right_drawer") {
-                    Ok(json!({ "nodes": [{ "type": "text", "value": "mock-right-drawer" }] }))
-                } else {
-                    Ok(json!({ "nodes": [] }))
-                }
-            }
-            ("service.ui.shell", "list_extensions") => Ok(json!({ "settings_sections": [] })),
+            (services::LOOP, m) => self.handle_loop(m, input),
+            ("service.ui.shell", m) => self.handle_shell(m, input),
             (services::PLUGIN_REPOS, "get_state") => {
                 Ok(self.plugin_repos.lock().unwrap_or_else(|e| e.into_inner()).clone())
             }
@@ -95,6 +89,36 @@ impl FakeHost {
                 .ok_or_else(|| HostError::new("service_not_found", "devtools missing")),
             (services::BROWSER_AUTH, "open_url") => Ok(json!({ "opened": true })),
             _ => Err(HostError::new("unknown", format!("unknown call {service}.{method}"))),
+        }
+    }
+
+    fn handle_loop(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "turn_status" => {
+                let running = *self.running.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(json!({ "session_id": "", "running": running, "step": 1, "detail": null }))
+            }
+            "steer" => {
+                let mut steers = self.steers.lock().unwrap_or_else(|e| e.into_inner());
+                steers.push(input);
+                Ok(json!({ "queued": steers.len() }))
+            }
+            _ => Err(HostError::new("unknown", format!("loop.{method}"))),
+        }
+    }
+
+    fn handle_shell(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "register_slot_provider" => Ok(Value::Null),
+            "render_slot" => {
+                if input.get("slot").and_then(Value::as_str) == Some("right_drawer") {
+                    Ok(json!({ "nodes": [{ "type": "text", "value": "mock-right-drawer" }] }))
+                } else {
+                    Ok(json!({ "nodes": [] }))
+                }
+            }
+            "list_extensions" => Ok(json!({ "settings_sections": [] })),
+            _ => Err(HostError::new("unknown", format!("shell.{method}"))),
         }
     }
 
@@ -1056,4 +1080,40 @@ fn settings_permissions_tab_renders_scopes_and_degrades_cleanly() {
     *host.devtools.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let degraded_tree = render(&host);
     assert!(degraded_tree.contains("No devtools permission provider is active."));
+}
+
+#[test]
+fn running_turn_renders_stop_and_send_and_routes_prompt_to_steer() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        running: Mutex::new(true),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-run" }));
+    host.events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            "sess-run".to_owned(),
+            vec![tool_event(1, "user_message", json!({ "content": "start" }))],
+        );
+
+    let tree = render(&host);
+    assert!(tree.contains("\"id\":\"conv-stop\""));
+    assert!(tree.contains("\"id\":\"conv-send\""));
+    assert!(tree.contains("Queue follow-up (Enter)"));
+
+    let res = action(
+        &host,
+        "send_prompt",
+        json!({ "fields": { "prompt": "also check tests" } }),
+    );
+    assert!(res.ok);
+    assert!(host.runtime_turns.lock().expect("turns").is_empty());
+    let steers = host.steers.lock().expect("steers");
+    assert_eq!(steers.len(), 1);
+    assert_eq!(steers[0]["session_id"], "sess-run");
+    assert_eq!(steers[0]["content"], "also check tests");
 }

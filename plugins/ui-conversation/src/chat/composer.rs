@@ -86,9 +86,14 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
         let model = providers::split_model_display(&data.providers.state.active_model).0;
         Some(format!("{model} does not support image attachments"))
     };
+    let placeholder = if data.running {
+        "Send a follow-up to steer the current turn..."
+    } else {
+        "Ask anything, @ to mention files, / for commands"
+    };
     let card = UiNode::Composer {
         field_id: "prompt".to_owned(),
-        placeholder: "Ask anything, @ to mention files, / for commands".to_owned(),
+        placeholder: placeholder.to_owned(),
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "send_prompt".to_owned(),
@@ -121,21 +126,25 @@ fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
 }
 
 fn composer_right(running: bool) -> Vec<UiNode> {
-    let send = if running {
-        Action::new("conv-stop", SERVICE, "stop_turn")
-            .icon("square")
-            .tooltip("Stop generating")
-            .variant(ButtonVariant::CircleStop)
-            .build()
-    } else {
-        Action::new("conv-send", SERVICE, "send_prompt")
-            .icon("arrow-up")
-            .tooltip("Send message (Enter)")
-            .variant(ButtonVariant::CircleSend)
-            .fields(&["prompt"])
-            .build()
-    };
-    vec![send]
+    let send = Action::new("conv-send", SERVICE, "send_prompt")
+        .icon("arrow-up")
+        .tooltip(if running {
+            "Queue follow-up (Enter)"
+        } else {
+            "Send message (Enter)"
+        })
+        .variant(ButtonVariant::CircleSend)
+        .fields(&["prompt"])
+        .build();
+    if !running {
+        return vec![send];
+    }
+    let stop = Action::new("conv-stop", SERVICE, "stop_turn")
+        .icon("square")
+        .tooltip("Stop generating")
+        .variant(ButtonVariant::CircleStop)
+        .build();
+    vec![stop, send]
 }
 
 pub(super) fn context_strip(

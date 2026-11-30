@@ -350,6 +350,8 @@ fn usage(value: &Value) -> Option<TokenUsage> {
     Some(TokenUsage {
         prompt_tokens: tokens(usage.get("promptTokenCount")),
         completion_tokens: tokens(usage.get("candidatesTokenCount")),
+        cache_read: tokens(usage.get("cachedContentTokenCount")),
+        cache_write: 0,
     })
 }
 
@@ -553,7 +555,7 @@ mod tests {
 
     #[test]
     fn parses_text_function_calls_and_usage() {
-        let raw = r#"{"candidates":[{"content":{"parts":[{"text":"Hi"},{"functionCall":{"name":"code_exec","args":{"code":"ls"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":4}}"#;
+        let raw = r#"{"candidates":[{"content":{"parts":[{"text":"Hi"},{"functionCall":{"name":"code_exec","args":{"code":"ls"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":4,"cachedContentTokenCount":6}}"#;
         let reply = parse_response(raw).expect("parse reply");
         assert_eq!(reply.content, "Hi");
         assert_eq!(reply.finish_reason, "STOP");
@@ -564,6 +566,8 @@ mod tests {
         let usage = reply.usage.expect("usage");
         assert_eq!(usage.prompt_tokens, 9);
         assert_eq!(usage.completion_tokens, 4);
+        assert_eq!(usage.cache_read, 6);
+        assert_eq!(usage.cache_write, 0);
     }
 
     #[test]

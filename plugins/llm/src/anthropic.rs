@@ -295,9 +295,14 @@ fn parse_call(block: &Value) -> Option<ToolCall> {
 
 fn usage(value: &Value) -> Option<TokenUsage> {
     let usage = value.get("usage")?;
+    let input = tokens(usage.get("input_tokens"));
+    let cache_read = tokens(usage.get("cache_read_input_tokens"));
+    let cache_write = tokens(usage.get("cache_creation_input_tokens"));
     Some(TokenUsage {
-        prompt_tokens: tokens(usage.get("input_tokens")),
+        prompt_tokens: input.saturating_add(cache_read).saturating_add(cache_write),
         completion_tokens: tokens(usage.get("output_tokens")),
+        cache_read,
+        cache_write,
     })
 }
 
@@ -315,6 +320,8 @@ struct StreamState {
     finish_reason: Option<String>,
     input_tokens: Option<u32>,
     output_tokens: Option<u32>,
+    cache_read: Option<u32>,
+    cache_write: Option<u32>,
 }
 
 #[derive(Default)]
@@ -326,13 +333,25 @@ struct StreamBlock {
 
 impl StreamState {
     fn finish(self) -> CompleteRes {
-        let usage = match (self.input_tokens, self.output_tokens) {
-            (None, None) => None,
-            (prompt, completion) => Some(TokenUsage {
-                prompt_tokens: prompt.unwrap_or(0),
-                completion_tokens: completion.unwrap_or(0),
-            }),
-        };
+        let has_usage = self.input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.cache_read.is_some()
+            || self.cache_write.is_some();
+        let usage = has_usage.then(|| {
+            let cache_read = self.cache_read.unwrap_or(0);
+            let cache_write = self.cache_write.unwrap_or(0);
+            let prompt_tokens = self
+                .input_tokens
+                .unwrap_or(0)
+                .saturating_add(cache_read)
+                .saturating_add(cache_write);
+            TokenUsage {
+                prompt_tokens,
+                completion_tokens: self.output_tokens.unwrap_or(0),
+                cache_read,
+                cache_write,
+            }
+        });
         CompleteRes {
             content: self.content,
             tool_calls: self.blocks.into_values().map(tool_call).collect(),
@@ -377,6 +396,8 @@ fn apply_event(state: &mut StreamState, event: &Value) {
 
 fn start_message(state: &mut StreamState, event: &Value) {
     state.input_tokens = count(event.pointer("/message/usage/input_tokens"));
+    state.cache_read = count(event.pointer("/message/usage/cache_read_input_tokens"));
+    state.cache_write = count(event.pointer("/message/usage/cache_creation_input_tokens"));
 }
 
 fn start_block(state: &mut StreamState, event: &Value) {
@@ -435,6 +456,12 @@ fn message_delta(state: &mut StreamState, event: &Value) {
     }
     if let Some(output) = count(event.pointer("/usage/output_tokens")) {
         state.output_tokens = Some(output);
+    }
+    if let Some(read) = count(event.pointer("/usage/cache_read_input_tokens")) {
+        state.cache_read = Some(read);
+    }
+    if let Some(write) = count(event.pointer("/usage/cache_creation_input_tokens")) {
+        state.cache_write = Some(write);
     }
 }
 
@@ -555,7 +582,7 @@ mod tests {
 
     #[test]
     fn parses_text_tool_calls_and_usage() {
-        let raw = r#"{"content":[{"type":"text","text":"Hi"},{"type":"text","text":" there"},{"type":"tool_use","id":"toolu_1","name":"code_exec","input":{"code":"ls"}}],"stop_reason":"tool_use","usage":{"input_tokens":12,"output_tokens":7}}"#;
+        let raw = r#"{"content":[{"type":"text","text":"Hi"},{"type":"text","text":" there"},{"type":"tool_use","id":"toolu_1","name":"code_exec","input":{"code":"ls"}}],"stop_reason":"tool_use","usage":{"input_tokens":12,"cache_read_input_tokens":100,"cache_creation_input_tokens":25,"output_tokens":7}}"#;
         let reply = parse_response(raw).expect("parse reply");
         assert_eq!(reply.content, "Hi there");
         assert_eq!(reply.finish_reason, "tool_use");
@@ -564,8 +591,25 @@ mod tests {
         assert_eq!(reply.tool_calls[0].name, "code_exec");
         assert_eq!(reply.tool_calls[0].arguments, "{\"code\":\"ls\"}");
         let usage = reply.usage.expect("usage");
-        assert_eq!(usage.prompt_tokens, 12);
+        assert_eq!(usage.prompt_tokens, 137);
         assert_eq!(usage.completion_tokens, 7);
+        assert_eq!(usage.cache_read, 100);
+        assert_eq!(usage.cache_write, 25);
+    }
+
+    #[test]
+    fn parses_stream_cache_usage() {
+        let body = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":15}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n"
+        );
+        let reply = super::parse_stream(body).expect("parse stream");
+        let usage = reply.usage.expect("usage");
+        assert_eq!(usage.prompt_tokens, 105);
+        assert_eq!(usage.completion_tokens, 4);
+        assert_eq!(usage.cache_read, 80);
+        assert_eq!(usage.cache_write, 15);
     }
 
     #[test]

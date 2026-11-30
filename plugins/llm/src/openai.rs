@@ -230,9 +230,15 @@ fn parse_call(call: &Value) -> Option<ToolCall> {
 
 fn usage(value: &Value) -> Option<TokenUsage> {
     let usage = value.get("usage")?;
+    let cache_read = usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .or_else(|| usage.get("prompt_cache_hit_tokens"));
+    let cache_write = usage.pointer("/prompt_tokens_details/cache_write_tokens");
     Some(TokenUsage {
         prompt_tokens: tokens(usage.get("prompt_tokens")),
         completion_tokens: tokens(usage.get("completion_tokens")),
+        cache_read: tokens(cache_read),
+        cache_write: tokens(cache_write),
     })
 }
 
@@ -341,5 +347,29 @@ fn append_calls(state: &mut StreamState, delta: &Value) {
         if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
             entry.arguments.push_str(arguments);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_response;
+
+    #[test]
+    fn parses_openai_and_deepseek_cached_token_fields() {
+        let openai = r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":96,"cache_write_tokens":8}}}"#;
+        let usage = parse_response(openai).expect("openai").usage.expect("usage");
+        assert_eq!(usage.prompt_tokens, 120);
+        assert_eq!(usage.completion_tokens, 10);
+        assert_eq!(usage.cache_read, 96);
+        assert_eq!(usage.cache_write, 8);
+
+        let deepseek = r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":5,"prompt_cache_hit_tokens":64}}"#;
+        let ds_usage = parse_response(deepseek)
+            .expect("deepseek")
+            .usage
+            .expect("usage");
+        assert_eq!(ds_usage.prompt_tokens, 80);
+        assert_eq!(ds_usage.cache_read, 64);
+        assert_eq!(ds_usage.cache_write, 0);
     }
 }
