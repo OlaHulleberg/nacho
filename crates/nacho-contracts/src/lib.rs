@@ -847,6 +847,8 @@ pub mod ui {
         pub easing: AnimationEasing,
         #[serde(default)]
         pub repeat: bool,
+        #[serde(default)]
+        pub live: bool,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1308,6 +1310,8 @@ pub mod ui {
         Markdown {
             id: String,
             content: String,
+            #[serde(default)]
+            stream_smooth: bool,
         },
         Icon {
             name: String,
@@ -1443,6 +1447,8 @@ pub mod ui {
             tone: UiTone,
             #[serde(default)]
             default_open: bool,
+            #[serde(default)]
+            live: bool,
             #[serde(default)]
             children: Vec<UiNode>,
         },

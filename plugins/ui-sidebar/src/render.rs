@@ -777,6 +777,7 @@ fn profile_menu(
             duration_ms: 140,
             easing: AnimationEasing::EaseOut,
             repeat: false,
+            live: false,
         }),
         items: profile_menu_items(studio, accounts, &runtime_label, runtime::icon(&target)),
         side_panel: None,

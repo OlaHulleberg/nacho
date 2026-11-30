@@ -635,6 +635,7 @@ fn render_card(
         duration_ms: 150,
         easing: AnimationEasing::EaseOut,
         repeat: false,
+        live: false,
     };
     apply_animation(
         card,

@@ -25,7 +25,11 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyEl
             tone,
         } => render_selectable_text(rctx, id, value, *size, *tone),
         UiNode::RichText { .. } => render_rich_text(node, palette),
-        UiNode::Markdown { id, content } => render_markdown(rctx, id, content),
+        UiNode::Markdown {
+            id,
+            content,
+            stream_smooth,
+        } => render_markdown(rctx, id, content, *stream_smooth),
         UiNode::Icon {
             name,
             size,
@@ -179,9 +183,14 @@ pub fn build_markdown_style(palette: NachoPalette) -> TextViewStyle {
     .inline_code(inline_code)
 }
 
-fn render_markdown(rctx: &mut RenderCtx<'_, '_>, id: &str, content: &str) -> AnyElement {
+fn render_markdown(
+    rctx: &mut RenderCtx<'_, '_>,
+    id: &str,
+    content: &str,
+    stream_smooth: bool,
+) -> AnyElement {
     let streamed;
-    let displayed = if id == "assistant-live-stream" {
+    let displayed = if stream_smooth {
         streamed = rctx.app.smooth_stream_text(content, rctx.cx);
         streamed.as_str()
     } else {
@@ -532,6 +541,7 @@ fn render_spinner(
             duration_ms: 1400,
             easing: AnimationEasing::EaseInOut,
             repeat: true,
+            live: true,
         };
         let label_el = apply_animation(
             div().text_xs().text_color(palette.muted).child(text.to_owned()),
@@ -545,6 +555,7 @@ fn render_spinner(
         duration_ms: 160,
         easing: AnimationEasing::EaseOut,
         repeat: false,
+        live: true,
     };
     apply_animation(
         row,

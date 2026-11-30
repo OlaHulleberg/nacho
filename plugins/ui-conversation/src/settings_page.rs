@@ -676,6 +676,7 @@ fn custom_endpoint_disclosure(provider: &ProviderPreset) -> UiNode {
         icon: Some("link".to_owned()),
         tone: UiTone::Muted,
         default_open: provider.base_url_override.is_some(),
+        live: false,
         children: vec![field_group(
             "Base URL",
             Some("Optional".to_owned()),

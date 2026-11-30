@@ -77,6 +77,7 @@ mod tests {
             duration_ms: 4,
             easing: AnimationEasing::EaseOut,
             repeat: true,
+            live: false,
         };
         let anim = build_gpui_animation(&spec);
         assert_eq!(anim.duration, Duration::from_millis(16));

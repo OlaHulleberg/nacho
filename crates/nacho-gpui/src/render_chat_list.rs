@@ -442,8 +442,9 @@ fn is_flattenable_turn_box(style: &NodeStyle) -> bool {
 fn is_live_node(node: &UiNode) -> bool {
     match node {
         UiNode::Spinner { .. } => true,
-        UiNode::Collapsible { id, .. } => id == "exec-live-stream",
-        UiNode::Box { style, .. } => style.hover_group.as_deref() == Some("assistant-live-stream"),
+        UiNode::Collapsible { live, .. } => *live,
+        UiNode::Markdown { stream_smooth, .. } => *stream_smooth,
+        UiNode::Box { style, .. } => style.animation.as_ref().is_some_and(|a| a.live),
         _ => false,
     }
 }
@@ -502,6 +503,7 @@ mod tests {
             children: vec![UiNode::Markdown {
                 id: id.to_owned(),
                 content: format!("hello {id}"),
+                stream_smooth: false,
             }],
         }
     }

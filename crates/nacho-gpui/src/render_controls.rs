@@ -750,6 +750,7 @@ fn render_collapsible(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -
                 duration_ms: 175,
                 easing: AnimationEasing::EaseOut,
                 repeat: false,
+                live: false,
             };
             apply_animation(
                 body,

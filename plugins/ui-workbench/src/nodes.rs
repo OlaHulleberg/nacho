@@ -18,6 +18,7 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
                 duration_ms: 160,
                 easing: AnimationEasing::EaseOut,
                 repeat: false,
+                live: false,
             }),
             ..NodeStyle::default()
         },

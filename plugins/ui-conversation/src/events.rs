@@ -227,6 +227,7 @@ fn file_rw_group(group: &[&SessionEvent], results: &BTreeMap<String, ToolResult>
         icon: Some(icon.to_owned()),
         tone,
         default_open: false,
+        live: false,
         children,
     }
 }
@@ -396,6 +397,7 @@ fn assistant_message(event: &SessionEvent, show_actions: bool) -> UiNode {
     let markdown = UiNode::Markdown {
         id: format!("assistant-{}", event.seq),
         content: text.clone(),
+        stream_smooth: false,
     };
     let mut children = vec![markdown];
     if show_actions {
@@ -497,6 +499,7 @@ fn tool_call(event: &SessionEvent, results: &BTreeMap<String, ToolResult>) -> Ui
         icon: Some(tool_icon(&name, result).to_owned()),
         tone,
         default_open: false,
+        live: false,
         children,
     };
     let links = spawned_thread_links(&name, result, call_id);
@@ -887,6 +890,7 @@ fn changed_files(files: &BTreeMap<String, usize>) -> UiNode {
         icon: Some("file-diff".to_owned()),
         tone: UiTone::Muted,
         default_open: false,
+        live: false,
         children: rows,
     }
 }

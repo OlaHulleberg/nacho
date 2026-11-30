@@ -307,6 +307,7 @@ fn load_wasm_card() -> UiNode {
         icon: Some("plus".to_owned()),
         tone: UiTone::Muted,
         default_open: false,
+        live: false,
         children: vec![row],
     }
 }

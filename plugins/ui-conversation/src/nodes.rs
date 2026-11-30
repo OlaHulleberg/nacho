@@ -112,6 +112,7 @@ pub(crate) fn fade_in() -> AnimationSpec {
         duration_ms: 150,
         easing: AnimationEasing::EaseOut,
         repeat: false,
+        live: false,
     }
 }
 
@@ -121,6 +122,7 @@ pub(crate) fn slide_up() -> AnimationSpec {
         duration_ms: 160,
         easing: AnimationEasing::EaseOut,
         repeat: false,
+        live: false,
     }
 }
 
@@ -130,6 +132,7 @@ pub(crate) fn menu_slide_down() -> AnimationSpec {
         duration_ms: 130,
         easing: AnimationEasing::EaseOut,
         repeat: false,
+        live: false,
     }
 }
 

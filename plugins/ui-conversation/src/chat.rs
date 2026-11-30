@@ -1088,6 +1088,7 @@ fn live_exec_output(exec: &ExecStreamDraft) -> UiNode {
         icon: Some("terminal".to_owned()),
         tone: UiTone::Default,
         default_open: true,
+        live: true,
         children: vec![UiNode::Code {
             value: exec.text.clone(),
             language: None,
@@ -1096,16 +1097,19 @@ fn live_exec_output(exec: &ExecStreamDraft) -> UiNode {
 }
 
 fn live_draft(text: &str) -> UiNode {
+    let mut anim = nodes::fade_in();
+    anim.live = true;
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
             hover_group: Some("assistant-live-stream".to_owned()),
-            animation: Some(nodes::fade_in()),
+            animation: Some(anim),
             ..NodeStyle::default()
         },
         vec![UiNode::Markdown {
             id: "assistant-live-stream".to_owned(),
             content: text.to_owned(),
+            stream_smooth: true,
         }],
     )
 }
