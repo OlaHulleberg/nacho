@@ -298,7 +298,7 @@ fn build_joins_non_empty_trimmed_sections_with_single_newline() {
 }
 
 #[test]
-fn durable_loop_emits_system_prompt_only_on_turn_one() {
+fn durable_loop_emits_system_prompt_only_on_turn_one_and_passes_base_prompt_to_pre_model() {
     let host = PromptTestHost {
         system_prompt_hook: Some(Box::new(|mut payload| {
             payload.sections.push(SystemPromptSection {
@@ -320,8 +320,11 @@ fn durable_loop_emits_system_prompt_only_on_turn_one() {
     let expected_head = format!("{expected_base}\nActive project: demo at /work/demo.");
     assert_eq!(payloads[0].phase, PreModelPhase::BeforeStep);
     assert_eq!(payloads[0].head_system_prompt.as_deref(), Some(expected_head.as_str()));
+    assert_eq!(payloads[0].base_system_prompt.as_deref(), Some(expected_base.as_str()));
     assert_eq!(payloads[1].phase, PreModelPhase::BeforeStep);
+    assert_eq!(payloads[1].base_system_prompt.as_deref(), Some(expected_base.as_str()));
     assert_eq!(payloads[2].phase, PreModelPhase::BeforeFinish);
+    assert_eq!(payloads[2].base_system_prompt, None);
 
     host.completions.lock().unwrap().push_back(CompleteRes {
         content: "turn two".to_owned(),
@@ -339,7 +342,7 @@ fn durable_loop_emits_system_prompt_only_on_turn_one() {
 }
 
 #[test]
-fn mock_provider_has_no_head_system_prompt() {
+fn mock_provider_passes_none_base_system_prompt_to_pre_model() {
     let host = PromptTestHost::default();
     host.completions.lock().unwrap().push_back(CompleteRes {
         content: "ok".to_owned(),
@@ -353,5 +356,6 @@ fn mock_provider_has_no_head_system_prompt() {
     assert!(!payloads.is_empty());
     for payload in payloads {
         assert_eq!(payload.head_system_prompt, None);
+        assert_eq!(payload.base_system_prompt, None);
     }
 }

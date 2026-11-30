@@ -164,13 +164,25 @@ async fn model_step<H: Host>(
     checkpoint: &mut LoopCheckpoint,
     within_next_budget: bool,
 ) -> Result<(), HostError> {
-    let _ = pre_model::drain(host, checkpoint, PreModelPhase::BeforeStep).await?;
+    let tools = tool_definitions(host).await;
+    let base_prompt = checkpoint
+        .messages
+        .first()
+        .filter(|msg| msg.role == "system")
+        .map(|_| system_prompt::base_prompt(&tools));
+    let _ = pre_model::drain(
+        host,
+        checkpoint,
+        PreModelPhase::BeforeStep,
+        base_prompt.as_deref(),
+    )
+    .await?;
     emit_thinking(host, checkpoint).await;
     store::clear_stream(host, &checkpoint.session_id).await;
     let request = CompleteReq {
         config: checkpoint.model_config.clone(),
         messages: checkpoint.messages.clone(),
-        tools: tool_definitions(host).await,
+        tools,
         stream_session_id: stream_session(checkpoint),
     };
     let result = call_json::<_, _, CompleteRes>(host, services::LLM, "complete", &request).await;
@@ -274,7 +286,9 @@ async fn on_done<H: Host>(
     let can_drain_finish = within_next_budget
         && checkpoint.step < checkpoint.max_steps
         && !store::is_cancelled(host, &checkpoint.session_id).await;
-    if can_drain_finish && pre_model::drain(host, checkpoint, PreModelPhase::BeforeFinish).await? {
+    if can_drain_finish
+        && pre_model::drain(host, checkpoint, PreModelPhase::BeforeFinish, None).await?
+    {
         emit_ui(host, checkpoint).await;
         return Ok(());
     }

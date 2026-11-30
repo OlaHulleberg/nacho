@@ -381,7 +381,8 @@ fn atomic_kv_ops_commit_with_checkpoint_and_rerun_on_cas_conflict() {
     let mut cp = seeded_checkpoint("s1");
     let _ = host.put_kv_direct(store::CHECKPOINTS_NS, "s1", encode(&cp).unwrap());
 
-    let changed = block_on(pre_model::drain(&host, &mut cp, PreModelPhase::BeforeStep)).unwrap();
+    let changed =
+        block_on(pre_model::drain(&host, &mut cp, PreModelPhase::BeforeStep, None)).unwrap();
     assert!(changed);
     assert_eq!(runs.load(Ordering::SeqCst), 2);
     let (diff_val, _) = host.get_kv_direct("prompt_diff", "s1");
@@ -416,8 +417,13 @@ fn external_kv_ops_reject_all_reserved_namespaces() {
         };
         let mut cp = seeded_checkpoint("s1");
         let _ = host.put_kv_direct(store::CHECKPOINTS_NS, "s1", encode(&cp).unwrap());
-        let err = block_on(pre_model::drain(&host, &mut cp, PreModelPhase::BeforeStep))
-            .unwrap_err();
+        let err = block_on(pre_model::drain(
+            &host,
+            &mut cp,
+            PreModelPhase::BeforeStep,
+            None,
+        ))
+        .unwrap_err();
         assert_eq!(err.code, "forbidden", "expected forbidden for {reserved}");
     }
 }

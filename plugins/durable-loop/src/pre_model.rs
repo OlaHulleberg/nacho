@@ -22,6 +22,7 @@ pub(crate) async fn drain<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
     phase: PreModelPhase,
+    base_system_prompt: Option<&str>,
 ) -> Result<bool, HostError> {
     for _ in 0..MAX_CAS_ATTEMPTS {
         let (loaded, version) = store::load_versioned(host, &checkpoint.session_id).await?;
@@ -31,7 +32,7 @@ pub(crate) async fn drain<H: Host>(
                 format!("no checkpoint for session {}", checkpoint.session_id),
             )
         })?;
-        let external = collect_external(host, &current, phase).await?;
+        let external = collect_external(host, &current, phase, base_system_prompt).await?;
         validate_external_kv_ops(&external.kv_ops)?;
         let (steer_msgs, steer_op) = inbox::contribute(host, &current.session_id).await?;
         let mut append = external.append;
@@ -64,18 +65,25 @@ async fn collect_external<H: Host>(
     host: &H,
     checkpoint: &LoopCheckpoint,
     phase: PreModelPhase,
+    base_system_prompt: Option<&str>,
 ) -> Result<PreModelPayload, HostError> {
     let head_system_prompt = checkpoint
         .messages
         .first()
         .filter(|msg| msg.role == "system")
         .map(|msg| msg.content.clone());
+    let base_system_prompt = if phase == PreModelPhase::BeforeStep && head_system_prompt.is_some() {
+        base_system_prompt.map(str::to_owned)
+    } else {
+        None
+    };
     let payload = PreModelPayload {
         session_id: checkpoint.session_id.clone(),
         turn_id: checkpoint.turn_id,
         step: checkpoint.step,
         phase,
         head_system_prompt,
+        base_system_prompt,
         append: Vec::new(),
         kv_ops: Vec::new(),
     };

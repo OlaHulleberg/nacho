@@ -105,6 +105,8 @@ pub struct PreModelPayload {
     pub phase: PreModelPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_system_prompt: Option<String>,
     #[serde(default)]
     pub append: Vec<PreModelMessage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
