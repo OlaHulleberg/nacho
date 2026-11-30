@@ -158,7 +158,10 @@ All standard topic names live in `nacho_contracts::topics`:
 - `ui.updated` — triggers live GPUI snapshot refresh (always emit after mutating UI state in `service.storage`!).
 - `kernel.plugin.deactivated` — emitted by the kernel (`{ "plugin_id": "..." }`) whenever a plugin is disabled, unloaded, or hot-swapped.
 - `session.event` — emitted whenever an event is appended to a thread.
-- `agent.step`, `agent.pre_model`, `agent.thinking`, `agent.delta`, `agent.tool_call`, `agent.tool_result`, `agent.done`, `agent.cancelled` — durable agent loop lifecycle.
+- `agent.step`, `agent.system_prompt`, `agent.pre_model`, `agent.thinking`, `agent.delta`, `agent.tool_call`, `agent.tool_result`, `agent.done`, `agent.cancelled` — durable agent loop lifecycle.
+
+### System Prompt Hook (`agent.system_prompt`)
+- **Composable turn-1 assembly:** On a session's first turn (non-mock providers), `durable-loop` emits `agent.system_prompt` once with `SystemPromptPayload { session_id, sections: [] }` and joins its base prompt with all non-empty trimmed `SystemPromptSection { plugin_id, text }` entries using `"\n"`. Standard contributors run in priority order: `nacho.projects` (`10`), `nacho.orchestration` (`20`), `nacho.swarm` (`30`), `nacho.plugin-devtools` (`40`). The prompt is built once and stored as the head message; it is not emitted again on later steps or turns.
 
 ### Pre-Model Hook (`agent.pre_model`) & Steer Inbox (`service.loop.steer`)
 - **Cache-safe tail injection:** Before each `model_step` (`phase: "before_step"`) and before a turn finishes (`phase: "before_finish"` when not cancelled and within `max_steps`/`step_budget`), `durable-loop` emits `agent.pre_model` with `PreModelPayload { session_id, turn_id, step, phase, head_system_prompt, append, kv_ops }`. Each `PreModelMessage { content, images, visible }` has no `role` field and is always appended at the tail as `role: "user"`, preserving the leading system prompt and prompt-cache prefix.

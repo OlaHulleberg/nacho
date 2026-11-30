@@ -66,6 +66,19 @@ pub struct TurnRes {
     pub steps_executed: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemPromptSection {
+    pub plugin_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemPromptPayload {
+    pub session_id: String,
+    #[serde(default)]
+    pub sections: Vec<SystemPromptSection>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreModelPhase {
