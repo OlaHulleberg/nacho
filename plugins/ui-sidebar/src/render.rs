@@ -67,9 +67,15 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
         };
         nodes::panel(vec![
             top_bar(),
+            UiNode::SlotRef {
+                slot: "sidebar_top".to_owned(),
+            },
             search(&studio),
             project_shelf(&projects),
             threads(&list_input),
+            UiNode::SlotRef {
+                slot: "sidebar_footer".to_owned(),
+            },
             profile_dock(&studio, &runtimes, &accounts),
         ])
     } else {

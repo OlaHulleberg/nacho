@@ -18,6 +18,7 @@ nacho-durable-loop = { path = "../../plugins/durable-loop", features = ["native"
 nacho-github = { path = "../../plugins/github", features = ["native"] }
 nacho-kernel = { workspace = true }
 nacho-orchestration = { path = "../../plugins/orchestration", features = ["native"] }
+nacho-plugin-devtools = { path = "../../plugins/plugin-devtools", features = ["native"] }
 nacho-plugin-repos = { path = "../../plugins/plugin-repos", features = ["native"] }
 nacho-projects = { path = "../../plugins/projects", features = ["native"] }
 nacho-provider-alibaba-token-plan = { path = "../../plugins/provider-alibaba-token-plan", features = ["native"] }

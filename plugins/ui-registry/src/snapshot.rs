@@ -407,10 +407,17 @@ fn resolve_composite_node(surfaces: &[UiSurface], node: &UiNode, depth: usize) -
 }
 
 fn resolve_children(surfaces: &[UiSurface], children: &[UiNode], depth: usize) -> Vec<UiNode> {
-    children
-        .iter()
-        .map(|child| resolve_node(surfaces, child, depth))
-        .collect()
+    let mut out = Vec::with_capacity(children.len());
+    for child in children {
+        if let UiNode::SlotRef { slot } = child {
+            if !matching_surfaces(surfaces, slot).is_empty() {
+                out.push(resolve_slot(surfaces, slot, depth));
+            }
+        } else {
+            out.push(resolve_node(surfaces, child, depth));
+        }
+    }
+    out
 }
 
 fn resolve_slot(surfaces: &[UiSurface], name: &str, depth: usize) -> UiNode {

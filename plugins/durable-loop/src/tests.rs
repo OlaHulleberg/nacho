@@ -214,6 +214,7 @@ struct FakeHost {
     storage: Mutex<std::collections::BTreeMap<(String, String), Value>>,
     invocations: Mutex<Vec<String>>,
     tools: bool,
+    extra_tools: Vec<String>,
     project: Option<ProjectInfo>,
 }
 
@@ -306,13 +307,15 @@ impl FakeHost {
                 "service 'service.tools' not found",
             ));
         }
-        encode(&ListToolsRes {
-            tools: vec![
-                named_tool("read_file"),
-                named_tool("write_file"),
-                named_tool("run_command"),
-            ],
-        })
+        let mut tools = vec![
+            named_tool("read_file"),
+            named_tool("write_file"),
+            named_tool("run_command"),
+        ];
+        for name in &self.extra_tools {
+            tools.push(named_tool(name));
+        }
+        encode(&ListToolsRes { tools })
     }
 
     fn invoke_tool(&self, input: Value) -> Result<Value, HostError> {
@@ -931,4 +934,39 @@ fn real_provider_requests_stream_for_session() {
         return;
     };
     assert_eq!(first.stream_session_id.as_deref(), Some("session"));
+}
+
+#[test]
+fn self_extensibility_hint_only_appears_when_devtools_tools_are_active() {
+    let without = FakeHost {
+        tools: true,
+        project: Some(project()),
+        ..FakeHost::default()
+    };
+    without
+        .completions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(response("ok", Vec::new()));
+    let mut req = request(4, None);
+    req.model_config.provider = "openai-compatible".to_owned();
+    let _ = block_on(driver::run_turn(&without, req.clone()));
+    let without_prompt = requests(&without)[0].messages[0].content.clone();
+    assert!(!without_prompt.contains("nacho_docs"));
+
+    let with_devtools = FakeHost {
+        tools: true,
+        extra_tools: vec!["nacho_docs".to_owned()],
+        project: Some(project()),
+        ..FakeHost::default()
+    };
+    with_devtools
+        .completions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(response("ok", Vec::new()));
+    let _ = block_on(driver::run_turn(&with_devtools, req));
+    let with_prompt = requests(&with_devtools)[0].messages[0].content.clone();
+    assert!(with_prompt.contains("nacho_docs"));
+    assert!(with_prompt.contains("https://github.com/OlaHulleberg/nacho/tree/main/docs"));
 }

@@ -529,11 +529,14 @@ fn header(data: HeaderData<'_>) -> UiNode {
     if data.has_messages {
         left.push(nodes::badge(data.active.label.as_str(), UiTone::Muted));
     }
-    let mut bar_children = vec![nodes::row(10, left)];
+    let mut right = vec![UiNode::SlotRef {
+        slot: "header_extra".to_owned(),
+    }];
     if data.has_messages {
         let drawer_open = matches!(data.studio.drawer.as_str(), "changes" | "files" | "agents");
-        bar_children.push(right_actions(data.git, drawer_open));
+        right.push(right_actions(data.git, drawer_open));
     }
+    let bar_children = vec![nodes::row(10, left), nodes::row(8, right)];
     nodes::boxed(header_style(), bar_children)
 }
 
@@ -1130,7 +1133,16 @@ fn dock(
         projects,
         running,
     });
-    let inner = nodes::centered(736, 0, vec![surface]);
+    let inner = nodes::centered(
+        736,
+        8,
+        vec![
+            UiNode::SlotRef {
+                slot: "composer_top".to_owned(),
+            },
+            surface,
+        ],
+    );
     nodes::boxed(
         NodeStyle {
             padding_x: Some(24),

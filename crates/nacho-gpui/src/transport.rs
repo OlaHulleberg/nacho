@@ -17,7 +17,10 @@ pub enum RefreshSignal {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchMode {
-    InProcess { db_path: Option<PathBuf> },
+    InProcess {
+        db_path: Option<PathBuf>,
+        safe_mode: bool,
+    },
     Remote(EndpointKind),
 }
 
@@ -42,6 +45,7 @@ where
 {
     let mut iter = args.into_iter();
     let mut selected: Option<LaunchMode> = None;
+    let mut safe_mode = false;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--remote" => {
@@ -53,18 +57,28 @@ where
                 if let Some(path) = iter.next() {
                     selected = Some(LaunchMode::InProcess {
                         db_path: Some(PathBuf::from(path)),
+                        safe_mode,
                     });
                 }
             }
             "--memory" => {
-                selected = Some(LaunchMode::InProcess { db_path: None });
+                selected = Some(LaunchMode::InProcess {
+                    db_path: None,
+                    safe_mode,
+                });
             }
+            "--safe-mode" => safe_mode = true,
             _ => {}
         }
     }
-    selected.unwrap_or_else(|| LaunchMode::InProcess {
-        db_path: default_db_path(),
-    })
+    match selected {
+        Some(LaunchMode::InProcess { db_path, .. }) => LaunchMode::InProcess { db_path, safe_mode },
+        Some(other) => other,
+        None => LaunchMode::InProcess {
+            db_path: default_db_path(),
+            safe_mode,
+        },
+    }
 }
 
 pub enum UiTransport {
@@ -115,11 +129,13 @@ impl UiTransport {
 
 pub async fn boot_in_process(
     db_path: Option<PathBuf>,
+    safe_mode: bool,
     notify_tx: mpsc::UnboundedSender<RefreshSignal>,
 ) -> Result<UiTransport, ClientError> {
-    let (kernel, rpc) = nacho_host_local::boot_full_kernel(db_path.as_deref())
-        .await
-        .map_err(|err| ClientError::Kernel(err.to_string()))?;
+    let (kernel, rpc) =
+        nacho_host_local::boot_full_kernel_with_options(db_path.as_deref(), safe_mode)
+            .await
+            .map_err(|err| ClientError::Kernel(err.to_string()))?;
     let mut notifications = rpc.subscribe_notifications();
     tokio::spawn(async move {
         loop {
@@ -145,12 +161,20 @@ mod tests {
     fn parses_cli_launch_modes() {
         assert_eq!(
             parse_launch_args(["--memory".to_owned()]),
-            LaunchMode::InProcess { db_path: None }
+            LaunchMode::InProcess {
+                db_path: None,
+                safe_mode: false,
+            }
         );
         assert_eq!(
-            parse_launch_args(["--db".to_owned(), "/tmp/test.db".to_owned()]),
+            parse_launch_args([
+                "--db".to_owned(),
+                "/tmp/test.db".to_owned(),
+                "--safe-mode".to_owned(),
+            ]),
             LaunchMode::InProcess {
-                db_path: Some(PathBuf::from("/tmp/test.db"))
+                db_path: Some(PathBuf::from("/tmp/test.db")),
+                safe_mode: true,
             }
         );
         assert_eq!(
@@ -169,7 +193,7 @@ mod tests {
     #[tokio::test]
     async fn boots_in_process_and_reads_ui_snapshot_without_tcp() {
         let (notify_tx, _notify_rx) = mpsc::unbounded_channel();
-        let transport = boot_in_process(None, notify_tx).await;
+        let transport = boot_in_process(None, false, notify_tx).await;
         assert!(transport.is_ok());
         if let Ok(transport) = transport {
             let snapshot = transport.get_ui_snapshot().await;

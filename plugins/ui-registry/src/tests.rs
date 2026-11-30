@@ -646,3 +646,33 @@ fn theme_patches_merge_extended_fields() {
     assert_eq!(snapshot.theme.code_bg.as_deref(), Some("#222222"));
     assert_eq!(snapshot.theme.user_bubble.as_deref(), Some("#bbbbbb"));
 }
+
+#[test]
+fn empty_additive_slot_refs_are_omitted_until_populated() {
+    let host = FakeHost::default();
+    active(&host, "shell");
+    let root = UiNode::Column {
+        gap: 4,
+        children: vec![
+            text("body"),
+            UiNode::SlotRef {
+                slot: "status_bar".to_owned(),
+            },
+        ],
+    };
+    register(&host, &slot_surface("root", "shell", UiSlot::WindowRoot, 0, root));
+    let before = snapshot(&host);
+    match before.root {
+        Some(UiNode::Column { children, .. }) => assert_eq!(children.len(), 1),
+        other => panic!("unexpected root: {other:?}"),
+    }
+    register(
+        &host,
+        &slot_surface("bar", "shell", named("status_bar"), 0, text("ready")),
+    );
+    let after = snapshot(&host);
+    match after.root {
+        Some(UiNode::Column { children, .. }) => assert_eq!(children.len(), 2),
+        other => panic!("unexpected root: {other:?}"),
+    }
+}

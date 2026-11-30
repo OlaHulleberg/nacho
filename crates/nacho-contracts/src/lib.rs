@@ -31,6 +31,7 @@ pub mod services {
     pub const GIT_LOCAL: &str = "service.git_local";
     pub const PLUGIN_REPOS: &str = "service.plugin_repos";
     pub const BROWSER_AUTH: &str = "service.browser_auth";
+    pub const DEVTOOLS: &str = "service.devtools";
 }
 
 pub mod topics {

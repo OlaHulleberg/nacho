@@ -155,7 +155,7 @@ fn mount_registers_window_root_provider() {
 fn render_uses_shell_stage_slots_and_defaults_drawer_open() {
     let host = FakeHost::default();
     let root = render(&host);
-    assert_eq!(slots(&root), vec!["left_rail", "center_stage"]);
+    assert_eq!(slots(&root), vec!["left_rail", "center_stage", "status_bar"]);
     let closed = action(&host, "toggle_panel", Value::Null);
     assert!(closed.ok);
     assert_eq!(host.studio()["drawer"], "closed");
@@ -169,7 +169,7 @@ fn set_view_persists_active_view() {
     let host = FakeHost::default();
     action(&host, "set_view", json!({ "view": "plugins" }));
     let root = render(&host);
-    assert_eq!(slots(&root), vec!["left_rail", "center_stage"]);
+    assert_eq!(slots(&root), vec!["left_rail", "center_stage", "status_bar"]);
     assert_eq!(host.studio()["active_view"], "plugins");
 }
 

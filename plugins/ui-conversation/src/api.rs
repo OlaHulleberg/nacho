@@ -474,6 +474,7 @@ async fn set_settings_tab<H: Host>(host: &H, payload: &Value) -> Result<UiAction
         "runtimes" => "runtimes",
         "workspaces" => "workspaces",
         "appearance" => "appearance",
+        "permissions" => "permissions",
         _ => "models",
     };
     let provider_id = state::payload_string(payload, "provider_id");

@@ -4,32 +4,56 @@ use nacho_contracts::runtime::{
     ListRuntimesRes, RuntimeDeployPlan, RuntimeDeployResource, RuntimeDeployedResource,
     RuntimeDeploymentInventory, RuntimeReadiness, RuntimeTarget,
 };
+use nacho_contracts::services;
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, DropdownItem, DropdownPin, Justify, MenuDivider,
     NodeStyle, SurfaceBg, TextSize, UiNode, UiTone, WindowRegion,
 };
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::chat;
-use crate::host::Host;
+use crate::host::{Host, call_json};
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action, Dropdown};
 use crate::projects::{self, ProjectsView};
 use crate::providers::{self, ProvidersView};
 use crate::runtime;
 use crate::state::StudioState;
-const SECTIONS: [(&str, &str, &str); 4] = [
+const SECTIONS: [(&str, &str, &str); 5] = [
     ("models", "Models", "sparkles"),
     ("runtimes", "Runtimes", "cpu"),
     ("workspaces", "Workspaces", "folder"),
     ("appearance", "Appearance", "monitor"),
+    ("permissions", "Permissions", "shield"),
 ];
+
+#[derive(Debug, Clone, Deserialize)]
+struct PermissionScopeItem {
+    id: String,
+    label: String,
+    description: String,
+    enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct PermissionsView {
+    #[serde(default)]
+    scopes: Vec<PermissionScopeItem>,
+}
+
+async fn load_permissions<H: Host>(host: &H) -> Option<PermissionsView> {
+    call_json::<_, _, PermissionsView>(host, services::DEVTOOLS, "get_permissions", &Value::Null)
+        .await
+        .ok()
+}
 
 pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let tab = active_tab(studio);
     let providers = providers::load(host, &studio.selected_provider_id).await;
     let runtimes = runtime::list(host).await;
     let projects = projects::load(host).await;
+    let perms = load_permissions(host).await;
     let nav = settings_nav(tab, studio, &providers, &runtimes, &projects);
     let mut pane_children = Vec::new();
     if let Some(message) = &studio.status_banner {
@@ -39,6 +63,7 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
         "runtimes" => runtimes_section(&runtimes),
         "workspaces" => projects_section(&projects),
         "appearance" => appearance_section(studio),
+        "permissions" => permissions_section(perms.as_ref()),
         _ => providers_section(&providers),
     });
     let pane = UiNode::Scroll {
@@ -69,6 +94,7 @@ fn active_tab(studio: &StudioState) -> &str {
         "runtimes" => "runtimes",
         "workspaces" => "workspaces",
         "appearance" => "appearance",
+        "permissions" => "permissions",
         _ => "models",
     }
 }
@@ -78,6 +104,7 @@ fn tab_label(tab: &str) -> &'static str {
         "runtimes" => "Runtimes",
         "workspaces" => "Workspaces",
         "appearance" => "Appearance",
+        "permissions" => "Permissions",
         _ => "Models",
     }
 }
@@ -1372,6 +1399,130 @@ fn toggle_setting_row(spec: ToggleRowSpec<'_>) -> UiNode {
         plugin_id: ID.to_owned(),
         action_id: spec.action_id.to_owned(),
         payload: json!({}),
+    };
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            justify: Some(Justify::Between),
+            gap: Some(12),
+            ..NodeStyle::default()
+        },
+        vec![copy, toggle],
+    )
+}
+
+fn permissions_section(perms: Option<&PermissionsView>) -> UiNode {
+    let heading = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(4),
+            ..NodeStyle::default()
+        },
+        vec![
+            nodes::bold("Agent Self-Editing Permissions", TextSize::Lg, UiTone::Default),
+            nodes::text(
+                "Control which live UI and plugin-management capabilities Nacho can use. All scopes are enabled by default.",
+                TextSize::Xs,
+                UiTone::Muted,
+            ),
+        ],
+    );
+    let Some(view) = perms else {
+        let empty = nodes::boxed(
+            settings_group_style(),
+            vec![group_row(vec![nodes::text(
+                "No devtools permission provider is active. Enable the plugin-devtools plugin to grant live UI and plugin-management tools.",
+                TextSize::Sm,
+                UiTone::Muted,
+            )])],
+        );
+        return nodes::boxed(
+            NodeStyle {
+                axis: Axis::Vertical,
+                gap: Some(16),
+                ..NodeStyle::default()
+            },
+            vec![heading, empty],
+        );
+    };
+    let mut rows = Vec::new();
+    for (idx, scope) in view.scopes.iter().enumerate() {
+        if idx > 0 {
+            rows.push(UiNode::Divider);
+        }
+        rows.push(group_row(vec![permission_scope_row(scope)]));
+    }
+    let scopes_card = nodes::boxed(settings_group_style(), rows);
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(16),
+            ..NodeStyle::default()
+        },
+        vec![heading, scopes_card, permissions_recovery_card()],
+    )
+}
+
+fn permissions_recovery_card() -> UiNode {
+    let reset = Action::new(
+        "devtools-reset-overrides",
+        services::DEVTOOLS,
+        "reset_overrides",
+    )
+    .icon("rotate-ccw")
+    .label("Reset live UI overrides")
+    .variant(ButtonVariant::Secondary)
+    .build();
+    nodes::boxed(
+        settings_group_style(),
+        vec![group_row(vec![nodes::justify_row(
+            12,
+            Justify::Between,
+            vec![
+                nodes::boxed(
+                    NodeStyle {
+                        axis: Axis::Vertical,
+                        gap: Some(2),
+                        flex_grow: Some(1),
+                        ..NodeStyle::default()
+                    },
+                    vec![
+                        nodes::bold("Live UI Recovery", TextSize::Sm, UiTone::Default),
+                        nodes::text(
+                            "Clear theme patches, layout patches, and live surfaces applied by Nacho.",
+                            TextSize::Xs,
+                            UiTone::Muted,
+                        ),
+                    ],
+                ),
+                reset,
+            ],
+        )])],
+    )
+}
+
+fn permission_scope_row(scope: &PermissionScopeItem) -> UiNode {
+    let copy = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(2),
+            flex_grow: Some(1),
+            ..NodeStyle::default()
+        },
+        vec![
+            nodes::bold(&scope.label, TextSize::Sm, UiTone::Default),
+            nodes::text(&scope.description, TextSize::Xs, UiTone::Muted),
+        ],
+    );
+    let toggle = UiNode::ToggleSwitch {
+        id: format!("devtools-scope-{}", scope.id),
+        label: None,
+        checked: scope.enabled,
+        service: services::DEVTOOLS.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "toggle_scope".to_owned(),
+        payload: json!({ "scope": scope.id }),
     };
     nodes::boxed(
         NodeStyle {

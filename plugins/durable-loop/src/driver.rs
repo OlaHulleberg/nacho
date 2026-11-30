@@ -450,6 +450,20 @@ fn append_orchestration_hints(prompt: &mut String, names: &[&str]) {
              to check progress, and swarm_kill to retire finished workers.",
         );
     }
+    if names.contains(&"nacho_docs")
+        || names.contains(&"plugin_list")
+        || names.contains(&"ui_set_theme")
+    {
+        prompt.push_str(
+            "\nSelf-extensibility: you are running inside Nacho, a live hot-swappable Cordis \
+             microkernel where UI surfaces, themes, layouts, tools, and integrations are equal \
+             plugins (docs: https://github.com/OlaHulleberg/nacho/tree/main/docs). When asked \
+             to customize Nacho, live-edit the UI/theme, or build/load/toggle/install plugins, \
+             call nacho_docs first for exact contracts and recipes, use ui_* tools for instant \
+             live edits, or plugin_scaffold + wasm32-wasip2 build + plugin_load_file/wasm for \
+             stateful WASM plugins.",
+        );
+    }
 }
 
 async fn emit_thinking<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {

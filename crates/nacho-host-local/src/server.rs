@@ -38,6 +38,13 @@ pub(crate) struct AppState {
 pub async fn boot_full_kernel(
     db_path: Option<&Path>,
 ) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
+    boot_full_kernel_with_options(db_path, false).await
+}
+
+pub async fn boot_full_kernel_with_options(
+    db_path: Option<&Path>,
+    safe_mode: bool,
+) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
     let kernel = Kernel::with_loader(loader);
     mount_host_capabilities(&kernel, db_path).await?;
@@ -49,8 +56,10 @@ pub async fn boot_full_kernel(
             Payload::empty(),
         )
         .await?;
-    crate::capabilities::kernel_control::apply_persisted_wasm(&kernel).await;
-    crate::capabilities::kernel_control::apply_persisted_disabled(&kernel).await;
+    if !safe_mode {
+        crate::capabilities::kernel_control::apply_persisted_wasm(&kernel).await;
+        crate::capabilities::kernel_control::apply_persisted_disabled(&kernel).await;
+    }
     Ok((kernel, rpc))
 }
 
@@ -101,6 +110,7 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_accounts::AccountsNativePlugin::new()),
         Arc::new(nacho_github::GithubNativePlugin::new()),
         Arc::new(nacho_plugin_repos::PluginReposNativePlugin::new()),
+        Arc::new(nacho_plugin_devtools::PluginDevtoolsNativePlugin::new()),
         Arc::new(nacho_runtime_registry::RuntimeRegistryNativePlugin::new()),
         Arc::new(nacho_runtime_local::RuntimeLocalNativePlugin::new()),
         Arc::new(nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::new()),

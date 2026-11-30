@@ -28,6 +28,7 @@ struct FakeHost {
     projects: Mutex<Value>,
     kernel: Mutex<Value>,
     plugin_repos: Mutex<Value>,
+    devtools: Mutex<Option<Value>>,
     runtimes: Mutex<ListRuntimesRes>,
     assignments: Mutex<BTreeMap<String, String>>,
     runtime_turns: Mutex<Vec<RunTurnReq>>,
@@ -78,6 +79,12 @@ impl FakeHost {
                 Ok(self.plugin_repos.lock().unwrap_or_else(|e| e.into_inner()).clone())
             }
             (services::PLUGIN_REPOS, _) => Ok(Value::Null),
+            (services::DEVTOOLS, "get_permissions") => self
+                .devtools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .ok_or_else(|| HostError::new("service_not_found", "devtools missing")),
             (services::BROWSER_AUTH, "open_url") => Ok(json!({ "opened": true })),
             _ => Err(HostError::new("unknown", format!("unknown call {service}.{method}"))),
         }
@@ -1016,4 +1023,34 @@ fn deduplicates_resumed_tool_calls_by_call_id() {
     let tree = render(&host);
     assert_eq!(tree.matches("\"id\":\"tool-call-1\"").count(), 1);
     assert!(tree.contains("Run workspace tests"));
+}
+
+#[test]
+fn settings_permissions_tab_renders_scopes_and_degrades_cleanly() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        devtools: Mutex::new(Some(json!({
+            "scopes": [
+                {
+                    "id": "live_ui",
+                    "label": "Live UI Editing",
+                    "description": "Edit theme and widgets live.",
+                    "enabled": true,
+                    "tools": ["ui_set_theme"]
+                }
+            ]
+        }))),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "active_view": "settings", "settings_tab": "permissions" }));
+    let active_tree = render(&host);
+    assert!(active_tree.contains("Agent Self-Editing Permissions"));
+    assert!(active_tree.contains("Live UI Editing"));
+    assert!(active_tree.contains("Reset live UI overrides"));
+
+    *host.devtools.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let degraded_tree = render(&host);
+    assert!(degraded_tree.contains("No devtools permission provider is active."));
 }

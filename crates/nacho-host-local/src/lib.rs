@@ -9,5 +9,8 @@ pub use capabilities::{
     KernelControlPlugin, LocalEnvPlugin, LocalHttpPlugin, LocalWasmExecPlugin,
     LocalWorkspacePlugin, SqliteStoragePlugin,
 };
-pub use server::{boot_full_kernel, build_router, build_router_with_token, serve, serve_with_token};
+pub use server::{
+    boot_full_kernel, boot_full_kernel_with_options, build_router, build_router_with_token, serve,
+    serve_with_token,
+};
 pub use wasm::WasmtimeLoader;

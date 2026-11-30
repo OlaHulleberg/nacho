@@ -216,12 +216,19 @@ impl NachoApp {
 
     fn begin_initial_sync(&mut self, launch_mode: LaunchMode, cx: &mut Context<Self>) {
         match launch_mode {
-            LaunchMode::InProcess { db_path } => self.start_in_process_boot(db_path, cx),
+            LaunchMode::InProcess { db_path, safe_mode } => {
+                self.start_in_process_boot(db_path, safe_mode, cx)
+            }
             LaunchMode::Remote(_) => self.refresh_snapshot(cx),
         }
     }
 
-    fn start_in_process_boot(&mut self, db_path: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn start_in_process_boot(
+        &mut self,
+        db_path: Option<PathBuf>,
+        safe_mode: bool,
+        cx: &mut Context<Self>,
+    ) {
         let runtime = Arc::clone(&self.runtime);
         let notify_tx = self.notify_tx.clone();
         self.connection = ConnectionStatus::Connecting;
@@ -229,7 +236,7 @@ impl NachoApp {
 
         cx.spawn(async move |this, cx| {
             let result = run_on_tokio(&runtime, async move {
-                let transport = Arc::new(boot_in_process(db_path, notify_tx).await?);
+                let transport = Arc::new(boot_in_process(db_path, safe_mode, notify_tx).await?);
                 let snapshot = transport.get_ui_snapshot().await;
                 Ok((transport, snapshot))
             })
@@ -285,8 +292,8 @@ impl NachoApp {
 
     pub fn refresh_snapshot(&mut self, cx: &mut Context<Self>) {
         let Some(transport) = self.transport.as_ref().map(Arc::clone) else {
-            if let LaunchMode::InProcess { db_path } = self.launch_mode.clone() {
-                self.start_in_process_boot(db_path, cx);
+            if let LaunchMode::InProcess { db_path, safe_mode } = self.launch_mode.clone() {
+                self.start_in_process_boot(db_path, safe_mode, cx);
             }
             return;
         };

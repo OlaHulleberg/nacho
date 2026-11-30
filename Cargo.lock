@@ -1936,6 +1936,7 @@ dependencies = [
  "nacho-github",
  "nacho-kernel",
  "nacho-orchestration",
+ "nacho-plugin-devtools",
  "nacho-plugin-repos",
  "nacho-projects",
  "nacho-provider-alibaba-token-plan",
@@ -1994,6 +1995,17 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "nacho-plugin-devtools"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

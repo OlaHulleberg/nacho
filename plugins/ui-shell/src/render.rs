@@ -22,6 +22,6 @@ pub(crate) async fn render<H: Host>(_host: &H) -> Result<Value, HostError> {
 fn children() -> Vec<UiNode> {
     vec![
         nodes::slot("left_rail"),
-        nodes::stage(vec![nodes::slot("center_stage")]),
+        nodes::stage(vec![nodes::slot("center_stage"), nodes::slot("status_bar")]),
     ]
 }
