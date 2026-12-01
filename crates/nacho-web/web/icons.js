@@ -12,6 +12,7 @@ const ICONS = {
   "arrow-up": "path|d=m5 12 7-7 7 7;path|d=M12 19V5",
   "arrow-up-right": "path|d=M7 7h10v10;path|d=M7 17 17 7",
   "bot": "path|d=M12 8V4H8;rect|width=16|height=12|x=4|y=8|rx=2;path|d=M2 14h2;path|d=M20 14h2;path|d=M15 13v2;path|d=M9 13v2",
+  "box": "path|d=M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z;path|d=m3.3 7 8.7 5 8.7-5;path|d=M12 22V12",
   "check": "path|d=M20 6 9 17l-5-5",
   "chevron-down": "path|d=m6 9 6 6 6-6",
   "chevron-left": "path|d=m15 18-6-6 6-6",
@@ -53,6 +54,7 @@ const ICONS = {
   "globe": "circle|cx=12|cy=12|r=10;path|d=M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20;path|d=M2 12h20",
   "hard-drive": "path|d=M10 16h.01;path|d=M2.212 11.577a2 2 0 0 0-.212.896V18a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5.527a2 2 0 0 0-.212-.896L18.55 5.11A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z;path|d=M21.946 12.013H2.054;path|d=M6 16h.01",
   "heart": "path|d=M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5",
+  "house": "path|d=M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8;path|d=M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   "image": "rect|width=18|height=18|x=3|y=3|rx=2|ry=2;circle|cx=9|cy=9|r=2;path|d=m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21",
   "image-off": "line|x1=2|x2=22|y1=2|y2=22;path|d=M10.41 10.41a2 2 0 1 1-2.83-2.83;line|x1=13.5|x2=6|y1=13.5|y2=21;line|x1=18|x2=21|y1=12|y2=15;path|d=M3.59 3.59A1.99 1.99 0 0 0 3 5v14a2 2 0 0 0 2 2h14c.55 0 1.052-.22 1.41-.59;path|d=M21 15V5a2 2 0 0 0-2-2H9",
   "images": "path|d=m22 11-1.296-1.296a2.4 2.4 0 0 0-3.408 0L11 16;path|d=M4 8a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2;circle|cx=13|cy=7|r=1|fill=currentColor;rect|x=8|y=2|width=14|height=14|rx=2",
@@ -128,6 +130,7 @@ const ALIASES = {
   history: "clock",
   sidebar: "panel-left",
   bolt: "zap",
+  home: "house",
 };
 
 const SVG_ELEMENTS = new Set([

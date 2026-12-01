@@ -5,7 +5,7 @@ import { parseMarkdown, parseInline } from "../markdown.js";
 import { chordMatches, matchKeybinding, parseChord } from "../keybindings.js";
 import { DARK, LIGHT, applyThemePatch, parseHexColor, paletteToCssVars, shiftLightness, withAlpha } from "../theme.js";
 import { hasIcon, icon, sanitizeSvg } from "../icons.js";
-import { clampSplitRatio, effectiveGridColumns, initialSplitRatio, planLayout, sidePanelWidth } from "../render/layout.js";
+import { boxStyle, clampSplitRatio, effectiveGridColumns, initialSplitRatio, planLayout, sidePanelWidth } from "../render/layout.js";
 import { collectGroups, defaultGroup, dropdownModel, filterItems, menuWidth, splitFooterItems } from "../render/dropdown.js";
 import { objectPayload, parseDiffTrailing } from "../render/controls.js";
 import { formatBytes } from "../render/content.js";
@@ -117,6 +117,7 @@ test("theme: patches derive dependent colors like the desktop renderer", () => {
 test("icons: lucide table, aliases and sanitized inline svg", () => {
   assert.ok(hasIcon("search"));
   assert.ok(hasIcon("arrow-up"));
+  assert.ok(hasIcon("box") && hasIcon("house") && hasIcon("home"));
   assert.equal(hasIcon("definitely-not-an-icon"), false);
   const svg = icon("search", 16);
   assert.equal(svg.tag, "svg");
@@ -165,6 +166,15 @@ test("layout: side panels become drawers only on narrow screens", () => {
   assert.equal(tablet.roles.get(workbench), "drawer-right");
   assert.equal(tablet.roles.get(header), "topbar");
   assert.equal(tablet.roles.get(sidebar), undefined);
+});
+
+test("layout: centered boxes wrap their row and center their text", () => {
+  const ctx = /** @type {any} */ ({ hoverGroups: new Set() });
+  const options = { clipWhenSized: false };
+  assert.ok(boxStyle({ axis: "horizontal", justify: "center" }, ctx, options).classes.includes("n-h-center"));
+  assert.ok(!boxStyle({ axis: "horizontal", justify: "center", full_height: true }, ctx, options).classes.includes("n-h-center"));
+  assert.ok(boxStyle({ axis: "vertical", align: "center" }, ctx, options).classes.includes("n-v-center"));
+  assert.ok(!boxStyle({ axis: "horizontal", align: "center" }, ctx, options).classes.includes("n-v-center"));
 });
 
 test("layout: split ratio clamps and grid collapse", () => {

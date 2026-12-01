@@ -6,7 +6,7 @@ const LONG_PRESS_SLOP = 10;
 const SWIPE_DISTANCE = 56;
 
 /**
- * @typedef {{ width: number, height: number, coarse: boolean, hoverNone: boolean, mac: boolean }} Viewport
+ * @typedef {{ width: number, height: number, coarse: boolean, mac: boolean }} Viewport
  */
 
 /**
@@ -18,7 +18,6 @@ export function readViewport(win) {
     width: win.innerWidth,
     height: win.visualViewport ? win.visualViewport.height : win.innerHeight,
     coarse: win.matchMedia("(pointer: coarse)").matches,
-    hoverNone: win.matchMedia("(hover: none)").matches,
     mac: /Mac|iPhone|iPad|iPod/.test(win.navigator.platform || win.navigator.userAgent),
   };
 }

@@ -310,8 +310,10 @@ export function boxStyle(input, ctx, options) {
   }
   if (style.radius !== null && style.radius !== undefined) css["border-radius"] = px(style.radius);
   if (style.align) css["align-items"] = style.align === "start" ? "flex-start" : style.align === "end" ? "flex-end" : style.align;
+  if (style.align === "center" && style.axis !== "horizontal") classes.push("n-v-center");
   if (style.justify) {
     css["justify-content"] = { start: "flex-start", center: "center", end: "flex-end", between: "space-between" }[style.justify];
+    if (style.justify === "center" && style.axis === "horizontal" && !style.full_height) classes.push("n-h-center");
   }
   if (style.center_x) {
     css["margin-left"] = "auto";

@@ -159,6 +159,16 @@ button {
 
 /* layout */
 
+@property --n-bg {
+  syntax: "*";
+  inherits: false;
+}
+
+@property --n-bdc {
+  syntax: "*";
+  inherits: false;
+}
+
 .n-box {
   display: flex;
   min-width: 0;
@@ -172,6 +182,17 @@ button {
 
 .n-h {
   flex-direction: row;
+}
+
+.n-v-center > .n-text,
+.n-v-center > .n-rich {
+  text-align: center;
+}
+
+@media (max-width: 767.98px) {
+  .n-h-center {
+    flex-wrap: wrap;
+  }
 }
 
 .n-bd-all {
@@ -263,7 +284,7 @@ button {
   transition: opacity 0.12s ease;
 }
 
-@media (hover: none) {
+@media (pointer: coarse) {
   .n-reveal {
     opacity: 0.85;
   }
