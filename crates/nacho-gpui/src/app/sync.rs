@@ -20,6 +20,7 @@ use crate::render_content::build_markdown_style;
 use crate::theme::{NachoPalette, apply_gpui_theme_with_patch};
 use crate::transport::{LaunchMode, RefreshSignal, UiTransport, boot_in_process};
 
+use super::refresh_gate::RefreshGate;
 use super::{ConnectionStatus, NachoApp, WsTarget, resolve_theme_mode};
 
 impl NachoApp {
@@ -158,13 +159,14 @@ impl NachoApp {
             let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
             let result = run_on_tokio(&runtime, async move {
                 let res = transport.dispatch_ui_action(&req).await;
+                let snapshot_started = Instant::now();
                 let snap = match res {
                     Ok(_) => transport.get_ui_snapshot().await,
                     Err(err) => Err(err),
                 };
                 if suppresses_burst {
-                    let _ = notify_tx.send(RefreshSignal::ActionFinished);
                     action_in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let _ = notify_tx.send(RefreshSignal::ActionFinished { snapshot_started });
                 }
                 snap
             })
@@ -190,8 +192,9 @@ impl NachoApp {
         cx.spawn(async move |this, cx| {
             let min_gap = Duration::from_millis(24);
             let mut last_fetch: Option<Instant> = None;
+            let mut gate = RefreshGate::default();
             while let Some(first) = notify_rx.recv().await {
-                let mut needs_refresh = first == RefreshSignal::Event;
+                let mut signals = vec![first];
                 if let Some(prev) = last_fetch {
                     let elapsed = prev.elapsed();
                     if elapsed < min_gap {
@@ -199,9 +202,10 @@ impl NachoApp {
                     }
                 }
                 while let Ok(sig) = notify_rx.try_recv() {
-                    needs_refresh = sig == RefreshSignal::Event;
+                    signals.push(sig);
                 }
-                if !needs_refresh || action_in_flight.load(Ordering::SeqCst) > 0 {
+                let in_flight = action_in_flight.load(Ordering::SeqCst) > 0;
+                if !gate.wants_snapshot(&signals, in_flight) {
                     continue;
                 }
                 let Ok(transport) = this.read_with(cx, |this, _| this.transport.clone()) else {
@@ -211,6 +215,7 @@ impl NachoApp {
                     continue;
                 };
                 last_fetch = Some(Instant::now());
+                gate.covered_until = last_fetch;
                 let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let result =
                     run_on_tokio(&runtime, async move { transport.get_ui_snapshot().await }).await;
@@ -394,7 +399,7 @@ async fn listen_ws_until_change(
             conn = tokio_tungstenite::connect_async(ws_url) => {
                 if let Ok((mut stream, _)) = conn {
                     backoff_ms = 500;
-                    let _ = notify_tx.send(RefreshSignal::Event);
+                    let _ = notify_tx.send(RefreshSignal::Event(Instant::now()));
                     if !read_ws_frames(&mut stream, target_rx, notify_tx).await {
                         return false;
                     }
@@ -430,7 +435,7 @@ where
                 match frame {
                     Some(Ok(Message::Text(text))) => {
                         if is_session_update(text.as_str()) {
-                            let _ = notify_tx.send(RefreshSignal::Event);
+                            let _ = notify_tx.send(RefreshSignal::Event(Instant::now()));
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return true,
@@ -449,7 +454,7 @@ async fn poll_until_change(
         tokio::select! {
             changed = target_rx.changed() => return changed.is_ok(),
             _ = tokio::time::sleep(Duration::from_secs(3)) => {
-                let _ = notify_tx.send(RefreshSignal::Event);
+                let _ = notify_tx.send(RefreshSignal::Event(Instant::now()));
             }
         }
     }
@@ -474,4 +479,3 @@ async fn run_on_tokio<T: Send + 'static>(
     rx.await
         .unwrap_or_else(|_| Err(ClientError::Network("background task dropped".to_owned())))
 }
-
