@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::compact_tests::{
-    compact_request, long_conversation, queue_completions, seeded, stored_checkpoint,
-};
+use nacho_contracts::agent::CompactReq;
+
+use super::compact_tests::{long_conversation, queue_completions, seeded, stored_checkpoint};
 use super::{FakeHost, LoopPhase, block_on, request, requests, response};
 use crate::{compact, driver};
 
@@ -84,8 +84,10 @@ fn a_failing_system_prompt_hook_fails_the_compaction_and_keeps_the_conversation(
     queue_completions(&host, &["the summary"]);
     seeded(&host, long_conversation(), LoopPhase::Idle);
     let before = stored_checkpoint(&host).messages.len();
-    let error =
-        block_on(compact::compact(&host, compact_request())).expect_err("the compaction fails");
+    let req = CompactReq {
+        session_id: "session".to_owned(),
+    };
+    let error = block_on(compact::compact(&host, req)).expect_err("the compaction fails");
     assert_eq!(error.code, "prompt_hook");
     assert_eq!(stored_checkpoint(&host).messages.len(), before);
 }
