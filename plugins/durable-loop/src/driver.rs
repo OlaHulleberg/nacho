@@ -205,12 +205,28 @@ async fn persist_model<H: Host>(
     last_pre_model_step: &mut Option<u32>,
 ) -> Result<(), HostError> {
     store::save(host, checkpoint).await?;
+    if store::is_cancelled(host, &checkpoint.session_id).await {
+        return stop_after_model(host, checkpoint, advance).await;
+    }
     match advance {
         Advance::Exec(Some(text)) => on_assistant_prelude(host, checkpoint, text).await,
         Advance::Exec(None) => Ok(()),
         Advance::Done(answer) => on_done(host, checkpoint, answer, last_pre_model_step).await,
         Advance::Failed(error) => on_failure(host, checkpoint, error).await,
     }
+}
+
+async fn stop_after_model<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    advance: Advance,
+) -> Result<(), HostError> {
+    if let Advance::Done(text) | Advance::Exec(Some(text)) = advance
+        && !text.trim().is_empty()
+    {
+        on_assistant_prelude(host, checkpoint, text).await?;
+    }
+    cancelled(host, checkpoint).await
 }
 
 async fn on_assistant_prelude<H: Host>(
