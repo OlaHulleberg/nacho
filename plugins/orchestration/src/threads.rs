@@ -3,7 +3,8 @@ use nacho_contracts::orchestration::{
     TaskMode, ThreadSendMode, WaitThreadReq, WaitThreadRes,
 };
 use nacho_contracts::session::{
-    CreateSessionReq, GetEventsReq, GetEventsRes, ListSessionsRes, SessionMeta,
+    CreateSessionReq, GetEventsReq, GetEventsRes, GetSessionReq, GetSessionRes, ListSessionsRes,
+    SessionMeta,
 };
 use nacho_contracts::{services, topics};
 use serde::{Deserialize, Serialize};
@@ -166,12 +167,15 @@ pub(crate) async fn read_thread<H: Host>(
     host: &H,
     request: ReadThreadReq,
 ) -> Result<ReadThreadRes, HostError> {
-    let list: ListSessionsRes =
-        call_json(host, services::SESSION, "list_sessions", &Value::Null).await?;
-    let session = list
-        .sessions
-        .into_iter()
-        .find(|item| item.id == request.thread_id);
+    let session_res: GetSessionRes = call_json(
+        host,
+        services::SESSION,
+        "get_session",
+        &GetSessionReq {
+            id: request.thread_id.clone(),
+        },
+    )
+    .await?;
     let events_req = GetEventsReq {
         session_id: request.thread_id.clone(),
         after_seq: request.after_seq,
@@ -181,7 +185,7 @@ pub(crate) async fn read_thread<H: Host>(
         call_json(host, services::SESSION, "get_events", &events_req).await?;
     let running = runtime::is_session_running(host, &request.thread_id).await;
     Ok(ReadThreadRes {
-        session,
+        session: session_res.session,
         events: events_res.events,
         running,
     })
@@ -259,16 +263,17 @@ pub(crate) async fn wait_thread<H: Host>(
 }
 
 async fn ensure_thread_exists<H: Host>(host: &H, thread_id: &str) -> Result<(), HostError> {
-    let list: ListSessionsRes =
-        call_json(host, services::SESSION, "list_sessions", &Value::Null).await?;
-    if list.sessions.iter().any(|item| item.id == thread_id) {
-        Ok(())
-    } else {
-        Err(HostError::new(
+    let req = GetSessionReq {
+        id: thread_id.to_owned(),
+    };
+    let res: GetSessionRes = call_json(host, services::SESSION, "get_session", &req).await?;
+    if res.session.is_none() {
+        return Err(HostError::new(
             "thread_not_found",
             format!("thread {thread_id} not found"),
-        ))
+        ));
     }
+    Ok(())
 }
 
 async fn dispatch_thread_message<H: Host>(

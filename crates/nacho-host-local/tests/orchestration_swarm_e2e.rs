@@ -11,7 +11,7 @@ use nacho_contracts::swarm::{
 };
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
 use nacho_host_local::server::boot_full_kernel;
-use nacho_kernel::{Kernel, Payload};
+use nacho_kernel::{Kernel, KernelError, Payload};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -312,4 +312,36 @@ async fn remote_session_without_provider_keys_inherits_checkpoint_model_for_spaw
         .find(|m| m.is_coordinator)
         .unwrap();
     assert_eq!(coord.model.as_deref(), Some("cf-inherited-model"));
+}
+
+#[tokio::test]
+async fn missing_thread_read_returns_none_and_send_returns_thread_not_found() {
+    let (kernel, _rpc) = boot_full_kernel(None).await.unwrap();
+    let read: ReadThreadRes = call_json(
+        &kernel,
+        services::ORCHESTRATION,
+        "read_thread",
+        json!({ "thread_id": "missing-thread" }),
+    )
+    .await;
+    assert!(read.session.is_none());
+    assert!(read.events.is_empty());
+    let error = kernel
+        .call_service(
+            services::ORCHESTRATION,
+            "send_to_thread",
+            Payload::json(&json!({
+                "thread_id": "missing-thread",
+                "message": "Hello",
+                "mode": "auto",
+                "wait": true
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect_err("send_to_thread on missing thread must fail");
+    assert!(
+        matches!(error, KernelError::Plugin { ref code, .. } if code == "thread_not_found"),
+        "expected thread_not_found plugin error, got {error:?}"
+    );
 }
