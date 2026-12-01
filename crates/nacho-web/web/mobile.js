@@ -120,15 +120,14 @@ export function consumeLongPress(target) {
  * @typedef {{ x: number, y: number, id: number }} SwipeStart
  */
 
-/** @type {WeakMap<EventTarget, SwipeStart>} */
-const swipes = new WeakMap();
-
 /**
  * @param {"left" | "right" | "down"} direction
  * @param {() => void} onSwipe
  * @returns {Record<string, (event: PointerEvent) => void>}
  */
 export function swipeHandlers(direction, onSwipe) {
+  /** @type {WeakMap<EventTarget, SwipeStart>} */
+  const swipes = new WeakMap();
   return {
     pointerdown: (event) => {
       if (event.pointerType === "mouse" || !event.currentTarget) return;

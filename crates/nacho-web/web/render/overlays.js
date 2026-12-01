@@ -170,6 +170,10 @@ function lightbox(box, ctx) {
           swipeLeft.pointerup(event);
           swipeRight.pointerup(event);
         },
+        pointercancel: (/** @type {PointerEvent} */ event) => {
+          swipeLeft.pointercancel(event);
+          swipeRight.pointercancel(event);
+        },
       },
       hooks: {
         create: (el) => {

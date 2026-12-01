@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { parseMarkdown, parseInline } from "../markdown.js";
 import { chordMatches, matchKeybinding, parseChord } from "../keybindings.js";
 import { DARK, LIGHT, applyThemePatch, parseHexColor, paletteToCssVars, shiftLightness, withAlpha } from "../theme.js";
-import { hasIcon, icon, sanitizeSvg } from "../icons.js";
+import { ICON_NAMES, hasIcon, icon, sanitizeSvg } from "../icons.js";
+import { swipeHandlers } from "../mobile.js";
 import { boxStyle, clampSplitRatio, effectiveGridColumns, initialSplitRatio, planLayout, sidePanelWidth } from "../render/layout.js";
 import { collectGroups, defaultGroup, dropdownModel, filterItems, menuWidth, splitFooterItems } from "../render/dropdown.js";
 import { objectPayload, parseDiffTrailing } from "../render/controls.js";
@@ -134,6 +135,52 @@ test("icons: lucide table, aliases and sanitized inline svg", () => {
   assert.ok(!flat.includes("foreignObject"));
   assert.ok(flat.includes("M0 0h24"));
   assert.equal(sanitizeSvg("<div>no svg</div>"), null);
+});
+
+test("icons: every built-in icon decodes to valid non-empty attributes", () => {
+  assert.ok(ICON_NAMES.length > 0);
+  for (const name of ICON_NAMES) {
+    const svg = icon(name, 16);
+    assert.ok(svg.children.length > 0, `${name} should decode to at least one shape`);
+    for (const child of svg.children) {
+      assert.equal(typeof child, "object");
+      assert.ok(child && "tag" in child && child.tag.length > 0, `${name} shape missing tag`);
+      const entries = Object.entries(child.attrs);
+      assert.ok(entries.length > 0, `${name} shape missing attributes`);
+      for (const [attr, value] of entries) {
+        assert.match(attr, /^[a-zA-Z_:][\w:.-]*$/, `${name} has invalid attribute name ${JSON.stringify(attr)}`);
+        assert.ok(typeof value === "string" && value.length > 0, `${name} attribute ${attr} is empty`);
+      }
+    }
+  }
+});
+
+test("mobile: swipeHandlers instances do not collide on the same target", () => {
+  const target = /** @type {EventTarget} */ ({});
+  let lefts = 0;
+  let rights = 0;
+  const swipeLeft = swipeHandlers("left", () => {
+    lefts += 1;
+  });
+  const swipeRight = swipeHandlers("right", () => {
+    rights += 1;
+  });
+  const touch = (/** @type {number} */ x, /** @type {number} */ y, id = 1) =>
+    /** @type {any} */ ({ pointerType: "touch", pointerId: id, currentTarget: target, clientX: x, clientY: y });
+
+  swipeLeft.pointerdown(touch(100, 200));
+  swipeRight.pointerdown(touch(100, 200));
+  swipeLeft.pointerup(touch(200, 204));
+  swipeRight.pointerup(touch(200, 204));
+  assert.equal(lefts, 0);
+  assert.equal(rights, 1);
+
+  swipeLeft.pointerdown(touch(200, 200, 2));
+  swipeRight.pointerdown(touch(200, 200, 2));
+  swipeLeft.pointerup(touch(100, 202, 2));
+  swipeRight.pointerup(touch(100, 202, 2));
+  assert.equal(lefts, 1);
+  assert.equal(rights, 1);
 });
 
 test("layout: side panels become drawers only on narrow screens", () => {
