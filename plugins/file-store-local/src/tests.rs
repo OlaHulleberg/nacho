@@ -7,7 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use nacho_contracts::file_store::{
     AttachmentMeta, AttachmentRef, DeleteFileReq, GetMetaReq, ImportPathReq, PutFileReq,
-    ResolveForSessionReq, ResolveForSessionRes, ResolveLocalReq,
+    ReadBytesReq, ReadBytesRes, ResolveForSessionReq, ResolveForSessionRes, ResolveLocalReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
@@ -388,4 +388,62 @@ async fn resolve_local_rejects_invalid_and_missing_ids() {
         )
         .await;
     assert!(missing.is_err());
+}
+
+#[tokio::test]
+async fn read_bytes_returns_base64_and_enforces_max_bytes() {
+    let env = setup_env("read_bytes").await;
+    let payload = b"hello bounded bytes";
+    let att = put_bytes(&env, "scope_5", "note.txt", payload).await;
+
+    let res: ReadBytesRes = env
+        .kernel
+        .call_service(
+            services::FILE_STORE,
+            "read_bytes",
+            Payload::json(&ReadBytesReq {
+                id: att.id.clone(),
+                max_bytes: payload.len() as u64,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+        .parse_json()
+        .unwrap();
+    assert_eq!(res.size_bytes, payload.len() as u64);
+    assert_eq!(res.bytes_base64, STANDARD.encode(payload));
+
+    let too_large = env
+        .kernel
+        .call_service(
+            services::FILE_STORE,
+            "read_bytes",
+            Payload::json(&ReadBytesReq {
+                id: att.id,
+                max_bytes: (payload.len() - 1) as u64,
+            })
+            .unwrap(),
+        )
+        .await;
+    let err = too_large.unwrap_err().to_string();
+    assert!(err.contains("payload_too_large"), "unexpected error: {err}");
+
+    let missing = env
+        .kernel
+        .call_service(
+            services::FILE_STORE,
+            "read_bytes",
+            Payload::json(&ReadBytesReq {
+                id: "att_00000000000000000000000000000000".to_owned(),
+                max_bytes: 1024,
+            })
+            .unwrap(),
+        )
+        .await;
+    let missing_err = missing.unwrap_err().to_string();
+    assert!(
+        missing_err.contains("not_found"),
+        "unexpected error: {missing_err}"
+    );
 }

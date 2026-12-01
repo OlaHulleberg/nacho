@@ -1,12 +1,13 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use nacho_contracts::file_store::{
     AttachmentMeta, AttachmentRef, DeleteFileReq, GetMetaReq, ImportPathReq, MAX_FILE_BYTES,
-    PutFileReq, ResolveForSessionReq, ResolveForSessionRes, ResolveLocalReq, ResolveLocalRes,
+    PutFileReq, ReadBytesReq, ReadBytesRes, ResolveForSessionReq, ResolveForSessionRes,
+    ResolveLocalReq, ResolveLocalRes,
 };
 use nacho_kernel::{Context, KernelError, Payload};
 use serde_json::json;
@@ -44,6 +45,10 @@ pub(crate) async fn dispatch(
         "resolve_for_session" => {
             let req: ResolveForSessionReq = input.parse_json()?;
             Payload::json(&resolve_for_session(ctx, root_dir, req).await?)
+        }
+        "read_bytes" => {
+            let req: ReadBytesReq = input.parse_json()?;
+            Payload::json(&read_bytes(ctx, root_dir, req).await?)
         }
         "delete" => {
             let req: DeleteFileReq = input.parse_json()?;
@@ -179,6 +184,33 @@ async fn resolve_for_session(
         name: local.name,
         mime_type: local.mime_type,
         size_bytes: local.size_bytes,
+    })
+}
+
+async fn read_bytes(
+    ctx: &Context,
+    root_dir: &Path,
+    req: ReadBytesReq,
+) -> Result<ReadBytesRes, KernelError> {
+    validate_token(&req.id, "id")?;
+    let limit = req.max_bytes.min(MAX_FILE_BYTES);
+    let meta = storage::get_meta(ctx, &req.id).await?;
+    let host_path = confine_stored_path(root_dir, &meta.scope_id, &meta.id, &meta.name)?;
+    let file = open_regular_nofollow(&host_path)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| KernelError::plugin("io_error", err.to_string()))?;
+    let size_bytes = bytes.len() as u64;
+    if size_bytes > limit {
+        return Err(KernelError::plugin(
+            "payload_too_large",
+            "file exceeds max_bytes",
+        ));
+    }
+    Ok(ReadBytesRes {
+        bytes_base64: STANDARD.encode(&bytes),
+        size_bytes,
     })
 }
 
