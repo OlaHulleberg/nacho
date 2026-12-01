@@ -36,6 +36,7 @@ Nacho splits UI ownership into two clean layers:
 | `header_extra` | Inside chat top header bar, before right controls | Additive extension slot (zero-height when empty). |
 | `composer_top` | Directly above the chat composer card | Additive extension slot (zero-height when empty). |
 | `status_bar` | Thin bottom bar below main workspace | Additive extension slot (zero-height when empty). |
+| `overlay` | Root-level modal layer above any active view | Additive extension slot for standalone modal plugins; `Spacer` nodes are dropped. |
 
 **Tip:** To **add** a widget without touching existing panels, register on `service.ui.shell` using one of the additive slots (`header_extra`, `sidebar_top`, `sidebar_footer`, `composer_top`, `status_bar`) or register a custom view/settings section/drawer tab. To **replace** the entire UI, disable `nacho.ui.shell` (or out-prioritize it on `service.ui`).
 
