@@ -31,6 +31,7 @@ use crate::store;
 
 mod healing;
 mod pairing;
+mod prompt_hook;
 mod resume;
 
 fn model_config() -> ModelConfig {
@@ -236,6 +237,7 @@ struct FakeHost {
     pre_model_inject: Mutex<VecDeque<Vec<PreModelMessage>>>,
     command_calls: Mutex<Vec<(String, Value)>>,
     commands_fail: bool,
+    prompt_fails: Mutex<bool>,
 }
 
 impl FakeHost {
@@ -422,6 +424,19 @@ impl Host for FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(topic.to_owned());
+        if topic == topics::AGENT_SYSTEM_PROMPT
+            && *self
+                .prompt_fails
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        {
+            return Box::pin(async {
+                Err(HostError::new(
+                    "prompt_hook",
+                    "a system prompt section failed",
+                ))
+            });
+        }
         let out = self.intercept_event(topic, data);
         Box::pin(async move { Ok(out) })
     }
