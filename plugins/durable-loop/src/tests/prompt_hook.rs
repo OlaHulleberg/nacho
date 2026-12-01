@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::{FakeHost, RunTurnReq, block_on, request, requests, response};
+use super::{FakeHost, block_on, request, requests, response};
 use crate::driver;
 
 fn real_provider_request() -> super::RunTurnReq {
