@@ -3,22 +3,29 @@ use std::io::{ErrorKind, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use axum::Json;
+use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Router;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use futures_util::StreamExt;
 use nacho_contracts::file_store::{
-    AttachmentRef, MAX_FILE_BYTES, PutFileReq, ResolveLocalReq, ResolveLocalRes,
+    AttachmentMeta, AttachmentRef, GetMetaReq, MAX_FILE_BYTES, PutFileReq, ReadBytesReq,
+    ReadBytesRes, ResolveLocalReq, ResolveLocalRes,
 };
 use nacho_contracts::services;
 use nacho_kernel::{KernelError, Payload};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::server::AppState;
+
+type RangeSelection = (u64, Option<(u64, u64)>);
 
 const MAX_TOKEN_LEN: usize = 128;
 const MAX_FILENAME_BYTES: usize = 200;
@@ -37,11 +44,12 @@ impl Drop for StagedFileGuard {
 
 struct StagedUpload {
     name: String,
-    _guard: StagedFileGuard,
+    guard: StagedFileGuard,
 }
 
 struct FileResponseSpec<'a> {
-    resolved: &'a ResolveLocalRes,
+    name: &'a str,
+    mime_type: &'a str,
     total_len: u64,
     content_len: u64,
     range: Option<(u64, u64)>,
@@ -53,12 +61,10 @@ pub fn default_file_staging_dir() -> PathBuf {
 }
 
 pub(crate) fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/files/{id}", get(get_file))
-        .route(
-            "/files",
-            post(upload_file).layer(DefaultBodyLimit::disable()),
-        )
+    Router::new().route("/files/{id}", get(get_file)).route(
+        "/files",
+        post(upload_file).layer(DefaultBodyLimit::disable()),
+    )
 }
 
 async fn get_file(
@@ -70,45 +76,102 @@ async fn get_file(
     if !is_valid_token(&id) {
         return json_error(StatusCode::BAD_REQUEST, "invalid_file_id");
     }
-    let input = match Payload::json(&ResolveLocalReq { id }) {
-        Ok(payload) => payload,
-        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
-    };
-    let output = match state
-        .kernel
-        .call_service(services::FILE_STORE, "resolve_local", input)
-        .await
+    let download = is_download_requested(&uri);
+    match call_file_store::<_, ResolveLocalRes>(
+        &state,
+        "resolve_local",
+        &ResolveLocalReq { id: id.clone() },
+    )
+    .await
     {
-        Ok(payload) => payload,
-        Err(err) => return file_store_error_response(&err),
-    };
-    let resolved: ResolveLocalRes = match output.parse_json() {
-        Ok(res) => res,
-        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
-    };
+        Ok(resolved) => serve_local_file(&resolved, &headers, download).await,
+        Err(err) if is_unsupported(&err) => {
+            serve_stored_bytes(&state, id, &headers, download).await
+        }
+        Err(err) => file_store_error_response(&err),
+    }
+}
+
+async fn serve_local_file(
+    resolved: &ResolveLocalRes,
+    headers: &HeaderMap,
+    download: bool,
+) -> Response {
     let (mut file, total_len) = match open_file_nofollow(Path::new(&resolved.host_path)) {
         Ok(pair) => pair,
         Err(resp) => return *resp,
     };
-    let (content_len, range) = match resolve_range(&headers, total_len, &mut file).await {
-        Ok(spec) => spec,
+    let (content_len, range) = match select_range(headers, total_len) {
+        Ok(selected) => selected,
         Err(resp) => return *resp,
     };
+    if let Some((start, _)) = range
+        && let Err(err) = file.seek(SeekFrom::Start(start)).await
+    {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string());
+    }
     let spec = FileResponseSpec {
-        resolved: &resolved,
+        name: &resolved.name,
+        mime_type: &resolved.mime_type,
         total_len,
         content_len,
         range,
-        download: is_download_requested(&uri),
+        download,
     };
-    build_file_response(file, &spec)
+    build_file_response(
+        Body::from_stream(file_byte_stream(file, content_len)),
+        &spec,
+    )
 }
 
-async fn upload_file(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Body,
+async fn serve_stored_bytes(
+    state: &AppState,
+    id: String,
+    headers: &HeaderMap,
+    download: bool,
 ) -> Response {
+    let meta = match call_file_store::<_, AttachmentMeta>(
+        state,
+        "get_meta",
+        &GetMetaReq { id: id.clone() },
+    )
+    .await
+    {
+        Ok(meta) => meta,
+        Err(err) => return file_store_error_response(&err),
+    };
+    let read = ReadBytesReq {
+        id,
+        max_bytes: MAX_FILE_BYTES,
+    };
+    let bytes = match call_file_store::<_, ReadBytesRes>(state, "read_bytes", &read).await {
+        Ok(res) => match STANDARD.decode(res.bytes_base64) {
+            Ok(bytes) => bytes,
+            Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        },
+        Err(err) => return file_store_error_response(&err),
+    };
+    let total_len = bytes.len() as u64;
+    let (content_len, range) = match select_range(headers, total_len) {
+        Ok(selected) => selected,
+        Err(resp) => return *resp,
+    };
+    let body = match range {
+        Some((start, end)) => Bytes::copy_from_slice(&bytes[start as usize..=end as usize]),
+        None => Bytes::from(bytes),
+    };
+    let spec = FileResponseSpec {
+        name: &meta.name,
+        mime_type: &meta.mime_type,
+        total_len,
+        content_len,
+        range,
+        download,
+    };
+    build_file_response(Body::from(body), &spec)
+}
+
+async fn upload_file(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
     if !has_file_store(&state) {
         return json_error(
             StatusCode::NOT_IMPLEMENTED,
@@ -127,29 +190,52 @@ async fn upload_file(
         Ok(staged) => staged,
         Err(resp) => return *resp,
     };
-    let req = PutFileReq {
+    let mut req = PutFileReq {
         scope_id,
         name,
         mime_type,
         bytes_base64: None,
         staged_name: Some(staged.name.clone()),
     };
-    let input = match Payload::json(&req) {
-        Ok(payload) => payload,
-        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+    let result = match call_file_store::<_, AttachmentRef>(&state, "put", &req).await {
+        Err(err) if rejects_staged_name(&err) => {
+            req.staged_name = None;
+            req.bytes_base64 = match tokio::fs::read(&staged.guard.path).await {
+                Ok(bytes) => Some(STANDARD.encode(bytes)),
+                Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+            };
+            call_file_store(&state, "put", &req).await
+        }
+        other => other,
     };
-    let output = match state
-        .kernel
-        .call_service(services::FILE_STORE, "put", input)
-        .await
-    {
-        Ok(payload) => payload,
-        Err(err) => return file_store_error_response(&err),
-    };
-    match output.parse_json::<AttachmentRef>() {
+    match result {
         Ok(attachment) => (StatusCode::OK, Json(attachment)).into_response(),
-        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        Err(err) => file_store_error_response(&err),
     }
+}
+
+async fn call_file_store<Req: Serialize, Res: DeserializeOwned>(
+    state: &AppState,
+    method: &str,
+    req: &Req,
+) -> Result<Res, KernelError> {
+    state
+        .kernel
+        .call_service(services::FILE_STORE, method, Payload::json(req)?)
+        .await?
+        .parse_json()
+}
+
+fn is_unsupported(err: &KernelError) -> bool {
+    matches!(
+        err,
+        KernelError::Plugin { code, .. }
+            if matches!(code.as_str(), "unknown_method" | "unsupported" | "not_supported")
+    )
+}
+
+fn rejects_staged_name(err: &KernelError) -> bool {
+    matches!(err, KernelError::Plugin { code, .. } if code != "payload_too_large")
 }
 
 fn has_file_store(state: &AppState) -> bool {
@@ -189,13 +275,25 @@ fn extract_file_name(headers: &HeaderMap) -> Result<String, &'static str> {
 }
 
 async fn stage_upload_body(staging_dir: &Path, body: Body) -> Result<StagedUpload, Box<Response>> {
-    ensure_private_dir(staging_dir)
-        .map_err(|err| Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())))?;
-    let name = generate_staging_name()
-        .map_err(|_| Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, "staging_name_failed")))?;
+    ensure_private_dir(staging_dir).map_err(|err| {
+        Box::new(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &err.to_string(),
+        ))
+    })?;
+    let name = generate_staging_name().map_err(|_| {
+        Box::new(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "staging_name_failed",
+        ))
+    })?;
     let path = staging_dir.join(&name);
-    let std_file = create_private_file(&path)
-        .map_err(|err| Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())))?;
+    let std_file = create_private_file(&path).map_err(|err| {
+        Box::new(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &err.to_string(),
+        ))
+    })?;
     let guard = StagedFileGuard { path };
     let mut file = tokio::fs::File::from_std(std_file);
     let mut stream = body.into_data_stream();
@@ -211,18 +309,21 @@ async fn stage_upload_body(staging_dir: &Path, body: Body) -> Result<StagedUploa
                 "file_too_large",
             )));
         }
-        file.write_all(&chunk)
-            .await
-            .map_err(|err| Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())))?;
+        file.write_all(&chunk).await.map_err(|err| {
+            Box::new(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &err.to_string(),
+            ))
+        })?;
     }
-    file.flush()
-        .await
-        .map_err(|err| Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())))?;
+    file.flush().await.map_err(|err| {
+        Box::new(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &err.to_string(),
+        ))
+    })?;
     drop(file);
-    Ok(StagedUpload {
-        name,
-        _guard: guard,
-    })
+    Ok(StagedUpload { name, guard })
 }
 
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -232,12 +333,19 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(dir)
+            .create(dir)?;
     }
     #[cfg(not(unix))]
     {
-        std::fs::create_dir_all(dir)
+        std::fs::create_dir_all(dir)?;
     }
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "staging path is not a real directory",
+        ));
+    }
+    Ok(())
 }
 
 fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
@@ -270,10 +378,15 @@ fn open_file_nofollow(path: &Path) -> Result<(tokio::fs::File, u64), Box<Respons
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let file = opts.open(path).map_err(|err| Box::new(map_open_error(err)))?;
-    let meta = file
-        .metadata()
-        .map_err(|err| Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())))?;
+    let file = opts
+        .open(path)
+        .map_err(|err| Box::new(map_open_error(err)))?;
+    let meta = file.metadata().map_err(|err| {
+        Box::new(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &err.to_string(),
+        ))
+    })?;
     if !meta.is_file() {
         return Err(Box::new(json_error(
             StatusCode::FORBIDDEN,
@@ -294,11 +407,10 @@ fn map_open_error(err: std::io::Error) -> Response {
     json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())
 }
 
-async fn resolve_range(
+fn select_range(
     headers: &HeaderMap,
     total_len: u64,
-    file: &mut tokio::fs::File,
-) -> Result<(u64, Option<(u64, u64)>), Box<Response>> {
+) -> Result<RangeSelection, Box<Response>> {
     let Some(raw) = headers.get(header::RANGE) else {
         return Ok((total_len, None));
     };
@@ -307,9 +419,6 @@ async fn resolve_range(
         .map_err(|_| Box::new(range_not_satisfiable(total_len)))?;
     let (start, end) = parse_byte_range(text, total_len)
         .ok_or_else(|| Box::new(range_not_satisfiable(total_len)))?;
-    file.seek(SeekFrom::Start(start))
-        .await
-        .map_err(|err| Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())))?;
     Ok((end - start + 1, Some((start, end))))
 }
 
@@ -358,13 +467,13 @@ fn range_not_satisfiable(total_len: u64) -> Response {
         .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response())
 }
 
-fn build_file_response(file: tokio::fs::File, spec: &FileResponseSpec<'_>) -> Response {
+fn build_file_response(body: Body, spec: &FileResponseSpec<'_>) -> Response {
     let status = if spec.range.is_some() {
         StatusCode::PARTIAL_CONTENT
     } else {
         StatusCode::OK
     };
-    let mime = HeaderValue::from_str(&spec.resolved.mime_type)
+    let mime = HeaderValue::from_str(spec.mime_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     let mut builder = Response::builder()
         .status(status)
@@ -379,15 +488,15 @@ fn build_file_response(file: tokio::fs::File, spec: &FileResponseSpec<'_>) -> Re
             format!("bytes {start}-{end}/{}", spec.total_len),
         );
     }
-    if is_sandboxed_mime(&spec.resolved.mime_type) {
+    if is_sandboxed_mime(spec.mime_type) {
         builder = builder.header(header::CONTENT_SECURITY_POLICY, "sandbox");
     }
     if spec.download {
-        let disposition = content_disposition_attachment(&spec.resolved.name);
+        let disposition = content_disposition_attachment(spec.name);
         builder = builder.header(header::CONTENT_DISPOSITION, disposition);
     }
     builder
-        .body(Body::from_stream(file_byte_stream(file, spec.content_len)))
+        .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -440,7 +549,7 @@ fn is_sandboxed_mime(mime: &str) -> bool {
         .to_ascii_lowercase();
     matches!(
         essence.as_str(),
-        "text/html" | "application/xhtml+xml" | "image/svg+xml"
+        "text/html" | "application/xhtml+xml" | "image/svg+xml" | "text/xml" | "application/xml"
     )
 }
 
@@ -477,7 +586,9 @@ fn rfc5987_encode(input: &str) -> String {
             out.push(char::from(*byte));
         } else {
             out.push('%');
-            out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)].to_ascii_uppercase()));
+            out.push(char::from(
+                HEX_DIGITS[usize::from(byte >> 4)].to_ascii_uppercase(),
+            ));
             out.push(char::from(
                 HEX_DIGITS[usize::from(byte & 0x0f)].to_ascii_uppercase(),
             ));
@@ -568,3 +679,6 @@ fn file_store_error_response(error: &KernelError) -> Response {
 fn json_error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
+
+#[cfg(test)]
+mod tests;

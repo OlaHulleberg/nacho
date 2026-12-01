@@ -32,13 +32,6 @@ pub struct PutFileReq {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImportPathReq {
-    pub session_id: String,
-    pub scope_id: String,
-    pub path: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetMetaReq {
     pub id: String,
 }
@@ -64,8 +57,8 @@ pub struct ResolveForSessionReq {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolveForSessionRes {
-    pub session_path: String,
-    pub host_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_path: Option<String>,
     pub name: String,
     pub mime_type: String,
     pub size_bytes: u64,

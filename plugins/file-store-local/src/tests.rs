@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use nacho_contracts::file_store::{
-    AttachmentMeta, AttachmentRef, DeleteFileReq, GetMetaReq, ImportPathReq, PutFileReq,
+    AttachmentMeta, AttachmentRef, DeleteFileReq, GetMetaReq, MAX_FILE_BYTES, PutFileReq,
     ReadBytesReq, ReadBytesRes, ResolveForSessionReq, ResolveForSessionRes, ResolveLocalReq,
 };
 use nacho_contracts::services;
@@ -178,8 +178,8 @@ async fn put_base64_resolve_and_delete_roundtrip() {
         .unwrap()
         .parse_json()
         .unwrap();
-    assert_eq!(resolved.session_path, resolved.host_path);
-    assert_eq!(fs::read(&resolved.host_path).unwrap(), b"hello world");
+    let session_path = resolved.session_path.unwrap();
+    assert_eq!(fs::read(&session_path).unwrap(), b"hello world");
 
     env.kernel
         .call_service(
@@ -189,7 +189,7 @@ async fn put_base64_resolve_and_delete_roundtrip() {
         )
         .await
         .unwrap();
-    assert!(!PathBuf::from(&resolved.host_path).exists());
+    assert!(!PathBuf::from(&session_path).exists());
     let missing = env
         .kernel
         .call_service(
@@ -247,49 +247,28 @@ async fn put_staged_name_consumes_staged_file_and_rejects_escape() {
 }
 
 #[tokio::test]
-async fn import_path_copies_regular_file_and_rejects_bad_scope() {
-    let env = setup_env("import").await;
-    let src = env.base_dir.join("diagram.svg");
-    fs::write(&src, b"<svg/>").unwrap();
-    let req = ImportPathReq {
-        session_id: "sess-1".to_owned(),
+async fn put_rejects_oversized_base64_before_decoding() {
+    let env = setup_env("oversize_b64").await;
+    let limit = usize::try_from(MAX_FILE_BYTES).unwrap().div_ceil(3) * 4;
+    let req = PutFileReq {
         scope_id: "scope_3".to_owned(),
-        path: src.to_string_lossy().into_owned(),
+        name: "big.bin".to_owned(),
+        mime_type: "application/octet-stream".to_owned(),
+        bytes_base64: Some("!".repeat(limit + 1)),
+        staged_name: None,
     };
-    let att: AttachmentRef = env
+    let err = env
         .kernel
-        .call_service(
-            services::FILE_STORE,
-            "import_path",
-            Payload::json(&req).unwrap(),
-        )
+        .call_service(services::FILE_STORE, "put", Payload::json(&req).unwrap())
         .await
-        .unwrap()
-        .parse_json()
-        .unwrap();
-    assert_eq!(att.name, "diagram.svg");
-    assert_eq!(att.mime_type, "image/svg+xml");
-    assert_eq!(att.size_bytes, 6);
-
-    let bad_scope = ImportPathReq {
-        session_id: "sess-1".to_owned(),
-        scope_id: "../escape".to_owned(),
-        path: src.to_string_lossy().into_owned(),
-    };
-    let rejected = env
-        .kernel
-        .call_service(
-            services::FILE_STORE,
-            "import_path",
-            Payload::json(&bad_scope).unwrap(),
-        )
-        .await;
-    assert!(rejected.is_err());
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("payload_too_large"), "unexpected error: {err}");
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn escaping_symlinks_are_rejected_in_staging_and_import() {
+async fn escaping_symlinks_are_rejected_in_staging() {
     use std::os::unix::fs::symlink;
 
     let env = setup_env("symlinks_in").await;
@@ -314,21 +293,6 @@ async fn escaping_symlinks_are_rejected_in_staging_and_import() {
         )
         .await;
     assert!(staged_res.is_err());
-
-    let import_req = ImportPathReq {
-        session_id: "sess-1".to_owned(),
-        scope_id: "scope_4".to_owned(),
-        path: staged_link.to_string_lossy().into_owned(),
-    };
-    let import_res = env
-        .kernel
-        .call_service(
-            services::FILE_STORE,
-            "import_path",
-            Payload::json(&import_req).unwrap(),
-        )
-        .await;
-    assert!(import_res.is_err());
 }
 
 #[cfg(unix)]
@@ -340,11 +304,7 @@ async fn escaping_symlink_in_store_is_rejected_on_resolve() {
     let outside = env.base_dir.join("outside.txt");
     fs::write(&outside, b"top secret").unwrap();
     let att = put_bytes(&env, "scope_4", "legit.txt", b"legit").await;
-    let stored_path = env
-        .root_dir
-        .join("scope_4")
-        .join(&att.id)
-        .join("legit.txt");
+    let stored_path = env.root_dir.join("scope_4").join(&att.id).join("legit.txt");
     fs::remove_file(&stored_path).unwrap();
     symlink(&outside, &stored_path).unwrap();
 

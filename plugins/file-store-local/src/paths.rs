@@ -38,8 +38,8 @@ pub(crate) fn validate_single_component(value: &str, field: &str) -> Result<(), 
         ));
     }
     let mut components = Path::new(value).components();
-    let is_single_normal = matches!(components.next(), Some(Component::Normal(_)))
-        && components.next().is_none();
+    let is_single_normal =
+        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
     if !is_single_normal {
         return Err(KernelError::plugin(
             "invalid_path",
@@ -121,7 +121,10 @@ pub(crate) fn confine_existing_file(
     let canonical_base = fs::canonicalize(base_dir).map_err(map_io_open_error)?;
     let link_meta = fs::symlink_metadata(candidate).map_err(map_io_open_error)?;
     if link_meta.file_type().is_symlink() {
-        return Err(KernelError::plugin("invalid_path", "symlink is not allowed"));
+        return Err(KernelError::plugin(
+            "invalid_path",
+            "symlink is not allowed",
+        ));
     }
     if !link_meta.is_file() {
         return Err(KernelError::plugin("invalid_path", "not a regular file"));
@@ -164,13 +167,11 @@ pub(crate) fn prepare_target_dir(
 ) -> Result<PathBuf, KernelError> {
     validate_token(scope_id, "scope_id")?;
     validate_token(id, "id")?;
-    fs::create_dir_all(root_dir)
-        .map_err(|err| KernelError::plugin("io_error", err.to_string()))?;
+    fs::create_dir_all(root_dir).map_err(|err| KernelError::plugin("io_error", err.to_string()))?;
     let canonical_root = fs::canonicalize(root_dir)
         .map_err(|err| KernelError::plugin("io_error", err.to_string()))?;
     let target = canonical_root.join(scope_id).join(id);
-    fs::create_dir_all(&target)
-        .map_err(|err| KernelError::plugin("io_error", err.to_string()))?;
+    fs::create_dir_all(&target).map_err(|err| KernelError::plugin("io_error", err.to_string()))?;
     let canonical_target = fs::canonicalize(&target)
         .map_err(|err| KernelError::plugin("io_error", err.to_string()))?;
     if !canonical_target.starts_with(&canonical_root) {
@@ -220,34 +221,6 @@ pub(crate) fn copy_bounded(
         .flush()
         .map_err(|err| KernelError::plugin("io_error", err.to_string()))?;
     Ok(total)
-}
-
-pub(crate) fn guess_mime_type(name: &str) -> &'static str {
-    let ext = Path::new(name)
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("svg") => "image/svg+xml",
-        Some("pdf") => "application/pdf",
-        Some("md" | "markdown") => "text/markdown",
-        Some("txt" | "log") => "text/plain",
-        Some("json") => "application/json",
-        Some("html" | "htm") => "text/html",
-        Some("css") => "text/css",
-        Some("js" | "mjs") => "text/javascript",
-        Some("csv") => "text/csv",
-        Some("xml") => "application/xml",
-        Some("zip") => "application/zip",
-        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        _ => "application/octet-stream",
-    }
 }
 
 pub(crate) fn now_ms() -> u64 {
