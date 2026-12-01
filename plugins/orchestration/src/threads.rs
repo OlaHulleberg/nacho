@@ -3,7 +3,8 @@ use nacho_contracts::orchestration::{
     TaskMode, ThreadSendMode, WaitThreadReq, WaitThreadRes,
 };
 use nacho_contracts::session::{
-    CreateSessionReq, GetEventsReq, GetEventsRes, GetSessionReq, ListSessionsRes, SessionMeta,
+    CreateSessionReq, GetEventsReq, GetEventsRes, GetSessionReq, GetSessionRes, ListSessionsRes,
+    SessionMeta,
 };
 use nacho_contracts::{services, topics};
 use serde::{Deserialize, Serialize};
@@ -166,7 +167,7 @@ pub(crate) async fn read_thread<H: Host>(
     host: &H,
     request: ReadThreadReq,
 ) -> Result<ReadThreadRes, HostError> {
-    let session = match call_json::<_, _, SessionMeta>(
+    let session_res: GetSessionRes = call_json(
         host,
         services::SESSION,
         "get_session",
@@ -174,12 +175,7 @@ pub(crate) async fn read_thread<H: Host>(
             id: request.thread_id.clone(),
         },
     )
-    .await
-    {
-        Ok(meta) => Some(meta),
-        Err(error) if error.code == "not_found" => None,
-        Err(error) => return Err(error),
-    };
+    .await?;
     let events_req = GetEventsReq {
         session_id: request.thread_id.clone(),
         after_seq: request.after_seq,
@@ -189,7 +185,7 @@ pub(crate) async fn read_thread<H: Host>(
         call_json(host, services::SESSION, "get_events", &events_req).await?;
     let running = runtime::is_session_running(host, &request.thread_id).await;
     Ok(ReadThreadRes {
-        session,
+        session: session_res.session,
         events: events_res.events,
         running,
     })
@@ -270,14 +266,14 @@ async fn ensure_thread_exists<H: Host>(host: &H, thread_id: &str) -> Result<(), 
     let req = GetSessionReq {
         id: thread_id.to_owned(),
     };
-    match call_json::<_, _, SessionMeta>(host, services::SESSION, "get_session", &req).await {
-        Ok(_) => Ok(()),
-        Err(error) if error.code == "not_found" => Err(HostError::new(
+    let res: GetSessionRes = call_json(host, services::SESSION, "get_session", &req).await?;
+    if res.session.is_none() {
+        return Err(HostError::new(
             "thread_not_found",
             format!("thread {thread_id} not found"),
-        )),
-        Err(error) => Err(error),
+        ));
     }
+    Ok(())
 }
 
 async fn dispatch_thread_message<H: Host>(

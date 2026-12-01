@@ -1,7 +1,7 @@
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq, CreateChildSessionReq,
     CreateSessionReq, DeleteSessionReq, ForkSessionReq, GetEventsReq, GetEventsRes, GetSessionReq,
-    ListSessionsRes, SessionEvent, SessionKind, SessionMeta,
+    GetSessionRes, ListSessionsRes, SessionEvent, SessionKind, SessionMeta,
 };
 use nacho_contracts::topics;
 use nacho_contracts::storage::LogEntry;
@@ -68,11 +68,12 @@ async fn get_session<S: Store + Sync>(
     store: &S,
     request: GetSessionReq,
 ) -> Result<Value, Fault> {
-    let value = store.kv_get(SESSIONS, &request.id).await?.ok_or_else(|| {
-        Fault::new("not_found", format!("session '{}' not found", request.id))
-    })?;
-    let meta: SessionMeta = serde_json::from_value(value)?;
-    codec::encode(&meta)
+    let session = store
+        .kv_get(SESSIONS, &request.id)
+        .await?
+        .map(serde_json::from_value)
+        .transpose()?;
+    codec::encode(&GetSessionRes { session })
 }
 
 async fn delete_session<S: Store + Sync>(

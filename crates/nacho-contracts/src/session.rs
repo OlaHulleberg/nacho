@@ -62,6 +62,11 @@ pub struct GetSessionReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetSessionRes {
+    pub session: Option<SessionMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppendEventReq {
     pub session_id: String,
     pub kind: String,
