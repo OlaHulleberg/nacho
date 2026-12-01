@@ -238,6 +238,7 @@ struct FakeHost {
     command_calls: Mutex<Vec<(String, Value)>>,
     commands_fail: bool,
     prompt_fails: Mutex<bool>,
+    prompt_garbage: Mutex<bool>,
 }
 
 impl FakeHost {
@@ -436,6 +437,14 @@ impl Host for FakeHost {
                     "a system prompt section failed",
                 ))
             });
+        }
+        if topic == topics::AGENT_SYSTEM_PROMPT
+            && *self
+                .prompt_garbage
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        {
+            return Box::pin(async { Ok(json!("not a payload")) });
         }
         let out = self.intercept_event(topic, data);
         Box::pin(async move { Ok(out) })

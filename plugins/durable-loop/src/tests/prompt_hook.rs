@@ -1,7 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::{FakeHost, block_on, request, requests, response};
-use crate::driver;
+use super::compact_tests::{
+    compact_request, long_conversation, queue_completions, seeded, stored_checkpoint,
+};
+use super::{FakeHost, LoopPhase, block_on, request, requests, response};
+use crate::{compact, driver};
 
 fn real_provider_request() -> super::RunTurnReq {
     let mut req = request(4, None);
@@ -53,3 +56,21 @@ fn the_next_turn_builds_the_prompt_again_once_the_hook_answers() {
     assert_eq!(reqs[0].messages[0].role, "system");
     assert!(reqs[0].messages[0].content.starts_with("You are Nacho"));
 }
+
+#[test]
+fn a_malformed_system_prompt_answer_fails_the_turn_too() {
+    let host = FakeHost::default();
+    *host
+        .prompt_garbage
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = true;
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response("ok", Vec::new()));
+    let error =
+        block_on(driver::run_turn(&host, real_provider_request())).expect_err("the turn fails");
+    assert_eq!(error.code, "deserialize");
+    assert!(requests(&host).is_empty());
+}
+

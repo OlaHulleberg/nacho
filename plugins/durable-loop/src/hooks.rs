@@ -49,7 +49,8 @@ async fn emit_system_prompt<H: Host>(
 ) -> Result<SystemPromptPayload, HostError> {
     let payload = encode(&initial)?;
     match host.emit(topics::AGENT_SYSTEM_PROMPT, payload).await {
-        Ok(value) => Ok(serde_json::from_value(value).unwrap_or(initial)),
+        Ok(value) => serde_json::from_value(value)
+            .map_err(|error| HostError::new("deserialize", error.to_string())),
         Err(error) => Err(error),
     }
 }
