@@ -2038,6 +2038,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-file-store-local"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "libc",
+ "nacho-contracts",
+ "nacho-kernel",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "nacho-github"
 version = "0.1.0"
 dependencies = [
@@ -2058,6 +2072,7 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "getrandom 0.3.4",
+ "libc",
  "llm",
  "nacho-accounts",
  "nacho-catalog-models-dev",
@@ -2065,6 +2080,7 @@ dependencies = [
  "nacho-commands",
  "nacho-contracts",
  "nacho-durable-loop",
+ "nacho-file-store-local",
  "nacho-github",
  "nacho-kernel",
  "nacho-orchestration",
