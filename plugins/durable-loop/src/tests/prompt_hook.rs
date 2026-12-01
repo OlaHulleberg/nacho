@@ -74,3 +74,18 @@ fn a_malformed_system_prompt_answer_fails_the_turn_too() {
     assert!(requests(&host).is_empty());
 }
 
+#[test]
+fn a_failing_system_prompt_hook_fails_the_compaction_and_keeps_the_conversation() {
+    let host = FakeHost::default();
+    *host
+        .prompt_fails
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = true;
+    queue_completions(&host, &["the summary"]);
+    seeded(&host, long_conversation(), LoopPhase::Idle);
+    let before = stored_checkpoint(&host).messages.len();
+    let error =
+        block_on(compact::compact(&host, compact_request())).expect_err("the compaction fails");
+    assert_eq!(error.code, "prompt_hook");
+    assert_eq!(stored_checkpoint(&host).messages.len(), before);
+}
