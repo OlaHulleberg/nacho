@@ -87,6 +87,20 @@ fn a_cancel_during_a_tool_calling_reply_stops_before_the_tool_runs() {
     );
     assert_eq!(events_of(&host, "assistant_message").len(), 1);
     assert!(events_of(&host, "tool_call").is_empty());
+    let saved = host
+        .checkpoint
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("checkpoint saved");
+    let last = saved.messages.last().expect("messages");
+    assert_eq!(last.role, "tool");
+    assert_eq!(last.tool_call_id.as_deref(), Some("call-1"));
+    assert_eq!(last.content, "no result: turn stopped");
+    assert_eq!(
+        saved.messages[saved.messages.len() - 2].content,
+        "partial text"
+    );
     assert_eq!(events_of(&host, "cancelled").len(), 1);
     assert_eq!(count(&host, topics::AGENT_DONE), 1);
 }

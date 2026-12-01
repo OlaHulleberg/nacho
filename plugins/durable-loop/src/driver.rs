@@ -204,10 +204,10 @@ async fn persist_model<H: Host>(
     advance: Advance,
     last_pre_model_step: &mut Option<u32>,
 ) -> Result<(), HostError> {
-    store::save(host, checkpoint).await?;
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return stop_after_model(host, checkpoint, advance).await;
     }
+    store::save(host, checkpoint).await?;
     match advance {
         Advance::Exec(Some(text)) => on_assistant_prelude(host, checkpoint, text).await,
         Advance::Exec(None) => Ok(()),
