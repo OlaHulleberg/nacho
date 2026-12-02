@@ -228,10 +228,6 @@ button {
   white-space: nowrap;
 }
 
-.n-h-between > .n-row:first-child:not(:last-child):has(> :is(.n-v, .n-column)) {
-  flex-wrap: nowrap;
-}
-
 .n-bd-all {
   border-width: 1px;
 }
@@ -387,6 +383,7 @@ button {
 
 .n-h-between > .n-row:first-child:not(:last-child):has(> :is(.n-v, .n-column)) {
   flex: 1 1 0%;
+  flex-wrap: nowrap;
 }
 
 .n-grid {

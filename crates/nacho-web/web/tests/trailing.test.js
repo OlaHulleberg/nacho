@@ -51,11 +51,10 @@ function settingsRow() {
 }
 
 test("trailing: only horizontal boxes that split leading and trailing content get the between class", () => {
-  const ctx = /** @type {any} */ ({ hoverGroups: new Set() });
   const options = { clipWhenSized: false };
-  assert.ok(boxStyle({ axis: "horizontal", justify: "between" }, ctx, options).classes.includes("n-h-between"));
-  assert.ok(!boxStyle({ axis: "vertical", justify: "between" }, ctx, options).classes.includes("n-h-between"));
-  assert.ok(!boxStyle({ axis: "horizontal", justify: "end" }, ctx, options).classes.includes("n-h-between"));
+  assert.ok(boxStyle({ axis: "horizontal", justify: "between" }, options).classes.includes("n-h-between"));
+  assert.ok(!boxStyle({ axis: "vertical", justify: "between" }, options).classes.includes("n-h-between"));
+  assert.ok(!boxStyle({ axis: "horizontal", justify: "end" }, options).classes.includes("n-h-between"));
 });
 
 test("trailing: a phone-width row keeps its trailing cluster beside the title column", async () => {
