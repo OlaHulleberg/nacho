@@ -702,3 +702,6 @@ fn native_manifest_matches_cloudflare_contract() {
         ]
     );
 }
+
+#[path = "tests_auth.rs"]
+mod tests_auth;
