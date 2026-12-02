@@ -98,10 +98,14 @@ fn runtime_row(target: &RuntimeTarget, default_id: &str) -> UiNode {
 
 fn runtime_auth_prompt_panel(target: &RuntimeTarget, prompt: &RuntimeAuthPrompt) -> UiNode {
     let field_id = format!("runtime-auth-callback-{}", target.id);
-    let link = UiNode::Markdown {
-        id: format!("runtime-auth-link-{}", target.id),
-        content: format!("[Open sign-in page]({})", prompt.auth_url),
-        stream_smooth: false,
+    let link = if is_safe_auth_url(&prompt.auth_url) {
+        UiNode::Markdown {
+            id: format!("runtime-auth-link-{}", target.id),
+            content: format!("[Open sign-in page](<{}>)", prompt.auth_url),
+            stream_smooth: false,
+        }
+    } else {
+        nodes::text(prompt.auth_url.as_str(), TextSize::Xs, UiTone::Muted)
     };
     let copy = Action::new(
         &format!("runtime-auth-copy-{}", target.id),
@@ -127,6 +131,17 @@ fn runtime_auth_prompt_panel(target: &RuntimeTarget, prompt: &RuntimeAuthPrompt)
     nodes::boxed(expanded_panel_style(), children)
 }
 
+fn is_safe_auth_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once(":/") else {
+        return false;
+    };
+    scheme == "https"
+        && rest.starts_with('/')
+        && !url
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '(' | ')'))
+}
+
 fn auth_callback_input(
     target: &RuntimeTarget,
     prompt: &RuntimeAuthPrompt,
@@ -137,7 +152,7 @@ fn auth_callback_input(
         placeholder: prompt
             .callback_placeholder
             .clone()
-            .unwrap_or_else(|| "Paste redirect URL (http://localhost:8976/oauth/callback?...)".to_owned()),
+            .unwrap_or_else(|| "Paste redirect URL".to_owned()),
         value: String::new(),
         icon: Some("link".to_owned()),
         shortcut_hint: None,

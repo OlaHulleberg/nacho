@@ -142,9 +142,6 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
             }
             let session_to_clear = session_for_invalidation(method, &value);
             let clear_all = method == "sign_out" || method == "sleep_all";
-            if method == "sign_out" {
-                self.login.shutdown();
-            }
             let host = ContextHost { ctx };
             let output = api::dispatch(&host, service, method, value)
                 .await
@@ -173,6 +170,10 @@ impl RuntimeCloudflareNativePlugin {
         } else {
             (method.to_owned(), value.clone())
         };
+        if action == "sign_out" {
+            self.login.shutdown_and_wait().await;
+            return Ok(None);
+        }
         let res = match action.as_str() {
             "sign_in" | "confirm_deploy" => self.login.start(ctx).await,
             "submit_auth_callback" => self.login.submit_callback(ctx, payload).await,

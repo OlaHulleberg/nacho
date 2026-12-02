@@ -16,11 +16,14 @@ use crate::native::ContextHost;
 use crate::provision;
 
 const AUTH_URL_TIMEOUT: Duration = Duration::from_secs(25);
+const LOGIN_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
+const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const WRANGLER_LOGIN_CMD: &str = "if command -v wrangler >/dev/null 2>&1; then exec wrangler login --browser=false; else exec npx --yes wrangler login --browser=false; fi";
 
 struct ActiveLogin {
     auth_url: String,
     cancel_tx: Option<oneshot::Sender<()>>,
+    done_rx: Option<oneshot::Receiver<()>>,
 }
 
 #[derive(Clone, Default)]
@@ -30,16 +33,25 @@ pub(crate) struct LoginManager {
 
 impl LoginManager {
     pub(crate) fn shutdown(&self) {
+        let _ = self.take_and_cancel();
+    }
+
+    pub(crate) async fn shutdown_and_wait(&self) {
+        if let Some(done_rx) = self.take_and_cancel() {
+            let _ = tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, done_rx).await;
+        }
+    }
+
+    fn take_and_cancel(&self) -> Option<oneshot::Receiver<()>> {
         let previous = self
             .active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(mut login) = previous
-            && let Some(tx) = login.cancel_tx.take()
-        {
+            .take()?;
+        if let Some(tx) = previous.cancel_tx {
             let _ = tx.send(());
         }
+        previous.done_rx
     }
 
     pub(crate) async fn start(&self, ctx: Context) -> Result<UiActionRes, HostError> {
@@ -48,19 +60,21 @@ impl LoginManager {
         if let Some(account) = provision::whoami(&host).await? {
             return api::provision_and_finish(&host, account).await;
         }
-        self.shutdown();
+        self.shutdown_and_wait().await;
         let (child, auth_url) = match spawn_and_capture_url().await {
             Ok(pair) => pair,
             Err(err) => return api::fail(&host, err.message).await,
         };
         api::register_auth_prompt(&host, auth_url.clone(), None).await?;
         let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
         *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveLogin {
             auth_url: auth_url.clone(),
             cancel_tx: Some(cancel_tx),
+            done_rx: Some(done_rx),
         });
         let active = Arc::clone(&self.active);
-        tokio::spawn(watch_login_process(ctx, active, child, cancel_rx));
+        tokio::spawn(watch_login_process(ctx, active, child, cancel_rx, done_tx));
         Ok(UiActionRes {
             ok: true,
             message: Some("Open the Cloudflare sign-in link to continue.".to_owned()),
@@ -84,7 +98,7 @@ impl LoginManager {
     }
 
     pub(crate) async fn cancel(&self, ctx: Context) -> Result<UiActionRes, HostError> {
-        self.shutdown();
+        self.shutdown_and_wait().await;
         let host = ContextHost::new(ctx);
         api::cancel_auth(&host).await
     }
@@ -156,9 +170,10 @@ fn spawn_line_reader<R: AsyncRead + Unpin + Send + 'static>(
 ) {
     tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
+        let mut forward = true;
         while let Ok(Some(line)) = lines.next_line().await {
-            if tx.send(line).is_err() {
-                break;
+            if forward && tx.send(line).is_err() {
+                forward = false;
             }
         }
     });
@@ -169,15 +184,30 @@ async fn watch_login_process(
     active: Arc<Mutex<Option<ActiveLogin>>>,
     mut child: Child,
     cancel_rx: oneshot::Receiver<()>,
+    done_tx: oneshot::Sender<()>,
 ) {
-    let status = tokio::select! {
-        res = child.wait() => res,
+    let outcome = tokio::select! {
+        res = child.wait() => Some(res),
         _ = cancel_rx => {
             let _ = child.kill().await;
+            let _ = child.wait().await;
+            None
+        }
+        _ = tokio::time::sleep(LOGIN_WAIT_TIMEOUT) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = active.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let host = ContextHost::new(ctx);
+            let _ = api::cancel_auth(&host).await;
+            let _ = done_tx.send(());
             return;
         }
     };
     let _ = active.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let _ = done_tx.send(());
+    let Some(status) = outcome else {
+        return;
+    };
     let host = ContextHost::new(ctx);
     match status {
         Ok(exit) if exit.success() => {
