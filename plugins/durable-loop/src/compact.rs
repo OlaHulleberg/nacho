@@ -89,44 +89,57 @@ async fn compact_checkpoint<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
 ) -> Result<CompactRes, HostError> {
-    let session_id = checkpoint.session_id.clone();
     let messages_before = count(&checkpoint.messages);
+    let mut result = CompactRes {
+        session_id: checkpoint.session_id.clone(),
+        compacted: false,
+        messages_before,
+        messages_after: messages_before,
+    };
     let tail_budget = checkpoint
         .context_window
         .filter(|&window| window > 0)
         .map_or(TAIL_TOKENS, |window| TAIL_TOKENS.min(window / 4));
     let Some(split) = split_messages(&checkpoint.messages, tail_budget) else {
-        return Ok(CompactRes {
-            session_id,
-            compacted: false,
-            messages_before,
-            messages_after: messages_before,
-        });
+        return Ok(result);
     };
-    let head_end = split.head_end;
-    let summary = summarize(
-        host,
-        &checkpoint.model_config,
-        &checkpoint.messages[head_end..split.tail_start],
-    )
-    .await?;
-    let head = if head_end > 0 {
-        Some(hooks::build_system_prompt(host, &session_id).await?)
+    let expiring = &checkpoint.drop_on_compaction_indices;
+    let keep = |index: usize| expiring.binary_search(&index).is_err();
+    let older: Vec<_> = (split.head_end..split.tail_start)
+        .filter(|&index| keep(index))
+        .map(|index| &checkpoint.messages[index])
+        .collect();
+    if older.is_empty() {
+        return Ok(result);
+    }
+    let summary = summarize(host, &checkpoint.model_config, &older).await?;
+    let head = if split.head_end > 0 {
+        Some(hooks::build_system_prompt(host, &result.session_id).await?)
     } else {
         None
     };
-    let tail = checkpoint.messages.split_off(split.tail_start);
+    let tail = checkpoint
+        .messages
+        .split_off(split.tail_start)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(offset, message)| keep(split.tail_start + offset).then_some(message))
+        .collect();
     checkpoint.messages = assemble(head, &summary, tail);
+    checkpoint.drop_on_compaction_indices.clear();
     checkpoint.prompt_usage = None;
     store::save(host, checkpoint).await?;
-    let messages_after = count(&checkpoint.messages);
-    announce(host, checkpoint, messages_before, messages_after, summary).await;
-    Ok(CompactRes {
-        session_id,
-        compacted: true,
+    result.compacted = true;
+    result.messages_after = count(&checkpoint.messages);
+    announce(
+        host,
+        checkpoint,
         messages_before,
-        messages_after,
-    })
+        result.messages_after,
+        summary,
+    )
+    .await;
+    Ok(result)
 }
 
 pub(crate) fn busy(session_id: &str) -> HostError {
@@ -184,12 +197,12 @@ fn estimate_tokens(message: &ChatMessage) -> u32 {
 async fn summarize<H: Host>(
     host: &H,
     model: &ModelConfig,
-    older: &[ChatMessage],
+    older: &[&ChatMessage],
 ) -> Result<String, HostError> {
     match request_summary(host, model, older).await {
         Err(error) if is_context_overflow(&error) => {
             let trimmed = drop_oldest_half(older);
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.len() >= older.len() {
                 return Err(error);
             }
             request_summary(host, model, trimmed).await
@@ -201,7 +214,7 @@ async fn summarize<H: Host>(
 async fn request_summary<H: Host>(
     host: &H,
     model: &ModelConfig,
-    older: &[ChatMessage],
+    older: &[&ChatMessage],
 ) -> Result<String, HostError> {
     let mut config = model.clone();
     config.max_tokens = Some(SUMMARY_MAX_TOKENS);
@@ -227,7 +240,7 @@ async fn request_summary<H: Host>(
     Ok(summary.to_owned())
 }
 
-fn transcript(messages: &[ChatMessage]) -> String {
+fn transcript(messages: &[&ChatMessage]) -> String {
     let mut lines = Vec::with_capacity(messages.len());
     for message in messages {
         if message.tool_calls.is_empty() {
@@ -256,7 +269,7 @@ fn is_context_overflow(error: &HostError) -> bool {
         .any(|phrase| message.contains(phrase))
 }
 
-fn drop_oldest_half(older: &[ChatMessage]) -> &[ChatMessage] {
+fn drop_oldest_half<'a, 'm>(older: &'a [&'m ChatMessage]) -> &'a [&'m ChatMessage] {
     let mut cut = older.len() / 2;
     while cut < older.len() && older[cut].role == "tool" {
         cut += 1;

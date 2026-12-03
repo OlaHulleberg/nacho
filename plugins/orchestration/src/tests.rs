@@ -448,6 +448,7 @@ fn unready_providers_inherits_caller_checkpoint_for_delegate_and_launch() {
             reasoning_effort: None,
         },
         messages: Vec::new(),
+        drop_on_compaction_indices: Vec::new(),
         supports_vision: None,
         context_window: None,
         prompt_usage: None,
