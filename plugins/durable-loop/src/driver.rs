@@ -345,7 +345,11 @@ async fn exec_step<H: Host>(
     call: ExecCall,
 ) -> Result<(), HostError> {
     emit_tool_call(host, checkpoint, &call).await?;
-    let (result, ok) = match execute_call(host, checkpoint, &call).await {
+    let exposed = tools_expose(host, &call.name).await;
+    if store::is_cancelled(host, &checkpoint.session_id).await {
+        return cancelled(host, checkpoint).await;
+    }
+    let (result, ok) = match execute_call(host, checkpoint, &call, exposed).await {
         Ok(value) => {
             let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
             (value, ok)
@@ -379,8 +383,9 @@ async fn execute_call<H: Host>(
     host: &H,
     checkpoint: &LoopCheckpoint,
     call: &ExecCall,
+    exposed: bool,
 ) -> Result<Value, HostError> {
-    if tools_expose(host, &call.name).await {
+    if exposed {
         return invoke_tool(host, checkpoint, call).await;
     }
     if call.name == CODE_EXEC {
