@@ -176,3 +176,12 @@ pub struct PostCompactPayload {
     pub messages_after: u32,
     pub summary: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreTurnPayload {
+    pub session_id: String,
+    pub turn_id: u64,
+    pub model_config: ModelConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_reason: Option<String>,
+}
