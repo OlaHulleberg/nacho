@@ -248,6 +248,8 @@ struct FakeHost {
     extra_tools: Vec<String>,
     prompt_sections: Vec<SystemPromptSection>,
     pre_model_inject: Mutex<VecDeque<Vec<PreModelMessage>>>,
+    user_append_fails: Mutex<bool>,
+    later_pre_turn_interceptor_fails: Mutex<bool>,
     pre_turn_override: Mutex<Option<(ModelConfig, Option<String>)>>,
     done_events: Mutex<Vec<Value>>,
     command_calls: Mutex<Vec<(String, Value)>>,
@@ -364,6 +366,11 @@ impl FakeHost {
 
     fn append_event(&self, input: Value) -> Result<Value, HostError> {
         let request: AppendEventReq = decode(input)?;
+        if request.kind == "user_message"
+            && *self.user_append_fails.lock().unwrap_or_else(|error| error.into_inner())
+        {
+            return Err(HostError::new("append_failed", "could not append user event"));
+        }
         self.events
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -526,6 +533,11 @@ impl Host for FakeHost {
             return Box::pin(async { Ok(json!("not a payload")) });
         }
         let out = self.intercept_event(topic, data);
+        if topic == topics::AGENT_PRE_TURN
+            && *self.later_pre_turn_interceptor_fails.lock().unwrap_or_else(|error| error.into_inner())
+        {
+            return Box::pin(async { Err(HostError::new("pre_turn_hook", "later interceptor failed")) });
+        }
         Box::pin(async move { Ok(out) })
     }
 }

@@ -89,3 +89,45 @@ fn pre_turn_abort_defers_prompt_until_a_turn_can_run() {
     assert_eq!(reqs[0].messages[0].role, "system");
     assert_eq!(reqs[0].messages[1].content, "try again");
 }
+
+#[test]
+fn resume_cannot_run_an_aborted_turn_after_user_event_append_fails() {
+    let host = FakeHost {
+        user_append_fails: true.into(),
+        ..Default::default()
+    };
+    *host.pre_turn_override.lock().unwrap() =
+        Some((model_config(), Some("no accounts".to_owned())));
+    let error = block_on(driver::run_turn(&host, request(4, None))).unwrap_err();
+    assert_eq!(error.code, "append_failed");
+    let resumed = block_on(driver::resume(
+        &host,
+        ResumeReq {
+            session_id: "session".to_owned(),
+            step_budget: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        resumed.phase,
+        LoopPhase::Failed {
+            error: "no accounts".to_owned()
+        }
+    );
+    assert_eq!(resumed.steps_executed, 0);
+    assert!(requests(&host).is_empty());
+}
+
+#[test]
+fn an_error_after_an_abort_does_not_admit_the_original_request() {
+    let host = FakeHost {
+        later_pre_turn_interceptor_fails: true.into(),
+        ..Default::default()
+    };
+    *host.pre_turn_override.lock().unwrap() =
+        Some((model_config(), Some("no accounts".to_owned())));
+    let error = block_on(driver::run_turn(&host, request(4, None))).unwrap_err();
+    assert_eq!(error.code, "pre_turn_hook");
+    assert!(host.checkpoint.lock().unwrap().is_none());
+    assert!(requests(&host).is_empty());
+}
