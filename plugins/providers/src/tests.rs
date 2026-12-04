@@ -1,3 +1,6 @@
+mod account_config_tests;
+mod account_tests;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Mutex;
@@ -19,10 +22,11 @@ use crate::manifest::SERVICE;
 struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
     status_override: Mutex<Option<Value>>,
-    llm_reply: Mutex<Option<Result<CompleteRes, String>>>,
+    llm_reply: Mutex<Option<Result<CompleteRes, HostError>>>,
     llm_requests: Mutex<Vec<CompleteReq>>,
     catalog_vision: Mutex<BTreeMap<(String, String), bool>>,
     catalog_windows: Mutex<BTreeMap<(String, String), u32>>,
+    catalog_request: Mutex<Option<Value>>,
     emitted: Mutex<Vec<String>>,
 }
 
@@ -41,6 +45,7 @@ impl FakeHost {
     }
 
     fn catalog_lookup(&self, input: Value) -> Result<Value, HostError> {
+        *self.catalog_request.lock().unwrap_or_else(|e| e.into_inner()) = Some(input.clone());
         let provider_id = input
             .get("provider_id")
             .and_then(Value::as_str)
@@ -146,7 +151,7 @@ impl FakeHost {
             .clone();
         match reply {
             Some(Ok(response)) => Ok(encode(&response)?),
-            Some(Err(message)) => Err(HostError::new("llm", message)),
+            Some(Err(error)) => Err(error),
             None => Err(HostError::new("llm", "no reply configured")),
         }
     }
@@ -169,7 +174,16 @@ impl FakeHost {
         *self
             .llm_reply
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(reply);
+            .unwrap_or_else(|error| error.into_inner()) =
+            Some(reply.map_err(|message| HostError::new("llm", message)));
+    }
+
+    fn set_error(&self, code: &str, message: &str) {
+        *self
+            .llm_reply
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            Some(Err(HostError::new(code, message)));
     }
 
     fn set_status(&self, status: Value) {
