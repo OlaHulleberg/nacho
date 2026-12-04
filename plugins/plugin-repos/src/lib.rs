@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod catalog;
 mod crypto;
 mod host;
 mod manifest;
@@ -16,4 +17,4 @@ mod native;
 mod tests;
 
 #[cfg(feature = "native")]
-pub use native::PluginReposNativePlugin;
+pub use native::{PluginReposNativePlugin, read_official_index};
