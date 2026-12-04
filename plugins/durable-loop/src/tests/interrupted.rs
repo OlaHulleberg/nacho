@@ -89,11 +89,17 @@ fn start_kernel(persisted: &Arc<FakeHost>, release_pending_exec: Option<Arc<Noti
     kernel
 }
 
-fn run_request(prompt: &str, step_budget: Option<u32>) -> Payload {
+async fn run(
+    kernel: &Kernel,
+    prompt: &str,
+    step_budget: Option<u32>,
+) -> Result<Payload, KernelError> {
     let mut request = request(4, step_budget);
     request.model_config.provider = "mock".to_owned();
     request.prompt = prompt.to_owned();
-    Payload::json(&request).unwrap()
+    kernel
+        .call_service(services::LOOP, "run_turn", Payload::json(&request).unwrap())
+        .await
 }
 
 fn call(kernel: &Kernel, method: &str, input: &Value) -> Result<Payload, KernelError> {
@@ -112,11 +118,7 @@ fn clear_after_restart_discards_pending_exec_but_keeps_log_and_steers() {
     let persisted = Arc::new(scripted_host());
     let before = {
         let kernel = start_kernel(&persisted, Some(Arc::new(Notify::new())));
-        let mut turn = std::pin::pin!(kernel.call_service(
-            services::LOOP,
-            "run_turn",
-            run_request("old prompt", None),
-        ));
+        let mut turn = std::pin::pin!(run(&kernel, "old prompt", None));
         let mut cx = TaskContext::from_waker(Waker::noop());
         assert!(turn.as_mut().poll(&mut cx).is_pending());
         assert!(status(&kernel).running);
@@ -155,11 +157,10 @@ fn clear_after_restart_discards_pending_exec_but_keeps_log_and_steers() {
     assert_eq!(cleared.turn_id, before.turn_id);
     assert!(cleared.messages.is_empty());
 
-    let next: TurnRes =
-        block_on(kernel.call_service(services::LOOP, "run_turn", run_request("new prompt", None)))
-            .unwrap()
-            .parse_json()
-            .unwrap();
+    let next: TurnRes = block_on(run(&kernel, "new prompt", None))
+        .unwrap()
+        .parse_json()
+        .unwrap();
     assert_eq!(next.turn_id, before.turn_id + 1);
     assert!(matches!(next.phase, LoopPhase::Completed { .. }));
     let sent = requests(&persisted);
@@ -179,11 +180,7 @@ fn clear_during_a_live_turn_returns_busy_without_changing_the_checkpoint() {
     let persisted = Arc::new(scripted_host());
     let release = Arc::new(Notify::new());
     let kernel = start_kernel(&persisted, Some(Arc::clone(&release)));
-    let mut turn = std::pin::pin!(kernel.call_service(
-        services::LOOP,
-        "run_turn",
-        run_request("still running", None),
-    ));
+    let mut turn = std::pin::pin!(run(&kernel, "still running", None));
     let mut cx = TaskContext::from_waker(Waker::noop());
     assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
     assert!(status(&kernel).running);
@@ -204,14 +201,10 @@ fn clear_during_a_live_turn_returns_busy_without_changing_the_checkpoint() {
 fn a_parked_turn_can_still_resume_without_clearing() {
     let persisted = Arc::new(scripted_host());
     let kernel = start_kernel(&persisted, None);
-    let parked: TurnRes = block_on(kernel.call_service(
-        services::LOOP,
-        "run_turn",
-        run_request("park this", Some(1)),
-    ))
-    .unwrap()
-    .parse_json()
-    .unwrap();
+    let parked: TurnRes = block_on(run(&kernel, "park this", Some(1)))
+        .unwrap()
+        .parse_json()
+        .unwrap();
     assert!(matches!(parked.phase, LoopPhase::PendingExec { .. }));
     assert!(!status(&kernel).running);
     let finished: TurnRes = call(&kernel, "resume", &json!({"session_id": "session"}))
