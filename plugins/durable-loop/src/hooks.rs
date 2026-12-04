@@ -1,12 +1,13 @@
 use nacho_contracts::agent::{
-    LoopCheckpoint, PreModelMessage, PreModelPayload, SystemPromptPayload,
+    LoopCheckpoint, PreModelMessage, PreModelPayload, PreTurnPayload, RunTurnReq,
+    SystemPromptPayload,
 };
-use nacho_contracts::llm::ChatMessage;
+use nacho_contracts::llm::{ChatMessage, ModelConfig};
 use nacho_contracts::topics;
 use serde_json::json;
 
 use crate::attachments;
-use crate::host::{Host, HostError, encode};
+use crate::host::{Host, HostError, decode, encode};
 use crate::store;
 
 const BASE_SYSTEM_PROMPT: &str = "You are Nacho, an autonomous coding agent. Inspect the project \
@@ -70,6 +71,35 @@ fn compose_system_prompt(mut payload: SystemPromptPayload) -> String {
         }
     }
     parts.join("\n\n")
+}
+
+pub(crate) enum TurnAdmission {
+    Admit(ModelConfig),
+    Deny(String),
+}
+
+pub(crate) async fn emit_pre_turn<H: Host>(
+    host: &H,
+    request: &RunTurnReq,
+    turn_id: u64,
+) -> Result<TurnAdmission, HostError> {
+    let initial = PreTurnPayload {
+        session_id: request.session_id.clone(),
+        turn_id,
+        model_config: request.model_config.clone(),
+        abort_reason: None,
+    };
+    let value = host.emit(topics::AGENT_PRE_TURN, encode(&initial)?).await?;
+    let resolved: PreTurnPayload = decode(value)?;
+    if let Some(reason) = resolved
+        .abort_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+    {
+        return Ok(TurnAdmission::Deny(reason.to_owned()));
+    }
+    Ok(TurnAdmission::Admit(resolved.model_config))
 }
 
 pub(crate) async fn collect_pre_model<H: Host>(
