@@ -192,6 +192,23 @@ fn prompt_usage(request: &CompleteReq, response: &CompleteRes) -> Option<PromptU
     })
 }
 
+async fn prepare_pre_model<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    last_pre_model_step: &mut Option<u32>,
+) -> Result<(), HostError> {
+    if *last_pre_model_step == Some(checkpoint.step) {
+        return Ok(());
+    }
+    *last_pre_model_step = Some(checkpoint.step);
+    let pending = hooks::collect_pre_model(host, checkpoint).await?;
+    if !pending.is_empty() {
+        hooks::commit_pre_model(host, checkpoint, pending).await?;
+        emit_ui(host, checkpoint).await;
+    }
+    Ok(())
+}
+
 async fn model_step<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
@@ -199,14 +216,7 @@ async fn model_step<H: Host>(
     compact_failed: &mut bool,
 ) -> Result<(), HostError> {
     compact::compact_if_needed(host, checkpoint, compact_failed).await;
-    if *last_pre_model_step != Some(checkpoint.step) {
-        *last_pre_model_step = Some(checkpoint.step);
-        let pending = hooks::collect_pre_model(host, checkpoint).await?;
-        if !pending.is_empty() {
-            hooks::commit_pre_model(host, checkpoint, pending).await?;
-            emit_ui(host, checkpoint).await;
-        }
-    }
+    prepare_pre_model(host, checkpoint, last_pre_model_step).await?;
     emit_thinking(host, checkpoint).await;
     store::clear_stream(host, &checkpoint.session_id).await;
     let request = CompleteReq {
@@ -216,6 +226,9 @@ async fn model_step<H: Host>(
         stream_session_id: stream_session(checkpoint),
         headers: Default::default(),
     };
+    if store::is_cancelled(host, &checkpoint.session_id).await {
+        return cancelled(host, checkpoint).await;
+    }
     let result = call_json::<_, _, CompleteRes>(host, services::LLM, "complete", &request).await;
     store::clear_stream(host, &checkpoint.session_id).await;
     match result {
