@@ -41,7 +41,9 @@ pub(crate) async fn compact<H: Host>(
     })?;
     if matches!(
         checkpoint.phase,
-        LoopPhase::PendingModel | LoopPhase::PendingExec { .. }
+        LoopPhase::PendingModel
+            | LoopPhase::PendingExec { .. }
+            | LoopPhase::PendingExternal { .. }
     ) {
         return Err(busy(&session_id));
     }

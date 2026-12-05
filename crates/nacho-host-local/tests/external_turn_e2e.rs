@@ -341,8 +341,11 @@ async fn verify_success_and_clear(
     .await?;
     assert!(cleared.cleared);
     let _ = run_external_turn(kernel, "ext-ok", "after clear").await?;
-    let flags: Vec<bool> = ext.take_requests().into_iter().map(|req| req.fresh).collect();
+    let reqs = ext.take_requests();
+    let flags: Vec<bool> = reqs.iter().map(|req| req.fresh).collect();
+    let has_system: Vec<bool> = reqs.iter().map(|req| req.system_prompt.is_some()).collect();
     assert_eq!(flags, vec![true, false, true]);
+    assert_eq!(has_system, vec![true, false, true]);
 
     let events: GetEventsRes = call_json(
         kernel,
@@ -398,7 +401,9 @@ async fn verify_failure_and_interrupted_seed(
         turn_id: 1,
         step: 0,
         max_steps: 4,
-        phase: LoopPhase::PendingModel,
+        phase: LoopPhase::PendingExternal {
+            service: EXT_SERVICE.into(),
+        },
         messages: vec![ChatMessage {
             role: "user".into(),
             content: "interrupted prompt".into(),
@@ -411,7 +416,6 @@ async fn verify_failure_and_interrupted_seed(
         supports_vision: None,
         context_window: None,
         prompt_usage: None,
-        external_service: Some(EXT_SERVICE.into()),
     };
     kernel
         .call_service(

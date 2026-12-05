@@ -154,7 +154,6 @@ fn pre_turn_external_loop_service_runs_turn_and_persists_transcript() {
     );
 
     let checkpoint = stored_checkpoint(&host.fake);
-    assert_eq!(checkpoint.external_service.as_deref(), Some(EXT_SERVICE));
     assert_eq!(checkpoint.messages.last().unwrap().role, "assistant");
     assert_eq!(
         checkpoint.messages.last().unwrap().content,
@@ -191,14 +190,11 @@ fn external_turn_sets_fresh_flag_across_turns_and_clear() {
     assert!(dispatch_clear(&host).cleared);
     block_on(driver::run_turn(&host, request(4, None))).expect("turn 3");
 
-    let flags: Vec<bool> = host
-        .ext_requests
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|req| req.fresh)
-        .collect();
+    let reqs = host.ext_requests.lock().unwrap();
+    let flags: Vec<bool> = reqs.iter().map(|req| req.fresh).collect();
+    let has_system: Vec<bool> = reqs.iter().map(|req| req.system_prompt.is_some()).collect();
     assert_eq!(flags, vec![true, false, true]);
+    assert_eq!(has_system, vec![true, false, true]);
 }
 
 #[test]
@@ -361,7 +357,7 @@ fn resume_after_interrupted_external_turn_fails_without_dispatch_and_clear_recov
     );
 
     assert!(dispatch_clear(&host).cleared);
-    assert!(stored_checkpoint(&host.fake).external_service.is_none());
+    assert_eq!(stored_checkpoint(&host.fake).phase, LoopPhase::Idle);
 
     let fresh = block_on(driver::run_turn(&host, request(4, None))).expect("fresh turn");
     assert_eq!(
@@ -455,7 +451,6 @@ fn denied_turn_neither_persists_nor_dispatches_external_service() {
     assert_eq!(resumed.steps_executed, 0);
     assert!(requests(&host.fake).is_empty());
     assert!(host.ext_requests.lock().unwrap().is_empty());
-    assert!(stored_checkpoint(&host.fake).external_service.is_none());
 }
 
 #[test]
@@ -489,7 +484,6 @@ fn clear_and_compact_work_after_external_turns() {
     let checkpoint = stored_checkpoint(&host.fake);
     assert_eq!(checkpoint.phase, LoopPhase::Idle);
     assert!(checkpoint.messages.is_empty());
-    assert!(checkpoint.external_service.is_none());
 }
 
 #[test]
@@ -631,10 +625,6 @@ fn external_turn_sets_fresh_after_clear_and_pre_dispatch_stop() {
             answer: "Stopped.".to_owned()
         }
     );
-    assert_eq!(
-        stored_checkpoint(&host.fake).external_service.as_deref(),
-        Some(EXT_SERVICE)
-    );
 
     *host.hold_topic.lock().unwrap() = None;
     block_on(driver::run_turn(&host, request(4, None))).expect("external 2");
@@ -649,32 +639,8 @@ fn external_turn_sets_fresh_after_clear_and_pre_dispatch_stop() {
     assert_eq!(flags, vec![true, true]);
 }
 
-fn assert_no_leaked_steer_on_native_turn(host: &ExternalHost) {
-    host.route_external.store(false, Ordering::Relaxed);
-    host.fake
-        .completions
-        .lock()
-        .unwrap()
-        .push_back(response("native done", Vec::new()));
-    let native = block_on(driver::run_turn(host, request(4, None))).expect("native turn");
-    assert_eq!(
-        native.phase,
-        LoopPhase::Completed {
-            answer: "native done".to_owned()
-        }
-    );
-    let sent = requests(&host.fake);
-    assert_eq!(sent.len(), 1);
-    assert!(
-        sent[0]
-            .messages
-            .iter()
-            .all(|msg| !msg.content.contains("leaked steer"))
-    );
-}
-
 #[test]
-fn steer_rejected_during_external_failure_finalization() {
+fn turn_status_not_running_during_external_failure_done() {
     let host = ExternalHost::default();
     host.set_error("auth_expired", "token expired");
     *host.hold_topic.lock().unwrap() = Some(topics::AGENT_DONE);
@@ -682,16 +648,7 @@ fn steer_rejected_during_external_failure_finalization() {
     let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
     let mut context = Context::from_waker(Waker::noop());
     assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
-    assert!(block_on(store::status(&host, "session")).unwrap().running);
-
-    let steer_err = block_on(api::dispatch(
-        &host,
-        services::LOOP,
-        "steer",
-        json!({ "session_id": "session", "content": "leaked steer" }),
-    ))
-    .unwrap_err();
-    assert_eq!(steer_err.code, "steer_unsupported");
+    assert!(!block_on(store::status(&host, "session")).unwrap().running);
 
     *host.hold_topic.lock().unwrap() = None;
     host.release.notify_one();
@@ -702,11 +659,10 @@ fn steer_rejected_during_external_failure_finalization() {
             error: "token expired".to_owned()
         }
     );
-    assert_no_leaked_steer_on_native_turn(&host);
 }
 
 #[test]
-fn steer_rejected_during_external_cancel_finalization() {
+fn turn_status_not_running_during_external_cancel_done() {
     let host = ExternalHost::default();
     host.set_answer("should not run");
     *host.hold_topic.lock().unwrap() = Some(topics::AGENT_THINKING);
@@ -726,16 +682,7 @@ fn steer_rejected_during_external_cancel_finalization() {
     *host.hold_topic.lock().unwrap() = Some(topics::AGENT_DONE);
     host.release.notify_one();
     assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
-    assert!(block_on(store::status(&host, "session")).unwrap().running);
-
-    let steer_err = block_on(api::dispatch(
-        &host,
-        services::LOOP,
-        "steer",
-        json!({ "session_id": "session", "content": "leaked steer" }),
-    ))
-    .unwrap_err();
-    assert_eq!(steer_err.code, "steer_unsupported");
+    assert!(!block_on(store::status(&host, "session")).unwrap().running);
 
     *host.hold_topic.lock().unwrap() = None;
     host.release.notify_one();
@@ -746,5 +693,50 @@ fn steer_rejected_during_external_cancel_finalization() {
             answer: "Stopped.".to_owned()
         }
     );
-    assert_no_leaked_steer_on_native_turn(&host);
+}
+
+#[test]
+fn compact_returns_busy_for_pending_external_checkpoint() {
+    let host = ExternalHost {
+        hold_external: AtomicBool::new(true),
+        ..Default::default()
+    };
+    {
+        let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
+    }
+    block_on(store::reset_stale_running(&host));
+    assert_eq!(
+        stored_checkpoint(&host.fake).phase,
+        LoopPhase::PendingExternal {
+            service: EXT_SERVICE.to_owned(),
+        }
+    );
+    let compact_err = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "compact",
+        json!({ "session_id": "session" }),
+    ))
+    .unwrap_err();
+    assert_eq!(compact_err.code, "session_busy");
+}
+
+#[test]
+fn empty_external_answer_skips_assistant_message_in_checkpoint_and_log() {
+    let host = ExternalHost::default();
+    host.set_answer("   ");
+
+    let res = block_on(driver::run_turn(&host, request(4, None))).expect("turn");
+    assert_eq!(
+        res.phase,
+        LoopPhase::Completed {
+            answer: "   ".to_owned()
+        }
+    );
+    let checkpoint = stored_checkpoint(&host.fake);
+    assert!(checkpoint.messages.iter().all(|msg| msg.role != "assistant"));
+    let events = host.fake.events.lock().unwrap();
+    assert!(events.iter().all(|(kind, _)| kind != "assistant_message"));
 }

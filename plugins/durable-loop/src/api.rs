@@ -1,4 +1,4 @@
-use nacho_contracts::agent::{CompactReq, ResumeReq, RunTurnReq, SteerReq, SteerRes};
+use nacho_contracts::agent::{CompactReq, LoopPhase, ResumeReq, RunTurnReq, SteerReq, SteerRes};
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use nacho_contracts::topics;
@@ -87,7 +87,7 @@ async fn external_turn_running<H: Host>(host: &H, session_id: &str) -> Result<bo
     }
     Ok(store::load(host, session_id)
         .await?
-        .is_some_and(|checkpoint| checkpoint.external_service.is_some()))
+        .is_some_and(|checkpoint| matches!(checkpoint.phase, LoopPhase::PendingExternal { .. })))
 }
 
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {

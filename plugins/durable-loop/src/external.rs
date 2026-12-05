@@ -32,7 +32,11 @@ pub(crate) async fn run<H: Host>(
         turn_id: checkpoint.turn_id,
         prompt: params.request.prompt.clone(),
         images: params.request.images.clone(),
-        system_prompt: system_prompt(checkpoint),
+        system_prompt: if params.fresh {
+            system_prompt(checkpoint)
+        } else {
+            None
+        },
         fresh: params.fresh,
         model_config: checkpoint.model_config.clone(),
     };
@@ -57,16 +61,20 @@ async fn complete<H: Host>(
     checkpoint: &mut LoopCheckpoint,
     answer: String,
 ) -> Result<(), HostError> {
-    checkpoint.messages.push(ChatMessage {
-        role: "assistant".to_owned(),
-        content: answer.clone(),
-        images: Vec::new(),
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    });
+    let has_answer = !answer.trim().is_empty();
+    if has_answer {
+        checkpoint.messages.push(ChatMessage {
+            role: "assistant".to_owned(),
+            content: answer.clone(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        });
+    }
     machine::set_completed(checkpoint, &answer);
     store::save(host, checkpoint).await?;
-    if !answer.trim().is_empty() {
+    store::finish_turn(host, &checkpoint.session_id).await;
+    if has_answer {
         let event = json!({ "role": "assistant", "content": &answer });
         store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
     }
@@ -88,6 +96,7 @@ async fn fail<H: Host>(
 ) -> Result<(), HostError> {
     machine::set_failed(checkpoint, &error);
     store::save(host, checkpoint).await?;
+    store::finish_turn(host, &checkpoint.session_id).await;
     on_failure(host, checkpoint, &error, error_code).await
 }
 

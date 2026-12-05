@@ -13,6 +13,9 @@ pub enum LoopPhase {
         language: String,
         backend: ExecBackendHint,
     },
+    PendingExternal {
+        service: String,
+    },
     Completed {
         answer: String,
     },
@@ -38,8 +41,6 @@ pub struct LoopCheckpoint {
     pub context_window: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_usage: Option<PromptUsage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_service: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
