@@ -30,6 +30,7 @@ mod clear_tests;
 mod command_tests;
 mod compact_tests;
 mod compaction_expiry;
+mod external_turn;
 
 use crate::api;
 use crate::driver;
@@ -85,6 +86,7 @@ fn checkpoint(max_steps: u32) -> LoopCheckpoint {
         supports_vision: None,
         context_window: None,
         prompt_usage: None,
+        external_service: None,
     }
 }
 

@@ -74,7 +74,10 @@ fn compose_system_prompt(mut payload: SystemPromptPayload) -> String {
 }
 
 pub(crate) enum TurnAdmission {
-    Admit(ModelConfig),
+    Admit {
+        model_config: ModelConfig,
+        external_service: Option<String>,
+    },
     Deny(String),
 }
 
@@ -87,19 +90,24 @@ pub(crate) async fn emit_pre_turn<H: Host>(
         session_id: request.session_id.clone(),
         turn_id,
         model_config: request.model_config.clone(),
+        external_loop_service: None,
         abort_reason: None,
     };
     let value = host.emit(topics::AGENT_PRE_TURN, encode(&initial)?).await?;
     let resolved: PreTurnPayload = decode(value)?;
-    if let Some(reason) = resolved
-        .abort_reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|reason| !reason.is_empty())
-    {
-        return Ok(TurnAdmission::Deny(reason.to_owned()));
+    if let Some(reason) = non_empty(resolved.abort_reason) {
+        return Ok(TurnAdmission::Deny(reason));
     }
-    Ok(TurnAdmission::Admit(resolved.model_config))
+    Ok(TurnAdmission::Admit {
+        model_config: resolved.model_config,
+        external_service: non_empty(resolved.external_loop_service),
+    })
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
 }
 
 pub(crate) async fn collect_pre_model<H: Host>(
