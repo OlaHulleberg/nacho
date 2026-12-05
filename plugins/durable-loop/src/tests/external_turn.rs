@@ -128,7 +128,9 @@ impl Host for ExternalHost {
                 .ext_service
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            payload.model_config.account_id = Some("cli-acct".to_owned());
+            if payload.model_config.account_id.is_none() {
+                payload.model_config.account_id = Some("cli-acct".to_owned());
+            }
             payload.external_loop_service = Some(target.to_owned());
             encode(&payload)
         })
@@ -847,4 +849,56 @@ fn empty_external_answer_skips_assistant_message_in_checkpoint_and_log() {
     assert!(checkpoint.messages.iter().all(|msg| msg.role != "assistant"));
     let events = host.fake.events.lock().unwrap();
     assert!(events.iter().all(|(kind, _)| kind != "assistant_message"));
+}
+
+fn request_with_config(
+    provider: &str,
+    model: &str,
+    account_id: &str,
+) -> nacho_contracts::agent::RunTurnReq {
+    let mut req = request(4, None);
+    req.model_config.provider = provider.to_owned();
+    req.model_config.model = model.to_owned();
+    req.model_config.account_id = Some(account_id.to_owned());
+    req
+}
+
+#[test]
+fn external_turn_same_service_config_changes_force_fresh() {
+    let host = ExternalHost::default();
+    host.set_answer("reply");
+
+    let turns = [
+        ("provider-a", "model-1", "acct-1"),
+        ("provider-a", "model-1", "acct-1"),
+        ("provider-a", "model-1", "acct-2"),
+        ("provider-a", "model-1", "acct-2"),
+        ("provider-b", "model-1", "acct-2"),
+        ("provider-b", "model-1", "acct-2"),
+        ("provider-b", "model-2", "acct-2"),
+        ("provider-b", "model-2", "acct-2"),
+    ];
+    for (provider, model, account_id) in turns {
+        block_on(driver::run_turn(
+            &host,
+            request_with_config(provider, model, account_id),
+        ))
+        .expect("external turn");
+    }
+
+    let reqs = host.ext_requests.lock().unwrap();
+    let expected = vec![true, false, true, false, true, false, true, false];
+    let flags: Vec<bool> = reqs.iter().map(|req| req.fresh).collect();
+    let has_system: Vec<bool> = reqs.iter().map(|req| req.system_prompt.is_some()).collect();
+    assert_eq!(flags, expected);
+    assert_eq!(has_system, expected);
+    for (req, is_fresh) in reqs.iter().zip(expected) {
+        if is_fresh {
+            assert!(
+                req.system_prompt
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("You are Nacho"))
+            );
+        }
+    }
 }

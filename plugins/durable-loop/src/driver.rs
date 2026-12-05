@@ -46,11 +46,10 @@ pub(crate) async fn run_turn<H: Host>(
     let fresh = previous
         .as_ref()
         .is_none_or(|checkpoint| checkpoint.messages.is_empty());
-    let external_fresh = fresh
-        || store::external_continuation(host, &request.session_id)
-            .await
-            .as_deref()
-            != external_service.as_deref();
+    let external_fresh = match external_service.as_deref() {
+        Some(service) => external_is_fresh(host, previous.as_ref(), &request, service, fresh).await,
+        None => false,
+    };
     let is_external = external_service.is_some();
     let mut checkpoint = machine::new_turn(previous, &request);
     if let Some(service) = external_service {
@@ -64,6 +63,31 @@ pub(crate) async fn run_turn<H: Host>(
     let result = run_admitted_turn(host, checkpoint, &request, external_fresh).await;
     store::finish_turn(host, &request.session_id).await;
     result
+}
+
+async fn external_is_fresh<H: Host>(
+    host: &H,
+    previous: Option<&LoopCheckpoint>,
+    request: &RunTurnReq,
+    service: &str,
+    fresh: bool,
+) -> bool {
+    if fresh {
+        return true;
+    }
+    let Some(prev) = previous else {
+        return true;
+    };
+    if !matches!(prev.phase, LoopPhase::Completed { .. })
+        || prev.model_config.provider != request.model_config.provider
+        || prev.model_config.model != request.model_config.model
+        || prev.model_config.account_id != request.model_config.account_id
+    {
+        return true;
+    }
+    store::external_receipt(host, &request.session_id)
+        .await
+        .is_none_or(|receipt| receipt.service != service || receipt.turn_id != prev.turn_id)
 }
 
 async fn run_admitted_turn<H: Host>(
@@ -95,7 +119,6 @@ async fn execute_turn<H: Host>(
         )
         .await;
     }
-    store::clear_external_continuation(host, &checkpoint.session_id).await;
     drive(host, checkpoint, request.step_budget).await
 }
 

@@ -122,7 +122,16 @@ pub(crate) async fn is_external_running<H: Host>(
         .is_some_and(|status| status.running && status.external))
 }
 
-pub(crate) async fn external_continuation<H: Host>(host: &H, session_id: &str) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExternalReceipt {
+    pub service: String,
+    pub turn_id: u64,
+}
+
+pub(crate) async fn external_receipt<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Option<ExternalReceipt> {
     let request = KvGetReq {
         namespace: EXTERNAL_CONV_NS.to_owned(),
         key: session_id.to_owned(),
@@ -131,28 +140,23 @@ pub(crate) async fn external_continuation<H: Host>(host: &H, session_id: &str) -
         .await
         .ok()
         .and_then(|response| response.value)
-        .and_then(|value| value.as_str().map(str::to_owned))
+        .and_then(|value| serde_json::from_value(value).ok())
 }
 
-pub(crate) async fn set_external_continuation<H: Host>(
+pub(crate) async fn save_external_receipt<H: Host>(
     host: &H,
     session_id: &str,
-    service: &str,
+    receipt: &ExternalReceipt,
 ) {
+    let Ok(value) = serde_json::to_value(receipt) else {
+        return;
+    };
     let request = KvPutReq {
         namespace: EXTERNAL_CONV_NS.to_owned(),
         key: session_id.to_owned(),
-        value: Value::String(service.to_owned()),
+        value,
     };
     let _ = call_void(host, services::STORAGE, "kv_put", &request).await;
-}
-
-pub(crate) async fn clear_external_continuation<H: Host>(host: &H, session_id: &str) {
-    let request = KvDeleteReq {
-        namespace: EXTERNAL_CONV_NS.to_owned(),
-        key: session_id.to_owned(),
-    };
-    let _ = call_void(host, services::STORAGE, "kv_delete", &request).await;
 }
 
 pub(crate) async fn clear_stream<H: Host>(host: &H, session_id: &str) {

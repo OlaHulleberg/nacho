@@ -8,7 +8,7 @@ use serde_json::json;
 use crate::driver::{cancelled, emit_thinking, emit_ui, on_failure};
 use crate::host::{Host, HostError, call_json};
 use crate::machine;
-use crate::store;
+use crate::store::{self, ExternalReceipt};
 
 pub(crate) struct ExternalRun<'a> {
     pub service: &'a str,
@@ -40,7 +40,6 @@ pub(crate) async fn run<H: Host>(
         fresh: params.fresh,
         model_config: checkpoint.model_config.clone(),
     };
-    store::clear_external_continuation(host, &checkpoint.session_id).await;
     let result =
         call_json::<_, _, ExternalTurnRes>(host, params.service, "run_external_turn", &ext_req)
             .await;
@@ -75,7 +74,15 @@ async fn complete<H: Host>(
     }
     machine::set_completed(checkpoint, &answer);
     store::save(host, checkpoint).await?;
-    store::set_external_continuation(host, &checkpoint.session_id, service).await;
+    store::save_external_receipt(
+        host,
+        &checkpoint.session_id,
+        &ExternalReceipt {
+            service: service.to_owned(),
+            turn_id: checkpoint.turn_id,
+        },
+    )
+    .await;
     if has_answer {
         let event = json!({ "role": "assistant", "content": &answer });
         store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
