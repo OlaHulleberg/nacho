@@ -25,7 +25,7 @@ const EXTERNAL_CONV_NS: &str = "loop_external_conv";
 pub(crate) struct LoopStatus {
     #[serde(default)]
     pub running: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
     #[serde(default)]
     pub step: u32,
