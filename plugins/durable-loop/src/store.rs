@@ -19,11 +19,14 @@ const STATUS_NS: &str = "loop_status";
 const CANCEL_NS: &str = "loop_cancel";
 const STREAM_NS: &str = "loop_stream";
 const INBOX_NS: &str = "loop_inbox";
+const EXTERNAL_CONV_NS: &str = "loop_external_conv";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct LoopStatus {
     #[serde(default)]
     pub running: bool,
+    #[serde(default)]
+    pub external: bool,
     #[serde(default)]
     pub step: u32,
     #[serde(default)]
@@ -71,10 +74,16 @@ pub(crate) async fn append<H: Host>(
     call_void(host, services::SESSION, "append_event", &request).await
 }
 
+#[cfg(test)]
 pub(crate) async fn start_turn<H: Host>(host: &H, session_id: &str) {
+    start_turn_with(host, session_id, false).await;
+}
+
+pub(crate) async fn start_turn_with<H: Host>(host: &H, session_id: &str, external: bool) {
     clear_cancel(host, session_id).await;
     let status = LoopStatus {
         running: true,
+        external,
         step: 0,
         detail: None,
     };
@@ -100,7 +109,50 @@ pub(crate) async fn finish_turn<H: Host>(host: &H, session_id: &str) {
     clear_cancel(host, session_id).await;
     let mut status = load_status(host, session_id).await;
     status.running = false;
+    status.external = false;
     let _ = put_status(host, session_id, &status).await;
+}
+
+pub(crate) async fn is_external_running<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<bool, HostError> {
+    Ok(get_status(host, session_id)
+        .await?
+        .is_some_and(|status| status.running && status.external))
+}
+
+pub(crate) async fn external_continuation<H: Host>(host: &H, session_id: &str) -> Option<String> {
+    let request = KvGetReq {
+        namespace: EXTERNAL_CONV_NS.to_owned(),
+        key: session_id.to_owned(),
+    };
+    call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &request)
+        .await
+        .ok()
+        .and_then(|response| response.value)
+        .and_then(|value| value.as_str().map(str::to_owned))
+}
+
+pub(crate) async fn set_external_continuation<H: Host>(
+    host: &H,
+    session_id: &str,
+    service: &str,
+) {
+    let request = KvPutReq {
+        namespace: EXTERNAL_CONV_NS.to_owned(),
+        key: session_id.to_owned(),
+        value: Value::String(service.to_owned()),
+    };
+    let _ = call_void(host, services::STORAGE, "kv_put", &request).await;
+}
+
+pub(crate) async fn clear_external_continuation<H: Host>(host: &H, session_id: &str) {
+    let request = KvDeleteReq {
+        namespace: EXTERNAL_CONV_NS.to_owned(),
+        key: session_id.to_owned(),
+    };
+    let _ = call_void(host, services::STORAGE, "kv_delete", &request).await;
 }
 
 pub(crate) async fn clear_stream<H: Host>(host: &H, session_id: &str) {
@@ -213,6 +265,7 @@ pub(crate) async fn reset_stale_running<H: Host>(host: &H) {
             && status.detail.is_none()
         {
             status.running = false;
+            status.external = false;
             let _ = put_status(host, &entry.key, &status).await;
         }
     }

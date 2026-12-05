@@ -30,6 +30,7 @@ pub(crate) async fn clear<H: Host>(host: &H, request: ClearReq) -> Result<ClearR
     store::save(host, &checkpoint).await?;
     store::clear_stream(host, &session_id).await;
     store::clear_cancel(host, &session_id).await;
+    store::clear_external_continuation(host, &session_id).await;
     Ok(ClearRes {
         session_id,
         cleared,

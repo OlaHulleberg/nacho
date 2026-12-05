@@ -1,4 +1,4 @@
-use nacho_contracts::agent::{CompactReq, LoopPhase, ResumeReq, RunTurnReq, SteerReq, SteerRes};
+use nacho_contracts::agent::{CompactReq, ResumeReq, RunTurnReq, SteerReq, SteerRes};
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use nacho_contracts::topics;
@@ -65,7 +65,7 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
     {
         return Err(HostError::new("empty_steer", "steer message is empty"));
     }
-    if external_turn_running(host, &request.session_id).await? {
+    if store::is_external_running(host, &request.session_id).await? {
         return Err(HostError::new(
             "steer_unsupported",
             "steer is not supported while an external turn is running",
@@ -79,15 +79,6 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
     });
     let _ = host.emit(topics::UI_UPDATED, payload).await;
     encode(&SteerRes { queued })
-}
-
-async fn external_turn_running<H: Host>(host: &H, session_id: &str) -> Result<bool, HostError> {
-    if !store::status(host, session_id).await?.running {
-        return Ok(false);
-    }
-    Ok(store::load(host, session_id)
-        .await?
-        .is_some_and(|checkpoint| matches!(checkpoint.phase, LoopPhase::PendingExternal { .. })))
 }
 
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {

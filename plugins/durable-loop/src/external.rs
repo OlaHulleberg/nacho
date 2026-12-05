@@ -40,6 +40,7 @@ pub(crate) async fn run<H: Host>(
         fresh: params.fresh,
         model_config: checkpoint.model_config.clone(),
     };
+    store::clear_external_continuation(host, &checkpoint.session_id).await;
     let result =
         call_json::<_, _, ExternalTurnRes>(host, params.service, "run_external_turn", &ext_req)
             .await;
@@ -50,7 +51,7 @@ pub(crate) async fn run<H: Host>(
     }
     checkpoint.step += 1;
     match result {
-        Ok(res) => complete(host, checkpoint, res.answer).await?,
+        Ok(res) => complete(host, checkpoint, params.service, res.answer).await?,
         Err(error) => fail(host, checkpoint, error.message, Some(&error.code)).await?,
     }
     Ok(machine::turn_response(checkpoint, 1))
@@ -59,6 +60,7 @@ pub(crate) async fn run<H: Host>(
 async fn complete<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
+    service: &str,
     answer: String,
 ) -> Result<(), HostError> {
     let has_answer = !answer.trim().is_empty();
@@ -73,7 +75,7 @@ async fn complete<H: Host>(
     }
     machine::set_completed(checkpoint, &answer);
     store::save(host, checkpoint).await?;
-    store::finish_turn(host, &checkpoint.session_id).await;
+    store::set_external_continuation(host, &checkpoint.session_id, service).await;
     if has_answer {
         let event = json!({ "role": "assistant", "content": &answer });
         store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
@@ -96,7 +98,6 @@ async fn fail<H: Host>(
 ) -> Result<(), HostError> {
     machine::set_failed(checkpoint, &error);
     store::save(host, checkpoint).await?;
-    store::finish_turn(host, &checkpoint.session_id).await;
     on_failure(host, checkpoint, &error, error_code).await
 }
 

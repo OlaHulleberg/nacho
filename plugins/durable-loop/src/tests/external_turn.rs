@@ -18,10 +18,12 @@ use crate::host::{Host, HostError, HostFuture, decode, encode};
 use crate::{api, driver, store};
 
 const EXT_SERVICE: &str = "service.external_loop";
+const EXT_SERVICE_B: &str = "service.external_loop_b";
 
 struct ExternalHost {
     fake: FakeHost,
     route_external: AtomicBool,
+    ext_service: Mutex<&'static str>,
     ext_requests: Mutex<Vec<ExternalTurnReq>>,
     ext_reply: Mutex<Option<Result<ExternalTurnRes, HostError>>>,
     cancel_events: Mutex<Vec<Value>>,
@@ -37,6 +39,7 @@ impl Default for ExternalHost {
         Self {
             fake: FakeHost::default(),
             route_external: AtomicBool::new(true),
+            ext_service: Mutex::new(EXT_SERVICE),
             ext_requests: Mutex::default(),
             ext_reply: Mutex::default(),
             cancel_events: Mutex::default(),
@@ -69,7 +72,11 @@ impl Host for ExternalHost {
         input: Value,
     ) -> HostFuture<'a, Result<Value, HostError>> {
         Box::pin(async move {
-            if (service, method) == (EXT_SERVICE, "run_external_turn") {
+            let target = *self
+                .ext_service
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if (service, method) == (target, "run_external_turn") {
                 self.ext_requests
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -117,8 +124,12 @@ impl Host for ExternalHost {
                 return Ok(value);
             }
             let mut payload: PreTurnPayload = decode(value)?;
+            let target = *self
+                .ext_service
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             payload.model_config.account_id = Some("cli-acct".to_owned());
-            payload.external_loop_service = Some(EXT_SERVICE.to_owned());
+            payload.external_loop_service = Some(target.to_owned());
             encode(&payload)
         })
     }
@@ -518,12 +529,18 @@ fn admitted_native_turn_append_failure_recovers_via_resume() {
     );
 }
 
+fn request_with_account(account_id: &str) -> nacho_contracts::agent::RunTurnReq {
+    let mut req = request(4, None);
+    req.model_config.account_id = Some(account_id.to_owned());
+    req
+}
+
 #[test]
 fn external_turn_sets_fresh_after_clear_and_intervening_native_turn() {
     let host = ExternalHost::default();
     host.set_answer("external reply");
 
-    block_on(driver::run_turn(&host, request(4, None))).expect("external 1");
+    block_on(driver::run_turn(&host, request_with_account("cli-acct"))).expect("external 1");
     assert!(dispatch_clear(&host).cleared);
 
     host.route_external.store(false, Ordering::Relaxed);
@@ -532,7 +549,8 @@ fn external_turn_sets_fresh_after_clear_and_intervening_native_turn() {
         .lock()
         .unwrap()
         .push_back(response("native reply", Vec::new()));
-    let native = block_on(driver::run_turn(&host, request(4, None))).expect("native turn");
+    let native =
+        block_on(driver::run_turn(&host, request_with_account("cli-acct"))).expect("native turn");
     assert_eq!(
         native.phase,
         LoopPhase::Completed {
@@ -541,16 +559,30 @@ fn external_turn_sets_fresh_after_clear_and_intervening_native_turn() {
     );
 
     host.route_external.store(true, Ordering::Relaxed);
-    block_on(driver::run_turn(&host, request(4, None))).expect("external 2");
+    block_on(driver::run_turn(&host, request_with_account("cli-acct"))).expect("external 2");
 
-    let flags: Vec<bool> = host
-        .ext_requests
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|req| req.fresh)
-        .collect();
+    let reqs = host.ext_requests.lock().unwrap();
+    let flags: Vec<bool> = reqs.iter().map(|req| req.fresh).collect();
+    let has_system: Vec<bool> = reqs.iter().map(|req| req.system_prompt.is_some()).collect();
     assert_eq!(flags, vec![true, true]);
+    assert_eq!(has_system, vec![true, true]);
+}
+
+#[test]
+fn external_turn_switches_service_with_same_config_as_fresh() {
+    let host = ExternalHost::default();
+    host.set_answer("reply");
+
+    block_on(driver::run_turn(&host, request_with_account("cli-acct"))).expect("service a");
+    *host.ext_service.lock().unwrap() = EXT_SERVICE_B;
+    block_on(driver::run_turn(&host, request_with_account("cli-acct"))).expect("service b 1");
+    block_on(driver::run_turn(&host, request_with_account("cli-acct"))).expect("service b 2");
+
+    let reqs = host.ext_requests.lock().unwrap();
+    let flags: Vec<bool> = reqs.iter().map(|req| req.fresh).collect();
+    let has_system: Vec<bool> = reqs.iter().map(|req| req.system_prompt.is_some()).collect();
+    assert_eq!(flags, vec![true, true, false]);
+    assert_eq!(has_system, vec![true, true, false]);
 }
 
 #[test]
@@ -639,8 +671,64 @@ fn external_turn_sets_fresh_after_clear_and_pre_dispatch_stop() {
     assert_eq!(flags, vec![true, true]);
 }
 
+fn assert_no_leaked_steer_on_native_turn(host: &ExternalHost) {
+    host.route_external.store(false, Ordering::Relaxed);
+    host.fake
+        .completions
+        .lock()
+        .unwrap()
+        .push_back(response("native done", Vec::new()));
+    let native = block_on(driver::run_turn(host, request(4, None))).expect("native turn");
+    assert_eq!(
+        native.phase,
+        LoopPhase::Completed {
+            answer: "native done".to_owned()
+        }
+    );
+    let sent = requests(&host.fake);
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0]
+            .messages
+            .iter()
+            .all(|msg| !msg.content.contains("leaked steer"))
+    );
+}
+
 #[test]
-fn turn_status_not_running_during_external_failure_done() {
+fn steer_rejected_during_external_completion_finalization() {
+    let host = ExternalHost::default();
+    host.set_answer("external done");
+    *host.hold_topic.lock().unwrap() = Some(topics::AGENT_DONE);
+
+    let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
+    assert!(block_on(store::status(&host, "session")).unwrap().running);
+
+    let steer_err = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "steer",
+        json!({ "session_id": "session", "content": "leaked steer" }),
+    ))
+    .unwrap_err();
+    assert_eq!(steer_err.code, "steer_unsupported");
+
+    *host.hold_topic.lock().unwrap() = None;
+    host.release.notify_one();
+    let res = block_on(turn).expect("completed turn");
+    assert_eq!(
+        res.phase,
+        LoopPhase::Completed {
+            answer: "external done".to_owned()
+        }
+    );
+    assert_no_leaked_steer_on_native_turn(&host);
+}
+
+#[test]
+fn steer_rejected_during_external_failure_finalization() {
     let host = ExternalHost::default();
     host.set_error("auth_expired", "token expired");
     *host.hold_topic.lock().unwrap() = Some(topics::AGENT_DONE);
@@ -648,7 +736,16 @@ fn turn_status_not_running_during_external_failure_done() {
     let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
     let mut context = Context::from_waker(Waker::noop());
     assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
-    assert!(!block_on(store::status(&host, "session")).unwrap().running);
+    assert!(block_on(store::status(&host, "session")).unwrap().running);
+
+    let steer_err = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "steer",
+        json!({ "session_id": "session", "content": "leaked steer" }),
+    ))
+    .unwrap_err();
+    assert_eq!(steer_err.code, "steer_unsupported");
 
     *host.hold_topic.lock().unwrap() = None;
     host.release.notify_one();
@@ -659,10 +756,11 @@ fn turn_status_not_running_during_external_failure_done() {
             error: "token expired".to_owned()
         }
     );
+    assert_no_leaked_steer_on_native_turn(&host);
 }
 
 #[test]
-fn turn_status_not_running_during_external_cancel_done() {
+fn steer_rejected_during_external_cancel_finalization() {
     let host = ExternalHost::default();
     host.set_answer("should not run");
     *host.hold_topic.lock().unwrap() = Some(topics::AGENT_THINKING);
@@ -682,7 +780,16 @@ fn turn_status_not_running_during_external_cancel_done() {
     *host.hold_topic.lock().unwrap() = Some(topics::AGENT_DONE);
     host.release.notify_one();
     assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
-    assert!(!block_on(store::status(&host, "session")).unwrap().running);
+    assert!(block_on(store::status(&host, "session")).unwrap().running);
+
+    let steer_err = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "steer",
+        json!({ "session_id": "session", "content": "leaked steer" }),
+    ))
+    .unwrap_err();
+    assert_eq!(steer_err.code, "steer_unsupported");
 
     *host.hold_topic.lock().unwrap() = None;
     host.release.notify_one();
@@ -693,6 +800,7 @@ fn turn_status_not_running_during_external_cancel_done() {
             answer: "Stopped.".to_owned()
         }
     );
+    assert_no_leaked_steer_on_native_turn(&host);
 }
 
 #[test]

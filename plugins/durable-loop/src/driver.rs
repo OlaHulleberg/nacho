@@ -2,7 +2,7 @@ use nacho_contracts::agent::{
     LoopCheckpoint, LoopPhase, PromptUsage, ResumeReq, RunTurnReq, TurnRes,
 };
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
-use nacho_contracts::llm::{CompleteReq, CompleteRes, ModelConfig, ToolDef};
+use nacho_contracts::llm::{CompleteReq, CompleteRes, ToolDef};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
@@ -46,7 +46,12 @@ pub(crate) async fn run_turn<H: Host>(
     let fresh = previous
         .as_ref()
         .is_none_or(|checkpoint| checkpoint.messages.is_empty());
-    let external_fresh = is_external_fresh(previous.as_ref(), &request.model_config, fresh);
+    let external_fresh = fresh
+        || store::external_continuation(host, &request.session_id)
+            .await
+            .as_deref()
+            != external_service.as_deref();
+    let is_external = external_service.is_some();
     let mut checkpoint = machine::new_turn(previous, &request);
     if let Some(service) = external_service {
         checkpoint.phase = LoopPhase::PendingExternal { service };
@@ -55,7 +60,7 @@ pub(crate) async fn run_turn<H: Host>(
         hooks::inject_system_prompt(host, &mut checkpoint).await?;
     }
     store::save(host, &checkpoint).await?;
-    store::start_turn(host, &checkpoint.session_id).await;
+    store::start_turn_with(host, &checkpoint.session_id, is_external).await;
     let result = run_admitted_turn(host, checkpoint, &request, external_fresh).await;
     store::finish_turn(host, &request.session_id).await;
     result
@@ -70,23 +75,6 @@ async fn run_admitted_turn<H: Host>(
     append_user_turn(host, &checkpoint.session_id, request).await?;
     emit_ui(host, &checkpoint).await;
     execute_turn(host, checkpoint, request, external_fresh).await
-}
-
-fn is_external_fresh(
-    previous: Option<&LoopCheckpoint>,
-    model_config: &ModelConfig,
-    fresh: bool,
-) -> bool {
-    fresh
-        || previous.is_none_or(|checkpoint| {
-            !matches!(checkpoint.phase, LoopPhase::Completed { .. })
-                || checkpoint.model_config.provider != model_config.provider
-                || checkpoint.model_config.account_id != model_config.account_id
-                || checkpoint
-                    .messages
-                    .last()
-                    .is_none_or(|message| message.role != "assistant")
-        })
 }
 
 async fn execute_turn<H: Host>(
@@ -107,6 +95,7 @@ async fn execute_turn<H: Host>(
         )
         .await;
     }
+    store::clear_external_continuation(host, &checkpoint.session_id).await;
     drive(host, checkpoint, request.step_budget).await
 }
 
@@ -603,7 +592,7 @@ pub(crate) async fn cancelled<H: Host>(
 ) -> Result<(), HostError> {
     machine::set_completed(checkpoint, "Stopped.");
     store::save(host, checkpoint).await?;
-    store::finish_turn(host, &checkpoint.session_id).await;
+    store::clear_stream(host, &checkpoint.session_id).await;
     store::clear_steer(host, &checkpoint.session_id).await;
     let payload = json!({
         "session_id": &checkpoint.session_id,
