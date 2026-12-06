@@ -6,6 +6,10 @@ use serde_json::{Value, json};
 
 use crate::client;
 use crate::host::{Host, HostError};
+use crate::url::{
+    encode_path_segments, percent_encode_segment, repo_prefix, validate_and_encode_file_path,
+    validate_positive_number, validate_ref_name, validate_state,
+};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CreateRepoArgs {
@@ -377,109 +381,6 @@ pub(crate) async fn comment_issue<H: Host>(
         "id": res["id"],
         "html_url": res["html_url"],
     }))
-}
-
-fn validate_repo_segment(label: &str, raw: &str) -> Result<(), HostError> {
-    let invalid = raw.is_empty()
-        || raw == "."
-        || raw == ".."
-        || raw.chars().any(|ch| {
-            ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '\\' | '?' | '#')
-        });
-    if invalid {
-        return Err(HostError::new(
-            "invalid_argument",
-            format!("invalid {label} `{raw}`"),
-        ));
-    }
-    Ok(())
-}
-
-fn percent_encode_segment(segment: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[usize::from(byte >> 4)]));
-            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
-    }
-    out
-}
-
-fn repo_prefix(owner: &str, repo: &str) -> Result<String, HostError> {
-    validate_repo_segment("owner", owner)?;
-    validate_repo_segment("repo", repo)?;
-    Ok(format!(
-        "/repos/{}/{}",
-        percent_encode_segment(owner),
-        percent_encode_segment(repo),
-    ))
-}
-
-fn validate_and_encode_file_path(path: &str) -> Result<String, HostError> {
-    let trimmed = path.trim_start_matches('/');
-    let bad_chars = trimmed.is_empty()
-        || trimmed.ends_with('/')
-        || trimmed.chars().any(|ch| ch.is_control() || ch == '\\');
-    if bad_chars
-        || trimmed
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(HostError::new(
-            "invalid_argument",
-            format!("invalid file path `{path}`"),
-        ));
-    }
-    Ok(encode_path_segments(trimmed))
-}
-
-fn validate_ref_name(label: &str, raw: &str) -> Result<(), HostError> {
-    let bad_chars = raw.is_empty()
-        || raw.starts_with('/')
-        || raw.ends_with('/')
-        || raw
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\');
-    if bad_chars
-        || raw
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(HostError::new(
-            "invalid_argument",
-            format!("invalid {label} `{raw}`"),
-        ));
-    }
-    Ok(())
-}
-
-fn encode_path_segments(raw: &str) -> String {
-    raw.split('/')
-        .map(percent_encode_segment)
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-fn validate_state(state: &str) -> Result<&str, HostError> {
-    match state {
-        "open" | "closed" | "all" => Ok(state),
-        _ => Err(HostError::new(
-            "invalid_argument",
-            format!("state must be one of `open`, `closed`, or `all`, got `{state}`"),
-        )),
-    }
-}
-
-fn validate_positive_number(number: u64) -> Result<(), HostError> {
-    if number == 0 {
-        return Err(HostError::new("invalid_argument", "number must be >= 1"));
-    }
-    Ok(())
 }
 
 fn pr_summary(pr: &Value) -> Value {
