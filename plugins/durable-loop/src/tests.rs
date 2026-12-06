@@ -30,6 +30,7 @@ mod clear_tests;
 mod command_tests;
 mod compact_tests;
 mod compaction_expiry;
+mod external_turn;
 
 use crate::api;
 use crate::driver;

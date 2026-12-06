@@ -65,6 +65,12 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
     {
         return Err(HostError::new("empty_steer", "steer message is empty"));
     }
+    if store::is_external_running(host, &request.session_id).await? {
+        return Err(HostError::new(
+            "steer_unsupported",
+            "steer is not supported while an external turn is running",
+        ));
+    }
     let queued = store::enqueue_steer(host, &request).await?;
     let payload = json!({
         "session_id": &request.session_id,

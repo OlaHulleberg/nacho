@@ -18,7 +18,9 @@ pub(crate) async fn clear<H: Host>(host: &H, request: ClearReq) -> Result<ClearR
     let cleared = !checkpoint.messages.is_empty()
         || matches!(
             checkpoint.phase,
-            LoopPhase::PendingModel | LoopPhase::PendingExec { .. }
+            LoopPhase::PendingModel
+                | LoopPhase::PendingExec { .. }
+                | LoopPhase::PendingExternal { .. }
         );
     checkpoint.phase = LoopPhase::Idle;
     checkpoint.step = 0;

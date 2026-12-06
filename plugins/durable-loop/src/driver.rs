@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::attachments;
 use crate::compact;
+use crate::external;
 use crate::hooks::{self, TurnAdmission};
 use crate::host::{Host, HostError, call_json};
 use crate::machine::{self, Advance, ExecCall};
@@ -24,26 +25,101 @@ pub(crate) async fn run_turn<H: Host>(
     resolve_turn_attachments(host, &mut request).await;
     let previous = store::load(host, &request.session_id).await?;
     let turn_id = machine::next_turn_id(previous.as_ref());
-    request.model_config = match hooks::emit_pre_turn(host, &request, turn_id).await? {
-        TurnAdmission::Admit(model_config) => model_config,
+    let external_service = match hooks::emit_pre_turn(host, &request, turn_id).await? {
+        TurnAdmission::Admit {
+            model_config,
+            external_service,
+        } => {
+            request.model_config = model_config;
+            external_service
+        }
         TurnAdmission::Deny(reason) => {
             return deny_turn(host, previous, &request, turn_id, reason).await;
         }
     };
+    if external_service.is_some() && request.step_budget == Some(0) {
+        return Err(HostError::new(
+            "unsupported_step_budget",
+            "external turns require a nonzero step budget",
+        ));
+    }
     let fresh = previous
         .as_ref()
         .is_none_or(|checkpoint| checkpoint.messages.is_empty());
+    let external_fresh = match external_service.as_deref() {
+        Some(service) => external_is_fresh(host, previous.as_ref(), &request, service, fresh).await,
+        None => false,
+    };
+    let is_external = external_service.is_some();
     let mut checkpoint = machine::new_turn(previous, &request);
+    if let Some(service) = external_service {
+        checkpoint.phase = LoopPhase::PendingExternal { service };
+    }
     if fresh && checkpoint.model_config.provider != MOCK_PROVIDER {
         hooks::inject_system_prompt(host, &mut checkpoint).await?;
     }
     store::save(host, &checkpoint).await?;
-    store::start_turn(host, &checkpoint.session_id).await;
-    append_user_turn(host, &checkpoint.session_id, &request).await?;
-    emit_ui(host, &checkpoint).await;
-    let result = drive(host, checkpoint, request.step_budget).await;
+    store::start_turn_with(host, &checkpoint.session_id, is_external).await;
+    let result = run_admitted_turn(host, checkpoint, &request, external_fresh).await;
     store::finish_turn(host, &request.session_id).await;
     result
+}
+
+async fn external_is_fresh<H: Host>(
+    host: &H,
+    previous: Option<&LoopCheckpoint>,
+    request: &RunTurnReq,
+    service: &str,
+    fresh: bool,
+) -> bool {
+    if fresh {
+        return true;
+    }
+    let Some(prev) = previous else {
+        return true;
+    };
+    if !matches!(prev.phase, LoopPhase::Completed { .. })
+        || prev.model_config.provider != request.model_config.provider
+        || prev.model_config.model != request.model_config.model
+        || prev.model_config.account_id != request.model_config.account_id
+    {
+        return true;
+    }
+    store::external_receipt(host, &request.session_id)
+        .await
+        .is_none_or(|receipt| receipt.service != service || receipt.turn_id != prev.turn_id)
+}
+
+async fn run_admitted_turn<H: Host>(
+    host: &H,
+    checkpoint: LoopCheckpoint,
+    request: &RunTurnReq,
+    external_fresh: bool,
+) -> Result<TurnRes, HostError> {
+    append_user_turn(host, &checkpoint.session_id, request).await?;
+    emit_ui(host, &checkpoint).await;
+    execute_turn(host, checkpoint, request, external_fresh).await
+}
+
+async fn execute_turn<H: Host>(
+    host: &H,
+    mut checkpoint: LoopCheckpoint,
+    request: &RunTurnReq,
+    fresh: bool,
+) -> Result<TurnRes, HostError> {
+    if let LoopPhase::PendingExternal { service } = checkpoint.phase.clone() {
+        return external::run(
+            host,
+            &mut checkpoint,
+            external::ExternalRun {
+                service: &service,
+                request,
+                fresh,
+            },
+        )
+        .await;
+    }
+    drive(host, checkpoint, request.step_budget).await
 }
 
 async fn deny_turn<H: Host>(
@@ -91,7 +167,7 @@ async fn append_user_turn<H: Host>(
 }
 
 pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, HostError> {
-    let checkpoint = store::load(host, &request.session_id)
+    let mut checkpoint = store::load(host, &request.session_id)
         .await?
         .ok_or_else(|| {
             HostError::new(
@@ -102,11 +178,29 @@ pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Turn
     if machine::terminal(&checkpoint.phase) {
         return Ok(machine::turn_response(&checkpoint, 0));
     }
+    if matches!(checkpoint.phase, LoopPhase::PendingExternal { .. }) {
+        return fail_interrupted_external(host, &mut checkpoint).await;
+    }
     store::resume_turn(host, &checkpoint.session_id, checkpoint.step).await;
     emit_ui(host, &checkpoint).await;
     let result = drive(host, checkpoint, request.step_budget).await;
     store::finish_turn(host, &request.session_id).await;
     result
+}
+
+async fn fail_interrupted_external<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+) -> Result<TurnRes, HostError> {
+    if store::status(host, &checkpoint.session_id).await?.running {
+        return Err(compact::busy(&checkpoint.session_id));
+    }
+    let error = "external turn interrupted and cannot be resumed";
+    machine::set_failed(checkpoint, error);
+    store::save(host, checkpoint).await?;
+    on_failure(host, checkpoint, error, Some("external_turn_interrupted")).await?;
+    store::finish_turn(host, &checkpoint.session_id).await;
+    Ok(machine::turn_response(checkpoint, 0))
 }
 
 async fn drive<H: Host>(
@@ -369,7 +463,7 @@ async fn on_done<H: Host>(
     Ok(())
 }
 
-async fn on_failure<H: Host>(
+pub(crate) async fn on_failure<H: Host>(
     host: &H,
     checkpoint: &LoopCheckpoint,
     error: &str,
@@ -515,7 +609,10 @@ async fn recover_model_error<H: Host>(
     Ok(())
 }
 
-async fn cancelled<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result<(), HostError> {
+pub(crate) async fn cancelled<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+) -> Result<(), HostError> {
     machine::set_completed(checkpoint, "Stopped.");
     store::save(host, checkpoint).await?;
     store::clear_stream(host, &checkpoint.session_id).await;
@@ -532,7 +629,7 @@ async fn cancelled<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result
     Ok(())
 }
 
-async fn emit_thinking<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {
+pub(crate) async fn emit_thinking<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {
     let payload = json!({
         "session_id": &checkpoint.session_id,
         "turn_id": checkpoint.turn_id,
@@ -541,7 +638,7 @@ async fn emit_thinking<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {
     let _ = host.emit(topics::AGENT_THINKING, payload).await;
 }
 
-async fn emit_ui<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {
+pub(crate) async fn emit_ui<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {
     let _ = host
         .emit(topics::UI_UPDATED, step_payload(checkpoint))
         .await;
