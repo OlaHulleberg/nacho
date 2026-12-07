@@ -230,8 +230,6 @@ fn assistant_parts(message: &ChatMessage) -> Vec<Value> {
 
 fn tool_parts(message: &ChatMessage, messages: &[ChatMessage], index: usize) -> Vec<Value> {
     let name = tool_name(messages, index, message.tool_call_id.as_deref());
-    // Text-only for tool results in this change: images are noted as omitted
-    // rather than sent as multimodal `functionResponse.parts`.
     let content = multimodal::tool_result_text(message);
     vec![json!({
         "functionResponse": {

@@ -404,6 +404,14 @@ fn external_tool_result(input: &Value) -> Value {
             }]
         });
     }
+    if name == "schema_bad_images" {
+        return json!({
+            "ok": true,
+            "summary": "screenshot taken",
+            "output": "screenshot taken",
+            "images": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+        });
+    }
     external_result()
 }
 
@@ -681,6 +689,17 @@ fn external_tool_with_malformed_images_fails_without_leaking_data() {
     assert!(response.images.is_empty());
     assert!(!response.output.contains("iVBOR"));
     assert!(response.output.contains("mime type"));
+}
+
+#[test]
+fn external_tool_with_schema_malformed_images_fails_without_leaking_data() {
+    let host = FakeHost::new();
+    register(&host, "plugin.custom", "schema_bad_images", "service.custom");
+    let response = invoke(&host, "schema_bad_images", json!({}));
+    assert!(!response.ok);
+    assert!(response.images.is_empty());
+    assert!(!response.output.contains("iVBOR"));
+    assert!(response.output.contains("malformed"));
 }
 
 #[test]

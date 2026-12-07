@@ -7,9 +7,6 @@ pub enum MessagePart<'a> {
     Image(&'a ImageAttachment),
 }
 
-/// Text for a tool result on an adapter that stays text-only: the tool
-/// output plus a note when images were left out, so the model is not misled
-/// into thinking nothing was captured.
 pub fn tool_result_text(message: &ChatMessage) -> String {
     if message.images.is_empty() {
         return message.content.clone();

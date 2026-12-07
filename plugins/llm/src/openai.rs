@@ -142,8 +142,6 @@ fn message(message: &ChatMessage) -> Value {
 }
 
 fn message_content(message: &ChatMessage) -> Value {
-    // Tool messages never carry image parts: `role == "tool"` must not emit
-    // `image_url` arrays. Images stay text-only with an omission note.
     if message.role == "tool" {
         return Value::from(multimodal::tool_result_text(message));
     }

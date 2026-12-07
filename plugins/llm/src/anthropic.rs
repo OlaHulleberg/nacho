@@ -214,8 +214,6 @@ fn tool_blocks(message: &ChatMessage) -> Vec<Value> {
             "content": message.content
         })];
     }
-    // Build the blocks directly: tool JSON must not run through
-    // `multimodal::parts`, which parses user `[Image: ... ref=...]` mentions.
     let mut content = Vec::new();
     if !message.content.is_empty() {
         content.push(json!({ "type": "text", "text": message.content }));
@@ -624,8 +622,6 @@ mod tests {
         });
         request.messages.push(ChatMessage {
             role: "tool".to_owned(),
-            // A `[Image: ...]` mention must pass through as plain text:
-            // tool JSON never runs through `multimodal::parts`.
             content: "[Image: shot ref=img-1]".to_owned(),
             images: vec![ImageAttachment {
                 id: "img-1".to_owned(),

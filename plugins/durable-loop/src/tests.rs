@@ -240,7 +240,10 @@ fn tool_result_images_land_on_the_tool_message() {
 
 #[test]
 fn tool_result_images_are_stripped_from_serialized_content() {
-    let mut host = FakeHost::default();
+    let mut host = FakeHost {
+        tools: true,
+        ..FakeHost::default()
+    };
     host.extra_tools.push("screenshot".to_owned());
     host.completions
         .lock()
@@ -278,6 +281,19 @@ fn tool_result_images_are_stripped_from_serialized_content() {
     let content: Value = serde_json::from_str(&message.content).expect("tool json");
     assert!(content.get("images").is_none());
     assert_eq!(content["output"], json!("tool-ok"));
+    let event = host
+        .events
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .find(|(kind, _)| kind == "tool_result")
+        .expect("tool_result event")
+        .1
+        .clone();
+    assert_eq!(
+        event["result"]["images"].as_array().map(Vec::len),
+        Some(1)
+    );
 }
 
 #[test]

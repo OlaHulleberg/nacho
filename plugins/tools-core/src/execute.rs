@@ -543,22 +543,28 @@ async fn external_tool<H: Host>(
     let value = host.call(&tool.service, "invoke_tool", input).await?;
     match serde_json::from_value::<InvokeToolRes>(value.clone()) {
         Ok(response) => {
-            // Validate exactly once, here: a malformed image rejects the
-            // whole result instead of falling back to a text-only one.
             let images = validate_tool_images(&response.images)?;
             Ok(InvokeToolRes { images, ..response })
         }
-        Err(_) => Ok(InvokeToolRes {
-            ok: true,
-            summary: format!("{} completed", request.tool_name),
-            output: value.to_string(),
-            file_path: None,
-            additions: 0,
-            deletions: 0,
-            backend_used: None,
-            exit_code: None,
-            images: Vec::new(),
-        }),
+        Err(_) => {
+            if value.get("images").is_some() {
+                return Err(HostError::new(
+                    "invalid_tool_images",
+                    "tool result images are malformed",
+                ));
+            }
+            Ok(InvokeToolRes {
+                ok: true,
+                summary: format!("{} completed", request.tool_name),
+                output: value.to_string(),
+                file_path: None,
+                additions: 0,
+                deletions: 0,
+                backend_used: None,
+                exit_code: None,
+                images: Vec::new(),
+            })
+        }
     }
 }
 

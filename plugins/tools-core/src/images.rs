@@ -1,32 +1,15 @@
-//! Validation for image attachments carried on tool results.
-//!
-//! Plugins are untrusted input here: a tool result is validated exactly once,
-//! in tools-core, before it can reach the durable loop or any model adapter.
-//! Malformed images are rejected outright — they are never copied into an
-//! error message and never fall back to a text-only result.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nacho_contracts::llm::ImageAttachment;
 
 use crate::host::HostError;
 
-/// Maximum number of images a single tool result may carry.
 pub const MAX_TOOL_RESULT_IMAGES: usize = 4;
-/// Maximum decoded size of a single image.
 pub const MAX_TOOL_IMAGE_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum total decoded size of all images in one tool result.
 pub const MAX_TOOL_IMAGES_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
-/// Longest base64 text that can still decode to [`MAX_TOOL_IMAGE_BYTES`]
-/// bytes, so oversized payloads are rejected before any decoding happens.
 const MAX_ENCODED_LEN: usize = 2_796_204;
 
-/// Validate the images on a tool result and return normalized copies.
-///
-/// Normalization derives `size_bytes` from the decoded bytes and rewrites
-/// the declared `mime_type` to the sniffed media type (`image/jpg` becomes
-/// `image/jpeg`, parameters after `;` are dropped). Any failure rejects the
-/// whole result; the error never contains image data.
 pub(crate) fn validate_tool_images(
     images: &[ImageAttachment],
 ) -> Result<Vec<ImageAttachment>, HostError> {
@@ -72,8 +55,6 @@ fn decode_image(image: &ImageAttachment, index: usize) -> Result<Vec<u8>, HostEr
     Ok(decoded)
 }
 
-/// Detect the media type from magic bytes. Only the four types the adapters
-/// can send are accepted.
 fn sniffed_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 8 && bytes[..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
         Some("image/png")
@@ -91,7 +72,6 @@ fn sniffed_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Strip parameters, lowercase, and normalize `image/jpg` to `image/jpeg`.
 fn normalized_mime(mime: &str) -> String {
     let base = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
     if base == "image/jpg" {
@@ -107,11 +87,8 @@ fn invalid(message: &str) -> HostError {
 
 #[cfg(test)]
 mod tests {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-
     use super::*;
 
-    /// A 1x1 transparent PNG (68 bytes once decoded).
     const PNG_1X1: &str =
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=";
 

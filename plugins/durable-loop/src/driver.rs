@@ -513,9 +513,6 @@ async fn exec_step<H: Host>(
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return cancelled(host, checkpoint).await;
     }
-    // Tool-result images live on the tool message, not inside its serialized
-    // content; the `tool_result` event below still carries them in
-    // `payload.result.images` for session views.
     let (serialized, images) = split_tool_result(&result);
     let next_phase = machine::accept_tool_result(checkpoint, &call.call_id, &serialized, images);
     store::save(host, checkpoint).await?;
@@ -532,9 +529,6 @@ async fn exec_step<H: Host>(
     Ok(())
 }
 
-/// Split a tool result value into the text serialized onto the tool
-/// message and the typed images kept on that message. Results that are not
-/// tool results (for example `code_exec` runs) keep their shape untouched.
 fn split_tool_result(result: &Value) -> (String, Vec<ImageAttachment>) {
     let Ok(mut response) = serde_json::from_value::<InvokeToolRes>(result.clone()) else {
         return (
