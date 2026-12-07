@@ -109,6 +109,13 @@ pub(crate) struct ListIssuesArgs {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct ReadIssueArgs {
+    pub owner: String,
+    pub repo: String,
+    pub number: u64,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct CommentIssueArgs {
     pub owner: String,
     pub repo: String,
@@ -365,6 +372,26 @@ pub(crate) async fn list_issues<H: Host>(
         })
         .unwrap_or_default();
     Ok(json!({ "issues": items }))
+}
+
+pub(crate) async fn read_issue<H: Host>(host: &H, args: ReadIssueArgs) -> Result<Value, HostError> {
+    let prefix = repo_prefix(&args.owner, &args.repo)?;
+    validate_positive_number(args.number)?;
+    let cfg = client::require_config(host).await?;
+    let path = format!("{prefix}/issues/{}", args.number);
+    let issue = client::request_json(host, &cfg, "GET", &path, None).await?;
+    if issue.get("pull_request").is_some_and(|v| !v.is_null()) {
+        return Err(HostError::new(
+            "not_an_issue",
+            format!(
+                "number {} is a pull request; use read_pr / github_read_pr instead",
+                args.number
+            ),
+        ));
+    }
+    let mut summary = issue_summary(&issue);
+    summary["body"] = issue["body"].clone();
+    Ok(summary)
 }
 
 pub(crate) async fn comment_issue<H: Host>(

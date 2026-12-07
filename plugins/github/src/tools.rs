@@ -49,7 +49,7 @@ pub(crate) async fn invoke_tool<H: Host>(
         "github_create_pr" | "github_list_prs" | "github_read_pr" | "github_merge_pr" => {
             invoke_pr_tool(host, &request.tool_name, request.arguments).await
         }
-        "github_create_issue" | "github_list_issues" | "github_comment_issue" => {
+        "github_create_issue" | "github_list_issues" | "github_read_issue" | "github_comment_issue" => {
             invoke_issue_tool(host, &request.tool_name, request.arguments).await
         }
         other => Err(HostError::new(
@@ -141,6 +141,11 @@ async fn invoke_issue_tool<H: Host>(
             let res = ops::list_issues(host, decode(args)?).await?;
             let count = res["issues"].as_array().map_or(0, Vec::len);
             Ok(ok_json(format!("Listed {count} issues"), &res))
+        }
+        "github_read_issue" => {
+            let res = ops::read_issue(host, decode(args)?).await?;
+            let num = res["number"].as_u64().unwrap_or(0);
+            Ok(ok_json(format!("Read issue #{num}"), &res))
         }
         _ => {
             let res = ops::comment_issue(host, decode(args)?).await?;
@@ -319,6 +324,15 @@ fn issue_defs() -> Vec<ToolDef> {
                 "state": {"type": "string", "enum": ["open", "closed", "all"]}
             },
             "required": ["owner", "repo"]
+        })),
+        def("github_read_issue", "Read details of a GitHub issue.", json!({
+            "type": "object",
+            "properties": {
+                "owner": {"type": "string"},
+                "repo": {"type": "string"},
+                "number": {"type": "integer"}
+            },
+            "required": ["owner", "repo", "number"]
         })),
         def("github_comment_issue", "Post a comment on a GitHub issue or pull request.", json!({
             "type": "object",

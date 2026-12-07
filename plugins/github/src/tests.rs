@@ -81,6 +81,30 @@ impl FakeHost {
                 })
                 .to_string(),
             )
+        } else if req.url.ends_with("/issues/5") {
+            (
+                200,
+                json!({
+                    "number": 5,
+                    "title": "Something is broken",
+                    "state": "open",
+                    "html_url": "https://github.com/octocat/demo/issues/5",
+                    "body": "Steps to reproduce..."
+                })
+                .to_string(),
+            )
+        } else if req.url.ends_with("/issues/6") {
+            (
+                200,
+                json!({
+                    "number": 6,
+                    "title": "Add feature",
+                    "state": "open",
+                    "html_url": "https://github.com/octocat/demo/pull/6",
+                    "pull_request": {"url": "https://api.github.com/repos/octocat/demo/pulls/6"}
+                })
+                .to_string(),
+            )
         } else if req.url.ends_with("/pulls/7/merge") {
             (
                 200,
@@ -145,14 +169,15 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 }
 
 #[test]
-fn mount_registers_thirteen_github_tools_and_unmounts_cleanly() {
+fn mount_registers_fourteen_github_tools_and_unmounts_cleanly() {
     let host = FakeHost::default();
     run(api::mount(&host)).unwrap();
     let tools = host.tools.lock().unwrap().clone();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
     assert!(tools.contains(&"github_create_repo".to_owned()));
     assert!(tools.contains(&"github_commit_files".to_owned()));
     assert!(tools.contains(&"github_merge_pr".to_owned()));
+    assert!(tools.contains(&"github_read_issue".to_owned()));
     run(api::unmount(&host)).unwrap();
     assert!(host.tools.lock().unwrap().is_empty());
 }
@@ -196,6 +221,37 @@ fn configure_and_invoke_repo_and_pr_tools() {
     .unwrap();
     assert!(pr_res.ok);
     assert!(pr_res.output.contains("\"number\": 7"));
+}
+
+#[test]
+fn read_issue_returns_summary_and_body_and_rejects_pull_requests() {
+    let host = FakeHost::default();
+    let cfg = GithubConfigureReq {
+        token: "ghs_test_token".to_owned(),
+        auth_mode: GithubAuthMode::AppInstallation,
+        app_id: Some("12345".to_owned()),
+        installation_id: Some("999".to_owned()),
+        api_base: None,
+    };
+    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
+    let res: Value = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "read_issue",
+        json!({"owner": "octocat", "repo": "demo", "number": 5}),
+    ))
+    .unwrap();
+    assert_eq!(res["number"], 5);
+    assert_eq!(res["title"], "Something is broken");
+    assert_eq!(res["body"], "Steps to reproduce...");
+    assert_eq!(res["html_url"], "https://github.com/octocat/demo/issues/5");
+    let pr = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "read_issue",
+        json!({"owner": "octocat", "repo": "demo", "number": 6}),
+    ));
+    assert!(pr.is_err());
 }
 
 #[test]
