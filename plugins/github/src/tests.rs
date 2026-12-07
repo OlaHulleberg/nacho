@@ -64,6 +64,9 @@ impl FakeHost {
 }
 
 fn mock_response(req: &HttpRequest) -> (u16, String) {
+    if let Some(found) = mock_list_response(req) {
+        return found;
+    }
     if let Some(found) = mock_issue_response(&req.url) {
         return found;
     }
@@ -103,6 +106,49 @@ fn mock_response(req: &HttpRequest) -> (u16, String) {
         )
     } else {
         (200, json!({}).to_string())
+    }
+}
+
+fn mock_list_response(req: &HttpRequest) -> Option<(u16, String)> {
+    if req.url.contains("/pulls?state=") {
+        let count = if req.url.contains("per_page=2") { 2 } else { 0 };
+        let items: Vec<Value> = (0..count)
+            .map(|i| {
+                json!({
+                    "number": i + 1,
+                    "title": format!("PR {}", i + 1),
+                    "state": "open",
+                    "draft": false,
+                    "html_url": format!("https://github.com/octocat/demo/pull/{}", i + 1),
+                    "head": {"ref": "feat/x", "sha": "abc123"},
+                    "base": {"ref": "main"}
+                })
+            })
+            .collect();
+        Some((200, Value::Array(items).to_string()))
+    } else if req.url.contains("/issues?state=") {
+        let items: Vec<Value> = if req.url.contains("per_page=2") {
+            vec![
+                json!({
+                    "number": 11,
+                    "title": "Real issue",
+                    "state": "open",
+                    "html_url": "https://github.com/octocat/demo/issues/11"
+                }),
+                json!({
+                    "number": 12,
+                    "title": "A pull request",
+                    "state": "open",
+                    "html_url": "https://github.com/octocat/demo/pull/12",
+                    "pull_request": {"url": "https://api.github.com/repos/octocat/demo/pulls/12"}
+                }),
+            ]
+        } else {
+            Vec::new()
+        };
+        Some((200, Value::Array(items).to_string()))
+    } else {
+        None
     }
 }
 
@@ -247,6 +293,101 @@ fn configure_and_invoke_repo_and_pr_tools() {
     .unwrap();
     assert!(pr_res.ok);
     assert!(pr_res.output.contains("\"number\": 7"));
+}
+
+#[test]
+fn list_prs_and_issues_page_and_report_has_more() {
+    let host = FakeHost::default();
+    let cfg = GithubConfigureReq {
+        token: "ghs_test_token".to_owned(),
+        auth_mode: GithubAuthMode::AppInstallation,
+        app_id: Some("12345".to_owned()),
+        installation_id: Some("999".to_owned()),
+        api_base: None,
+    };
+    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
+    take_urls(&host);
+    let prs: Value = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "list_prs",
+        json!({"owner": "octocat", "repo": "demo", "page": 2, "per_page": 2}),
+    ))
+    .unwrap();
+    assert_eq!(prs["page"], 2);
+    assert_eq!(prs["per_page"], 2);
+    assert_eq!(prs["has_more"], true);
+    assert_eq!(prs["pull_requests"].as_array().map_or(0, Vec::len), 2);
+    assert_eq!(
+        take_urls(&host),
+        vec!["https://api.github.com/repos/octocat/demo/pulls?state=open&page=2&per_page=2"]
+    );
+    let prs: Value = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "list_prs",
+        json!({"owner": "octocat", "repo": "demo"}),
+    ))
+    .unwrap();
+    assert_eq!(prs["page"], 1);
+    assert_eq!(prs["per_page"], 20);
+    assert_eq!(prs["has_more"], false);
+    assert_eq!(
+        take_urls(&host),
+        vec!["https://api.github.com/repos/octocat/demo/pulls?state=open&page=1&per_page=20"]
+    );
+    let issues: Value = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "list_issues",
+        json!({"owner": "octocat", "repo": "demo", "page": 1, "per_page": 2}),
+    ))
+    .unwrap();
+    assert_eq!(issues["page"], 1);
+    assert_eq!(issues["per_page"], 2);
+    assert_eq!(issues["has_more"], true);
+    assert_eq!(issues["issues"].as_array().map_or(0, Vec::len), 1);
+}
+
+#[test]
+fn list_pagination_out_of_range_rejected_without_http_calls() {
+    let host = FakeHost::default();
+    let cfg = GithubConfigureReq {
+        token: "ghs_test_token".to_owned(),
+        auth_mode: GithubAuthMode::AppInstallation,
+        app_id: Some("12345".to_owned()),
+        installation_id: Some("999".to_owned()),
+        api_base: None,
+    };
+    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
+    take_urls(&host);
+    for (method, payload) in [
+        (
+            "list_prs",
+            json!({"owner": "octocat", "repo": "demo", "page": 0}),
+        ),
+        (
+            "list_issues",
+            json!({"owner": "octocat", "repo": "demo", "per_page": 101}),
+        ),
+        (
+            "list_prs",
+            json!({"owner": "octocat", "repo": "demo", "per_page": 0}),
+        ),
+    ] {
+        let err = run(api::dispatch(&host, services::GITHUB, method, payload)).unwrap_err();
+        assert_eq!(err.code, "invalid_argument");
+    }
+    assert!(take_urls(&host).is_empty());
+}
+
+fn take_urls(host: &FakeHost) -> Vec<String> {
+    host.http_calls
+        .lock()
+        .unwrap()
+        .drain(..)
+        .map(|(_, url)| url)
+        .collect()
 }
 
 #[test]

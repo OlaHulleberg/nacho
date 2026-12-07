@@ -363,7 +363,7 @@ fn dot_github_repo_and_encoded_file_path_succeed() {
     .unwrap();
     assert_eq!(
         host.take_urls(),
-        vec!["https://api.github.com/repos/org/.github/pulls?state=closed&per_page=20"]
+        vec!["https://api.github.com/repos/org/.github/pulls?state=closed&page=1&per_page=20"]
     );
 }
 

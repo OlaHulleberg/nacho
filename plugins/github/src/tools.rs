@@ -278,7 +278,9 @@ fn pr_defs() -> Vec<ToolDef> {
             "properties": {
                 "owner": {"type": "string"},
                 "repo": {"type": "string"},
-                "state": {"type": "string", "enum": ["open", "closed", "all"]}
+                "state": {"type": "string", "enum": ["open", "closed", "all"]},
+                "page": {"type": "integer"},
+                "per_page": {"type": "integer"}
             },
             "required": ["owner", "repo"]
         })),
@@ -322,7 +324,9 @@ fn issue_defs() -> Vec<ToolDef> {
             "properties": {
                 "owner": {"type": "string"},
                 "repo": {"type": "string"},
-                "state": {"type": "string", "enum": ["open", "closed", "all"]}
+                "state": {"type": "string", "enum": ["open", "closed", "all"]},
+                "page": {"type": "integer"},
+                "per_page": {"type": "integer"}
             },
             "required": ["owner", "repo"]
         })),

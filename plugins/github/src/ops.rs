@@ -71,6 +71,10 @@ pub(crate) struct ListPrsArgs {
     pub repo: String,
     #[serde(default = "default_open")]
     pub state: String,
+    #[serde(default = "default_page")]
+    pub page: u64,
+    #[serde(default = "default_per_page")]
+    pub per_page: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,6 +110,10 @@ pub(crate) struct ListIssuesArgs {
     pub repo: String,
     #[serde(default = "default_open")]
     pub state: String,
+    #[serde(default = "default_page")]
+    pub page: u64,
+    #[serde(default = "default_per_page")]
+    pub per_page: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,6 +145,27 @@ fn default_open() -> String {
 
 fn default_squash() -> String {
     "squash".to_owned()
+}
+
+fn default_page() -> u64 {
+    1
+}
+
+fn default_per_page() -> u64 {
+    20
+}
+
+fn validate_pagination(page: u64, per_page: u64) -> Result<(), HostError> {
+    if page == 0 {
+        return Err(HostError::new("invalid_argument", "page must be >= 1"));
+    }
+    if !(1..=100).contains(&per_page) {
+        return Err(HostError::new(
+            "invalid_argument",
+            "per_page must be between 1 and 100",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) async fn whoami<H: Host>(host: &H) -> Result<GithubStatusRes, HostError> {
@@ -285,14 +314,24 @@ pub(crate) async fn create_pr<H: Host>(host: &H, args: CreatePrArgs) -> Result<V
 pub(crate) async fn list_prs<H: Host>(host: &H, args: ListPrsArgs) -> Result<Value, HostError> {
     let prefix = repo_prefix(&args.owner, &args.repo)?;
     let state = validate_state(&args.state)?;
+    validate_pagination(args.page, args.per_page)?;
     let cfg = client::require_config(host).await?;
-    let path = format!("{prefix}/pulls?state={state}&per_page=20");
+    let path = format!(
+        "{prefix}/pulls?state={state}&page={}&per_page={}",
+        args.page, args.per_page,
+    );
     let res = client::request_json(host, &cfg, "GET", &path, None).await?;
+    let raw_len = res.as_array().map_or(0, Vec::len);
     let items: Vec<Value> = res
         .as_array()
         .map(|arr| arr.iter().map(pr_summary).collect())
         .unwrap_or_default();
-    Ok(json!({ "pull_requests": items }))
+    Ok(json!({
+        "pull_requests": items,
+        "page": args.page,
+        "per_page": args.per_page,
+        "has_more": raw_len >= args.per_page as usize,
+    }))
 }
 
 pub(crate) async fn read_pr<H: Host>(host: &H, args: ReadPrArgs) -> Result<Value, HostError> {
@@ -359,9 +398,14 @@ pub(crate) async fn list_issues<H: Host>(
 ) -> Result<Value, HostError> {
     let prefix = repo_prefix(&args.owner, &args.repo)?;
     let state = validate_state(&args.state)?;
+    validate_pagination(args.page, args.per_page)?;
     let cfg = client::require_config(host).await?;
-    let path = format!("{prefix}/issues?state={state}&per_page=20");
+    let path = format!(
+        "{prefix}/issues?state={state}&page={}&per_page={}",
+        args.page, args.per_page,
+    );
     let res = client::request_json(host, &cfg, "GET", &path, None).await?;
+    let raw_len = res.as_array().map_or(0, Vec::len);
     let items: Vec<Value> = res
         .as_array()
         .map(|arr| {
@@ -371,7 +415,12 @@ pub(crate) async fn list_issues<H: Host>(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(json!({ "issues": items }))
+    Ok(json!({
+        "issues": items,
+        "page": args.page,
+        "per_page": args.per_page,
+        "has_more": raw_len >= args.per_page as usize,
+    }))
 }
 
 pub(crate) async fn read_issue<H: Host>(host: &H, args: ReadIssueArgs) -> Result<Value, HostError> {
