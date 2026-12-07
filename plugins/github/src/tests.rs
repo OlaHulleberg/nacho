@@ -53,48 +53,98 @@ impl FakeHost {
             .lock()
             .unwrap()
             .push((req.method.clone(), req.url.clone()));
-        let (status, body) = if req.url.ends_with("/user") {
-            (200, json!({"login": "octocat"}).to_string())
-        } else if req.url.ends_with("/user/repos") {
-            (
-                201,
-                json!({
-                    "full_name": "octocat/demo",
-                    "html_url": "https://github.com/octocat/demo",
-                    "clone_url": "https://github.com/octocat/demo.git",
-                    "private": true,
-                    "default_branch": "main"
-                })
-                .to_string(),
-            )
-        } else if req.url.ends_with("/pulls") && req.method == "POST" {
-            (
-                201,
-                json!({
-                    "number": 7,
-                    "title": "Add feature",
-                    "state": "open",
-                    "draft": false,
-                    "html_url": "https://github.com/octocat/demo/pull/7",
-                    "head": {"ref": "feat/x", "sha": "abc123"},
-                    "base": {"ref": "main"}
-                })
-                .to_string(),
-            )
-        } else if req.url.ends_with("/pulls/7/merge") {
-            (
-                200,
-                json!({"merged": true, "sha": "def456", "message": "Pull Request successfully merged"}).to_string(),
-            )
-        } else {
-            (200, json!({}).to_string())
-        };
+        let (status, body) = mock_response(&req);
         Ok(serde_json::to_value(HttpResponse {
             status,
             headers: BTreeMap::new(),
             body,
         })
         .unwrap())
+    }
+}
+
+fn mock_response(req: &HttpRequest) -> (u16, String) {
+    if let Some(found) = mock_issue_response(&req.url) {
+        return found;
+    }
+    if req.url.ends_with("/user") {
+        (200, json!({"login": "octocat"}).to_string())
+    } else if req.url.ends_with("/user/repos") {
+        (
+            201,
+            json!({
+                "full_name": "octocat/demo",
+                "html_url": "https://github.com/octocat/demo",
+                "clone_url": "https://github.com/octocat/demo.git",
+                "private": true,
+                "default_branch": "main"
+            })
+            .to_string(),
+        )
+    } else if req.url.ends_with("/pulls") && req.method == "POST" {
+        (
+            201,
+            json!({
+                "number": 7,
+                "title": "Add feature",
+                "state": "open",
+                "draft": false,
+                "html_url": "https://github.com/octocat/demo/pull/7",
+                "head": {"ref": "feat/x", "sha": "abc123"},
+                "base": {"ref": "main"}
+            })
+            .to_string(),
+        )
+    } else if req.url.ends_with("/pulls/7/merge") {
+        (
+            200,
+            json!({"merged": true, "sha": "def456", "message": "Pull Request successfully merged"})
+                .to_string(),
+        )
+    } else {
+        (200, json!({}).to_string())
+    }
+}
+
+fn mock_issue_response(url: &str) -> Option<(u16, String)> {
+    if url.ends_with("/issues/5") {
+        Some((
+            200,
+            json!({
+                "number": 5,
+                "title": "Something is broken",
+                "state": "open",
+                "html_url": "https://github.com/octocat/demo/issues/5",
+                "body": "Steps to reproduce..."
+            })
+            .to_string(),
+        ))
+    } else if url.ends_with("/issues/6") {
+        Some((
+            200,
+            json!({
+                "number": 6,
+                "title": "Add feature",
+                "state": "open",
+                "html_url": "https://github.com/octocat/demo/pull/6",
+                "pull_request": {"url": "https://api.github.com/repos/octocat/demo/pulls/6"}
+            })
+            .to_string(),
+        ))
+    } else if url.ends_with("/issues/7") {
+        Some((
+            200,
+            json!({
+                "number": 7,
+                "title": "No body yet",
+                "state": "open",
+                "html_url": "https://github.com/octocat/demo/issues/7",
+                "body": null
+            })
+            .to_string(),
+        ))
+    } else {
+        None
     }
 }
 
@@ -145,14 +195,15 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 }
 
 #[test]
-fn mount_registers_thirteen_github_tools_and_unmounts_cleanly() {
+fn mount_registers_fourteen_github_tools_and_unmounts_cleanly() {
     let host = FakeHost::default();
     run(api::mount(&host)).unwrap();
     let tools = host.tools.lock().unwrap().clone();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
     assert!(tools.contains(&"github_create_repo".to_owned()));
     assert!(tools.contains(&"github_commit_files".to_owned()));
     assert!(tools.contains(&"github_merge_pr".to_owned()));
+    assert!(tools.contains(&"github_read_issue".to_owned()));
     run(api::unmount(&host)).unwrap();
     assert!(host.tools.lock().unwrap().is_empty());
 }
@@ -196,6 +247,69 @@ fn configure_and_invoke_repo_and_pr_tools() {
     .unwrap();
     assert!(pr_res.ok);
     assert!(pr_res.output.contains("\"number\": 7"));
+}
+
+#[test]
+fn read_issue_returns_summary_and_body_and_rejects_pull_requests() {
+    let host = FakeHost::default();
+    let cfg = GithubConfigureReq {
+        token: "ghs_test_token".to_owned(),
+        auth_mode: GithubAuthMode::AppInstallation,
+        app_id: Some("12345".to_owned()),
+        installation_id: Some("999".to_owned()),
+        api_base: None,
+    };
+    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
+    let res: Value = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "read_issue",
+        json!({"owner": "octocat", "repo": "demo", "number": 5}),
+    ))
+    .unwrap();
+    assert_eq!(res["number"], 5);
+    assert_eq!(res["title"], "Something is broken");
+    assert_eq!(res["body"], "Steps to reproduce...");
+    assert_eq!(res["html_url"], "https://github.com/octocat/demo/issues/5");
+    let pr = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "read_issue",
+        json!({"owner": "octocat", "repo": "demo", "number": 6}),
+    ));
+    assert_eq!(pr.unwrap_err().code, "not_an_issue");
+}
+
+#[test]
+fn read_issue_via_tool_and_null_body() {
+    let host = FakeHost::default();
+    let cfg = GithubConfigureReq {
+        token: "ghs_test_token".to_owned(),
+        auth_mode: GithubAuthMode::AppInstallation,
+        app_id: Some("12345".to_owned()),
+        installation_id: Some("999".to_owned()),
+        api_base: None,
+    };
+    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
+    let tool_call = InvokeToolReq {
+        session_id: "s1".to_owned(),
+        tool_name: "github_read_issue".to_owned(),
+        arguments: json!({"owner": "octocat", "repo": "demo", "number": 5}),
+    };
+    let via_tool: InvokeToolRes = serde_json::from_value(
+        run(api::dispatch(&host, services::GITHUB, "invoke_tool", json!(tool_call))).unwrap(),
+    )
+    .unwrap();
+    assert!(via_tool.ok);
+    assert!(via_tool.output.contains("Something is broken"));
+    let no_body: Value = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "read_issue",
+        json!({"owner": "octocat", "repo": "demo", "number": 7}),
+    ))
+    .unwrap();
+    assert!(no_body["body"].is_null());
 }
 
 #[test]

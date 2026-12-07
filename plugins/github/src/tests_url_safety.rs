@@ -145,7 +145,7 @@ fn repo_payload(method: &str, owner: &str, repo: &str) -> Value {
             "title": "Test PR",
             "head": "feat/new"
         }),
-        "read_pr" | "merge_pr" => json!({ "owner": owner, "repo": repo, "number": 1 }),
+        "read_pr" | "merge_pr" | "read_issue" => json!({ "owner": owner, "repo": repo, "number": 1 }),
         "create_issue" => json!({ "owner": owner, "repo": repo, "title": "Test issue" }),
         "comment_issue" => json!({
             "owner": owner,
@@ -168,6 +168,7 @@ fn malformed_owner_and_repo_rejected_without_http_calls() {
         "list_issues",
         "create_pr",
         "read_pr",
+        "read_issue",
         "merge_pr",
         "create_issue",
         "comment_issue",
@@ -306,6 +307,10 @@ fn zero_number_rejected_without_http_calls() {
     for (method, payload) in [
         (
             "read_pr",
+            json!({ "owner": "octocat", "repo": "demo", "number": 0 }),
+        ),
+        (
+            "read_issue",
             json!({ "owner": "octocat", "repo": "demo", "number": 0 }),
         ),
         (
