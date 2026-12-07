@@ -369,6 +369,7 @@ impl NachoPlugin for ToolPlugin {
             deletions: 0,
             backend_used: None,
             exit_code: None,
+            images: Vec::new(),
         })
     }
 }

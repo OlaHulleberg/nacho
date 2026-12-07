@@ -2,7 +2,7 @@ use nacho_contracts::agent::{
     LoopCheckpoint, LoopPhase, PromptUsage, ResumeReq, RunTurnReq, TurnRes,
 };
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
-use nacho_contracts::llm::{CompleteReq, CompleteRes, ToolDef};
+use nacho_contracts::llm::{CompleteReq, CompleteRes, ImageAttachment, ToolDef};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
@@ -513,8 +513,11 @@ async fn exec_step<H: Host>(
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return cancelled(host, checkpoint).await;
     }
-    let serialized = serde_json::to_string(&result).unwrap_or_default();
-    let next_phase = machine::accept_tool_result(checkpoint, &call.call_id, &serialized);
+    // Tool-result images live on the tool message, not inside its serialized
+    // content; the `tool_result` event below still carries them in
+    // `payload.result.images` for session views.
+    let (serialized, images) = split_tool_result(&result);
+    let next_phase = machine::accept_tool_result(checkpoint, &call.call_id, &serialized, images);
     store::save(host, checkpoint).await?;
     let payload = json!({"call_id": call.call_id, "ok": ok, "result": result});
     store::append(host, &checkpoint.session_id, "tool_result", payload.clone()).await?;
@@ -527,6 +530,23 @@ async fn exec_step<H: Host>(
     }
     emit_ui(host, checkpoint).await;
     Ok(())
+}
+
+/// Split a tool result value into the text serialized onto the tool
+/// message and the typed images kept on that message. Results that are not
+/// tool results (for example `code_exec` runs) keep their shape untouched.
+fn split_tool_result(result: &Value) -> (String, Vec<ImageAttachment>) {
+    let Ok(mut response) = serde_json::from_value::<InvokeToolRes>(result.clone()) else {
+        return (
+            serde_json::to_string(result).unwrap_or_default(),
+            Vec::new(),
+        );
+    };
+    let images = std::mem::take(&mut response.images);
+    (
+        serde_json::to_string(&response).unwrap_or_default(),
+        images,
+    )
 }
 
 fn failure_value(message: &str) -> Value {

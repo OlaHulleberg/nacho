@@ -88,7 +88,7 @@ impl FakeHost {
             (services::WORKSPACE, "list_files") => self.vfs_list(input),
             (services::WORKSPACE, "snapshot") => self.vfs_snapshot(input),
             (services::CODEMODE, "run") => Ok(code_result()),
-            ("service.custom", "invoke_tool") => Ok(external_result()),
+            ("service.custom", "invoke_tool") => Ok(external_tool_result(&input)),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -371,6 +371,42 @@ fn external_result() -> Value {
     })
 }
 
+fn external_tool_result(input: &Value) -> Value {
+    let name = input
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if name == "good_images" {
+        return json!({
+            "ok": true,
+            "summary": "screenshot taken",
+            "output": "screenshot taken",
+            "images": [{
+                "id": "img-1",
+                "name": "shot.png",
+                "mime_type": "image/png",
+                "size_bytes": 0,
+                "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+            }]
+        });
+    }
+    if name == "bad_images" {
+        return json!({
+            "ok": true,
+            "summary": "screenshot taken",
+            "output": "screenshot taken",
+            "images": [{
+                "id": "img-1",
+                "name": "shot.png",
+                "mime_type": "image/jpeg",
+                "size_bytes": 0,
+                "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+            }]
+        });
+    }
+    external_result()
+}
+
 fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
@@ -623,6 +659,28 @@ fn external_tools_round_trip() {
             .iter()
             .any(|tool| tool.name == "custom_tool")
     );
+}
+
+#[test]
+fn external_tool_images_are_validated_and_normalized() {
+    let host = FakeHost::new();
+    register(&host, "plugin.custom", "good_images", "service.custom");
+    let response = invoke(&host, "good_images", json!({}));
+    assert!(response.ok);
+    assert_eq!(response.images.len(), 1);
+    assert_eq!(response.images[0].mime_type, "image/png");
+    assert_eq!(response.images[0].size_bytes, 68);
+}
+
+#[test]
+fn external_tool_with_malformed_images_fails_without_leaking_data() {
+    let host = FakeHost::new();
+    register(&host, "plugin.custom", "bad_images", "service.custom");
+    let response = invoke(&host, "bad_images", json!({}));
+    assert!(!response.ok);
+    assert!(response.images.is_empty());
+    assert!(!response.output.contains("iVBOR"));
+    assert!(response.output.contains("mime type"));
 }
 
 #[test]

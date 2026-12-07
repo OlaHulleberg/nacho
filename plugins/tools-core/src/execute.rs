@@ -21,6 +21,7 @@ use crate::builtin::{
     slice_lines,
 };
 use crate::host::{Host, HostError, call_json, call_void, decode};
+use crate::images::validate_tool_images;
 use crate::store;
 
 pub(crate) async fn dispatch_tool<H: Host>(
@@ -125,6 +126,7 @@ fn read_result(path: &str, response: LocalFsReadRes) -> InvokeToolRes {
         deletions: 0,
         backend_used: None,
         exit_code: None,
+        images: Vec::new(),
     }
 }
 
@@ -195,6 +197,7 @@ fn write_result(path: &str, bytes: usize, additions: u32, deletions: u32) -> Inv
         deletions,
         backend_used: None,
         exit_code: None,
+        images: Vec::new(),
     }
 }
 
@@ -254,6 +257,7 @@ fn edit_result(path: &str, additions: u32, deletions: u32) -> InvokeToolRes {
         deletions,
         backend_used: None,
         exit_code: None,
+        images: Vec::new(),
     }
 }
 
@@ -315,6 +319,7 @@ async fn list_files_tool<H: Host>(
         deletions: 0,
         backend_used: None,
         exit_code: None,
+        images: Vec::new(),
     })
 }
 
@@ -336,6 +341,7 @@ fn list_result(path: &str, entries: &[LocalFileEntry]) -> InvokeToolRes {
         deletions: 0,
         backend_used: None,
         exit_code: None,
+        images: Vec::new(),
     }
 }
 
@@ -406,6 +412,7 @@ fn search_result(query: &str, hits: &[SearchHit]) -> InvokeToolRes {
         deletions: 0,
         backend_used: None,
         exit_code: None,
+        images: Vec::new(),
     }
 }
 
@@ -465,6 +472,7 @@ fn command_result(response: &ShellRunRes, description: Option<&str>) -> InvokeTo
         deletions: 0,
         backend_used: Some("local".to_owned()),
         exit_code: Some(response.exit_code),
+        images: Vec::new(),
     }
 }
 
@@ -501,6 +509,7 @@ fn code_result(response: &CodeModeRunRes, description: Option<&str>) -> InvokeTo
         deletions: 0,
         backend_used: (!response.backend_used.is_empty()).then(|| response.backend_used.clone()),
         exit_code: Some(response.exit_code),
+        images: Vec::new(),
     }
 }
 
@@ -532,21 +541,25 @@ async fn external_tool<H: Host>(
         "arguments": request.arguments
     });
     let value = host.call(&tool.service, "invoke_tool", input).await?;
-    Ok(
-        match serde_json::from_value::<InvokeToolRes>(value.clone()) {
-            Ok(response) => response,
-            Err(_) => InvokeToolRes {
-                ok: true,
-                summary: format!("{} completed", request.tool_name),
-                output: value.to_string(),
-                file_path: None,
-                additions: 0,
-                deletions: 0,
-                backend_used: None,
-                exit_code: None,
-            },
-        },
-    )
+    match serde_json::from_value::<InvokeToolRes>(value.clone()) {
+        Ok(response) => {
+            // Validate exactly once, here: a malformed image rejects the
+            // whole result instead of falling back to a text-only one.
+            let images = validate_tool_images(&response.images)?;
+            Ok(InvokeToolRes { images, ..response })
+        }
+        Err(_) => Ok(InvokeToolRes {
+            ok: true,
+            summary: format!("{} completed", request.tool_name),
+            output: value.to_string(),
+            file_path: None,
+            additions: 0,
+            deletions: 0,
+            backend_used: None,
+            exit_code: None,
+            images: Vec::new(),
+        }),
+    }
 }
 
 pub(crate) fn failure(message: impl Into<String>) -> InvokeToolRes {
@@ -559,6 +572,7 @@ pub(crate) fn failure(message: impl Into<String>) -> InvokeToolRes {
         deletions: 0,
         backend_used: None,
         exit_code: None,
+        images: Vec::new(),
     }
 }
 

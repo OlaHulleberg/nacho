@@ -7,6 +7,25 @@ pub enum MessagePart<'a> {
     Image(&'a ImageAttachment),
 }
 
+/// Text for a tool result on an adapter that stays text-only: the tool
+/// output plus a note when images were left out, so the model is not misled
+/// into thinking nothing was captured.
+pub fn tool_result_text(message: &ChatMessage) -> String {
+    if message.images.is_empty() {
+        return message.content.clone();
+    }
+    let marker = if message.images.len() == 1 {
+        "[image omitted: tool result images are not sent to this model]"
+    } else {
+        "[images omitted: tool result images are not sent to this model]"
+    };
+    if message.content.trim().is_empty() {
+        marker.to_owned()
+    } else {
+        format!("{}\n{marker}", message.content)
+    }
+}
+
 pub fn parts(message: &ChatMessage) -> Vec<MessagePart<'_>> {
     if message.images.is_empty() {
         return vec![MessagePart::Text(&message.content)];
