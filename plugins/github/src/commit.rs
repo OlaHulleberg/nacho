@@ -106,7 +106,7 @@ pub(crate) async fn commit_files<H: Host>(
 
 fn validate_args(args: &CommitFilesArgs) -> Result<String, HostError> {
     let repo_prefix = url::repo_prefix(&args.owner, &args.repo)?;
-    url::validate_ref_name("branch", &args.branch)?;
+    validate_branch_ref(&args.branch)?;
     validate_commit_sha(&args.parent_sha)?;
     if args.message.trim().is_empty() {
         return Err(HostError::new(
@@ -131,6 +131,27 @@ fn validate_args(args: &CommitFilesArgs) -> Result<String, HostError> {
     validate_files(&args.files, &mut seen)?;
     validate_deleted_paths(&args.deleted_paths, &mut seen)?;
     Ok(repo_prefix)
+}
+
+fn validate_branch_ref(branch: &str) -> Result<(), HostError> {
+    url::validate_ref_name("branch", branch)?;
+    let bad_git_ref = branch == "@"
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch.ends_with('.')
+        || branch
+            .chars()
+            .any(|ch| matches!(ch, '~' | '^' | ':' | '?' | '*' | '['))
+        || branch
+            .split('/')
+            .any(|seg| seg.starts_with('.') || seg.ends_with(".lock"));
+    if bad_git_ref {
+        return Err(HostError::new(
+            "invalid_argument",
+            format!("invalid branch `{branch}`"),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_commit_sha(sha: &str) -> Result<(), HostError> {

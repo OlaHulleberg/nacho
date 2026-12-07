@@ -224,22 +224,36 @@ fn commits_utf8_base64_modes_and_deletions_with_head_check() {
     assert!(calls[0].url.ends_with("/repos/octocat/demo/git/ref/heads/main"));
     assert!(calls[1].url.ends_with(&format!("/git/commits/{PARENT_SHA}")));
     assert_blob_and_tree_payloads(&calls, &b64);
-    assert_eq!(calls[6].body.as_ref().unwrap()["parents"], json!([PARENT_SHA]));
-    assert_eq!(calls[7].method, "PATCH");
-    assert!(calls[7].url.ends_with("/repos/octocat/demo/git/refs/heads/main"));
-    assert_eq!(calls[7].body.as_ref().unwrap()["force"], false);
+    assert_commit_and_ref_payloads(&calls);
 }
 
 fn assert_blob_and_tree_payloads(calls: &[RecordedCall], b64: &str) {
     assert_eq!(calls[2].body.as_ref().unwrap()["encoding"], "utf-8");
     assert_eq!(calls[3].body.as_ref().unwrap()["encoding"], "base64");
     assert_eq!(calls[3].body.as_ref().unwrap()["content"], b64);
-    let tree = calls[5].body.as_ref().unwrap()["tree"].as_array().unwrap();
-    assert_eq!(tree[0]["mode"], "100644");
-    assert_eq!(tree[1]["mode"], "100755");
-    assert_eq!(tree[2]["mode"], "120000");
-    assert_eq!(tree[3]["path"], "old/removed.txt");
-    assert!(tree[3]["sha"].is_null());
+    let tree_req = calls[5].body.as_ref().unwrap();
+    assert_eq!(tree_req["base_tree"], BASE_TREE_SHA);
+    assert_eq!(
+        tree_req["tree"],
+        json!([
+            {"path": "src/lib.rs", "mode": "100644", "type": "blob", "sha": "blob-sha-0"},
+            {"path": "bin/run.sh", "mode": "100755", "type": "blob", "sha": "blob-sha-1"},
+            {"path": "current", "mode": "120000", "type": "blob", "sha": "blob-sha-2"},
+            {"path": "old/removed.txt", "mode": "100644", "type": "blob", "sha": Value::Null},
+        ])
+    );
+}
+
+fn assert_commit_and_ref_payloads(calls: &[RecordedCall]) {
+    let commit_req = calls[6].body.as_ref().unwrap();
+    assert_eq!(commit_req["message"], "Update files");
+    assert_eq!(commit_req["tree"], NEW_TREE_SHA);
+    assert_eq!(commit_req["parents"], json!([PARENT_SHA]));
+    assert_eq!(calls[7].method, "PATCH");
+    assert!(calls[7].url.ends_with("/repos/octocat/demo/git/refs/heads/main"));
+    let ref_req = calls[7].body.as_ref().unwrap();
+    assert_eq!(ref_req["sha"], NEW_COMMIT_SHA);
+    assert_eq!(ref_req["force"], false);
 }
 
 #[test]
@@ -365,16 +379,38 @@ fn rejects_invalid_repo_branch_and_parent_sha_before_http() {
             "repo `{bad_repo}` should be rejected"
         );
     }
-    for bad_branch in ["", "/main", "main/", "feat//x", "feat/../x", "feat\\x"] {
-        let args = CommitFilesArgs {
-            branch: bad_branch.to_owned(),
-            ..sample_args()
-        };
-        assert_eq!(
-            run(commit_files(&host, args)).unwrap_err().code,
-            "invalid_argument",
-            "branch `{bad_branch}` should be rejected"
-        );
+    for bad_branch in [
+        "",
+        "/main",
+        "main/",
+        "feat//x",
+        "feat/../x",
+        "feat\\x",
+        "release/v1..2",
+        "topic.lock",
+        "feat/.hidden",
+        "feat/a@{b}",
+        "feat/a~1",
+        "feat/a^1",
+        "feat/a:b",
+        "feat/a?b",
+        "feat/a*b",
+        "feat/a[b",
+        "feat/end.",
+        "@",
+    ] {
+        for create_branch in [false, true] {
+            let args = CommitFilesArgs {
+                branch: bad_branch.to_owned(),
+                create_branch,
+                ..sample_args()
+            };
+            assert_eq!(
+                run(commit_files(&host, args)).unwrap_err().code,
+                "invalid_argument",
+                "branch `{bad_branch}` (create_branch={create_branch}) should be rejected"
+            );
+        }
     }
     for bad_sha in ["", "abc", "111111111111111111111111111111111111111G", "111111111111111111111111111111111111111A"] {
         let args = CommitFilesArgs {
