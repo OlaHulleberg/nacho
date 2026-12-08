@@ -1,6 +1,7 @@
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::kernel::{KernelInner, ServiceRegistration};
+use crate::kernel::{KernelInner, ServiceCall, ServiceRegistration};
 use crate::plugin::PluginInstance;
 use crate::scope::{DisposeFn, ScopeId};
 use crate::types::{Caller, CallerPolicy, Handle, KernelError, Payload, PluginId};
@@ -58,6 +59,25 @@ impl Context {
     ) -> Result<Payload, KernelError> {
         let caller = Caller::Plugin(self.owner.clone());
         self.inner.call_service(&caller, service, method, input).await
+    }
+
+    pub async fn call_service_with_timeout(
+        &self,
+        service: &str,
+        method: &str,
+        input: Payload,
+        timeout: Option<Duration>,
+    ) -> Result<Payload, KernelError> {
+        let caller = Caller::Plugin(self.owner.clone());
+        self.inner
+            .call_service_with_timeout(ServiceCall {
+                caller: &caller,
+                service,
+                method,
+                input,
+                timeout,
+            })
+            .await
     }
 
     pub fn subscribe(&self, topic: impl Into<String>) -> Result<Handle, KernelError> {

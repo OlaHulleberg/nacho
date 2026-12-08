@@ -179,6 +179,20 @@ pub enum KernelError {
     #[error("plugin error [{code}]: {message}")]
     Plugin { code: String, message: String },
 
+    #[error("service call '{service}.{method}' timed out after {timeout_ms}ms")]
+    CallTimeout {
+        service: String,
+        method: String,
+        timeout_ms: u64,
+    },
+
+    #[error("plugin '{plugin}' overloaded handling '{service}.{method}'")]
+    PluginOverloaded {
+        plugin: PluginId,
+        service: String,
+        method: String,
+    },
+
     #[error("serialization error: {0}")]
     Serialization(String),
 }

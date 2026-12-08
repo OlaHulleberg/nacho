@@ -1,10 +1,13 @@
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::context::Context;
+use crate::dispatch::{DispatchCall, DispatchPolicy, PluginLane};
+use crate::lock_order::{LockRank, OrderedReadGuard, OrderedRwLock, OrderedWriteGuard};
 use crate::plugin::{PluginInstance, PluginLoader};
 use crate::scope::{DisposeFn, ScopeId, ScopeTree};
 use crate::types::{
@@ -20,11 +23,20 @@ pub(crate) struct ServiceRegistration<'a> {
     pub(crate) policy: CallerPolicy,
 }
 
+pub(crate) struct ServiceCall<'a> {
+    pub(crate) caller: &'a Caller,
+    pub(crate) service: &'a str,
+    pub(crate) method: &'a str,
+    pub(crate) input: Payload,
+    pub(crate) timeout: Option<Duration>,
+}
+
 struct ServiceEntry {
     handle: Handle,
     owner: PluginId,
     instance: Arc<dyn PluginInstance>,
     policy: CallerPolicy,
+    lane: Arc<PluginLane>,
 }
 
 struct SubscriptionEntry {
@@ -41,6 +53,7 @@ struct InterceptorEntry {
 struct PluginSlot {
     manifest: Manifest,
     instance: Arc<dyn PluginInstance>,
+    lane: Arc<PluginLane>,
     config: Payload,
     state: PluginState,
     active_scope: Option<ScopeId>,
@@ -90,17 +103,25 @@ impl Registry {
 }
 
 pub(crate) struct KernelInner {
-    reg: RwLock<Registry>,
+    reg: OrderedRwLock<Registry>,
     loader: Option<Arc<dyn PluginLoader>>,
+    policy: DispatchPolicy,
 }
 
 impl KernelInner {
-    fn read_reg(&self) -> RwLockReadGuard<'_, Registry> {
-        self.reg.read().unwrap_or_else(|e| e.into_inner())
+    fn read_reg(&self) -> OrderedReadGuard<'_, Registry> {
+        self.reg.read()
     }
 
-    fn write_reg(&self) -> RwLockWriteGuard<'_, Registry> {
-        self.reg.write().unwrap_or_else(|e| e.into_inner())
+    fn write_reg(&self) -> OrderedWriteGuard<'_, Registry> {
+        self.reg.write()
+    }
+
+    fn make_lane(&self, plugin_id: &str, instance: &Arc<dyn PluginInstance>) -> Arc<PluginLane> {
+        let queue = self
+            .policy
+            .resolve_queue(plugin_id, instance.max_concurrency());
+        Arc::new(PluginLane::new(plugin_id.to_owned(), queue))
     }
 
     pub(crate) fn fork_scope(&self, parent: ScopeId) -> Result<ScopeId, KernelError> {
@@ -147,6 +168,11 @@ impl KernelInner {
                 }
             }),
         )?;
+        let lane = reg
+            .plugins
+            .get(spec.owner)
+            .map(|slot| Arc::clone(&slot.lane))
+            .unwrap_or_else(|| self.make_lane(spec.owner, &spec.instance));
         reg.services.insert(
             spec.service.clone(),
             ServiceEntry {
@@ -154,6 +180,7 @@ impl KernelInner {
                 owner: spec.owner.to_owned(),
                 instance: spec.instance,
                 policy: spec.policy,
+                lane,
             },
         );
         debug!(plugin = spec.owner, service = %spec.service, "service registered");
@@ -249,22 +276,53 @@ impl KernelInner {
         method: &str,
         input: Payload,
     ) -> Result<Payload, KernelError> {
-        let (instance, policy) = self
-            .read_reg()
-            .services
-            .get(service)
-            .map(|e| (Arc::clone(&e.instance), e.policy.clone()))
-            .ok_or_else(|| KernelError::ServiceNotFound(service.to_owned()))?;
-        if !policy.allows(caller) {
-            warn!(service, caller = %caller, "service call denied by caller policy");
+        let timeout = self.policy.resolve_timeout(service, method);
+        self.call_service_with_timeout(ServiceCall {
+            caller,
+            service,
+            method,
+            input,
+            timeout,
+        })
+        .await
+    }
+
+    pub(crate) async fn call_service_with_timeout(
+        &self,
+        call: ServiceCall<'_>,
+    ) -> Result<Payload, KernelError> {
+        let (instance, policy, lane) = {
+            let reg = self.read_reg();
+            let entry = reg
+                .services
+                .get(call.service)
+                .ok_or_else(|| KernelError::ServiceNotFound(call.service.to_owned()))?;
+            (
+                Arc::clone(&entry.instance),
+                entry.policy.clone(),
+                Arc::clone(&entry.lane),
+            )
+        };
+        if !policy.allows(call.caller) {
+            warn!(
+                service = call.service,
+                caller = %call.caller,
+                "service call denied by caller policy"
+            );
             return Err(KernelError::AccessDenied {
-                service: service.to_owned(),
-                caller: caller.clone(),
+                service: call.service.to_owned(),
+                caller: call.caller.clone(),
             });
         }
-        instance
-            .invoke_service_with_caller(caller, service, method, input)
-            .await
+        lane.dispatch(DispatchCall {
+            caller: call.caller.clone(),
+            instance,
+            service: call.service,
+            method: call.method,
+            input: call.input,
+            timeout: call.timeout,
+        })
+        .await
     }
 
     pub(crate) async fn emit(
@@ -335,21 +393,35 @@ impl Default for Kernel {
 
 impl Kernel {
     pub fn new() -> Self {
+        Self::with_policy(DispatchPolicy::default())
+    }
+
+    pub fn with_policy(policy: DispatchPolicy) -> Self {
         Self {
             inner: Arc::new(KernelInner {
-                reg: RwLock::new(Registry::new()),
+                reg: OrderedRwLock::new(Registry::new(), LockRank::Registry),
                 loader: None,
+                policy,
             }),
         }
     }
 
     pub fn with_loader(loader: Arc<dyn PluginLoader>) -> Self {
+        Self::with_loader_and_policy(loader, DispatchPolicy::default())
+    }
+
+    pub fn with_loader_and_policy(loader: Arc<dyn PluginLoader>, policy: DispatchPolicy) -> Self {
         Self {
             inner: Arc::new(KernelInner {
-                reg: RwLock::new(Registry::new()),
+                reg: OrderedRwLock::new(Registry::new(), LockRank::Registry),
                 loader: Some(loader),
+                policy,
             }),
         }
+    }
+
+    pub fn dispatch_policy(&self) -> &DispatchPolicy {
+        &self.inner.policy
     }
 
     pub async fn load_bytes(
@@ -376,11 +448,13 @@ impl Kernel {
                 return Err(KernelError::AlreadyRegistered(id));
             }
             let missing = reg.missing_requires(&manifest);
+            let lane = self.inner.make_lane(&id, &instance);
             reg.plugins.insert(
                 id.clone(),
                 PluginSlot {
                     manifest,
                     instance,
+                    lane,
                     config,
                     state: PluginState::Pending { missing },
                     active_scope: None,
@@ -519,6 +593,24 @@ impl Kernel {
             .await
     }
 
+    pub async fn call_service_with_timeout(
+        &self,
+        service: &str,
+        method: &str,
+        input: Payload,
+        timeout: Option<Duration>,
+    ) -> Result<Payload, KernelError> {
+        self.inner
+            .call_service_with_timeout(ServiceCall {
+                caller: &Caller::Host,
+                service,
+                method,
+                input,
+                timeout,
+            })
+            .await
+    }
+
     pub async fn emit(&self, topic: &str, data: Payload) -> Result<Payload, KernelError> {
         self.inner.emit(topic, data).await
     }
@@ -596,12 +688,14 @@ impl Kernel {
         } else {
             None
         };
+        let lane = self.inner.make_lane(plugin_id, &spec.instance);
         let slot = reg
             .plugins
             .get_mut(plugin_id)
             .ok_or_else(|| KernelError::PluginNotFound(plugin_id.to_owned()))?;
         slot.manifest = spec.manifest;
         slot.instance = spec.instance;
+        slot.lane = lane;
         slot.config = spec.config;
         slot.active_scope = maybe_scope;
         slot.state = if maybe_scope.is_some() {

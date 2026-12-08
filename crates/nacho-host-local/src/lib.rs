@@ -14,7 +14,8 @@ pub use capabilities::{
 };
 pub use files::default_file_staging_dir;
 pub use server::{
-    boot_full_kernel, boot_full_kernel_with_options, build_router, build_router_with_staging_dir,
-    build_router_with_token, serve, serve_with_token,
+    boot_full_kernel, boot_full_kernel_with_options, boot_full_kernel_with_policy, build_router,
+    build_router_with_staging_dir, build_router_with_token, default_host_dispatch_policy, serve,
+    serve_with_token,
 };
 pub use wasm::WasmtimeLoader;

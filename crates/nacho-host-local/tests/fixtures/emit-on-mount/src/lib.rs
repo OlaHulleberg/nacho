@@ -29,11 +29,15 @@ impl NachoPlugin for EmitOnMount {
 
     fn invoke_service(
         &self,
-        _ctx: PluginCtx,
+        ctx: PluginCtx,
         _service: &str,
-        _method: &str,
-        _input: Payload,
+        method: &str,
+        input: Payload,
     ) -> Result<Payload, PluginError> {
+        if method == "forward" {
+            let target: String = input.parse_json()?;
+            return ctx.call_service(&target, "emit_ping", Payload::empty());
+        }
         Payload::json(&self.received.load(Ordering::SeqCst))
     }
 
