@@ -101,12 +101,21 @@
  * @typedef {{ id: string, plugin_id?: string, chord: string, scope?: "global" | "outside_inputs", service: string, action_id: string, payload?: unknown, priority?: number }} UiKeybinding
  *
  * @typedef {{
+ *   version?: number,
  *   root?: UiNode | null,
  *   surfaces?: unknown[],
  *   theme?: ThemePatch,
  *   layout?: { use_system_titlebar?: boolean | null },
  *   keybindings?: UiKeybinding[],
  * }} UiSnapshot
+ *
+ * @typedef {{ op: "set_markdown_content", id: string, content: string, append?: boolean }
+ *   | { op: "set_collapsible_code", id: string, value: string, append?: boolean }
+ *   | { op: "replace_node_by_id", id: string, node: UiNode }} UiPatchOp
+ * @typedef {{ base_version: number, version: number, ops: UiPatchOp[] }} UiPatch
+ * @typedef {{ kind: "unchanged", version: number }
+ *   | { kind: "patch", patch: UiPatch }
+ *   | { kind: "snapshot", snapshot: UiSnapshot }} UiUpdateRes
  *
  * @typedef {{ surface_id: string, plugin_id: string, service: string, action_id: string, payload: unknown }} UiActionReq
  * @typedef {{ ok: boolean, message?: string | null, data?: unknown }} UiActionRes

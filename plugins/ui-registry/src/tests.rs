@@ -234,6 +234,7 @@ fn provider(host: &FakeHost, id: &str, service: &str, priority: i32) {
         plugin_id: "shell".to_owned(),
         service: service.to_owned(),
         priority,
+        scoped_invalidation: false,
     };
     call(host, "register_provider", encode(&request));
 }
@@ -547,4 +548,134 @@ fn keybindings_sort_by_priority_and_filter_inactive_plugins() {
     assert_eq!(snap.keybindings.len(), 2);
     assert_eq!(snap.keybindings[0].id, "high-kb");
     assert_eq!(snap.keybindings[1].id, "low-kb");
+}
+
+#[cfg(feature = "native")]
+fn seeded_registry_cache() -> crate::cache::RegistryCache {
+    use crate::cache::{CompletedBuild, RegistryCache};
+    use crate::snapshot::RegistryMeta;
+
+    let mut cache = RegistryCache::new();
+    let provider = RegisterUiProviderReq {
+        id: "shell-root".to_owned(),
+        plugin_id: "nacho.ui.shell".to_owned(),
+        service: "service.ui.shell".to_owned(),
+        priority: 100,
+        scoped_invalidation: true,
+    };
+    let meta = RegistryMeta {
+        surfaces: Vec::new(),
+        providers: vec![provider],
+        theme: ThemePatch::default(),
+        layout: LayoutPatch::default(),
+        keybindings: Vec::new(),
+    };
+    let root = UiNode::Markdown {
+        id: "live-md".to_owned(),
+        content: "Hello".to_owned(),
+        stream_smooth: true,
+    };
+    let surface = root_surface("shell-root", "nacho.ui.shell", 100, root.clone());
+    let snap = UiSnapshot {
+        version: 1,
+        root: Some(root),
+        surfaces: Vec::new(),
+        theme: ThemePatch::default(),
+        layout: LayoutPatch::default(),
+        keybindings: Vec::new(),
+    };
+    cache.finish_build(CompletedBuild {
+        version: 1,
+        meta,
+        rendered_providers: BTreeMap::from([("shell-root".to_owned(), surface)]),
+        snapshot: snap,
+        include_surfaces: false,
+    });
+    cache
+}
+
+#[test]
+fn registry_cache_patches_live_tail_and_serves_coalesced_updates() {
+    use nacho_contracts::ui::{UiPatch, UiPatchEvent, UiPatchOp, UiUpdateRes};
+
+    let mut cache = seeded_registry_cache();
+    assert_eq!(
+        cache.try_get_update(Some(1), false),
+        Some(UiUpdateRes::Unchanged { version: 1 })
+    );
+    cache.on_stream_event();
+    assert_eq!(
+        cache.try_get_update(Some(1), false),
+        Some(UiUpdateRes::Unchanged { version: 1 })
+    );
+
+    for chunk in [" ", "world"] {
+        cache.on_patch_event(UiPatchEvent {
+            plugin_id: Some("nacho.ui.conversation".to_owned()),
+            slot_id: Some("center_stage".to_owned()),
+            ops: vec![UiPatchOp::SetMarkdownContent {
+                id: "live-md".to_owned(),
+                content: chunk.to_owned(),
+                append: true,
+            }],
+        });
+    }
+
+    assert_eq!(
+        cache.try_get_update(Some(1), false),
+        Some(UiUpdateRes::Patch {
+            patch: UiPatch {
+                base_version: 1,
+                version: 3,
+                ops: vec![UiPatchOp::SetMarkdownContent {
+                    id: "live-md".to_owned(),
+                    content: " world".to_owned(),
+                    append: true,
+                }],
+            }
+        })
+    );
+    assert_eq!(
+        cache.try_get_update(Some(3), false),
+        Some(UiUpdateRes::Unchanged { version: 3 })
+    );
+
+    let full_bytes = cache.try_get_snapshot_bytes(false).expect("cached bytes");
+    let full: UiSnapshot = serde_json::from_slice(&full_bytes).expect("decode snapshot");
+    assert_eq!(full.version, 3);
+    assert_eq!(
+        full.root,
+        Some(UiNode::Markdown {
+            id: "live-md".to_owned(),
+            content: "Hello world".to_owned(),
+            stream_smooth: true,
+        })
+    );
+}
+
+#[test]
+fn registry_cache_scopes_slot_updates_and_falls_back_on_full_invalidation() {
+    use nacho_contracts::ui::UiSlotUpdatedEvent;
+
+    let mut cache = seeded_registry_cache();
+    cache.on_slot_updated(UiSlotUpdatedEvent {
+        plugin_id: Some("nacho.ui.conversation".to_owned()),
+        surface_id: None,
+        slot_id: Some("center_stage".to_owned()),
+        session_id: None,
+        kind: Some("stream".to_owned()),
+    });
+    let plan = cache.plan_build();
+    assert!(plan.cached_meta.is_some());
+    assert_eq!(plan.render_req.dirty_slots, vec!["center_stage".to_owned()]);
+    assert!(
+        plan.dirty_providers
+            .as_ref()
+            .is_some_and(|set| set.contains("shell-root"))
+    );
+
+    cache.on_domain_invalidation(true);
+    let full_plan = cache.plan_build();
+    assert!(full_plan.cached_meta.is_none());
+    assert!(full_plan.dirty_providers.is_none());
 }

@@ -1,8 +1,10 @@
 mod nodes;
+mod patch;
 mod style;
 mod suggest;
 
 pub use nodes::*;
+pub use patch::*;
 pub use style::*;
 pub use suggest::*;
 
@@ -25,10 +27,17 @@ pub struct RegisterUiProviderReq {
     pub service: String,
     #[serde(default)]
     pub priority: i32,
+    #[serde(default)]
+    pub scoped_invalidation: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct UiRenderReq {}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiRenderReq {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_slots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_plugins: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetThemePatchReq {
@@ -84,6 +93,8 @@ pub struct UnregisterPluginUiReq {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct UiSnapshot {
+    #[serde(default)]
+    pub version: u64,
     #[serde(default)]
     pub root: Option<UiNode>,
     #[serde(default)]

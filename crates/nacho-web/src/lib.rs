@@ -23,10 +23,11 @@ macro_rules! embed {
     };
 }
 
-const FILES: [(&str, &str, &[u8]); 21] = [
+const FILES: [(&str, &str, &[u8]); 22] = [
     embed!("index.html", HTML),
     embed!("styles.css", CSS),
     embed!("app.js", JS),
+    embed!("patch.js", JS),
     embed!("transport.js", JS),
     embed!("state.js", JS),
     embed!("theme.js", JS),

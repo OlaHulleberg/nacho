@@ -2,7 +2,7 @@ use nacho_contracts::services;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{
     RegisterKeybindingsReq, RegisterUiProviderReq, SetLayoutPatchReq, SetThemePatchReq,
-    UiActionReq, UiActionRes, UiSurface, UnregisterPluginUiReq,
+    UiActionReq, UiActionRes, UiSurface, UiUpdateReq, UiUpdateRes, UnregisterPluginUiReq,
 };
 use serde_json::{Value, json};
 
@@ -27,6 +27,7 @@ pub(crate) async fn dispatch<H: Host>(
         "register_keybindings" => register_keybindings(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
         "get_snapshot" => get_snapshot(host, &input).await,
+        "get_update" => get_update(host, decode(input).unwrap_or_default()).await,
         "dispatch_action" => dispatch_action(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
@@ -129,6 +130,12 @@ async fn get_snapshot<H: Host>(host: &H, input: &Value) -> Result<Value, HostErr
         .and_then(Value::as_bool)
         .unwrap_or(true);
     encode(&snapshot::build(host, include_surfaces).await?)
+}
+
+async fn get_update<H: Host>(host: &H, request: UiUpdateReq) -> Result<Value, HostError> {
+    let include_surfaces = request.include_surfaces.unwrap_or(false);
+    let built = snapshot::build(host, include_surfaces).await?;
+    encode(&UiUpdateRes::Snapshot { snapshot: built })
 }
 
 async fn dispatch_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {

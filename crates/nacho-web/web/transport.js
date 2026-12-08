@@ -4,6 +4,7 @@ import { icon } from "./icons.js";
 
 /**
  * @typedef {import("./types.js").UiSnapshot} UiSnapshot
+ * @typedef {import("./types.js").UiUpdateRes} UiUpdateRes
  * @typedef {import("./types.js").UiActionReq} UiActionReq
  * @typedef {import("./types.js").UiActionRes} UiActionRes
  *
@@ -18,6 +19,7 @@ import { icon } from "./icons.js";
  *
  * @typedef {Object} HostTransport
  * @property {() => Promise<UiSnapshot>} fetchSnapshot
+ * @property {(sinceVersion: number) => Promise<UiUpdateRes>} [fetchUpdate]
  * @property {(req: UiActionReq) => Promise<UiActionRes>} dispatchAction
  * @property {(onEvent: () => void, onStatus: (s: RouteStatus) => void) => () => void} subscribe
  * @property {(path: string) => string} assetUrl
@@ -254,6 +256,22 @@ export class DirectTransport {
   /** @returns {Promise<UiSnapshot>} */
   async fetchSnapshot() {
     return /** @type {UiSnapshot} */ (await this.#request("GET", "ui"));
+  }
+
+  /**
+   * @param {number} sinceVersion
+   * @returns {Promise<UiUpdateRes>}
+   */
+  async fetchUpdate(sinceVersion) {
+    try {
+      const path = sinceVersion > 0 ? `ui/update?since=${sinceVersion}` : "ui/update";
+      return /** @type {UiUpdateRes} */ (await this.#request("GET", path));
+    } catch (error) {
+      if (error instanceof TransportError && error.status === 404) {
+        return { kind: "snapshot", snapshot: await this.fetchSnapshot() };
+      }
+      throw error;
+    }
   }
 
   /**

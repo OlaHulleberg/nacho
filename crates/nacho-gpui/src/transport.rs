@@ -6,7 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use nacho_contracts::file_store::{AttachmentRef, MAX_FILE_BYTES, PutFileReq};
 use nacho_contracts::services;
-use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSnapshot};
+use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSnapshot, UiUpdateReq, UiUpdateRes};
 use nacho_kernel::{Kernel, Payload};
 use tokio::io::AsyncReadExt;
 use tokio::sync::broadcast::error::RecvError;
@@ -111,6 +111,31 @@ impl UiTransport {
                     .map_err(|err| ClientError::Decode(err.to_string()))
             }
             Self::Remote { client, endpoint } => client.get_ui_snapshot(endpoint).await,
+        }
+    }
+
+    pub async fn get_ui_update(
+        &self,
+        since_version: Option<u64>,
+    ) -> Result<UiUpdateRes, ClientError> {
+        match self {
+            Self::InProcess { kernel } => {
+                let req = Payload::json(&UiUpdateReq {
+                    since_version,
+                    include_surfaces: Some(false),
+                })
+                .unwrap_or_else(|_| Payload::empty());
+                let payload = kernel
+                    .call_service(services::UI, "get_update", req)
+                    .await
+                    .map_err(|err| ClientError::Kernel(err.to_string()))?;
+                payload
+                    .parse_json::<UiUpdateRes>()
+                    .map_err(|err| ClientError::Decode(err.to_string()))
+            }
+            Self::Remote { client, endpoint } => {
+                client.get_ui_update(endpoint, since_version).await
+            }
         }
     }
 

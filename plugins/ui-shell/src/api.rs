@@ -25,6 +25,7 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
         priority: PRIORITY,
+        scoped_invalidation: true,
     };
     let _ = call_void(host, services::UI, "register_provider", &request).await;
     let keybindings = RegisterKeybindingsReq {

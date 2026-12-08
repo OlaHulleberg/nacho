@@ -9,7 +9,9 @@ use gpui::{
     Pixels, Styled as _, Window, div, list, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
-use nacho_contracts::ui::{Axis, NodeStyle, ScrollMode, UiActionReq, UiActionTarget, UiNode};
+use nacho_contracts::ui::{
+    Axis, NodeStyle, ScrollMode, UiActionReq, UiActionTarget, UiNode, UiPatchOp, apply_patch_op,
+};
 
 use crate::app::NachoApp;
 use crate::theme::NachoPalette;
@@ -115,6 +117,106 @@ pub fn take_virtual_scrolls(root: &mut UiNode) -> HashMap<String, VirtualListDat
     let mut out = HashMap::new();
     collect_virtual_scrolls_mut(root, &mut out);
     out
+}
+
+pub fn apply_patch_to_virtual_scrolls(
+    entries: &mut HashMap<String, VirtualScrollEntry>,
+    op: &UiPatchOp,
+) -> bool {
+    for entry in entries.values_mut() {
+        let hit = entry
+            .data
+            .rows
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(ix, row)| node_contains_patch_target(&row.node, op).then_some(ix));
+        let Some(ix) = hit else {
+            continue;
+        };
+        let rows = Arc::make_mut(&mut entry.data.rows);
+        if let Some(row) = rows.get_mut(ix)
+            && apply_patch_op(&mut row.node, op)
+        {
+            entry.state.remeasure_items(ix..ix + 1);
+            if entry.data.metrics.mode == ScrollMode::VirtualizedTail
+                && entry.state.is_following_tail()
+            {
+                entry.state.scroll_to_end();
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn patch_target_id(op: &UiPatchOp) -> &str {
+    match op {
+        UiPatchOp::SetMarkdownContent { id, .. }
+        | UiPatchOp::SetCollapsibleCode { id, .. }
+        | UiPatchOp::ReplaceNodeById { id, .. } => id.as_str(),
+    }
+}
+
+fn node_contains_patch_target(node: &UiNode, op: &UiPatchOp) -> bool {
+    let target = patch_target_id(op);
+    if node_matches_id(node, target) {
+        return true;
+    }
+    match node {
+        UiNode::Box { children, .. }
+        | UiNode::Clickable { children, .. }
+        | UiNode::Scroll { children, .. }
+        | UiNode::Overlay { children, .. }
+        | UiNode::Column { children, .. }
+        | UiNode::Row { children, .. }
+        | UiNode::Grid { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Collapsible { children, .. } => children
+            .iter()
+            .rev()
+            .any(|child| node_contains_patch_target(child, op)),
+        UiNode::SplitPane { first, second, .. } => {
+            node_contains_patch_target(second, op) || node_contains_patch_target(first, op)
+        }
+        UiNode::Composer {
+            bottom_left,
+            bottom_right,
+            ..
+        } => {
+            bottom_right
+                .iter()
+                .rev()
+                .any(|child| node_contains_patch_target(child, op))
+                || bottom_left
+                    .iter()
+                    .rev()
+                    .any(|child| node_contains_patch_target(child, op))
+        }
+        _ => false,
+    }
+}
+
+fn node_matches_id(node: &UiNode, target: &str) -> bool {
+    match node {
+        UiNode::Clickable { id, .. }
+        | UiNode::Scroll { id, .. }
+        | UiNode::Overlay { id, .. }
+        | UiNode::SplitPane { id, .. }
+        | UiNode::Dropdown { id, .. }
+        | UiNode::SelectableText { id, .. }
+        | UiNode::Markdown { id, .. }
+        | UiNode::Image { id, .. }
+        | UiNode::ActionButton { id, .. }
+        | UiNode::ListItem { id, .. }
+        | UiNode::ToggleSwitch { id, .. }
+        | UiNode::Collapsible { id, .. }
+        | UiNode::ImageGallery { id, .. } => id == target,
+        UiNode::TextInput { field_id, .. } | UiNode::Composer { field_id, .. } => {
+            field_id == target
+        }
+        _ => false,
+    }
 }
 
 pub fn build_virtual_list_data(

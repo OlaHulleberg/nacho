@@ -25,6 +25,8 @@ pub(crate) struct SlotProvider {
     pub slot: String,
     #[serde(default)]
     pub priority: i32,
+    #[serde(default)]
+    pub scoped_invalidation: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,6 +211,56 @@ pub(crate) async fn list_extensions<H: Host>(host: &H) -> Result<ListExtensionsR
         slot_providers: providers,
         slot_surfaces,
     })
+}
+
+#[cfg(feature = "native")]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CachedSlotMeta {
+    pub views: Vec<ViewExtension>,
+    pub providers: Vec<SlotProvider>,
+    pub surfaces: Vec<SlotSurface>,
+}
+
+#[cfg(feature = "native")]
+pub(crate) async fn load_slot_meta<H: Host>(host: &H) -> Result<CachedSlotMeta, HostError> {
+    let active = active_plugins(host).await;
+    let mut views: Vec<ViewExtension> = list_records(host, NS_VIEWS).await?;
+    let mut providers: Vec<SlotProvider> = list_records(host, NS_SLOT_PROVIDERS).await?;
+    let mut surfaces: Vec<SlotSurface> = list_records(host, NS_SLOT_SURFACES).await?;
+    if let Some(active) = active {
+        views.retain(|x| active.contains(&x.plugin_id));
+        providers.retain(|x| active.contains(&x.plugin_id));
+        surfaces.retain(|x| active.contains(&x.plugin_id));
+    }
+    views.sort_by(|a, b| order_ext(a.order, &a.id, b.order, &b.id));
+    providers.sort_by(|a, b| order_ext(a.priority, &a.id, b.priority, &b.id));
+    surfaces.sort_by(|a, b| order_ext(a.priority, &a.id, b.priority, &b.id));
+    Ok(CachedSlotMeta {
+        views,
+        providers,
+        surfaces,
+    })
+}
+
+#[cfg(feature = "native")]
+pub(crate) async fn render_slot_with_meta<H: Host>(
+    host: &H,
+    meta: &CachedSlotMeta,
+    slot: &str,
+) -> Vec<UiNode> {
+    let mut items: Vec<(i32, String, UiNode)> = meta
+        .surfaces
+        .iter()
+        .filter(|s| s.slot == slot)
+        .map(|s| (s.priority, s.id.clone(), s.root.clone()))
+        .collect();
+    for provider in meta.providers.iter().filter(|p| p.slot == slot) {
+        if let Some(surface) = invoke_slot_provider(host, provider).await {
+            items.push((surface.priority, surface.id, surface.root));
+        }
+    }
+    items.sort_by(|a, b| order_ext(a.0, &a.1, b.0, &b.1));
+    items.into_iter().map(|(_, _, node)| node).collect()
 }
 
 pub(crate) async fn render_slot<H: Host>(host: &H, slot: &str) -> Result<Vec<UiNode>, HostError> {

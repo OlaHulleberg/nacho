@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt as _;
 use gpui::{Context, Entity, Focusable as _, KeyDownEvent, Window};
 use gpui_component::input::{InputEvent, InputState};
-use nacho_contracts::ui::{UiActionReq, UiSnapshot};
+use nacho_contracts::ui::{UiActionReq, UiPatchOp, UiSnapshot, UiUpdateRes, apply_patch_op};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::client::{ClientError, EndpointKind, NachoClient};
 use crate::render_chat_list::{
-    VirtualSyncOutcome, sync_virtual_scrolls, take_virtual_scrolls,
+    VirtualSyncOutcome, apply_patch_to_virtual_scrolls, sync_virtual_scrolls, take_virtual_scrolls,
 };
 use crate::render_content::build_markdown_style;
 use crate::theme::{NachoPalette, apply_gpui_theme_with_patch};
@@ -209,7 +209,9 @@ impl NachoApp {
                 if !gate.wants_snapshot(&signals, in_flight) {
                     continue;
                 }
-                let Ok(transport) = this.read_with(cx, |this, _| this.transport.clone()) else {
+                let Ok((transport, since)) = this.read_with(cx, |this, _| {
+                    (this.transport.clone(), this.sync_since_version())
+                }) else {
                     break;
                 };
                 let Some(transport) = transport else {
@@ -218,11 +220,13 @@ impl NachoApp {
                 last_fetch = Some(Instant::now());
                 gate.covered_until = last_fetch;
                 let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                let result =
-                    run_on_tokio(&runtime, async move { transport.get_ui_snapshot().await }).await;
+                let result = run_on_tokio(&runtime, async move {
+                    transport.get_ui_update(since).await
+                })
+                .await;
                 if this
                     .update(cx, |this, cx| {
-                        if this.apply_snapshot_if_newer(seq, result, cx) {
+                        if this.apply_update_if_newer(seq, result, cx) {
                             cx.notify();
                         }
                     })
@@ -233,6 +237,54 @@ impl NachoApp {
             }
         })
         .detach();
+    }
+
+    fn sync_since_version(&self) -> Option<u64> {
+        (self.ui.version > 0 && self.ui_root.is_some()).then_some(self.ui.version)
+    }
+
+    fn apply_update_if_newer(
+        &mut self,
+        seq: u64,
+        result: Result<UiUpdateRes, ClientError>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if seq < self.applied_gen {
+            return false;
+        }
+        self.applied_gen = seq;
+        match result {
+            Ok(UiUpdateRes::Unchanged { version }) => {
+                self.ui.version = version;
+                false
+            }
+            Ok(UiUpdateRes::Patch { patch }) => {
+                if patch.base_version == self.ui.version && self.apply_ui_patch_ops(&patch.ops) {
+                    self.ui.version = patch.version;
+                    return true;
+                }
+                self.refresh_snapshot(cx);
+                false
+            }
+            Ok(UiUpdateRes::Snapshot { snapshot }) => self.apply_snapshot_result(Ok(snapshot), cx),
+            Err(err) => self.apply_snapshot_result(Err(err), cx),
+        }
+    }
+
+    fn apply_ui_patch_ops(&mut self, ops: &[UiPatchOp]) -> bool {
+        for op in ops {
+            if apply_patch_to_virtual_scrolls(&mut self.virtual_scrolls, op) {
+                continue;
+            }
+            let applied_root = self
+                .ui_root
+                .as_mut()
+                .is_some_and(|root| apply_patch_op(Arc::make_mut(root), op));
+            if !applied_root {
+                return false;
+            }
+        }
+        true
     }
 
     fn apply_snapshot_if_newer(

@@ -1,19 +1,22 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
 
+use nacho_contracts::ui::{
+    UiPatchEvent, UiSlotUpdatedEvent, UiSnapshot, UiUpdateReq, UiUpdateRes,
+};
 use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
 use crate::api;
+use crate::cache::{CompletedBuild, RegistryCache};
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 use crate::snapshot;
 
-const SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(2);
-const INVALIDATION_TOPICS: [&str; 13] = [
+const INVALIDATION_TOPICS: [&str; 16] = [
     topics::UI_UPDATED,
+    topics::UI_SLOT_UPDATED,
+    topics::UI_PATCH,
     topics::SESSION_EVENT,
     topics::AGENT_STEP,
     topics::AGENT_THINKING,
@@ -26,27 +29,19 @@ const INVALIDATION_TOPICS: [&str; 13] = [
     topics::ORCHESTRATION_UPDATED,
     topics::SWARM_UPDATED,
     topics::GITHUB_UPDATED,
+    topics::PLUGIN_DEACTIVATED,
 ];
-
-struct CachedSnapshot {
-    version: u64,
-    include_surfaces: bool,
-    built_at: Instant,
-    bytes: Arc<[u8]>,
-}
 
 pub struct UiRegistryNativePlugin {
     ctx: Mutex<Option<Context>>,
-    version: Arc<AtomicU64>,
-    cache: RwLock<Option<CachedSnapshot>>,
+    cache: Mutex<RegistryCache>,
 }
 
 impl UiRegistryNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
-            version: Arc::new(AtomicU64::new(1)),
-            cache: RwLock::new(None),
+            cache: Mutex::new(RegistryCache::new()),
         }
     }
 
@@ -58,36 +53,117 @@ impl UiRegistryNativePlugin {
             .ok_or_else(|| KernelError::plugin("not_mounted", "ui-registry plugin is not mounted"))
     }
 
-    fn bump_version(&self) {
-        self.version.fetch_add(1, Ordering::AcqRel);
+    fn handle_event(&self, topic: &str, payload: &Payload) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        match topic {
+            topics::UI_PATCH => {
+                if let Ok(event) = payload.parse_json::<UiPatchEvent>() {
+                    cache.on_patch_event(event);
+                }
+            }
+            topics::UI_SLOT_UPDATED => {
+                let event = payload
+                    .parse_json::<UiSlotUpdatedEvent>()
+                    .unwrap_or_default();
+                cache.on_slot_updated(event);
+            }
+            topics::AGENT_DELTA | topics::EXEC_OUTPUT => {
+                cache.on_stream_event();
+            }
+            topics::UI_UPDATED => {
+                if is_stream_ui_update(payload) {
+                    cache.on_stream_event();
+                } else {
+                    cache.on_domain_invalidation(true);
+                }
+            }
+            topics::PLUGIN_DEACTIVATED => {
+                cache.on_domain_invalidation(true);
+            }
+            _ => {
+                cache.on_domain_invalidation(false);
+            }
+        }
     }
 
-    fn cached_snapshot(&self, version: u64, include_surfaces: bool) -> Option<Payload> {
-        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.as_ref()?;
-        if entry.version == version
-            && entry.include_surfaces == include_surfaces
-            && entry.built_at.elapsed() < SNAPSHOT_CACHE_TTL
-        {
-            return Some(Payload {
+    async fn build_cached_snapshot(
+        &self,
+        host: &ContextHost,
+        include_surfaces: bool,
+    ) -> Result<UiSnapshot, KernelError> {
+        let plan = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.plan_build()
+        };
+        let meta = match plan.cached_meta {
+            Some(meta) => meta,
+            None => snapshot::load_meta(host).await.map_err(kernel_error)?,
+        };
+        let mut providers = plan.cached_providers;
+        let rendered = snapshot::render_providers_incremental(
+            host,
+            &meta,
+            &mut providers,
+            plan.dirty_providers.as_ref(),
+            (&plan.render_req, include_surfaces),
+        )
+        .await;
+        let built = snapshot::assemble_snapshot(&meta, rendered, include_surfaces, plan.version);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.finish_build(CompletedBuild {
+            version: plan.version,
+            meta,
+            rendered_providers: providers,
+            snapshot: built.clone(),
+            include_surfaces,
+        });
+        Ok(built)
+    }
+
+    async fn serve_snapshot(
+        &self,
+        host: &ContextHost,
+        input: &Payload,
+    ) -> Result<Payload, KernelError> {
+        let value = request_json(input)?;
+        let include_surfaces = value
+            .get("include_surfaces")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let hit = {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.try_get_snapshot_bytes(include_surfaces)
+        };
+        if let Some(body) = hit {
+            return Ok(Payload {
                 content_type: "application/json".to_owned(),
-                body: entry.bytes.to_vec(),
+                body,
             });
         }
-        None
+        let built = self.build_cached_snapshot(host, include_surfaces).await?;
+        Payload::json(&built)
     }
 
-    fn store_snapshot(&self, version: u64, include_surfaces: bool, bytes: &[u8]) {
-        if self.version.load(Ordering::Acquire) != version {
-            return;
+    async fn serve_update(
+        &self,
+        host: &ContextHost,
+        input: &Payload,
+    ) -> Result<Payload, KernelError> {
+        let req: UiUpdateReq = if input.body.is_empty() {
+            UiUpdateReq::default()
+        } else {
+            input.parse_json()?
+        };
+        let include_surfaces = req.include_surfaces.unwrap_or(false);
+        let hit = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.try_get_update(req.since_version, include_surfaces)
+        };
+        if let Some(update) = hit {
+            return Payload::json(&update);
         }
-        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(CachedSnapshot {
-            version,
-            include_surfaces,
-            built_at: Instant::now(),
-            bytes: Arc::from(bytes),
-        });
+        let built = self.build_cached_snapshot(host, include_surfaces).await?;
+        Payload::json(&UiUpdateRes::Snapshot { snapshot: built })
     }
 }
 
@@ -169,7 +245,10 @@ impl PluginInstance for UiRegistryNativePlugin {
             for topic in INVALIDATION_TOPICS {
                 let _ = ctx.subscribe(topic)?;
             }
-            self.bump_version();
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset();
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             Ok(())
         })
@@ -177,18 +256,20 @@ impl PluginInstance for UiRegistryNativePlugin {
 
     fn on_event<'a>(
         &'a self,
-        _topic: &'a str,
-        _payload: Payload,
+        topic: &'a str,
+        payload: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
-        self.bump_version();
+        self.handle_event(topic, &payload);
         Box::pin(async { Ok(()) })
     }
 
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
-            self.bump_version();
-            *self.cache.write().unwrap_or_else(|e| e.into_inner()) = None;
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset();
             Ok(())
         })
     }
@@ -203,30 +284,32 @@ impl PluginInstance for UiRegistryNativePlugin {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
             if service == services::UI && method == "get_snapshot" {
-                let value = request_json(&input)?;
-                let include_surfaces = value
-                    .get("include_surfaces")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let version = self.version.load(Ordering::Acquire);
-                if let Some(hit) = self.cached_snapshot(version, include_surfaces) {
-                    return Ok(hit);
-                }
-                let built = snapshot::build(&host, include_surfaces)
-                    .await
-                    .map_err(kernel_error)?;
-                let payload = Payload::json(&built)?;
-                self.store_snapshot(version, include_surfaces, &payload.body);
-                return Ok(payload);
+                return self.serve_snapshot(&host, &input).await;
+            }
+            if service == services::UI && method == "get_update" {
+                return self.serve_update(&host, &input).await;
             }
             let value = request_json(&input)?;
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
-            self.bump_version();
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_domain_invalidation(true);
             Payload::json(&output)
         })
     }
+}
+
+fn is_stream_ui_update(payload: &Payload) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(&payload.body) else {
+        return false;
+    };
+    matches!(
+        value.get("kind").and_then(Value::as_str),
+        Some("stream" | "exec_stream")
+    )
 }
 
 fn request_json(payload: &Payload) -> Result<Value, KernelError> {

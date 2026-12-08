@@ -41,7 +41,8 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         "plugin_id": ID,
         "service": SERVICE,
         "slot": "center_stage",
-        "priority": PRIORITY
+        "priority": PRIORITY,
+        "scoped_invalidation": true
     });
     let _ = call_void(host, "service.ui.shell", "register_slot_provider", &request).await;
     Ok(())

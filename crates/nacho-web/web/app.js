@@ -1,4 +1,5 @@
 import { h } from "./render/h.js";
+import { applyPatchOps } from "./patch.js";
 import { deepEqual, patchChildren, renderNode } from "./render/index.js";
 import { EMPTY_PLAN, collectHoverGroups, planLayout } from "./render/layout.js";
 import { renderOverlayLayer } from "./render/overlays.js";
@@ -172,6 +173,43 @@ export function boot(transport, options = {}) {
   const fetchAndApply = async (fromAction) => {
     snapshotGen += 1;
     const seq = snapshotGen;
+    const baseVersion = !fromAction && snapshot && typeof snapshot.version === "number" && snapshot.version > 0 ? snapshot.version : 0;
+    if (baseVersion > 0 && typeof transport.fetchUpdate === "function") {
+      const result = await transport.fetchUpdate(baseVersion).then(
+        (update) => ({ ok: /** @type {const} */ (true), update }),
+        (error) => ({ ok: /** @type {const} */ (false), error }),
+      );
+      if (seq < appliedGen) return;
+      if (!result.ok) {
+        appliedGen = seq;
+        handleFailure(result.error);
+        return;
+      }
+      const { update } = result;
+      if (update.kind === "unchanged") {
+        appliedGen = seq;
+        if (snapshot) snapshot.version = update.version;
+        return;
+      }
+      if (
+        update.kind === "patch" &&
+        snapshot &&
+        snapshot.root &&
+        update.patch.base_version === snapshot.version &&
+        applyPatchOps(snapshot.root, update.patch.ops)
+      ) {
+        appliedGen = seq;
+        snapshot.version = update.patch.version;
+        schedule(false);
+        return;
+      }
+      if (update.kind === "snapshot") {
+        appliedGen = seq;
+        lastFromAction = fromAction;
+        applySnapshot(update.snapshot);
+        return;
+      }
+    }
     const result = await transport.fetchSnapshot().then(
       (snap) => ({ ok: /** @type {const} */ (true), snap }),
       (error) => ({ ok: /** @type {const} */ (false), error }),
