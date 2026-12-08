@@ -266,7 +266,7 @@ impl NachoApp {
                 self.refresh_snapshot(cx);
                 false
             }
-            Ok(UiUpdateRes::Snapshot { snapshot }) => self.apply_snapshot_result(Ok(snapshot), cx),
+            Ok(UiUpdateRes::Snapshot { snapshot }) => self.apply_snapshot_result(Ok(*snapshot), cx),
             Err(err) => self.apply_snapshot_result(Err(err), cx),
         }
     }

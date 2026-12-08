@@ -195,13 +195,16 @@ export function boot(transport, options = {}) {
         update.kind === "patch" &&
         snapshot &&
         snapshot.root &&
-        update.patch.base_version === snapshot.version &&
-        applyPatchOps(snapshot.root, update.patch.ops)
+        update.patch.base_version === snapshot.version
       ) {
-        appliedGen = seq;
-        snapshot.version = update.patch.version;
-        schedule(false);
-        return;
+        const patchedRoot = applyPatchOps(snapshot.root, update.patch.ops);
+        if (patchedRoot !== null) {
+          appliedGen = seq;
+          snapshot.root = patchedRoot;
+          snapshot.version = update.patch.version;
+          schedule(false);
+          return;
+        }
       }
       if (update.kind === "snapshot") {
         appliedGen = seq;

@@ -163,7 +163,9 @@ impl UiRegistryNativePlugin {
             return Payload::json(&update);
         }
         let built = self.build_cached_snapshot(host, include_surfaces).await?;
-        Payload::json(&UiUpdateRes::Snapshot { snapshot: built })
+        Payload::json(&UiUpdateRes::Snapshot {
+            snapshot: Box::new(built),
+        })
     }
 }
 

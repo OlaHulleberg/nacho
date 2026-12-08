@@ -157,7 +157,9 @@ impl NachoClient {
             Err(ClientError::Rpc { code: -32601, .. })
             | Err(ClientError::HttpStatus { status: 404, .. }) => {
                 let snapshot = self.get_ui_snapshot(endpoint).await?;
-                Ok(UiUpdateRes::Snapshot { snapshot })
+                Ok(UiUpdateRes::Snapshot {
+                    snapshot: Box::new(snapshot),
+                })
             }
             other => other,
         }

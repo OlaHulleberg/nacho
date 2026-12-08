@@ -135,7 +135,9 @@ async fn get_snapshot<H: Host>(host: &H, input: &Value) -> Result<Value, HostErr
 async fn get_update<H: Host>(host: &H, request: UiUpdateReq) -> Result<Value, HostError> {
     let include_surfaces = request.include_surfaces.unwrap_or(false);
     let built = snapshot::build(host, include_surfaces).await?;
-    encode(&UiUpdateRes::Snapshot { snapshot: built })
+    encode(&UiUpdateRes::Snapshot {
+        snapshot: Box::new(built),
+    })
 }
 
 async fn dispatch_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {

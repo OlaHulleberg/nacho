@@ -171,7 +171,7 @@ async fn refresh_snapshot(
             }
         }
         Ok(UiUpdateRes::Snapshot { snapshot: next }) => {
-            *snapshot = next;
+            *snapshot = *next;
             true
         }
         Err(err) => {

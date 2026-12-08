@@ -303,7 +303,7 @@ impl RegistryCache {
             }
         }
         Some(UiUpdateRes::Snapshot {
-            snapshot: snap.data.clone(),
+            snapshot: Box::new(snap.data.clone()),
         })
     }
 

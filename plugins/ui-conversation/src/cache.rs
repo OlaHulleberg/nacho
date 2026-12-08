@@ -169,7 +169,7 @@ impl ConversationCache {
         {
             return diff_exec_patch(prev, chunk);
         }
-        let entry = frame.live.exec_text.get_or_insert_with(String::new);
+        let entry = frame.live.exec_text.get_or_insert_default();
         entry.push_str(chunk);
         trim_head(entry, MAX_EXEC_STREAM_BYTES);
         self.version += 1;
@@ -222,11 +222,11 @@ fn resolve_next_markdown(
 
 #[cfg(feature = "native")]
 fn diff_markdown_patch(prev: &mut String, next: String) -> StreamEventOutcome {
-    if next.starts_with(prev.as_str()) {
-        let suffix = next[prev.len()..].to_owned();
+    if let Some(suffix) = next.strip_prefix(prev.as_str()) {
         if suffix.is_empty() {
             return StreamEventOutcome::NoOp;
         }
+        let suffix = suffix.to_owned();
         prev.push_str(&suffix);
         return StreamEventOutcome::Patch(UiPatchOp::SetMarkdownContent {
             id: LIVE_MARKDOWN_ID.to_owned(),

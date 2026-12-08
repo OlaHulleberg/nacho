@@ -33,7 +33,7 @@ pub enum UiPatchOp {
     },
     ReplaceNodeById {
         id: String,
-        node: UiNode,
+        node: Box<UiNode>,
     },
 }
 
@@ -68,7 +68,7 @@ pub struct UiUpdateReq {
 pub enum UiUpdateRes {
     Unchanged { version: u64 },
     Patch { patch: UiPatch },
-    Snapshot { snapshot: UiSnapshot },
+    Snapshot { snapshot: Box<UiSnapshot> },
 }
 
 pub fn apply_patch_ops(root: &mut UiNode, ops: &[UiPatchOp]) -> bool {

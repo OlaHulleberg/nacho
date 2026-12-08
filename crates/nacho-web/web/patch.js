@@ -34,41 +34,52 @@ function nodeId(node) {
 /**
  * @param {UiNode[]} list
  * @param {UiPatchOp} op
- * @returns {boolean}
+ * @returns {UiNode[] | null}
  */
 function applyInList(list, op) {
   for (let i = list.length - 1; i >= 0; i -= 1) {
-    const child = list[i];
-    if (op.op === "replace_node_by_id" && nodeId(child) === op.id) {
-      list[i] = op.node;
-      return true;
+    const nextChild = applyPatchOp(list[i], op);
+    if (nextChild !== null) {
+      const nextList = list.slice();
+      nextList[i] = nextChild;
+      return nextList;
     }
-    if (applyPatchOp(child, op)) return true;
   }
-  return false;
+  return null;
 }
 
 /**
  * @param {UiNode} node
  * @param {UiPatchOp} op
- * @returns {boolean}
+ * @returns {UiNode | null}
  */
 export function applyPatchOp(node, op) {
+  if (op.op === "replace_node_by_id" && nodeId(node) === op.id) {
+    return op.node;
+  }
   if (op.op === "set_markdown_content" && node.type === "markdown" && node.id === op.id) {
-    node.content = op.append ? `${node.content}${op.content}` : op.content;
-    return true;
+    return {
+      ...node,
+      content: op.append ? `${node.content}${op.content}` : op.content,
+    };
   }
   if (op.op === "set_collapsible_code" && node.type === "collapsible" && node.id === op.id) {
-    const children = (node.children ??= []);
-    for (let i = children.length - 1; i >= 0; i -= 1) {
-      const child = children[i];
+    const prevChildren = Array.isArray(node.children) ? node.children : [];
+    for (let i = prevChildren.length - 1; i >= 0; i -= 1) {
+      const child = prevChildren[i];
       if (child.type === "code") {
-        child.value = op.append ? `${child.value}${op.value}` : op.value;
-        return true;
+        const nextChildren = prevChildren.slice();
+        nextChildren[i] = {
+          ...child,
+          value: op.append ? `${child.value}${op.value}` : op.value,
+        };
+        return { ...node, children: nextChildren };
       }
     }
-    children.push({ type: "code", value: op.value, language: null });
-    return true;
+    return {
+      ...node,
+      children: [...prevChildren, { type: "code", value: op.value, language: null }],
+    };
   }
   switch (node.type) {
     case "box":
@@ -79,37 +90,45 @@ export function applyPatchOp(node, op) {
     case "row":
     case "grid":
     case "card":
-    case "collapsible":
-      return Array.isArray(node.children) && applyInList(node.children, op);
-    case "split_pane":
-      if (op.op === "replace_node_by_id" && nodeId(node.second) === op.id) {
-        node.second = op.node;
-        return true;
+    case "collapsible": {
+      if (!Array.isArray(node.children)) return null;
+      const nextChildren = applyInList(node.children, op);
+      return nextChildren === null ? null : { ...node, children: nextChildren };
+    }
+    case "split_pane": {
+      const nextSecond = applyPatchOp(node.second, op);
+      if (nextSecond !== null) return { ...node, second: nextSecond };
+      const nextFirst = applyPatchOp(node.first, op);
+      if (nextFirst !== null) return { ...node, first: nextFirst };
+      return null;
+    }
+    case "composer": {
+      if (Array.isArray(node.bottom_right)) {
+        const nextRight = applyInList(node.bottom_right, op);
+        if (nextRight !== null) return { ...node, bottom_right: nextRight };
       }
-      if (applyPatchOp(node.second, op)) return true;
-      if (op.op === "replace_node_by_id" && nodeId(node.first) === op.id) {
-        node.first = op.node;
-        return true;
+      if (Array.isArray(node.bottom_left)) {
+        const nextLeft = applyInList(node.bottom_left, op);
+        if (nextLeft !== null) return { ...node, bottom_left: nextLeft };
       }
-      return applyPatchOp(node.first, op);
-    case "composer":
-      return (
-        (Array.isArray(node.bottom_right) && applyInList(node.bottom_right, op)) ||
-        (Array.isArray(node.bottom_left) && applyInList(node.bottom_left, op))
-      );
+      return null;
+    }
     default:
-      return false;
+      return null;
   }
 }
 
 /**
  * @param {UiNode} root
  * @param {UiPatchOp[]} ops
- * @returns {boolean}
+ * @returns {UiNode | null}
  */
 export function applyPatchOps(root, ops) {
+  let current = root;
   for (const op of ops) {
-    if (!applyPatchOp(root, op)) return false;
+    const next = applyPatchOp(current, op);
+    if (next === null) return null;
+    current = next;
   }
-  return true;
+  return current;
 }
