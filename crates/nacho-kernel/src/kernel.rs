@@ -7,12 +7,24 @@ use tracing::{debug, info, warn};
 use crate::context::Context;
 use crate::plugin::{PluginInstance, PluginLoader};
 use crate::scope::{DisposeFn, ScopeId, ScopeTree};
-use crate::types::{Handle, InterceptOutcome, KernelError, Manifest, Payload, PluginId, PluginState};
+use crate::types::{
+    Caller, CallerPolicy, Handle, InterceptOutcome, KernelError, Manifest, Payload, PluginId,
+    PluginState,
+};
+
+pub(crate) struct ServiceRegistration<'a> {
+    pub(crate) scope: ScopeId,
+    pub(crate) owner: &'a str,
+    pub(crate) service: String,
+    pub(crate) instance: Arc<dyn PluginInstance>,
+    pub(crate) policy: CallerPolicy,
+}
 
 struct ServiceEntry {
     handle: Handle,
     owner: PluginId,
     instance: Arc<dyn PluginInstance>,
+    policy: CallerPolicy,
 }
 
 struct SubscriptionEntry {
@@ -107,23 +119,20 @@ impl KernelInner {
 
     pub(crate) fn provide_service(
         self: &Arc<Self>,
-        scope: ScopeId,
-        owner: &str,
-        service: String,
-        instance: Arc<dyn PluginInstance>,
+        spec: ServiceRegistration<'_>,
     ) -> Result<Handle, KernelError> {
         let mut reg = self.write_reg();
-        if let Some(existing) = reg.services.get(&service) {
+        if let Some(existing) = reg.services.get(&spec.service) {
             return Err(KernelError::ServiceAlreadyProvided(
-                service,
+                spec.service,
                 existing.owner.clone(),
             ));
         }
         let handle = reg.scopes.alloc_handle();
-        let service_key = service.clone();
+        let service_key = spec.service.clone();
         let weak_inner = Arc::downgrade(self);
         reg.scopes.track(
-            scope,
+            spec.scope,
             handle,
             Box::new(move || {
                 if let Some(inner) = weak_inner.upgrade() {
@@ -139,14 +148,15 @@ impl KernelInner {
             }),
         )?;
         reg.services.insert(
-            service.clone(),
+            spec.service.clone(),
             ServiceEntry {
                 handle,
-                owner: owner.to_owned(),
-                instance,
+                owner: spec.owner.to_owned(),
+                instance: spec.instance,
+                policy: spec.policy,
             },
         );
-        debug!(plugin = owner, service = %service, "service registered");
+        debug!(plugin = spec.owner, service = %spec.service, "service registered");
         Ok(handle)
     }
 
@@ -234,17 +244,27 @@ impl KernelInner {
 
     pub(crate) async fn call_service(
         &self,
+        caller: &Caller,
         service: &str,
         method: &str,
         input: Payload,
     ) -> Result<Payload, KernelError> {
-        let instance = self
+        let (instance, policy) = self
             .read_reg()
             .services
             .get(service)
-            .map(|e| Arc::clone(&e.instance))
+            .map(|e| (Arc::clone(&e.instance), e.policy.clone()))
             .ok_or_else(|| KernelError::ServiceNotFound(service.to_owned()))?;
-        instance.invoke_service(service, method, input).await
+        if !policy.allows(caller) {
+            warn!(service, caller = %caller, "service call denied by caller policy");
+            return Err(KernelError::AccessDenied {
+                service: service.to_owned(),
+                caller: caller.clone(),
+            });
+        }
+        instance
+            .invoke_service_with_caller(caller, service, method, input)
+            .await
     }
 
     pub(crate) async fn emit(
@@ -494,7 +514,9 @@ impl Kernel {
         method: &str,
         input: Payload,
     ) -> Result<Payload, KernelError> {
-        self.inner.call_service(service, method, input).await
+        self.inner
+            .call_service(&Caller::Host, service, method, input)
+            .await
     }
 
     pub async fn emit(&self, topic: &str, data: Payload) -> Result<Payload, KernelError> {

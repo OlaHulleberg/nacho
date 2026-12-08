@@ -1,0 +1,17 @@
+[package]
+name = "nacho-test-caller-identity"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Test fixture: a wasm plugin verifying caller identity propagation and opt-in caller scoping."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nacho-sdk = { path = "../../../../nacho-sdk" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[workspace]

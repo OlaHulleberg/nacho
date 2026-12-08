@@ -356,6 +356,7 @@ fn payload_or_error(result: Result<Payload, KernelError>) -> Response {
 fn kernel_error_response(error: &KernelError) -> Response {
     let status = match error {
         KernelError::ServiceNotFound(_) | KernelError::PluginNotFound(_) => StatusCode::NOT_FOUND,
+        KernelError::AccessDenied { .. } => StatusCode::FORBIDDEN,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(json!({ "error": error.to_string() }))).into_response()

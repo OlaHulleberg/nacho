@@ -71,3 +71,17 @@ pub struct LogEntry {
 pub struct LogReadRes {
     pub entries: Vec<LogEntry>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamespaceScopeReq {
+    pub namespace: String,
+    #[serde(default)]
+    pub allow_host: bool,
+    #[serde(default)]
+    pub allowed_plugins: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamespaceUnscopeReq {
+    pub namespace: String,
+}

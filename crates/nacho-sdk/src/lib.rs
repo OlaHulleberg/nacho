@@ -1,4 +1,27 @@
+mod caller;
+
+use std::sync::Mutex;
+
 use serde::{Deserialize, Serialize};
+
+pub use caller::{Caller, CallerPolicy};
+
+static DEFAULT_CALLER_POLICY: Mutex<CallerPolicy> = Mutex::new(CallerPolicy::AllowAll);
+
+#[doc(hidden)]
+pub fn __set_default_caller_policy(policy: CallerPolicy) {
+    *DEFAULT_CALLER_POLICY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = policy;
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+fn default_caller_policy() -> CallerPolicy {
+    DEFAULT_CALLER_POLICY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 pub mod bindings {
@@ -76,12 +99,47 @@ pub struct PluginCtx;
 impl PluginCtx {
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
     pub fn provide_service(&self, service: &str) -> Result<u64, PluginError> {
-        bindings::nacho::kernel::host::provide_service(service).map_err(Into::into)
+        let policy = default_caller_policy();
+        if matches!(policy, CallerPolicy::AllowAll) {
+            bindings::nacho::kernel::host::provide_service(service).map_err(Into::into)
+        } else {
+            self.provide_service_with_policy(service, &policy)
+        }
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
     pub fn provide_service(&self, _service: &str) -> Result<u64, PluginError> {
         Err(PluginError::new("host_only", "PluginCtx requires wasm32-wasip2 guest target"))
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub fn provide_service_with_policy(
+        &self,
+        service: &str,
+        policy: &CallerPolicy,
+    ) -> Result<u64, PluginError> {
+        let wit_policy: bindings::nacho::kernel::types::CallerPolicy = policy.clone().into();
+        bindings::nacho::kernel::host::provide_service_scoped(service, &wit_policy)
+            .map_err(Into::into)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    pub fn provide_service_with_policy(
+        &self,
+        _service: &str,
+        _policy: &CallerPolicy,
+    ) -> Result<u64, PluginError> {
+        Err(PluginError::new("host_only", "PluginCtx requires wasm32-wasip2 guest target"))
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+    pub fn current_caller(&self) -> Option<Caller> {
+        bindings::nacho::kernel::host::current_caller().map(Into::into)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    pub fn current_caller(&self) -> Option<Caller> {
+        None
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
@@ -171,6 +229,10 @@ impl PluginCtx {
 
 pub trait NachoPlugin: Default + 'static {
     fn describe(&self) -> Manifest;
+
+    fn caller_policy(&self) -> CallerPolicy {
+        CallerPolicy::AllowAll
+    }
 
     fn mount(&self, ctx: PluginCtx, config: Payload) -> Result<(), PluginError>;
 
@@ -270,6 +332,30 @@ mod wit_conversions {
             }
         }
     }
+
+    impl From<wit::Caller> for Caller {
+        fn from(c: wit::Caller) -> Self {
+            match c {
+                wit::Caller::Host => Self::Host,
+                wit::Caller::Plugin(id) => Self::Plugin(id),
+            }
+        }
+    }
+
+    impl From<CallerPolicy> for wit::CallerPolicy {
+        fn from(p: CallerPolicy) -> Self {
+            match p {
+                CallerPolicy::AllowAll => Self::AllowAll,
+                CallerPolicy::AllowList {
+                    allow_host,
+                    plugins,
+                } => Self::AllowList(wit::AllowedCallers {
+                    allow_host,
+                    plugins: plugins.into_iter().collect(),
+                }),
+            }
+        }
+    }
 }
 
 #[macro_export]
@@ -297,6 +383,7 @@ macro_rules! export_plugin {
                 }
 
                 fn mount(config: wit::Payload) -> Result<(), wit::PluginError> {
+                    $crate::__set_default_caller_policy(instance().caller_policy());
                     instance()
                         .mount(PluginCtx, config.into())
                         .map_err(Into::into)

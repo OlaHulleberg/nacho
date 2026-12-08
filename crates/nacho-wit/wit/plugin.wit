@@ -33,15 +33,39 @@ interface types {
         code: string,
         message: string,
     }
+
+    /// Verified identity of the caller invoking a service.
+    variant caller {
+        host,
+        plugin(string),
+    }
+
+    /// Explicit caller allowlist for a scoped service.
+    record allowed-callers {
+        allow-host: bool,
+        plugins: list<string>,
+    }
+
+    /// Opt-in caller access policy for a provided service (default: allow-all).
+    variant caller-policy {
+        allow-all,
+        allow-list(allowed-callers),
+    }
 }
 
 /// Cordis host context imported by every plugin.
 /// Every registration is bound to the plugin's EffectScope and unwound in LIFO order on dispose.
 interface host {
-    use types.{handle, payload, plugin-error};
+    use types.{caller, caller-policy, handle, payload, plugin-error};
 
     /// Register a service key served by this plugin's `invoke-service` export.
     provide-service: func(service: string) -> result<handle, plugin-error>;
+
+    /// Register a service key with an explicit caller access policy.
+    provide-service-scoped: func(service: string, policy: caller-policy) -> result<handle, plugin-error>;
+
+    /// Return the verified caller identity for the active `invoke-service` call, if any.
+    current-caller: func() -> option<caller>;
 
     /// Call any currently active service in the kernel.
     call-service: func(service: string, method: string, input: payload) -> result<payload, plugin-error>;

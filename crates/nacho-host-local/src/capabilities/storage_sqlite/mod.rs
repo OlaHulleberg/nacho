@@ -2,16 +2,18 @@ mod cache;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, RwLock};
 
 use nacho_contracts::services;
 use nacho_contracts::storage::{
     KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq, LogAppendReq,
-    LogAppendRes, LogEntry, LogReadReq, LogReadRes,
+    LogAppendRes, LogEntry, LogReadReq, LogReadRes, NamespaceScopeReq, NamespaceUnscopeReq,
 };
-use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use nacho_kernel::{
+    BoxFuture, Caller, CallerPolicy, Context, KernelError, Manifest, Payload, PluginInstance,
+};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use cache::MemoryCache;
@@ -20,9 +22,15 @@ const PLUGIN_ID: &str = "nacho.host.storage-sqlite";
 const DEFAULT_LOG_LIMIT: usize = 1_000;
 const JSON_CT: &str = "application/json";
 
+struct NamespacePolicyEntry {
+    owner: Caller,
+    policy: CallerPolicy,
+}
+
 pub struct SqliteStoragePlugin {
     connection: Mutex<Connection>,
     cache: RwLock<MemoryCache>,
+    namespace_policies: RwLock<HashMap<String, NamespacePolicyEntry>>,
 }
 
 impl SqliteStoragePlugin {
@@ -34,6 +42,24 @@ impl SqliteStoragePlugin {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, KernelError> {
         let connection = Connection::open(path).map_err(storage_err)?;
         Self::from_connection(connection)
+    }
+
+    pub fn with_namespace_policy(
+        self,
+        namespace: impl Into<String>,
+        policy: CallerPolicy,
+    ) -> Self {
+        self.namespace_policies
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                namespace.into(),
+                NamespacePolicyEntry {
+                    owner: Caller::Host,
+                    policy,
+                },
+            );
+        self
     }
 
     fn from_connection(connection: Connection) -> Result<Self, KernelError> {
@@ -62,7 +88,67 @@ impl SqliteStoragePlugin {
         Ok(Self {
             connection: Mutex::new(connection),
             cache: RwLock::new(MemoryCache::default()),
+            namespace_policies: RwLock::new(HashMap::new()),
         })
+    }
+
+    fn authorize_namespace(&self, caller: &Caller, namespace: &str) -> Result<(), KernelError> {
+        let allowed = self
+            .namespace_policies
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(namespace)
+            .is_none_or(|entry| entry.policy.allows(caller));
+        if !allowed {
+            return Err(KernelError::AccessDenied {
+                service: format!("{}:{namespace}", services::STORAGE),
+                caller: caller.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn scope_namespace(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
+        let req: NamespaceScopeReq = input.parse_json()?;
+        let mut guard = self
+            .namespace_policies
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&req.namespace)
+            && existing.owner != *caller
+            && !caller.is_host()
+        {
+            return Err(KernelError::AccessDenied {
+                service: format!("{}:{}", services::STORAGE, req.namespace),
+                caller: caller.clone(),
+            });
+        }
+        let policy = CallerPolicy::allow_list(req.allow_host, req.allowed_plugins);
+        let owner = guard
+            .get(&req.namespace)
+            .map(|existing| existing.owner.clone())
+            .unwrap_or_else(|| caller.clone());
+        guard.insert(req.namespace, NamespacePolicyEntry { owner, policy });
+        ok_payload()
+    }
+
+    fn unscope_namespace(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
+        let req: NamespaceUnscopeReq = input.parse_json()?;
+        let mut guard = self
+            .namespace_policies
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&req.namespace)
+            && existing.owner != *caller
+            && !caller.is_host()
+        {
+            return Err(KernelError::AccessDenied {
+                service: format!("{}:{}", services::STORAGE, req.namespace),
+                caller: caller.clone(),
+            });
+        }
+        guard.remove(&req.namespace);
+        ok_payload()
     }
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, KernelError> {
@@ -126,8 +212,9 @@ impl SqliteStoragePlugin {
         Ok(())
     }
 
-    fn kv_get(&self, input: Payload) -> Result<Payload, KernelError> {
+    fn kv_get(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: KvGetReq = input.parse_json()?;
+        self.authorize_namespace(caller, &req.namespace)?;
         let cache_key = (req.namespace.clone(), req.key.clone());
         {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
@@ -151,8 +238,9 @@ impl SqliteStoragePlugin {
         Ok(payload)
     }
 
-    fn kv_put(&self, input: Payload) -> Result<Payload, KernelError> {
+    fn kv_put(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: KvPutReq = input.parse_json()?;
+        self.authorize_namespace(caller, &req.namespace)?;
         {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
             if guard
@@ -186,8 +274,9 @@ impl SqliteStoragePlugin {
         ok_payload()
     }
 
-    fn kv_delete(&self, input: Payload) -> Result<Payload, KernelError> {
+    fn kv_delete(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: KvDeleteReq = input.parse_json()?;
+        self.authorize_namespace(caller, &req.namespace)?;
         let connection = self.connection()?;
         {
             let mut stmt = connection
@@ -206,8 +295,9 @@ impl SqliteStoragePlugin {
         ok_payload()
     }
 
-    fn kv_list(&self, input: Payload) -> Result<Payload, KernelError> {
+    fn kv_list(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: KvListReq = input.parse_json()?;
+        self.authorize_namespace(caller, &req.namespace)?;
         let cache_key = (req.namespace.clone(), req.prefix.clone());
         {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
@@ -286,12 +376,19 @@ impl SqliteStoragePlugin {
         Ok(payload)
     }
 
-    fn dispatch(&self, method: &str, input: Payload) -> Result<Payload, KernelError> {
+    fn dispatch(
+        &self,
+        caller: &Caller,
+        method: &str,
+        input: Payload,
+    ) -> Result<Payload, KernelError> {
         match method {
-            "kv_get" => self.kv_get(input),
-            "kv_put" => self.kv_put(input),
-            "kv_delete" => self.kv_delete(input),
-            "kv_list" => self.kv_list(input),
+            "kv_get" => self.kv_get(caller, input),
+            "kv_put" => self.kv_put(caller, input),
+            "kv_delete" => self.kv_delete(caller, input),
+            "kv_list" => self.kv_list(caller, input),
+            "scope_namespace" => self.scope_namespace(caller, input),
+            "unscope_namespace" => self.unscope_namespace(caller, input),
             "log_append" => self.log_append(input),
             "log_read" => self.log_read(input),
             other => Err(KernelError::plugin(
@@ -331,11 +428,21 @@ impl PluginInstance for SqliteStoragePlugin {
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        self.invoke_service_with_caller(&Caller::Host, service, method, input)
+    }
+
+    fn invoke_service_with_caller<'a>(
+        &'a self,
+        caller: &'a Caller,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             if service != services::STORAGE {
                 return Err(KernelError::ServiceNotFound(service.to_owned()));
             }
-            self.dispatch(method, input)
+            self.dispatch(caller, method, input)
         })
     }
 }
