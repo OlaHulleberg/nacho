@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::context::Context;
-use crate::types::{InterceptOutcome, KernelError, Manifest, Payload};
+use crate::types::{Caller, CallerPolicy, InterceptOutcome, KernelError, Manifest, Payload};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -13,6 +13,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 pub trait PluginInstance: Send + Sync {
     fn describe(&self) -> Manifest;
+
+    fn caller_policy(&self) -> CallerPolicy {
+        CallerPolicy::AllowAll
+    }
 
     fn mount<'a>(
         &'a self,
@@ -37,6 +41,17 @@ pub trait PluginInstance: Send + Sync {
                 "plugin does not implement invoke_service",
             ))
         })
+    }
+
+    fn invoke_service_with_caller<'a>(
+        &'a self,
+        caller: &'a Caller,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        let _ = caller;
+        self.invoke_service(service, method, input)
     }
 
     fn on_event<'a>(

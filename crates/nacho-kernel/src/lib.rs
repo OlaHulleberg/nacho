@@ -9,5 +9,6 @@ pub use kernel::{Kernel, KernelStatus, PluginSnapshot};
 pub use plugin::{BoxFuture, PluginInstance, PluginLoader};
 pub use scope::ScopeId;
 pub use types::{
-    Handle, InterceptOutcome, KernelError, Manifest, Payload, PluginId, PluginState,
+    Caller, CallerPolicy, Handle, InterceptOutcome, KernelError, Manifest, Payload, PluginId,
+    PluginState,
 };

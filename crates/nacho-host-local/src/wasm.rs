@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, MutexGuard, PoisonError};
 
 use nacho_kernel::{
-    BoxFuture, Context, InterceptOutcome, KernelError, Manifest, Payload, PluginInstance,
-    PluginLoader,
+    BoxFuture, Caller, CallerPolicy, Context, InterceptOutcome, KernelError, Manifest, Payload,
+    PluginInstance, PluginLoader,
 };
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
@@ -27,6 +27,7 @@ struct HostState {
     wasi: WasiCtx,
     table: ResourceTable,
     ctx: Option<Context>,
+    current_caller: Option<Caller>,
 }
 
 impl WasiView for HostState {
@@ -49,6 +50,24 @@ impl Host for HostState {
         ctx.provide_service(service)
             .map(|h| h.0)
             .map_err(kernel_err_to_wit)
+    }
+
+    async fn provide_service_scoped(
+        &mut self,
+        service: String,
+        policy: wit::CallerPolicy,
+    ) -> Result<u64, wit::PluginError> {
+        let ctx = self.ctx.as_ref().ok_or_else(|| wit::PluginError {
+            code: "no_context".into(),
+            message: "plugin context is not active".into(),
+        })?;
+        ctx.provide_service_with_policy(service, wit_to_caller_policy(policy))
+            .map(|h| h.0)
+            .map_err(kernel_err_to_wit)
+    }
+
+    async fn current_caller(&mut self) -> Option<wit::Caller> {
+        self.current_caller.clone().map(caller_to_wit)
     }
 
     async fn call_service(
@@ -130,6 +149,7 @@ struct WasmRuntime {
 
 impl WasmRuntime {
     async fn deliver_event(&mut self, topic: &str, data: Payload) -> Result<(), KernelError> {
+        self.store.data_mut().current_caller = None;
         let res = self
             .instance
             .nacho_kernel_lifecycle()
@@ -199,6 +219,7 @@ impl PluginInstance for WasmPluginInstance {
         Box::pin(async move {
             let mut rt = self.runtime.lock().await;
             rt.store.data_mut().ctx = Some(ctx);
+            rt.store.data_mut().current_caller = None;
             let res = self
                 .hold(async {
                     let WasmRuntime { store, instance } = &mut *rt;
@@ -224,6 +245,7 @@ impl PluginInstance for WasmPluginInstance {
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let mut rt = self.runtime.lock().await;
+            rt.store.data_mut().current_caller = None;
             let res = self
                 .hold(async {
                     let WasmRuntime { store, instance } = &mut *rt;
@@ -246,8 +268,19 @@ impl PluginInstance for WasmPluginInstance {
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        self.invoke_service_with_caller(&Caller::Host, service, method, input)
+    }
+
+    fn invoke_service_with_caller<'a>(
+        &'a self,
+        caller: &'a Caller,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let mut rt = self.runtime.lock().await;
+            rt.store.data_mut().current_caller = Some(caller.clone());
             let res = self
                 .hold(async {
                     let WasmRuntime { store, instance } = &mut *rt;
@@ -257,6 +290,7 @@ impl PluginInstance for WasmPluginInstance {
                         .await
                 })
                 .await;
+            rt.store.data_mut().current_caller = None;
             self.deliver_reentrant_events(&mut rt).await;
             res.map_err(trap_to_kernel_err)?
                 .map(wit_to_payload)
@@ -288,6 +322,7 @@ impl PluginInstance for WasmPluginInstance {
     ) -> BoxFuture<'a, Result<InterceptOutcome, KernelError>> {
         Box::pin(async move {
             let mut rt = self.runtime.lock().await;
+            rt.store.data_mut().current_caller = None;
             let res = self
                 .hold(async {
                     let WasmRuntime { store, instance } = &mut *rt;
@@ -344,6 +379,7 @@ impl WasmtimeLoader {
                 wasi,
                 table: ResourceTable::new(),
                 ctx: None,
+                current_caller: None,
             },
         );
 
@@ -390,6 +426,7 @@ impl PluginLoader for WasmtimeLoader {
                         wasi,
                         table: ResourceTable::new(),
                         ctx: None,
+                        current_caller: None,
                     },
                 );
                 let instance =
@@ -437,9 +474,29 @@ fn wit_to_payload(p: wit::Payload) -> Payload {
     }
 }
 
+fn caller_to_wit(caller: Caller) -> wit::Caller {
+    match caller {
+        Caller::Host => wit::Caller::Host,
+        Caller::Plugin(id) => wit::Caller::Plugin(id),
+    }
+}
+
+fn wit_to_caller_policy(policy: wit::CallerPolicy) -> CallerPolicy {
+    match policy {
+        wit::CallerPolicy::AllowAll => CallerPolicy::AllowAll,
+        wit::CallerPolicy::AllowList(allowed) => {
+            CallerPolicy::allow_list(allowed.allow_host, allowed.plugins)
+        }
+    }
+}
+
 fn kernel_err_to_wit(e: KernelError) -> wit::PluginError {
     match e {
         KernelError::Plugin { code, message } => wit::PluginError { code, message },
+        KernelError::AccessDenied { .. } => wit::PluginError {
+            code: "access_denied".into(),
+            message: e.to_string(),
+        },
         other => wit::PluginError {
             code: "kernel".into(),
             message: other.to_string(),

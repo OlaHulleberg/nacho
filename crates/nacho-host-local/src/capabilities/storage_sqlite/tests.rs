@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
+use serde::Serialize;
 use serde_json::json;
 
 fn put(plugin: &SqliteStoragePlugin, namespace: &str, key: &str, value: serde_json::Value) {
@@ -9,7 +10,9 @@ fn put(plugin: &SqliteStoragePlugin, namespace: &str, key: &str, value: serde_js
         key: key.to_owned(),
         value,
     };
-    plugin.kv_put(Payload::json(&req).unwrap()).unwrap();
+    plugin
+        .kv_put(&Caller::Host, Payload::json(&req).unwrap())
+        .unwrap();
 }
 
 fn get(plugin: &SqliteStoragePlugin, namespace: &str, key: &str) -> Option<serde_json::Value> {
@@ -18,7 +21,7 @@ fn get(plugin: &SqliteStoragePlugin, namespace: &str, key: &str) -> Option<serde
         key: key.to_owned(),
     };
     plugin
-        .kv_get(Payload::json(&req).unwrap())
+        .kv_get(&Caller::Host, Payload::json(&req).unwrap())
         .unwrap()
         .parse_json::<KvGetRes>()
         .unwrap()
@@ -31,7 +34,7 @@ fn list_keys(plugin: &SqliteStoragePlugin, namespace: &str, prefix: &str) -> Vec
         prefix: prefix.to_owned(),
     };
     plugin
-        .kv_list(Payload::json(&req).unwrap())
+        .kv_list(&Caller::Host, Payload::json(&req).unwrap())
         .unwrap()
         .parse_json::<KvListRes>()
         .unwrap()
@@ -43,7 +46,9 @@ fn delete(plugin: &SqliteStoragePlugin, namespace: &str, key: &str) {
         namespace: namespace.to_owned(),
         key: key.to_owned(),
     };
-    plugin.kv_delete(Payload::json(&req).unwrap()).unwrap();
+    plugin
+        .kv_delete(&Caller::Host, Payload::json(&req).unwrap())
+        .unwrap();
 }
 
 fn append_log(plugin: &SqliteStoragePlugin, stream: &str, data: serde_json::Value) -> u64 {
@@ -325,4 +330,107 @@ fn concurrent_log_append_cached_read_matches_sqlite_seq_order() {
     let tail = read_log(&plugin, "ordered", total / 2, None);
     let tail_seqs: Vec<u64> = tail.iter().map(|e| e.seq).collect();
     assert_eq!(tail_seqs, ((total / 2 + 1)..=total).collect::<Vec<u64>>());
+}
+
+fn dispatch_json<T: Serialize>(
+    plugin: &SqliteStoragePlugin,
+    caller: &Caller,
+    method: &str,
+    req: &T,
+) -> Result<Payload, KernelError> {
+    plugin.dispatch(caller, method, Payload::json(req).unwrap())
+}
+
+fn kv_get_req(namespace: &str, key: &str) -> KvGetReq {
+    KvGetReq {
+        namespace: namespace.into(),
+        key: key.into(),
+    }
+}
+
+fn kv_put_req(namespace: &str, key: &str, value: serde_json::Value) -> KvPutReq {
+    KvPutReq {
+        namespace: namespace.into(),
+        key: key.into(),
+        value,
+    }
+}
+
+#[test]
+fn storage_namespaces_allow_all_by_default() {
+    let plugin = SqliteStoragePlugin::in_memory().unwrap();
+    let owner = Caller::Plugin("plugin.owner".into());
+    let peer = Caller::Plugin("plugin.peer".into());
+
+    dispatch_json(&plugin, &owner, "kv_put", &kv_put_req("shared", "k", json!("open"))).unwrap();
+    let shared_val: KvGetRes = dispatch_json(&plugin, &peer, "kv_get", &kv_get_req("shared", "k"))
+        .unwrap()
+        .parse_json()
+        .unwrap();
+    assert_eq!(shared_val.value, Some(json!("open")));
+}
+
+#[test]
+fn storage_namespaces_enforce_opt_in_scoping_and_ownership() {
+    let plugin = SqliteStoragePlugin::in_memory().unwrap();
+    let owner = Caller::Plugin("plugin.owner".into());
+    let intruder = Caller::Plugin("plugin.intruder".into());
+    let scope_req = NamespaceScopeReq {
+        namespace: "secrets".into(),
+        allow_host: false,
+        allowed_plugins: vec!["plugin.owner".into()],
+    };
+    let unscope_req = NamespaceUnscopeReq {
+        namespace: "secrets".into(),
+    };
+    let list_req = KvListReq {
+        namespace: "secrets".into(),
+        prefix: String::new(),
+    };
+
+    dispatch_json(&plugin, &owner, "scope_namespace", &scope_req).unwrap();
+    dispatch_json(&plugin, &owner, "kv_put", &kv_put_req("secrets", "token", json!("s3cr3t")))
+        .unwrap();
+
+    assert!(matches!(
+        dispatch_json(&plugin, &intruder, "kv_get", &kv_get_req("secrets", "token")),
+        Err(KernelError::AccessDenied { .. })
+    ));
+    assert!(matches!(
+        dispatch_json(&plugin, &Caller::Host, "kv_list", &list_req),
+        Err(KernelError::AccessDenied { .. })
+    ));
+    assert!(matches!(
+        dispatch_json(&plugin, &intruder, "scope_namespace", &scope_req),
+        Err(KernelError::AccessDenied { .. })
+    ));
+    assert!(matches!(
+        dispatch_json(&plugin, &intruder, "unscope_namespace", &unscope_req),
+        Err(KernelError::AccessDenied { .. })
+    ));
+
+    dispatch_json(&plugin, &owner, "unscope_namespace", &unscope_req).unwrap();
+    let after_unscope: KvGetRes =
+        dispatch_json(&plugin, &intruder, "kv_get", &kv_get_req("secrets", "token"))
+            .unwrap()
+            .parse_json()
+            .unwrap();
+    assert_eq!(after_unscope.value, Some(json!("s3cr3t")));
+}
+
+#[test]
+fn with_namespace_policy_enforces_host_configured_policy() {
+    let plugin = SqliteStoragePlugin::in_memory()
+        .unwrap()
+        .with_namespace_policy("vault", CallerPolicy::host_only());
+    let guest = Caller::Plugin("plugin.guest".into());
+
+    assert!(
+        dispatch_json(&plugin, &Caller::Host, "kv_put", &kv_put_req("vault", "k", json!(1)))
+            .is_ok()
+    );
+    assert!(matches!(
+        dispatch_json(&plugin, &guest, "kv_get", &kv_get_req("vault", "k")),
+        Err(KernelError::AccessDenied { .. })
+    ));
 }

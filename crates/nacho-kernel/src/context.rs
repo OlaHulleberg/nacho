@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use crate::kernel::KernelInner;
+use crate::kernel::{KernelInner, ServiceRegistration};
 use crate::plugin::PluginInstance;
 use crate::scope::{DisposeFn, ScopeId};
-use crate::types::{Handle, KernelError, Payload, PluginId};
+use crate::types::{Caller, CallerPolicy, Handle, KernelError, Payload, PluginId};
 
 #[derive(Clone)]
 pub struct Context {
@@ -33,12 +33,21 @@ impl Context {
     }
 
     pub fn provide_service(&self, service: impl Into<String>) -> Result<Handle, KernelError> {
-        self.inner.provide_service(
-            self.scope,
-            &self.owner,
-            service.into(),
-            Arc::clone(&self.instance),
-        )
+        self.provide_service_with_policy(service, self.instance.caller_policy())
+    }
+
+    pub fn provide_service_with_policy(
+        &self,
+        service: impl Into<String>,
+        policy: CallerPolicy,
+    ) -> Result<Handle, KernelError> {
+        self.inner.provide_service(ServiceRegistration {
+            scope: self.scope,
+            owner: &self.owner,
+            service: service.into(),
+            instance: Arc::clone(&self.instance),
+            policy,
+        })
     }
 
     pub async fn call_service(
@@ -47,7 +56,8 @@ impl Context {
         method: &str,
         input: Payload,
     ) -> Result<Payload, KernelError> {
-        self.inner.call_service(service, method, input).await
+        let caller = Caller::Plugin(self.owner.clone());
+        self.inner.call_service(&caller, service, method, input).await
     }
 
     pub fn subscribe(&self, topic: impl Into<String>) -> Result<Handle, KernelError> {
