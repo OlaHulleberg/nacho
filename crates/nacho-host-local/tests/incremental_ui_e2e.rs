@@ -96,7 +96,7 @@ impl PluginInstance for CountingSlotPlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             if method != "render_ui" {
-                return Ok(Payload::json(&Value::Null)?);
+                return Payload::json(&Value::Null);
             }
             let count = self.renders.fetch_add(1, Ordering::SeqCst) + 1;
             let surface = UiSurface {
