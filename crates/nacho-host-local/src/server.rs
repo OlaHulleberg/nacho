@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -11,7 +12,7 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use nacho_contracts::protocol::{RpcError, RpcNotification, RpcRequest, RpcResponse};
 use nacho_contracts::services;
-use nacho_kernel::{Kernel, KernelError, KernelStatus, Payload};
+use nacho_kernel::{CallClass, DispatchPolicy, Kernel, KernelError, KernelStatus, Payload};
 use rpc_acp::RpcAcpPlugin;
 use serde_json::Value;
 use tokio::sync::broadcast;
@@ -28,6 +29,46 @@ const PARSE_ERROR: i32 = -32700;
 const INTERNAL_ERROR: i32 = -32603;
 const DOWNSTREAM_ERROR: i32 = -32000;
 const OUTBOX_CAPACITY: usize = 512;
+const UI_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub fn default_host_dispatch_policy() -> DispatchPolicy {
+    let mut policy = DispatchPolicy::default()
+        .with_default_method_class("render_ui", CallClass::Interactive)
+        .with_default_method_class("ui_action", CallClass::Stream)
+        .with_method_timeout(services::UI, "get_snapshot", Some(UI_SNAPSHOT_TIMEOUT))
+        .with_method_class(services::UI, "dispatch_action", CallClass::Stream)
+        .with_method_class(services::HTTP, "request_stream", CallClass::Stream)
+        .with_method_class(services::LOOP, "run_turn", CallClass::Stream)
+        .with_method_class(services::LOOP, "resume", CallClass::Stream)
+        .with_method_class(services::RUNTIMES, "run_turn", CallClass::Stream)
+        .with_method_class(services::RUNTIMES, "resume", CallClass::Stream)
+        .with_method_class(services::RPC, "handle", CallClass::Stream);
+
+    for service in [services::LLM, services::ORCHESTRATION, services::SWARM] {
+        policy = policy.with_service_class(service, CallClass::Stream);
+    }
+
+    for service in [
+        services::HTTP,
+        services::LOOP,
+        services::RUNTIMES,
+        services::SHELL_LOCAL,
+        services::GIT_LOCAL,
+        services::EXEC,
+        services::CODEMODE,
+        services::TOOLS,
+        services::COMMANDS,
+        services::BROWSER_AUTH,
+        services::ACCOUNTS,
+        services::KERNEL_CONTROL,
+        services::PLUGIN_REPOS,
+        services::DEVTOOLS,
+    ] {
+        policy = policy.with_service_class(service, CallClass::LongRunning);
+    }
+
+    policy
+}
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -48,8 +89,16 @@ pub async fn boot_full_kernel_with_options(
     db_path: Option<&Path>,
     safe_mode: bool,
 ) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
+    boot_full_kernel_with_policy(db_path, safe_mode, default_host_dispatch_policy()).await
+}
+
+pub async fn boot_full_kernel_with_policy(
+    db_path: Option<&Path>,
+    safe_mode: bool,
+    policy: DispatchPolicy,
+) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
-    let kernel = Kernel::with_loader(loader);
+    let kernel = Kernel::with_loader_and_policy(loader, policy);
     mount_host_capabilities(&kernel, db_path).await?;
     mount_standard_plugins(&kernel).await?;
     let rpc = Arc::new(RpcAcpPlugin::new());

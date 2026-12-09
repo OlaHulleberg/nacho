@@ -18,6 +18,10 @@ pub trait PluginInstance: Send + Sync {
         CallerPolicy::AllowAll
     }
 
+    fn max_concurrency(&self) -> Option<usize> {
+        None
+    }
+
     fn mount<'a>(
         &'a self,
         ctx: Context,

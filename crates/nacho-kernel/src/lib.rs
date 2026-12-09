@@ -1,10 +1,13 @@
 pub mod context;
+pub mod dispatch;
 pub mod kernel;
+mod lock_order;
 pub mod plugin;
 pub mod scope;
 pub mod types;
 
 pub use context::Context;
+pub use dispatch::{CallClass, DispatchPolicy, PluginQueuePolicy};
 pub use kernel::{Kernel, KernelStatus, PluginSnapshot};
 pub use plugin::{BoxFuture, PluginInstance, PluginLoader};
 pub use scope::ScopeId;
