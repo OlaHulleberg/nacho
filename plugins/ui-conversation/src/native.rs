@@ -1,21 +1,45 @@
 use std::sync::Mutex;
 
+use nacho_contracts::topics;
+use nacho_contracts::ui::{UiPatchEvent, UiSlotUpdatedEvent};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
 use crate::api;
+use crate::cache::{CacheMode, ConversationCache, StreamEventOutcome};
+use crate::chat;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::render;
 
+const SLOT_ID: &str = "center_stage";
+const SUBSCRIBED_TOPICS: [&str; 14] = [
+    topics::AGENT_DELTA,
+    topics::EXEC_OUTPUT,
+    topics::SESSION_EVENT,
+    topics::AGENT_STEP,
+    topics::AGENT_THINKING,
+    topics::AGENT_TOOL_CALL,
+    topics::AGENT_TOOL_RESULT,
+    topics::AGENT_DONE,
+    topics::AGENT_CANCELLED,
+    topics::UI_UPDATED,
+    topics::ORCHESTRATION_UPDATED,
+    topics::SWARM_UPDATED,
+    topics::GITHUB_UPDATED,
+    topics::PLUGIN_DEACTIVATED,
+];
+
 pub struct ConversationNativePlugin {
     ctx: Mutex<Option<Context>>,
+    cache: Mutex<ConversationCache>,
 }
 
 impl ConversationNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            cache: Mutex::new(ConversationCache::new()),
         }
     }
 
@@ -27,6 +51,114 @@ impl ConversationNativePlugin {
             .ok_or_else(|| {
                 KernelError::plugin("not_mounted", "ui-conversation plugin is not mounted")
             })
+    }
+
+    fn classify_event(&self, topic: &str, payload: &Payload) -> (StreamEventOutcome, Option<String>) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let parsed = serde_json::from_slice::<Value>(&payload.body).ok();
+        let sid = parsed
+            .as_ref()
+            .and_then(|v| v.get("session_id").and_then(Value::as_str))
+            .map(str::to_owned);
+        let outcome = match topic {
+            topics::AGENT_DELTA => match (&sid, &parsed) {
+                (Some(session_id), Some(value)) => {
+                    let delta = value.get("delta").and_then(Value::as_str);
+                    let text = value.get("text").and_then(Value::as_str);
+                    cache.on_agent_delta(session_id, delta, text)
+                }
+                _ => StreamEventOutcome::NoOp,
+            },
+            topics::EXEC_OUTPUT => match (&sid, &parsed) {
+                (Some(session_id), Some(value)) => {
+                    let chunk = value
+                        .get("chunk")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let backend = value.get("backend").and_then(Value::as_str);
+                    cache.on_exec_output(session_id, chunk, backend)
+                }
+                _ => StreamEventOutcome::NoOp,
+            },
+            topics::UI_UPDATED => {
+                let kind = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("kind").and_then(Value::as_str));
+                if let Some(stream_kind @ ("stream" | "exec_stream")) = kind {
+                    cache.on_stream_ui_updated(stream_kind, sid.as_deref())
+                } else {
+                    cache.invalidate_full();
+                    StreamEventOutcome::NoOp
+                }
+            }
+            _ => {
+                cache.invalidate_full();
+                StreamEventOutcome::NoOp
+            }
+        };
+        (outcome, sid)
+    }
+
+    async fn emit_outcome(&self, outcome: StreamEventOutcome, session_id: Option<String>) {
+        let Ok(ctx) = self.context() else {
+            return;
+        };
+        match outcome {
+            StreamEventOutcome::NoOp => {}
+            StreamEventOutcome::SlotUpdated => {
+                let event = UiSlotUpdatedEvent {
+                    plugin_id: Some(ID.to_owned()),
+                    surface_id: Some(render::SURFACE_ID.to_owned()),
+                    slot_id: Some(SLOT_ID.to_owned()),
+                    session_id,
+                    kind: Some("stream".to_owned()),
+                };
+                if let Ok(payload) = Payload::json(&event) {
+                    let _ = ctx.emit(topics::UI_SLOT_UPDATED, payload).await;
+                }
+            }
+            StreamEventOutcome::Patch(op) => {
+                let event = UiPatchEvent {
+                    plugin_id: Some(ID.to_owned()),
+                    slot_id: Some(SLOT_ID.to_owned()),
+                    ops: vec![op],
+                };
+                if let Ok(payload) = Payload::json(&event) {
+                    let _ = ctx.emit(topics::UI_PATCH, payload).await;
+                }
+            }
+        }
+    }
+
+    async fn render_cached(&self, host: &ContextHost) -> Result<Payload, KernelError> {
+        let tail_plan = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.cached_tail_plan()
+        };
+        if let Some((version, mode, mut frame)) = tail_plan {
+            if mode == CacheMode::TailReloadDrafts {
+                frame.live = chat::reload_live_drafts(host, frame.session_id.as_deref()).await;
+            }
+            let root = chat::assemble_stage_from_frame(&frame);
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .store_frame(version, Some(frame));
+            return Payload::json(&render::wrap_surface(root));
+        }
+        let version = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .version();
+        let (surface, frame) = render::surface_with_frame(host)
+            .await
+            .map_err(kernel_error)?;
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store_frame(version, frame);
+        Payload::json(&surface)
     }
 }
 
@@ -105,6 +237,13 @@ impl PluginInstance for ConversationNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(SERVICE)?;
+            for topic in SUBSCRIBED_TOPICS {
+                let _ = ctx.subscribe(topic)?;
+            }
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate_full();
             let host = ContextHost { ctx: ctx.clone() };
             api::mount(&host).await.map_err(kernel_error)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
@@ -112,9 +251,25 @@ impl PluginInstance for ConversationNativePlugin {
         })
     }
 
+    fn on_event<'a>(
+        &'a self,
+        topic: &'a str,
+        payload: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        let (outcome, session_id) = self.classify_event(topic, &payload);
+        Box::pin(async move {
+            self.emit_outcome(outcome, session_id).await;
+            Ok(())
+        })
+    }
+
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate_full();
             Ok(())
         })
     }
@@ -129,13 +284,16 @@ impl PluginInstance for ConversationNativePlugin {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
             if service == SERVICE && method == "render_ui" {
-                let surface = render::surface(&host).await.map_err(kernel_error)?;
-                return Payload::json(&surface);
+                return self.render_cached(&host).await;
             }
             let value = request_json(&input)?;
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate_full();
             Payload::json(&output)
         })
     }

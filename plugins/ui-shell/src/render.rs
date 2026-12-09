@@ -25,6 +25,20 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let overlay_nodes = extensions::render_slot(host, "overlay")
         .await
         .unwrap_or_default();
+    encode(&assemble_surface(
+        left_nodes,
+        main_nodes,
+        bar_nodes,
+        overlay_nodes,
+    ))
+}
+
+pub(crate) fn assemble_surface(
+    left_nodes: Vec<UiNode>,
+    main_nodes: Vec<UiNode>,
+    bar_nodes: Vec<UiNode>,
+    overlay_nodes: Vec<UiNode>,
+) -> UiSurface {
     let mut stage_children = Vec::new();
     if let Some(main) = nodes::wrap_nodes(main_nodes) {
         stage_children.push(main);
@@ -42,22 +56,29 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
             .into_iter()
             .filter(|n| !matches!(n, UiNode::Spacer)),
     );
-    encode(&UiSurface {
+    UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
         priority: PRIORITY,
         root: nodes::root(root_children),
-    })
+    }
+}
+
+pub(crate) fn resolve_main_slot_from_views(
+    views: &[extensions::ViewExtension],
+    active_view: &str,
+) -> String {
+    views
+        .iter()
+        .find(|view| view.id == active_view && !view.slot.trim().is_empty())
+        .map(|view| view.slot.clone())
+        .unwrap_or_else(|| "center_stage".to_owned())
 }
 
 async fn resolve_main_slot<H: Host>(host: &H, active_view: &str) -> String {
     let Ok(ext) = extensions::list_extensions(host).await else {
         return "center_stage".to_owned();
     };
-    ext.views
-        .into_iter()
-        .find(|view| view.id == active_view && !view.slot.trim().is_empty())
-        .map(|view| view.slot)
-        .unwrap_or_else(|| "center_stage".to_owned())
+    resolve_main_slot_from_views(&ext.views, active_view)
 }

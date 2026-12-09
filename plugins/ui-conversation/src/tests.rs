@@ -1250,3 +1250,94 @@ fn running_remote_turn_routes_steer_through_runtimes() {
     assert_eq!(steers[0]["session_id"], "sess-remote");
     assert_eq!(steers[0]["content"], "check remote");
 }
+
+fn seeded_conversation_cache() -> crate::cache::ConversationCache {
+    use crate::cache::{CachedChatFrame, ConversationCache, LiveDraftState, LivePhase};
+    use nacho_contracts::ui::{UiNode, UiTone};
+
+    let mut cache = ConversationCache::new();
+    let v1 = cache.version();
+    let frame = CachedChatFrame {
+        session_id: Some("sess-active".to_owned()),
+        has_messages: true,
+        live: LiveDraftState {
+            phase: LivePhase::Running,
+            markdown: None,
+            exec_text: None,
+            exec_backend: None,
+        },
+        header: UiNode::Text {
+            value: "hdr".to_owned(),
+            tone: UiTone::Default,
+            bold: false,
+        },
+        banner: None,
+        history_nodes: vec![UiNode::Text {
+            value: "old-msg".to_owned(),
+            tone: UiTone::Default,
+            bold: false,
+        }],
+        dock: Some(UiNode::Spacer),
+        drawer_nodes: Vec::new(),
+    };
+    cache.store_frame(v1, Some(frame));
+    cache
+}
+
+#[test]
+fn conversation_cache_emits_o1_patches_for_active_stream_and_ignores_background_sessions() {
+    use crate::cache::{CacheMode, StreamEventOutcome};
+    use nacho_contracts::ui::UiPatchOp;
+
+    let mut cache = seeded_conversation_cache();
+    assert_eq!(
+        cache.on_agent_delta("sess-other", Some("bg"), Some("bg")),
+        StreamEventOutcome::NoOp
+    );
+    assert_eq!(
+        cache.on_agent_delta("sess-active", Some("Hel"), Some("Hel")),
+        StreamEventOutcome::SlotUpdated
+    );
+    let (v2, mode, updated_frame) = cache.cached_tail_plan().expect("tail plan");
+    assert_eq!(mode, CacheMode::TailFromMemory);
+    assert_eq!(updated_frame.live.markdown.as_deref(), Some("Hel"));
+    assert_eq!(updated_frame.history_nodes.len(), 1);
+    cache.store_frame(v2, Some(updated_frame));
+
+    assert_eq!(
+        cache.on_stream_ui_updated("stream", Some("sess-active")),
+        StreamEventOutcome::NoOp
+    );
+    assert_eq!(
+        cache.on_agent_delta("sess-active", Some("lo"), Some("Hello")),
+        StreamEventOutcome::Patch(UiPatchOp::SetMarkdownContent {
+            id: "assistant-live-stream".to_owned(),
+            content: "lo".to_owned(),
+            append: true,
+        })
+    );
+}
+
+#[test]
+fn conversation_cache_emits_o1_patches_for_exec_stream_tail() {
+    use crate::cache::{CacheMode, StreamEventOutcome};
+    use nacho_contracts::ui::UiPatchOp;
+
+    let mut cache = seeded_conversation_cache();
+    assert_eq!(
+        cache.on_exec_output("sess-active", "out1\n", Some("shell")),
+        StreamEventOutcome::SlotUpdated
+    );
+    let (v2, mode, exec_frame) = cache.cached_tail_plan().expect("exec tail plan");
+    assert_eq!(mode, CacheMode::TailFromMemory);
+    cache.store_frame(v2, Some(exec_frame));
+
+    assert_eq!(
+        cache.on_exec_output("sess-active", "out2\n", Some("shell")),
+        StreamEventOutcome::Patch(UiPatchOp::SetCollapsibleCode {
+            id: "exec-live-stream".to_owned(),
+            value: "out2\n".to_owned(),
+            append: true,
+        })
+    );
+}

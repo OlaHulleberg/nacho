@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::services;
 use nacho_contracts::ui::{
@@ -23,10 +23,16 @@ struct PluginStatusEntry {
     state: Value,
 }
 
-pub(crate) async fn build<H: Host>(
-    host: &H,
-    include_surfaces: bool,
-) -> Result<UiSnapshot, HostError> {
+#[derive(Clone)]
+pub(crate) struct RegistryMeta {
+    pub(crate) surfaces: Vec<UiSurface>,
+    pub(crate) providers: Vec<RegisterUiProviderReq>,
+    pub(crate) theme: ThemePatch,
+    pub(crate) layout: LayoutPatch,
+    pub(crate) keybindings: Vec<UiKeybinding>,
+}
+
+pub(crate) async fn load_meta<H: Host>(host: &H) -> Result<RegistryMeta, HostError> {
     let (((surfaces, providers), (themes, layouts)), (keybinding_sets, active)) = join2(
         join2(
             join2(
@@ -63,21 +69,118 @@ pub(crate) async fn build<H: Host>(
     themes.sort_by(order_theme);
     layouts.sort_by(order_layout);
 
-    surfaces.extend(render_providers(host, &providers, &surfaces, include_surfaces).await);
-    surfaces.sort_by(order_surface);
-
-    let root = resolve_root(&surfaces);
-    if !include_surfaces && root.is_some() {
-        surfaces.clear();
-    }
-
-    Ok(UiSnapshot {
-        root,
+    Ok(RegistryMeta {
         surfaces,
+        providers,
         theme: merge_themes(&themes),
         layout: merge_layouts(&layouts),
         keybindings: merge_keybindings(keybinding_sets),
     })
+}
+
+pub(crate) async fn build<H: Host>(
+    host: &H,
+    include_surfaces: bool,
+) -> Result<UiSnapshot, HostError> {
+    let meta = load_meta(host).await?;
+    let mut cached = BTreeMap::new();
+    let req = UiRenderReq::default();
+    let rendered = render_providers_incremental(
+        host,
+        &meta,
+        &mut cached,
+        None,
+        (&req, include_surfaces),
+    )
+    .await;
+    Ok(assemble_snapshot(&meta, rendered, include_surfaces, 0))
+}
+
+pub(crate) fn assemble_snapshot(
+    meta: &RegistryMeta,
+    rendered: Vec<UiSurface>,
+    include_surfaces: bool,
+    version: u64,
+) -> UiSnapshot {
+    let mut surfaces = meta.surfaces.clone();
+    surfaces.extend(rendered);
+    surfaces.sort_by(order_surface);
+    let root = resolve_root(&surfaces);
+    if !include_surfaces && root.is_some() {
+        surfaces.clear();
+    }
+    UiSnapshot {
+        version,
+        root,
+        surfaces,
+        theme: meta.theme.clone(),
+        layout: meta.layout.clone(),
+        keybindings: meta.keybindings.clone(),
+    }
+}
+
+pub(crate) async fn render_providers_incremental<H: Host>(
+    host: &H,
+    meta: &RegistryMeta,
+    cached: &mut BTreeMap<String, UiSurface>,
+    dirty_providers: Option<&BTreeSet<String>>,
+    opts: (&UiRenderReq, bool),
+) -> Vec<UiSurface> {
+    let (req, include_all) = opts;
+    if include_all {
+        let mut rendered = Vec::with_capacity(meta.providers.len());
+        for provider in &meta.providers {
+            if let Some(surface) =
+                render_or_reuse_provider(host, provider, cached, dirty_providers, req).await
+            {
+                rendered.push(surface);
+            }
+        }
+        return rendered;
+    }
+    let highest_static = meta.surfaces.last();
+    for provider in meta.providers.iter().rev() {
+        if let Some(best) = highest_static
+            && provider.priority < best.priority
+        {
+            break;
+        }
+        if let Some(surface) =
+            render_or_reuse_provider(host, provider, cached, dirty_providers, req).await
+        {
+            return vec![surface];
+        }
+    }
+    Vec::new()
+}
+
+async fn render_or_reuse_provider<H: Host>(
+    host: &H,
+    provider: &RegisterUiProviderReq,
+    cached: &mut BTreeMap<String, UiSurface>,
+    dirty_providers: Option<&BTreeSet<String>>,
+    req: &UiRenderReq,
+) -> Option<UiSurface> {
+    let is_dirty = dirty_providers.is_none_or(|set| set.contains(&provider.id));
+    if !is_dirty && let Some(surface) = cached.get(&provider.id) {
+        return Some(surface.clone());
+    }
+    if let Some(surface) = invoke_provider(host, provider, req).await {
+        cached.insert(provider.id.clone(), surface.clone());
+        return Some(surface);
+    }
+    cached.remove(&provider.id);
+    None
+}
+
+async fn invoke_provider<H: Host>(
+    host: &H,
+    provider: &RegisterUiProviderReq,
+    req: &UiRenderReq,
+) -> Option<UiSurface> {
+    call_json(host, &provider.service, "render_ui", req)
+        .await
+        .ok()
 }
 
 fn merge_keybindings(sets: Vec<RegisterKeybindingsReq>) -> Vec<UiKeybinding> {
@@ -90,44 +193,6 @@ fn merge_keybindings(sets: Vec<RegisterKeybindingsReq>) -> Vec<UiKeybinding> {
             .then_with(|| left.id.cmp(&right.id))
     });
     bindings
-}
-
-async fn render_providers<H: Host>(
-    host: &H,
-    providers: &[RegisterUiProviderReq],
-    static_surfaces: &[UiSurface],
-    include_all: bool,
-) -> Vec<UiSurface> {
-    if include_all {
-        let mut rendered = Vec::with_capacity(providers.len());
-        for provider in providers {
-            if let Some(surface) = invoke_provider(host, provider).await {
-                rendered.push(surface);
-            }
-        }
-        return rendered;
-    }
-    let highest_static = static_surfaces.last();
-    for provider in providers.iter().rev() {
-        if let Some(best) = highest_static
-            && provider.priority < best.priority
-        {
-            break;
-        }
-        if let Some(surface) = invoke_provider(host, provider).await {
-            return vec![surface];
-        }
-    }
-    Vec::new()
-}
-
-async fn invoke_provider<H: Host>(
-    host: &H,
-    provider: &RegisterUiProviderReq,
-) -> Option<UiSurface> {
-    call_json(host, &provider.service, "render_ui", &UiRenderReq::default())
-        .await
-        .ok()
 }
 
 async fn active_plugins<H: Host>(host: &H) -> Result<Option<BTreeSet<String>>, HostError> {

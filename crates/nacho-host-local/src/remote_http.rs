@@ -23,6 +23,7 @@ use crate::server::AppState;
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/ui", get(ui_snapshot))
+        .route("/ui/update", get(ui_update))
         .route("/ui/action", post(ui_action))
         .route("/sessions/{session_id}/status", get(session_status))
         .route("/sessions/{session_id}/turn", post(run_turn))
@@ -50,6 +51,20 @@ async fn ui_snapshot(State(state): State<AppState>) -> Response {
     let result = state
         .kernel
         .call_service(services::UI, "get_snapshot", req)
+        .await;
+    payload_or_error(result)
+}
+
+async fn ui_update(State(state): State<AppState>, uri: Uri) -> Response {
+    let since = parse_query_u64(uri.query().unwrap_or_default(), "since");
+    let req = Payload::json(&json!({
+        "since_version": since,
+        "include_surfaces": false,
+    }))
+    .unwrap_or_else(|_| Payload::empty());
+    let result = state
+        .kernel
+        .call_service(services::UI, "get_update", req)
         .await;
     payload_or_error(result)
 }

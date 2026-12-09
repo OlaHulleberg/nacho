@@ -447,4 +447,101 @@ fn overlay_slot_omits_spacer_nodes() {
     assert!(matches!(children[1], UiNode::Overlay { .. }));
 }
 
+fn seeded_slot_cache(center_scoped: bool) -> crate::cache::SlotCache {
+    use crate::cache::SlotCache;
+    use crate::extensions::{CachedSlotMeta, SlotProvider};
+
+    let mut cache = SlotCache::new();
+    let meta = CachedSlotMeta {
+        views: Vec::new(),
+        providers: vec![
+            SlotProvider {
+                id: "left".to_owned(),
+                plugin_id: "sidebar".to_owned(),
+                service: "service.sidebar".to_owned(),
+                slot: "left_rail".to_owned(),
+                priority: 100,
+                scoped_invalidation: true,
+            },
+            SlotProvider {
+                id: "center".to_owned(),
+                plugin_id: "conversation".to_owned(),
+                service: "service.conversation".to_owned(),
+                slot: "center_stage".to_owned(),
+                priority: 100,
+                scoped_invalidation: center_scoped,
+            },
+        ],
+        surfaces: Vec::new(),
+    };
+    let v1 = cache.version();
+    cache.store_slot(v1, "left_rail", vec![text_node("sidebar-cached")]);
+    cache.store_slot(
+        v1,
+        "center_stage",
+        vec![UiNode::Markdown {
+            id: "live-tail".to_owned(),
+            content: "Hel".to_owned(),
+            stream_smooth: true,
+        }],
+    );
+    cache.finish_render(v1, meta);
+    cache
+}
+
+#[test]
+fn slot_cache_preserves_clean_slots_and_applies_live_patches_in_place() {
+    use nacho_contracts::ui::{UiPatchEvent, UiPatchOp, UiSlotUpdatedEvent};
+
+    let mut cache = seeded_slot_cache(true);
+    assert!(cache.on_stream_event().is_empty());
+    assert_eq!(
+        cache.slot_if_clean("left_rail"),
+        Some(vec![text_node("sidebar-cached")])
+    );
+
+    cache.on_patch_event(UiPatchEvent {
+        plugin_id: Some("conversation".to_owned()),
+        slot_id: Some("center_stage".to_owned()),
+        ops: vec![UiPatchOp::SetMarkdownContent {
+            id: "live-tail".to_owned(),
+            content: "lo".to_owned(),
+            append: true,
+        }],
+    });
+    assert_eq!(
+        cache.slot_if_clean("center_stage"),
+        Some(vec![UiNode::Markdown {
+            id: "live-tail".to_owned(),
+            content: "Hello".to_owned(),
+            stream_smooth: true,
+        }])
+    );
+
+    cache.on_slot_updated(UiSlotUpdatedEvent {
+        plugin_id: Some("conversation".to_owned()),
+        surface_id: None,
+        slot_id: Some("center_stage".to_owned()),
+        session_id: None,
+        kind: Some("stream".to_owned()),
+    });
+    assert!(cache.slot_if_clean("center_stage").is_none());
+    assert_eq!(
+        cache.slot_if_clean("left_rail"),
+        Some(vec![text_node("sidebar-cached")])
+    );
+}
+
+#[test]
+fn slot_cache_invalidates_legacy_unscoped_slot_on_stream_events() {
+    let mut cache = seeded_slot_cache(false);
+    let legacy_dirty = cache.on_stream_event();
+    assert_eq!(legacy_dirty, vec!["center_stage".to_owned()]);
+    assert!(cache.slot_if_clean("center_stage").is_none());
+    assert_eq!(
+        cache.slot_if_clean("left_rail"),
+        Some(vec![text_node("sidebar-cached")])
+    );
+}
+
 mod back;

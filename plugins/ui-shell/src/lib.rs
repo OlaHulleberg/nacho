@@ -1,5 +1,7 @@
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod api;
+#[cfg(feature = "native")]
+mod cache;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod extensions;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]

@@ -49,6 +49,8 @@ pub mod topics {
     pub const AGENT_CANCEL_REQUESTED: &str = "agent.cancel_requested";
     pub const AGENT_CANCELLED: &str = "agent.cancelled";
     pub const UI_UPDATED: &str = "ui.updated";
+    pub const UI_SLOT_UPDATED: &str = "ui.slot_updated";
+    pub const UI_PATCH: &str = "ui.patch";
     pub const ORCHESTRATION_UPDATED: &str = "orchestration.updated";
     pub const SWARM_UPDATED: &str = "swarm.updated";
     pub const GITHUB_UPDATED: &str = "github.updated";

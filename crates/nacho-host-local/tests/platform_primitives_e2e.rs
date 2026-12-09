@@ -48,6 +48,7 @@ impl PluginInstance for BlankCanvasPlugin {
                 plugin_id: CUSTOM_PLUGIN_ID.to_owned(),
                 service: CUSTOM_SERVICE.to_owned(),
                 priority: 100,
+                scoped_invalidation: false,
             };
             ctx.call_service(services::UI, "register_provider", Payload::json(&provider)?)
                 .await?;

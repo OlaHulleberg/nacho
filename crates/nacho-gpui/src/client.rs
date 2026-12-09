@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nacho_contracts::file_store::AttachmentRef;
 use nacho_contracts::protocol::{RpcRequest, RpcResponse};
-use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSnapshot};
+use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSnapshot, UiUpdateReq, UiUpdateRes};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -137,6 +137,43 @@ impl NachoClient {
                 let url = remote_url(base_url, session_id, "ui");
                 self.get_json(&url).await
             }
+        }
+    }
+
+    pub async fn get_ui_update(
+        &self,
+        endpoint: &EndpointKind,
+        since_version: Option<u64>,
+    ) -> Result<UiUpdateRes, ClientError> {
+        let res = match endpoint {
+            EndpointKind::Local(url) => {
+                let req = UiUpdateReq {
+                    since_version,
+                    include_surfaces: Some(false),
+                };
+                self.rpc_call(url, "nacho/ui/update", req).await
+            }
+            EndpointKind::RemoteHttp {
+                base_url,
+                session_id,
+            } => {
+                let suffix = match since_version {
+                    Some(v) if v > 0 => format!("ui/update?since={v}"),
+                    _ => "ui/update".to_owned(),
+                };
+                let url = remote_url(base_url, session_id, &suffix);
+                self.get_json(&url).await
+            }
+        };
+        match res {
+            Err(ClientError::Rpc { code: -32601, .. })
+            | Err(ClientError::HttpStatus { status: 404, .. }) => {
+                let snapshot = self.get_ui_snapshot(endpoint).await?;
+                Ok(UiUpdateRes::Snapshot {
+                    snapshot: Box::new(snapshot),
+                })
+            }
+            other => other,
         }
     }
 

@@ -10,7 +10,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use futures_util::StreamExt;
-use nacho_contracts::ui::{UiActionReq, UiNode, UiSnapshot};
+use nacho_contracts::ui::{UiActionReq, UiNode, UiSnapshot, UiUpdateRes, apply_patch_ops};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
@@ -122,8 +122,7 @@ async fn poll_next(
         },
         Some(_) = notify_rx.recv() => {
             while notify_rx.try_recv().is_ok() {}
-            refresh_snapshot(snapshot, state, &bus.transport).await;
-            Ok(true)
+            Ok(refresh_snapshot(snapshot, state, &bus.transport).await)
         }
         Some(msg) = toast_rx.recv() => {
             state.set_toast(msg);
@@ -139,10 +138,46 @@ async fn poll_next(
     }
 }
 
-async fn refresh_snapshot(snapshot: &mut UiSnapshot, state: &mut TuiState, transport: &UiTransport) {
-    match transport.get_ui_snapshot().await {
-        Ok(next) => *snapshot = next,
-        Err(err) => state.set_toast(err.to_string()),
+async fn refresh_snapshot(
+    snapshot: &mut UiSnapshot,
+    state: &mut TuiState,
+    transport: &UiTransport,
+) -> bool {
+    let since = (snapshot.version > 0 && snapshot.root.is_some()).then_some(snapshot.version);
+    match transport.get_ui_update(since).await {
+        Ok(UiUpdateRes::Unchanged { version }) => {
+            snapshot.version = version;
+            false
+        }
+        Ok(UiUpdateRes::Patch { patch }) => {
+            if patch.base_version == snapshot.version
+                && snapshot
+                    .root
+                    .as_mut()
+                    .is_some_and(|root| apply_patch_ops(root, &patch.ops))
+            {
+                snapshot.version = patch.version;
+                return true;
+            }
+            match transport.get_ui_snapshot().await {
+                Ok(next) => {
+                    *snapshot = next;
+                    true
+                }
+                Err(err) => {
+                    state.set_toast(err.to_string());
+                    true
+                }
+            }
+        }
+        Ok(UiUpdateRes::Snapshot { snapshot: next }) => {
+            *snapshot = *next;
+            true
+        }
+        Err(err) => {
+            state.set_toast(err.to_string());
+            true
+        }
     }
 }
 

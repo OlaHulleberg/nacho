@@ -99,6 +99,7 @@ impl RpcAcpPlugin {
                     .await
             }
             "nacho/ui/snapshot" => self.call(services::UI, "get_snapshot", Value::Null).await,
+            "nacho/ui/update" => self.call(services::UI, "get_update", params).await,
             "nacho/ui/action" => self.ui_action(params).await,
             "nacho/events" => self.nacho_events(params).await,
             "nacho/workspace" => self.nacho_workspace(params).await,
@@ -308,10 +309,13 @@ impl PluginInstance for RpcAcpPlugin {
                 topics::AGENT_DELTA,
                 topics::AGENT_TOOL_CALL,
                 topics::AGENT_TOOL_RESULT,
+                topics::EXEC_OUTPUT,
                 topics::AGENT_DONE,
                 topics::AGENT_CANCELLED,
                 topics::SESSION_EVENT,
                 topics::UI_UPDATED,
+                topics::UI_SLOT_UPDATED,
+                topics::UI_PATCH,
             ] {
                 ctx.subscribe(topic)?;
             }

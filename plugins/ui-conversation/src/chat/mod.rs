@@ -18,6 +18,7 @@ use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::cache::{CachedChatFrame, LiveDraftState, LivePhase};
 use crate::events;
 use crate::host::{Host, HostError, call_json, join2};
 use crate::nodes::{self, Action};
@@ -196,9 +197,10 @@ async fn load_stage_inputs<H: Host>(
     })
 }
 
-pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
+pub(crate) async fn stage_with_frame<H: Host>(
+    host: &H,
+) -> Result<(UiNode, CachedChatFrame), HostError> {
     let studio = state::load(host).await?;
-    let sid = studio.selected_session_id.as_deref();
     let inputs = load_stage_inputs(host, &studio).await?;
     let (stream_draft, exec_draft) = load_live_drafts(host, &studio, inputs.running).await;
     let has_messages = inputs.loaded_events.has_events() || stream_draft.is_some();
@@ -213,44 +215,158 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     } else {
         Vec::new()
     };
-    let title = thread_title(&studio, &inputs.sessions);
-    let parent_link = subagent_parent(&studio, &inputs.sessions);
-    let attachment_scope = inputs.has_file_store.then(|| sid.unwrap_or("default"));
+    let live = LiveDraftState {
+        phase: if inputs.running {
+            LivePhase::Running
+        } else {
+            LivePhase::Idle
+        },
+        markdown: stream_draft,
+        exec_text: exec_draft.as_ref().map(|d| d.text.clone()),
+        exec_backend: exec_draft.and_then(|d| d.backend),
+    };
+    Ok(finalize_chat_stage(StageBuildContext {
+        studio,
+        inputs,
+        live,
+        has_messages,
+        files,
+        git,
+        header_extra,
+        composer_top,
+        drawer_nodes,
+    }))
+}
+
+struct StageBuildContext {
+    studio: StudioState,
+    inputs: StageInputs,
+    live: LiveDraftState,
+    has_messages: bool,
+    files: BTreeMap<String, usize>,
+    git: GitStatusRes,
+    header_extra: Vec<UiNode>,
+    composer_top: Vec<UiNode>,
+    drawer_nodes: Vec<UiNode>,
+}
+
+fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
+    let sid = ctx.studio.selected_session_id.as_deref();
+    let title = thread_title(&ctx.studio, &ctx.inputs.sessions);
+    let parent_link = subagent_parent(&ctx.studio, &ctx.inputs.sessions);
+    let attachment_scope = ctx.inputs.has_file_store.then(|| sid.unwrap_or("default"));
     let composer = ComposerData {
-        runtimes: &inputs.runtimes,
-        providers: &inputs.providers,
-        projects: &inputs.projects,
-        suggest: &inputs.slash,
-        running: inputs.running,
+        runtimes: &ctx.inputs.runtimes,
+        providers: &ctx.inputs.providers,
+        projects: &ctx.inputs.projects,
+        suggest: &ctx.inputs.slash,
+        running: ctx.inputs.running,
         attachment_scope,
     };
-    let mut main = Vec::new();
-    if let Some(message) = &studio.status_banner {
-        main.push(banner_row(message));
-    }
-    if !has_messages {
-        main.push(hero(composer));
-    } else {
-        let event_nodes = inputs.loaded_events.into_nodes(&files);
-        main.push(stream(
-            event_nodes,
-            inputs.running,
-            stream_draft.as_deref(),
-            exec_draft.as_ref(),
-        ));
-        main.push(dock(composer, composer_top));
-    }
+    let banner = ctx.studio.status_banner.as_deref().map(banner_row);
     let top = header(HeaderData {
         title: &title,
         parent: parent_link.as_ref(),
-        active: &inputs.runtimes.active,
-        project: inputs.projects.active.as_ref(),
-        git: &git,
-        studio: &studio,
-        has_messages,
-        header_extra,
+        active: &ctx.inputs.runtimes.active,
+        project: ctx.inputs.projects.active.as_ref(),
+        git: &ctx.git,
+        studio: &ctx.studio,
+        has_messages: ctx.has_messages,
+        header_extra: ctx.header_extra,
     });
-    Ok(nodes::stage(vec![top, stage_body(main, drawer_nodes)]))
+    if !ctx.has_messages {
+        let hero_node = hero(composer);
+        return build_hero_frame(
+            ctx.studio.selected_session_id,
+            ctx.live,
+            top,
+            banner,
+            (hero_node, ctx.drawer_nodes),
+        );
+    }
+    let history_nodes = ctx.inputs.loaded_events.into_nodes(&ctx.files);
+    let dock_node = dock(composer, ctx.composer_top);
+    let frame = CachedChatFrame {
+        session_id: ctx.studio.selected_session_id,
+        has_messages: true,
+        live: ctx.live,
+        header: top,
+        banner,
+        history_nodes,
+        dock: Some(dock_node),
+        drawer_nodes: ctx.drawer_nodes,
+    };
+    let root = assemble_stage_from_frame(&frame);
+    (root, frame)
+}
+
+fn build_hero_frame(
+    session_id: Option<String>,
+    live: LiveDraftState,
+    top: UiNode,
+    banner: Option<UiNode>,
+    body: (UiNode, Vec<UiNode>),
+) -> (UiNode, CachedChatFrame) {
+    let (hero_node, drawer_nodes) = body;
+    let mut main = Vec::new();
+    if let Some(row) = banner.clone() {
+        main.push(row);
+    }
+    main.push(hero_node);
+    let root = nodes::stage(vec![top.clone(), stage_body(main, drawer_nodes.clone())]);
+    let frame = CachedChatFrame {
+        session_id,
+        has_messages: false,
+        live,
+        header: top,
+        banner,
+        history_nodes: Vec::new(),
+        dock: None,
+        drawer_nodes,
+    };
+    (root, frame)
+}
+
+pub(crate) fn assemble_stage_from_frame(frame: &CachedChatFrame) -> UiNode {
+    let mut main = Vec::new();
+    if let Some(row) = &frame.banner {
+        main.push(row.clone());
+    }
+    let exec_draft = frame.live.exec_text.as_ref().map(|text| ExecStreamDraft {
+        text: text.clone(),
+        backend: frame.live.exec_backend.clone(),
+    });
+    main.push(stream(
+        frame.history_nodes.clone(),
+        frame.live.phase == LivePhase::Running,
+        frame.live.markdown.as_deref(),
+        exec_draft.as_ref(),
+    ));
+    if let Some(dock_node) = &frame.dock {
+        main.push(dock_node.clone());
+    }
+    nodes::stage(vec![
+        frame.header.clone(),
+        stage_body(main, frame.drawer_nodes.clone()),
+    ])
+}
+
+#[cfg(feature = "native")]
+pub(crate) async fn reload_live_drafts<H: Host>(
+    host: &H,
+    session_id: Option<&str>,
+) -> LiveDraftState {
+    let (markdown, exec) = join2(
+        load_stream_draft(host, session_id),
+        load_exec_stream(host, session_id),
+    )
+    .await;
+    LiveDraftState {
+        phase: LivePhase::Running,
+        markdown,
+        exec_text: exec.as_ref().map(|d| d.text.clone()),
+        exec_backend: exec.and_then(|d| d.backend),
+    }
 }
 
 async fn load_live_drafts<H: Host>(
