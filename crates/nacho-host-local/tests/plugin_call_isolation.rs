@@ -45,6 +45,7 @@ impl PluginInstance for SlowUiProvider {
                 plugin_id: "test.slow-ui".to_owned(),
                 service: "service.test.slow_ui".to_owned(),
                 priority: 200,
+                scoped_invalidation: false,
             };
             ctx.call_service(services::UI, "register_provider", Payload::json(&req)?)
                 .await?;
@@ -92,6 +93,7 @@ impl PluginInstance for HealthyUiProvider {
                 plugin_id: "test.healthy-ui".to_owned(),
                 service: "service.test.healthy_ui".to_owned(),
                 priority: 150,
+                scoped_invalidation: false,
             };
             ctx.call_service(services::UI, "register_provider", Payload::json(&req)?)
                 .await?;

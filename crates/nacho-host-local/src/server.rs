@@ -36,6 +36,7 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
         .with_default_method_class("render_ui", CallClass::Interactive)
         .with_default_method_class("ui_action", CallClass::Stream)
         .with_method_timeout(services::UI, "get_snapshot", Some(UI_SNAPSHOT_TIMEOUT))
+        .with_method_timeout(services::UI, "get_update", Some(UI_SNAPSHOT_TIMEOUT))
         .with_method_class(services::UI, "dispatch_action", CallClass::Stream)
         .with_method_class(services::HTTP, "request_stream", CallClass::Stream)
         .with_method_class(services::LOOP, "run_turn", CallClass::Stream)
