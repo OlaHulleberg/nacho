@@ -892,32 +892,42 @@ fn account_menu_item(provider: &AccountProvider, divider: MenuDivider) -> Option
             })
         }
         AccountStatus::SignedOut | AccountStatus::Error | AccountStatus::SigningIn => {
-            let action = provider.sign_in_action.as_deref()?;
-            Some(DropdownItem {
-                id: format!("account-signin-{}", provider.id),
-                label: format!("Sign in to {}", provider.label),
-                subtitle: provider
-                    .detail
-                    .clone()
-                    .or_else(|| Some("Connect account".to_owned())),
-                icon: Some("log-in".to_owned()),
-                badge: None,
-                group: Some("Account".to_owned()),
-                group_icon: None,
-                subgroup: None,
-                subgroup_icon: None,
-                divider,
-                active: false,
-                disabled: provider.status == AccountStatus::SigningIn,
-                tone: UiTone::Accent,
-                service: provider.service.clone(),
-                plugin_id: provider.plugin_id.clone(),
-                action_id: action.to_owned(),
-                payload: Value::Null,
-                pin: None,
-            })
+            account_sign_in_item(provider, divider)
         }
     }
+}
+
+fn account_sign_in_item(provider: &AccountProvider, divider: MenuDivider) -> Option<DropdownItem> {
+    let action = provider.sign_in_action.as_deref()?;
+    let connecting = provider.status == AccountStatus::SigningIn;
+    let label = if connecting {
+        format!("Connecting {}...", provider.label)
+    } else {
+        format!("Sign in to {}", provider.label)
+    };
+    Some(DropdownItem {
+        id: format!("account-signin-{}", provider.id),
+        label,
+        subtitle: provider
+            .detail
+            .clone()
+            .or_else(|| Some("Connect account".to_owned())),
+        icon: Some(if connecting { "loader-circle" } else { "log-in" }.to_owned()),
+        badge: None,
+        group: Some("Account".to_owned()),
+        group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
+        divider,
+        active: false,
+        disabled: connecting,
+        tone: UiTone::Accent,
+        service: provider.service.clone(),
+        plugin_id: provider.plugin_id.clone(),
+        action_id: action.to_owned(),
+        payload: Value::Null,
+        pin: None,
+    })
 }
 
 fn studio_menu_items(studio: &StudioState, views: &[ShellViewExt]) -> Vec<DropdownItem> {
@@ -925,7 +935,7 @@ fn studio_menu_items(studio: &StudioState, views: &[ShellViewExt]) -> Vec<Dropdo
         (
             "nav-settings",
             "Settings",
-            "Models, runtimes & appearance",
+            "Agents, workspaces & appearance",
             "sliders-horizontal",
             "settings",
         ),

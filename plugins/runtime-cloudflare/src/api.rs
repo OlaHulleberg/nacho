@@ -223,21 +223,14 @@ async fn sleep_all<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     })
 }
 
+async fn set_setup_phase<H: Host>(host: &H, detail: &str) -> Result<(), HostError> {
+    register_target(host, RuntimeReadiness::SettingUp, Some(detail.to_owned())).await?;
+    register_account(host, AccountStatus::SigningIn, None, Some(detail.to_owned())).await;
+    emit_updated(host).await
+}
+
 pub(crate) async fn mark_signing_in<H: Host>(host: &H) -> Result<(), HostError> {
-    register_target(
-        host,
-        RuntimeReadiness::SettingUp,
-        Some("Signing in to Cloudflare...".to_owned()),
-    )
-    .await?;
-    register_account(
-        host,
-        AccountStatus::SigningIn,
-        None,
-        Some("Opening Cloudflare login...".to_owned()),
-    )
-    .await;
-    Ok(())
+    set_setup_phase(host, "Opening Cloudflare login...").await
 }
 
 pub(crate) async fn register_auth_prompt<H: Host>(
@@ -284,13 +277,7 @@ pub(crate) async fn submit_auth_callback_with_url<H: Host>(
         }
         return Ok(failed(err.message));
     }
-    register_target(
-        host,
-        RuntimeReadiness::SettingUp,
-        Some("Completing Cloudflare sign-in...".to_owned()),
-    )
-    .await?;
-    emit_updated(host).await?;
+    set_setup_phase(host, "Completing Cloudflare sign-in...").await?;
     Ok(UiActionRes {
         ok: true,
         message: Some("Completing Cloudflare sign-in and deployment...".to_owned()),
@@ -309,12 +296,7 @@ pub(crate) async fn provision_and_finish<H: Host>(
     host: &H,
     account: String,
 ) -> Result<UiActionRes, HostError> {
-    register_target(
-        host,
-        RuntimeReadiness::SettingUp,
-        Some("Deploying Cloudflare Worker...".to_owned()),
-    )
-    .await?;
+    set_setup_phase(host, "Deploying Cloudflare Worker...").await?;
     let provisioned = match provision::provision(host, account).await {
         Ok(provisioned) => provisioned,
         Err(error) => return fail(host, error.message).await,
