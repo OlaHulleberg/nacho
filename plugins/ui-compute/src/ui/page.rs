@@ -1,4 +1,3 @@
-use nacho_contracts::acp_remote::{AcpAuthState, AcpHarnessProfile, ListAcpRemoteRes};
 use nacho_contracts::sandbox::{ListSandboxesRes, LoadBalanceStrategy};
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
@@ -8,8 +7,9 @@ use serde_json::json;
 use crate::manifest::{ID, UI_SERVICE};
 use crate::model::{ComputeRow, ComputeView};
 use crate::state::ComputeUiState;
+use crate::ui::{agents, hero};
 use crate::ui::primitives::{
-    Btn, SegItem, bold, boxed, hairline_row, hrow, icon_badge, segmented, text, vcol,
+    Btn, SegItem, badge, bold, boxed, hairline_row, hrow, icon_badge, segmented, text, vcol,
 };
 
 const IDLE_STEPS: [(u64, &str); 3] = [(300, "5m"), (600, "10m"), (1800, "30m")];
@@ -20,16 +20,24 @@ pub(crate) fn render_page(view: &ComputeView, ui_state: &ComputeUiState) -> UiNo
     if let Some(msg) = &ui_state.banner {
         children.push(banner_bar(msg));
     }
-    if !view.rows.is_empty() {
-        children.push(providers_section(view));
+    if let Some(card) = hero::render(view) {
+        children.push(card);
     }
-    if let Some(acp) = &view.acp {
-        children.push(harnesses_section(view, acp));
+    if let Some(section) = agents::render(view, ui_state) {
+        children.push(section);
+    }
+    if view.engine.is_none()
+        && let Some(section) = agents::standalone_providers_section(view, ui_state)
+    {
+        children.push(section);
+    }
+    if !view.rows.is_empty() {
+        children.push(compute_hosts_section(view));
     }
     if view.sandboxes.is_some() || view.acp.is_some() {
         children.push(defaults_section(view));
     }
-    if view.rows.is_empty() && view.acp.is_none() {
+    if view.is_empty() {
         children.push(empty_state());
     }
     vcol(24, children)
@@ -44,9 +52,9 @@ fn header_row() -> UiNode {
             ..NodeStyle::default()
         },
         vec![
-            bold("Compute & agents", TextSize::Lg, UiTone::Default),
+            bold("Agents", TextSize::Lg, UiTone::Default),
             text(
-                "Where heavy commands run, and which CLI agents can think there.",
+                "Who does the work, what it thinks with, and where it runs.",
                 TextSize::Sm,
                 UiTone::Muted,
             ),
@@ -82,7 +90,7 @@ fn banner_bar(message: &str) -> UiNode {
     )
 }
 
-fn providers_section(view: &ComputeView) -> UiNode {
+fn compute_hosts_section(view: &ComputeView) -> UiNode {
     let count = format!("{} of {} connected", view.connected_count(), view.rows.len());
     let head = boxed(
         NodeStyle {
@@ -94,18 +102,22 @@ fn providers_section(view: &ComputeView) -> UiNode {
             ..NodeStyle::default()
         },
         vec![
-            bold("Compute providers", TextSize::Sm, UiTone::Default),
+            bold("Compute & hosts", TextSize::Sm, UiTone::Default),
             text(count, TextSize::Xs, UiTone::Muted),
         ],
     );
     let mut items = vec![head];
     for row in &view.rows {
-        items.push(provider_row(row));
+        items.push(compute_host_row(row));
     }
     vcol(0, items)
 }
 
-fn provider_row(row: &ComputeRow) -> UiNode {
+fn compute_host_row(row: &ComputeRow) -> UiNode {
+    let mut title_parts = vec![bold(&row.label, TextSize::Sm, UiTone::Default)];
+    for cap in &row.capabilities {
+        title_parts.push(badge(*cap, UiTone::Muted));
+    }
     let identity = hrow(
         10,
         Justify::Start,
@@ -123,7 +135,7 @@ fn provider_row(row: &ComputeRow) -> UiNode {
                     ..NodeStyle::default()
                 },
                 vec![
-                    bold(&row.label, TextSize::Sm, UiTone::Default),
+                    hrow(6, Justify::Start, title_parts),
                     text(&row.subtitle, TextSize::Xs, UiTone::Muted),
                 ],
             ),
@@ -133,19 +145,21 @@ fn provider_row(row: &ComputeRow) -> UiNode {
     if let Some(meter) = provider_meter(row) {
         right.push(meter);
     }
-    let btn_label = if row.connected { "Configure" } else { "Connect" };
-    let btn_variant = if row.connected {
-        ButtonVariant::Ghost
-    } else {
-        ButtonVariant::Primary
-    };
-    right.push(
-        Btn::ui(format!("compute-open-{}", row.key), "open_provider")
-            .label(btn_label)
-            .variant(btn_variant)
-            .payload(json!({ "key": row.key }))
-            .build(),
-    );
+    if row.has_config() {
+        let btn_label = if row.connected { "Configure" } else { "Connect" };
+        let btn_variant = if row.connected {
+            ButtonVariant::Ghost
+        } else {
+            ButtonVariant::Secondary
+        };
+        right.push(
+            Btn::ui(format!("compute-open-{}", row.key), "open_provider")
+                .label(btn_label)
+                .variant(btn_variant)
+                .payload(json!({ "key": row.key }))
+                .build(),
+        );
+    }
     hairline_row(vec![
         boxed(
             NodeStyle {
@@ -195,148 +209,6 @@ fn provider_meter(row: &ComputeRow) -> Option<UiNode> {
     row.quota_right_label
         .as_ref()
         .map(|lbl| text(lbl, TextSize::Xs, UiTone::Muted))
-}
-
-fn harnesses_section(view: &ComputeView, acp: &ListAcpRemoteRes) -> UiNode {
-    let host_items: Vec<SegItem> = acp
-        .hosts
-        .iter()
-        .map(|h| {
-            SegItem::ui(
-                format!("compute-host-{}", h.id),
-                &h.label,
-                h.id == acp.active_host_id,
-                "select_host",
-                json!({ "host_id": h.id }),
-            )
-        })
-        .collect();
-    let mut head_right = Vec::new();
-    if !host_items.is_empty() {
-        head_right.push(text("Runs on", TextSize::Xs, UiTone::Muted));
-        head_right.push(segmented(host_items));
-    }
-    let head = boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            padding_y: Some(8),
-            border: Some(BorderSide::Bottom),
-            ..NodeStyle::default()
-        },
-        vec![
-            bold("Remote harnesses", TextSize::Sm, UiTone::Default),
-            hrow(8, Justify::End, head_right),
-        ],
-    );
-    let mut rows = vec![head];
-    let host_ready = view.active_host_ready();
-    if !host_ready {
-        rows.push(host_setup_hint());
-    }
-    for harness in &acp.harnesses {
-        rows.push(harness_row(view, harness, host_ready));
-    }
-    vcol(0, rows)
-}
-
-fn host_setup_hint() -> UiNode {
-    boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            gap: Some(8),
-            padding_y: Some(10),
-            border: Some(BorderSide::Bottom),
-            ..NodeStyle::default()
-        },
-        vec![
-            UiNode::Icon {
-                name: "info".to_owned(),
-                size: Some(13),
-                tone: UiTone::Muted,
-                color: None,
-            },
-            text(
-                "Connect an agent host above to sign in and run remote harnesses.",
-                TextSize::Xs,
-                UiTone::Muted,
-            ),
-        ],
-    )
-}
-
-fn harness_row(view: &ComputeView, harness: &AcpHarnessProfile, host_ready: bool) -> UiNode {
-    let auth = view.auth_for(&harness.id);
-    let signed_in = auth.is_some_and(|st| st.state == AcpAuthState::SignedIn);
-    let dot_tone = if signed_in {
-        UiTone::Success
-    } else if auth.is_some_and(|st| st.state == AcpAuthState::Error) {
-        UiTone::Danger
-    } else {
-        UiTone::Muted
-    };
-    let subtitle = auth.and_then(|st| st.identity.clone().or_else(|| st.detail.clone()));
-    let mut label_col = vec![bold(&harness.label, TextSize::Sm, UiTone::Default)];
-    if let Some(sub) = subtitle {
-        label_col.push(text(sub, TextSize::Xs, UiTone::Muted));
-    }
-    let icon_name = harness.icon.as_deref().unwrap_or("terminal");
-    let left = hrow(
-        10,
-        Justify::Start,
-        vec![
-            UiNode::StatusDot {
-                tone: dot_tone,
-                size: Some(7),
-            },
-            icon_badge(icon_name, true),
-            vcol(2, label_col),
-        ],
-    );
-    let auth_btn = harness_auth_button(harness, signed_in, host_ready);
-    let picker = hrow(
-        8,
-        Justify::End,
-        vec![
-            text("In picker", TextSize::Xs, UiTone::Muted),
-            UiNode::ToggleSwitch {
-                id: format!("compute-picker-{}", harness.id),
-                label: None,
-                checked: harness.enabled,
-                service: UI_SERVICE.to_owned(),
-                plugin_id: ID.to_owned(),
-                action_id: "toggle_harness".to_owned(),
-                payload: json!({
-                    "harness_id": harness.id,
-                    "enabled": !harness.enabled,
-                }),
-            },
-        ],
-    );
-    hairline_row(vec![left, hrow(14, Justify::End, vec![auth_btn, picker])])
-}
-
-fn harness_auth_button(harness: &AcpHarnessProfile, signed_in: bool, host_ready: bool) -> UiNode {
-    if signed_in {
-        Btn::ui(format!("compute-auth-{}", harness.id), "sign_in")
-            .label("Signed in")
-            .icon("check")
-            .variant(ButtonVariant::Ghost)
-            .payload(json!({ "harness_id": harness.id }))
-            .build()
-    } else {
-        let mut btn = Btn::ui(format!("compute-auth-{}", harness.id), "sign_in")
-            .label("Sign in")
-            .variant(ButtonVariant::Secondary)
-            .disabled(!host_ready || harness.auth.is_none())
-            .payload(json!({ "harness_id": harness.id }));
-        if !host_ready {
-            btn = btn.tooltip("Connect an active agent host first");
-        }
-        btn.build()
-    }
 }
 
 fn defaults_section(view: &ComputeView) -> UiNode {
@@ -457,10 +329,10 @@ fn routing_row(sb: &ListSandboxesRes) -> UiNode {
 
 fn empty_state() -> UiNode {
     UiNode::Card {
-        title: Some("No compute plugins active".to_owned()),
+        title: Some("No agent or compute plugins active".to_owned()),
         tone: UiTone::Muted,
         children: vec![text(
-            "Enable a sandbox or remote agent plugin in Plugins to configure remote compute.",
+            "Enable a model provider, agent engine, runtime, or sandbox plugin in Plugins to get started.",
             TextSize::Sm,
             UiTone::Muted,
         )],

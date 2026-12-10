@@ -575,6 +575,7 @@ fn target(id: &str, label: &str, icon: &str, readiness: RuntimeReadiness) -> Run
         label: label.to_owned(),
         icon: icon.to_owned(),
         description: String::new(),
+        connection_id: None,
         priority: 0,
         readiness,
         status_detail: None,

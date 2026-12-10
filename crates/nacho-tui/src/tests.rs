@@ -421,7 +421,7 @@ async fn navigates_live_views_and_renders_chat_settings_and_plugins() {
     let _ = transport.dispatch_ui_action(&to_settings).await.expect("settings");
     let settings = transport.get_ui_snapshot().await.expect("settings snap");
     let settings_frame = render_to_string(&settings, &mut state, 120, 30);
-    assert!(settings_frame.contains("Models"));
+    assert!(settings_frame.contains("Agents"));
 
     let to_plugins = nacho_contracts::ui::UiActionReq {
         surface_id: "test".to_owned(),

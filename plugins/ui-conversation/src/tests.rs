@@ -473,6 +473,7 @@ fn target(
         label: label.to_owned(),
         icon: icon.to_owned(),
         description: "runtime target".to_owned(),
+        connection_id: None,
         priority: 0,
         readiness,
         status_detail: None,

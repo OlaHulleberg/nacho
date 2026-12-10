@@ -1,3 +1,4 @@
+mod agent_actions;
 mod api;
 mod auth_actions;
 mod host;

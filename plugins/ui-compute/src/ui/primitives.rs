@@ -280,3 +280,40 @@ pub(crate) fn mono(value: impl Into<String>, size: TextSize, tone: UiTone) -> Ui
         weight: None,
     }
 }
+
+pub(crate) fn badge(label: impl Into<String>, tone: UiTone) -> UiNode {
+    UiNode::Badge {
+        label: label.into(),
+        tone,
+    }
+}
+
+pub(crate) fn feedback_box(message: &str, is_error: bool) -> UiNode {
+    let (icon, tone) = if is_error {
+        ("circle-alert", UiTone::Danger)
+    } else {
+        ("circle-check", UiTone::Success)
+    };
+    boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(8),
+            padding_x: Some(12),
+            padding_y: Some(9),
+            bg: Some(SurfaceBg::Card),
+            border: Some(BorderSide::All),
+            radius: Some(8),
+            ..NodeStyle::default()
+        },
+        vec![
+            UiNode::Icon {
+                name: icon.to_owned(),
+                size: Some(14),
+                tone,
+                color: None,
+            },
+            text(message, TextSize::Xs, tone),
+        ],
+    )
+}

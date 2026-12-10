@@ -7,11 +7,12 @@ use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSurface};
 use serde_json::{Value, json};
 
+use crate::agent_actions;
 use crate::auth_actions;
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::manifest::{
-    ID, OVERLAY_SERVICE, OVERLAY_SLOT, REPLACED_SECTIONS, SETTINGS_SECTION_ID, SETTINGS_SLOT,
-    UI_SERVICE, UI_SHELL_SERVICE,
+    ID, OVERLAY_SERVICE, OVERLAY_SLOT, REPLACED_SECTIONS, SETTINGS_ORDER, SETTINGS_SECTION_ID,
+    SETTINGS_SLOT, UI_SERVICE, UI_SHELL_SERVICE,
 };
 use crate::model;
 use crate::provider_actions;
@@ -24,10 +25,10 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let section = json!({
         "id": SETTINGS_SECTION_ID,
         "plugin_id": ID,
-        "label": "Compute",
-        "icon": "cpu",
+        "label": "Agents",
+        "icon": "sparkles",
         "slot": SETTINGS_SLOT,
-        "order": 35,
+        "order": SETTINGS_ORDER,
         "replaces": REPLACED_SECTIONS,
     });
     let _ = call_void(host, UI_SHELL_SERVICE, "register_settings_section", &section).await;
@@ -125,9 +126,39 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
         "set_budget_cap" => action_set_budget_cap(host, &req.payload).await?,
         "set_overage" => action_set_overage(host, &req.payload).await?,
         "set_routing" => action_set_routing(host, &req.payload).await?,
-        _ => dispatch_auth_action(host, &req).await?,
+        _ => dispatch_secondary_action(host, &req).await?,
     };
     encode(&res)
+}
+
+async fn dispatch_secondary_action<H: Host>(
+    host: &H,
+    req: &UiActionReq,
+) -> Result<UiActionRes, HostError> {
+    if let Some(res) = dispatch_agent_action(host, req).await? {
+        return Ok(res);
+    }
+    dispatch_auth_action(host, req).await
+}
+
+async fn dispatch_agent_action<H: Host>(
+    host: &H,
+    req: &UiActionReq,
+) -> Result<Option<UiActionRes>, HostError> {
+    let res = match req.action_id.as_str() {
+        "toggle_expand_agent" => agent_actions::toggle_expand_agent(host, &req.payload).await?,
+        "toggle_expand_api_provider" => {
+            agent_actions::toggle_expand_api_provider(host, &req.payload).await?
+        }
+        "select_default_agent" => agent_actions::select_default_agent(host, &req.payload).await?,
+        "select_default_model" => agent_actions::select_default_model(host, &req.payload).await?,
+        "set_default_runtime" => agent_actions::set_default_runtime(host, &req.payload).await?,
+        "save_api_provider" => agent_actions::save_api_provider(host, &req.payload).await?,
+        "test_api_provider" => agent_actions::test_api_provider(host, &req.payload).await?,
+        "clear_api_provider" => agent_actions::clear_api_provider(host, &req.payload).await?,
+        _ => return Ok(None),
+    };
+    Ok(Some(res))
 }
 
 async fn dispatch_auth_action<H: Host>(
@@ -142,7 +173,7 @@ async fn dispatch_auth_action<H: Host>(
         "check_harness_auth" => auth_actions::check_harness_auth(host, &req.payload).await,
         "logout_harness" => auth_actions::logout_harness(host, &req.payload).await,
         "open_auth_url" => auth_actions::open_auth_url(host, &req.payload).await,
-        other => Ok(failed(format!("Unsupported compute action: {other}"))),
+        other => Ok(failed(format!("Unsupported agents action: {other}"))),
     }
 }
 
@@ -177,7 +208,7 @@ async fn action_check_all<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         }
     }
     let mut ui_state = state::load(host).await;
-    ui_state.banner = Some("Checked compute providers and agent status".to_owned());
+    ui_state.banner = Some("Checked agents and compute hosts".to_owned());
     state::save(host, &ui_state).await?;
     emit_updated(host).await?;
     Ok(ok_res(ui_state.banner.clone()))

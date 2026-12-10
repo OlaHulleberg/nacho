@@ -3,6 +3,14 @@ use crate::llm::{ChatMessage, ModelConfig};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentEngineDescriptor {
+    pub id: String,
+    pub label: String,
+    pub icon: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum LoopPhase {
     Idle,

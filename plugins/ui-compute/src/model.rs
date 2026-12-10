@@ -1,9 +1,14 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
-    AcpAuthStatus, AcpHostDescriptor, AcpHostReadiness, ListAcpRemoteRes,
+    AcpAuthStatus, AcpHarnessProfile, AcpHostDescriptor, AcpHostReadiness, ListAcpRemoteRes,
 };
-use nacho_contracts::sandbox::{ListSandboxesRes, SandboxProviderView, SandboxReadiness};
+use nacho_contracts::agent::AgentEngineDescriptor;
+use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes};
+use nacho_contracts::runtime::{ListRuntimesRes, RuntimeReadiness, RuntimeTarget};
+use nacho_contracts::sandbox::{
+    ListSandboxesRes, LoadBalanceStrategy, SandboxProviderView, SandboxReadiness,
+};
 use nacho_contracts::services;
 use nacho_contracts::ui::UiTone;
 use serde_json::Value;
@@ -18,21 +23,48 @@ pub(crate) struct ComputeRow {
     pub subtitle: String,
     pub connected: bool,
     pub tone: UiTone,
+    pub capabilities: Vec<&'static str>,
     pub quota_pct: Option<u8>,
     pub quota_left_label: Option<String>,
     pub quota_right_label: Option<String>,
+    pub runtime: Option<RuntimeTarget>,
     pub sandbox: Option<SandboxProviderView>,
     pub acp_host: Option<AcpHostDescriptor>,
 }
 
+impl ComputeRow {
+    pub(crate) fn has_config(&self) -> bool {
+        if self.sandbox.is_some() || self.acp_host.is_some() {
+            return true;
+        }
+        self.runtime.as_ref().is_some_and(|rt| {
+            rt.connect_action.is_some()
+                || rt.disconnect_action.is_some()
+                || rt.auth_prompt.is_some()
+                || rt.deploy_plan.is_some()
+                || rt.inventory.is_some()
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ComputeView {
+    pub engine: Option<AgentEngineDescriptor>,
+    pub providers: Option<ProviderStateRes>,
+    pub runtimes: Option<ListRuntimesRes>,
     pub sandboxes: Option<ListSandboxesRes>,
     pub acp: Option<ListAcpRemoteRes>,
     pub rows: Vec<ComputeRow>,
 }
 
 impl ComputeView {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.engine.is_none()
+            && self.providers.is_none()
+            && self.rows.is_empty()
+            && self.acp.is_none()
+    }
+
     pub(crate) fn connected_count(&self) -> usize {
         self.rows.iter().filter(|row| row.connected).count()
     }
@@ -41,13 +73,19 @@ impl ComputeView {
         self.rows.iter().find(|row| row.key == key)
     }
 
-    pub(crate) fn active_host_ready(&self) -> bool {
-        let Some(acp) = &self.acp else {
-            return false;
-        };
-        acp.hosts
+    pub(crate) fn find_row_by_runtime(&self, runtime_id: &str) -> Option<&ComputeRow> {
+        self.rows
             .iter()
-            .find(|h| h.id == acp.active_host_id)
+            .find(|row| row.runtime.as_ref().is_some_and(|rt| rt.id == runtime_id))
+    }
+
+    pub(crate) fn active_acp_host(&self) -> Option<&AcpHostDescriptor> {
+        let acp = self.acp.as_ref()?;
+        acp.hosts.iter().find(|h| h.id == acp.active_host_id)
+    }
+
+    pub(crate) fn active_host_ready(&self) -> bool {
+        self.active_acp_host()
             .is_some_and(|h| h.readiness == AcpHostReadiness::Ready)
     }
 
@@ -58,9 +96,127 @@ impl ComputeView {
             .iter()
             .find(|st| st.harness_id == harness_id)
     }
+
+    pub(crate) fn api_providers(&self) -> Vec<&ProviderPreset> {
+        let Some(state) = &self.providers else {
+            return Vec::new();
+        };
+        state
+            .providers
+            .iter()
+            .filter(|p| p.service != services::ACP_REMOTE)
+            .collect()
+    }
+
+    pub(crate) fn ready_api_providers(&self) -> Vec<&ProviderPreset> {
+        self.api_providers()
+            .into_iter()
+            .filter(|p| provider_ready(p))
+            .collect()
+    }
+
+    pub(crate) fn acp_preset(&self) -> Option<&ProviderPreset> {
+        self.providers
+            .as_ref()?
+            .providers
+            .iter()
+            .find(|p| p.service == services::ACP_REMOTE)
+    }
+
+    pub(crate) fn is_acp_default(&self) -> bool {
+        let Some(state) = &self.providers else {
+            return false;
+        };
+        self.acp_preset()
+            .is_some_and(|acp| state.active_provider_id == acp.id)
+    }
+
+    pub(crate) fn active_harness(&self) -> Option<&AcpHarnessProfile> {
+        if !self.is_acp_default() {
+            return None;
+        }
+        let model = &self.providers.as_ref()?.active_model;
+        self.acp
+            .as_ref()?
+            .harnesses
+            .iter()
+            .find(|h| h.id == *model)
+    }
+
+    pub(crate) fn active_api_provider(&self) -> Option<&ProviderPreset> {
+        if self.is_acp_default() {
+            return None;
+        }
+        let state = self.providers.as_ref()?;
+        self.api_providers()
+            .into_iter()
+            .find(|p| p.id == state.active_provider_id)
+    }
+
+    pub(crate) fn default_runtime(&self) -> Option<&RuntimeTarget> {
+        let runtimes = self.runtimes.as_ref()?;
+        runtimes
+            .runtimes
+            .iter()
+            .find(|r| r.id == runtimes.default_runtime_id)
+            .or_else(|| runtimes.runtimes.first())
+    }
+
+    pub(crate) fn agent_count(&self) -> usize {
+        let engine_count = usize::from(self.engine.is_some());
+        let harness_count = self.acp.as_ref().map_or(0, |a| a.harnesses.len());
+        engine_count + harness_count
+    }
+
+    pub(crate) fn sandbox_routing_label(&self) -> Option<String> {
+        let sb = self.sandboxes.as_ref()?;
+        let ready: Vec<&SandboxProviderView> = sb
+            .providers
+            .iter()
+            .filter(|p| p.provider.readiness == SandboxReadiness::Ready)
+            .collect();
+        if ready.is_empty() {
+            return Some("None connected".to_owned());
+        }
+        if sb.strategy == LoadBalanceStrategy::Manual
+            && let Some(pinned) = sb.pinned_provider_id.as_deref()
+            && let Some(found) = ready.iter().find(|p| p.provider.id == pinned)
+        {
+            return Some(found.provider.label.clone());
+        }
+        Some(format!("Auto · {}", ready[0].provider.label))
+    }
+}
+
+pub(crate) fn provider_ready(provider: &ProviderPreset) -> bool {
+    provider.key_source != KeySource::Missing
 }
 
 pub(crate) async fn load<H: Host>(host: &H) -> ComputeView {
+    let engine = call_json::<_, _, AgentEngineDescriptor>(
+        host,
+        services::LOOP,
+        "describe",
+        &Value::Null,
+    )
+    .await
+    .ok();
+    let providers = call_json::<_, _, ProviderStateRes>(
+        host,
+        services::PROVIDERS,
+        "get_state",
+        &Value::Null,
+    )
+    .await
+    .ok();
+    let runtimes = call_json::<_, _, ListRuntimesRes>(
+        host,
+        services::RUNTIMES,
+        "list",
+        &Value::Null,
+    )
+    .await
+    .ok();
     let sandboxes = call_json::<_, _, ListSandboxesRes>(
         host,
         services::SANDBOXES,
@@ -77,45 +233,116 @@ pub(crate) async fn load<H: Host>(host: &H) -> ComputeView {
     )
     .await
     .ok();
-    build_view(sandboxes, acp)
+    build_view(engine, providers, runtimes, sandboxes, acp)
 }
 
 pub(crate) fn build_view(
+    engine: Option<AgentEngineDescriptor>,
+    providers: Option<ProviderStateRes>,
+    runtimes: Option<ListRuntimesRes>,
     sandboxes: Option<ListSandboxesRes>,
     acp: Option<ListAcpRemoteRes>,
 ) -> ComputeView {
-    let mut acp_by_conn: BTreeMap<String, AcpHostDescriptor> = BTreeMap::new();
-    let mut standalone_hosts: Vec<AcpHostDescriptor> = Vec::new();
-    if let Some(ref acp_res) = acp {
-        for host in &acp_res.hosts {
-            if let Some(conn) = host.connection_id.as_deref().filter(|s| !s.is_empty()) {
-                acp_by_conn.insert(conn.to_owned(), host.clone());
-            } else {
-                standalone_hosts.push(host.clone());
-            }
-        }
-    }
+    let (mut sb_by_conn, standalone_sb) = partition_sandboxes(sandboxes.as_ref());
+    let (mut acp_by_conn, standalone_hosts) = partition_hosts(acp.as_ref());
     let mut rows = Vec::new();
-    if let Some(ref sb_res) = sandboxes {
-        for view in &sb_res.providers {
-            let linked_host = view
-                .provider
-                .connection_id
-                .as_deref()
-                .and_then(|conn| acp_by_conn.remove(conn));
-            rows.push(row_from_sandbox(view.clone(), linked_host));
+    if let Some(ref rt_res) = runtimes {
+        for target in &rt_res.runtimes {
+            let conn = target.connection_id.as_deref().filter(|s| !s.is_empty());
+            let sb = conn.and_then(|c| sb_by_conn.remove(c));
+            let host = conn.and_then(|c| acp_by_conn.remove(c));
+            rows.push(row_from_runtime(target.clone(), sb, host));
         }
     }
-    for host in acp_by_conn.into_values() {
-        rows.push(row_from_host(host));
+    for sb in sb_by_conn.into_values().chain(standalone_sb) {
+        let host = sb
+            .provider
+            .connection_id
+            .as_deref()
+            .and_then(|c| acp_by_conn.remove(c));
+        rows.push(row_from_sandbox(sb, host));
     }
-    for host in standalone_hosts {
+    for host in acp_by_conn.into_values().chain(standalone_hosts) {
         rows.push(row_from_host(host));
     }
     ComputeView {
+        engine,
+        providers,
+        runtimes,
         sandboxes,
         acp,
         rows,
+    }
+}
+
+fn partition_sandboxes(
+    sandboxes: Option<&ListSandboxesRes>,
+) -> (BTreeMap<String, SandboxProviderView>, Vec<SandboxProviderView>) {
+    let mut by_conn = BTreeMap::new();
+    let mut standalone = Vec::new();
+    if let Some(sb_res) = sandboxes {
+        for view in &sb_res.providers {
+            if let Some(conn) = view.provider.connection_id.as_deref().filter(|s| !s.is_empty()) {
+                by_conn.insert(conn.to_owned(), view.clone());
+            } else {
+                standalone.push(view.clone());
+            }
+        }
+    }
+    (by_conn, standalone)
+}
+
+fn partition_hosts(
+    acp: Option<&ListAcpRemoteRes>,
+) -> (BTreeMap<String, AcpHostDescriptor>, Vec<AcpHostDescriptor>) {
+    let mut by_conn = BTreeMap::new();
+    let mut standalone = Vec::new();
+    if let Some(acp_res) = acp {
+        for host in &acp_res.hosts {
+            if let Some(conn) = host.connection_id.as_deref().filter(|s| !s.is_empty()) {
+                by_conn.insert(conn.to_owned(), host.clone());
+            } else {
+                standalone.push(host.clone());
+            }
+        }
+    }
+    (by_conn, standalone)
+}
+
+fn row_from_runtime(
+    target: RuntimeTarget,
+    sandbox: Option<SandboxProviderView>,
+    acp_host: Option<AcpHostDescriptor>,
+) -> ComputeRow {
+    let key = target
+        .connection_id
+        .clone()
+        .unwrap_or_else(|| format!("runtime:{}", target.id));
+    let connected = target.readiness == RuntimeReadiness::Ready
+        || sandbox
+            .as_ref()
+            .is_some_and(|s| s.provider.readiness == SandboxReadiness::Ready)
+        || acp_host
+            .as_ref()
+            .is_some_and(|h| h.readiness == AcpHostReadiness::Ready);
+    let tone = runtime_row_tone(&target, sandbox.as_ref());
+    let capabilities = capabilities_for(true, sandbox.is_some(), acp_host.is_some());
+    let (quota_pct, quota_left_label, quota_right_label) = sandbox_quota(sandbox.as_ref(), connected);
+    let subtitle = runtime_subtitle(&target, connected);
+    ComputeRow {
+        key,
+        label: target.label.clone(),
+        icon: target.icon.clone(),
+        subtitle,
+        connected,
+        tone,
+        capabilities,
+        quota_pct,
+        quota_left_label,
+        quota_right_label,
+        runtime: Some(target),
+        sandbox,
+        acp_host,
     }
 }
 
@@ -133,23 +360,20 @@ fn row_from_sandbox(
             .as_ref()
             .is_some_and(|h| h.readiness == AcpHostReadiness::Ready);
     let pct = view.usage.remaining_included_pct;
-    let tone = row_tone(view.provider.readiness, pct, view.eligible);
-    let (left, right) = if connected {
-        (Some(format!("{pct}% left")), quota_detail(&view))
-    } else {
-        (None, None)
-    };
-    let subtitle = view.provider.description.clone();
+    let tone = sandbox_tone(view.provider.readiness, pct, view.eligible);
+    let (quota_pct, quota_left_label, quota_right_label) = sandbox_quota(Some(&view), connected);
     ComputeRow {
         key,
         label: view.provider.label.clone(),
         icon: view.provider.icon.clone(),
-        subtitle,
+        subtitle: view.provider.description.clone(),
         connected,
         tone,
-        quota_pct: connected.then_some(pct),
-        quota_left_label: left,
-        quota_right_label: right,
+        capabilities: capabilities_for(false, true, acp_host.is_some()),
+        quota_pct,
+        quota_left_label,
+        quota_right_label,
+        runtime: None,
         sandbox: Some(view),
         acp_host,
     }
@@ -166,22 +390,97 @@ fn row_from_host(host: AcpHostDescriptor) -> ComputeRow {
         AcpHostReadiness::NeedsSetup => UiTone::Muted,
         AcpHostReadiness::Error => UiTone::Danger,
     };
+    let subtitle = if connected {
+        host.status_detail
+            .clone()
+            .unwrap_or_else(|| host.description.clone())
+    } else {
+        host.description.clone()
+    };
     ComputeRow {
         key,
         label: host.label.clone(),
         icon: host.icon.clone(),
-        subtitle: host.description.clone(),
+        subtitle,
         connected,
         tone,
+        capabilities: capabilities_for(false, false, true),
         quota_pct: None,
         quota_left_label: None,
         quota_right_label: connected.then(|| "Unmetered".to_owned()),
+        runtime: None,
         sandbox: None,
         acp_host: Some(host),
     }
 }
 
-fn row_tone(readiness: SandboxReadiness, pct: u8, eligible: bool) -> UiTone {
+fn capabilities_for(has_runtime: bool, has_sandbox: bool, has_acp: bool) -> Vec<&'static str> {
+    let mut caps = Vec::new();
+    if has_runtime {
+        caps.push("threads");
+    }
+    if has_sandbox {
+        caps.push("commands");
+    }
+    if has_acp {
+        caps.push("CLI agents");
+    }
+    caps
+}
+
+fn runtime_subtitle(target: &RuntimeTarget, connected: bool) -> String {
+    if connected {
+        target
+            .status_detail
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(target.description.as_str())
+            .to_owned()
+    } else if target.readiness == RuntimeReadiness::SettingUp {
+        target
+            .status_detail
+            .clone()
+            .unwrap_or_else(|| "Setting up...".to_owned())
+    } else {
+        "Not connected".to_owned()
+    }
+}
+
+fn runtime_row_tone(target: &RuntimeTarget, sandbox: Option<&SandboxProviderView>) -> UiTone {
+    match target.readiness {
+        RuntimeReadiness::Ready => {
+            if let Some(sb) = sandbox
+                && sb.provider.readiness == SandboxReadiness::Ready
+            {
+                return sandbox_tone(
+                    sb.provider.readiness,
+                    sb.usage.remaining_included_pct,
+                    sb.eligible,
+                );
+            }
+            UiTone::Success
+        }
+        RuntimeReadiness::SettingUp => UiTone::Warning,
+        RuntimeReadiness::Error => UiTone::Danger,
+        RuntimeReadiness::NeedsAuth => UiTone::Muted,
+    }
+}
+
+fn sandbox_quota(
+    sandbox: Option<&SandboxProviderView>,
+    connected: bool,
+) -> (Option<u8>, Option<String>, Option<String>) {
+    let Some(view) = sandbox else {
+        return (None, None, None);
+    };
+    if !connected || view.provider.readiness != SandboxReadiness::Ready {
+        return (None, None, None);
+    }
+    let pct = view.usage.remaining_included_pct;
+    (Some(pct), Some(format!("{pct}% left")), quota_detail(view))
+}
+
+fn sandbox_tone(readiness: SandboxReadiness, pct: u8, eligible: bool) -> UiTone {
     match readiness {
         SandboxReadiness::NeedsAuth => UiTone::Muted,
         SandboxReadiness::Error => UiTone::Danger,

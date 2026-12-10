@@ -1,4 +1,6 @@
-use nacho_contracts::agent::{CompactReq, ResumeReq, RunTurnReq, SteerReq, SteerRes};
+use nacho_contracts::agent::{
+    AgentEngineDescriptor, CompactReq, ResumeReq, RunTurnReq, SteerReq, SteerRes,
+};
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use nacho_contracts::topics;
@@ -39,8 +41,20 @@ pub(crate) async fn dispatch<H: Host>(
         "run_command" => encode(&commands::run_command(host, decode(input)?).await?),
         "cancel_turn" => cancel_turn(host, decode(input)?).await,
         "turn_status" => turn_status(host, decode(input)?).await,
+        "describe" => describe(),
         _ => Err(unknown(service, method)),
     }
+}
+
+const ENGINE_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10V5.5L8.5 8h7L19 5.5V10a7 7 0 0 1-14 0Z"/><circle cx="9.5" cy="12" r="0.9" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="0.9" fill="currentColor" stroke="none"/><path d="M10.8 14.5h2.4"/></svg>"#;
+
+fn describe() -> Result<Value, HostError> {
+    encode(&AgentEngineDescriptor {
+        id: "durable-loop".to_owned(),
+        label: "Durable Loop".to_owned(),
+        icon: ENGINE_ICON_SVG.to_owned(),
+        description: "Nacho's own agent".to_owned(),
+    })
 }
 
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {

@@ -211,6 +211,19 @@ fn resolve_field_target(
     row: &ComputeRow,
     field_id: &str,
 ) -> Option<(String, String, String, String)> {
+    if let Some(rt) = &row.runtime
+        && let Some(prompt) = &rt.auth_prompt
+    {
+        let expected = format!("compute-rt-auth-{}", rt.id);
+        if expected == field_id {
+            return Some((
+                rt.service.clone(),
+                rt.plugin_id.clone(),
+                prompt.submit_action.clone(),
+                "callback_url".to_owned(),
+            ));
+        }
+    }
     if let Some(sb) = &row.sandbox {
         for field in &sb.provider.config_fields {
             let expected = format!("compute-sb-field-{}-{}", sb.provider.id, field.key);

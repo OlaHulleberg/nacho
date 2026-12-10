@@ -90,6 +90,8 @@ pub struct RuntimeTarget {
     pub label: String,
     pub icon: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]

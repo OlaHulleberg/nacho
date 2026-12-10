@@ -225,6 +225,7 @@ fn target(
         label: id.to_owned(),
         icon: "icon".to_owned(),
         description: "description".to_owned(),
+        connection_id: None,
         priority,
         readiness,
         status_detail: None,

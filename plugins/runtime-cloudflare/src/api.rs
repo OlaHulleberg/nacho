@@ -845,6 +845,7 @@ fn target(state: TargetState) -> RuntimeTarget {
         icon: "cloud".to_owned(),
         description: "Remote durable threads on Cloudflare Workers with isolated code execution"
             .to_owned(),
+        connection_id: Some("cloudflare".to_owned()),
         priority: 100,
         readiness: state.readiness,
         status_detail: state.status_detail,

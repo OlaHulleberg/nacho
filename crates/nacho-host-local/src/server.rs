@@ -35,6 +35,7 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
     let mut policy = DispatchPolicy::default()
         .with_default_method_class("render_ui", CallClass::Interactive)
         .with_default_method_class("ui_action", CallClass::Stream)
+        .with_default_method_class("ensure_endpoint", CallClass::LongRunning)
         .with_method_timeout(services::UI, "get_snapshot", Some(UI_SNAPSHOT_TIMEOUT))
         .with_method_timeout(services::UI, "get_update", Some(UI_SNAPSHOT_TIMEOUT))
         .with_method_class(services::UI, "dispatch_action", CallClass::Stream)

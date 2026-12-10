@@ -4,7 +4,7 @@ use nacho_contracts::sandbox::{
     SandboxProviderView,
 };
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde_json::{Value, json};
 
@@ -12,8 +12,9 @@ use crate::manifest::{ID, UI_SERVICE};
 use crate::model::{ComputeRow, ComputeView};
 use crate::state::SheetFeedback;
 use crate::ui::primitives::{
-    Btn, SegItem, bold, boxed, hrow, input_with_action, segmented, text, vcol,
+    Btn, SegItem, bold, boxed, feedback_box, hrow, input_with_action, segmented, text, vcol,
 };
+use crate::ui::runtime_sheet;
 use crate::ui::sheets::sheet_header;
 
 pub(crate) fn render(
@@ -28,7 +29,10 @@ pub(crate) fn render(
         UiNode::Divider,
     ];
     if let Some(fb) = feedback {
-        children.push(feedback_box(fb));
+        children.push(feedback_box(&fb.message, fb.is_error));
+    }
+    if let Some(rt) = &row.runtime {
+        children.extend(runtime_sheet::render_runtime_body(rt));
     }
     if let Some(sb) = &row.sandbox {
         if row.connected {
@@ -58,44 +62,15 @@ pub(crate) fn render(
 
 fn provider_subtitle(row: &ComputeRow) -> String {
     if row.connected {
-        row.sandbox
+        row.runtime
             .as_ref()
-            .and_then(|s| s.provider.status_detail.clone())
+            .and_then(|r| r.status_detail.clone())
+            .or_else(|| row.sandbox.as_ref().and_then(|s| s.provider.status_detail.clone()))
             .or_else(|| row.acp_host.as_ref().and_then(|h| h.status_detail.clone()))
             .unwrap_or_else(|| "Connected".to_owned())
     } else {
         "Not connected".to_owned()
     }
-}
-
-fn feedback_box(fb: &SheetFeedback) -> UiNode {
-    let (icon, tone) = if fb.is_error {
-        ("circle-alert", UiTone::Danger)
-    } else {
-        ("circle-check", UiTone::Success)
-    };
-    boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            gap: Some(8),
-            padding_x: Some(12),
-            padding_y: Some(9),
-            bg: Some(SurfaceBg::Card),
-            border: Some(BorderSide::All),
-            radius: Some(8),
-            ..NodeStyle::default()
-        },
-        vec![
-            UiNode::Icon {
-                name: icon.to_owned(),
-                size: Some(14),
-                tone,
-                color: None,
-            },
-            text(&fb.message, TextSize::Xs, tone),
-        ],
-    )
 }
 
 fn connected_sandbox_body(sb: &SandboxProviderView) -> Vec<UiNode> {
@@ -420,6 +395,11 @@ fn provider_advanced_nodes(row: &ComputeRow, view: &ComputeView) -> Vec<UiNode> 
         for act in sb.provider.actions.iter().filter(|a| a.action == "disconnect") {
             nodes.push(sandbox_action_btn(sb, act, ButtonVariant::Danger));
         }
+    }
+    if let Some(rt) = &row.runtime
+        && let Some(btn) = runtime_sheet::disconnect_button(rt)
+    {
+        nodes.push(btn);
     }
     if row.sandbox.is_some()
         && row.connected

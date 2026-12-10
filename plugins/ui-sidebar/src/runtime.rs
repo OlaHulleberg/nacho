@@ -27,6 +27,7 @@ pub(crate) fn default_target() -> RuntimeTarget {
         label: DEFAULT_LABEL.to_owned(),
         icon: DEFAULT_ICON.to_owned(),
         description: "Run directly on this machine".to_owned(),
+        connection_id: Some("local".to_owned()),
         priority: 0,
         readiness: RuntimeReadiness::Ready,
         status_detail: None,

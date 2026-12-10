@@ -8,6 +8,11 @@ use nacho_contracts::acp_remote::{
     AcpHarnessLaunchSpec, AcpHarnessProfile, AcpHostDescriptor, AcpHostKind, AcpHostReadiness,
     AcpProtocol, ListAcpRemoteRes,
 };
+use nacho_contracts::agent::AgentEngineDescriptor;
+use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes};
+use nacho_contracts::runtime::{
+    ListRuntimesRes, RuntimeDeployPlan, RuntimeReadiness, RuntimeTarget,
+};
 use nacho_contracts::sandbox::{
     ListSandboxesRes, LoadBalanceStrategy, SandboxBudgetPolicy, SandboxCliAuthState,
     SandboxConfigField, SandboxConnectProbeRes, SandboxProvider, SandboxProviderView,
@@ -24,9 +29,13 @@ use crate::model;
 
 struct MockHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
+    engine: Option<AgentEngineDescriptor>,
+    providers: Option<ProviderStateRes>,
+    runtimes: Option<ListRuntimesRes>,
     sandboxes: Option<ListSandboxesRes>,
     acp: Option<ListAcpRemoteRes>,
     shell_calls: Mutex<Vec<(String, Value)>>,
+    provider_calls: Mutex<Vec<(String, Value)>>,
     connect_probe: Option<SandboxConnectProbeRes>,
     provider_action_res: Option<UiActionRes>,
 }
@@ -35,12 +44,24 @@ impl MockHost {
     fn new(sandboxes: Option<ListSandboxesRes>, acp: Option<ListAcpRemoteRes>) -> Self {
         Self {
             kv: Mutex::new(BTreeMap::new()),
+            engine: None,
+            providers: None,
+            runtimes: None,
             sandboxes,
             acp,
             shell_calls: Mutex::new(Vec::new()),
+            provider_calls: Mutex::new(Vec::new()),
             connect_probe: None,
             provider_action_res: None,
         }
+    }
+
+    fn full() -> Self {
+        let mut host = Self::new(Some(sample_sandboxes()), Some(sample_acp()));
+        host.engine = Some(sample_engine());
+        host.providers = Some(sample_providers());
+        host.runtimes = Some(sample_runtimes());
+        host
     }
 
     fn dispatch_call(&self, svc: &str, meth: &str, input: Value) -> Result<Value, HostError> {
@@ -61,23 +82,29 @@ impl MockHost {
                 self.shell_calls.lock().unwrap().push((meth.to_owned(), input));
                 Ok(Value::Null)
             }
-            (services::SANDBOXES, "list") => self
-                .sandboxes
-                .as_ref()
-                .map(|sb| serde_json::to_value(sb).unwrap())
-                .ok_or_else(|| HostError::new("missing", "sandboxes unloaded")),
-            (services::ACP_REMOTE, "list") => self
-                .acp
-                .as_ref()
-                .map(|a| serde_json::to_value(a).unwrap())
-                .ok_or_else(|| HostError::new("missing", "acp unloaded")),
+            (services::PROVIDERS, m) if m != "get_state" => {
+                self.provider_calls.lock().unwrap().push((m.to_owned(), input));
+                Ok(Value::Null)
+            }
+            _ => self.dispatch_service_read(svc, meth, input),
+        }
+    }
+
+    fn dispatch_service_read(
+        &self,
+        svc: &str,
+        meth: &str,
+        input: Value,
+    ) -> Result<Value, HostError> {
+        match (svc, meth) {
+            (services::LOOP, "describe") => opt_json(&self.engine, "loop unloaded"),
+            (services::PROVIDERS, "get_state") => opt_json(&self.providers, "providers unloaded"),
+            (services::RUNTIMES, "list") => opt_json(&self.runtimes, "runtimes unloaded"),
+            (services::SANDBOXES, "list") => opt_json(&self.sandboxes, "sandboxes unloaded"),
+            (services::ACP_REMOTE, "list") => opt_json(&self.acp, "acp unloaded"),
             (services::ACP_REMOTE, "start_auth") => Ok(sample_pending_attempt(&input)),
             (services::ACP_REMOTE, "submit_auth") => Ok(sample_signed_in_attempt()),
-            ("service.sandbox.vm", "probe_connect") => self
-                .connect_probe
-                .as_ref()
-                .map(|p| serde_json::to_value(p).unwrap())
-                .ok_or_else(|| HostError::new("unknown_method", "no probe")),
+            ("service.sandbox.vm", "probe_connect") => opt_json(&self.connect_probe, "no probe"),
             ("service.sandbox.vm", "ui_action") => Ok(serde_json::to_value(
                 self.provider_action_res.clone().unwrap_or(UiActionRes {
                     ok: true,
@@ -88,6 +115,132 @@ impl MockHost {
             .unwrap()),
             _ => Ok(Value::Null),
         }
+    }
+}
+
+impl Host for MockHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        let svc = service.to_owned();
+        let meth = method.to_owned();
+        Box::pin(async move { self.dispatch_call(&svc, &meth, input) })
+    }
+
+    fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn sample_engine() -> AgentEngineDescriptor {
+    AgentEngineDescriptor {
+        id: "durable-loop".to_owned(),
+        label: "Durable Loop".to_owned(),
+        icon: "sparkles".to_owned(),
+        description: "Nacho's own agent".to_owned(),
+    }
+}
+
+fn sample_providers() -> ProviderStateRes {
+    ProviderStateRes {
+        providers: vec![
+            ProviderPreset {
+                id: "api-one".to_owned(),
+                plugin_id: "nacho.test.api".to_owned(),
+                service: "service.provider.one".to_owned(),
+                label: "Model API One".to_owned(),
+                icon: Some("sparkles".to_owned()),
+                protocol: "openai".to_owned(),
+                default_base_url: "https://api.example.com".to_owned(),
+                requires_key: true,
+                env_var: Some("API_ONE_KEY".to_owned()),
+                models: vec!["fast-model".to_owned()],
+                key_source: KeySource::Stored,
+                base_url_override: None,
+                masked_key: Some("sk-...1234".to_owned()),
+                model_reasoning_levels: BTreeMap::new(),
+                model_vision: BTreeMap::new(),
+            },
+            ProviderPreset {
+                id: "acp_remote".to_owned(),
+                plugin_id: "nacho.acp-remote".to_owned(),
+                service: services::ACP_REMOTE.to_owned(),
+                label: "Remote Agents".to_owned(),
+                icon: Some("terminal".to_owned()),
+                protocol: "acp".to_owned(),
+                default_base_url: String::new(),
+                requires_key: false,
+                env_var: None,
+                models: vec!["alpha".to_owned()],
+                key_source: KeySource::NotRequired,
+                base_url_override: None,
+                masked_key: None,
+                model_reasoning_levels: BTreeMap::new(),
+                model_vision: BTreeMap::new(),
+            },
+        ],
+        active_provider_id: "api-one".to_owned(),
+        active_model: "fast-model".to_owned(),
+        active_account_id: None,
+        active_reasoning_effort: None,
+        active_reasoning_levels: Vec::new(),
+        active_supports_vision: false,
+        ready: true,
+    }
+}
+
+fn sample_runtimes() -> ListRuntimesRes {
+    ListRuntimesRes {
+        default_runtime_id: "local".to_owned(),
+        runtimes: vec![
+            RuntimeTarget {
+                id: "local".to_owned(),
+                plugin_id: "nacho.runtime-local".to_owned(),
+                service: "service.runtime.local".to_owned(),
+                label: "This machine".to_owned(),
+                icon: "laptop".to_owned(),
+                description: "Direct files, shell and Git".to_owned(),
+                connection_id: Some("local".to_owned()),
+                priority: 100,
+                readiness: RuntimeReadiness::Ready,
+                status_detail: None,
+                connect_action: None,
+                connect_label: None,
+                disconnect_action: None,
+                deploy_plan: None,
+                auth_prompt: None,
+                inventory: None,
+            },
+            RuntimeTarget {
+                id: "cloud-rt".to_owned(),
+                plugin_id: "nacho.test.cloud-rt".to_owned(),
+                service: "service.runtime.cloud".to_owned(),
+                label: "Cloud Host".to_owned(),
+                icon: "cloud".to_owned(),
+                description: "Remote threads".to_owned(),
+                connection_id: Some("shared-cloud".to_owned()),
+                priority: 90,
+                readiness: RuntimeReadiness::NeedsAuth,
+                status_detail: None,
+                connect_action: Some("preview_deploy".to_owned()),
+                connect_label: Some("Connect Cloud".to_owned()),
+                disconnect_action: Some("sign_out".to_owned()),
+                deploy_plan: Some(RuntimeDeployPlan {
+                    title: "Deploy Cloud Worker".to_owned(),
+                    summary: "Creates one worker".to_owned(),
+                    resources: Vec::new(),
+                    cost_notes: vec!["Pay per use".to_owned()],
+                    confirm_label: "Deploy now".to_owned(),
+                    confirm_action: "confirm_deploy".to_owned(),
+                    cancel_action: Some("cancel_deploy".to_owned()),
+                }),
+                auth_prompt: None,
+                inventory: None,
+            },
+        ],
     }
 }
 
@@ -121,21 +274,10 @@ fn sample_signed_in_attempt() -> Value {
     .unwrap()
 }
 
-impl Host for MockHost {
-    fn call<'a>(
-        &'a self,
-        service: &'a str,
-        method: &'a str,
-        input: Value,
-    ) -> HostFuture<'a, Result<Value, HostError>> {
-        let svc = service.to_owned();
-        let meth = method.to_owned();
-        Box::pin(async move { self.dispatch_call(&svc, &meth, input) })
-    }
-
-    fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
-        Box::pin(async { Ok(()) })
-    }
+fn opt_json<T: serde::Serialize>(val: &Option<T>, msg: &str) -> Result<Value, HostError> {
+    val.as_ref()
+        .map(|v| serde_json::to_value(v).unwrap())
+        .ok_or_else(|| HostError::new("missing", msg))
 }
 
 fn sample_sandboxes() -> ListSandboxesRes {
@@ -144,37 +286,68 @@ fn sample_sandboxes() -> ListSandboxesRes {
         strategy: LoadBalanceStrategy::HeadroomWeighted,
         pinned_provider_id: None,
         session_assignments: BTreeMap::new(),
-        providers: vec![SandboxProviderView {
-            provider: SandboxProvider {
-                id: "vm-provider".to_owned(),
-                plugin_id: "nacho.test.vm".to_owned(),
-                service: "service.sandbox.vm".to_owned(),
-                label: "VM Host".to_owned(),
-                icon: "server".to_owned(),
-                description: "Persistent VMs · runs agents".to_owned(),
-                connection_id: Some("shared-vm".to_owned()),
-                priority: 100,
-                readiness: SandboxReadiness::Ready,
-                status_detail: Some("Connected".to_owned()),
-                instance_spec: Some("2 vCPU / 4 GiB".to_owned()),
-                supports_usage_probe: true,
-                default_budget: SandboxBudgetPolicy::default(),
-                rate_card: SandboxRateCard::default(),
-                config_fields: Vec::new(),
-                actions: Vec::new(),
-            },
-            budget: SandboxBudgetPolicy {
-                included_vm_seconds: Some(180_000),
-                ..SandboxBudgetPolicy::default()
-            },
-            usage: SandboxUsageSnapshot {
-                remaining_included_pct: 82,
-                billed_vm_seconds: 32_400,
-                ..SandboxUsageSnapshot::default()
-            },
-            eligible: true,
-            eligibility_reason: None,
-        }],
+        providers: vec![sample_cloud_sandbox(), sample_vm_sandbox()],
+    }
+}
+
+fn sample_cloud_sandbox() -> SandboxProviderView {
+    SandboxProviderView {
+        provider: SandboxProvider {
+            id: "cloud-sb".to_owned(),
+            plugin_id: "nacho.test.cloud-sb".to_owned(),
+            service: "service.sandbox.cloud".to_owned(),
+            label: "Cloud Host".to_owned(),
+            icon: "cloud".to_owned(),
+            description: "Containers".to_owned(),
+            connection_id: Some("shared-cloud".to_owned()),
+            priority: 90,
+            readiness: SandboxReadiness::NeedsAuth,
+            status_detail: None,
+            instance_spec: None,
+            supports_usage_probe: false,
+            default_budget: SandboxBudgetPolicy::default(),
+            rate_card: SandboxRateCard::default(),
+            config_fields: Vec::new(),
+            actions: Vec::new(),
+        },
+        budget: SandboxBudgetPolicy::default(),
+        usage: SandboxUsageSnapshot::default(),
+        eligible: false,
+        eligibility_reason: None,
+    }
+}
+
+fn sample_vm_sandbox() -> SandboxProviderView {
+    SandboxProviderView {
+        provider: SandboxProvider {
+            id: "vm-provider".to_owned(),
+            plugin_id: "nacho.test.vm".to_owned(),
+            service: "service.sandbox.vm".to_owned(),
+            label: "VM Host".to_owned(),
+            icon: "server".to_owned(),
+            description: "Persistent VMs · runs agents".to_owned(),
+            connection_id: Some("shared-vm".to_owned()),
+            priority: 100,
+            readiness: SandboxReadiness::Ready,
+            status_detail: Some("Connected".to_owned()),
+            instance_spec: Some("2 vCPU / 4 GiB".to_owned()),
+            supports_usage_probe: true,
+            default_budget: SandboxBudgetPolicy::default(),
+            rate_card: SandboxRateCard::default(),
+            config_fields: Vec::new(),
+            actions: Vec::new(),
+        },
+        budget: SandboxBudgetPolicy {
+            included_vm_seconds: Some(180_000),
+            ..SandboxBudgetPolicy::default()
+        },
+        usage: SandboxUsageSnapshot {
+            remaining_included_pct: 82,
+            billed_vm_seconds: 32_400,
+            ..SandboxUsageSnapshot::default()
+        },
+        eligible: true,
+        eligibility_reason: None,
     }
 }
 
@@ -254,20 +427,50 @@ fn sample_acp() -> ListAcpRemoteRes {
     }
 }
 
-#[test]
-fn merges_sandbox_and_acp_host_by_connection_id() {
-    let view = model::build_view(Some(sample_sandboxes()), Some(sample_acp()));
-    assert_eq!(view.rows.len(), 2);
-    assert_eq!(view.rows[0].key, "shared-vm");
-    assert!(view.rows[0].sandbox.is_some());
-    assert!(view.rows[0].acp_host.is_some());
-    assert_eq!(view.rows[0].quota_pct, Some(82));
-    assert_eq!(view.rows[1].key, "host:http");
+fn dispatch_ui_action(host: &MockHost, action_id: &str, payload: Value) {
+    let req = UiActionReq {
+        surface_id: "nacho.ui-compute.settings".to_owned(),
+        plugin_id: ID.to_owned(),
+        service: UI_SERVICE.to_owned(),
+        action_id: action_id.to_owned(),
+        payload,
+    };
+    let _ = block_on(api::dispatch(
+        host,
+        UI_SERVICE,
+        "ui_action",
+        serde_json::to_value(&req).unwrap(),
+    ))
+    .unwrap();
 }
 
 #[test]
-fn mount_registers_compute_section_replacing_legacy_tabs() {
-    let host = MockHost::new(Some(sample_sandboxes()), Some(sample_acp()));
+fn merges_runtime_sandbox_and_acp_host_by_connection_id() {
+    let view = model::build_view(
+        Some(sample_engine()),
+        Some(sample_providers()),
+        Some(sample_runtimes()),
+        Some(sample_sandboxes()),
+        Some(sample_acp()),
+    );
+    assert_eq!(view.rows.len(), 4);
+    assert_eq!(view.rows[0].key, "local");
+    assert_eq!(view.rows[0].capabilities, vec!["threads"]);
+    assert!(!view.rows[0].has_config());
+    assert_eq!(view.rows[1].key, "shared-cloud");
+    assert_eq!(view.rows[1].capabilities, vec!["threads", "commands"]);
+    assert!(view.rows[1].runtime.is_some());
+    assert!(view.rows[1].sandbox.is_some());
+    assert_eq!(view.rows[2].key, "shared-vm");
+    assert_eq!(view.rows[2].capabilities, vec!["commands", "CLI agents"]);
+    assert_eq!(view.rows[2].quota_pct, Some(82));
+    assert_eq!(view.rows[3].key, "host:http");
+    assert_eq!(view.rows[3].capabilities, vec!["CLI agents"]);
+}
+
+#[test]
+fn mount_registers_agents_section_replacing_split_tabs() {
+    let host = MockHost::full();
     block_on(api::mount(&host)).unwrap();
     let calls = host.shell_calls.lock().unwrap();
     let section = calls
@@ -275,27 +478,68 @@ fn mount_registers_compute_section_replacing_legacy_tabs() {
         .find(|(m, _)| m == "register_settings_section")
         .map(|(_, v)| v)
         .unwrap();
-    assert_eq!(section["id"], "compute");
-    assert_eq!(section["replaces"], json!(["sandboxes", "acp-agents"]));
+    assert_eq!(section["id"], "agents");
+    assert_eq!(section["label"], "Agents");
+    assert_eq!(section["order"], 10);
+    assert_eq!(
+        section["replaces"],
+        json!(["models", "runtimes", "sandboxes", "acp-agents"])
+    );
+}
+
+#[test]
+fn page_renders_hero_peer_agents_and_inline_engine_expansion() {
+    let host = MockHost::full();
+    let page_val = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
+    let serialized = serde_json::to_string(&page_val).unwrap();
+    assert!(serialized.contains("New threads use"));
+    assert!(serialized.contains("Durable Loop"));
+    assert!(serialized.contains("Compute & hosts"));
+    assert!(serialized.contains("<svg viewBox=\\\"0 0 24 24\\\">"));
+    assert!(serialized.contains("Allow overage"));
+
+    dispatch_ui_action(&host, "toggle_expand_agent", json!({ "id": "engine" }));
+    let expanded_val =
+        block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
+    let expanded = serde_json::to_string(&expanded_val).unwrap();
+    assert!(expanded.contains("Model API One"));
+    assert!(expanded.contains("This machine"));
+    assert!(expanded.contains("Cloud Host"));
+}
+
+#[test]
+fn runtime_sheet_renders_deploy_plan_inside_provider_overlay() {
+    let host = MockHost::full();
+    dispatch_ui_action(&host, "open_provider", json!({ "key": "shared-cloud" }));
+    let ov = block_on(api::dispatch(&host, OVERLAY_SERVICE, "render_ui", Value::Null)).unwrap();
+    let rendered = serde_json::to_string(&ov).unwrap();
+    assert!(rendered.contains("Deploy Cloud Worker"));
+    assert!(rendered.contains("Deploy now"));
+}
+
+#[test]
+fn save_api_provider_forwards_key_to_providers_service() {
+    let host = MockHost::full();
+    dispatch_ui_action(
+        &host,
+        "save_api_provider",
+        json!({
+            "provider_id": "api-one",
+            "fields": { "agent-api-key-api-one": "sk-test-secret" }
+        }),
+    );
+    let calls = host.provider_calls.lock().unwrap();
+    assert!(calls.iter().any(|(m, v)| {
+        m == "save_provider"
+            && v["provider_id"] == "api-one"
+            && v["api_key"] == "sk-test-secret"
+    }));
 }
 
 #[test]
 fn paste_code_auth_sheet_renders_overlay_and_completes_sign_in() {
-    let host = MockHost::new(Some(sample_sandboxes()), Some(sample_acp()));
-    let open_req = UiActionReq {
-        surface_id: "nacho.ui-compute.settings".to_owned(),
-        plugin_id: ID.to_owned(),
-        service: UI_SERVICE.to_owned(),
-        action_id: "open_harness_auth".to_owned(),
-        payload: json!({ "harness_id": "alpha" }),
-    };
-    let _ = block_on(api::dispatch(
-        &host,
-        UI_SERVICE,
-        "ui_action",
-        serde_json::to_value(&open_req).unwrap(),
-    ))
-    .unwrap();
+    let host = MockHost::full();
+    dispatch_ui_action(&host, "sign_in", json!({ "harness_id": "alpha" }));
     let ov_val = block_on(api::dispatch(&host, OVERLAY_SERVICE, "render_ui", Value::Null)).unwrap();
     let surface: UiSurface = serde_json::from_value(ov_val).unwrap();
     assert!(matches!(surface.root, UiNode::Overlay { .. }));
@@ -303,20 +547,11 @@ fn paste_code_auth_sheet_renders_overlay_and_completes_sign_in() {
     assert!(rendered.contains("https://auth.example.com/login"));
     assert!(rendered.contains("Verify & Sign in"));
 
-    let submit_req = UiActionReq {
-        surface_id: "compute-active-sheet".to_owned(),
-        plugin_id: ID.to_owned(),
-        service: UI_SERVICE.to_owned(),
-        action_id: "submit_harness_code".to_owned(),
-        payload: json!({ "attempt_id": "att-1", "fields": { "compute-code-alpha": "code#state" } }),
-    };
-    let _ = block_on(api::dispatch(
+    dispatch_ui_action(
         &host,
-        UI_SERVICE,
-        "ui_action",
-        serde_json::to_value(&submit_req).unwrap(),
-    ))
-    .unwrap();
+        "submit_harness_code",
+        json!({ "attempt_id": "att-1", "fields": { "compute-code-alpha": "code#state" } }),
+    );
     let closed_val =
         block_on(api::dispatch(&host, OVERLAY_SERVICE, "render_ui", Value::Null)).unwrap();
     let closed: UiSurface = serde_json::from_value(closed_val).unwrap();
@@ -324,16 +559,17 @@ fn paste_code_auth_sheet_renders_overlay_and_completes_sign_in() {
 }
 
 #[test]
-fn degrades_cleanly_when_both_compute_registries_are_unloaded() {
+fn degrades_cleanly_when_all_services_are_unloaded() {
     let host = MockHost::new(None, None);
     let page_val = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
     let surface: UiSurface = serde_json::from_value(page_val).unwrap();
     let serialized = serde_json::to_string(&surface.root).unwrap();
-    assert!(serialized.contains("No compute plugins active"));
+    assert!(serialized.contains("No agent or compute plugins active"));
 }
 
 fn disconnected_probe_host() -> MockHost {
     let mut sb = sample_sandboxes();
+    sb.providers.retain(|p| p.provider.id == "vm-provider");
     sb.providers[0].provider.readiness = SandboxReadiness::NeedsAuth;
     sb.providers[0].provider.config_fields.push(SandboxConfigField {
         key: "api_key".to_owned(),
@@ -360,23 +596,6 @@ fn disconnected_probe_host() -> MockHost {
     host
 }
 
-fn dispatch_ui_action(host: &MockHost, action_id: &str, payload: Value) {
-    let req = UiActionReq {
-        surface_id: "compute-active-sheet".to_owned(),
-        plugin_id: ID.to_owned(),
-        service: UI_SERVICE.to_owned(),
-        action_id: action_id.to_owned(),
-        payload,
-    };
-    let _ = block_on(api::dispatch(
-        host,
-        UI_SERVICE,
-        "ui_action",
-        serde_json::to_value(&req).unwrap(),
-    ))
-    .unwrap();
-}
-
 #[test]
 fn connect_modal_auto_probes_cli_and_surfaces_action_errors_inline() {
     let host = disconnected_probe_host();
@@ -399,14 +618,4 @@ fn connect_modal_auto_probes_cli_and_surfaces_action_errors_inline() {
     );
     let ov2 = block_on(api::dispatch(&host, OVERLAY_SERVICE, "render_ui", Value::Null)).unwrap();
     assert!(serde_json::to_string(&ov2).unwrap().contains("Invalid API key"));
-}
-
-#[test]
-fn page_renders_harness_brand_icon_and_non_wrapping_segmented_buttons() {
-    let host = MockHost::new(Some(sample_sandboxes()), Some(sample_acp()));
-    let page_val = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
-    let serialized = serde_json::to_string(&page_val).unwrap();
-    assert!(serialized.contains("<svg viewBox=\\\"0 0 24 24\\\">"));
-    assert!(serialized.contains("Allow overage"));
-    assert!(!serialized.contains("Connect an agent host first"));
 }
