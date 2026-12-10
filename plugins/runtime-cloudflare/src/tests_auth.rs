@@ -152,3 +152,25 @@ fn wrangler_shell_command_falls_back_to_bunx_and_reports_missing_runners() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn finds_worker_dir_from_executable_ancestors() {
+    let base = std::env::temp_dir().join(format!("nacho-cf-worker-{}", std::process::id()));
+    let worker = base
+        .join("plugins")
+        .join("runtime-cloudflare")
+        .join("worker");
+    let exe = base
+        .join("crates")
+        .join("nacho-gpui")
+        .join("target")
+        .join("release")
+        .join("nacho-gpui");
+    std::fs::create_dir_all(&worker).expect("mkdir worker");
+    std::fs::write(worker.join("wrangler.toml"), "name = \"test\"\n").expect("write toml");
+    assert_eq!(
+        crate::provision::find_worker_dir_from_ancestors(&exe),
+        Some(worker.to_string_lossy().into_owned())
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

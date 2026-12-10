@@ -102,13 +102,44 @@ async fn resolve_worker_dir<H: Host>(host: &H) -> Result<String, HostError> {
     let res = run_shell(host, ".", &cmd, None).await?;
     let path = res.stdout.trim();
     if res.exit_code == 0 && !path.is_empty() {
-        Ok(path.to_owned())
-    } else {
-        Err(HostError::new(
-            "cloudflare_provision",
-            format!("Could not find `{WORKER_DIR}/wrangler.toml` to deploy your Cloudflare worker."),
-        ))
+        return Ok(path.to_owned());
     }
+    if let Some(found) = resolve_native_worker_dir() {
+        return Ok(found);
+    }
+    Err(HostError::new(
+        "cloudflare_provision",
+        format!("Could not find `{WORKER_DIR}/wrangler.toml` to deploy your Cloudflare worker."),
+    ))
+}
+
+#[cfg(feature = "native")]
+fn resolve_native_worker_dir() -> Option<String> {
+    if let Ok(env_dir) = std::env::var("NACHO_CLOUDFLARE_WORKER_DIR") {
+        let candidate = std::path::PathBuf::from(env_dir.trim());
+        if candidate.join("wrangler.toml").is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let canonical = std::fs::canonicalize(&exe).unwrap_or(exe);
+    find_worker_dir_from_ancestors(&canonical)
+}
+
+#[cfg(not(feature = "native"))]
+fn resolve_native_worker_dir() -> Option<String> {
+    None
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn find_worker_dir_from_ancestors(start: &std::path::Path) -> Option<String> {
+    for ancestor in start.ancestors() {
+        let candidate = ancestor.join(WORKER_DIR);
+        if candidate.join("wrangler.toml").is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 async fn generate_token<H: Host>(host: &H) -> Result<String, HostError> {
@@ -125,7 +156,7 @@ async fn generate_token<H: Host>(host: &H) -> Result<String, HostError> {
 }
 
 const WRANGLER_MISSING_MSG: &str = "Wrangler CLI not found (checked wrangler, npx, bunx, bun, pnpm, yarn). Install wrangler, Node.js/npm, or Bun.";
-const WRANGLER_PATH_PREFIX: &str = "PATH=\"$HOME/.bun/bin:$HOME/.local/share/mise/shims:$HOME/.volta/bin:$HOME/.fnm/aliases/default/bin:$HOME/.local/bin:$PATH\"";
+const WRANGLER_PATH_PREFIX: &str = "PATH=\"$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/.local/share/mise/shims:$HOME/.volta/bin:$HOME/.fnm/aliases/default/bin:$HOME/.local/bin:$PATH\"";
 
 fn wrangler_dispatch_body(prefix: &str, args: &str, fail_stmt: &str) -> String {
     format!(
