@@ -2,6 +2,8 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nacho_contracts::browser_auth::OpenUrlReq;
+use nacho_contracts::services;
 use nacho_contracts::ui::UiActionRes;
 use nacho_kernel::Context;
 use serde_json::{Value, json};
@@ -11,7 +13,7 @@ use tokio::sync::oneshot;
 
 use crate::api;
 use crate::auth;
-use crate::host::HostError;
+use crate::host::{Host, HostError, call_void};
 use crate::native::ContextHost;
 use crate::provision;
 
@@ -65,6 +67,7 @@ impl LoginManager {
             Err(err) => return api::fail(&host, err.message).await,
         };
         api::register_auth_prompt(&host, auth_url.clone(), None).await?;
+        let opened = open_browser_best_effort(&host, &auth_url).await;
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
         *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveLogin {
@@ -74,10 +77,15 @@ impl LoginManager {
         });
         let active = Arc::clone(&self.active);
         tokio::spawn(watch_login_process(ctx, active, child, cancel_rx, done_tx));
+        let message = if opened {
+            "Opened Cloudflare sign-in in your browser."
+        } else {
+            "Open the Cloudflare sign-in link in Settings -> Runtimes to continue."
+        };
         Ok(UiActionRes {
             ok: true,
-            message: Some("Open the Cloudflare sign-in link to continue.".to_owned()),
-            data: json!({ "auth_url": auth_url }),
+            message: Some(message.to_owned()),
+            data: json!({ "auth_url": auth_url, "browser_opened": opened }),
         })
     }
 
@@ -101,6 +109,15 @@ impl LoginManager {
         let host = ContextHost::new(ctx);
         api::cancel_auth(&host).await
     }
+}
+
+async fn open_browser_best_effort<H: Host>(host: &H, url: &str) -> bool {
+    let req = OpenUrlReq {
+        url: url.to_owned(),
+    };
+    call_void(host, services::BROWSER_AUTH, "open_url", &req)
+        .await
+        .is_ok()
 }
 
 async fn spawn_and_capture_url() -> Result<(Child, String), HostError> {

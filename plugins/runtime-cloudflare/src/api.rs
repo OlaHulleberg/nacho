@@ -256,6 +256,13 @@ pub(crate) async fn register_auth_prompt<H: Host>(
         },
     )
     .await?;
+    register_account(
+        host,
+        AccountStatus::SigningIn,
+        None,
+        Some("Complete sign-in in your browser".to_owned()),
+    )
+    .await;
     emit_updated(host).await
 }
 
