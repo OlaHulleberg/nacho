@@ -480,11 +480,8 @@ fn render_key_value(key: &str, value: &str, palette: NachoPalette) -> AnyElement
 
 fn progress_fill(tone: UiTone, palette: NachoPalette) -> Hsla {
     match tone {
-        UiTone::Default | UiTone::Accent => palette.accent,
-        UiTone::Muted => palette.muted,
-        UiTone::Success => palette.success,
-        UiTone::Warning => palette.warning,
-        UiTone::Danger => palette.danger,
+        UiTone::Default => palette.accent,
+        other => tone_dot_color(other, palette),
     }
 }
 
