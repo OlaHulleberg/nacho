@@ -5,8 +5,10 @@ use serde_json::{Value, json};
 use crate::api::{BoatAcpConfig, boat_json, report_status, shell_quote};
 use crate::host::{Host, HostError};
 
-const PROXY_REPO_URL: &str = "https://github.com/OlaHulleberg/nacho.git";
-const PROXY_FALLBACK_BRANCH: &str = "feat/compute-agents-ui-auth";
+const PROXY_REPO_TARBALL_MAIN: &str =
+    "https://github.com/OlaHulleberg/nacho/archive/refs/heads/main.tar.gz";
+const PROXY_REPO_TARBALL_FALLBACK: &str =
+    "https://github.com/OlaHulleberg/nacho/archive/refs/heads/feat/compute-agents-ui-auth.tar.gz";
 const PROXY_RELEASE_BASE: &str =
     "https://github.com/OlaHulleberg/nacho/releases/latest/download/nacho-acp-proxy-linux";
 
@@ -118,53 +120,53 @@ async fn install_or_update<H: Host>(
     if exit_code == 0 {
         return Ok(());
     }
-    let stderr = res
-        .get("stderr")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
-    let detail: String = if stderr.is_empty() {
-        "installer exited with non-zero status".to_owned()
-    } else {
-        stderr
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or(stderr)
-            .chars()
-            .take(220)
-            .collect()
-    };
+    let detail = extract_cmd_error(&res);
     Err(HostError::new(
         "boat_acp_install",
         format!("Could not install Nacho agent runtime on Boat.dev: {detail}"),
     ))
 }
 
-fn build_install_script() -> String {
+fn extract_cmd_error(res: &Value) -> String {
+    for field in ["stderr", "stdout"] {
+        if let Some(text) = res.get(field).and_then(Value::as_str)
+            && let Some(line) = text.lines().rev().find(|l| !l.trim().is_empty())
+        {
+            return line.trim().chars().take(220).collect();
+        }
+    }
+    let code = res.get("exitCode").and_then(Value::as_i64).unwrap_or(1);
+    format!("installer exited with code {code}")
+}
+
+pub(crate) fn build_install_script() -> String {
     format!(
-        "set -e; \
+        "LOG=/tmp/nacho-install.log; : > \"$LOG\"; \
+         fail() {{ tail -n 10 \"$LOG\" >&2; exit 1; }}; \
          export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH\"; \
-         pkill -f nacho-acp-proxy >/dev/null 2>&1 || true; \
+         pkill -x nacho-acp-proxy >/dev/null 2>&1 || true; \
          DEST=/usr/local/bin/nacho-acp-proxy; \
          if [ ! -w /usr/local/bin ]; then mkdir -p \"$HOME/.local/bin\"; DEST=\"$HOME/.local/bin/nacho-acp-proxy\"; fi; \
          ARCH=$(uname -m); \
-         if curl -fsSL \"{PROXY_RELEASE_BASE}-$ARCH\" -o /tmp/nacho-acp-proxy.dl 2>/dev/null && [ -s /tmp/nacho-acp-proxy.dl ]; then \
+         if curl -fsSL \"{PROXY_RELEASE_BASE}-$ARCH\" -o /tmp/nacho-acp-proxy.dl 2>>\"$LOG\" && [ -s /tmp/nacho-acp-proxy.dl ]; then \
            chmod +x /tmp/nacho-acp-proxy.dl && mv /tmp/nacho-acp-proxy.dl \"$DEST\" && exit 0; \
          fi; \
          rm -f /tmp/nacho-acp-proxy.dl; \
+         if ! command -v cc >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then \
+           (apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config) >>\"$LOG\" 2>&1 || true; \
+         fi; \
          if ! command -v cargo >/dev/null 2>&1; then \
-           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null 2>&1; \
+           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >>\"$LOG\" 2>&1 || fail; \
            export PATH=\"$HOME/.cargo/bin:$PATH\"; \
          fi; \
-         WORK=/tmp/nacho-proxy-build; rm -rf \"$WORK\"; \
-         git clone --depth 1 \"{PROXY_REPO_URL}\" \"$WORK\" >/dev/null 2>&1; \
+         WORK=/tmp/nacho-proxy-build; rm -rf \"$WORK\"; mkdir -p \"$WORK\"; \
+         curl -fsSL \"{PROXY_REPO_TARBALL_MAIN}\" | tar -xz --strip-components=1 -C \"$WORK\" >>\"$LOG\" 2>&1 || fail; \
          if [ ! -f \"$WORK/plugins/acp-remote/proxy/src/auth.rs\" ]; then \
-           git -C \"$WORK\" fetch --depth 1 origin \"{PROXY_FALLBACK_BRANCH}\" >/dev/null 2>&1 && \
-           git -C \"$WORK\" checkout FETCH_HEAD >/dev/null 2>&1; \
+           rm -rf \"$WORK\"; mkdir -p \"$WORK\"; \
+           curl -fsSL \"{PROXY_REPO_TARBALL_FALLBACK}\" | tar -xz --strip-components=1 -C \"$WORK\" >>\"$LOG\" 2>&1 || fail; \
          fi; \
-         cargo build --release --manifest-path \"$WORK/plugins/acp-remote/proxy/Cargo.toml\" >/dev/null 2>&1; \
-         cp \"$WORK/plugins/acp-remote/proxy/target/release/nacho-acp-proxy\" \"$DEST\" && chmod +x \"$DEST\"; \
+         cargo build --release --manifest-path \"$WORK/plugins/acp-remote/proxy/Cargo.toml\" >>\"$LOG\" 2>&1 || fail; \
+         cp \"$WORK/plugins/acp-remote/proxy/target/release/nacho-acp-proxy\" \"$DEST\" && chmod +x \"$DEST\" || fail; \
          rm -rf \"$WORK\""
     )
 }
@@ -179,7 +181,7 @@ async fn start_and_verify<H: Host>(
     let bin = shell_quote(&cfg.start_command);
     let cmd = format!(
         "export PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\"; \
-         pkill -f nacho-acp-proxy >/dev/null 2>&1 || true; \
+         pkill -x nacho-acp-proxy >/dev/null 2>&1 || true; \
          nohup {bin} --port {port} --idle-timeout {idle_secs} >/tmp/nacho-acp-proxy.log 2>&1 & \
          for i in $(seq 1 24); do \
            H=$(curl -sf http://127.0.0.1:{port}/health 2>/dev/null || true); \
@@ -214,20 +216,11 @@ async fn start_and_verify<H: Host>(
     if exit_code == 2 {
         return Ok(false);
     }
-    let stderr = res
-        .get("stderr")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
-    if stderr.is_empty() {
-        Ok(false)
-    } else {
-        let snippet: String = stderr.chars().take(220).collect();
-        Err(HostError::new(
-            "boat_acp_proxy_start",
-            format!("Nacho agent runtime failed to start on Boat.dev: {snippet}"),
-        ))
-    }
+    let detail = extract_cmd_error(&res);
+    Err(HostError::new(
+        "boat_acp_proxy_start",
+        format!("Nacho agent runtime failed to start on Boat.dev: {detail}"),
+    ))
 }
 
 struct VmCmd<'a> {

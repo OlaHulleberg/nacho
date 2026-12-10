@@ -141,4 +141,7 @@ fn reuses_boat_key_provisions_and_exposes_private_https_proxy() {
 
     let _ = block_on(api::dispatch(&host, SERVICE, "sleep", Value::Null)).unwrap();
     assert!(*host.stopped.lock().unwrap());
+    let script = crate::provision::build_install_script();
+    assert!(!script.contains("pkill -f"));
+    assert!(script.contains("pkill -x"));
 }
