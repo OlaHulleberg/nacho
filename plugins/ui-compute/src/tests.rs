@@ -400,7 +400,7 @@ fn sample_harness() -> AcpHarnessProfile {
 fn sample_acp() -> ListAcpRemoteRes {
     ListAcpRemoteRes {
         active_host_id: "vm-host".to_owned(),
-        idle_timeout_secs: 600,
+        idle_timeout_secs: 300,
         mcp_public_base_url: None,
         hosts: vec![
             AcpHostDescriptor {
@@ -494,6 +494,8 @@ fn mount_registers_agents_section_replacing_split_tabs() {
     let host = MockHost::full();
     block_on(api::mount(&host)).unwrap();
     let calls = host.shell_calls.lock().unwrap();
+    assert_eq!(calls[0].0, "unregister_plugin");
+    assert_eq!(calls[0].1["plugin_id"], "nacho.ui-compute");
     let section = calls
         .iter()
         .find(|(m, _)| m == "register_settings_section")
@@ -504,7 +506,7 @@ fn mount_registers_agents_section_replacing_split_tabs() {
     assert_eq!(section["order"], 10);
     assert_eq!(
         section["replaces"],
-        json!(["models", "runtimes", "sandboxes", "acp-agents"])
+        json!(["models", "runtimes", "sandboxes", "acp-agents", "compute"])
     );
 }
 

@@ -13,4 +13,5 @@ pub(crate) const SETTINGS_SECTION_ID: &str = "agents";
 pub(crate) const SETTINGS_SLOT: &str = "settings:agents";
 pub(crate) const SETTINGS_ORDER: i32 = 10;
 pub(crate) const OVERLAY_SLOT: &str = "overlay";
-pub(crate) const REPLACED_SECTIONS: [&str; 4] = ["models", "runtimes", "sandboxes", "acp-agents"];
+pub(crate) const REPLACED_SECTIONS: [&str; 5] =
+    ["models", "runtimes", "sandboxes", "acp-agents", "compute"];

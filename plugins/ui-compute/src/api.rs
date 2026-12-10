@@ -22,6 +22,13 @@ use crate::ui;
 const ACP_UI_SERVICE: &str = "service.ui.acp_remote";
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    let _ = call_void(
+        host,
+        UI_SHELL_SERVICE,
+        "unregister_plugin",
+        &json!({ "plugin_id": ID }),
+    )
+    .await;
     let section = json!({
         "id": SETTINGS_SECTION_ID,
         "plugin_id": ID,
