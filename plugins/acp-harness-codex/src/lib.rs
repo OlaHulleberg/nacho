@@ -19,11 +19,14 @@ pub(crate) const VERSION: &str = "0.1.0";
 pub(crate) const HARNESS_ID: &str = "codex";
 pub(crate) const REQUIRES: [&str; 1] = [services::ACP_REMOTE];
 
+const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a4.5 4.5 0 0 1 4.1 2.7A4.5 4.5 0 0 1 20 10a4.5 4.5 0 0 1-1.9 3.7A4.5 4.5 0 0 1 16 20a4.5 4.5 0 0 1-4.1-2.7A4.5 4.5 0 0 1 8 20a4.5 4.5 0 0 1-4-4.5 4.5 4.5 0 0 1 1.9-3.7A4.5 4.5 0 0 1 8 4a4.5 4.5 0 0 1 4-1Z"/><polygon points="12 8.5 15 10.2 15 13.8 12 15.5 9 13.8 9 10.2"/></svg>"#;
+
 pub fn profile() -> AcpHarnessProfile {
     AcpHarnessProfile {
         id: HARNESS_ID.to_owned(),
         plugin_id: Some(ID.to_owned()),
-        label: "Codex CLI".to_owned(),
+        label: "Codex".to_owned(),
+        icon: Some(ICON_SVG.to_owned()),
         description: "Runs codex exec in JSONL mode with shell disabled and Nacho HTTP MCP."
             .to_owned(),
         command: "codex".to_owned(),

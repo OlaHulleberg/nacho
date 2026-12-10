@@ -9,11 +9,12 @@ use nacho_contracts::acp_remote::{
     AcpProtocol, ListAcpRemoteRes,
 };
 use nacho_contracts::sandbox::{
-    ListSandboxesRes, LoadBalanceStrategy, SandboxBudgetPolicy, SandboxProvider,
-    SandboxProviderView, SandboxRateCard, SandboxReadiness, SandboxUsageSnapshot,
+    ListSandboxesRes, LoadBalanceStrategy, SandboxBudgetPolicy, SandboxCliAuthState,
+    SandboxConfigField, SandboxConnectProbeRes, SandboxProvider, SandboxProviderView,
+    SandboxRateCard, SandboxReadiness, SandboxUsageSnapshot,
 };
 use nacho_contracts::services;
-use nacho_contracts::ui::{UiActionReq, UiNode, UiSurface};
+use nacho_contracts::ui::{UiActionReq, UiActionRes, UiNode, UiSurface};
 use serde_json::{Value, json};
 
 use crate::api;
@@ -26,6 +27,8 @@ struct MockHost {
     sandboxes: Option<ListSandboxesRes>,
     acp: Option<ListAcpRemoteRes>,
     shell_calls: Mutex<Vec<(String, Value)>>,
+    connect_probe: Option<SandboxConnectProbeRes>,
+    provider_action_res: Option<UiActionRes>,
 }
 
 impl MockHost {
@@ -35,8 +38,87 @@ impl MockHost {
             sandboxes,
             acp,
             shell_calls: Mutex::new(Vec::new()),
+            connect_probe: None,
+            provider_action_res: None,
         }
     }
+
+    fn dispatch_call(&self, svc: &str, meth: &str, input: Value) -> Result<Value, HostError> {
+        match (svc, meth) {
+            (services::STORAGE, "kv_get") => {
+                let ns = input["namespace"].as_str().unwrap_or_default().to_owned();
+                let key = input["key"].as_str().unwrap_or_default().to_owned();
+                let val = self.kv.lock().unwrap().get(&(ns, key)).cloned();
+                Ok(json!({ "value": val }))
+            }
+            (services::STORAGE, "kv_put") => {
+                let ns = input["namespace"].as_str().unwrap_or_default().to_owned();
+                let key = input["key"].as_str().unwrap_or_default().to_owned();
+                self.kv.lock().unwrap().insert((ns, key), input["value"].clone());
+                Ok(Value::Null)
+            }
+            ("service.ui.shell", _) => {
+                self.shell_calls.lock().unwrap().push((meth.to_owned(), input));
+                Ok(Value::Null)
+            }
+            (services::SANDBOXES, "list") => self
+                .sandboxes
+                .as_ref()
+                .map(|sb| serde_json::to_value(sb).unwrap())
+                .ok_or_else(|| HostError::new("missing", "sandboxes unloaded")),
+            (services::ACP_REMOTE, "list") => self
+                .acp
+                .as_ref()
+                .map(|a| serde_json::to_value(a).unwrap())
+                .ok_or_else(|| HostError::new("missing", "acp unloaded")),
+            (services::ACP_REMOTE, "start_auth") => Ok(sample_pending_attempt(&input)),
+            (services::ACP_REMOTE, "submit_auth") => Ok(sample_signed_in_attempt()),
+            ("service.sandbox.vm", "probe_connect") => self
+                .connect_probe
+                .as_ref()
+                .map(|p| serde_json::to_value(p).unwrap())
+                .ok_or_else(|| HostError::new("unknown_method", "no probe")),
+            ("service.sandbox.vm", "ui_action") => Ok(serde_json::to_value(
+                self.provider_action_res.clone().unwrap_or(UiActionRes {
+                    ok: true,
+                    message: None,
+                    data: Value::Null,
+                }),
+            )
+            .unwrap()),
+            _ => Ok(Value::Null),
+        }
+    }
+}
+
+fn sample_pending_attempt(input: &Value) -> Value {
+    serde_json::to_value(AcpAuthAttempt {
+        attempt_id: "att-1".to_owned(),
+        harness_id: input["harness_id"].as_str().unwrap_or_default().to_owned(),
+        host_id: "vm-host".to_owned(),
+        challenge_kind: AcpAuthChallengeKind::PasteCodeBack,
+        state: AcpAuthState::Pending,
+        verification_url: Some("https://auth.example.com/login".to_owned()),
+        user_code: None,
+        identity: None,
+        detail: Some("Open link and paste code".to_owned()),
+    })
+    .unwrap()
+}
+
+fn sample_signed_in_attempt() -> Value {
+    serde_json::to_value(AcpAuthAttempt {
+        attempt_id: "att-1".to_owned(),
+        harness_id: "alpha".to_owned(),
+        host_id: "vm-host".to_owned(),
+        challenge_kind: AcpAuthChallengeKind::PasteCodeBack,
+        state: AcpAuthState::SignedIn,
+        verification_url: None,
+        user_code: None,
+        identity: Some("dev@example.com".to_owned()),
+        detail: Some("Signed in".to_owned()),
+    })
+    .unwrap()
 }
 
 impl Host for MockHost {
@@ -48,59 +130,7 @@ impl Host for MockHost {
     ) -> HostFuture<'a, Result<Value, HostError>> {
         let svc = service.to_owned();
         let meth = method.to_owned();
-        Box::pin(async move {
-            match (svc.as_str(), meth.as_str()) {
-                (services::STORAGE, "kv_get") => {
-                    let ns = input["namespace"].as_str().unwrap_or_default().to_owned();
-                    let key = input["key"].as_str().unwrap_or_default().to_owned();
-                    let val = self.kv.lock().unwrap().get(&(ns, key)).cloned();
-                    Ok(json!({ "value": val }))
-                }
-                (services::STORAGE, "kv_put") => {
-                    let ns = input["namespace"].as_str().unwrap_or_default().to_owned();
-                    let key = input["key"].as_str().unwrap_or_default().to_owned();
-                    self.kv.lock().unwrap().insert((ns, key), input["value"].clone());
-                    Ok(Value::Null)
-                }
-                ("service.ui.shell", _) => {
-                    self.shell_calls.lock().unwrap().push((meth, input));
-                    Ok(Value::Null)
-                }
-                (services::SANDBOXES, "list") => match &self.sandboxes {
-                    Some(sb) => Ok(serde_json::to_value(sb).unwrap()),
-                    None => Err(HostError::new("missing", "sandboxes unloaded")),
-                },
-                (services::ACP_REMOTE, "list") => match &self.acp {
-                    Some(a) => Ok(serde_json::to_value(a).unwrap()),
-                    None => Err(HostError::new("missing", "acp unloaded")),
-                },
-                (services::ACP_REMOTE, "start_auth") => Ok(serde_json::to_value(AcpAuthAttempt {
-                    attempt_id: "att-1".to_owned(),
-                    harness_id: input["harness_id"].as_str().unwrap_or_default().to_owned(),
-                    host_id: "vm-host".to_owned(),
-                    challenge_kind: AcpAuthChallengeKind::PasteCodeBack,
-                    state: AcpAuthState::Pending,
-                    verification_url: Some("https://auth.example.com/login".to_owned()),
-                    user_code: None,
-                    identity: None,
-                    detail: Some("Open link and paste code".to_owned()),
-                })
-                .unwrap()),
-                (services::ACP_REMOTE, "submit_auth") => Ok(serde_json::to_value(AcpAuthAttempt {
-                    attempt_id: "att-1".to_owned(),
-                    harness_id: "alpha".to_owned(),
-                    host_id: "vm-host".to_owned(),
-                    challenge_kind: AcpAuthChallengeKind::PasteCodeBack,
-                    state: AcpAuthState::SignedIn,
-                    verification_url: None,
-                    user_code: None,
-                    identity: Some("dev@example.com".to_owned()),
-                    detail: Some("Signed in".to_owned()),
-                })
-                .unwrap()),
-                _ => Ok(Value::Null),
-            }
-        })
+        Box::pin(async move { self.dispatch_call(&svc, &meth, input) })
     }
 
     fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
@@ -152,7 +182,8 @@ fn sample_harness() -> AcpHarnessProfile {
     AcpHarnessProfile {
         id: "alpha".to_owned(),
         plugin_id: Some("nacho.test.alpha".to_owned()),
-        label: "Alpha CLI".to_owned(),
+        label: "Alpha".to_owned(),
+        icon: Some("<svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"6\"/></svg>".to_owned()),
         description: "Test CLI".to_owned(),
         command: "alpha".to_owned(),
         args: Vec::new(),
@@ -298,4 +329,83 @@ fn degrades_cleanly_when_both_compute_registries_are_unloaded() {
     let surface: UiSurface = serde_json::from_value(page_val).unwrap();
     let serialized = serde_json::to_string(&surface.root).unwrap();
     assert!(serialized.contains("No compute plugins active"));
+}
+
+fn disconnected_probe_host() -> MockHost {
+    let mut sb = sample_sandboxes();
+    sb.providers[0].provider.readiness = SandboxReadiness::NeedsAuth;
+    sb.providers[0].provider.config_fields.push(SandboxConfigField {
+        key: "api_key".to_owned(),
+        label: "API Key".to_owned(),
+        placeholder: "key_...".to_owned(),
+        action: "set_api_key".to_owned(),
+        secret: true,
+        current_value: None,
+    });
+    let mut host = MockHost::new(Some(sb), None);
+    host.connect_probe = Some(SandboxConnectProbeRes {
+        cli_state: SandboxCliAuthState::NotInstalled,
+        cli_label: Some("VM CLI".to_owned()),
+        detail: Some("Install CLI first".to_owned()),
+        install_url: Some("https://example.com/install".to_owned()),
+        install_label: Some("Install CLI".to_owned()),
+        ..SandboxConnectProbeRes::default()
+    });
+    host.provider_action_res = Some(UiActionRes {
+        ok: false,
+        message: Some("Invalid API key".to_owned()),
+        data: Value::Null,
+    });
+    host
+}
+
+fn dispatch_ui_action(host: &MockHost, action_id: &str, payload: Value) {
+    let req = UiActionReq {
+        surface_id: "compute-active-sheet".to_owned(),
+        plugin_id: ID.to_owned(),
+        service: UI_SERVICE.to_owned(),
+        action_id: action_id.to_owned(),
+        payload,
+    };
+    let _ = block_on(api::dispatch(
+        host,
+        UI_SERVICE,
+        "ui_action",
+        serde_json::to_value(&req).unwrap(),
+    ))
+    .unwrap();
+}
+
+#[test]
+fn connect_modal_auto_probes_cli_and_surfaces_action_errors_inline() {
+    let host = disconnected_probe_host();
+    dispatch_ui_action(&host, "open_provider", json!({ "key": "shared-vm" }));
+    let ov = block_on(api::dispatch(&host, OVERLAY_SERVICE, "render_ui", Value::Null)).unwrap();
+    let rendered = serde_json::to_string(&ov).unwrap();
+    assert!(rendered.contains("Install CLI"));
+    assert!(rendered.contains("Re-check"));
+    assert!(rendered.contains("Or enter an API key"));
+
+    dispatch_ui_action(
+        &host,
+        "run_provider_action",
+        json!({
+            "service": "service.sandbox.vm",
+            "plugin_id": "nacho.test.vm",
+            "action_id": "set_api_key",
+            "payload": { "field": "api_key" },
+        }),
+    );
+    let ov2 = block_on(api::dispatch(&host, OVERLAY_SERVICE, "render_ui", Value::Null)).unwrap();
+    assert!(serde_json::to_string(&ov2).unwrap().contains("Invalid API key"));
+}
+
+#[test]
+fn page_renders_harness_brand_icon_and_non_wrapping_segmented_buttons() {
+    let host = MockHost::new(Some(sample_sandboxes()), Some(sample_acp()));
+    let page_val = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
+    let serialized = serde_json::to_string(&page_val).unwrap();
+    assert!(serialized.contains("<svg viewBox=\\\"0 0 24 24\\\">"));
+    assert!(serialized.contains("Allow overage"));
+    assert!(!serialized.contains("Connect an agent host first"));
 }

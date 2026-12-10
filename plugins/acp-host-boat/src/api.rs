@@ -18,6 +18,8 @@ use crate::manifest::{
 };
 use crate::store;
 
+const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10.189V14"/><path d="M12 2v3"/><path d="M19 13V7a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v6"/><path d="M19.38 20A11.6 11.6 0 0 0 21 14l-8.188-3.639a2 2 0 0 0-1.624 0L3 14a11.6 11.6 0 0 0 2.81 7.76"/><path d="M2 21c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1s1.2 1 2.5 1c2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"/></svg>"#;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct BoatAcpConfig {
     #[serde(default)]
@@ -481,7 +483,7 @@ async fn register_host<H: Host>(host: &H, cfg: &BoatAcpConfig) -> Result<(), Hos
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
         label: "Boat.dev".to_owned(),
-        icon: "ship".to_owned(),
+        icon: ICON_SVG.to_owned(),
         description: "Persistent VMs · runs agents".to_owned(),
         connection_id: Some("boat".to_owned()),
         kind: AcpHostKind::OnDemand,

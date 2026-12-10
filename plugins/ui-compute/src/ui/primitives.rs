@@ -36,12 +36,6 @@ impl<'a> Btn<'a> {
         }
     }
 
-    pub(crate) fn target(mut self, service: &'a str, plugin_id: &'a str) -> Self {
-        self.service = service;
-        self.plugin_id = plugin_id;
-        self
-    }
-
     pub(crate) fn label(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
         self
@@ -127,37 +121,22 @@ impl SegItem {
 pub(crate) fn segmented(items: Vec<SegItem>) -> UiNode {
     let children = items
         .into_iter()
-        .map(|item| UiNode::Clickable {
+        .map(|item| UiNode::ActionButton {
             id: item.id,
-            style: NodeStyle {
-                axis: Axis::Horizontal,
-                align: Some(Align::Center),
-                justify: Some(Justify::Center),
-                padding_x: Some(10),
-                padding_y: Some(4),
-                radius: Some(6),
-                bg: if item.active {
-                    Some(SurfaceBg::Hover)
-                } else {
-                    Some(SurfaceBg::Transparent)
-                },
-                ..NodeStyle::default()
+            label: Some(item.label),
+            icon: None,
+            tooltip: None,
+            variant: if item.active {
+                ButtonVariant::Secondary
+            } else {
+                ButtonVariant::Ghost
             },
-            active: item.active,
             service: item.service,
             plugin_id: item.plugin_id,
             action_id: item.action_id,
             payload: item.payload,
-            children: vec![text(
-                item.label,
-                TextSize::Xs,
-                if item.active {
-                    UiTone::Default
-                } else {
-                    UiTone::Muted
-                },
-            )],
-            context_menu: Vec::new(),
+            field_ids: Vec::new(),
+            disabled: false,
         })
         .collect();
     boxed(
@@ -169,30 +148,52 @@ pub(crate) fn segmented(items: Vec<SegItem>) -> UiNode {
             padding_y: Some(3),
             bg: Some(SurfaceBg::Panel),
             border: Some(BorderSide::All),
-            radius: Some(8),
+            radius: Some(9),
             ..NodeStyle::default()
         },
         children,
     )
 }
 
-pub(crate) fn icon_badge(icon_name: &str) -> UiNode {
+pub(crate) fn input_with_action(input: UiNode, action_btn: UiNode) -> UiNode {
+    hrow(
+        8,
+        Justify::Start,
+        vec![
+            boxed(
+                NodeStyle {
+                    axis: Axis::Horizontal,
+                    flex_grow: Some(1),
+                    ..NodeStyle::default()
+                },
+                vec![input],
+            ),
+            action_btn,
+        ],
+    )
+}
+
+pub(crate) fn icon_badge(icon_name: &str, active: bool) -> UiNode {
     boxed(
         NodeStyle {
             axis: Axis::Horizontal,
-            width: Some(30),
-            height: Some(30),
+            width: Some(32),
+            height: Some(32),
             align: Some(Align::Center),
             justify: Some(Justify::Center),
             bg: Some(SurfaceBg::Card),
             border: Some(BorderSide::All),
-            radius: Some(7),
+            radius: Some(8),
             ..NodeStyle::default()
         },
         vec![UiNode::Icon {
             name: icon_name.to_owned(),
-            size: Some(14),
-            tone: UiTone::Muted,
+            size: Some(15),
+            tone: if active {
+                UiTone::Default
+            } else {
+                UiTone::Muted
+            },
             color: None,
         }],
     )

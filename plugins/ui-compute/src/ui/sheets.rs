@@ -1,8 +1,6 @@
 use nacho_contracts::acp_remote::{
-    AcpActionButton, AcpAuthAttempt, AcpAuthChallengeKind, AcpAuthState, AcpConfigField,
-    AcpHarnessProfile, AcpHostDescriptor,
+    AcpAuthAttempt, AcpAuthChallengeKind, AcpAuthState, AcpHarnessProfile,
 };
-use nacho_contracts::sandbox::{SandboxActionButton, SandboxConfigField, SandboxProviderView};
 use nacho_contracts::ui::{
     Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiActionTarget,
     UiNode, UiTone,
@@ -10,17 +8,24 @@ use nacho_contracts::ui::{
 use serde_json::{Value, json};
 
 use crate::manifest::{ID, UI_SERVICE};
-use crate::model::{ComputeRow, ComputeView};
+use crate::model::ComputeView;
 use crate::state::{ActiveSheet, ComputeUiState};
-use crate::ui::primitives::{Btn, SegItem, bold, boxed, hrow, icon_badge, mono, segmented, text, vcol};
+use crate::ui::primitives::{
+    Btn, bold, boxed, hrow, icon_badge, input_with_action, mono, text, vcol,
+};
+use crate::ui::provider_sheet;
 
 pub(crate) fn render_overlay(view: &ComputeView, ui_state: &ComputeUiState) -> UiNode {
     let Some(sheet) = &ui_state.active_sheet else {
         return UiNode::Spacer;
     };
     let content = match sheet {
-        ActiveSheet::Provider { key } => match view.find_row(key) {
-            Some(row) => provider_sheet(row, view),
+        ActiveSheet::Provider {
+            key,
+            connect_probe,
+            feedback,
+        } => match view.find_row(key) {
+            Some(row) => provider_sheet::render(row, view, connect_probe.as_ref(), feedback.as_ref()),
             None => return UiNode::Spacer,
         },
         ActiveSheet::HarnessAuth {
@@ -55,8 +60,8 @@ fn sheet_frame(inner: Vec<UiNode>) -> UiNode {
     boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            width: Some(480),
-            max_width: Some(520),
+            width: Some(500),
+            max_width: Some(540),
             padding_x: Some(20),
             padding_y: Some(18),
             gap: Some(14),
@@ -69,12 +74,12 @@ fn sheet_frame(inner: Vec<UiNode>) -> UiNode {
     )
 }
 
-fn sheet_header(icon: &str, title: &str, subtitle: &str) -> UiNode {
+pub(crate) fn sheet_header(icon: &str, title: &str, subtitle: &str, active: bool) -> UiNode {
     let left = hrow(
         10,
         Justify::Start,
         vec![
-            icon_badge(icon),
+            icon_badge(icon, active),
             vcol(
                 2,
                 vec![
@@ -91,255 +96,6 @@ fn sheet_header(icon: &str, title: &str, subtitle: &str) -> UiNode {
     hrow(10, Justify::Between, vec![left, close])
 }
 
-fn provider_sheet(row: &ComputeRow, view: &ComputeView) -> Vec<UiNode> {
-    let subtitle = if row.connected {
-        row.sandbox
-            .as_ref()
-            .and_then(|s| s.provider.status_detail.clone())
-            .or_else(|| row.acp_host.as_ref().and_then(|h| h.status_detail.clone()))
-            .unwrap_or_else(|| "Connected".to_owned())
-    } else {
-        "Needs setup".to_owned()
-    };
-    let mut children = vec![sheet_header(&row.icon, &row.label, &subtitle), UiNode::Divider];
-    if let Some(sb) = &row.sandbox {
-        children.extend(sandbox_sheet_body(sb));
-    } else if let Some(host) = &row.acp_host {
-        children.extend(standalone_host_fields(host));
-    }
-    let advanced = provider_advanced_nodes(row, view);
-    if !advanced.is_empty() {
-        children.push(UiNode::Collapsible {
-            id: format!("compute-adv-{}", row.key),
-            title: "Advanced".to_owned(),
-            subtitle: None,
-            trailing: None,
-            icon: Some("sliders".to_owned()),
-            tone: UiTone::Muted,
-            default_open: false,
-            live: false,
-            children: advanced,
-        });
-    }
-    children.push(sheet_footer_hint("esc to close"));
-    children
-}
-
-fn sandbox_sheet_body(sb: &SandboxProviderView) -> Vec<UiNode> {
-    let mut nodes = Vec::new();
-    for field in &sb.provider.config_fields {
-        nodes.push(sandbox_field_row(sb, field));
-    }
-    let grouped = sandbox_grouped_actions(sb);
-    if !grouped.is_empty() {
-        nodes.push(hrow(
-            8,
-            Justify::Between,
-            vec![text("Machine size", TextSize::Xs, UiTone::Muted), segmented(grouped)],
-        ));
-    }
-    let primary_actions: Vec<UiNode> = sb
-        .provider
-        .actions
-        .iter()
-        .filter(|act| act.group.is_none() && act.action != "disconnect")
-        .map(|act| sandbox_action_btn(sb, act))
-        .collect();
-    if !primary_actions.is_empty() {
-        nodes.push(UiNode::Row {
-            gap: 8,
-            children: primary_actions,
-        });
-    }
-    nodes
-}
-
-fn sandbox_grouped_actions(sb: &SandboxProviderView) -> Vec<SegItem> {
-    sb.provider
-        .actions
-        .iter()
-        .filter(|act| act.group.is_some())
-        .map(|act| SegItem {
-            id: format!("compute-sb-seg-{}-{}", sb.provider.id, act.id),
-            label: act.label.clone(),
-            active: act.selected,
-            action_id: act.action.clone(),
-            payload: act.payload.clone().unwrap_or(Value::Null),
-            service: sb.provider.service.clone(),
-            plugin_id: sb.provider.plugin_id.clone(),
-        })
-        .collect()
-}
-
-fn sandbox_field_row(sb: &SandboxProviderView, field: &SandboxConfigField) -> UiNode {
-    let field_id = format!("compute-sb-field-{}-{}", sb.provider.id, field.key);
-    let input = UiNode::TextInput {
-        field_id: field_id.clone(),
-        placeholder: field.placeholder.clone(),
-        value: field.current_value.clone().unwrap_or_default(),
-        icon: Some(if field.secret { "key" } else { "sliders" }.to_owned()),
-        shortcut_hint: None,
-        masked: field.secret,
-        service: sb.provider.service.clone(),
-        plugin_id: sb.provider.plugin_id.clone(),
-        submit_action: Some(field.action.clone()),
-    };
-    let save = Btn::ui(
-        format!("compute-sb-save-{}-{}", sb.provider.id, field.key),
-        &field.action,
-    )
-    .target(&sb.provider.service, &sb.provider.plugin_id)
-    .label("Save")
-    .variant(ButtonVariant::Primary)
-    .payload(json!({ "field": field.key }))
-    .fields(vec![field_id])
-    .build();
-    vcol(
-        6,
-        vec![
-            text(&field.label, TextSize::Xs, UiTone::Muted),
-            UiNode::Row {
-                gap: 8,
-                children: vec![input, save],
-            },
-        ],
-    )
-}
-
-fn sandbox_action_btn(sb: &SandboxProviderView, act: &SandboxActionButton) -> UiNode {
-    let mut btn = Btn::ui(
-        format!("compute-sb-act-{}-{}", sb.provider.id, act.id),
-        &act.action,
-    )
-    .target(&sb.provider.service, &sb.provider.plugin_id)
-    .label(&act.label)
-    .variant(if act.action == "disconnect" {
-        ButtonVariant::Danger
-    } else {
-        ButtonVariant::Secondary
-    })
-    .payload(act.payload.clone().unwrap_or(Value::Null));
-    if let Some(icon) = act.icon.as_deref() {
-        btn = btn.icon(icon);
-    }
-    btn.build()
-}
-
-fn standalone_host_fields(host: &AcpHostDescriptor) -> Vec<UiNode> {
-    host.config_fields
-        .iter()
-        .map(|f| host_field_row(host, f))
-        .collect()
-}
-
-fn provider_advanced_nodes(row: &ComputeRow, view: &ComputeView) -> Vec<UiNode> {
-    let mut nodes = Vec::new();
-    if let Some(sb) = &row.sandbox {
-        if let Some(spec) = &sb.provider.instance_spec {
-            nodes.push(UiNode::KeyValue {
-                key: "Active spec".to_owned(),
-                value: spec.clone(),
-            });
-        }
-        for act in sb.provider.actions.iter().filter(|a| a.action == "disconnect") {
-            nodes.push(sandbox_action_btn(sb, act));
-        }
-    }
-    if row.sandbox.is_some()
-        && let Some(host) = &row.acp_host
-    {
-        for field in &host.config_fields {
-            nodes.push(host_field_row(host, field));
-        }
-        for act in &host.actions {
-            nodes.push(host_action_btn(host, act));
-        }
-    }
-    if row.acp_host.is_some()
-        && let Some(acp) = &view.acp
-    {
-        nodes.push(mcp_callback_row(acp.mcp_public_base_url.as_deref()));
-    }
-    nodes
-}
-
-fn host_field_row(host: &AcpHostDescriptor, field: &AcpConfigField) -> UiNode {
-    let field_id = format!("compute-host-field-{}-{}", host.id, field.key);
-    let input = UiNode::TextInput {
-        field_id: field_id.clone(),
-        placeholder: field.placeholder.clone(),
-        value: field.current_value.clone().unwrap_or_default(),
-        icon: Some(if field.secret { "key" } else { "link" }.to_owned()),
-        shortcut_hint: None,
-        masked: field.secret,
-        service: host.service.clone(),
-        plugin_id: host.plugin_id.clone(),
-        submit_action: Some(field.action.clone()),
-    };
-    let save = Btn::ui(
-        format!("compute-host-save-{}-{}", host.id, field.key),
-        &field.action,
-    )
-    .target(&host.service, &host.plugin_id)
-    .label("Save")
-    .payload(json!({ "field": field.key }))
-    .fields(vec![field_id])
-    .build();
-    vcol(
-        6,
-        vec![
-            text(&field.label, TextSize::Xs, UiTone::Muted),
-            UiNode::Row {
-                gap: 8,
-                children: vec![input, save],
-            },
-        ],
-    )
-}
-
-fn host_action_btn(host: &AcpHostDescriptor, act: &AcpActionButton) -> UiNode {
-    let mut btn = Btn::ui(
-        format!("compute-host-act-{}-{}", host.id, act.id),
-        &act.action,
-    )
-    .target(&host.service, &host.plugin_id)
-    .label(&act.label)
-    .payload(act.payload.clone().unwrap_or(Value::Null));
-    if let Some(icon) = act.icon.as_deref() {
-        btn = btn.icon(icon);
-    }
-    btn.build()
-}
-
-fn mcp_callback_row(current: Option<&str>) -> UiNode {
-    let field_id = "compute-mcp-base".to_owned();
-    let input = UiNode::TextInput {
-        field_id: field_id.clone(),
-        placeholder: "Auto-synced from cloud runtime or enter URL".to_owned(),
-        value: current.unwrap_or_default().to_owned(),
-        icon: Some("link".to_owned()),
-        shortcut_hint: None,
-        masked: false,
-        service: UI_SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        submit_action: Some("set_mcp_base_url".to_owned()),
-    };
-    let save = Btn::ui("compute-save-mcp", "set_mcp_base_url")
-        .label("Save")
-        .fields(vec![field_id])
-        .build();
-    vcol(
-        6,
-        vec![
-            text("MCP Callback URL", TextSize::Xs, UiTone::Muted),
-            UiNode::Row {
-                gap: 8,
-                children: vec![input, save],
-            },
-        ],
-    )
-}
-
 fn harness_auth_sheet(
     view: &ComputeView,
     harness: &AcpHarnessProfile,
@@ -348,8 +104,9 @@ fn harness_auth_sheet(
 ) -> Vec<UiNode> {
     let host_label = active_host_label(view);
     let subtitle = format!("Runs on {host_label}");
+    let icon = harness.icon.as_deref().unwrap_or("terminal");
     let mut children = vec![
-        sheet_header("terminal", &format!("Sign in to {}", harness.label), &subtitle),
+        sheet_header(icon, &format!("Sign in to {}", harness.label), &subtitle, true),
         UiNode::Divider,
     ];
     if let Some(err) = error {
@@ -367,7 +124,6 @@ fn harness_auth_sheet(
             UiTone::Muted,
         ));
     }
-    children.push(sheet_footer_hint("esc to close"));
     children
 }
 
@@ -394,10 +150,7 @@ fn signed_in_body(
             key: "Status".to_owned(),
             value: who,
         },
-        UiNode::Row {
-            gap: 8,
-            children: vec![recheck, sign_out],
-        },
+        hrow(8, Justify::Start, vec![recheck, sign_out]),
     ]
 }
 
@@ -449,10 +202,7 @@ fn secret_challenge_body(harness: &AcpHarnessProfile, hint: &str) -> Vec<UiNode>
             6,
             vec![
                 mono(env_label, TextSize::Xs, UiTone::Muted),
-                UiNode::Row {
-                    gap: 8,
-                    children: vec![input, save],
-                },
+                input_with_action(input, save),
             ],
         ),
     ]
@@ -509,10 +259,7 @@ fn paste_code_challenge_body(
         6,
         vec![
             text("Authorization code", TextSize::Xs, UiTone::Muted),
-            UiNode::Row {
-                gap: 8,
-                children: vec![input, submit],
-            },
+            input_with_action(input, submit),
         ],
     ));
     nodes
@@ -626,12 +373,4 @@ fn active_host_label(view: &ComputeView) -> String {
         .iter()
         .find(|h| h.id == acp.active_host_id)
         .map_or_else(|| acp.active_host_id.clone(), |h| h.label.clone())
-}
-
-fn sheet_footer_hint(hint: &str) -> UiNode {
-    hrow(
-        8,
-        Justify::End,
-        vec![mono(hint, TextSize::Xs, UiTone::Muted)],
-    )
 }

@@ -8,7 +8,9 @@ use serde_json::json;
 use crate::manifest::{ID, UI_SERVICE};
 use crate::model::{ComputeRow, ComputeView};
 use crate::state::ComputeUiState;
-use crate::ui::primitives::{Btn, SegItem, bold, boxed, hairline_row, hrow, icon_badge, segmented, text, vcol};
+use crate::ui::primitives::{
+    Btn, SegItem, bold, boxed, hairline_row, hrow, icon_badge, segmented, text, vcol,
+};
 
 const IDLE_STEPS: [(u64, &str); 3] = [(300, "5m"), (600, "10m"), (1800, "30m")];
 const CAP_STEPS: [u8; 3] = [80, 90, 95];
@@ -112,7 +114,7 @@ fn provider_row(row: &ComputeRow) -> UiNode {
                 tone: row.tone,
                 size: Some(7),
             },
-            icon_badge(&row.icon),
+            icon_badge(&row.icon, row.connected),
             boxed(
                 NodeStyle {
                     axis: Axis::Vertical,
@@ -219,7 +221,7 @@ fn harnesses_section(view: &ComputeView, acp: &ListAcpRemoteRes) -> UiNode {
             axis: Axis::Horizontal,
             align: Some(Align::Center),
             justify: Some(Justify::Between),
-            padding_y: Some(6),
+            padding_y: Some(8),
             border: Some(BorderSide::Bottom),
             ..NodeStyle::default()
         },
@@ -230,10 +232,39 @@ fn harnesses_section(view: &ComputeView, acp: &ListAcpRemoteRes) -> UiNode {
     );
     let mut rows = vec![head];
     let host_ready = view.active_host_ready();
+    if !host_ready {
+        rows.push(host_setup_hint());
+    }
     for harness in &acp.harnesses {
         rows.push(harness_row(view, harness, host_ready));
     }
     vcol(0, rows)
+}
+
+fn host_setup_hint() -> UiNode {
+    boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(8),
+            padding_y: Some(10),
+            border: Some(BorderSide::Bottom),
+            ..NodeStyle::default()
+        },
+        vec![
+            UiNode::Icon {
+                name: "info".to_owned(),
+                size: Some(13),
+                tone: UiTone::Muted,
+                color: None,
+            },
+            text(
+                "Connect an agent host above to sign in and run remote harnesses.",
+                TextSize::Xs,
+                UiTone::Muted,
+            ),
+        ],
+    )
 }
 
 fn harness_row(view: &ComputeView, harness: &AcpHarnessProfile, host_ready: bool) -> UiNode {
@@ -246,13 +277,12 @@ fn harness_row(view: &ComputeView, harness: &AcpHarnessProfile, host_ready: bool
     } else {
         UiTone::Muted
     };
-    let subtitle = auth
-        .and_then(|st| st.identity.clone().or_else(|| st.detail.clone()))
-        .or_else(|| (!host_ready).then(|| "Connect an agent host first".to_owned()));
+    let subtitle = auth.and_then(|st| st.identity.clone().or_else(|| st.detail.clone()));
     let mut label_col = vec![bold(&harness.label, TextSize::Sm, UiTone::Default)];
     if let Some(sub) = subtitle {
         label_col.push(text(sub, TextSize::Xs, UiTone::Muted));
     }
+    let icon_name = harness.icon.as_deref().unwrap_or("terminal");
     let left = hrow(
         10,
         Justify::Start,
@@ -261,24 +291,31 @@ fn harness_row(view: &ComputeView, harness: &AcpHarnessProfile, host_ready: bool
                 tone: dot_tone,
                 size: Some(7),
             },
-            icon_badge("terminal"),
+            icon_badge(icon_name, true),
             vcol(2, label_col),
         ],
     );
     let auth_btn = harness_auth_button(harness, signed_in, host_ready);
-    let toggle = UiNode::ToggleSwitch {
-        id: format!("compute-picker-{}", harness.id),
-        label: Some("In picker".to_owned()),
-        checked: harness.enabled,
-        service: UI_SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "toggle_harness".to_owned(),
-        payload: json!({
-            "harness_id": harness.id,
-            "enabled": !harness.enabled,
-        }),
-    };
-    hairline_row(vec![left, hrow(12, Justify::End, vec![auth_btn, toggle])])
+    let picker = hrow(
+        8,
+        Justify::End,
+        vec![
+            text("In picker", TextSize::Xs, UiTone::Muted),
+            UiNode::ToggleSwitch {
+                id: format!("compute-picker-{}", harness.id),
+                label: None,
+                checked: harness.enabled,
+                service: UI_SERVICE.to_owned(),
+                plugin_id: ID.to_owned(),
+                action_id: "toggle_harness".to_owned(),
+                payload: json!({
+                    "harness_id": harness.id,
+                    "enabled": !harness.enabled,
+                }),
+            },
+        ],
+    );
+    hairline_row(vec![left, hrow(14, Justify::End, vec![auth_btn, picker])])
 }
 
 fn harness_auth_button(harness: &AcpHarnessProfile, signed_in: bool, host_ready: bool) -> UiNode {
@@ -296,7 +333,7 @@ fn harness_auth_button(harness: &AcpHarnessProfile, signed_in: bool, host_ready:
             .disabled(!host_ready || harness.auth.is_none())
             .payload(json!({ "harness_id": harness.id }));
         if !host_ready {
-            btn = btn.tooltip("Connect an active compute host first");
+            btn = btn.tooltip("Connect an active agent host first");
         }
         btn.build()
     }
@@ -318,7 +355,8 @@ fn defaults_section(view: &ComputeView) -> UiNode {
         rows.push(idle_sleep_row(acp.idle_timeout_secs));
     }
     if let Some(sb) = &view.sandboxes {
-        rows.push(budget_guard_row(sb));
+        rows.push(budget_cap_row(sb));
+        rows.push(overage_row(sb));
         if sb.providers.len() > 1 {
             rows.push(routing_row(sb));
         }
@@ -345,9 +383,8 @@ fn idle_sleep_row(current_secs: u64) -> UiNode {
     ])
 }
 
-fn budget_guard_row(sb: &ListSandboxesRes) -> UiNode {
+fn budget_cap_row(sb: &ListSandboxesRes) -> UiNode {
     let uniform_cap = uniform_value(sb.providers.iter().map(|p| p.budget.safety_margin_pct));
-    let uniform_overage = uniform_value(sb.providers.iter().map(|p| p.budget.allow_overage));
     let cap_items: Vec<SegItem> = CAP_STEPS
         .iter()
         .map(|cap| {
@@ -360,25 +397,36 @@ fn budget_guard_row(sb: &ListSandboxesRes) -> UiNode {
             )
         })
         .collect();
-    let overage_items = vec![
-        SegItem::ui(
-            "compute-overage-off",
-            "No overage",
-            uniform_overage == Some(false),
-            "set_overage",
-            json!({ "allow_overage": false }),
-        ),
-        SegItem::ui(
-            "compute-overage-on",
-            "Allow",
-            uniform_overage == Some(true),
-            "set_overage",
-            json!({ "allow_overage": true }),
-        ),
-    ];
     hairline_row(vec![
-        bold("Budget guard", TextSize::Sm, UiTone::Default),
-        hrow(8, Justify::End, vec![segmented(cap_items), segmented(overage_items)]),
+        bold("Budget cap", TextSize::Sm, UiTone::Default),
+        segmented(cap_items),
+    ])
+}
+
+fn overage_row(sb: &ListSandboxesRes) -> UiNode {
+    let allow = uniform_value(sb.providers.iter().map(|p| p.budget.allow_overage))
+        .unwrap_or(false);
+    hairline_row(vec![
+        vcol(
+            2,
+            vec![
+                bold("Allow overage", TextSize::Sm, UiTone::Default),
+                text(
+                    "Keep running past included plan quota",
+                    TextSize::Xs,
+                    UiTone::Muted,
+                ),
+            ],
+        ),
+        UiNode::ToggleSwitch {
+            id: "compute-overage-toggle".to_owned(),
+            label: None,
+            checked: allow,
+            service: UI_SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "set_overage".to_owned(),
+            payload: json!({ "allow_overage": !allow }),
+        },
     ])
 }
 
@@ -407,23 +455,24 @@ fn routing_row(sb: &ListSandboxesRes) -> UiNode {
     ])
 }
 
-fn uniform_value<T: Copy + PartialEq>(mut iter: impl Iterator<Item = T>) -> Option<T> {
-    let first = iter.next()?;
-    if iter.all(|v| v == first) {
-        Some(first)
-    } else {
-        None
-    }
-}
-
 fn empty_state() -> UiNode {
     UiNode::Card {
         title: Some("No compute plugins active".to_owned()),
         tone: UiTone::Muted,
         children: vec![text(
-            "Enable a sandbox or remote agent plugin from Plugins to configure compute.",
+            "Enable a sandbox or remote agent plugin in Plugins to configure remote compute.",
             TextSize::Sm,
             UiTone::Muted,
         )],
     }
+}
+
+fn uniform_value<T: PartialEq>(mut iter: impl Iterator<Item = T>) -> Option<T> {
+    let first = iter.next()?;
+    for item in iter {
+        if item != first {
+            return None;
+        }
+    }
+    Some(first)
 }

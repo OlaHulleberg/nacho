@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::exec::ExecResult;
-use nacho_contracts::projects::{ShellRunReq, ShellRunRes};
 use nacho_contracts::runtime::{ComputeState, ComputeStatus};
 use nacho_contracts::sandbox::{
     RegisterSandboxReq, SandboxActionButton, SandboxBudgetPolicy, SandboxConfigField,
@@ -13,8 +12,9 @@ use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
 
+use crate::cli;
 use crate::client::{self, BoatCommandRes, BoatConfig, BoatLimitsRes};
-use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::hydrate::{self, BoatSessionState};
 use crate::manifest::{
     CONFIG_KEY, DEFAULT_API_BASE, DEFAULT_MACHINE_TYPE, DEFAULT_TTL_SECONDS, ID, NAMESPACE,
@@ -25,6 +25,7 @@ use crate::store;
 
 const INCLUDED_VM_SECONDS_20_PLAN: u64 = 2_000_000;
 const INCLUDED_CREDITS_CENTS_20_PLAN: u64 = 2_000;
+const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10.189V14"/><path d="M12 2v3"/><path d="M19 13V7a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v6"/><path d="M19.38 20A11.6 11.6 0 0 0 21 14l-8.188-3.639a2 2 0 0 0-1.624 0L3 14a11.6 11.6 0 0 0 2.81 7.76"/><path d="M2 21c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1s1.2 1 2.5 1c2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"/></svg>"#;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let cfg = store::get::<BoatConfig, _>(host, NAMESPACE, CONFIG_KEY).await?;
@@ -55,6 +56,7 @@ pub(crate) async fn dispatch<H: Host>(
         "sleep" => sleep(host, decode(input)?).await,
         "changes" => changes(host, decode(input)?).await,
         "probe_usage" => probe_usage(host).await,
+        "probe_connect" => encode(&cli::probe_connect(host).await),
         "export_config" => export_config(host).await,
         "import_config" => import_config(host, input).await,
         "ui_action" => ui_action(host, decode(input)?).await,
@@ -71,6 +73,7 @@ async fn dispatch_config<H: Host>(
         "set_api_key" => action_set_api_key(host, payload).await?,
         "set_machine_type" => action_set_machine_type(host, payload).await?,
         "detect_cli_token" => action_detect_cli_token(host).await?,
+        "run_cli_auth" => action_run_cli_auth(host).await?,
         "disconnect" => action_disconnect(host).await?,
         _ => return Err(unknown(SERVICE, method)),
     };
@@ -82,6 +85,7 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
         "set_api_key" => action_set_api_key(host, &req.payload).await?,
         "set_machine_type" => action_set_machine_type(host, &req.payload).await?,
         "detect_cli_token" => action_detect_cli_token(host).await?,
+        "run_cli_auth" => action_run_cli_auth(host).await?,
         "disconnect" => action_disconnect(host).await?,
         other => failed(format!("unsupported Boat action: {other}")),
     };
@@ -137,33 +141,17 @@ async fn action_set_machine_type<H: Host>(
 }
 
 async fn action_detect_cli_token<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    let cmd = "if [ -n \"$BOAT_API_KEY\" ]; then printf '%s' \"$BOAT_API_KEY\"; \
-               elif [ -f \"$HOME/.config/ascii/boat/config.json\" ] && command -v jq >/dev/null 2>&1; then \
-                 jq -r '.token // .apiKey // .api_key // empty' \"$HOME/.config/ascii/boat/config.json\" 2>/dev/null || true; \
-               elif command -v boat >/dev/null 2>&1 || [ -x \"$HOME/.ascii/bin/boat\" ]; then \
-                 B=$(command -v boat || echo \"$HOME/.ascii/bin/boat\"); \
-                 \"$B\" api-key create nacho --json --no-update 2>/dev/null | sed -n 's/.*\"key\":\"\\([^\"]*\\)\".*/\\1/p' || true; \
-               fi";
-    let req = ShellRunReq {
-        cwd: ".".to_owned(),
-        command: cmd.to_owned(),
-        timeout_ms: Some(10_000),
-        session_id: None,
-        stdin: None,
-    };
-    let Ok(res) = call_json::<_, _, ShellRunRes>(host, services::SHELL_LOCAL, "run", &req).await
-    else {
-        return Ok(failed(
-            "Local shell unavailable here; paste BOAT_API_KEY directly.".to_owned(),
-        ));
-    };
-    let token = res.stdout.trim();
-    if token.is_empty() {
-        return Ok(failed(
-            "No BOAT_API_KEY detected in environment or Boat CLI. Run `boat api-key create nacho` and paste the key above.".to_owned(),
-        ));
+    match cli::extract_cli_token(host).await {
+        Ok(token) => action_set_api_key(host, &json!({ "api_key": token })).await,
+        Err(msg) => Ok(failed(msg)),
     }
-    action_set_api_key(host, &json!({ "api_key": token })).await
+}
+
+async fn action_run_cli_auth<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    if let Err(msg) = cli::run_cli_login(host).await {
+        return Ok(failed(msg));
+    }
+    action_detect_cli_token(host).await
 }
 
 async fn action_disconnect<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
@@ -499,7 +487,7 @@ async fn register_provider<H: Host>(
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
         label: "Boat.dev".to_owned(),
-        icon: "ship".to_owned(),
+        icon: ICON_SVG.to_owned(),
         description: "Persistent VMs · runs agents".to_owned(),
         connection_id: Some("boat".to_owned()),
         priority: 100,
@@ -549,16 +537,19 @@ fn api_key_field(connected: bool) -> SandboxConfigField {
 }
 
 fn provider_actions(connected: bool, active_machine: &str) -> Vec<SandboxActionButton> {
-    let mut actions = vec![
-        SandboxActionButton {
+    let mut actions = Vec::new();
+    if !connected {
+        actions.push(SandboxActionButton {
             id: "detect-cli".to_owned(),
-            label: "Detect CLI key".to_owned(),
+            label: "Use Boat CLI".to_owned(),
             action: "detect_cli_token".to_owned(),
             icon: Some("terminal".to_owned()),
             payload: None,
             group: None,
             selected: false,
-        },
+        });
+    }
+    actions.extend([
         SandboxActionButton {
             id: "size-small".to_owned(),
             label: "Small (0.5x)".to_owned(),
@@ -586,7 +577,7 @@ fn provider_actions(connected: bool, active_machine: &str) -> Vec<SandboxActionB
             group: Some("size".to_owned()),
             selected: active_machine == "large",
         },
-    ];
+    ]);
     if connected {
         actions.push(SandboxActionButton {
             id: "disconnect".to_owned(),

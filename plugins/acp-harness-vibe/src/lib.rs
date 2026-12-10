@@ -19,11 +19,14 @@ pub(crate) const VERSION: &str = "0.1.0";
 pub(crate) const HARNESS_ID: &str = "vibe";
 pub(crate) const REQUIRES: [&str; 1] = [services::ACP_REMOTE];
 
+const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="4.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/><rect x="4.5" y="7.5" width="6" height="3"/><rect x="13.5" y="7.5" width="6" height="3"/><rect x="4.5" y="10.5" width="15" height="3"/><rect x="4.5" y="13.5" width="3" height="3"/><rect x="10.5" y="13.5" width="3" height="3"/><rect x="16.5" y="13.5" width="3" height="3"/><rect x="1.5" y="16.5" width="9" height="3"/><rect x="13.5" y="16.5" width="9" height="3"/></svg>"#;
+
 pub fn profile() -> AcpHarnessProfile {
     AcpHarnessProfile {
         id: HARNESS_ID.to_owned(),
         plugin_id: Some(ID.to_owned()),
-        label: "Mistral Vibe (ACP)".to_owned(),
+        label: "Mistral Vibe".to_owned(),
+        icon: Some(ICON_SVG.to_owned()),
         description: "Runs vibe-acp over standard ACP stdio with Nacho MCP tools only.".to_owned(),
         command: "vibe-acp".to_owned(),
         args: Vec::new(),

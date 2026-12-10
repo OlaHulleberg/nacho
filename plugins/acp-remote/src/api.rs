@@ -180,9 +180,18 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
 
 async fn register_host<H: Host>(host: &H, req: RegisterAcpHostReq) -> Result<Value, HostError> {
     let mut hosts = load_hosts(host).await?;
-    hosts.insert(req.host.id.clone(), req.host);
+    let host_id = req.host.id.clone();
+    let ready = req.host.readiness == AcpHostReadiness::Ready;
+    hosts.insert(host_id.clone(), req.host);
     store::put(host, NAMESPACE, HOSTS_KEY, &hosts).await?;
-    let cfg = load_config(host).await?;
+    let mut cfg = load_config(host).await?;
+    if ready
+        && cfg.active_host_id == STATIC_HOST_ID
+        && cfg.static_http.endpoint_url.trim().is_empty()
+    {
+        cfg.active_host_id = host_id;
+        store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+    }
     sync_provider_preset(host, &cfg).await;
     emit_updated(host).await?;
     Ok(Value::Null)
@@ -688,10 +697,9 @@ async fn action_check_health<H: Host>(host: &H) -> Result<UiActionRes, HostError
 
 async fn build_snapshot<H: Host>(host: &H) -> Result<ListAcpRemoteRes, HostError> {
     let cfg = load_config(host).await?;
-    let mut hosts = vec![static_http_descriptor(&cfg)];
-    let mut ext: Vec<AcpHostDescriptor> = filtered_hosts(host).await?.into_values().collect();
-    ext.sort_by(order_host);
-    hosts.extend(ext);
+    let mut hosts: Vec<AcpHostDescriptor> = filtered_hosts(host).await?.into_values().collect();
+    hosts.push(static_http_descriptor(&cfg));
+    hosts.sort_by(order_host);
     let harnesses = effective_harnesses(host, &cfg).await?;
     let auth_statuses = auth::load_cached_statuses(host, &cfg.active_host_id).await;
     Ok(ListAcpRemoteRes {
@@ -715,7 +723,7 @@ fn static_http_descriptor(cfg: &AcpRemoteConfig) -> AcpHostDescriptor {
         description: "Your ACP proxy · runs agents".to_owned(),
         connection_id: None,
         kind: AcpHostKind::StaticHttp,
-        priority: 100,
+        priority: 50,
         readiness: if has_url {
             AcpHostReadiness::Ready
         } else {

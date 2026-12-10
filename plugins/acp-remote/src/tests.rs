@@ -166,6 +166,7 @@ fn sample_harness() -> AcpHarnessProfile {
         id: "demo-cli".to_owned(),
         plugin_id: Some("plugin.demo-cli".to_owned()),
         label: "Demo CLI".to_owned(),
+        icon: None,
         description: "Pluggable test harness".to_owned(),
         command: "demo-cli".to_owned(),
         args: Vec::new(),

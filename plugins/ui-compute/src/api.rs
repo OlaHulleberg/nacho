@@ -14,7 +14,8 @@ use crate::manifest::{
     UI_SERVICE, UI_SHELL_SERVICE,
 };
 use crate::model;
-use crate::state::{self, ActiveSheet};
+use crate::provider_actions;
+use crate::state;
 use crate::ui;
 
 const ACP_UI_SERVICE: &str = "service.ui.acp_remote";
@@ -112,7 +113,12 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
     let res = match req.action_id.as_str() {
         "check_all" => action_check_all(host).await?,
         "dismiss_banner" => action_dismiss_banner(host).await?,
-        "open_provider" => action_open_provider(host, &req.payload).await?,
+        "open_provider" => provider_actions::open_provider(host, &req.payload).await?,
+        "recheck_provider_connect" => provider_actions::recheck_provider_connect(host).await?,
+        "run_provider_action" => provider_actions::run_provider_action(host, &req.payload).await?,
+        "submit_provider_field" => {
+            provider_actions::submit_provider_field(host, &req.payload).await?
+        }
         "close_sheet" => action_close_sheet(host).await?,
         "select_host" | "toggle_harness" | "toggle_mcp_only" | "set_idle_timeout"
         | "set_mcp_base_url" => forward_acp_action(host, &req).await?,
@@ -185,23 +191,6 @@ async fn action_dismiss_banner<H: Host>(host: &H) -> Result<UiActionRes, HostErr
     Ok(ok_res(None))
 }
 
-async fn action_open_provider<H: Host>(
-    host: &H,
-    payload: &Value,
-) -> Result<UiActionRes, HostError> {
-    let Some(key) = payload.get("key").and_then(Value::as_str) else {
-        return Ok(failed("Missing provider key".to_owned()));
-    };
-    let mut ui_state = state::load(host).await;
-    auth_actions::cancel_pending_if_any(host, &ui_state).await;
-    ui_state.active_sheet = Some(ActiveSheet::Provider {
-        key: key.to_owned(),
-    });
-    state::save(host, &ui_state).await?;
-    emit_updated(host).await?;
-    Ok(ok_res(None))
-}
-
 async fn action_close_sheet<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut ui_state = state::load(host).await;
     auth_actions::cancel_pending_if_any(host, &ui_state).await;
@@ -263,7 +252,8 @@ async fn action_set_overage<H: Host>(
     payload: &Value,
 ) -> Result<UiActionRes, HostError> {
     let allow = payload
-        .get("allow_overage")
+        .get("checked")
+        .or_else(|| payload.get("allow_overage"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let view = model::load(host).await;

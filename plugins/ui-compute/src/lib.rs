@@ -3,6 +3,7 @@ mod auth_actions;
 mod host;
 mod manifest;
 mod model;
+mod provider_actions;
 mod state;
 mod store;
 mod ui;

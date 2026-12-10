@@ -17,11 +17,14 @@ pub(crate) const VERSION: &str = "0.1.0";
 pub(crate) const HARNESS_ID: &str = "claude";
 pub(crate) const REQUIRES: [&str; 1] = [services::ACP_REMOTE];
 
+const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><circle cx="12" cy="12" r="2.6" fill="currentColor" stroke="none"/><path d="M12 12l9.5 2.5M12 12l6.9 6.9M12 12l2.5 9.5M12 12l-2.5 9.5M12 12l-6.9 6.9M12 12l-9.5 2.5M12 12l-9.5-2.5M12 12l-6.9-6.9M12 12l-2.5-9.5M12 12l2.5-9.5M12 12l6.9-6.9M12 12l9.5-2.5"/></svg>"#;
+
 pub fn profile() -> AcpHarnessProfile {
     AcpHarnessProfile {
         id: HARNESS_ID.to_owned(),
         plugin_id: Some(ID.to_owned()),
-        label: "Claude Code CLI".to_owned(),
+        label: "Claude Code".to_owned(),
+        icon: Some(ICON_SVG.to_owned()),
         description: "Runs claude in headless stream-json mode with strict Nacho MCP lockdown."
             .to_owned(),
         command: "claude".to_owned(),

@@ -426,6 +426,40 @@ pub struct SandboxSessionReq {
     pub session_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxCliAuthState {
+    #[default]
+    Unavailable,
+    NotInstalled,
+    NotAuthenticated,
+    Authenticated,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxConnectProbeRes {
+    #[serde(default)]
+    pub cli_state: SandboxCliAuthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_cli_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_cli_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_auth_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_auth_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_hint: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SandboxPoolSyncPayload {
     pub pool: SandboxPoolConfig,
