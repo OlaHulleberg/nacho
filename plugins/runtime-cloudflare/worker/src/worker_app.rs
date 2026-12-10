@@ -195,7 +195,7 @@ async fn read_json<T: DeserializeOwned>(req: &mut Request) -> Result<T, KernelEr
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Response> {
     let path = req.path();
-    let is_post_mcp = req.method() == worker::Method::Post && mcp_cf::is_mcp_path(&path);
+    let is_post_mcp = req.method().as_ref() == "POST" && mcp_cf::is_mcp_path(&path);
     if !is_post_mcp
         && let Some(denied) = check_auth(&req, &env)
     {

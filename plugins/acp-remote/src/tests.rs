@@ -8,10 +8,11 @@ use nacho_contracts::acp_remote::{
     AcpRemoteConfig, AcpStaticEndpointConfig, RegisterAcpHarnessReq,
 };
 use nacho_contracts::agent::{ExternalTurnReq, ExternalTurnRes, PreTurnPayload};
-use nacho_contracts::http::{HttpResponse, HttpStreamReq};
+use nacho_contracts::http::{HttpResponse, HttpStreamReq, SseDeltaExtractor};
 use nacho_contracts::llm::ModelConfig;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::topics;
 use serde_json::Value;
 
 use crate::api;
@@ -24,6 +25,7 @@ struct FakeHost {
     emitted: Mutex<Vec<String>>,
     last_proxy_req: Mutex<Option<AcpProxyTurnReq>>,
     last_headers: Mutex<BTreeMap<String, String>>,
+    last_extractor: Mutex<Option<SseDeltaExtractor>>,
     mcp_token_seen_in_kv: Mutex<bool>,
 }
 
@@ -60,6 +62,7 @@ impl FakeHost {
     fn handle_stream(&self, input: Value) -> Result<Value, HostError> {
         let req: HttpStreamReq = serde_json::from_value(input).unwrap();
         *self.last_headers.lock().unwrap() = req.headers;
+        *self.last_extractor.lock().unwrap() = req.delta_extractor;
         let parsed: AcpProxyTurnReq =
             serde_json::from_str(req.body.as_deref().unwrap_or("{}")).unwrap();
         if let Some(mcp) = &parsed.mcp {
@@ -239,6 +242,29 @@ fn runs_external_turn_mints_revokes_mcp_token_and_persists_resume_id() {
     assert_eq!(
         host.last_headers.lock().unwrap().get("CF-Access-Client-Id").map(String::as_str),
         Some("cid-123")
+    );
+    let extractor = host.last_extractor.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        extractor.extract_line("data: {\"type\":\"delta\",\"text\":\"Hello \"}"),
+        Some("Hello ".to_owned())
+    );
+    assert_eq!(
+        extractor.extract_line("data: {\"type\":\"thinking\",\"detail\":\"plan\"}"),
+        None
+    );
+    assert!(
+        host.emitted
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|t| t != topics::AGENT_DELTA)
+    );
+    assert!(
+        host.emitted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t == topics::AGENT_THINKING)
     );
 
     let follow_up = ExternalTurnReq {

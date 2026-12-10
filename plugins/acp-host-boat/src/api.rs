@@ -193,7 +193,8 @@ async fn ensure_endpoint<H: Host>(
     host: &H,
     req: EnsureAcpEndpointReq,
 ) -> Result<Value, HostError> {
-    let cfg = require_config(host).await?;
+    let mut cfg = require_config(host).await?;
+    ensure_proxy_token(host, &mut cfg).await?;
     let ttl = req.idle_timeout_secs.max(120);
     let sandbox_id = ensure_vm_running(host, &cfg, ttl).await?;
     ensure_proxy_running(host, &cfg, &sandbox_id, ttl).await?;
@@ -211,6 +212,23 @@ async fn ensure_endpoint<H: Host>(
         headers,
         ephemeral: true,
     })
+}
+
+async fn ensure_proxy_token<H: Host>(
+    host: &H,
+    cfg: &mut BoatAcpConfig,
+) -> Result<(), HostError> {
+    if !cfg.proxy_token.trim().is_empty() {
+        return Ok(());
+    }
+    let token = generate_proxy_token()?;
+    let mut stored = store::get::<BoatAcpConfig, _>(host, NAMESPACE, CONFIG_KEY)
+        .await?
+        .unwrap_or_default();
+    stored.proxy_token = token.clone();
+    store::put(host, NAMESPACE, CONFIG_KEY, &stored).await?;
+    cfg.proxy_token = token;
+    Ok(())
 }
 
 async fn ensure_vm_running<H: Host>(
@@ -266,7 +284,7 @@ async fn ensure_proxy_running<H: Host>(
     idle_secs: u64,
 ) -> Result<(), HostError> {
     let port = cfg.proxy_port;
-    let bin = &cfg.start_command;
+    let bin = shell_quote(&cfg.start_command);
     let cmd = format!(
         "if curl -sf http://127.0.0.1:{port}/health >/dev/null 2>&1; then echo running; \
          else nohup {bin} --port {port} --idle-timeout {idle_secs} >/tmp/nacho-acp-proxy.log 2>&1 & \
@@ -505,6 +523,46 @@ async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
         json!({ "kind": "acp_remote", "host_id": HOST_ID }),
     )
     .await
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn generate_proxy_token() -> Result<String, HostError> {
+    let bytes = random_bytes_32()
+        .ok_or_else(|| HostError::new("boat_acp_rng", "failed generating proxy token"))?;
+    let mut out = String::with_capacity(5 + 64);
+    out.push_str("nacp_");
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn random_bytes_32() -> Option<[u8; 32]> {
+    let mut buf = [0_u8; 32];
+    getrandom::fill(&mut buf).ok()?;
+    Some(buf)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn random_bytes_32() -> Option<[u8; 32]> {
+    use js_sys::{Array, Function, Reflect, Uint8Array};
+    use wasm_bindgen::{JsCast, JsValue};
+
+    let global = js_sys::global();
+    let crypto = Reflect::get(&global, &JsValue::from_str("crypto")).ok()?;
+    let func = Reflect::get(&crypto, &JsValue::from_str("getRandomValues"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    let arr = Uint8Array::new_with_length(32);
+    let _ = func.apply(&crypto, &Array::of1(&arr)).ok()?;
+    let mut buf = [0_u8; 32];
+    arr.copy_to(&mut buf);
+    Some(buf)
 }
 
 fn unknown(service: &str, method: &str) -> HostError {

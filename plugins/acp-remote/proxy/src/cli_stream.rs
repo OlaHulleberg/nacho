@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use base64::Engine as _;
@@ -188,8 +189,10 @@ fn write_temp_image(
         .take(40)
         .collect();
     let ext = image_extension(&img.mime_type);
-    let path = std::env::temp_dir().join(format!("nacho-img-{clean}-{turn_id}-{idx}.{ext}"));
-    std::fs::write(&path, bytes).map_err(|e| format!("failed to write image attachment: {e}"))?;
+    let nonce = random_nonce()?;
+    let path = std::env::temp_dir().join(format!("nacho-img-{clean}-{turn_id}-{idx}-{nonce}.{ext}"));
+    write_private_file(&path, &bytes)
+        .map_err(|e| format!("failed to write image attachment: {e}"))?;
     Ok(path)
 }
 
@@ -292,7 +295,8 @@ fn write_mcp_json_file(
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(48)
         .collect();
-    let path = std::env::temp_dir().join(format!("nacho-mcp-{clean}-{turn_id}.json"));
+    let nonce = random_nonce()?;
+    let path = std::env::temp_dir().join(format!("nacho-mcp-{clean}-{turn_id}-{nonce}.json"));
     let cfg = json!({
         "mcpServers": {
             &mcp.server_name: {
@@ -305,8 +309,31 @@ fn write_mcp_json_file(
         }
     });
     let text = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("failed to write mcp config: {e}"))?;
+    write_private_file(&path, text.as_bytes())
+        .map_err(|e| format!("failed to write mcp config: {e}"))?;
     Ok(path)
+}
+
+fn random_nonce() -> Result<String, String> {
+    let mut bytes = [0_u8; 8];
+    getrandom::fill(&mut bytes).map_err(|err| format!("failed generating temp nonce: {err}"))?;
+    let mut out = String::with_capacity(16);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)
 }
 
 #[derive(Default)]

@@ -30,6 +30,13 @@ struct CliArgs {
     token: Option<String>,
     idle_timeout_secs: u64,
     exit_on_idle: bool,
+    allow_unauthenticated: bool,
+}
+
+fn env_bool(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 fn parse_args() -> CliArgs {
@@ -46,9 +53,8 @@ fn parse_args() -> CliArgs {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(300_u64);
-    let mut exit_on_idle = std::env::var("NACHO_ACP_EXIT_ON_IDLE")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut exit_on_idle = env_bool("NACHO_ACP_EXIT_ON_IDLE");
+    let mut allow_unauthenticated = env_bool("NACHO_ACP_ALLOW_UNAUTHENTICATED");
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -69,6 +75,7 @@ fn parse_args() -> CliArgs {
                 }
             }
             "--exit-on-idle" => exit_on_idle = true,
+            "--allow-unauthenticated" => allow_unauthenticated = true,
             _ => {}
         }
     }
@@ -78,7 +85,23 @@ fn parse_args() -> CliArgs {
         token,
         idle_timeout_secs,
         exit_on_idle,
+        allow_unauthenticated,
     }
+}
+
+pub(crate) fn validate_bind_auth(
+    bind: IpAddr,
+    token: Option<&str>,
+    allow_unauthenticated: bool,
+) -> Result<(), String> {
+    let has_token = token.is_some_and(|t| !t.trim().is_empty());
+    if !bind.is_loopback() && !has_token && !allow_unauthenticated {
+        return Err(
+            "refusing to bind non-loopback address without NACHO_ACP_TOKEN/--token (pass --allow-unauthenticated to override)"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn router(state: ProxyState) -> Router {
@@ -92,7 +115,10 @@ pub(crate) fn router(state: ProxyState) -> Router {
         .with_state(state)
 }
 
-async fn health(State(state): State<ProxyState>, uri: Uri) -> Json<Value> {
+async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -> Json<Value> {
+    if !is_authorized(&state, &headers) {
+        return Json(json!({ "ok": true }));
+    }
     let bins = uri.query().and_then(|q| {
         q.split('&')
             .filter_map(|pair| pair.split_once('='))
@@ -302,7 +328,8 @@ fn unauthorized() -> Response {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args();
-    let state = ProxyState::new(args.token, args.idle_timeout_secs, args.exit_on_idle);
+    validate_bind_auth(args.bind, args.token.as_deref(), args.allow_unauthenticated)?;
+    let state = ProxyState::try_new(args.token, args.idle_timeout_secs, args.exit_on_idle)?;
     state::sweep_stale_temp_files(state.idle_timeout);
     let reaper_state = state.clone();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

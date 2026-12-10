@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
 
 use axum::http::{HeaderMap, HeaderValue, header};
 use nacho_contracts::acp_remote::{
@@ -11,8 +12,8 @@ use nacho_contracts::llm::ImageAttachment;
 
 use crate::acp_stdio;
 use crate::cli_stream;
-use crate::is_authorized;
 use crate::state::ProxyState;
+use crate::{is_authorized, validate_bind_auth};
 
 fn sample_req(
     command: &str,
@@ -90,6 +91,16 @@ fn json_file_mcp_delivery_and_stdin_images_render_declaratively() {
     let stdin = spec.stdin_payload.unwrap();
     assert!(stdin.contains("\"type\":\"image\""));
     assert!(stdin.contains("iVBORw0KGgo="));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&spec.temp_files[0])
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
     for path in spec.temp_files {
         let _ = std::fs::remove_file(path);
     }
@@ -168,11 +179,22 @@ fn permission_request_reply_selects_allow_once() {
 
 #[test]
 fn bearer_auth_enforces_token_when_configured() {
-    let state = ProxyState::new(Some("top-secret".to_owned()), 300, false);
+    let state = ProxyState::try_new(Some("top-secret".to_owned()), 300, false).unwrap();
     let mut headers = HeaderMap::new();
     assert!(!is_authorized(&state, &headers));
     headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer wrong"));
     assert!(!is_authorized(&state, &headers));
     headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer top-secret"));
     assert!(is_authorized(&state, &headers));
+}
+
+#[test]
+fn bind_auth_guard_rejects_unauthenticated_non_loopback() {
+    let all = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    assert!(validate_bind_auth(all, None, false).is_err());
+    assert!(validate_bind_auth(all, Some("   "), false).is_err());
+    assert!(validate_bind_auth(all, Some("secret"), false).is_ok());
+    assert!(validate_bind_auth(all, None, true).is_ok());
+    assert!(validate_bind_auth(lo, None, false).is_ok());
 }

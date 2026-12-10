@@ -62,22 +62,26 @@ pub(crate) struct ProxyState {
 }
 
 impl ProxyState {
-    pub(crate) fn new(token: Option<String>, idle_timeout_secs: u64, exit_on_idle: bool) -> Self {
+    pub(crate) fn try_new(
+        token: Option<String>,
+        idle_timeout_secs: u64,
+        exit_on_idle: bool,
+    ) -> Result<Self, String> {
         let token = token.filter(|t| !t.trim().is_empty());
         let http_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
+        Ok(Self {
             token,
             idle_timeout: Duration::from_secs(idle_timeout_secs.max(60)),
             exit_on_idle,
             listen_port: Arc::new(Mutex::new(7430)),
-            internal_secret: random_hex_secret(),
+            internal_secret: random_hex_secret()?,
             http_client,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             last_global_activity: Arc::new(Mutex::new(Instant::now())),
-        }
+        })
     }
 
     pub(crate) async fn set_listen_port(&self, port: u16) {
@@ -216,14 +220,14 @@ fn new_record(idle_timeout: Duration) -> SessionRecord {
     }
 }
 
-fn random_hex_secret() -> String {
+fn random_hex_secret() -> Result<String, String> {
     let mut bytes = [0_u8; 24];
-    let _ = getrandom::fill(&mut bytes);
+    getrandom::fill(&mut bytes).map_err(|err| format!("failed generating internal secret: {err}"))?;
     let mut out = String::with_capacity(48);
     for b in bytes {
         out.push_str(&format!("{b:02x}"));
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn sweep_stale_temp_files(max_age: Duration) {

@@ -8,7 +8,9 @@ use nacho_contracts::acp_remote::{
     RegisterAcpHarnessReq, RegisterAcpHostReq, UnregisterAcpHarnessReq, UnregisterAcpHostReq,
 };
 use nacho_contracts::agent::{ExternalTurnReq, ExternalTurnRes, PreTurnPayload};
-use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
+use nacho_contracts::http::{
+    HttpRequest, HttpResponse, HttpStreamReq, SseDeltaExtractor, SseMatchClause,
+};
 use nacho_contracts::providers::{KeySource, ProviderPreset, RegisterProviderReq};
 use nacho_contracts::services;
 use nacho_contracts::topics;
@@ -297,10 +299,17 @@ async fn invoke_proxy_turn<H: Host>(
         body: Some(body.clone()),
         session_id: proxy_req.session_id.clone(),
         protocol: "acp-proxy".to_owned(),
-        delta_extractor: None,
+        delta_extractor: Some(acp_delta_extractor()),
     };
-    let resp = match call_json::<_, _, HttpResponse>(host, services::HTTP, "request_stream", &stream_req).await {
-        Ok(resp) => resp,
+    let (resp, streamed) = match call_json::<_, _, HttpResponse>(
+        host,
+        services::HTTP,
+        "request_stream",
+        &stream_req,
+    )
+    .await
+    {
+        Ok(resp) => (resp, true),
         Err(err) if err.code == "unknown_method" || err.code == "unknown" => {
             let fallback = HttpRequest {
                 method: "POST".to_owned(),
@@ -308,7 +317,7 @@ async fn invoke_proxy_turn<H: Host>(
                 headers,
                 body: Some(body),
             };
-            call_json(host, services::HTTP, "request", &fallback).await?
+            (call_json(host, services::HTTP, "request", &fallback).await?, false)
         }
         Err(err) => return Err(err),
     };
@@ -319,7 +328,22 @@ async fn invoke_proxy_turn<H: Host>(
             format!("ACP proxy returned HTTP {}: {snippet}", resp.status),
         ));
     }
-    stream::parse_and_emit_sse(host, &proxy_req.session_id, proxy_req.turn_id, &resp.body).await
+    let ctx = stream::SseContext {
+        session_id: &proxy_req.session_id,
+        turn_id: proxy_req.turn_id,
+        emit_deltas: !streamed,
+    };
+    stream::parse_and_emit_sse(host, &ctx, &resp.body).await
+}
+
+fn acp_delta_extractor() -> SseDeltaExtractor {
+    SseDeltaExtractor::Pointer {
+        matches: vec![SseMatchClause {
+            pointer: "/type".to_owned(),
+            equals: "delta".to_owned(),
+        }],
+        pointer: "/text".to_owned(),
+    }
 }
 
 async fn cancel_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, HostError> {

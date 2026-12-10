@@ -118,6 +118,24 @@ fn reuses_boat_key_provisions_and_exposes_private_https_proxy() {
         "https://bx-acp-1-7430.on.boat.dev?_token=tok123"
     );
     assert!(ep.ephemeral);
+    let auth = ep.headers.get("authorization").cloned().unwrap();
+    assert!(auth.starts_with("Bearer nacp_"));
+
+    let ep2: AcpHostEndpoint = serde_json::from_value(
+        block_on(api::dispatch(
+            &host,
+            SERVICE,
+            "ensure_endpoint",
+            encode(&EnsureAcpEndpointReq {
+                session_id: "s1".to_owned(),
+                idle_timeout_secs: 600,
+            })
+            .unwrap(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ep2.headers.get("authorization"), Some(&auth));
 
     let _ = block_on(api::dispatch(&host, SERVICE, "sleep", Value::Null)).unwrap();
     assert!(*host.stopped.lock().unwrap());

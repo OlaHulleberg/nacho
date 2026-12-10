@@ -32,6 +32,12 @@ pub(crate) async fn revoke_mcp_binding<H: Host>(host: &H, binding: &Option<AcpMc
     }
 }
 
+pub(crate) struct SseContext<'a> {
+    pub session_id: &'a str,
+    pub turn_id: u64,
+    pub emit_deltas: bool,
+}
+
 pub(crate) struct SseTurnOutcome {
     pub answer: String,
     pub external_session_id: Option<String>,
@@ -39,8 +45,7 @@ pub(crate) struct SseTurnOutcome {
 
 pub(crate) async fn parse_and_emit_sse<H: Host>(
     host: &H,
-    session_id: &str,
-    turn_id: u64,
+    ctx: &SseContext<'_>,
     body: &str,
 ) -> Result<SseTurnOutcome, HostError> {
     let mut accumulated = String::new();
@@ -54,7 +59,7 @@ pub(crate) async fn parse_and_emit_sse<H: Host>(
             continue;
         };
         if let Some((answer, ext_id)) =
-            handle_sse_value(host, session_id, turn_id, &value, &mut accumulated).await?
+            handle_sse_value(host, ctx, &value, &mut accumulated).await?
         {
             final_answer = answer;
             if ext_id.is_some() {
@@ -70,8 +75,7 @@ pub(crate) async fn parse_and_emit_sse<H: Host>(
 
 async fn handle_sse_value<H: Host>(
     host: &H,
-    session_id: &str,
-    turn_id: u64,
+    ctx: &SseContext<'_>,
     value: &Value,
     accumulated: &mut String,
 ) -> Result<Option<(Option<String>, Option<String>)>, HostError> {
@@ -79,17 +83,19 @@ async fn handle_sse_value<H: Host>(
         Some("delta") => {
             if let Some(delta) = value.get("text").and_then(Value::as_str) {
                 accumulated.push_str(delta);
-                emit_best_effort(
-                    host,
-                    topics::AGENT_DELTA,
-                    json!({ "session_id": session_id, "delta": delta }),
-                )
-                .await;
+                if ctx.emit_deltas {
+                    emit_best_effort(
+                        host,
+                        topics::AGENT_DELTA,
+                        json!({ "session_id": ctx.session_id, "delta": delta }),
+                    )
+                    .await;
+                }
             }
             Ok(None)
         }
         Some("thinking" | "tool_call" | "tool_result") => {
-            emit_activity_event(host, session_id, turn_id, value).await;
+            emit_activity_event(host, ctx.session_id, ctx.turn_id, value).await;
             Ok(None)
         }
         Some("done") => {
