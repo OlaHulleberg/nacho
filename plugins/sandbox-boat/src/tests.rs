@@ -24,6 +24,7 @@ struct FakeHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
     registered: Mutex<Vec<RegisterSandboxReq>>,
     http_log: Mutex<Vec<(String, String)>>,
+    idem_keys: Mutex<Vec<String>>,
     http_status_override: Mutex<Option<(String, u16, String)>>,
 }
 
@@ -39,6 +40,9 @@ impl FakeHost {
             .lock()
             .unwrap()
             .push((req.method.clone(), req.url.clone()));
+        if let Some(key) = req.headers.get("idempotency-key") {
+            self.idem_keys.lock().unwrap().push(key.clone());
+        }
         if let Some((suffix, status, body)) = self.http_status_override.lock().unwrap().clone()
             && req.url.ends_with(&suffix)
         {
@@ -278,4 +282,39 @@ fn maps_payment_required_to_quota_exhausted_for_failover() {
     ))
     .unwrap_err();
     assert_eq!(err.code, "sandbox_quota_exhausted");
+}
+
+#[test]
+fn recreate_after_missing_sandbox_uses_fresh_idempotency_key() {
+    let host = FakeHost::default();
+    let _ = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "set_api_key",
+        json!({ "api_key": "boat_secret_123" }),
+    ))
+    .unwrap();
+    let exec_req = SandboxExecReq {
+        exec: ExecRequest {
+            session_id: "sess-recreate".to_owned(),
+            code: "echo ok".to_owned(),
+            language: "shell".to_owned(),
+            workspace_files: BTreeMap::new(),
+            backend: ExecBackendHint::Container,
+            timeout_ms: 10_000,
+            hydration: None,
+        },
+        cwd: String::new(),
+        env_vars: BTreeMap::new(),
+        pending_deletes: Vec::new(),
+        synced_hashes: BTreeMap::new(),
+        now_ms: None,
+    };
+    let _ = block_on(api::dispatch(&host, SERVICE, "exec", encode(&exec_req).unwrap())).unwrap();
+    host.override_http("/sandboxes/bx_test_1", 404, "not found");
+    let _ = block_on(api::dispatch(&host, SERVICE, "exec", encode(&exec_req).unwrap())).unwrap();
+    let keys = host.idem_keys.lock().unwrap().clone();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], "nacho-sess-recreate-small-g0");
+    assert_eq!(keys[1], "nacho-sess-recreate-small-g1");
 }

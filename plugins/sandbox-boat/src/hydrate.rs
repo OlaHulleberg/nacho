@@ -12,6 +12,8 @@ use crate::manifest::WORKSPACE_ROOT;
 pub(crate) struct BoatSessionState {
     pub sandbox_id: String,
     #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
     pub hydrated: bool,
     #[serde(default)]
     pub synced_hashes: BTreeMap<String, u64>,

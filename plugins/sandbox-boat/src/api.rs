@@ -239,8 +239,11 @@ async fn ensure_session_ready<H: Host>(
     cfg: &BoatConfig,
     session_id: &str,
 ) -> Result<BoatSessionState, HostError> {
-    if let Some(existing) = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, session_id)
-        .await?
+    let existing = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, session_id).await?;
+    let next_generation = existing
+        .as_ref()
+        .map_or(0, |s| s.generation.saturating_add(1));
+    if let Some(existing) = existing
         && let Some(record) = client::get_sandbox(host, cfg, &existing.sandbox_id).await?
     {
         if client::is_active_state(&record.state) || client::is_waking_state(&record.state) {
@@ -251,10 +254,11 @@ async fn ensure_session_ready<H: Host>(
             return Ok(existing);
         }
     }
-    let idem_key = format!("nacho-{session_id}-{}", cfg.machine_type);
+    let idem_key = format!("nacho-{session_id}-{}-g{next_generation}", cfg.machine_type);
     let created = client::create_sandbox(host, cfg, session_id, &idem_key).await?;
     let state = BoatSessionState {
         sandbox_id: created.id,
+        generation: next_generation,
         hydrated: false,
         synced_hashes: BTreeMap::new(),
     };
