@@ -336,6 +336,27 @@ fn circle_action_colors(is_stop: bool, disabled: bool, palette: NachoPalette) ->
     (palette.accent, palette.accent_hover, palette.accent_ink)
 }
 
+fn circle_glyph(
+    rctx: &RenderCtx<'_, '_>,
+    spin_id: SharedString,
+    icon_name: &str,
+    size_px: f32,
+    icon_color: Option<Hsla>,
+) -> AnyElement {
+    match icon_color {
+        None => img(rctx.app.spinner_image.clone())
+            .id(spin_id)
+            .size(px(size_px))
+            .flex_shrink_0()
+            .into_any_element(),
+        Some(color) => Icon::empty()
+            .path(resolve_icon_path(icon_name))
+            .size(px(size_px))
+            .text_color(color)
+            .into_any_element(),
+    }
+}
+
 fn render_circle_action(
     rctx: &mut RenderCtx<'_, '_>,
     node: &UiNode,
@@ -355,10 +376,22 @@ fn render_circle_action(
         return div().into_any_element();
     };
     let is_stop = variant == ButtonVariant::CircleStop;
+    let pending = rctx.app.pending_actions.contains(id.as_str())
+        || (!is_stop
+            && field_ids
+                .iter()
+                .any(|f| rctx.app.pending_actions.contains(f.as_str())));
     let icon_name = icon
         .as_deref()
         .unwrap_or(if is_stop { "square" } else { "arrow-up" });
     let (bg, hover_bg, icon_color) = circle_action_colors(is_stop, *disabled, rctx.palette);
+    let glyph = circle_glyph(
+        rctx,
+        SharedString::from(format!("send-spin-{id}-{path}")),
+        icon_name,
+        if is_stop && !pending { 12. } else { 15. },
+        (!pending).then_some(icon_color),
+    );
     let mut el = div()
         .id(SharedString::from(format!("send-{id}-{path}")))
         .size(px(30.))
@@ -368,12 +401,7 @@ fn render_circle_action(
         .justify_center()
         .flex_shrink_0()
         .bg(bg)
-        .child(
-            Icon::empty()
-                .path(resolve_icon_path(icon_name))
-                .size(px(if is_stop { 12. } else { 15. }))
-                .text_color(icon_color),
-        );
+        .child(glyph);
     el = apply_action_tooltip(el, tooltip.as_deref());
     if !*disabled {
         let field_ids = field_ids.clone();

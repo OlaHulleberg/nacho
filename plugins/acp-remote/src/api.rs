@@ -325,6 +325,47 @@ fn ext_session_key(session_id: &str) -> String {
     format!("ext_session:{session_id}")
 }
 
+async fn set_turn_detail<H: Host>(host: &H, session_id: &str, detail: Option<&str>) {
+    let status = json!({
+        "running": true,
+        "external": true,
+        "step": 0,
+        "detail": detail,
+    });
+    let _ = store::put(host, "loop_status", session_id, &status).await;
+    let _ = emit_updated(host).await;
+}
+
+async fn host_wake_label<H: Host>(host: &H, cfg: &AcpRemoteConfig) -> String {
+    if cfg.active_host_id == STATIC_HOST_ID {
+        return "Connecting to agent host...".to_owned();
+    }
+    let label = filtered_hosts(host)
+        .await
+        .ok()
+        .and_then(|hosts| hosts.get(&cfg.active_host_id).map(|h| h.label.clone()))
+        .unwrap_or_else(|| "agent host".to_owned());
+    format!("Waking {label}...")
+}
+
+async fn load_stored_ext_session<H: Host>(
+    host: &H,
+    key: &str,
+    harness_id: &str,
+    fresh: bool,
+) -> Option<String> {
+    if fresh {
+        let _ = store::delete(host, NAMESPACE, key).await;
+        return None;
+    }
+    store::get::<StoredExternalSession, _>(host, NAMESPACE, key)
+        .await
+        .ok()
+        .flatten()
+        .filter(|rec| rec.harness_id == harness_id)
+        .map(|rec| rec.external_session_id)
+}
+
 async fn run_external_turn<H: Host>(
     host: &H,
     req: ExternalTurnReq,
@@ -338,22 +379,16 @@ async fn run_external_turn<H: Host>(
     let harness = find_harness(host, &cfg, harness_key).await?;
     let cached_catalog = models::load_cached_catalog(host, &cfg.active_host_id, &harness.id).await;
     let selected_model = selected_turn_model(&harness, &req.model_config.model);
+    let wake_label = host_wake_label(host, &cfg).await;
+    set_turn_detail(host, &req.session_id, Some(&wake_label)).await;
     let endpoint = resolve_active_endpoint(host, &cfg, &req.session_id).await?;
     let key = ext_session_key(&req.session_id);
-    let stored_ext_id = if req.fresh {
-        let _ = store::delete(host, NAMESPACE, &key).await;
-        None
-    } else {
-        store::get::<StoredExternalSession, _>(host, NAMESPACE, &key)
-            .await
-            .ok()
-            .flatten()
-            .filter(|rec| rec.harness_id == harness.id)
-            .map(|rec| rec.external_session_id)
-    };
+    let stored_ext_id = load_stored_ext_session(host, &key, &harness.id, req.fresh).await;
     let mcp = stream::mint_mcp_binding(host, cfg.mcp_public_base_url.as_deref(), &req.session_id)
         .await;
     let harness_id = harness.id.clone();
+    let start_label = format!("Starting {}...", harness.label);
+    set_turn_detail(host, &req.session_id, Some(&start_label)).await;
     let proxy_req = AcpProxyTurnReq {
         session_id: req.session_id.clone(),
         turn_id: req.turn_id,

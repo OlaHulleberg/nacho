@@ -138,12 +138,20 @@ export function boot(transport, options = {}) {
     toast,
   };
 
+  const LIVE_PROGRESS_ACTIONS = new Set(["send_prompt", "send_quick_prompt", "resume", "sign_in"]);
+  /** @type {Set<string>} */
+  const livePendingActions = new Set();
+
   /** @param {UiSnapshot} next */
   const applySnapshot = (next) => {
     if (!snapshot || !deepEqual(snapshot.theme, next.theme)) applyTheme(doc, applyThemePatch(next.theme));
     snapshot = next;
     mode = "ready";
     authEl.hidden = true;
+    for (const id of livePendingActions) {
+      state.pendingActions.delete(id);
+    }
+    livePendingActions.clear();
     schedule(false);
   };
 
@@ -240,12 +248,14 @@ export function boot(transport, options = {}) {
       if (payload && typeof payload.text === "string") ctx.copyText(payload.text);
       return;
     }
+    const isLiveAction = LIVE_PROGRESS_ACTIONS.has(req.action_id);
     const actionKey = typeof req.surface_id === "string" && req.surface_id.length > 0 ? req.surface_id : null;
     if (actionKey) {
       state.pendingActions.add(actionKey);
+      if (isLiveAction) livePendingActions.add(actionKey);
       schedule(true);
     }
-    gate.beginAction();
+    if (!isLiveAction) gate.beginAction();
     let sent = false;
     let snapshotStartedAt = Number.NEGATIVE_INFINITY;
     try {
@@ -264,9 +274,10 @@ export function boot(transport, options = {}) {
     } finally {
       if (actionKey) {
         state.pendingActions.delete(actionKey);
+        livePendingActions.delete(actionKey);
         schedule(true);
       }
-      gate.endAction(sent ? snapshotStartedAt : Number.NEGATIVE_INFINITY);
+      if (!isLiveAction) gate.endAction(sent ? snapshotStartedAt : Number.NEGATIVE_INFINITY);
     }
   }
 

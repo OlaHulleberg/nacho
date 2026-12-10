@@ -18,6 +18,7 @@ pub(crate) enum LivePhase {
 #[derive(Debug, Clone)]
 pub(crate) struct LiveDraftState {
     pub phase: LivePhase,
+    pub detail: Option<String>,
     pub markdown: Option<String>,
     pub exec_text: Option<String>,
     pub exec_backend: Option<String>,

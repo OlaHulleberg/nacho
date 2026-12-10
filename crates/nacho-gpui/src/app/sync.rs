@@ -174,27 +174,25 @@ impl NachoApp {
             return;
         };
         let surface_id = req.surface_id.clone();
-        if !surface_id.is_empty() {
-            self.pending_actions.insert(surface_id.clone());
-            cx.notify();
-        }
-        let runtime = Arc::clone(&self.runtime);
-        let snapshot_gen = Arc::clone(&self.snapshot_gen);
-        let action_in_flight = Arc::clone(&self.action_in_flight);
-        let notify_tx = self.notify_tx.clone();
         let suppresses_burst = !matches!(
             req.action_id.as_str(),
             "send_prompt" | "send_quick_prompt" | "resume" | "sign_in"
         );
+        self.mark_action_pending(&surface_id, suppresses_burst, cx);
+        let runtime = Arc::clone(&self.runtime);
+        let snapshot_gen = Arc::clone(&self.snapshot_gen);
+        let action_in_flight = Arc::clone(&self.action_in_flight);
+        let notify_tx = self.notify_tx.clone();
         if suppresses_burst {
             action_in_flight.fetch_add(1, Ordering::SeqCst);
         }
         cx.spawn(async move |this, cx| {
-            let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let gen_for_err = Arc::clone(&snapshot_gen);
             let outcome = run_on_tokio(&runtime, async move {
                 let res = transport.dispatch_ui_action(&req).await;
                 let toast = extract_action_toast(&res);
                 let snapshot_started = Instant::now();
+                let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let snap = match res {
                     Ok(_) => transport.get_ui_snapshot().await,
                     Err(err) => Err(err),
@@ -203,15 +201,20 @@ impl NachoApp {
                     action_in_flight.fetch_sub(1, Ordering::SeqCst);
                     let _ = notify_tx.send(RefreshSignal::ActionFinished { snapshot_started });
                 }
-                Ok((snap, toast))
+                Ok((seq, snap, toast))
             })
             .await;
-            let (result, toast) = match outcome {
-                Ok(pair) => pair,
-                Err(err) => (Err(err), None),
+            let (seq, result, toast) = match outcome {
+                Ok(triple) => triple,
+                Err(err) => (
+                    gen_for_err.fetch_add(1, Ordering::SeqCst) + 1,
+                    Err(err),
+                    None,
+                ),
             };
             let _ = this.update(cx, |this, cx| {
                 this.pending_actions.remove(&surface_id);
+                this.live_pending_actions.remove(&surface_id);
                 if let Some((msg, is_danger)) = toast {
                     this.push_toast(msg, is_danger, cx);
                 }
@@ -220,6 +223,22 @@ impl NachoApp {
             });
         })
         .detach();
+    }
+
+    fn mark_action_pending(
+        &mut self,
+        surface_id: &str,
+        suppresses_burst: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if surface_id.is_empty() {
+            return;
+        }
+        self.pending_actions.insert(surface_id.to_owned());
+        if !suppresses_burst {
+            self.live_pending_actions.insert(surface_id.to_owned());
+        }
+        cx.notify();
     }
 
     fn try_handle_client_action(&mut self, req: &UiActionReq, cx: &mut Context<Self>) -> bool {
@@ -398,6 +417,9 @@ impl NachoApp {
                 }
                 if root_changed {
                     self.ui_root = next_root.map(Arc::new);
+                }
+                for id in self.live_pending_actions.drain() {
+                    self.pending_actions.remove(&id);
                 }
                 true
             }

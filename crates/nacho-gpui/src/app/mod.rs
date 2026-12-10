@@ -163,6 +163,7 @@ pub struct NachoApp {
     applied_gen: u64,
     action_in_flight: Arc<AtomicU64>,
     pub pending_actions: HashSet<String>,
+    pub live_pending_actions: HashSet<String>,
     pub toasts: Vec<ToastItem>,
     pub(super) next_toast_id: u64,
 }
@@ -244,6 +245,7 @@ impl NachoApp {
             applied_gen: 0,
             action_in_flight: Arc::new(AtomicU64::new(0)),
             pending_actions: HashSet::new(),
+            live_pending_actions: HashSet::new(),
             toasts: Vec::new(),
             next_toast_id: 1,
         }

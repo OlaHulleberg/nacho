@@ -277,41 +277,16 @@ fn search(studio: &StudioState) -> UiNode {
 
 fn project_shelf(projects: &ProjectView) -> UiNode {
     let Some(project) = &projects.active else {
-        return nodes::boxed(
-            NodeStyle {
-                padding_x: Some(12),
-                padding_y: Some(6),
-                ..NodeStyle::default()
-            },
-            vec![nodes::label(
-                "No workspace yet",
-                TextSize::Xs,
-                UiTone::Muted,
-                false,
-            )],
-        );
-    };
-    let items = vec![
-        nodes::icon("folder", 13, UiTone::Muted),
-        nodes::label(project.name.as_str(), TextSize::Sm, UiTone::Default, true),
-    ];
-    let right = match &project.git_branch {
-        Some(branch) => vec![UiNode::Badge {
-            label: branch.clone(),
-            tone: UiTone::Muted,
-        }],
-        None => Vec::new(),
+        return empty_project_shelf();
     };
     let row = UiNode::Clickable {
         id: "rail-project-switch".to_owned(),
         style: NodeStyle {
-            axis: Axis::Horizontal,
+            axis: Axis::Vertical,
             padding_x: Some(8),
-            padding_y: Some(5),
+            padding_y: Some(6),
             radius: Some(7),
-            align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            gap: Some(6),
+            gap: Some(3),
             ..NodeStyle::default()
         },
         active: false,
@@ -319,7 +294,7 @@ fn project_shelf(projects: &ProjectView) -> UiNode {
         plugin_id: ID.to_owned(),
         action_id: "set_settings_tab".to_owned(),
         payload: json!({ "tab": "workspaces" }),
-        children: vec![nodes::row(6, items), nodes::row(4, right)],
+        children: project_shelf_lines(&project.name, project.git_branch.as_deref()),
         context_menu: Vec::new(),
     };
     nodes::boxed(
@@ -330,6 +305,42 @@ fn project_shelf(projects: &ProjectView) -> UiNode {
         },
         vec![row],
     )
+}
+
+fn empty_project_shelf() -> UiNode {
+    nodes::boxed(
+        NodeStyle {
+            padding_x: Some(12),
+            padding_y: Some(6),
+            ..NodeStyle::default()
+        },
+        vec![nodes::label(
+            "No workspace yet",
+            TextSize::Xs,
+            UiTone::Muted,
+            false,
+        )],
+    )
+}
+
+fn project_shelf_lines(name: &str, branch: Option<&str>) -> Vec<UiNode> {
+    let mut lines = vec![nodes::row(
+        6,
+        vec![
+            nodes::icon("folder", 13, UiTone::Muted),
+            nodes::label(truncate_label(name, 22), TextSize::Sm, UiTone::Default, true),
+        ],
+    )];
+    if let Some(branch) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+        lines.push(nodes::row(
+            5,
+            vec![
+                nodes::icon("git-branch", 11, UiTone::Muted),
+                nodes::label(truncate_label(branch, 26), TextSize::Xs, UiTone::Muted, false),
+            ],
+        ));
+    }
+    lines
 }
 
 fn root_ancestor<'a>(session_id: &'a str, sessions: &'a [SessionMeta]) -> &'a str {

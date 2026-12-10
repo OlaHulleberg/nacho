@@ -160,6 +160,7 @@ struct StageInputs {
     slash: Vec<SuggestGroup>,
     loaded_events: LoadedEvents,
     running: bool,
+    turn_detail: Option<String>,
     has_file_store: bool,
 }
 
@@ -170,7 +171,7 @@ async fn load_stage_inputs<H: Host>(
     let sid = studio.selected_session_id.as_deref();
     let (
         ((sessions, runtimes), (providers, (projects, slash))),
-        ((loaded_events, running), has_file_store),
+        ((loaded_events, status), has_file_store),
     ) = join2(
         join2(
             join2(load_sessions(host), runtime::view(host, sid)),
@@ -180,7 +181,7 @@ async fn load_stage_inputs<H: Host>(
             ),
         ),
         join2(
-            join2(load_events(host, studio), turn_running(host, sid)),
+            join2(load_events(host, studio), turn_status(host, sid)),
             file_store_active(host),
         ),
     )
@@ -192,7 +193,8 @@ async fn load_stage_inputs<H: Host>(
         projects,
         slash,
         loaded_events: loaded_events?,
-        running,
+        running: status.running,
+        turn_detail: status.detail,
         has_file_store,
     })
 }
@@ -203,7 +205,7 @@ pub(crate) async fn stage_with_frame<H: Host>(
     let studio = state::load(host).await?;
     let inputs = load_stage_inputs(host, &studio).await?;
     let (stream_draft, exec_draft) = load_live_drafts(host, &studio, inputs.running).await;
-    let has_messages = inputs.loaded_events.has_events() || stream_draft.is_some();
+    let has_messages = inputs.loaded_events.has_events() || stream_draft.is_some() || inputs.running;
     let (files, git) = load_thread_extras(host, &studio, &inputs.projects, has_messages).await?;
     let (header_extra, composer_top) = join2(
         shell_slot(host, "header_extra"),
@@ -221,6 +223,7 @@ pub(crate) async fn stage_with_frame<H: Host>(
         } else {
             LivePhase::Idle
         },
+        detail: inputs.turn_detail.clone(),
         markdown: stream_draft,
         exec_text: exec_draft.as_ref().map(|d| d.text.clone()),
         exec_backend: exec_draft.and_then(|d| d.backend),
@@ -338,8 +341,7 @@ pub(crate) fn assemble_stage_from_frame(frame: &CachedChatFrame) -> UiNode {
     });
     main.push(stream(
         frame.history_nodes.clone(),
-        frame.live.phase == LivePhase::Running,
-        frame.live.markdown.as_deref(),
+        &frame.live,
         exec_draft.as_ref(),
     ));
     if let Some(dock_node) = &frame.dock {
@@ -356,13 +358,17 @@ pub(crate) async fn reload_live_drafts<H: Host>(
     host: &H,
     session_id: Option<&str>,
 ) -> LiveDraftState {
-    let (markdown, exec) = join2(
-        load_stream_draft(host, session_id),
-        load_exec_stream(host, session_id),
+    let ((markdown, exec), status) = join2(
+        join2(
+            load_stream_draft(host, session_id),
+            load_exec_stream(host, session_id),
+        ),
+        turn_status(host, session_id),
     )
     .await;
     LiveDraftState {
         phase: LivePhase::Running,
+        detail: status.detail,
         markdown,
         exec_text: exec.as_ref().map(|d| d.text.clone()),
         exec_backend: exec.and_then(|d| d.backend),
@@ -562,23 +568,43 @@ async fn load_exec_stream<H: Host>(host: &H, session_id: Option<&str>) -> Option
     Some(ExecStreamDraft { text, backend })
 }
 
-pub(crate) async fn turn_running<H: Host>(host: &H, session_id: Option<&str>) -> bool {
+pub(crate) async fn turn_status<H: Host>(host: &H, session_id: Option<&str>) -> TurnStatusRes {
     let Some(session_id) = session_id else {
-        return false;
+        return TurnStatusRes {
+            session_id: String::new(),
+            running: false,
+            step: 0,
+            detail: None,
+        };
     };
     let request = TurnStatusReq {
         session_id: session_id.to_owned(),
     };
-    match call_json::<_, _, TurnStatusRes>(host, services::RUNTIMES, "turn_status", &request).await
+    let res = match call_json::<_, _, TurnStatusRes>(
+        host,
+        services::RUNTIMES,
+        "turn_status",
+        &request,
+    )
+    .await
     {
-        Ok(response) => response.running,
+        Ok(response) => Ok(response),
         Err(error) if runtime::unavailable(&error) => {
-            call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &request)
-                .await
-                .is_ok_and(|response| response.running)
+            call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &request).await
         }
-        Err(_) => false,
-    }
+        Err(error) => Err(error),
+    };
+    res.unwrap_or(TurnStatusRes {
+        session_id: session_id.to_owned(),
+        running: false,
+        step: 0,
+        detail: None,
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn turn_running<H: Host>(host: &H, session_id: Option<&str>) -> bool {
+    turn_status(host, session_id).await.running
 }
 
 async fn project_status<H: Host>(host: &H, projects: &ProjectsView) -> GitStatusRes {
@@ -790,19 +816,22 @@ fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {
 
 fn stream(
     mut children: Vec<UiNode>,
-    running: bool,
-    draft: Option<&str>,
+    live: &LiveDraftState,
     exec_draft: Option<&ExecStreamDraft>,
 ) -> UiNode {
     let mut live_items = Vec::new();
     if let Some(exec) = exec_draft {
         live_items.push(live_exec_output(exec));
     }
-    if let Some(text) = draft {
+    if let Some(text) = live.markdown.as_deref() {
         live_items.push(live_draft(text));
     }
-    if running {
-        live_items.push(running_row(draft.is_some(), exec_draft.is_some()));
+    if live.phase == LivePhase::Running {
+        live_items.push(running_row(
+            live.markdown.is_some(),
+            exec_draft.is_some(),
+            live.detail.as_deref(),
+        ));
     }
     if !live_items.is_empty() {
         append_live_items(&mut children, live_items);
@@ -890,13 +919,16 @@ fn live_draft(text: &str) -> UiNode {
     )
 }
 
-fn running_row(streaming: bool, exec_streaming: bool) -> UiNode {
+fn running_row(streaming: bool, exec_streaming: bool, detail: Option<&str>) -> UiNode {
     let label = if exec_streaming {
         "Running command..."
     } else if streaming {
         "Streaming..."
     } else {
-        "Thinking..."
+        detail
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Thinking...")
     };
     UiNode::Spinner {
         label: Some(label.to_owned()),

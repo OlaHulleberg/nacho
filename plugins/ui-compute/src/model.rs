@@ -287,9 +287,14 @@ fn row_from_runtime(
     } else {
         runtime_subtitle(&target, connected)
     };
+    let label = sandbox
+        .as_ref()
+        .map(|s| s.provider.label.clone())
+        .or_else(|| acp_host.as_ref().map(|h| h.label.clone()))
+        .unwrap_or_else(|| target.label.clone());
     ComputeRow {
         key,
-        label: target.label.clone(),
+        label,
         icon: target.icon.clone(),
         subtitle,
         connected,

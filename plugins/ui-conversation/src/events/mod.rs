@@ -479,15 +479,16 @@ fn cancelled_note() -> UiNode {
 
 
 fn error_note(event: &SessionEvent) -> UiNode {
-    let message = content(&event.payload);
+    let raw = content(&event.payload);
+    let message = crate::api::clean_error_message(&raw);
     let mut children = vec![nodes::text(&message, TextSize::Sm, UiTone::Danger)];
     if is_model_config_error(&message) {
         children.push(
-            Action::new("error-model-settings", "service.ui.shell", "set_view")
+            Action::new("error-model-settings", SERVICE, "set_settings_tab")
                 .icon("sliders-horizontal")
-                .label("Open Model Settings")
+                .label("Open Agents & Compute")
                 .variant(ButtonVariant::Secondary)
-                .payload(json!({ "view": "settings" }))
+                .payload(json!({ "tab": "agents" }))
                 .build(),
         );
     }
@@ -502,8 +503,10 @@ fn is_model_config_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("api key")
         || lower.contains("unauthorized")
+        || lower.contains("authorization")
         || lower.contains("provider")
         || lower.contains("model")
+        || lower.contains("token")
         || lower.contains("401")
         || lower.contains("403")
         || lower.contains("429")

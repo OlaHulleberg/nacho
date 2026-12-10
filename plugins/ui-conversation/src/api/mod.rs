@@ -533,11 +533,23 @@ pub(super) fn failed(message: String) -> UiActionRes {
     }
 }
 
+pub(crate) fn clean_error_message(raw: &str) -> String {
+    let mut current = raw.trim();
+    while let Some(rest) = current.strip_prefix("plugin error [") {
+        let Some((_, after)) = rest.split_once("]: ") else {
+            break;
+        };
+        current = after.trim();
+    }
+    current.to_owned()
+}
+
 pub(super) fn failure(error: HostError) -> UiActionRes {
+    let cleaned = clean_error_message(&error.message);
     let message = if error.code.is_empty() || error.code == "kernel" {
-        error.message
+        cleaned
     } else {
-        format!("{}: {}", error.code, error.message)
+        format!("{}: {cleaned}", error.code)
     };
     failed(message)
 }

@@ -1264,6 +1264,7 @@ fn seeded_conversation_cache() -> crate::cache::ConversationCache {
         has_messages: true,
         live: LiveDraftState {
             phase: LivePhase::Running,
+            detail: None,
             markdown: None,
             exec_text: None,
             exec_backend: None,
@@ -1342,4 +1343,34 @@ fn conversation_cache_emits_o1_patches_for_exec_stream_tail() {
             append: true,
         })
     );
+}
+
+#[test]
+fn clean_error_message_strips_nested_plugin_error_prefixes() {
+    let raw = "plugin error [kernel]: plugin error [remote_http]: authorization failed (HTTP 401)";
+    assert_eq!(
+        crate::api::clean_error_message(raw),
+        "authorization failed (HTTP 401)"
+    );
+    assert_eq!(
+        crate::api::clean_error_message("plain error message"),
+        "plain error message"
+    );
+}
+
+#[test]
+fn running_turn_without_events_renders_thread_spinner_detail() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        running: Mutex::new(true),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-starting" }));
+    let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
+    let tree = value.to_string();
+    assert!(tree.contains("\"id\":\"chat-scroll\""));
+    assert!(tree.contains("\"id\":\"conv-stop\""));
+    assert!(!tree.contains("What should we build"));
 }

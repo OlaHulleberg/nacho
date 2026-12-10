@@ -110,6 +110,7 @@ pub(crate) async fn finish_turn<H: Host>(host: &H, session_id: &str) {
     let mut status = load_status(host, session_id).await;
     status.running = false;
     status.external = false;
+    status.detail = None;
     let _ = put_status(host, session_id, &status).await;
 }
 
@@ -204,7 +205,7 @@ pub(crate) async fn status<H: Host>(
 ) -> Result<TurnStatusRes, HostError> {
     let status = get_status(host, session_id).await?.unwrap_or_default();
     let detail = if cancel_requested(host, session_id).await {
-        Some("cancel requested".to_owned())
+        Some("Stopping...".to_owned())
     } else {
         status.detail
     };

@@ -42,28 +42,29 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     session_id: &str,
-) {
+) -> Result<(), HostError> {
     let Some(project) = active_project(host, session_id).await else {
-        return;
+        return Ok(());
     };
     let fp_key = format!("sync_fp:{session_id}");
     let current_fp = compute_repo_fingerprint(host, &project).await;
     if fingerprint_matches(host, &fp_key, current_fp.as_deref()).await {
-        return;
+        return Ok(());
     }
-    let commit = push_hydration(host, config, session_id, &project).await;
+    let commit = push_hydration(host, config, session_id, &project).await?;
     let marker_key = format!("synced:{session_id}");
     let marker_val = format!("{}:{commit}", project.id);
     if marker_matches(host, &marker_key, &marker_val).await {
-        sync_dirty_files(host, config, session_id, &project).await;
+        sync_dirty_files(host, config, session_id, &project).await?;
         save_fingerprint(host, &fp_key, current_fp.as_deref()).await;
-        return;
+        return Ok(());
     }
     let paths = collect_project_paths(host, &project).await;
-    if push_file_batches(host, config, session_id, &project, &paths).await {
+    if push_file_batches(host, config, session_id, &project, &paths).await? {
         let _ = store::put(host, NAMESPACE, &marker_key, &marker_val).await;
         save_fingerprint(host, &fp_key, current_fp.as_deref()).await;
     }
+    Ok(())
 }
 
 async fn push_hydration<H: Host>(
@@ -71,13 +72,23 @@ async fn push_hydration<H: Host>(
     config: &CloudflareConfig,
     session_id: &str,
     project: &ProjectInfo,
-) -> String {
+) -> Result<String, HostError> {
     let Some(info) = collect_git_hydration(host, project).await else {
-        return "nogit".to_owned();
+        return Ok("nogit".to_owned());
     };
     let url = worker_endpoint(config, session_id, "hydrate");
-    let _ = post_json::<_, _, Value>(host, config, &url, &info).await;
-    info.commit.unwrap_or_else(|| "nogit".to_owned())
+    if let Err(err) = post_json::<_, _, Value>(host, config, &url, &info).await
+        && is_auth_error(&err)
+    {
+        return Err(err);
+    }
+    Ok(info.commit.unwrap_or_else(|| "nogit".to_owned()))
+}
+
+fn is_auth_error(err: &HostError) -> bool {
+    err.code == "cloudflare_auth"
+        || err.message.contains("status 401")
+        || err.message.contains("status 403")
 }
 
 async fn fingerprint_matches<H: Host>(host: &H, key: &str, fp: Option<&str>) -> bool {
@@ -123,7 +134,7 @@ async fn sync_dirty_files<H: Host>(
     config: &CloudflareConfig,
     session_id: &str,
     project: &ProjectInfo,
-) {
+) -> Result<(), HostError> {
     let Ok(out) = run_git(
         host,
         &project.root_path,
@@ -131,7 +142,7 @@ async fn sync_dirty_files<H: Host>(
     )
     .await
     else {
-        return;
+        return Ok(());
     };
     let dirty: Vec<String> = out
         .lines()
@@ -140,8 +151,9 @@ async fn sync_dirty_files<H: Host>(
         .map(str::to_owned)
         .collect();
     if !dirty.is_empty() {
-        let _ = push_file_batches(host, config, session_id, project, &dirty).await;
+        let _ = push_file_batches(host, config, session_id, project, &dirty).await?;
     }
+    Ok(())
 }
 
 async fn collect_git_hydration<H: Host>(
@@ -273,9 +285,9 @@ async fn push_file_batches<H: Host>(
     session_id: &str,
     project: &ProjectInfo,
     paths: &[String],
-) -> bool {
+) -> Result<bool, HostError> {
     if paths.is_empty() {
-        return false;
+        return Ok(false);
     }
     let url = worker_endpoint(config, session_id, "workspace");
     let mut batch = BTreeMap::new();
@@ -295,11 +307,10 @@ async fn push_file_batches<H: Host>(
         if !batch.is_empty()
             && (batch.len() >= BATCH_MAX_FILES || batch_bytes + content.len() > BATCH_MAX_BYTES)
         {
-            if post_json::<_, _, Value>(host, config, &url, &json!({ "files": batch }))
-                .await
-                .is_ok()
-            {
-                pushed_any = true;
+            match post_json::<_, _, Value>(host, config, &url, &json!({ "files": batch })).await {
+                Ok(_) => pushed_any = true,
+                Err(err) if is_auth_error(&err) => return Err(err),
+                Err(_) => {}
             }
             batch.clear();
             batch_bytes = 0;
@@ -308,14 +319,14 @@ async fn push_file_batches<H: Host>(
         total_bytes += content.len();
         batch.insert(path.clone(), content);
     }
-    if !batch.is_empty()
-        && post_json::<_, _, Value>(host, config, &url, &json!({ "files": batch }))
-            .await
-            .is_ok()
-    {
-        pushed_any = true;
+    if !batch.is_empty() {
+        match post_json::<_, _, Value>(host, config, &url, &json!({ "files": batch })).await {
+            Ok(_) => pushed_any = true,
+            Err(err) if is_auth_error(&err) => return Err(err),
+            Err(_) => {}
+        }
     }
-    pushed_any
+    Ok(pushed_any)
 }
 
 async fn read_local_file<H: Host>(host: &H, root: &str, path: &str) -> Option<String> {

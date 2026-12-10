@@ -440,10 +440,7 @@ const MAX_DO_RESET_RETRIES: usize = 2;
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
     begin_turn_local(host, &request).await?;
-    sync::sync_project_workspace(host, &config, &request.session_id).await;
-    sync::push_sandbox_pool(host, &config, &request.session_id).await;
-    sync::push_acp_remote(host, &config, &request.session_id).await;
-    let result = execute_turn_with_recovery(host, &config, &request).await;
+    let result = run_turn_synced(host, &config, &request).await;
     finish_turn_local(host, &request.session_id).await;
     sync::pull_sandbox_pool(host, &config).await;
     sync_remote_events(host, &config, &request.session_id).await;
@@ -459,6 +456,20 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     }
 }
 
+async fn run_turn_synced<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    request: &RunTurnReq,
+) -> Result<TurnRes, HostError> {
+    set_loop_phase(host, &request.session_id, "Syncing workspace...").await;
+    sync::sync_project_workspace(host, config, &request.session_id).await?;
+    set_loop_phase(host, &request.session_id, "Syncing compute & agents...").await;
+    sync::push_sandbox_pool(host, config, &request.session_id).await;
+    sync::push_acp_remote(host, config, &request.session_id).await;
+    set_loop_phase(host, &request.session_id, "Starting turn in Cloud...").await;
+    execute_turn_with_recovery(host, config, request).await
+}
+
 async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(), HostError> {
     let payload = if request.images.is_empty() {
         json!({ "role": "user", "content": request.prompt })
@@ -471,14 +482,14 @@ async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(),
         payload,
     };
     let _ = call_void(host, services::SESSION, "append_event", &user_event).await;
-    set_loop_running(host, &request.session_id, true).await;
+    set_loop_status(host, &request.session_id, true, Some("Starting thread...")).await;
     emit_updated(host).await
 }
 
 async fn finish_turn_local<H: Host>(host: &H, session_id: &str) {
     clear_loop_stream(host, session_id).await;
     clear_exec_stream(host, session_id).await;
-    set_loop_running(host, session_id, false).await;
+    set_loop_status(host, session_id, false, None).await;
 }
 
 async fn record_turn_error<H: Host>(
@@ -511,6 +522,7 @@ async fn execute_turn_with_recovery<H: Host>(
             break;
         }
         attempt += 1;
+        set_loop_phase(host, &request.session_id, "Reconnecting to Cloud...").await;
         sync_remote_events(host, config, &request.session_id).await;
         result = post_stream(host, config, &request.session_id, "resume", &resume_req).await;
     }
@@ -628,6 +640,14 @@ where
 }
 
 fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
+    if status == 401 || status == 403 {
+        return HostError::new(
+            "cloudflare_auth",
+            format!(
+                "Cloud worker rejected authorization (HTTP {status}). Reconnect Cloudflare in Settings -> Agents to refresh the worker token."
+            ),
+        );
+    }
     let snippet: String = body.trim().chars().take(240).collect();
     let msg = if snippet.is_empty() {
         format!("POST {url} returned status {status}")
@@ -665,20 +685,33 @@ fn parse_stream_turn(body: &str) -> Result<TurnRes, HostError> {
         .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))
 }
 
-async fn set_loop_running<H: Host>(host: &H, session_id: &str, running: bool) {
+async fn set_loop_phase<H: Host>(host: &H, session_id: &str, detail: &str) {
+    set_loop_status(host, session_id, true, Some(detail)).await;
+    let _ = emit_updated(host).await;
+}
+
+async fn set_loop_status<H: Host>(
+    host: &H,
+    session_id: &str,
+    running: bool,
+    detail: Option<&str>,
+) {
     let status = json!({
         "running": running,
         "step": 0,
-        "detail": if running { Some("Cloudflare") } else { None }
+        "detail": detail
     });
     let _ = store::put(host, "loop_status", session_id, &status).await;
 }
 
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
+    set_loop_phase(host, &request.session_id, "Resuming in Cloud...").await;
     let url = worker_endpoint(&config, &request.session_id, "resume");
-    let response: TurnRes = post_json(host, &config, &url, &request).await?;
+    let result: Result<TurnRes, HostError> = post_json(host, &config, &url, &request).await;
+    finish_turn_local(host, &request.session_id).await;
     sync_remote_events(host, &config, &request.session_id).await;
+    let response = result?;
     emit_updated(host).await?;
     encode(&response)
 }
@@ -841,10 +874,9 @@ fn target(state: TargetState) -> RuntimeTarget {
         id: RUNTIME_ID.to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
-        label: "Cloudflare".to_owned(),
+        label: "Cloud".to_owned(),
         icon: "cloud".to_owned(),
-        description: "Remote durable threads on Cloudflare Workers with isolated code execution"
-            .to_owned(),
+        description: "Remote durable threads with cloud sandboxes and agents".to_owned(),
         connection_id: Some("cloudflare".to_owned()),
         priority: 100,
         enabled: true,

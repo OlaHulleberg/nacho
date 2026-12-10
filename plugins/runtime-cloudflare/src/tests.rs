@@ -363,7 +363,7 @@ fn mount_without_config_needs_auth() {
     assert_eq!(request.target.id, RUNTIME_ID);
     assert_eq!(request.target.plugin_id, ID);
     assert_eq!(request.target.service, SERVICE);
-    assert_eq!(request.target.label, "Cloudflare");
+    assert_eq!(request.target.label, "Cloud");
     assert_eq!(request.target.icon, "cloud");
     assert_eq!(request.target.priority, 100);
     assert_eq!(request.target.readiness, RuntimeReadiness::NeedsAuth);
