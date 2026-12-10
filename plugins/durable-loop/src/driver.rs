@@ -158,12 +158,23 @@ async fn append_user_turn<H: Host>(
     session_id: &str,
     request: &RunTurnReq,
 ) -> Result<(), HostError> {
-    let payload = if request.images.is_empty() {
-        json!({"role": "user", "content": request.prompt})
-    } else {
-        json!({"role": "user", "content": request.prompt, "images": request.images})
-    };
-    store::append(host, session_id, "user_message", payload).await
+    let mut payload = serde_json::Map::new();
+    payload.insert("role".to_owned(), json!("user"));
+    payload.insert("content".to_owned(), json!(request.prompt));
+    if !request.images.is_empty() {
+        payload.insert("images".to_owned(), json!(request.images));
+    }
+    if !request.model_config.model.trim().is_empty() {
+        payload.insert(
+            "model".to_owned(),
+            json!({
+                "provider": request.model_config.provider,
+                "model": request.model_config.model,
+                "reasoning_effort": request.model_config.reasoning_effort,
+            }),
+        );
+    }
+    store::append(host, session_id, "user_message", Value::Object(payload)).await
 }
 
 pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, HostError> {

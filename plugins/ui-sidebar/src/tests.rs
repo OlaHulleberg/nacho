@@ -395,12 +395,19 @@ fn render_draws_dsh_rail_navigation_and_search() {
 }
 
 #[test]
-fn project_header_shows_branch() {
+fn thread_list_omits_workspace_shelf_and_shows_project_on_cards() {
     let host = FakeHost::default();
     host.seed_project("feature/app-store");
+    let empty_tree = render(&host);
+    assert!(empty_tree.contains("rail-project-switch"));
+    assert!(!empty_tree.contains("feature/app-store"));
+    assert!(!empty_tree.contains("No workspace yet"));
+
+    host.seed_session("sess-1", "Build feature", None);
     let tree = render(&host);
-    assert!(tree.contains("nacho"));
-    assert!(tree.contains("feature/app-store"));
+    assert!(tree.contains("\"NO\""));
+    assert!(tree.contains("\"nacho\""));
+    assert!(tree.contains("Build feature"));
 }
 
 #[test]

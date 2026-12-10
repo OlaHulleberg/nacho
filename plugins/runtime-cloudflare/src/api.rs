@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::accounts::{AccountProvider, AccountStatus, RegisterAccountReq};
+use nacho_contracts::accounts::UnregisterAccountReq;
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::runtime::{
@@ -35,17 +35,15 @@ pub(crate) struct CloudflareConfig {
 }
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    unregister_account(host).await;
     match store::get::<CloudflareConfig, _>(host, NAMESPACE, CONFIG_KEY).await? {
         Some(config) => mount_connected(host, config).await,
-        None => {
-            register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
-            register_account(host, AccountStatus::SignedOut, None, None).await;
-            Ok(())
-        }
+        None => register_target(host, RuntimeReadiness::NeedsAuth, None).await,
     }
 }
 
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    unregister_account(host).await;
     let request = UnregisterRuntimeReq {
         id: RUNTIME_ID.to_owned(),
     };
@@ -66,15 +64,7 @@ async fn mount_connected<H: Host>(host: &H, config: CloudflareConfig) -> Result<
         None,
         Some(cached),
     )
-    .await?;
-    register_account(
-        host,
-        AccountStatus::SignedIn,
-        Some(config.account),
-        Some("Cloudflare Workers".to_owned()),
-    )
-    .await;
-    Ok(())
+    .await
 }
 
 pub(crate) async fn dispatch<H: Host>(
@@ -225,7 +215,6 @@ async fn sleep_all<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 
 async fn set_setup_phase<H: Host>(host: &H, detail: &str) -> Result<(), HostError> {
     register_target(host, RuntimeReadiness::SettingUp, Some(detail.to_owned())).await?;
-    register_account(host, AccountStatus::SigningIn, None, Some(detail.to_owned())).await;
     emit_updated(host).await
 }
 
@@ -249,13 +238,6 @@ pub(crate) async fn register_auth_prompt<H: Host>(
         },
     )
     .await?;
-    register_account(
-        host,
-        AccountStatus::SigningIn,
-        None,
-        Some("Complete sign-in in your browser".to_owned()),
-    )
-    .await;
     emit_updated(host).await
 }
 
@@ -287,7 +269,6 @@ pub(crate) async fn submit_auth_callback_with_url<H: Host>(
 
 pub(crate) async fn cancel_auth<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
-    register_account(host, AccountStatus::SignedOut, None, None).await;
     emit_updated(host).await?;
     Ok(done(json!({ "cancelled": true })))
 }
@@ -345,13 +326,6 @@ async fn finish_sign_in<H: Host>(
         Some(inv),
     )
     .await?;
-    register_account(
-        host,
-        AccountStatus::SignedIn,
-        Some(config.account.clone()),
-        Some("Cloudflare Workers".to_owned()),
-    )
-    .await;
     emit_updated(host).await?;
     Ok(UiActionRes {
         ok: true,
@@ -369,38 +343,20 @@ async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         let _ = call_void(host, services::STORAGE, "kv_delete", &del).await;
     }
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
-    register_account(host, AccountStatus::SignedOut, None, None).await;
     set_default(host, LOCAL).await?;
     emit_updated(host).await?;
     Ok(done(json!({ "signed_out": true })))
 }
 
-async fn register_account<H: Host>(
-    host: &H,
-    status: AccountStatus,
-    identity: Option<String>,
-    detail: Option<String>,
-) {
-    let req = RegisterAccountReq {
-        provider: AccountProvider {
-            id: RUNTIME_ID.to_owned(),
-            plugin_id: ID.to_owned(),
-            service: SERVICE.to_owned(),
-            label: "Cloudflare".to_owned(),
-            icon: "cloud".to_owned(),
-            status,
-            identity,
-            detail,
-            sign_in_action: Some("sign_in".to_owned()),
-            sign_out_action: Some("sign_out".to_owned()),
-        },
+async fn unregister_account<H: Host>(host: &H) {
+    let req = UnregisterAccountReq {
+        id: RUNTIME_ID.to_owned(),
     };
-    let _ = call_void(host, services::ACCOUNTS, "register", &req).await;
+    let _ = call_void(host, services::ACCOUNTS, "unregister", &req).await;
 }
 
 pub(crate) async fn fail<H: Host>(host: &H, message: String) -> Result<UiActionRes, HostError> {
     register_target(host, RuntimeReadiness::Error, Some(message.clone())).await?;
-    register_account(host, AccountStatus::Error, None, Some(message.clone())).await;
     emit_updated(host).await?;
     Ok(failed(message))
 }
@@ -453,15 +409,26 @@ async fn run_turn_synced<H: Host>(
 }
 
 async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(), HostError> {
-    let payload = if request.images.is_empty() {
-        json!({ "role": "user", "content": request.prompt })
-    } else {
-        json!({ "role": "user", "content": request.prompt, "images": request.images })
-    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("role".to_owned(), json!("user"));
+    payload.insert("content".to_owned(), json!(request.prompt));
+    if !request.images.is_empty() {
+        payload.insert("images".to_owned(), json!(request.images));
+    }
+    if !request.model_config.model.trim().is_empty() {
+        payload.insert(
+            "model".to_owned(),
+            json!({
+                "provider": request.model_config.provider,
+                "model": request.model_config.model,
+                "reasoning_effort": request.model_config.reasoning_effort,
+            }),
+        );
+    }
     let user_event = AppendEventReq {
         session_id: request.session_id.clone(),
         kind: "user_message".to_owned(),
-        payload,
+        payload: Value::Object(payload),
     };
     let _ = call_void(host, services::SESSION, "append_event", &user_event).await;
     set_loop_status(host, &request.session_id, true, Some("Starting thread...")).await;

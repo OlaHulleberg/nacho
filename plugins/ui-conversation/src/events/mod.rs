@@ -1,3 +1,4 @@
+mod model_switch;
 mod tools;
 
 use std::collections::BTreeMap;
@@ -12,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::manifest::SERVICE;
 use crate::nodes::{self, Action};
+use crate::providers::ProvidersView;
 
 use self::tools::{arg_str, is_ok, tool_call, tool_name};
 
@@ -41,12 +43,17 @@ pub(super) struct ToolResult {
     files_modified: Vec<String>,
 }
 
-pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, usize>) -> Vec<UiNode> {
+pub(crate) fn build(
+    events: &[SessionEvent],
+    files: &BTreeMap<String, usize>,
+    providers: &ProvidersView,
+) -> Vec<UiNode> {
     let results = collect_results(events);
     let mut seen_calls = std::collections::HashSet::<String>::new();
     let mut nodes: Vec<UiNode> = Vec::new();
     let mut turn_items: Vec<UiNode> = Vec::new();
     let mut pending_tools: Vec<&SessionEvent> = Vec::new();
+    let mut last_model: Option<model_switch::TurnModelMeta> = None;
     for (idx, event) in events.iter().enumerate() {
         if event.kind == "tool_call" {
             let call_id = event
@@ -66,6 +73,14 @@ pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, usize>) ->
         match event.kind.as_str() {
             "user_message" => {
                 flush_assistant_turn(&mut turn_items, &mut nodes);
+                if let Some(current) = model_switch::extract(event) {
+                    if let Some(prev) = &last_model
+                        && prev != &current
+                    {
+                        nodes.push(model_switch::render_switch(prev, &current, providers));
+                    }
+                    last_model = Some(current);
+                }
                 nodes.push(user_message(event));
             }
             "assistant_message" => {

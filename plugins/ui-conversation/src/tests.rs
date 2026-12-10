@@ -1374,3 +1374,57 @@ fn running_turn_without_events_renders_thread_spinner_detail() {
     assert!(tree.contains("\"id\":\"conv-stop\""));
     assert!(!tree.contains("What should we build"));
 }
+
+fn model_turn_event(seq: u64, content: &str, provider: &str, model: &str, effort: &str) -> SessionEvent {
+    tool_event(
+        seq,
+        "user_message",
+        json!({
+            "content": content,
+            "model": { "provider": provider, "model": model, "reasoning_effort": effort }
+        }),
+    )
+}
+
+#[test]
+fn renders_model_switch_divider_between_turns_with_harness_icons_and_reasoning() {
+    let host = FakeHost {
+        providers: Mutex::new(json!({
+            "providers": [{
+                "id": "acp_alpha",
+                "plugin_id": "nacho.acp.remote",
+                "service": "service.acp_remote",
+                "label": "Alpha Harness",
+                "icon": "terminal",
+                "protocol": "acp:alpha",
+                "default_base_url": "",
+                "requires_key": false,
+                "models": ["model-a", "model-b"],
+                "model_labels": { "model-a": "Alpha Fast", "model-b": "Alpha Smart" },
+                "key_source": "not_required"
+            }],
+            "active_provider_id": "acp_alpha",
+            "active_model": "model-b",
+            "ready": true
+        })),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-switch" }));
+    host.events.lock().expect("events").insert(
+        "sess-switch".to_owned(),
+        vec![
+            model_turn_event(1, "first", "acp:alpha", "model-a", "high"),
+            tool_event(2, "assistant_message", json!({ "content": "one" })),
+            model_turn_event(3, "second", "acp:alpha", "model-a", "high"),
+            tool_event(4, "assistant_message", json!({ "content": "two" })),
+            model_turn_event(5, "third", "acp:alpha", "model-b", "high"),
+        ],
+    );
+    let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
+    let tree = value.to_string();
+    assert!(tree.contains("Alpha Fast · High"));
+    assert!(tree.contains("Alpha Smart · High"));
+    assert_eq!(tree.matches("\"name\":\"arrow-right\"").count(), 1);
+}

@@ -190,11 +190,17 @@ where
         Err(error) => Err(error),
     };
     match routed {
-        Err(error) if error.code == "unknown_method" || error.code == "no_runtimes" => {
+        Err(error) if is_unknown_method(&error) || error.code == "no_runtimes" => {
             forward(host, services::LOOP, method, request).await
         }
         other => other,
     }
+}
+
+fn is_unknown_method(error: &HostError) -> bool {
+    error.code == "unknown_method"
+        || error.message.contains("[unknown_method]")
+        || error.message.contains("unsupported call")
 }
 
 async fn compute_status<H: Host>(
@@ -229,7 +235,7 @@ async fn pull_changes<H: Host>(
     let target = target_for_thread(host, &request.session_id).await?;
     match forward(host, &target.service, "pull_changes", &request).await {
         Ok(value) => Ok(value),
-        Err(error) if error.code == "unknown_method" => encode(&PullChangesRes::default()),
+        Err(error) if is_unknown_method(&error) => encode(&PullChangesRes::default()),
         Err(error) => Err(error),
     }
 }

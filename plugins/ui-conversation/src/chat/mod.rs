@@ -33,6 +33,7 @@ use self::composer::{ComposerData, composer_surface, hero};
 struct CachedEventUi {
     session_id: String,
     fingerprint: (usize, u64),
+    providers_fp: u64,
     has_events: bool,
     files: BTreeMap<String, usize>,
     nodes: Vec<UiNode>,
@@ -43,6 +44,7 @@ enum LoadedEvents {
     Cached {
         session_id: String,
         fingerprint: (usize, u64),
+        providers_fp: u64,
         has_events: bool,
         files: BTreeMap<String, usize>,
         nodes: Vec<UiNode>,
@@ -64,25 +66,32 @@ impl LoadedEvents {
         }
     }
 
-    fn into_nodes(self, files: &BTreeMap<String, usize>) -> Vec<UiNode> {
+    fn into_nodes(
+        self,
+        files: &BTreeMap<String, usize>,
+        providers: &providers::ProvidersView,
+    ) -> Vec<UiNode> {
+        let pfp = providers_fingerprint(providers);
         match self {
             Self::Empty => Vec::new(),
             Self::Cached {
                 session_id,
                 fingerprint,
+                providers_fp,
                 has_events,
                 files: cached_files,
                 nodes,
                 raw,
             } => {
-                if &cached_files == files {
+                if &cached_files == files && providers_fp == pfp {
                     return nodes;
                 }
                 let events = parse_events_bytes(&raw);
-                let built = events::build(&events, files);
+                let built = events::build(&events, files, providers);
                 store_events_cache(CachedEventUi {
                     session_id,
                     fingerprint,
+                    providers_fp: pfp,
                     has_events,
                     files: files.clone(),
                     nodes: built.clone(),
@@ -95,10 +104,11 @@ impl LoadedEvents {
                 events,
             } => {
                 let has_events = !events.is_empty();
-                let built = events::build(&events, files);
+                let built = events::build(&events, files, providers);
                 store_events_cache(CachedEventUi {
                     session_id,
                     fingerprint,
+                    providers_fp: pfp,
                     has_events,
                     files: files.clone(),
                     nodes: built.clone(),
@@ -107,6 +117,31 @@ impl LoadedEvents {
             }
         }
     }
+}
+
+fn providers_fingerprint(view: &providers::ProvidersView) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    if let Some(engine) = &view.engine {
+        mix(engine.icon.as_bytes());
+    }
+    for p in &view.state.providers {
+        mix(p.id.as_bytes());
+        mix(p.protocol.as_bytes());
+        if let Some(icon) = &p.icon {
+            mix(icon.as_bytes());
+        }
+        for (k, v) in &p.model_labels {
+            mix(k.as_bytes());
+            mix(v.as_bytes());
+        }
+    }
+    hash
 }
 
 fn events_cache() -> &'static Mutex<Option<CachedEventUi>> {
@@ -287,7 +322,10 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
             (hero_node, ctx.drawer_nodes),
         );
     }
-    let history_nodes = ctx.inputs.loaded_events.into_nodes(&ctx.files);
+    let history_nodes = ctx
+        .inputs
+        .loaded_events
+        .into_nodes(&ctx.files, &ctx.inputs.providers);
     let dock_node = dock(composer, ctx.composer_top);
     let frame = CachedChatFrame {
         session_id: ctx.studio.selected_session_id,
@@ -489,6 +527,7 @@ async fn load_events<H: Host>(
             return Ok(LoadedEvents::Cached {
                 session_id,
                 fingerprint,
+                providers_fp: cached.providers_fp,
                 has_events: cached.has_events,
                 files: cached.files.clone(),
                 nodes: cached.nodes.clone(),

@@ -49,7 +49,7 @@ impl FakeHost {
             (services::RUNTIMES, "register") => self.register(input),
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "list") => Ok(self.runtimes_list()),
-            (services::ACCOUNTS, "register") => Ok(Value::Null),
+            (services::ACCOUNTS, "unregister") => Ok(Value::Null),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
             (services::HTTP, "request") => self.http_request(input),
             (services::HTTP, "request_stream") => self.http_stream(input),

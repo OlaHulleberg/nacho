@@ -95,7 +95,6 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
         let mut children = vec![top_bar()];
         children.extend(top_ext);
         children.push(search(&studio));
-        children.push(project_shelf(&projects));
         children.push(threads(&list_input));
         children.extend(footer_ext);
         children.push(profile_dock(&studio, &runtimes, &accounts, &views));
@@ -254,93 +253,44 @@ fn top_bar() -> UiNode {
 }
 
 fn search(studio: &StudioState) -> UiNode {
-    let input = UiNode::TextInput {
-        field_id: "sidebar_search".to_owned(),
-        placeholder: "Search threads".to_owned(),
-        value: studio.search_query.clone(),
-        icon: Some("search".to_owned()),
-        shortcut_hint: Some("Ctrl+K".to_owned()),
-        masked: false,
-        service: SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        submit_action: Some("set_search".to_owned()),
-    };
+    let input = nodes::boxed(
+        NodeStyle {
+            flex_grow: Some(1),
+            ..NodeStyle::default()
+        },
+        vec![UiNode::TextInput {
+            field_id: "sidebar_search".to_owned(),
+            placeholder: "Search threads".to_owned(),
+            value: studio.search_query.clone(),
+            icon: Some("search".to_owned()),
+            shortcut_hint: Some("Ctrl+K".to_owned()),
+            masked: false,
+            service: SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            submit_action: Some("set_search".to_owned()),
+        }],
+    );
+    let workspaces = Action::new(
+        "rail-project-switch",
+        "service.ui.conversation",
+        "set_settings_tab",
+    )
+    .icon("folder")
+    .tooltip("Workspaces")
+    .variant(ButtonVariant::Icon)
+    .payload(json!({ "tab": "workspaces" }))
+    .build();
     nodes::boxed(
         NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(4),
             padding_x: Some(10),
             padding_y: Some(8),
             ..NodeStyle::default()
         },
-        vec![input],
+        vec![input, workspaces],
     )
-}
-
-fn project_shelf(projects: &ProjectView) -> UiNode {
-    let Some(project) = &projects.active else {
-        return empty_project_shelf();
-    };
-    let row = UiNode::Clickable {
-        id: "rail-project-switch".to_owned(),
-        style: NodeStyle {
-            axis: Axis::Vertical,
-            padding_x: Some(8),
-            padding_y: Some(6),
-            radius: Some(7),
-            gap: Some(3),
-            ..NodeStyle::default()
-        },
-        active: false,
-        service: "service.ui.conversation".to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "set_settings_tab".to_owned(),
-        payload: json!({ "tab": "workspaces" }),
-        children: project_shelf_lines(&project.name, project.git_branch.as_deref()),
-        context_menu: Vec::new(),
-    };
-    nodes::boxed(
-        NodeStyle {
-            padding_x: Some(8),
-            padding_y: Some(2),
-            ..NodeStyle::default()
-        },
-        vec![row],
-    )
-}
-
-fn empty_project_shelf() -> UiNode {
-    nodes::boxed(
-        NodeStyle {
-            padding_x: Some(12),
-            padding_y: Some(6),
-            ..NodeStyle::default()
-        },
-        vec![nodes::label(
-            "No workspace yet",
-            TextSize::Xs,
-            UiTone::Muted,
-            false,
-        )],
-    )
-}
-
-fn project_shelf_lines(name: &str, branch: Option<&str>) -> Vec<UiNode> {
-    let mut lines = vec![nodes::row(
-        6,
-        vec![
-            nodes::icon("folder", 13, UiTone::Muted),
-            nodes::label(truncate_label(name, 22), TextSize::Sm, UiTone::Default, true),
-        ],
-    )];
-    if let Some(branch) = branch.map(str::trim).filter(|b| !b.is_empty()) {
-        lines.push(nodes::row(
-            5,
-            vec![
-                nodes::icon("git-branch", 11, UiTone::Muted),
-                nodes::label(truncate_label(branch, 26), TextSize::Xs, UiTone::Muted, false),
-            ],
-        ));
-    }
-    lines
 }
 
 fn root_ancestor<'a>(session_id: &'a str, sessions: &'a [SessionMeta]) -> &'a str {
