@@ -243,29 +243,7 @@ fn runs_external_turn_mints_revokes_mcp_token_and_persists_resume_id() {
         host.last_headers.lock().unwrap().get("CF-Access-Client-Id").map(String::as_str),
         Some("cid-123")
     );
-    let extractor = host.last_extractor.lock().unwrap().clone().unwrap();
-    assert_eq!(
-        extractor.extract_line("data: {\"type\":\"delta\",\"text\":\"Hello \"}"),
-        Some("Hello ".to_owned())
-    );
-    assert_eq!(
-        extractor.extract_line("data: {\"type\":\"thinking\",\"detail\":\"plan\"}"),
-        None
-    );
-    assert!(
-        host.emitted
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|t| t != topics::AGENT_DELTA)
-    );
-    assert!(
-        host.emitted
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|t| t == topics::AGENT_THINKING)
-    );
+    assert_stream_extractor_and_events(&host);
 
     let follow_up = ExternalTurnReq {
         fresh: false,
@@ -288,4 +266,19 @@ fn runs_external_turn_mints_revokes_mcp_token_and_persists_resume_id() {
             .and_then(|r| r.external_session_id.as_deref()),
         Some("ext-77")
     );
+}
+
+fn assert_stream_extractor_and_events(host: &FakeHost) {
+    let extractor = host.last_extractor.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        extractor.extract_line("data: {\"type\":\"delta\",\"text\":\"Hello \"}"),
+        Some("Hello ".to_owned())
+    );
+    assert_eq!(
+        extractor.extract_line("data: {\"type\":\"thinking\",\"detail\":\"plan\"}"),
+        None
+    );
+    let emitted = host.emitted.lock().unwrap();
+    assert!(emitted.iter().all(|t| t != topics::AGENT_DELTA));
+    assert!(emitted.iter().any(|t| t == topics::AGENT_THINKING));
 }
