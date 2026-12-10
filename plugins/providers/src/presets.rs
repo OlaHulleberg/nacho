@@ -8,6 +8,17 @@ pub(crate) fn respond(
 ) -> ProviderPreset {
     let mut preset = registered.clone();
     preset.models = models(registered, config);
+    if let Some(cfg) = config {
+        for (k, v) in &cfg.fetched_labels {
+            preset.model_labels.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &cfg.fetched_reasoning {
+            preset.model_reasoning_levels.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &cfg.fetched_vision {
+            preset.model_vision.insert(k.clone(), *v);
+        }
+    }
     preset.key_source = key_source(registered, config);
     preset.base_url_override = config.and_then(|config| non_empty(config.base_url.as_deref()));
     preset.masked_key = masked(registered, config);

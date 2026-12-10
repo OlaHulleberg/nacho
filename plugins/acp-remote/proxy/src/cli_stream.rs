@@ -377,8 +377,9 @@ async fn execute_cli_spec(
     tx: &mpsc::UnboundedSender<Value>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<String, String> {
-    let mut cmd = Command::new(&spec.program);
+    let mut cmd = Command::new(crate::auth::resolve_binary(&spec.program));
     cmd.args(&spec.args)
+        .env("PATH", crate::auth::extended_path())
         .stdin(if spec.stdin_payload.is_some() {
             Stdio::piped()
         } else {

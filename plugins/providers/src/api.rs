@@ -73,8 +73,35 @@ async fn register_provider<H: Host>(
         ));
     }
     store::save_preset(host, &preset).await?;
+    sync_registered_preset_state(host, &preset).await?;
     emit(host).await?;
     Ok(Value::Null)
+}
+
+async fn sync_registered_preset_state<H: Host>(
+    host: &H,
+    preset: &ProviderPreset,
+) -> Result<(), HostError> {
+    if preset.requires_key {
+        return Ok(());
+    }
+    if preset.key_source == KeySource::Missing {
+        if let Ok(Some(mut cfg)) = store::load_config(host, &preset.id, None).await
+            && (cfg.models_synced || !cfg.fetched_models.is_empty())
+        {
+            cfg.models_synced = false;
+            cfg.fetched_models.clear();
+            cfg.fetched_labels.clear();
+            cfg.fetched_reasoning.clear();
+            cfg.fetched_vision.clear();
+            let _ = store::save_config(host, &preset.id, None, &cfg).await;
+        }
+        return Ok(());
+    }
+    if !preset.models.is_empty() {
+        migrate_stale_active(host, &preset.id, None, &preset.models).await?;
+    }
+    Ok(())
 }
 
 async fn unregister_provider<H: Host>(
@@ -222,16 +249,18 @@ async fn sync_provider_models<H: Host>(
     if !force && config.models_synced {
         return false;
     }
-    config.models_synced = true;
     if let Some(fetched) = models_fetch::fetch_live_models(host, preset, config).await
         && !fetched.models.is_empty()
     {
         let changed = config.fetched_models != fetched.models
+            || config.fetched_labels != fetched.labels
             || config.fetched_reasoning != fetched.reasoning
             || config.fetched_vision != fetched.vision;
         config.fetched_models = fetched.models;
+        config.fetched_labels = fetched.labels;
         config.fetched_reasoning = fetched.reasoning;
         config.fetched_vision = fetched.vision;
+        config.models_synced = true;
         return changed;
     }
     false
@@ -255,11 +284,24 @@ async fn select_model<H: Host>(
     let model = presets::non_empty(Some(request.model.as_str()))
         .ok_or_else(|| HostError::new("invalid_model", "model must not be empty"))?;
     remember_model(host, preset, account_id.as_deref(), &model).await?;
+    let mut cfg = account_config.unwrap_or_default();
+    let final_model = if !cfg.models_synced
+        && sync_provider_models(host, registered, &mut cfg, false).await
+    {
+        store::save_config(host, &preset.id, account_id.as_deref(), &cfg).await?;
+        if cfg.fetched_models.iter().any(|m| m == &model) {
+            model
+        } else {
+            cfg.fetched_models.first().cloned().unwrap_or(model)
+        }
+    } else {
+        model
+    };
     store::save_active(
         host,
         &ActiveChoice {
             provider_id: preset.id.clone(),
-            model,
+            model: final_model,
             account_id,
             reasoning_effort: request.reasoning_effort.or(loaded.active.reasoning_effort),
         },

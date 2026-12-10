@@ -239,11 +239,16 @@ async fn refresh_models<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
                     .map(|p| (p.label, p.models.len()))
             })
             .unwrap_or_else(|| (provider_id.clone(), 0));
+            let msg = format!("Synced {count} models for {label}.");
             update(host, |studio| {
-                studio.status_banner = Some(format!("Synced {count} models for {label}."));
+                studio.status_banner = Some(msg.clone());
             })
             .await?;
-            Ok(done(json!({ "provider_id": provider_id, "count": count })))
+            Ok(UiActionRes {
+                ok: true,
+                message: Some(msg),
+                data: json!({ "provider_id": provider_id, "count": count }),
+            })
         }
         Err(error) => Ok(failure(error)),
     }

@@ -69,12 +69,13 @@ pub(crate) async fn auth_status<H: Host>(
     )
     .await?;
     status.host_id = endpoint.host_id.clone();
-    save_cached_status(host, &status).await?;
     if status.state == AcpAuthState::SignedIn {
-        let _ = models::fetch_and_cache(host, &endpoint, &harness).await;
+        let model_note = sync_discovered_models(host, &endpoint, &harness).await;
+        status.detail = Some(format_auth_summary(&harness.label, &status, &model_note));
     } else if status.state == AcpAuthState::SignedOut {
         models::clear_cached_catalog(host, &endpoint.host_id, &harness.id).await;
     }
+    save_cached_status(host, &status).await?;
     sync_provider_preset(host, &cfg).await;
     emit_updated(host).await?;
     encode(&status)
@@ -168,10 +169,11 @@ pub(crate) async fn set_auth_key<H: Host>(
     )
     .await?;
     status.host_id = endpoint.host_id.clone();
-    save_cached_status(host, &status).await?;
     if status.state == AcpAuthState::SignedIn {
-        let _ = models::fetch_and_cache(host, &endpoint, &harness).await;
+        let model_note = sync_discovered_models(host, &endpoint, &harness).await;
+        status.detail = Some(format_auth_summary(&harness.label, &status, &model_note));
     }
+    save_cached_status(host, &status).await?;
     notify_host_persist(host, &cfg.active_host_id).await;
     sync_provider_preset(host, &cfg).await;
     emit_updated(host).await?;
@@ -219,11 +221,38 @@ async fn persist_attempt_success<H: Host>(
     };
     let _ = save_cached_status(host, &status).await;
     if let Ok(harness) = find_harness(host, cfg, &attempt.harness_id).await {
-        let _ = models::fetch_and_cache(host, endpoint, &harness).await;
+        let _ = sync_discovered_models(host, endpoint, &harness).await;
     }
     notify_host_persist(host, &cfg.active_host_id).await;
     sync_provider_preset(host, cfg).await;
     let _ = emit_updated(host).await;
+}
+
+async fn sync_discovered_models<H: Host>(
+    host: &H,
+    endpoint: &AcpHostEndpoint,
+    harness: &nacho_contracts::acp_remote::AcpHarnessProfile,
+) -> Result<usize, String> {
+    match models::fetch_and_cache(host, endpoint, harness).await {
+        Ok(cat) => Ok(cat.models.len()),
+        Err(err) => Err(err.message),
+    }
+}
+
+fn format_auth_summary(
+    label: &str,
+    status: &AcpAuthStatus,
+    model_note: &Result<usize, String>,
+) -> String {
+    let base = match status.identity.as_deref() {
+        Some(id) if !id.trim().is_empty() => format!("{label}: signed in ({id})"),
+        _ => format!("{label}: signed in"),
+    };
+    match model_note {
+        Ok(n) if *n > 0 => format!("{base} · {n} models"),
+        Ok(_) => format!("{base} · no models reported"),
+        Err(err) => format!("{base} · {err}"),
+    }
 }
 
 async fn notify_host_persist<H: Host>(host: &H, host_id: &str) {

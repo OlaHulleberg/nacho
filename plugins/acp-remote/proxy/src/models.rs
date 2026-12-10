@@ -7,8 +7,8 @@ use nacho_contracts::acp_remote::{
 };
 use nacho_contracts::llm::ReasoningEffort;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 use crate::acp_stdio;
 use crate::auth;
@@ -33,14 +33,18 @@ struct ProbeChild {
     _child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
+    stderr: Option<ChildStderr>,
 }
 
 fn spawn_probe(harness: &AcpHarnessProfile, args: &[String]) -> Result<ProbeChild, String> {
-    let mut cmd = Command::new(&harness.command);
+    let program = auth::resolve_binary(&harness.command);
+    let mut cmd = Command::new(&program);
     cmd.args(args)
+        .env("PATH", auth::extended_path())
+        .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     auth::apply_saved_env(&mut cmd, &harness.id);
     let mut child = cmd
@@ -54,11 +58,24 @@ fn spawn_probe(harness: &AcpHarnessProfile, args: &[String]) -> Result<ProbeChil
         .stdout
         .take()
         .ok_or_else(|| "probe child stdout unavailable".to_owned())?;
+    let stderr = child.stderr.take();
     Ok(ProbeChild {
         _child: child,
         stdin,
         lines: BufReader::new(stdout).lines(),
+        stderr,
     })
+}
+
+async fn read_stderr_snippet(stderr: &mut Option<ChildStderr>) -> Option<String> {
+    let mut pipe = stderr.take()?;
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(200), pipe.read_to_end(&mut buf)).await;
+    let text = String::from_utf8_lossy(&buf);
+    text.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().chars().take(180).collect())
 }
 
 async fn write_line(stdin: &mut ChildStdin, payload: &Value) -> Result<(), String> {
@@ -74,12 +91,12 @@ async fn write_line(stdin: &mut ChildStdin, payload: &Value) -> Result<(), Strin
 }
 
 async fn wait_matching(
-    lines: &mut Lines<BufReader<ChildStdout>>,
+    proc: &mut ProbeChild,
     predicate: impl Fn(&Value) -> bool,
 ) -> Result<Value, String> {
     let future = async {
         loop {
-            match lines.next_line().await {
+            match proc.lines.next_line().await {
                 Ok(Some(raw)) => {
                     if let Ok(val) = serde_json::from_str::<Value>(&raw)
                         && predicate(&val)
@@ -87,7 +104,14 @@ async fn wait_matching(
                         return Ok(val);
                     }
                 }
-                Ok(None) => return Err("probe process exited before responding".to_owned()),
+                Ok(None) => {
+                    let detail = read_stderr_snippet(&mut proc.stderr).await;
+                    let msg = match detail {
+                        Some(d) => format!("probe exited early: {d}"),
+                        None => "probe process exited before responding".to_owned(),
+                    };
+                    return Err(msg);
+                }
                 Err(e) => return Err(format!("probe read error: {e}")),
             }
         }
@@ -110,7 +134,7 @@ async fn discover_acp_session(
         "params": acp_stdio::init_params(),
     });
     write_line(&mut proc.stdin, &init).await?;
-    let _ = wait_matching(&mut proc.lines, |v| v.get("id").and_then(Value::as_u64) == Some(1)).await?;
+    let _ = wait_matching(&mut proc, |v| v.get("id").and_then(Value::as_u64) == Some(1)).await?;
     let create = json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -118,8 +142,7 @@ async fn discover_acp_session(
         "params": { "cwd": "/tmp", "mcpServers": [] },
     });
     write_line(&mut proc.stdin, &create).await?;
-    let resp =
-        wait_matching(&mut proc.lines, |v| v.get("id").and_then(Value::as_u64) == Some(2)).await?;
+    let resp = wait_matching(&mut proc, |v| v.get("id").and_then(Value::as_u64) == Some(2)).await?;
     if let Some(err) = resp.get("error") {
         return Err(format!("ACP session/new failed: {err}"));
     }
@@ -147,7 +170,7 @@ async fn discover_control_initialize(
         "request": { "subtype": "initialize" },
     });
     write_line(&mut proc.stdin, &req).await?;
-    let resp = wait_matching(&mut proc.lines, |v| {
+    let resp = wait_matching(&mut proc, |v| {
         v.get("type").and_then(Value::as_str) == Some("control_response")
             && v.pointer("/response/request_id").and_then(Value::as_str) == Some("nacho-models")
     })
@@ -167,13 +190,12 @@ async fn discover_jsonrpc_model_list(
         "params": { "clientInfo": { "name": "nacho-acp-proxy", "version": "0.1.0" } },
     });
     write_line(&mut proc.stdin, &init).await?;
-    let _ = wait_matching(&mut proc.lines, |v| v.get("id").and_then(Value::as_u64) == Some(1)).await?;
+    let _ = wait_matching(&mut proc, |v| v.get("id").and_then(Value::as_u64) == Some(1)).await?;
     let notif = json!({ "jsonrpc": "2.0", "method": "initialized" });
     write_line(&mut proc.stdin, &notif).await?;
     let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "model/list", "params": {} });
     write_line(&mut proc.stdin, &list).await?;
-    let resp =
-        wait_matching(&mut proc.lines, |v| v.get("id").and_then(Value::as_u64) == Some(2)).await?;
+    let resp = wait_matching(&mut proc, |v| v.get("id").and_then(Value::as_u64) == Some(2)).await?;
     if let Some(err) = resp.get("error") {
         return Err(format!("model/list failed: {err}"));
     }

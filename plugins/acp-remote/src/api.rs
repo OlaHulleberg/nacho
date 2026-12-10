@@ -115,6 +115,7 @@ pub(crate) async fn dispatch<H: Host>(
         "auth_status" | "start_auth" | "poll_auth" | "submit_auth" | "cancel_auth"
         | "set_auth_key" | "logout_auth" => dispatch_auth(host, method, input).await,
         "refresh_models" => models::refresh_models_rpc(host, decode(input)?).await,
+        "list_models" => models::list_models_rpc(host, input).await,
         "export_sync" => export_sync(host).await,
         "import_sync" => import_sync(host, decode(input)?).await,
         _ => Err(unknown(services::ACP_REMOTE, method)),
@@ -884,7 +885,7 @@ fn static_http_fields(cfg: &AcpRemoteConfig) -> Vec<AcpConfigField> {
     ]
 }
 
-fn harness_provider_id(harness_id: &str) -> String {
+pub(crate) fn harness_provider_id(harness_id: &str) -> String {
     format!("acp_{harness_id}")
 }
 

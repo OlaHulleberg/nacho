@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt as _;
 use gpui::{Context, Entity, Focusable as _, KeyDownEvent, Window};
 use gpui_component::input::{InputEvent, InputState};
-use nacho_contracts::ui::{UiActionReq, UiNode, UiPatchOp, UiSnapshot, UiUpdateRes, apply_patch_op};
+use nacho_contracts::ui::{
+    UiActionReq, UiActionRes, UiNode, UiPatchOp, UiSnapshot, UiUpdateRes, apply_patch_op,
+};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
@@ -21,7 +23,7 @@ use crate::theme::{NachoPalette, apply_gpui_theme_with_patch};
 use crate::transport::{LaunchMode, RefreshSignal, UiTransport, boot_in_process};
 
 use super::refresh_gate::RefreshGate;
-use super::{ConnectionStatus, NachoApp, WsTarget, resolve_theme_mode};
+use super::{ConnectionStatus, NachoApp, ToastItem, WsTarget, resolve_theme_mode};
 
 impl NachoApp {
     pub(super) fn begin_initial_sync(&mut self, launch_mode: LaunchMode, cx: &mut Context<Self>) {
@@ -127,23 +129,55 @@ impl NachoApp {
         .detach();
     }
 
-    pub fn dispatch_ui_action(&mut self, req: UiActionReq, cx: &mut Context<Self>) {
-        if req.service == "client.clipboard" {
-            if let Some(text) = req.payload.get("text").and_then(Value::as_str) {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
-            }
+    pub fn push_toast(
+        &mut self,
+        message: impl Into<String>,
+        is_danger: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let text = message.into();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             return;
         }
-        if self
-            .composer_submits
-            .iter()
-            .any(|(service, action_id)| *service == req.service && *action_id == req.action_id)
-        {
-            self.arm_chat_follow();
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.saturating_add(1);
+        if self.toasts.len() >= 3 {
+            self.toasts.remove(0);
+        }
+        self.toasts.push(ToastItem {
+            id,
+            message: trimmed.to_owned(),
+            is_danger,
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(3500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let before = this.toasts.len();
+                this.toasts.retain(|t| t.id != id);
+                if this.toasts.len() != before {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn dispatch_ui_action(&mut self, req: UiActionReq, cx: &mut Context<Self>) {
+        if self.try_handle_client_action(&req, cx) {
+            return;
         }
         let Some(transport) = self.transport.as_ref().map(Arc::clone) else {
             return;
         };
+        let surface_id = req.surface_id.clone();
+        if !surface_id.is_empty() {
+            self.pending_actions.insert(surface_id.clone());
+            cx.notify();
+        }
         let runtime = Arc::clone(&self.runtime);
         let snapshot_gen = Arc::clone(&self.snapshot_gen);
         let action_in_flight = Arc::clone(&self.action_in_flight);
@@ -155,11 +189,11 @@ impl NachoApp {
         if suppresses_burst {
             action_in_flight.fetch_add(1, Ordering::SeqCst);
         }
-
         cx.spawn(async move |this, cx| {
             let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
-            let result = run_on_tokio(&runtime, async move {
+            let outcome = run_on_tokio(&runtime, async move {
                 let res = transport.dispatch_ui_action(&req).await;
+                let toast = extract_action_toast(&res);
                 let snapshot_started = Instant::now();
                 let snap = match res {
                     Ok(_) => transport.get_ui_snapshot().await,
@@ -169,16 +203,41 @@ impl NachoApp {
                     action_in_flight.fetch_sub(1, Ordering::SeqCst);
                     let _ = notify_tx.send(RefreshSignal::ActionFinished { snapshot_started });
                 }
-                snap
+                Ok((snap, toast))
             })
             .await;
+            let (result, toast) = match outcome {
+                Ok(pair) => pair,
+                Err(err) => (Err(err), None),
+            };
             let _ = this.update(cx, |this, cx| {
-                if this.apply_snapshot_if_newer(seq, result, cx) {
-                    cx.notify();
+                this.pending_actions.remove(&surface_id);
+                if let Some((msg, is_danger)) = toast {
+                    this.push_toast(msg, is_danger, cx);
                 }
+                let _ = this.apply_snapshot_if_newer(seq, result, cx);
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    fn try_handle_client_action(&mut self, req: &UiActionReq, cx: &mut Context<Self>) -> bool {
+        if req.service == "client.clipboard" {
+            if let Some(text) = req.payload.get("text").and_then(Value::as_str) {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
+                self.push_toast("Copied to clipboard", false, cx);
+            }
+            return true;
+        }
+        if self
+            .composer_submits
+            .iter()
+            .any(|(service, action_id)| *service == req.service && *action_id == req.action_id)
+        {
+            self.arm_chat_follow();
+        }
+        false
     }
 
 
@@ -564,6 +623,18 @@ pub fn is_session_update(raw: &str) -> bool {
         .and_then(|v| v.get("method").and_then(Value::as_str).map(str::to_owned))
         .as_deref()
         == Some("session/update")
+}
+
+fn extract_action_toast(res: &Result<UiActionRes, ClientError>) -> Option<(String, bool)> {
+    match res {
+        Ok(action_res) => action_res
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|m| (m.to_owned(), !action_res.ok)),
+        Err(err) => Some((err.to_string(), true)),
+    }
 }
 
 async fn run_on_tokio<T: Send + 'static>(

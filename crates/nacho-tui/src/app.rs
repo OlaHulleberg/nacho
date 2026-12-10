@@ -236,15 +236,14 @@ fn spawn_action(
 ) {
     tokio::spawn(async move {
         match transport.dispatch_ui_action(&req).await {
-            Ok(res) if !res.ok => {
-                if let Some(msg) = res.message {
-                    let _ = toast_tx.send(msg);
+            Ok(res) => {
+                if let Some(msg) = res.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                    let _ = toast_tx.send(msg.to_owned());
                 }
             }
             Err(err) => {
                 let _ = toast_tx.send(err.to_string());
             }
-            Ok(_) => {}
         }
         let _ = notify_tx.send(RefreshSignal::ActionFinished);
     });

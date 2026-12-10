@@ -483,13 +483,26 @@ fn harness_row(
     if !expanded {
         return header;
     }
+    let checked_note = auth
+        .and_then(|s| s.checked_at_ms)
+        .map(format_checked_time);
+    let auth_view = HarnessAuthView {
+        signed_in,
+        host_ready,
+        auth_text: &auth_text,
+        checked_note: checked_note.as_deref(),
+    };
     vcol(
         0,
-        vec![
-            header,
-            harness_expanded_panel(acp, harness, signed_in, host_ready, &auth_text),
-        ],
+        vec![header, harness_expanded_panel(acp, harness, &auth_view)],
     )
+}
+
+struct HarnessAuthView<'a> {
+    signed_in: bool,
+    host_ready: bool,
+    auth_text: &'a str,
+    checked_note: Option<&'a str>,
 }
 
 fn harness_sign_in_btn(harness: &AcpHarnessProfile, host_ready: bool) -> UiNode {
@@ -507,11 +520,9 @@ fn harness_sign_in_btn(harness: &AcpHarnessProfile, host_ready: bool) -> UiNode 
 fn harness_expanded_panel(
     acp: &ListAcpRemoteRes,
     harness: &AcpHarnessProfile,
-    signed_in: bool,
-    host_ready: bool,
-    auth_text: &str,
+    auth: &HarnessAuthView<'_>,
 ) -> UiNode {
-    let mut rows = vec![harness_auth_row(harness, signed_in, host_ready, auth_text)];
+    let mut rows = vec![harness_auth_row(harness, auth)];
     if !acp.hosts.is_empty() {
         rows.push(harness_host_row(acp, harness));
     }
@@ -535,13 +546,8 @@ fn harness_expanded_panel(
     inline_panel(rows)
 }
 
-fn harness_auth_row(
-    harness: &AcpHarnessProfile,
-    signed_in: bool,
-    host_ready: bool,
-    auth_text: &str,
-) -> UiNode {
-    let auth_actions = if signed_in {
+fn harness_auth_row(harness: &AcpHarnessProfile, auth: &HarnessAuthView<'_>) -> UiNode {
+    let auth_actions = if auth.signed_in {
         vec![
             Btn::ui(format!("compute-recheck-{}", harness.id), "check_harness_auth")
                 .label("Re-check")
@@ -556,22 +562,48 @@ fn harness_auth_row(
                 .build(),
         ]
     } else {
-        vec![harness_sign_in_btn(harness, host_ready)]
+        vec![harness_sign_in_btn(harness, auth.host_ready)]
     };
+    let mut left_lines = vec![
+        bold("Thinks with", TextSize::Xs, UiTone::Muted),
+        text(auth.auth_text, TextSize::Xs, UiTone::Default),
+    ];
+    if let Some(note) = auth.checked_note {
+        left_lines.push(text(note, TextSize::Xs, UiTone::Muted));
+    }
     hrow(
         12,
         Justify::Between,
-        vec![
-            vcol(
-                2,
-                vec![
-                    bold("Thinks with", TextSize::Xs, UiTone::Muted),
-                    text(auth_text, TextSize::Xs, UiTone::Default),
-                ],
-            ),
-            hrow(8, Justify::End, auth_actions),
-        ],
+        vec![vcol(2, left_lines), hrow(8, Justify::End, auth_actions)],
     )
+}
+
+#[cfg(feature = "native")]
+fn format_checked_time(checked_at_ms: u64) -> String {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let diff_secs = now_ms.saturating_sub(checked_at_ms) / 1000;
+    if diff_secs < 10 {
+        "Last checked just now".to_owned()
+    } else if diff_secs < 60 {
+        format!("Last checked {diff_secs}s ago")
+    } else if diff_secs < 3600 {
+        format!("Last checked {}m ago", diff_secs / 60)
+    } else if diff_secs < 86_400 {
+        format!("Last checked {}h ago", diff_secs / 3600)
+    } else {
+        format!("Last checked {}d ago", diff_secs / 86_400)
+    }
+}
+
+#[cfg(not(feature = "native"))]
+fn format_checked_time(checked_at_ms: u64) -> String {
+    let secs = (checked_at_ms / 1000) % 86_400;
+    let hh = secs / 3600;
+    let mm = (secs % 3600) / 60;
+    format!("Last checked {hh:02}:{mm:02} UTC")
 }
 
 fn harness_host_row(acp: &ListAcpRemoteRes, harness: &AcpHarnessProfile) -> UiNode {

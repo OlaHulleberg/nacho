@@ -1434,6 +1434,15 @@ button {
   pointer-events: none;
 }
 
+.n-btn.is-pending {
+  opacity: 0.72;
+  cursor: progress;
+}
+
+.n-btn.is-pending .n-btn-glyph {
+  animation: n-spin 0.8s linear infinite;
+}
+
 .n-btn-circle-send:disabled,
 .n-btn-circle-stop:disabled {
   opacity: 1;
@@ -3210,6 +3219,12 @@ button {
   from {
     opacity: 0;
     transform: scale(0.97);
+  }
+}
+
+@keyframes n-spin {
+  to {
+    transform: rotate(360deg);
   }
 }
 

@@ -22,20 +22,19 @@ enum SpendMode {
 pub(crate) fn render(sb: &ListSandboxesRes, ui_state: &ComputeUiState) -> UiNode {
     let mode = current_mode(sb);
     let pct = uniform_u8(sb.providers.iter().map(|p| p.budget.safety_margin_pct)).unwrap_or(90);
-    let top = hrow(
-        12,
-        Justify::Between,
+    let label_col = boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(2),
+            flex_grow: Some(1),
+            ..NodeStyle::default()
+        },
         vec![
-            vcol(
-                2,
-                vec![
-                    bold("Compute spend limit", TextSize::Sm, UiTone::Default),
-                    text(mode_summary(mode, pct), TextSize::Xs, UiTone::Muted),
-                ],
-            ),
-            segmented(mode_items(mode)),
+            bold("Compute spend limit", TextSize::Sm, UiTone::Default),
+            text(mode_summary(mode, pct), TextSize::Xs, UiTone::Muted),
         ],
     );
+    let top = hrow(12, Justify::Between, vec![label_col, segmented(mode_items(mode))]);
     let mut stack = vec![top];
     match mode {
         SpendMode::Included => stack.push(included_range_control(pct)),
@@ -71,7 +70,7 @@ fn mode_items(mode: SpendMode) -> Vec<SegItem> {
     vec![
         SegItem::ui(
             "compute-mode-included",
-            "Included only",
+            "Included",
             matches!(mode, SpendMode::Included),
             "set_spend_mode",
             json!({ "mode": "included" }),
@@ -96,20 +95,19 @@ fn mode_items(mode: SpendMode) -> Vec<SegItem> {
 fn mode_summary(mode: SpendMode, pct: u8) -> String {
     match mode {
         SpendMode::Included if pct == 0 => {
-            "Cloud sandboxes paused at 0% of included compute · $0 extra (not AI spend)".to_owned()
+            "Cloud sandboxes paused at 0% · $0 extra (not AI spend)".to_owned()
         }
         SpendMode::Included if pct == 100 => {
-            "Uses up to 100% of included monthly compute · $0 extra (not AI spend)".to_owned()
+            "Uses up to 100% of included compute · $0 extra (not AI spend)".to_owned()
         }
-        SpendMode::Included => format!(
-            "Stops cloud sandboxes at {pct}% of included monthly compute · $0 extra (not AI spend)"
-        ),
-        SpendMode::OverageCap(cents) => format!(
-            "Uses included monthly compute + up to {} extra/mo (not AI spend)",
-            format_usd(cents)
-        ),
+        SpendMode::Included => {
+            format!("Stops sandboxes at {pct}% of included compute (not AI spend)")
+        }
+        SpendMode::OverageCap(cents) => {
+            format!("Included compute + up to {}/mo extra (not AI spend)", format_usd(cents))
+        }
         SpendMode::Unlimited => {
-            "No cap · cloud sandboxes keep running past included compute (not AI spend)".to_owned()
+            "No cap · keeps running past included compute (not AI spend)".to_owned()
         }
     }
 }

@@ -75,7 +75,7 @@ async fn probe_cli_status(
     spec: &AcpHarnessAuthSpec,
     checked_at_ms: Option<u64>,
 ) -> AcpAuthStatus {
-    let mut cmd = Command::new(&harness.command);
+    let mut cmd = Command::new(resolve_binary(&harness.command));
     cmd.args(&spec.status_args)
         .env("PATH", extended_path())
         .env("NO_COLOR", "1")
@@ -354,7 +354,7 @@ async fn ensure_cli_installed(program: &str, spec: &AcpHarnessAuthSpec) -> Resul
     Ok(())
 }
 
-fn extended_path() -> String {
+pub(crate) fn extended_path() -> String {
     let base = std::env::var("PATH").unwrap_or_default();
     let mut parts: Vec<String> = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
@@ -367,6 +367,22 @@ fn extended_path() -> String {
         parts.push(base);
     }
     parts.join(":")
+}
+
+pub(crate) fn resolve_binary(program: &str) -> String {
+    if program.contains('/') {
+        return program.to_owned();
+    }
+    for dir in extended_path().split(':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = std::path::Path::new(dir).join(program);
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    program.to_owned()
 }
 
 fn binary_exists(program: &str) -> bool {

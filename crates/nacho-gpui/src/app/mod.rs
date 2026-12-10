@@ -14,10 +14,11 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState, TextareaState};
 use gpui_component::text::{TextViewState, TextViewStyle};
-use gpui_component::{Disableable as _, Sizable as _, Size, h_flex, v_flex};
+use gpui_component::{Disableable as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use nacho_contracts::ui::{DropdownItem, SuggestGroup, UiNode, UiSnapshot};
 use tokio::sync::{mpsc, watch};
 
+use crate::assets::resolve_icon_path;
 use crate::client::{DEFAULT_LOCAL_RPC_URL, EndpointKind, NachoClient};
 use crate::media::{self, LightboxState, PendingFile, PendingImage};
 use crate::render_chat_list::VirtualScrollEntry;
@@ -92,6 +93,13 @@ pub enum DragState {
 }
 
 #[derive(Debug, Clone)]
+pub struct ToastItem {
+    pub id: u64,
+    pub message: String,
+    pub is_danger: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct ContextMenuState {
     pub id: String,
     pub position: Point<Pixels>,
@@ -154,6 +162,9 @@ pub struct NachoApp {
     snapshot_gen: Arc<AtomicU64>,
     applied_gen: u64,
     action_in_flight: Arc<AtomicU64>,
+    pub pending_actions: HashSet<String>,
+    pub toasts: Vec<ToastItem>,
+    pub(super) next_toast_id: u64,
 }
 
 impl NachoApp {
@@ -232,6 +243,9 @@ impl NachoApp {
             snapshot_gen: Arc::new(AtomicU64::new(0)),
             applied_gen: 0,
             action_in_flight: Arc::new(AtomicU64::new(0)),
+            pending_actions: HashSet::new(),
+            toasts: Vec::new(),
+            next_toast_id: 1,
         }
     }
 }
@@ -310,8 +324,61 @@ impl Render for NachoApp {
         if let Some(lb) = self.lightbox.clone() {
             root = root.child(media::render_lightbox_overlay(&lb, palette, cx));
         }
+        if !self.toasts.is_empty() {
+            root = root.child(render_toasts_overlay(&self.toasts, palette));
+        }
         root
     }
+}
+
+fn render_toasts_overlay(toasts: &[ToastItem], palette: NachoPalette) -> impl IntoElement {
+    let cards: Vec<_> = toasts
+        .iter()
+        .map(|toast| {
+            let icon_name = if toast.is_danger {
+                "circle-alert"
+            } else {
+                "check"
+            };
+            let icon_color = if toast.is_danger {
+                palette.failed_fg
+            } else {
+                palette.active_fg
+            };
+            h_flex()
+                .items_center()
+                .gap_2()
+                .max_w(px(420.))
+                .px_3()
+                .py_2()
+                .rounded(px(10.))
+                .bg(palette.card)
+                .border_1()
+                .border_color(palette.border_strong)
+                .shadow_lg()
+                .child(
+                    Icon::empty()
+                        .path(resolve_icon_path(icon_name))
+                        .size(px(14.))
+                        .text_color(icon_color)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(palette.text)
+                        .child(toast.message.clone()),
+                )
+        })
+        .collect();
+    v_flex()
+        .absolute()
+        .bottom(px(20.))
+        .right(px(20.))
+        .items_end()
+        .gap_2()
+        .children(cards)
 }
 
 fn setup_mode_transport(

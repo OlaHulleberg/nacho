@@ -115,8 +115,9 @@ async fn spawn_acp_process(
     req: &AcpProxyTurnReq,
     args: Vec<String>,
 ) -> Result<WarmAcpProcess, String> {
-    let mut cmd = Command::new(&req.harness.command);
+    let mut cmd = Command::new(crate::auth::resolve_binary(&req.harness.command));
     cmd.args(&args)
+        .env("PATH", crate::auth::extended_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -135,8 +136,9 @@ async fn spawn_acp_process(
 
 async fn spawn_bare_acp(harness: &AcpHarnessProfile) -> Result<WarmAcpProcess, String> {
     let args = full_args(harness);
-    let mut cmd = Command::new(&harness.command);
+    let mut cmd = Command::new(crate::auth::resolve_binary(&harness.command));
     cmd.args(&args)
+        .env("PATH", crate::auth::extended_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

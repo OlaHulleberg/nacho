@@ -387,6 +387,28 @@ fn model_item_grouping(
 
 fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
     let mut items = model_choice_items(providers, "composer-model");
+    if providers.state.ready && !providers.state.active_provider_id.is_empty() {
+        items.push(DropdownItem {
+            id: "composer-model-refresh".to_owned(),
+            label: "Refresh models".to_owned(),
+            subtitle: None,
+            icon: Some("refresh-cw".to_owned()),
+            badge: None,
+            group: None,
+            group_icon: None,
+            subgroup: None,
+            subgroup_icon: None,
+            divider: MenuDivider::Before,
+            active: false,
+            disabled: false,
+            tone: UiTone::Default,
+            service: SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "refresh_models".to_owned(),
+            payload: json!({ "provider_id": providers.state.active_provider_id }),
+            pin: None,
+        });
+    }
     items.push(DropdownItem {
         id: "composer-model-configure".to_owned(),
         label: "Configure agents...".to_owned(),

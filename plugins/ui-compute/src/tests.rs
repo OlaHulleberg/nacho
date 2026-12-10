@@ -651,7 +651,7 @@ fn toggle_compute_enabled_pauses_sandbox_and_acp_host_together() {
     let rendered = serde_json::to_string(&page).unwrap();
     assert!(rendered.contains("compute-toggle-shared-vm"));
     assert!(rendered.contains("Compute spend limit"));
-    assert!(rendered.contains("Included only"));
+    assert!(rendered.contains("Included"));
     assert!(rendered.contains("+ Overage"));
     assert!(rendered.contains("Unlimited"));
 

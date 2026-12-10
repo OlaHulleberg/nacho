@@ -240,17 +240,34 @@ export function boot(transport, options = {}) {
       if (payload && typeof payload.text === "string") ctx.copyText(payload.text);
       return;
     }
+    const actionKey = typeof req.surface_id === "string" && req.surface_id.length > 0 ? req.surface_id : null;
+    if (actionKey) {
+      state.pendingActions.add(actionKey);
+      schedule(true);
+    }
     gate.beginAction();
-    const sent = await transport.dispatchAction(req).then(
-      () => true,
-      (error) => {
-        handleFailure(error);
-        return false;
-      },
-    );
-    const snapshotStartedAt = performance.now();
-    if (sent) await fetchAndApply(true);
-    gate.endAction(sent ? snapshotStartedAt : Number.NEGATIVE_INFINITY);
+    let sent = false;
+    let snapshotStartedAt = Number.NEGATIVE_INFINITY;
+    try {
+      const outcome = await transport.dispatchAction(req).then(
+        (res) => ({ ok: /** @type {const} */ (true), res }),
+        (error) => {
+          handleFailure(error);
+          return { ok: /** @type {const} */ (false), res: null };
+        },
+      );
+      sent = outcome.ok;
+      snapshotStartedAt = performance.now();
+      if (sent) await fetchAndApply(true);
+      const msg = outcome.res && typeof outcome.res.message === "string" ? outcome.res.message.trim() : "";
+      if (msg) toast(msg, outcome.res?.ok === false ? "danger" : "default");
+    } finally {
+      if (actionKey) {
+        state.pendingActions.delete(actionKey);
+        schedule(true);
+      }
+      gate.endAction(sent ? snapshotStartedAt : Number.NEGATIVE_INFINITY);
+    }
   }
 
   /** @returns {VChild} */
