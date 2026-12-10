@@ -37,6 +37,9 @@ nacho-ui-shell = { path = "../../ui-shell", features = ["native"] }
 nacho-ui-sidebar = { path = "../../ui-sidebar", features = ["native"] }
 nacho-ui-conversation = { path = "../../ui-conversation", features = ["native"] }
 nacho-ui-workbench = { path = "../../ui-workbench", features = ["native"] }
+nacho-sandbox-registry = { path = "../../sandbox-registry", features = ["native"] }
+nacho-sandbox-boat = { path = "../../sandbox-boat", features = ["native"] }
+nacho-sandbox-cloudflare = { path = "../../sandbox-cloudflare", features = ["native"] }
 worker = "0.9"
 futures-channel = "0.3"
 futures-util = "0.3"

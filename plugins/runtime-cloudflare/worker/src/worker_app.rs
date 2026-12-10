@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use crate::{container_cf, exec_cf, http_cf, kernel_control_cf, storage_do, stream_cf};
+use crate::{container_cf, exec_cf, http_cf, kernel_control_cf, sandbox_cf, storage_do, stream_cf};
 
 use llm::LlmNativePlugin;
 use nacho_accounts::AccountsNativePlugin;
@@ -9,6 +9,8 @@ use nacho_codemode::CodeModeNativePlugin;
 use nacho_commands::CommandsNativePlugin;
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
 use nacho_contracts::exec::RepoHydration;
+use nacho_contracts::runtime::ComputeState;
+use nacho_contracts::sandbox::SandboxSessionReq;
 use nacho_contracts::services;
 use nacho_contracts::session::GetEventsReq;
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes, WriteFileReq};
@@ -25,6 +27,9 @@ use nacho_provider_openai::ProviderOpenaiNativePlugin;
 use nacho_provider_opencode_go::ProviderOpencodeGoNativePlugin;
 use nacho_provider_openrouter::ProviderOpenrouterNativePlugin;
 use nacho_providers::ProvidersNativePlugin;
+use nacho_sandbox_boat::SandboxBoatNativePlugin;
+use nacho_sandbox_cloudflare::SandboxCloudflareNativePlugin;
+use nacho_sandbox_registry::SandboxRegistryNativePlugin;
 use nacho_catalog_models_dev::CatalogModelsDevNativePlugin;
 use nacho_swarm::SwarmNativePlugin;
 use nacho_tools_core::ToolsCoreNativePlugin;
@@ -185,10 +190,10 @@ async fn read_json<T: DeserializeOwned>(req: &mut Request) -> Result<T, KernelEr
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Response> {
+    let path = req.path();
     if let Some(denied) = check_auth(&req, &env) {
         return denied;
     }
-    let path = req.path();
     let Some(name) = object_name(&path) else {
         return not_found_response();
     };
@@ -206,13 +211,17 @@ pub struct NachoSessionDo {
 }
 
 impl NachoSessionDo {
-    async fn boot_kernel(&self) -> Result<Kernel, KernelError> {
+    async fn boot_kernel(&self, object_name: &str) -> Result<Kernel, KernelError> {
         let kernel = Kernel::new();
         let storage = DoSqliteStoragePlugin::new(self.state.storage().sql(), self.hub.clone());
         let bridge = CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone());
         let plugins: Vec<Arc<dyn PluginInstance>> = vec![
             Arc::new(storage),
             Arc::new(CfHttpPlugin::default()),
+            Arc::new(sandbox_cf::CfContainerBackendPlugin::new(
+                self.env.clone(),
+                self.hub.clone(),
+            )),
             Arc::new(CfExecRouterPlugin::new(self.env.clone(), self.hub.clone())),
             Arc::new(bridge),
             Arc::new(kernel_control_cf::CfKernelControlPlugin::new(kernel.clone())),
@@ -239,6 +248,9 @@ impl NachoSessionDo {
             Arc::new(ProviderOpencodeGoNativePlugin::new()),
             Arc::new(ThemeObsidianNativePlugin::new()),
             Arc::new(ShellNativePlugin::new()),
+            Arc::new(SandboxRegistryNativePlugin::new()),
+            Arc::new(SandboxCloudflareNativePlugin::new()),
+            Arc::new(SandboxBoatNativePlugin::new()),
             Arc::new(SidebarNativePlugin::new()),
             Arc::new(ConversationNativePlugin::new()),
             Arc::new(WorkbenchNativePlugin::new()),
@@ -246,16 +258,18 @@ impl NachoSessionDo {
         for plugin in plugins {
             kernel.register_plugin(plugin, Payload::empty()).await?;
         }
+        sandbox_cf::seed_boat_secret(&kernel, &self.env).await;
+        sandbox_cf::sync_from_pool_if_needed(&kernel, &self.env, object_name).await;
         kernel_control_cf::apply_persisted_disabled(&kernel).await;
         tracing::debug!("cloud kernel booted");
         Ok(kernel)
     }
 
-    async fn kernel(&self) -> Result<Kernel, KernelError> {
+    async fn kernel(&self, object_name: &str) -> Result<Kernel, KernelError> {
         if let Some(kernel) = self.kernel.borrow().clone() {
             return Ok(kernel);
         }
-        let kernel = self.boot_kernel().await?;
+        let kernel = self.boot_kernel(object_name).await?;
         *self.kernel.borrow_mut() = Some(kernel.clone());
         Ok(kernel)
     }
@@ -431,12 +445,40 @@ impl NachoSessionDo {
         json_response(&json!({ "ok": true }), 200)
     }
 
-    async fn compute_status(&self, session_id: &str) -> Result<Response, KernelError> {
+    async fn compute_status(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+    ) -> Result<Response, KernelError> {
+        let req = SandboxSessionReq {
+            session_id: session_id.to_owned(),
+        };
+        if let Ok(out) = kernel
+            .call_service(services::SANDBOXES, "compute_status", Payload::json(&req)?)
+            .await
+            && let Ok(status) = out.parse_json::<nacho_contracts::runtime::ComputeStatus>()
+            && status.state != ComputeState::None
+        {
+            return json_response(&status, 200);
+        }
         let status = container_cf::status(&self.env, session_id).await;
         json_response(&status, 200)
     }
 
-    async fn compute_sleep(&self, session_id: &str) -> Result<Response, KernelError> {
+    async fn compute_sleep(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+    ) -> Result<Response, KernelError> {
+        let req = SandboxSessionReq {
+            session_id: session_id.to_owned(),
+        };
+        if let Ok(out) = kernel
+            .call_service(services::SANDBOXES, "sleep_compute", Payload::json(&req)?)
+            .await
+        {
+            return payload_response(out);
+        }
         match container_cf::sleep(&self.env, session_id).await {
             Ok(status) => json_response(&status, 200),
             Err(err) => json_response(&json!({ "error": err }), 400),
@@ -448,6 +490,17 @@ impl NachoSessionDo {
         kernel: &Kernel,
         session_id: &str,
     ) -> Result<Response, KernelError> {
+        let req = SandboxSessionReq {
+            session_id: session_id.to_owned(),
+        };
+        if let Ok(out) = kernel
+            .call_service(services::SANDBOXES, "remote_changes", Payload::json(&req)?)
+            .await
+            && let Ok(val) = out.parse_json::<Value>()
+            && !val.is_null()
+        {
+            return json_response(&val, 200);
+        }
         if let Ok(Some(container_changes)) = container_cf::fetch_changes(&self.env, session_id).await
         {
             return json_response(&container_changes, 200);
@@ -519,7 +572,7 @@ impl NachoSessionDo {
     }
 
     async fn dispatch_ui(&self, path: &str, req: &mut Request) -> Result<Response, KernelError> {
-        let kernel = self.kernel().await?;
+        let kernel = self.kernel(UI_OBJECT).await?;
         match (req.method().as_ref(), path) {
             ("GET", "/ui") => self.ui_snapshot(&kernel).await,
             ("POST", "/ui/action") => self.ui_action(&kernel, req).await,
@@ -535,7 +588,7 @@ impl NachoSessionDo {
         let Some((session_id, endpoint)) = split_session_path(&path) else {
             return json_response(&json!({ "error": NOT_FOUND }), 404);
         };
-        let kernel = self.kernel().await?;
+        let kernel = self.kernel(session_id).await?;
         self.dispatch_session(&kernel, session_id, endpoint, req)
             .await
     }
@@ -547,20 +600,46 @@ impl NachoSessionDo {
         endpoint: &str,
         req: &mut Request,
     ) -> Result<Response, KernelError> {
-        match (req.method().as_ref(), endpoint) {
-            ("GET", "status") => self.status(kernel),
-            ("POST", "turn") => self.run_turn(kernel, session_id, req).await,
-            ("POST", "turn/stream") => self.run_turn_stream(kernel, session_id, req).await,
-            ("POST", "resume") => self.resume(kernel, session_id, req).await,
-            ("POST", "resume/stream") => self.resume_stream(kernel, session_id, req).await,
-            ("GET", "events") => self.get_events(kernel, session_id, req).await,
-            ("GET", "workspace") => self.get_workspace(kernel, session_id).await,
-            ("POST", "workspace") => self.sync_workspace(kernel, session_id, req).await,
-            ("POST", "hydrate") => self.set_hydration(kernel, session_id, req).await,
-            ("GET", "compute/status") => self.compute_status(session_id).await,
-            ("POST", "compute/sleep") => self.compute_sleep(session_id).await,
-            ("GET", "changes") => self.remote_changes(kernel, session_id).await,
-            ("POST", service_path) if service_path.starts_with("service/") => {
+        match req.method().as_ref() {
+            "GET" => self.dispatch_session_get(kernel, session_id, endpoint, req).await,
+            "POST" => self.dispatch_session_post(kernel, session_id, endpoint, req).await,
+            _ => json_response(&json!({ "error": NOT_FOUND }), 404),
+        }
+    }
+
+    async fn dispatch_session_get(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+        endpoint: &str,
+        req: &Request,
+    ) -> Result<Response, KernelError> {
+        match endpoint {
+            "status" => self.status(kernel),
+            "events" => self.get_events(kernel, session_id, req).await,
+            "workspace" => self.get_workspace(kernel, session_id).await,
+            "compute/status" => self.compute_status(kernel, session_id).await,
+            "changes" => self.remote_changes(kernel, session_id).await,
+            _ => json_response(&json!({ "error": NOT_FOUND }), 404),
+        }
+    }
+
+    async fn dispatch_session_post(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+        endpoint: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        match endpoint {
+            "turn" => self.run_turn(kernel, session_id, req).await,
+            "turn/stream" => self.run_turn_stream(kernel, session_id, req).await,
+            "resume" => self.resume(kernel, session_id, req).await,
+            "resume/stream" => self.resume_stream(kernel, session_id, req).await,
+            "workspace" => self.sync_workspace(kernel, session_id, req).await,
+            "hydrate" => self.set_hydration(kernel, session_id, req).await,
+            "compute/sleep" => self.compute_sleep(kernel, session_id).await,
+            service_path if service_path.starts_with("service/") => {
                 self.call_service(kernel, service_path, req).await
             }
             _ => json_response(&json!({ "error": NOT_FOUND }), 404),

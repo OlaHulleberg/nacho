@@ -15,7 +15,7 @@ const ALLOWED_CORE_CRATES: [&str; 8] = [
     "nacho-wit",
 ];
 
-const FORBIDDEN_VENDOR_TOKENS: [&str; 10] = [
+const FORBIDDEN_VENDOR_TOKENS: [&str; 11] = [
     "cloudflare",
     "wrangler",
     "hetzner",
@@ -26,6 +26,7 @@ const FORBIDDEN_VENDOR_TOKENS: [&str; 10] = [
     "cloudonboarding",
     "workers.dev",
     "models.dev",
+    "boat.dev",
 ];
 
 const FORBIDDEN_PROVIDER_TOKENS: [&str; 6] = [
@@ -222,6 +223,7 @@ fn generic_registries_and_ui_plugins_avoid_vendor_hardcoding() {
     let root = repo_root();
     let dirs = [
         "plugins/runtime-registry/src",
+        "plugins/sandbox-registry/src",
         "plugins/accounts/src",
         "plugins/ui-registry/src",
         "plugins/ui-shell/src",

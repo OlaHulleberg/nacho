@@ -1,0 +1,422 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use nacho_contracts::exec::{ExecBackendHint, ExecRequest, ExecResult};
+use nacho_contracts::sandbox::{
+    ListSandboxesRes, ProbeSandboxUsageReq, ProbeSandboxUsageRes, RecordSandboxUsageReq,
+    RegisterSandboxReq, SandboxBudgetPolicy, SandboxExecReq, SandboxExecRes, SandboxProbeRes,
+    SandboxProvider, SandboxRateCard, SandboxReadiness, SandboxUsageDelta, SelectSandboxReq,
+    SelectSandboxRes, UsageSource,
+};
+use nacho_contracts::services;
+use nacho_contracts::storage::{KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
+use serde_json::Value;
+
+use crate::api;
+use crate::host::{Host, HostError, HostFuture, block_on, encode};
+
+#[derive(Default)]
+struct FakeHost {
+    kv: Mutex<BTreeMap<(String, String), Value>>,
+    exec_errors: Mutex<BTreeMap<String, HostError>>,
+    probes: Mutex<BTreeMap<String, SandboxProbeRes>>,
+    emitted: Mutex<Vec<String>>,
+}
+
+impl FakeHost {
+    fn fail_exec(&self, service: &str, code: &str, msg: &str) {
+        self.exec_errors
+            .lock()
+            .unwrap()
+            .insert(service.to_owned(), HostError::new(code, msg));
+    }
+
+    fn set_probe(&self, service: &str, probe: SandboxProbeRes) {
+        self.probes
+            .lock()
+            .unwrap()
+            .insert(service.to_owned(), probe);
+    }
+
+    fn storage_call(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "kv_get" => {
+                let req: KvGetReq = serde_json::from_value(input).unwrap();
+                let value = self
+                    .kv
+                    .lock()
+                    .unwrap()
+                    .get(&(req.namespace, req.key))
+                    .cloned();
+                encode(&KvGetRes { value })
+            }
+            "kv_put" => {
+                let req: KvPutReq = serde_json::from_value(input).unwrap();
+                self.kv
+                    .lock()
+                    .unwrap()
+                    .insert((req.namespace, req.key), req.value);
+                Ok(Value::Null)
+            }
+            "kv_delete" => {
+                let req: KvDeleteReq = serde_json::from_value(input).unwrap();
+                self.kv.lock().unwrap().remove(&(req.namespace, req.key));
+                Ok(Value::Null)
+            }
+            "kv_list" => {
+                let req: KvListReq = serde_json::from_value(input).unwrap();
+                let entries: Vec<KvEntry> = self
+                    .kv
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((ns, key), _)| {
+                        ns == &req.namespace
+                            && (req.prefix.is_empty() || key.starts_with(&req.prefix))
+                    })
+                    .map(|((_, key), value)| KvEntry {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+                    .collect();
+                encode(&KvListRes { entries })
+            }
+            other => Err(HostError::new("unknown_method", other)),
+        }
+    }
+
+    fn provider_call(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "exec" => {
+                if let Some(err) = self.exec_errors.lock().unwrap().get(service).cloned() {
+                    return Err(err);
+                }
+                let req: SandboxExecReq = serde_json::from_value(input).unwrap();
+                encode(&SandboxExecRes {
+                    result: ExecResult {
+                        stdout: format!("ran on {service}: {}", req.exec.code),
+                        stderr: String::new(),
+                        exit_code: 0,
+                        file_changes: BTreeMap::new(),
+                        deleted_files: Vec::new(),
+                        backend_used: service.to_owned(),
+                    },
+                    provider_id: service.to_owned(),
+                    usage: SandboxUsageDelta {
+                        active_seconds: 60,
+                        billed_vm_seconds: 30,
+                        vcpu_seconds: 120,
+                        gib_seconds: 480,
+                        disk_gb_seconds: 1200,
+                        estimated_spend_cents: 1,
+                    },
+                    compute_status: None,
+                })
+            }
+            "probe_usage" => {
+                let probe = self
+                    .probes
+                    .lock()
+                    .unwrap()
+                    .get(service)
+                    .cloned()
+                    .unwrap_or_default();
+                encode(&probe)
+            }
+            other => Err(HostError::new("unknown_method", other)),
+        }
+    }
+}
+
+impl Host for FakeHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        let out = match service {
+            services::STORAGE => self.storage_call(method, input),
+            "service.ui.shell" => Ok(Value::Null),
+            services::KERNEL_CONTROL => Err(HostError::new("service_not_found", service)),
+            other => self.provider_call(other, method, input),
+        };
+        Box::pin(async move { out })
+    }
+
+    fn emit<'a>(&'a self, topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.emitted.lock().unwrap().push(topic.to_owned());
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn provider(id: &str, service: &str, priority: i32, budget: SandboxBudgetPolicy) -> SandboxProvider {
+    SandboxProvider {
+        id: id.to_owned(),
+        plugin_id: format!("plugin.{id}"),
+        service: service.to_owned(),
+        label: format!("Sandbox {id}"),
+        icon: "server".to_owned(),
+        description: format!("Provider {id}"),
+        priority,
+        readiness: SandboxReadiness::Ready,
+        status_detail: None,
+        instance_spec: Some("2 vCPU / 4 GiB".to_owned()),
+        supports_usage_probe: true,
+        default_budget: budget,
+        rate_card: SandboxRateCard {
+            vcpu: 2.0,
+            memory_gib: 4.0,
+            disk_gb: 20.0,
+            hourly_cost_cents: 1.8,
+            vm_rate_multiplier: 0.5,
+            per_vcpu_sec_microcents: 0,
+            per_gib_sec_microcents: 0,
+            per_disk_gb_sec_microcents: 0,
+        },
+        config_fields: Vec::new(),
+        actions: Vec::new(),
+    }
+}
+
+fn call(host: &FakeHost, method: &str, input: Value) -> Value {
+    block_on(api::dispatch(host, services::SANDBOXES, method, input)).unwrap()
+}
+
+fn call_err(host: &FakeHost, method: &str, input: Value) -> HostError {
+    block_on(api::dispatch(host, services::SANDBOXES, method, input)).unwrap_err()
+}
+
+#[test]
+fn headroom_weighted_balances_sessions_and_keeps_affinity() {
+    let host = FakeHost::default();
+    let p_a = provider(
+        "alpha",
+        "service.sandbox.alpha",
+        100,
+        SandboxBudgetPolicy {
+            included_vm_seconds: Some(10_000),
+            ..SandboxBudgetPolicy::default()
+        },
+    );
+    let p_b = provider(
+        "beta",
+        "service.sandbox.beta",
+        90,
+        SandboxBudgetPolicy {
+            included_vm_seconds: Some(10_000),
+            ..SandboxBudgetPolicy::default()
+        },
+    );
+    call(&host, "register", encode(&RegisterSandboxReq { provider: p_a }).unwrap());
+    call(&host, "register", encode(&RegisterSandboxReq { provider: p_b }).unwrap());
+
+    let s1: SelectSandboxRes = serde_json::from_value(call(
+        &host,
+        "select",
+        encode(&SelectSandboxReq {
+            session_id: "sess-1".to_owned(),
+            exclude_provider_ids: Vec::new(),
+            now_ms: Some(1_796_800_000_000),
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(s1.provider.id, "alpha");
+
+    let s1_again: SelectSandboxRes = serde_json::from_value(call(
+        &host,
+        "select",
+        encode(&SelectSandboxReq {
+            session_id: "sess-1".to_owned(),
+            exclude_provider_ids: Vec::new(),
+            now_ms: Some(1_796_800_000_000),
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(s1_again.provider.id, "alpha");
+
+    let s2: SelectSandboxRes = serde_json::from_value(call(
+        &host,
+        "select",
+        encode(&SelectSandboxReq {
+            session_id: "sess-2".to_owned(),
+            exclude_provider_ids: Vec::new(),
+            now_ms: Some(1_796_800_000_000),
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(s2.provider.id, "beta");
+}
+
+#[test]
+fn safety_margin_stops_provider_before_overage_and_routes_to_peer() {
+    let host = FakeHost::default();
+    let p_a = provider(
+        "alpha",
+        "service.sandbox.alpha",
+        100,
+        SandboxBudgetPolicy {
+            included_vcpu_seconds: Some(1_000),
+            included_gib_seconds: Some(1_000),
+            safety_margin_pct: 90,
+            allow_overage: false,
+            ..SandboxBudgetPolicy::default()
+        },
+    );
+    let p_b = provider(
+        "beta",
+        "service.sandbox.beta",
+        50,
+        SandboxBudgetPolicy {
+            included_vm_seconds: Some(10_000),
+            safety_margin_pct: 90,
+            allow_overage: false,
+            ..SandboxBudgetPolicy::default()
+        },
+    );
+    call(&host, "register", encode(&RegisterSandboxReq { provider: p_a }).unwrap());
+    call(&host, "register", encode(&RegisterSandboxReq { provider: p_b }).unwrap());
+    call(
+        &host,
+        "record_usage",
+        encode(&RecordSandboxUsageReq {
+            provider_id: "alpha".to_owned(),
+            delta: SandboxUsageDelta {
+                active_seconds: 100,
+                billed_vm_seconds: 0,
+                vcpu_seconds: 200,
+                gib_seconds: 910,
+                disk_gb_seconds: 0,
+                estimated_spend_cents: 0,
+            },
+            now_ms: Some(1_796_800_000_000),
+            period: None,
+        })
+        .unwrap(),
+    );
+
+    let pick: SelectSandboxRes = serde_json::from_value(call(
+        &host,
+        "select",
+        encode(&SelectSandboxReq {
+            session_id: "sess-new".to_owned(),
+            exclude_provider_ids: Vec::new(),
+            now_ms: Some(1_796_800_000_000),
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(pick.provider.id, "beta");
+
+    let list: ListSandboxesRes = serde_json::from_value(call(&host, "list", Value::Null)).unwrap();
+    let alpha = list.providers.iter().find(|v| v.provider.id == "alpha").unwrap();
+    assert!(!alpha.eligible);
+    assert_eq!(alpha.usage.remaining_included_pct, 9);
+}
+
+#[test]
+fn exec_fails_over_on_quota_exhausted_and_records_usage() {
+    let host = FakeHost::default();
+    let p_a = provider(
+        "alpha",
+        "service.sandbox.alpha",
+        100,
+        SandboxBudgetPolicy::default(),
+    );
+    let p_b = provider(
+        "beta",
+        "service.sandbox.beta",
+        50,
+        SandboxBudgetPolicy {
+            included_vm_seconds: Some(3_600),
+            ..SandboxBudgetPolicy::default()
+        },
+    );
+    call(&host, "register", encode(&RegisterSandboxReq { provider: p_a }).unwrap());
+    call(&host, "register", encode(&RegisterSandboxReq { provider: p_b }).unwrap());
+    host.fail_exec("service.sandbox.alpha", "sandbox_quota_exhausted", "plan exhausted");
+
+    let exec_req = SandboxExecReq {
+        exec: ExecRequest {
+            session_id: "sess-failover".to_owned(),
+            code: "cargo test".to_owned(),
+            language: "shell".to_owned(),
+            workspace_files: BTreeMap::new(),
+            backend: ExecBackendHint::Container,
+            timeout_ms: 30_000,
+            hydration: None,
+        },
+        cwd: String::new(),
+        env_vars: BTreeMap::new(),
+        pending_deletes: Vec::new(),
+        synced_hashes: BTreeMap::new(),
+        now_ms: Some(1_796_800_000_000),
+    };
+    let res: SandboxExecRes =
+        serde_json::from_value(call(&host, "exec", encode(&exec_req).unwrap())).unwrap();
+    assert_eq!(res.result.exit_code, 0);
+    assert!(res.result.stdout.contains("service.sandbox.beta"));
+}
+
+#[test]
+fn probe_usage_reconciles_live_remaining_vm_time() {
+    let host = FakeHost::default();
+    let p_a = provider(
+        "alpha",
+        "service.sandbox.alpha",
+        100,
+        SandboxBudgetPolicy {
+            included_vm_seconds: Some(2_000_000),
+            safety_margin_pct: 90,
+            allow_overage: false,
+            ..SandboxBudgetPolicy::default()
+        },
+    );
+    call(&host, "register", encode(&RegisterSandboxReq { provider: p_a }).unwrap());
+    host.set_probe(
+        "service.sandbox.alpha",
+        SandboxProbeRes {
+            active_instances: 2,
+            included_vm_seconds: Some(2_000_000),
+            remaining_vm_seconds: Some(150_000),
+            period_end: Some("2027-01-01T00:00:00Z".to_owned()),
+            note: Some("7.5% remaining".to_owned()),
+            ..SandboxProbeRes::default()
+        },
+    );
+
+    let probed: ProbeSandboxUsageRes = serde_json::from_value(call(
+        &host,
+        "probe_usage",
+        encode(&ProbeSandboxUsageReq {
+            provider_id: None,
+            now_ms: Some(1_796_800_000_000),
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    assert!(probed.errors.is_empty());
+    assert_eq!(probed.checked.len(), 1);
+    let view = &probed.checked[0];
+    assert_eq!(view.usage.source, UsageSource::Reconciled);
+    assert_eq!(view.usage.active_instances, 2);
+    assert_eq!(view.usage.remaining_included_pct, 7);
+    assert!(!view.eligible);
+
+    let err = call_err(
+        &host,
+        "select",
+        encode(&SelectSandboxReq {
+            session_id: "sess-blocked".to_owned(),
+            exclude_provider_ids: Vec::new(),
+            now_ms: Some(1_796_800_000_000),
+        })
+        .unwrap(),
+    );
+    assert_eq!(err.code, "sandbox_budget_exhausted");
+}

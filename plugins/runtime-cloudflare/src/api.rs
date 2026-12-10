@@ -434,8 +434,10 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     let config = load_config(host).await?;
     begin_turn_local(host, &request).await?;
     sync::sync_project_workspace(host, &config, &request.session_id).await;
+    sync::push_sandbox_pool(host, &config, &request.session_id).await;
     let result = execute_turn_with_recovery(host, &config, &request).await;
     finish_turn_local(host, &request.session_id).await;
+    sync::pull_sandbox_pool(host, &config).await;
     sync_remote_events(host, &config, &request.session_id).await;
     match result {
         Ok(response) => {

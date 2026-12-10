@@ -1,0 +1,418 @@
+use std::collections::BTreeMap;
+
+use nacho_contracts::http::{HttpRequest, HttpResponse};
+use nacho_contracts::services;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::host::{Host, HostError, call_json};
+use crate::manifest::{DEFAULT_API_BASE, DEFAULT_MACHINE_TYPE, DEFAULT_TTL_SECONDS};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct BoatConfig {
+    pub api_key: String,
+    #[serde(default = "default_api_base")]
+    pub api_base: String,
+    #[serde(default = "default_machine_type")]
+    pub machine_type: String,
+    #[serde(default = "default_ttl")]
+    pub ttl_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+}
+
+fn default_api_base() -> String {
+    DEFAULT_API_BASE.to_owned()
+}
+
+fn default_machine_type() -> String {
+    DEFAULT_MACHINE_TYPE.to_owned()
+}
+
+fn default_ttl() -> u64 {
+    DEFAULT_TTL_SECONDS
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BoatLimitsRes {
+    #[serde(default)]
+    pub can_start: bool,
+    #[serde(default)]
+    pub active_sandboxes: u32,
+    #[serde(default)]
+    pub max_active_sandboxes: u32,
+    #[serde(default)]
+    pub sandbox_plan_dollars: Option<f64>,
+    #[serde(default)]
+    pub plan_included: Option<BoatPlanIncluded>,
+    #[serde(default)]
+    pub starts: Option<BoatStarts>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BoatPlanIncluded {
+    #[serde(default)]
+    pub vm_hours: f64,
+    #[serde(default)]
+    pub vm_hours_remaining: f64,
+    #[serde(default)]
+    pub period_end: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BoatStarts {
+    #[serde(default)]
+    pub day: Option<BoatStartWindow>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BoatStartWindow {
+    #[serde(default)]
+    pub limit: u64,
+    #[serde(default)]
+    pub remaining: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BoatSandboxRecord {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BoatSandboxEnvelope {
+    #[serde(default)]
+    pub sandbox: BoatSandboxRecord,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BoatCommandRes {
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub stdout: String,
+    #[serde(default)]
+    pub stderr: String,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+}
+
+struct BoatCall<'a> {
+    method: &'a str,
+    path: &'a str,
+    body: Option<Value>,
+    idem_key: Option<&'a str>,
+}
+
+pub(crate) async fn get_limits<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+) -> Result<BoatLimitsRes, HostError> {
+    request_json(
+        host,
+        cfg,
+        BoatCall {
+            method: "GET",
+            path: "/limits",
+            body: None,
+            idem_key: None,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn create_sandbox<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    session_id: &str,
+    idem_key: &str,
+) -> Result<BoatSandboxRecord, HostError> {
+    let body = json!({
+        "type": cfg.machine_type,
+        "ttlSeconds": cfg.ttl_seconds.max(60),
+        "labels": {
+            "nacho_managed": "true",
+            "nacho_session": sanitize_label(session_id),
+        }
+    });
+    let env: BoatSandboxEnvelope = request_json(
+        host,
+        cfg,
+        BoatCall {
+            method: "POST",
+            path: "/sandboxes",
+            body: Some(body),
+            idem_key: Some(idem_key),
+        },
+    )
+    .await?;
+    Ok(env.sandbox)
+}
+
+pub(crate) async fn get_sandbox<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    sandbox_id: &str,
+) -> Result<Option<BoatSandboxRecord>, HostError> {
+    let path = format!("/sandboxes/{sandbox_id}");
+    let resp = send_raw(
+        host,
+        cfg,
+        BoatCall {
+            method: "GET",
+            path: &path,
+            body: None,
+            idem_key: None,
+        },
+    )
+    .await?;
+    if resp.status == 404 {
+        return Ok(None);
+    }
+    if resp.status >= 400 {
+        return Err(map_http_error(resp.status, &resp.body));
+    }
+    let parsed: BoatSandboxEnvelope = serde_json::from_str(&resp.body)
+        .map_err(|err| HostError::new("boat_decode", err.to_string()))?;
+    Ok(Some(parsed.sandbox))
+}
+
+pub(crate) async fn resume_sandbox<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    sandbox_id: &str,
+) -> Result<(), HostError> {
+    let path = format!("/sandboxes/{sandbox_id}/resume");
+    let body = json!({
+        "type": cfg.machine_type,
+        "ttlSeconds": cfg.ttl_seconds.max(60),
+    });
+    let _: Value = request_json(
+        host,
+        cfg,
+        BoatCall {
+            method: "POST",
+            path: &path,
+            body: Some(body),
+            idem_key: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn stop_sandbox<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    sandbox_id: &str,
+) -> Result<(), HostError> {
+    let path = format!("/sandboxes/{sandbox_id}/stop");
+    let _: Value = request_json(
+        host,
+        cfg,
+        BoatCall {
+            method: "POST",
+            path: &path,
+            body: Some(json!({})),
+            idem_key: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn write_file<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    sandbox_id: &str,
+    path: &str,
+    content: &str,
+) -> Result<(), HostError> {
+    let endpoint = format!("/sandboxes/{sandbox_id}/files");
+    let body = json!({
+        "path": path,
+        "content": content,
+        "encoding": "utf8",
+    });
+    let _: Value = request_json(
+        host,
+        cfg,
+        BoatCall {
+            method: "PUT",
+            path: &endpoint,
+            body: Some(body),
+            idem_key: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn delete_file<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    sandbox_id: &str,
+    path: &str,
+) -> Result<(), HostError> {
+    let encoded = percent_encode(path);
+    let endpoint = format!("/sandboxes/{sandbox_id}/files?path={encoded}");
+    let resp = send_raw(
+        host,
+        cfg,
+        BoatCall {
+            method: "DELETE",
+            path: &endpoint,
+            body: None,
+            idem_key: None,
+        },
+    )
+    .await?;
+    if resp.status == 404 || resp.status < 400 {
+        return Ok(());
+    }
+    Err(map_http_error(resp.status, &resp.body))
+}
+
+pub(crate) async fn run_command<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    sandbox_id: &str,
+    body: Value,
+) -> Result<BoatCommandRes, HostError> {
+    let path = format!("/sandboxes/{sandbox_id}/commands");
+    request_json(
+        host,
+        cfg,
+        BoatCall {
+            method: "POST",
+            path: &path,
+            body: Some(body),
+            idem_key: None,
+        },
+    )
+    .await
+}
+
+async fn request_json<H, T>(
+    host: &H,
+    cfg: &BoatConfig,
+    call: BoatCall<'_>,
+) -> Result<T, HostError>
+where
+    H: Host,
+    T: DeserializeOwned,
+{
+    let resp = send_raw(host, cfg, call).await?;
+    if resp.status >= 400 {
+        return Err(map_http_error(resp.status, &resp.body));
+    }
+    serde_json::from_str(&resp.body)
+        .map_err(|err| HostError::new("boat_decode", err.to_string()))
+}
+
+async fn send_raw<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    call: BoatCall<'_>,
+) -> Result<HttpResponse, HostError> {
+    let url = format!("{}{}", cfg.api_base.trim_end_matches('/'), call.path);
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "authorization".to_owned(),
+        format!("Bearer {}", cfg.api_key.trim()),
+    );
+    headers.insert("accept".to_owned(), "application/json".to_owned());
+    if let Some(org) = cfg.org.as_deref().filter(|s| !s.trim().is_empty()) {
+        headers.insert("x-boat-org".to_owned(), org.trim().to_owned());
+    }
+    if let Some(key) = call.idem_key {
+        headers.insert("idempotency-key".to_owned(), key.to_owned());
+    }
+    let body_str = match call.body {
+        Some(value) => {
+            headers.insert("content-type".to_owned(), "application/json".to_owned());
+            Some(
+                serde_json::to_string(&value)
+                    .map_err(|err| HostError::new("serialize", err.to_string()))?,
+            )
+        }
+        None => None,
+    };
+    let req = HttpRequest {
+        method: call.method.to_owned(),
+        url,
+        headers,
+        body: body_str,
+    };
+    call_json(host, services::HTTP, "request", &req).await
+}
+
+pub(crate) fn map_http_error(status: u16, body: &str) -> HostError {
+    let snippet: String = body.trim().chars().take(240).collect();
+    let code = match status {
+        401 | 403 => "sandbox_unconfigured",
+        402 => "sandbox_quota_exhausted",
+        429 => "sandbox_rate_limited",
+        502..=504 => "sandbox_unavailable",
+        _ => "boat_http",
+    };
+    let msg = if snippet.is_empty() {
+        format!("Boat API returned HTTP {status}")
+    } else {
+        format!("Boat API HTTP {status}: {snippet}")
+    };
+    HostError::new(code, msg)
+}
+
+pub(crate) fn is_active_state(state: &str) -> bool {
+    matches!(state, "ready" | "idle" | "running" | "provisioned")
+}
+
+pub(crate) fn is_waking_state(state: &str) -> bool {
+    matches!(state, "provisioning" | "cloning" | "resuming")
+}
+
+fn sanitize_label(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(128)
+        .collect();
+    if clean.is_empty() {
+        "session".to_owned()
+    } else {
+        clean
+    }
+}
+
+fn percent_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}

@@ -43,6 +43,7 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
         .with_method_class(services::LOOP, "resume", CallClass::Stream)
         .with_method_class(services::RUNTIMES, "run_turn", CallClass::Stream)
         .with_method_class(services::RUNTIMES, "resume", CallClass::Stream)
+        .with_method_class(services::SANDBOXES, "exec", CallClass::Stream)
         .with_method_class(services::RPC, "handle", CallClass::Stream);
 
     for service in [services::LLM, services::ORCHESTRATION, services::SWARM] {
@@ -53,6 +54,7 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
         services::HTTP,
         services::LOOP,
         services::RUNTIMES,
+        services::SANDBOXES,
         services::SHELL_LOCAL,
         services::GIT_LOCAL,
         services::EXEC,
@@ -173,6 +175,9 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::new()),
         Arc::new(nacho_ui_theme_obsidian::ThemeObsidianNativePlugin::new()),
         Arc::new(nacho_ui_shell::ShellNativePlugin::new()),
+        Arc::new(nacho_sandbox_registry::SandboxRegistryNativePlugin::new()),
+        Arc::new(nacho_sandbox_cloudflare::SandboxCloudflareNativePlugin::new()),
+        Arc::new(nacho_sandbox_boat::SandboxBoatNativePlugin::new()),
         Arc::new(nacho_ui_sidebar::SidebarNativePlugin::new()),
         Arc::new(nacho_ui_conversation::ConversationNativePlugin::new()),
         Arc::new(nacho_ui_workbench::WorkbenchNativePlugin::new()),
