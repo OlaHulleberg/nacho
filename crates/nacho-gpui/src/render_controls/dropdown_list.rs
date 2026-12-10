@@ -363,17 +363,19 @@ fn build_dropdown_rows(
         if has_divider && !rows.is_empty() {
             rows.push(dropdown_divider(palette));
         }
-        let next_group = item.group.as_deref().filter(|g| !g.trim().is_empty());
+        let sub = item.subgroup.as_deref().filter(|g| !g.trim().is_empty());
+        let next_group = sub.or_else(|| item.group.as_deref().filter(|g| !g.trim().is_empty()));
+        let header_icon = if sub.is_some() {
+            item.subgroup_icon.as_deref().or(item.group_icon.as_deref())
+        } else {
+            item.group_icon.as_deref()
+        };
         if next_group != current_group {
             if next_group.is_some() && !rows.is_empty() && !has_divider {
                 rows.push(dropdown_divider(palette));
             }
             if let Some(group) = next_group {
-                rows.push(render_dropdown_group_header(
-                    group,
-                    item.group_icon.as_deref(),
-                    palette,
-                ));
+                rows.push(render_dropdown_group_header(group, header_icon, palette));
             }
             current_group = next_group;
         }
@@ -468,11 +470,17 @@ fn item_matches_tokens(item: &DropdownItem, tokens: &[&str]) -> bool {
         .as_deref()
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let subgroup = item
+        .subgroup
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     tokens.iter().all(|tok| {
         label.contains(tok)
             || sub.contains(tok)
             || badge.contains(tok)
             || group.contains(tok)
+            || subgroup.contains(tok)
     })
 }
 

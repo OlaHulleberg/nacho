@@ -7,9 +7,8 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
-    AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery, AcpProtocol,
+    AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery, AcpModelDiscovery, AcpProtocol,
 };
-use nacho_contracts::llm::ReasoningEffort;
 use nacho_contracts::services;
 
 #[cfg(feature = "native")]
@@ -21,13 +20,6 @@ pub(crate) const HARNESS_ID: &str = "claude";
 pub(crate) const REQUIRES: [&str; 1] = [services::ACP_REMOTE];
 
 const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><circle cx="12" cy="12" r="2.6" fill="currentColor" stroke="none"/><path d="M12 12l9.5 2.5M12 12l6.9 6.9M12 12l2.5 9.5M12 12l-2.5 9.5M12 12l-6.9 6.9M12 12l-9.5 2.5M12 12l-9.5-2.5M12 12l-6.9-6.9M12 12l-2.5-9.5M12 12l2.5-9.5M12 12l6.9-6.9M12 12l9.5-2.5"/></svg>"#;
-
-const THINKING_LEVELS: [ReasoningEffort; 4] = [
-    ReasoningEffort::Low,
-    ReasoningEffort::Medium,
-    ReasoningEffort::High,
-    ReasoningEffort::Extra,
-];
 
 pub fn profile() -> AcpHarnessProfile {
     AcpHarnessProfile {
@@ -45,21 +37,10 @@ pub fn profile() -> AcpHarnessProfile {
         enabled: true,
         launch: launch_spec(),
         auth: Some(auth_spec()),
-        models: vec![
-            "claude-opus-4-6".to_owned(),
-            "claude-sonnet-4-6".to_owned(),
-            "claude-haiku-4-5".to_owned(),
-        ],
-        model_labels: BTreeMap::from([
-            ("claude-opus-4-6".to_owned(), "Claude Opus 4.6".to_owned()),
-            ("claude-sonnet-4-6".to_owned(), "Claude Sonnet 4.6".to_owned()),
-            ("claude-haiku-4-5".to_owned(), "Claude Haiku 4.5".to_owned()),
-        ]),
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
         model_flag: Some("--model".to_owned()),
-        model_reasoning_levels: BTreeMap::from([
-            ("claude-opus-4-6".to_owned(), THINKING_LEVELS.to_vec()),
-            ("claude-sonnet-4-6".to_owned(), THINKING_LEVELS.to_vec()),
-        ]),
+        model_reasoning_levels: BTreeMap::new(),
     }
 }
 
@@ -91,6 +72,16 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
             extra_args: vec!["--input-format".to_owned(), "stream-json".to_owned()],
         },
         jsonl_dialect: AcpJsonlDialect::AssistantContentStream,
+        model_discovery: AcpModelDiscovery::ControlInitialize {
+            args: vec![
+                "--input-format".to_owned(),
+                "stream-json".to_owned(),
+                "--output-format".to_owned(),
+                "stream-json".to_owned(),
+                "--verbose".to_owned(),
+            ],
+        },
+        effort_flag: Some("--effort".to_owned()),
         ..AcpHarnessLaunchSpec::default()
     }
 }

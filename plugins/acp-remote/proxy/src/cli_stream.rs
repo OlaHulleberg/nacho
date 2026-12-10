@@ -98,6 +98,7 @@ pub(crate) fn build_cli_spec(
     if let Some(path) = apply_mcp_delivery(req, &mut args, &mut env)? {
         temp_files.push(path);
     }
+    apply_model_and_effort_args(req, &mut args);
     args.extend(req.harness.args.iter().cloned());
     let stdin_payload = apply_images_and_prompt(req, resume_id, &mut args, &mut temp_files)?;
     Ok(CliSpec {
@@ -107,6 +108,33 @@ pub(crate) fn build_cli_spec(
         stdin_payload,
         temp_files,
     })
+}
+
+fn apply_model_and_effort_args(req: &AcpProxyTurnReq, args: &mut Vec<String>) {
+    if let Some(model) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(flag) = req.harness.model_flag.as_deref().filter(|s| !s.is_empty())
+        && !args.iter().any(|a| a == flag)
+    {
+        args.push(flag.to_owned());
+        args.push(model.to_owned());
+    }
+    if let Some(effort) = req.reasoning_effort {
+        let effort_str = match effort {
+            nacho_contracts::llm::ReasoningEffort::Off => "off",
+            nacho_contracts::llm::ReasoningEffort::Low => "low",
+            nacho_contracts::llm::ReasoningEffort::Medium => "medium",
+            nacho_contracts::llm::ReasoningEffort::High => "high",
+            nacho_contracts::llm::ReasoningEffort::Extra => "max",
+        };
+        if let Some(flag) = req.harness.launch.effort_flag.as_deref().filter(|s| !s.is_empty()) {
+            args.push(flag.to_owned());
+            args.push(effort_str.to_owned());
+        } else {
+            for arg in &req.harness.launch.effort_args {
+                args.push(arg.replace("{effort}", effort_str));
+            }
+        }
+    }
 }
 
 fn apply_images_and_prompt(

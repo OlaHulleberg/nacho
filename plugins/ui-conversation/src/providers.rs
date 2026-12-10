@@ -1,3 +1,4 @@
+use nacho_contracts::agent::AgentEngineDescriptor;
 use nacho_contracts::llm::{ModelConfig, ReasoningEffort};
 use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes, ResolveModelRes};
 use nacho_contracts::services;
@@ -10,6 +11,7 @@ pub(crate) struct ProvidersView {
     pub state: ProviderStateRes,
     pub selected: Option<ProviderPreset>,
     pub pinned: Vec<String>,
+    pub engine: Option<AgentEngineDescriptor>,
 }
 
 pub(crate) struct Resolved {
@@ -22,6 +24,7 @@ pub(crate) struct Resolved {
 #[derive(Debug, Clone)]
 pub(crate) struct ModelChoice {
     pub provider_id: String,
+    pub provider_service: String,
     pub provider_label: String,
     pub provider_icon: Option<String>,
     pub model: String,
@@ -51,10 +54,19 @@ pub(crate) async fn load<H: Host>(host: &H, selected_id: &str) -> ProvidersView 
     let state = get_state(host).await;
     let selected = pick(&state, selected_id);
     let pinned = state::load_pinned_models(host).await;
+    let engine = call_json::<_, _, AgentEngineDescriptor>(
+        host,
+        services::LOOP,
+        "describe",
+        &Value::Null,
+    )
+    .await
+    .ok();
     ProvidersView {
         state,
         selected,
         pinned,
+        engine,
     }
 }
 
@@ -136,8 +148,14 @@ pub(crate) fn active_provider_icon(state: &ProviderStateRes) -> Option<String> {
 
 pub(crate) fn choices(state: &ProviderStateRes) -> Vec<ModelChoice> {
     let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
-    let mut choices: Vec<ModelChoice> = Vec::new();
+    let mut engine_choices: Vec<ModelChoice> = Vec::new();
+    let mut harness_choices: Vec<ModelChoice> = Vec::new();
     for provider in state.providers.iter().filter(|provider| ready(provider)) {
+        let target = if provider.service == services::ACP_REMOTE {
+            &mut harness_choices
+        } else {
+            &mut engine_choices
+        };
         for model in &provider.models {
             if seen.insert((provider.id.as_str(), model.as_str())) {
                 let model_label = provider
@@ -145,8 +163,9 @@ pub(crate) fn choices(state: &ProviderStateRes) -> Vec<ModelChoice> {
                     .get(model)
                     .cloned()
                     .unwrap_or_else(|| split_model_display(model).0.to_owned());
-                choices.push(ModelChoice {
+                target.push(ModelChoice {
                     provider_id: provider.id.clone(),
+                    provider_service: provider.service.clone(),
                     provider_label: provider.label.clone(),
                     provider_icon: provider.icon.clone(),
                     model: model.clone(),
@@ -155,7 +174,8 @@ pub(crate) fn choices(state: &ProviderStateRes) -> Vec<ModelChoice> {
             }
         }
     }
-    choices
+    engine_choices.extend(harness_choices);
+    engine_choices
 }
 
 pub(crate) async fn resolve<H: Host>(host: &H) -> Resolved {

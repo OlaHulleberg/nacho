@@ -76,6 +76,21 @@ pub enum AcpImageDelivery {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AcpModelDiscovery {
+    #[default]
+    AcpSession,
+    ControlInitialize {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+    },
+    JsonRpcModelList {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpHarnessLaunchSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub base_args: Vec<String>,
@@ -107,6 +122,12 @@ pub struct AcpHarnessLaunchSpec {
     pub delete_session_args: Vec<String>,
     #[serde(default)]
     pub jsonl_dialect: AcpJsonlDialect,
+    #[serde(default)]
+    pub model_discovery: AcpModelDiscovery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_flag: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effort_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,6 +459,29 @@ pub struct AcpMcpBinding {
     pub server_name: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpDiscoveredModel {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_levels: Vec<ReasoningEffort>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpDiscoveredCatalog {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<AcpDiscoveredModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_config_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_config_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcpProxyModelsReq {
+    pub harness: AcpHarnessProfile,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpProxyTurnReq {
     pub session_id: String,
@@ -456,6 +500,14 @@ pub struct AcpProxyTurnReq {
     pub mcp: Option<AcpMcpBinding>,
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_config_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_config_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

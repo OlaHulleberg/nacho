@@ -360,6 +360,10 @@ pub struct DropdownItem {
     pub group: Option<String>,
     #[serde(default)]
     pub group_icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subgroup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subgroup_icon: Option<String>,
     #[serde(default)]
     pub divider: MenuDivider,
     #[serde(default)]

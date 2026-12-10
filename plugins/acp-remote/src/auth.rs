@@ -13,10 +13,11 @@ use serde_json::{Value, json};
 
 use crate::api::{
     append_url_path, emit_updated, filtered_hosts, find_harness, load_config,
-    resolve_active_endpoint,
+    resolve_active_endpoint, sync_provider_preset,
 };
 use crate::host::{Host, HostError, call_json, encode};
 use crate::manifest::{NAMESPACE, STATIC_HOST_ID};
+use crate::models;
 use crate::store;
 
 const AUTH_CACHE_KEY: &str = "auth_statuses";
@@ -62,11 +63,19 @@ pub(crate) async fn auth_status<H: Host>(
         host,
         &endpoint,
         "/v1/auth/status",
-        &AcpProxyAuthStatusReq { harness },
+        &AcpProxyAuthStatusReq {
+            harness: harness.clone(),
+        },
     )
     .await?;
-    status.host_id = endpoint.host_id;
+    status.host_id = endpoint.host_id.clone();
     save_cached_status(host, &status).await?;
+    if status.state == AcpAuthState::SignedIn {
+        let _ = models::fetch_and_cache(host, &endpoint, &harness).await;
+    } else if status.state == AcpAuthState::SignedOut {
+        models::clear_cached_catalog(host, &endpoint.host_id, &harness.id).await;
+    }
+    sync_provider_preset(host, &cfg).await;
     emit_updated(host).await?;
     encode(&status)
 }
@@ -88,9 +97,9 @@ pub(crate) async fn start_auth<H: Host>(
         },
     )
     .await?;
-    attempt.host_id = endpoint.host_id;
+    attempt.host_id = endpoint.host_id.clone();
     if attempt.state == AcpAuthState::SignedIn {
-        persist_attempt_success(host, &cfg.active_host_id, &attempt).await;
+        persist_attempt_success(host, &cfg, &endpoint, &attempt).await;
     }
     encode(&attempt)
 }
@@ -100,9 +109,9 @@ pub(crate) async fn poll_auth<H: Host>(host: &H, req: AcpAuthPollReq) -> Result<
     let endpoint = resolve_active_endpoint(host, &cfg, "auth-poll").await?;
     let path = format!("/v1/auth/{}/poll", req.attempt_id);
     let mut attempt: AcpAuthAttempt = post_proxy_json(host, &endpoint, &path, &json!({})).await?;
-    attempt.host_id = endpoint.host_id;
+    attempt.host_id = endpoint.host_id.clone();
     if attempt.state == AcpAuthState::SignedIn {
-        persist_attempt_success(host, &cfg.active_host_id, &attempt).await;
+        persist_attempt_success(host, &cfg, &endpoint, &attempt).await;
     }
     encode(&attempt)
 }
@@ -123,9 +132,9 @@ pub(crate) async fn submit_auth<H: Host>(
         },
     )
     .await?;
-    attempt.host_id = endpoint.host_id;
+    attempt.host_id = endpoint.host_id.clone();
     if attempt.state == AcpAuthState::SignedIn {
-        persist_attempt_success(host, &cfg.active_host_id, &attempt).await;
+        persist_attempt_success(host, &cfg, &endpoint, &attempt).await;
     }
     encode(&attempt)
 }
@@ -153,14 +162,18 @@ pub(crate) async fn set_auth_key<H: Host>(
         &endpoint,
         "/v1/auth/key",
         &AcpProxyAuthKeyReq {
-            harness,
+            harness: harness.clone(),
             secret: req.secret,
         },
     )
     .await?;
-    status.host_id = endpoint.host_id;
+    status.host_id = endpoint.host_id.clone();
     save_cached_status(host, &status).await?;
+    if status.state == AcpAuthState::SignedIn {
+        let _ = models::fetch_and_cache(host, &endpoint, &harness).await;
+    }
     notify_host_persist(host, &cfg.active_host_id).await;
+    sync_provider_preset(host, &cfg).await;
     emit_updated(host).await?;
     encode(&status)
 }
@@ -176,27 +189,40 @@ pub(crate) async fn logout_auth<H: Host>(
         host,
         &endpoint,
         "/v1/auth/logout",
-        &AcpProxyAuthStatusReq { harness },
+        &AcpProxyAuthStatusReq {
+            harness: harness.clone(),
+        },
     )
     .await?;
-    status.host_id = endpoint.host_id;
+    status.host_id = endpoint.host_id.clone();
     save_cached_status(host, &status).await?;
+    models::clear_cached_catalog(host, &endpoint.host_id, &harness.id).await;
     notify_host_persist(host, &cfg.active_host_id).await;
+    sync_provider_preset(host, &cfg).await;
     emit_updated(host).await?;
     encode(&status)
 }
 
-async fn persist_attempt_success<H: Host>(host: &H, host_id: &str, attempt: &AcpAuthAttempt) {
+async fn persist_attempt_success<H: Host>(
+    host: &H,
+    cfg: &nacho_contracts::acp_remote::AcpRemoteConfig,
+    endpoint: &AcpHostEndpoint,
+    attempt: &AcpAuthAttempt,
+) {
     let status = AcpAuthStatus {
         harness_id: attempt.harness_id.clone(),
-        host_id: host_id.to_owned(),
+        host_id: endpoint.host_id.clone(),
         state: AcpAuthState::SignedIn,
         identity: attempt.identity.clone(),
         detail: attempt.detail.clone(),
         checked_at_ms: None,
     };
     let _ = save_cached_status(host, &status).await;
-    notify_host_persist(host, host_id).await;
+    if let Ok(harness) = find_harness(host, cfg, &attempt.harness_id).await {
+        let _ = models::fetch_and_cache(host, endpoint, &harness).await;
+    }
+    notify_host_persist(host, &cfg.active_host_id).await;
+    sync_provider_preset(host, cfg).await;
     let _ = emit_updated(host).await;
 }
 

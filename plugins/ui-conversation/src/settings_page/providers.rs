@@ -584,6 +584,8 @@ fn model_item(
         badge: vendor.map(str::to_owned),
         group: Some(provider.label.clone()),
         group_icon: provider.icon.clone(),
+        subgroup: None,
+        subgroup_icon: None,
         divider: MenuDivider::None,
         active: model == active_model,
         disabled: false,

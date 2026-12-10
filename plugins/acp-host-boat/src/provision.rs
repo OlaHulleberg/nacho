@@ -66,7 +66,7 @@ async fn probe_proxy<H: Host>(
     let cmd = format!(
         "export PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\"; \
          H=$(curl -sf http://127.0.0.1:{port}/health 2>/dev/null || true); \
-         case \"$H\" in *'\"auth_supported\":true'*) echo READY; exit 0 ;; esac; \
+         case \"$H\" in *'\"models_supported\":true'*) echo READY; exit 0 ;; esac; \
          if [ -n \"$H\" ]; then echo OUTDATED; exit 0; fi; \
          if command -v {bin} >/dev/null 2>&1 || [ -x {bin} ]; then echo STOPPED; exit 0; fi; \
          echo MISSING"
@@ -177,7 +177,7 @@ pub(crate) fn build_install_script(try_release_binary: bool) -> String {
          fi; \
          WORK=/tmp/nacho-proxy-build; rm -rf \"$WORK\"; mkdir -p \"$WORK\"; \
          curl -fsSL \"{PROXY_REPO_TARBALL_MAIN}\" | tar -xz --strip-components=1 -C \"$WORK\" >>\"$LOG\" 2>&1 || fail; \
-         if [ ! -f \"$WORK/plugins/acp-remote/proxy/src/auth.rs\" ]; then \
+         if [ ! -f \"$WORK/plugins/acp-remote/proxy/src/models.rs\" ]; then \
            rm -rf \"$WORK\"; mkdir -p \"$WORK\"; \
            curl -fsSL \"{PROXY_REPO_TARBALL_FALLBACK}\" | tar -xz --strip-components=1 -C \"$WORK\" >>\"$LOG\" 2>&1 || fail; \
          fi; \
@@ -242,7 +242,7 @@ async fn verify_proxy_health<H: Host>(
     let wait_cmd = format!(
         "for i in $(seq 1 32); do \
            H=$(curl -sf http://127.0.0.1:{port}/health 2>/dev/null || true); \
-           case \"$H\" in *'\"auth_supported\":true'*) echo STARTED; exit 0 ;; esac; \
+           case \"$H\" in *'\"models_supported\":true'*) echo STARTED; exit 0 ;; esac; \
            if [ -n \"$H\" ]; then echo OUTDATED; exit 2; fi; \
            sleep 0.25; \
          done; \

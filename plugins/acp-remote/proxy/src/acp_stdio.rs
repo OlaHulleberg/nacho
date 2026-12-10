@@ -51,6 +51,7 @@ pub(crate) async fn run_acp_stdio(
     }
 
     let ext_id = ensure_acp_session(state, req, &mut io).await?;
+    apply_acp_session_options(req, &ext_id, &mut io).await;
     let prompt_id = io.proc.next_id();
     let prompt_params = json!({
         "sessionId": ext_id,
@@ -206,6 +207,63 @@ async fn ensure_acp_session(
         .to_owned();
     state.set_external_id(&req.session_id, id.clone()).await;
     Ok(id)
+}
+
+async fn apply_acp_session_options(req: &AcpProxyTurnReq, ext_id: &str, io: &mut TurnIo<'_>) {
+    if let Some(model) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let config_id = req.model_config_id.as_deref().unwrap_or("model");
+        let id = io.proc.next_id();
+        let ok = send_rpc(
+            &mut io.proc.stdin,
+            id,
+            "session/set_config_option",
+            json!({ "sessionId": ext_id, "configId": config_id, "value": model }),
+        )
+        .await
+        .is_ok()
+            && read_until_id(io, id).await.is_ok();
+        if !ok {
+            let legacy_id = io.proc.next_id();
+            if send_rpc(
+                &mut io.proc.stdin,
+                legacy_id,
+                "session/set_model",
+                json!({ "sessionId": ext_id, "modelId": model }),
+            )
+            .await
+            .is_ok()
+            {
+                let _ = read_until_id(io, legacy_id).await;
+            }
+        }
+    }
+    if let Some(effort) = req.reasoning_effort {
+        let config_id = req.thought_config_id.as_deref().unwrap_or("thought_level");
+        let value = effort_wire_str(effort);
+        let id = io.proc.next_id();
+        if send_rpc(
+            &mut io.proc.stdin,
+            id,
+            "session/set_config_option",
+            json!({ "sessionId": ext_id, "configId": config_id, "value": value }),
+        )
+        .await
+        .is_ok()
+        {
+            let _ = read_until_id(io, id).await;
+        }
+    }
+}
+
+fn effort_wire_str(effort: nacho_contracts::llm::ReasoningEffort) -> &'static str {
+    use nacho_contracts::llm::ReasoningEffort;
+    match effort {
+        ReasoningEffort::Off => "off",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Extra => "max",
+    }
 }
 
 async fn resolve_resume_id(state: &ProxyState, req: &AcpProxyTurnReq) -> Option<String> {

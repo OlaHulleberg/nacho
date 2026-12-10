@@ -2,6 +2,7 @@ mod acp_stdio;
 mod auth;
 mod auth_parse;
 mod cli_stream;
+mod models;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -19,7 +20,7 @@ use axum::{Json, Router};
 use futures_util::stream;
 use nacho_contracts::acp_remote::{
     AcpProtocol, AcpProxyAuthKeyReq, AcpProxyAuthRespondReq, AcpProxyAuthStartReq,
-    AcpProxyAuthStatusReq, AcpProxyDeleteReq, AcpProxyTurnReq,
+    AcpProxyAuthStatusReq, AcpProxyDeleteReq, AcpProxyModelsReq, AcpProxyTurnReq,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -123,13 +124,14 @@ pub(crate) fn router(state: ProxyState) -> Router {
         .route("/v1/auth/{attempt_id}/cancel", post(auth_cancel))
         .route("/v1/auth/key", post(auth_set_key))
         .route("/v1/auth/logout", post(auth_logout))
+        .route("/v1/models", post(discover_models))
         .route("/internal/mcp/{session_id}", post(forward_internal_mcp))
         .with_state(state)
 }
 
 async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -> Json<Value> {
     if !is_authorized(&state, &headers) {
-        return Json(json!({ "ok": true, "auth_supported": true }));
+        return Json(json!({ "ok": true, "auth_supported": true, "models_supported": true }));
     }
     let bins = uri.query().and_then(|q| {
         q.split('&')
@@ -141,6 +143,7 @@ async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -
         "ok": true,
         "version": VERSION,
         "auth_supported": true,
+        "models_supported": true,
         "active_sessions": state.active_count().await,
         "detected_harnesses": state::detect_harnesses(bins),
     }))
@@ -352,6 +355,21 @@ async fn auth_logout(
     state.touch_global().await;
     match auth::logout_auth(&req).await {
         Ok(status) => Json(status).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    }
+}
+
+async fn discover_models(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyModelsReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    match models::discover_models(&req.harness).await {
+        Ok(catalog) => Json(catalog).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
     }
 }

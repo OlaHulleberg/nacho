@@ -71,7 +71,7 @@ export function splitFooterItems(items, hasRail) {
  * @returns {boolean}
  */
 function matchesTokens(item, tokens) {
-  const haystacks = [item.label, item.subtitle ?? "", item.badge ?? "", item.group ?? ""].map((part) => part.toLowerCase());
+  const haystacks = [item.label, item.subtitle ?? "", item.badge ?? "", item.group ?? "", item.subgroup ?? ""].map((part) => part.toLowerCase());
   return tokens.every((token) => haystacks.some((part) => part.includes(token)));
 }
 
@@ -111,11 +111,11 @@ export function defaultGroup(groups, body, hasPinnable) {
  */
 export function dropdownModel(node, state) {
   const items = node.items ?? [];
-  const searchable = items.length > SEARCH_THRESHOLD;
+  const hasPinnable = items.some((item) => item.pin !== null && item.pin !== undefined);
+  const searchable = items.length > SEARCH_THRESHOLD || hasPinnable;
   const groups = collectGroups(items);
   const hasRail = searchable && groups.length > 0;
   const { body, footer } = splitFooterItems(items, hasRail);
-  const hasPinnable = body.some((item) => item.pin !== null && item.pin !== undefined);
   let selectedGroup = defaultGroup(groups, body, hasPinnable);
   if (state.dropdownGroups.has(node.id)) {
     const choice = state.dropdownGroups.get(node.id) ?? null;
@@ -293,10 +293,12 @@ function menuRows(model, ctx) {
   model.filtered.slice(0, VISIBLE_LIMIT).forEach((item, index) => {
     const divider = item.divider === "before";
     if (divider && rows.length > 0) rows.push(h("div", { class: "n-menu-divider", role: "separator" }));
-    const group = item.group?.trim() ? item.group : null;
+    const sub = item.subgroup?.trim() ? item.subgroup : null;
+    const group = sub ?? (item.group?.trim() ? item.group : null);
+    const headerIcon = sub ? (item.subgroup_icon ?? item.group_icon) : item.group_icon;
     if (group !== currentGroup) {
       if (group && rows.length > 0 && !divider) rows.push(h("div", { class: "n-menu-divider", role: "separator" }));
-      if (group) rows.push(h("div", { class: "n-menu-group" }, [item.group_icon ? icon(item.group_icon, 12) : null, h("span", { class: "n-truncate" }, group)]));
+      if (group) rows.push(h("div", { class: "n-menu-group" }, [headerIcon ? icon(headerIcon, 12) : null, h("span", { class: "n-truncate" }, group)]));
       currentGroup = group;
     }
     rows.push(menuItem(item, index, index === highlight, ctx));

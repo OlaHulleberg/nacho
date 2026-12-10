@@ -2,11 +2,11 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::acp_remote::{
-    AcpConfigField, AcpHarnessProfile, AcpHostDescriptor, AcpHostEndpoint, AcpHostKind,
-    AcpHostReadiness, AcpHostStatusRes, AcpProxyDeleteReq, AcpProxyTurnReq, AcpRemoteConfig,
-    AcpRemoteSyncPayload, AcpSessionReq, EnsureAcpEndpointReq, ListAcpRemoteRes,
-    RegisterAcpHarnessReq, RegisterAcpHostReq, SetAcpHostEnabledReq, UnregisterAcpHarnessReq,
-    UnregisterAcpHostReq,
+    AcpAuthState, AcpConfigField, AcpDiscoveredCatalog, AcpHarnessProfile, AcpHostDescriptor,
+    AcpHostEndpoint, AcpHostKind, AcpHostReadiness, AcpHostStatusRes, AcpProxyDeleteReq,
+    AcpProxyTurnReq, AcpRemoteConfig, AcpRemoteSyncPayload, AcpSessionReq, EnsureAcpEndpointReq,
+    ListAcpRemoteRes, RegisterAcpHarnessReq, RegisterAcpHostReq, SetAcpHostEnabledReq,
+    UnregisterAcpHarnessReq, UnregisterAcpHostReq,
 };
 use nacho_contracts::agent::{ExternalTurnReq, ExternalTurnRes, PreTurnPayload};
 use nacho_contracts::http::{
@@ -25,6 +25,7 @@ use crate::manifest::{
     CONFIG_KEY, HARNESSES_KEY, HOSTS_KEY, ID, NAMESPACE, PROVIDER_ID, SETTINGS_SECTION_ID,
     SETTINGS_SLOT, STATIC_HOST_ID, UI_SERVICE, UI_SHELL_SERVICE,
 };
+use crate::models;
 use crate::store;
 use crate::stream;
 use crate::ui;
@@ -113,6 +114,7 @@ pub(crate) async fn dispatch<H: Host>(
         "check_health" => encode(&run_health_check(host).await?),
         "auth_status" | "start_auth" | "poll_auth" | "submit_auth" | "cancel_auth"
         | "set_auth_key" | "logout_auth" => dispatch_auth(host, method, input).await,
+        "refresh_models" => models::refresh_models_rpc(host, decode(input)?).await,
         "export_sync" => export_sync(host).await,
         "import_sync" => import_sync(host, decode(input)?).await,
         _ => Err(unknown(services::ACP_REMOTE, method)),
@@ -313,6 +315,11 @@ struct StoredExternalSession {
     external_session_id: String,
 }
 
+fn selected_turn_model(harness: &AcpHarnessProfile, model: &str) -> Option<String> {
+    let m = model.trim();
+    (!m.is_empty() && m != harness.id && m != harness.label).then(|| m.to_owned())
+}
+
 fn ext_session_key(session_id: &str) -> String {
     format!("ext_session:{session_id}")
 }
@@ -327,8 +334,9 @@ async fn run_external_turn<H: Host>(
         .provider
         .strip_prefix("acp:")
         .unwrap_or(req.model_config.model.as_str());
-    let mut harness = find_harness(host, &cfg, harness_key).await?;
-    apply_model_flag(&mut harness, &req.model_config.model);
+    let harness = find_harness(host, &cfg, harness_key).await?;
+    let cached_catalog = models::load_cached_catalog(host, &cfg.active_host_id, &harness.id).await;
+    let selected_model = selected_turn_model(&harness, &req.model_config.model);
     let endpoint = resolve_active_endpoint(host, &cfg, &req.session_id).await?;
     let key = ext_session_key(&req.session_id);
     let stored_ext_id = if req.fresh {
@@ -356,6 +364,12 @@ async fn run_external_turn<H: Host>(
         harness,
         mcp: mcp.clone(),
         idle_timeout_secs: cfg.idle_timeout_secs,
+        model: selected_model,
+        reasoning_effort: req.model_config.reasoning_effort,
+        model_config_id: cached_catalog.as_ref().and_then(|c| c.model_config_id.clone()),
+        thought_config_id: cached_catalog
+            .as_ref()
+            .and_then(|c| c.thought_config_id.clone()),
     };
     let turn_result = invoke_proxy_turn(host, &endpoint, &proxy_req).await;
     stream::revoke_mcp_binding(host, &mcp).await;
@@ -874,18 +888,7 @@ fn harness_provider_id(harness_id: &str) -> String {
     format!("acp_{harness_id}")
 }
 
-fn apply_model_flag(harness: &mut AcpHarnessProfile, selected_model: &str) {
-    let model = selected_model.trim();
-    if model.is_empty() || model == harness.id || model == harness.label {
-        return;
-    }
-    if let Some(flag) = harness.model_flag.as_deref().filter(|s| !s.is_empty()) {
-        harness.launch.base_args.push(flag.to_owned());
-        harness.launch.base_args.push(model.to_owned());
-    }
-}
-
-async fn sync_provider_preset<H: Host>(host: &H, cfg: &AcpRemoteConfig) {
+pub(crate) async fn sync_provider_preset<H: Host>(host: &H, cfg: &AcpRemoteConfig) {
     let _ = call_void(
         host,
         services::PROVIDERS,
@@ -895,25 +898,30 @@ async fn sync_provider_preset<H: Host>(host: &H, cfg: &AcpRemoteConfig) {
     .await;
     let harnesses = effective_harnesses(host, cfg).await.unwrap_or_default();
     let host_ready = is_host_configured(host, cfg).await;
+    let auth_by_harness: BTreeMap<String, AcpAuthState> =
+        auth::load_cached_statuses(host, &cfg.active_host_id)
+            .await
+            .into_iter()
+            .map(|s| (s.harness_id, s.state))
+            .collect();
+    let catalogs = models::load_cached_for_host(host, &cfg.active_host_id).await;
     for harness in &harnesses {
-        let preset = preset_for_harness(harness, host_ready);
+        let connected = harness.auth.is_none()
+            || auth_by_harness.get(&harness.id) == Some(&AcpAuthState::SignedIn);
+        let ready = host_ready && harness.enabled && connected;
+        let preset = preset_for_harness(harness, catalogs.get(&harness.id), ready);
         let req = RegisterProviderReq { preset };
         let _ = call_void(host, services::PROVIDERS, "register_provider", &req).await;
     }
 }
 
-fn preset_for_harness(harness: &AcpHarnessProfile, host_ready: bool) -> ProviderPreset {
-    let models = if harness.models.is_empty() {
-        vec![harness.id.clone()]
-    } else {
-        harness.models.clone()
-    };
-    let mut model_labels = harness.model_labels.clone();
-    if harness.models.is_empty() {
-        model_labels.insert(harness.id.clone(), harness.label.clone());
-    }
+fn preset_for_harness(
+    harness: &AcpHarnessProfile,
+    catalog: Option<&AcpDiscoveredCatalog>,
+    ready: bool,
+) -> ProviderPreset {
+    let (models, model_labels, model_reasoning_levels) = resolve_harness_models(harness, catalog);
     let model_vision = models.iter().map(|m| (m.clone(), true)).collect();
-    let ready = host_ready && harness.enabled;
     ProviderPreset {
         id: harness_provider_id(&harness.id),
         plugin_id: ID.to_owned(),
@@ -933,9 +941,48 @@ fn preset_for_harness(harness: &AcpHarnessProfile, host_ready: bool) -> Provider
         },
         base_url_override: None,
         masked_key: None,
-        model_reasoning_levels: harness.model_reasoning_levels.clone(),
+        model_reasoning_levels,
         model_vision,
     }
+}
+
+type ResolvedModels = (
+    Vec<String>,
+    BTreeMap<String, String>,
+    BTreeMap<String, Vec<nacho_contracts::llm::ReasoningEffort>>,
+);
+
+fn resolve_harness_models(
+    harness: &AcpHarnessProfile,
+    catalog: Option<&AcpDiscoveredCatalog>,
+) -> ResolvedModels {
+    if let Some(cat) = catalog
+        && !cat.models.is_empty()
+    {
+        let mut ids = Vec::with_capacity(cat.models.len());
+        let mut labels = BTreeMap::new();
+        let mut levels = BTreeMap::new();
+        for m in &cat.models {
+            ids.push(m.id.clone());
+            labels.insert(m.id.clone(), m.label.clone());
+            if !m.reasoning_levels.is_empty() {
+                levels.insert(m.id.clone(), m.reasoning_levels.clone());
+            }
+        }
+        return (ids, labels, levels);
+    }
+    if !harness.models.is_empty() {
+        return (
+            harness.models.clone(),
+            harness.model_labels.clone(),
+            harness.model_reasoning_levels.clone(),
+        );
+    }
+    (
+        vec![harness.id.clone()],
+        BTreeMap::from([(harness.id.clone(), harness.label.clone())]),
+        BTreeMap::new(),
+    )
 }
 
 async fn is_host_configured<H: Host>(host: &H, cfg: &AcpRemoteConfig) -> bool {

@@ -252,6 +252,8 @@ fn runtime_items(runtimes: &RuntimeView) -> Vec<DropdownItem> {
             badge: None,
             group: None,
             group_icon: None,
+            subgroup: None,
+            subgroup_icon: None,
             divider: MenuDivider::None,
             active: target.id == runtimes.active.id,
             disabled: false,
@@ -277,6 +279,8 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
             badge: project.git_branch.clone(),
             group: None,
             group_icon: None,
+            subgroup: None,
+            subgroup_icon: None,
             divider: MenuDivider::None,
             active: Some(&project.id) == projects.active.as_ref().map(|item| &item.id),
             disabled: false,
@@ -296,6 +300,8 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
         badge: None,
         group: None,
         group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
         divider: MenuDivider::Before,
         active: false,
         disabled: false,
@@ -323,14 +329,18 @@ pub(crate) fn model_choice_items(providers: &ProvidersView, prefix: &str) -> Vec
                 "provider_id": &choice.provider_id,
                 "model": &choice.model
             });
+            let (group, group_icon, subgroup, subgroup_icon) =
+                model_item_grouping(&choice, providers.engine.as_ref(), &icon);
             DropdownItem {
                 id: format!("{prefix}-{}-{}", choice.provider_id, choice.model),
                 label: choice.model_label,
                 subtitle: None,
-                icon: icon.clone(),
+                icon,
                 badge: vendor.map(str::to_owned),
-                group: Some(choice.provider_label),
-                group_icon: icon,
+                group,
+                group_icon,
+                subgroup,
+                subgroup_icon,
                 divider: MenuDivider::None,
                 active: choice.provider_id == providers.state.active_provider_id
                     && choice.model == providers.state.active_model,
@@ -350,6 +360,31 @@ pub(crate) fn model_choice_items(providers: &ProvidersView, prefix: &str) -> Vec
         .collect()
 }
 
+type ItemGrouping = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn model_item_grouping(
+    choice: &providers::ModelChoice,
+    engine: Option<&nacho_contracts::agent::AgentEngineDescriptor>,
+    icon: &Option<String>,
+) -> ItemGrouping {
+    if choice.provider_service != nacho_contracts::services::ACP_REMOTE
+        && let Some(eng) = engine
+    {
+        return (
+            Some(eng.label.clone()),
+            Some(eng.icon.clone()),
+            Some(choice.provider_label.clone()),
+            icon.clone(),
+        );
+    }
+    (Some(choice.provider_label.clone()), icon.clone(), None, None)
+}
+
 fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
     let mut items = model_choice_items(providers, "composer-model");
     items.push(DropdownItem {
@@ -360,6 +395,8 @@ fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
         badge: None,
         group: None,
         group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
         divider: MenuDivider::Before,
         active: false,
         disabled: false,
@@ -415,6 +452,8 @@ fn reasoning_item(
         badge: None,
         group: None,
         group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
         divider: MenuDivider::None,
         active: active == effort,
         disabled: false,

@@ -42,6 +42,7 @@
  * @typedef {{
  *   id: string, label: string, subtitle?: string | null, icon?: string | null,
  *   badge?: string | null, group?: string | null, group_icon?: string | null,
+ *   subgroup?: string | null, subgroup_icon?: string | null,
  *   divider?: "none" | "before", active?: boolean, disabled?: boolean, tone?: UiTone,
  *   service?: string, plugin_id?: string, action_id?: string, payload?: unknown,
  *   pin?: DropdownPin | null,

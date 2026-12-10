@@ -7,9 +7,8 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
-    AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery, AcpProtocol,
+    AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery, AcpModelDiscovery, AcpProtocol,
 };
-use nacho_contracts::llm::ReasoningEffort;
 use nacho_contracts::services;
 
 #[cfg(feature = "native")]
@@ -38,33 +37,11 @@ pub fn profile() -> AcpHarnessProfile {
         enabled: true,
         launch: launch_spec(),
         auth: Some(auth_spec()),
-        models: vec![
-            "gpt-5.3-codex".to_owned(),
-            "gpt-5.2-codex".to_owned(),
-            "o4-mini".to_owned(),
-        ],
-        model_labels: BTreeMap::from([
-            ("gpt-5.3-codex".to_owned(), "GPT-5.3 Codex".to_owned()),
-            ("gpt-5.2-codex".to_owned(), "GPT-5.2 Codex".to_owned()),
-            ("o4-mini".to_owned(), "o4-mini".to_owned()),
-        ]),
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
         model_flag: Some("--model".to_owned()),
-        model_reasoning_levels: codex_reasoning_levels(),
+        model_reasoning_levels: BTreeMap::new(),
     }
-}
-
-fn codex_reasoning_levels() -> BTreeMap<String, Vec<ReasoningEffort>> {
-    let levels = vec![
-        ReasoningEffort::Low,
-        ReasoningEffort::Medium,
-        ReasoningEffort::High,
-        ReasoningEffort::Extra,
-    ];
-    BTreeMap::from([
-        ("gpt-5.3-codex".to_owned(), levels.clone()),
-        ("gpt-5.2-codex".to_owned(), levels.clone()),
-        ("o4-mini".to_owned(), levels),
-    ])
 }
 
 fn launch_spec() -> AcpHarnessLaunchSpec {
@@ -101,6 +78,13 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
         },
         delete_session_args: vec!["delete".to_owned(), "{session_id}".to_owned()],
         jsonl_dialect: AcpJsonlDialect::ThreadItemStream,
+        model_discovery: AcpModelDiscovery::JsonRpcModelList {
+            args: vec!["app-server".to_owned()],
+        },
+        effort_args: vec![
+            "-c".to_owned(),
+            "model_reasoning_effort=\"{effort}\"".to_owned(),
+        ],
         ..AcpHarnessLaunchSpec::default()
     }
 }

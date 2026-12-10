@@ -42,7 +42,8 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
     };
     let full_width_profile =
         matches!(trigger_style, DropdownTriggerStyle::Profile) && !label.trim().is_empty();
-    let searchable = items.len() > DROPDOWN_SEARCH_THRESHOLD;
+    let searchable =
+        items.len() > DROPDOWN_SEARCH_THRESHOLD || items.iter().any(|item| item.pin.is_some());
     let is_open = rctx.app.open_dropdown.as_deref() == Some(id.as_str());
     let trigger_bounds = rctx
         .window

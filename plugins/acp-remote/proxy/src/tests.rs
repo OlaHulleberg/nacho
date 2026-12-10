@@ -42,6 +42,10 @@ fn sample_req(
             enabled: true,
             launch,
             auth: None,
+            models: Vec::new(),
+            model_labels: BTreeMap::new(),
+            model_flag: None,
+            model_reasoning_levels: BTreeMap::new(),
         },
         mcp: Some(AcpMcpBinding {
             url: "https://worker.example.com/sessions/sess-1/mcp".to_owned(),
@@ -49,6 +53,10 @@ fn sample_req(
             server_name: "nacho".to_owned(),
         }),
         idle_timeout_secs: 300,
+        model: None,
+        reasoning_effort: None,
+        model_config_id: None,
+        thought_config_id: None,
     }
 }
 
@@ -252,6 +260,10 @@ async fn auth_paste_code_flow_works() {
             prompt_hint: None,
             install_command: None,
         }),
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
     };
     let started = crate::auth::start_auth(
         &state,
@@ -302,6 +314,10 @@ async fn auth_secret_key_flow_works() {
             api_key_env: Some("MOCK_AGENT_TEST_KEY".to_owned()),
             ..AcpHarnessAuthSpec::default()
         }),
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
     };
     let saved = crate::auth::set_auth_key(&AcpProxyAuthKeyReq {
         harness: key_harness.clone(),
@@ -316,4 +332,94 @@ async fn auth_secret_key_flow_works() {
     .await
     .unwrap();
     assert_eq!(logged_out.state, AcpAuthState::SignedOut);
+}
+
+#[test]
+fn parses_acp_session_config_options_models() {
+    use nacho_contracts::llm::ReasoningEffort;
+    use serde_json::json;
+
+    let acp = crate::models::parse_acp_session_catalog(&json!({
+        "sessionId": "s1",
+        "configOptions": [
+            {
+                "id": "model",
+                "category": "model",
+                "options": [
+                    { "value": "model-a", "name": "Model A", "_meta": { "thinking_levels": ["low", "high"] } },
+                    { "value": "model-b", "name": "Model B" }
+                ]
+            },
+            {
+                "id": "thinking",
+                "category": "thought_level",
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" }
+                ]
+            }
+        ]
+    }));
+    assert_eq!(acp.model_config_id.as_deref(), Some("model"));
+    assert_eq!(acp.thought_config_id.as_deref(), Some("thinking"));
+    assert_eq!(acp.models.len(), 2);
+    assert_eq!(acp.models[0].id, "model-a");
+    assert_eq!(acp.models[0].reasoning_levels, vec![ReasoningEffort::Low, ReasoningEffort::High]);
+    assert_eq!(
+        acp.models[1].reasoning_levels,
+        vec![ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High]
+    );
+}
+
+#[test]
+fn parses_control_initialize_and_jsonrpc_model_lists() {
+    use nacho_contracts::llm::ReasoningEffort;
+    use serde_json::json;
+
+    let ctrl = crate::models::parse_control_initialize_catalog(&json!({
+        "type": "control_response",
+        "response": {
+            "request_id": "nacho-models",
+            "response": {
+                "models": [
+                    { "value": "default", "resolvedModel": "m-top", "displayName": "Default", "supportedEffortLevels": ["low", "high"] },
+                    { "value": "top", "resolvedModel": "m-top", "displayName": "Top Model", "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"] },
+                    { "value": "old", "resolvedModel": "m-old", "displayName": "Old Model", "overflow": true }
+                ]
+            }
+        }
+    }));
+    assert_eq!(ctrl.models.len(), 1);
+    assert_eq!(ctrl.models[0].id, "m-top");
+    assert_eq!(ctrl.models[0].label, "Top Model");
+    assert_eq!(
+        ctrl.models[0].reasoning_levels,
+        vec![
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Extra
+        ]
+    );
+
+    let rpc = crate::models::parse_jsonrpc_model_list_catalog(&json!({
+        "data": [
+            {
+                "id": "m-1",
+                "model": "m-1",
+                "displayName": "Model One",
+                "hidden": false,
+                "supportedReasoningEfforts": [
+                    { "reasoningEffort": "low" },
+                    { "reasoningEffort": "xhigh" }
+                ]
+            },
+            { "id": "m-hidden", "model": "m-hidden", "displayName": "Hidden", "hidden": true }
+        ]
+    }));
+    assert_eq!(rpc.models.len(), 1);
+    assert_eq!(rpc.models[0].id, "m-1");
+    assert_eq!(rpc.models[0].label, "Model One");
+    assert_eq!(rpc.models[0].reasoning_levels, vec![ReasoningEffort::Low, ReasoningEffort::Extra]);
 }
