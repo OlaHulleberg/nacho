@@ -250,6 +250,7 @@ async fn auth_paste_code_flow_works() {
             api_key_env: None,
             help_url: None,
             prompt_hint: None,
+            install_command: None,
         }),
     };
     let started = crate::auth::start_auth(

@@ -59,6 +59,7 @@ pub fn profile() -> AcpHarnessProfile {
             prompt_hint: Some(
                 "Paste a Mistral API key to store securely on the active compute host.".to_owned(),
             ),
+            install_command: Some("curl -LsSf https://mistral.ai/vibe/install.sh | bash".to_owned()),
         }),
     }
 }

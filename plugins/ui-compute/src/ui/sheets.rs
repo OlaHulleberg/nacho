@@ -131,7 +131,13 @@ fn harness_auth_sheet(
                 .build(),
         );
     } else if let Some(spec) = &harness.auth {
-        children.extend(challenge_body(harness, spec.challenge_kind, attempt));
+        let host_status = active_host_progress(view);
+        children.extend(challenge_body(
+            harness,
+            spec.challenge_kind,
+            attempt,
+            host_status.as_deref(),
+        ));
     } else {
         children.push(text(
             "Sign-in for this harness is managed directly on the compute host.",
@@ -198,6 +204,7 @@ fn challenge_body(
     harness: &AcpHarnessProfile,
     kind: AcpAuthChallengeKind,
     attempt: Option<&AcpAuthAttempt>,
+    host_status: Option<&str>,
 ) -> Vec<UiNode> {
     let hint = harness
         .auth
@@ -206,9 +213,15 @@ fn challenge_body(
         .unwrap_or("Complete sign-in in your browser.");
     match kind {
         AcpAuthChallengeKind::Secret => secret_challenge_body(harness, hint),
-        AcpAuthChallengeKind::PasteCodeBack => paste_code_challenge_body(harness, hint, attempt),
-        AcpAuthChallengeKind::EnterCodeOnSite => device_code_challenge_body(harness, hint, attempt),
-        AcpAuthChallengeKind::AwaitApproval => approval_challenge_body(harness, hint, attempt),
+        AcpAuthChallengeKind::PasteCodeBack => {
+            paste_code_challenge_body(harness, hint, attempt, host_status)
+        }
+        AcpAuthChallengeKind::EnterCodeOnSite => {
+            device_code_challenge_body(harness, hint, attempt, host_status)
+        }
+        AcpAuthChallengeKind::AwaitApproval => {
+            approval_challenge_body(harness, hint, attempt, host_status)
+        }
     }
 }
 
@@ -252,11 +265,16 @@ fn paste_code_challenge_body(
     harness: &AcpHarnessProfile,
     hint: &str,
     attempt: Option<&AcpAuthAttempt>,
+    host_status: Option<&str>,
 ) -> Vec<UiNode> {
     let mut nodes = vec![text(hint, TextSize::Sm, UiTone::Muted)];
     let Some(att) = attempt else {
         nodes.push(UiNode::Spinner {
-            label: Some("Starting CLI sign-in on host...".to_owned()),
+            label: Some(
+                host_status
+                    .unwrap_or("Preparing host and starting sign-in...")
+                    .to_owned(),
+            ),
             size: Some(16),
         });
         return nodes;
@@ -309,11 +327,16 @@ fn device_code_challenge_body(
     _harness: &AcpHarnessProfile,
     hint: &str,
     attempt: Option<&AcpAuthAttempt>,
+    host_status: Option<&str>,
 ) -> Vec<UiNode> {
     let mut nodes = vec![text(hint, TextSize::Sm, UiTone::Muted)];
     let Some(att) = attempt else {
         nodes.push(UiNode::Spinner {
-            label: Some("Requesting device code from host...".to_owned()),
+            label: Some(
+                host_status
+                    .unwrap_or("Preparing host and requesting device code...")
+                    .to_owned(),
+            ),
             size: Some(16),
         });
         return nodes;
@@ -349,11 +372,16 @@ fn approval_challenge_body(
     _harness: &AcpHarnessProfile,
     hint: &str,
     attempt: Option<&AcpAuthAttempt>,
+    host_status: Option<&str>,
 ) -> Vec<UiNode> {
     let mut nodes = vec![text(hint, TextSize::Sm, UiTone::Muted)];
     let Some(att) = attempt else {
         nodes.push(UiNode::Spinner {
-            label: Some("Starting sign-in on host...".to_owned()),
+            label: Some(
+                host_status
+                    .unwrap_or("Preparing host and starting sign-in...")
+                    .to_owned(),
+            ),
             size: Some(16),
         });
         return nodes;
@@ -413,4 +441,16 @@ fn active_host_label(view: &ComputeView) -> String {
         .iter()
         .find(|h| h.id == acp.active_host_id)
         .map_or_else(|| acp.active_host_id.clone(), |h| h.label.clone())
+}
+
+fn active_host_progress(view: &ComputeView) -> Option<String> {
+    let acp = view.acp.as_ref()?;
+    let detail = acp
+        .hosts
+        .iter()
+        .find(|h| h.id == acp.active_host_id)?
+        .status_detail
+        .as_deref()?
+        .trim();
+    detail.ends_with("...").then(|| detail.to_owned())
 }

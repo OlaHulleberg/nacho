@@ -22,6 +22,7 @@ const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 600;
 const INITIAL_WAIT_MS: u64 = 2500;
 const RESPOND_WAIT_MS: u64 = 3000;
 const STATUS_TIMEOUT_SECS: u64 = 10;
+const INSTALL_TIMEOUT_SECS: u64 = 180;
 
 pub(crate) struct AuthAttemptRecord {
     pub snapshot: AcpAuthAttempt,
@@ -76,6 +77,7 @@ async fn probe_cli_status(
 ) -> AcpAuthStatus {
     let mut cmd = Command::new(&harness.command);
     cmd.args(&spec.status_args)
+        .env("PATH", extended_path())
         .env("NO_COLOR", "1")
         .env("BROWSER", "none")
         .stdin(Stdio::null())
@@ -150,6 +152,7 @@ pub(crate) async fn start_auth(
     if spec.challenge_kind == AcpAuthChallengeKind::Secret || spec.login_args.is_empty() {
         return Err("Harness uses secret key authentication rather than interactive login".to_owned());
     }
+    ensure_cli_installed(&req.harness.command, &spec).await?;
     let attempt_id = format!("auth_{}", random_hex_secret()?);
     let timeout_secs = req.timeout_secs.unwrap_or(DEFAULT_AUTH_TIMEOUT_SECS).clamp(30, 900);
     let mut child = spawn_login_command(&req.harness.command, &spec.login_args, &req.harness.id)?;
@@ -270,6 +273,7 @@ pub(crate) async fn logout_auth(req: &AcpProxyAuthStatusReq) -> Result<AcpAuthSt
     {
         let mut cmd = Command::new(&req.harness.command);
         cmd.args(&spec.logout_args)
+            .env("PATH", extended_path())
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -305,7 +309,8 @@ fn spawn_login_command(
     } else {
         build_direct_command(program, args)
     };
-    cmd.env("BROWSER", "none")
+    cmd.env("PATH", extended_path())
+        .env("BROWSER", "none")
         .env("NO_COLOR", "1")
         .env("TERM", "xterm-256color")
         .stdin(Stdio::piped())
@@ -315,6 +320,65 @@ fn spawn_login_command(
     apply_saved_env(&mut cmd, harness_id);
     cmd.spawn()
         .map_err(|err| format!("Failed spawning `{program}` for sign-in: {err}"))
+}
+
+async fn ensure_cli_installed(program: &str, spec: &AcpHarnessAuthSpec) -> Result<(), String> {
+    if binary_exists(program) {
+        return Ok(());
+    }
+    let Some(install_cmd) = spec
+        .install_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let mut cmd = Command::new("sh");
+    cmd.args(["-lc", install_cmd])
+        .env("PATH", extended_path())
+        .env("NONINTERACTIVE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = tokio::time::timeout(Duration::from_secs(INSTALL_TIMEOUT_SECS), cmd.output())
+        .await
+        .map_err(|_| format!("Installing `{program}` timed out"))?
+        .map_err(|err| format!("Failed running installer for `{program}`: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = first_error_line(&strip_ansi(&stderr))
+            .unwrap_or_else(|| format!("installer exited with {}", output.status));
+        return Err(format!("Failed installing `{program}` on host: {detail}"));
+    }
+    Ok(())
+}
+
+fn extended_path() -> String {
+    let base = std::env::var("PATH").unwrap_or_default();
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        parts.push(format!("{home}/.local/bin"));
+        parts.push(format!("{home}/.cargo/bin"));
+        parts.push(format!("{home}/.npm-global/bin"));
+    }
+    parts.push("/usr/local/bin".to_owned());
+    if !base.is_empty() {
+        parts.push(base);
+    }
+    parts.join(":")
+}
+
+fn binary_exists(program: &str) -> bool {
+    if program.contains('/') {
+        return std::path::Path::new(program).is_file();
+    }
+    for dir in extended_path().split(':') {
+        if !dir.is_empty() && std::path::Path::new(dir).join(program).is_file() {
+            return true;
+        }
+    }
+    command_in_path(program)
 }
 
 fn build_direct_command(program: &str, args: &[String]) -> Command {

@@ -200,6 +200,7 @@ fn sample_harness() -> AcpHarnessProfile {
             api_key_env: None,
             help_url: None,
             prompt_hint: Some("Open link and paste code".to_owned()),
+            install_command: None,
         }),
     }
 }

@@ -129,7 +129,7 @@ pub(crate) fn router(state: ProxyState) -> Router {
 
 async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -> Json<Value> {
     if !is_authorized(&state, &headers) {
-        return Json(json!({ "ok": true }));
+        return Json(json!({ "ok": true, "auth_supported": true }));
     }
     let bins = uri.query().and_then(|q| {
         q.split('&')
@@ -140,6 +140,7 @@ async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -
     Json(json!({
         "ok": true,
         "version": VERSION,
+        "auth_supported": true,
         "active_sessions": state.active_count().await,
         "detected_harnesses": state::detect_harnesses(bins),
     }))

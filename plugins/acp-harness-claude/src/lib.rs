@@ -73,6 +73,7 @@ pub fn profile() -> AcpHarnessProfile {
                 "Open the sign-in link in your browser, approve access, and paste the code shown."
                     .to_owned(),
             ),
+            install_command: Some("curl -fsSL https://claude.ai/install.sh | bash".to_owned()),
         }),
     }
 }

@@ -16,6 +16,7 @@ use crate::manifest::{
     BOAT_SANDBOX_SERVICE, CONFIG_KEY, DEFAULT_API_BASE, DEFAULT_MACHINE_TYPE, DEFAULT_PROXY_PORT,
     HOST_ID, ID, NAMESPACE, SERVICE, STATE_KEY,
 };
+use crate::provision;
 use crate::store;
 
 const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10.189V14"/><path d="M12 2v3"/><path d="M19 13V7a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v6"/><path d="M19.38 20A11.6 11.6 0 0 0 21 14l-8.188-3.639a2 2 0 0 0-1.624 0L3 14a11.6 11.6 0 0 0 2.81 7.76"/><path d="M2 21c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1s1.2 1 2.5 1c2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"/></svg>"#;
@@ -225,9 +226,22 @@ async fn ensure_endpoint<H: Host>(
     let mut cfg = require_config(host).await?;
     ensure_proxy_token(host, &mut cfg).await?;
     let ttl = req.idle_timeout_secs.max(120);
-    let sandbox_id = ensure_vm_running(host, &cfg, ttl).await?;
-    ensure_proxy_running(host, &cfg, &sandbox_id, ttl).await?;
-    let hosted_url = expose_proxy_port(host, &cfg, &sandbox_id).await?;
+    report_status(host, &cfg, "Waking Boat.dev VM...").await;
+    let res = provision_and_expose(host, &cfg, ttl).await;
+    let _ = register_host(host, &cfg).await;
+    let _ = emit_updated(host).await;
+    res
+}
+
+async fn provision_and_expose<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    ttl: u64,
+) -> Result<Value, HostError> {
+    let sandbox_id = ensure_vm_running(host, cfg, ttl).await?;
+    provision::ensure_proxy_ready(host, cfg, &sandbox_id, ttl).await?;
+    report_status(host, cfg, "Connecting to Boat.dev...").await;
+    let hosted_url = expose_proxy_port(host, cfg, &sandbox_id).await?;
     let mut headers = BTreeMap::new();
     if !cfg.proxy_token.trim().is_empty() {
         headers.insert(
@@ -241,6 +255,11 @@ async fn ensure_endpoint<H: Host>(
         headers,
         ephemeral: true,
     })
+}
+
+pub(crate) async fn report_status<H: Host>(host: &H, cfg: &BoatAcpConfig, detail: &str) {
+    let _ = register_host_with_detail(host, cfg, Some(detail.to_owned())).await;
+    let _ = emit_updated(host).await;
 }
 
 async fn ensure_proxy_token<H: Host>(
@@ -309,61 +328,6 @@ async fn ensure_vm_running<H: Host>(
     Ok(id)
 }
 
-async fn ensure_proxy_running<H: Host>(
-    host: &H,
-    cfg: &BoatAcpConfig,
-    sandbox_id: &str,
-    idle_secs: u64,
-) -> Result<(), HostError> {
-    let port = cfg.proxy_port;
-    let bin = shell_quote(&cfg.start_command);
-    let cmd = format!(
-        "if curl -sf http://127.0.0.1:{port}/health >/dev/null 2>&1; then echo running; exit 0; fi; \
-         if ! command -v {bin} >/dev/null 2>&1 && [ ! -x {bin} ]; then echo MISSING_PROXY >&2; exit 127; fi; \
-         nohup {bin} --port {port} --idle-timeout {idle_secs} >/tmp/nacho-acp-proxy.log 2>&1 & \
-         for i in $(seq 1 20); do curl -sf http://127.0.0.1:{port}/health >/dev/null 2>&1 && echo started && exit 0; sleep 0.25; done; \
-         tail -n 10 /tmp/nacho-acp-proxy.log 2>/dev/null >&2 || true; exit 1"
-    );
-    let mut env = BTreeMap::new();
-    if !cfg.proxy_token.trim().is_empty() {
-        env.insert("NACHO_ACP_TOKEN".to_owned(), cfg.proxy_token.trim().to_owned());
-    }
-    let body = json!({
-        "command": cmd,
-        "env": env,
-        "timeoutSeconds": 60,
-    });
-    let path = format!("/sandboxes/{sandbox_id}/commands");
-    let res = boat_json(host, cfg, "POST", &path, Some(body)).await?;
-    let exit_code = res.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
-    if exit_code == 0 {
-        return Ok(());
-    }
-    let stderr = res
-        .get("stderr")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
-    if exit_code == 127 || stderr.contains("MISSING_PROXY") {
-        return Err(HostError::new(
-            "boat_acp_proxy_missing",
-            format!(
-                "`{}` is not installed on this Boat.dev VM. Configure a Boat snapshot with nacho-acp-proxy + CLI agents in Boat.dev -> Configure -> Advanced.",
-                cfg.start_command
-            ),
-        ));
-    }
-    let detail = if stderr.is_empty() {
-        "nacho-acp-proxy did not respond on /health".to_owned()
-    } else {
-        stderr.chars().take(240).collect()
-    };
-    Err(HostError::new(
-        "boat_acp_proxy_start",
-        format!("nacho-acp-proxy failed to start on Boat.dev VM: {detail}"),
-    ))
-}
-
 async fn expose_proxy_port<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
@@ -422,7 +386,7 @@ async fn get_sandbox<H: Host>(
         .map(str::to_owned))
 }
 
-async fn boat_json<H: Host>(
+pub(crate) async fn boat_json<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
     method: &str,
@@ -505,6 +469,14 @@ async fn require_config<H: Host>(host: &H) -> Result<BoatAcpConfig, HostError> {
 }
 
 async fn register_host<H: Host>(host: &H, cfg: &BoatAcpConfig) -> Result<(), HostError> {
+    register_host_with_detail(host, cfg, None).await
+}
+
+async fn register_host_with_detail<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    detail_override: Option<String>,
+) -> Result<(), HostError> {
     let ready = !cfg.api_key.trim().is_empty();
     let desc = AcpHostDescriptor {
         id: HOST_ID.to_owned(),
@@ -521,10 +493,12 @@ async fn register_host<H: Host>(host: &H, cfg: &BoatAcpConfig) -> Result<(), Hos
         } else {
             AcpHostReadiness::NeedsSetup
         },
-        status_detail: Some(if ready {
-            format!("Ready · Boat {} VM (auto-reuses Boat sandbox key)", cfg.machine_type)
-        } else {
-            "Configure Boat API key here or in Settings -> Sandboxes".to_owned()
+        status_detail: detail_override.or_else(|| {
+            Some(if ready {
+                format!("Ready · Boat {} VM (auto-reuses Boat sandbox key)", cfg.machine_type)
+            } else {
+                "Configure Boat API key here or in Settings -> Sandboxes".to_owned()
+            })
         }),
         config_fields: vec![
             AcpConfigField {
@@ -590,7 +564,7 @@ async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
     .await
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 

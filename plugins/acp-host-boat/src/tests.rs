@@ -36,6 +36,8 @@ impl FakeHost {
         } else if req.url.ends_with("/stop") {
             *self.stopped.lock().unwrap() = true;
             json!({ "ok": true })
+        } else if req.url.ends_with("/commands") {
+            json!({ "ok": true, "exitCode": 0, "stdout": "READY\n", "stderr": "" })
         } else {
             json!({ "ok": true })
         };

@@ -245,6 +245,8 @@ pub struct AcpHarnessAuthSpec {
     pub help_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
