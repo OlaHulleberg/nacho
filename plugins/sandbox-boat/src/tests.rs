@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use nacho_contracts::exec::{ExecBackendHint, ExecRequest};
+use nacho_contracts::exec::{ComputeTier, ExecBackendHint, ExecRequest};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::runtime::{ComputeState, ComputeStatus};
 use nacho_contracts::sandbox::{
@@ -26,6 +26,8 @@ struct FakeHost {
     http_log: Mutex<Vec<(String, String)>>,
     idem_keys: Mutex<Vec<String>>,
     http_status_override: Mutex<Option<(String, u16, String)>>,
+    reject_machine_type: Mutex<Option<(String, u16, String)>>,
+    sandbox_type: Mutex<Option<String>>,
 }
 
 impl FakeHost {
@@ -34,8 +36,17 @@ impl FakeHost {
             Some((path_suffix.to_owned(), status, body.to_owned()));
     }
 
+    fn reject_type(&self, machine_type: &str, status: u16, body: &str) {
+        *self.reject_machine_type.lock().unwrap() =
+            Some((machine_type.to_owned(), status, body.to_owned()));
+    }
+
     fn handle_http(&self, input: Value) -> Result<Value, HostError> {
         let req: HttpRequest = serde_json::from_value(input).unwrap();
+        let parsed_body: Option<Value> = req
+            .body
+            .as_deref()
+            .and_then(|b| serde_json::from_str(b).ok());
         self.http_log
             .lock()
             .unwrap()
@@ -43,57 +54,62 @@ impl FakeHost {
         if let Some(key) = req.headers.get("idempotency-key") {
             self.idem_keys.lock().unwrap().push(key.clone());
         }
-        if let Some((suffix, status, body)) = self.http_status_override.lock().unwrap().clone()
-            && req.url.ends_with(&suffix)
-        {
-            return encode(&HttpResponse {
-                status,
-                headers: BTreeMap::new(),
-                body,
-            });
+        if let Some(resp) = self.matched_override(&req, parsed_body.as_ref()) {
+            return encode(&resp);
         }
-        let body = if req.url.ends_with("/limits") {
-            json!({
-                "ok": true,
-                "canStart": true,
-                "activeSandboxes": 1,
-                "maxActiveSandboxes": 100,
-                "sandboxPlanKey": "box_20",
-                "sandboxPlanDollars": 20,
-                "planIncluded": {
-                    "vmHours": 555.56,
-                    "vmHoursRemaining": 400.0,
-                    "periodEnd": "2027-01-01T00:00:00.000Z"
-                },
-                "starts": {
-                    "day": { "limit": 150, "used": 5, "remaining": 145 }
-                }
-            })
-        } else if (req.method == "POST" && req.url.ends_with("/sandboxes"))
-            || (req.method == "GET" && req.url.contains("/sandboxes/bx_test_1"))
+        let is_sizing_call = req.method == "POST"
+            && (req.url.ends_with("/sandboxes") || req.url.ends_with("/resume"));
+        if is_sizing_call
+            && let Some(t) = parsed_body
+                .as_ref()
+                .and_then(|b| b.get("type"))
+                .and_then(Value::as_str)
         {
-            json!({
-                "ok": true,
-                "sandbox": { "id": "bx_test_1", "state": "ready" }
-            })
-        } else if req.url.ends_with("/commands") {
-            json!({
-                "ok": true,
-                "exitCode": 0,
-                "stdout": "hello from boat\n",
-                "stderr": "",
-                "timedOut": false,
-                "startedAt": "2026-12-09T20:00:00Z",
-                "finishedAt": "2026-12-09T20:01:00Z"
-            })
-        } else {
-            json!({ "ok": true })
-        };
+            *self.sandbox_type.lock().unwrap() = Some(t.to_owned());
+        }
+        let current_type = self
+            .sandbox_type
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "small".to_owned());
         encode(&HttpResponse {
             status: 200,
             headers: BTreeMap::new(),
-            body: body.to_string(),
+            body: mock_http_body(&req, &current_type).to_string(),
         })
+    }
+
+    fn matched_override(&self, req: &HttpRequest, body: Option<&Value>) -> Option<HttpResponse> {
+        if let Some((suffix, status, resp_body)) = self.http_status_override.lock().unwrap().clone()
+            && req.url.ends_with(&suffix)
+        {
+            return Some(HttpResponse {
+                status,
+                headers: BTreeMap::new(),
+                body: resp_body,
+            });
+        }
+        if let Some((rejected, status, resp_body)) =
+            self.reject_machine_type.lock().unwrap().clone()
+            && body.and_then(|b| b.get("type")).and_then(Value::as_str) == Some(rejected.as_str())
+        {
+            return Some(HttpResponse {
+                status,
+                headers: BTreeMap::new(),
+                body: resp_body,
+            });
+        }
+        None
+    }
+
+    fn count_posts(&self, suffix: &str) -> usize {
+        self.http_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, u)| m == "POST" && u.ends_with(suffix))
+            .count()
     }
 
     fn handle_storage(&self, method: &str, input: Value) -> Result<Value, HostError> {
@@ -207,6 +223,7 @@ fn exec_meters_small_rate_and_sleeps_cleanly() {
             language: "shell".to_owned(),
             workspace_files: BTreeMap::from([("README.md".to_owned(), "hi".to_owned())]),
             backend: ExecBackendHint::Container,
+            compute_tier: None,
             timeout_ms: 30_000,
             hydration: None,
         },
@@ -265,6 +282,7 @@ fn maps_payment_required_to_quota_exhausted_for_failover() {
             language: "shell".to_owned(),
             workspace_files: BTreeMap::new(),
             backend: ExecBackendHint::Container,
+            compute_tier: None,
             timeout_ms: 10_000,
             hydration: None,
         },
@@ -301,6 +319,7 @@ fn recreate_after_missing_sandbox_uses_fresh_idempotency_key() {
             language: "shell".to_owned(),
             workspace_files: BTreeMap::new(),
             backend: ExecBackendHint::Container,
+            compute_tier: None,
             timeout_ms: 10_000,
             hydration: None,
         },
@@ -317,4 +336,128 @@ fn recreate_after_missing_sandbox_uses_fresh_idempotency_key() {
     assert_eq!(keys.len(), 2);
     assert_eq!(keys[0], "nacho-sess-recreate-small-g0");
     assert_eq!(keys[1], "nacho-sess-recreate-small-g1");
+}
+
+fn tier_exec_req(session_id: &str, compute_tier: Option<ComputeTier>) -> SandboxExecReq {
+    SandboxExecReq {
+        exec: ExecRequest {
+            session_id: session_id.to_owned(),
+            code: "cargo build".to_owned(),
+            language: "shell".to_owned(),
+            workspace_files: BTreeMap::new(),
+            backend: ExecBackendHint::Container,
+            compute_tier,
+            timeout_ms: 30_000,
+            hydration: None,
+        },
+        cwd: String::new(),
+        env_vars: BTreeMap::new(),
+        pending_deletes: Vec::new(),
+        synced_hashes: BTreeMap::new(),
+        now_ms: None,
+    }
+}
+
+fn mock_http_body(req: &HttpRequest, current_type: &str) -> Value {
+    if req.url.ends_with("/limits") {
+        json!({
+            "ok": true,
+            "canStart": true,
+            "activeSandboxes": 1,
+            "maxActiveSandboxes": 100,
+            "sandboxPlanKey": "box_20",
+            "sandboxPlanDollars": 20,
+            "planIncluded": {
+                "vmHours": 555.56,
+                "vmHoursRemaining": 400.0,
+                "periodEnd": "2027-01-01T00:00:00.000Z"
+            },
+            "starts": {
+                "day": { "limit": 150, "used": 5, "remaining": 145 }
+            }
+        })
+    } else if (req.method == "POST" && req.url.ends_with("/sandboxes"))
+        || (req.method == "GET" && req.url.contains("/sandboxes/bx_test_1"))
+    {
+        json!({
+            "ok": true,
+            "sandbox": { "id": "bx_test_1", "state": "ready", "type": current_type }
+        })
+    } else if req.url.ends_with("/commands") {
+        json!({
+            "ok": true,
+            "exitCode": 0,
+            "stdout": "hello from boat\n",
+            "stderr": "",
+            "timedOut": false,
+            "startedAt": "2026-12-09T20:00:00Z",
+            "finishedAt": "2026-12-09T20:01:00Z"
+        })
+    } else {
+        json!({ "ok": true })
+    }
+}
+
+fn run_tier_exec(
+    host: &FakeHost,
+    session_id: &str,
+    compute_tier: Option<ComputeTier>,
+) -> SandboxExecRes {
+    let req = tier_exec_req(session_id, compute_tier);
+    serde_json::from_value(
+        block_on(api::dispatch(host, SERVICE, "exec", encode(&req).unwrap())).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn mid_session_tier_escalation_resizes_in_place_and_meters_actual_rate() {
+    let host = FakeHost::default();
+    let _ = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "set_api_key",
+        json!({ "api_key": "boat_secret_123" }),
+    ))
+    .unwrap();
+
+    let small = run_tier_exec(&host, "sess-tier", None);
+    assert_eq!(small.result.backend_used, "boat-small");
+    assert_eq!(small.usage.billed_vm_seconds, 30);
+
+    let standard = run_tier_exec(&host, "sess-tier", Some(ComputeTier::Standard));
+    assert_eq!(standard.result.backend_used, "boat-default");
+    assert_eq!(standard.usage.billed_vm_seconds, 60);
+    assert_eq!(
+        standard.compute_status.as_ref().and_then(|s| s.tier.as_deref()),
+        Some("boat-default")
+    );
+    assert_eq!(host.count_posts("/stop"), 1);
+    assert_eq!(host.count_posts("/resume"), 1);
+    assert_eq!(host.count_posts("/sandboxes"), 1);
+
+    let followup = run_tier_exec(&host, "sess-tier", None);
+    assert_eq!(followup.result.backend_used, "boat-default");
+    assert_eq!(host.count_posts("/stop"), 1);
+}
+
+#[test]
+fn large_tier_falls_back_to_default_when_plan_locked_and_caches_cap() {
+    let host = FakeHost::default();
+    let _ = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "set_api_key",
+        json!({ "api_key": "boat_secret_123" }),
+    ))
+    .unwrap();
+    host.reject_type("large", 403, "large requires paid plan");
+
+    let first = run_tier_exec(&host, "sess-fallback", Some(ComputeTier::Large));
+    assert_eq!(first.result.backend_used, "boat-default");
+    assert_eq!(first.usage.billed_vm_seconds, 60);
+
+    let second = run_tier_exec(&host, "sess-fallback", Some(ComputeTier::Large));
+    assert_eq!(second.result.backend_used, "boat-default");
+    assert_eq!(host.count_posts("/stop"), 0);
 }

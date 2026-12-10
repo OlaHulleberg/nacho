@@ -26,6 +26,7 @@ fn req(code: &str, files: Vec<(&str, &str)>) -> ExecRequest {
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect(),
         backend: ExecBackendHint::Auto,
+        compute_tier: None,
         timeout_ms: 15_000,
         hydration: None,
     }

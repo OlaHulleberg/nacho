@@ -1,4 +1,4 @@
-use nacho_contracts::exec::ExecBackendHint;
+use nacho_contracts::exec::{ComputeTier, ExecBackendHint};
 use nacho_contracts::llm::ToolDef;
 use serde::Deserialize;
 use serde_json::json;
@@ -55,6 +55,8 @@ pub(crate) struct RunArgs {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub backend: Option<String>,
+    #[serde(default)]
+    pub compute_tier: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,6 +71,8 @@ pub(crate) struct CodeArgs {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub backend: Option<String>,
+    #[serde(default)]
+    pub compute_tier: Option<String>,
 }
 
 pub(crate) fn definitions() -> Vec<ToolDef> {
@@ -173,6 +177,11 @@ fn run_definition() -> ToolDef {
                     "type": "string",
                     "enum": ["auto", "isolate", "container"],
                     "description": "Execution tier on cloud runtimes: auto (isolate-first with container escalation), isolate (fast zero-container POSIX), or container (full Linux build environment)"
+                },
+                "compute_tier": {
+                    "type": "string",
+                    "enum": ["small", "standard", "large"],
+                    "description": "Optional sandbox compute size: small (lightweight default), standard (medium builds/tests), or large (heavy compilation/memory workloads). Setting standard or large escalates to a Linux sandbox."
                 }
             },
             "required": ["command", "description"]
@@ -195,6 +204,11 @@ fn code_definition() -> ToolDef {
                 "backend": {
                     "type": "string",
                     "enum": ["auto", "isolate", "container", "local_wasm"]
+                },
+                "compute_tier": {
+                    "type": "string",
+                    "enum": ["small", "standard", "large"],
+                    "description": "Optional sandbox compute size: small (lightweight default), standard (medium builds/tests), or large (heavy compilation/memory workloads)"
                 }
             },
             "required": ["code", "description"]
@@ -208,6 +222,19 @@ pub(crate) fn parse_backend(value: Option<&str>) -> ExecBackendHint {
         Some("container") => ExecBackendHint::Container,
         Some("local_wasm") => ExecBackendHint::LocalWasm,
         _ => ExecBackendHint::Auto,
+    }
+}
+
+pub(crate) fn parse_compute_tier(value: Option<&str>) -> Option<ComputeTier> {
+    let trimmed = value?.trim();
+    if trimmed.eq_ignore_ascii_case("small") {
+        Some(ComputeTier::Small)
+    } else if trimmed.eq_ignore_ascii_case("standard") {
+        Some(ComputeTier::Standard)
+    } else if trimmed.eq_ignore_ascii_case("large") {
+        Some(ComputeTier::Large)
+    } else {
+        None
     }
 }
 

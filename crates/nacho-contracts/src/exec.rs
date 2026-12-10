@@ -11,6 +11,15 @@ pub enum ExecBackendHint {
     LocalWasm,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeTier {
+    #[default]
+    Small,
+    Standard,
+    Large,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoHydration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,6 +46,8 @@ pub struct ExecRequest {
     pub workspace_files: BTreeMap<String, String>,
     #[serde(default)]
     pub backend: ExecBackendHint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_tier: Option<ComputeTier>,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,6 +91,8 @@ pub struct CodeModeRunReq {
     pub language: String,
     #[serde(default)]
     pub backend: ExecBackendHint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_tier: Option<ComputeTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 }

@@ -1,5 +1,6 @@
 use nacho_contracts::exec::{
-    CodeModeRunReq, CodeModeRunRes, ExecBackendHint, ExecRequest, ExecResult, RepoHydration,
+    CodeModeRunReq, CodeModeRunRes, ComputeTier, ExecBackendHint, ExecRequest, ExecResult,
+    RepoHydration,
 };
 use nacho_contracts::llm::ToolDef;
 use nacho_contracts::services;
@@ -80,10 +81,22 @@ async fn load_hydration<H: Host>(host: &H, session_id: &str) -> Option<RepoHydra
     serde_json::from_value(value).ok()
 }
 
-fn effective_timeout_ms(backend: ExecBackendHint, requested: Option<u64>) -> u64 {
+fn effective_timeout_ms(
+    backend: ExecBackendHint,
+    compute_tier: Option<ComputeTier>,
+    requested: Option<u64>,
+) -> u64 {
     let default_ms = match backend {
         ExecBackendHint::Isolate | ExecBackendHint::LocalWasm => ISOLATE_TIMEOUT_MS,
         ExecBackendHint::Container => CONTAINER_TIMEOUT_MS,
+        ExecBackendHint::Auto
+            if matches!(
+                compute_tier,
+                Some(ComputeTier::Standard | ComputeTier::Large)
+            ) =>
+        {
+            CONTAINER_TIMEOUT_MS
+        }
         ExecBackendHint::Auto => AUTO_TIMEOUT_MS,
     };
     requested.unwrap_or(default_ms).clamp(1_000, MAX_TIMEOUT_MS)
@@ -138,6 +151,11 @@ fn tool_def() -> Result<Value, HostError> {
                 "backend": {
                     "type": "string",
                     "enum": ["auto", "isolate", "container", "local_wasm"]
+                },
+                "compute_tier": {
+                    "type": "string",
+                    "enum": ["small", "standard", "large"],
+                    "description": "Optional sandbox compute size: small (lightweight default), standard (medium builds/tests), or large (heavy compilation/memory workloads)"
                 }
             },
             "required": ["code"]
@@ -149,13 +167,14 @@ async fn run<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: CodeModeRunReq = decode(input)?;
     let workspace_files = vfs::snapshot(host, &request.session_id).await?;
     let hydration = load_hydration(host, &request.session_id).await;
-    let timeout_ms = effective_timeout_ms(request.backend, request.timeout_ms);
+    let timeout_ms = effective_timeout_ms(request.backend, request.compute_tier, request.timeout_ms);
     let exec_request = ExecRequest {
         session_id: request.session_id.clone(),
         code: request.code,
         language: request.language,
         workspace_files,
         backend: request.backend,
+        compute_tier: request.compute_tier,
         timeout_ms,
         hydration,
     };

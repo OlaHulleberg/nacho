@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use js_sys::{Array, Object, Reflect};
-use nacho_contracts::exec::{ExecBackendHint, ExecRequest, ExecResult};
+use nacho_contracts::exec::{ComputeTier, ExecBackendHint, ExecRequest, ExecResult};
 use nacho_contracts::sandbox::SandboxExecReq;
 use nacho_contracts::services;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
@@ -144,6 +144,10 @@ fn parse_result(text: &str, backend: &str) -> Result<ExecResult, KernelError> {
         );
     }
     serde_json::from_value(value).map_err(json_failure)
+}
+
+fn wants_elevated_tier(tier: Option<ComputeTier>) -> bool {
+    matches!(tier, Some(ComputeTier::Standard | ComputeTier::Large))
 }
 
 fn is_shell(language: &str) -> bool {
@@ -360,6 +364,12 @@ impl CfExecRouterPlugin {
 
     async fn run_shell_tiered(&self, req: ExecRequest) -> Result<ExecResult, KernelError> {
         if req.backend == ExecBackendHint::Container {
+            return self.run_container(&req).await;
+        }
+        if req.backend == ExecBackendHint::Auto
+            && wants_elevated_tier(req.compute_tier)
+            && self.has_tier2_sandbox(&req.session_id).await
+        {
             return self.run_container(&req).await;
         }
         if req.backend == ExecBackendHint::Auto

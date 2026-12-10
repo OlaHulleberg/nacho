@@ -597,6 +597,7 @@ async fn run_code<H: Host>(
         code: call.code.clone(),
         language: call.language.clone(),
         backend: call.backend,
+        compute_tier: call.compute_tier,
         timeout_ms: None,
     };
     let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &request).await?;

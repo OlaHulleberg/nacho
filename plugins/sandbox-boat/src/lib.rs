@@ -3,6 +3,7 @@ mod client;
 mod host;
 mod hydrate;
 mod manifest;
+mod sizing;
 mod store;
 
 #[cfg(not(feature = "native"))]

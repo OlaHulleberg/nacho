@@ -348,6 +348,7 @@ fn exec_fails_over_on_quota_exhausted_and_records_usage() {
             language: "shell".to_owned(),
             workspace_files: BTreeMap::new(),
             backend: ExecBackendHint::Container,
+            compute_tier: None,
             timeout_ms: 30_000,
             hydration: None,
         },

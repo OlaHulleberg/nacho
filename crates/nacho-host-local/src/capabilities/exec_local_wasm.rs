@@ -287,6 +287,7 @@ mod tests {
             language: language.to_owned(),
             workspace_files: BTreeMap::new(),
             backend: ExecBackendHint::LocalWasm,
+            compute_tier: None,
             timeout_ms: 1_000,
             hydration: None,
         }
