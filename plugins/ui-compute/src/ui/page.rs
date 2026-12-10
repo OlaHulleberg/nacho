@@ -320,14 +320,14 @@ fn harness_row(view: &ComputeView, harness: &AcpHarnessProfile, host_ready: bool
 
 fn harness_auth_button(harness: &AcpHarnessProfile, signed_in: bool, host_ready: bool) -> UiNode {
     if signed_in {
-        Btn::ui(format!("compute-auth-{}", harness.id), "open_harness_auth")
+        Btn::ui(format!("compute-auth-{}", harness.id), "sign_in")
             .label("Signed in")
             .icon("check")
             .variant(ButtonVariant::Ghost)
             .payload(json!({ "harness_id": harness.id }))
             .build()
     } else {
-        let mut btn = Btn::ui(format!("compute-auth-{}", harness.id), "open_harness_auth")
+        let mut btn = Btn::ui(format!("compute-auth-{}", harness.id), "sign_in")
             .label("Sign in")
             .variant(ButtonVariant::Secondary)
             .disabled(!host_ready || harness.auth.is_none())

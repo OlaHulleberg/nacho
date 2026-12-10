@@ -332,11 +332,13 @@ async fn probe_usage<H: Host>(host: &H) -> Result<Value, HostError> {
     })
 }
 
-fn limits_status_detail(limits: &BoatLimitsRes, cfg: &BoatConfig) -> String {
+pub(crate) fn limits_status_detail(limits: &BoatLimitsRes, cfg: &BoatConfig) -> String {
     let (_, rate) = machine_spec(&cfg.machine_type);
     let mut parts = Vec::new();
-    if let Some(dollars) = limits.sandbox_plan_dollars {
+    if let Some(dollars) = limits.effective_plan_dollars() {
         parts.push(format!("${dollars:.0}/mo plan"));
+    } else if let Some(name) = limits.effective_plan_name() {
+        parts.push(name.to_owned());
     }
     if let Some(inc) = &limits.plan_included {
         let effective_rem = if rate.vm_rate_multiplier > 0.0 {

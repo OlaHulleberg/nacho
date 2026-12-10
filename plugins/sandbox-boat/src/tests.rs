@@ -491,3 +491,34 @@ fn cli_probe_detects_not_installed_unauthenticated_and_authenticated_states() {
         Some("boat_abc")
     );
 }
+
+#[test]
+fn limits_status_omits_zero_plan_dollars_and_reads_nested_plan_fields() {
+    use crate::client::{BoatConfig, BoatLimitsRes};
+
+    let cfg = BoatConfig {
+        api_key: "boat_k".to_owned(),
+        api_base: "https://boat.dev/api/v1".to_owned(),
+        machine_type: "small".to_owned(),
+        ttl_seconds: 600,
+        org: None,
+        available_machine_types: Vec::new(),
+    };
+    let zero_plan: BoatLimitsRes = serde_json::from_value(json!({
+        "sandboxPlanDollars": 0,
+        "planIncluded": { "vmHours": 555.6, "vmHoursRemaining": 553.6 },
+        "starts": { "day": { "limit": 75, "remaining": 68 } }
+    }))
+    .unwrap();
+    let detail = api::limits_status_detail(&zero_plan, &cfg);
+    assert!(!detail.contains("$0/mo"));
+    assert!(detail.contains("1107.2h left (small rate)"));
+
+    let nested_plan: BoatLimitsRes = serde_json::from_value(json!({
+        "sandboxPlanDollars": 0,
+        "plan": { "monthlyDollars": 20, "name": "Starter" },
+        "planIncluded": { "vmHours": 555.6, "vmHoursRemaining": 553.6 }
+    }))
+    .unwrap();
+    assert!(api::limits_status_detail(&nested_plan, &cfg).starts_with("$20/mo plan"));
+}

@@ -318,9 +318,11 @@ async fn ensure_proxy_running<H: Host>(
     let port = cfg.proxy_port;
     let bin = shell_quote(&cfg.start_command);
     let cmd = format!(
-        "if curl -sf http://127.0.0.1:{port}/health >/dev/null 2>&1; then echo running; \
-         else nohup {bin} --port {port} --idle-timeout {idle_secs} >/tmp/nacho-acp-proxy.log 2>&1 & \
-         for i in $(seq 1 20); do curl -sf http://127.0.0.1:{port}/health >/dev/null 2>&1 && break; sleep 0.25; done; fi"
+        "if curl -sf http://127.0.0.1:{port}/health >/dev/null 2>&1; then echo running; exit 0; fi; \
+         if ! command -v {bin} >/dev/null 2>&1 && [ ! -x {bin} ]; then echo MISSING_PROXY >&2; exit 127; fi; \
+         nohup {bin} --port {port} --idle-timeout {idle_secs} >/tmp/nacho-acp-proxy.log 2>&1 & \
+         for i in $(seq 1 20); do curl -sf http://127.0.0.1:{port}/health >/dev/null 2>&1 && echo started && exit 0; sleep 0.25; done; \
+         tail -n 10 /tmp/nacho-acp-proxy.log 2>/dev/null >&2 || true; exit 1"
     );
     let mut env = BTreeMap::new();
     if !cfg.proxy_token.trim().is_empty() {
@@ -332,8 +334,34 @@ async fn ensure_proxy_running<H: Host>(
         "timeoutSeconds": 60,
     });
     let path = format!("/sandboxes/{sandbox_id}/commands");
-    let _ = boat_json(host, cfg, "POST", &path, Some(body)).await?;
-    Ok(())
+    let res = boat_json(host, cfg, "POST", &path, Some(body)).await?;
+    let exit_code = res.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
+    if exit_code == 0 {
+        return Ok(());
+    }
+    let stderr = res
+        .get("stderr")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if exit_code == 127 || stderr.contains("MISSING_PROXY") {
+        return Err(HostError::new(
+            "boat_acp_proxy_missing",
+            format!(
+                "`{}` is not installed on this Boat.dev VM. Configure a Boat snapshot with nacho-acp-proxy + CLI agents in Boat.dev -> Configure -> Advanced.",
+                cfg.start_command
+            ),
+        ));
+    }
+    let detail = if stderr.is_empty() {
+        "nacho-acp-proxy did not respond on /health".to_owned()
+    } else {
+        stderr.chars().take(240).collect()
+    };
+    Err(HostError::new(
+        "boat_acp_proxy_start",
+        format!("nacho-acp-proxy failed to start on Boat.dev VM: {detail}"),
+    ))
 }
 
 async fn expose_proxy_port<H: Host>(

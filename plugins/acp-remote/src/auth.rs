@@ -238,7 +238,13 @@ where
         let detail = serde_json::from_str::<Value>(&resp.body)
             .ok()
             .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
-            .unwrap_or_else(|| format!("ACP proxy auth returned HTTP {}", resp.status));
+            .unwrap_or_else(|| {
+                if resp.status == 404 {
+                    "The running nacho-acp-proxy on this host does not expose /v1/auth endpoints (HTTP 404). Update nacho-acp-proxy on the host and restart it.".to_owned()
+                } else {
+                    format!("ACP proxy auth returned HTTP {}", resp.status)
+                }
+            });
         return Err(HostError::new("acp_auth", detail));
     }
     serde_json::from_str(&resp.body).map_err(|err| {

@@ -110,11 +110,26 @@ fn harness_auth_sheet(
         UiNode::Divider,
     ];
     if let Some(err) = error {
-        children.push(text(err, TextSize::Xs, UiTone::Danger));
+        children.push(auth_error_box(err));
     }
     let existing = view.auth_for(&harness.id);
     if existing.is_some_and(|st| st.state == AcpAuthState::SignedIn) && attempt.is_none() {
         children.extend(signed_in_body(harness, existing));
+    } else if error.is_some()
+        && attempt.is_none()
+        && harness
+            .auth
+            .as_ref()
+            .is_some_and(|s| s.challenge_kind != AcpAuthChallengeKind::Secret)
+    {
+        children.push(
+            Btn::ui(format!("compute-retry-auth-{}", harness.id), "sign_in")
+                .label("Try again")
+                .icon("refresh-cw")
+                .variant(ButtonVariant::Secondary)
+                .payload(json!({ "harness_id": harness.id }))
+                .build(),
+        );
     } else if let Some(spec) = &harness.auth {
         children.extend(challenge_body(harness, spec.challenge_kind, attempt));
     } else {
@@ -125,6 +140,31 @@ fn harness_auth_sheet(
         ));
     }
     children
+}
+
+fn auth_error_box(err: &str) -> UiNode {
+    boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(nacho_contracts::ui::Align::Center),
+            gap: Some(8),
+            padding_x: Some(12),
+            padding_y: Some(10),
+            bg: Some(SurfaceBg::Card),
+            border: Some(BorderSide::All),
+            radius: Some(8),
+            ..NodeStyle::default()
+        },
+        vec![
+            UiNode::Icon {
+                name: "circle-alert".to_owned(),
+                size: Some(14),
+                tone: UiTone::Danger,
+                color: None,
+            },
+            text(err, TextSize::Xs, UiTone::Danger),
+        ],
+    )
 }
 
 fn signed_in_body(

@@ -30,24 +30,28 @@ pub(crate) async fn open_harness_auth<H: Host>(
         .and_then(|a| a.harnesses.iter().find(|h| h.id == harness_id))
         .and_then(|h| h.auth.as_ref())
         .map(|s| s.challenge_kind);
-    let (attempt, error) = if already_signed_in
-        || matches!(challenge, None | Some(AcpAuthChallengeKind::Secret))
+    ui_state.active_sheet = Some(ActiveSheet::HarnessAuth {
+        harness_id: harness_id.to_owned(),
+        attempt: None,
+        error: None,
+    });
+    state::save(host, &ui_state).await?;
+    emit_updated(host).await?;
+    if already_signed_in || matches!(challenge, None | Some(AcpAuthChallengeKind::Secret)) {
+        return Ok(ok_res(None));
+    }
+    let (attempt, error) = match call_json::<_, _, AcpAuthAttempt>(
+        host,
+        services::ACP_REMOTE,
+        "start_auth",
+        &AcpHarnessAuthReq {
+            harness_id: harness_id.to_owned(),
+        },
+    )
+    .await
     {
-        (None, None)
-    } else {
-        match call_json::<_, _, AcpAuthAttempt>(
-            host,
-            services::ACP_REMOTE,
-            "start_auth",
-            &AcpHarnessAuthReq {
-                harness_id: harness_id.to_owned(),
-            },
-        )
-        .await
-        {
-            Ok(att) => (Some(att), None),
-            Err(err) => (None, Some(err.message)),
-        }
+        Ok(att) => (Some(att), None),
+        Err(err) => (None, Some(clean_error(&err.message))),
     };
     ui_state.active_sheet = Some(ActiveSheet::HarnessAuth {
         harness_id: harness_id.to_owned(),
@@ -57,6 +61,15 @@ pub(crate) async fn open_harness_auth<H: Host>(
     state::save(host, &ui_state).await?;
     emit_updated(host).await?;
     Ok(ok_res(None))
+}
+
+fn clean_error(msg: &str) -> String {
+    if let Some(rest) = msg.strip_prefix("plugin error [")
+        && let Some((_, tail)) = rest.split_once("]: ")
+    {
+        return tail.trim().to_owned();
+    }
+    msg.trim().to_owned()
 }
 
 pub(crate) async fn poll_harness_auth<H: Host>(

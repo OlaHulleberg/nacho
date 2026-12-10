@@ -135,7 +135,7 @@ async fn dispatch_auth_action<H: Host>(
     req: &UiActionReq,
 ) -> Result<UiActionRes, HostError> {
     match req.action_id.as_str() {
-        "open_harness_auth" => auth_actions::open_harness_auth(host, &req.payload).await,
+        "sign_in" | "open_harness_auth" => auth_actions::open_harness_auth(host, &req.payload).await,
         "poll_harness_auth" => auth_actions::poll_harness_auth(host, &req.payload).await,
         "submit_harness_code" => auth_actions::submit_harness_code(host, &req.payload).await,
         "submit_harness_key" => auth_actions::submit_harness_key(host, &req.payload).await,

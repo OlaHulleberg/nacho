@@ -48,11 +48,46 @@ pub(crate) struct BoatLimitsRes {
     #[serde(default)]
     pub sandbox_plan_dollars: Option<f64>,
     #[serde(default)]
+    pub plan_dollars: Option<f64>,
+    #[serde(default)]
+    pub plan_name: Option<String>,
+    #[serde(default)]
+    pub plan: Option<Value>,
+    #[serde(default)]
     pub plan_included: Option<BoatPlanIncluded>,
     #[serde(default)]
     pub starts: Option<BoatStarts>,
     #[serde(default)]
     pub machine_types: Vec<BoatMachineAvailability>,
+}
+
+impl BoatLimitsRes {
+    pub(crate) fn effective_plan_dollars(&self) -> Option<f64> {
+        let nested = self.plan.as_ref().and_then(|p| {
+            p.get("monthlyDollars")
+                .or_else(|| p.get("sandboxPlanDollars"))
+                .or_else(|| p.get("dollars"))
+                .and_then(Value::as_f64)
+        });
+        [self.sandbox_plan_dollars, self.plan_dollars, nested]
+            .into_iter()
+            .flatten()
+            .find(|&d| d > 0.0)
+    }
+
+    pub(crate) fn effective_plan_name(&self) -> Option<&str> {
+        self.plan_name
+            .as_deref()
+            .or_else(|| self.plan.as_ref().and_then(Value::as_str))
+            .or_else(|| {
+                self.plan
+                    .as_ref()
+                    .and_then(|p| p.get("name").or_else(|| p.get("label")))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
