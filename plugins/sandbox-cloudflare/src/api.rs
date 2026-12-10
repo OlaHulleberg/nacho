@@ -293,6 +293,7 @@ fn default_cf_budget() -> SandboxBudgetPolicy {
         allow_overage: false,
         weight: 100,
         safety_margin_pct: 90,
+        max_overage_cents: None,
         max_concurrent: Some(10),
         included_vm_seconds: None,
         included_credits_cents: None,

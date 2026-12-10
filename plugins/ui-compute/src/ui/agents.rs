@@ -11,8 +11,8 @@ use crate::manifest::{ID, UI_SERVICE};
 use crate::model::{ComputeView, provider_ready};
 use crate::state::ComputeUiState;
 use crate::ui::primitives::{
-    Btn, SegItem, badge, bold, boxed, feedback_box, hrow, icon_badge, input_with_action, segmented,
-    text, vcol,
+    Btn, SegItem, bold, boxed, feedback_box, hrow, icon_badge, input_with_action, segmented, text,
+    vcol,
 };
 
 pub(crate) fn render(view: &ComputeView, ui_state: &ComputeUiState) -> Option<UiNode> {
@@ -75,7 +75,6 @@ fn engine_row(
 ) -> UiNode {
     let ready_count = view.ready_api_providers().len();
     let ready = ready_count > 0;
-    let is_default = !view.is_acp_default() && ready;
     let expanded = ui_state.expanded_agent.as_deref() == Some("engine");
     let runtime_label = view
         .default_runtime()
@@ -93,7 +92,6 @@ fn engine_row(
         label: &engine.label,
         subtitle: &subtitle,
         dot_tone,
-        is_default,
         expanded,
         trailing: None,
     });
@@ -454,9 +452,6 @@ fn harness_row(
     let auth = view.auth_for(&harness.id);
     let signed_in = auth.is_some_and(|st| st.state == AcpAuthState::SignedIn);
     let host_ready = view.active_host_ready();
-    let is_default = view
-        .active_harness()
-        .is_some_and(|cur| cur.id == harness.id);
     let expanded = ui_state.expanded_agent.as_deref() == Some(harness.id.as_str());
     let dot_tone = if signed_in {
         UiTone::Success
@@ -482,7 +477,6 @@ fn harness_row(
         label: &harness.label,
         subtitle: &subtitle,
         dot_tone,
-        is_default,
         expanded,
         trailing,
     });
@@ -635,16 +629,11 @@ struct AgentRowSpec<'a> {
     label: &'a str,
     subtitle: &'a str,
     dot_tone: UiTone,
-    is_default: bool,
     expanded: bool,
     trailing: Option<UiNode>,
 }
 
 fn agent_row_header(spec: AgentRowSpec<'_>) -> UiNode {
-    let mut title_items = vec![bold(spec.label, TextSize::Sm, UiTone::Default)];
-    if spec.is_default {
-        title_items.push(badge("Default", UiTone::Accent));
-    }
     let left_click = UiNode::Clickable {
         id: format!("agents-row-{}", spec.id),
         style: NodeStyle {
@@ -669,7 +658,7 @@ fn agent_row_header(spec: AgentRowSpec<'_>) -> UiNode {
             vcol(
                 2,
                 vec![
-                    hrow(8, Justify::Start, title_items),
+                    bold(spec.label, TextSize::Sm, UiTone::Default),
                     text(spec.subtitle, TextSize::Xs, UiTone::Muted),
                 ],
             ),

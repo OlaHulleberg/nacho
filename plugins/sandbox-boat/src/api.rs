@@ -513,6 +513,7 @@ fn default_boat_budget() -> SandboxBudgetPolicy {
         allow_overage: false,
         weight: 100,
         safety_margin_pct: 90,
+        max_overage_cents: None,
         max_concurrent: Some(10),
         included_vm_seconds: Some(INCLUDED_VM_SECONDS_20_PLAN),
         included_credits_cents: Some(INCLUDED_CREDITS_CENTS_20_PLAN),

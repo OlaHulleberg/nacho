@@ -9,6 +9,7 @@ use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
     AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery, AcpProtocol,
 };
+use nacho_contracts::llm::ReasoningEffort;
 use nacho_contracts::services;
 
 #[cfg(feature = "native")]
@@ -35,42 +36,72 @@ pub fn profile() -> AcpHarnessProfile {
         priority: 98,
         disable_default_tools: true,
         enabled: true,
-        launch: AcpHarnessLaunchSpec {
-            base_args: vec![
-                "exec".to_owned(),
-                "--json".to_owned(),
-                "--skip-git-repo-check".to_owned(),
-            ],
-            resume_prefix_args: vec![
-                "exec".to_owned(),
-                "resume".to_owned(),
-                "--json".to_owned(),
-                "--skip-git-repo-check".to_owned(),
-            ],
-            resume_positional_id: true,
-            first_turn_args: vec!["--ignore-user-config".to_owned()],
-            disable_tools_args: vec![
-                "--disable".to_owned(),
-                "shell_tool".to_owned(),
-                "--dangerously-bypass-approvals-and-sandbox".to_owned(),
-            ],
-            mcp_delivery: AcpMcpDelivery::TemplatedArgsAndEnv {
-                args: vec![
-                    "-c".to_owned(),
-                    "mcp_servers.{mcp_server}.url=\"{mcp_url}\"".to_owned(),
-                    "-c".to_owned(),
-                    "mcp_servers.{mcp_server}.bearer_token_env_var=\"NACHO_MCP_TOKEN\"".to_owned(),
-                ],
-                env: BTreeMap::from([("NACHO_MCP_TOKEN".to_owned(), "{mcp_token}".to_owned())]),
-            },
-            image_delivery: AcpImageDelivery::TempFileFlag {
-                flag: "-i".to_owned(),
-            },
-            delete_session_args: vec!["delete".to_owned(), "{session_id}".to_owned()],
-            jsonl_dialect: AcpJsonlDialect::ThreadItemStream,
-            ..AcpHarnessLaunchSpec::default()
-        },
+        launch: launch_spec(),
         auth: Some(auth_spec()),
+        models: vec![
+            "gpt-5.3-codex".to_owned(),
+            "gpt-5.2-codex".to_owned(),
+            "o4-mini".to_owned(),
+        ],
+        model_labels: BTreeMap::from([
+            ("gpt-5.3-codex".to_owned(), "GPT-5.3 Codex".to_owned()),
+            ("gpt-5.2-codex".to_owned(), "GPT-5.2 Codex".to_owned()),
+            ("o4-mini".to_owned(), "o4-mini".to_owned()),
+        ]),
+        model_flag: Some("--model".to_owned()),
+        model_reasoning_levels: codex_reasoning_levels(),
+    }
+}
+
+fn codex_reasoning_levels() -> BTreeMap<String, Vec<ReasoningEffort>> {
+    let levels = vec![
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::Extra,
+    ];
+    BTreeMap::from([
+        ("gpt-5.3-codex".to_owned(), levels.clone()),
+        ("gpt-5.2-codex".to_owned(), levels.clone()),
+        ("o4-mini".to_owned(), levels),
+    ])
+}
+
+fn launch_spec() -> AcpHarnessLaunchSpec {
+    AcpHarnessLaunchSpec {
+        base_args: vec![
+            "exec".to_owned(),
+            "--json".to_owned(),
+            "--skip-git-repo-check".to_owned(),
+        ],
+        resume_prefix_args: vec![
+            "exec".to_owned(),
+            "resume".to_owned(),
+            "--json".to_owned(),
+            "--skip-git-repo-check".to_owned(),
+        ],
+        resume_positional_id: true,
+        first_turn_args: vec!["--ignore-user-config".to_owned()],
+        disable_tools_args: vec![
+            "--disable".to_owned(),
+            "shell_tool".to_owned(),
+            "--dangerously-bypass-approvals-and-sandbox".to_owned(),
+        ],
+        mcp_delivery: AcpMcpDelivery::TemplatedArgsAndEnv {
+            args: vec![
+                "-c".to_owned(),
+                "mcp_servers.{mcp_server}.url=\"{mcp_url}\"".to_owned(),
+                "-c".to_owned(),
+                "mcp_servers.{mcp_server}.bearer_token_env_var=\"NACHO_MCP_TOKEN\"".to_owned(),
+            ],
+            env: BTreeMap::from([("NACHO_MCP_TOKEN".to_owned(), "{mcp_token}".to_owned())]),
+        },
+        image_delivery: AcpImageDelivery::TempFileFlag {
+            flag: "-i".to_owned(),
+        },
+        delete_session_args: vec!["delete".to_owned(), "{session_id}".to_owned()],
+        jsonl_dialect: AcpJsonlDialect::ThreadItemStream,
+        ..AcpHarnessLaunchSpec::default()
     }
 }
 

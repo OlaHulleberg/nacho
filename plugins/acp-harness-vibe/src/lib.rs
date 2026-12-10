@@ -61,5 +61,9 @@ pub fn profile() -> AcpHarnessProfile {
             ),
             install_command: Some("curl -LsSf https://mistral.ai/vibe/install.sh | bash".to_owned()),
         }),
+        models: vec!["vibe".to_owned()],
+        model_labels: BTreeMap::from([("vibe".to_owned(), "Mistral Vibe".to_owned())]),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
     }
 }

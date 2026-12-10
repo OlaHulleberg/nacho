@@ -1,14 +1,12 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
-    AcpAuthStatus, AcpHarnessProfile, AcpHostDescriptor, AcpHostReadiness, ListAcpRemoteRes,
+    AcpAuthStatus, AcpHostDescriptor, AcpHostReadiness, ListAcpRemoteRes,
 };
 use nacho_contracts::agent::AgentEngineDescriptor;
 use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes};
 use nacho_contracts::runtime::{ListRuntimesRes, RuntimeReadiness, RuntimeTarget};
-use nacho_contracts::sandbox::{
-    ListSandboxesRes, LoadBalanceStrategy, SandboxProviderView, SandboxReadiness,
-};
+use nacho_contracts::sandbox::{ListSandboxesRes, SandboxProviderView, SandboxReadiness};
 use nacho_contracts::services;
 use nacho_contracts::ui::UiTone;
 use serde_json::Value;
@@ -123,44 +121,6 @@ impl ComputeView {
             .collect()
     }
 
-    pub(crate) fn acp_preset(&self) -> Option<&ProviderPreset> {
-        self.providers
-            .as_ref()?
-            .providers
-            .iter()
-            .find(|p| p.service == services::ACP_REMOTE)
-    }
-
-    pub(crate) fn is_acp_default(&self) -> bool {
-        let Some(state) = &self.providers else {
-            return false;
-        };
-        self.acp_preset()
-            .is_some_and(|acp| state.active_provider_id == acp.id)
-    }
-
-    pub(crate) fn active_harness(&self) -> Option<&AcpHarnessProfile> {
-        if !self.is_acp_default() {
-            return None;
-        }
-        let model = &self.providers.as_ref()?.active_model;
-        self.acp
-            .as_ref()?
-            .harnesses
-            .iter()
-            .find(|h| h.id == *model)
-    }
-
-    pub(crate) fn active_api_provider(&self) -> Option<&ProviderPreset> {
-        if self.is_acp_default() {
-            return None;
-        }
-        let state = self.providers.as_ref()?;
-        self.api_providers()
-            .into_iter()
-            .find(|p| p.id == state.active_provider_id)
-    }
-
     pub(crate) fn default_runtime(&self) -> Option<&RuntimeTarget> {
         let runtimes = self.runtimes.as_ref()?;
         runtimes
@@ -174,33 +134,6 @@ impl ComputeView {
         let engine_count = usize::from(self.engine.is_some());
         let harness_count = self.acp.as_ref().map_or(0, |a| a.harnesses.len());
         engine_count + harness_count
-    }
-
-    pub(crate) fn sandbox_routing_label(&self) -> Option<String> {
-        let sb = self.sandboxes.as_ref()?;
-        let ready: Vec<&SandboxProviderView> = sb
-            .providers
-            .iter()
-            .filter(|p| p.provider.readiness == SandboxReadiness::Ready && p.budget.enabled)
-            .collect();
-        if ready.is_empty() {
-            let any_connected = sb
-                .providers
-                .iter()
-                .any(|p| p.provider.readiness == SandboxReadiness::Ready);
-            return Some(if any_connected {
-                "Paused".to_owned()
-            } else {
-                "None connected".to_owned()
-            });
-        }
-        if sb.strategy == LoadBalanceStrategy::Manual
-            && let Some(pinned) = sb.pinned_provider_id.as_deref()
-            && let Some(found) = ready.iter().find(|p| p.provider.id == pinned)
-        {
-            return Some(found.provider.label.clone());
-        }
-        Some(format!("Auto · {}", ready[0].provider.label))
     }
 }
 

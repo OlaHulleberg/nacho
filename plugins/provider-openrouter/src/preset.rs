@@ -49,6 +49,7 @@ pub(crate) fn preset() -> ProviderPreset {
             "deepseek/deepseek-chat-v3-0324".to_owned(),
             "anthropic/claude-haiku-4.5".to_owned(),
         ],
+        model_labels: std::collections::BTreeMap::new(),
         key_source: KeySource::Missing,
         base_url_override: None,
         masked_key: None,

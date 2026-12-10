@@ -1024,7 +1024,7 @@ fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
     let tree = render(&host);
     for needle in [
         "claude-sonnet-4-5 · High",
-        "\"title\":\"Reasoning\"",
+        "\"title\":\"Thinking Level\"",
         "\"subtitle\":\"claude-sonnet-4-5\"",
         "\"id\":\"reasoning-level-auto\"",
         "\"id\":\"reasoning-level-low\"",

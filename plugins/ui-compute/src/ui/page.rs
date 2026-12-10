@@ -7,10 +7,9 @@ use serde_json::json;
 use crate::manifest::{ID, UI_SERVICE};
 use crate::model::{ComputeRow, ComputeView};
 use crate::state::ComputeUiState;
-use crate::ui::{agents, hero};
+use crate::ui::{agents, spend_limit};
 use crate::ui::primitives::{
-    Btn, SegItem, badge, bold, boxed, hairline_row, hrow, icon_badge, input_with_action, segmented,
-    text, vcol,
+    Btn, SegItem, badge, bold, boxed, hairline_row, hrow, icon_badge, segmented, text, vcol,
 };
 
 const IDLE_STEPS: [(u64, &str); 3] = [(300, "5m"), (600, "10m"), (1800, "30m")];
@@ -19,9 +18,6 @@ pub(crate) fn render_page(view: &ComputeView, ui_state: &ComputeUiState) -> UiNo
     let mut children = vec![header_row()];
     if let Some(msg) = &ui_state.banner {
         children.push(banner_bar(msg));
-    }
-    if let Some(card) = hero::render(view) {
-        children.push(card);
     }
     if let Some(section) = agents::render(view, ui_state) {
         children.push(section);
@@ -251,8 +247,7 @@ fn defaults_section(view: &ComputeView, ui_state: &ComputeUiState) -> UiNode {
         rows.push(idle_sleep_row(acp.idle_timeout_secs));
     }
     if let Some(sb) = &view.sandboxes {
-        rows.push(budget_cap_row(sb, ui_state));
-        rows.push(overage_row(sb));
+        rows.push(spend_limit::render(sb, ui_state));
         if sb.providers.len() > 1 {
             rows.push(routing_row(sb));
         }
@@ -276,126 +271,6 @@ fn idle_sleep_row(current_secs: u64) -> UiNode {
     hairline_row(vec![
         bold("Idle sleep", TextSize::Sm, UiTone::Default),
         segmented(items),
-    ])
-}
-
-fn budget_cap_row(sb: &ListSandboxesRes, ui_state: &ComputeUiState) -> UiNode {
-    let uniform_cap = uniform_value(sb.providers.iter().map(|p| p.budget.safety_margin_pct));
-    let top = hrow(
-        12,
-        Justify::Between,
-        vec![
-            vcol(
-                2,
-                vec![
-                    bold("Compute quota cap", TextSize::Sm, UiTone::Default),
-                    text(
-                        "Pause cloud sandboxes at this share of your monthly compute plan (not AI spend)",
-                        TextSize::Xs,
-                        UiTone::Muted,
-                    ),
-                ],
-            ),
-            segmented(budget_cap_items(uniform_cap, ui_state.custom_budget_cap)),
-        ],
-    );
-    let mut stack = vec![top];
-    if ui_state.custom_budget_cap {
-        stack.push(custom_budget_cap_input(uniform_cap));
-    }
-    boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(10),
-            padding_y: Some(13),
-            border: Some(BorderSide::Bottom),
-            ..NodeStyle::default()
-        },
-        stack,
-    )
-}
-
-fn budget_cap_items(uniform_cap: Option<u8>, editing_custom: bool) -> Vec<SegItem> {
-    let is_off = uniform_cap == Some(0);
-    let is_default = uniform_cap == Some(90);
-    let is_custom = editing_custom || (!is_off && !is_default);
-    let custom_label = match uniform_cap {
-        Some(v) if v != 0 && v != 90 => format!("Custom ({v}%)"),
-        _ => "Custom".to_owned(),
-    };
-    vec![
-        SegItem::ui(
-            "compute-cap-off",
-            "Off",
-            is_off && !editing_custom,
-            "set_budget_cap",
-            json!({ "safety_margin_pct": 0 }),
-        ),
-        SegItem::ui(
-            "compute-cap-90",
-            "90%",
-            is_default && !editing_custom,
-            "set_budget_cap",
-            json!({ "safety_margin_pct": 90 }),
-        ),
-        SegItem::ui(
-            "compute-cap-custom",
-            custom_label,
-            is_custom,
-            "open_custom_budget_cap",
-            json!({}),
-        ),
-    ]
-}
-
-fn custom_budget_cap_input(current: Option<u8>) -> UiNode {
-    let value = current
-        .filter(|v| *v > 0 && *v <= 100)
-        .map(|v| v.to_string())
-        .unwrap_or_default();
-    let input = UiNode::TextInput {
-        field_id: "compute-custom-cap".to_owned(),
-        placeholder: "Percent of monthly compute quota (1–100)".to_owned(),
-        value,
-        icon: Some("sliders-horizontal".to_owned()),
-        shortcut_hint: None,
-        masked: false,
-        service: UI_SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        submit_action: Some("set_custom_budget_cap".to_owned()),
-    };
-    let save = Btn::ui("compute-custom-cap-save", "set_custom_budget_cap")
-        .label("Save")
-        .variant(ButtonVariant::Secondary)
-        .fields(vec!["compute-custom-cap".to_owned()])
-        .build();
-    input_with_action(input, save)
-}
-
-fn overage_row(sb: &ListSandboxesRes) -> UiNode {
-    let allow = uniform_value(sb.providers.iter().map(|p| p.budget.allow_overage))
-        .unwrap_or(false);
-    hairline_row(vec![
-        vcol(
-            2,
-            vec![
-                bold("Allow overage", TextSize::Sm, UiTone::Default),
-                text(
-                    "Keep running past included plan quota",
-                    TextSize::Xs,
-                    UiTone::Muted,
-                ),
-            ],
-        ),
-        UiNode::ToggleSwitch {
-            id: "compute-overage-toggle".to_owned(),
-            label: None,
-            checked: allow,
-            service: UI_SERVICE.to_owned(),
-            plugin_id: ID.to_owned(),
-            action_id: "set_overage".to_owned(),
-            payload: json!({ "allow_overage": !allow }),
-        },
     ])
 }
 
@@ -434,14 +309,4 @@ fn empty_state() -> UiNode {
             UiTone::Muted,
         )],
     }
-}
-
-fn uniform_value<T: PartialEq>(mut iter: impl Iterator<Item = T>) -> Option<T> {
-    let first = iter.next()?;
-    for item in iter {
-        if item != first {
-            return None;
-        }
-    }
-    Some(first)
 }

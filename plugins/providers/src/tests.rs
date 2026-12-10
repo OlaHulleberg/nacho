@@ -244,6 +244,7 @@ fn preset(id: &str, requires_key: bool) -> ProviderPreset {
         requires_key,
         env_var: None,
         models: vec!["m-one".to_owned(), "m-two".to_owned()],
+        model_labels: BTreeMap::new(),
         key_source: if requires_key {
             KeySource::Missing
         } else {

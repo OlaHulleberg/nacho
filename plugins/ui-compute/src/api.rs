@@ -149,10 +149,11 @@ async fn dispatch_defaults_action<H: Host>(
     req: &UiActionReq,
 ) -> Result<Option<UiActionRes>, HostError> {
     let res = match req.action_id.as_str() {
+        "set_spend_mode" => action_set_spend_mode(host, &req.payload).await?,
         "set_budget_cap" => action_set_budget_cap(host, &req.payload).await?,
-        "open_custom_budget_cap" => action_open_custom_budget_cap(host).await?,
-        "set_custom_budget_cap" => action_set_custom_budget_cap(host, &req.payload).await?,
-        "set_overage" => action_set_overage(host, &req.payload).await?,
+        "set_overage_cap" => action_set_overage_cap(host, &req.payload).await?,
+        "open_custom_overage_cap" => action_open_custom_overage_cap(host).await?,
+        "set_custom_overage_cap" => action_set_custom_overage_cap(host, &req.payload).await?,
         "set_routing" => action_set_routing(host, &req.payload).await?,
         _ => return Ok(None),
     };
@@ -168,8 +169,6 @@ async fn dispatch_agent_action<H: Host>(
         "toggle_expand_api_provider" => {
             agent_actions::toggle_expand_api_provider(host, &req.payload).await?
         }
-        "select_default_agent" => agent_actions::select_default_agent(host, &req.payload).await?,
-        "select_default_model" => agent_actions::select_default_model(host, &req.payload).await?,
         "set_default_runtime" => agent_actions::set_default_runtime(host, &req.payload).await?,
         "save_api_provider" => agent_actions::save_api_provider(host, &req.payload).await?,
         "test_api_provider" => agent_actions::test_api_provider(host, &req.payload).await?,
@@ -266,49 +265,114 @@ async fn forward_acp_action<H: Host>(
     Ok(res)
 }
 
+async fn action_set_spend_mode<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let mode = payload
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("included");
+    update_all_budgets(host, |budget| match mode {
+        "overage" => {
+            budget.allow_overage = true;
+            budget.safety_margin_pct = 100;
+            if budget.max_overage_cents.is_none() {
+                budget.max_overage_cents = Some(500);
+            }
+        }
+        "unlimited" => {
+            budget.allow_overage = true;
+            budget.safety_margin_pct = 100;
+            budget.max_overage_cents = None;
+        }
+        _ => {
+            budget.allow_overage = false;
+            budget.max_overage_cents = None;
+            if budget.safety_margin_pct == 0 {
+                budget.safety_margin_pct = 90;
+            }
+        }
+    })
+    .await?;
+    Ok(ok_res(None))
+}
+
 async fn action_set_budget_cap<H: Host>(
     host: &H,
     payload: &Value,
 ) -> Result<UiActionRes, HostError> {
-    let raw = payload
+    let pct = payload
         .get("safety_margin_pct")
         .and_then(Value::as_u64)
-        .unwrap_or(90);
-    let pct = if raw == 0 { 0 } else { raw.clamp(1, 100) as u8 };
-    apply_budget_cap(host, pct).await
+        .unwrap_or(90)
+        .min(100) as u8;
+    update_all_budgets(host, |budget| {
+        budget.allow_overage = false;
+        budget.max_overage_cents = None;
+        budget.safety_margin_pct = pct;
+    })
+    .await?;
+    Ok(ok_res(Some(format!("Compute cap set to {pct}%"))))
 }
 
-async fn action_open_custom_budget_cap<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+async fn action_set_overage_cap<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let cents = payload
+        .get("max_overage_cents")
+        .and_then(Value::as_u64)
+        .unwrap_or(500)
+        .max(100);
+    update_all_budgets(host, |budget| {
+        budget.allow_overage = true;
+        budget.safety_margin_pct = 100;
+        budget.max_overage_cents = Some(cents);
+    })
+    .await?;
+    Ok(ok_res(None))
+}
+
+async fn action_open_custom_overage_cap<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut ui_state = state::load(host).await;
-    ui_state.custom_budget_cap = !ui_state.custom_budget_cap;
+    ui_state.custom_overage_cap = !ui_state.custom_overage_cap;
     state::save(host, &ui_state).await?;
     emit_updated(host).await?;
     Ok(ok_res(None))
 }
 
-async fn action_set_custom_budget_cap<H: Host>(
+async fn action_set_custom_overage_cap<H: Host>(
     host: &H,
     payload: &Value,
 ) -> Result<UiActionRes, HostError> {
-    let Some(raw) = extract_input(payload, "compute-custom-cap") else {
-        return Ok(failed("Enter a percentage between 1 and 100".to_owned()));
+    let Some(raw) = extract_input(payload, "compute-custom-overage") else {
+        return Ok(failed("Enter a dollar amount (e.g. 5 or 12.50)".to_owned()));
     };
-    let cleaned = raw.trim().trim_end_matches('%').trim();
-    let Ok(parsed) = cleaned.parse::<u8>() else {
-        return Ok(failed("Enter a whole number between 1 and 100".to_owned()));
+    let Some(cents) = parse_usd_cents(&raw) else {
+        return Ok(failed("Enter a positive USD amount (e.g. 5 or 12.50)".to_owned()));
     };
-    if parsed == 0 || parsed > 100 {
-        return Ok(failed("Compute quota cap must be between 1% and 100%".to_owned()));
-    }
-    apply_budget_cap(host, parsed).await
+    update_all_budgets(host, |budget| {
+        budget.allow_overage = true;
+        budget.safety_margin_pct = 100;
+        budget.max_overage_cents = Some(cents);
+    })
+    .await?;
+    Ok(ok_res(Some(format!(
+        "Compute overage cap set to +${:.2}/mo",
+        cents as f64 / 100.0
+    ))))
 }
 
-async fn apply_budget_cap<H: Host>(host: &H, pct: u8) -> Result<UiActionRes, HostError> {
+async fn update_all_budgets<H: Host>(
+    host: &H,
+    mut update: impl FnMut(&mut nacho_contracts::sandbox::SandboxBudgetPolicy),
+) -> Result<(), HostError> {
     let view = model::load(host).await;
     if let Some(sb) = &view.sandboxes {
         for p in &sb.providers {
             let mut budget = p.budget.clone();
-            budget.safety_margin_pct = pct;
+            update(&mut budget);
             let _ = call_void(
                 host,
                 services::SANDBOXES,
@@ -322,45 +386,23 @@ async fn apply_budget_cap<H: Host>(host: &H, pct: u8) -> Result<UiActionRes, Hos
         }
     }
     let mut ui_state = state::load(host).await;
-    ui_state.custom_budget_cap = false;
+    ui_state.custom_overage_cap = false;
     state::save(host, &ui_state).await?;
-    emit_updated(host).await?;
-    let msg = if pct == 0 {
-        "Compute quota cap turned off".to_owned()
-    } else {
-        format!("Compute quota cap set to {pct}%")
-    };
-    Ok(ok_res(Some(msg)))
+    emit_updated(host).await
 }
 
-async fn action_set_overage<H: Host>(
-    host: &H,
-    payload: &Value,
-) -> Result<UiActionRes, HostError> {
-    let allow = payload
-        .get("checked")
-        .or_else(|| payload.get("allow_overage"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let view = model::load(host).await;
-    if let Some(sb) = &view.sandboxes {
-        for p in &sb.providers {
-            let mut budget = p.budget.clone();
-            budget.allow_overage = allow;
-            let _ = call_void(
-                host,
-                services::SANDBOXES,
-                "set_budget",
-                &SetSandboxBudgetReq {
-                    provider_id: p.provider.id.clone(),
-                    budget,
-                },
-            )
-            .await;
-        }
+fn parse_usd_cents(raw: &str) -> Option<u64> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('+')
+        .trim_start_matches('$')
+        .trim();
+    let dollars: f64 = cleaned.parse().ok()?;
+    if !dollars.is_finite() || dollars <= 0.0 || dollars > 10_000.0 {
+        return None;
     }
-    emit_updated(host).await?;
-    Ok(ok_res(None))
+    let cents = (dollars * 100.0).round() as u64;
+    (cents > 0).then_some(cents)
 }
 
 async fn action_set_routing<H: Host>(

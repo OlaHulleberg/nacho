@@ -1,6 +1,4 @@
-use nacho_contracts::providers::{
-    SaveProviderReq, SelectModelReq, TestProviderReq, TestProviderRes,
-};
+use nacho_contracts::providers::{SaveProviderReq, TestProviderReq, TestProviderRes};
 use nacho_contracts::runtime::{RuntimeReadiness, SetDefaultRuntimeReq, SetRuntimeEnabledReq};
 use nacho_contracts::services;
 use nacho_contracts::ui::UiActionRes;
@@ -46,69 +44,6 @@ pub(crate) async fn toggle_expand_api_provider<H: Host>(
     }
     ui_state.provider_feedback = None;
     state::save(host, &ui_state).await?;
-    emit_updated(host).await?;
-    Ok(ok_res(None))
-}
-
-pub(crate) async fn select_default_agent<H: Host>(
-    host: &H,
-    payload: &Value,
-) -> Result<UiActionRes, HostError> {
-    let kind = payload
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("engine");
-    let view = model::load(host).await;
-    let req = if kind == "harness" {
-        let Some(harness_id) = payload.get("harness_id").and_then(Value::as_str) else {
-            return Ok(failed("Missing harness_id".to_owned()));
-        };
-        let Some(acp) = view.acp_preset() else {
-            return Ok(failed("Remote agent provider is not active".to_owned()));
-        };
-        SelectModelReq {
-            provider_id: acp.id.clone(),
-            model: harness_id.to_owned(),
-            reasoning_effort: None,
-            account_id: None,
-        }
-    } else {
-        let ready = view.ready_api_providers();
-        let Some(first) = ready.first() else {
-            return Ok(failed("Connect a model provider first".to_owned()));
-        };
-        let Some(model_name) = first.models.first() else {
-            return Ok(failed("No models available on provider".to_owned()));
-        };
-        SelectModelReq {
-            provider_id: first.id.clone(),
-            model: model_name.clone(),
-            reasoning_effort: None,
-            account_id: None,
-        }
-    };
-    call_void(host, services::PROVIDERS, "select_model", &req).await?;
-    emit_updated(host).await?;
-    Ok(ok_res(None))
-}
-
-pub(crate) async fn select_default_model<H: Host>(
-    host: &H,
-    payload: &Value,
-) -> Result<UiActionRes, HostError> {
-    let Some(provider_id) = payload.get("provider_id").and_then(Value::as_str) else {
-        return Ok(failed("Missing provider_id".to_owned()));
-    };
-    let Some(model_name) = payload.get("model").and_then(Value::as_str) else {
-        return Ok(failed("Missing model".to_owned()));
-    };
-    let req = SelectModelReq {
-        provider_id: provider_id.to_owned(),
-        model: model_name.to_owned(),
-        reasoning_effort: None,
-        account_id: None,
-    };
-    call_void(host, services::PROVIDERS, "select_model", &req).await?;
     emit_updated(host).await?;
     Ok(ok_res(None))
 }

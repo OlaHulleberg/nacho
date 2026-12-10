@@ -376,6 +376,7 @@ fn acme_state() -> ProviderStateRes {
             requires_key: true,
             env_var: None,
             models: vec!["acme-1".to_owned()],
+            model_labels: std::collections::BTreeMap::new(),
             key_source: KeySource::Stored,
             base_url_override: None,
             masked_key: None,

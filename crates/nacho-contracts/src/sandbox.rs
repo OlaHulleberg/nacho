@@ -95,6 +95,8 @@ pub struct SandboxBudgetPolicy {
     #[serde(default = "default_safety_margin")]
     pub safety_margin_pct: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_overage_cents: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub included_vm_seconds: Option<u64>,
@@ -117,6 +119,7 @@ impl Default for SandboxBudgetPolicy {
             allow_overage: false,
             weight: default_weight(),
             safety_margin_pct: default_safety_margin(),
+            max_overage_cents: None,
             max_concurrent: None,
             included_vm_seconds: None,
             included_credits_cents: None,
@@ -144,6 +147,8 @@ pub struct SandboxUsageSnapshot {
     pub disk_gb_seconds: u64,
     #[serde(default)]
     pub estimated_spend_cents: u64,
+    #[serde(default)]
+    pub overage_spend_cents: u64,
     #[serde(default = "default_full_pct")]
     pub remaining_included_pct: u8,
     #[serde(default)]
@@ -172,6 +177,7 @@ impl Default for SandboxUsageSnapshot {
             gib_seconds: 0,
             disk_gb_seconds: 0,
             estimated_spend_cents: 0,
+            overage_spend_cents: 0,
             remaining_included_pct: 100,
             active_instances: 0,
             reconciled_included_vm_seconds: None,

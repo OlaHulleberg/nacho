@@ -66,12 +66,24 @@ pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
         &json!({ "id": PROVIDER_ID }),
     )
     .await;
+    if let Ok(harnesses) = load_harnesses(host).await {
+        for id in harnesses.keys() {
+            let _ = call_void(
+                host,
+                services::PROVIDERS,
+                "unregister_provider",
+                &json!({ "id": harness_provider_id(id) }),
+            )
+            .await;
+        }
+    }
     Ok(())
 }
 
 pub(crate) fn intercept_pre_turn(payload: Value) -> Result<Value, HostError> {
     let mut pre: PreTurnPayload = decode(payload)?;
-    if pre.model_config.provider == PROVIDER_ID {
+    let p = pre.model_config.provider.as_str();
+    if p == PROVIDER_ID || p == "acp-remote" || p.starts_with("acp:") {
         pre.external_loop_service = Some(services::ACP_REMOTE.to_owned());
     }
     encode(&pre)
@@ -262,6 +274,13 @@ async fn unregister_harness<H: Host>(
     let mut harnesses = load_harnesses(host).await?;
     harnesses.remove(&req.id);
     store::put(host, NAMESPACE, HARNESSES_KEY, &harnesses).await?;
+    let _ = call_void(
+        host,
+        services::PROVIDERS,
+        "unregister_provider",
+        &json!({ "id": harness_provider_id(&req.id) }),
+    )
+    .await;
     let cfg = load_config(host).await?;
     sync_provider_preset(host, &cfg).await;
     emit_updated(host).await?;
@@ -303,7 +322,13 @@ async fn run_external_turn<H: Host>(
     req: ExternalTurnReq,
 ) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
-    let harness = find_harness(host, &cfg, &req.model_config.model).await?;
+    let harness_key = req
+        .model_config
+        .provider
+        .strip_prefix("acp:")
+        .unwrap_or(req.model_config.model.as_str());
+    let mut harness = find_harness(host, &cfg, harness_key).await?;
+    apply_model_flag(&mut harness, &req.model_config.model);
     let endpoint = resolve_active_endpoint(host, &cfg, &req.session_id).await?;
     let key = ext_session_key(&req.session_id);
     let stored_ext_id = if req.fresh {
@@ -845,25 +870,62 @@ fn static_http_fields(cfg: &AcpRemoteConfig) -> Vec<AcpConfigField> {
     ]
 }
 
+fn harness_provider_id(harness_id: &str) -> String {
+    format!("acp_{harness_id}")
+}
+
+fn apply_model_flag(harness: &mut AcpHarnessProfile, selected_model: &str) {
+    let model = selected_model.trim();
+    if model.is_empty() || model == harness.id || model == harness.label {
+        return;
+    }
+    if let Some(flag) = harness.model_flag.as_deref().filter(|s| !s.is_empty()) {
+        harness.launch.base_args.push(flag.to_owned());
+        harness.launch.base_args.push(model.to_owned());
+    }
+}
+
 async fn sync_provider_preset<H: Host>(host: &H, cfg: &AcpRemoteConfig) {
+    let _ = call_void(
+        host,
+        services::PROVIDERS,
+        "unregister_provider",
+        &json!({ "id": PROVIDER_ID }),
+    )
+    .await;
     let harnesses = effective_harnesses(host, cfg).await.unwrap_or_default();
-    let models: Vec<String> = harnesses
-        .iter()
-        .filter(|h| h.enabled)
-        .map(|h| h.id.clone())
-        .collect();
-    let ready = is_host_configured(host, cfg).await;
-    let preset = ProviderPreset {
-        id: PROVIDER_ID.to_owned(),
+    let host_ready = is_host_configured(host, cfg).await;
+    for harness in &harnesses {
+        let preset = preset_for_harness(harness, host_ready);
+        let req = RegisterProviderReq { preset };
+        let _ = call_void(host, services::PROVIDERS, "register_provider", &req).await;
+    }
+}
+
+fn preset_for_harness(harness: &AcpHarnessProfile, host_ready: bool) -> ProviderPreset {
+    let models = if harness.models.is_empty() {
+        vec![harness.id.clone()]
+    } else {
+        harness.models.clone()
+    };
+    let mut model_labels = harness.model_labels.clone();
+    if harness.models.is_empty() {
+        model_labels.insert(harness.id.clone(), harness.label.clone());
+    }
+    let model_vision = models.iter().map(|m| (m.clone(), true)).collect();
+    let ready = host_ready && harness.enabled;
+    ProviderPreset {
+        id: harness_provider_id(&harness.id),
         plugin_id: ID.to_owned(),
         service: services::ACP_REMOTE.to_owned(),
-        label: "ACP Remote Agents".to_owned(),
-        icon: Some("terminal".to_owned()),
-        protocol: "acp-remote".to_owned(),
+        label: harness.label.clone(),
+        icon: harness.icon.clone().or_else(|| Some("terminal".to_owned())),
+        protocol: format!("acp:{}", harness.id),
         default_base_url: String::new(),
         requires_key: false,
         env_var: None,
         models,
+        model_labels,
         key_source: if ready {
             KeySource::NotRequired
         } else {
@@ -871,11 +933,9 @@ async fn sync_provider_preset<H: Host>(host: &H, cfg: &AcpRemoteConfig) {
         },
         base_url_override: None,
         masked_key: None,
-        model_reasoning_levels: BTreeMap::new(),
-        model_vision: BTreeMap::new(),
-    };
-    let req = RegisterProviderReq { preset };
-    let _ = call_void(host, services::PROVIDERS, "register_provider", &req).await;
+        model_reasoning_levels: harness.model_reasoning_levels.clone(),
+        model_vision,
+    }
 }
 
 async fn is_host_configured<H: Host>(host: &H, cfg: &AcpRemoteConfig) -> bool {

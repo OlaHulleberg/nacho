@@ -38,6 +38,7 @@ pub(crate) fn preset() -> ProviderPreset {
         requires_key: true,
         env_var: None,
         models,
+        model_labels: BTreeMap::new(),
         key_source: KeySource::Missing,
         base_url_override: None,
         masked_key: None,

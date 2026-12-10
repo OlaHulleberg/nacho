@@ -313,7 +313,7 @@ pub(crate) fn model_choice_items(providers: &ProvidersView, prefix: &str) -> Vec
     providers::choices(&providers.state)
         .into_iter()
         .map(|choice| {
-            let (short, vendor) = providers::split_model_display(&choice.model);
+            let (_, vendor) = providers::split_model_display(&choice.model);
             let icon = choice
                 .provider_icon
                 .clone()
@@ -325,7 +325,7 @@ pub(crate) fn model_choice_items(providers: &ProvidersView, prefix: &str) -> Vec
             });
             DropdownItem {
                 id: format!("{prefix}-{}-{}", choice.provider_id, choice.model),
-                label: short.to_owned(),
+                label: choice.model_label,
                 subtitle: None,
                 icon: icon.clone(),
                 badge: vendor.map(str::to_owned),
@@ -354,7 +354,7 @@ fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
     let mut items = model_choice_items(providers, "composer-model");
     items.push(DropdownItem {
         id: "composer-model-configure".to_owned(),
-        label: "Configure models...".to_owned(),
+        label: "Configure agents...".to_owned(),
         subtitle: None,
         icon: Some("sliders-horizontal".to_owned()),
         badge: None,
@@ -380,13 +380,13 @@ pub(crate) fn reasoning_side_panel(providers: &ProvidersView) -> Option<Dropdown
     }
     let active = providers.state.active_reasoning_effort;
     let subtitle = (!providers.state.active_model.is_empty())
-        .then(|| providers::split_model_display(&providers.state.active_model).0.to_owned());
+        .then(|| providers::active_model_display(&providers.state));
     let mut items = vec![reasoning_item(None, "auto", active)];
     for &effort in supported {
         items.push(reasoning_item(Some(effort), reasoning_key(effort), active));
     }
     Some(DropdownSidePanel {
-        title: "Reasoning".to_owned(),
+        title: "Thinking Level".to_owned(),
         subtitle,
         items,
     })

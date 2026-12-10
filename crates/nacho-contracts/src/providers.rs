@@ -81,6 +81,8 @@ pub struct ProviderPreset {
     pub requires_key: bool,
     pub env_var: Option<String>,
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_labels: BTreeMap<String, String>,
     pub key_source: KeySource,
     #[serde(default)]
     pub base_url_override: Option<String>,

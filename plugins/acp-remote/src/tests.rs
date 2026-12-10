@@ -177,6 +177,10 @@ fn sample_harness() -> AcpHarnessProfile {
         enabled: true,
         launch: AcpHarnessLaunchSpec::default(),
         auth: None,
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
     }
 }
 

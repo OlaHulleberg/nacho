@@ -169,6 +169,7 @@ fn sample_providers() -> ProviderStateRes {
                 requires_key: true,
                 env_var: Some("API_ONE_KEY".to_owned()),
                 models: vec!["fast-model".to_owned()],
+                model_labels: BTreeMap::new(),
                 key_source: KeySource::Stored,
                 base_url_override: None,
                 masked_key: Some("sk-...1234".to_owned()),
@@ -186,6 +187,7 @@ fn sample_providers() -> ProviderStateRes {
                 requires_key: false,
                 env_var: None,
                 models: vec!["alpha".to_owned()],
+                model_labels: BTreeMap::new(),
                 key_source: KeySource::NotRequired,
                 base_url_override: None,
                 masked_key: None,
@@ -388,6 +390,10 @@ fn sample_harness() -> AcpHarnessProfile {
             prompt_hint: Some("Open link and paste code".to_owned()),
             install_command: None,
         }),
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
     }
 }
 
@@ -503,15 +509,16 @@ fn mount_registers_agents_section_replacing_split_tabs() {
 }
 
 #[test]
-fn page_renders_hero_peer_agents_and_inline_engine_expansion() {
+fn page_renders_peer_agents_without_hero_box_and_expands_engine_inline() {
     let host = MockHost::full();
     let page_val = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
     let serialized = serde_json::to_string(&page_val).unwrap();
-    assert!(serialized.contains("New threads use"));
+    assert!(!serialized.contains("New threads use"));
     assert!(serialized.contains("Durable Loop"));
     assert!(serialized.contains("Compute & hosts"));
     assert!(serialized.contains("<svg viewBox=\\\"0 0 24 24\\\">"));
-    assert!(serialized.contains("Allow overage"));
+    assert!(serialized.contains("Compute spend limit"));
+    assert!(!serialized.contains("Allow overage"));
 
     dispatch_ui_action(&host, "toggle_expand_agent", json!({ "id": "engine" }));
     let expanded_val =
@@ -641,9 +648,10 @@ fn toggle_compute_enabled_pauses_sandbox_and_acp_host_together() {
     let page = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
     let rendered = serde_json::to_string(&page).unwrap();
     assert!(rendered.contains("compute-toggle-shared-vm"));
-    assert!(rendered.contains("Compute quota cap"));
-    assert!(rendered.contains("Off"));
-    assert!(rendered.contains("Custom"));
+    assert!(rendered.contains("Compute spend limit"));
+    assert!(rendered.contains("Included only"));
+    assert!(rendered.contains("+ Overage"));
+    assert!(rendered.contains("Unlimited"));
 
     dispatch_ui_action(
         &host,
@@ -660,19 +668,40 @@ fn toggle_compute_enabled_pauses_sandbox_and_acp_host_together() {
 }
 
 #[test]
-fn custom_budget_cap_opens_input_and_applies_percentage() {
+fn unified_spend_limit_supports_range_pct_and_usd_overage_cap() {
     let host = MockHost::full();
-    dispatch_ui_action(&host, "open_custom_budget_cap", json!({}));
-    let page = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
-    assert!(serde_json::to_string(&page).unwrap().contains("compute-custom-cap"));
-
     dispatch_ui_action(
         &host,
-        "set_custom_budget_cap",
-        json!({ "fields": { "compute-custom-cap": "75" } }),
+        "set_budget_cap",
+        json!({ "safety_margin_pct": 65 }),
+    );
+    dispatch_ui_action(
+        &host,
+        "set_spend_mode",
+        json!({ "mode": "overage" }),
+    );
+    dispatch_ui_action(
+        &host,
+        "set_custom_overage_cap",
+        json!({ "fields": { "compute-custom-overage": "$7.50" } }),
     );
     let calls = host.compute_calls.lock().unwrap();
     assert!(calls.iter().any(|(s, m, v)| {
-        s == services::SANDBOXES && m == "set_budget" && v["budget"]["safety_margin_pct"] == 75
+        s == services::SANDBOXES
+            && m == "set_budget"
+            && v["budget"]["allow_overage"] == false
+            && v["budget"]["safety_margin_pct"] == 65
+    }));
+    assert!(calls.iter().any(|(s, m, v)| {
+        s == services::SANDBOXES
+            && m == "set_budget"
+            && v["budget"]["allow_overage"] == true
+            && v["budget"]["max_overage_cents"] == 500
+    }));
+    assert!(calls.iter().any(|(s, m, v)| {
+        s == services::SANDBOXES
+            && m == "set_budget"
+            && v["budget"]["allow_overage"] == true
+            && v["budget"]["max_overage_cents"] == 750
     }));
 }

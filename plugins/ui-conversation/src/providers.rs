@@ -25,6 +25,7 @@ pub(crate) struct ModelChoice {
     pub provider_label: String,
     pub provider_icon: Option<String>,
     pub model: String,
+    pub model_label: String,
 }
 
 pub(crate) fn fallback() -> ProviderStateRes {
@@ -95,12 +96,27 @@ pub(crate) fn reasoning_label(effort: Option<ReasoningEffort>) -> &'static str {
     }
 }
 
+pub(crate) fn active_model_display(state: &ProviderStateRes) -> String {
+    if state.active_model.is_empty() {
+        return String::new();
+    }
+    if let Some(label) = state
+        .providers
+        .iter()
+        .find(|p| p.id == state.active_provider_id)
+        .and_then(|p| p.model_labels.get(&state.active_model))
+    {
+        return label.clone();
+    }
+    split_model_display(&state.active_model).0.to_owned()
+}
+
 pub(crate) fn model_label(state: &ProviderStateRes) -> String {
     if state.ready && !state.active_model.is_empty() {
-        let base = split_model_display(&state.active_model).0;
+        let base = active_model_display(state);
         match state.active_reasoning_effort {
             Some(effort) => format!("{base} · {}", reasoning_label(Some(effort))),
-            None => base.to_owned(),
+            None => base,
         }
     } else {
         "Select model".to_owned()
@@ -124,11 +140,17 @@ pub(crate) fn choices(state: &ProviderStateRes) -> Vec<ModelChoice> {
     for provider in state.providers.iter().filter(|provider| ready(provider)) {
         for model in &provider.models {
             if seen.insert((provider.id.as_str(), model.as_str())) {
+                let model_label = provider
+                    .model_labels
+                    .get(model)
+                    .cloned()
+                    .unwrap_or_else(|| split_model_display(model).0.to_owned());
                 choices.push(ModelChoice {
                     provider_id: provider.id.clone(),
                     provider_label: provider.label.clone(),
                     provider_icon: provider.icon.clone(),
                     model: model.clone(),
+                    model_label,
                 });
             }
         }
