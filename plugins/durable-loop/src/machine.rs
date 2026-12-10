@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, RunTurnReq, TurnRes};
 #[cfg(test)]
 use nacho_contracts::exec::CodeModeRunRes;
-use nacho_contracts::exec::ExecBackendHint;
+use nacho_contracts::exec::{ComputeTier, ExecBackendHint};
 use nacho_contracts::llm::{ChatMessage, CompleteRes, ImageAttachment, ModelConfig, ToolCall};
 use serde::Deserialize;
 use serde_json::Value;
@@ -24,6 +24,7 @@ pub(crate) struct ExecCall {
     pub code: String,
     pub language: String,
     pub backend: ExecBackendHint,
+    pub compute_tier: Option<ComputeTier>,
 }
 
 pub(crate) enum Advance {
@@ -40,6 +41,8 @@ struct ToolArgs {
     language: Option<String>,
     #[serde(default)]
     backend: Option<ExecBackendHint>,
+    #[serde(default)]
+    compute_tier: Option<ComputeTier>,
 }
 
 pub(crate) fn next_turn_id(previous: Option<&LoopCheckpoint>) -> u64 {
@@ -189,6 +192,7 @@ pub(crate) fn exec_call(call: &ToolCall) -> Result<ExecCall, String> {
             code: None,
             language: None,
             backend: None,
+            compute_tier: None,
         });
         return Ok(ExecCall {
             call_id: call.id.clone(),
@@ -199,6 +203,7 @@ pub(crate) fn exec_call(call: &ToolCall) -> Result<ExecCall, String> {
                 .language
                 .unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned()),
             backend: parsed.backend.unwrap_or_default(),
+            compute_tier: parsed.compute_tier,
         });
     }
     Ok(ExecCall {
@@ -208,6 +213,7 @@ pub(crate) fn exec_call(call: &ToolCall) -> Result<ExecCall, String> {
         arguments,
         language: call.name.clone(),
         backend: ExecBackendHint::Auto,
+        compute_tier: None,
     })
 }
 
@@ -285,6 +291,7 @@ fn pending_phase(exec: &ExecCall) -> LoopPhase {
         code: exec.code.clone(),
         language: exec.language.clone(),
         backend: exec.backend,
+        compute_tier: exec.compute_tier,
     }
 }
 

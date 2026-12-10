@@ -22,6 +22,7 @@ fn pending_state(call_id: &str, arguments: &str) -> nacho_contracts::agent::Loop
         code: String::new(),
         language: "nacho-script".to_owned(),
         backend: ExecBackendHint::Auto,
+        compute_tier: None,
     };
     state
 }

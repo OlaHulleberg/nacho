@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::builtin::{
     CODE_EXEC, CodeArgs, EDIT_FILE, EditArgs, LIST_FILES, ListArgs, READ_FILE, RUN_COMMAND,
     ReadArgs, RunArgs, SEARCH_FILES, SearchArgs, WRITE_FILE, WriteArgs, diff_counts, parse_backend,
-    slice_lines,
+    parse_compute_tier, slice_lines,
 };
 use crate::host::{Host, HostError, call_json, call_void, decode};
 use crate::images::validate_tool_images;
@@ -440,6 +440,7 @@ async fn run_command_tool<H: Host>(
         code: args.command,
         language: "shell".to_owned(),
         backend: parse_backend(args.backend.as_deref()),
+        compute_tier: parse_compute_tier(args.compute_tier.as_deref()),
         timeout_ms: args.timeout_ms,
     };
     let response: CodeModeRunRes = match call_json(host, services::CODEMODE, "run", &code).await {
@@ -486,6 +487,7 @@ async fn code_exec_tool<H: Host>(
         code: args.code,
         language: args.language.unwrap_or_else(|| "nacho-script".to_owned()),
         backend: parse_backend(args.backend.as_deref()),
+        compute_tier: parse_compute_tier(args.compute_tier.as_deref()),
         timeout_ms: args.timeout_ms,
     };
     let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &code).await?;

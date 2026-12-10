@@ -1,4 +1,4 @@
-use crate::exec::ExecBackendHint;
+use crate::exec::{ComputeTier, ExecBackendHint};
 use crate::llm::{ChatMessage, ModelConfig};
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,8 @@ pub enum LoopPhase {
         code: String,
         language: String,
         backend: ExecBackendHint,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compute_tier: Option<ComputeTier>,
     },
     PendingExternal {
         service: String,

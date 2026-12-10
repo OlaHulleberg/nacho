@@ -14,6 +14,8 @@ pub(crate) struct BoatSessionState {
     #[serde(default)]
     pub generation: u64,
     #[serde(default)]
+    pub machine_type: String,
+    #[serde(default)]
     pub hydrated: bool,
     #[serde(default)]
     pub synced_hashes: BTreeMap<String, u64>,

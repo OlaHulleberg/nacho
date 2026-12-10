@@ -6,7 +6,7 @@ use nacho_contracts::agent::{
     LoopCheckpoint, LoopPhase, PreModelMessage, PreModelPayload, PreTurnPayload, ResumeReq,
     RunTurnReq, SteerRes, SystemPromptPayload, SystemPromptSection, TurnRes,
 };
-use nacho_contracts::exec::{CodeModeRunRes, ExecBackendHint};
+use nacho_contracts::exec::{CodeModeRunRes, ComputeTier, ExecBackendHint};
 use nacho_contracts::file_store::{
     ReadBytesReq, ReadBytesRes, ResolveForSessionReq, ResolveForSessionRes,
 };
@@ -166,6 +166,7 @@ fn model_response_with_tool_enters_exec() {
             code: "print(1)".to_owned(),
             language: "nacho-script".to_owned(),
             backend: ExecBackendHint::Auto,
+            compute_tier: None,
         }
     );
 }
@@ -173,17 +174,21 @@ fn model_response_with_tool_enters_exec() {
 #[test]
 fn model_response_honors_language_and_backend() {
     let mut state = checkpoint(4);
-    let args = r#"{"code": "x", "language": "js", "backend": "container"}"#;
+    let args = r#"{"code": "x", "language": "js", "backend": "container", "compute_tier": "large"}"#;
     let advance = machine::accept_model(&mut state, response("", vec![tool_call("c", args)]));
     assert!(matches!(advance, machine::Advance::Exec(_)));
     let LoopPhase::PendingExec {
-        language, backend, ..
+        language,
+        backend,
+        compute_tier,
+        ..
     } = state.phase
     else {
         return;
     };
     assert_eq!(language, "js");
     assert_eq!(backend, ExecBackendHint::Container);
+    assert_eq!(compute_tier, Some(ComputeTier::Large));
 }
 
 #[test]

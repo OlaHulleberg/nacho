@@ -32,6 +32,7 @@ struct FakeHost {
     storage: Mutex<BTreeMap<(String, String), Value>>,
     files: Mutex<BTreeMap<String, String>>,
     emitted: Mutex<Vec<String>>,
+    last_codemode: Mutex<Option<Value>>,
     project: Option<ProjectInfo>,
     fs: bool,
     shell: bool,
@@ -46,6 +47,7 @@ impl FakeHost {
             storage: Mutex::new(BTreeMap::new()),
             files: Mutex::new(files),
             emitted: Mutex::new(Vec::new()),
+            last_codemode: Mutex::new(None),
             project: Some(project()),
             fs: true,
             shell: true,
@@ -87,7 +89,13 @@ impl FakeHost {
             (services::WORKSPACE, "write_file") => self.vfs_write(input),
             (services::WORKSPACE, "list_files") => self.vfs_list(input),
             (services::WORKSPACE, "snapshot") => self.vfs_snapshot(input),
-            (services::CODEMODE, "run") => Ok(code_result()),
+            (services::CODEMODE, "run") => {
+                *self
+                    .last_codemode
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(input);
+                Ok(code_result())
+            }
             ("service.custom", "invoke_tool") => Ok(external_tool_result(&input)),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
@@ -611,11 +619,25 @@ fn run_command_falls_back_to_codemode() {
     let response = invoke(
         &host,
         "run_command",
-        json!({"command": "cargo test", "backend": "container", "timeout_ms": 240_000}),
+        json!({
+            "command": "cargo test",
+            "backend": "container",
+            "compute_tier": "large",
+            "timeout_ms": 240_000
+        }),
     );
     assert!(response.ok);
     assert_eq!(response.output, "code-ok");
     assert_eq!(response.backend_used.as_deref(), Some("isolate"));
+    let forwarded = host
+        .last_codemode
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    assert_eq!(
+        forwarded.as_ref().and_then(|v| v.get("compute_tier")),
+        Some(&json!("large"))
+    );
 }
 
 #[test]

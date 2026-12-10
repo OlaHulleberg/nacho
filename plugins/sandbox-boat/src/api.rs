@@ -20,6 +20,7 @@ use crate::manifest::{
     CONFIG_KEY, DEFAULT_API_BASE, DEFAULT_MACHINE_TYPE, DEFAULT_TTL_SECONDS, ID, NAMESPACE,
     PROVIDER_ID, SERVICE, SESSIONS_NAMESPACE, WORKSPACE_ROOT,
 };
+use crate::sizing;
 use crate::store;
 
 const INCLUDED_VM_SECONDS_20_PLAN: u64 = 2_000_000;
@@ -95,6 +96,7 @@ async fn action_set_api_key<H: Host>(host: &H, payload: &Value) -> Result<UiActi
     cfg.api_key = key;
     match client::get_limits(host, &cfg).await {
         Ok(limits) => {
+            sizing::update_available_types(&mut cfg, &limits);
             store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
             let detail = limits_status_detail(&limits, &cfg);
             register_provider(host, Some(&cfg), Some(detail.clone())).await?;
@@ -198,8 +200,10 @@ async fn import_config<H: Host>(host: &H, input: Value) -> Result<Value, HostErr
 }
 
 async fn exec<H: Host>(host: &H, req: SandboxExecReq) -> Result<Value, HostError> {
-    let cfg = require_config(host).await?;
-    let mut session = ensure_session_ready(host, &cfg, &req.exec.session_id).await?;
+    let mut cfg = require_config(host).await?;
+    let mut session =
+        sizing::ensure_session_ready(host, &mut cfg, &req.exec.session_id, req.exec.compute_tier)
+            .await?;
     hydrate::ensure_workspace_synced(host, &cfg, &mut session, &req.exec, &req.pending_deletes)
         .await?;
     let cwd = resolve_cwd(&req.cwd);
@@ -212,7 +216,8 @@ async fn exec<H: Host>(host: &H, req: SandboxExecReq) -> Result<Value, HostError
     });
     let cmd_res = client::run_command(host, &cfg, &session.sandbox_id, cmd_body).await?;
     store::put(host, SESSIONS_NAMESPACE, &req.exec.session_id, &session).await?;
-    let usage = usage_delta(&cfg, &cmd_res);
+    let machine = sizing::active_machine_type(&session, &cfg);
+    let usage = usage_delta(machine, &cmd_res);
     let result = ExecResult {
         stdout: cmd_res.stdout,
         stderr: if cmd_res.timed_out && cmd_res.stderr.is_empty() {
@@ -223,47 +228,20 @@ async fn exec<H: Host>(host: &H, req: SandboxExecReq) -> Result<Value, HostError
         exit_code: cmd_res.exit_code.unwrap_or(if cmd_res.timed_out { 124 } else { 0 }),
         file_changes: BTreeMap::new(),
         deleted_files: Vec::new(),
-        backend_used: format!("boat-{}", cfg.machine_type),
+        backend_used: format!("boat-{machine}"),
     };
-    let status = Some(awake_status(&req.exec.session_id, &cfg, &session.sandbox_id));
+    let status = Some(awake_status(
+        &req.exec.session_id,
+        &cfg,
+        &session.sandbox_id,
+        machine,
+    ));
     encode(&SandboxExecRes {
         result,
         provider_id: PROVIDER_ID.to_owned(),
         usage,
         compute_status: status,
     })
-}
-
-async fn ensure_session_ready<H: Host>(
-    host: &H,
-    cfg: &BoatConfig,
-    session_id: &str,
-) -> Result<BoatSessionState, HostError> {
-    let existing = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, session_id).await?;
-    let next_generation = existing
-        .as_ref()
-        .map_or(0, |s| s.generation.saturating_add(1));
-    if let Some(existing) = existing
-        && let Some(record) = client::get_sandbox(host, cfg, &existing.sandbox_id).await?
-    {
-        if client::is_active_state(&record.state) || client::is_waking_state(&record.state) {
-            return Ok(existing);
-        }
-        if matches!(record.state.as_str(), "stopped" | "archived") {
-            client::resume_sandbox(host, cfg, &existing.sandbox_id).await?;
-            return Ok(existing);
-        }
-    }
-    let idem_key = format!("nacho-{session_id}-{}-g{next_generation}", cfg.machine_type);
-    let created = client::create_sandbox(host, cfg, session_id, &idem_key).await?;
-    let state = BoatSessionState {
-        sandbox_id: created.id,
-        generation: next_generation,
-        hydrated: false,
-        synced_hashes: BTreeMap::new(),
-    };
-    store::put(host, SESSIONS_NAMESPACE, session_id, &state).await?;
-    Ok(state)
 }
 
 async fn status<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostError> {
@@ -273,38 +251,47 @@ async fn status<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, Host
     let Some(session) =
         store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &req.session_id).await?
     else {
-        return encode(&sleeping_status(&req.session_id, &cfg));
+        return encode(&sleeping_status(&req.session_id, &cfg.machine_type));
     };
     let Ok(Some(record)) = client::get_sandbox(host, &cfg, &session.sandbox_id).await else {
-        return encode(&sleeping_status(&req.session_id, &cfg));
+        return encode(&sleeping_status(
+            &req.session_id,
+            sizing::active_machine_type(&session, &cfg),
+        ));
     };
+    let machine = sizing::effective_session_machine(&session, &record, &cfg);
     let compute = if client::is_active_state(&record.state) {
-        awake_status(&req.session_id, &cfg, &session.sandbox_id)
+        awake_status(&req.session_id, &cfg, &session.sandbox_id, machine)
     } else if client::is_waking_state(&record.state) {
         ComputeStatus {
             session_id: req.session_id,
             runtime_id: PROVIDER_ID.to_owned(),
             state: ComputeState::Waking,
-            tier: Some(format!("boat-{}", cfg.machine_type)),
-            instance_size: Some(machine_spec(&cfg.machine_type).0.to_owned()),
+            tier: Some(format!("boat-{machine}")),
+            instance_size: Some(machine_spec(machine).0.to_owned()),
             detail: Some(format!("Boat VM {} waking", session.sandbox_id)),
             can_sleep: true,
             can_pull_changes: true,
         }
     } else {
-        sleeping_status(&req.session_id, &cfg)
+        sleeping_status(&req.session_id, machine)
     };
     encode(&compute)
 }
 
 async fn sleep<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostError> {
     let cfg = require_config(host).await?;
-    if let Some(session) =
-        store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &req.session_id).await?
-    {
+    let session =
+        store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &req.session_id).await?;
+    if let Some(session) = &session {
         let _ = client::stop_sandbox(host, &cfg, &session.sandbox_id).await;
     }
-    encode(&sleeping_status(&req.session_id, &cfg))
+    let machine = session
+        .as_ref()
+        .map_or(cfg.machine_type.as_str(), |s| {
+            sizing::active_machine_type(s, &cfg)
+        });
+    encode(&sleeping_status(&req.session_id, machine))
 }
 
 async fn changes<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostError> {
@@ -324,8 +311,11 @@ async fn changes<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, Hos
 }
 
 async fn probe_usage<H: Host>(host: &H) -> Result<Value, HostError> {
-    let cfg = require_config(host).await?;
+    let mut cfg = require_config(host).await?;
     let limits = client::get_limits(host, &cfg).await?;
+    if sizing::update_available_types(&mut cfg, &limits) {
+        let _ = store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await;
+    }
     let included_secs = limits
         .plan_included
         .as_ref()
@@ -382,9 +372,9 @@ fn limits_status_detail(limits: &BoatLimitsRes, cfg: &BoatConfig) -> String {
     }
 }
 
-fn usage_delta(cfg: &BoatConfig, cmd: &BoatCommandRes) -> SandboxUsageDelta {
+fn usage_delta(machine_type: &str, cmd: &BoatCommandRes) -> SandboxUsageDelta {
     let secs = command_duration_secs(cmd);
-    let (_, rate) = machine_spec(&cfg.machine_type);
+    let (_, rate) = machine_spec(machine_type);
     let billed_vm_seconds = ((secs as f64) * rate.vm_rate_multiplier).round().max(1.0) as u64;
     let spend_cents = ((secs as f64 / 3600.0) * rate.hourly_cost_cents).round() as u64;
     SandboxUsageDelta {
@@ -448,26 +438,34 @@ fn resolve_cwd(cwd: &str) -> String {
     }
 }
 
-fn awake_status(session_id: &str, cfg: &BoatConfig, sandbox_id: &str) -> ComputeStatus {
+fn awake_status(
+    session_id: &str,
+    cfg: &BoatConfig,
+    sandbox_id: &str,
+    machine_type: &str,
+) -> ComputeStatus {
     ComputeStatus {
         session_id: session_id.to_owned(),
         runtime_id: PROVIDER_ID.to_owned(),
         state: ComputeState::Awake,
-        tier: Some(format!("boat-{}", cfg.machine_type)),
-        instance_size: Some(machine_spec(&cfg.machine_type).0.to_owned()),
-        detail: Some(format!("Boat VM {sandbox_id} (auto-stops after {}m idle)", cfg.ttl_seconds / 60)),
+        tier: Some(format!("boat-{machine_type}")),
+        instance_size: Some(machine_spec(machine_type).0.to_owned()),
+        detail: Some(format!(
+            "Boat VM {sandbox_id} (auto-stops after {}m idle)",
+            cfg.ttl_seconds / 60
+        )),
         can_sleep: true,
         can_pull_changes: true,
     }
 }
 
-fn sleeping_status(session_id: &str, cfg: &BoatConfig) -> ComputeStatus {
+fn sleeping_status(session_id: &str, machine_type: &str) -> ComputeStatus {
     ComputeStatus {
         session_id: session_id.to_owned(),
         runtime_id: PROVIDER_ID.to_owned(),
         state: ComputeState::Sleeping,
-        tier: Some(format!("boat-{}", cfg.machine_type)),
-        instance_size: Some(machine_spec(&cfg.machine_type).0.to_owned()),
+        tier: Some(format!("boat-{machine_type}")),
+        instance_size: Some(machine_spec(machine_type).0.to_owned()),
         detail: Some("Boat VM stopped ($0 compute while stopped)".to_owned()),
         can_sleep: false,
         can_pull_changes: true,
@@ -630,6 +628,7 @@ async fn load_or_default_config<H: Host>(host: &H) -> Result<BoatConfig, HostErr
             machine_type: DEFAULT_MACHINE_TYPE.to_owned(),
             ttl_seconds: DEFAULT_TTL_SECONDS,
             org: None,
+            available_machine_types: Vec::new(),
         }))
 }
 

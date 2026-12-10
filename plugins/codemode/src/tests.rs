@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Mutex;
 
-use nacho_contracts::exec::{ExecRequest, ExecResult};
+use nacho_contracts::exec::{ComputeTier, ExecRequest, ExecResult};
 use nacho_contracts::services;
 use nacho_contracts::storage::{
     KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
@@ -18,6 +18,7 @@ struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
     exec: Mutex<Option<ExecResult>>,
     workspace: Mutex<BTreeMap<String, String>>,
+    last_exec_req: Mutex<Option<ExecRequest>>,
 }
 
 impl FakeHost {
@@ -84,7 +85,11 @@ impl FakeHost {
         *self
             .workspace
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = request.workspace_files;
+            .unwrap_or_else(|error| error.into_inner()) = request.workspace_files.clone();
+        *self
+            .last_exec_req
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(request);
         let result = self
             .exec
             .lock()
@@ -259,4 +264,30 @@ fn tool_def_describes_code_exec() {
         definition["parameters"]["properties"]["backend"]["enum"],
         json!(["auto", "isolate", "container", "local_wasm"])
     );
+    assert_eq!(
+        definition["parameters"]["properties"]["compute_tier"]["enum"],
+        json!(["small", "standard", "large"])
+    );
+}
+
+#[test]
+fn run_forwards_compute_tier_and_raises_auto_timeout() {
+    let host = host_with_exec(BTreeMap::new(), Vec::new());
+    let run = json!({
+        "session_id": "s",
+        "code": "cargo test",
+        "language": "shell",
+        "compute_tier": "large"
+    });
+    assert!(call(&host, services::CODEMODE, "run", run).is_ok());
+    let captured = host
+        .last_exec_req
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let Some(req) = captured else {
+        return;
+    };
+    assert_eq!(req.compute_tier, Some(ComputeTier::Large));
+    assert_eq!(req.timeout_ms, 300_000);
 }

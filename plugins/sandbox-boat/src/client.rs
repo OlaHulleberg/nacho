@@ -20,6 +20,8 @@ pub(crate) struct BoatConfig {
     pub ttl_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_machine_types: Vec<String>,
 }
 
 fn default_api_base() -> String {
@@ -49,6 +51,17 @@ pub(crate) struct BoatLimitsRes {
     pub plan_included: Option<BoatPlanIncluded>,
     #[serde(default)]
     pub starts: Option<BoatStarts>,
+    #[serde(default)]
+    pub machine_types: Vec<BoatMachineAvailability>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BoatMachineAvailability {
+    #[serde(default, rename = "type")]
+    pub machine_type: String,
+    #[serde(default)]
+    pub available: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -85,6 +98,8 @@ pub(crate) struct BoatSandboxRecord {
     pub id: String,
     #[serde(default)]
     pub state: String,
+    #[serde(default, rename = "type")]
+    pub machine_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -139,10 +154,11 @@ pub(crate) async fn create_sandbox<H: Host>(
     host: &H,
     cfg: &BoatConfig,
     session_id: &str,
+    machine_type: &str,
     idem_key: &str,
 ) -> Result<BoatSandboxRecord, HostError> {
     let body = json!({
-        "type": cfg.machine_type,
+        "type": machine_type,
         "ttlSeconds": cfg.ttl_seconds.max(60),
         "labels": {
             "nacho_managed": "true",
@@ -195,10 +211,11 @@ pub(crate) async fn resume_sandbox<H: Host>(
     host: &H,
     cfg: &BoatConfig,
     sandbox_id: &str,
+    machine_type: &str,
 ) -> Result<(), HostError> {
     let path = format!("/sandboxes/{sandbox_id}/resume");
     let body = json!({
-        "type": cfg.machine_type,
+        "type": machine_type,
         "ttlSeconds": cfg.ttl_seconds.max(60),
     });
     let _: Value = request_json(
