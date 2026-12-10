@@ -1,0 +1,124 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use nacho_contracts::acp_remote::{
+    AcpHostEndpoint, AcpHostReadiness, EnsureAcpEndpointReq, RegisterAcpHostReq,
+};
+use nacho_contracts::http::{HttpRequest, HttpResponse};
+use nacho_contracts::services;
+use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use serde_json::{Value, json};
+
+use crate::api;
+use crate::host::{Host, HostError, HostFuture, block_on, encode};
+use crate::manifest::{BOAT_SANDBOX_SERVICE, SERVICE};
+
+#[derive(Default)]
+struct FakeHost {
+    kv: Mutex<BTreeMap<(String, String), Value>>,
+    registered: Mutex<Vec<RegisterAcpHostReq>>,
+    stopped: Mutex<bool>,
+}
+
+impl FakeHost {
+    fn handle_http(&self, input: Value) -> Result<Value, HostError> {
+        let req: HttpRequest = serde_json::from_value(input).unwrap();
+        let body = if req.method == "POST" && req.url.ends_with("/sandboxes") {
+            json!({ "ok": true, "sandbox": { "id": "bx_acp_1", "state": "ready" } })
+        } else if req.url.ends_with("/host") {
+            json!({
+                "ok": true,
+                "url": "https://bx-acp-1-7430.on.boat.dev?_token=tok123",
+                "isProtected": true
+            })
+        } else if req.url.ends_with("/stop") {
+            *self.stopped.lock().unwrap() = true;
+            json!({ "ok": true })
+        } else {
+            json!({ "ok": true })
+        };
+        encode(&HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: body.to_string(),
+        })
+    }
+}
+
+impl Host for FakeHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        let out = match (service, method) {
+            (services::STORAGE, "kv_get") => {
+                let req: KvGetReq = serde_json::from_value(input).unwrap();
+                let value = self
+                    .kv
+                    .lock()
+                    .unwrap()
+                    .get(&(req.namespace, req.key))
+                    .cloned();
+                encode(&KvGetRes { value })
+            }
+            (services::STORAGE, "kv_put") => {
+                let req: KvPutReq = serde_json::from_value(input).unwrap();
+                self.kv
+                    .lock()
+                    .unwrap()
+                    .insert((req.namespace, req.key), req.value);
+                Ok(Value::Null)
+            }
+            (BOAT_SANDBOX_SERVICE, "export_config") => {
+                Ok(json!({ "api_key": "boat_shared_key" }))
+            }
+            (services::ACP_REMOTE, "register_host") => {
+                let req: RegisterAcpHostReq = serde_json::from_value(input).unwrap();
+                self.registered.lock().unwrap().push(req);
+                Ok(Value::Null)
+            }
+            (services::HTTP, "request") => self.handle_http(input),
+            _ => Err(HostError::new("unknown_method", format!("{service}.{method}"))),
+        };
+        Box::pin(async move { out })
+    }
+
+    fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn reuses_boat_key_provisions_and_exposes_private_https_proxy() {
+    let host = FakeHost::default();
+    block_on(api::mount(&host)).unwrap();
+    let reg = host.registered.lock().unwrap().last().unwrap().clone();
+    assert_eq!(reg.host.readiness, AcpHostReadiness::Ready);
+
+    let ep: AcpHostEndpoint = serde_json::from_value(
+        block_on(api::dispatch(
+            &host,
+            SERVICE,
+            "ensure_endpoint",
+            encode(&EnsureAcpEndpointReq {
+                session_id: "s1".to_owned(),
+                idle_timeout_secs: 600,
+            })
+            .unwrap(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        ep.endpoint_url,
+        "https://bx-acp-1-7430.on.boat.dev?_token=tok123"
+    );
+    assert!(ep.ephemeral);
+
+    let _ = block_on(api::dispatch(&host, SERVICE, "sleep", Value::Null)).unwrap();
+    assert!(*host.stopped.lock().unwrap());
+}

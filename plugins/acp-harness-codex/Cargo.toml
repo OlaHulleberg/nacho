@@ -1,0 +1,29 @@
+[package]
+name = "nacho-acp-harness-codex"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Codex CLI harness plugin for Nacho's remote ACP bridge."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nacho-contracts = { path = "../../crates/nacho-contracts" }
+nacho-sdk = { path = "../../crates/nacho-sdk" }
+nacho-kernel = { path = "../../crates/nacho-kernel", optional = true }
+
+[features]
+default = []
+native = ["dep:nacho-kernel"]
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+too_many_arguments = "deny"
+struct_excessive_bools = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"

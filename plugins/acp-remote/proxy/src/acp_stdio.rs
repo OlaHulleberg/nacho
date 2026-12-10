@@ -1,0 +1,513 @@
+use std::process::Stdio;
+
+use nacho_contracts::acp_remote::{AcpHarnessProfile, AcpProxyTurnReq};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::state::{ProxyState, WarmAcpProcess, render_template};
+
+struct TurnIo<'a> {
+    proc: WarmAcpProcess,
+    tx: &'a mpsc::UnboundedSender<Value>,
+    cancel_rx: oneshot::Receiver<()>,
+}
+
+pub(crate) async fn run_acp_stdio(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    tx: &mpsc::UnboundedSender<Value>,
+    cancel_rx: oneshot::Receiver<()>,
+) -> Result<String, String> {
+    let desired_args = full_args(&req.harness);
+    let mut warm = state.take_warm_acp(&req.session_id).await;
+    let reusable = warm.as_mut().is_some_and(|p| {
+        p.matches(
+            &req.harness.command,
+            &desired_args,
+            req.harness.disable_default_tools,
+        ) && p.is_alive()
+    });
+    let proc = if reusable {
+        match warm {
+            Some(p) => p,
+            None => spawn_acp_process(req, desired_args).await?,
+        }
+    } else {
+        drop(warm);
+        spawn_acp_process(req, desired_args).await?
+    };
+
+    let mut io = TurnIo {
+        proc,
+        tx,
+        cancel_rx,
+    };
+    if io.proc.next_rpc_id == 1 {
+        let init_id = io.proc.next_id();
+        send_rpc(&mut io.proc.stdin, init_id, "initialize", init_params()).await?;
+        let _ = read_until_id(&mut io, init_id).await?;
+    }
+
+    let ext_id = ensure_acp_session(state, req, &mut io).await?;
+    let prompt_id = io.proc.next_id();
+    let prompt_params = json!({
+        "sessionId": ext_id,
+        "prompt": build_prompt_blocks(req),
+    });
+    send_rpc(&mut io.proc.stdin, prompt_id, "session/prompt", prompt_params).await?;
+    let answer = read_prompt_stream(&mut io, prompt_id).await?;
+    io.proc.open_session_id = Some(ext_id);
+    state.put_warm_acp(&req.session_id, io.proc).await;
+    Ok(answer)
+}
+
+pub(crate) async fn delete_acp_session(
+    warm: Option<WarmAcpProcess>,
+    harness: &AcpHarnessProfile,
+    ext_id: &str,
+) {
+    let mut proc = if let Some(mut p) = warm
+        && p.is_alive()
+    {
+        p
+    } else {
+        let Ok(spawned) = spawn_bare_acp(harness).await else {
+            return;
+        };
+        spawned
+    };
+    if proc.next_rpc_id == 1 {
+        let id = proc.next_id();
+        if send_rpc(&mut proc.stdin, id, "initialize", init_params())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let _ = wait_simple_reply(&mut proc, id).await;
+    }
+    if proc.open_session_id.as_deref() == Some(ext_id) {
+        let close_id = proc.next_id();
+        let _ = send_rpc(
+            &mut proc.stdin,
+            close_id,
+            "session/close",
+            json!({ "sessionId": ext_id }),
+        )
+        .await;
+        let _ = wait_simple_reply(&mut proc, close_id).await;
+    }
+    let del_id = proc.next_id();
+    let _ = send_rpc(
+        &mut proc.stdin,
+        del_id,
+        "session/delete",
+        json!({ "sessionId": ext_id }),
+    )
+    .await;
+    let _ = wait_simple_reply(&mut proc, del_id).await;
+}
+
+async fn spawn_acp_process(
+    req: &AcpProxyTurnReq,
+    args: Vec<String>,
+) -> Result<WarmAcpProcess, String> {
+    let mut cmd = Command::new(&req.harness.command);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for (k, v) in acp_child_env(req) {
+        cmd.env(k, v);
+    }
+    finish_spawn(
+        cmd,
+        req.harness.command.clone(),
+        args,
+        req.harness.disable_default_tools,
+    )
+}
+
+async fn spawn_bare_acp(harness: &AcpHarnessProfile) -> Result<WarmAcpProcess, String> {
+    let args = full_args(harness);
+    let mut cmd = Command::new(&harness.command);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    finish_spawn(
+        cmd,
+        harness.command.clone(),
+        args,
+        harness.disable_default_tools,
+    )
+}
+
+fn finish_spawn(
+    mut cmd: Command,
+    command: String,
+    args: Vec<String>,
+    disable_default_tools: bool,
+) -> Result<WarmAcpProcess, String> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn `{command}`: {e}"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "ACP child stdin unavailable".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ACP child stdout unavailable".to_owned())?;
+    Ok(WarmAcpProcess {
+        command,
+        args,
+        disable_default_tools,
+        child,
+        stdin,
+        reader: BufReader::new(stdout).lines(),
+        next_rpc_id: 1,
+        open_session_id: None,
+    })
+}
+
+async fn ensure_acp_session(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    io: &mut TurnIo<'_>,
+) -> Result<String, String> {
+    let resume_id = resolve_resume_id(state, req).await;
+    if let Some(existing) = &resume_id
+        && io.proc.open_session_id.as_deref() == Some(existing.as_str())
+    {
+        return Ok(existing.clone());
+    }
+    close_open_session(io).await;
+    let mcp_params = session_mcp_params(state, req).await;
+    if let Some(existing) = resume_id
+        && try_load_session(state, &req.session_id, &existing, &mcp_params, io).await?
+    {
+        return Ok(existing);
+    }
+    let new_id = io.proc.next_id();
+    send_rpc(&mut io.proc.stdin, new_id, "session/new", mcp_params).await?;
+    let created = read_until_id(io, new_id).await?;
+    let id = created
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or(&req.session_id)
+        .to_owned();
+    state.set_external_id(&req.session_id, id.clone()).await;
+    Ok(id)
+}
+
+async fn resolve_resume_id(state: &ProxyState, req: &AcpProxyTurnReq) -> Option<String> {
+    if req.fresh {
+        return None;
+    }
+    match state.external_id(&req.session_id).await {
+        Some(id) => Some(id),
+        None => req.external_session_id.clone(),
+    }
+}
+
+async fn close_open_session(io: &mut TurnIo<'_>) {
+    if let Some(open_id) = io.proc.open_session_id.take() {
+        let close_id = io.proc.next_id();
+        let _ = send_rpc(
+            &mut io.proc.stdin,
+            close_id,
+            "session/close",
+            json!({ "sessionId": open_id }),
+        )
+        .await;
+        let _ = read_until_id(io, close_id).await;
+    }
+}
+
+async fn try_load_session(
+    state: &ProxyState,
+    session_id: &str,
+    existing: &str,
+    mcp_params: &Value,
+    io: &mut TurnIo<'_>,
+) -> Result<bool, String> {
+    let mut params = mcp_params.clone();
+    if let Some(obj) = params.as_object_mut() {
+        obj.insert("sessionId".to_owned(), Value::String(existing.to_owned()));
+    }
+    let load_id = io.proc.next_id();
+    send_rpc(&mut io.proc.stdin, load_id, "session/load", params).await?;
+    if read_until_id(io, load_id).await.is_ok() {
+        state.set_external_id(session_id, existing.to_owned()).await;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+async fn session_mcp_params(state: &ProxyState, req: &AcpProxyTurnReq) -> Value {
+    let mut mcp_servers = Vec::new();
+    if let Some(mcp) = &req.mcp {
+        let port = state.listen_port().await;
+        let loopback = format!("http://localhost:{port}/internal/mcp/{}", req.session_id);
+        mcp_servers.push(json!({
+            "type": "http",
+            "name": mcp.server_name,
+            "url": loopback,
+            "headers": [
+                { "name": "Authorization", "value": format!("Bearer {}", state.internal_secret) }
+            ]
+        }));
+    }
+    json!({
+        "cwd": "/tmp",
+        "mcpServers": mcp_servers,
+    })
+}
+
+fn full_args(harness: &AcpHarnessProfile) -> Vec<String> {
+    let mut out = harness.launch.base_args.clone();
+    out.extend(harness.args.iter().cloned());
+    out
+}
+
+pub(crate) fn acp_child_env(req: &AcpProxyTurnReq) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if req.harness.disable_default_tools {
+        env.push(("NACHO_DISABLE_DEFAULT_TOOLS".to_owned(), "1".to_owned()));
+        for (key, value) in &req.harness.launch.disable_tools_env {
+            env.push((key.clone(), render_template(value, req.mcp.as_ref())));
+        }
+    }
+    if let Some(mcp) = &req.mcp {
+        env.push(("NACHO_MCP_URL".to_owned(), mcp.url.clone()));
+        env.push(("NACHO_MCP_TOKEN".to_owned(), mcp.token.clone()));
+    }
+    env
+}
+
+pub(crate) fn init_params() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false } },
+        "clientInfo": { "name": "nacho-acp-proxy", "version": "0.1.0" },
+    })
+}
+
+pub(crate) fn build_prompt_blocks(req: &AcpProxyTurnReq) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    for img in &req.images {
+        blocks.push(json!({
+            "type": "image",
+            "mimeType": img.mime_type,
+            "data": img.data_base64,
+        }));
+    }
+    blocks.push(json!({ "type": "text", "text": compose_prompt(req) }));
+    blocks
+}
+
+fn compose_prompt(req: &AcpProxyTurnReq) -> String {
+    match req.system_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(sys) if req.fresh => format!("{sys}\n\n{}", req.prompt),
+        _ => req.prompt.clone(),
+    }
+}
+
+async fn send_rpc(
+    stdin: &mut ChildStdin,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<(), String> {
+    send_json_line(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+    )
+    .await
+}
+
+async fn send_json_line(stdin: &mut ChildStdin, msg: &Value) -> Result<(), String> {
+    let line = format!("{msg}\n");
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("failed writing ACP RPC: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("failed flushing ACP RPC: {e}"))
+}
+
+async fn wait_simple_reply(proc: &mut WarmAcpProcess, target_id: u64) -> Result<(), String> {
+    let deadline = tokio::time::sleep(std::time::Duration::from_secs(5));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => return Err("timeout".to_owned()),
+            line = proc.reader.next_line() => {
+                let Ok(Some(raw)) = line else { return Err("eof".to_owned()); };
+                if let Ok(val) = serde_json::from_str::<Value>(&raw)
+                    && val.get("id").and_then(Value::as_u64) == Some(target_id)
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+async fn read_until_id(io: &mut TurnIo<'_>, target_id: u64) -> Result<Value, String> {
+    loop {
+        let line = next_line_or_cancel(io).await?;
+        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if handle_agent_request(io, &val).await? {
+            continue;
+        }
+        if val.get("id").and_then(Value::as_u64) == Some(target_id) {
+            if let Some(err) = val.get("error") {
+                return Err(format!("ACP RPC error: {err}"));
+            }
+            return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+        }
+        let mut sink = String::new();
+        forward_notification(&val, io.tx, &mut sink);
+    }
+}
+
+async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<String, String> {
+    let mut accumulated = String::new();
+    loop {
+        let line = next_line_or_cancel(io).await?;
+        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if handle_agent_request(io, &val).await? {
+            continue;
+        }
+        if val.get("id").and_then(Value::as_u64) == Some(target_id) {
+            if let Some(err) = val.get("error") {
+                return Err(format!("ACP prompt error: {err}"));
+            }
+            return Ok(accumulated);
+        }
+        forward_notification(&val, io.tx, &mut accumulated);
+    }
+}
+
+async fn handle_agent_request(io: &mut TurnIo<'_>, val: &Value) -> Result<bool, String> {
+    let Some(method) = val.get("method").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    let Some(req_id) = val.get("id") else {
+        return Ok(false);
+    };
+    let reply = build_agent_request_reply(req_id, method, val.get("params"));
+    send_json_line(&mut io.proc.stdin, &reply).await?;
+    Ok(true)
+}
+
+pub(crate) fn build_agent_request_reply(
+    req_id: &Value,
+    method: &str,
+    params: Option<&Value>,
+) -> Value {
+    if method == "session/request_permission" {
+        let option_id = select_permission_option(params);
+        let outcome = match option_id {
+            Some(id) => json!({ "outcome": "selected", "optionId": id }),
+            None => json!({ "outcome": "cancelled" }),
+        };
+        return json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "outcome": outcome },
+        });
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": { "code": -32601, "message": format!("unsupported client method: {method}") },
+    })
+}
+
+fn select_permission_option(params: Option<&Value>) -> Option<String> {
+    let options = params?.get("options")?.as_array()?;
+    for kind in ["allow_once", "allow_always"] {
+        if let Some(id) = options
+            .iter()
+            .find(|opt| opt.get("kind").and_then(Value::as_str) == Some(kind))
+            .and_then(|opt| opt.get("optionId").and_then(Value::as_str))
+        {
+            return Some(id.to_owned());
+        }
+    }
+    options
+        .first()
+        .and_then(|opt| opt.get("optionId").and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+async fn next_line_or_cancel(io: &mut TurnIo<'_>) -> Result<String, String> {
+    tokio::select! {
+        _ = &mut io.cancel_rx => Err("turn cancelled".to_owned()),
+        res = io.proc.reader.next_line() => match res {
+            Ok(Some(line)) => Ok(line),
+            Ok(None) => Err("ACP process closed stdout unexpectedly".to_owned()),
+            Err(e) => Err(format!("ACP stdout read failed: {e}")),
+        }
+    }
+}
+
+fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, accumulated: &mut String) {
+    let Some(update) = val.get("params").and_then(|p| p.get("update")) else {
+        return;
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match kind {
+        "agent_message_chunk" => {
+            if let Some(text) = update
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+            {
+                accumulated.push_str(text);
+                let _ = tx.send(json!({ "type": "delta", "text": text }));
+            }
+        }
+        "agent_thought_chunk" => {
+            if let Some(text) = update
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+            {
+                let _ = tx.send(json!({ "type": "thinking", "detail": text }));
+            }
+        }
+        "tool_call" => {
+            let _ = tx.send(json!({
+                "type": "tool_call",
+                "tool": update.get("title").cloned().unwrap_or(Value::Null),
+                "arguments": update.get("rawInput").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        "tool_call_update" => {
+            let _ = tx.send(json!({
+                "type": "tool_result",
+                "tool": update.get("title").cloned().unwrap_or(Value::Null),
+                "output": update.get("rawOutput").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        _ => {}
+    }
+}

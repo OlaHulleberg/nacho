@@ -1,0 +1,28 @@
+[package]
+name = "nacho-acp-proxy"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Standalone remote ACP/CLI harness proxy daemon for Nacho."
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+futures-util = "0.3"
+getrandom = "0.3"
+nacho-contracts = { path = "../../../crates/nacho-contracts" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["full"] }
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+too_many_arguments = "deny"
+struct_excessive_bools = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"

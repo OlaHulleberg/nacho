@@ -1,0 +1,186 @@
+use nacho_contracts::acp_remote::AcpMcpBinding;
+use nacho_contracts::topics;
+use serde_json::{Value, json};
+
+use crate::host::{Host, HostError};
+use crate::manifest::MCP_TOKENS_NAMESPACE;
+use crate::store;
+
+pub(crate) async fn mint_mcp_binding<H: Host>(
+    host: &H,
+    base_url: Option<&str>,
+    session_id: &str,
+) -> Option<AcpMcpBinding> {
+    let base = base_url.map(str::trim).filter(|s| !s.is_empty())?;
+    let token = generate_turn_token()?;
+    if store::put(host, MCP_TOKENS_NAMESPACE, &token, &session_id.to_owned())
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    Some(AcpMcpBinding {
+        url: format!("{}/sessions/{session_id}/mcp", base.trim_end_matches('/')),
+        token,
+        server_name: "nacho".to_owned(),
+    })
+}
+
+pub(crate) async fn revoke_mcp_binding<H: Host>(host: &H, binding: &Option<AcpMcpBinding>) {
+    if let Some(binding) = binding {
+        let _ = store::delete(host, MCP_TOKENS_NAMESPACE, &binding.token).await;
+    }
+}
+
+pub(crate) struct SseTurnOutcome {
+    pub answer: String,
+    pub external_session_id: Option<String>,
+}
+
+pub(crate) async fn parse_and_emit_sse<H: Host>(
+    host: &H,
+    session_id: &str,
+    turn_id: u64,
+    body: &str,
+) -> Result<SseTurnOutcome, HostError> {
+    let mut accumulated = String::new();
+    let mut final_answer: Option<String> = None;
+    let mut external_session_id: Option<String> = None;
+    for line in body.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
+            continue;
+        };
+        if let Some((answer, ext_id)) =
+            handle_sse_value(host, session_id, turn_id, &value, &mut accumulated).await?
+        {
+            final_answer = answer;
+            if ext_id.is_some() {
+                external_session_id = ext_id;
+            }
+        }
+    }
+    Ok(SseTurnOutcome {
+        answer: final_answer.unwrap_or(accumulated),
+        external_session_id,
+    })
+}
+
+async fn handle_sse_value<H: Host>(
+    host: &H,
+    session_id: &str,
+    turn_id: u64,
+    value: &Value,
+    accumulated: &mut String,
+) -> Result<Option<(Option<String>, Option<String>)>, HostError> {
+    match value.get("type").and_then(Value::as_str) {
+        Some("delta") => {
+            if let Some(delta) = value.get("text").and_then(Value::as_str) {
+                accumulated.push_str(delta);
+                emit_best_effort(
+                    host,
+                    topics::AGENT_DELTA,
+                    json!({ "session_id": session_id, "delta": delta }),
+                )
+                .await;
+            }
+            Ok(None)
+        }
+        Some("thinking" | "tool_call" | "tool_result") => {
+            emit_activity_event(host, session_id, turn_id, value).await;
+            Ok(None)
+        }
+        Some("done") => {
+            let answer = value
+                .get("answer")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let ext_id = value
+                .get("external_session_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            Ok(Some((answer, ext_id)))
+        }
+        Some("error") => {
+            let msg = value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Remote ACP turn failed");
+            Err(HostError::new("acp_remote_turn", msg))
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn emit_activity_event<H: Host>(host: &H, session_id: &str, turn_id: u64, value: &Value) {
+    let field = |k: &str| value.get(k).cloned().unwrap_or(Value::Null);
+    match value.get("type").and_then(Value::as_str) {
+        Some("thinking") => {
+            emit_best_effort(
+                host,
+                topics::AGENT_THINKING,
+                json!({ "session_id": session_id, "turn_id": turn_id, "detail": field("detail") }),
+            )
+            .await;
+        }
+        Some("tool_call") => {
+            emit_best_effort(
+                host,
+                topics::AGENT_TOOL_CALL,
+                json!({ "session_id": session_id, "tool": field("tool"), "arguments": field("arguments") }),
+            )
+            .await;
+        }
+        Some("tool_result") => {
+            emit_best_effort(
+                host,
+                topics::AGENT_TOOL_RESULT,
+                json!({ "session_id": session_id, "tool": field("tool"), "output": field("output") }),
+            )
+            .await;
+        }
+        _ => {}
+    }
+}
+
+async fn emit_best_effort<H: Host>(host: &H, topic: &str, data: Value) {
+    let _ = host.emit(topic, data).await;
+}
+
+fn generate_turn_token() -> Option<String> {
+    let bytes = random_bytes_32()?;
+    let mut out = String::with_capacity(5 + 64);
+    out.push_str("nmcp_");
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Some(out)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn random_bytes_32() -> Option<[u8; 32]> {
+    let mut buf = [0_u8; 32];
+    getrandom::fill(&mut buf).ok()?;
+    Some(buf)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn random_bytes_32() -> Option<[u8; 32]> {
+    use js_sys::{Array, Function, Reflect, Uint8Array};
+    use wasm_bindgen::{JsCast, JsValue};
+
+    let global = js_sys::global();
+    let crypto = Reflect::get(&global, &JsValue::from_str("crypto")).ok()?;
+    let func = Reflect::get(&crypto, &JsValue::from_str("getRandomValues"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    let arr = Uint8Array::new_with_length(32);
+    let _ = func.apply(&crypto, &Array::of1(&arr)).ok()?;
+    let mut buf = [0_u8; 32];
+    arr.copy_to(&mut buf);
+    Some(buf)
+}

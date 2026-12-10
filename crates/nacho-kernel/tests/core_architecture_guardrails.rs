@@ -224,6 +224,8 @@ fn generic_registries_and_ui_plugins_avoid_vendor_hardcoding() {
     let dirs = [
         "plugins/runtime-registry/src",
         "plugins/sandbox-registry/src",
+        "plugins/acp-remote/src",
+        "plugins/acp-remote/proxy/src",
         "plugins/accounts/src",
         "plugins/ui-registry/src",
         "plugins/ui-shell/src",

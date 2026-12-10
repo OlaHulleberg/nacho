@@ -7,6 +7,8 @@ mod http_cf;
 #[cfg(target_arch = "wasm32")]
 mod kernel_control_cf;
 #[cfg(target_arch = "wasm32")]
+mod mcp_cf;
+#[cfg(target_arch = "wasm32")]
 mod sandbox_cf;
 pub mod shell;
 #[cfg(target_arch = "wasm32")]

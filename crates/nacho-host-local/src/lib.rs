@@ -2,6 +2,7 @@ pub mod acp_stdio;
 mod auth;
 pub mod capabilities;
 pub mod files;
+mod mcp_http;
 pub mod remote_http;
 pub mod server;
 pub mod wasm;

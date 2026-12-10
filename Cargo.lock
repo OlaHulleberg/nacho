@@ -1985,6 +1985,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-acp-harness-claude"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+]
+
+[[package]]
+name = "nacho-acp-harness-codex"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+]
+
+[[package]]
+name = "nacho-acp-harness-vibe"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+]
+
+[[package]]
+name = "nacho-acp-host-boat"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-acp-remote"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "js-sys",
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "nacho-catalog-models-dev"
 version = "0.1.0"
 dependencies = [
@@ -2075,6 +2127,11 @@ dependencies = [
  "libc",
  "llm",
  "nacho-accounts",
+ "nacho-acp-harness-claude",
+ "nacho-acp-harness-codex",
+ "nacho-acp-harness-vibe",
+ "nacho-acp-host-boat",
+ "nacho-acp-remote",
  "nacho-catalog-models-dev",
  "nacho-codemode",
  "nacho-commands",

@@ -563,3 +563,33 @@ pub(crate) async fn pull_sandbox_pool<H: Host>(host: &H, config: &CloudflareConf
     }
     let _ = call_void(host, services::SANDBOXES, "import_sync", &payload).await;
 }
+
+pub(crate) async fn push_acp_remote<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) {
+    let Ok(mut payload) =
+        call_json::<_, _, Value>(host, services::ACP_REMOTE, "export_sync", &Value::Null).await
+    else {
+        return;
+    };
+    if payload.is_null() {
+        return;
+    }
+    if let Some(cfg_obj) = payload.get_mut("config").and_then(Value::as_object_mut) {
+        let missing_base = cfg_obj
+            .get("mcp_public_base_url")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty());
+        if missing_base && !config.worker_url.trim().is_empty() {
+            cfg_obj.insert(
+                "mcp_public_base_url".to_owned(),
+                Value::String(config.worker_url.trim_end_matches('/').to_owned()),
+            );
+        }
+    }
+    let action = format!("service/{}/import_sync", services::ACP_REMOTE);
+    let session_url = worker_endpoint(config, session_id, &action);
+    let _ = post_json::<_, _, Value>(host, config, &session_url, &payload).await;
+}

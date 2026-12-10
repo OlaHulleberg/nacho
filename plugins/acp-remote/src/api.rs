@@ -1,0 +1,977 @@
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use nacho_contracts::acp_remote::{
+    AcpConfigField, AcpHarnessProfile, AcpHostDescriptor, AcpHostEndpoint, AcpHostKind,
+    AcpHostReadiness, AcpHostStatusRes, AcpProxyDeleteReq, AcpProxyTurnReq, AcpRemoteConfig,
+    AcpRemoteSyncPayload, AcpSessionReq, EnsureAcpEndpointReq, ListAcpRemoteRes,
+    RegisterAcpHarnessReq, RegisterAcpHostReq, UnregisterAcpHarnessReq, UnregisterAcpHostReq,
+};
+use nacho_contracts::agent::{ExternalTurnReq, ExternalTurnRes, PreTurnPayload};
+use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
+use nacho_contracts::providers::{KeySource, ProviderPreset, RegisterProviderReq};
+use nacho_contracts::services;
+use nacho_contracts::topics;
+use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSurface};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::manifest::{
+    CONFIG_KEY, HARNESSES_KEY, HOSTS_KEY, ID, NAMESPACE, PROVIDER_ID, SETTINGS_SECTION_ID,
+    SETTINGS_SLOT, STATIC_HOST_ID, UI_SERVICE, UI_SHELL_SERVICE,
+};
+use crate::store;
+use crate::stream;
+use crate::ui;
+
+const ACCESS_ID_HEADER: &str = "CF-Access-Client-Id";
+const ACCESS_SECRET_HEADER: &str = "CF-Access-Client-Secret";
+
+pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    let section = json!({
+        "id": SETTINGS_SECTION_ID,
+        "plugin_id": ID,
+        "label": "ACP Agents",
+        "icon": "terminal",
+        "slot": SETTINGS_SLOT,
+        "order": 36
+    });
+    let _ = call_void(host, UI_SHELL_SERVICE, "register_settings_section", &section).await;
+    let slot = json!({
+        "id": "nacho.acp-remote.settings",
+        "plugin_id": ID,
+        "service": UI_SERVICE,
+        "slot": SETTINGS_SLOT,
+        "priority": 100,
+        "scoped_invalidation": true
+    });
+    let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &slot).await;
+    let cfg = load_config(host).await?;
+    sync_provider_preset(host, &cfg).await;
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    let _ = call_void(host, UI_SHELL_SERVICE, "unregister_plugin", &json!({ "plugin_id": ID })).await;
+    let _ = call_void(
+        host,
+        services::PROVIDERS,
+        "unregister_provider",
+        &json!({ "id": PROVIDER_ID }),
+    )
+    .await;
+    Ok(())
+}
+
+pub(crate) fn intercept_pre_turn(payload: Value) -> Result<Value, HostError> {
+    let mut pre: PreTurnPayload = decode(payload)?;
+    if pre.model_config.provider == PROVIDER_ID {
+        pre.external_loop_service = Some(services::ACP_REMOTE.to_owned());
+    }
+    encode(&pre)
+}
+
+pub(crate) async fn dispatch<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    if service == UI_SERVICE {
+        return dispatch_ui(host, method, input).await;
+    }
+    if service != services::ACP_REMOTE {
+        return Err(unknown(service, method));
+    }
+    match method {
+        "register_host" | "unregister_host" | "register_harness" | "unregister_harness"
+        | "list" | "set_config" | "set_mcp_base_url" => {
+            dispatch_registry(host, method, input).await
+        }
+        "run_external_turn" => run_external_turn(host, decode(input)?).await,
+        "cancel_session" => cancel_session(host, decode(input)?).await,
+        "delete_session" => delete_session(host, decode(input)?).await,
+        "sleep_host" => sleep_host(host, decode(input)?).await,
+        "check_health" => encode(&run_health_check(host).await?),
+        "export_sync" => export_sync(host).await,
+        "import_sync" => import_sync(host, decode(input)?).await,
+        _ => Err(unknown(services::ACP_REMOTE, method)),
+    }
+}
+
+async fn dispatch_registry<H: Host>(
+    host: &H,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    match method {
+        "register_host" => register_host(host, decode(input)?).await,
+        "unregister_host" => unregister_host(host, decode(input)?).await,
+        "register_harness" => register_harness(host, decode(input)?).await,
+        "unregister_harness" => unregister_harness(host, decode(input)?).await,
+        "list" => encode(&build_snapshot(host).await?),
+        "set_config" => set_config(host, decode(input)?).await,
+        "set_mcp_base_url" => set_mcp_base_url(host, input).await,
+        _ => Err(unknown(services::ACP_REMOTE, method)),
+    }
+}
+
+async fn dispatch_ui<H: Host>(
+    host: &H,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    match method {
+        "render_ui" => render_ui(host).await,
+        "ui_action" => ui_action(host, decode(input)?).await,
+        _ => Err(unknown(UI_SERVICE, method)),
+    }
+}
+
+async fn render_ui<H: Host>(host: &H) -> Result<Value, HostError> {
+    let snapshot = build_snapshot(host).await?;
+    let surface = UiSurface {
+        id: "nacho.acp-remote.settings".to_owned(),
+        plugin_id: ID.to_owned(),
+        service: UI_SERVICE.to_owned(),
+        priority: 100,
+        root: ui::render_settings_page(&snapshot),
+    };
+    encode(&surface)
+}
+
+async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostError> {
+    let res = match req.action_id.as_str() {
+        "select_host" => action_select_host(host, &req.payload).await?,
+        "set_idle_timeout" => action_set_idle_timeout(host, &req.payload).await?,
+        "set_mcp_base_url" => action_set_mcp_base_url(host, &req.payload).await?,
+        "set_static_field" => action_set_static_field(host, &req.payload).await?,
+        "toggle_harness" => action_toggle_harness(host, &req.payload).await?,
+        "toggle_mcp_only" => action_toggle_mcp_only(host, &req.payload).await?,
+        "check_health" => action_check_health(host).await?,
+        other => failed(format!("unsupported ACP action: {other}")),
+    };
+    encode(&res)
+}
+
+async fn register_host<H: Host>(host: &H, req: RegisterAcpHostReq) -> Result<Value, HostError> {
+    let mut hosts = load_hosts(host).await?;
+    hosts.insert(req.host.id.clone(), req.host);
+    store::put(host, NAMESPACE, HOSTS_KEY, &hosts).await?;
+    let cfg = load_config(host).await?;
+    sync_provider_preset(host, &cfg).await;
+    emit_updated(host).await?;
+    Ok(Value::Null)
+}
+
+async fn unregister_host<H: Host>(host: &H, req: UnregisterAcpHostReq) -> Result<Value, HostError> {
+    let mut hosts = load_hosts(host).await?;
+    hosts.remove(&req.id);
+    store::put(host, NAMESPACE, HOSTS_KEY, &hosts).await?;
+    emit_updated(host).await?;
+    Ok(Value::Null)
+}
+
+async fn register_harness<H: Host>(
+    host: &H,
+    req: RegisterAcpHarnessReq,
+) -> Result<Value, HostError> {
+    let mut harnesses = load_harnesses(host).await?;
+    harnesses.insert(req.harness.id.clone(), req.harness);
+    store::put(host, NAMESPACE, HARNESSES_KEY, &harnesses).await?;
+    let cfg = load_config(host).await?;
+    sync_provider_preset(host, &cfg).await;
+    emit_updated(host).await?;
+    Ok(Value::Null)
+}
+
+async fn unregister_harness<H: Host>(
+    host: &H,
+    req: UnregisterAcpHarnessReq,
+) -> Result<Value, HostError> {
+    let mut harnesses = load_harnesses(host).await?;
+    harnesses.remove(&req.id);
+    store::put(host, NAMESPACE, HARNESSES_KEY, &harnesses).await?;
+    let cfg = load_config(host).await?;
+    sync_provider_preset(host, &cfg).await;
+    emit_updated(host).await?;
+    Ok(Value::Null)
+}
+
+async fn set_config<H: Host>(host: &H, cfg: AcpRemoteConfig) -> Result<Value, HostError> {
+    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+    sync_provider_preset(host, &cfg).await;
+    emit_updated(host).await?;
+    Ok(Value::Null)
+}
+
+async fn set_mcp_base_url<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let mut cfg = load_config(host).await?;
+    cfg.mcp_public_base_url = input
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+    emit_updated(host).await?;
+    Ok(Value::Null)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredExternalSession {
+    harness_id: String,
+    external_session_id: String,
+}
+
+fn ext_session_key(session_id: &str) -> String {
+    format!("ext_session:{session_id}")
+}
+
+async fn run_external_turn<H: Host>(
+    host: &H,
+    req: ExternalTurnReq,
+) -> Result<Value, HostError> {
+    let cfg = load_config(host).await?;
+    let harness = find_harness(host, &cfg, &req.model_config.model).await?;
+    let endpoint = resolve_active_endpoint(host, &cfg, &req.session_id).await?;
+    let key = ext_session_key(&req.session_id);
+    let stored_ext_id = if req.fresh {
+        let _ = store::delete(host, NAMESPACE, &key).await;
+        None
+    } else {
+        store::get::<StoredExternalSession, _>(host, NAMESPACE, &key)
+            .await
+            .ok()
+            .flatten()
+            .filter(|rec| rec.harness_id == harness.id)
+            .map(|rec| rec.external_session_id)
+    };
+    let mcp = stream::mint_mcp_binding(host, cfg.mcp_public_base_url.as_deref(), &req.session_id)
+        .await;
+    let harness_id = harness.id.clone();
+    let proxy_req = AcpProxyTurnReq {
+        session_id: req.session_id.clone(),
+        turn_id: req.turn_id,
+        prompt: req.prompt,
+        images: req.images,
+        system_prompt: req.system_prompt,
+        fresh: req.fresh,
+        external_session_id: stored_ext_id,
+        harness,
+        mcp: mcp.clone(),
+        idle_timeout_secs: cfg.idle_timeout_secs,
+    };
+    let turn_result = invoke_proxy_turn(host, &endpoint, &proxy_req).await;
+    stream::revoke_mcp_binding(host, &mcp).await;
+    let outcome = turn_result?;
+    if let Some(ext_id) = outcome.external_session_id {
+        let rec = StoredExternalSession {
+            harness_id,
+            external_session_id: ext_id,
+        };
+        let _ = store::put(host, NAMESPACE, &key, &rec).await;
+    }
+    encode(&ExternalTurnRes {
+        answer: outcome.answer,
+    })
+}
+
+async fn invoke_proxy_turn<H: Host>(
+    host: &H,
+    endpoint: &AcpHostEndpoint,
+    proxy_req: &AcpProxyTurnReq,
+) -> Result<stream::SseTurnOutcome, HostError> {
+    let url = append_url_path(&endpoint.endpoint_url, "/v1/turns/stream");
+    let body = serde_json::to_string(proxy_req)
+        .map_err(|err| HostError::new("serialize", err.to_string()))?;
+    let mut headers = endpoint.headers.clone();
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    headers.insert("accept".to_owned(), "text/event-stream".to_owned());
+    let stream_req = HttpStreamReq {
+        method: "POST".to_owned(),
+        url: url.clone(),
+        headers: headers.clone(),
+        body: Some(body.clone()),
+        session_id: proxy_req.session_id.clone(),
+        protocol: "acp-proxy".to_owned(),
+        delta_extractor: None,
+    };
+    let resp = match call_json::<_, _, HttpResponse>(host, services::HTTP, "request_stream", &stream_req).await {
+        Ok(resp) => resp,
+        Err(err) if err.code == "unknown_method" || err.code == "unknown" => {
+            let fallback = HttpRequest {
+                method: "POST".to_owned(),
+                url: url.clone(),
+                headers,
+                body: Some(body),
+            };
+            call_json(host, services::HTTP, "request", &fallback).await?
+        }
+        Err(err) => return Err(err),
+    };
+    if resp.status >= 400 {
+        let snippet: String = resp.body.trim().chars().take(240).collect();
+        return Err(HostError::new(
+            "acp_proxy_http",
+            format!("ACP proxy returned HTTP {}: {snippet}", resp.status),
+        ));
+    }
+    stream::parse_and_emit_sse(host, &proxy_req.session_id, proxy_req.turn_id, &resp.body).await
+}
+
+async fn cancel_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, HostError> {
+    let cfg = load_config(host).await?;
+    let endpoint = resolve_active_endpoint(host, &cfg, &req.session_id).await?;
+    let url = append_url_path(
+        &endpoint.endpoint_url,
+        &format!("/v1/sessions/{}/cancel", req.session_id),
+    );
+    let http_req = HttpRequest {
+        method: "POST".to_owned(),
+        url,
+        headers: endpoint.headers,
+        body: Some("{}".to_owned()),
+    };
+    let _ = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &http_req).await;
+    Ok(Value::Null)
+}
+
+async fn delete_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, HostError> {
+    let cfg = load_config(host).await?;
+    let key = ext_session_key(&req.session_id);
+    let stored: Option<StoredExternalSession> =
+        store::get(host, NAMESPACE, &key).await.ok().flatten();
+    let _ = store::delete(host, NAMESPACE, &key).await;
+    let Ok(endpoint) = resolve_active_endpoint(host, &cfg, &req.session_id).await else {
+        return Ok(Value::Null);
+    };
+    let harness = match stored.as_ref() {
+        Some(rec) => find_harness(host, &cfg, &rec.harness_id).await.ok(),
+        None => None,
+    };
+    let delete_req = AcpProxyDeleteReq {
+        external_session_id: stored.map(|rec| rec.external_session_id),
+        harness,
+    };
+    let mut headers = endpoint.headers;
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    let url = append_url_path(
+        &endpoint.endpoint_url,
+        &format!("/v1/sessions/{}/delete", req.session_id),
+    );
+    let http_req = HttpRequest {
+        method: "POST".to_owned(),
+        url,
+        headers,
+        body: serde_json::to_string(&delete_req).ok(),
+    };
+    let _ = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &http_req).await;
+    Ok(Value::Null)
+}
+
+async fn sleep_host<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, HostError> {
+    let cfg = load_config(host).await?;
+    if cfg.active_host_id == STATIC_HOST_ID {
+        return Ok(Value::Null);
+    }
+    let hosts = filtered_hosts(host).await?;
+    if let Some(desc) = hosts.get(&cfg.active_host_id) {
+        let _ = host.call(&desc.service, "sleep", encode(&req)?).await;
+    }
+    Ok(Value::Null)
+}
+
+async fn run_health_check<H: Host>(host: &H) -> Result<AcpHostStatusRes, HostError> {
+    let cfg = load_config(host).await?;
+    let endpoint = resolve_active_endpoint(host, &cfg, "health").await?;
+    let harnesses = effective_harnesses(host, &cfg).await?;
+    let bins: Vec<&str> = harnesses.iter().map(|h| h.command.as_str()).collect();
+    let suffix = if bins.is_empty() {
+        "/health".to_owned()
+    } else {
+        format!("/health?bins={}", bins.join(","))
+    };
+    let url = append_url_path(&endpoint.endpoint_url, &suffix);
+    let http_req = HttpRequest {
+        method: "GET".to_owned(),
+        url,
+        headers: endpoint.headers,
+        body: None,
+    };
+    let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req).await?;
+    if resp.status >= 400 {
+        return Err(HostError::new(
+            "acp_health",
+            format!("ACP proxy health check returned HTTP {}", resp.status),
+        ));
+    }
+    let parsed: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
+    let detected: Vec<String> = parsed
+        .get("detected_harnesses")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(AcpHostStatusRes {
+        host_id: endpoint.host_id,
+        state: "healthy".to_owned(),
+        endpoint_url: Some(endpoint.endpoint_url),
+        detected_harnesses: detected,
+        detail: parsed
+            .get("version")
+            .and_then(Value::as_str)
+            .map(|v| format!("nacho-acp-proxy v{v}")),
+    })
+}
+
+async fn resolve_active_endpoint<H: Host>(
+    host: &H,
+    cfg: &AcpRemoteConfig,
+    session_id: &str,
+) -> Result<AcpHostEndpoint, HostError> {
+    if cfg.active_host_id == STATIC_HOST_ID {
+        let url = cfg.static_http.endpoint_url.trim();
+        if url.is_empty() {
+            return Err(HostError::new(
+                "acp_unconfigured",
+                "Configure an ACP proxy URL or select an on-demand ACP host in Settings -> ACP Agents.",
+            ));
+        }
+        let mut headers = cfg.static_http.extra_headers.clone();
+        if !cfg.static_http.bearer_token.trim().is_empty() {
+            headers.insert(
+                "authorization".to_owned(),
+                format!("Bearer {}", cfg.static_http.bearer_token.trim()),
+            );
+        }
+        return Ok(AcpHostEndpoint {
+            host_id: STATIC_HOST_ID.to_owned(),
+            endpoint_url: url.to_owned(),
+            headers,
+            ephemeral: false,
+        });
+    }
+    let hosts = filtered_hosts(host).await?;
+    let desc = hosts.get(&cfg.active_host_id).ok_or_else(|| {
+        HostError::new(
+            "acp_host_missing",
+            format!("Active ACP host `{}` is not registered.", cfg.active_host_id),
+        )
+    })?;
+    let req = EnsureAcpEndpointReq {
+        session_id: session_id.to_owned(),
+        idle_timeout_secs: cfg.idle_timeout_secs,
+    };
+    call_json(host, &desc.service, "ensure_endpoint", &req).await
+}
+
+async fn export_sync<H: Host>(host: &H) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    let hosts = filtered_hosts(host).await?;
+    let mut host_configs = BTreeMap::new();
+    for desc in hosts.values() {
+        if let Ok(val) = host
+            .call(&desc.service, "export_config", Value::Null)
+            .await
+            && !val.is_null()
+        {
+            host_configs.insert(desc.id.clone(), val);
+        }
+    }
+    encode(&AcpRemoteSyncPayload {
+        config,
+        host_configs,
+    })
+}
+
+async fn import_sync<H: Host>(
+    host: &H,
+    payload: AcpRemoteSyncPayload,
+) -> Result<Value, HostError> {
+    store::put(host, NAMESPACE, CONFIG_KEY, &payload.config).await?;
+    let hosts = filtered_hosts(host).await?;
+    for (host_id, cfg) in &payload.host_configs {
+        if let Some(desc) = hosts.get(host_id) {
+            let _ = host
+                .call(&desc.service, "import_config", cfg.clone())
+                .await;
+        }
+    }
+    sync_provider_preset(host, &payload.config).await;
+    emit_updated(host).await?;
+    Ok(Value::Null)
+}
+
+async fn action_select_host<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(host_id) = payload.get("host_id").and_then(Value::as_str) else {
+        return Ok(failed("Missing host_id".to_owned()));
+    };
+    let mut cfg = load_config(host).await?;
+    cfg.active_host_id = host_id.to_owned();
+    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+    sync_provider_preset(host, &cfg).await;
+    emit_updated(host).await?;
+    Ok(ok_res(Some(format!("Active ACP host set to {host_id}"))))
+}
+
+async fn action_set_idle_timeout<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let secs = payload
+        .get("idle_timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(600)
+        .clamp(60, 86_400);
+    let mut cfg = load_config(host).await?;
+    cfg.idle_timeout_secs = secs;
+    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+    emit_updated(host).await?;
+    Ok(ok_res(Some(format!("ACP idle timeout set to {}m", secs / 60))))
+}
+
+async fn action_set_mcp_base_url<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let mut cfg = load_config(host).await?;
+    cfg.mcp_public_base_url = extract_field(payload, "acp-field-mcp-base", "url");
+    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+    emit_updated(host).await?;
+    Ok(ok_res(Some("Saved MCP callback URL".to_owned())))
+}
+
+async fn action_set_static_field<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let field = payload
+        .get("field")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let field_id = format!("acp-field-{STATIC_HOST_ID}-{field}");
+    let val = extract_field(payload, &field_id, field).unwrap_or_default();
+    let mut cfg = load_config(host).await?;
+    match field {
+        "endpoint_url" => cfg.static_http.endpoint_url = val,
+        "bearer_token" => cfg.static_http.bearer_token = val,
+        "access_client_id" => update_header(&mut cfg.static_http.extra_headers, ACCESS_ID_HEADER, val),
+        "access_client_secret" => {
+            update_header(&mut cfg.static_http.extra_headers, ACCESS_SECRET_HEADER, val);
+        }
+        other => return Ok(failed(format!("Unknown static field: {other}"))),
+    }
+    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+    sync_provider_preset(host, &cfg).await;
+    emit_updated(host).await?;
+    Ok(ok_res(Some("Saved ACP endpoint setting".to_owned())))
+}
+
+async fn action_toggle_harness<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(id) = payload.get("harness_id").and_then(Value::as_str) else {
+        return Ok(failed("Missing harness_id".to_owned()));
+    };
+    let enabled = payload
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut cfg = load_config(host).await?;
+    if enabled {
+        cfg.disabled_harnesses.retain(|item| item != id);
+    } else if !cfg.disabled_harnesses.iter().any(|item| item == id) {
+        cfg.disabled_harnesses.push(id.to_owned());
+    }
+    if let Some(h) = cfg.custom_harnesses.iter_mut().find(|h| h.id == id) {
+        h.enabled = enabled;
+    }
+    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+    sync_provider_preset(host, &cfg).await;
+    emit_updated(host).await?;
+    Ok(ok_res(None))
+}
+
+async fn action_toggle_mcp_only<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(id) = payload.get("harness_id").and_then(Value::as_str) else {
+        return Ok(failed("Missing harness_id".to_owned()));
+    };
+    let flag = payload
+        .get("disable_default_tools")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut harnesses = load_harnesses(host).await?;
+    if let Some(h) = harnesses.get_mut(id) {
+        h.disable_default_tools = flag;
+        store::put(host, NAMESPACE, HARNESSES_KEY, &harnesses).await?;
+    }
+    let mut cfg = load_config(host).await?;
+    if let Some(h) = cfg.custom_harnesses.iter_mut().find(|h| h.id == id) {
+        h.disable_default_tools = flag;
+        store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+    }
+    emit_updated(host).await?;
+    Ok(ok_res(None))
+}
+
+async fn action_check_health<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    match run_health_check(host).await {
+        Ok(res) => {
+            let list = if res.detected_harnesses.is_empty() {
+                "none detected".to_owned()
+            } else {
+                res.detected_harnesses.join(", ")
+            };
+            Ok(ok_res(Some(format!(
+                "ACP proxy healthy ({}) · harnesses: {list}",
+                res.host_id
+            ))))
+        }
+        Err(err) => Ok(failed(err.message)),
+    }
+}
+
+async fn build_snapshot<H: Host>(host: &H) -> Result<ListAcpRemoteRes, HostError> {
+    let cfg = load_config(host).await?;
+    let mut hosts = vec![static_http_descriptor(&cfg)];
+    let mut ext: Vec<AcpHostDescriptor> = filtered_hosts(host).await?.into_values().collect();
+    ext.sort_by(order_host);
+    hosts.extend(ext);
+    let harnesses = effective_harnesses(host, &cfg).await?;
+    Ok(ListAcpRemoteRes {
+        active_host_id: cfg.active_host_id,
+        idle_timeout_secs: cfg.idle_timeout_secs,
+        mcp_public_base_url: cfg.mcp_public_base_url,
+        hosts,
+        harnesses,
+    })
+}
+
+fn static_http_descriptor(cfg: &AcpRemoteConfig) -> AcpHostDescriptor {
+    let has_url = !cfg.static_http.endpoint_url.trim().is_empty();
+    AcpHostDescriptor {
+        id: STATIC_HOST_ID.to_owned(),
+        plugin_id: ID.to_owned(),
+        service: UI_SERVICE.to_owned(),
+        label: "Static / Tunnel Endpoint".to_owned(),
+        icon: "globe".to_owned(),
+        description: "Connect to a self-hosted nacho-acp-proxy on Proxmox, a tunnel, Podman, Docker, VPS, or localhost.".to_owned(),
+        kind: AcpHostKind::StaticHttp,
+        priority: 100,
+        readiness: if has_url {
+            AcpHostReadiness::Ready
+        } else {
+            AcpHostReadiness::NeedsSetup
+        },
+        status_detail: Some(if has_url {
+            format!("Endpoint: {}", cfg.static_http.endpoint_url)
+        } else {
+            "Enter your proxy endpoint URL and Bearer token".to_owned()
+        }),
+        config_fields: static_http_fields(cfg),
+        actions: Vec::new(),
+    }
+}
+
+fn static_http_fields(cfg: &AcpRemoteConfig) -> Vec<AcpConfigField> {
+    let has_token = !cfg.static_http.bearer_token.trim().is_empty();
+    let has_access_id = cfg.static_http.extra_headers.contains_key(ACCESS_ID_HEADER);
+    let has_access_secret = cfg
+        .static_http
+        .extra_headers
+        .contains_key(ACCESS_SECRET_HEADER);
+    vec![
+        AcpConfigField {
+            key: "endpoint_url".to_owned(),
+            label: "Proxy URL".to_owned(),
+            placeholder: "acp.example.com (with scheme)".to_owned(),
+            action: "set_static_field".to_owned(),
+            secret: false,
+            current_value: Some(cfg.static_http.endpoint_url.clone()),
+        },
+        AcpConfigField {
+            key: "bearer_token".to_owned(),
+            label: "Bearer Token".to_owned(),
+            placeholder: if has_token {
+                "•••••••• (configured)".to_owned()
+            } else {
+                "NACHO_ACP_TOKEN".to_owned()
+            },
+            action: "set_static_field".to_owned(),
+            secret: true,
+            current_value: None,
+        },
+        AcpConfigField {
+            key: "access_client_id".to_owned(),
+            label: "Access Client ID".to_owned(),
+            placeholder: if has_access_id {
+                "configured (optional tunnel header)".to_owned()
+            } else {
+                "Optional tunnel service token ID".to_owned()
+            },
+            action: "set_static_field".to_owned(),
+            secret: false,
+            current_value: cfg.static_http.extra_headers.get(ACCESS_ID_HEADER).cloned(),
+        },
+        AcpConfigField {
+            key: "access_client_secret".to_owned(),
+            label: "Access Secret".to_owned(),
+            placeholder: if has_access_secret {
+                "•••••••• (configured)".to_owned()
+            } else {
+                "Optional tunnel service token secret".to_owned()
+            },
+            action: "set_static_field".to_owned(),
+            secret: true,
+            current_value: None,
+        },
+    ]
+}
+
+async fn sync_provider_preset<H: Host>(host: &H, cfg: &AcpRemoteConfig) {
+    let harnesses = effective_harnesses(host, cfg).await.unwrap_or_default();
+    let models: Vec<String> = harnesses
+        .iter()
+        .filter(|h| h.enabled)
+        .map(|h| h.id.clone())
+        .collect();
+    let ready = is_host_configured(host, cfg).await;
+    let preset = ProviderPreset {
+        id: PROVIDER_ID.to_owned(),
+        plugin_id: ID.to_owned(),
+        service: services::ACP_REMOTE.to_owned(),
+        label: "ACP Remote Agents".to_owned(),
+        icon: Some("terminal".to_owned()),
+        protocol: "acp-remote".to_owned(),
+        default_base_url: String::new(),
+        requires_key: false,
+        env_var: None,
+        models,
+        key_source: if ready {
+            KeySource::NotRequired
+        } else {
+            KeySource::Missing
+        },
+        base_url_override: None,
+        masked_key: None,
+        model_reasoning_levels: BTreeMap::new(),
+        model_vision: BTreeMap::new(),
+    };
+    let req = RegisterProviderReq { preset };
+    let _ = call_void(host, services::PROVIDERS, "register_provider", &req).await;
+}
+
+async fn is_host_configured<H: Host>(host: &H, cfg: &AcpRemoteConfig) -> bool {
+    if cfg.active_host_id == STATIC_HOST_ID {
+        return !cfg.static_http.endpoint_url.trim().is_empty();
+    }
+    filtered_hosts(host)
+        .await
+        .ok()
+        .and_then(|map| map.get(&cfg.active_host_id).cloned())
+        .is_some_and(|desc| desc.readiness == AcpHostReadiness::Ready)
+}
+
+async fn find_harness<H: Host>(
+    host: &H,
+    cfg: &AcpRemoteConfig,
+    model_id: &str,
+) -> Result<AcpHarnessProfile, HostError> {
+    let harnesses = effective_harnesses(host, cfg).await?;
+    harnesses
+        .into_iter()
+        .find(|h| h.id == model_id)
+        .ok_or_else(|| {
+            HostError::new(
+                "acp_harness_not_found",
+                format!("Unknown ACP harness `{model_id}`"),
+            )
+        })
+}
+
+async fn load_config<H: Host>(host: &H) -> Result<AcpRemoteConfig, HostError> {
+    Ok(store::get(host, NAMESPACE, CONFIG_KEY)
+        .await?
+        .unwrap_or_default())
+}
+
+async fn load_harnesses<H: Host>(
+    host: &H,
+) -> Result<BTreeMap<String, AcpHarnessProfile>, HostError> {
+    Ok(store::get(host, NAMESPACE, HARNESSES_KEY)
+        .await?
+        .unwrap_or_default())
+}
+
+async fn effective_harnesses<H: Host>(
+    host: &H,
+    cfg: &AcpRemoteConfig,
+) -> Result<Vec<AcpHarnessProfile>, HostError> {
+    let active = active_plugins(host).await;
+    let mut merged: BTreeMap<String, AcpHarnessProfile> = load_harnesses(host)
+        .await?
+        .into_iter()
+        .filter(|(_, h)| match (&active, &h.plugin_id) {
+            (Some(set), Some(pid)) => set.contains(pid),
+            _ => true,
+        })
+        .collect();
+    for custom in &cfg.custom_harnesses {
+        merged.insert(custom.id.clone(), custom.clone());
+    }
+    let disabled: BTreeSet<&str> = cfg.disabled_harnesses.iter().map(String::as_str).collect();
+    let mut list: Vec<AcpHarnessProfile> = merged
+        .into_values()
+        .map(|mut h| {
+            if disabled.contains(h.id.as_str()) {
+                h.enabled = false;
+            }
+            h
+        })
+        .collect();
+    list.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+    Ok(list)
+}
+
+async fn load_hosts<H: Host>(
+    host: &H,
+) -> Result<BTreeMap<String, AcpHostDescriptor>, HostError> {
+    Ok(store::get(host, NAMESPACE, HOSTS_KEY)
+        .await?
+        .unwrap_or_default())
+}
+
+async fn filtered_hosts<H: Host>(
+    host: &H,
+) -> Result<BTreeMap<String, AcpHostDescriptor>, HostError> {
+    let hosts = load_hosts(host).await?;
+    let Some(active) = active_plugins(host).await else {
+        return Ok(hosts);
+    };
+    Ok(hosts
+        .into_iter()
+        .filter(|(_, desc)| active.contains(&desc.plugin_id))
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct KernelStatusRes {
+    plugins: Vec<PluginStatusEntry>,
+}
+
+#[derive(Deserialize)]
+struct PluginStatusEntry {
+    id: String,
+    state: Value,
+}
+
+async fn active_plugins<H: Host>(host: &H) -> Option<BTreeSet<String>> {
+    let status = host
+        .call(services::KERNEL_CONTROL, "status", Value::Null)
+        .await
+        .ok()?;
+    let parsed: KernelStatusRes = serde_json::from_value(status).ok()?;
+    Some(
+        parsed
+            .plugins
+            .into_iter()
+            .filter(|entry| entry.state.as_str() == Some("Active"))
+            .map(|entry| entry.id)
+            .collect(),
+    )
+}
+
+fn order_host(left: &AcpHostDescriptor, right: &AcpHostDescriptor) -> Ordering {
+    right
+        .priority
+        .cmp(&left.priority)
+        .then_with(|| left.id.cmp(&right.id))
+}
+
+fn update_header(headers: &mut BTreeMap<String, String>, key: &str, value: String) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        headers.remove(key);
+    } else {
+        headers.insert(key.to_owned(), trimmed.to_owned());
+    }
+}
+
+fn extract_field(payload: &Value, field_id: &str, key: &str) -> Option<String> {
+    if let Some(val) = payload.get(key).and_then(Value::as_str) {
+        let t = val.trim();
+        if !t.is_empty() {
+            return Some(t.to_owned());
+        }
+    }
+    if let Some(val) = payload.get("value").and_then(Value::as_str) {
+        let t = val.trim();
+        if !t.is_empty() {
+            return Some(t.to_owned());
+        }
+    }
+    payload
+        .get("fields")
+        .and_then(|f| f.get(field_id).or_else(|| f.get(key)))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
+    host.emit(
+        topics::UI_UPDATED,
+        json!({ "kind": "acp_remote", "plugin_id": ID }),
+    )
+    .await
+}
+
+fn ok_res(message: Option<String>) -> UiActionRes {
+    UiActionRes {
+        ok: true,
+        message,
+        data: Value::Null,
+    }
+}
+
+fn failed(message: String) -> UiActionRes {
+    UiActionRes {
+        ok: false,
+        message: Some(message),
+        data: Value::Null,
+    }
+}
+
+fn append_url_path(base: &str, suffix: &str) -> String {
+    let trimmed = base.trim();
+    if let Some((before, query)) = trimmed.split_once('?') {
+        if let Some((s_path, s_query)) = suffix.split_once('?') {
+            return format!(
+                "{}{s_path}?{query}&{s_query}",
+                before.trim_end_matches('/')
+            );
+        }
+        format!("{}{suffix}?{query}", before.trim_end_matches('/'))
+    } else {
+        format!("{}{suffix}", trimmed.trim_end_matches('/'))
+    }
+}
+
+fn unknown(service: &str, method: &str) -> HostError {
+    HostError::new(
+        "unknown_method",
+        format!("unsupported call {service}.{method}"),
+    )
+}

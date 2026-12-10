@@ -84,7 +84,8 @@ fn find_dropdown<'a>(node: &'a UiNode, target_id: &str) -> Option<&'a UiNode> {
 async fn verify_providers_are_pluggable(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
     let state: ProviderStateRes =
         call_json(kernel, services::PROVIDERS, "get_state", &Value::Null).await?;
-    assert_eq!(state.providers.len(), 8);
+    assert_eq!(state.providers.len(), 9);
+    assert!(state.providers.iter().any(|p| p.id == "acp-remote"));
     for id in [
         "alibaba-token-plan",
         "anthropic",
@@ -130,7 +131,7 @@ async fn verify_providers_are_pluggable(kernel: &Kernel) -> Result<(), Box<dyn E
     .await?;
     let after: ProviderStateRes =
         call_json(kernel, services::PROVIDERS, "get_state", &Value::Null).await?;
-    assert_eq!(after.providers.len(), 7);
+    assert_eq!(after.providers.len(), 8);
     assert!(!after.providers.iter().any(|p| p.id == "openai"));
     Ok(())
 }

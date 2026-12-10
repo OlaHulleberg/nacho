@@ -1,0 +1,329 @@
+mod acp_stdio;
+mod cli_stream;
+mod state;
+#[cfg(test)]
+mod tests;
+
+use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream;
+use nacho_contracts::acp_remote::{AcpProtocol, AcpProxyDeleteReq, AcpProxyTurnReq};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::state::ProxyState;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const SSE_KEEPALIVE_SECS: u64 = 15;
+
+struct CliArgs {
+    bind: IpAddr,
+    port: u16,
+    token: Option<String>,
+    idle_timeout_secs: u64,
+    exit_on_idle: bool,
+}
+
+fn parse_args() -> CliArgs {
+    let mut bind = std::env::var("NACHO_ACP_BIND")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let mut port = std::env::var("NACHO_ACP_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7430_u16);
+    let mut token = std::env::var("NACHO_ACP_TOKEN").ok();
+    let mut idle_timeout_secs = std::env::var("NACHO_ACP_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300_u64);
+    let mut exit_on_idle = std::env::var("NACHO_ACP_EXIT_ON_IDLE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut iter = std::env::args().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--bind" => {
+                if let Some(v) = iter.next().and_then(|s| s.parse().ok()) {
+                    bind = v;
+                }
+            }
+            "--port" => {
+                if let Some(v) = iter.next().and_then(|s| s.parse().ok()) {
+                    port = v;
+                }
+            }
+            "--token" => token = iter.next(),
+            "--idle-timeout" => {
+                if let Some(v) = iter.next().and_then(|s| s.parse().ok()) {
+                    idle_timeout_secs = v;
+                }
+            }
+            "--exit-on-idle" => exit_on_idle = true,
+            _ => {}
+        }
+    }
+    CliArgs {
+        bind,
+        port,
+        token,
+        idle_timeout_secs,
+        exit_on_idle,
+    }
+}
+
+pub(crate) fn router(state: ProxyState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/turns/stream", post(run_turn_stream))
+        .route("/v1/sessions/{session_id}/cancel", post(cancel_session))
+        .route("/v1/sessions/{session_id}/stop", post(stop_session))
+        .route("/v1/sessions/{session_id}/delete", post(delete_session))
+        .route("/internal/mcp/{session_id}", post(forward_internal_mcp))
+        .with_state(state)
+}
+
+async fn health(State(state): State<ProxyState>, uri: Uri) -> Json<Value> {
+    let bins = uri.query().and_then(|q| {
+        q.split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(k, _)| *k == "bins")
+            .map(|(_, v)| v)
+    });
+    Json(json!({
+        "ok": true,
+        "version": VERSION,
+        "active_sessions": state.active_count().await,
+        "detected_harnesses": state::detect_harnesses(bins),
+    }))
+}
+
+async fn run_turn_stream(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyTurnReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    let (tx, rx) = mpsc::unbounded_channel::<Value>();
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    state.register_turn(&req, cancel_tx).await;
+    let task_state = state.clone();
+    tokio::spawn(async move {
+        let outcome = match req.harness.protocol {
+            AcpProtocol::AcpStdio => {
+                acp_stdio::run_acp_stdio(&task_state, &req, &tx, cancel_rx).await
+            }
+            AcpProtocol::CliJsonStream => {
+                cli_stream::run_cli_stream(&task_state, &req, &tx, cancel_rx).await
+            }
+        };
+        let ext_id = task_state.external_id(&req.session_id).await;
+        let final_frame = match outcome {
+            Ok(answer) => json!({
+                "type": "done",
+                "answer": answer,
+                "external_session_id": ext_id,
+            }),
+            Err(message) => json!({ "type": "error", "message": message }),
+        };
+        let _ = tx.send(final_frame);
+        task_state.clear_turn(&req.session_id).await;
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(sse_body_stream(rx))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn sse_body_stream(rx: mpsc::UnboundedReceiver<Value>) -> Body {
+    let mut keepalive = tokio::time::interval(Duration::from_secs(SSE_KEEPALIVE_SECS));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let sse_stream = stream::unfold((rx, keepalive, true), |(mut receiver, mut tick, first)| async move {
+        if first {
+            tick.tick().await;
+        }
+        tokio::select! {
+            item = receiver.recv() => {
+                let val = item?;
+                let chunk = format!("data: {val}\n\n");
+                Some((Ok::<Bytes, Infallible>(Bytes::from(chunk)), (receiver, tick, false)))
+            }
+            _ = tick.tick() => {
+                Some((Ok::<Bytes, Infallible>(Bytes::from_static(b": keepalive\n\n")), (receiver, tick, false)))
+            }
+        }
+    });
+    Body::from_stream(sse_stream)
+}
+
+async fn cancel_session(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let cancelled = state.cancel_session(&session_id).await;
+    Json(json!({ "ok": true, "cancelled": cancelled })).into_response()
+}
+
+async fn stop_session(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let stopped = state.stop_session(&session_id).await.is_some();
+    Json(json!({ "ok": true, "stopped": stopped })).into_response()
+}
+
+async fn delete_session(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(req): Json<AcpProxyDeleteReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let (warm_proc, cached_ext) = match state.stop_session(&session_id).await {
+        Some(rec) => (rec.warm_acp, rec.external_session_id),
+        None => (None, None),
+    };
+    let ext_id = cached_ext.or(req.external_session_id);
+    if let (Some(harness), Some(ext_id)) = (req.harness.as_ref(), ext_id.as_deref()) {
+        match harness.protocol {
+            AcpProtocol::AcpStdio => acp_stdio::delete_acp_session(warm_proc, harness, ext_id).await,
+            AcpProtocol::CliJsonStream => cli_stream::delete_cli_session(harness, ext_id).await,
+        }
+    }
+    Json(json!({ "ok": true, "deleted": ext_id.is_some() })).into_response()
+}
+
+async fn forward_internal_mcp(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if !is_bearer_match(&headers, &state.internal_secret) {
+        return unauthorized();
+    }
+    let Some(mcp) = state.active_mcp(&session_id).await else {
+        return unauthorized();
+    };
+    let req = state
+        .http_client
+        .post(&mcp.url)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {}", mcp.token))
+        .body(body);
+    match req.send().await {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let content_type = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json")
+                .to_owned();
+            let bytes = resp.bytes().await.unwrap_or_default();
+            Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("mcp upstream failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) fn is_authorized(state: &ProxyState, headers: &HeaderMap) -> bool {
+    let Some(expected) = state.token.as_deref() else {
+        return true;
+    };
+    is_bearer_match(headers, expected)
+}
+
+fn is_bearer_match(headers: &HeaderMap, expected: &str) -> bool {
+    let Some(provided) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    constant_time_eq(provided.as_bytes(), expected.as_bytes())
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized" })),
+    )
+        .into_response()
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = parse_args();
+    let state = ProxyState::new(args.token, args.idle_timeout_secs, args.exit_on_idle);
+    state::sweep_stale_temp_files(state.idle_timeout);
+    let reaper_state = state.clone();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            interval.tick().await;
+            if reaper_state.reap_idle().await {
+                let _ = shutdown_tx.send(());
+                break;
+            }
+        }
+    });
+    let addr = SocketAddr::new(args.bind, args.port);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    state.set_listen_port(listener.local_addr()?.port()).await;
+    println!("nacho-acp-proxy listening on {addr}");
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(async {
+            let _ = shutdown_rx.await;
+        })
+        .await?;
+    Ok(())
+}

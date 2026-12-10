@@ -1,0 +1,340 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::llm::ImageAttachment;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpHostReadiness {
+    #[default]
+    Ready,
+    NeedsSetup,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpHostKind {
+    #[default]
+    StaticHttp,
+    OnDemand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpProtocol {
+    #[default]
+    AcpStdio,
+    CliJsonStream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpJsonlDialect {
+    #[default]
+    PlainText,
+    AssistantContentStream,
+    ThreadItemStream,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum AcpMcpDelivery {
+    #[default]
+    AcpSessionServers,
+    JsonFileFlag {
+        flag: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        strict_args: Vec<String>,
+    },
+    TemplatedArgsAndEnv {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+    },
+    EnvOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum AcpImageDelivery {
+    #[default]
+    None,
+    AcpPromptBlocks,
+    TempFileFlag {
+        flag: String,
+    },
+    StdinUserMessageJson {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpHarnessLaunchSpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_prefix_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_flag: Option<String>,
+    #[serde(default)]
+    pub resume_positional_id: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first_turn_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_flag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_flag: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disable_tools_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disable_tools_first_turn_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disable_tools_with_mcp_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub disable_tools_env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub mcp_delivery: AcpMcpDelivery,
+    #[serde(default)]
+    pub image_delivery: AcpImageDelivery,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delete_session_args: Vec<String>,
+    #[serde(default)]
+    pub jsonl_dialect: AcpJsonlDialect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpConfigField {
+    pub key: String,
+    pub label: String,
+    pub placeholder: String,
+    pub action: String,
+    #[serde(default)]
+    pub secret: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpActionButton {
+    pub id: String,
+    pub label: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpHostDescriptor {
+    pub id: String,
+    pub plugin_id: String,
+    pub service: String,
+    pub label: String,
+    pub icon: String,
+    pub description: String,
+    #[serde(default)]
+    pub kind: AcpHostKind,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub readiness: AcpHostReadiness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_fields: Vec<AcpConfigField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<AcpActionButton>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterAcpHostReq {
+    pub host: AcpHostDescriptor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisterAcpHostReq {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterAcpHarnessReq {
+    pub harness: AcpHarnessProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisterAcpHarnessReq {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnsureAcpEndpointReq {
+    pub session_id: String,
+    #[serde(default = "default_idle_timeout")]
+    pub idle_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpHostEndpoint {
+    pub host_id: String,
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub ephemeral: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpSessionReq {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpHostStatusRes {
+    pub host_id: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detected_harnesses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpHarnessProfile {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub protocol: AcpProtocol,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default = "default_true")]
+    pub disable_default_tools: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub launch: AcpHarnessLaunchSpec,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpStaticEndpointConfig {
+    #[serde(default)]
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub bearer_token: String,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpRemoteConfig {
+    #[serde(default = "default_host_id")]
+    pub active_host_id: String,
+    #[serde(default = "default_idle_timeout")]
+    pub idle_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_public_base_url: Option<String>,
+    #[serde(default)]
+    pub static_http: AcpStaticEndpointConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_harnesses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_harnesses: Vec<AcpHarnessProfile>,
+}
+
+impl Default for AcpRemoteConfig {
+    fn default() -> Self {
+        Self {
+            active_host_id: default_host_id(),
+            idle_timeout_secs: default_idle_timeout(),
+            mcp_public_base_url: None,
+            static_http: AcpStaticEndpointConfig::default(),
+            disabled_harnesses: Vec::new(),
+            custom_harnesses: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListAcpRemoteRes {
+    pub active_host_id: String,
+    pub idle_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_public_base_url: Option<String>,
+    #[serde(default)]
+    pub hosts: Vec<AcpHostDescriptor>,
+    #[serde(default)]
+    pub harnesses: Vec<AcpHarnessProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpMcpBinding {
+    pub url: String,
+    pub token: String,
+    #[serde(default = "default_mcp_name")]
+    pub server_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcpProxyTurnReq {
+    pub session_id: String,
+    pub turn_id: u64,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub fresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_session_id: Option<String>,
+    pub harness: AcpHarnessProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<AcpMcpBinding>,
+    #[serde(default = "default_idle_timeout")]
+    pub idle_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AcpProxyDeleteReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<AcpHarnessProfile>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AcpRemoteSyncPayload {
+    pub config: AcpRemoteConfig,
+    #[serde(default)]
+    pub host_configs: BTreeMap<String, Value>,
+}
+
+fn default_host_id() -> String {
+    "http".to_owned()
+}
+
+fn default_idle_timeout() -> u64 {
+    600
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_mcp_name() -> String {
+    "nacho".to_owned()
+}
