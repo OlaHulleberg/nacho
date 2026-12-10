@@ -15,10 +15,9 @@ use crate::host::HostError;
 use crate::native::ContextHost;
 use crate::provision;
 
-const AUTH_URL_TIMEOUT: Duration = Duration::from_secs(25);
+const AUTH_URL_TIMEOUT: Duration = Duration::from_secs(45);
 const LOGIN_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
-const WRANGLER_LOGIN_CMD: &str = "if command -v wrangler >/dev/null 2>&1; then exec wrangler login --browser=false; else exec npx --yes wrangler login --browser=false; fi";
 
 struct ActiveLogin {
     auth_url: String,
@@ -105,9 +104,10 @@ impl LoginManager {
 }
 
 async fn spawn_and_capture_url() -> Result<(Child, String), HostError> {
+    let login_cmd = provision::wrangler_shell_command("login --browser=false", true);
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
-        .arg(WRANGLER_LOGIN_CMD)
+        .arg(&login_cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

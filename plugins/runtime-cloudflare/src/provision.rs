@@ -124,16 +124,39 @@ async fn generate_token<H: Host>(host: &H) -> Result<String, HostError> {
     }
 }
 
+const WRANGLER_MISSING_MSG: &str = "Wrangler CLI not found (checked wrangler, npx, bunx, bun, pnpm, yarn). Install wrangler, Node.js/npm, or Bun.";
+const WRANGLER_PATH_PREFIX: &str = "PATH=\"$HOME/.bun/bin:$HOME/.local/share/mise/shims:$HOME/.volta/bin:$HOME/.fnm/aliases/default/bin:$HOME/.local/bin:$PATH\"";
+
+fn wrangler_dispatch_body(prefix: &str, args: &str, fail_stmt: &str) -> String {
+    format!(
+        "if command -v wrangler >/dev/null 2>&1; then {prefix}wrangler {args}; \
+         elif command -v npx >/dev/null 2>&1; then {prefix}npx --yes wrangler {args}; \
+         elif command -v bunx >/dev/null 2>&1; then {prefix}bunx wrangler {args}; \
+         elif command -v bun >/dev/null 2>&1; then {prefix}bun x wrangler {args}; \
+         elif command -v pnpm >/dev/null 2>&1; then {prefix}pnpm dlx wrangler {args}; \
+         elif command -v yarn >/dev/null 2>&1; then {prefix}yarn dlx wrangler {args}; \
+         else printf '%s\\n' '{WRANGLER_MISSING_MSG}' >&2; {fail_stmt}; fi"
+    )
+}
+
+pub(crate) fn wrangler_shell_command(subcommand: &str, use_exec: bool) -> String {
+    let prefix = if use_exec { "exec " } else { "" };
+    let body = wrangler_dispatch_body(prefix, subcommand, "exit 127");
+    format!("{WRANGLER_PATH_PREFIX}; {body}")
+}
+
+fn wrangler_shell_fn() -> String {
+    let body = wrangler_dispatch_body("", "\"$@\"", "return 127");
+    format!("{WRANGLER_PATH_PREFIX}; run_w() {{ {body}; }}")
+}
+
 async fn run_wrangler<H: Host>(
     host: &H,
     cwd: &str,
     subcommand: &str,
     stdin: Option<String>,
 ) -> Result<ShellRunRes, HostError> {
-    let cmd = format!(
-        "if command -v wrangler >/dev/null 2>&1; then wrangler {subcommand}; \
-         else npx --yes wrangler {subcommand}; fi"
-    );
+    let cmd = wrangler_shell_command(subcommand, false);
     run_shell(host, cwd, &cmd, stdin).await
 }
 
@@ -154,11 +177,12 @@ async fn run_shell<H: Host>(
 }
 
 async fn ensure_r2_storage<H: Host>(host: &H, cwd: &str) {
+    let fn_def = wrangler_shell_fn();
     let cmd = format!(
-        "W=$(command -v wrangler || echo 'npx --yes wrangler'); \
-         $W r2 bucket create {R2_BUCKET} >/dev/null 2>&1 || true; \
-         $W r2 bucket lifecycle add {R2_BUCKET} nacho-sessions-ttl sessions/ --expire-days 7 --abort-multipart-days 1 -y >/dev/null 2>&1 || true; \
-         $W r2 bucket lifecycle add {R2_BUCKET} nacho-cache-ttl cache/ --expire-days 14 --abort-multipart-days 1 -y >/dev/null 2>&1 || true"
+        "{fn_def}; \
+         run_w r2 bucket create {R2_BUCKET} >/dev/null 2>&1 || true; \
+         run_w r2 bucket lifecycle add {R2_BUCKET} nacho-sessions-ttl sessions/ --expire-days 7 --abort-multipart-days 1 -y >/dev/null 2>&1 || true; \
+         run_w r2 bucket lifecycle add {R2_BUCKET} nacho-cache-ttl cache/ --expire-days 14 --abort-multipart-days 1 -y >/dev/null 2>&1 || true"
     );
     let _ = run_shell(host, cwd, &cmd, None).await;
 }

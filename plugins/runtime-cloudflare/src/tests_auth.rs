@@ -109,3 +109,46 @@ fn cancel_auth_clears_auth_prompt_and_resets_readiness() {
     assert_eq!(target.readiness, RuntimeReadiness::NeedsAuth);
     assert!(target.auth_prompt.is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn wrangler_shell_command_falls_back_to_bunx_and_reports_missing_runners() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    let base = std::env::temp_dir().join(format!("nacho-cf-wrangler-{}", std::process::id()));
+    let bin = base.join(".bun").join("bin");
+    std::fs::create_dir_all(&bin).expect("mkdir");
+    let bunx = bin.join("bunx");
+    std::fs::write(&bunx, "#!/bin/sh\nprintf 'via-bunx:%s\\n' \"$*\"\n").expect("write bunx");
+    std::fs::set_permissions(&bunx, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let cmd = crate::provision::wrangler_shell_command("whoami", true);
+    let ok_out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&cmd)
+        .env("HOME", &base)
+        .env("PATH", "")
+        .output()
+        .expect("run sh");
+    assert!(ok_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ok_out.stdout).trim(),
+        "via-bunx:wrangler whoami"
+    );
+
+    let empty_home = base.join("empty-home");
+    std::fs::create_dir_all(&empty_home).expect("mkdir empty");
+    let miss_out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&cmd)
+        .env("HOME", &empty_home)
+        .env("PATH", "")
+        .output()
+        .expect("run sh missing");
+    assert_eq!(miss_out.status.code(), Some(127));
+    assert!(
+        String::from_utf8_lossy(&miss_out.stderr).contains("Wrangler CLI not found")
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

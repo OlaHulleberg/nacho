@@ -416,10 +416,7 @@ fn is_safe_id(id: &str) -> bool {
 }
 
 async fn run_wrangler<H: Host>(host: &H, subcommand: &str) -> Option<String> {
-    let cmd = format!(
-        "if command -v wrangler >/dev/null 2>&1; then wrangler {subcommand}; \
-         else npx --yes wrangler {subcommand}; fi"
-    );
+    let cmd = crate::provision::wrangler_shell_command(subcommand, false);
     let req = ShellRunReq {
         cwd: ".".to_owned(),
         command: cmd,
