@@ -5,7 +5,8 @@ use nacho_contracts::acp_remote::{
     AcpConfigField, AcpHarnessProfile, AcpHostDescriptor, AcpHostEndpoint, AcpHostKind,
     AcpHostReadiness, AcpHostStatusRes, AcpProxyDeleteReq, AcpProxyTurnReq, AcpRemoteConfig,
     AcpRemoteSyncPayload, AcpSessionReq, EnsureAcpEndpointReq, ListAcpRemoteRes,
-    RegisterAcpHarnessReq, RegisterAcpHostReq, UnregisterAcpHarnessReq, UnregisterAcpHostReq,
+    RegisterAcpHarnessReq, RegisterAcpHostReq, SetAcpHostEnabledReq, UnregisterAcpHarnessReq,
+    UnregisterAcpHostReq,
 };
 use nacho_contracts::agent::{ExternalTurnReq, ExternalTurnRes, PreTurnPayload};
 use nacho_contracts::http::{
@@ -89,8 +90,8 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
-        "register_host" | "unregister_host" | "register_harness" | "unregister_harness"
-        | "list" | "set_config" | "set_mcp_base_url" => {
+        "register_host" | "unregister_host" | "set_host_enabled" | "register_harness"
+        | "unregister_harness" | "list" | "set_config" | "set_mcp_base_url" => {
             dispatch_registry(host, method, input).await
         }
         "run_external_turn" => run_external_turn(host, decode(input)?).await,
@@ -131,6 +132,7 @@ async fn dispatch_registry<H: Host>(
     match method {
         "register_host" => register_host(host, decode(input)?).await,
         "unregister_host" => unregister_host(host, decode(input)?).await,
+        "set_host_enabled" => set_host_enabled(host, decode(input)?).await,
         "register_harness" => register_harness(host, decode(input)?).await,
         "unregister_harness" => unregister_harness(host, decode(input)?).await,
         "list" => encode(&build_snapshot(host).await?),
@@ -203,6 +205,41 @@ async fn unregister_host<H: Host>(host: &H, req: UnregisterAcpHostReq) -> Result
     store::put(host, NAMESPACE, HOSTS_KEY, &hosts).await?;
     emit_updated(host).await?;
     Ok(Value::Null)
+}
+
+async fn set_host_enabled<H: Host>(
+    host: &H,
+    req: SetAcpHostEnabledReq,
+) -> Result<Value, HostError> {
+    let mut cfg = load_config(host).await?;
+    cfg.disabled_hosts.retain(|id| id != &req.host_id);
+    if !req.enabled {
+        cfg.disabled_hosts.push(req.host_id.clone());
+        if cfg.active_host_id == req.host_id
+            && let Some(alt) = find_enabled_ready_host(host, &cfg).await
+        {
+            cfg.active_host_id = alt;
+        }
+    }
+    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+    sync_provider_preset(host, &cfg).await;
+    emit_updated(host).await?;
+    Ok(Value::Null)
+}
+
+async fn find_enabled_ready_host<H: Host>(host: &H, cfg: &AcpRemoteConfig) -> Option<String> {
+    let hosts = filtered_hosts(host).await.ok()?;
+    if let Some(found) = hosts.values().find(|h| {
+        h.readiness == AcpHostReadiness::Ready && !cfg.disabled_hosts.contains(&h.id)
+    }) {
+        return Some(found.id.clone());
+    }
+    if !cfg.static_http.endpoint_url.trim().is_empty()
+        && !cfg.disabled_hosts.iter().any(|id| id == STATIC_HOST_ID)
+    {
+        return Some(STATIC_HOST_ID.to_owned());
+    }
+    None
 }
 
 async fn register_harness<H: Host>(
@@ -489,6 +526,12 @@ pub(crate) async fn resolve_active_endpoint<H: Host>(
     cfg: &AcpRemoteConfig,
     session_id: &str,
 ) -> Result<AcpHostEndpoint, HostError> {
+    if cfg.disabled_hosts.contains(&cfg.active_host_id) {
+        return Err(HostError::new(
+            "acp_host_paused",
+            "Active agent host is paused. Enable it in Settings -> Agents.",
+        ));
+    }
     if cfg.active_host_id == STATIC_HOST_ID {
         let url = cfg.static_http.endpoint_url.trim();
         if url.is_empty() {
@@ -697,7 +740,14 @@ async fn action_check_health<H: Host>(host: &H) -> Result<UiActionRes, HostError
 
 async fn build_snapshot<H: Host>(host: &H) -> Result<ListAcpRemoteRes, HostError> {
     let cfg = load_config(host).await?;
-    let mut hosts: Vec<AcpHostDescriptor> = filtered_hosts(host).await?.into_values().collect();
+    let mut hosts: Vec<AcpHostDescriptor> = filtered_hosts(host)
+        .await?
+        .into_values()
+        .map(|mut desc| {
+            desc.enabled = !cfg.disabled_hosts.contains(&desc.id);
+            desc
+        })
+        .collect();
     hosts.push(static_http_descriptor(&cfg));
     hosts.sort_by(order_host);
     let harnesses = effective_harnesses(host, &cfg).await?;
@@ -724,6 +774,7 @@ fn static_http_descriptor(cfg: &AcpRemoteConfig) -> AcpHostDescriptor {
         connection_id: None,
         kind: AcpHostKind::StaticHttp,
         priority: 50,
+        enabled: !cfg.disabled_hosts.iter().any(|id| id == STATIC_HOST_ID),
         readiness: if has_url {
             AcpHostReadiness::Ready
         } else {
@@ -828,6 +879,9 @@ async fn sync_provider_preset<H: Host>(host: &H, cfg: &AcpRemoteConfig) {
 }
 
 async fn is_host_configured<H: Host>(host: &H, cfg: &AcpRemoteConfig) -> bool {
+    if cfg.disabled_hosts.contains(&cfg.active_host_id) {
+        return false;
+    }
     if cfg.active_host_id == STATIC_HOST_ID {
         return !cfg.static_http.endpoint_url.trim().is_empty();
     }

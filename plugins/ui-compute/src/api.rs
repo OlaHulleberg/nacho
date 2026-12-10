@@ -115,6 +115,9 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
         "check_all" => action_check_all(host).await?,
         "dismiss_banner" => action_dismiss_banner(host).await?,
         "open_provider" => provider_actions::open_provider(host, &req.payload).await?,
+        "toggle_compute_enabled" => {
+            provider_actions::toggle_compute_enabled(host, &req.payload).await?
+        }
         "recheck_provider_connect" => provider_actions::recheck_provider_connect(host).await?,
         "run_provider_action" => provider_actions::run_provider_action(host, &req.payload).await?,
         "submit_provider_field" => {
@@ -123,9 +126,6 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
         "close_sheet" => action_close_sheet(host).await?,
         "select_host" | "toggle_harness" | "toggle_mcp_only" | "set_idle_timeout"
         | "set_mcp_base_url" => forward_acp_action(host, &req).await?,
-        "set_budget_cap" => action_set_budget_cap(host, &req.payload).await?,
-        "set_overage" => action_set_overage(host, &req.payload).await?,
-        "set_routing" => action_set_routing(host, &req.payload).await?,
         _ => dispatch_secondary_action(host, &req).await?,
     };
     encode(&res)
@@ -135,10 +135,28 @@ async fn dispatch_secondary_action<H: Host>(
     host: &H,
     req: &UiActionReq,
 ) -> Result<UiActionRes, HostError> {
+    if let Some(res) = dispatch_defaults_action(host, req).await? {
+        return Ok(res);
+    }
     if let Some(res) = dispatch_agent_action(host, req).await? {
         return Ok(res);
     }
     dispatch_auth_action(host, req).await
+}
+
+async fn dispatch_defaults_action<H: Host>(
+    host: &H,
+    req: &UiActionReq,
+) -> Result<Option<UiActionRes>, HostError> {
+    let res = match req.action_id.as_str() {
+        "set_budget_cap" => action_set_budget_cap(host, &req.payload).await?,
+        "open_custom_budget_cap" => action_open_custom_budget_cap(host).await?,
+        "set_custom_budget_cap" => action_set_custom_budget_cap(host, &req.payload).await?,
+        "set_overage" => action_set_overage(host, &req.payload).await?,
+        "set_routing" => action_set_routing(host, &req.payload).await?,
+        _ => return Ok(None),
+    };
+    Ok(Some(res))
 }
 
 async fn dispatch_agent_action<H: Host>(
@@ -252,11 +270,40 @@ async fn action_set_budget_cap<H: Host>(
     host: &H,
     payload: &Value,
 ) -> Result<UiActionRes, HostError> {
-    let pct = payload
+    let raw = payload
         .get("safety_margin_pct")
         .and_then(Value::as_u64)
-        .unwrap_or(90)
-        .clamp(50, 100) as u8;
+        .unwrap_or(90);
+    let pct = if raw == 0 { 0 } else { raw.clamp(1, 100) as u8 };
+    apply_budget_cap(host, pct).await
+}
+
+async fn action_open_custom_budget_cap<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let mut ui_state = state::load(host).await;
+    ui_state.custom_budget_cap = !ui_state.custom_budget_cap;
+    state::save(host, &ui_state).await?;
+    emit_updated(host).await?;
+    Ok(ok_res(None))
+}
+
+async fn action_set_custom_budget_cap<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(raw) = extract_input(payload, "compute-custom-cap") else {
+        return Ok(failed("Enter a percentage between 1 and 100".to_owned()));
+    };
+    let cleaned = raw.trim().trim_end_matches('%').trim();
+    let Ok(parsed) = cleaned.parse::<u8>() else {
+        return Ok(failed("Enter a whole number between 1 and 100".to_owned()));
+    };
+    if parsed == 0 || parsed > 100 {
+        return Ok(failed("Compute quota cap must be between 1% and 100%".to_owned()));
+    }
+    apply_budget_cap(host, parsed).await
+}
+
+async fn apply_budget_cap<H: Host>(host: &H, pct: u8) -> Result<UiActionRes, HostError> {
     let view = model::load(host).await;
     if let Some(sb) = &view.sandboxes {
         for p in &sb.providers {
@@ -274,8 +321,16 @@ async fn action_set_budget_cap<H: Host>(
             .await;
         }
     }
+    let mut ui_state = state::load(host).await;
+    ui_state.custom_budget_cap = false;
+    state::save(host, &ui_state).await?;
     emit_updated(host).await?;
-    Ok(ok_res(Some(format!("Budget cap set to {pct}%"))))
+    let msg = if pct == 0 {
+        "Compute quota cap turned off".to_owned()
+    } else {
+        format!("Compute quota cap set to {pct}%")
+    };
+    Ok(ok_res(Some(msg)))
 }
 
 async fn action_set_overage<H: Host>(

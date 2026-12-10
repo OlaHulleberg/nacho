@@ -36,6 +36,7 @@ struct MockHost {
     acp: Option<ListAcpRemoteRes>,
     shell_calls: Mutex<Vec<(String, Value)>>,
     provider_calls: Mutex<Vec<(String, Value)>>,
+    compute_calls: Mutex<Vec<(String, String, Value)>>,
     connect_probe: Option<SandboxConnectProbeRes>,
     provider_action_res: Option<UiActionRes>,
 }
@@ -51,6 +52,7 @@ impl MockHost {
             acp,
             shell_calls: Mutex::new(Vec::new()),
             provider_calls: Mutex::new(Vec::new()),
+            compute_calls: Mutex::new(Vec::new()),
             connect_probe: None,
             provider_action_res: None,
         }
@@ -84,6 +86,15 @@ impl MockHost {
             }
             (services::PROVIDERS, m) if m != "get_state" => {
                 self.provider_calls.lock().unwrap().push((m.to_owned(), input));
+                Ok(Value::Null)
+            }
+            (services::SANDBOXES, "set_budget")
+            | (services::RUNTIMES, "set_enabled")
+            | (services::ACP_REMOTE, "set_host_enabled") => {
+                self.compute_calls
+                    .lock()
+                    .unwrap()
+                    .push((svc.to_owned(), meth.to_owned(), input));
                 Ok(Value::Null)
             }
             _ => self.dispatch_service_read(svc, meth, input),
@@ -205,6 +216,7 @@ fn sample_runtimes() -> ListRuntimesRes {
                 description: "Direct files, shell and Git".to_owned(),
                 connection_id: Some("local".to_owned()),
                 priority: 100,
+                enabled: true,
                 readiness: RuntimeReadiness::Ready,
                 status_detail: None,
                 connect_action: None,
@@ -223,6 +235,7 @@ fn sample_runtimes() -> ListRuntimesRes {
                 description: "Remote threads".to_owned(),
                 connection_id: Some("shared-cloud".to_owned()),
                 priority: 90,
+                enabled: true,
                 readiness: RuntimeReadiness::NeedsAuth,
                 status_detail: None,
                 connect_action: Some("preview_deploy".to_owned()),
@@ -394,6 +407,7 @@ fn sample_acp() -> ListAcpRemoteRes {
                 connection_id: Some("shared-vm".to_owned()),
                 kind: AcpHostKind::OnDemand,
                 priority: 100,
+                enabled: true,
                 readiness: AcpHostReadiness::Ready,
                 status_detail: Some("Ready".to_owned()),
                 config_fields: Vec::new(),
@@ -409,6 +423,7 @@ fn sample_acp() -> ListAcpRemoteRes {
                 connection_id: None,
                 kind: AcpHostKind::StaticHttp,
                 priority: 50,
+                enabled: true,
                 readiness: AcpHostReadiness::NeedsSetup,
                 status_detail: None,
                 config_fields: Vec::new(),
@@ -618,4 +633,46 @@ fn connect_modal_auto_probes_cli_and_surfaces_action_errors_inline() {
     );
     let ov2 = block_on(api::dispatch(&host, OVERLAY_SERVICE, "render_ui", Value::Null)).unwrap();
     assert!(serde_json::to_string(&ov2).unwrap().contains("Invalid API key"));
+}
+
+#[test]
+fn toggle_compute_enabled_pauses_sandbox_and_acp_host_together() {
+    let host = MockHost::full();
+    let page = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
+    let rendered = serde_json::to_string(&page).unwrap();
+    assert!(rendered.contains("compute-toggle-shared-vm"));
+    assert!(rendered.contains("Compute quota cap"));
+    assert!(rendered.contains("Off"));
+    assert!(rendered.contains("Custom"));
+
+    dispatch_ui_action(
+        &host,
+        "toggle_compute_enabled",
+        json!({ "key": "shared-vm", "enabled": false }),
+    );
+    let calls = host.compute_calls.lock().unwrap();
+    assert!(calls.iter().any(|(s, m, v)| {
+        s == services::SANDBOXES && m == "set_budget" && v["budget"]["enabled"] == false
+    }));
+    assert!(calls.iter().any(|(s, m, v)| {
+        s == services::ACP_REMOTE && m == "set_host_enabled" && v["enabled"] == false
+    }));
+}
+
+#[test]
+fn custom_budget_cap_opens_input_and_applies_percentage() {
+    let host = MockHost::full();
+    dispatch_ui_action(&host, "open_custom_budget_cap", json!({}));
+    let page = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
+    assert!(serde_json::to_string(&page).unwrap().contains("compute-custom-cap"));
+
+    dispatch_ui_action(
+        &host,
+        "set_custom_budget_cap",
+        json!({ "fields": { "compute-custom-cap": "75" } }),
+    );
+    let calls = host.compute_calls.lock().unwrap();
+    assert!(calls.iter().any(|(s, m, v)| {
+        s == services::SANDBOXES && m == "set_budget" && v["budget"]["safety_margin_pct"] == 75
+    }));
 }

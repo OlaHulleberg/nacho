@@ -22,6 +22,7 @@ pub(crate) struct ComputeRow {
     pub icon: String,
     pub subtitle: String,
     pub connected: bool,
+    pub enabled: bool,
     pub tone: UiTone,
     pub capabilities: Vec<&'static str>,
     pub quota_pct: Option<u8>,
@@ -69,6 +70,13 @@ impl ComputeView {
         self.rows.iter().filter(|row| row.connected).count()
     }
 
+    pub(crate) fn active_count(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| row.connected && row.enabled)
+            .count()
+    }
+
     pub(crate) fn find_row(&self, key: &str) -> Option<&ComputeRow> {
         self.rows.iter().find(|row| row.key == key)
     }
@@ -86,7 +94,7 @@ impl ComputeView {
 
     pub(crate) fn active_host_ready(&self) -> bool {
         self.active_acp_host()
-            .is_some_and(|h| h.readiness == AcpHostReadiness::Ready)
+            .is_some_and(|h| h.readiness == AcpHostReadiness::Ready && h.enabled)
     }
 
     pub(crate) fn auth_for(&self, harness_id: &str) -> Option<&AcpAuthStatus> {
@@ -173,10 +181,18 @@ impl ComputeView {
         let ready: Vec<&SandboxProviderView> = sb
             .providers
             .iter()
-            .filter(|p| p.provider.readiness == SandboxReadiness::Ready)
+            .filter(|p| p.provider.readiness == SandboxReadiness::Ready && p.budget.enabled)
             .collect();
         if ready.is_empty() {
-            return Some("None connected".to_owned());
+            let any_connected = sb
+                .providers
+                .iter()
+                .any(|p| p.provider.readiness == SandboxReadiness::Ready);
+            return Some(if any_connected {
+                "Paused".to_owned()
+            } else {
+                "None connected".to_owned()
+            });
         }
         if sb.strategy == LoadBalanceStrategy::Manual
             && let Some(pinned) = sb.pinned_provider_id.as_deref()
@@ -325,16 +341,26 @@ fn row_from_runtime(
         || acp_host
             .as_ref()
             .is_some_and(|h| h.readiness == AcpHostReadiness::Ready);
-    let tone = runtime_row_tone(&target, sandbox.as_ref());
+    let enabled = row_enabled(Some(&target), sandbox.as_ref(), acp_host.as_ref());
+    let tone = if connected && !enabled {
+        UiTone::Muted
+    } else {
+        runtime_row_tone(&target, sandbox.as_ref())
+    };
     let capabilities = capabilities_for(true, sandbox.is_some(), acp_host.is_some());
     let (quota_pct, quota_left_label, quota_right_label) = sandbox_quota(sandbox.as_ref(), connected);
-    let subtitle = runtime_subtitle(&target, connected);
+    let subtitle = if connected && !enabled {
+        "Paused".to_owned()
+    } else {
+        runtime_subtitle(&target, connected)
+    };
     ComputeRow {
         key,
         label: target.label.clone(),
         icon: target.icon.clone(),
         subtitle,
         connected,
+        enabled,
         tone,
         capabilities,
         quota_pct,
@@ -359,15 +385,26 @@ fn row_from_sandbox(
         || acp_host
             .as_ref()
             .is_some_and(|h| h.readiness == AcpHostReadiness::Ready);
+    let enabled = row_enabled(None, Some(&view), acp_host.as_ref());
     let pct = view.usage.remaining_included_pct;
-    let tone = sandbox_tone(view.provider.readiness, pct, view.eligible);
+    let tone = if connected && !enabled {
+        UiTone::Muted
+    } else {
+        sandbox_tone(view.provider.readiness, pct, view.eligible)
+    };
+    let subtitle = if connected && !enabled {
+        "Paused".to_owned()
+    } else {
+        view.provider.description.clone()
+    };
     let (quota_pct, quota_left_label, quota_right_label) = sandbox_quota(Some(&view), connected);
     ComputeRow {
         key,
         label: view.provider.label.clone(),
         icon: view.provider.icon.clone(),
-        subtitle: view.provider.description.clone(),
+        subtitle,
         connected,
+        enabled,
         tone,
         capabilities: capabilities_for(false, true, acp_host.is_some()),
         quota_pct,
@@ -385,12 +422,19 @@ fn row_from_host(host: AcpHostDescriptor) -> ComputeRow {
         .clone()
         .unwrap_or_else(|| format!("host:{}", host.id));
     let connected = host.readiness == AcpHostReadiness::Ready;
-    let tone = match host.readiness {
-        AcpHostReadiness::Ready => UiTone::Success,
-        AcpHostReadiness::NeedsSetup => UiTone::Muted,
-        AcpHostReadiness::Error => UiTone::Danger,
+    let enabled = host.enabled;
+    let tone = if connected && !enabled {
+        UiTone::Muted
+    } else {
+        match host.readiness {
+            AcpHostReadiness::Ready => UiTone::Success,
+            AcpHostReadiness::NeedsSetup => UiTone::Muted,
+            AcpHostReadiness::Error => UiTone::Danger,
+        }
     };
-    let subtitle = if connected {
+    let subtitle = if connected && !enabled {
+        "Paused".to_owned()
+    } else if connected {
         host.status_detail
             .clone()
             .unwrap_or_else(|| host.description.clone())
@@ -403,6 +447,7 @@ fn row_from_host(host: AcpHostDescriptor) -> ComputeRow {
         icon: host.icon.clone(),
         subtitle,
         connected,
+        enabled,
         tone,
         capabilities: capabilities_for(false, false, true),
         quota_pct: None,
@@ -412,6 +457,30 @@ fn row_from_host(host: AcpHostDescriptor) -> ComputeRow {
         sandbox: None,
         acp_host: Some(host),
     }
+}
+
+fn row_enabled(
+    runtime: Option<&RuntimeTarget>,
+    sandbox: Option<&SandboxProviderView>,
+    acp_host: Option<&AcpHostDescriptor>,
+) -> bool {
+    let mut flags = Vec::new();
+    if let Some(rt) = runtime
+        && rt.readiness == RuntimeReadiness::Ready
+    {
+        flags.push(rt.enabled);
+    }
+    if let Some(sb) = sandbox
+        && sb.provider.readiness == SandboxReadiness::Ready
+    {
+        flags.push(sb.budget.enabled);
+    }
+    if let Some(host) = acp_host
+        && host.readiness == AcpHostReadiness::Ready
+    {
+        flags.push(host.enabled);
+    }
+    flags.is_empty() || flags.into_iter().any(|on| on)
 }
 
 fn capabilities_for(has_runtime: bool, has_sandbox: bool, has_acp: bool) -> Vec<&'static str> {

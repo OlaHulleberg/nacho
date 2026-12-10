@@ -144,6 +144,8 @@ pub struct AcpHostDescriptor {
     pub kind: AcpHostKind,
     #[serde(default)]
     pub priority: i32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub readiness: AcpHostReadiness,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +164,12 @@ pub struct RegisterAcpHostReq {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnregisterAcpHostReq {
     pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAcpHostEnabledReq {
+    pub host_id: String,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,6 +385,8 @@ pub struct AcpRemoteConfig {
     #[serde(default)]
     pub static_http: AcpStaticEndpointConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_harnesses: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_harnesses: Vec<AcpHarnessProfile>,
@@ -389,6 +399,7 @@ impl Default for AcpRemoteConfig {
             idle_timeout_secs: default_idle_timeout(),
             mcp_public_base_url: None,
             static_http: AcpStaticEndpointConfig::default(),
+            disabled_hosts: Vec::new(),
             disabled_harnesses: Vec::new(),
             custom_harnesses: Vec::new(),
         }

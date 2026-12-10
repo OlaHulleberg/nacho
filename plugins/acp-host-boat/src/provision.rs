@@ -43,6 +43,13 @@ pub(crate) async fn ensure_proxy_ready<H: Host>(
     if start_and_verify(host, cfg, sandbox_id, idle_secs).await? {
         return Ok(());
     }
+    if state == ProxyProbe::Missing {
+        install_or_update(host, cfg, sandbox_id, true).await?;
+        report_status(host, cfg, "Starting Nacho agent runtime on Boat.dev...").await;
+        if start_and_verify(host, cfg, sandbox_id, idle_secs).await? {
+            return Ok(());
+        }
+    }
     Err(HostError::new(
         "boat_acp_proxy_start",
         "Nacho agent runtime installed on Boat.dev, but failed to start cleanly.",
@@ -72,6 +79,7 @@ async fn probe_proxy<H: Host>(
             command: &cmd,
             env: BTreeMap::new(),
             timeout_secs: 30,
+            detached: false,
         },
     )
     .await?;
@@ -81,7 +89,7 @@ async fn probe_proxy<H: Host>(
 
 pub(crate) fn parse_probe(stdout: &str) -> ProxyProbe {
     let trimmed = stdout.trim();
-    if trimmed.contains("READY") || trimmed.is_empty() {
+    if trimmed.contains("READY") {
         ProxyProbe::Ready
     } else if trimmed.contains("OUTDATED") {
         ProxyProbe::Outdated
@@ -96,15 +104,15 @@ async fn install_or_update<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
     sandbox_id: &str,
-    updating: bool,
+    force_source_update: bool,
 ) -> Result<(), HostError> {
-    let msg = if updating {
+    let msg = if force_source_update {
         "Updating Nacho agent runtime on Boat.dev..."
     } else {
         "Installing Nacho agent runtime on Boat.dev..."
     };
     report_status(host, cfg, msg).await;
-    let cmd = build_install_script();
+    let cmd = build_install_script(!force_source_update);
     let res = run_vm_cmd(
         host,
         cfg,
@@ -113,6 +121,7 @@ async fn install_or_update<H: Host>(
             command: &cmd,
             env: BTreeMap::new(),
             timeout_secs: 480,
+            detached: false,
         },
     )
     .await?;
@@ -139,7 +148,18 @@ fn extract_cmd_error(res: &Value) -> String {
     format!("installer exited with code {code}")
 }
 
-pub(crate) fn build_install_script() -> String {
+pub(crate) fn build_install_script(try_release_binary: bool) -> String {
+    let release_step = if try_release_binary {
+        format!(
+            "ARCH=$(uname -m); \
+             if curl -fsSL \"{PROXY_RELEASE_BASE}-$ARCH\" -o /tmp/nacho-acp-proxy.dl 2>>\"$LOG\" && [ -s /tmp/nacho-acp-proxy.dl ]; then \
+               chmod +x /tmp/nacho-acp-proxy.dl && mv /tmp/nacho-acp-proxy.dl \"$DEST\" && exit 0; \
+             fi; \
+             rm -f /tmp/nacho-acp-proxy.dl; "
+        )
+    } else {
+        String::new()
+    };
     format!(
         "LOG=/tmp/nacho-install.log; : > \"$LOG\"; \
          fail() {{ tail -n 10 \"$LOG\" >&2; exit 1; }}; \
@@ -147,11 +167,7 @@ pub(crate) fn build_install_script() -> String {
          pkill -x nacho-acp-proxy >/dev/null 2>&1 || true; \
          DEST=/usr/local/bin/nacho-acp-proxy; \
          if [ ! -w /usr/local/bin ]; then mkdir -p \"$HOME/.local/bin\"; DEST=\"$HOME/.local/bin/nacho-acp-proxy\"; fi; \
-         ARCH=$(uname -m); \
-         if curl -fsSL \"{PROXY_RELEASE_BASE}-$ARCH\" -o /tmp/nacho-acp-proxy.dl 2>>\"$LOG\" && [ -s /tmp/nacho-acp-proxy.dl ]; then \
-           chmod +x /tmp/nacho-acp-proxy.dl && mv /tmp/nacho-acp-proxy.dl \"$DEST\" && exit 0; \
-         fi; \
-         rm -f /tmp/nacho-acp-proxy.dl; \
+         {release_step}\
          if ! command -v cc >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then \
            (apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config) >>\"$LOG\" 2>&1 || true; \
          fi; \
@@ -179,17 +195,21 @@ async fn start_and_verify<H: Host>(
 ) -> Result<bool, HostError> {
     let port = cfg.proxy_port;
     let bin = shell_quote(&cfg.start_command);
-    let cmd = format!(
+    let _ = run_vm_cmd(
+        host,
+        cfg,
+        sandbox_id,
+        VmCmd {
+            command: "pkill -x nacho-acp-proxy >/dev/null 2>&1 || true",
+            env: BTreeMap::new(),
+            timeout_secs: 15,
+            detached: false,
+        },
+    )
+    .await;
+    let launch = format!(
         "export PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\"; \
-         pkill -x nacho-acp-proxy >/dev/null 2>&1 || true; \
-         nohup {bin} --port {port} --idle-timeout {idle_secs} >/tmp/nacho-acp-proxy.log 2>&1 & \
-         for i in $(seq 1 24); do \
-           H=$(curl -sf http://127.0.0.1:{port}/health 2>/dev/null || true); \
-           case \"$H\" in *'\"auth_supported\":true'*) echo STARTED; exit 0 ;; esac; \
-           if [ -n \"$H\" ]; then echo OUTDATED; exit 2; fi; \
-           sleep 0.25; \
-         done; \
-         tail -n 8 /tmp/nacho-acp-proxy.log 2>/dev/null >&2 || true; exit 1"
+         exec {bin} --port {port} --idle-timeout {idle_secs} >/tmp/nacho-acp-proxy.log 2>&1"
     );
     let mut env = BTreeMap::new();
     if !cfg.proxy_token.trim().is_empty() {
@@ -198,14 +218,45 @@ async fn start_and_verify<H: Host>(
             cfg.proxy_token.trim().to_owned(),
         );
     }
+    let _ = run_vm_cmd(
+        host,
+        cfg,
+        sandbox_id,
+        VmCmd {
+            command: &launch,
+            env,
+            timeout_secs: 30,
+            detached: true,
+        },
+    )
+    .await?;
+    verify_proxy_health(host, cfg, sandbox_id, port).await
+}
+
+async fn verify_proxy_health<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    sandbox_id: &str,
+    port: u16,
+) -> Result<bool, HostError> {
+    let wait_cmd = format!(
+        "for i in $(seq 1 32); do \
+           H=$(curl -sf http://127.0.0.1:{port}/health 2>/dev/null || true); \
+           case \"$H\" in *'\"auth_supported\":true'*) echo STARTED; exit 0 ;; esac; \
+           if [ -n \"$H\" ]; then echo OUTDATED; exit 2; fi; \
+           sleep 0.25; \
+         done; \
+         tail -n 8 /tmp/nacho-acp-proxy.log 2>/dev/null >&2 || true; exit 1"
+    );
     let res = run_vm_cmd(
         host,
         cfg,
         sandbox_id,
         VmCmd {
-            command: &cmd,
-            env,
-            timeout_secs: 60,
+            command: &wait_cmd,
+            env: BTreeMap::new(),
+            timeout_secs: 30,
+            detached: false,
         },
     )
     .await?;
@@ -227,6 +278,7 @@ struct VmCmd<'a> {
     command: &'a str,
     env: BTreeMap<String, String>,
     timeout_secs: u64,
+    detached: bool,
 }
 
 async fn run_vm_cmd<H: Host>(
@@ -235,11 +287,16 @@ async fn run_vm_cmd<H: Host>(
     sandbox_id: &str,
     spec: VmCmd<'_>,
 ) -> Result<Value, HostError> {
-    let body = json!({
+    let mut body = json!({
         "command": spec.command,
         "env": spec.env,
         "timeoutSeconds": spec.timeout_secs,
     });
+    if spec.detached
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("detached".to_owned(), Value::Bool(true));
+    }
     let path = format!("/sandboxes/{sandbox_id}/commands");
     boat_json(host, cfg, "POST", &path, Some(body)).await
 }

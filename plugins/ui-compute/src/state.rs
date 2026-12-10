@@ -44,6 +44,8 @@ pub(crate) struct ComputeUiState {
     pub expanded_api_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_feedback: Option<SheetFeedback>,
+    #[serde(default)]
+    pub custom_budget_cap: bool,
 }
 
 pub(crate) async fn load<H: Host>(host: &H) -> ComputeUiState {

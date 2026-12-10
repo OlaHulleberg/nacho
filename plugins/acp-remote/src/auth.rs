@@ -239,10 +239,17 @@ where
             .ok()
             .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
             .unwrap_or_else(|| {
+                let snippet: String = resp.body.trim().chars().take(120).collect();
                 if resp.status == 404 {
-                    "The running nacho-acp-proxy on this host does not expose /v1/auth endpoints (HTTP 404). Update nacho-acp-proxy on the host and restart it.".to_owned()
+                    if snippet.is_empty() {
+                        "Agent runtime on this host returned HTTP 404 for /v1/auth.".to_owned()
+                    } else {
+                        format!("Agent runtime returned HTTP 404 ({snippet})")
+                    }
+                } else if snippet.is_empty() {
+                    format!("Agent runtime auth returned HTTP {}", resp.status)
                 } else {
-                    format!("ACP proxy auth returned HTTP {}", resp.status)
+                    format!("Agent runtime auth returned HTTP {} ({snippet})", resp.status)
                 }
             });
         return Err(HostError::new("acp_auth", detail));

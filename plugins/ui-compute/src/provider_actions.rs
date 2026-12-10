@@ -1,12 +1,75 @@
-use nacho_contracts::sandbox::{SandboxCliAuthState, SandboxConnectProbeRes};
+use nacho_contracts::acp_remote::SetAcpHostEnabledReq;
+use nacho_contracts::runtime::SetRuntimeEnabledReq;
+use nacho_contracts::sandbox::{
+    SandboxCliAuthState, SandboxConnectProbeRes, SetSandboxBudgetReq,
+};
+use nacho_contracts::services;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Map, Value, json};
 
 use crate::api::{emit_updated, failed, ok_res};
 use crate::auth_actions;
-use crate::host::{Host, HostError, call_json, decode, encode};
+use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::model::{self, ComputeRow};
 use crate::state::{self, ActiveSheet, SheetFeedback};
+
+pub(crate) async fn toggle_compute_enabled<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(key) = payload.get("key").and_then(Value::as_str) else {
+        return Ok(failed("Missing provider key".to_owned()));
+    };
+    let enabled = payload
+        .get("checked")
+        .or_else(|| payload.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let view = model::load(host).await;
+    let Some(row) = view.find_row(key) else {
+        return Ok(failed("Compute host not found".to_owned()));
+    };
+    if let Some(sb) = &row.sandbox {
+        let mut budget = sb.budget.clone();
+        budget.enabled = enabled;
+        let _ = call_void(
+            host,
+            services::SANDBOXES,
+            "set_budget",
+            &SetSandboxBudgetReq {
+                provider_id: sb.provider.id.clone(),
+                budget,
+            },
+        )
+        .await;
+    }
+    if let Some(rt) = &row.runtime {
+        let _ = call_void(
+            host,
+            services::RUNTIMES,
+            "set_enabled",
+            &SetRuntimeEnabledReq {
+                runtime_id: rt.id.clone(),
+                enabled,
+            },
+        )
+        .await;
+    }
+    if let Some(acp_host) = &row.acp_host {
+        let _ = call_void(
+            host,
+            services::ACP_REMOTE,
+            "set_host_enabled",
+            &SetAcpHostEnabledReq {
+                host_id: acp_host.id.clone(),
+                enabled,
+            },
+        )
+        .await;
+    }
+    emit_updated(host).await?;
+    Ok(ok_res(None))
+}
 
 pub(crate) async fn open_provider<H: Host>(
     host: &H,

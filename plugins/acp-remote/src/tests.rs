@@ -156,6 +156,7 @@ fn sample_http_config() -> AcpRemoteConfig {
                 "cid-123".to_owned(),
             )]),
         },
+        disabled_hosts: Vec::new(),
         disabled_harnesses: Vec::new(),
         custom_harnesses: Vec::new(),
     }

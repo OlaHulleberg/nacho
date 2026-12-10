@@ -9,11 +9,11 @@ use crate::model::{ComputeRow, ComputeView};
 use crate::state::ComputeUiState;
 use crate::ui::{agents, hero};
 use crate::ui::primitives::{
-    Btn, SegItem, badge, bold, boxed, hairline_row, hrow, icon_badge, segmented, text, vcol,
+    Btn, SegItem, badge, bold, boxed, hairline_row, hrow, icon_badge, input_with_action, segmented,
+    text, vcol,
 };
 
 const IDLE_STEPS: [(u64, &str); 3] = [(300, "5m"), (600, "10m"), (1800, "30m")];
-const CAP_STEPS: [u8; 3] = [80, 90, 95];
 
 pub(crate) fn render_page(view: &ComputeView, ui_state: &ComputeUiState) -> UiNode {
     let mut children = vec![header_row()];
@@ -35,7 +35,7 @@ pub(crate) fn render_page(view: &ComputeView, ui_state: &ComputeUiState) -> UiNo
         children.push(compute_hosts_section(view));
     }
     if view.sandboxes.is_some() || view.acp.is_some() {
-        children.push(defaults_section(view));
+        children.push(defaults_section(view, ui_state));
     }
     if view.is_empty() {
         children.push(empty_state());
@@ -91,7 +91,14 @@ fn banner_bar(message: &str) -> UiNode {
 }
 
 fn compute_hosts_section(view: &ComputeView) -> UiNode {
-    let count = format!("{} of {} connected", view.connected_count(), view.rows.len());
+    let connected = view.connected_count();
+    let active = view.active_count();
+    let total = view.rows.len();
+    let count = if active == connected {
+        format!("{connected} of {total} connected")
+    } else {
+        format!("{active} active · {connected} of {total} connected")
+    };
     let head = boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -141,25 +148,6 @@ fn compute_host_row(row: &ComputeRow) -> UiNode {
             ),
         ],
     );
-    let mut right = Vec::new();
-    if let Some(meter) = provider_meter(row) {
-        right.push(meter);
-    }
-    if row.has_config() {
-        let btn_label = if row.connected { "Configure" } else { "Connect" };
-        let btn_variant = if row.connected {
-            ButtonVariant::Ghost
-        } else {
-            ButtonVariant::Secondary
-        };
-        right.push(
-            Btn::ui(format!("compute-open-{}", row.key), "open_provider")
-                .label(btn_label)
-                .variant(btn_variant)
-                .payload(json!({ "key": row.key }))
-                .build(),
-        );
-    }
     hairline_row(vec![
         boxed(
             NodeStyle {
@@ -169,8 +157,44 @@ fn compute_host_row(row: &ComputeRow) -> UiNode {
             },
             vec![identity],
         ),
-        hrow(14, Justify::End, right),
+        compute_host_trailing(row),
     ])
+}
+
+fn compute_host_trailing(row: &ComputeRow) -> UiNode {
+    let mut right = Vec::new();
+    if let Some(meter) = provider_meter(row) {
+        right.push(meter);
+    }
+    if row.connected {
+        if row.has_config() {
+            right.push(
+                Btn::ui(format!("compute-open-{}", row.key), "open_provider")
+                    .label("Configure")
+                    .variant(ButtonVariant::Ghost)
+                    .payload(json!({ "key": row.key }))
+                    .build(),
+            );
+        }
+        right.push(UiNode::ToggleSwitch {
+            id: format!("compute-toggle-{}", row.key),
+            label: None,
+            checked: row.enabled,
+            service: UI_SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "toggle_compute_enabled".to_owned(),
+            payload: json!({ "key": row.key, "enabled": !row.enabled }),
+        });
+    } else if row.has_config() {
+        right.push(
+            Btn::ui(format!("compute-open-{}", row.key), "open_provider")
+                .label("Connect")
+                .variant(ButtonVariant::Secondary)
+                .payload(json!({ "key": row.key }))
+                .build(),
+        );
+    }
+    hrow(12, Justify::End, right)
 }
 
 fn provider_meter(row: &ComputeRow) -> Option<UiNode> {
@@ -211,7 +235,7 @@ fn provider_meter(row: &ComputeRow) -> Option<UiNode> {
         .map(|lbl| text(lbl, TextSize::Xs, UiTone::Muted))
 }
 
-fn defaults_section(view: &ComputeView) -> UiNode {
+fn defaults_section(view: &ComputeView, ui_state: &ComputeUiState) -> UiNode {
     let head = boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -227,7 +251,7 @@ fn defaults_section(view: &ComputeView) -> UiNode {
         rows.push(idle_sleep_row(acp.idle_timeout_secs));
     }
     if let Some(sb) = &view.sandboxes {
-        rows.push(budget_cap_row(sb));
+        rows.push(budget_cap_row(sb, ui_state));
         rows.push(overage_row(sb));
         if sb.providers.len() > 1 {
             rows.push(routing_row(sb));
@@ -255,24 +279,97 @@ fn idle_sleep_row(current_secs: u64) -> UiNode {
     ])
 }
 
-fn budget_cap_row(sb: &ListSandboxesRes) -> UiNode {
+fn budget_cap_row(sb: &ListSandboxesRes, ui_state: &ComputeUiState) -> UiNode {
     let uniform_cap = uniform_value(sb.providers.iter().map(|p| p.budget.safety_margin_pct));
-    let cap_items: Vec<SegItem> = CAP_STEPS
-        .iter()
-        .map(|cap| {
-            SegItem::ui(
-                format!("compute-cap-{cap}"),
-                format!("{cap}%"),
-                uniform_cap == Some(*cap),
-                "set_budget_cap",
-                json!({ "safety_margin_pct": cap }),
-            )
-        })
-        .collect();
-    hairline_row(vec![
-        bold("Budget cap", TextSize::Sm, UiTone::Default),
-        segmented(cap_items),
-    ])
+    let top = hrow(
+        12,
+        Justify::Between,
+        vec![
+            vcol(
+                2,
+                vec![
+                    bold("Compute quota cap", TextSize::Sm, UiTone::Default),
+                    text(
+                        "Pause cloud sandboxes at this share of your monthly compute plan (not AI spend)",
+                        TextSize::Xs,
+                        UiTone::Muted,
+                    ),
+                ],
+            ),
+            segmented(budget_cap_items(uniform_cap, ui_state.custom_budget_cap)),
+        ],
+    );
+    let mut stack = vec![top];
+    if ui_state.custom_budget_cap {
+        stack.push(custom_budget_cap_input(uniform_cap));
+    }
+    boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(10),
+            padding_y: Some(13),
+            border: Some(BorderSide::Bottom),
+            ..NodeStyle::default()
+        },
+        stack,
+    )
+}
+
+fn budget_cap_items(uniform_cap: Option<u8>, editing_custom: bool) -> Vec<SegItem> {
+    let is_off = uniform_cap == Some(0);
+    let is_default = uniform_cap == Some(90);
+    let is_custom = editing_custom || (!is_off && !is_default);
+    let custom_label = match uniform_cap {
+        Some(v) if v != 0 && v != 90 => format!("Custom ({v}%)"),
+        _ => "Custom".to_owned(),
+    };
+    vec![
+        SegItem::ui(
+            "compute-cap-off",
+            "Off",
+            is_off && !editing_custom,
+            "set_budget_cap",
+            json!({ "safety_margin_pct": 0 }),
+        ),
+        SegItem::ui(
+            "compute-cap-90",
+            "90%",
+            is_default && !editing_custom,
+            "set_budget_cap",
+            json!({ "safety_margin_pct": 90 }),
+        ),
+        SegItem::ui(
+            "compute-cap-custom",
+            custom_label,
+            is_custom,
+            "open_custom_budget_cap",
+            json!({}),
+        ),
+    ]
+}
+
+fn custom_budget_cap_input(current: Option<u8>) -> UiNode {
+    let value = current
+        .filter(|v| *v > 0 && *v <= 100)
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let input = UiNode::TextInput {
+        field_id: "compute-custom-cap".to_owned(),
+        placeholder: "Percent of monthly compute quota (1–100)".to_owned(),
+        value,
+        icon: Some("sliders-horizontal".to_owned()),
+        shortcut_hint: None,
+        masked: false,
+        service: UI_SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
+        submit_action: Some("set_custom_budget_cap".to_owned()),
+    };
+    let save = Btn::ui("compute-custom-cap-save", "set_custom_budget_cap")
+        .label("Save")
+        .variant(ButtonVariant::Secondary)
+        .fields(vec!["compute-custom-cap".to_owned()])
+        .build();
+    input_with_action(input, save)
 }
 
 fn overage_row(sb: &ListSandboxesRes) -> UiNode {

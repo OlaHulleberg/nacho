@@ -6,7 +6,8 @@ use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
 use nacho_contracts::runtime::{
     ComputeSessionReq, ComputeStatus, GetThreadRuntimeReq, ListRuntimesRes, ListThreadRuntimesRes,
     PullChangesRes, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeReadiness, RuntimeTarget,
-    SetDefaultRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes, UnregisterRuntimeReq,
+    SetDefaultRuntimeReq, SetRuntimeEnabledReq, SetThreadRuntimeReq, ThreadRuntimeRes,
+    UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq};
@@ -16,7 +17,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, decode, encode};
-use crate::manifest::{DEFAULT_KEY, ID, LOCAL, NAMESPACE, TARGETS_KEY, THREADS_NAMESPACE};
+use crate::manifest::{
+    DEFAULT_KEY, DISABLED_KEY, ID, LOCAL, NAMESPACE, TARGETS_KEY, THREADS_NAMESPACE,
+};
 use crate::store;
 
 pub(crate) async fn dispatch<H: Host>(
@@ -33,6 +36,7 @@ pub(crate) async fn dispatch<H: Host>(
         "unregister" => unregister(host, decode(input)?).await,
         "list" => list(host).await,
         "set_default" => set_default(host, decode(input)?).await,
+        "set_enabled" => set_enabled(host, decode(input)?).await,
         "get_thread_runtime" => get_thread_runtime(host, decode(input)?).await,
         "set_thread_runtime" => set_thread_runtime(host, decode(input)?).await,
         "list_thread_runtimes" => list_thread_runtimes(host).await,
@@ -86,6 +90,28 @@ async fn list<H: Host>(host: &H) -> Result<Value, HostError> {
 
 async fn set_default<H: Host>(host: &H, request: SetDefaultRuntimeReq) -> Result<Value, HostError> {
     store::put(host, NAMESPACE, DEFAULT_KEY, &request.runtime_id).await?;
+    emit_updated(host).await?;
+    Ok(Value::Null)
+}
+
+async fn set_enabled<H: Host>(host: &H, request: SetRuntimeEnabledReq) -> Result<Value, HostError> {
+    let mut disabled = load_disabled(host).await?;
+    if request.enabled {
+        disabled.remove(&request.runtime_id);
+    } else {
+        disabled.insert(request.runtime_id.clone());
+    }
+    store::put(host, NAMESPACE, DISABLED_KEY, &disabled).await?;
+    let (runtimes, default_id) = snapshot(host).await?;
+    if !request.enabled && default_id != request.runtime_id {
+        store::put(host, NAMESPACE, DEFAULT_KEY, &default_id).await?;
+    } else if !request.enabled
+        && let Some(alt) = runtimes
+            .iter()
+            .find(|t| t.enabled && t.readiness == RuntimeReadiness::Ready)
+    {
+        store::put(host, NAMESPACE, DEFAULT_KEY, &alt.id).await?;
+    }
     emit_updated(host).await?;
     Ok(Value::Null)
 }
@@ -254,13 +280,15 @@ async fn target_for_thread<H: Host>(
     let (runtimes, default_id) = snapshot(host).await?;
     let assigned: Option<String> = store::get(host, THREADS_NAMESPACE, session_id).await?;
     if let Some(assigned) = assigned
-        && let Some(target) = runtimes.iter().find(|target| target.id == assigned)
+        && let Some(target) = runtimes
+            .iter()
+            .find(|target| target.id == assigned && target.enabled)
     {
         return Ok(target.clone());
     }
     choose_target(&runtimes, &default_id)
         .cloned()
-        .ok_or_else(|| HostError::new("no_runtimes", "no runtime targets are registered"))
+        .ok_or_else(|| HostError::new("no_runtimes", "no enabled runtime targets are available"))
 }
 
 async fn thread_runtime_id<H: Host>(
@@ -280,10 +308,24 @@ async fn thread_runtime_id<H: Host>(
 
 async fn snapshot<H: Host>(host: &H) -> Result<(Vec<RuntimeTarget>, String), HostError> {
     let stored: Option<String> = store::get(host, NAMESPACE, DEFAULT_KEY).await?;
-    let mut runtimes: Vec<RuntimeTarget> = filtered_targets(host).await?.into_values().collect();
+    let disabled = load_disabled(host).await?;
+    let mut runtimes: Vec<RuntimeTarget> = filtered_targets(host)
+        .await?
+        .into_values()
+        .map(|mut target| {
+            target.enabled = !disabled.contains(&target.id);
+            target
+        })
+        .collect();
     runtimes.sort_by(order_target);
     let default_id = effective_default_runtime_id(&runtimes, stored.as_deref());
     Ok((runtimes, default_id))
+}
+
+async fn load_disabled<H: Host>(host: &H) -> Result<BTreeSet<String>, HostError> {
+    Ok(store::get(host, NAMESPACE, DISABLED_KEY)
+        .await?
+        .unwrap_or_default())
 }
 
 async fn filtered_targets<H: Host>(host: &H) -> Result<BTreeMap<String, RuntimeTarget>, HostError> {
@@ -332,12 +374,15 @@ async fn active_plugins<H: Host>(host: &H) -> Option<BTreeSet<String>> {
 
 fn effective_default_runtime_id(runtimes: &[RuntimeTarget], stored: Option<&str>) -> String {
     if let Some(stored) = stored
-        && has_runtime(runtimes, stored)
+        && has_enabled_runtime(runtimes, stored)
     {
         return stored.to_owned();
     }
-    if has_runtime(runtimes, LOCAL) {
+    if has_enabled_runtime(runtimes, LOCAL) {
         return LOCAL.to_owned();
+    }
+    if let Some(target) = runtimes.iter().find(|t| t.enabled) {
+        return target.id.clone();
     }
     match runtimes.first() {
         Some(target) => target.id.clone(),
@@ -345,12 +390,16 @@ fn effective_default_runtime_id(runtimes: &[RuntimeTarget], stored: Option<&str>
     }
 }
 
-fn has_runtime(runtimes: &[RuntimeTarget], id: &str) -> bool {
-    runtimes.iter().any(|target| target.id == id)
+fn has_enabled_runtime(runtimes: &[RuntimeTarget], id: &str) -> bool {
+    runtimes
+        .iter()
+        .any(|target| target.id == id && target.enabled)
 }
 
 fn choose_target<'a>(runtimes: &'a [RuntimeTarget], default_id: &str) -> Option<&'a RuntimeTarget> {
-    let default = runtimes.iter().find(|target| target.id == default_id);
+    let default = runtimes
+        .iter()
+        .find(|target| target.id == default_id && target.enabled);
     if let Some(target) = default
         && target.readiness == RuntimeReadiness::Ready
     {
@@ -358,7 +407,7 @@ fn choose_target<'a>(runtimes: &'a [RuntimeTarget], default_id: &str) -> Option<
     }
     runtimes
         .iter()
-        .find(|target| target.readiness == RuntimeReadiness::Ready)
+        .find(|target| target.enabled && target.readiness == RuntimeReadiness::Ready)
         .or(default)
 }
 

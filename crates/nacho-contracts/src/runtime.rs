@@ -94,6 +94,8 @@ pub struct RuntimeTarget {
     pub connection_id: Option<String>,
     #[serde(default)]
     pub priority: i32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub readiness: RuntimeReadiness,
     #[serde(default)]
@@ -110,6 +112,16 @@ pub struct RuntimeTarget {
     pub auth_prompt: Option<RuntimeAuthPrompt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory: Option<RuntimeDeploymentInventory>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetRuntimeEnabledReq {
+    pub runtime_id: String,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

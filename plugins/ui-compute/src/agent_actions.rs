@@ -1,7 +1,7 @@
 use nacho_contracts::providers::{
     SaveProviderReq, SelectModelReq, TestProviderReq, TestProviderRes,
 };
-use nacho_contracts::runtime::{RuntimeReadiness, SetDefaultRuntimeReq};
+use nacho_contracts::runtime::{RuntimeReadiness, SetDefaultRuntimeReq, SetRuntimeEnabledReq};
 use nacho_contracts::services;
 use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
@@ -121,15 +121,27 @@ pub(crate) async fn set_default_runtime<H: Host>(
         return Ok(failed("Missing runtime_id".to_owned()));
     };
     let view = model::load(host).await;
-    let is_ready = view
+    let target = view
         .runtimes
         .as_ref()
-        .and_then(|list| list.runtimes.iter().find(|r| r.id == runtime_id))
-        .is_some_and(|r| r.readiness == RuntimeReadiness::Ready);
+        .and_then(|list| list.runtimes.iter().find(|r| r.id == runtime_id));
+    let is_ready = target.is_some_and(|r| r.readiness == RuntimeReadiness::Ready);
     if !is_ready
         && let Some(row) = view.find_row_by_runtime(runtime_id)
     {
         return provider_actions::open_provider(host, &json!({ "key": row.key })).await;
+    }
+    if target.is_some_and(|r| !r.enabled) {
+        let _ = call_void(
+            host,
+            services::RUNTIMES,
+            "set_enabled",
+            &SetRuntimeEnabledReq {
+                runtime_id: runtime_id.to_owned(),
+                enabled: true,
+            },
+        )
+        .await;
     }
     let req = SetDefaultRuntimeReq {
         runtime_id: runtime_id.to_owned(),

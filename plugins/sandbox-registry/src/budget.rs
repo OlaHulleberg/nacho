@@ -87,7 +87,7 @@ pub(crate) fn evaluate_eligibility(
     let rem = compute_remaining_pct(policy, usage);
     let used = 100_u8.saturating_sub(rem);
     let cap = policy.safety_margin_pct.min(100);
-    if !policy.allow_overage && used >= cap {
+    if cap > 0 && !policy.allow_overage && used >= cap {
         return (
             false,
             Some(format!(

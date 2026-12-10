@@ -336,7 +336,7 @@ async fn expose_proxy_port<H: Host>(
     let path = format!("/sandboxes/{sandbox_id}/host");
     let body = json!({
         "port": cfg.proxy_port,
-        "public": false,
+        "public": true,
         "localhost": true,
         "title": "Nacho ACP Proxy",
     });
@@ -488,6 +488,7 @@ async fn register_host_with_detail<H: Host>(
         connection_id: Some("boat".to_owned()),
         kind: AcpHostKind::OnDemand,
         priority: 90,
+        enabled: true,
         readiness: if ready {
             AcpHostReadiness::Ready
         } else {

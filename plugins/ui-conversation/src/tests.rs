@@ -475,6 +475,7 @@ fn target(
         description: "runtime target".to_owned(),
         connection_id: None,
         priority: 0,
+        enabled: true,
         readiness,
         status_detail: None,
         connect_action: connect.map(str::to_owned),

@@ -28,10 +28,12 @@ impl FakeHost {
         let body = if req.method == "POST" && req.url.ends_with("/sandboxes") {
             json!({ "ok": true, "sandbox": { "id": "bx_acp_1", "state": "ready" } })
         } else if req.url.ends_with("/host") {
+            let payload: Value = serde_json::from_str(req.body.as_deref().unwrap_or("{}")).unwrap();
+            assert_eq!(payload["public"], json!(true));
             json!({
                 "ok": true,
-                "url": "https://bx-acp-1-7430.on.boat.dev?_token=tok123",
-                "isProtected": true
+                "url": "https://bx-acp-1-7430.on.boat.dev",
+                "isProtected": false
             })
         } else if req.url.ends_with("/stop") {
             *self.stopped.lock().unwrap() = true;
@@ -115,10 +117,7 @@ fn reuses_boat_key_provisions_and_exposes_private_https_proxy() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        ep.endpoint_url,
-        "https://bx-acp-1-7430.on.boat.dev?_token=tok123"
-    );
+    assert_eq!(ep.endpoint_url, "https://bx-acp-1-7430.on.boat.dev");
     assert!(ep.ephemeral);
     let auth = ep.headers.get("authorization").cloned().unwrap();
     assert!(auth.starts_with("Bearer nacp_"));
@@ -141,7 +140,17 @@ fn reuses_boat_key_provisions_and_exposes_private_https_proxy() {
 
     let _ = block_on(api::dispatch(&host, SERVICE, "sleep", Value::Null)).unwrap();
     assert!(*host.stopped.lock().unwrap());
-    let script = crate::provision::build_install_script();
+    let script = crate::provision::build_install_script(true);
     assert!(!script.contains("pkill -f"));
     assert!(script.contains("pkill -x"));
+    let src_only = crate::provision::build_install_script(false);
+    assert!(!src_only.contains("releases/latest"));
+    assert_eq!(
+        crate::provision::parse_probe(""),
+        crate::provision::ProxyProbe::Missing
+    );
+    assert_eq!(
+        crate::provision::parse_probe("READY\n"),
+        crate::provision::ProxyProbe::Ready
+    );
 }

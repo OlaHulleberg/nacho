@@ -847,6 +847,7 @@ fn target(state: TargetState) -> RuntimeTarget {
             .to_owned(),
         connection_id: Some("cloudflare".to_owned()),
         priority: 100,
+        enabled: true,
         readiness: state.readiness,
         status_detail: state.status_detail,
         connect_action: Some("preview_deploy".to_owned()),

@@ -577,6 +577,7 @@ fn target(id: &str, label: &str, icon: &str, readiness: RuntimeReadiness) -> Run
         description: String::new(),
         connection_id: None,
         priority: 0,
+        enabled: true,
         readiness,
         status_detail: None,
         connect_action: None,

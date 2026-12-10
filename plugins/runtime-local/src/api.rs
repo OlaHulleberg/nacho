@@ -54,6 +54,7 @@ fn target() -> RuntimeTarget {
         description: "Direct files, shell and Git".to_owned(),
         connection_id: Some("local".to_owned()),
         priority: 50,
+        enabled: true,
         readiness: RuntimeReadiness::Ready,
         status_detail: None,
         connect_action: None,

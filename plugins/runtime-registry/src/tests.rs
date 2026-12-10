@@ -227,6 +227,7 @@ fn target(
         description: "description".to_owned(),
         connection_id: None,
         priority,
+        enabled: true,
         readiness,
         status_detail: None,
         connect_action: None,
