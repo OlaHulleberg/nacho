@@ -1,0 +1,573 @@
+use std::collections::BTreeMap;
+
+use nacho_contracts::acp_remote::{
+    AcpActionButton, AcpConfigField, AcpHostDescriptor, AcpHostEndpoint, AcpHostKind,
+    AcpHostReadiness, EnsureAcpEndpointReq, RegisterAcpHostReq,
+};
+use nacho_contracts::http::{HttpRequest, HttpResponse};
+use nacho_contracts::services;
+use nacho_contracts::topics;
+use nacho_contracts::ui::{UiActionReq, UiActionRes};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::manifest::{
+    BOAT_SANDBOX_SERVICE, CONFIG_KEY, DEFAULT_API_BASE, DEFAULT_MACHINE_TYPE, DEFAULT_PROXY_PORT,
+    HOST_ID, ID, NAMESPACE, SERVICE, STATE_KEY,
+};
+use crate::store;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct BoatAcpConfig {
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_api_base")]
+    pub api_base: String,
+    #[serde(default = "default_machine")]
+    pub machine_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_name: Option<String>,
+    #[serde(default = "default_port")]
+    pub proxy_port: u16,
+    #[serde(default = "default_start_cmd")]
+    pub start_command: String,
+    #[serde(default)]
+    pub proxy_token: String,
+}
+
+impl Default for BoatAcpConfig {
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            api_base: default_api_base(),
+            machine_type: default_machine(),
+            snapshot_name: None,
+            proxy_port: default_port(),
+            start_command: default_start_cmd(),
+            proxy_token: String::new(),
+        }
+    }
+}
+
+fn default_api_base() -> String {
+    DEFAULT_API_BASE.to_owned()
+}
+
+fn default_machine() -> String {
+    DEFAULT_MACHINE_TYPE.to_owned()
+}
+
+fn default_port() -> u16 {
+    DEFAULT_PROXY_PORT
+}
+
+fn default_start_cmd() -> String {
+    "nacho-acp-proxy".to_owned()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct BoatAcpVmState {
+    sandbox_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SharedBoatCfg {
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    api_base: Option<String>,
+}
+
+pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    let cfg = load_effective_config(host).await?;
+    register_host(host, &cfg).await
+}
+
+#[cfg(feature = "native")]
+pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    let req = nacho_contracts::acp_remote::UnregisterAcpHostReq {
+        id: HOST_ID.to_owned(),
+    };
+    let _ = call_void(host, services::ACP_REMOTE, "unregister_host", &req).await;
+    Ok(())
+}
+
+pub(crate) async fn dispatch<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    if service != SERVICE {
+        return Err(unknown(service, method));
+    }
+    match method {
+        "ensure_endpoint" => ensure_endpoint(host, decode(input)?).await,
+        "sleep" => sleep(host).await,
+        "export_config" => export_config(host).await,
+        "import_config" => import_config(host, input).await,
+        "ui_action" => ui_action(host, decode(input)?).await,
+        "set_field" => encode(&action_set_field(host, &input).await?),
+        "sleep_now" => encode(&action_sleep_now(host).await?),
+        _ => Err(unknown(SERVICE, method)),
+    }
+}
+
+async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostError> {
+    let res = match req.action_id.as_str() {
+        "set_field" => action_set_field(host, &req.payload).await?,
+        "sleep_now" => action_sleep_now(host).await?,
+        other => UiActionRes {
+            ok: false,
+            message: Some(format!("unsupported Boat ACP host action: {other}")),
+            data: Value::Null,
+        },
+    };
+    encode(&res)
+}
+
+async fn action_set_field<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let field = payload
+        .get("field")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let field_id = format!("acp-field-{HOST_ID}-{field}");
+    let val = extract_field(payload, &field_id, field).unwrap_or_default();
+    let mut cfg = store::get::<BoatAcpConfig, _>(host, NAMESPACE, CONFIG_KEY)
+        .await?
+        .unwrap_or_default();
+    match field {
+        "snapshot_name" => {
+            cfg.snapshot_name = (!val.is_empty()).then_some(val);
+        }
+        "proxy_token" => cfg.proxy_token = val,
+        "api_key" => cfg.api_key = val,
+        other => {
+            return Ok(UiActionRes {
+                ok: false,
+                message: Some(format!("Unknown field: {other}")),
+                data: Value::Null,
+            });
+        }
+    }
+    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+    let effective = load_effective_config(host).await?;
+    register_host(host, &effective).await?;
+    emit_updated(host).await?;
+    Ok(UiActionRes {
+        ok: true,
+        message: Some("Saved Boat.dev ACP host configuration".to_owned()),
+        data: Value::Null,
+    })
+}
+
+async fn action_sleep_now<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let _ = sleep(host).await?;
+    Ok(UiActionRes {
+        ok: true,
+        message: Some("Stopped Boat.dev ACP proxy VM (OAuth state preserved)".to_owned()),
+        data: Value::Null,
+    })
+}
+
+async fn export_config<H: Host>(host: &H) -> Result<Value, HostError> {
+    let cfg = load_effective_config(host).await?;
+    if cfg.api_key.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    encode(&cfg)
+}
+
+async fn import_config<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    if input.is_null() {
+        return Ok(Value::Null);
+    }
+    let cfg: BoatAcpConfig = decode(input)?;
+    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+    register_host(host, &cfg).await?;
+    Ok(Value::Null)
+}
+
+async fn ensure_endpoint<H: Host>(
+    host: &H,
+    req: EnsureAcpEndpointReq,
+) -> Result<Value, HostError> {
+    let mut cfg = require_config(host).await?;
+    ensure_proxy_token(host, &mut cfg).await?;
+    let ttl = req.idle_timeout_secs.max(120);
+    let sandbox_id = ensure_vm_running(host, &cfg, ttl).await?;
+    ensure_proxy_running(host, &cfg, &sandbox_id, ttl).await?;
+    let hosted_url = expose_proxy_port(host, &cfg, &sandbox_id).await?;
+    let mut headers = BTreeMap::new();
+    if !cfg.proxy_token.trim().is_empty() {
+        headers.insert(
+            "authorization".to_owned(),
+            format!("Bearer {}", cfg.proxy_token.trim()),
+        );
+    }
+    encode(&AcpHostEndpoint {
+        host_id: HOST_ID.to_owned(),
+        endpoint_url: hosted_url,
+        headers,
+        ephemeral: true,
+    })
+}
+
+async fn ensure_proxy_token<H: Host>(
+    host: &H,
+    cfg: &mut BoatAcpConfig,
+) -> Result<(), HostError> {
+    if !cfg.proxy_token.trim().is_empty() {
+        return Ok(());
+    }
+    let token = generate_proxy_token()?;
+    let mut stored = store::get::<BoatAcpConfig, _>(host, NAMESPACE, CONFIG_KEY)
+        .await?
+        .unwrap_or_default();
+    stored.proxy_token = token.clone();
+    store::put(host, NAMESPACE, CONFIG_KEY, &stored).await?;
+    cfg.proxy_token = token;
+    Ok(())
+}
+
+async fn ensure_vm_running<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    ttl_seconds: u64,
+) -> Result<String, HostError> {
+    if let Some(state) = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY).await?
+        && !state.sandbox_id.is_empty()
+        && let Some(sand) = get_sandbox(host, cfg, &state.sandbox_id).await?
+    {
+        if matches!(sand.as_str(), "stopped" | "archived") {
+            let body = json!({ "type": cfg.machine_type, "ttlSeconds": ttl_seconds });
+            let path = format!("/sandboxes/{}/resume", state.sandbox_id);
+            let _ = boat_json(host, cfg, "POST", &path, Some(body)).await?;
+        }
+        return Ok(state.sandbox_id);
+    }
+    let mut body = json!({
+        "type": cfg.machine_type,
+        "ttlSeconds": ttl_seconds,
+        "labels": { "nacho_managed": "true", "nacho_acp_proxy": "true" }
+    });
+    if let Some(snap) = cfg.snapshot_name.as_deref().filter(|s| !s.trim().is_empty())
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("from".to_owned(), Value::String(snap.trim().to_owned()));
+    }
+    let created = boat_json(host, cfg, "POST", "/sandboxes", Some(body)).await?;
+    let id = created
+        .get("sandbox")
+        .and_then(|s| s.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HostError::new("boat_acp", "Boat create did not return sandbox.id"))?
+        .to_owned();
+    store::put(
+        host,
+        NAMESPACE,
+        STATE_KEY,
+        &BoatAcpVmState {
+            sandbox_id: id.clone(),
+        },
+    )
+    .await?;
+    Ok(id)
+}
+
+async fn ensure_proxy_running<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    sandbox_id: &str,
+    idle_secs: u64,
+) -> Result<(), HostError> {
+    let port = cfg.proxy_port;
+    let bin = shell_quote(&cfg.start_command);
+    let cmd = format!(
+        "if curl -sf http://127.0.0.1:{port}/health >/dev/null 2>&1; then echo running; \
+         else nohup {bin} --port {port} --idle-timeout {idle_secs} >/tmp/nacho-acp-proxy.log 2>&1 & \
+         for i in $(seq 1 20); do curl -sf http://127.0.0.1:{port}/health >/dev/null 2>&1 && break; sleep 0.25; done; fi"
+    );
+    let mut env = BTreeMap::new();
+    if !cfg.proxy_token.trim().is_empty() {
+        env.insert("NACHO_ACP_TOKEN".to_owned(), cfg.proxy_token.trim().to_owned());
+    }
+    let body = json!({
+        "command": cmd,
+        "env": env,
+        "timeoutSeconds": 60,
+    });
+    let path = format!("/sandboxes/{sandbox_id}/commands");
+    let _ = boat_json(host, cfg, "POST", &path, Some(body)).await?;
+    Ok(())
+}
+
+async fn expose_proxy_port<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    sandbox_id: &str,
+) -> Result<String, HostError> {
+    let path = format!("/sandboxes/{sandbox_id}/host");
+    let body = json!({
+        "port": cfg.proxy_port,
+        "public": false,
+        "localhost": true,
+        "title": "Nacho ACP Proxy",
+    });
+    let res = boat_json(host, cfg, "POST", &path, Some(body)).await?;
+    res.get("url")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HostError::new("boat_acp", "Boat /host did not return an HTTPS url"))
+}
+
+async fn sleep<H: Host>(host: &H) -> Result<Value, HostError> {
+    let Ok(cfg) = require_config(host).await else {
+        return Ok(Value::Null);
+    };
+    if let Some(state) = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY).await?
+        && !state.sandbox_id.is_empty()
+    {
+        let path = format!("/sandboxes/{}/stop", state.sandbox_id);
+        let _ = boat_json(host, &cfg, "POST", &path, Some(json!({}))).await;
+    }
+    Ok(Value::Null)
+}
+
+async fn get_sandbox<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    sandbox_id: &str,
+) -> Result<Option<String>, HostError> {
+    let path = format!("/sandboxes/{sandbox_id}");
+    let resp = send_boat(host, cfg, "GET", &path, None).await?;
+    if resp.status == 404 {
+        return Ok(None);
+    }
+    if resp.status >= 400 {
+        return Err(HostError::new(
+            "boat_acp_http",
+            format!("Boat API HTTP {}", resp.status),
+        ));
+    }
+    let val: Value = serde_json::from_str(&resp.body)
+        .map_err(|err| HostError::new("boat_decode", err.to_string()))?;
+    Ok(val
+        .get("sandbox")
+        .and_then(|s| s.get("state"))
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
+async fn boat_json<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, HostError> {
+    let resp = send_boat(host, cfg, method, path, body).await?;
+    if resp.status >= 400 {
+        let snippet: String = resp.body.trim().chars().take(200).collect();
+        return Err(HostError::new(
+            "boat_acp_http",
+            format!("Boat API HTTP {}: {snippet}", resp.status),
+        ));
+    }
+    serde_json::from_str(&resp.body)
+        .map_err(|err| HostError::new("boat_decode", err.to_string()))
+}
+
+async fn send_boat<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<HttpResponse, HostError> {
+    let url = format!("{}{path}", cfg.api_base.trim_end_matches('/'));
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "authorization".to_owned(),
+        format!("Bearer {}", cfg.api_key.trim()),
+    );
+    headers.insert("accept".to_owned(), "application/json".to_owned());
+    let body_str = match body {
+        Some(v) => {
+            headers.insert("content-type".to_owned(), "application/json".to_owned());
+            Some(
+                serde_json::to_string(&v)
+                    .map_err(|err| HostError::new("serialize", err.to_string()))?,
+            )
+        }
+        None => None,
+    };
+    let req = HttpRequest {
+        method: method.to_owned(),
+        url,
+        headers,
+        body: body_str,
+    };
+    call_json(host, services::HTTP, "request", &req).await
+}
+
+async fn load_effective_config<H: Host>(host: &H) -> Result<BoatAcpConfig, HostError> {
+    let mut cfg = store::get::<BoatAcpConfig, _>(host, NAMESPACE, CONFIG_KEY)
+        .await?
+        .unwrap_or_default();
+    if cfg.api_key.trim().is_empty()
+        && let Ok(val) = host
+            .call(BOAT_SANDBOX_SERVICE, "export_config", Value::Null)
+            .await
+        && let Ok(shared) = serde_json::from_value::<SharedBoatCfg>(val)
+        && !shared.api_key.trim().is_empty()
+    {
+        cfg.api_key = shared.api_key;
+        if let Some(base) = shared.api_base {
+            cfg.api_base = base;
+        }
+    }
+    Ok(cfg)
+}
+
+async fn require_config<H: Host>(host: &H) -> Result<BoatAcpConfig, HostError> {
+    let cfg = load_effective_config(host).await?;
+    if cfg.api_key.trim().is_empty() {
+        return Err(HostError::new(
+            "boat_acp_unconfigured",
+            "Configure BOAT_API_KEY in Settings -> Sandboxes or ACP Agents first.",
+        ));
+    }
+    Ok(cfg)
+}
+
+async fn register_host<H: Host>(host: &H, cfg: &BoatAcpConfig) -> Result<(), HostError> {
+    let ready = !cfg.api_key.trim().is_empty();
+    let desc = AcpHostDescriptor {
+        id: HOST_ID.to_owned(),
+        plugin_id: ID.to_owned(),
+        service: SERVICE.to_owned(),
+        label: "Boat.dev On-Demand VM".to_owned(),
+        icon: "ship".to_owned(),
+        description: "Wakes a persistent Boat.dev small VM ($0.018/hr) running nacho-acp-proxy on demand and auto-stops it when idle, preserving CLI OAuth logins.".to_owned(),
+        kind: AcpHostKind::OnDemand,
+        priority: 90,
+        readiness: if ready {
+            AcpHostReadiness::Ready
+        } else {
+            AcpHostReadiness::NeedsSetup
+        },
+        status_detail: Some(if ready {
+            format!("Ready · Boat {} VM (auto-reuses Boat sandbox key)", cfg.machine_type)
+        } else {
+            "Configure Boat API key here or in Settings -> Sandboxes".to_owned()
+        }),
+        config_fields: vec![
+            AcpConfigField {
+                key: "snapshot_name".to_owned(),
+                label: "Snapshot (optional)".to_owned(),
+                placeholder: "Saved Boat snapshot with pre-logged-in CLIs".to_owned(),
+                action: "set_field".to_owned(),
+                secret: false,
+                current_value: cfg.snapshot_name.clone(),
+            },
+            AcpConfigField {
+                key: "proxy_token".to_owned(),
+                label: "Proxy Token".to_owned(),
+                placeholder: "Optional Bearer token for nacho-acp-proxy".to_owned(),
+                action: "set_field".to_owned(),
+                secret: true,
+                current_value: None,
+            },
+        ],
+        actions: vec![AcpActionButton {
+            id: "sleep-boat-acp".to_owned(),
+            label: "Stop ACP VM".to_owned(),
+            action: "sleep_now".to_owned(),
+            icon: Some("moon".to_owned()),
+            payload: None,
+        }],
+    };
+    let _ = call_void(
+        host,
+        services::ACP_REMOTE,
+        "register_host",
+        &RegisterAcpHostReq { host: desc },
+    )
+    .await;
+    Ok(())
+}
+
+fn extract_field(payload: &Value, field_id: &str, key: &str) -> Option<String> {
+    if let Some(val) = payload.get(key).and_then(Value::as_str) {
+        let t = val.trim();
+        if !t.is_empty() {
+            return Some(t.to_owned());
+        }
+    }
+    payload
+        .get("fields")
+        .and_then(|f| f.get(field_id).or_else(|| f.get(key)))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
+    host.emit(
+        topics::UI_UPDATED,
+        json!({ "kind": "acp_remote", "host_id": HOST_ID }),
+    )
+    .await
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn generate_proxy_token() -> Result<String, HostError> {
+    let bytes = random_bytes_32()
+        .ok_or_else(|| HostError::new("boat_acp_rng", "failed generating proxy token"))?;
+    let mut out = String::with_capacity(5 + 64);
+    out.push_str("nacp_");
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn random_bytes_32() -> Option<[u8; 32]> {
+    let mut buf = [0_u8; 32];
+    getrandom::fill(&mut buf).ok()?;
+    Some(buf)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn random_bytes_32() -> Option<[u8; 32]> {
+    use js_sys::{Array, Function, Reflect, Uint8Array};
+    use wasm_bindgen::{JsCast, JsValue};
+
+    let global = js_sys::global();
+    let crypto = Reflect::get(&global, &JsValue::from_str("crypto")).ok()?;
+    let func = Reflect::get(&crypto, &JsValue::from_str("getRandomValues"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    let arr = Uint8Array::new_with_length(32);
+    let _ = func.apply(&crypto, &Array::of1(&arr)).ok()?;
+    let mut buf = [0_u8; 32];
+    arr.copy_to(&mut buf);
+    Some(buf)
+}
+
+fn unknown(service: &str, method: &str) -> HostError {
+    HostError::new(
+        "unknown_method",
+        format!("unsupported call {service}.{method}"),
+    )
+}

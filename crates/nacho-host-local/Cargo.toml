@@ -38,6 +38,11 @@ nacho-runtime-registry = { path = "../../plugins/runtime-registry", features = [
 nacho-sandbox-boat = { path = "../../plugins/sandbox-boat", features = ["native"] }
 nacho-sandbox-cloudflare = { path = "../../plugins/sandbox-cloudflare", features = ["native"] }
 nacho-sandbox-registry = { path = "../../plugins/sandbox-registry", features = ["native"] }
+nacho-acp-remote = { path = "../../plugins/acp-remote", features = ["native"] }
+nacho-acp-host-boat = { path = "../../plugins/acp-host-boat", features = ["native"] }
+nacho-acp-harness-claude = { path = "../../plugins/acp-harness-claude", features = ["native"] }
+nacho-acp-harness-codex = { path = "../../plugins/acp-harness-codex", features = ["native"] }
+nacho-acp-harness-vibe = { path = "../../plugins/acp-harness-vibe", features = ["native"] }
 nacho-swarm = { path = "../../plugins/swarm", features = ["native"] }
 nacho-tools-core = { path = "../../plugins/tools-core", features = ["native"] }
 nacho-commands = { path = "../../plugins/commands", features = ["native"] }

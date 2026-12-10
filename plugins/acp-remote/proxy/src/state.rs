@@ -1,0 +1,298 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use nacho_contracts::acp_remote::{AcpMcpBinding, AcpProxyTurnReq};
+use tokio::io::{BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::{Mutex, oneshot};
+
+pub(crate) struct WarmAcpProcess {
+    pub command: String,
+    pub args: Vec<String>,
+    pub disable_default_tools: bool,
+    pub child: Child,
+    pub stdin: ChildStdin,
+    pub reader: Lines<BufReader<ChildStdout>>,
+    pub next_rpc_id: u64,
+    pub open_session_id: Option<String>,
+}
+
+impl WarmAcpProcess {
+    pub(crate) fn matches(&self, command: &str, args: &[String], disable_default_tools: bool) -> bool {
+        self.command == command
+            && self.args == args
+            && self.disable_default_tools == disable_default_tools
+    }
+
+    pub(crate) fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub(crate) fn next_id(&mut self) -> u64 {
+        let id = self.next_rpc_id;
+        self.next_rpc_id += 1;
+        id
+    }
+}
+
+pub(crate) struct ActiveTurn {
+    pub cancel_tx: Option<oneshot::Sender<()>>,
+}
+
+pub(crate) struct SessionRecord {
+    pub external_session_id: Option<String>,
+    pub idle_timeout: Duration,
+    pub last_activity: Instant,
+    pub active_turn: Option<ActiveTurn>,
+    pub active_mcp: Option<AcpMcpBinding>,
+    pub warm_acp: Option<WarmAcpProcess>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProxyState {
+    pub token: Option<String>,
+    pub idle_timeout: Duration,
+    pub exit_on_idle: bool,
+    pub listen_port: Arc<Mutex<u16>>,
+    pub internal_secret: String,
+    pub http_client: reqwest::Client,
+    pub sessions: Arc<Mutex<HashMap<String, SessionRecord>>>,
+    pub last_global_activity: Arc<Mutex<Instant>>,
+}
+
+impl ProxyState {
+    pub(crate) fn try_new(
+        token: Option<String>,
+        idle_timeout_secs: u64,
+        exit_on_idle: bool,
+    ) -> Result<Self, String> {
+        let token = token.filter(|t| !t.trim().is_empty());
+        let http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Ok(Self {
+            token,
+            idle_timeout: Duration::from_secs(idle_timeout_secs.max(60)),
+            exit_on_idle,
+            listen_port: Arc::new(Mutex::new(7430)),
+            internal_secret: random_hex_secret()?,
+            http_client,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            last_global_activity: Arc::new(Mutex::new(Instant::now())),
+        })
+    }
+
+    pub(crate) async fn set_listen_port(&self, port: u16) {
+        *self.listen_port.lock().await = port;
+    }
+
+    pub(crate) async fn listen_port(&self) -> u16 {
+        *self.listen_port.lock().await
+    }
+
+    pub(crate) async fn active_mcp(&self, session_id: &str) -> Option<AcpMcpBinding> {
+        self.sessions
+            .lock()
+            .await
+            .get(session_id)
+            .and_then(|s| s.active_mcp.clone())
+    }
+
+    pub(crate) async fn touch_global(&self) {
+        *self.last_global_activity.lock().await = Instant::now();
+    }
+
+    pub(crate) async fn active_count(&self) -> usize {
+        self.sessions.lock().await.len()
+    }
+
+    pub(crate) async fn external_id(&self, session_id: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .await
+            .get(session_id)
+            .and_then(|s| s.external_session_id.clone())
+    }
+
+    pub(crate) async fn set_external_id(&self, session_id: &str, ext_id: String) {
+        let mut guard = self.sessions.lock().await;
+        let entry = guard
+            .entry(session_id.to_owned())
+            .or_insert_with(|| new_record(self.idle_timeout));
+        entry.external_session_id = Some(ext_id);
+        entry.last_activity = Instant::now();
+    }
+
+    pub(crate) async fn take_warm_acp(&self, session_id: &str) -> Option<WarmAcpProcess> {
+        let mut guard = self.sessions.lock().await;
+        guard.get_mut(session_id).and_then(|r| r.warm_acp.take())
+    }
+
+    pub(crate) async fn put_warm_acp(&self, session_id: &str, proc: WarmAcpProcess) {
+        let mut guard = self.sessions.lock().await;
+        if let Some(entry) = guard.get_mut(session_id) {
+            entry.warm_acp = Some(proc);
+            entry.last_activity = Instant::now();
+        }
+    }
+
+    pub(crate) async fn register_turn(
+        &self,
+        req: &AcpProxyTurnReq,
+        cancel_tx: oneshot::Sender<()>,
+    ) {
+        let mut guard = self.sessions.lock().await;
+        let session_idle = Duration::from_secs(req.idle_timeout_secs.max(60)).min(self.idle_timeout);
+        let entry = guard
+            .entry(req.session_id.clone())
+            .or_insert_with(|| new_record(session_idle));
+        entry.idle_timeout = session_idle;
+        if req.fresh {
+            entry.external_session_id = None;
+            entry.warm_acp = None;
+        }
+        entry.last_activity = Instant::now();
+        entry.active_mcp = req.mcp.clone();
+        entry.active_turn = Some(ActiveTurn {
+            cancel_tx: Some(cancel_tx),
+        });
+    }
+
+    pub(crate) async fn clear_turn(&self, session_id: &str) {
+        let mut guard = self.sessions.lock().await;
+        if let Some(entry) = guard.get_mut(session_id) {
+            entry.active_turn = None;
+            entry.active_mcp = None;
+            entry.last_activity = Instant::now();
+        }
+    }
+
+    pub(crate) async fn cancel_session(&self, session_id: &str) -> bool {
+        let mut guard = self.sessions.lock().await;
+        if let Some(entry) = guard.get_mut(session_id)
+            && let Some(active) = entry.active_turn.as_mut()
+            && let Some(tx) = active.cancel_tx.take()
+        {
+            let _ = tx.send(());
+            return true;
+        }
+        false
+    }
+
+    pub(crate) async fn stop_session(&self, session_id: &str) -> Option<SessionRecord> {
+        let mut guard = self.sessions.lock().await;
+        let mut entry = guard.remove(session_id)?;
+        if let Some(active) = entry.active_turn.as_mut()
+            && let Some(tx) = active.cancel_tx.take()
+        {
+            let _ = tx.send(());
+        }
+        Some(entry)
+    }
+
+    pub(crate) async fn reap_idle(&self) -> bool {
+        let now = Instant::now();
+        let mut guard = self.sessions.lock().await;
+        guard.retain(|_, rec| {
+            rec.active_turn.is_some() || now.duration_since(rec.last_activity) < rec.idle_timeout
+        });
+        let empty = guard.is_empty();
+        drop(guard);
+        sweep_stale_temp_files(self.idle_timeout);
+        if self.exit_on_idle && empty {
+            let last = *self.last_global_activity.lock().await;
+            return now.duration_since(last) >= self.idle_timeout;
+        }
+        false
+    }
+}
+
+fn new_record(idle_timeout: Duration) -> SessionRecord {
+    SessionRecord {
+        external_session_id: None,
+        idle_timeout,
+        last_activity: Instant::now(),
+        active_turn: None,
+        active_mcp: None,
+        warm_acp: None,
+    }
+}
+
+fn random_hex_secret() -> Result<String, String> {
+    let mut bytes = [0_u8; 24];
+    getrandom::fill(&mut bytes).map_err(|err| format!("failed generating internal secret: {err}"))?;
+    let mut out = String::with_capacity(48);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+pub(crate) fn sweep_stale_temp_files(max_age: Duration) {
+    let cutoff = SystemTime::now().checked_sub(max_age);
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("nacho-mcp-") && !name_str.starts_with("nacho-img-") {
+            continue;
+        }
+        let is_old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .is_some_and(|mtime| cutoff.is_some_and(|c| mtime < c));
+        if is_old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+pub(crate) fn detect_harnesses(bins: Option<&str>) -> Vec<String> {
+    let Some(raw) = bins else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(|bin| is_safe_bin_name(bin) && command_in_path(bin))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_safe_bin_name(bin: &str) -> bool {
+    !bin.is_empty()
+        && bin
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub(crate) fn render_template(
+    input: &str,
+    mcp: Option<&nacho_contracts::acp_remote::AcpMcpBinding>,
+) -> String {
+    let (server, url, token) = match mcp {
+        Some(binding) => (
+            binding.server_name.as_str(),
+            binding.url.as_str(),
+            binding.token.as_str(),
+        ),
+        None => ("nacho", "", ""),
+    };
+    input
+        .replace("{mcp_server}", server)
+        .replace("{mcp_url}", url)
+        .replace("{mcp_token}", token)
+}
+
+fn command_in_path(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}

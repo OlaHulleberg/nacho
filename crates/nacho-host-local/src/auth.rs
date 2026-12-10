@@ -75,14 +75,36 @@ pub(crate) async fn require_auth(
         return next.run(request).await;
     }
     if is_bearer_authorized(request.headers(), expected) {
-        next.run(request).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        )
-            .into_response()
+        return next.run(request).await;
     }
+    if *request.method() == Method::POST
+        && let Some(session_id) = mcp_session_id(request.uri().path())
+        && let Some(bearer) = extract_bearer(request.headers())
+        && crate::mcp_http::verify_scoped_token(&state.kernel, session_id, bearer).await
+    {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized" })),
+    )
+        .into_response()
+}
+
+fn mcp_session_id(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/sessions/")?;
+    let session = rest.strip_suffix("/mcp")?;
+    (!session.is_empty() && !session.contains('/')).then_some(session)
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 pub(crate) async fn issue_ws_ticket(State(state): State<AppState>) -> Response {

@@ -40,6 +40,11 @@ nacho-ui-workbench = { path = "../../ui-workbench", features = ["native"] }
 nacho-sandbox-registry = { path = "../../sandbox-registry", features = ["native"] }
 nacho-sandbox-boat = { path = "../../sandbox-boat", features = ["native"] }
 nacho-sandbox-cloudflare = { path = "../../sandbox-cloudflare", features = ["native"] }
+nacho-acp-remote = { path = "../../acp-remote", features = ["native"] }
+nacho-acp-host-boat = { path = "../../acp-host-boat", features = ["native"] }
+nacho-acp-harness-claude = { path = "../../acp-harness-claude", features = ["native"] }
+nacho-acp-harness-codex = { path = "../../acp-harness-codex", features = ["native"] }
+nacho-acp-harness-vibe = { path = "../../acp-harness-vibe", features = ["native"] }
 worker = "0.9"
 futures-channel = "0.3"
 futures-util = "0.3"

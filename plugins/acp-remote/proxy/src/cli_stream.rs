@@ -1,0 +1,544 @@
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use nacho_contracts::acp_remote::{
+    AcpHarnessProfile, AcpImageDelivery, AcpJsonlDialect, AcpMcpBinding, AcpMcpDelivery,
+    AcpProxyTurnReq,
+};
+use nacho_contracts::llm::ImageAttachment;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::state::{ProxyState, render_template};
+
+pub(crate) struct CliSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub stdin_payload: Option<String>,
+    pub temp_files: Vec<PathBuf>,
+}
+
+pub(crate) async fn run_cli_stream(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    tx: &mpsc::UnboundedSender<Value>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) -> Result<String, String> {
+    let resume_id = if req.fresh {
+        None
+    } else {
+        match state.external_id(&req.session_id).await {
+            Some(id) => Some(id),
+            None => req.external_session_id.clone(),
+        }
+    };
+    let spec = build_cli_spec(req, resume_id.as_deref())?;
+    let result = execute_cli_spec(state, req, &spec, tx, &mut cancel_rx).await;
+    for path in &spec.temp_files {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+pub(crate) async fn delete_cli_session(harness: &AcpHarnessProfile, ext_id: &str) {
+    if harness.launch.delete_session_args.is_empty() || ext_id.trim().is_empty() {
+        return;
+    }
+    let args: Vec<String> = harness
+        .launch
+        .delete_session_args
+        .iter()
+        .map(|arg| arg.replace("{session_id}", ext_id))
+        .collect();
+    let _ = Command::new(&harness.command)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+pub(crate) fn build_cli_spec(
+    req: &AcpProxyTurnReq,
+    resume_id: Option<&str>,
+) -> Result<CliSpec, String> {
+    let launch = &req.harness.launch;
+    let is_resume = resume_id.is_some();
+    let mut args = if is_resume && !launch.resume_prefix_args.is_empty() {
+        launch.resume_prefix_args.clone()
+    } else {
+        launch.base_args.clone()
+    };
+    let mut env = Vec::new();
+    let mut temp_files = Vec::new();
+    if !is_resume {
+        args.extend(launch.first_turn_args.iter().cloned());
+    }
+    if let (Some(ext_id), Some(flag)) = (resume_id, launch.resume_flag.as_deref()) {
+        args.push(flag.to_owned());
+        args.push(ext_id.to_owned());
+    }
+    if req.fresh
+        && let (Some(sys), Some(flag)) = (
+            req.system_prompt.as_deref().filter(|s| !s.trim().is_empty()),
+            launch.system_prompt_flag.as_deref(),
+        )
+    {
+        args.push(flag.to_owned());
+        args.push(sys.to_owned());
+    }
+    apply_tool_lockdown(req, is_resume, &mut args, &mut env);
+    if let Some(path) = apply_mcp_delivery(req, &mut args, &mut env)? {
+        temp_files.push(path);
+    }
+    args.extend(req.harness.args.iter().cloned());
+    let stdin_payload = apply_images_and_prompt(req, resume_id, &mut args, &mut temp_files)?;
+    Ok(CliSpec {
+        program: req.harness.command.clone(),
+        args,
+        env,
+        stdin_payload,
+        temp_files,
+    })
+}
+
+fn apply_images_and_prompt(
+    req: &AcpProxyTurnReq,
+    resume_id: Option<&str>,
+    args: &mut Vec<String>,
+    temp_files: &mut Vec<PathBuf>,
+) -> Result<Option<String>, String> {
+    let launch = &req.harness.launch;
+    let prompt = compose_prompt(req, resume_id.is_some());
+    if !req.images.is_empty() {
+        match &launch.image_delivery {
+            AcpImageDelivery::TempFileFlag { flag } => {
+                for (idx, img) in req.images.iter().enumerate() {
+                    let path = write_temp_image(&req.session_id, req.turn_id, idx, img)?;
+                    args.push(flag.clone());
+                    args.push(path.to_string_lossy().into_owned());
+                    temp_files.push(path);
+                }
+                if launch.prompt_flag.is_none() {
+                    args.push("--".to_owned());
+                }
+            }
+            AcpImageDelivery::StdinUserMessageJson { extra_args } => {
+                args.extend(extra_args.iter().cloned());
+                if let Some(ext_id) = resume_id
+                    && launch.resume_positional_id
+                {
+                    args.push(ext_id.to_owned());
+                }
+                return Ok(Some(build_stdin_user_message(&req.images, &prompt)));
+            }
+            AcpImageDelivery::None | AcpImageDelivery::AcpPromptBlocks => {}
+        }
+    }
+    if let Some(ext_id) = resume_id
+        && launch.resume_positional_id
+    {
+        args.push(ext_id.to_owned());
+    }
+    if let Some(flag) = launch.prompt_flag.as_deref() {
+        args.push(flag.to_owned());
+    }
+    args.push(prompt);
+    Ok(None)
+}
+
+fn build_stdin_user_message(images: &[ImageAttachment], prompt: &str) -> String {
+    let mut content = Vec::with_capacity(images.len() + 1);
+    for img in images {
+        content.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": img.mime_type,
+                "data": img.data_base64,
+            }
+        }));
+    }
+    content.push(json!({ "type": "text", "text": prompt }));
+    let line = json!({
+        "type": "user",
+        "message": { "role": "user", "content": content }
+    });
+    format!("{line}\n")
+}
+
+fn write_temp_image(
+    session_id: &str,
+    turn_id: u64,
+    idx: usize,
+    img: &ImageAttachment,
+) -> Result<PathBuf, String> {
+    let bytes = STANDARD
+        .decode(img.data_base64.trim())
+        .map_err(|e| format!("invalid base64 image attachment: {e}"))?;
+    let clean: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(40)
+        .collect();
+    let ext = image_extension(&img.mime_type);
+    let nonce = random_nonce()?;
+    let path = std::env::temp_dir().join(format!("nacho-img-{clean}-{turn_id}-{idx}-{nonce}.{ext}"));
+    write_private_file(&path, &bytes)
+        .map_err(|e| format!("failed to write image attachment: {e}"))?;
+    Ok(path)
+}
+
+fn image_extension(media_type: &str) -> &'static str {
+    match media_type.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    }
+}
+
+fn apply_tool_lockdown(
+    req: &AcpProxyTurnReq,
+    is_resume: bool,
+    args: &mut Vec<String>,
+    env: &mut Vec<(String, String)>,
+) {
+    if !req.harness.disable_default_tools {
+        return;
+    }
+    let launch = &req.harness.launch;
+    let mcp = req.mcp.as_ref();
+    env.push(("NACHO_DISABLE_DEFAULT_TOOLS".to_owned(), "1".to_owned()));
+    for item in &launch.disable_tools_args {
+        args.push(render_template(item, mcp));
+    }
+    if !is_resume {
+        for item in &launch.disable_tools_first_turn_args {
+            args.push(render_template(item, mcp));
+        }
+    }
+    if mcp.is_some() {
+        for item in &launch.disable_tools_with_mcp_args {
+            args.push(render_template(item, mcp));
+        }
+    }
+    for (k, v) in &launch.disable_tools_env {
+        env.push((k.clone(), render_template(v, mcp)));
+    }
+}
+
+fn apply_mcp_delivery(
+    req: &AcpProxyTurnReq,
+    args: &mut Vec<String>,
+    env: &mut Vec<(String, String)>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(mcp) = &req.mcp else {
+        return Ok(None);
+    };
+    match &req.harness.launch.mcp_delivery {
+        AcpMcpDelivery::JsonFileFlag { flag, strict_args } => {
+            let path = write_mcp_json_file(&req.session_id, req.turn_id, mcp)?;
+            args.push(flag.clone());
+            args.push(path.to_string_lossy().into_owned());
+            if req.harness.disable_default_tools {
+                for item in strict_args {
+                    args.push(render_template(item, Some(mcp)));
+                }
+            }
+            Ok(Some(path))
+        }
+        AcpMcpDelivery::TemplatedArgsAndEnv {
+            args: tpl_args,
+            env: tpl_env,
+        } => {
+            for item in tpl_args {
+                args.push(render_template(item, Some(mcp)));
+            }
+            for (k, v) in tpl_env {
+                env.push((k.clone(), render_template(v, Some(mcp))));
+            }
+            Ok(None)
+        }
+        AcpMcpDelivery::EnvOnly | AcpMcpDelivery::AcpSessionServers => {
+            env.push(("NACHO_MCP_URL".to_owned(), mcp.url.clone()));
+            env.push(("NACHO_MCP_TOKEN".to_owned(), mcp.token.clone()));
+            Ok(None)
+        }
+    }
+}
+
+fn compose_prompt(req: &AcpProxyTurnReq, is_resume: bool) -> String {
+    if req.harness.launch.system_prompt_flag.is_some() || is_resume || !req.fresh {
+        return req.prompt.clone();
+    }
+    match req.system_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(sys) => format!("{sys}\n\n{}", req.prompt),
+        None => req.prompt.clone(),
+    }
+}
+
+fn write_mcp_json_file(
+    session_id: &str,
+    turn_id: u64,
+    mcp: &AcpMcpBinding,
+) -> Result<PathBuf, String> {
+    let clean: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let nonce = random_nonce()?;
+    let path = std::env::temp_dir().join(format!("nacho-mcp-{clean}-{turn_id}-{nonce}.json"));
+    let cfg = json!({
+        "mcpServers": {
+            &mcp.server_name: {
+                "type": "http",
+                "url": mcp.url,
+                "headers": {
+                    "Authorization": format!("Bearer {}", mcp.token)
+                }
+            }
+        }
+    });
+    let text = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
+    write_private_file(&path, text.as_bytes())
+        .map_err(|e| format!("failed to write mcp config: {e}"))?;
+    Ok(path)
+}
+
+fn random_nonce() -> Result<String, String> {
+    let mut bytes = [0_u8; 8];
+    getrandom::fill(&mut bytes).map_err(|err| format!("failed generating temp nonce: {err}"))?;
+    let mut out = String::with_capacity(16);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)
+}
+
+#[derive(Default)]
+struct StreamCollector {
+    accumulated: String,
+    final_result: Option<String>,
+}
+
+async fn execute_cli_spec(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    spec: &CliSpec,
+    tx: &mpsc::UnboundedSender<Value>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> Result<String, String> {
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .stdin(if spec.stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn `{}`: {e}", spec.program))?;
+    if let Some(payload) = &spec.stdin_payload
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin
+            .write_all(payload.as_bytes())
+            .await
+            .map_err(|e| format!("failed writing stdin payload: {e}"))?;
+        let _ = stdin.shutdown().await;
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "child stdout unavailable".to_owned())?;
+    let mut lines = BufReader::new(stdout).lines();
+    let mut collector = StreamCollector::default();
+    loop {
+        let next = tokio::select! {
+            _ = &mut *cancel_rx => {
+                let _ = child.kill().await;
+                return Err("turn cancelled".to_owned());
+            }
+            line = lines.next_line() => line,
+        };
+        match next {
+            Ok(Some(line)) => {
+                process_stream_line(state, req, &line, tx, &mut collector).await;
+            }
+            Ok(None) => break,
+            Err(e) => return Err(format!("read error: {e}")),
+        }
+    }
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("failed waiting for `{}`: {e}", spec.program))?;
+    if !status.success() && collector.accumulated.is_empty() && collector.final_result.is_none() {
+        return Err(format!("`{}` exited with status {status}", spec.program));
+    }
+    Ok(collector.final_result.unwrap_or(collector.accumulated))
+}
+
+async fn process_stream_line(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    line: &str,
+    tx: &mpsc::UnboundedSender<Value>,
+    collector: &mut StreamCollector,
+) {
+    let dialect = req.harness.launch.jsonl_dialect;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if dialect == AcpJsonlDialect::PlainText {
+        push_plain_line(trimmed, tx, collector);
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        push_plain_line(trimmed, tx, collector);
+        return;
+    };
+    if let Some(ext_id) = val
+        .get("session_id")
+        .or_else(|| val.get("thread_id"))
+        .and_then(Value::as_str)
+    {
+        state
+            .set_external_id(&req.session_id, ext_id.to_owned())
+            .await;
+    }
+    match dialect {
+        AcpJsonlDialect::AssistantContentStream => extract_assistant_stream(&val, tx, collector),
+        AcpJsonlDialect::ThreadItemStream => extract_thread_item(&val, tx, collector),
+        AcpJsonlDialect::PlainText => {}
+    }
+}
+
+fn push_plain_line(
+    trimmed: &str,
+    tx: &mpsc::UnboundedSender<Value>,
+    collector: &mut StreamCollector,
+) {
+    collector.accumulated.push_str(trimmed);
+    collector.accumulated.push('\n');
+    let _ = tx.send(json!({ "type": "delta", "text": format!("{trimmed}\n") }));
+}
+
+fn extract_assistant_stream(
+    val: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    collector: &mut StreamCollector,
+) {
+    match val.get("type").and_then(Value::as_str) {
+        Some("assistant") => {
+            let Some(items) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)
+            else {
+                return;
+            };
+            for item in items {
+                emit_content_block(item, tx, collector);
+            }
+        }
+        Some("result") => {
+            if let Some(text) = val.get("result").and_then(Value::as_str) {
+                collector.final_result = Some(text.to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn emit_content_block(
+    item: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    collector: &mut StreamCollector,
+) {
+    match item.get("type").and_then(Value::as_str) {
+        Some("thinking") => {
+            if let Some(text) = item.get("thinking").and_then(Value::as_str) {
+                let _ = tx.send(json!({ "type": "thinking", "detail": text }));
+            }
+        }
+        Some("tool_use") => {
+            let _ = tx.send(json!({
+                "type": "tool_call",
+                "tool": item.get("name").cloned().unwrap_or(Value::Null),
+                "arguments": item.get("input").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        _ => {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                collector.accumulated.push_str(text);
+                let _ = tx.send(json!({ "type": "delta", "text": text }));
+            }
+        }
+    }
+}
+
+fn extract_thread_item(
+    val: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    collector: &mut StreamCollector,
+) {
+    if val.get("type").and_then(Value::as_str) != Some("item.completed") {
+        return;
+    }
+    let Some(item) = val.get("item") else {
+        return;
+    };
+    match item.get("type").and_then(Value::as_str) {
+        Some("reasoning") => {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                let _ = tx.send(json!({ "type": "thinking", "detail": text }));
+            }
+        }
+        Some("mcp_tool_call") => {
+            let tool = item.get("tool").cloned().unwrap_or(Value::Null);
+            let _ = tx.send(json!({
+                "type": "tool_call",
+                "tool": tool,
+                "arguments": item.get("arguments").cloned().unwrap_or(Value::Null),
+            }));
+            if let Some(res) = item.get("result") {
+                let _ = tx.send(json!({ "type": "tool_result", "tool": tool, "output": res }));
+            }
+        }
+        _ => {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                collector.accumulated.push_str(text);
+                let _ = tx.send(json!({ "type": "delta", "text": text }));
+            }
+        }
+    }
+}

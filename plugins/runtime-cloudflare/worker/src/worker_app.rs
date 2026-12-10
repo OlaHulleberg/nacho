@@ -1,7 +1,9 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use crate::{container_cf, exec_cf, http_cf, kernel_control_cf, sandbox_cf, storage_do, stream_cf};
+use crate::{
+    container_cf, exec_cf, http_cf, kernel_control_cf, mcp_cf, sandbox_cf, storage_do, stream_cf,
+};
 
 use llm::LlmNativePlugin;
 use nacho_accounts::AccountsNativePlugin;
@@ -27,6 +29,8 @@ use nacho_provider_openai::ProviderOpenaiNativePlugin;
 use nacho_provider_opencode_go::ProviderOpencodeGoNativePlugin;
 use nacho_provider_openrouter::ProviderOpenrouterNativePlugin;
 use nacho_providers::ProvidersNativePlugin;
+use nacho_acp_host_boat::AcpHostBoatNativePlugin;
+use nacho_acp_remote::AcpRemoteNativePlugin;
 use nacho_sandbox_boat::SandboxBoatNativePlugin;
 use nacho_sandbox_cloudflare::SandboxCloudflareNativePlugin;
 use nacho_sandbox_registry::SandboxRegistryNativePlugin;
@@ -191,7 +195,10 @@ async fn read_json<T: DeserializeOwned>(req: &mut Request) -> Result<T, KernelEr
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Response> {
     let path = req.path();
-    if let Some(denied) = check_auth(&req, &env) {
+    let is_post_mcp = req.method().as_ref() == "POST" && mcp_cf::is_mcp_path(&path);
+    if !is_post_mcp
+        && let Some(denied) = check_auth(&req, &env)
+    {
         return denied;
     }
     let Some(name) = object_name(&path) else {
@@ -251,6 +258,11 @@ impl NachoSessionDo {
             Arc::new(SandboxRegistryNativePlugin::new()),
             Arc::new(SandboxCloudflareNativePlugin::new()),
             Arc::new(SandboxBoatNativePlugin::new()),
+            Arc::new(AcpRemoteNativePlugin::new()),
+            Arc::new(AcpHostBoatNativePlugin::new()),
+            Arc::new(nacho_acp_harness_claude::AcpHarnessClaudePlugin::new()),
+            Arc::new(nacho_acp_harness_codex::AcpHarnessCodexPlugin::new()),
+            Arc::new(nacho_acp_harness_vibe::AcpHarnessVibePlugin::new()),
             Arc::new(SidebarNativePlugin::new()),
             Arc::new(ConversationNativePlugin::new()),
             Arc::new(WorkbenchNativePlugin::new()),
@@ -593,6 +605,19 @@ impl NachoSessionDo {
             .await
     }
 
+    async fn handle_mcp(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        if !mcp_cf::authorize_mcp(req, &self.env, kernel, session_id).await {
+            return json_response(&json!({ "error": "unauthorized" }), 401);
+        }
+        let body: Value = read_json(req).await?;
+        mcp_cf::handle_mcp(kernel, session_id, body).await
+    }
+
     async fn dispatch_session(
         &self,
         kernel: &Kernel,
@@ -639,6 +664,7 @@ impl NachoSessionDo {
             "workspace" => self.sync_workspace(kernel, session_id, req).await,
             "hydrate" => self.set_hydration(kernel, session_id, req).await,
             "compute/sleep" => self.compute_sleep(kernel, session_id).await,
+            "mcp" => self.handle_mcp(kernel, session_id, req).await,
             service_path if service_path.starts_with("service/") => {
                 self.call_service(kernel, service_path, req).await
             }

@@ -34,6 +34,7 @@ pub(crate) fn routes() -> Router<AppState> {
             "/sessions/{session_id}/workspace",
             get(get_workspace).post(sync_workspace),
         )
+        .route("/sessions/{session_id}/mcp", post(crate::mcp_http::handle_mcp))
         .route(
             "/sessions/{session_id}/service/{service}/{method}",
             post(call_service),
