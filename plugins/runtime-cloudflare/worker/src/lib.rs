@@ -6,6 +6,8 @@ mod exec_cf;
 mod http_cf;
 #[cfg(target_arch = "wasm32")]
 mod kernel_control_cf;
+#[cfg(target_arch = "wasm32")]
+mod sandbox_cf;
 pub mod shell;
 #[cfg(target_arch = "wasm32")]
 mod storage_do;

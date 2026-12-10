@@ -2099,6 +2099,9 @@ dependencies = [
  "nacho-runtime-cloudflare",
  "nacho-runtime-local",
  "nacho-runtime-registry",
+ "nacho-sandbox-boat",
+ "nacho-sandbox-cloudflare",
+ "nacho-sandbox-registry",
  "nacho-swarm",
  "nacho-tools-core",
  "nacho-ui-conversation",
@@ -2317,6 +2320,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-sandbox-boat"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-sandbox-cloudflare"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-sandbox-registry"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-sdk"
 version = "0.1.0"
 dependencies = [
@@ -2341,6 +2377,7 @@ dependencies = [
 name = "nacho-tools-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",

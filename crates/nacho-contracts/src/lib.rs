@@ -13,6 +13,7 @@ pub mod services {
     pub const UI: &str = "service.ui";
     pub const KERNEL_CONTROL: &str = "service.kernel_control";
     pub const RUNTIMES: &str = "service.runtimes";
+    pub const SANDBOXES: &str = "service.sandboxes";
     pub const ACCOUNTS: &str = "service.accounts";
     pub const ENV: &str = "service.env";
     pub const PROVIDERS: &str = "service.providers";
@@ -70,6 +71,7 @@ pub mod ui;
 pub mod accounts;
 pub mod browser_auth;
 pub mod runtime;
+pub mod sandbox;
 pub mod providers;
 pub mod model_catalog;
 pub mod projects;

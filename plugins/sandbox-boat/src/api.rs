@@ -1,0 +1,687 @@
+use std::collections::BTreeMap;
+
+use nacho_contracts::exec::ExecResult;
+use nacho_contracts::projects::{ShellRunReq, ShellRunRes};
+use nacho_contracts::runtime::{ComputeState, ComputeStatus};
+use nacho_contracts::sandbox::{
+    RegisterSandboxReq, SandboxActionButton, SandboxBudgetPolicy, SandboxConfigField,
+    SandboxExecReq, SandboxExecRes, SandboxProbeRes, SandboxProvider, SandboxRateCard,
+    SandboxReadiness, SandboxSessionReq, SandboxUsageDelta,
+};
+use nacho_contracts::services;
+use nacho_contracts::topics;
+use nacho_contracts::ui::{UiActionReq, UiActionRes};
+use serde_json::{Value, json};
+
+use crate::client::{self, BoatCommandRes, BoatConfig, BoatLimitsRes};
+use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::hydrate::{self, BoatSessionState};
+use crate::manifest::{
+    CONFIG_KEY, DEFAULT_API_BASE, DEFAULT_MACHINE_TYPE, DEFAULT_TTL_SECONDS, ID, NAMESPACE,
+    PROVIDER_ID, SERVICE, SESSIONS_NAMESPACE, WORKSPACE_ROOT,
+};
+use crate::store;
+
+const INCLUDED_VM_SECONDS_20_PLAN: u64 = 2_000_000;
+const INCLUDED_CREDITS_CENTS_20_PLAN: u64 = 2_000;
+
+pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    let cfg = store::get::<BoatConfig, _>(host, NAMESPACE, CONFIG_KEY).await?;
+    register_provider(host, cfg.as_ref(), None).await
+}
+
+#[cfg(feature = "native")]
+pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    let req = nacho_contracts::sandbox::UnregisterSandboxReq {
+        id: PROVIDER_ID.to_owned(),
+    };
+    let _ = call_void(host, services::SANDBOXES, "unregister", &req).await;
+    Ok(())
+}
+
+pub(crate) async fn dispatch<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    if service != SERVICE {
+        return Err(unknown(service, method));
+    }
+    match method {
+        "exec" => exec(host, decode(input)?).await,
+        "status" => status(host, decode(input)?).await,
+        "sleep" => sleep(host, decode(input)?).await,
+        "changes" => changes(host, decode(input)?).await,
+        "probe_usage" => probe_usage(host).await,
+        "export_config" => export_config(host).await,
+        "import_config" => import_config(host, input).await,
+        "ui_action" => ui_action(host, decode(input)?).await,
+        _ => dispatch_config(host, method, &input).await,
+    }
+}
+
+async fn dispatch_config<H: Host>(
+    host: &H,
+    method: &str,
+    payload: &Value,
+) -> Result<Value, HostError> {
+    let res = match method {
+        "set_api_key" => action_set_api_key(host, payload).await?,
+        "set_machine_type" => action_set_machine_type(host, payload).await?,
+        "detect_cli_token" => action_detect_cli_token(host).await?,
+        "disconnect" => action_disconnect(host).await?,
+        _ => return Err(unknown(SERVICE, method)),
+    };
+    encode(&res)
+}
+
+async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostError> {
+    let res = match req.action_id.as_str() {
+        "set_api_key" => action_set_api_key(host, &req.payload).await?,
+        "set_machine_type" => action_set_machine_type(host, &req.payload).await?,
+        "detect_cli_token" => action_detect_cli_token(host).await?,
+        "disconnect" => action_disconnect(host).await?,
+        other => failed(format!("unsupported Boat action: {other}")),
+    };
+    encode(&res)
+}
+
+async fn action_set_api_key<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(key) = extract_field_value(payload, "api_key") else {
+        return Ok(failed("Enter a valid BOAT_API_KEY (starts with boat_).".to_owned()));
+    };
+    let mut cfg = load_or_default_config(host).await?;
+    cfg.api_key = key;
+    match client::get_limits(host, &cfg).await {
+        Ok(limits) => {
+            store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+            let detail = limits_status_detail(&limits, &cfg);
+            register_provider(host, Some(&cfg), Some(detail.clone())).await?;
+            emit_updated(host).await?;
+            Ok(UiActionRes {
+                ok: true,
+                message: Some(format!("Connected Boat.dev ({detail})")),
+                data: json!({ "connected": true }),
+            })
+        }
+        Err(err) => Ok(failed(format!("Boat.dev authentication failed: {}", err.message))),
+    }
+}
+
+async fn action_set_machine_type<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let machine = payload
+        .get("machine_type")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_MACHINE_TYPE);
+    if !matches!(machine, "small" | "default" | "large") {
+        return Ok(failed(format!("Unsupported Boat machine type: {machine}")));
+    }
+    let mut cfg = load_or_default_config(host).await?;
+    cfg.machine_type = machine.to_owned();
+    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+    let ready_cfg = (!cfg.api_key.trim().is_empty()).then_some(&cfg);
+    register_provider(host, ready_cfg, None).await?;
+    emit_updated(host).await?;
+    Ok(UiActionRes {
+        ok: true,
+        message: Some(format!("Boat.dev machine size set to {machine}")),
+        data: json!({ "machine_type": machine }),
+    })
+}
+
+async fn action_detect_cli_token<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let cmd = "if [ -n \"$BOAT_API_KEY\" ]; then printf '%s' \"$BOAT_API_KEY\"; \
+               elif [ -f \"$HOME/.config/ascii/boat/config.json\" ] && command -v jq >/dev/null 2>&1; then \
+                 jq -r '.token // .apiKey // .api_key // empty' \"$HOME/.config/ascii/boat/config.json\" 2>/dev/null || true; \
+               elif command -v boat >/dev/null 2>&1 || [ -x \"$HOME/.ascii/bin/boat\" ]; then \
+                 B=$(command -v boat || echo \"$HOME/.ascii/bin/boat\"); \
+                 \"$B\" api-key create nacho --json --no-update 2>/dev/null | sed -n 's/.*\"key\":\"\\([^\"]*\\)\".*/\\1/p' || true; \
+               fi";
+    let req = ShellRunReq {
+        cwd: ".".to_owned(),
+        command: cmd.to_owned(),
+        timeout_ms: Some(10_000),
+        session_id: None,
+        stdin: None,
+    };
+    let Ok(res) = call_json::<_, _, ShellRunRes>(host, services::SHELL_LOCAL, "run", &req).await
+    else {
+        return Ok(failed(
+            "Local shell unavailable here; paste BOAT_API_KEY directly.".to_owned(),
+        ));
+    };
+    let token = res.stdout.trim();
+    if token.is_empty() {
+        return Ok(failed(
+            "No BOAT_API_KEY detected in environment or Boat CLI. Run `boat api-key create nacho` and paste the key above.".to_owned(),
+        ));
+    }
+    action_set_api_key(host, &json!({ "api_key": token })).await
+}
+
+async fn action_disconnect<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    store::delete(host, NAMESPACE, CONFIG_KEY).await?;
+    register_provider(host, None, None).await?;
+    emit_updated(host).await?;
+    Ok(UiActionRes {
+        ok: true,
+        message: Some("Disconnected Boat.dev sandbox provider".to_owned()),
+        data: json!({ "connected": false }),
+    })
+}
+
+async fn export_config<H: Host>(host: &H) -> Result<Value, HostError> {
+    let Some(cfg) = store::get::<BoatConfig, _>(host, NAMESPACE, CONFIG_KEY).await? else {
+        return Ok(Value::Null);
+    };
+    if cfg.api_key.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    encode(&cfg)
+}
+
+async fn import_config<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    if input.is_null() {
+        return Ok(Value::Null);
+    }
+    let cfg: BoatConfig = decode(input)?;
+    if cfg.api_key.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
+    register_provider(host, Some(&cfg), None).await?;
+    Ok(Value::Null)
+}
+
+async fn exec<H: Host>(host: &H, req: SandboxExecReq) -> Result<Value, HostError> {
+    let cfg = require_config(host).await?;
+    let mut session = ensure_session_ready(host, &cfg, &req.exec.session_id).await?;
+    hydrate::ensure_workspace_synced(host, &cfg, &mut session, &req.exec, &req.pending_deletes)
+        .await?;
+    let cwd = resolve_cwd(&req.cwd);
+    let timeout_secs = (req.exec.timeout_ms / 1000).clamp(1, 600);
+    let cmd_body = json!({
+        "command": req.exec.code,
+        "cwd": cwd,
+        "env": req.env_vars,
+        "timeoutSeconds": timeout_secs,
+    });
+    let cmd_res = client::run_command(host, &cfg, &session.sandbox_id, cmd_body).await?;
+    store::put(host, SESSIONS_NAMESPACE, &req.exec.session_id, &session).await?;
+    let usage = usage_delta(&cfg, &cmd_res);
+    let result = ExecResult {
+        stdout: cmd_res.stdout,
+        stderr: if cmd_res.timed_out && cmd_res.stderr.is_empty() {
+            "command timed out on Boat.dev VM".to_owned()
+        } else {
+            cmd_res.stderr
+        },
+        exit_code: cmd_res.exit_code.unwrap_or(if cmd_res.timed_out { 124 } else { 0 }),
+        file_changes: BTreeMap::new(),
+        deleted_files: Vec::new(),
+        backend_used: format!("boat-{}", cfg.machine_type),
+    };
+    let status = Some(awake_status(&req.exec.session_id, &cfg, &session.sandbox_id));
+    encode(&SandboxExecRes {
+        result,
+        provider_id: PROVIDER_ID.to_owned(),
+        usage,
+        compute_status: status,
+    })
+}
+
+async fn ensure_session_ready<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    session_id: &str,
+) -> Result<BoatSessionState, HostError> {
+    if let Some(existing) = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, session_id)
+        .await?
+        && let Some(record) = client::get_sandbox(host, cfg, &existing.sandbox_id).await?
+    {
+        if client::is_active_state(&record.state) || client::is_waking_state(&record.state) {
+            return Ok(existing);
+        }
+        if matches!(record.state.as_str(), "stopped" | "archived") {
+            client::resume_sandbox(host, cfg, &existing.sandbox_id).await?;
+            return Ok(existing);
+        }
+    }
+    let idem_key = format!("nacho-{session_id}-{}", cfg.machine_type);
+    let created = client::create_sandbox(host, cfg, session_id, &idem_key).await?;
+    let state = BoatSessionState {
+        sandbox_id: created.id,
+        hydrated: false,
+        synced_hashes: BTreeMap::new(),
+    };
+    store::put(host, SESSIONS_NAMESPACE, session_id, &state).await?;
+    Ok(state)
+}
+
+async fn status<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostError> {
+    let Ok(cfg) = require_config(host).await else {
+        return encode(&ComputeStatus::default());
+    };
+    let Some(session) =
+        store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &req.session_id).await?
+    else {
+        return encode(&sleeping_status(&req.session_id, &cfg));
+    };
+    let Ok(Some(record)) = client::get_sandbox(host, &cfg, &session.sandbox_id).await else {
+        return encode(&sleeping_status(&req.session_id, &cfg));
+    };
+    let compute = if client::is_active_state(&record.state) {
+        awake_status(&req.session_id, &cfg, &session.sandbox_id)
+    } else if client::is_waking_state(&record.state) {
+        ComputeStatus {
+            session_id: req.session_id,
+            runtime_id: PROVIDER_ID.to_owned(),
+            state: ComputeState::Waking,
+            tier: Some(format!("boat-{}", cfg.machine_type)),
+            instance_size: Some(machine_spec(&cfg.machine_type).0.to_owned()),
+            detail: Some(format!("Boat VM {} waking", session.sandbox_id)),
+            can_sleep: true,
+            can_pull_changes: true,
+        }
+    } else {
+        sleeping_status(&req.session_id, &cfg)
+    };
+    encode(&compute)
+}
+
+async fn sleep<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostError> {
+    let cfg = require_config(host).await?;
+    if let Some(session) =
+        store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &req.session_id).await?
+    {
+        let _ = client::stop_sandbox(host, &cfg, &session.sandbox_id).await;
+    }
+    encode(&sleeping_status(&req.session_id, &cfg))
+}
+
+async fn changes<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostError> {
+    let cfg = require_config(host).await?;
+    let Some(session) =
+        store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &req.session_id).await?
+    else {
+        return Ok(Value::Null);
+    };
+    let Ok(Some(record)) = client::get_sandbox(host, &cfg, &session.sandbox_id).await else {
+        return Ok(Value::Null);
+    };
+    if !client::is_active_state(&record.state) {
+        return Ok(Value::Null);
+    }
+    hydrate::collect_changes(host, &cfg, &session.sandbox_id).await
+}
+
+async fn probe_usage<H: Host>(host: &H) -> Result<Value, HostError> {
+    let cfg = require_config(host).await?;
+    let limits = client::get_limits(host, &cfg).await?;
+    let included_secs = limits
+        .plan_included
+        .as_ref()
+        .map(|p| (p.vm_hours.max(0.0) * 3600.0).round() as u64);
+    let remaining_secs = limits
+        .plan_included
+        .as_ref()
+        .map(|p| (p.vm_hours_remaining.max(0.0) * 3600.0).round() as u64);
+    let billed_secs = match (included_secs, remaining_secs) {
+        (Some(inc), Some(rem)) => Some(inc.saturating_sub(rem)),
+        _ => None,
+    };
+    let note = limits_status_detail(&limits, &cfg);
+    let _ = register_provider(host, Some(&cfg), Some(note.clone())).await;
+    encode(&SandboxProbeRes {
+        active_instances: limits.active_sandboxes,
+        billed_vm_seconds: billed_secs,
+        included_vm_seconds: included_secs,
+        remaining_vm_seconds: remaining_secs,
+        period_end: limits.plan_included.and_then(|p| p.period_end),
+        note: Some(note),
+        can_start: Some(limits.can_start),
+        ..SandboxProbeRes::default()
+    })
+}
+
+fn limits_status_detail(limits: &BoatLimitsRes, cfg: &BoatConfig) -> String {
+    let (_, rate) = machine_spec(&cfg.machine_type);
+    let mut parts = Vec::new();
+    if let Some(dollars) = limits.sandbox_plan_dollars {
+        parts.push(format!("${dollars:.0}/mo plan"));
+    }
+    if let Some(inc) = &limits.plan_included {
+        let effective_rem = if rate.vm_rate_multiplier > 0.0 {
+            inc.vm_hours_remaining / rate.vm_rate_multiplier
+        } else {
+            inc.vm_hours_remaining
+        };
+        parts.push(format!(
+            "{:.1}h left ({} rate)",
+            effective_rem, cfg.machine_type
+        ));
+    }
+    if let Some(day) = limits.starts.as_ref().and_then(|s| s.day.as_ref()) {
+        parts.push(format!("{}/{} starts today", day.remaining, day.limit));
+    }
+    if parts.is_empty() {
+        format!(
+            "{}/{} active VMs",
+            limits.active_sandboxes, limits.max_active_sandboxes
+        )
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn usage_delta(cfg: &BoatConfig, cmd: &BoatCommandRes) -> SandboxUsageDelta {
+    let secs = command_duration_secs(cmd);
+    let (_, rate) = machine_spec(&cfg.machine_type);
+    let billed_vm_seconds = ((secs as f64) * rate.vm_rate_multiplier).round().max(1.0) as u64;
+    let spend_cents = ((secs as f64 / 3600.0) * rate.hourly_cost_cents).round() as u64;
+    SandboxUsageDelta {
+        active_seconds: secs,
+        billed_vm_seconds,
+        vcpu_seconds: ((secs as f64) * rate.vcpu).round() as u64,
+        gib_seconds: ((secs as f64) * rate.memory_gib).round() as u64,
+        disk_gb_seconds: ((secs as f64) * rate.disk_gb).round() as u64,
+        estimated_spend_cents: spend_cents,
+    }
+}
+
+fn command_duration_secs(cmd: &BoatCommandRes) -> u64 {
+    let Some(start) = cmd.started_at.as_deref().and_then(parse_iso_secs) else {
+        return 1;
+    };
+    let Some(end) = cmd.finished_at.as_deref().and_then(parse_iso_secs) else {
+        return 1;
+    };
+    end.saturating_sub(start).max(1)
+}
+
+pub(crate) fn parse_iso_secs(ts: &str) -> Option<u64> {
+    let trimmed = ts.trim().trim_end_matches('Z');
+    let (date, time) = trimmed.split_once('T')?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    let time_main = time.split('.').next()?;
+    let mut t = time_main.split(':');
+    let hour: u64 = t.next()?.parse().ok()?;
+    let min: u64 = t.next()?.parse().ok()?;
+    let sec: u64 = t.next()?.parse().ok()?;
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn resolve_cwd(cwd: &str) -> String {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        WORKSPACE_ROOT.to_owned()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("{WORKSPACE_ROOT}/{trimmed}")
+    }
+}
+
+fn awake_status(session_id: &str, cfg: &BoatConfig, sandbox_id: &str) -> ComputeStatus {
+    ComputeStatus {
+        session_id: session_id.to_owned(),
+        runtime_id: PROVIDER_ID.to_owned(),
+        state: ComputeState::Awake,
+        tier: Some(format!("boat-{}", cfg.machine_type)),
+        instance_size: Some(machine_spec(&cfg.machine_type).0.to_owned()),
+        detail: Some(format!("Boat VM {sandbox_id} (auto-stops after {}m idle)", cfg.ttl_seconds / 60)),
+        can_sleep: true,
+        can_pull_changes: true,
+    }
+}
+
+fn sleeping_status(session_id: &str, cfg: &BoatConfig) -> ComputeStatus {
+    ComputeStatus {
+        session_id: session_id.to_owned(),
+        runtime_id: PROVIDER_ID.to_owned(),
+        state: ComputeState::Sleeping,
+        tier: Some(format!("boat-{}", cfg.machine_type)),
+        instance_size: Some(machine_spec(&cfg.machine_type).0.to_owned()),
+        detail: Some("Boat VM stopped ($0 compute while stopped)".to_owned()),
+        can_sleep: false,
+        can_pull_changes: true,
+    }
+}
+
+async fn register_provider<H: Host>(
+    host: &H,
+    cfg: Option<&BoatConfig>,
+    detail_override: Option<String>,
+) -> Result<(), HostError> {
+    let machine = cfg.map_or(DEFAULT_MACHINE_TYPE, |c| c.machine_type.as_str());
+    let (spec, rate_card) = machine_spec(machine);
+    let connected = cfg.is_some_and(|c| !c.api_key.trim().is_empty());
+    let readiness = if connected {
+        SandboxReadiness::Ready
+    } else {
+        SandboxReadiness::NeedsAuth
+    };
+    let status_detail = detail_override.or_else(|| {
+        Some(if connected {
+            format!("Connected · {spec}")
+        } else {
+            "Add BOAT_API_KEY or click Detect CLI key".to_owned()
+        })
+    });
+    let provider = SandboxProvider {
+        id: PROVIDER_ID.to_owned(),
+        plugin_id: ID.to_owned(),
+        service: SERVICE.to_owned(),
+        label: "Boat.dev VMs".to_owned(),
+        icon: "ship".to_owned(),
+        description: "Persistent Ubuntu KVM sandboxes billed per second; auto-stops when idle with live /limits quota checks.".to_owned(),
+        priority: 100,
+        readiness,
+        status_detail,
+        instance_spec: Some(spec.to_owned()),
+        supports_usage_probe: true,
+        default_budget: default_boat_budget(),
+        rate_card,
+        config_fields: vec![api_key_field(connected)],
+        actions: provider_actions(connected),
+    };
+    let req = RegisterSandboxReq { provider };
+    let _ = call_void(host, services::SANDBOXES, "register", &req).await;
+    Ok(())
+}
+
+fn default_boat_budget() -> SandboxBudgetPolicy {
+    SandboxBudgetPolicy {
+        enabled: true,
+        allow_overage: false,
+        weight: 100,
+        safety_margin_pct: 90,
+        max_concurrent: Some(10),
+        included_vm_seconds: Some(INCLUDED_VM_SECONDS_20_PLAN),
+        included_credits_cents: Some(INCLUDED_CREDITS_CENTS_20_PLAN),
+        included_vcpu_seconds: None,
+        included_gib_seconds: None,
+        included_disk_gb_seconds: None,
+        plan_label: Some("$20/mo Boat Plan".to_owned()),
+    }
+}
+
+fn api_key_field(connected: bool) -> SandboxConfigField {
+    SandboxConfigField {
+        key: "api_key".to_owned(),
+        label: "API Key".to_owned(),
+        placeholder: if connected {
+            "boat_•••••••• (configured)".to_owned()
+        } else {
+            "boat_... (from `boat api-key create`)".to_owned()
+        },
+        action: "set_api_key".to_owned(),
+        secret: true,
+        current_value: None,
+    }
+}
+
+fn provider_actions(connected: bool) -> Vec<SandboxActionButton> {
+    let mut actions = vec![
+        SandboxActionButton {
+            id: "detect-cli".to_owned(),
+            label: "Detect CLI key".to_owned(),
+            action: "detect_cli_token".to_owned(),
+            icon: Some("terminal".to_owned()),
+            payload: None,
+        },
+        SandboxActionButton {
+            id: "size-small".to_owned(),
+            label: "Small (0.5x)".to_owned(),
+            action: "set_machine_type".to_owned(),
+            icon: Some("cpu".to_owned()),
+            payload: Some(json!({ "machine_type": "small" })),
+        },
+        SandboxActionButton {
+            id: "size-default".to_owned(),
+            label: "Default (1x)".to_owned(),
+            action: "set_machine_type".to_owned(),
+            icon: Some("cpu".to_owned()),
+            payload: Some(json!({ "machine_type": "default" })),
+        },
+    ];
+    if connected {
+        actions.push(SandboxActionButton {
+            id: "disconnect".to_owned(),
+            label: "Disconnect".to_owned(),
+            action: "disconnect".to_owned(),
+            icon: Some("log-out".to_owned()),
+            payload: None,
+        });
+    }
+    actions
+}
+
+pub(crate) fn machine_spec(machine_type: &str) -> (&'static str, SandboxRateCard) {
+    match machine_type {
+        "default" => (
+            "4 vCPU / 8 GiB / 51 GB (default · 1x)",
+            SandboxRateCard {
+                vcpu: 4.0,
+                memory_gib: 8.0,
+                disk_gb: 51.0,
+                hourly_cost_cents: 3.6,
+                vm_rate_multiplier: 1.0,
+                ..SandboxRateCard::default()
+            },
+        ),
+        "large" => (
+            "8 vCPU / 16 GiB / 51 GB (large · 2x)",
+            SandboxRateCard {
+                vcpu: 8.0,
+                memory_gib: 16.0,
+                disk_gb: 51.0,
+                hourly_cost_cents: 7.2,
+                vm_rate_multiplier: 2.0,
+                ..SandboxRateCard::default()
+            },
+        ),
+        _ => (
+            "2 vCPU / 4 GiB / 51 GB (small · 0.5x)",
+            SandboxRateCard {
+                vcpu: 2.0,
+                memory_gib: 4.0,
+                disk_gb: 51.0,
+                hourly_cost_cents: 1.8,
+                vm_rate_multiplier: 0.5,
+                ..SandboxRateCard::default()
+            },
+        ),
+    }
+}
+
+async fn load_or_default_config<H: Host>(host: &H) -> Result<BoatConfig, HostError> {
+    Ok(store::get::<BoatConfig, _>(host, NAMESPACE, CONFIG_KEY)
+        .await?
+        .unwrap_or_else(|| BoatConfig {
+            api_key: String::new(),
+            api_base: DEFAULT_API_BASE.to_owned(),
+            machine_type: DEFAULT_MACHINE_TYPE.to_owned(),
+            ttl_seconds: DEFAULT_TTL_SECONDS,
+            org: None,
+        }))
+}
+
+async fn require_config<H: Host>(host: &H) -> Result<BoatConfig, HostError> {
+    let cfg = store::get::<BoatConfig, _>(host, NAMESPACE, CONFIG_KEY).await?;
+    match cfg {
+        Some(c) if !c.api_key.trim().is_empty() => Ok(c),
+        _ => Err(HostError::new(
+            "sandbox_unconfigured",
+            "Boat.dev sandbox provider is not configured (missing BOAT_API_KEY).",
+        )),
+    }
+}
+
+fn extract_field_value(payload: &Value, key: &str) -> Option<String> {
+    if let Some(val) = payload.get(key).and_then(Value::as_str) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Some(val) = payload.get("value").and_then(Value::as_str) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let field_key = format!("sandbox-field-{PROVIDER_ID}-{key}");
+    payload
+        .get("fields")
+        .and_then(|f| f.get(&field_key).or_else(|| f.get(key)))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
+    host.emit(
+        topics::UI_UPDATED,
+        json!({ "kind": "sandboxes", "provider_id": PROVIDER_ID }),
+    )
+    .await
+}
+
+fn failed(message: String) -> UiActionRes {
+    UiActionRes {
+        ok: false,
+        message: Some(message),
+        data: Value::Null,
+    }
+}
+
+fn unknown(service: &str, method: &str) -> HostError {
+    HostError::new(
+        "unknown_method",
+        format!("unsupported call {service}.{method}"),
+    )
+}

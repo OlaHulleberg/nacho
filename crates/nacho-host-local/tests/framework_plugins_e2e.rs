@@ -243,17 +243,29 @@ fn parse_content_length(headers: &str) -> Option<usize> {
     })
 }
 
+fn has_setting(ext: &Value, id: &str) -> bool {
+    ext["settings_sections"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|s| s["id"] == id))
+}
+
 #[tokio::test]
 async fn ui_shell_framework_extensions_render_and_clean_up_on_disable()
 -> Result<(), Box<dyn Error>> {
     let (kernel, _rpc) = boot_full_kernel(None).await?;
+    let base_ext: Value = call_json(&kernel, UI_SHELL, "list_extensions", &Value::Null).await?;
+    let base_settings = base_ext["settings_sections"].as_array().map_or(0, Vec::len);
     kernel
         .register_plugin(Arc::new(ShellExtensionPlugin), Payload::empty())
         .await?;
 
     let ext: Value = call_json(&kernel, UI_SHELL, "list_extensions", &Value::Null).await?;
     assert_eq!(ext["views"].as_array().map(Vec::len), Some(1));
-    assert_eq!(ext["settings_sections"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        ext["settings_sections"].as_array().map(Vec::len),
+        Some(base_settings + 1)
+    );
+    assert!(has_setting(&ext, "pool"));
     assert_eq!(ext["drawer_tabs"].as_array().map(Vec::len), Some(1));
 
     let switch = UiActionReq {
@@ -272,8 +284,7 @@ async fn ui_shell_framework_extensions_render_and_clean_up_on_disable()
     .await?;
 
     let snap: UiSnapshot = call_json(&kernel, services::UI, "get_snapshot", &Value::Null).await?;
-    let rendered = serde_json::to_string(&snap)?;
-    assert!(rendered.contains("Rooms Board Active"));
+    assert!(serde_json::to_string(&snap)?.contains("Rooms Board Active"));
 
     let disable = PluginToggleReq {
         plugin_id: EXT_PLUGIN_ID.to_owned(),
@@ -290,8 +301,9 @@ async fn ui_shell_framework_extensions_render_and_clean_up_on_disable()
     assert_eq!(after_ext["views"].as_array().map(Vec::len), Some(0));
     assert_eq!(
         after_ext["settings_sections"].as_array().map(Vec::len),
-        Some(0)
+        Some(base_settings)
     );
+    assert!(!has_setting(&after_ext, "pool"));
     assert_eq!(after_ext["drawer_tabs"].as_array().map(Vec::len), Some(0));
     let after_snap: UiSnapshot =
         call_json(&kernel, services::UI, "get_snapshot", &Value::Null).await?;

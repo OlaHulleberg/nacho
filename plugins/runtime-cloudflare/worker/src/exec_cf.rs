@@ -3,6 +3,7 @@ use std::sync::Mutex;
 
 use js_sys::{Array, Object, Reflect};
 use nacho_contracts::exec::{ExecBackendHint, ExecRequest, ExecResult};
+use nacho_contracts::sandbox::SandboxExecReq;
 use nacho_contracts::services;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Serialize;
@@ -13,6 +14,7 @@ use crate::container_cf::{
     self, CONTAINER_BACKEND, ExecContext, await_js, call_js, is_available, js_message,
     lookup_binding,
 };
+use crate::sandbox_cf;
 use crate::shell;
 use crate::stream_cf::StreamHub;
 
@@ -82,6 +84,7 @@ struct SessionShellCtx {
 pub struct CfExecRouterPlugin {
     env: Env,
     hub: StreamHub,
+    ctx: Mutex<Option<Context>>,
     sessions: Mutex<BTreeMap<String, SessionShellCtx>>,
 }
 
@@ -173,8 +176,16 @@ impl CfExecRouterPlugin {
         Self {
             env,
             hub,
+            ctx: Mutex::new(None),
             sessions: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn mounted_ctx(&self) -> Option<Context> {
+        self.ctx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn session_ctx(
@@ -292,14 +303,46 @@ impl CfExecRouterPlugin {
         parse_result(&text, ISOLATE_BACKEND)
     }
 
+    async fn has_tier2_sandbox(&self, session_id: &str) -> bool {
+        if let Some(ctx) = self.mounted_ctx()
+            && sandbox_cf::has_any_sandbox(&ctx, &self.env).await
+        {
+            return true;
+        }
+        is_available(&self.env, session_id).await
+    }
+
     async fn run_container(&self, req: &ExecRequest) -> Result<ExecResult, KernelError> {
+        let (cwd, env_vars, pending_deletes, synced_hashes) = self.session_ctx(&req.session_id);
+        if let Some(ctx) = self.mounted_ctx() {
+            let sandbox_req = SandboxExecReq {
+                exec: req.clone(),
+                cwd: cwd.clone(),
+                env_vars: env_vars.clone(),
+                pending_deletes: pending_deletes.clone(),
+                synced_hashes: synced_hashes.clone(),
+                now_ms: Some(js_sys::Date::now() as u64),
+            };
+            match sandbox_cf::exec_via_pool(&ctx, &self.env, &sandbox_req).await {
+                Ok(res) => {
+                    self.record_container_sync(&req.session_id, &req.workspace_files, &res.result);
+                    return Ok(res.result);
+                }
+                Err(KernelError::ServiceNotFound(_)) => {}
+                Err(KernelError::Plugin { code, message })
+                    if code != "no_sandboxes" && code != "service_not_found" =>
+                {
+                    return Ok(error_exec_result(message, "sandbox-pool"));
+                }
+                Err(_) => {}
+            }
+        }
         if !is_available(&self.env, &req.session_id).await {
             return Ok(error_exec_result(
-                "Linux build container is not enabled on this Cloudflare Worker. Start Docker and run `wrangler deploy` in plugins/runtime-cloudflare/worker (with [[containers]]) to enable on-demand Linux containers, or use Tier 1 POSIX/JS isolate tools.".to_owned(),
+                "No Linux sandbox/container provider is ready. Configure Boat.dev in Settings -> Sandboxes or deploy Cloudflare Containers, or use Tier 1 POSIX/JS isolate tools.".to_owned(),
                 CONTAINER_BACKEND,
             ));
         }
-        let (cwd, env_vars, pending_deletes, synced_hashes) = self.session_ctx(&req.session_id);
         let exec_ctx = ExecContext {
             cwd: &cwd,
             env_vars: &env_vars,
@@ -322,13 +365,13 @@ impl CfExecRouterPlugin {
         if req.backend == ExecBackendHint::Auto
             && let Some(missing) = shell::command_needs_container(&req.code)
         {
-            if is_available(&self.env, &req.session_id).await {
+            if self.has_tier2_sandbox(&req.session_id).await {
                 return self.run_container(&req).await;
             }
             return Ok(ExecResult {
                 stdout: String::new(),
                 stderr: format!(
-                    "cf-shell: {missing}: requires full Linux container (not yet attached to this Worker). Available in zero-container isolate: ls, cd, pwd, find, cat, head, tail, wc, grep, sed, awk, jq, sort, uniq, cut, tr, diff, xargs, test, printf, basename, dirname, realpath, stat, touch, rm, cp, mv, mkdir, echo, tee, seq, export, env, curl; or use code_exec with JavaScript."
+                    "cf-shell: {missing}: requires full Linux sandbox/container (none active in sandbox pool). Configure Boat.dev or Cloudflare Containers in Settings -> Sandboxes, or use Tier 1 isolate tools."
                 ),
                 exit_code: 127,
                 file_changes: BTreeMap::new(),
@@ -341,7 +384,7 @@ impl CfExecRouterPlugin {
         let outcome = shell::run_stateful(&req, cwd, env_vars, abort_on_missing).await;
         if outcome.missing_command.is_some()
             && req.backend == ExecBackendHint::Auto
-            && is_available(&self.env, &req.session_id).await
+            && self.has_tier2_sandbox(&req.session_id).await
         {
             return self.run_container(&req).await;
         }
@@ -396,7 +439,21 @@ impl PluginInstance for CfExecRouterPlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             ctx.provide_service(services::EXEC)?;
+            *self
+                .ctx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ctx);
             tracing::debug!(plugin = PLUGIN_ID, "mounted");
+            Ok(())
+        })
+    }
+
+    fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            self.ctx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
             Ok(())
         })
     }

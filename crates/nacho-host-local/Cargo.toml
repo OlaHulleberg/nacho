@@ -35,6 +35,9 @@ nacho-catalog-models-dev = { path = "../../plugins/catalog-models-dev", features
 nacho-runtime-cloudflare = { path = "../../plugins/runtime-cloudflare", features = ["native"] }
 nacho-runtime-local = { path = "../../plugins/runtime-local", features = ["native"] }
 nacho-runtime-registry = { path = "../../plugins/runtime-registry", features = ["native"] }
+nacho-sandbox-boat = { path = "../../plugins/sandbox-boat", features = ["native"] }
+nacho-sandbox-cloudflare = { path = "../../plugins/sandbox-cloudflare", features = ["native"] }
+nacho-sandbox-registry = { path = "../../plugins/sandbox-registry", features = ["native"] }
 nacho-swarm = { path = "../../plugins/swarm", features = ["native"] }
 nacho-tools-core = { path = "../../plugins/tools-core", features = ["native"] }
 nacho-commands = { path = "../../plugins/commands", features = ["native"] }

@@ -532,3 +532,34 @@ where
     serde_json::from_str(&response.body)
         .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))
 }
+
+const SANDBOX_POOL_OBJECT: &str = "sandbox-pool";
+
+pub(crate) async fn push_sandbox_pool<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) {
+    if let Ok(payload) =
+        call_json::<_, _, Value>(host, services::SANDBOXES, "export_sync", &Value::Null).await
+        && !payload.is_null()
+    {
+        let action = format!("service/{}/import_sync", services::SANDBOXES);
+        let pool_url = worker_endpoint(config, SANDBOX_POOL_OBJECT, &action);
+        let _ = post_json::<_, _, Value>(host, config, &pool_url, &payload).await;
+        let session_url = worker_endpoint(config, session_id, &action);
+        let _ = post_json::<_, _, Value>(host, config, &session_url, &payload).await;
+    }
+}
+
+pub(crate) async fn pull_sandbox_pool<H: Host>(host: &H, config: &CloudflareConfig) {
+    let action = format!("service/{}/export_sync", services::SANDBOXES);
+    let pool_url = worker_endpoint(config, SANDBOX_POOL_OBJECT, &action);
+    let Ok(payload) = post_json::<_, _, Value>(host, config, &pool_url, &Value::Null).await else {
+        return;
+    };
+    if payload.is_null() {
+        return;
+    }
+    let _ = call_void(host, services::SANDBOXES, "import_sync", &payload).await;
+}
