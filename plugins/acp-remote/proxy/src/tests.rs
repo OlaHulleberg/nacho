@@ -40,6 +40,7 @@ fn sample_req(
             disable_default_tools: true,
             enabled: true,
             launch,
+            auth: None,
         },
         mcp: Some(AcpMcpBinding {
             url: "https://worker.example.com/sessions/sess-1/mcp".to_owned(),
@@ -197,4 +198,118 @@ fn bind_auth_guard_rejects_unauthenticated_non_loopback() {
     assert!(validate_bind_auth(all, Some("secret"), false).is_ok());
     assert!(validate_bind_auth(all, None, true).is_ok());
     assert!(validate_bind_auth(lo, None, false).is_ok());
+}
+
+#[test]
+fn auth_parse_extracts_url_code_and_identity() {
+    let sample = "\x1b[32mOpen https://auth.example.com/device?a=1.\x1b[0m\nEnter code: ABCD-12345\nSigned in as dev@example.com";
+    assert_eq!(
+        crate::auth_parse::extract_url(sample).as_deref(),
+        Some("https://auth.example.com/device?a=1")
+    );
+    assert_eq!(
+        crate::auth_parse::extract_device_code(sample).as_deref(),
+        Some("ABCD-12345")
+    );
+    assert_eq!(
+        crate::auth_parse::extract_identity(sample).as_deref(),
+        Some("dev@example.com")
+    );
+}
+
+#[tokio::test]
+async fn auth_paste_code_flow_works() {
+    use nacho_contracts::acp_remote::{
+        AcpAuthChallengeKind, AcpAuthState, AcpHarnessAuthSpec, AcpProxyAuthStartReq,
+        AcpProxyAuthStatusReq,
+    };
+
+    let state = ProxyState::try_new(Some("tok".to_owned()), 300, false).unwrap();
+    let harness = AcpHarnessProfile {
+        id: "mock-paste".to_owned(),
+        plugin_id: None,
+        label: "Mock Paste".to_owned(),
+        description: String::new(),
+        command: "sh".to_owned(),
+        args: Vec::new(),
+        protocol: AcpProtocol::CliJsonStream,
+        priority: 100,
+        disable_default_tools: true,
+        enabled: true,
+        launch: AcpHarnessLaunchSpec::default(),
+        auth: Some(AcpHarnessAuthSpec {
+            challenge_kind: AcpAuthChallengeKind::PasteCodeBack,
+            login_args: vec![
+                "-c".to_owned(),
+                "echo 'Visit https://auth.example.com/oauth'; read code; [ \"$code\" = 'ok123' ] && echo 'Logged in as user@example.com'".to_owned(),
+            ],
+            status_args: vec!["-c".to_owned(), "echo 'Logged in as user@example.com'".to_owned()],
+            logout_args: Vec::new(),
+            api_key_env: None,
+            help_url: None,
+            prompt_hint: None,
+        }),
+    };
+    let started = crate::auth::start_auth(
+        &state,
+        AcpProxyAuthStartReq {
+            harness: harness.clone(),
+            timeout_secs: Some(30),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        started.verification_url.as_deref(),
+        Some("https://auth.example.com/oauth")
+    );
+    let done = crate::auth::respond_auth(&state, &started.attempt_id, "ok123")
+        .await
+        .unwrap();
+    assert_eq!(done.state, AcpAuthState::SignedIn);
+    assert_eq!(done.identity.as_deref(), Some("user@example.com"));
+
+    let status = crate::auth::check_status(&AcpProxyAuthStatusReq { harness }).await;
+    assert_eq!(status.state, AcpAuthState::SignedIn);
+    assert_eq!(status.identity.as_deref(), Some("user@example.com"));
+}
+
+#[tokio::test]
+async fn auth_secret_key_flow_works() {
+    use nacho_contracts::acp_remote::{
+        AcpAuthChallengeKind, AcpAuthState, AcpHarnessAuthSpec, AcpProxyAuthKeyReq,
+        AcpProxyAuthStatusReq,
+    };
+
+    let key_harness = AcpHarnessProfile {
+        id: "mock-secret".to_owned(),
+        plugin_id: None,
+        label: "Mock Secret".to_owned(),
+        description: String::new(),
+        command: "sh".to_owned(),
+        args: Vec::new(),
+        protocol: AcpProtocol::AcpStdio,
+        priority: 90,
+        disable_default_tools: true,
+        enabled: true,
+        launch: AcpHarnessLaunchSpec::default(),
+        auth: Some(AcpHarnessAuthSpec {
+            challenge_kind: AcpAuthChallengeKind::Secret,
+            api_key_env: Some("MOCK_AGENT_TEST_KEY".to_owned()),
+            ..AcpHarnessAuthSpec::default()
+        }),
+    };
+    let saved = crate::auth::set_auth_key(&AcpProxyAuthKeyReq {
+        harness: key_harness.clone(),
+        secret: "sk-test-value".to_owned(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(saved.state, AcpAuthState::SignedIn);
+    let logged_out = crate::auth::logout_auth(&AcpProxyAuthStatusReq {
+        harness: key_harness,
+    })
+    .await
+    .unwrap();
+    assert_eq!(logged_out.state, AcpAuthState::SignedOut);
 }

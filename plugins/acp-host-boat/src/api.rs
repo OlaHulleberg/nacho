@@ -105,6 +105,8 @@ pub(crate) async fn dispatch<H: Host>(
     match method {
         "ensure_endpoint" => ensure_endpoint(host, decode(input)?).await,
         "sleep" => sleep(host).await,
+        "refresh" => refresh_registration(host).await,
+        "persist_auth" => persist_auth(host).await,
         "export_config" => export_config(host).await,
         "import_config" => import_config(host, input).await,
         "ui_action" => ui_action(host, decode(input)?).await,
@@ -169,6 +171,31 @@ async fn action_sleep_now<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         message: Some("Stopped Boat.dev ACP proxy VM (OAuth state preserved)".to_owned()),
         data: Value::Null,
     })
+}
+
+async fn refresh_registration<H: Host>(host: &H) -> Result<Value, HostError> {
+    let cfg = load_effective_config(host).await?;
+    register_host(host, &cfg).await?;
+    emit_updated(host).await?;
+    Ok(Value::Null)
+}
+
+async fn persist_auth<H: Host>(host: &H) -> Result<Value, HostError> {
+    let Ok(cfg) = require_config(host).await else {
+        return Ok(Value::Null);
+    };
+    let Some(snapshot_name) = cfg.snapshot_name.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Ok(Value::Null);
+    };
+    let Ok(Some(state)) = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY).await else {
+        return Ok(Value::Null);
+    };
+    if state.sandbox_id.is_empty() {
+        return Ok(Value::Null);
+    }
+    let path = format!("/sandboxes/{}/snapshots", state.sandbox_id);
+    let _ = boat_json(host, &cfg, "POST", &path, Some(json!({ "name": snapshot_name }))).await;
+    Ok(Value::Null)
 }
 
 async fn export_config<H: Host>(host: &H) -> Result<Value, HostError> {
@@ -244,6 +271,9 @@ async fn ensure_vm_running<H: Host>(
             let body = json!({ "type": cfg.machine_type, "ttlSeconds": ttl_seconds });
             let path = format!("/sandboxes/{}/resume", state.sandbox_id);
             let _ = boat_json(host, cfg, "POST", &path, Some(body)).await?;
+        } else {
+            let path = format!("/sandboxes/{}/extend", state.sandbox_id);
+            let _ = boat_json(host, cfg, "POST", &path, Some(json!({ "ttlSeconds": ttl_seconds }))).await;
         }
         return Ok(state.sandbox_id);
     }
@@ -450,9 +480,10 @@ async fn register_host<H: Host>(host: &H, cfg: &BoatAcpConfig) -> Result<(), Hos
         id: HOST_ID.to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
-        label: "Boat.dev On-Demand VM".to_owned(),
+        label: "Boat.dev".to_owned(),
         icon: "ship".to_owned(),
-        description: "Wakes a persistent Boat.dev small VM ($0.018/hr) running nacho-acp-proxy on demand and auto-stops it when idle, preserving CLI OAuth logins.".to_owned(),
+        description: "Persistent VMs · runs agents".to_owned(),
+        connection_id: Some("boat".to_owned()),
         kind: AcpHostKind::OnDemand,
         priority: 90,
         readiness: if ready {
@@ -510,7 +541,11 @@ fn extract_field(payload: &Value, field_id: &str, key: &str) -> Option<String> {
     }
     payload
         .get("fields")
-        .and_then(|f| f.get(field_id).or_else(|| f.get(key)))
+        .and_then(|f| {
+            f.get(field_id)
+                .or_else(|| f.get(key))
+                .or_else(|| f.as_object().and_then(|obj| obj.values().next()))
+        })
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())

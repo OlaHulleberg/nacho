@@ -263,6 +263,7 @@ impl NachoSessionDo {
             Arc::new(nacho_acp_harness_claude::AcpHarnessClaudePlugin::new()),
             Arc::new(nacho_acp_harness_codex::AcpHarnessCodexPlugin::new()),
             Arc::new(nacho_acp_harness_vibe::AcpHarnessVibePlugin::new()),
+            Arc::new(nacho_ui_compute::UiComputeNativePlugin::new()),
             Arc::new(SidebarNativePlugin::new()),
             Arc::new(ConversationNativePlugin::new()),
             Arc::new(WorkbenchNativePlugin::new()),

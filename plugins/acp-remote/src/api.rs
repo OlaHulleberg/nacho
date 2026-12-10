@@ -18,6 +18,7 @@ use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSurface};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::auth;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::manifest::{
     CONFIG_KEY, HARNESSES_KEY, HOSTS_KEY, ID, NAMESPACE, PROVIDER_ID, SETTINGS_SECTION_ID,
@@ -97,8 +98,27 @@ pub(crate) async fn dispatch<H: Host>(
         "delete_session" => delete_session(host, decode(input)?).await,
         "sleep_host" => sleep_host(host, decode(input)?).await,
         "check_health" => encode(&run_health_check(host).await?),
+        "auth_status" | "start_auth" | "poll_auth" | "submit_auth" | "cancel_auth"
+        | "set_auth_key" | "logout_auth" => dispatch_auth(host, method, input).await,
         "export_sync" => export_sync(host).await,
         "import_sync" => import_sync(host, decode(input)?).await,
+        _ => Err(unknown(services::ACP_REMOTE, method)),
+    }
+}
+
+async fn dispatch_auth<H: Host>(
+    host: &H,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    match method {
+        "auth_status" => auth::auth_status(host, decode(input)?).await,
+        "start_auth" => auth::start_auth(host, decode(input)?).await,
+        "poll_auth" => auth::poll_auth(host, decode(input)?).await,
+        "submit_auth" => auth::submit_auth(host, decode(input)?).await,
+        "cancel_auth" => auth::cancel_auth(host, decode(input)?).await,
+        "set_auth_key" => auth::set_auth_key(host, decode(input)?).await,
+        "logout_auth" => auth::logout_auth(host, decode(input)?).await,
         _ => Err(unknown(services::ACP_REMOTE, method)),
     }
 }
@@ -455,7 +475,7 @@ async fn run_health_check<H: Host>(host: &H) -> Result<AcpHostStatusRes, HostErr
     })
 }
 
-async fn resolve_active_endpoint<H: Host>(
+pub(crate) async fn resolve_active_endpoint<H: Host>(
     host: &H,
     cfg: &AcpRemoteConfig,
     session_id: &str,
@@ -673,12 +693,14 @@ async fn build_snapshot<H: Host>(host: &H) -> Result<ListAcpRemoteRes, HostError
     ext.sort_by(order_host);
     hosts.extend(ext);
     let harnesses = effective_harnesses(host, &cfg).await?;
+    let auth_statuses = auth::load_cached_statuses(host, &cfg.active_host_id).await;
     Ok(ListAcpRemoteRes {
         active_host_id: cfg.active_host_id,
         idle_timeout_secs: cfg.idle_timeout_secs,
         mcp_public_base_url: cfg.mcp_public_base_url,
         hosts,
         harnesses,
+        auth_statuses,
     })
 }
 
@@ -688,9 +710,10 @@ fn static_http_descriptor(cfg: &AcpRemoteConfig) -> AcpHostDescriptor {
         id: STATIC_HOST_ID.to_owned(),
         plugin_id: ID.to_owned(),
         service: UI_SERVICE.to_owned(),
-        label: "Static / Tunnel Endpoint".to_owned(),
+        label: "Custom host".to_owned(),
         icon: "globe".to_owned(),
-        description: "Connect to a self-hosted nacho-acp-proxy on Proxmox, a tunnel, Podman, Docker, VPS, or localhost.".to_owned(),
+        description: "Your ACP proxy · runs agents".to_owned(),
+        connection_id: None,
         kind: AcpHostKind::StaticHttp,
         priority: 100,
         readiness: if has_url {
@@ -807,7 +830,7 @@ async fn is_host_configured<H: Host>(host: &H, cfg: &AcpRemoteConfig) -> bool {
         .is_some_and(|desc| desc.readiness == AcpHostReadiness::Ready)
 }
 
-async fn find_harness<H: Host>(
+pub(crate) async fn find_harness<H: Host>(
     host: &H,
     cfg: &AcpRemoteConfig,
     model_id: &str,
@@ -824,7 +847,7 @@ async fn find_harness<H: Host>(
         })
 }
 
-async fn load_config<H: Host>(host: &H) -> Result<AcpRemoteConfig, HostError> {
+pub(crate) async fn load_config<H: Host>(host: &H) -> Result<AcpRemoteConfig, HostError> {
     Ok(store::get(host, NAMESPACE, CONFIG_KEY)
         .await?
         .unwrap_or_default())
@@ -876,7 +899,7 @@ async fn load_hosts<H: Host>(
         .unwrap_or_default())
 }
 
-async fn filtered_hosts<H: Host>(
+pub(crate) async fn filtered_hosts<H: Host>(
     host: &H,
 ) -> Result<BTreeMap<String, AcpHostDescriptor>, HostError> {
     let hosts = load_hosts(host).await?;
@@ -947,14 +970,18 @@ fn extract_field(payload: &Value, field_id: &str, key: &str) -> Option<String> {
     }
     payload
         .get("fields")
-        .and_then(|f| f.get(field_id).or_else(|| f.get(key)))
+        .and_then(|f| {
+            f.get(field_id)
+                .or_else(|| f.get(key))
+                .or_else(|| f.as_object().and_then(|obj| obj.values().next()))
+        })
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
 
-async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
+pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
     host.emit(
         topics::UI_UPDATED,
         json!({ "kind": "acp_remote", "plugin_id": ID }),
@@ -978,7 +1005,7 @@ fn failed(message: String) -> UiActionRes {
     }
 }
 
-fn append_url_path(base: &str, suffix: &str) -> String {
+pub(crate) fn append_url_path(base: &str, suffix: &str) -> String {
     let trimmed = base.trim();
     if let Some((before, query)) = trimmed.split_once('?') {
         if let Some((s_path, s_query)) = suffix.split_once('?') {

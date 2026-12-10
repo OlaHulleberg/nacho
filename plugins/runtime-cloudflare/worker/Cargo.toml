@@ -35,6 +35,7 @@ nacho-ui-registry = { path = "../../ui-registry", features = ["native"] }
 nacho-ui-theme-obsidian = { path = "../../ui-theme-obsidian", features = ["native"] }
 nacho-ui-shell = { path = "../../ui-shell", features = ["native"] }
 nacho-ui-sidebar = { path = "../../ui-sidebar", features = ["native"] }
+nacho-ui-compute = { path = "../../ui-compute", features = ["native"] }
 nacho-ui-conversation = { path = "../../ui-conversation", features = ["native"] }
 nacho-ui-workbench = { path = "../../ui-workbench", features = ["native"] }
 nacho-sandbox-registry = { path = "../../sandbox-registry", features = ["native"] }

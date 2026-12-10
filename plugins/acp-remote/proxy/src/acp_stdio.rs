@@ -120,6 +120,7 @@ async fn spawn_acp_process(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    crate::auth::apply_saved_env(&mut cmd, &req.harness.id);
     for (k, v) in acp_child_env(req) {
         cmd.env(k, v);
     }
@@ -139,6 +140,7 @@ async fn spawn_bare_acp(harness: &AcpHarnessProfile) -> Result<WarmAcpProcess, S
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    crate::auth::apply_saved_env(&mut cmd, &harness.id);
     finish_spawn(
         cmd,
         harness.command.clone(),

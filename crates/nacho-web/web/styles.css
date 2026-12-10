@@ -1134,6 +1134,12 @@ button {
   background: var(--nacho-card);
 }
 
+.n-progress-track.is-compact {
+  height: 4px;
+  border: none;
+  background: var(--nacho-border);
+}
+
 .n-progress-fill {
   height: 100%;
   background: var(--nacho-accent);

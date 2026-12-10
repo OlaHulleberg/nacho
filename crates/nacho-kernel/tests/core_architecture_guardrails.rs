@@ -229,6 +229,7 @@ fn generic_registries_and_ui_plugins_avoid_vendor_hardcoding() {
         "plugins/accounts/src",
         "plugins/ui-registry/src",
         "plugins/ui-shell/src",
+        "plugins/ui-compute/src",
         "plugins/ui-sidebar/src",
         "plugins/ui-conversation/src",
         "plugins/ui-workbench/src",

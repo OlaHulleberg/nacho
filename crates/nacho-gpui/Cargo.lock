@@ -4498,6 +4498,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-acp-harness-claude"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+]
+
+[[package]]
+name = "nacho-acp-harness-codex"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+]
+
+[[package]]
+name = "nacho-acp-harness-vibe"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+]
+
+[[package]]
+name = "nacho-acp-host-boat"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "js-sys",
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "nacho-acp-remote"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "js-sys",
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "nacho-catalog-models-dev"
 version = "0.1.0"
 dependencies = [
@@ -4510,6 +4565,17 @@ dependencies = [
 
 [[package]]
 name = "nacho-codemode"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-commands"
 version = "0.1.0"
 dependencies = [
  "nacho-contracts",
@@ -4579,10 +4645,18 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "futures-util",
+ "getrandom 0.3.4",
+ "libc",
  "llm",
  "nacho-accounts",
+ "nacho-acp-harness-claude",
+ "nacho-acp-harness-codex",
+ "nacho-acp-harness-vibe",
+ "nacho-acp-host-boat",
+ "nacho-acp-remote",
  "nacho-catalog-models-dev",
  "nacho-codemode",
+ "nacho-commands",
  "nacho-contracts",
  "nacho-durable-loop",
  "nacho-github",
@@ -4603,14 +4677,19 @@ dependencies = [
  "nacho-runtime-cloudflare",
  "nacho-runtime-local",
  "nacho-runtime-registry",
+ "nacho-sandbox-boat",
+ "nacho-sandbox-cloudflare",
+ "nacho-sandbox-registry",
  "nacho-swarm",
  "nacho-tools-core",
+ "nacho-ui-compute",
  "nacho-ui-conversation",
  "nacho-ui-registry",
  "nacho-ui-shell",
  "nacho-ui-sidebar",
  "nacho-ui-theme-obsidian",
  "nacho-ui-workbench",
+ "nacho-web",
  "reqwest",
  "rpc-acp",
  "rusqlite",
@@ -4632,6 +4711,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 
@@ -4818,6 +4898,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-sandbox-boat"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-sandbox-cloudflare"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-sandbox-registry"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-sdk"
 version = "0.1.0"
 dependencies = [
@@ -4840,6 +4953,18 @@ dependencies = [
 
 [[package]]
 name = "nacho-tools-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nacho-ui-compute"
 version = "0.1.0"
 dependencies = [
  "nacho-contracts",
@@ -4914,6 +5039,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "nacho-web"
+version = "0.1.0"
 
 [[package]]
 name = "naga"

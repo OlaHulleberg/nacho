@@ -6,8 +6,8 @@ mod native;
 use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
-    AcpHarnessLaunchSpec, AcpHarnessProfile, AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery,
-    AcpProtocol,
+    AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
+    AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery, AcpProtocol,
 };
 use nacho_contracts::services;
 
@@ -67,5 +67,16 @@ pub fn profile() -> AcpHarnessProfile {
             jsonl_dialect: AcpJsonlDialect::ThreadItemStream,
             ..AcpHarnessLaunchSpec::default()
         },
+        auth: Some(AcpHarnessAuthSpec {
+            challenge_kind: AcpAuthChallengeKind::EnterCodeOnSite,
+            login_args: vec!["login".to_owned(), "--device-auth".to_owned()],
+            status_args: vec!["login".to_owned(), "status".to_owned()],
+            logout_args: vec!["logout".to_owned()],
+            api_key_env: Some("OPENAI_API_KEY".to_owned()),
+            help_url: Some("https://chatgpt.com".to_owned()),
+            prompt_hint: Some(
+                "Open the sign-in link and enter the one-time device code shown below.".to_owned(),
+            ),
+        }),
     }
 }

@@ -7,6 +7,8 @@ use tokio::io::{BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, oneshot};
 
+use crate::auth::AuthAttemptRecord;
+
 pub(crate) struct WarmAcpProcess {
     pub command: String,
     pub args: Vec<String>,
@@ -58,6 +60,7 @@ pub(crate) struct ProxyState {
     pub internal_secret: String,
     pub http_client: reqwest::Client,
     pub sessions: Arc<Mutex<HashMap<String, SessionRecord>>>,
+    pub auth_attempts: Arc<Mutex<HashMap<String, Arc<Mutex<AuthAttemptRecord>>>>>,
     pub last_global_activity: Arc<Mutex<Instant>>,
 }
 
@@ -80,6 +83,7 @@ impl ProxyState {
             internal_secret: random_hex_secret()?,
             http_client,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            auth_attempts: Arc::new(Mutex::new(HashMap::new())),
             last_global_activity: Arc::new(Mutex::new(Instant::now())),
         })
     }
@@ -192,6 +196,25 @@ impl ProxyState {
         Some(entry)
     }
 
+    pub(crate) async fn insert_auth_attempt(
+        &self,
+        id: String,
+        record: Arc<Mutex<AuthAttemptRecord>>,
+    ) {
+        self.auth_attempts.lock().await.insert(id, record);
+    }
+
+    pub(crate) async fn get_auth_attempt(&self, id: &str) -> Option<Arc<Mutex<AuthAttemptRecord>>> {
+        self.auth_attempts.lock().await.get(id).cloned()
+    }
+
+    pub(crate) async fn remove_auth_attempt(
+        &self,
+        id: &str,
+    ) -> Option<Arc<Mutex<AuthAttemptRecord>>> {
+        self.auth_attempts.lock().await.remove(id)
+    }
+
     pub(crate) async fn reap_idle(&self) -> bool {
         let now = Instant::now();
         let mut guard = self.sessions.lock().await;
@@ -200,12 +223,45 @@ impl ProxyState {
         });
         let empty = guard.is_empty();
         drop(guard);
+        let auth_busy = self.reap_expired_auth_attempts(now).await;
         sweep_stale_temp_files(self.idle_timeout);
-        if self.exit_on_idle && empty {
+        if self.exit_on_idle && empty && !auth_busy {
             let last = *self.last_global_activity.lock().await;
             return now.duration_since(last) >= self.idle_timeout;
         }
         false
+    }
+
+    async fn reap_expired_auth_attempts(&self, now: Instant) -> bool {
+        let attempts: Vec<(String, Arc<Mutex<AuthAttemptRecord>>)> = self
+            .auth_attempts
+            .lock()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut expired_ids = Vec::new();
+        let mut active_pending = false;
+        for (id, rec) in attempts {
+            let mut guard = rec.lock().await;
+            if now >= guard.expires_at {
+                if let Some(child) = guard.child.as_mut() {
+                    let _ = child.kill().await;
+                }
+                guard.child = None;
+                guard.stdin = None;
+                expired_ids.push(id);
+            } else if guard.child.is_some() {
+                active_pending = true;
+            }
+        }
+        if !expired_ids.is_empty() {
+            let mut map = self.auth_attempts.lock().await;
+            for id in expired_ids {
+                map.remove(&id);
+            }
+        }
+        active_pending
     }
 }
 
@@ -220,7 +276,7 @@ fn new_record(idle_timeout: Duration) -> SessionRecord {
     }
 }
 
-fn random_hex_secret() -> Result<String, String> {
+pub(crate) fn random_hex_secret() -> Result<String, String> {
     let mut bytes = [0_u8; 24];
     getrandom::fill(&mut bytes).map_err(|err| format!("failed generating internal secret: {err}"))?;
     let mut out = String::with_capacity(48);
@@ -290,7 +346,7 @@ pub(crate) fn render_template(
         .replace("{mcp_token}", token)
 }
 
-fn command_in_path(bin: &str) -> bool {
+pub(crate) fn command_in_path(bin: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };

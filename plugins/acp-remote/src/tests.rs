@@ -174,6 +174,7 @@ fn sample_harness() -> AcpHarnessProfile {
         disable_default_tools: true,
         enabled: true,
         launch: AcpHarnessLaunchSpec::default(),
+        auth: None,
     }
 }
 

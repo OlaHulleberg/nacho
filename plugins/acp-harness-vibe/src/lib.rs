@@ -6,7 +6,8 @@ mod native;
 use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
-    AcpHarnessLaunchSpec, AcpHarnessProfile, AcpImageDelivery, AcpMcpDelivery, AcpProtocol,
+    AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
+    AcpImageDelivery, AcpMcpDelivery, AcpProtocol,
 };
 use nacho_contracts::services;
 
@@ -45,5 +46,16 @@ pub fn profile() -> AcpHarnessProfile {
             image_delivery: AcpImageDelivery::AcpPromptBlocks,
             ..AcpHarnessLaunchSpec::default()
         },
+        auth: Some(AcpHarnessAuthSpec {
+            challenge_kind: AcpAuthChallengeKind::Secret,
+            login_args: Vec::new(),
+            status_args: Vec::new(),
+            logout_args: Vec::new(),
+            api_key_env: Some("MISTRAL_API_KEY".to_owned()),
+            help_url: Some("https://console.mistral.ai/api-keys".to_owned()),
+            prompt_hint: Some(
+                "Paste a Mistral API key to store securely on the active compute host.".to_owned(),
+            ),
+        }),
     }
 }

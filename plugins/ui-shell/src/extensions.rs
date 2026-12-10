@@ -63,6 +63,8 @@ pub(crate) struct SettingsSectionExtension {
     pub slot: String,
     #[serde(default)]
     pub order: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaces: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +188,14 @@ pub(crate) async fn list_extensions<H: Host>(host: &H) -> Result<ListExtensionsR
         drawers.retain(|x| active.contains(&x.plugin_id));
         providers.retain(|x| active.contains(&x.plugin_id));
         surfaces.retain(|x| active.contains(&x.plugin_id));
+    }
+
+    let replaced_settings: BTreeSet<String> = settings
+        .iter()
+        .flat_map(|section| section.replaces.iter().cloned())
+        .collect();
+    if !replaced_settings.is_empty() {
+        settings.retain(|section| !replaced_settings.contains(&section.id));
     }
 
     views.sort_by(|a, b| order_ext(a.order, &a.id, b.order, &b.id));

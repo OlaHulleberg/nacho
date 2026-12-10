@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt as _;
 use gpui::{Context, Entity, Focusable as _, KeyDownEvent, Window};
 use gpui_component::input::{InputEvent, InputState};
-use nacho_contracts::ui::{UiActionReq, UiPatchOp, UiSnapshot, UiUpdateRes, apply_patch_op};
+use nacho_contracts::ui::{UiActionReq, UiNode, UiPatchOp, UiSnapshot, UiUpdateRes, apply_patch_op};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
@@ -390,6 +390,12 @@ impl NachoApp {
                 self.close_dropdown(cx);
                 return;
             }
+            if let Some(root) = self.ui_root.as_ref()
+                && let Some(req) = find_top_overlay_dismiss(root)
+            {
+                self.dispatch_ui_action(req, cx);
+                return;
+            }
         }
         let input_focused = self.any_text_input_focused(window, cx);
         if let Some(binding) =
@@ -404,6 +410,45 @@ impl NachoApp {
             };
             self.dispatch_ui_action(req, cx);
         }
+    }
+}
+
+pub(super) fn find_top_overlay_dismiss(node: &UiNode) -> Option<UiActionReq> {
+    match node {
+        UiNode::Overlay {
+            id,
+            dismiss,
+            children,
+            ..
+        } => {
+            for child in children.iter().rev() {
+                if let Some(found) = find_top_overlay_dismiss(child) {
+                    return Some(found);
+                }
+            }
+            dismiss.as_ref().map(|target| UiActionReq {
+                surface_id: id.clone(),
+                plugin_id: target.plugin_id.clone(),
+                service: target.service.clone(),
+                action_id: target.action_id.clone(),
+                payload: target.payload.clone(),
+            })
+        }
+        UiNode::Box { children, .. }
+        | UiNode::Clickable { children, .. }
+        | UiNode::Scroll { children, .. }
+        | UiNode::Column { children, .. }
+        | UiNode::Row { children, .. }
+        | UiNode::Grid { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Collapsible { children, .. } => children
+            .iter()
+            .rev()
+            .find_map(find_top_overlay_dismiss),
+        UiNode::SplitPane { first, second, .. } => {
+            find_top_overlay_dismiss(second).or_else(|| find_top_overlay_dismiss(first))
+        }
+        _ => None,
     }
 }
 

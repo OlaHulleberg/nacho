@@ -232,13 +232,24 @@ export function renderContentNode(node, ctx) {
       return h("div", { class: "n-kv" }, [h("span", { class: "n-kv-key" }, node.key), h("span", { class: "n-kv-value" }, node.value)]);
     case "progress": {
       const ratio = node.max === 0 ? 0 : Math.min(1, Math.max(0, node.value / node.max));
+      const fillColor = !node.tone || node.tone === "default" ? "var(--nacho-accent)" : toneDot(node.tone);
+      const track = h(
+        "div",
+        {
+          class: cx("n-progress-track", node.compact && "is-compact"),
+          role: "progressbar",
+          "aria-valuemin": "0",
+          "aria-valuemax": String(node.max),
+          "aria-valuenow": String(node.value),
+        },
+        h("div", { class: "n-progress-fill", style: { width: `${ratio * 100}%`, background: fillColor } }),
+      );
+      if (node.compact) {
+        return h("div", { class: "n-progress is-compact" }, [track]);
+      }
       return h("div", { class: "n-progress" }, [
         h("div", { class: "n-progress-head" }, [h("span", null, node.label ?? "Progress"), h("span", { class: "n-mono" }, `${node.value}/${node.max}`)]),
-        h(
-          "div",
-          { class: "n-progress-track", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": String(node.max), "aria-valuenow": String(node.value) },
-          h("div", { class: "n-progress-fill", style: { width: `${ratio * 100}%` } }),
-        ),
+        track,
       ]);
     }
     case "spinner":

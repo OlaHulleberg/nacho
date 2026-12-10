@@ -359,6 +359,7 @@ async fn execute_cli_spec(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    crate::auth::apply_saved_env(&mut cmd, &req.harness.id);
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }

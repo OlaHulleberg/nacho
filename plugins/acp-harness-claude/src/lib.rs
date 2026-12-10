@@ -4,8 +4,8 @@ mod guest;
 mod native;
 
 use nacho_contracts::acp_remote::{
-    AcpHarnessLaunchSpec, AcpHarnessProfile, AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery,
-    AcpProtocol,
+    AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
+    AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery, AcpProtocol,
 };
 use nacho_contracts::services;
 
@@ -59,5 +59,17 @@ pub fn profile() -> AcpHarnessProfile {
             jsonl_dialect: AcpJsonlDialect::AssistantContentStream,
             ..AcpHarnessLaunchSpec::default()
         },
+        auth: Some(AcpHarnessAuthSpec {
+            challenge_kind: AcpAuthChallengeKind::PasteCodeBack,
+            login_args: vec!["auth".to_owned(), "login".to_owned()],
+            status_args: vec!["auth".to_owned(), "status".to_owned()],
+            logout_args: vec!["auth".to_owned(), "logout".to_owned()],
+            api_key_env: Some("ANTHROPIC_API_KEY".to_owned()),
+            help_url: Some("https://claude.ai".to_owned()),
+            prompt_hint: Some(
+                "Open the sign-in link in your browser, approve access, and paste the code shown."
+                    .to_owned(),
+            ),
+        }),
     }
 }

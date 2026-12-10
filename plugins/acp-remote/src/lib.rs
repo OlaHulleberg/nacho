@@ -1,4 +1,5 @@
 mod api;
+mod auth;
 mod host;
 mod manifest;
 mod store;

@@ -268,9 +268,10 @@ async fn register_provider<H: Host>(host: &H, cfg: &CfSandboxConfig) -> Result<(
         id: PROVIDER_ID.to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
-        label: "Cloudflare Containers".to_owned(),
+        label: "Cloudflare".to_owned(),
         icon: "cloud".to_owned(),
-        description: "On-demand Linux containers attached to your Cloudflare Worker DO with R2 persistence; auto-sleeps after 10m idle.".to_owned(),
+        description: "Containers · sandboxes only".to_owned(),
+        connection_id: Some("cloudflare".to_owned()),
         priority: 90,
         readiness,
         status_detail: Some(detail),
@@ -279,7 +280,7 @@ async fn register_provider<H: Host>(host: &H, cfg: &CfSandboxConfig) -> Result<(
         default_budget: default_cf_budget(),
         rate_card,
         config_fields: Vec::new(),
-        actions: preset_actions(),
+        actions: preset_actions(&cfg.preset),
     };
     let req = RegisterSandboxReq { provider };
     let _ = call_void(host, services::SANDBOXES, "register", &req).await;
@@ -302,7 +303,7 @@ fn default_cf_budget() -> SandboxBudgetPolicy {
     }
 }
 
-fn preset_actions() -> Vec<SandboxActionButton> {
+fn preset_actions(active: &str) -> Vec<SandboxActionButton> {
     vec![
         SandboxActionButton {
             id: "preset-standard".to_owned(),
@@ -310,6 +311,8 @@ fn preset_actions() -> Vec<SandboxActionButton> {
             action: "set_preset".to_owned(),
             icon: Some("cpu".to_owned()),
             payload: Some(json!({ "preset": "standard" })),
+            group: Some("preset".to_owned()),
+            selected: active == "standard" || active.is_empty(),
         },
         SandboxActionButton {
             id: "preset-lite".to_owned(),
@@ -317,6 +320,8 @@ fn preset_actions() -> Vec<SandboxActionButton> {
             action: "set_preset".to_owned(),
             icon: Some("cpu".to_owned()),
             payload: Some(json!({ "preset": "lite" })),
+            group: Some("preset".to_owned()),
+            selected: active == "lite",
         },
         SandboxActionButton {
             id: "preset-basic".to_owned(),
@@ -324,6 +329,8 @@ fn preset_actions() -> Vec<SandboxActionButton> {
             action: "set_preset".to_owned(),
             icon: Some("cpu".to_owned()),
             payload: Some(json!({ "preset": "basic" })),
+            group: Some("preset".to_owned()),
+            selected: active == "basic",
         },
     ]
 }

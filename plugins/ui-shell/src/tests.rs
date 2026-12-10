@@ -447,6 +447,66 @@ fn overlay_slot_omits_spacer_nodes() {
     assert!(matches!(children[1], UiNode::Overlay { .. }));
 }
 
+#[test]
+fn settings_section_replaces_hides_superseded_tabs_until_unregistered() {
+    let host = FakeHost::default();
+    let _ = call_shell(
+        &host,
+        "register_settings_section",
+        json!({
+            "id": "sandboxes",
+            "plugin_id": "nacho.sandbox-registry",
+            "label": "Sandboxes",
+            "icon": "server",
+            "slot": "settings:sandboxes",
+            "order": 35
+        }),
+    );
+    let _ = call_shell(
+        &host,
+        "register_settings_section",
+        json!({
+            "id": "acp-agents",
+            "plugin_id": "nacho.acp-remote",
+            "label": "ACP Agents",
+            "icon": "terminal",
+            "slot": "settings:acp-agents",
+            "order": 36
+        }),
+    );
+    let _ = call_shell(
+        &host,
+        "register_settings_section",
+        json!({
+            "id": "compute",
+            "plugin_id": "nacho.ui-compute",
+            "label": "Compute",
+            "icon": "cpu",
+            "slot": "settings:compute",
+            "order": 35,
+            "replaces": ["sandboxes", "acp-agents"]
+        }),
+    );
+    let ext: crate::extensions::ListExtensionsRes =
+        serde_json::from_value(call_shell(&host, "list_extensions", Value::Null)).unwrap();
+    let ids: Vec<&str> = ext.settings_sections.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec!["compute"]);
+
+    let _ = call_shell(
+        &host,
+        "unregister_plugin",
+        json!({ "plugin_id": "nacho.ui-compute" }),
+    );
+    let ext_after: crate::extensions::ListExtensionsRes =
+        serde_json::from_value(call_shell(&host, "list_extensions", Value::Null)).unwrap();
+    let ids_after: Vec<&str> = ext_after
+        .settings_sections
+        .iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(ids_after, vec!["sandboxes", "acp-agents"]);
+}
+
 fn seeded_slot_cache(center_scoped: bool) -> crate::cache::SlotCache {
     use crate::cache::SlotCache;
     use crate::extensions::{CachedSlotMeta, SlotProvider};

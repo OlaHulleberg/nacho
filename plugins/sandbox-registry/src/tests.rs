@@ -160,6 +160,7 @@ fn provider(id: &str, service: &str, priority: i32, budget: SandboxBudgetPolicy)
         label: format!("Sandbox {id}"),
         icon: "server".to_owned(),
         description: format!("Provider {id}"),
+        connection_id: None,
         priority,
         readiness: SandboxReadiness::Ready,
         status_detail: None,

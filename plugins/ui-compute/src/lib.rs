@@ -1,0 +1,20 @@
+mod api;
+mod auth_actions;
+mod host;
+mod manifest;
+mod model;
+mod state;
+mod store;
+mod ui;
+
+#[cfg(not(feature = "native"))]
+mod guest;
+
+#[cfg(feature = "native")]
+mod native;
+
+#[cfg(feature = "native")]
+pub use native::UiComputeNativePlugin;
+
+#[cfg(test)]
+mod tests;

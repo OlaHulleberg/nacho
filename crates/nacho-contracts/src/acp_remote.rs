@@ -138,6 +138,8 @@ pub struct AcpHostDescriptor {
     pub label: String,
     pub icon: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     #[serde(default)]
     pub kind: AcpHostKind,
     #[serde(default)]
@@ -206,6 +208,125 @@ pub struct AcpHostStatusRes {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpAuthChallengeKind {
+    #[default]
+    EnterCodeOnSite,
+    PasteCodeBack,
+    AwaitApproval,
+    Secret,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpAuthState {
+    #[default]
+    Unknown,
+    SignedOut,
+    Pending,
+    SignedIn,
+    Error,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpHarnessAuthSpec {
+    #[serde(default)]
+    pub challenge_kind: AcpAuthChallengeKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub status_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logout_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpAuthStatus {
+    pub harness_id: String,
+    #[serde(default)]
+    pub host_id: String,
+    #[serde(default)]
+    pub state: AcpAuthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyAuthStartReq {
+    pub harness: AcpHarnessProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpAuthAttempt {
+    pub attempt_id: String,
+    pub harness_id: String,
+    #[serde(default)]
+    pub host_id: String,
+    #[serde(default)]
+    pub challenge_kind: AcpAuthChallengeKind,
+    #[serde(default)]
+    pub state: AcpAuthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyAuthStatusReq {
+    pub harness: AcpHarnessProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyAuthRespondReq {
+    pub response: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyAuthKeyReq {
+    pub harness: AcpHarnessProfile,
+    pub secret: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpHarnessAuthReq {
+    pub harness_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpAuthPollReq {
+    pub attempt_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpAuthSubmitReq {
+    pub attempt_id: String,
+    pub response: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpAuthSetKeyReq {
+    pub harness_id: String,
+    pub secret: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpHarnessProfile {
     pub id: String,
@@ -227,6 +348,8 @@ pub struct AcpHarnessProfile {
     pub enabled: bool,
     #[serde(default)]
     pub launch: AcpHarnessLaunchSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AcpHarnessAuthSpec>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +401,8 @@ pub struct ListAcpRemoteRes {
     pub hosts: Vec<AcpHostDescriptor>,
     #[serde(default)]
     pub harnesses: Vec<AcpHarnessProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_statuses: Vec<AcpAuthStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,0 +1,570 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use nacho_contracts::acp_remote::{
+    AcpAuthAttempt, AcpAuthChallengeKind, AcpAuthState, AcpAuthStatus, AcpHarnessAuthSpec,
+    AcpHarnessProfile, AcpProxyAuthKeyReq, AcpProxyAuthStartReq, AcpProxyAuthStatusReq,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::Mutex;
+
+use crate::auth_parse::{
+    contains_http_scheme, extract_device_code, extract_identity, extract_url, is_safe_env_name,
+    is_safe_id, shell_quote, strip_ansi,
+};
+use crate::state::{ProxyState, command_in_path, random_hex_secret};
+
+const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 600;
+const INITIAL_WAIT_MS: u64 = 2500;
+const RESPOND_WAIT_MS: u64 = 3000;
+const STATUS_TIMEOUT_SECS: u64 = 10;
+
+pub(crate) struct AuthAttemptRecord {
+    pub snapshot: AcpAuthAttempt,
+    pub output: String,
+    pub stdin: Option<ChildStdin>,
+    pub child: Option<Child>,
+    pub expires_at: Instant,
+}
+
+pub(crate) async fn check_status(req: &AcpProxyAuthStatusReq) -> AcpAuthStatus {
+    let harness = &req.harness;
+    let checked_at_ms = Some(now_ms());
+    let Some(spec) = harness.auth.as_ref() else {
+        return AcpAuthStatus {
+            harness_id: harness.id.clone(),
+            host_id: String::new(),
+            state: AcpAuthState::Unknown,
+            identity: None,
+            detail: Some("Managed directly on host".to_owned()),
+            checked_at_ms,
+        };
+    };
+    if let Some(env_var) = spec.api_key_env.as_deref()
+        && has_configured_env_secret(&harness.id, env_var)
+    {
+        return AcpAuthStatus {
+            harness_id: harness.id.clone(),
+            host_id: String::new(),
+            state: AcpAuthState::SignedIn,
+            identity: None,
+            detail: Some("API key configured".to_owned()),
+            checked_at_ms,
+        };
+    }
+    if spec.status_args.is_empty() {
+        return AcpAuthStatus {
+            harness_id: harness.id.clone(),
+            host_id: String::new(),
+            state: AcpAuthState::SignedOut,
+            identity: None,
+            detail: Some("Not signed in".to_owned()),
+            checked_at_ms,
+        };
+    }
+    probe_cli_status(harness, spec, checked_at_ms).await
+}
+
+async fn probe_cli_status(
+    harness: &AcpHarnessProfile,
+    spec: &AcpHarnessAuthSpec,
+    checked_at_ms: Option<u64>,
+) -> AcpAuthStatus {
+    let mut cmd = Command::new(&harness.command);
+    cmd.args(&spec.status_args)
+        .env("NO_COLOR", "1")
+        .env("BROWSER", "none")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_saved_env(&mut cmd, &harness.id);
+    let output = tokio::time::timeout(Duration::from_secs(STATUS_TIMEOUT_SECS), cmd.output()).await;
+    match output {
+        Ok(Ok(out)) => interpret_status_output(&harness.id, out, checked_at_ms),
+        Ok(Err(err)) => AcpAuthStatus {
+            harness_id: harness.id.clone(),
+            host_id: String::new(),
+            state: AcpAuthState::Error,
+            identity: None,
+            detail: Some(format!("Status check failed: {err}")),
+            checked_at_ms,
+        },
+        Err(_) => AcpAuthStatus {
+            harness_id: harness.id.clone(),
+            host_id: String::new(),
+            state: AcpAuthState::Error,
+            identity: None,
+            detail: Some("Status check timed out".to_owned()),
+            checked_at_ms,
+        },
+    }
+}
+
+fn interpret_status_output(
+    harness_id: &str,
+    out: std::process::Output,
+    checked_at_ms: Option<u64>,
+) -> AcpAuthStatus {
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let clean = strip_ansi(&combined);
+    let lower = clean.to_ascii_lowercase();
+    let looks_logged_out = lower.contains("not logged in")
+        || lower.contains("logged out")
+        || lower.contains("unauthenticated")
+        || lower.contains("\"loggedin\":false")
+        || lower.contains("\"logged_in\":false");
+    let signed_in = out.status.success() && !looks_logged_out;
+    let identity = signed_in.then(|| extract_identity(&clean)).flatten();
+    let detail = first_meaningful_line(&clean);
+    AcpAuthStatus {
+        harness_id: harness_id.to_owned(),
+        host_id: String::new(),
+        state: if signed_in {
+            AcpAuthState::SignedIn
+        } else {
+            AcpAuthState::SignedOut
+        },
+        identity,
+        detail,
+        checked_at_ms,
+    }
+}
+
+pub(crate) async fn start_auth(
+    state: &ProxyState,
+    req: AcpProxyAuthStartReq,
+) -> Result<AcpAuthAttempt, String> {
+    let spec = req
+        .harness
+        .auth
+        .clone()
+        .ok_or_else(|| "Harness does not declare an interactive login flow".to_owned())?;
+    if spec.challenge_kind == AcpAuthChallengeKind::Secret || spec.login_args.is_empty() {
+        return Err("Harness uses secret key authentication rather than interactive login".to_owned());
+    }
+    let attempt_id = format!("auth_{}", random_hex_secret()?);
+    let timeout_secs = req.timeout_secs.unwrap_or(DEFAULT_AUTH_TIMEOUT_SECS).clamp(30, 900);
+    let mut child = spawn_login_command(&req.harness.command, &spec.login_args, &req.harness.id)?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let snapshot = AcpAuthAttempt {
+        attempt_id: attempt_id.clone(),
+        harness_id: req.harness.id.clone(),
+        host_id: String::new(),
+        challenge_kind: spec.challenge_kind,
+        state: AcpAuthState::Pending,
+        verification_url: None,
+        user_code: None,
+        identity: None,
+        detail: Some("Starting sign-in...".to_owned()),
+    };
+    let record = Arc::new(Mutex::new(AuthAttemptRecord {
+        snapshot: snapshot.clone(),
+        output: String::new(),
+        stdin,
+        child: Some(child),
+        expires_at: Instant::now() + Duration::from_secs(timeout_secs),
+    }));
+    state.insert_auth_attempt(attempt_id.clone(), record.clone()).await;
+    if let Some(out) = stdout {
+        spawn_output_pump(record.clone(), out);
+    }
+    if let Some(err) = stderr {
+        spawn_output_pump(record.clone(), err);
+    }
+    wait_for_challenge(&record, spec.challenge_kind, INITIAL_WAIT_MS).await;
+    refresh_attempt_exit(&record).await;
+    Ok(record.lock().await.snapshot.clone())
+}
+
+pub(crate) async fn poll_auth(state: &ProxyState, attempt_id: &str) -> Result<AcpAuthAttempt, String> {
+    let Some(record) = state.get_auth_attempt(attempt_id).await else {
+        return Err("Auth attempt not found or expired".to_owned());
+    };
+    refresh_attempt_exit(&record).await;
+    let snap = record.lock().await.snapshot.clone();
+    Ok(snap)
+}
+
+pub(crate) async fn respond_auth(
+    state: &ProxyState,
+    attempt_id: &str,
+    response: &str,
+) -> Result<AcpAuthAttempt, String> {
+    let trimmed = response.trim();
+    if trimmed.is_empty() {
+        return Err("Response code must not be empty".to_owned());
+    }
+    let Some(record) = state.get_auth_attempt(attempt_id).await else {
+        return Err("Auth attempt not found or expired".to_owned());
+    };
+    {
+        let mut guard = record.lock().await;
+        let Some(stdin) = guard.stdin.as_mut() else {
+            return Err("Login process is no longer accepting input".to_owned());
+        };
+        let line = format!("{trimmed}\n");
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|err| format!("Failed sending response to login CLI: {err}"))?;
+        let _ = stdin.flush().await;
+        guard.snapshot.detail = Some("Verifying sign-in...".to_owned());
+    }
+    wait_for_exit(&record, RESPOND_WAIT_MS).await;
+    refresh_attempt_exit(&record).await;
+    Ok(record.lock().await.snapshot.clone())
+}
+
+pub(crate) async fn cancel_auth(state: &ProxyState, attempt_id: &str) -> bool {
+    let Some(record) = state.remove_auth_attempt(attempt_id).await else {
+        return false;
+    };
+    let mut guard = record.lock().await;
+    guard.stdin = None;
+    if let Some(child) = guard.child.as_mut() {
+        let _ = child.kill().await;
+    }
+    true
+}
+
+pub(crate) async fn set_auth_key(req: &AcpProxyAuthKeyReq) -> Result<AcpAuthStatus, String> {
+    let secret = req.secret.trim();
+    if secret.is_empty() {
+        return Err("Secret must not be empty".to_owned());
+    }
+    if !is_safe_id(&req.harness.id) {
+        return Err("Invalid harness identifier".to_owned());
+    }
+    let env_name = req
+        .harness
+        .auth
+        .as_ref()
+        .and_then(|s| s.api_key_env.as_deref())
+        .filter(|name| is_safe_env_name(name))
+        .ok_or_else(|| "Harness does not declare an API key environment variable".to_owned())?;
+    write_saved_env(&req.harness.id, env_name, secret)?;
+    Ok(AcpAuthStatus {
+        harness_id: req.harness.id.clone(),
+        host_id: String::new(),
+        state: AcpAuthState::SignedIn,
+        identity: None,
+        detail: Some("API key configured".to_owned()),
+        checked_at_ms: Some(now_ms()),
+    })
+}
+
+pub(crate) async fn logout_auth(req: &AcpProxyAuthStatusReq) -> Result<AcpAuthStatus, String> {
+    delete_saved_env(&req.harness.id);
+    if let Some(spec) = req.harness.auth.as_ref()
+        && !spec.logout_args.is_empty()
+    {
+        let mut cmd = Command::new(&req.harness.command);
+        cmd.args(&spec.logout_args)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = tokio::time::timeout(Duration::from_secs(STATUS_TIMEOUT_SECS), cmd.status()).await;
+    }
+    Ok(AcpAuthStatus {
+        harness_id: req.harness.id.clone(),
+        host_id: String::new(),
+        state: AcpAuthState::SignedOut,
+        identity: None,
+        detail: Some("Signed out".to_owned()),
+        checked_at_ms: Some(now_ms()),
+    })
+}
+
+pub(crate) fn apply_saved_env(cmd: &mut Command, harness_id: &str) {
+    for (k, v) in load_saved_env(harness_id) {
+        cmd.env(k, v);
+    }
+}
+
+fn spawn_login_command(
+    program: &str,
+    args: &[String],
+    harness_id: &str,
+) -> Result<Child, String> {
+    let no_pty = std::env::var("NACHO_ACP_AUTH_NO_PTY")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut cmd = if !no_pty {
+        build_pty_command(program, args)
+    } else {
+        build_direct_command(program, args)
+    };
+    cmd.env("BROWSER", "none")
+        .env("NO_COLOR", "1")
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_saved_env(&mut cmd, harness_id);
+    cmd.spawn()
+        .map_err(|err| format!("Failed spawning `{program}` for sign-in: {err}"))
+}
+
+fn build_direct_command(program: &str, args: &[String]) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd
+}
+
+#[cfg(target_os = "linux")]
+fn build_pty_command(program: &str, args: &[String]) -> Command {
+    if !command_in_path("script") {
+        return build_direct_command(program, args);
+    }
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(shell_quote(program));
+    for arg in args {
+        parts.push(shell_quote(arg));
+    }
+    let mut cmd = Command::new("script");
+    cmd.args(["-q", "-f", "-e", "-c", &parts.join(" "), "/dev/null"]);
+    cmd
+}
+
+#[cfg(target_os = "macos")]
+fn build_pty_command(program: &str, args: &[String]) -> Command {
+    if !command_in_path("script") {
+        return build_direct_command(program, args);
+    }
+    let mut cmd = Command::new("script");
+    cmd.arg("-q").arg("/dev/null").arg(program).args(args);
+    cmd
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn build_pty_command(program: &str, args: &[String]) -> Command {
+    build_direct_command(program, args)
+}
+
+fn spawn_output_pump<R: AsyncRead + Unpin + Send + 'static>(
+    record: Arc<Mutex<AuthAttemptRecord>>,
+    mut reader: R,
+) {
+    tokio::spawn(async move {
+        let mut buf = [0_u8; 2048];
+        while let Ok(n) = reader.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let chunk = String::from_utf8_lossy(&buf[..n]);
+            let mut guard = record.lock().await;
+            if guard.output.len() < 16_384 {
+                guard.output.push_str(&chunk);
+            }
+            update_snapshot_from_output(&mut guard);
+        }
+    });
+}
+
+fn update_snapshot_from_output(rec: &mut AuthAttemptRecord) {
+    if rec.snapshot.verification_url.is_none() {
+        rec.snapshot.verification_url = extract_url(&rec.output);
+    }
+    if rec.snapshot.challenge_kind == AcpAuthChallengeKind::EnterCodeOnSite
+        && rec.snapshot.user_code.is_none()
+    {
+        rec.snapshot.user_code = extract_device_code(&rec.output);
+    }
+    if rec.snapshot.identity.is_none() {
+        rec.snapshot.identity = extract_identity(&rec.output);
+    }
+    if rec.snapshot.verification_url.is_some() {
+        rec.snapshot.detail = Some(match rec.snapshot.challenge_kind {
+            AcpAuthChallengeKind::EnterCodeOnSite => {
+                "Open the link and enter the code below".to_owned()
+            }
+            AcpAuthChallengeKind::PasteCodeBack => {
+                "Open the link, authorize, and paste the code below".to_owned()
+            }
+            AcpAuthChallengeKind::AwaitApproval => {
+                "Open the link and approve sign-in in your browser".to_owned()
+            }
+            AcpAuthChallengeKind::Secret => "Enter your key".to_owned(),
+        });
+    }
+}
+
+async fn wait_for_challenge(
+    record: &Arc<Mutex<AuthAttemptRecord>>,
+    kind: AcpAuthChallengeKind,
+    max_ms: u64,
+) {
+    let deadline = Instant::now() + Duration::from_millis(max_ms);
+    while Instant::now() < deadline {
+        {
+            let mut guard = record.lock().await;
+            let exited = guard
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten())
+                .is_some();
+            let ready = match kind {
+                AcpAuthChallengeKind::EnterCodeOnSite => {
+                    guard.snapshot.verification_url.is_some() && guard.snapshot.user_code.is_some()
+                }
+                AcpAuthChallengeKind::PasteCodeBack | AcpAuthChallengeKind::AwaitApproval => {
+                    guard.snapshot.verification_url.is_some()
+                }
+                AcpAuthChallengeKind::Secret => true,
+            };
+            if ready || exited {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+}
+
+async fn wait_for_exit(record: &Arc<Mutex<AuthAttemptRecord>>, max_ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(max_ms);
+    while Instant::now() < deadline {
+        refresh_attempt_exit(record).await;
+        if record.lock().await.snapshot.state != AcpAuthState::Pending {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+pub(crate) async fn refresh_attempt_exit(record: &Arc<Mutex<AuthAttemptRecord>>) {
+    let mut guard = record.lock().await;
+    if guard.snapshot.state != AcpAuthState::Pending {
+        return;
+    }
+    if Instant::now() >= guard.expires_at {
+        if let Some(child) = guard.child.as_mut() {
+            let _ = child.kill().await;
+        }
+        guard.child = None;
+        guard.stdin = None;
+        guard.snapshot.state = AcpAuthState::Error;
+        guard.snapshot.detail = Some("Sign-in timed out".to_owned());
+        return;
+    }
+    let status = match guard.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
+        Some(status) => status,
+        None => return,
+    };
+    guard.child = None;
+    guard.stdin = None;
+    update_snapshot_from_output(&mut guard);
+    if status.success() {
+        guard.snapshot.state = AcpAuthState::SignedIn;
+        guard.snapshot.detail = Some("Signed in".to_owned());
+    } else {
+        guard.snapshot.state = AcpAuthState::Error;
+        guard.snapshot.detail = Some(
+            first_error_line(&strip_ansi(&guard.output))
+                .unwrap_or_else(|| format!("Login exited with status {status}")),
+        );
+    }
+}
+
+fn env_dir() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("NACHO_ACP_STATE_DIR")
+        && !custom.trim().is_empty()
+    {
+        return Some(PathBuf::from(custom).join("env"));
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".config/nacho-acp-proxy/env"))
+}
+
+fn env_file_path(harness_id: &str) -> Option<PathBuf> {
+    if !is_safe_id(harness_id) {
+        return None;
+    }
+    Some(env_dir()?.join(format!("{harness_id}.env")))
+}
+
+fn write_saved_env(harness_id: &str, key: &str, value: &str) -> Result<(), String> {
+    let path = env_file_path(harness_id)
+        .ok_or_else(|| "Unable to determine secret storage path".to_owned())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| format!("Failed creating config dir: {err}"))?;
+    }
+    let sanitized = value.replace(['\r', '\n'], "");
+    std::fs::write(&path, format!("{key}={sanitized}\n"))
+        .map_err(|err| format!("Failed writing secret file: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn delete_saved_env(harness_id: &str) {
+    if let Some(path) = env_file_path(harness_id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn load_saved_env(harness_id: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some(path) = env_file_path(harness_id) else {
+        return map;
+    };
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return map;
+    };
+    for line in content.lines() {
+        if let Some((k, v)) = line.split_once('=')
+            && is_safe_env_name(k.trim())
+            && !v.trim().is_empty()
+        {
+            map.insert(k.trim().to_owned(), v.trim().to_owned());
+        }
+    }
+    map
+}
+
+fn has_configured_env_secret(harness_id: &str, env_var: &str) -> bool {
+    if std::env::var(env_var)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
+    load_saved_env(harness_id)
+        .get(env_var)
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn first_meaningful_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('{'))
+        .map(|line| line.chars().take(120).collect())
+}
+
+fn first_error_line(text: &str) -> Option<String> {
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !contains_http_scheme(line))
+        .map(|line| line.chars().take(140).collect())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}

@@ -380,6 +380,10 @@ pub enum UiNode {
         max: u32,
         #[serde(default)]
         label: Option<String>,
+        #[serde(default)]
+        tone: UiTone,
+        #[serde(default)]
+        compact: bool,
     },
     WindowControls,
     Divider,
