@@ -392,6 +392,7 @@ fn test_turn_req(base_url: String) -> RunTurnReq {
             max_tokens: None,
             reasoning_effort: None,
             account_id: None,
+            permission_mode: None,
         },
         max_steps: 4,
         step_budget: None,

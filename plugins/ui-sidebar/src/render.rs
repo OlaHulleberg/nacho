@@ -19,12 +19,13 @@ use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
 use crate::projects::{self, ProjectView};
 use crate::runtime::{self, RuntimeView};
-use crate::state::{self, StudioState};
+use crate::state::{self, SidebarUiState, StudioState};
 
 pub(crate) const SURFACE_ID: &str = "nacho.ui.sidebar.left-rail";
 
 struct ThreadMeta<'a> {
     studio: &'a StudioState,
+    sidebar_ui: &'a SidebarUiState,
     runtimes: &'a RuntimeView,
     project_name: &'a str,
     provider_icon: Option<&'a str>,
@@ -35,6 +36,7 @@ struct ThreadMeta<'a> {
 
 struct ThreadListInput<'a> {
     studio: &'a StudioState,
+    sidebar_ui: &'a SidebarUiState,
     sessions: &'a [SessionMeta],
     runtimes: &'a RuntimeView,
     projects: &'a ProjectView,
@@ -73,14 +75,15 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
     let studio = studio?;
     let views = load_shell_views(host).await;
     let root = if studio.sidebar_open {
-        let ((sessions, projects), provider_icon) = join2(
+        let ((sessions, projects), (provider_icon, sidebar_ui)) = join2(
             join2(load_sessions(host), projects::load(host)),
-            load_provider_icon(host),
+            join2(load_provider_icon(host), state::load_sidebar_ui(host)),
         )
         .await;
         let running_ids = load_running_sessions(host, &sessions).await;
         let list_input = ThreadListInput {
             studio: &studio,
+            sidebar_ui: &sidebar_ui,
             sessions: &sessions,
             runtimes: &runtimes,
             projects: &projects,
@@ -95,8 +98,10 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
         let mut children = vec![top_bar()];
         children.extend(top_ext);
         children.push(search(&studio));
-        children.push(project_shelf(&projects));
         children.push(threads(&list_input));
+        if let Some(archived) = archived_dock(&list_input) {
+            children.push(archived);
+        }
         children.extend(footer_ext);
         children.push(profile_dock(&studio, &runtimes, &accounts, &views));
         nodes::panel(children)
@@ -254,81 +259,43 @@ fn top_bar() -> UiNode {
 }
 
 fn search(studio: &StudioState) -> UiNode {
-    let input = UiNode::TextInput {
-        field_id: "sidebar_search".to_owned(),
-        placeholder: "Search threads".to_owned(),
-        value: studio.search_query.clone(),
-        icon: Some("search".to_owned()),
-        shortcut_hint: Some("Ctrl+K".to_owned()),
-        masked: false,
-        service: SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        submit_action: Some("set_search".to_owned()),
-    };
+    let input = nodes::boxed(
+        NodeStyle {
+            flex_grow: Some(1),
+            ..NodeStyle::default()
+        },
+        vec![UiNode::TextInput {
+            field_id: "sidebar_search".to_owned(),
+            placeholder: "Search threads".to_owned(),
+            value: studio.search_query.clone(),
+            icon: Some("search".to_owned()),
+            shortcut_hint: Some("Ctrl+K".to_owned()),
+            masked: false,
+            service: SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            submit_action: Some("set_search".to_owned()),
+        }],
+    );
+    let workspaces = Action::new(
+        "rail-project-switch",
+        "service.ui.conversation",
+        "set_settings_tab",
+    )
+    .icon("folder")
+    .tooltip("Workspaces")
+    .variant(ButtonVariant::Icon)
+    .payload(json!({ "tab": "workspaces" }))
+    .build();
     nodes::boxed(
         NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(4),
             padding_x: Some(10),
             padding_y: Some(8),
             ..NodeStyle::default()
         },
-        vec![input],
-    )
-}
-
-fn project_shelf(projects: &ProjectView) -> UiNode {
-    let Some(project) = &projects.active else {
-        return nodes::boxed(
-            NodeStyle {
-                padding_x: Some(12),
-                padding_y: Some(6),
-                ..NodeStyle::default()
-            },
-            vec![nodes::label(
-                "No workspace yet",
-                TextSize::Xs,
-                UiTone::Muted,
-                false,
-            )],
-        );
-    };
-    let items = vec![
-        nodes::icon("folder", 13, UiTone::Muted),
-        nodes::label(project.name.as_str(), TextSize::Sm, UiTone::Default, true),
-    ];
-    let right = match &project.git_branch {
-        Some(branch) => vec![UiNode::Badge {
-            label: branch.clone(),
-            tone: UiTone::Muted,
-        }],
-        None => Vec::new(),
-    };
-    let row = UiNode::Clickable {
-        id: "rail-project-switch".to_owned(),
-        style: NodeStyle {
-            axis: Axis::Horizontal,
-            padding_x: Some(8),
-            padding_y: Some(5),
-            radius: Some(7),
-            align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            gap: Some(6),
-            ..NodeStyle::default()
-        },
-        active: false,
-        service: "service.ui.conversation".to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "set_settings_tab".to_owned(),
-        payload: json!({ "tab": "workspaces" }),
-        children: vec![nodes::row(6, items), nodes::row(4, right)],
-        context_menu: Vec::new(),
-    };
-    nodes::boxed(
-        NodeStyle {
-            padding_x: Some(8),
-            padding_y: Some(2),
-            ..NodeStyle::default()
-        },
-        vec![row],
+        vec![input, workspaces],
     )
 }
 
@@ -380,32 +347,19 @@ fn expand_running_to_roots(
 
 fn threads(input: &ThreadListInput<'_>) -> UiNode {
     let query = input.studio.search_query.to_lowercase();
+    let archiving = input.sidebar_ui.archiving_session_id.as_deref();
     let matched: Vec<&SessionMeta> = input
         .sessions
         .iter()
-        .filter(|session| !session.is_subagent() && matches(session, &query))
+        .filter(|session| {
+            !session.is_subagent()
+                && (!session.archived || archiving == Some(session.id.as_str()))
+                && matches(session, &query)
+        })
         .collect();
     let child_counts = count_running_subagents(input.sessions, input.running_ids);
     let effective_running = expand_running_to_roots(input.sessions, input.running_ids);
-    let active_root = input
-        .studio
-        .selected_session_id
-        .as_deref()
-        .map(|id| root_ancestor(id, input.sessions));
-    let project_name = input
-        .projects
-        .active
-        .as_ref()
-        .map_or("No project", |project| project.name.as_str());
-    let meta = ThreadMeta {
-        studio: input.studio,
-        runtimes: input.runtimes,
-        project_name,
-        provider_icon: input.provider_icon,
-        child_counts: &child_counts,
-        running_ids: &effective_running,
-        active_root_id: active_root,
-    };
+    let meta = build_thread_meta(input, &child_counts, &effective_running);
     let children = if matched.is_empty() {
         empty_threads(&query)
     } else {
@@ -428,6 +382,125 @@ fn threads(input: &ThreadListInput<'_>) -> UiNode {
         on_near_start: None,
         on_near_end: None,
         children,
+    }
+}
+
+fn build_thread_meta<'a>(
+    input: &'a ThreadListInput<'a>,
+    child_counts: &'a BTreeMap<String, usize>,
+    effective_running: &'a BTreeSet<String>,
+) -> ThreadMeta<'a> {
+    let active_root = input
+        .studio
+        .selected_session_id
+        .as_deref()
+        .map(|id| root_ancestor(id, input.sessions));
+    let project_name = input
+        .projects
+        .active
+        .as_ref()
+        .map_or("No project", |project| project.name.as_str());
+    ThreadMeta {
+        studio: input.studio,
+        sidebar_ui: input.sidebar_ui,
+        runtimes: input.runtimes,
+        project_name,
+        provider_icon: input.provider_icon,
+        child_counts,
+        running_ids: effective_running,
+        active_root_id: active_root,
+    }
+}
+
+fn archived_dock(input: &ThreadListInput<'_>) -> Option<UiNode> {
+    let query = input.studio.search_query.to_lowercase();
+    let archived: Vec<&SessionMeta> = input
+        .sessions
+        .iter()
+        .filter(|session| {
+            !session.is_subagent() && session.archived && matches(session, &query)
+        })
+        .collect();
+    if archived.is_empty() {
+        return None;
+    }
+    let open = input.sidebar_ui.archived_open;
+    let toggle = archived_toggle_bar(archived.len(), open);
+    if !open {
+        return Some(toggle);
+    }
+    let list = archived_thread_list(input, archived);
+    Some(nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            ..NodeStyle::default()
+        },
+        vec![toggle, list],
+    ))
+}
+
+fn archived_toggle_bar(count: usize, open: bool) -> UiNode {
+    let chevron = if open { "chevron-down" } else { "chevron-right" };
+    let right = nodes::row(
+        6,
+        vec![
+            nodes::label(count.to_string(), TextSize::Xs, UiTone::Muted, false),
+            nodes::icon(chevron, 13, UiTone::Muted),
+        ],
+    );
+    UiNode::Clickable {
+        id: "sidebar-archived-toggle".to_owned(),
+        style: NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            justify: Some(Justify::Between),
+            padding_x: Some(14),
+            padding_y: Some(10),
+            border: Some(BorderSide::Top),
+            ..NodeStyle::default()
+        },
+        active: false,
+        service: SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "toggle_archived".to_owned(),
+        payload: json!({}),
+        children: vec![
+            nodes::label("Archived", TextSize::Sm, UiTone::Muted, false),
+            right,
+        ],
+        context_menu: Vec::new(),
+    }
+}
+
+fn archived_thread_list(input: &ThreadListInput<'_>, archived: Vec<&SessionMeta>) -> UiNode {
+    let child_counts = count_running_subagents(input.sessions, input.running_ids);
+    let effective_running = expand_running_to_roots(input.sessions, input.running_ids);
+    let meta = build_thread_meta(input, &child_counts, &effective_running);
+    let items: Vec<UiNode> = archived
+        .into_iter()
+        .map(|session| thread_card(&meta, session))
+        .collect();
+    UiNode::Scroll {
+        id: "sidebar-archived-list".to_owned(),
+        style: NodeStyle {
+            axis: Axis::Vertical,
+            max_height_pct: Some(38),
+            padding_x: Some(8),
+            padding_y: Some(4),
+            gap: Some(6),
+            animation: Some(AnimationSpec {
+                kind: AnimationKind::SlideDown,
+                duration_ms: 175,
+                easing: AnimationEasing::EaseOut,
+                repeat: false,
+                live: false,
+            }),
+            ..NodeStyle::default()
+        },
+        mode: nacho_contracts::ui::ScrollMode::Standard,
+        on_near_start: None,
+        on_near_end: None,
+        children: items,
     }
 }
 
@@ -517,6 +590,14 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
         UiTone::Default,
         selected,
     );
+    let archiving = meta.sidebar_ui.archiving_session_id.as_deref() == Some(session.id.as_str());
+    let animation = archiving.then_some(AnimationSpec {
+        kind: AnimationKind::CollapseOut,
+        duration_ms: 210,
+        easing: AnimationEasing::EaseOut,
+        repeat: false,
+        live: true,
+    });
     let bottom_row = thread_card_bottom(meta, session);
     UiNode::Clickable {
         id: format!("thread-{}", session.id),
@@ -527,6 +608,7 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
             gap: Some(5),
             radius: Some(9),
             hover_group: Some(group_id),
+            animation,
             ..NodeStyle::default()
         },
         active: selected,
@@ -540,7 +622,7 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
 }
 
 fn thread_context_menu(session: &SessionMeta) -> Vec<DropdownItem> {
-    vec![
+    let mut items = vec![
         DropdownItem {
             id: format!("ctx-copy-id-{}", session.id),
             label: "Copy thread ID".to_owned(),
@@ -549,6 +631,8 @@ fn thread_context_menu(session: &SessionMeta) -> Vec<DropdownItem> {
             badge: None,
             group: None,
             group_icon: None,
+            subgroup: None,
+            subgroup_icon: None,
             divider: MenuDivider::None,
             active: false,
             disabled: false,
@@ -559,25 +643,71 @@ fn thread_context_menu(session: &SessionMeta) -> Vec<DropdownItem> {
             payload: json!({ "text": &session.id }),
             pin: None,
         },
-        DropdownItem {
-            id: format!("ctx-del-thread-{}", session.id),
-            label: "Delete thread".to_owned(),
-            subtitle: None,
-            icon: Some("x".to_owned()),
-            badge: None,
-            group: None,
-            group_icon: None,
+    ];
+    if session.archived {
+        items.push(menu_action_item(ThreadMenuSpec {
+            id: format!("ctx-restore-thread-{}", session.id),
+            label: "Restore thread",
+            icon: "rotate-ccw",
+            tone: UiTone::Default,
+            action_id: "unarchive_session",
+            session_id: &session.id,
             divider: MenuDivider::Before,
-            active: false,
-            disabled: false,
+        }));
+        items.push(menu_action_item(ThreadMenuSpec {
+            id: format!("ctx-del-thread-{}", session.id),
+            label: "Delete permanently",
+            icon: "trash",
             tone: UiTone::Danger,
-            service: SERVICE.to_owned(),
-            plugin_id: ID.to_owned(),
-            action_id: "delete_session".to_owned(),
-            payload: json!({ "session_id": &session.id }),
-            pin: None,
-        },
-    ]
+            action_id: "delete_session",
+            session_id: &session.id,
+            divider: MenuDivider::None,
+        }));
+    } else {
+        items.push(menu_action_item(ThreadMenuSpec {
+            id: format!("ctx-archive-thread-{}", session.id),
+            label: "Archive thread",
+            icon: "archive",
+            tone: UiTone::Default,
+            action_id: "archive_session",
+            session_id: &session.id,
+            divider: MenuDivider::Before,
+        }));
+    }
+    items
+}
+
+struct ThreadMenuSpec<'a> {
+    id: String,
+    label: &'a str,
+    icon: &'a str,
+    tone: UiTone,
+    action_id: &'a str,
+    session_id: &'a str,
+    divider: MenuDivider,
+}
+
+fn menu_action_item(spec: ThreadMenuSpec<'_>) -> DropdownItem {
+    DropdownItem {
+        id: spec.id,
+        label: spec.label.to_owned(),
+        subtitle: None,
+        icon: Some(spec.icon.to_owned()),
+        badge: None,
+        group: None,
+        group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
+        divider: spec.divider,
+        active: false,
+        disabled: false,
+        tone: spec.tone,
+        service: SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: spec.action_id.to_owned(),
+        payload: json!({ "session_id": spec.session_id }),
+        pin: None,
+    }
 }
 
 fn thread_card_top(
@@ -611,7 +741,7 @@ fn thread_card_top(
         right_items.push(nodes::icon(icon_name, 11, UiTone::Muted));
         right_items.push(nodes::label(kind_label, TextSize::Xs, UiTone::Muted, false));
     }
-    right_items.push(delete_trigger(session, group_id));
+    right_items.push(archive_trigger(session, group_id));
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -635,17 +765,28 @@ fn child_badge(title: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn delete_trigger(session: &SessionMeta, group_id: &str) -> UiNode {
-    let button = Action::new(
-        &format!("thread-del-{}", session.id),
-        SERVICE,
-        "delete_session",
-    )
-    .icon("x")
-    .tooltip("Delete thread")
-    .variant(ButtonVariant::CompactIcon)
-    .payload(json!({ "session_id": &session.id }))
-    .build();
+fn archive_trigger(session: &SessionMeta, group_id: &str) -> UiNode {
+    let (id, action_id, icon, tooltip) = if session.archived {
+        (
+            format!("thread-restore-{}", session.id),
+            "unarchive_session",
+            "rotate-ccw",
+            "Restore thread",
+        )
+    } else {
+        (
+            format!("thread-archive-{}", session.id),
+            "archive_session",
+            "archive",
+            "Archive thread",
+        )
+    };
+    let button = Action::new(&id, SERVICE, action_id)
+        .icon(icon)
+        .tooltip(tooltip)
+        .variant(ButtonVariant::CompactIcon)
+        .payload(json!({ "session_id": &session.id }))
+        .build();
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -786,8 +927,6 @@ fn profile_menu(
     views: &[ShellViewExt],
     compact: bool,
 ) -> UiNode {
-    let target = runtimes.default_target();
-    let runtime_label = runtime::footer_label(&target);
     let (title, subtitle, tone) = profile_summary(runtimes, accounts);
     let label = if compact { String::new() } else { title };
     UiNode::Dropdown {
@@ -807,13 +946,7 @@ fn profile_menu(
             repeat: false,
             live: false,
         }),
-        items: profile_menu_items(
-            studio,
-            accounts,
-            views,
-            &runtime_label,
-            runtime::icon(&target),
-        ),
+        items: profile_menu_items(studio, accounts, views),
         side_panel: None,
     }
 }
@@ -822,11 +955,9 @@ fn profile_menu_items(
     studio: &StudioState,
     accounts: &ListAccountsRes,
     views: &[ShellViewExt],
-    runtime_label: &str,
-    runtime_icon: &str,
 ) -> Vec<DropdownItem> {
     let mut items = studio_menu_items(studio, views);
-    items.extend(preference_menu_items(studio, runtime_label, runtime_icon));
+    items.extend(preference_menu_items(studio));
     items.extend(account_menu_items(accounts));
     items
 }
@@ -863,6 +994,8 @@ fn account_menu_item(provider: &AccountProvider, divider: MenuDivider) -> Option
                 badge: None,
                 group: Some("Account".to_owned()),
                 group_icon: None,
+                subgroup: None,
+                subgroup_icon: None,
                 divider,
                 active: false,
                 disabled: false,
@@ -875,30 +1008,42 @@ fn account_menu_item(provider: &AccountProvider, divider: MenuDivider) -> Option
             })
         }
         AccountStatus::SignedOut | AccountStatus::Error | AccountStatus::SigningIn => {
-            let action = provider.sign_in_action.as_deref()?;
-            Some(DropdownItem {
-                id: format!("account-signin-{}", provider.id),
-                label: format!("Sign in to {}", provider.label),
-                subtitle: provider
-                    .detail
-                    .clone()
-                    .or_else(|| Some("Connect account".to_owned())),
-                icon: Some("log-in".to_owned()),
-                badge: None,
-                group: Some("Account".to_owned()),
-                group_icon: None,
-                divider,
-                active: false,
-                disabled: provider.status == AccountStatus::SigningIn,
-                tone: UiTone::Accent,
-                service: provider.service.clone(),
-                plugin_id: provider.plugin_id.clone(),
-                action_id: action.to_owned(),
-                payload: Value::Null,
-                pin: None,
-            })
+            account_sign_in_item(provider, divider)
         }
     }
+}
+
+fn account_sign_in_item(provider: &AccountProvider, divider: MenuDivider) -> Option<DropdownItem> {
+    let action = provider.sign_in_action.as_deref()?;
+    let connecting = provider.status == AccountStatus::SigningIn;
+    let label = if connecting {
+        format!("Connecting {}...", provider.label)
+    } else {
+        format!("Sign in to {}", provider.label)
+    };
+    Some(DropdownItem {
+        id: format!("account-signin-{}", provider.id),
+        label,
+        subtitle: provider
+            .detail
+            .clone()
+            .or_else(|| Some("Connect account".to_owned())),
+        icon: Some(if connecting { "loader-circle" } else { "log-in" }.to_owned()),
+        badge: None,
+        group: Some("Account".to_owned()),
+        group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
+        divider,
+        active: false,
+        disabled: connecting,
+        tone: UiTone::Accent,
+        service: provider.service.clone(),
+        plugin_id: provider.plugin_id.clone(),
+        action_id: action.to_owned(),
+        payload: Value::Null,
+        pin: None,
+    })
 }
 
 fn studio_menu_items(studio: &StudioState, views: &[ShellViewExt]) -> Vec<DropdownItem> {
@@ -906,7 +1051,7 @@ fn studio_menu_items(studio: &StudioState, views: &[ShellViewExt]) -> Vec<Dropdo
         (
             "nav-settings",
             "Settings",
-            "Models, runtimes & appearance",
+            "Agents, workspaces & appearance",
             "sliders-horizontal",
             "settings",
         ),
@@ -961,11 +1106,7 @@ fn studio_menu_items(studio: &StudioState, views: &[ShellViewExt]) -> Vec<Dropdo
     items
 }
 
-fn preference_menu_items(
-    studio: &StudioState,
-    runtime_label: &str,
-    runtime_icon: &str,
-) -> Vec<DropdownItem> {
+fn preference_menu_items(studio: &StudioState) -> Vec<DropdownItem> {
     let (theme_label, theme_icon) = if studio.is_dark() {
         ("Light mode", "sun")
     } else {
@@ -984,20 +1125,6 @@ fn preference_menu_items(
             service: "service.ui.theme",
             action_id: "toggle_mode",
             payload: Value::Null,
-        }
-        .build(),
-        MenuItemSpec {
-            id: "rail-runtime-settings",
-            label: "Execution runtime",
-            subtitle: None,
-            icon: runtime_icon,
-            badge: Some(runtime_label),
-            group: Some("Preferences"),
-            separator_before: false,
-            active: false,
-            service: "service.ui.conversation",
-            action_id: "set_settings_tab",
-            payload: json!({ "tab": "runtimes" }),
         }
         .build(),
     ]
@@ -1027,6 +1154,8 @@ impl MenuItemSpec<'_> {
             badge: self.badge.map(str::to_owned),
             group: self.group.map(str::to_owned),
             group_icon: None,
+            subgroup: None,
+            subgroup_icon: None,
             divider: if self.separator_before {
                 MenuDivider::Before
             } else {

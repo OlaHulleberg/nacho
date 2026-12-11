@@ -20,22 +20,58 @@ struct FakeHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
     registered: Mutex<Vec<RegisterAcpHostReq>>,
     stopped: Mutex<bool>,
+    resumed: Mutex<usize>,
+    listed_sandboxes: Mutex<Vec<Value>>,
+    created_count: Mutex<usize>,
+    fail_first_cmd_504: Mutex<bool>,
+    shell_branch: Mutex<Option<String>>,
 }
 
 impl FakeHost {
     fn handle_http(&self, input: Value) -> Result<Value, HostError> {
         let req: HttpRequest = serde_json::from_value(input).unwrap();
+        if req.url.ends_with("/commands") {
+            let mut fail_once = self.fail_first_cmd_504.lock().unwrap();
+            if *fail_once {
+                *fail_once = false;
+                return encode(&HttpResponse {
+                    status: 504,
+                    headers: BTreeMap::new(),
+                    body: json!({
+                        "ok": false,
+                        "status": 504,
+                        "code": "sandbox_unresponsive",
+                        "message": "Sandbox did not answer."
+                    })
+                    .to_string(),
+                });
+            }
+        }
         let body = if req.method == "POST" && req.url.ends_with("/sandboxes") {
+            let payload: Value = serde_json::from_str(req.body.as_deref().unwrap_or("{}")).unwrap();
+            assert_eq!(payload["name"], json!("Nacho ACP Proxy"));
+            *self.created_count.lock().unwrap() += 1;
+            json!({ "ok": true, "sandbox": { "id": "bx_acp_1", "state": "ready" } })
+        } else if req.method == "GET" && req.url.ends_with("/sandboxes") {
+            json!({ "ok": true, "sandboxes": self.listed_sandboxes.lock().unwrap().clone() })
+        } else if req.method == "GET" && req.url.contains("/sandboxes/bx_acp_1") {
             json!({ "ok": true, "sandbox": { "id": "bx_acp_1", "state": "ready" } })
         } else if req.url.ends_with("/host") {
+            let payload: Value = serde_json::from_str(req.body.as_deref().unwrap_or("{}")).unwrap();
+            assert_eq!(payload["public"], json!(true));
             json!({
                 "ok": true,
-                "url": "https://bx-acp-1-7430.on.boat.dev?_token=tok123",
-                "isProtected": true
+                "url": "https://bx-acp-1-7430.on.boat.dev",
+                "isProtected": false
             })
         } else if req.url.ends_with("/stop") {
             *self.stopped.lock().unwrap() = true;
             json!({ "ok": true })
+        } else if req.url.ends_with("/resume") {
+            *self.resumed.lock().unwrap() += 1;
+            json!({ "ok": true })
+        } else if req.url.ends_with("/commands") {
+            json!({ "ok": true, "exitCode": 0, "stdout": "READY\n", "stderr": "" })
         } else {
             json!({ "ok": true })
         };
@@ -82,6 +118,13 @@ impl Host for FakeHost {
                 Ok(Value::Null)
             }
             (services::HTTP, "request") => self.handle_http(input),
+            (services::SHELL_LOCAL, "run") => {
+                let branch = self.shell_branch.lock().unwrap().clone();
+                match branch {
+                    Some(b) => Ok(json!({ "exit_code": 0, "stdout": format!("{b}\n"), "stderr": "" })),
+                    None => Ok(json!({ "exit_code": 1, "stdout": "", "stderr": "" })),
+                }
+            }
             _ => Err(HostError::new("unknown_method", format!("{service}.{method}"))),
         };
         Box::pin(async move { out })
@@ -107,16 +150,14 @@ fn reuses_boat_key_provisions_and_exposes_private_https_proxy() {
             encode(&EnsureAcpEndpointReq {
                 session_id: "s1".to_owned(),
                 idle_timeout_secs: 600,
+                force_refresh: false,
             })
             .unwrap(),
         ))
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        ep.endpoint_url,
-        "https://bx-acp-1-7430.on.boat.dev?_token=tok123"
-    );
+    assert_eq!(ep.endpoint_url, "https://bx-acp-1-7430.on.boat.dev");
     assert!(ep.ephemeral);
     let auth = ep.headers.get("authorization").cloned().unwrap();
     assert!(auth.starts_with("Bearer nacp_"));
@@ -129,6 +170,7 @@ fn reuses_boat_key_provisions_and_exposes_private_https_proxy() {
             encode(&EnsureAcpEndpointReq {
                 session_id: "s1".to_owned(),
                 idle_timeout_secs: 600,
+                force_refresh: false,
             })
             .unwrap(),
         ))
@@ -139,4 +181,152 @@ fn reuses_boat_key_provisions_and_exposes_private_https_proxy() {
 
     let _ = block_on(api::dispatch(&host, SERVICE, "sleep", Value::Null)).unwrap();
     assert!(*host.stopped.lock().unwrap());
+}
+
+#[test]
+fn release_install_script_uses_prebuilt_binary_and_low_memory_fallback() {
+    let host = FakeHost::default();
+    let release_cfg = api::BoatAcpConfig {
+        proxy_channel: Some("release".to_owned()),
+        ..api::BoatAcpConfig::default()
+    };
+    let release_spec = block_on(crate::provision::resolve_install_spec(
+        &host,
+        &release_cfg,
+        false,
+    ));
+    assert_eq!(release_spec.source_refs, vec!["main".to_owned()]);
+    assert!(
+        release_spec
+            .binary_urls
+            .iter()
+            .any(|u| u.contains("acp-proxy-latest"))
+    );
+    let script = crate::provision::build_install_script(&release_spec);
+    assert!(!script.contains("pkill -f"));
+    assert!(script.contains("pkill -x"));
+    assert!(script.contains("CARGO_BUILD_JOBS=1"));
+    assert!(script.contains("CARGO_PROFILE_DEV_DEBUG=0"));
+    assert!(script.contains("flock 9"));
+    assert!(!script.contains("--release"));
+
+    let src_spec = block_on(crate::provision::resolve_install_spec(
+        &host,
+        &release_cfg,
+        true,
+    ));
+    let src_only = crate::provision::build_install_script(&src_spec);
+    assert!(!src_only.contains("releases/latest"));
+    assert!(!src_only.contains("acp-proxy-latest"));
+    assert_eq!(
+        crate::provision::parse_probe(""),
+        crate::provision::ProxyProbe::Missing
+    );
+    assert_eq!(
+        crate::provision::parse_probe("READY\n"),
+        crate::provision::ProxyProbe::Ready
+    );
+}
+
+#[test]
+fn dev_channel_uses_local_branch_and_recovers_from_504_unresponsive() {
+    let host = FakeHost::default();
+    *host.shell_branch.lock().unwrap() = Some("feat/my-dev-branch".to_owned());
+    let dev_cfg = api::BoatAcpConfig {
+        proxy_channel: Some("dev".to_owned()),
+        proxy_binary_url: Some("https://example.test/proxy-{arch}".to_owned()),
+        ..api::BoatAcpConfig::default()
+    };
+    let spec = block_on(crate::provision::resolve_install_spec(&host, &dev_cfg, false));
+    assert!(!spec.use_cache_stamp);
+    assert_eq!(spec.binary_urls, vec!["https://example.test/proxy-{arch}".to_owned()]);
+    assert_eq!(
+        spec.source_refs,
+        vec!["feat/my-dev-branch".to_owned(), "main".to_owned()]
+    );
+
+    let err = api::format_boat_http_error(
+        504,
+        r#"{"ok":false,"status":504,"code":"sandbox_unresponsive","message":"Sandbox did not answer."}"#,
+    );
+    assert_eq!(err.code, "boat_sandbox_unresponsive");
+    assert_eq!(err.message, "Boat.dev (504): Sandbox did not answer.");
+
+    *host.fail_first_cmd_504.lock().unwrap() = true;
+    block_on(api::mount(&host)).unwrap();
+    let ep: AcpHostEndpoint = serde_json::from_value(
+        block_on(api::dispatch(
+            &host,
+            SERVICE,
+            "ensure_endpoint",
+            encode(&EnsureAcpEndpointReq {
+                session_id: "s504".to_owned(),
+                idle_timeout_secs: 300,
+                force_refresh: false,
+            })
+            .unwrap(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ep.endpoint_url, "https://bx-acp-1-7430.on.boat.dev");
+    assert!(*host.stopped.lock().unwrap());
+    assert_eq!(*host.resumed.lock().unwrap(), 1);
+}
+
+#[test]
+fn export_import_syncs_sandbox_id_and_adopts_existing_proxy_vm() {
+    let source = FakeHost::default();
+    block_on(api::mount(&source)).unwrap();
+    let _ = block_on(api::dispatch(
+        &source,
+        SERVICE,
+        "ensure_endpoint",
+        encode(&EnsureAcpEndpointReq {
+            session_id: "s1".to_owned(),
+            idle_timeout_secs: 300,
+            force_refresh: false,
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    let exported = block_on(api::dispatch(&source, SERVICE, "export_config", Value::Null)).unwrap();
+    assert_eq!(exported["sandbox_id"], json!("bx_acp_1"));
+
+    let remote = FakeHost::default();
+    let _ = block_on(api::dispatch(&remote, SERVICE, "import_config", exported)).unwrap();
+    let _ = block_on(api::dispatch(
+        &remote,
+        SERVICE,
+        "ensure_endpoint",
+        encode(&EnsureAcpEndpointReq {
+            session_id: "s2".to_owned(),
+            idle_timeout_secs: 300,
+            force_refresh: false,
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(*remote.created_count.lock().unwrap(), 0);
+
+    let fresh = FakeHost::default();
+    fresh.listed_sandboxes.lock().unwrap().push(json!({
+        "id": "bx_existing_auth",
+        "name": "Nacho ACP Proxy",
+        "state": "stopped"
+    }));
+    block_on(api::mount(&fresh)).unwrap();
+    let _ = block_on(api::dispatch(
+        &fresh,
+        SERVICE,
+        "ensure_endpoint",
+        encode(&EnsureAcpEndpointReq {
+            session_id: "s3".to_owned(),
+            idle_timeout_secs: 300,
+            force_refresh: false,
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(*fresh.created_count.lock().unwrap(), 0);
 }

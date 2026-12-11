@@ -5,7 +5,8 @@ mod turns;
 
 use nacho_contracts::projects::{AddProjectReq, ProjectInfo, SelectProjectReq};
 use nacho_contracts::providers::{
-    SaveProviderReq, SelectModelReq, SetReasoningReq, TestProviderReq, TestProviderRes,
+    SaveProviderReq, SelectModelReq, SetPermissionModeReq, SetReasoningReq, TestProviderReq,
+    TestProviderRes,
 };
 use nacho_contracts::runtime::{SetDefaultRuntimeReq, SetThreadRuntimeReq};
 use nacho_contracts::services;
@@ -67,9 +68,8 @@ pub(crate) async fn dispatch<H: Host>(
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
     let response = match request.action_id.as_str() {
         "set_provider" | "save_provider" | "test_provider" | "refresh_models"
-        | "clear_provider_key" | "set_model" | "set_reasoning" | "toggle_pin_model" => {
-            provider_action(host, &request).await?
-        }
+        | "clear_provider_key" | "set_model" | "set_reasoning" | "set_permission_mode"
+        | "toggle_pin_model" => provider_action(host, &request).await?,
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
         "set_project" | "add_project" => project_action(host, &request).await?,
         "set_settings_tab" => set_settings_tab(host, &request.payload).await?,
@@ -100,6 +100,7 @@ async fn provider_action<H: Host>(
         "refresh_models" => refresh_models(host, &request.payload).await,
         "clear_provider_key" => clear_provider_key(host, &request.payload).await,
         "set_reasoning" => set_reasoning(host, &request.payload).await,
+        "set_permission_mode" => set_permission_mode(host, &request.payload).await,
         "toggle_pin_model" => toggle_pin_model(host, &request.payload).await,
         _ => set_model(host, &request.payload).await,
     }
@@ -239,11 +240,16 @@ async fn refresh_models<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
                     .map(|p| (p.label, p.models.len()))
             })
             .unwrap_or_else(|| (provider_id.clone(), 0));
+            let msg = format!("Synced {count} models for {label}.");
             update(host, |studio| {
-                studio.status_banner = Some(format!("Synced {count} models for {label}."));
+                studio.status_banner = Some(msg.clone());
             })
             .await?;
-            Ok(done(json!({ "provider_id": provider_id, "count": count })))
+            Ok(UiActionRes {
+                ok: true,
+                message: Some(msg),
+                data: json!({ "provider_id": provider_id, "count": count }),
+            })
         }
         Err(error) => Ok(failure(error)),
     }
@@ -429,10 +435,22 @@ async fn set_reasoning<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
     Ok(done(json!({ "reasoning_effort": request.reasoning_effort })))
 }
 
+async fn set_permission_mode<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let request: SetPermissionModeReq = serde_json::from_value(payload.clone())
+        .map_err(|error| HostError::new("decode", error.to_string()))?;
+    call_json::<_, _, Value>(host, services::PROVIDERS, "set_permission_mode", &request).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "mode": request.mode })))
+}
+
 async fn set_runtime<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let Some(runtime_id) = state::payload_string(payload, "runtime_id") else {
         return Ok(failed("missing runtime_id".to_owned()));
     };
+    set_default_runtime_id(host, &runtime_id).await?;
     let studio = state::load(host).await?;
     if let Some(session_id) = studio.selected_session_id.as_deref() {
         let request = SetThreadRuntimeReq {
@@ -440,8 +458,6 @@ async fn set_runtime<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, 
             runtime_id: runtime_id.clone(),
         };
         call_json::<_, _, Value>(host, services::RUNTIMES, "set_thread_runtime", &request).await?;
-    } else {
-        set_default_runtime_id(host, &runtime_id).await?;
     }
     state::emit_updated(host).await?;
     Ok(done(json!({ "runtime_id": runtime_id })))
@@ -466,13 +482,24 @@ async fn set_default_runtime_id<H: Host>(host: &H, runtime_id: &str) -> Result<(
 }
 
 async fn set_project<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let Some(project_id) = state::payload_string(payload, "project_id") else {
-        return Ok(failed("missing project_id".to_owned()));
-    };
+    let project_id = payload
+        .get("project_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
     let request = SelectProjectReq {
         project_id: project_id.clone(),
     };
     call_json::<_, _, Value>(host, services::PROJECTS, "select", &request).await?;
+    let studio = state::load(host).await?;
+    if let Some(session_id) = studio.selected_session_id.as_deref() {
+        let bind = json!({
+            "session_id": session_id,
+            "project_id": project_id,
+        });
+        let _ = call_json::<_, _, Value>(host, services::PROJECTS, "bind_session", &bind).await;
+    }
     state::emit_updated(host).await?;
     Ok(done(json!({ "project_id": project_id })))
 }
@@ -528,11 +555,23 @@ pub(super) fn failed(message: String) -> UiActionRes {
     }
 }
 
+pub(crate) fn clean_error_message(raw: &str) -> String {
+    let mut current = raw.trim();
+    while let Some(rest) = current.strip_prefix("plugin error [") {
+        let Some((_, after)) = rest.split_once("]: ") else {
+            break;
+        };
+        current = after.trim();
+    }
+    current.to_owned()
+}
+
 pub(super) fn failure(error: HostError) -> UiActionRes {
+    let cleaned = clean_error_message(&error.message);
     let message = if error.code.is_empty() || error.code == "kernel" {
-        error.message
+        cleaned
     } else {
-        format!("{}: {}", error.code, error.message)
+        format!("{}: {cleaned}", error.code)
     };
     failed(message)
 }

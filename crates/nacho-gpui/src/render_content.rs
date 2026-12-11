@@ -52,9 +52,7 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyEl
             lines,
         } => render_diff_view(path, *additions, *deletions, lines, palette),
         UiNode::KeyValue { key, value } => render_key_value(key, value, palette),
-        UiNode::Progress { value, max, label } => {
-            render_progress(*value, *max, label.as_deref(), palette)
-        }
+        UiNode::Progress { .. } => render_progress(node, palette),
         UiNode::Spinner { label, size } => render_spinner(rctx, label.as_deref(), *size, palette),
         UiNode::ImageGallery {
             id,
@@ -480,18 +478,52 @@ fn render_key_value(key: &str, value: &str, palette: NachoPalette) -> AnyElement
         .into_any_element()
 }
 
-fn render_progress(
-    value: u32,
-    max: u32,
-    label: Option<&str>,
-    palette: NachoPalette,
-) -> AnyElement {
-    let ratio = if max == 0 {
+fn progress_fill(tone: UiTone, palette: NachoPalette) -> Hsla {
+    match tone {
+        UiTone::Default => palette.accent,
+        other => tone_dot_color(other, palette),
+    }
+}
+
+fn progress_track(ratio: f32, fill_color: Hsla, compact: bool, palette: NachoPalette) -> AnyElement {
+    let mut track = div()
+        .w_full()
+        .rounded(px(99.))
+        .overflow_hidden()
+        .child(div().h_full().w(relative(ratio)).bg(fill_color));
+    track = if compact {
+        track.h(px(4.)).bg(palette.border)
+    } else {
+        track
+            .h(px(6.))
+            .bg(palette.card)
+            .border_1()
+            .border_color(palette.border)
+    };
+    track.into_any_element()
+}
+
+fn render_progress(node: &UiNode, palette: NachoPalette) -> AnyElement {
+    let UiNode::Progress {
+        value,
+        max,
+        label,
+        tone,
+        compact,
+    } = node
+    else {
+        return div().into_any_element();
+    };
+    let ratio = if *max == 0 {
         0.0
     } else {
-        (f64::from(value) / f64::from(max)).clamp(0.0, 1.0) as f32
+        (f64::from(*value) / f64::from(*max)).clamp(0.0, 1.0) as f32
     };
-    let header_left = label.unwrap_or("Progress").to_owned();
+    let track = progress_track(ratio, progress_fill(*tone, palette), *compact, palette);
+    if *compact {
+        return track;
+    }
+    let header_left = label.as_deref().unwrap_or("Progress").to_owned();
     let header_right = format!("{value}/{max}");
     v_flex()
         .gap_1()
@@ -509,17 +541,7 @@ fn render_progress(
                         .child(header_right),
                 ),
         )
-        .child(
-            div()
-                .w_full()
-                .h(px(6.))
-                .rounded(px(99.))
-                .bg(palette.card)
-                .border_1()
-                .border_color(palette.border)
-                .overflow_hidden()
-                .child(div().h_full().w(relative(ratio)).bg(palette.accent)),
-        )
+        .child(track)
         .into_any_element()
 }
 

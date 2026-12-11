@@ -1,5 +1,9 @@
+mod acp_auth;
 mod acp_stdio;
+mod auth;
+mod auth_parse;
 mod cli_stream;
+mod models;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -15,7 +19,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream;
-use nacho_contracts::acp_remote::{AcpProtocol, AcpProxyDeleteReq, AcpProxyTurnReq};
+use nacho_contracts::acp_remote::{
+    AcpProtocol, AcpProxyAuthKeyReq, AcpProxyAuthRespondReq, AcpProxyAuthStartReq,
+    AcpProxyAuthStatusReq, AcpProxyDeleteReq, AcpProxyModelsReq, AcpProxyTurnReq,
+};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -52,7 +59,7 @@ fn parse_args() -> CliArgs {
     let mut idle_timeout_secs = std::env::var("NACHO_ACP_IDLE_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(300_u64);
+        .unwrap_or(60_u64);
     let mut exit_on_idle = env_bool("NACHO_ACP_EXIT_ON_IDLE");
     let mut allow_unauthenticated = env_bool("NACHO_ACP_ALLOW_UNAUTHENTICATED");
     let mut iter = std::env::args().skip(1);
@@ -111,13 +118,21 @@ pub(crate) fn router(state: ProxyState) -> Router {
         .route("/v1/sessions/{session_id}/cancel", post(cancel_session))
         .route("/v1/sessions/{session_id}/stop", post(stop_session))
         .route("/v1/sessions/{session_id}/delete", post(delete_session))
+        .route("/v1/auth/status", post(auth_status))
+        .route("/v1/auth/start", post(auth_start))
+        .route("/v1/auth/{attempt_id}/poll", post(auth_poll))
+        .route("/v1/auth/{attempt_id}/respond", post(auth_respond))
+        .route("/v1/auth/{attempt_id}/cancel", post(auth_cancel))
+        .route("/v1/auth/key", post(auth_set_key))
+        .route("/v1/auth/logout", post(auth_logout))
+        .route("/v1/models", post(discover_models))
         .route("/internal/mcp/{session_id}", post(forward_internal_mcp))
         .with_state(state)
 }
 
 async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -> Json<Value> {
     if !is_authorized(&state, &headers) {
-        return Json(json!({ "ok": true }));
+        return Json(json!({ "ok": true, "auth_supported": true, "models_supported": true, "proxy_api": 8 }));
     }
     let bins = uri.query().and_then(|q| {
         q.split('&')
@@ -128,6 +143,9 @@ async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -
     Json(json!({
         "ok": true,
         "version": VERSION,
+        "auth_supported": true,
+        "models_supported": true,
+        "proxy_api": 8,
         "active_sessions": state.active_count().await,
         "detected_harnesses": state::detect_harnesses(bins),
     }))
@@ -241,6 +259,121 @@ async fn delete_session(
         }
     }
     Json(json!({ "ok": true, "deleted": ext_id.is_some() })).into_response()
+}
+
+async fn auth_status(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyAuthStatusReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    Json(auth::check_status(&req).await).into_response()
+}
+
+async fn auth_start(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyAuthStartReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    match auth::start_auth(&state, req).await {
+        Ok(attempt) => Json(attempt).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    }
+}
+
+async fn auth_poll(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Path(attempt_id): Path<String>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    match auth::poll_auth(&state, &attempt_id).await {
+        Ok(attempt) => Json(attempt).into_response(),
+        Err(message) => (StatusCode::NOT_FOUND, Json(json!({ "error": message }))).into_response(),
+    }
+}
+
+async fn auth_respond(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Path(attempt_id): Path<String>,
+    Json(req): Json<AcpProxyAuthRespondReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    match auth::respond_auth(&state, &attempt_id, &req.response).await {
+        Ok(attempt) => Json(attempt).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    }
+}
+
+async fn auth_cancel(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Path(attempt_id): Path<String>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let cancelled = auth::cancel_auth(&state, &attempt_id).await;
+    Json(json!({ "ok": true, "cancelled": cancelled })).into_response()
+}
+
+async fn auth_set_key(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyAuthKeyReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    match auth::set_auth_key(&req).await {
+        Ok(status) => Json(status).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    }
+}
+
+async fn auth_logout(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyAuthStatusReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    match auth::logout_auth(&req).await {
+        Ok(status) => Json(status).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    }
+}
+
+async fn discover_models(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyModelsReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    match models::discover_models(&req.harness).await {
+        Ok(catalog) => Json(catalog).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    }
 }
 
 async fn forward_internal_mcp(

@@ -49,7 +49,7 @@ impl FakeHost {
             (services::RUNTIMES, "register") => self.register(input),
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "list") => Ok(self.runtimes_list()),
-            (services::ACCOUNTS, "register") => Ok(Value::Null),
+            (services::ACCOUNTS, "unregister") => Ok(Value::Null),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
             (services::HTTP, "request") => self.http_request(input),
             (services::HTTP, "request_stream") => self.http_stream(input),
@@ -294,6 +294,7 @@ fn config() -> CloudflareConfig {
         account: "acct".to_owned(),
         worker_url: worker_url(),
         api_token: Some("tok-secret".to_owned()),
+        worker_api: crate::provision::REQUIRED_WORKER_API,
     }
 }
 
@@ -363,7 +364,7 @@ fn mount_without_config_needs_auth() {
     assert_eq!(request.target.id, RUNTIME_ID);
     assert_eq!(request.target.plugin_id, ID);
     assert_eq!(request.target.service, SERVICE);
-    assert_eq!(request.target.label, "Cloudflare");
+    assert_eq!(request.target.label, "Cloud");
     assert_eq!(request.target.icon, "cloud");
     assert_eq!(request.target.priority, 100);
     assert_eq!(request.target.readiness, RuntimeReadiness::NeedsAuth);
@@ -555,6 +556,18 @@ fn extracts_workers_url_and_account_name() {
         provision::extract_account_name(table).as_deref(),
         Some("Team Nacho")
     );
+    let cf_email = "cf v1.1.0\n───\n{\"authenticated\":true,\"email\":\"ola@example.com\",\"accounts\":[{\"name\":\"Team\"}]}";
+    assert_eq!(
+        provision::parse_cf_whoami(cf_email),
+        Some(Some("ola@example.com".to_owned()))
+    );
+    let cf_acct_only = "{\"authenticated\":true,\"accounts\":[{\"name\":\"Team Nacho\"}]}";
+    assert_eq!(
+        provision::parse_cf_whoami(cf_acct_only),
+        Some(Some("Team Nacho".to_owned()))
+    );
+    let cf_unauthed = "{\"authenticated\":false}";
+    assert_eq!(provision::parse_cf_whoami(cf_unauthed), Some(None));
 }
 
 #[test]
@@ -701,6 +714,109 @@ fn native_manifest_matches_cloudflare_contract() {
             services::HTTP.to_owned()
         ]
     );
+}
+
+#[test]
+fn update_worker_redeploys_without_rotating_token() {
+    let host = with_shell(vec![
+        shell_ok("plugins/runtime-cloudflare/worker"),
+        shell_ok(""),
+        shell_ok(&format!("Published {}", worker_url())),
+    ]);
+    let legacy = CloudflareConfig {
+        account: "acct".to_owned(),
+        worker_url: worker_url(),
+        api_token: Some("tok-keep".to_owned()),
+        worker_api: 0,
+    };
+    host.store
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(
+            ("runtime_cf".to_owned(), "config".to_owned()),
+            serde_json::to_value(legacy).expect("legacy"),
+        );
+    let res = ui_action(&host, "update_worker");
+    assert!(res.ok);
+    let updated = host.config().expect("updated config");
+    assert_eq!(updated.api_token.as_deref(), Some("tok-keep"));
+    assert_eq!(updated.worker_api, crate::provision::REQUIRED_WORKER_API);
+    let cmds = host.shell_requests();
+    assert!(!cmds.iter().any(|c| c.command.contains("secret put")));
+    let inv = host.last_registered().target.inventory.expect("inventory");
+    assert!(!inv.update_available);
+}
+
+#[test]
+fn mount_marks_legacy_config_as_update_available() {
+    let host = FakeHost::default();
+    let legacy = CloudflareConfig {
+        account: "acct".to_owned(),
+        worker_url: worker_url(),
+        api_token: Some("tok-secret".to_owned()),
+        worker_api: 0,
+    };
+    host.store
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(
+            ("runtime_cf".to_owned(), "config".to_owned()),
+            serde_json::to_value(legacy).expect("legacy"),
+        );
+    block_on(api::mount(&host)).expect("mount");
+    let inv = host.last_registered().target.inventory.expect("inventory");
+    assert!(inv.update_available);
+    assert_eq!(inv.update_action.as_deref(), Some("update_worker"));
+}
+
+#[test]
+fn ensure_worker_current_auto_redeploys_when_health_is_404() {
+    let host = with_shell(vec![
+        shell_ok("plugins/runtime-cloudflare/worker"),
+        shell_ok(""),
+        shell_ok(&format!("Published {}", worker_url())),
+    ]);
+    *host.http.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
+        "status": 404,
+        "headers": {},
+        "body": "{\"error\":\"not_found\"}"
+    }));
+    let legacy = CloudflareConfig {
+        account: "acct".to_owned(),
+        worker_url: worker_url(),
+        api_token: Some("tok-keep".to_owned()),
+        worker_api: 0,
+    };
+    let updated = block_on(crate::update::ensure_worker_current(&host, legacy, None));
+    assert_eq!(updated.worker_api, crate::provision::REQUIRED_WORKER_API);
+    assert_eq!(updated.api_token.as_deref(), Some("tok-keep"));
+    assert!(
+        host.shell_requests()
+            .iter()
+            .any(|c| c.command.contains("deploy"))
+    );
+}
+
+#[test]
+fn ensure_worker_current_skips_deploy_when_remote_health_is_current() {
+    let host = FakeHost::default();
+    *host.http.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
+        "status": 200,
+        "headers": {},
+        "body": format!(
+            "{{\"ok\":true,\"worker_api\":{}}}",
+            crate::provision::REQUIRED_WORKER_API
+        )
+    }));
+    let legacy = CloudflareConfig {
+        account: "acct".to_owned(),
+        worker_url: worker_url(),
+        api_token: Some("tok-keep".to_owned()),
+        worker_api: 0,
+    };
+    let updated = block_on(crate::update::ensure_worker_current(&host, legacy, None));
+    assert_eq!(updated.worker_api, crate::provision::REQUIRED_WORKER_API);
+    assert!(host.shell_requests().is_empty());
 }
 
 #[path = "tests_auth.rs"]

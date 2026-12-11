@@ -1,3 +1,4 @@
+mod model_switch;
 mod tools;
 
 use std::collections::BTreeMap;
@@ -12,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::manifest::SERVICE;
 use crate::nodes::{self, Action};
+use crate::providers::ProvidersView;
 
 use self::tools::{arg_str, is_ok, tool_call, tool_name};
 
@@ -41,12 +43,17 @@ pub(super) struct ToolResult {
     files_modified: Vec<String>,
 }
 
-pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, usize>) -> Vec<UiNode> {
+pub(crate) fn build(
+    events: &[SessionEvent],
+    files: &BTreeMap<String, usize>,
+    providers: &ProvidersView,
+) -> Vec<UiNode> {
     let results = collect_results(events);
     let mut seen_calls = std::collections::HashSet::<String>::new();
     let mut nodes: Vec<UiNode> = Vec::new();
     let mut turn_items: Vec<UiNode> = Vec::new();
     let mut pending_tools: Vec<&SessionEvent> = Vec::new();
+    let mut last_model: Option<model_switch::TurnModelMeta> = None;
     for (idx, event) in events.iter().enumerate() {
         if event.kind == "tool_call" {
             let call_id = event
@@ -66,6 +73,14 @@ pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, usize>) ->
         match event.kind.as_str() {
             "user_message" => {
                 flush_assistant_turn(&mut turn_items, &mut nodes);
+                if let Some(current) = model_switch::extract(event) {
+                    if let Some(prev) = &last_model
+                        && prev != &current
+                    {
+                        nodes.push(model_switch::render_switch(prev, &current, providers));
+                    }
+                    last_model = Some(current);
+                }
                 nodes.push(user_message(event));
             }
             "assistant_message" => {
@@ -479,15 +494,16 @@ fn cancelled_note() -> UiNode {
 
 
 fn error_note(event: &SessionEvent) -> UiNode {
-    let message = content(&event.payload);
+    let raw = content(&event.payload);
+    let message = crate::api::clean_error_message(&raw);
     let mut children = vec![nodes::text(&message, TextSize::Sm, UiTone::Danger)];
     if is_model_config_error(&message) {
         children.push(
-            Action::new("error-model-settings", "service.ui.shell", "set_view")
+            Action::new("error-model-settings", SERVICE, "set_settings_tab")
                 .icon("sliders-horizontal")
-                .label("Open Model Settings")
+                .label("Open Agents & Compute")
                 .variant(ButtonVariant::Secondary)
-                .payload(json!({ "view": "settings" }))
+                .payload(json!({ "tab": "agents" }))
                 .build(),
         );
     }
@@ -502,8 +518,10 @@ fn is_model_config_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("api key")
         || lower.contains("unauthorized")
+        || lower.contains("authorization")
         || lower.contains("provider")
         || lower.contains("model")
+        || lower.contains("token")
         || lower.contains("401")
         || lower.contains("403")
         || lower.contains("429")

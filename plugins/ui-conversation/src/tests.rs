@@ -217,6 +217,7 @@ impl FakeHost {
             parent_session_id: None,
             forked_from_seq: None,
             kind: SessionKind::Thread,
+            archived: false,
         };
         self.sessions
             .lock()
@@ -233,6 +234,7 @@ impl FakeHost {
             parent_session_id: Some(request.source_session_id),
             forked_from_seq: Some(1),
             kind: SessionKind::Fork,
+            archived: false,
         };
         Ok(json!(meta))
     }
@@ -473,7 +475,9 @@ fn target(
         label: label.to_owned(),
         icon: icon.to_owned(),
         description: "runtime target".to_owned(),
+        connection_id: None,
         priority: 0,
+        enabled: true,
         readiness,
         status_detail: None,
         connect_action: connect.map(str::to_owned),
@@ -1022,7 +1026,7 @@ fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
     let tree = render(&host);
     for needle in [
         "claude-sonnet-4-5 · High",
-        "\"title\":\"Reasoning\"",
+        "\"title\":\"Thinking Level\"",
         "\"subtitle\":\"claude-sonnet-4-5\"",
         "\"id\":\"reasoning-level-auto\"",
         "\"id\":\"reasoning-level-low\"",
@@ -1262,6 +1266,7 @@ fn seeded_conversation_cache() -> crate::cache::ConversationCache {
         has_messages: true,
         live: LiveDraftState {
             phase: LivePhase::Running,
+            detail: None,
             markdown: None,
             exec_text: None,
             exec_backend: None,
@@ -1340,4 +1345,126 @@ fn conversation_cache_emits_o1_patches_for_exec_stream_tail() {
             append: true,
         })
     );
+}
+
+#[test]
+fn clean_error_message_strips_nested_plugin_error_prefixes() {
+    let raw = "plugin error [kernel]: plugin error [remote_http]: authorization failed (HTTP 401)";
+    assert_eq!(
+        crate::api::clean_error_message(raw),
+        "authorization failed (HTTP 401)"
+    );
+    assert_eq!(
+        crate::api::clean_error_message("plain error message"),
+        "plain error message"
+    );
+}
+
+#[test]
+fn running_turn_without_events_renders_thread_spinner_detail() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        running: Mutex::new(true),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-starting" }));
+    let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
+    let tree = value.to_string();
+    assert!(tree.contains("\"id\":\"chat-scroll\""));
+    assert!(tree.contains("\"id\":\"conv-stop\""));
+    assert!(!tree.contains("What should we build"));
+}
+
+fn model_turn_event(seq: u64, content: &str, provider: &str, model: &str, effort: &str) -> SessionEvent {
+    tool_event(
+        seq,
+        "user_message",
+        json!({
+            "content": content,
+            "model": { "provider": provider, "model": model, "reasoning_effort": effort }
+        }),
+    )
+}
+
+#[test]
+fn renders_model_switch_divider_between_turns_with_harness_icons_and_reasoning() {
+    let host = FakeHost {
+        providers: Mutex::new(json!({
+            "providers": [{
+                "id": "acp_alpha",
+                "plugin_id": "nacho.acp.remote",
+                "service": "service.acp_remote",
+                "label": "Alpha Harness",
+                "icon": "terminal",
+                "protocol": "acp:alpha",
+                "default_base_url": "",
+                "requires_key": false,
+                "models": ["model-a", "model-b"],
+                "model_labels": { "model-a": "Alpha Fast", "model-b": "Alpha Smart" },
+                "key_source": "not_required"
+            }],
+            "active_provider_id": "acp_alpha",
+            "active_model": "model-b",
+            "ready": true
+        })),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-switch" }));
+    host.events.lock().expect("events").insert(
+        "sess-switch".to_owned(),
+        vec![
+            model_turn_event(1, "first", "acp:alpha", "model-a", "high"),
+            tool_event(2, "assistant_message", json!({ "content": "one" })),
+            model_turn_event(3, "second", "acp:alpha", "model-a", "high"),
+            tool_event(4, "assistant_message", json!({ "content": "two" })),
+            model_turn_event(5, "third", "acp:alpha", "model-b", "high"),
+        ],
+    );
+    let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
+    let tree = value.to_string();
+    assert!(tree.contains("Alpha Fast · High"));
+    assert!(tree.contains("Alpha Smart · High"));
+    assert_eq!(tree.matches("\"name\":\"arrow-right\"").count(), 1);
+}
+
+#[test]
+fn set_runtime_remembers_last_choice_and_binds_active_thread() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-rt" }));
+    let res = action(&host, "set_runtime", json!({ "runtime_id": "remote" }));
+    assert!(res.ok);
+    assert_eq!(
+        host.runtimes.lock().expect("runtimes").default_runtime_id,
+        "remote"
+    );
+    let sets = host.runtime_sets.lock().expect("sets");
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].session_id, "sess-rt");
+    assert_eq!(sets[0].runtime_id, "remote");
+}
+
+#[test]
+fn set_project_empty_selects_no_workspace() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-nw" }));
+    let res = action(&host, "set_project", json!({ "project_id": "" }));
+    assert!(res.ok);
+    let bindings = host.bindings.lock().expect("bindings");
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0]["session_id"], "sess-nw");
+    assert_eq!(bindings[0]["project_id"], "");
 }

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::model_catalog::{CatalogLookupReq, CatalogLookupRes, ModelCapabilities};
 use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes};
 use nacho_contracts::services;
@@ -107,6 +108,7 @@ fn choose_active(
     presets: &[ProviderPreset],
 ) -> ActiveChoice {
     let reasoning = stored.and_then(|choice| choice.reasoning_effort);
+    let perm_mode = stored.map_or(PermissionMode::FullAccess, |choice| choice.permission_mode);
     if let Some(choice) = stored.filter(|choice| !choice.provider_id.is_empty())
         && let Some(base) = registered.get(&choice.provider_id)
     {
@@ -123,18 +125,20 @@ fn choose_active(
                 Some(&choice.model),
                 choice.account_id.clone(),
                 reasoning,
+                perm_mode,
             );
         }
     }
     presets
         .iter()
         .find(|preset| is_connected(preset))
-        .map(|preset| choice_for(preset, None, None, reasoning))
+        .map(|preset| choice_for(preset, None, None, reasoning, perm_mode))
         .unwrap_or(ActiveChoice {
             provider_id: String::new(),
             model: String::new(),
             account_id: None,
             reasoning_effort: reasoning,
+            permission_mode: perm_mode,
         })
 }
 
@@ -147,6 +151,7 @@ fn choice_for(
     requested: Option<&str>,
     account_id: Option<String>,
     reasoning_effort: Option<nacho_contracts::llm::ReasoningEffort>,
+    permission_mode: PermissionMode,
 ) -> ActiveChoice {
     let model = requested
         .and_then(|model| presets::non_empty(Some(model)))
@@ -157,6 +162,7 @@ fn choice_for(
         model,
         account_id,
         reasoning_effort,
+        permission_mode,
     }
 }
 
@@ -181,6 +187,9 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
     };
     let active_reasoning_effort =
         reasoning::clamp(loaded.active.reasoning_effort, &active_reasoning_levels);
+    let active_permission_modes = supported_permission_modes(active_preset);
+    let active_permission_mode =
+        clamp_permission_mode(loaded.active.permission_mode, &active_permission_modes);
     let catalog_vision = loaded.active_caps.as_ref().and_then(|caps| caps.vision);
     let active_supports_vision = ready
         && active_preset.is_some_and(|preset| {
@@ -193,9 +202,30 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
         active_account_id: loaded.active.account_id.clone(),
         active_reasoning_effort,
         active_reasoning_levels,
+        active_permission_mode,
+        active_permission_modes,
         active_supports_vision,
         ready,
     }
+}
+
+pub(crate) fn supported_permission_modes(preset: Option<&ProviderPreset>) -> Vec<PermissionMode> {
+    match preset {
+        Some(p) if !p.supported_permission_modes.is_empty() => {
+            p.supported_permission_modes.clone()
+        }
+        _ => PermissionMode::ALL.to_vec(),
+    }
+}
+
+pub(crate) fn clamp_permission_mode(
+    requested: PermissionMode,
+    supported: &[PermissionMode],
+) -> PermissionMode {
+    if supported.is_empty() || supported.contains(&requested) {
+        return requested;
+    }
+    supported.first().copied().unwrap_or(PermissionMode::Supervised)
 }
 
 fn active_model(loaded: &LoadedState) -> String {

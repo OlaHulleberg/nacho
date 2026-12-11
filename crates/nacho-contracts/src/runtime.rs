@@ -64,6 +64,12 @@ pub struct RuntimeDeploymentInventory {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleep_all_action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_label: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
@@ -90,8 +96,12 @@ pub struct RuntimeTarget {
     pub label: String,
     pub icon: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     #[serde(default)]
     pub priority: i32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub readiness: RuntimeReadiness,
     #[serde(default)]
@@ -108,6 +118,16 @@ pub struct RuntimeTarget {
     pub auth_prompt: Option<RuntimeAuthPrompt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory: Option<RuntimeDeploymentInventory>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetRuntimeEnabledReq {
+    pub runtime_id: String,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

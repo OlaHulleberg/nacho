@@ -35,10 +35,12 @@ pub(crate) fn preset() -> ProviderPreset {
             "kimi-k2.5".to_owned(),
             "MiniMax-M2.5".to_owned(),
         ],
+        model_labels: std::collections::BTreeMap::new(),
         key_source: KeySource::Missing,
         base_url_override: None,
         masked_key: None,
         model_reasoning_levels: Default::default(),
         model_vision: Default::default(),
+        supported_permission_modes: Vec::new(),
     }
 }

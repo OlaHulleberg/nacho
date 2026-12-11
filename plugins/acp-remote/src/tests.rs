@@ -130,6 +130,7 @@ fn intercepts_acp_remote_provider_turns_only() {
             account_id: None,
             max_tokens: None,
             reasoning_effort: None,
+            permission_mode: None,
         },
         external_loop_service: None,
         abort_reason: None,
@@ -156,6 +157,7 @@ fn sample_http_config() -> AcpRemoteConfig {
                 "cid-123".to_owned(),
             )]),
         },
+        disabled_hosts: Vec::new(),
         disabled_harnesses: Vec::new(),
         custom_harnesses: Vec::new(),
     }
@@ -166,6 +168,7 @@ fn sample_harness() -> AcpHarnessProfile {
         id: "demo-cli".to_owned(),
         plugin_id: Some("plugin.demo-cli".to_owned()),
         label: "Demo CLI".to_owned(),
+        icon: None,
         description: "Pluggable test harness".to_owned(),
         command: "demo-cli".to_owned(),
         args: Vec::new(),
@@ -174,6 +177,11 @@ fn sample_harness() -> AcpHarnessProfile {
         disable_default_tools: true,
         enabled: true,
         launch: AcpHarnessLaunchSpec::default(),
+        auth: None,
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
     }
 }
 
@@ -215,6 +223,7 @@ fn sample_turn() -> ExternalTurnReq {
             account_id: None,
             max_tokens: None,
             reasoning_effort: None,
+            permission_mode: None,
         },
     }
 }

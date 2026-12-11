@@ -472,3 +472,55 @@ fn compute_section_renders_awake_container_with_sleep_and_pull_actions() {
     let pulled = action(&host, "pull_changes", json!({"session_id": "sess-1"}));
     assert!(pulled.ok);
 }
+
+#[test]
+fn compute_section_hides_sleeping_container_until_active() {
+    let clean = FakeHost {
+        projects: Mutex::new(projects()),
+        status: Mutex::new(json!({"is_repo": true, "branch": "main", "files": [], "total_additions": 0, "total_deletions": 0})),
+        compute: Mutex::new(json!({
+            "session_id": "sess-2",
+            "runtime_id": "remote",
+            "state": "sleeping",
+            "tier": "container",
+            "instance_size": "4 vCPU / 8 GiB / 51 GB",
+            "can_sleep": false,
+            "can_pull_changes": true
+        })),
+        remote_status: Mutex::new(json!({"is_repo": true, "branch": "main", "files": [], "total_additions": 0, "total_deletions": 0})),
+        ..FakeHost::default()
+    };
+    clean.seed_studio(json!({
+        "selected_session_id": "sess-2",
+        "drawer": "changes"
+    }));
+    let clean_tree = render(&clean);
+    assert!(!clean_tree.contains("Container · Sleeping"));
+    assert!(!clean_tree.contains("4 vCPU"));
+    assert!(!clean_tree.contains("compute-pull-changes"));
+
+    let dirty = FakeHost {
+        projects: Mutex::new(projects()),
+        status: Mutex::new(json!({"is_repo": true, "branch": "main", "files": [], "total_additions": 0, "total_deletions": 0})),
+        compute: Mutex::new(json!({
+            "session_id": "sess-2",
+            "runtime_id": "remote",
+            "state": "sleeping",
+            "tier": "container",
+            "instance_size": "4 vCPU / 8 GiB / 51 GB",
+            "can_sleep": false,
+            "can_pull_changes": true
+        })),
+        remote_status: Mutex::new(status()),
+        ..FakeHost::default()
+    };
+    dirty.seed_studio(json!({
+        "selected_session_id": "sess-2",
+        "drawer": "changes"
+    }));
+    let dirty_tree = render(&dirty);
+    assert!(!dirty_tree.contains("Container · Sleeping"));
+    assert!(!dirty_tree.contains("4 vCPU"));
+    assert!(dirty_tree.contains("Cloud changes"));
+    assert!(dirty_tree.contains("compute-pull-changes"));
+}

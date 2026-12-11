@@ -1,5 +1,6 @@
 use nacho_contracts::services;
-use nacho_contracts::session::DeleteSessionReq;
+use nacho_contracts::session::{DeleteSessionReq, SetArchivedReq};
+use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::ui::{
     KeybindingScope, RegisterKeybindingsReq, UiActionReq, UiActionRes, UiKeybinding,
 };
@@ -11,6 +12,8 @@ use crate::render;
 use crate::state;
 
 pub(crate) const PRIORITY: i32 = 100;
+pub(crate) const ARCHIVE_DONE_TOPIC: &str = "ui.sidebar.archive_done";
+const ARCHIVE_ANIM_MS: u64 = 210;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let request = json!({
@@ -58,6 +61,9 @@ pub(crate) async fn dispatch<H: Host>(
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
     let response = match request.action_id.as_str() {
         "new_thread" => new_thread(host).await?,
+        "archive_session" => archive_session(host, &request.payload).await?,
+        "unarchive_session" => unarchive_session(host, &request.payload).await?,
+        "toggle_archived" => toggle_archived(host).await?,
         "delete_session" => delete_session(host, &request.payload).await?,
         "set_search" => set_search(host, &request.payload).await?,
         other => failed(format!("unsupported action {other}")),
@@ -73,6 +79,82 @@ async fn new_thread<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     state::save(host, &studio).await?;
     state::emit_updated(host).await?;
     Ok(done(json!({ "session_id": Value::Null })))
+}
+
+pub(crate) async fn on_event<H: Host>(host: &H, topic: &str, data: Value) {
+    if topic != ARCHIVE_DONE_TOPIC {
+        return;
+    }
+    if let Some(id) = state::payload_string(&data, "session_id") {
+        let _ = finalize_archive(host, &id).await;
+    }
+}
+
+async fn archive_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(id) = state::payload_string(payload, "session_id") else {
+        return Ok(failed("missing session_id".to_owned()));
+    };
+    let mut ui = state::load_sidebar_ui(host).await;
+    ui.archiving_session_id = Some(id.clone());
+    let _ = state::save_sidebar_ui(host, &ui).await;
+    let _ = state::emit_updated(host).await;
+    let timer = ScheduleTimerReq {
+        timer_id: Some(format!("archive-{id}")),
+        delay_ms: ARCHIVE_ANIM_MS,
+        topic: ARCHIVE_DONE_TOPIC.to_owned(),
+        payload: json!({ "session_id": id }),
+        owner_plugin_id: ID.to_owned(),
+    };
+    if call_void(host, services::TIMER, "schedule", &timer)
+        .await
+        .is_ok()
+    {
+        return Ok(done(json!({ "archiving": id })));
+    }
+    finalize_archive(host, &id).await?;
+    Ok(done(json!({ "archived": id })))
+}
+
+async fn finalize_archive<H: Host>(host: &H, id: &str) -> Result<(), HostError> {
+    let request = SetArchivedReq {
+        id: id.to_owned(),
+        archived: true,
+    };
+    let result = call_void(host, services::SESSION, "set_archived", &request).await;
+    let mut ui = state::load_sidebar_ui(host).await;
+    if ui.archiving_session_id.as_deref() == Some(id) {
+        ui.archiving_session_id = None;
+        let _ = state::save_sidebar_ui(host, &ui).await;
+    }
+    result?;
+    let mut studio = state::load(host).await?;
+    if studio.selected_session_id.as_deref() == Some(id) {
+        studio.selected_session_id = None;
+        state::save(host, &studio).await?;
+    }
+    state::emit_updated(host).await?;
+    Ok(())
+}
+
+async fn unarchive_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Some(id) = state::payload_string(payload, "session_id") else {
+        return Ok(failed("missing session_id".to_owned()));
+    };
+    let request = SetArchivedReq {
+        id: id.clone(),
+        archived: false,
+    };
+    call_void(host, services::SESSION, "set_archived", &request).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "unarchived": id })))
+}
+
+async fn toggle_archived<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let mut ui = state::load_sidebar_ui(host).await;
+    ui.archived_open = !ui.archived_open;
+    state::save_sidebar_ui(host, &ui).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "archived_open": ui.archived_open })))
 }
 
 async fn delete_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

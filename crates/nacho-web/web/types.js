@@ -7,7 +7,7 @@
  * @typedef {"start" | "center" | "end" | "stretch"} Align
  * @typedef {"start" | "center" | "end" | "between"} Justify
  * @typedef {"vertical" | "horizontal"} Axis
- * @typedef {"fade_in" | "slide_up" | "slide_down" | "slide_left" | "slide_right" | "scale_in" | "spin" | "pulse"} AnimationKind
+ * @typedef {"fade_in" | "slide_up" | "slide_down" | "slide_left" | "slide_right" | "scale_in" | "collapse_out" | "spin" | "pulse"} AnimationKind
  * @typedef {"linear" | "ease_out" | "ease_in_out"} AnimationEasing
  * @typedef {{ kind: AnimationKind, duration_ms: number, easing?: AnimationEasing, repeat?: boolean, live?: boolean }} AnimationSpec
  * @typedef {"normal" | "medium" | "semibold" | "bold"} FontWeightSpec
@@ -42,12 +42,15 @@
  * @typedef {{
  *   id: string, label: string, subtitle?: string | null, icon?: string | null,
  *   badge?: string | null, group?: string | null, group_icon?: string | null,
+ *   subgroup?: string | null, subgroup_icon?: string | null,
  *   divider?: "none" | "before", active?: boolean, disabled?: boolean, tone?: UiTone,
  *   service?: string, plugin_id?: string, action_id?: string, payload?: unknown,
  *   pin?: DropdownPin | null,
  * }} DropdownItem
  *
- * @typedef {{ title: string, subtitle?: string | null, items?: DropdownItem[] }} DropdownSidePanel
+ * @typedef {{ id: string, label: string, description?: string, icon: string, active?: boolean, disabled?: boolean, service?: string, plugin_id?: string, action_id?: string, payload?: unknown }} DropdownSegmentOption
+ * @typedef {{ title: string, options?: DropdownSegmentOption[] }} DropdownSegmentPicker
+ * @typedef {{ title: string, subtitle?: string | null, items?: DropdownItem[], footer_picker?: DropdownSegmentPicker | null }} DropdownSidePanel
  * @typedef {{ service: string, plugin_id?: string, action_id: string, payload?: unknown }} UiActionTarget
  * @typedef {{ id: string, name: string, mime_type: string, size_bytes: number, data_base64: string }} ImageAttachment
  *
@@ -85,7 +88,7 @@
  * @typedef {{ type: "composer", field_id: string, placeholder?: string, service?: string, plugin_id?: string, action_id: string, supports_attachments?: boolean, attachment_hint?: string | null, bottom_left?: UiNode[], bottom_right?: UiNode[], suggest?: SuggestGroup[] }} ComposerNode
  * @typedef {{ type: "image_gallery", id: string, images?: ImageAttachment[], thumb_size?: number | null }} ImageGalleryNode
  * @typedef {{ type: "key_value", key: string, value: string }} KeyValueNode
- * @typedef {{ type: "progress", value: number, max: number, label?: string | null }} ProgressNode
+ * @typedef {{ type: "progress", value: number, max: number, label?: string | null, tone?: UiTone, compact?: boolean }} ProgressNode
  * @typedef {{ type: "window_controls" }} WindowControlsNode
  * @typedef {{ type: "divider" }} DividerNode
  *

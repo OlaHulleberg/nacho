@@ -1,6 +1,7 @@
 use std::process::Stdio;
 
-use nacho_contracts::acp_remote::{AcpHarnessProfile, AcpProxyTurnReq};
+use nacho_contracts::acp_remote::{AcpDiscoveredCatalog, AcpHarnessProfile, AcpProxyTurnReq};
+use nacho_contracts::llm::PermissionMode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
@@ -12,6 +13,7 @@ struct TurnIo<'a> {
     proc: WarmAcpProcess,
     tx: &'a mpsc::UnboundedSender<Value>,
     cancel_rx: oneshot::Receiver<()>,
+    permission_mode: PermissionMode,
 }
 
 pub(crate) async fn run_acp_stdio(
@@ -43,14 +45,21 @@ pub(crate) async fn run_acp_stdio(
         proc,
         tx,
         cancel_rx,
+        permission_mode: req.permission_mode,
     };
     if io.proc.next_rpc_id == 1 {
+        let _ = tx.send(json!({
+            "type": "status",
+            "detail": format!("Initializing {}...", req.harness.label),
+        }));
         let init_id = io.proc.next_id();
         send_rpc(&mut io.proc.stdin, init_id, "initialize", init_params()).await?;
         let _ = read_until_id(&mut io, init_id).await?;
     }
 
-    let ext_id = ensure_acp_session(state, req, &mut io).await?;
+    let (ext_id, live_modes) = ensure_acp_session(state, req, &mut io).await?;
+    apply_acp_session_options(req, &ext_id, &live_modes, &mut io).await;
+    let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
     let prompt_id = io.proc.next_id();
     let prompt_params = json!({
         "sessionId": ext_id,
@@ -114,12 +123,14 @@ async fn spawn_acp_process(
     req: &AcpProxyTurnReq,
     args: Vec<String>,
 ) -> Result<WarmAcpProcess, String> {
-    let mut cmd = Command::new(&req.harness.command);
+    let mut cmd = Command::new(crate::auth::resolve_binary(&req.harness.command));
     cmd.args(&args)
+        .env("PATH", crate::auth::extended_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    crate::auth::apply_saved_env(&mut cmd, &req.harness.id);
     for (k, v) in acp_child_env(req) {
         cmd.env(k, v);
     }
@@ -133,12 +144,14 @@ async fn spawn_acp_process(
 
 async fn spawn_bare_acp(harness: &AcpHarnessProfile) -> Result<WarmAcpProcess, String> {
     let args = full_args(harness);
-    let mut cmd = Command::new(&harness.command);
+    let mut cmd = Command::new(crate::auth::resolve_binary(&harness.command));
     cmd.args(&args)
+        .env("PATH", crate::auth::extended_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    crate::auth::apply_saved_env(&mut cmd, &harness.id);
     finish_spawn(
         cmd,
         harness.command.clone(),
@@ -180,19 +193,19 @@ async fn ensure_acp_session(
     state: &ProxyState,
     req: &AcpProxyTurnReq,
     io: &mut TurnIo<'_>,
-) -> Result<String, String> {
+) -> Result<(String, AcpDiscoveredCatalog), String> {
     let resume_id = resolve_resume_id(state, req).await;
     if let Some(existing) = &resume_id
         && io.proc.open_session_id.as_deref() == Some(existing.as_str())
     {
-        return Ok(existing.clone());
+        return Ok((existing.clone(), AcpDiscoveredCatalog::default()));
     }
     close_open_session(io).await;
     let mcp_params = session_mcp_params(state, req).await;
     if let Some(existing) = resume_id
         && try_load_session(state, &req.session_id, &existing, &mcp_params, io).await?
     {
-        return Ok(existing);
+        return Ok((existing, AcpDiscoveredCatalog::default()));
     }
     let new_id = io.proc.next_id();
     send_rpc(&mut io.proc.stdin, new_id, "session/new", mcp_params).await?;
@@ -202,8 +215,144 @@ async fn ensure_acp_session(
         .and_then(Value::as_str)
         .unwrap_or(&req.session_id)
         .to_owned();
+    let mut live = AcpDiscoveredCatalog::default();
+    let cfg_opts = created
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    crate::models::extract_mode_option(&created, cfg_opts, &mut live);
     state.set_external_id(&req.session_id, id.clone()).await;
-    Ok(id)
+    Ok((id, live))
+}
+
+async fn apply_acp_session_options(
+    req: &AcpProxyTurnReq,
+    ext_id: &str,
+    live: &AcpDiscoveredCatalog,
+    io: &mut TurnIo<'_>,
+) {
+    apply_acp_permission_mode(req, ext_id, live, io).await;
+    if let Some(model) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let config_id = req.model_config_id.as_deref().unwrap_or("model");
+        let id = io.proc.next_id();
+        let ok = send_rpc(
+            &mut io.proc.stdin,
+            id,
+            "session/set_config_option",
+            json!({ "sessionId": ext_id, "configId": config_id, "value": model }),
+        )
+        .await
+        .is_ok()
+            && read_until_id(io, id).await.is_ok();
+        if !ok {
+            let legacy_id = io.proc.next_id();
+            if send_rpc(
+                &mut io.proc.stdin,
+                legacy_id,
+                "session/set_model",
+                json!({ "sessionId": ext_id, "modelId": model }),
+            )
+            .await
+            .is_ok()
+            {
+                let _ = read_until_id(io, legacy_id).await;
+            }
+        }
+    }
+    if let Some(effort) = req.reasoning_effort {
+        let config_id = req.thought_config_id.as_deref().unwrap_or("thought_level");
+        let value = effort_wire_str(effort);
+        let id = io.proc.next_id();
+        if send_rpc(
+            &mut io.proc.stdin,
+            id,
+            "session/set_config_option",
+            json!({ "sessionId": ext_id, "configId": config_id, "value": value }),
+        )
+        .await
+        .is_ok()
+        {
+            let _ = read_until_id(io, id).await;
+        }
+    }
+}
+
+fn resolve_acp_mode_id<'a>(
+    req: &'a AcpProxyTurnReq,
+    live: &'a AcpDiscoveredCatalog,
+) -> Option<&'a str> {
+    if let Some(explicit) = req
+        .harness
+        .launch
+        .permission_modes
+        .get(&req.permission_mode)
+        .and_then(|b| b.acp_mode_id.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(explicit);
+    }
+    let available = if !live.available_modes.is_empty() {
+        &live.available_modes
+    } else {
+        &req.available_modes
+    };
+    available
+        .iter()
+        .find(|raw| PermissionMode::parse(raw) == Some(req.permission_mode))
+        .map(String::as_str)
+}
+
+async fn apply_acp_permission_mode(
+    req: &AcpProxyTurnReq,
+    ext_id: &str,
+    live: &AcpDiscoveredCatalog,
+    io: &mut TurnIo<'_>,
+) {
+    let Some(mode_id) = resolve_acp_mode_id(req, live) else {
+        return;
+    };
+    let config_id = live
+        .mode_config_id
+        .as_deref()
+        .or(req.mode_config_id.as_deref())
+        .or(req.harness.launch.mode_config_id.as_deref())
+        .unwrap_or("mode");
+    let id = io.proc.next_id();
+    let ok = send_rpc(
+        &mut io.proc.stdin,
+        id,
+        "session/set_config_option",
+        json!({ "sessionId": ext_id, "configId": config_id, "value": mode_id }),
+    )
+    .await
+    .is_ok()
+        && read_until_id(io, id).await.is_ok();
+    if !ok {
+        let legacy_id = io.proc.next_id();
+        if send_rpc(
+            &mut io.proc.stdin,
+            legacy_id,
+            "session/set_mode",
+            json!({ "sessionId": ext_id, "modeId": mode_id }),
+        )
+        .await
+        .is_ok()
+        {
+            let _ = read_until_id(io, legacy_id).await;
+        }
+    }
+}
+
+fn effort_wire_str(effort: nacho_contracts::llm::ReasoningEffort) -> &'static str {
+    use nacho_contracts::llm::ReasoningEffort;
+    match effort {
+        ReasoningEffort::Off => "off",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Extra => "max",
+    }
 }
 
 async fn resolve_resume_id(state: &ProxyState, req: &AcpProxyTurnReq) -> Option<String> {
@@ -281,6 +430,16 @@ pub(crate) fn acp_child_env(req: &AcpProxyTurnReq) -> Vec<(String, String)> {
     if req.harness.disable_default_tools {
         env.push(("NACHO_DISABLE_DEFAULT_TOOLS".to_owned(), "1".to_owned()));
         for (key, value) in &req.harness.launch.disable_tools_env {
+            env.push((key.clone(), render_template(value, req.mcp.as_ref())));
+        }
+    }
+    if let Some(binding) = req
+        .harness
+        .launch
+        .permission_modes
+        .get(&req.permission_mode)
+    {
+        for (key, value) in &binding.env {
             env.push((key.clone(), render_template(value, req.mcp.as_ref())));
         }
     }
@@ -377,13 +536,19 @@ async fn read_until_id(io: &mut TurnIo<'_>, target_id: u64) -> Result<Value, Str
             }
             return Ok(val.get("result").cloned().unwrap_or(Value::Null));
         }
-        let mut sink = String::new();
+        let mut sink = AcpStreamAcc::default();
         forward_notification(&val, io.tx, &mut sink);
     }
 }
 
+#[derive(Default)]
+struct AcpStreamAcc {
+    text: String,
+    saw_tool_since_text: bool,
+}
+
 async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<String, String> {
-    let mut accumulated = String::new();
+    let mut acc = AcpStreamAcc::default();
     loop {
         let line = next_line_or_cancel(io).await?;
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
@@ -396,9 +561,9 @@ async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<Strin
             if let Some(err) = val.get("error") {
                 return Err(format!("ACP prompt error: {err}"));
             }
-            return Ok(accumulated);
+            return Ok(acc.text);
         }
-        forward_notification(&val, io.tx, &mut accumulated);
+        forward_notification(&val, io.tx, &mut acc);
     }
 }
 
@@ -409,7 +574,7 @@ async fn handle_agent_request(io: &mut TurnIo<'_>, val: &Value) -> Result<bool, 
     let Some(req_id) = val.get("id") else {
         return Ok(false);
     };
-    let reply = build_agent_request_reply(req_id, method, val.get("params"));
+    let reply = build_agent_request_reply(req_id, method, val.get("params"), io.permission_mode);
     send_json_line(&mut io.proc.stdin, &reply).await?;
     Ok(true)
 }
@@ -418,9 +583,11 @@ pub(crate) fn build_agent_request_reply(
     req_id: &Value,
     method: &str,
     params: Option<&Value>,
+    mode: PermissionMode,
 ) -> Value {
     if method == "session/request_permission" {
-        let option_id = select_permission_option(params);
+        let allow = should_allow_permission(params, mode);
+        let option_id = select_permission_option(params, allow);
         let outcome = match option_id {
             Some(id) => json!({ "outcome": "selected", "optionId": id }),
             None => json!({ "outcome": "cancelled" }),
@@ -438,9 +605,33 @@ pub(crate) fn build_agent_request_reply(
     })
 }
 
-fn select_permission_option(params: Option<&Value>) -> Option<String> {
+fn should_allow_permission(params: Option<&Value>, mode: PermissionMode) -> bool {
+    let kind = params
+        .and_then(|p| {
+            if p.pointer("/subject/type").and_then(Value::as_str) == Some("command") {
+                return Some("execute");
+            }
+            p.pointer("/toolCall/kind").and_then(Value::as_str)
+        })
+        .unwrap_or("other");
+    if matches!(kind, "read" | "search" | "fetch" | "think") {
+        return true;
+    }
+    match mode {
+        PermissionMode::FullAccess | PermissionMode::Auto => true,
+        PermissionMode::AutoAcceptEdits => matches!(kind, "edit" | "delete" | "move"),
+        PermissionMode::Supervised => false,
+    }
+}
+
+fn select_permission_option(params: Option<&Value>, allow: bool) -> Option<String> {
     let options = params?.get("options")?.as_array()?;
-    for kind in ["allow_once", "allow_always"] {
+    let preferred: [&str; 2] = if allow {
+        ["allow_always", "allow_once"]
+    } else {
+        ["reject_once", "reject_always"]
+    };
+    for kind in preferred {
         if let Some(id) = options
             .iter()
             .find(|opt| opt.get("kind").and_then(Value::as_str) == Some(kind))
@@ -449,10 +640,14 @@ fn select_permission_option(params: Option<&Value>) -> Option<String> {
             return Some(id.to_owned());
         }
     }
-    options
-        .first()
-        .and_then(|opt| opt.get("optionId").and_then(Value::as_str))
-        .map(str::to_owned)
+    if allow {
+        options
+            .first()
+            .and_then(|opt| opt.get("optionId").and_then(Value::as_str))
+            .map(str::to_owned)
+    } else {
+        None
+    }
 }
 
 async fn next_line_or_cancel(io: &mut TurnIo<'_>) -> Result<String, String> {
@@ -466,7 +661,7 @@ async fn next_line_or_cancel(io: &mut TurnIo<'_>) -> Result<String, String> {
     }
 }
 
-fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, accumulated: &mut String) {
+fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, acc: &mut AcpStreamAcc) {
     let Some(update) = val.get("params").and_then(|p| p.get("update")) else {
         return;
     };
@@ -480,8 +675,18 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, accumula
                 .get("content")
                 .and_then(|c| c.get("text"))
                 .and_then(Value::as_str)
+                && !text.is_empty()
             {
-                accumulated.push_str(text);
+                if acc.saw_tool_since_text
+                    && !acc.text.is_empty()
+                    && !acc.text.ends_with('\n')
+                    && !text.starts_with('\n')
+                {
+                    acc.text.push_str("\n\n");
+                    let _ = tx.send(json!({ "type": "delta", "text": "\n\n" }));
+                }
+                acc.saw_tool_since_text = false;
+                acc.text.push_str(text);
                 let _ = tx.send(json!({ "type": "delta", "text": text }));
             }
         }
@@ -495,6 +700,7 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, accumula
             }
         }
         "tool_call" => {
+            acc.saw_tool_since_text = true;
             let _ = tx.send(json!({
                 "type": "tool_call",
                 "tool": update.get("title").cloned().unwrap_or(Value::Null),
@@ -502,6 +708,7 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, accumula
             }));
         }
         "tool_call_update" => {
+            acc.saw_tool_since_text = true;
             let _ = tx.send(json!({
                 "type": "tool_result",
                 "tool": update.get("title").cloned().unwrap_or(Value::Null),

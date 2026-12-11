@@ -32,6 +32,7 @@ fn sample_req(
             id: command.to_owned(),
             plugin_id: None,
             label: command.to_owned(),
+            icon: None,
             description: String::new(),
             command: command.to_owned(),
             args: Vec::new(),
@@ -40,6 +41,11 @@ fn sample_req(
             disable_default_tools: true,
             enabled: true,
             launch,
+            auth: None,
+            models: Vec::new(),
+            model_labels: BTreeMap::new(),
+            model_flag: None,
+            model_reasoning_levels: BTreeMap::new(),
         },
         mcp: Some(AcpMcpBinding {
             url: "https://worker.example.com/sessions/sess-1/mcp".to_owned(),
@@ -47,6 +53,13 @@ fn sample_req(
             server_name: "nacho".to_owned(),
         }),
         idle_timeout_secs: 300,
+        model: None,
+        reasoning_effort: None,
+        model_config_id: None,
+        thought_config_id: None,
+        permission_mode: nacho_contracts::llm::PermissionMode::FullAccess,
+        mode_config_id: None,
+        available_modes: Vec::new(),
     }
 }
 
@@ -171,10 +184,48 @@ fn permission_request_reply_selects_allow_once() {
         &serde_json::json!(9),
         "session/request_permission",
         Some(&params),
+        nacho_contracts::llm::PermissionMode::FullAccess,
     );
     assert_eq!(reply["id"], 9);
     assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
     assert_eq!(reply["result"]["outcome"]["optionId"], "allow_1");
+
+    let exec_params = serde_json::json!({
+        "toolCall": { "kind": "execute" },
+        "options": [
+            { "optionId": "deny", "kind": "reject_once" },
+            { "optionId": "allow_1", "kind": "allow_once" }
+        ]
+    });
+    let supervised = acp_stdio::build_agent_request_reply(
+        &serde_json::json!(10),
+        "session/request_permission",
+        Some(&exec_params),
+        nacho_contracts::llm::PermissionMode::Supervised,
+    );
+    assert_eq!(supervised["result"]["outcome"]["optionId"], "deny");
+
+    let edit_params = serde_json::json!({
+        "toolCall": { "kind": "edit" },
+        "options": [
+            { "optionId": "deny", "kind": "reject_once" },
+            { "optionId": "allow_1", "kind": "allow_once" }
+        ]
+    });
+    let auto_edits = acp_stdio::build_agent_request_reply(
+        &serde_json::json!(11),
+        "session/request_permission",
+        Some(&edit_params),
+        nacho_contracts::llm::PermissionMode::AutoAcceptEdits,
+    );
+    assert_eq!(auto_edits["result"]["outcome"]["optionId"], "allow_1");
+    let auto_edits_exec = acp_stdio::build_agent_request_reply(
+        &serde_json::json!(12),
+        "session/request_permission",
+        Some(&exec_params),
+        nacho_contracts::llm::PermissionMode::AutoAcceptEdits,
+    );
+    assert_eq!(auto_edits_exec["result"]["outcome"]["optionId"], "deny");
 }
 
 #[test]
@@ -197,4 +248,405 @@ fn bind_auth_guard_rejects_unauthenticated_non_loopback() {
     assert!(validate_bind_auth(all, Some("secret"), false).is_ok());
     assert!(validate_bind_auth(all, None, true).is_ok());
     assert!(validate_bind_auth(lo, None, false).is_ok());
+}
+
+#[test]
+fn auth_parse_extracts_url_code_and_identity() {
+    let sample = "\x1b[32mOpen https://auth.example.com/device?a=1.\x1b[0m\nEnter code: ABCD-12345\nSigned in as dev@example.com";
+    assert_eq!(
+        crate::auth_parse::extract_url(sample).as_deref(),
+        Some("https://auth.example.com/device?a=1")
+    );
+    assert_eq!(
+        crate::auth_parse::extract_device_code(sample).as_deref(),
+        Some("ABCD-12345")
+    );
+    assert_eq!(
+        crate::auth_parse::extract_identity(sample).as_deref(),
+        Some("dev@example.com")
+    );
+}
+
+#[tokio::test]
+async fn auth_paste_code_flow_works() {
+    use nacho_contracts::acp_remote::{
+        AcpAuthChallengeKind, AcpAuthState, AcpHarnessAuthSpec, AcpProxyAuthStartReq,
+        AcpProxyAuthStatusReq,
+    };
+
+    let state = ProxyState::try_new(Some("tok".to_owned()), 300, false).unwrap();
+    let harness = AcpHarnessProfile {
+        id: "mock-paste".to_owned(),
+        plugin_id: None,
+        label: "Mock Paste".to_owned(),
+        icon: None,
+        description: String::new(),
+        command: "sh".to_owned(),
+        args: Vec::new(),
+        protocol: AcpProtocol::CliJsonStream,
+        priority: 100,
+        disable_default_tools: true,
+        enabled: true,
+        launch: AcpHarnessLaunchSpec::default(),
+        auth: Some(AcpHarnessAuthSpec {
+            challenge_kind: AcpAuthChallengeKind::PasteCodeBack,
+            login_args: vec![
+                "-c".to_owned(),
+                "echo 'Visit https://auth.example.com/oauth'; read code; [ \"$code\" = 'ok123' ] && echo 'Logged in as user@example.com'".to_owned(),
+            ],
+            status_args: vec!["-c".to_owned(), "echo 'Logged in as user@example.com'".to_owned()],
+            logout_args: Vec::new(),
+            api_key_env: None,
+            help_url: None,
+            prompt_hint: None,
+            install_command: None,
+            acp_auth_method: None,
+        }),
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
+    };
+    let started = crate::auth::start_auth(
+        &state,
+        AcpProxyAuthStartReq {
+            harness: harness.clone(),
+            timeout_secs: Some(30),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        started.verification_url.as_deref(),
+        Some("https://auth.example.com/oauth")
+    );
+    let done = crate::auth::respond_auth(&state, &started.attempt_id, "ok123")
+        .await
+        .unwrap();
+    assert_eq!(done.state, AcpAuthState::SignedIn);
+    assert_eq!(done.identity.as_deref(), Some("user@example.com"));
+
+    let status = crate::auth::check_status(&AcpProxyAuthStatusReq { harness }).await;
+    assert_eq!(status.state, AcpAuthState::SignedIn);
+    assert_eq!(status.identity.as_deref(), Some("user@example.com"));
+}
+
+#[tokio::test]
+async fn auth_secret_key_flow_works() {
+    use nacho_contracts::acp_remote::{
+        AcpAuthChallengeKind, AcpAuthState, AcpHarnessAuthSpec, AcpProxyAuthKeyReq,
+        AcpProxyAuthStatusReq,
+    };
+
+    let key_harness = AcpHarnessProfile {
+        id: "mock-secret".to_owned(),
+        plugin_id: None,
+        label: "Mock Secret".to_owned(),
+        icon: None,
+        description: String::new(),
+        command: "sh".to_owned(),
+        args: Vec::new(),
+        protocol: AcpProtocol::AcpStdio,
+        priority: 90,
+        disable_default_tools: true,
+        enabled: true,
+        launch: AcpHarnessLaunchSpec::default(),
+        auth: Some(AcpHarnessAuthSpec {
+            challenge_kind: AcpAuthChallengeKind::Secret,
+            api_key_env: Some("MOCK_AGENT_TEST_KEY".to_owned()),
+            ..AcpHarnessAuthSpec::default()
+        }),
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
+    };
+    let saved = crate::auth::set_auth_key(&AcpProxyAuthKeyReq {
+        harness: key_harness.clone(),
+        secret: "sk-test-value".to_owned(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(saved.state, AcpAuthState::SignedIn);
+    let logged_out = crate::auth::logout_auth(&AcpProxyAuthStatusReq {
+        harness: key_harness,
+    })
+    .await
+    .unwrap();
+    assert_eq!(logged_out.state, AcpAuthState::SignedOut);
+}
+
+#[test]
+fn parses_acp_session_config_options_models() {
+    use nacho_contracts::llm::ReasoningEffort;
+    use serde_json::json;
+
+    let acp = crate::models::parse_acp_session_catalog(&json!({
+        "sessionId": "s1",
+        "configOptions": [
+            {
+                "id": "model",
+                "category": "model",
+                "options": [
+                    { "value": "model-a", "name": "Model A", "_meta": { "thinking_levels": ["low", "high"] } },
+                    { "value": "model-b", "name": "Model B" }
+                ]
+            },
+            {
+                "id": "thinking",
+                "category": "thought_level",
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" }
+                ]
+            }
+        ]
+    }));
+    assert_eq!(acp.model_config_id.as_deref(), Some("model"));
+    assert_eq!(acp.thought_config_id.as_deref(), Some("thinking"));
+    assert_eq!(acp.models.len(), 2);
+    assert_eq!(acp.models[0].id, "model-a");
+    assert_eq!(acp.models[0].reasoning_levels, vec![ReasoningEffort::Low, ReasoningEffort::High]);
+    assert_eq!(
+        acp.models[1].reasoning_levels,
+        vec![ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High]
+    );
+}
+
+#[test]
+fn parses_control_initialize_and_jsonrpc_model_lists() {
+    use nacho_contracts::llm::ReasoningEffort;
+    use serde_json::json;
+
+    let ctrl = crate::models::parse_control_initialize_catalog(&json!({
+        "type": "control_response",
+        "response": {
+            "request_id": "nacho-models",
+            "response": {
+                "models": [
+                    { "value": "default", "resolvedModel": "m-top", "displayName": "Default", "supportedEffortLevels": ["low", "high"] },
+                    { "value": "top", "resolvedModel": "m-top", "displayName": "Top Model", "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"] },
+                    { "value": "old", "resolvedModel": "m-old", "displayName": "Old Model", "overflow": true }
+                ]
+            }
+        }
+    }));
+    assert_eq!(ctrl.models.len(), 1);
+    assert_eq!(ctrl.models[0].id, "m-top");
+    assert_eq!(ctrl.models[0].label, "Top Model");
+    assert_eq!(
+        ctrl.models[0].reasoning_levels,
+        vec![
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Extra
+        ]
+    );
+
+    let rpc = crate::models::parse_jsonrpc_model_list_catalog(&json!({
+        "data": [
+            {
+                "id": "m-1",
+                "model": "m-1",
+                "displayName": "Model One",
+                "hidden": false,
+                "supportedReasoningEfforts": [
+                    { "reasoningEffort": "low" },
+                    { "reasoningEffort": "xhigh" }
+                ]
+            },
+            { "id": "m-hidden", "model": "m-hidden", "displayName": "Hidden", "hidden": true }
+        ]
+    }));
+    assert_eq!(rpc.models.len(), 1);
+    assert_eq!(rpc.models[0].id, "m-1");
+    assert_eq!(rpc.models[0].label, "Model One");
+    assert_eq!(rpc.models[0].reasoning_levels, vec![ReasoningEffort::Low, ReasoningEffort::Extra]);
+}
+
+const MOCK_ACP_AUTH_SCRIPT: &str = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    rid, m = req["id"], req["method"]
+    if m == "initialize":
+        assert req["params"]["clientCapabilities"]["_meta"]["browser-auth-delegated"] is True
+        res = {"protocolVersion": 1, "authMethods": [{"id": "browser-auth-delegated"}]}
+    elif m == "_auth/status":
+        res = {"authenticated": True, "authState": "env_file"}
+    elif m == "_auth/signOut":
+        res = {}
+    elif m == "authenticate":
+        meta = req["params"]["_meta"]
+        if meta["action"] == "start":
+            res = {"_meta": {"browser-auth-delegated": {"attemptId": "att-1", "signInUrl": "https://console.example.test/auth"}}}
+        else:
+            assert meta["attemptId"] == "att-1"
+            res = {"_meta": {"browser-auth-delegated": {"attemptId": "att-1", "status": "completed"}}}
+    else:
+        res = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)
+"#;
+
+fn mock_acp_browser_harness() -> AcpHarnessProfile {
+    use nacho_contracts::acp_remote::{AcpAuthChallengeKind, AcpHarnessAuthSpec};
+
+    AcpHarnessProfile {
+        id: "mock-acp-browser".to_owned(),
+        plugin_id: None,
+        label: "Mock ACP Browser".to_owned(),
+        icon: None,
+        description: String::new(),
+        command: "python3".to_owned(),
+        args: vec![
+            "-u".to_owned(),
+            "-c".to_owned(),
+            MOCK_ACP_AUTH_SCRIPT.to_owned(),
+        ],
+        protocol: AcpProtocol::AcpStdio,
+        priority: 95,
+        disable_default_tools: true,
+        enabled: true,
+        launch: AcpHarnessLaunchSpec::default(),
+        auth: Some(AcpHarnessAuthSpec {
+            challenge_kind: AcpAuthChallengeKind::AwaitApproval,
+            acp_auth_method: Some("browser-auth-delegated".to_owned()),
+            ..AcpHarnessAuthSpec::default()
+        }),
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn acp_delegated_browser_auth_flow_works() {
+    use nacho_contracts::acp_remote::{
+        AcpAuthState, AcpProxyAuthStartReq, AcpProxyAuthStatusReq,
+    };
+
+    let harness = mock_acp_browser_harness();
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let started = crate::auth::start_auth(
+        &state,
+        AcpProxyAuthStartReq {
+            harness: harness.clone(),
+            timeout_secs: Some(30),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        started.verification_url.as_deref(),
+        Some("https://console.example.test/auth")
+    );
+    let mut final_state = started.state;
+    for _ in 0..20 {
+        final_state = crate::auth::poll_auth(&state, &started.attempt_id)
+            .await
+            .unwrap()
+            .state;
+        if final_state != AcpAuthState::Pending {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_state, AcpAuthState::SignedIn);
+    let status = crate::auth::check_status(&AcpProxyAuthStatusReq {
+        harness: harness.clone(),
+    })
+    .await;
+    assert_eq!(status.state, AcpAuthState::SignedIn);
+    let logged_out = crate::auth::logout_auth(&AcpProxyAuthStatusReq { harness })
+        .await
+        .unwrap();
+    assert_eq!(logged_out.state, AcpAuthState::SignedOut);
+}
+
+const MOCK_LOOPBACK_SERVER_SCRIPT: &str = r#"from http.server import BaseHTTPRequestHandler, HTTPServer
+done = False
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        global done
+        if self.path.startswith("/auth/callback?code=ok"):
+            self.send_response(302)
+            self.send_header("Location", "/success?ok=1")
+            self.end_headers()
+        elif self.path.startswith("/success?ok=1"):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+            done = True
+        else:
+            self.send_response(404)
+            self.end_headers()
+srv = HTTPServer(("127.0.0.1", 0), H)
+port = srv.server_port
+print(f"https://auth.example.test/oauth?redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fauth%2Fcallback", flush=True)
+while not done:
+    srv.handle_request()
+print("Logged in as dev@example.com", flush=True)
+"#;
+
+#[tokio::test]
+async fn loopback_callback_follows_local_success_redirect_and_signs_in() {
+    use nacho_contracts::acp_remote::{
+        AcpAuthChallengeKind, AcpAuthState, AcpHarnessAuthSpec, AcpProxyAuthStartReq,
+    };
+
+    let harness = AcpHarnessProfile {
+        id: "mock-loopback".to_owned(),
+        plugin_id: None,
+        label: "Mock Loopback".to_owned(),
+        icon: None,
+        description: String::new(),
+        command: "python3".to_owned(),
+        args: Vec::new(),
+        protocol: AcpProtocol::AcpStdio,
+        priority: 95,
+        disable_default_tools: true,
+        enabled: true,
+        launch: AcpHarnessLaunchSpec::default(),
+        auth: Some(AcpHarnessAuthSpec {
+            challenge_kind: AcpAuthChallengeKind::AwaitApproval,
+            login_args: vec![
+                "-u".to_owned(),
+                "-c".to_owned(),
+                MOCK_LOOPBACK_SERVER_SCRIPT.to_owned(),
+            ],
+            ..AcpHarnessAuthSpec::default()
+        }),
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
+    };
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let started = crate::auth::start_auth(
+        &state,
+        AcpProxyAuthStartReq {
+            harness,
+            timeout_secs: Some(30),
+        },
+    )
+    .await
+    .unwrap();
+    let url = started.verification_url.unwrap();
+    let port_part = url
+        .split("127.0.0.1%3A")
+        .nth(1)
+        .unwrap()
+        .split("%2F")
+        .next()
+        .unwrap();
+    let scheme = "http";
+    let cb = format!("{scheme}://127.0.0.1:{port_part}/auth/callback?code=ok");
+    let finished = crate::auth::respond_auth(&state, &started.attempt_id, &cb)
+        .await
+        .unwrap();
+    assert_eq!(finished.state, AcpAuthState::SignedIn);
+    assert_eq!(finished.identity.as_deref(), Some("dev@example.com"));
 }

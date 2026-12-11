@@ -7,8 +7,16 @@ use crate::host::{Host, HostError, call_json, call_void, encode};
 
 pub(crate) const NAMESPACE: &str = "ui_state";
 pub(crate) const KEY: &str = "studio";
+pub(crate) const SIDEBAR_UI_KEY: &str = "sidebar_ui";
 pub(crate) const CHANGES: &str = "changes";
 pub(crate) const CHAT: &str = "chat";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SidebarUiState {
+    pub archived_open: bool,
+    pub archiving_session_id: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -65,6 +73,31 @@ pub(crate) async fn save<H: Host>(host: &H, state: &StudioState) -> Result<(), H
     let request = KvPutReq {
         namespace: NAMESPACE.to_owned(),
         key: KEY.to_owned(),
+        value: encode(state)?,
+    };
+    call_void(host, services::STORAGE, "kv_put", &request).await
+}
+
+pub(crate) async fn load_sidebar_ui<H: Host>(host: &H) -> SidebarUiState {
+    let request = KvGetReq {
+        namespace: NAMESPACE.to_owned(),
+        key: SIDEBAR_UI_KEY.to_owned(),
+    };
+    call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &request)
+        .await
+        .ok()
+        .and_then(|res| res.value)
+        .and_then(|val| serde_json::from_value(val).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) async fn save_sidebar_ui<H: Host>(
+    host: &H,
+    state: &SidebarUiState,
+) -> Result<(), HostError> {
+    let request = KvPutReq {
+        namespace: NAMESPACE.to_owned(),
+        key: SIDEBAR_UI_KEY.to_owned(),
         value: encode(state)?,
     };
     call_void(host, services::STORAGE, "kv_put", &request).await

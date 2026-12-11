@@ -1,11 +1,14 @@
-use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, ModelConfig, ReasoningEffort};
+use nacho_contracts::llm::{
+    ChatMessage, CompleteReq, CompleteRes, ModelConfig, PermissionMode, ReasoningEffort,
+};
 use nacho_contracts::model_catalog::{
     CatalogProviderRef, CatalogRefreshReq, CatalogRefreshRes, ModelCapabilities,
 };
 use nacho_contracts::providers::{
     KeySource, ProviderErrorKind, ProviderPreset, ProviderStateRes, RegisterProviderReq,
-    ResolveModelReq, ResolveModelRes, SaveProviderReq, SelectModelReq, SetReasoningReq,
-    TestProviderReq, TestProviderRes, UnregisterProviderReq, non_default_account_id,
+    ResolveModelReq, ResolveModelRes, SaveProviderReq, SelectModelReq, SetPermissionModeReq,
+    SetReasoningReq, TestProviderReq, TestProviderRes, UnregisterProviderReq,
+    non_default_account_id,
 };
 use nacho_contracts::services;
 use nacho_contracts::topics;
@@ -49,6 +52,7 @@ pub(crate) async fn dispatch<H: Host>(
         "save_provider" => encode(&save_provider(host, decode(input)?).await?),
         "select_model" | "set_model" => encode(&select_model(host, decode(input)?).await?),
         "set_reasoning" => encode(&set_reasoning(host, decode(input)?).await?),
+        "set_permission_mode" => encode(&set_permission_mode(host, decode(input)?).await?),
         "resolve_model" => encode(&resolve_model(host, input).await?),
         "test_provider" => encode(&test_provider(host, decode(input)?).await?),
         "refresh_models" => encode(&refresh_models(host, decode(input)?, true).await?),
@@ -73,8 +77,46 @@ async fn register_provider<H: Host>(
         ));
     }
     store::save_preset(host, &preset).await?;
+    sync_registered_preset_state(host, &preset).await?;
     emit(host).await?;
     Ok(Value::Null)
+}
+
+async fn sync_registered_preset_state<H: Host>(
+    host: &H,
+    preset: &ProviderPreset,
+) -> Result<(), HostError> {
+    if preset.requires_key {
+        return Ok(());
+    }
+    if preset.key_source == KeySource::Missing {
+        if let Ok(Some(mut cfg)) = store::load_config(host, &preset.id, None).await
+            && (cfg.models_synced || !cfg.fetched_models.is_empty())
+        {
+            cfg.models_synced = false;
+            cfg.fetched_models.clear();
+            cfg.fetched_labels.clear();
+            cfg.fetched_reasoning.clear();
+            cfg.fetched_vision.clear();
+            let _ = store::save_config(host, &preset.id, None, &cfg).await;
+        }
+        return Ok(());
+    }
+    if !preset.models.is_empty() {
+        if let Ok(Some(mut cfg)) = store::load_config(host, &preset.id, None).await
+            && !cfg.fetched_models.is_empty()
+            && cfg.fetched_models != preset.models
+        {
+            cfg.fetched_models.clear();
+            cfg.fetched_labels.clear();
+            cfg.fetched_reasoning.clear();
+            cfg.fetched_vision.clear();
+            cfg.models_synced = false;
+            let _ = store::save_config(host, &preset.id, None, &cfg).await;
+        }
+        migrate_stale_active(host, &preset.id, None, &preset.models).await?;
+    }
+    Ok(())
 }
 
 async fn unregister_provider<H: Host>(
@@ -125,6 +167,7 @@ async fn save_provider<H: Host>(
             model,
             account_id,
             reasoning_effort: loaded.active.reasoning_effort,
+            permission_mode: loaded.active.permission_mode,
         },
     )
     .await?;
@@ -206,6 +249,7 @@ async fn migrate_stale_active<H: Host>(
                 model: first.clone(),
                 account_id: active.account_id,
                 reasoning_effort: active.reasoning_effort,
+                permission_mode: active.permission_mode,
             },
         )
         .await?;
@@ -222,16 +266,18 @@ async fn sync_provider_models<H: Host>(
     if !force && config.models_synced {
         return false;
     }
-    config.models_synced = true;
     if let Some(fetched) = models_fetch::fetch_live_models(host, preset, config).await
         && !fetched.models.is_empty()
     {
         let changed = config.fetched_models != fetched.models
+            || config.fetched_labels != fetched.labels
             || config.fetched_reasoning != fetched.reasoning
             || config.fetched_vision != fetched.vision;
         config.fetched_models = fetched.models;
+        config.fetched_labels = fetched.labels;
         config.fetched_reasoning = fetched.reasoning;
         config.fetched_vision = fetched.vision;
+        config.models_synced = true;
         return changed;
     }
     false
@@ -255,13 +301,27 @@ async fn select_model<H: Host>(
     let model = presets::non_empty(Some(request.model.as_str()))
         .ok_or_else(|| HostError::new("invalid_model", "model must not be empty"))?;
     remember_model(host, preset, account_id.as_deref(), &model).await?;
+    let mut cfg = account_config.unwrap_or_default();
+    let final_model = if !cfg.models_synced
+        && sync_provider_models(host, registered, &mut cfg, false).await
+    {
+        store::save_config(host, &preset.id, account_id.as_deref(), &cfg).await?;
+        if cfg.fetched_models.iter().any(|m| m == &model) {
+            model
+        } else {
+            cfg.fetched_models.first().cloned().unwrap_or(model)
+        }
+    } else {
+        model
+    };
     store::save_active(
         host,
         &ActiveChoice {
             provider_id: preset.id.clone(),
-            model,
+            model: final_model,
             account_id,
             reasoning_effort: request.reasoning_effort.or(loaded.active.reasoning_effort),
+            permission_mode: loaded.active.permission_mode,
         },
     )
     .await?;
@@ -290,6 +350,36 @@ async fn set_reasoning<H: Host>(
             model: loaded.active.model,
             account_id: loaded.active.account_id,
             reasoning_effort: request.reasoning_effort,
+            permission_mode: loaded.active.permission_mode,
+        },
+    )
+    .await?;
+    emit(host).await?;
+    reload(host).await
+}
+
+async fn set_permission_mode<H: Host>(
+    host: &H,
+    request: SetPermissionModeReq,
+) -> Result<ProviderStateRes, HostError> {
+    let loaded = state::load(host).await?;
+    let built = state::build(&loaded);
+    if !built.active_permission_modes.is_empty()
+        && !built.active_permission_modes.contains(&request.mode)
+    {
+        return Err(HostError::new(
+            "unsupported_permission_mode",
+            "This agent does not support that permission mode.",
+        ));
+    }
+    store::save_active(
+        host,
+        &ActiveChoice {
+            provider_id: loaded.active.provider_id,
+            model: loaded.active.model,
+            account_id: loaded.active.account_id,
+            reasoning_effort: loaded.active.reasoning_effort,
+            permission_mode: request.mode,
         },
     )
     .await?;
@@ -325,7 +415,7 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
         account_id.as_deref(),
         &loaded,
     );
-    let mut config = model_config(
+    let config = model_config(
         preset,
         account_config.as_ref(),
         &model,
@@ -333,29 +423,61 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
         reasoning_effort,
     );
     let catalog_caps = resolve_catalog_caps(host, &loaded, &built, &preset.id, &config).await;
+    let resolved = finalize_resolved_model(
+        &loaded,
+        preset,
+        account_config.as_ref(),
+        config,
+        &ResolvedMeta {
+            model: &model,
+            reasoning_effort,
+            requested_perm: override_req
+                .permission_mode
+                .unwrap_or(built.active_permission_mode),
+            catalog_caps: catalog_caps.as_ref(),
+        },
+    );
+    Ok(resolved)
+}
+
+struct ResolvedMeta<'a> {
+    model: &'a str,
+    reasoning_effort: Option<ReasoningEffort>,
+    requested_perm: PermissionMode,
+    catalog_caps: Option<&'a ModelCapabilities>,
+}
+
+fn finalize_resolved_model(
+    loaded: &LoadedState,
+    preset: &ProviderPreset,
+    account_config: Option<&ProviderConfig>,
+    mut config: ModelConfig,
+    meta: &ResolvedMeta<'_>,
+) -> ResolveModelRes {
     let supported = reasoning::levels_for(
         preset,
-        account_config.as_ref(),
-        catalog_caps.as_ref().and_then(|caps| caps.reasoning),
-        &model,
+        account_config,
+        meta.catalog_caps.and_then(|caps| caps.reasoning),
+        meta.model,
     );
-    config.reasoning_effort = reasoning::clamp(reasoning_effort, &supported);
+    config.reasoning_effort = reasoning::clamp(meta.reasoning_effort, &supported);
+    let perm_modes = state::supported_permission_modes(Some(preset));
+    config.permission_mode = Some(state::clamp_permission_mode(meta.requested_perm, &perm_modes));
     let supports_vision = vision::supports_vision(
         preset,
-        account_config.as_ref(),
-        catalog_caps.as_ref().and_then(|caps| caps.vision),
-        &model,
+        account_config,
+        meta.catalog_caps.and_then(|caps| caps.vision),
+        meta.model,
     );
-    let registered = state::find_registered(&loaded, &preset.id).unwrap_or(preset);
-    let key_src = presets::key_source(registered, account_config.as_ref());
-    let ready = key_src != KeySource::Missing && !model.is_empty();
-    Ok(ResolveModelRes {
+    let registered = state::find_registered(loaded, &preset.id).unwrap_or(preset);
+    let key_src = presets::key_source(registered, account_config);
+    ResolveModelRes {
         config,
         provider_label: preset.label.clone(),
         supports_vision,
-        context_window: catalog_caps.as_ref().and_then(|caps| caps.context_window),
-        ready,
-    })
+        context_window: meta.catalog_caps.and_then(|caps| caps.context_window),
+        ready: key_src != KeySource::Missing && !meta.model.is_empty(),
+    }
 }
 
 fn resolve_account_id(
@@ -393,6 +515,7 @@ fn unready_resolve(model: String, reasoning_effort: Option<ReasoningEffort>) -> 
             api_key: None,
             max_tokens: None,
             reasoning_effort,
+            permission_mode: Some(PermissionMode::default()),
             account_id: None,
         },
         provider_label: String::new(),
@@ -474,6 +597,7 @@ async fn ui_action<H: Host>(
     match request.action_id.as_str() {
         "select_model" | "set_model" => select_action(host, request.payload).await,
         "set_reasoning" => reasoning_action(host, request.payload).await,
+        "set_permission_mode" => permission_mode_action(host, request.payload).await,
         "save_provider" => save_action(host, request.payload).await,
         "test_provider" => test_action(host, request.payload).await,
         "refresh_models" => refresh_action(host, request.payload).await,
@@ -496,6 +620,19 @@ async fn reasoning_action<H: Host>(host: &H, payload: Value) -> Result<UiActionR
     match decode::<SetReasoningReq>(payload) {
         Ok(request) => match set_reasoning(host, request).await {
             Ok(state) => state_action("reasoning updated", &state),
+            Err(error) => Ok(failed_action(error.message)),
+        },
+        Err(error) => Ok(failed_action(error.message)),
+    }
+}
+
+async fn permission_mode_action<H: Host>(
+    host: &H,
+    payload: Value,
+) -> Result<UiActionRes, HostError> {
+    match decode::<SetPermissionModeReq>(payload) {
+        Ok(request) => match set_permission_mode(host, request).await {
+            Ok(state) => state_action("permission mode updated", &state),
             Err(error) => Ok(failed_action(error.message)),
         },
         Err(error) => Ok(failed_action(error.message)),
@@ -591,6 +728,7 @@ fn next_connected_choice(
             model: presets::first_model(preset),
             account_id: None,
             reasoning_effort: loaded.active.reasoning_effort,
+            permission_mode: loaded.active.permission_mode,
         })
         .unwrap_or_default()
 }
@@ -663,6 +801,7 @@ fn model_config(
         api_key: presets::stored_key(config).map(str::to_owned),
         max_tokens: None,
         reasoning_effort,
+        permission_mode: None,
         account_id,
     }
 }

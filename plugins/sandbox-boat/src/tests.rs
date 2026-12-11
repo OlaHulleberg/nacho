@@ -461,3 +461,64 @@ fn large_tier_falls_back_to_default_when_plan_locked_and_caches_cap() {
     assert_eq!(second.result.backend_used, "boat-default");
     assert_eq!(host.count_posts("/stop"), 0);
 }
+
+#[test]
+fn cli_probe_detects_not_installed_unauthenticated_and_authenticated_states() {
+    use nacho_contracts::sandbox::SandboxCliAuthState;
+
+    let missing = crate::cli::parse_probe_output("");
+    assert_eq!(missing.cli_state, SandboxCliAuthState::NotInstalled);
+    assert_eq!(missing.install_url.as_deref(), Some("https://boat.dev/"));
+
+    let not_signed_in = crate::cli::parse_probe_output(
+        "CLI_PATH=/usr/local/bin/boat\n{\"account\":{\"signedIn\":false}}\n",
+    );
+    assert_eq!(not_signed_in.cli_state, SandboxCliAuthState::NotAuthenticated);
+    assert_eq!(not_signed_in.cli_auth_action.as_deref(), Some("run_cli_auth"));
+
+    let signed_in = crate::cli::parse_probe_output(
+        "CLI_PATH=/usr/local/bin/boat\n{\"account\":{\"signedIn\":true,\"email\":\"dev@example.com\"}}\n",
+    );
+    assert_eq!(signed_in.cli_state, SandboxCliAuthState::Authenticated);
+    assert!(signed_in.detail.unwrap().contains("dev@example.com"));
+    assert_eq!(signed_in.use_cli_action.as_deref(), Some("detect_cli_token"));
+
+    let from_env = crate::cli::parse_probe_output("ENV_KEY=1\n");
+    assert_eq!(from_env.cli_state, SandboxCliAuthState::Authenticated);
+
+    assert_eq!(
+        crate::cli::parse_extracted_token("CREATE={\"key\":\"boat_abc\"}\n").as_deref(),
+        Some("boat_abc")
+    );
+}
+
+#[test]
+fn limits_status_omits_zero_plan_dollars_and_reads_nested_plan_fields() {
+    use crate::client::{BoatConfig, BoatLimitsRes};
+
+    let cfg = BoatConfig {
+        api_key: "boat_k".to_owned(),
+        api_base: "https://boat.dev/api/v1".to_owned(),
+        machine_type: "small".to_owned(),
+        ttl_seconds: 600,
+        org: None,
+        available_machine_types: Vec::new(),
+    };
+    let zero_plan: BoatLimitsRes = serde_json::from_value(json!({
+        "sandboxPlanDollars": 0,
+        "planIncluded": { "vmHours": 555.6, "vmHoursRemaining": 553.6 },
+        "starts": { "day": { "limit": 75, "remaining": 68 } }
+    }))
+    .unwrap();
+    let detail = api::limits_status_detail(&zero_plan, &cfg);
+    assert!(!detail.contains("$0/mo"));
+    assert!(detail.contains("1107.2h left (small rate)"));
+
+    let nested_plan: BoatLimitsRes = serde_json::from_value(json!({
+        "sandboxPlanDollars": 0,
+        "plan": { "monthlyDollars": 20, "name": "Starter" },
+        "planIncluded": { "vmHours": 555.6, "vmHoursRemaining": 553.6 }
+    }))
+    .unwrap();
+    assert!(api::limits_status_detail(&nested_plan, &cfg).starts_with("$20/mo plan"));
+}

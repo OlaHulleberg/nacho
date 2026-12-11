@@ -138,12 +138,20 @@ export function boot(transport, options = {}) {
     toast,
   };
 
+  const LIVE_PROGRESS_ACTIONS = new Set(["send_prompt", "send_quick_prompt", "resume", "sign_in"]);
+  /** @type {Set<string>} */
+  const livePendingActions = new Set();
+
   /** @param {UiSnapshot} next */
   const applySnapshot = (next) => {
     if (!snapshot || !deepEqual(snapshot.theme, next.theme)) applyTheme(doc, applyThemePatch(next.theme));
     snapshot = next;
     mode = "ready";
     authEl.hidden = true;
+    for (const id of livePendingActions) {
+      state.pendingActions.delete(id);
+    }
+    livePendingActions.clear();
     schedule(false);
   };
 
@@ -240,17 +248,37 @@ export function boot(transport, options = {}) {
       if (payload && typeof payload.text === "string") ctx.copyText(payload.text);
       return;
     }
-    gate.beginAction();
-    const sent = await transport.dispatchAction(req).then(
-      () => true,
-      (error) => {
-        handleFailure(error);
-        return false;
-      },
-    );
-    const snapshotStartedAt = performance.now();
-    if (sent) await fetchAndApply(true);
-    gate.endAction(sent ? snapshotStartedAt : Number.NEGATIVE_INFINITY);
+    const isLiveAction = LIVE_PROGRESS_ACTIONS.has(req.action_id);
+    const actionKey = typeof req.surface_id === "string" && req.surface_id.length > 0 ? req.surface_id : null;
+    if (actionKey) {
+      state.pendingActions.add(actionKey);
+      if (isLiveAction) livePendingActions.add(actionKey);
+      schedule(true);
+    }
+    if (!isLiveAction) gate.beginAction();
+    let sent = false;
+    let snapshotStartedAt = Number.NEGATIVE_INFINITY;
+    try {
+      const outcome = await transport.dispatchAction(req).then(
+        (res) => ({ ok: /** @type {const} */ (true), res }),
+        (error) => {
+          handleFailure(error);
+          return { ok: /** @type {const} */ (false), res: null };
+        },
+      );
+      sent = outcome.ok;
+      snapshotStartedAt = performance.now();
+      if (sent) await fetchAndApply(true);
+      const msg = outcome.res && typeof outcome.res.message === "string" ? outcome.res.message.trim() : "";
+      if (msg) toast(msg, outcome.res?.ok === false ? "danger" : "default");
+    } finally {
+      if (actionKey) {
+        state.pendingActions.delete(actionKey);
+        livePendingActions.delete(actionKey);
+        schedule(true);
+      }
+      if (!isLiveAction) gate.endAction(sent ? snapshotStartedAt : Number.NEGATIVE_INFINITY);
+    }
   }
 
   /** @returns {VChild} */

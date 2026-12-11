@@ -11,5 +11,5 @@ pub(crate) const SESSIONS_NAMESPACE: &str = "sandbox_boat_sessions";
 pub(crate) const CONFIG_KEY: &str = "config";
 pub(crate) const DEFAULT_API_BASE: &str = "https://boat.dev/api/v1";
 pub(crate) const DEFAULT_MACHINE_TYPE: &str = "small";
-pub(crate) const DEFAULT_TTL_SECONDS: u64 = 600;
+pub(crate) const DEFAULT_TTL_SECONDS: u64 = 60;
 pub(crate) const WORKSPACE_ROOT: &str = "/home/user/workspace";

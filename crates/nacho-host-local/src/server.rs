@@ -35,6 +35,11 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
     let mut policy = DispatchPolicy::default()
         .with_default_method_class("render_ui", CallClass::Interactive)
         .with_default_method_class("ui_action", CallClass::Stream)
+        .with_default_method_class("ensure_endpoint", CallClass::LongRunning)
+        .with_default_method_class("run_turn", CallClass::Stream)
+        .with_default_method_class("resume", CallClass::Stream)
+        .with_default_method_class("run_external_turn", CallClass::Stream)
+        .with_default_method_class("exec", CallClass::Stream)
         .with_method_timeout(services::UI, "get_snapshot", Some(UI_SNAPSHOT_TIMEOUT))
         .with_method_timeout(services::UI, "get_update", Some(UI_SNAPSHOT_TIMEOUT))
         .with_method_class(services::UI, "dispatch_action", CallClass::Stream)
@@ -185,6 +190,7 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_acp_harness_claude::AcpHarnessClaudePlugin::new()),
         Arc::new(nacho_acp_harness_codex::AcpHarnessCodexPlugin::new()),
         Arc::new(nacho_acp_harness_vibe::AcpHarnessVibePlugin::new()),
+        Arc::new(nacho_ui_compute::UiComputeNativePlugin::new()),
         Arc::new(nacho_ui_sidebar::SidebarNativePlugin::new()),
         Arc::new(nacho_ui_conversation::ConversationNativePlugin::new()),
         Arc::new(nacho_ui_workbench::WorkbenchNativePlugin::new()),

@@ -1,6 +1,7 @@
 mod api;
 mod host;
 mod manifest;
+mod provision;
 mod store;
 
 #[cfg(not(feature = "native"))]

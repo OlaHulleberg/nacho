@@ -130,7 +130,13 @@ fn response_json(payload: &Payload) -> Result<Value, HostError> {
 }
 
 fn host_error(error: KernelError) -> HostError {
-    HostError::new("kernel", error.to_string())
+    match error {
+        KernelError::Plugin { code, message } => HostError::new(code, message),
+        KernelError::ServiceNotFound(service) => {
+            HostError::new("service_not_found", format!("service not found: {service}"))
+        }
+        other => HostError::new("kernel", other.to_string()),
+    }
 }
 
 fn kernel_error(error: HostError) -> KernelError {

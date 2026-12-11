@@ -8,7 +8,7 @@ use nacho_contracts::acp_remote::{
     AcpHarnessProfile, AcpImageDelivery, AcpJsonlDialect, AcpMcpBinding, AcpMcpDelivery,
     AcpProxyTurnReq,
 };
-use nacho_contracts::llm::ImageAttachment;
+use nacho_contracts::llm::{ImageAttachment, PermissionMode};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -95,9 +95,11 @@ pub(crate) fn build_cli_spec(
         args.push(sys.to_owned());
     }
     apply_tool_lockdown(req, is_resume, &mut args, &mut env);
+    apply_permission_mode(req, &mut args, &mut env);
     if let Some(path) = apply_mcp_delivery(req, &mut args, &mut env)? {
         temp_files.push(path);
     }
+    apply_model_and_effort_args(req, &mut args);
     args.extend(req.harness.args.iter().cloned());
     let stdin_payload = apply_images_and_prompt(req, resume_id, &mut args, &mut temp_files)?;
     Ok(CliSpec {
@@ -107,6 +109,33 @@ pub(crate) fn build_cli_spec(
         stdin_payload,
         temp_files,
     })
+}
+
+fn apply_model_and_effort_args(req: &AcpProxyTurnReq, args: &mut Vec<String>) {
+    if let Some(model) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(flag) = req.harness.model_flag.as_deref().filter(|s| !s.is_empty())
+        && !args.iter().any(|a| a == flag)
+    {
+        args.push(flag.to_owned());
+        args.push(model.to_owned());
+    }
+    if let Some(effort) = req.reasoning_effort {
+        let effort_str = match effort {
+            nacho_contracts::llm::ReasoningEffort::Off => "off",
+            nacho_contracts::llm::ReasoningEffort::Low => "low",
+            nacho_contracts::llm::ReasoningEffort::Medium => "medium",
+            nacho_contracts::llm::ReasoningEffort::High => "high",
+            nacho_contracts::llm::ReasoningEffort::Extra => "max",
+        };
+        if let Some(flag) = req.harness.launch.effort_flag.as_deref().filter(|s| !s.is_empty()) {
+            args.push(flag.to_owned());
+            args.push(effort_str.to_owned());
+        } else {
+            for arg in &req.harness.launch.effort_args {
+                args.push(arg.replace("{effort}", effort_str));
+            }
+        }
+    }
 }
 
 fn apply_images_and_prompt(
@@ -225,12 +254,33 @@ fn apply_tool_lockdown(
             args.push(render_template(item, mcp));
         }
     }
-    if mcp.is_some() {
+    if mcp.is_some() && req.permission_mode != PermissionMode::Supervised {
         for item in &launch.disable_tools_with_mcp_args {
             args.push(render_template(item, mcp));
         }
     }
     for (k, v) in &launch.disable_tools_env {
+        env.push((k.clone(), render_template(v, mcp)));
+    }
+}
+
+fn apply_permission_mode(
+    req: &AcpProxyTurnReq,
+    args: &mut Vec<String>,
+    env: &mut Vec<(String, String)>,
+) {
+    let modes = &req.harness.launch.permission_modes;
+    let Some(binding) = modes
+        .get(&req.permission_mode)
+        .or_else(|| modes.get(&PermissionMode::Supervised))
+    else {
+        return;
+    };
+    let mcp = req.mcp.as_ref();
+    for item in &binding.args {
+        args.push(render_template(item, mcp));
+    }
+    for (k, v) in &binding.env {
         env.push((k.clone(), render_template(v, mcp)));
     }
 }
@@ -340,6 +390,27 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 struct StreamCollector {
     accumulated: String,
     final_result: Option<String>,
+    streamed_partial: bool,
+    saw_tool_since_text: bool,
+}
+
+impl StreamCollector {
+    fn push_delta(&mut self, text: &str, tx: &mpsc::UnboundedSender<Value>) {
+        if text.is_empty() {
+            return;
+        }
+        if self.saw_tool_since_text
+            && !self.accumulated.is_empty()
+            && !self.accumulated.ends_with('\n')
+            && !text.starts_with('\n')
+        {
+            self.accumulated.push_str("\n\n");
+            let _ = tx.send(json!({ "type": "delta", "text": "\n\n" }));
+        }
+        self.saw_tool_since_text = false;
+        self.accumulated.push_str(text);
+        let _ = tx.send(json!({ "type": "delta", "text": text }));
+    }
 }
 
 async fn execute_cli_spec(
@@ -349,8 +420,9 @@ async fn execute_cli_spec(
     tx: &mpsc::UnboundedSender<Value>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<String, String> {
-    let mut cmd = Command::new(&spec.program);
+    let mut cmd = Command::new(crate::auth::resolve_binary(&spec.program));
     cmd.args(&spec.args)
+        .env("PATH", crate::auth::extended_path())
         .stdin(if spec.stdin_payload.is_some() {
             Stdio::piped()
         } else {
@@ -359,12 +431,14 @@ async fn execute_cli_spec(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    crate::auth::apply_saved_env(&mut cmd, &req.harness.id);
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn `{}`: {e}", spec.program))?;
+    let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
     if let Some(payload) = &spec.stdin_payload
         && let Some(mut stdin) = child.stdin.take()
     {
@@ -458,6 +532,7 @@ fn extract_assistant_stream(
     collector: &mut StreamCollector,
 ) {
     match val.get("type").and_then(Value::as_str) {
+        Some("stream_event") => extract_claude_stream_event(val, tx, collector),
         Some("assistant") => {
             let Some(items) = val
                 .get("message")
@@ -466,13 +541,69 @@ fn extract_assistant_stream(
             else {
                 return;
             };
+            let had_partial = collector.streamed_partial;
+            collector.streamed_partial = false;
             for item in items {
-                emit_content_block(item, tx, collector);
+                emit_content_block(item, had_partial, tx, collector);
             }
         }
         Some("result") => {
-            if let Some(text) = val.get("result").and_then(Value::as_str) {
+            if let Some(text) = val.get("result").and_then(Value::as_str)
+                && !text.trim().is_empty()
+            {
                 collector.final_result = Some(text.to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_claude_stream_event(
+    val: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    collector: &mut StreamCollector,
+) {
+    let Some(event) = val.get("event") else {
+        return;
+    };
+    match event.get("type").and_then(Value::as_str) {
+        Some("content_block_start") => {
+            let Some(block) = event.get("content_block") else {
+                return;
+            };
+            match block.get("type").and_then(Value::as_str) {
+                Some("tool_use") => {
+                    collector.saw_tool_since_text = true;
+                    let name = block.get("name").cloned().unwrap_or(Value::Null);
+                    let _ = tx.send(json!({
+                        "type": "tool_call",
+                        "tool": name,
+                        "arguments": block.get("input").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+                Some("thinking") => {
+                    let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
+                }
+                _ => {}
+            }
+        }
+        Some("content_block_delta") => {
+            let Some(delta) = event.get("delta") else {
+                return;
+            };
+            match delta.get("type").and_then(Value::as_str) {
+                Some("text_delta") => {
+                    if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                        collector.streamed_partial = true;
+                        collector.push_delta(text, tx);
+                    }
+                }
+                Some("thinking_delta") => {
+                    if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
+                        let _ = tx.send(json!({ "type": "thinking", "detail": text }));
+                    }
+                }
+                _ => {}
             }
         }
         _ => {}
@@ -481,6 +612,7 @@ fn extract_assistant_stream(
 
 fn emit_content_block(
     item: &Value,
+    had_partial: bool,
     tx: &mpsc::UnboundedSender<Value>,
     collector: &mut StreamCollector,
 ) {
@@ -491,6 +623,7 @@ fn emit_content_block(
             }
         }
         Some("tool_use") => {
+            collector.saw_tool_since_text = true;
             let _ = tx.send(json!({
                 "type": "tool_call",
                 "tool": item.get("name").cloned().unwrap_or(Value::Null),
@@ -498,9 +631,10 @@ fn emit_content_block(
             }));
         }
         _ => {
-            if let Some(text) = item.get("text").and_then(Value::as_str) {
-                collector.accumulated.push_str(text);
-                let _ = tx.send(json!({ "type": "delta", "text": text }));
+            if !had_partial
+                && let Some(text) = item.get("text").and_then(Value::as_str)
+            {
+                collector.push_delta(text, tx);
             }
         }
     }
@@ -511,12 +645,52 @@ fn extract_thread_item(
     tx: &mpsc::UnboundedSender<Value>,
     collector: &mut StreamCollector,
 ) {
-    if val.get("type").and_then(Value::as_str) != Some("item.completed") {
-        return;
+    match val.get("type").and_then(Value::as_str) {
+        Some("turn.started") => {
+            let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
+        }
+        Some("item.started") => {
+            let Some(item) = val.get("item") else {
+                return;
+            };
+            match item.get("type").and_then(Value::as_str) {
+                Some("reasoning") => {
+                    let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
+                }
+                Some("mcp_tool_call") => {
+                    collector.saw_tool_since_text = true;
+                    let _ = tx.send(json!({
+                        "type": "tool_call",
+                        "tool": item.get("tool").cloned().unwrap_or(Value::Null),
+                        "arguments": item.get("arguments").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+                Some("command_execution") => {
+                    collector.saw_tool_since_text = true;
+                    let _ = tx.send(json!({
+                        "type": "tool_call",
+                        "tool": "run_command",
+                        "arguments": item.get("command").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+                _ => {}
+            }
+        }
+        Some("item.completed") => {
+            let Some(item) = val.get("item") else {
+                return;
+            };
+            extract_completed_thread_item(item, tx, collector);
+        }
+        _ => {}
     }
-    let Some(item) = val.get("item") else {
-        return;
-    };
+}
+
+fn extract_completed_thread_item(
+    item: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    collector: &mut StreamCollector,
+) {
     match item.get("type").and_then(Value::as_str) {
         Some("reasoning") => {
             if let Some(text) = item.get("text").and_then(Value::as_str) {
@@ -524,6 +698,7 @@ fn extract_thread_item(
             }
         }
         Some("mcp_tool_call") => {
+            collector.saw_tool_since_text = true;
             let tool = item.get("tool").cloned().unwrap_or(Value::Null);
             let _ = tx.send(json!({
                 "type": "tool_call",
@@ -536,9 +711,95 @@ fn extract_thread_item(
         }
         _ => {
             if let Some(text) = item.get("text").and_then(Value::as_str) {
-                collector.accumulated.push_str(text);
-                let _ = tx.send(json!({ "type": "delta", "text": text }));
+                collector.push_delta(text, tx);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_partial_deltas_and_inserts_paragraph_break_after_tool() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut collector = StreamCollector::default();
+        extract_assistant_stream(
+            &json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": { "type": "text_delta", "text": "Checking." }
+                }
+            }),
+            &tx,
+            &mut collector,
+        );
+        extract_assistant_stream(
+            &json!({
+                "type": "assistant",
+                "message": { "content": [{ "type": "text", "text": "Checking." }] }
+            }),
+            &tx,
+            &mut collector,
+        );
+        extract_assistant_stream(
+            &json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_start",
+                    "content_block": { "type": "tool_use", "name": "mcp__nacho__read_file", "input": {} }
+                }
+            }),
+            &tx,
+            &mut collector,
+        );
+        extract_assistant_stream(
+            &json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": { "type": "text_delta", "text": "Done." }
+                }
+            }),
+            &tx,
+            &mut collector,
+        );
+        assert_eq!(collector.accumulated, "Checking.\n\nDone.");
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.iter().any(|e| e["type"] == "tool_call"));
+    }
+
+    #[test]
+    fn codex_thread_items_emit_status_tool_and_spaced_text() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut collector = StreamCollector::default();
+        extract_thread_item(&json!({ "type": "turn.started" }), &tx, &mut collector);
+        extract_thread_item(
+            &json!({ "type": "item.completed", "item": { "type": "agent_message", "text": "Looking." } }),
+            &tx,
+            &mut collector,
+        );
+        extract_thread_item(
+            &json!({ "type": "item.started", "item": { "type": "mcp_tool_call", "tool": "read_file", "arguments": {} } }),
+            &tx,
+            &mut collector,
+        );
+        extract_thread_item(
+            &json!({ "type": "item.completed", "item": { "type": "agent_message", "text": "Found it." } }),
+            &tx,
+            &mut collector,
+        );
+        assert_eq!(collector.accumulated, "Looking.\n\nFound it.");
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.iter().any(|e| e["type"] == "status" && e["detail"] == "Thinking..."));
+        assert!(events.iter().any(|e| e["type"] == "tool_call" && e["tool"] == "read_file"));
     }
 }

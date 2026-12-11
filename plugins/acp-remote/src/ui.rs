@@ -10,10 +10,10 @@ use serde_json::{Value, json};
 use crate::manifest::{ID, UI_SERVICE};
 
 const IDLE_STEPS: [(u64, &str); 4] = [
+    (60, "1m"),
     (300, "5m"),
     (600, "10m"),
     (1800, "30m"),
-    (3600, "60m"),
 ];
 
 struct Btn<'a> {

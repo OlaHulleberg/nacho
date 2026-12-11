@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::accounts::{AccountProvider, AccountStatus, RegisterAccountReq};
+use nacho_contracts::accounts::UnregisterAccountReq;
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::runtime::{
@@ -19,12 +19,13 @@ use serde_json::{Value, json};
 
 use crate::auth;
 use crate::cancel;
-use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::host::{Host, HostError, call_json, call_void, decode, encode, join2};
 use crate::inventory;
 use crate::manifest::{CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, RUNTIME_ID, SERVICE};
 use crate::provision;
 use crate::store;
 use crate::sync;
+use crate::update;
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub(crate) struct CloudflareConfig {
@@ -32,20 +33,20 @@ pub(crate) struct CloudflareConfig {
     pub worker_url: String,
     #[serde(default)]
     pub api_token: Option<String>,
+    #[serde(default)]
+    pub worker_api: u32,
 }
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    unregister_account(host).await;
     match store::get::<CloudflareConfig, _>(host, NAMESPACE, CONFIG_KEY).await? {
         Some(config) => mount_connected(host, config).await,
-        None => {
-            register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
-            register_account(host, AccountStatus::SignedOut, None, None).await;
-            Ok(())
-        }
+        None => register_target(host, RuntimeReadiness::NeedsAuth, None).await,
     }
 }
 
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    unregister_account(host).await;
     let request = UnregisterRuntimeReq {
         id: RUNTIME_ID.to_owned(),
     };
@@ -54,27 +55,33 @@ pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
 }
 
 async fn mount_connected<H: Host>(host: &H, config: CloudflareConfig) -> Result<(), HostError> {
-    let cached = store::get::<RuntimeDeploymentInventory, _>(host, NAMESPACE, INVENTORY_KEY)
+    let mut cached = store::get::<RuntimeDeploymentInventory, _>(host, NAMESPACE, INVENTORY_KEY)
         .await
         .ok()
         .flatten()
         .unwrap_or_else(|| inventory::baseline_inventory(&config));
+    inventory::sync_update_state(&mut cached, &config);
+    register_ready_inventory(host, &config, cached).await
+}
+
+pub(crate) async fn register_ready_inventory<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    inv: RuntimeDeploymentInventory,
+) -> Result<(), HostError> {
+    let detail = if inv.update_available {
+        format!("Connected ({}) · Update available", config.account)
+    } else {
+        format!("Connected ({})", config.account)
+    };
     register_target_full(
         host,
         RuntimeReadiness::Ready,
-        Some(format!("Connected ({})", config.account)),
+        Some(detail),
         None,
-        Some(cached),
+        Some(inv),
     )
-    .await?;
-    register_account(
-        host,
-        AccountStatus::SignedIn,
-        Some(config.account),
-        Some("Cloudflare Workers".to_owned()),
-    )
-    .await;
-    Ok(())
+    .await
 }
 
 pub(crate) async fn dispatch<H: Host>(
@@ -107,6 +114,7 @@ async fn dispatch_lifecycle<H: Host>(
         "submit_auth_callback" => submit_auth_callback_with_url(host, payload, None).await?,
         "cancel_auth" => cancel_auth(host).await?,
         "refresh_deployments" => refresh_deployments(host).await?,
+        "update_worker" => update::run_update_worker(host).await?,
         "sleep_all" => sleep_all(host).await?,
         "sign_in" => sign_in(host).await?,
         "sign_out" => sign_out(host).await?,
@@ -167,21 +175,20 @@ async fn confirm_deploy<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 }
 
 async fn refresh_deployments<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    let Ok(config) = load_config(host).await else {
+    let Ok(mut config) = load_config(host).await else {
         return Ok(failed(
             "Connect Cloudflare first to inspect deployments.".to_owned(),
         ));
     };
+    if let Some(remote_api) = update::probe_worker_api(host, &config).await
+        && remote_api != config.worker_api
+    {
+        config.worker_api = remote_api;
+        let _ = store::put(host, NAMESPACE, CONFIG_KEY, &config).await;
+    }
     let inv = inventory::fetch_inventory(host, &config).await;
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
-    register_target_full(
-        host,
-        RuntimeReadiness::Ready,
-        Some(format!("Connected ({})", config.account)),
-        None,
-        Some(inv.clone()),
-    )
-    .await?;
+    register_ready_inventory(host, &config, inv.clone()).await?;
     emit_updated(host).await?;
     Ok(UiActionRes {
         ok: true,
@@ -223,21 +230,13 @@ async fn sleep_all<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     })
 }
 
+pub(crate) async fn set_setup_phase<H: Host>(host: &H, detail: &str) -> Result<(), HostError> {
+    register_target(host, RuntimeReadiness::SettingUp, Some(detail.to_owned())).await?;
+    emit_updated(host).await
+}
+
 pub(crate) async fn mark_signing_in<H: Host>(host: &H) -> Result<(), HostError> {
-    register_target(
-        host,
-        RuntimeReadiness::SettingUp,
-        Some("Signing in to Cloudflare...".to_owned()),
-    )
-    .await?;
-    register_account(
-        host,
-        AccountStatus::SigningIn,
-        None,
-        Some("Opening Cloudflare login...".to_owned()),
-    )
-    .await;
-    Ok(())
+    set_setup_phase(host, "Opening Cloudflare login...").await
 }
 
 pub(crate) async fn register_auth_prompt<H: Host>(
@@ -256,13 +255,6 @@ pub(crate) async fn register_auth_prompt<H: Host>(
         },
     )
     .await?;
-    register_account(
-        host,
-        AccountStatus::SigningIn,
-        None,
-        Some("Complete sign-in in your browser".to_owned()),
-    )
-    .await;
     emit_updated(host).await
 }
 
@@ -284,13 +276,7 @@ pub(crate) async fn submit_auth_callback_with_url<H: Host>(
         }
         return Ok(failed(err.message));
     }
-    register_target(
-        host,
-        RuntimeReadiness::SettingUp,
-        Some("Completing Cloudflare sign-in...".to_owned()),
-    )
-    .await?;
-    emit_updated(host).await?;
+    set_setup_phase(host, "Completing Cloudflare sign-in...").await?;
     Ok(UiActionRes {
         ok: true,
         message: Some("Completing Cloudflare sign-in and deployment...".to_owned()),
@@ -300,7 +286,6 @@ pub(crate) async fn submit_auth_callback_with_url<H: Host>(
 
 pub(crate) async fn cancel_auth<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
-    register_account(host, AccountStatus::SignedOut, None, None).await;
     emit_updated(host).await?;
     Ok(done(json!({ "cancelled": true })))
 }
@@ -309,12 +294,7 @@ pub(crate) async fn provision_and_finish<H: Host>(
     host: &H,
     account: String,
 ) -> Result<UiActionRes, HostError> {
-    register_target(
-        host,
-        RuntimeReadiness::SettingUp,
-        Some("Deploying Cloudflare Worker...".to_owned()),
-    )
-    .await?;
+    set_setup_phase(host, "Deploying Cloudflare Worker...").await?;
     let provisioned = match provision::provision(host, account).await {
         Ok(provisioned) => provisioned,
         Err(error) => return fail(host, error.message).await,
@@ -325,6 +305,7 @@ pub(crate) async fn provision_and_finish<H: Host>(
             account: provisioned.account,
             worker_url: provisioned.worker_url,
             api_token: Some(provisioned.api_token),
+            worker_api: provision::REQUIRED_WORKER_API,
         },
     )
     .await
@@ -363,13 +344,6 @@ async fn finish_sign_in<H: Host>(
         Some(inv),
     )
     .await?;
-    register_account(
-        host,
-        AccountStatus::SignedIn,
-        Some(config.account.clone()),
-        Some("Cloudflare Workers".to_owned()),
-    )
-    .await;
     emit_updated(host).await?;
     Ok(UiActionRes {
         ok: true,
@@ -387,38 +361,20 @@ async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         let _ = call_void(host, services::STORAGE, "kv_delete", &del).await;
     }
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
-    register_account(host, AccountStatus::SignedOut, None, None).await;
     set_default(host, LOCAL).await?;
     emit_updated(host).await?;
     Ok(done(json!({ "signed_out": true })))
 }
 
-async fn register_account<H: Host>(
-    host: &H,
-    status: AccountStatus,
-    identity: Option<String>,
-    detail: Option<String>,
-) {
-    let req = RegisterAccountReq {
-        provider: AccountProvider {
-            id: RUNTIME_ID.to_owned(),
-            plugin_id: ID.to_owned(),
-            service: SERVICE.to_owned(),
-            label: "Cloudflare".to_owned(),
-            icon: "cloud".to_owned(),
-            status,
-            identity,
-            detail,
-            sign_in_action: Some("sign_in".to_owned()),
-            sign_out_action: Some("sign_out".to_owned()),
-        },
+async fn unregister_account<H: Host>(host: &H) {
+    let req = UnregisterAccountReq {
+        id: RUNTIME_ID.to_owned(),
     };
-    let _ = call_void(host, services::ACCOUNTS, "register", &req).await;
+    let _ = call_void(host, services::ACCOUNTS, "unregister", &req).await;
 }
 
 pub(crate) async fn fail<H: Host>(host: &H, message: String) -> Result<UiActionRes, HostError> {
     register_target(host, RuntimeReadiness::Error, Some(message.clone())).await?;
-    register_account(host, AccountStatus::Error, None, Some(message.clone())).await;
     emit_updated(host).await?;
     Ok(failed(message))
 }
@@ -440,13 +396,14 @@ const MAX_DO_RESET_RETRIES: usize = 2;
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
     begin_turn_local(host, &request).await?;
-    sync::sync_project_workspace(host, &config, &request.session_id).await;
-    sync::push_sandbox_pool(host, &config, &request.session_id).await;
-    sync::push_acp_remote(host, &config, &request.session_id).await;
-    let result = execute_turn_with_recovery(host, &config, &request).await;
+    let config = update::ensure_worker_current(host, config, Some(&request.session_id)).await;
+    let result = run_turn_synced(host, &config, &request).await;
     finish_turn_local(host, &request.session_id).await;
-    sync::pull_sandbox_pool(host, &config).await;
-    sync_remote_events(host, &config, &request.session_id).await;
+    join2(
+        sync::pull_sandbox_pool(host, &config),
+        sync_remote_events(host, &config, &request.session_id),
+    )
+    .await;
     match result {
         Ok(response) => {
             emit_updated(host).await?;
@@ -459,26 +416,56 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     }
 }
 
+async fn run_turn_synced<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    request: &RunTurnReq,
+) -> Result<TurnRes, HostError> {
+    set_loop_phase(host, &request.session_id, "Preparing Cloud thread...").await;
+    let (ws_res, _) = join2(
+        sync::sync_project_workspace(host, config, &request.session_id),
+        join2(
+            sync::push_sandbox_pool(host, config, &request.session_id),
+            sync::push_acp_remote(host, config, &request.session_id),
+        ),
+    )
+    .await;
+    ws_res?;
+    set_loop_phase(host, &request.session_id, "Starting turn in Cloud...").await;
+    execute_turn_with_recovery(host, config, request).await
+}
+
 async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(), HostError> {
-    let payload = if request.images.is_empty() {
-        json!({ "role": "user", "content": request.prompt })
-    } else {
-        json!({ "role": "user", "content": request.prompt, "images": request.images })
-    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("role".to_owned(), json!("user"));
+    payload.insert("content".to_owned(), json!(request.prompt));
+    if !request.images.is_empty() {
+        payload.insert("images".to_owned(), json!(request.images));
+    }
+    if !request.model_config.model.trim().is_empty() {
+        payload.insert(
+            "model".to_owned(),
+            json!({
+                "provider": request.model_config.provider,
+                "model": request.model_config.model,
+                "reasoning_effort": request.model_config.reasoning_effort,
+            }),
+        );
+    }
     let user_event = AppendEventReq {
         session_id: request.session_id.clone(),
         kind: "user_message".to_owned(),
-        payload,
+        payload: Value::Object(payload),
     };
     let _ = call_void(host, services::SESSION, "append_event", &user_event).await;
-    set_loop_running(host, &request.session_id, true).await;
+    set_loop_status(host, &request.session_id, true, Some("Starting thread...")).await;
     emit_updated(host).await
 }
 
 async fn finish_turn_local<H: Host>(host: &H, session_id: &str) {
     clear_loop_stream(host, session_id).await;
     clear_exec_stream(host, session_id).await;
-    set_loop_running(host, session_id, false).await;
+    set_loop_status(host, session_id, false, None).await;
 }
 
 async fn record_turn_error<H: Host>(
@@ -511,6 +498,7 @@ async fn execute_turn_with_recovery<H: Host>(
             break;
         }
         attempt += 1;
+        set_loop_phase(host, &request.session_id, "Reconnecting to Cloud...").await;
         sync_remote_events(host, config, &request.session_id).await;
         result = post_stream(host, config, &request.session_id, "resume", &resume_req).await;
     }
@@ -628,6 +616,14 @@ where
 }
 
 fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
+    if status == 401 || status == 403 {
+        return HostError::new(
+            "cloudflare_auth",
+            format!(
+                "Cloud worker rejected authorization (HTTP {status}). Reconnect Cloudflare in Settings -> Agents to refresh the worker token."
+            ),
+        );
+    }
     let snippet: String = body.trim().chars().take(240).collect();
     let msg = if snippet.is_empty() {
         format!("POST {url} returned status {status}")
@@ -665,26 +661,38 @@ fn parse_stream_turn(body: &str) -> Result<TurnRes, HostError> {
         .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))
 }
 
-async fn set_loop_running<H: Host>(host: &H, session_id: &str, running: bool) {
+pub(crate) async fn set_loop_phase<H: Host>(host: &H, session_id: &str, detail: &str) {
+    set_loop_status(host, session_id, true, Some(detail)).await;
+    let _ = emit_updated(host).await;
+}
+
+async fn set_loop_status<H: Host>(
+    host: &H,
+    session_id: &str,
+    running: bool,
+    detail: Option<&str>,
+) {
     let status = json!({
         "running": running,
         "step": 0,
-        "detail": if running { Some("Cloudflare") } else { None }
+        "detail": detail
     });
     let _ = store::put(host, "loop_status", session_id, &status).await;
 }
 
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
+    set_loop_phase(host, &request.session_id, "Resuming in Cloud...").await;
     let url = worker_endpoint(&config, &request.session_id, "resume");
-    let response: TurnRes = post_json(host, &config, &url, &request).await?;
+    let result: Result<TurnRes, HostError> = post_json(host, &config, &url, &request).await;
+    finish_turn_local(host, &request.session_id).await;
     sync_remote_events(host, &config, &request.session_id).await;
+    let response = result?;
     emit_updated(host).await?;
     encode(&response)
 }
 
 async fn sync_remote_events<H: Host>(host: &H, config: &CloudflareConfig, session_id: &str) {
-    let url = worker_endpoint(config, session_id, "events");
     let local_req = GetEventsReq {
         session_id: session_id.to_owned(),
         after_seq: 0,
@@ -692,7 +700,13 @@ async fn sync_remote_events<H: Host>(host: &H, config: &CloudflareConfig, sessio
     };
     let existing = call_json::<_, _, GetEventsRes>(host, services::SESSION, "get_events", &local_req)
         .await
-        .map_or(0, |res| res.events.len());
+        .ok()
+        .and_then(|res| res.events.last().map(|ev| ev.seq))
+        .unwrap_or(0);
+    let url = format!(
+        "{}?after_seq={existing}",
+        worker_endpoint(config, session_id, "events")
+    );
     let http_req = HttpRequest {
         method: "GET".to_owned(),
         url,
@@ -709,7 +723,7 @@ async fn sync_remote_events<H: Host>(host: &H, config: &CloudflareConfig, sessio
     let Ok(remote) = serde_json::from_str::<GetEventsRes>(&resp.body) else {
         return;
     };
-    for event in remote.events.into_iter().skip(existing) {
+    for event in remote.events {
         let append = AppendEventReq {
             session_id: session_id.to_owned(),
             kind: event.kind,
@@ -798,7 +812,7 @@ async fn register_target<H: Host>(
     .await
 }
 
-async fn register_target_full<H: Host>(
+pub(crate) async fn register_target_full<H: Host>(
     host: &H,
     readiness: RuntimeReadiness,
     status_detail: Option<String>,
@@ -831,7 +845,7 @@ async fn set_default<H: Host>(host: &H, runtime_id: &str) -> Result<(), HostErro
     call_void(host, services::RUNTIMES, "set_default", &request).await
 }
 
-async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
+pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
     let data = json!({ "kind": "runtime", "id": RUNTIME_ID });
     host.emit(topics::UI_UPDATED, data).await
 }
@@ -841,11 +855,12 @@ fn target(state: TargetState) -> RuntimeTarget {
         id: RUNTIME_ID.to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
-        label: "Cloudflare".to_owned(),
+        label: "Cloud".to_owned(),
         icon: "cloud".to_owned(),
-        description: "Remote durable threads on Cloudflare Workers with isolated code execution"
-            .to_owned(),
+        description: "Remote durable threads with cloud sandboxes and agents".to_owned(),
+        connection_id: Some("cloudflare".to_owned()),
         priority: 100,
+        enabled: true,
         readiness: state.readiness,
         status_detail: state.status_detail,
         connect_action: Some("preview_deploy".to_owned()),

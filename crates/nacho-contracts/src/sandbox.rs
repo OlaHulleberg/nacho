@@ -95,6 +95,8 @@ pub struct SandboxBudgetPolicy {
     #[serde(default = "default_safety_margin")]
     pub safety_margin_pct: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_overage_cents: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub included_vm_seconds: Option<u64>,
@@ -117,6 +119,7 @@ impl Default for SandboxBudgetPolicy {
             allow_overage: false,
             weight: default_weight(),
             safety_margin_pct: default_safety_margin(),
+            max_overage_cents: None,
             max_concurrent: None,
             included_vm_seconds: None,
             included_credits_cents: None,
@@ -144,6 +147,8 @@ pub struct SandboxUsageSnapshot {
     pub disk_gb_seconds: u64,
     #[serde(default)]
     pub estimated_spend_cents: u64,
+    #[serde(default)]
+    pub overage_spend_cents: u64,
     #[serde(default = "default_full_pct")]
     pub remaining_included_pct: u8,
     #[serde(default)]
@@ -172,6 +177,7 @@ impl Default for SandboxUsageSnapshot {
             gib_seconds: 0,
             disk_gb_seconds: 0,
             estimated_spend_cents: 0,
+            overage_spend_cents: 0,
             remaining_included_pct: 100,
             active_instances: 0,
             reconciled_included_vm_seconds: None,
@@ -225,6 +231,10 @@ pub struct SandboxActionButton {
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub selected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,6 +245,8 @@ pub struct SandboxProvider {
     pub label: String,
     pub icon: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]
@@ -418,6 +430,40 @@ pub struct SandboxExecRes {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxSessionReq {
     pub session_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxCliAuthState {
+    #[default]
+    Unavailable,
+    NotInstalled,
+    NotAuthenticated,
+    Authenticated,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxConnectProbeRes {
+    #[serde(default)]
+    pub cli_state: SandboxCliAuthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_cli_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_cli_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_auth_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_auth_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

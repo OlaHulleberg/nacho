@@ -1,6 +1,8 @@
 mod api;
+mod auth;
 mod host;
 mod manifest;
+mod models;
 mod store;
 mod stream;
 mod ui;

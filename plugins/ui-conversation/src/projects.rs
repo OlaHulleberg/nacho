@@ -1,4 +1,6 @@
-use nacho_contracts::projects::{GitStatusRes, ListProjectsRes, ProjectInfo};
+use nacho_contracts::projects::{
+    GetSessionProjectReq, GitStatusRes, ListProjectsRes, ProjectInfo, SessionProjectRes,
+};
 use nacho_contracts::services;
 use serde_json::{Value, json};
 
@@ -10,11 +12,26 @@ pub(crate) struct ProjectsView {
     pub active: Option<ProjectInfo>,
 }
 
-pub(crate) async fn load<H: Host>(host: &H) -> ProjectsView {
-    match call_json::<_, _, ListProjectsRes>(host, services::PROJECTS, "list", &Value::Null).await {
-        Ok(list) => view(&list),
-        Err(_) => ProjectsView::default(),
+pub(crate) async fn load<H: Host>(host: &H, session_id: Option<&str>) -> ProjectsView {
+    let Ok(list) = call_json::<_, _, ListProjectsRes>(host, services::PROJECTS, "list", &Value::Null).await
+    else {
+        return ProjectsView::default();
+    };
+    if let Some(sid) = session_id {
+        let req = GetSessionProjectReq {
+            session_id: sid.to_owned(),
+        };
+        if let Ok(res) =
+            call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)
+                .await
+        {
+            return ProjectsView {
+                projects: list.projects,
+                active: res.project,
+            };
+        }
     }
+    view(&list)
 }
 
 fn view(list: &ListProjectsRes) -> ProjectsView {
@@ -22,7 +39,6 @@ fn view(list: &ListProjectsRes) -> ProjectsView {
         .active_project_id
         .as_deref()
         .and_then(|id| list.projects.iter().find(|project| project.id == id))
-        .or_else(|| list.projects.first())
         .cloned();
     ProjectsView {
         projects: list.projects.clone(),

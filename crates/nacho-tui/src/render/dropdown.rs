@@ -137,9 +137,10 @@ fn menu_rows(items: &[DropdownItem]) -> u16 {
         if item.divider == MenuDivider::Before && idx > 0 {
             rows = rows.saturating_add(1);
         }
-        if item.group.as_deref() != last_group && item.group.is_some() {
+        let section = item.subgroup.as_deref().or(item.group.as_deref());
+        if section != last_group && section.is_some() {
             rows = rows.saturating_add(1);
-            last_group = item.group.as_deref();
+            last_group = section;
         }
         rows = rows.saturating_add(1);
     }
@@ -185,8 +186,9 @@ fn render_menu_panel(
             draw_menu_divider(ctx, inner, (row, scroll), buf);
             row += 1;
         }
-        if item.group.as_deref() != last_group
-            && let Some(group) = item.group.as_deref()
+        let section = item.subgroup.as_deref().or(item.group.as_deref());
+        if section != last_group
+            && let Some(group) = section
         {
             draw_group_header(ctx, inner, (row, scroll), group, buf);
             row += 1;
@@ -228,9 +230,10 @@ fn menu_scroll(items: &[DropdownItem], selected: usize, view_h: usize) -> usize 
         if item.divider == MenuDivider::Before && idx > 0 {
             target_row += 1;
         }
-        if item.group.as_deref() != last_group && item.group.is_some() {
+        let section = item.subgroup.as_deref().or(item.group.as_deref());
+        if section != last_group && section.is_some() {
             target_row += 1;
-            last_group = item.group.as_deref();
+            last_group = section;
         }
         if idx == selected {
             break;

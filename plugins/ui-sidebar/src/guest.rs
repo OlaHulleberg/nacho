@@ -51,6 +51,7 @@ impl NachoPlugin for SidebarPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(SERVICE)?;
+        let _ = ctx.subscribe(api::ARCHIVE_DONE_TOPIC)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)
     }
@@ -67,6 +68,13 @@ impl NachoPlugin for SidebarPlugin {
         let output =
             block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
         Payload::json(&output)
+    }
+
+    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
+        let value = request_json(&data)?;
+        let host = WasmHost { ctx };
+        block_on(api::on_event(&host, topic, value));
+        Ok(())
     }
 }
 

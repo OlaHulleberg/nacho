@@ -217,6 +217,9 @@ fn host_default_policy_classifies_streams_and_ui_renders() {
     );
     assert_eq!(policy.resolve_timeout(services::HTTP, "request_stream"), None);
     assert_eq!(policy.resolve_timeout(services::LOOP, "run_turn"), None);
+    assert_eq!(policy.resolve_timeout("service.runtime.custom", "run_turn"), None);
+    assert_eq!(policy.resolve_timeout("service.runtime.custom", "resume"), None);
+    assert_eq!(policy.resolve_timeout("service.agent.custom", "run_external_turn"), None);
     assert_eq!(policy.resolve_timeout(services::RPC, "handle"), None);
 
     let render_timeout = policy

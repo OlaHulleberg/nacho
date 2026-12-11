@@ -109,6 +109,7 @@ impl FakeHost {
                     parent_session_id: Some(req.parent_session_id),
                     forked_from_seq: None,
                     kind: SessionKind::Subagent,
+                    archived: false,
                 };
                 self.sessions.lock().unwrap().insert(req.id, meta.clone());
                 Ok(serde_json::to_value(meta).unwrap())
@@ -452,6 +453,7 @@ fn unready_providers_inherits_coordinator_checkpoint_for_workers() {
             max_tokens: None,
             reasoning_effort: None,
             account_id: None,
+            permission_mode: None,
         },
         messages: Vec::new(),
         drop_on_compaction_indices: Vec::new(),

@@ -12,6 +12,7 @@ use crate::store::ProviderConfig;
 
 pub(crate) struct FetchedModels {
     pub models: Vec<String>,
+    pub labels: BTreeMap<String, String>,
     pub reasoning: BTreeMap<String, Vec<ReasoningEffort>>,
     pub vision: BTreeMap<String, bool>,
 }
@@ -26,7 +27,7 @@ pub(crate) async fn fetch_live_models<H: Host>(
     if let Some(custom) = try_plugin_list_models(host, preset, &base, key).await {
         return Some(custom);
     }
-    if preset.requires_key && key.is_none() {
+    if base.trim().is_empty() || (preset.requires_key && key.is_none()) {
         return None;
     }
     fetch_generic_models(host, &base, key).await
@@ -41,12 +42,21 @@ async fn try_plugin_list_models<H: Host>(
     if preset.service.trim().is_empty() {
         return None;
     }
-    let req = json!({ "base_url": base_url, "api_key": api_key });
+    let req = json!({
+        "provider_id": preset.id,
+        "protocol": preset.protocol,
+        "base_url": base_url,
+        "api_key": api_key,
+    });
     let val = host.call(&preset.service, "list_models", req).await.ok()?;
     let models = extract_string_array(val.get("models")?);
     if models.is_empty() {
         return None;
     }
+    let labels = val
+        .get("model_labels")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
     let reasoning = val
         .get("reasoning_levels")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -57,6 +67,7 @@ async fn try_plugin_list_models<H: Host>(
         .unwrap_or_default();
     Some(FetchedModels {
         models,
+        labels,
         reasoning,
         vision,
     })
@@ -83,6 +94,7 @@ async fn fetch_generic_models<H: Host>(
     } else {
         Some(FetchedModels {
             models: ids,
+            labels: BTreeMap::new(),
             reasoning: BTreeMap::new(),
             vision: BTreeMap::new(),
         })

@@ -69,9 +69,13 @@ function renderActionButton(node, ctx) {
   const fieldIds = node.field_ids ?? [];
   const tooltip = node.tooltip?.trim() || undefined;
   const label = node.label ?? null;
+  const pending =
+    ctx.state.pendingActions.has(node.id) ||
+    (variant === "circle_send" && fieldIds.some((id) => ctx.state.pendingActions.has(id)));
+  const disabled = Boolean(node.disabled) || (!circle && pending);
   const fire = (/** @type {MouseEvent} */ event) => {
     event.stopPropagation();
-    if (node.disabled) return;
+    if (disabled) return;
     let payload = node.payload ?? null;
     if (fieldIds.length > 0) {
       const merged = objectPayload(payload);
@@ -89,16 +93,18 @@ function renderActionButton(node, ctx) {
     }
     void ctx.dispatch({ surface_id: node.id, plugin_id: node.plugin_id ?? "", service: node.service ?? "", action_id: node.action_id, payload });
   };
-  const iconName = circle ? node.icon ?? (variant === "circle_stop" ? "square" : "arrow-up") : node.icon;
+  const baseIcon = circle ? node.icon ?? (variant === "circle_stop" ? "square" : "arrow-up") : node.icon;
+  const iconName = pending ? (baseIcon === "refresh-cw" ? "refresh-cw" : "loader-circle") : baseIcon;
   const iconSize = circle ? (variant === "circle_stop" ? 12 : 15) : variant === "compact_icon" ? 12 : 14;
   return h(
     "button",
     {
       type: "button",
-      class: cx("n-btn", `n-btn-${variant.replace("_", "-")}`, !circle && label === null && "is-icon-only"),
+      class: cx("n-btn", `n-btn-${variant.replace("_", "-")}`, !circle && label === null && "is-icon-only", pending && "is-pending"),
       title: tooltip,
       "aria-label": tooltip ?? label ?? node.icon ?? undefined,
-      disabled: node.disabled,
+      "aria-busy": pending ? "true" : undefined,
+      disabled,
       on: { click: fire, mousedown: keepFocus },
     },
     [iconName ? icon(iconName, iconSize, { class: "n-btn-glyph" }) : null, !circle && label !== null ? h("span", { class: "n-btn-label" }, label) : null],

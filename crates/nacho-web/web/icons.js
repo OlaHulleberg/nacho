@@ -6,6 +6,7 @@ import { s } from "./render/h.js";
 
 /** @type {Record<string, string>} */
 const ICONS = {
+  "archive": "rect|width=20|height=5|x=2|y=3|rx=1;path|d=M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8;path|d=M10 12h4",
   "arrow-down": "path|d=M12 5v14;path|d=m19 12-7 7-7-7",
   "arrow-left": "path|d=m12 19-7-7 7-7;path|d=M19 12H5",
   "arrow-right": "path|d=M5 12h14;path|d=m12 5 7 7-7 7",
@@ -103,6 +104,7 @@ const ICONS = {
   "share": "path|d=M12 2v13;path|d=m16 6-4-4-4 4;path|d=M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8",
   "shield": "path|d=M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",
   "shield-check": "path|d=M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z;path|d=m9 12 2 2 4-4",
+  "shield-off": "path|d=m2 2 20 20;path|d=M5 5a1 1 0 0 0-1 1v7c0 5 3.5 7.5 7.67 8.94a1 1 0 0 0 .67.01c2.35-.82 4.48-1.97 5.9-3.71;path|d=M9.309 3.652A12.252 12.252 0 0 0 11.24 2.28a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1v7a9.784 9.784 0 0 1-.08 1.264",
   "sliders-horizontal": "path|d=M10 5H3;path|d=M12 19H3;path|d=M14 3v4;path|d=M16 17v4;path|d=M21 12h-9;path|d=M21 19h-5;path|d=M21 5h-7;path|d=M8 10v4;path|d=M8 12H3",
   "sparkles": "path|d=M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z;path|d=M20 2v4;path|d=M22 4h-4;circle|cx=4|cy=20|r=2",
   "square": "rect|width=18|height=18|x=3|y=3|rx=2",

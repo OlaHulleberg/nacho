@@ -91,7 +91,21 @@ pub(crate) fn evaluate_eligibility(
         return (
             false,
             Some(format!(
-                "Reached {used}% of included quota (safety cap {cap}%)"
+                "Reached {used}% of included compute quota (cap {cap}%)"
+            )),
+        );
+    }
+    if policy.allow_overage
+        && rem == 0
+        && let Some(max_cents) = policy.max_overage_cents
+        && usage.overage_spend_cents >= max_cents
+    {
+        return (
+            false,
+            Some(format!(
+                "Reached monthly compute overage cap (${:.2}/${:.2})",
+                usage.overage_spend_cents as f64 / 100.0,
+                max_cents as f64 / 100.0
             )),
         );
     }
@@ -121,6 +135,7 @@ pub(crate) fn apply_delta(
     } else {
         estimate_spend_cents(delta, rate_card)
     };
+    let was_exhausted = compute_remaining_pct(policy, usage) == 0;
     usage.active_seconds = usage.active_seconds.saturating_add(delta.active_seconds);
     usage.billed_vm_seconds = usage.billed_vm_seconds.saturating_add(billed_vm);
     usage.vcpu_seconds = usage.vcpu_seconds.saturating_add(delta.vcpu_seconds);
@@ -131,6 +146,9 @@ pub(crate) fn apply_delta(
         usage.reconciled_remaining_vm_seconds = Some(rem.saturating_sub(billed_vm));
     }
     usage.remaining_included_pct = compute_remaining_pct(policy, usage);
+    if was_exhausted || usage.remaining_included_pct == 0 {
+        usage.overage_spend_cents = usage.overage_spend_cents.saturating_add(spend_cents);
+    }
 }
 
 fn estimate_spend_cents(delta: &SandboxUsageDelta, rate_card: &SandboxRateCard) -> u64 {

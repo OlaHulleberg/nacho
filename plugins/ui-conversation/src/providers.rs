@@ -1,3 +1,4 @@
+use nacho_contracts::agent::AgentEngineDescriptor;
 use nacho_contracts::llm::{ModelConfig, ReasoningEffort};
 use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes, ResolveModelRes};
 use nacho_contracts::services;
@@ -10,6 +11,7 @@ pub(crate) struct ProvidersView {
     pub state: ProviderStateRes,
     pub selected: Option<ProviderPreset>,
     pub pinned: Vec<String>,
+    pub engine: Option<AgentEngineDescriptor>,
 }
 
 pub(crate) struct Resolved {
@@ -22,9 +24,11 @@ pub(crate) struct Resolved {
 #[derive(Debug, Clone)]
 pub(crate) struct ModelChoice {
     pub provider_id: String,
+    pub provider_service: String,
     pub provider_label: String,
     pub provider_icon: Option<String>,
     pub model: String,
+    pub model_label: String,
 }
 
 pub(crate) fn fallback() -> ProviderStateRes {
@@ -35,6 +39,8 @@ pub(crate) fn fallback() -> ProviderStateRes {
         active_account_id: None,
         active_reasoning_effort: None,
         active_reasoning_levels: Vec::new(),
+        active_permission_mode: Default::default(),
+        active_permission_modes: Vec::new(),
         active_supports_vision: false,
         ready: false,
     }
@@ -50,10 +56,19 @@ pub(crate) async fn load<H: Host>(host: &H, selected_id: &str) -> ProvidersView 
     let state = get_state(host).await;
     let selected = pick(&state, selected_id);
     let pinned = state::load_pinned_models(host).await;
+    let engine = call_json::<_, _, AgentEngineDescriptor>(
+        host,
+        services::LOOP,
+        "describe",
+        &Value::Null,
+    )
+    .await
+    .ok();
     ProvidersView {
         state,
         selected,
         pinned,
+        engine,
     }
 }
 
@@ -95,12 +110,27 @@ pub(crate) fn reasoning_label(effort: Option<ReasoningEffort>) -> &'static str {
     }
 }
 
+pub(crate) fn active_model_display(state: &ProviderStateRes) -> String {
+    if state.active_model.is_empty() {
+        return String::new();
+    }
+    if let Some(label) = state
+        .providers
+        .iter()
+        .find(|p| p.id == state.active_provider_id)
+        .and_then(|p| p.model_labels.get(&state.active_model))
+    {
+        return label.clone();
+    }
+    split_model_display(&state.active_model).0.to_owned()
+}
+
 pub(crate) fn model_label(state: &ProviderStateRes) -> String {
     if state.ready && !state.active_model.is_empty() {
-        let base = split_model_display(&state.active_model).0;
+        let base = active_model_display(state);
         match state.active_reasoning_effort {
             Some(effort) => format!("{base} · {}", reasoning_label(Some(effort))),
-            None => base.to_owned(),
+            None => base,
         }
     } else {
         "Select model".to_owned()
@@ -120,20 +150,34 @@ pub(crate) fn active_provider_icon(state: &ProviderStateRes) -> Option<String> {
 
 pub(crate) fn choices(state: &ProviderStateRes) -> Vec<ModelChoice> {
     let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
-    let mut choices: Vec<ModelChoice> = Vec::new();
+    let mut engine_choices: Vec<ModelChoice> = Vec::new();
+    let mut harness_choices: Vec<ModelChoice> = Vec::new();
     for provider in state.providers.iter().filter(|provider| ready(provider)) {
+        let target = if provider.service == services::ACP_REMOTE {
+            &mut harness_choices
+        } else {
+            &mut engine_choices
+        };
         for model in &provider.models {
             if seen.insert((provider.id.as_str(), model.as_str())) {
-                choices.push(ModelChoice {
+                let model_label = provider
+                    .model_labels
+                    .get(model)
+                    .cloned()
+                    .unwrap_or_else(|| split_model_display(model).0.to_owned());
+                target.push(ModelChoice {
                     provider_id: provider.id.clone(),
+                    provider_service: provider.service.clone(),
                     provider_label: provider.label.clone(),
                     provider_icon: provider.icon.clone(),
                     model: model.clone(),
+                    model_label,
                 });
             }
         }
     }
-    choices
+    engine_choices.extend(harness_choices);
+    engine_choices
 }
 
 pub(crate) async fn resolve<H: Host>(host: &H) -> Resolved {
@@ -178,6 +222,7 @@ async fn fallback_resolve<H: Host>(host: &H) -> Resolved {
             max_tokens: None,
             reasoning_effort: state.active_reasoning_effort,
             account_id: state.active_account_id,
+            permission_mode: None,
         },
         supports_vision: state.active_supports_vision,
         context_window: None,
@@ -203,6 +248,7 @@ fn not_ready() -> Resolved {
             max_tokens: None,
             reasoning_effort: None,
             account_id: None,
+            permission_mode: None,
         },
         supports_vision: false,
         context_window: None,

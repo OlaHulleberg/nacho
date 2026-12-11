@@ -1,6 +1,6 @@
 use gpui::{
     AnyElement, App, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, img, px,
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, h_flex};
@@ -202,8 +202,16 @@ pub(super) fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, 
         &style,
     )
     .group(hover_group.clone());
-    if let Some(icon_name) = icon {
-        let px_size = if *variant == ButtonVariant::CompactIcon { 12. } else { 14. };
+    let pending = rctx.app.pending_actions.contains(id.as_str());
+    let px_size = if *variant == ButtonVariant::CompactIcon { 12. } else { 14. };
+    if pending {
+        el = el.child(
+            img(rctx.app.spinner_image.clone())
+                .id(SharedString::from(format!("act-spin-{id}-{path}")))
+                .size(px(px_size))
+                .flex_shrink_0(),
+        );
+    } else if let Some(icon_name) = icon {
         el = el.child(action_button_icon(icon_name, px_size, style.icon_fg, style.hover_fg, hover_group));
     }
     if let Some(text) = label {
@@ -212,6 +220,9 @@ pub(super) fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, 
     el = apply_action_tooltip(el, tooltip.as_deref());
     if *disabled {
         return el.opacity(0.45).into_any_element();
+    }
+    if pending {
+        return el.opacity(0.72).into_any_element();
     }
     bind_action_click(rctx, el, style, base_req, field_ids.clone())
 }
@@ -325,6 +336,27 @@ fn circle_action_colors(is_stop: bool, disabled: bool, palette: NachoPalette) ->
     (palette.accent, palette.accent_hover, palette.accent_ink)
 }
 
+fn circle_glyph(
+    rctx: &RenderCtx<'_, '_>,
+    spin_id: SharedString,
+    icon_name: &str,
+    size_px: f32,
+    icon_color: Option<Hsla>,
+) -> AnyElement {
+    match icon_color {
+        None => img(rctx.app.spinner_image.clone())
+            .id(spin_id)
+            .size(px(size_px))
+            .flex_shrink_0()
+            .into_any_element(),
+        Some(color) => Icon::empty()
+            .path(resolve_icon_path(icon_name))
+            .size(px(size_px))
+            .text_color(color)
+            .into_any_element(),
+    }
+}
+
 fn render_circle_action(
     rctx: &mut RenderCtx<'_, '_>,
     node: &UiNode,
@@ -344,10 +376,22 @@ fn render_circle_action(
         return div().into_any_element();
     };
     let is_stop = variant == ButtonVariant::CircleStop;
+    let pending = rctx.app.pending_actions.contains(id.as_str())
+        || (!is_stop
+            && field_ids
+                .iter()
+                .any(|f| rctx.app.pending_actions.contains(f.as_str())));
     let icon_name = icon
         .as_deref()
         .unwrap_or(if is_stop { "square" } else { "arrow-up" });
     let (bg, hover_bg, icon_color) = circle_action_colors(is_stop, *disabled, rctx.palette);
+    let glyph = circle_glyph(
+        rctx,
+        SharedString::from(format!("send-spin-{id}-{path}")),
+        icon_name,
+        if is_stop && !pending { 12. } else { 15. },
+        (!pending).then_some(icon_color),
+    );
     let mut el = div()
         .id(SharedString::from(format!("send-{id}-{path}")))
         .size(px(30.))
@@ -357,12 +401,7 @@ fn render_circle_action(
         .justify_center()
         .flex_shrink_0()
         .bg(bg)
-        .child(
-            Icon::empty()
-                .path(resolve_icon_path(icon_name))
-                .size(px(if is_stop { 12. } else { 15. }))
-                .text_color(icon_color),
-        );
+        .child(glyph);
     el = apply_action_tooltip(el, tooltip.as_deref());
     if !*disabled {
         let field_ids = field_ids.clone();

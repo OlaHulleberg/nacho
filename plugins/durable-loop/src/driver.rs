@@ -158,12 +158,23 @@ async fn append_user_turn<H: Host>(
     session_id: &str,
     request: &RunTurnReq,
 ) -> Result<(), HostError> {
-    let payload = if request.images.is_empty() {
-        json!({"role": "user", "content": request.prompt})
-    } else {
-        json!({"role": "user", "content": request.prompt, "images": request.images})
-    };
-    store::append(host, session_id, "user_message", payload).await
+    let mut payload = serde_json::Map::new();
+    payload.insert("role".to_owned(), json!("user"));
+    payload.insert("content".to_owned(), json!(request.prompt));
+    if !request.images.is_empty() {
+        payload.insert("images".to_owned(), json!(request.images));
+    }
+    if !request.model_config.model.trim().is_empty() {
+        payload.insert(
+            "model".to_owned(),
+            json!({
+                "provider": request.model_config.provider,
+                "model": request.model_config.model,
+                "reasoning_effort": request.model_config.reasoning_effort,
+            }),
+        );
+    }
+    store::append(host, session_id, "user_message", Value::Object(payload)).await
 }
 
 pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, HostError> {
@@ -311,6 +322,7 @@ async fn model_step<H: Host>(
 ) -> Result<(), HostError> {
     compact::compact_if_needed(host, checkpoint, compact_failed).await;
     prepare_pre_model(host, checkpoint, last_pre_model_step).await?;
+    store::set_detail(host, &checkpoint.session_id, checkpoint.step, "Thinking...").await;
     emit_thinking(host, checkpoint).await;
     store::clear_stream(host, &checkpoint.session_id).await;
     let request = CompleteReq {
@@ -498,6 +510,8 @@ async fn exec_step<H: Host>(
     checkpoint: &mut LoopCheckpoint,
     call: ExecCall,
 ) -> Result<(), HostError> {
+    let detail = format!("Running {}...", call.name);
+    store::set_detail(host, &checkpoint.session_id, checkpoint.step, &detail).await;
     emit_tool_call(host, checkpoint, &call).await?;
     let exposed = tools_expose(host, &call.name).await;
     if store::is_cancelled(host, &checkpoint.session_id).await {
@@ -513,10 +527,20 @@ async fn exec_step<H: Host>(
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return cancelled(host, checkpoint).await;
     }
+    record_tool_result(host, checkpoint, &call.call_id, result, ok).await
+}
+
+async fn record_tool_result<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    call_id: &str,
+    result: Value,
+    ok: bool,
+) -> Result<(), HostError> {
     let (serialized, images) = split_tool_result(&result);
-    let next_phase = machine::accept_tool_result(checkpoint, &call.call_id, &serialized, images);
+    let next_phase = machine::accept_tool_result(checkpoint, call_id, &serialized, images);
     store::save(host, checkpoint).await?;
-    let payload = json!({"call_id": call.call_id, "ok": ok, "result": result});
+    let payload = json!({"call_id": call_id, "ok": ok, "result": result});
     store::append(host, &checkpoint.session_id, "tool_result", payload.clone()).await?;
     let _ = host.emit(topics::AGENT_TOOL_RESULT, payload).await;
     let _ = host

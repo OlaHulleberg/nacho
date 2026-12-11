@@ -6,8 +6,10 @@ mod native;
 use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
-    AcpHarnessLaunchSpec, AcpHarnessProfile, AcpImageDelivery, AcpMcpDelivery, AcpProtocol,
+    AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
+    AcpImageDelivery, AcpMcpDelivery, AcpPermissionBinding, AcpProtocol,
 };
+use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
 
 #[cfg(feature = "native")]
@@ -18,11 +20,14 @@ pub(crate) const VERSION: &str = "0.1.0";
 pub(crate) const HARNESS_ID: &str = "vibe";
 pub(crate) const REQUIRES: [&str; 1] = [services::ACP_REMOTE];
 
+const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="4.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/><rect x="4.5" y="7.5" width="6" height="3"/><rect x="13.5" y="7.5" width="6" height="3"/><rect x="4.5" y="10.5" width="15" height="3"/><rect x="4.5" y="13.5" width="3" height="3"/><rect x="10.5" y="13.5" width="3" height="3"/><rect x="16.5" y="13.5" width="3" height="3"/><rect x="1.5" y="16.5" width="9" height="3"/><rect x="13.5" y="16.5" width="9" height="3"/></svg>"#;
+
 pub fn profile() -> AcpHarnessProfile {
     AcpHarnessProfile {
         id: HARNESS_ID.to_owned(),
         plugin_id: Some(ID.to_owned()),
-        label: "Mistral Vibe (ACP)".to_owned(),
+        label: "Mistral Vibe".to_owned(),
+        icon: Some(ICON_SVG.to_owned()),
         description: "Runs vibe-acp over standard ACP stdio with Nacho MCP tools only.".to_owned(),
         command: "vibe-acp".to_owned(),
         args: Vec::new(),
@@ -31,19 +36,48 @@ pub fn profile() -> AcpHarnessProfile {
         disable_default_tools: true,
         enabled: true,
         launch: AcpHarnessLaunchSpec {
-            disable_tools_env: BTreeMap::from([
-                (
-                    "VIBE_ENABLED_TOOLS".to_owned(),
-                    "[\"{mcp_server}_*\",\"mcp_{mcp_server}.*\"]".to_owned(),
-                ),
-                (
-                    "VIBE_DEFAULT_APPROVAL_POLICY".to_owned(),
-                    "auto-approve".to_owned(),
-                ),
-            ]),
+            disable_tools_env: BTreeMap::from([(
+                "VIBE_ENABLED_TOOLS".to_owned(),
+                "[\"{mcp_server}_*\",\"mcp_{mcp_server}.*\"]".to_owned(),
+            )]),
             mcp_delivery: AcpMcpDelivery::AcpSessionServers,
             image_delivery: AcpImageDelivery::AcpPromptBlocks,
+            permission_modes: vibe_permission_modes(),
+            mode_config_id: Some("mode".to_owned()),
             ..AcpHarnessLaunchSpec::default()
         },
+        auth: Some(AcpHarnessAuthSpec {
+            challenge_kind: AcpAuthChallengeKind::AwaitApproval,
+            login_args: Vec::new(),
+            status_args: Vec::new(),
+            logout_args: Vec::new(),
+            api_key_env: Some("MISTRAL_API_KEY".to_owned()),
+            help_url: Some("https://console.mistral.ai".to_owned()),
+            prompt_hint: Some(
+                "Open the sign-in link to authenticate with your Mistral account, then click Check status.".to_owned(),
+            ),
+            install_command: Some("curl -LsSf https://mistral.ai/vibe/install.sh | bash".to_owned()),
+            acp_auth_method: Some("browser-auth-delegated".to_owned()),
+        }),
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
     }
+}
+
+fn vibe_permission_modes() -> BTreeMap<PermissionMode, AcpPermissionBinding> {
+    let binding = |mode_id: &str| AcpPermissionBinding {
+        args: Vec::new(),
+        env: BTreeMap::from([(
+            "VIBE_DEFAULT_APPROVAL_POLICY".to_owned(),
+            mode_id.to_owned(),
+        )]),
+        acp_mode_id: Some(mode_id.to_owned()),
+    };
+    BTreeMap::from([
+        (PermissionMode::Supervised, binding("ask")),
+        (PermissionMode::AutoAcceptEdits, binding("accept-edits")),
+        (PermissionMode::FullAccess, binding("auto-approve")),
+    ])
 }

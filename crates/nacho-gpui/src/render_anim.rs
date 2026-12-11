@@ -57,6 +57,10 @@ fn apply_anim_frame<E: Styled>(el: E, kind: AnimationKind, delta: f32) -> E {
         AnimationKind::SlideLeft => el.opacity(delta).ml(px((1.0 - delta) * 10.0)),
         AnimationKind::SlideRight => el.opacity(delta).mr(px((1.0 - delta) * 10.0)),
         AnimationKind::ScaleIn => el.opacity(delta).mt(px((1.0 - delta) * 3.0)),
+        AnimationKind::CollapseOut => el
+            .opacity(1.0 - delta)
+            .ml(px(-delta * 10.0))
+            .mt(px(-delta * 6.0)),
         AnimationKind::Spin => el.opacity(0.60 + 0.40 * ping_pong(delta)),
         AnimationKind::Pulse => el.opacity(0.50 + 0.50 * ping_pong(delta)),
     }

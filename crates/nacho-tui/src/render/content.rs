@@ -55,9 +55,7 @@ pub fn render(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Buff
             lines,
         } => render_diff(ctx, (path, *additions, *deletions, lines), area, buf),
         UiNode::KeyValue { key, value } => render_key_value(ctx, key, value, area, buf),
-        UiNode::Progress { value, max, label } => {
-            render_progress(ctx, (*value, *max, label.as_deref()), area, buf);
-        }
+        UiNode::Progress { .. } => render_progress(ctx, node, area, buf),
         UiNode::Divider => render_divider(ctx, area, buf),
         _ => render_media_or_dot(ctx, node, area, buf),
     }
@@ -287,23 +285,38 @@ fn render_key_value(ctx: &RenderCtx<'_>, key: &str, value: &str, area: Rect, buf
     Paragraph::new(line).render(area, buf);
 }
 
-fn render_progress(
-    ctx: &RenderCtx<'_>,
-    spec: (u32, u32, Option<&str>),
-    area: Rect,
-    buf: &mut Buffer,
-) {
-    let (value, max, label) = spec;
-    let ratio = if max == 0 {
+fn render_progress(ctx: &RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Buffer) {
+    let UiNode::Progress {
+        value,
+        max,
+        label,
+        tone,
+        compact,
+    } = node
+    else {
+        return;
+    };
+    let ratio = if *max == 0 {
         0.0
     } else {
-        (f64::from(value) / f64::from(max)).clamp(0.0, 1.0)
+        (f64::from(*value) / f64::from(*max)).clamp(0.0, 1.0)
     };
-    let text = label.map_or_else(|| format!("{value}/{max}"), ToOwned::to_owned);
+    let fg = match tone {
+        UiTone::Default | UiTone::Accent => ctx.palette.accent,
+        UiTone::Muted => ctx.palette.muted,
+        UiTone::Success => ctx.palette.success,
+        UiTone::Warning => ctx.palette.warning,
+        UiTone::Danger => ctx.palette.danger,
+    };
+    let text = match (*compact, label.as_deref()) {
+        (true, None) => String::new(),
+        (_, Some(lbl)) => lbl.to_owned(),
+        (false, None) => format!("{value}/{max}"),
+    };
     Gauge::default()
         .ratio(ratio)
         .label(text)
-        .gauge_style(Style::default().fg(ctx.palette.accent).bg(ctx.palette.hover))
+        .gauge_style(Style::default().fg(fg).bg(ctx.palette.hover))
         .render(area, buf);
 }
 

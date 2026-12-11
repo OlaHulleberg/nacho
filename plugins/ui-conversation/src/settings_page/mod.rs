@@ -21,12 +21,12 @@ use self::providers::providers_section;
 use self::runtimes::runtimes_section;
 use crate::runtime;
 use crate::state::StudioState;
-const SECTIONS: [(&str, &str, &str); 5] = [
-    ("models", "Models", "sparkles"),
-    ("runtimes", "Runtimes", "cpu"),
-    ("workspaces", "Workspaces", "folder"),
-    ("appearance", "Appearance", "monitor"),
-    ("permissions", "Permissions", "shield"),
+const SECTIONS: [(&str, &str, &str, i32); 5] = [
+    ("models", "Models", "sparkles", 10),
+    ("runtimes", "Runtimes", "cpu", 20),
+    ("workspaces", "Workspaces", "folder", 40),
+    ("appearance", "Appearance", "monitor", 50),
+    ("permissions", "Permissions", "shield", 60),
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -55,6 +55,14 @@ struct ExtraSection {
     label: String,
     icon: String,
     slot: String,
+    #[serde(default = "default_extra_order")]
+    order: i32,
+    #[serde(default)]
+    replaces: Vec<String>,
+}
+
+fn default_extra_order() -> i32 {
+    100
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -68,8 +76,21 @@ async fn load_extra_sections<H: Host>(host: &H) -> Vec<ExtraSection> {
         .await
         .map_or_else(|_| Vec::new(), |ext| ext.settings_sections)
         .into_iter()
-        .filter(|s| !SECTIONS.iter().any(|(id, _, _)| *id == s.id))
+        .filter(|s| !SECTIONS.iter().any(|(id, _, _, _)| *id == s.id))
         .collect()
+}
+
+fn is_replaced(id: &str, extras: &[ExtraSection]) -> bool {
+    extras
+        .iter()
+        .any(|extra| extra.replaces.iter().any(|r| r == id))
+}
+
+fn replacement_for<'a>(id: &str, extras: &'a [ExtraSection]) -> Option<&'a str> {
+    extras
+        .iter()
+        .find(|extra| extra.replaces.iter().any(|r| r == id))
+        .map(|extra| extra.id.as_str())
 }
 
 pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
@@ -78,7 +99,7 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let label = tab_label(&tab, &extras);
     let providers = crate::providers::load(host, &studio.selected_provider_id).await;
     let runtimes = runtime::list(host).await;
-    let projects = projects::load(host).await;
+    let projects = projects::load(host, None).await;
     let perms = load_permissions(host).await;
     let view = NavView {
         current: &tab,
@@ -158,11 +179,22 @@ async fn pane_content<H: Host>(
 
 fn active_tab(studio: &StudioState, extras: &[ExtraSection]) -> String {
     let tab = studio.settings_tab.as_str();
-    if SECTIONS.iter().any(|(id, _, _)| *id == tab) || extras.iter().any(|s| s.id == tab) {
-        tab.to_owned()
-    } else {
-        "models".to_owned()
+    if extras.iter().any(|s| s.id == tab) {
+        return tab.to_owned();
     }
+    if let Some(target) = replacement_for(tab, extras) {
+        return target.to_owned();
+    }
+    if SECTIONS
+        .iter()
+        .any(|(id, _, _, _)| *id == tab && !is_replaced(id, extras))
+    {
+        return tab.to_owned();
+    }
+    if let Some(target) = replacement_for("models", extras) {
+        return target.to_owned();
+    }
+    "models".to_owned()
 }
 
 fn tab_label(tab: &str, extras: &[ExtraSection]) -> String {
@@ -222,6 +254,29 @@ struct NavView<'a> {
 }
 
 fn settings_nav(view: NavView<'_>) -> UiNode {
+    let mut entries: Vec<(i32, String, String, String, Option<String>)> = Vec::new();
+    for (id, label, icon, order) in SECTIONS {
+        if is_replaced(id, view.extras) {
+            continue;
+        }
+        entries.push((
+            order,
+            id.to_owned(),
+            label.to_owned(),
+            icon.to_owned(),
+            builtin_nav_badge(id, &view),
+        ));
+    }
+    for extra in view.extras {
+        entries.push((
+            extra.order,
+            extra.id.clone(),
+            extra.label.clone(),
+            extra.icon.clone(),
+            None,
+        ));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut items = vec![nodes::boxed(
         NodeStyle {
             padding_x: Some(8),
@@ -230,31 +285,13 @@ fn settings_nav(view: NavView<'_>) -> UiNode {
         },
         vec![nodes::text("Configuration", TextSize::Xs, UiTone::Muted)],
     )];
-    for (id, label, icon) in SECTIONS {
-        let badge = match id {
-            "models" => Some(if view.providers.state.ready { "Ready" } else { "Setup" }.to_owned()),
-            "runtimes" => Some(if view.runtimes.default_runtime_id == "local" {
-                "Local".to_owned()
-            } else {
-                "Cloud".to_owned()
-            }),
-            "workspaces" => Some(view.projects.projects.len().to_string()),
-            "appearance" => Some(if view.studio.theme_mode == "light" {
-                "Light".to_owned()
-            } else {
-                "Dark".to_owned()
-            }),
-            _ => None,
-        };
-        items.push(settings_nav_item(id, label, icon, badge, view.current == id));
-    }
-    for extra in view.extras {
+    for (_, id, label, icon, badge) in entries {
         items.push(settings_nav_item(
-            &extra.id,
-            &extra.label,
-            &extra.icon,
-            None,
-            view.current == extra.id,
+            &id,
+            &label,
+            &icon,
+            badge,
+            view.current == id,
         ));
     }
     nodes::boxed(
@@ -271,6 +308,24 @@ fn settings_nav(view: NavView<'_>) -> UiNode {
         },
         items,
     )
+}
+
+fn builtin_nav_badge(id: &str, view: &NavView<'_>) -> Option<String> {
+    match id {
+        "models" => Some(if view.providers.state.ready { "Ready" } else { "Setup" }.to_owned()),
+        "runtimes" => Some(if view.runtimes.default_runtime_id == "local" {
+            "Local".to_owned()
+        } else {
+            "Cloud".to_owned()
+        }),
+        "workspaces" => Some(view.projects.projects.len().to_string()),
+        "appearance" => Some(if view.studio.theme_mode == "light" {
+            "Light".to_owned()
+        } else {
+            "Dark".to_owned()
+        }),
+        _ => None,
+    }
 }
 
 fn settings_nav_item(

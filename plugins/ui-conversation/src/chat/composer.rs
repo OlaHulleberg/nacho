@@ -1,8 +1,9 @@
-use nacho_contracts::llm::ReasoningEffort;
+use nacho_contracts::llm::{PermissionMode, ReasoningEffort};
 use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, DropdownItem, DropdownPin, DropdownSidePanel, Justify, MenuDivider,
-    MenuPlacement, NodeStyle, SuggestGroup, TextSize, UiNode, UiTone,
+    Align, Axis, ButtonVariant, DropdownItem, DropdownPin, DropdownSegmentOption,
+    DropdownSegmentPicker, DropdownSidePanel, Justify, MenuDivider, MenuPlacement, NodeStyle,
+    SuggestGroup, TextSize, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -134,7 +135,18 @@ fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
         .items(model_items(providers))
         .side_panel(reasoning_side_panel(providers))
         .build();
-    vec![model]
+    let mut controls = vec![model];
+    if providers.state.ready {
+        let mode = providers.state.active_permission_mode;
+        let (perm_label, _, perm_icon) = permission_mode_meta(mode);
+        let perm = Dropdown::new("composer-permission-dd", perm_label)
+            .icon(perm_icon)
+            .placement(MenuPlacement::Top)
+            .items(permission_dropdown_items(providers))
+            .build();
+        controls.push(perm);
+    }
+    controls
 }
 
 fn composer_right(running: bool) -> Vec<UiNode> {
@@ -171,19 +183,17 @@ pub(super) fn context_strip(
             .items(runtime_items(runtimes))
             .build(),
     ];
-    if !projects.projects.is_empty() {
-        let label = projects
-            .active
-            .as_ref()
-            .map_or("Workspace", |project| project.name.as_str());
-        left.push(
-            Dropdown::new("composer-project-dd", label)
-                .icon("folder")
-                .placement(MenuPlacement::Top)
-                .items(project_items(projects))
-                .build(),
-        );
-    }
+    let (ws_label, ws_icon) = match projects.active.as_ref() {
+        Some(project) => (project.name.as_str(), "folder"),
+        None => ("No workspace", "globe"),
+    };
+    left.push(
+        Dropdown::new("composer-project-dd", ws_label)
+            .icon(ws_icon)
+            .placement(MenuPlacement::Top)
+            .items(project_items(projects))
+            .build(),
+    );
     if let Some(branch) = projects
         .active
         .as_ref()
@@ -252,6 +262,8 @@ fn runtime_items(runtimes: &RuntimeView) -> Vec<DropdownItem> {
             badge: None,
             group: None,
             group_icon: None,
+            subgroup: None,
+            subgroup_icon: None,
             divider: MenuDivider::None,
             active: target.id == runtimes.active.id,
             disabled: false,
@@ -265,19 +277,39 @@ fn runtime_items(runtimes: &RuntimeView) -> Vec<DropdownItem> {
         .collect()
 }
 
+fn compact_workspace_path(root_path: &str) -> String {
+    let trimmed = root_path.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("/home/")
+        && let Some((_, tail)) = rest.split_once('/')
+    {
+        return format!("~/{tail}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("/Users/")
+        && let Some((_, tail)) = rest.split_once('/')
+    {
+        return format!("~/{tail}");
+    }
+    trimmed.to_owned()
+}
+
 fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
-    let mut items: Vec<DropdownItem> = projects
-        .projects
-        .iter()
-        .map(|project| DropdownItem {
+    let mut items = vec![no_workspace_item(projects.active.is_none())];
+    for (idx, project) in projects.projects.iter().enumerate() {
+        items.push(DropdownItem {
             id: format!("composer-project-{}", project.id),
             label: project.name.clone(),
-            subtitle: Some(project.root_path.clone()),
+            subtitle: Some(compact_workspace_path(&project.root_path)),
             icon: Some("folder".to_owned()),
             badge: project.git_branch.clone(),
             group: None,
             group_icon: None,
-            divider: MenuDivider::None,
+            subgroup: None,
+            subgroup_icon: None,
+            divider: if idx == 0 {
+                MenuDivider::Before
+            } else {
+                MenuDivider::None
+            },
             active: Some(&project.id) == projects.active.as_ref().map(|item| &item.id),
             disabled: false,
             tone: UiTone::Default,
@@ -286,9 +318,37 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
             action_id: "set_project".to_owned(),
             payload: json!({ "project_id": &project.id }),
             pin: None,
-        })
-        .collect();
-    items.push(DropdownItem {
+        });
+    }
+    items.push(manage_workspaces_item());
+    items
+}
+
+fn no_workspace_item(active: bool) -> DropdownItem {
+    DropdownItem {
+        id: "composer-project-none".to_owned(),
+        label: "No workspace".to_owned(),
+        subtitle: Some("Chat without a folder".to_owned()),
+        icon: Some("globe".to_owned()),
+        badge: None,
+        group: None,
+        group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
+        divider: MenuDivider::None,
+        active,
+        disabled: false,
+        tone: UiTone::Default,
+        service: SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "set_project".to_owned(),
+        payload: json!({ "project_id": "" }),
+        pin: None,
+    }
+}
+
+fn manage_workspaces_item() -> DropdownItem {
+    DropdownItem {
         id: "composer-project-manage".to_owned(),
         label: "Manage workspaces...".to_owned(),
         subtitle: None,
@@ -296,6 +356,8 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
         badge: None,
         group: None,
         group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
         divider: MenuDivider::Before,
         active: false,
         disabled: false,
@@ -305,15 +367,14 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
         action_id: "set_view".to_owned(),
         payload: json!({ "view": "settings" }),
         pin: None,
-    });
-    items
+    }
 }
 
 pub(crate) fn model_choice_items(providers: &ProvidersView, prefix: &str) -> Vec<DropdownItem> {
     providers::choices(&providers.state)
         .into_iter()
         .map(|choice| {
-            let (short, vendor) = providers::split_model_display(&choice.model);
+            let (_, vendor) = providers::split_model_display(&choice.model);
             let icon = choice
                 .provider_icon
                 .clone()
@@ -323,14 +384,18 @@ pub(crate) fn model_choice_items(providers: &ProvidersView, prefix: &str) -> Vec
                 "provider_id": &choice.provider_id,
                 "model": &choice.model
             });
+            let (group, group_icon, subgroup, subgroup_icon) =
+                model_item_grouping(&choice, providers.engine.as_ref(), &icon);
             DropdownItem {
                 id: format!("{prefix}-{}-{}", choice.provider_id, choice.model),
-                label: short.to_owned(),
+                label: choice.model_label,
                 subtitle: None,
-                icon: icon.clone(),
+                icon,
                 badge: vendor.map(str::to_owned),
-                group: Some(choice.provider_label),
-                group_icon: icon,
+                group,
+                group_icon,
+                subgroup,
+                subgroup_icon,
                 divider: MenuDivider::None,
                 active: choice.provider_id == providers.state.active_provider_id
                     && choice.model == providers.state.active_model,
@@ -350,16 +415,65 @@ pub(crate) fn model_choice_items(providers: &ProvidersView, prefix: &str) -> Vec
         .collect()
 }
 
+type ItemGrouping = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn model_item_grouping(
+    choice: &providers::ModelChoice,
+    engine: Option<&nacho_contracts::agent::AgentEngineDescriptor>,
+    icon: &Option<String>,
+) -> ItemGrouping {
+    if choice.provider_service != nacho_contracts::services::ACP_REMOTE
+        && let Some(eng) = engine
+    {
+        return (
+            Some(eng.label.clone()),
+            Some(eng.icon.clone()),
+            Some(choice.provider_label.clone()),
+            icon.clone(),
+        );
+    }
+    (Some(choice.provider_label.clone()), icon.clone(), None, None)
+}
+
 fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
     let mut items = model_choice_items(providers, "composer-model");
+    if providers.state.ready && !providers.state.active_provider_id.is_empty() {
+        items.push(DropdownItem {
+            id: "composer-model-refresh".to_owned(),
+            label: "Refresh models".to_owned(),
+            subtitle: None,
+            icon: Some("refresh-cw".to_owned()),
+            badge: None,
+            group: None,
+            group_icon: None,
+            subgroup: None,
+            subgroup_icon: None,
+            divider: MenuDivider::Before,
+            active: false,
+            disabled: false,
+            tone: UiTone::Default,
+            service: SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "refresh_models".to_owned(),
+            payload: json!({ "provider_id": providers.state.active_provider_id }),
+            pin: None,
+        });
+    }
     items.push(DropdownItem {
         id: "composer-model-configure".to_owned(),
-        label: "Configure models...".to_owned(),
+        label: "Configure agents...".to_owned(),
         subtitle: None,
         icon: Some("sliders-horizontal".to_owned()),
         badge: None,
         group: None,
         group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
         divider: MenuDivider::Before,
         active: false,
         disabled: false,
@@ -375,21 +489,111 @@ fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
 
 pub(crate) fn reasoning_side_panel(providers: &ProvidersView) -> Option<DropdownSidePanel> {
     let supported = &providers.state.active_reasoning_levels;
-    if supported.is_empty() {
+    if supported.is_empty() && !providers.state.ready {
         return None;
     }
     let active = providers.state.active_reasoning_effort;
     let subtitle = (!providers.state.active_model.is_empty())
-        .then(|| providers::split_model_display(&providers.state.active_model).0.to_owned());
-    let mut items = vec![reasoning_item(None, "auto", active)];
-    for &effort in supported {
-        items.push(reasoning_item(Some(effort), reasoning_key(effort), active));
+        .then(|| providers::active_model_display(&providers.state));
+    let mut items = Vec::new();
+    if !supported.is_empty() {
+        items.push(reasoning_item(None, "auto", active));
+        for &effort in supported {
+            items.push(reasoning_item(Some(effort), reasoning_key(effort), active));
+        }
     }
+    let footer_picker = providers.state.ready.then(|| permissions_picker(providers));
     Some(DropdownSidePanel {
-        title: "Reasoning".to_owned(),
+        title: "Thinking Level".to_owned(),
         subtitle,
         items,
+        footer_picker,
     })
+}
+
+fn permission_mode_meta(mode: PermissionMode) -> (&'static str, &'static str, &'static str) {
+    match mode {
+        PermissionMode::Supervised => (
+            "Supervised",
+            "Ask before commands and file changes.",
+            "lock",
+        ),
+        PermissionMode::AutoAcceptEdits => (
+            "Auto-accept edits",
+            "Auto-approve edits, ask before other actions.",
+            "pencil",
+        ),
+        PermissionMode::Auto => (
+            "Auto",
+            "Supported agents approve routine actions; others ask.",
+            "shield-check",
+        ),
+        PermissionMode::FullAccess => (
+            "Full access",
+            "Allow commands and edits without prompts.",
+            "shield-off",
+        ),
+    }
+}
+
+fn permissions_picker(providers: &ProvidersView) -> DropdownSegmentPicker {
+    let active = providers.state.active_permission_mode;
+    let supported = &providers.state.active_permission_modes;
+    let options = PermissionMode::ALL
+        .into_iter()
+        .map(|mode| {
+            let (label, description, icon) = permission_mode_meta(mode);
+            let allowed = supported.is_empty() || supported.contains(&mode);
+            DropdownSegmentOption {
+                id: format!("permission-mode-{}", mode.as_str()),
+                label: label.to_owned(),
+                description: description.to_owned(),
+                icon: icon.to_owned(),
+                active: active == mode,
+                disabled: !allowed,
+                service: SERVICE.to_owned(),
+                plugin_id: ID.to_owned(),
+                action_id: "set_permission_mode".to_owned(),
+                payload: json!({ "mode": mode }),
+            }
+        })
+        .collect();
+    DropdownSegmentPicker {
+        title: "Permissions".to_owned(),
+        options,
+    }
+}
+
+fn permission_dropdown_items(providers: &ProvidersView) -> Vec<DropdownItem> {
+    let active = providers.state.active_permission_mode;
+    let supported = &providers.state.active_permission_modes;
+    PermissionMode::ALL
+        .into_iter()
+        .map(|mode| {
+            let (label, description, icon) = permission_mode_meta(mode);
+            let allowed = supported.is_empty() || supported.contains(&mode);
+            DropdownItem {
+                id: format!("composer-perm-{}", mode.as_str()),
+                label: label.to_owned(),
+                subtitle: Some(description.to_owned()),
+                icon: Some(icon.to_owned()),
+                badge: None,
+                group: None,
+                group_icon: None,
+                subgroup: None,
+                subgroup_icon: None,
+                divider: MenuDivider::None,
+                active: active == mode,
+                disabled: !allowed,
+                tone: UiTone::Default,
+                service: SERVICE.to_owned(),
+                plugin_id: ID.to_owned(),
+                action_id: "set_permission_mode".to_owned(),
+                payload: json!({ "mode": mode }),
+                pin: None,
+            }
+        })
+        .collect()
 }
 
 fn reasoning_key(effort: ReasoningEffort) -> &'static str {
@@ -415,6 +619,8 @@ fn reasoning_item(
         badge: None,
         group: None,
         group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
         divider: MenuDivider::None,
         active: active == effort,
         disabled: false,

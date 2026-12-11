@@ -57,7 +57,7 @@ pub(super) fn dropdown_menu_width(
     has_side: bool,
     trigger_width: f32,
 ) -> Option<f32> {
-    let extra = if has_side { 196. } else { 0. };
+    let extra = if has_side { 220. } else { 0. };
     if has_rail {
         Some(
             if matches!(variant, ButtonVariant::Secondary) {
@@ -89,7 +89,7 @@ pub(super) fn apply_dropdown_menu_width(
 ) -> gpui::Stateful<gpui::Div> {
     match fixed_width {
         Some(width) => menu.w(px(width)),
-        None => menu.min_w(px(DROPDOWN_MENU_MIN_WIDTH)).max_w(px(300.)),
+        None => menu.min_w(px(DROPDOWN_MENU_MIN_WIDTH)).max_w(px(340.)),
     }
 }
 
@@ -363,17 +363,19 @@ fn build_dropdown_rows(
         if has_divider && !rows.is_empty() {
             rows.push(dropdown_divider(palette));
         }
-        let next_group = item.group.as_deref().filter(|g| !g.trim().is_empty());
+        let sub = item.subgroup.as_deref().filter(|g| !g.trim().is_empty());
+        let next_group = sub.or_else(|| item.group.as_deref().filter(|g| !g.trim().is_empty()));
+        let header_icon = if sub.is_some() {
+            item.subgroup_icon.as_deref().or(item.group_icon.as_deref())
+        } else {
+            item.group_icon.as_deref()
+        };
         if next_group != current_group {
             if next_group.is_some() && !rows.is_empty() && !has_divider {
                 rows.push(dropdown_divider(palette));
             }
             if let Some(group) = next_group {
-                rows.push(render_dropdown_group_header(
-                    group,
-                    item.group_icon.as_deref(),
-                    palette,
-                ));
+                rows.push(render_dropdown_group_header(group, header_icon, palette));
             }
             current_group = next_group;
         }
@@ -468,11 +470,17 @@ fn item_matches_tokens(item: &DropdownItem, tokens: &[&str]) -> bool {
         .as_deref()
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let subgroup = item
+        .subgroup
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     tokens.iter().all(|tok| {
         label.contains(tok)
             || sub.contains(tok)
             || badge.contains(tok)
             || group.contains(tok)
+            || subgroup.contains(tok)
     })
 }
 
@@ -602,7 +610,10 @@ fn append_dropdown_item_meta(
                 .text_xs()
                 .font_family("monospace")
                 .text_color(palette.muted)
-                .flex_shrink_0()
+                .max_w(px(128.))
+                .min_w_0()
+                .truncate()
+                .flex_shrink(1.)
                 .child(badge.to_owned()),
         );
     }

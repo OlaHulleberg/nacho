@@ -3,7 +3,11 @@ use nacho_contracts::file_store::AttachmentRef;
 use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::runtime::SetThreadRuntimeReq;
 use nacho_contracts::services;
-use nacho_contracts::session::{CreateSessionReq, ForkSessionReq, ListSessionsRes, SessionMeta};
+use nacho_contracts::session::{
+    AppendEventReq, CreateSessionReq, ForkSessionReq, GetEventsReq, GetEventsRes, ListSessionsRes,
+    SessionMeta,
+};
+use nacho_contracts::storage::KvPutReq;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
@@ -98,6 +102,7 @@ async fn run_prompt<H: Host>(
     };
     studio.status_banner = None;
     state::save(host, &studio).await?;
+    set_turn_status(host, &session_id, true, Some("Starting thread...")).await;
     state::emit_updated(host).await?;
     let request = RunTurnReq {
         session_id,
@@ -131,13 +136,58 @@ async fn finish_turn_dispatch<H: Host>(
     studio: &mut StudioState,
     request: &RunTurnReq,
 ) -> Result<UiActionRes, HostError> {
-    let response = dispatch_turn(host, request).await?;
+    let mut response = dispatch_turn(host, request).await?;
     if !response.ok {
-        studio.status_banner = response.message.clone();
+        set_turn_status(host, &request.session_id, false, None).await;
+        if let Some(msg) = response.message.take() {
+            ensure_inline_error(host, &request.session_id, &msg).await;
+        }
+        studio.status_banner = None;
         state::save(host, studio).await?;
     }
     state::emit_updated(host).await?;
     Ok(response)
+}
+
+async fn set_turn_status<H: Host>(
+    host: &H,
+    session_id: &str,
+    running: bool,
+    detail: Option<&str>,
+) {
+    let req = KvPutReq {
+        namespace: "loop_status".to_owned(),
+        key: session_id.to_owned(),
+        value: json!({
+            "running": running,
+            "step": 0,
+            "detail": detail,
+        }),
+    };
+    let _ = call_json::<_, _, Value>(host, services::STORAGE, "kv_put", &req).await;
+}
+
+async fn ensure_inline_error<H: Host>(host: &H, session_id: &str, message: &str) {
+    let req = GetEventsReq {
+        session_id: session_id.to_owned(),
+        after_seq: 0,
+        limit: None,
+    };
+    let already_recorded = call_json::<_, _, GetEventsRes>(host, services::SESSION, "get_events", &req)
+        .await
+        .ok()
+        .and_then(|res| res.events.last().map(|ev| ev.kind == "error"))
+        .unwrap_or(false);
+    if already_recorded {
+        return;
+    }
+    let clean = super::clean_error_message(message);
+    let append = AppendEventReq {
+        session_id: session_id.to_owned(),
+        kind: "error".to_owned(),
+        payload: json!({ "role": "system", "content": clean }),
+    };
+    let _ = call_json::<_, _, Value>(host, services::SESSION, "append_event", &append).await;
 }
 
 async fn is_turn_running<H: Host>(host: &H, session_id: &str) -> bool {
@@ -241,11 +291,19 @@ pub(super) async fn resume<H: Host>(host: &H) -> Result<UiActionRes, HostError> 
     let Some(session_id) = studio.selected_session_id.clone() else {
         return Ok(failed("no session selected".to_owned()));
     };
+    set_turn_status(host, &session_id, true, Some("Resuming thread...")).await;
+    state::emit_updated(host).await?;
     let request = ResumeReq {
-        session_id,
+        session_id: session_id.clone(),
         step_budget: None,
     };
-    let response = dispatch_resume(host, &request).await?;
+    let mut response = dispatch_resume(host, &request).await?;
+    if !response.ok {
+        set_turn_status(host, &session_id, false, None).await;
+        if let Some(msg) = response.message.take() {
+            ensure_inline_error(host, &session_id, &msg).await;
+        }
+    }
     state::emit_updated(host).await?;
     Ok(response)
 }
@@ -353,10 +411,12 @@ async fn sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
 }
 
 async fn bind_project<H: Host>(host: &H, session_id: &str) {
-    let Some(project) = projects::load(host).await.active else {
-        return;
-    };
-    let request = json!({ "session_id": session_id, "project_id": project.id });
+    let project_id = projects::load(host, None)
+        .await
+        .active
+        .map(|project| project.id)
+        .unwrap_or_default();
+    let request = json!({ "session_id": session_id, "project_id": project_id });
     let _ = call_json::<_, _, Value>(host, services::PROJECTS, "bind_session", &request).await;
 }
 

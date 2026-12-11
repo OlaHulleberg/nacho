@@ -1,4 +1,5 @@
 mod api;
+mod cli;
 mod client;
 mod host;
 mod hydrate;

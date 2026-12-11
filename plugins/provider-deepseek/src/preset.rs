@@ -35,10 +35,12 @@ pub(crate) fn preset() -> ProviderPreset {
             "deepseek-chat".to_owned(),
             "deepseek-reasoner".to_owned(),
         ],
+        model_labels: std::collections::BTreeMap::new(),
         key_source: KeySource::Missing,
         base_url_override: None,
         masked_key: None,
         model_reasoning_levels,
         model_vision,
+        supported_permission_modes: Vec::new(),
     }
 }
