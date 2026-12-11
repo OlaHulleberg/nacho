@@ -20,12 +20,19 @@ struct FakeHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
     registered: Mutex<Vec<RegisterAcpHostReq>>,
     stopped: Mutex<bool>,
+    listed_sandboxes: Mutex<Vec<Value>>,
+    created_count: Mutex<usize>,
 }
 
 impl FakeHost {
     fn handle_http(&self, input: Value) -> Result<Value, HostError> {
         let req: HttpRequest = serde_json::from_value(input).unwrap();
         let body = if req.method == "POST" && req.url.ends_with("/sandboxes") {
+            *self.created_count.lock().unwrap() += 1;
+            json!({ "ok": true, "sandbox": { "id": "bx_acp_1", "state": "ready" } })
+        } else if req.method == "GET" && req.url.ends_with("/sandboxes") {
+            json!({ "ok": true, "sandboxes": self.listed_sandboxes.lock().unwrap().clone() })
+        } else if req.method == "GET" && req.url.contains("/sandboxes/bx_acp_1") {
             json!({ "ok": true, "sandbox": { "id": "bx_acp_1", "state": "ready" } })
         } else if req.url.ends_with("/host") {
             let payload: Value = serde_json::from_str(req.body.as_deref().unwrap_or("{}")).unwrap();
@@ -153,4 +160,58 @@ fn reuses_boat_key_provisions_and_exposes_private_https_proxy() {
         crate::provision::parse_probe("READY\n"),
         crate::provision::ProxyProbe::Ready
     );
+}
+
+#[test]
+fn export_import_syncs_sandbox_id_and_adopts_existing_proxy_vm() {
+    let source = FakeHost::default();
+    block_on(api::mount(&source)).unwrap();
+    let _ = block_on(api::dispatch(
+        &source,
+        SERVICE,
+        "ensure_endpoint",
+        encode(&EnsureAcpEndpointReq {
+            session_id: "s1".to_owned(),
+            idle_timeout_secs: 300,
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    let exported = block_on(api::dispatch(&source, SERVICE, "export_config", Value::Null)).unwrap();
+    assert_eq!(exported["sandbox_id"], json!("bx_acp_1"));
+
+    let remote = FakeHost::default();
+    let _ = block_on(api::dispatch(&remote, SERVICE, "import_config", exported)).unwrap();
+    let _ = block_on(api::dispatch(
+        &remote,
+        SERVICE,
+        "ensure_endpoint",
+        encode(&EnsureAcpEndpointReq {
+            session_id: "s2".to_owned(),
+            idle_timeout_secs: 300,
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(*remote.created_count.lock().unwrap(), 0);
+
+    let fresh = FakeHost::default();
+    fresh.listed_sandboxes.lock().unwrap().push(json!({
+        "id": "bx_existing_auth",
+        "state": "stopped",
+        "labels": { "nacho_managed": "true", "nacho_acp_proxy": "true" }
+    }));
+    block_on(api::mount(&fresh)).unwrap();
+    let _ = block_on(api::dispatch(
+        &fresh,
+        SERVICE,
+        "ensure_endpoint",
+        encode(&EnsureAcpEndpointReq {
+            session_id: "s3".to_owned(),
+            idle_timeout_secs: 300,
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(*fresh.created_count.lock().unwrap(), 0);
 }

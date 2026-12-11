@@ -74,6 +74,14 @@ struct BoatAcpVmState {
     sandbox_id: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BoatAcpSyncPayload {
+    #[serde(flatten)]
+    config: BoatAcpConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sandbox_id: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct SharedBoatCfg {
     #[serde(default)]
@@ -206,16 +214,28 @@ async fn export_config<H: Host>(host: &H) -> Result<Value, HostError> {
     if cfg.api_key.trim().is_empty() {
         return Ok(Value::Null);
     }
-    encode(&cfg)
+    let sandbox_id = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY)
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.sandbox_id)
+        .filter(|id| !id.trim().is_empty());
+    encode(&BoatAcpSyncPayload {
+        config: cfg,
+        sandbox_id,
+    })
 }
 
 async fn import_config<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     if input.is_null() {
         return Ok(Value::Null);
     }
-    let cfg: BoatAcpConfig = decode(input)?;
-    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
-    register_host(host, &cfg).await?;
+    let synced: BoatAcpSyncPayload = decode(input)?;
+    store::put(host, NAMESPACE, CONFIG_KEY, &synced.config).await?;
+    if let Some(sandbox_id) = synced.sandbox_id.filter(|id| !id.trim().is_empty()) {
+        store::put(host, NAMESPACE, STATE_KEY, &BoatAcpVmState { sandbox_id }).await?;
+    }
+    register_host(host, &synced.config).await?;
     Ok(Value::Null)
 }
 
@@ -288,16 +308,48 @@ async fn ensure_vm_running<H: Host>(
         && !state.sandbox_id.is_empty()
         && let Some(sand) = get_sandbox(host, cfg, &state.sandbox_id).await?
     {
-        if matches!(sand.as_str(), "stopped" | "archived") {
-            let body = json!({ "type": cfg.machine_type, "ttlSeconds": ttl_seconds });
-            let path = format!("/sandboxes/{}/resume", state.sandbox_id);
-            let _ = boat_json(host, cfg, "POST", &path, Some(body)).await?;
-        } else {
-            let path = format!("/sandboxes/{}/extend", state.sandbox_id);
-            let _ = boat_json(host, cfg, "POST", &path, Some(json!({ "ttlSeconds": ttl_seconds }))).await;
-        }
+        wake_or_extend(host, cfg, &state.sandbox_id, &sand, ttl_seconds).await?;
         return Ok(state.sandbox_id);
     }
+    if let Some((existing_id, existing_state)) = find_existing_acp_sandbox(host, cfg).await {
+        store::put(
+            host,
+            NAMESPACE,
+            STATE_KEY,
+            &BoatAcpVmState {
+                sandbox_id: existing_id.clone(),
+            },
+        )
+        .await?;
+        wake_or_extend(host, cfg, &existing_id, &existing_state, ttl_seconds).await?;
+        return Ok(existing_id);
+    }
+    create_acp_sandbox(host, cfg, ttl_seconds).await
+}
+
+async fn wake_or_extend<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    sandbox_id: &str,
+    state: &str,
+    ttl_seconds: u64,
+) -> Result<(), HostError> {
+    if matches!(state, "stopped" | "archived") {
+        let body = json!({ "type": cfg.machine_type, "ttlSeconds": ttl_seconds });
+        let path = format!("/sandboxes/{sandbox_id}/resume");
+        let _ = boat_json(host, cfg, "POST", &path, Some(body)).await?;
+    } else {
+        let path = format!("/sandboxes/{sandbox_id}/extend");
+        let _ = boat_json(host, cfg, "POST", &path, Some(json!({ "ttlSeconds": ttl_seconds }))).await;
+    }
+    Ok(())
+}
+
+async fn create_acp_sandbox<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    ttl_seconds: u64,
+) -> Result<String, HostError> {
     let mut body = json!({
         "type": cfg.machine_type,
         "ttlSeconds": ttl_seconds,
@@ -326,6 +378,50 @@ async fn ensure_vm_running<H: Host>(
     )
     .await?;
     Ok(id)
+}
+
+async fn find_existing_acp_sandbox<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+) -> Option<(String, String)> {
+    let resp = send_boat(host, cfg, "GET", "/sandboxes", None).await.ok()?;
+    if resp.status >= 400 {
+        return None;
+    }
+    let val: Value = serde_json::from_str(&resp.body).ok()?;
+    let list = val.get("sandboxes").and_then(Value::as_array)?;
+    pick_acp_sandbox(list)
+}
+
+fn pick_acp_sandbox(sandboxes: &[Value]) -> Option<(String, String)> {
+    let mut fallback: Option<(String, String)> = None;
+    for item in sandboxes {
+        let is_proxy = item
+            .get("labels")
+            .and_then(|l| l.get("nacho_acp_proxy"))
+            .and_then(Value::as_str)
+            == Some("true");
+        if !is_proxy {
+            continue;
+        }
+        let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let state = item
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("stopped");
+        if matches!(state, "deleted" | "destroyed" | "deleting" | "error") {
+            continue;
+        }
+        if matches!(state, "ready" | "running" | "starting") {
+            return Some((id.to_owned(), state.to_owned()));
+        }
+        if fallback.is_none() {
+            fallback = Some((id.to_owned(), state.to_owned()));
+        }
+    }
+    fallback
 }
 
 async fn expose_proxy_port<H: Host>(

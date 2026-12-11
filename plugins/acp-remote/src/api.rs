@@ -336,16 +336,16 @@ async fn set_turn_detail<H: Host>(host: &H, session_id: &str, detail: Option<&st
     let _ = emit_updated(host).await;
 }
 
-async fn host_wake_label<H: Host>(host: &H, cfg: &AcpRemoteConfig) -> String {
+async fn host_wake_label<H: Host>(host: &H, cfg: &AcpRemoteConfig, harness_label: &str) -> String {
     if cfg.active_host_id == STATIC_HOST_ID {
-        return "Connecting to agent host...".to_owned();
+        return format!("Connecting to {harness_label}...");
     }
     let label = filtered_hosts(host)
         .await
         .ok()
         .and_then(|hosts| hosts.get(&cfg.active_host_id).map(|h| h.label.clone()))
         .unwrap_or_else(|| "agent host".to_owned());
-    format!("Waking {label}...")
+    format!("Waking {harness_label} on {label}...")
 }
 
 async fn load_stored_ext_session<H: Host>(
@@ -379,7 +379,7 @@ async fn run_external_turn<H: Host>(
     let harness = find_harness(host, &cfg, harness_key).await?;
     let cached_catalog = models::load_cached_catalog(host, &cfg.active_host_id, &harness.id).await;
     let selected_model = selected_turn_model(&harness, &req.model_config.model);
-    let wake_label = host_wake_label(host, &cfg).await;
+    let wake_label = host_wake_label(host, &cfg, &harness.label).await;
     set_turn_detail(host, &req.session_id, Some(&wake_label)).await;
     let endpoint = resolve_active_endpoint(host, &cfg, &req.session_id).await?;
     let key = ext_session_key(&req.session_id);
