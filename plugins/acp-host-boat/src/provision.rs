@@ -35,27 +35,53 @@ pub(crate) async fn ensure_proxy_ready<H: Host>(
     cfg: &BoatAcpConfig,
     sandbox_id: &str,
     idle_secs: u64,
+    session_id: Option<&str>,
 ) -> Result<(), HostError> {
     let state = probe_proxy(host, cfg, sandbox_id).await?;
     if state == ProxyProbe::Ready {
         return Ok(());
     }
     if state == ProxyProbe::Stopped {
-        report_status(host, cfg, "Starting Nacho agent runtime on Boat.dev...").await;
+        report_status(
+            host,
+            cfg,
+            session_id,
+            "Starting Nacho agent runtime on Boat.dev...",
+        )
+        .await;
         if start_and_verify(host, cfg, sandbox_id, idle_secs).await? {
             return Ok(());
         }
-        install_or_update(host, cfg, sandbox_id, true).await?;
+        install_or_update(host, cfg, sandbox_id, true, session_id).await?;
     } else {
-        install_or_update(host, cfg, sandbox_id, state == ProxyProbe::Outdated).await?;
+        install_or_update(
+            host,
+            cfg,
+            sandbox_id,
+            state == ProxyProbe::Outdated,
+            session_id,
+        )
+        .await?;
     }
-    report_status(host, cfg, "Starting Nacho agent runtime on Boat.dev...").await;
+    report_status(
+        host,
+        cfg,
+        session_id,
+        "Starting Nacho agent runtime on Boat.dev...",
+    )
+    .await;
     if start_and_verify(host, cfg, sandbox_id, idle_secs).await? {
         return Ok(());
     }
     if state == ProxyProbe::Missing {
-        install_or_update(host, cfg, sandbox_id, true).await?;
-        report_status(host, cfg, "Starting Nacho agent runtime on Boat.dev...").await;
+        install_or_update(host, cfg, sandbox_id, true, session_id).await?;
+        report_status(
+            host,
+            cfg,
+            session_id,
+            "Starting Nacho agent runtime on Boat.dev...",
+        )
+        .await;
         if start_and_verify(host, cfg, sandbox_id, idle_secs).await? {
             return Ok(());
         }
@@ -116,13 +142,14 @@ async fn install_or_update<H: Host>(
     cfg: &BoatAcpConfig,
     sandbox_id: &str,
     force_source_update: bool,
+    session_id: Option<&str>,
 ) -> Result<(), HostError> {
     let msg = if force_source_update {
         "Updating Nacho agent runtime on Boat.dev..."
     } else {
         "Installing Nacho agent runtime on Boat.dev..."
     };
-    report_status(host, cfg, msg).await;
+    report_status(host, cfg, session_id, msg).await;
     let spec = resolve_install_spec(host, cfg, force_source_update).await;
     let cmd = build_install_script(&spec);
     let res = run_vm_cmd(

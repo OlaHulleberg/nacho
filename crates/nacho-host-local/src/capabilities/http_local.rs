@@ -344,11 +344,47 @@ fn extract_proxy_status_detail(line: &str) -> Option<String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("tool");
-            Some(format!("Running {tool}..."))
+            Some(format_proxy_tool_status(tool))
         }
         "tool_result" => Some("Thinking...".to_owned()),
         _ => None,
     }
+}
+
+fn format_proxy_tool_status(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains(' ') {
+        if trimmed.ends_with("...") || trimmed.ends_with('…') {
+            return trimmed.to_owned();
+        }
+        return format!("{trimmed}...");
+    }
+    let clean = strip_mcp_tool_prefix(trimmed);
+    match clean {
+        "read_file" => "Reading file...".to_owned(),
+        "write_file" => "Writing file...".to_owned(),
+        "edit_file" => "Editing file...".to_owned(),
+        "glob" | "list_dir" => "Searching files...".to_owned(),
+        "grep" => "Searching code...".to_owned(),
+        "run_command" => "Running command...".to_owned(),
+        "code_exec" => "Running code...".to_owned(),
+        other => format!("Running {other}..."),
+    }
+}
+
+fn strip_mcp_tool_prefix(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix("mcp__")
+        && let Some((_, tail)) = rest.split_once("__")
+        && !tail.is_empty()
+    {
+        return tail;
+    }
+    if let Some((_, tail)) = name.rsplit_once('.')
+        && !tail.is_empty()
+    {
+        return tail;
+    }
+    name
 }
 
 async fn stream_body(
@@ -862,5 +898,47 @@ mod tests {
             .await
             .expect("put cancel");
         assert!(is_cancelled(&ctx, "s1").await);
+    }
+
+    #[test]
+    fn extracts_human_friendly_proxy_status_details() {
+        assert_eq!(
+            extract_proxy_status_detail(
+                r#"data: {"type":"tool_call","tool":"mcp__nacho__read_file"}"#
+            )
+            .as_deref(),
+            Some("Reading file...")
+        );
+        assert_eq!(
+            extract_proxy_status_detail(
+                r#"data: {"type":"tool_call","tool":"mcp_nacho.read_file"}"#
+            )
+            .as_deref(),
+            Some("Reading file...")
+        );
+        assert_eq!(
+            extract_proxy_status_detail(
+                r#"data: {"type":"tool_call","tool":"Reading Cargo.toml"}"#
+            )
+            .as_deref(),
+            Some("Reading Cargo.toml...")
+        );
+        assert_eq!(
+            extract_proxy_status_detail(
+                r#"data: {"type":"tool_call","tool":"Searching for relevant tools..."}"#
+            )
+            .as_deref(),
+            Some("Searching for relevant tools...")
+        );
+        assert_eq!(
+            extract_proxy_status_detail(r#"data: {"type":"tool_result","tool":"read_file"}"#)
+                .as_deref(),
+            Some("Thinking...")
+        );
+        assert_eq!(
+            extract_proxy_status_detail(r#"data: {"type":"status","detail":"Starting..."}"#)
+                .as_deref(),
+            Some("Starting...")
+        );
     }
 }

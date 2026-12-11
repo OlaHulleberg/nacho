@@ -527,10 +527,20 @@ async fn exec_step<H: Host>(
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return cancelled(host, checkpoint).await;
     }
+    record_tool_result(host, checkpoint, &call.call_id, result, ok).await
+}
+
+async fn record_tool_result<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    call_id: &str,
+    result: Value,
+    ok: bool,
+) -> Result<(), HostError> {
     let (serialized, images) = split_tool_result(&result);
-    let next_phase = machine::accept_tool_result(checkpoint, &call.call_id, &serialized, images);
+    let next_phase = machine::accept_tool_result(checkpoint, call_id, &serialized, images);
     store::save(host, checkpoint).await?;
-    let payload = json!({"call_id": call.call_id, "ok": ok, "result": result});
+    let payload = json!({"call_id": call_id, "ok": ok, "result": result});
     store::append(host, &checkpoint.session_id, "tool_result", payload.clone()).await?;
     let _ = host.emit(topics::AGENT_TOOL_RESULT, payload).await;
     let _ = host

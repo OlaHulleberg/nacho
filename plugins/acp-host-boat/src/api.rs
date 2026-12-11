@@ -313,8 +313,9 @@ async fn ensure_endpoint<H: Host>(
     {
         return encode(&endpoint);
     }
-    report_status(host, &cfg, "Waking Boat.dev VM...").await;
-    let res = provision_and_expose(host, &cfg, ttl).await;
+    let session_id = (!req.session_id.trim().is_empty()).then_some(req.session_id.as_str());
+    report_status(host, &cfg, session_id, "Waking Boat.dev VM...").await;
+    let res = provision_and_expose(host, &cfg, ttl, session_id).await;
     let _ = register_host(host, &cfg).await;
     let _ = emit_updated(host).await;
     res
@@ -403,10 +404,11 @@ async fn provision_and_expose<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
     ttl: u64,
+    session_id: Option<&str>,
 ) -> Result<Value, HostError> {
     let sandbox_id = ensure_vm_running(host, cfg, ttl).await?;
-    ensure_proxy_with_recovery(host, cfg, &sandbox_id, ttl).await?;
-    report_status(host, cfg, "Connecting to Boat.dev...").await;
+    ensure_proxy_with_recovery(host, cfg, &sandbox_id, ttl, session_id).await?;
+    report_status(host, cfg, session_id, "Connecting to Boat.dev...").await;
     let hosted_url = expose_proxy_port(host, cfg, &sandbox_id).await?;
     let cached = BoatAcpVmState {
         sandbox_id,
@@ -422,13 +424,20 @@ async fn ensure_proxy_with_recovery<H: Host>(
     cfg: &BoatAcpConfig,
     sandbox_id: &str,
     ttl: u64,
+    session_id: Option<&str>,
 ) -> Result<(), HostError> {
-    match provision::ensure_proxy_ready(host, cfg, sandbox_id, ttl).await {
+    match provision::ensure_proxy_ready(host, cfg, sandbox_id, ttl, session_id).await {
         Ok(()) => Ok(()),
         Err(err) if err.code == "boat_sandbox_unresponsive" => {
-            report_status(host, cfg, "Restarting unresponsive Boat.dev VM...").await;
+            report_status(
+                host,
+                cfg,
+                session_id,
+                "Restarting unresponsive Boat.dev VM...",
+            )
+            .await;
             restart_sandbox(host, cfg, sandbox_id, ttl).await?;
-            provision::ensure_proxy_ready(host, cfg, sandbox_id, ttl).await
+            provision::ensure_proxy_ready(host, cfg, sandbox_id, ttl, session_id).await
         }
         Err(err) => Err(err),
     }
@@ -448,8 +457,22 @@ async fn restart_sandbox<H: Host>(
     Ok(())
 }
 
-pub(crate) async fn report_status<H: Host>(host: &H, cfg: &BoatAcpConfig, detail: &str) {
+pub(crate) async fn report_status<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    session_id: Option<&str>,
+    detail: &str,
+) {
     let _ = register_host_with_detail(host, cfg, Some(detail.to_owned())).await;
+    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        let status = json!({
+            "running": true,
+            "external": true,
+            "step": 0,
+            "detail": detail,
+        });
+        let _ = store::put(host, "loop_status", sid, &status).await;
+    }
     let _ = emit_updated(host).await;
 }
 

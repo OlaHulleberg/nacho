@@ -426,3 +426,49 @@ fn unknown_method_is_rejected() {
     let error = call(&host, "missing", Value::Null).expect_err("error");
     assert_eq!(error.code, "unknown_method");
 }
+
+#[test]
+fn select_and_bind_empty_project_allows_no_workspace_threads() {
+    let host = FakeHost::new();
+    let info = add(&host, "/work/one", None);
+    let project_id = info["id"].as_str().unwrap().to_owned();
+    assert_eq!(list(&host).active_project_id.as_deref(), Some(project_id.as_str()));
+
+    let bind_none = ProjectSessionReq {
+        session_id: "s-none".to_owned(),
+        project_id: String::new(),
+    };
+    call(&host, "bind_session", encode(&bind_none).unwrap()).unwrap();
+    let bound: SessionProjectRes = decode(
+        call(
+            &host,
+            "get_session_project",
+            encode(&GetSessionProjectReq {
+                session_id: "s-none".to_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(bound.project.is_none());
+
+    let clear_default = SelectProjectReq {
+        project_id: String::new(),
+    };
+    call(&host, "select", encode(&clear_default).unwrap()).unwrap();
+    assert_eq!(list(&host).active_project_id, None);
+    let unbound: SessionProjectRes = decode(
+        call(
+            &host,
+            "get_session_project",
+            encode(&GetSessionProjectReq {
+                session_id: "s-fresh".to_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(unbound.project.is_none());
+}

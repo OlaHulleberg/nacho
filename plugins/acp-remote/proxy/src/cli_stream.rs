@@ -694,3 +694,90 @@ fn extract_completed_thread_item(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_partial_deltas_and_inserts_paragraph_break_after_tool() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut collector = StreamCollector::default();
+        extract_assistant_stream(
+            &json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": { "type": "text_delta", "text": "Checking." }
+                }
+            }),
+            &tx,
+            &mut collector,
+        );
+        extract_assistant_stream(
+            &json!({
+                "type": "assistant",
+                "message": { "content": [{ "type": "text", "text": "Checking." }] }
+            }),
+            &tx,
+            &mut collector,
+        );
+        extract_assistant_stream(
+            &json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_start",
+                    "content_block": { "type": "tool_use", "name": "mcp__nacho__read_file", "input": {} }
+                }
+            }),
+            &tx,
+            &mut collector,
+        );
+        extract_assistant_stream(
+            &json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": { "type": "text_delta", "text": "Done." }
+                }
+            }),
+            &tx,
+            &mut collector,
+        );
+        assert_eq!(collector.accumulated, "Checking.\n\nDone.");
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.iter().any(|e| e["type"] == "tool_call"));
+    }
+
+    #[test]
+    fn codex_thread_items_emit_status_tool_and_spaced_text() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut collector = StreamCollector::default();
+        extract_thread_item(&json!({ "type": "turn.started" }), &tx, &mut collector);
+        extract_thread_item(
+            &json!({ "type": "item.completed", "item": { "type": "agent_message", "text": "Looking." } }),
+            &tx,
+            &mut collector,
+        );
+        extract_thread_item(
+            &json!({ "type": "item.started", "item": { "type": "mcp_tool_call", "tool": "read_file", "arguments": {} } }),
+            &tx,
+            &mut collector,
+        );
+        extract_thread_item(
+            &json!({ "type": "item.completed", "item": { "type": "agent_message", "text": "Found it." } }),
+            &tx,
+            &mut collector,
+        );
+        assert_eq!(collector.accumulated, "Looking.\n\nFound it.");
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.iter().any(|e| e["type"] == "status" && e["detail"] == "Thinking..."));
+        assert!(events.iter().any(|e| e["type"] == "tool_call" && e["tool"] == "read_file"));
+    }
+}

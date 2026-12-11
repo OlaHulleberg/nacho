@@ -1430,3 +1430,41 @@ fn renders_model_switch_divider_between_turns_with_harness_icons_and_reasoning()
     assert!(tree.contains("Alpha Smart · High"));
     assert_eq!(tree.matches("\"name\":\"arrow-right\"").count(), 1);
 }
+
+#[test]
+fn set_runtime_remembers_last_choice_and_binds_active_thread() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-rt" }));
+    let res = action(&host, "set_runtime", json!({ "runtime_id": "remote" }));
+    assert!(res.ok);
+    assert_eq!(
+        host.runtimes.lock().expect("runtimes").default_runtime_id,
+        "remote"
+    );
+    let sets = host.runtime_sets.lock().expect("sets");
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].session_id, "sess-rt");
+    assert_eq!(sets[0].runtime_id, "remote");
+}
+
+#[test]
+fn set_project_empty_selects_no_workspace() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-nw" }));
+    let res = action(&host, "set_project", json!({ "project_id": "" }));
+    assert!(res.ok);
+    let bindings = host.bindings.lock().expect("bindings");
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0]["session_id"], "sess-nw");
+    assert_eq!(bindings[0]["project_id"], "");
+}

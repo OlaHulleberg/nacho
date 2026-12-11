@@ -281,26 +281,7 @@ fn compact_workspace_path(root_path: &str) -> String {
 }
 
 fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
-    let mut items = vec![DropdownItem {
-        id: "composer-project-none".to_owned(),
-        label: "No workspace".to_owned(),
-        subtitle: Some("Chat without a folder".to_owned()),
-        icon: Some("globe".to_owned()),
-        badge: None,
-        group: None,
-        group_icon: None,
-        subgroup: None,
-        subgroup_icon: None,
-        divider: MenuDivider::None,
-        active: projects.active.is_none(),
-        disabled: false,
-        tone: UiTone::Default,
-        service: SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "set_project".to_owned(),
-        payload: json!({ "project_id": "" }),
-        pin: None,
-    }];
+    let mut items = vec![no_workspace_item(projects.active.is_none())];
     for (idx, project) in projects.projects.iter().enumerate() {
         items.push(DropdownItem {
             id: format!("composer-project-{}", project.id),
@@ -327,7 +308,35 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
             pin: None,
         });
     }
-    items.push(DropdownItem {
+    items.push(manage_workspaces_item());
+    items
+}
+
+fn no_workspace_item(active: bool) -> DropdownItem {
+    DropdownItem {
+        id: "composer-project-none".to_owned(),
+        label: "No workspace".to_owned(),
+        subtitle: Some("Chat without a folder".to_owned()),
+        icon: Some("globe".to_owned()),
+        badge: None,
+        group: None,
+        group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
+        divider: MenuDivider::None,
+        active,
+        disabled: false,
+        tone: UiTone::Default,
+        service: SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "set_project".to_owned(),
+        payload: json!({ "project_id": "" }),
+        pin: None,
+    }
+}
+
+fn manage_workspaces_item() -> DropdownItem {
+    DropdownItem {
         id: "composer-project-manage".to_owned(),
         label: "Manage workspaces...".to_owned(),
         subtitle: None,
@@ -346,8 +355,7 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
         action_id: "set_view".to_owned(),
         payload: json!({ "view": "settings" }),
         pin: None,
-    });
-    items
+    }
 }
 
 pub(crate) fn model_choice_items(providers: &ProvidersView, prefix: &str) -> Vec<DropdownItem> {

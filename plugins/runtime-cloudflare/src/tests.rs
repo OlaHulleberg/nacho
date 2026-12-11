@@ -556,6 +556,18 @@ fn extracts_workers_url_and_account_name() {
         provision::extract_account_name(table).as_deref(),
         Some("Team Nacho")
     );
+    let cf_email = "cf v1.1.0\n───\n{\"authenticated\":true,\"email\":\"ola@example.com\",\"accounts\":[{\"name\":\"Team\"}]}";
+    assert_eq!(
+        provision::parse_cf_whoami(cf_email),
+        Some(Some("ola@example.com".to_owned()))
+    );
+    let cf_acct_only = "{\"authenticated\":true,\"accounts\":[{\"name\":\"Team Nacho\"}]}";
+    assert_eq!(
+        provision::parse_cf_whoami(cf_acct_only),
+        Some(Some("Team Nacho".to_owned()))
+    );
+    let cf_unauthed = "{\"authenticated\":false}";
+    assert_eq!(provision::parse_cf_whoami(cf_unauthed), Some(None));
 }
 
 #[test]
