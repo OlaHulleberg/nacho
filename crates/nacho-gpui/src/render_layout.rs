@@ -2,7 +2,7 @@ use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement as _, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, WindowControlArea, deferred, div, px, relative,
-    rgba, svg,
+    rgba,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
@@ -13,7 +13,6 @@ use nacho_contracts::ui::{
 };
 
 use crate::app::{ContextMenuState, DragState, NachoApp};
-use crate::assets::resolve_icon_path;
 use crate::render_anim::apply_animation;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, render_children, tone_card_colors};
@@ -534,13 +533,7 @@ fn render_context_menu_item(
             this.dispatch_ui_action(req.clone(), cx);
         }));
     if let Some(icon) = item.icon.as_deref() {
-        row = row.child(
-            svg()
-                .path(resolve_icon_path(icon))
-                .size(px(13.))
-                .text_color(fg)
-                .flex_shrink_0(),
-        );
+        row = row.child(crate::render_controls::render_ui_icon(icon, 13., fg));
     }
     row.child(text_col).into_any_element()
 }

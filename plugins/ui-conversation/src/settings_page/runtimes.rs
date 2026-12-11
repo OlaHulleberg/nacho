@@ -12,8 +12,20 @@ use crate::manifest::SERVICE;
 use crate::nodes::{self, Action};
 use crate::runtime;
 
-use super::providers::expanded_panel_style;
 use super::{section_title, settings_group_style};
+
+fn expanded_panel_style() -> NodeStyle {
+    NodeStyle {
+        axis: Axis::Vertical,
+        gap: Some(14),
+        padding_x: Some(16),
+        padding_y: Some(16),
+        bg: Some(SurfaceBg::Code),
+        border: Some(BorderSide::Top),
+        animation: Some(nodes::slide_up()),
+        ..NodeStyle::default()
+    }
+}
 
 pub(super) fn runtimes_section(list: &ListRuntimesRes) -> UiNode {
     let mut rows = Vec::new();

@@ -21,7 +21,7 @@ pub(crate) const VERSION: &str = "0.1.0";
 pub(crate) const HARNESS_ID: &str = "opencode";
 pub(crate) const REQUIRES: [&str; 1] = [services::ACP_REMOTE];
 
-const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="miter"><rect x="4" y="3" width="16" height="18"/><rect x="8.5" y="7.5" width="7" height="9" fill="currentColor" stroke="none"/></svg>"#;
+const ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M16.5 18.75h-9v-9h9v9Z" fill="#6E6E73"/><path d="M16.5 5.25h-9v13.5h9V5.25ZM21 23.25H3V.75h18v22.5Z" fill="currentColor" fill-rule="evenodd"/></svg>"##;
 
 const SUPERVISED_CONFIG: &str = r#"{"permission":{"*":"deny","{mcp_server}_read_*":"allow","{mcp_server}_list_*":"allow","{mcp_server}_search_*":"allow","{mcp_server}_git_status":"allow","{mcp_server}_git_diff":"allow","{mcp_server}_*":"ask"}}"#;
 

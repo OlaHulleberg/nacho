@@ -8,8 +8,8 @@ use nacho_contracts::ui::{ButtonVariant, UiActionReq, UiNode, UiTone};
 use serde_json::Value;
 
 use crate::app::NachoApp;
-use crate::assets::resolve_icon_path;
-use crate::theme::NachoPalette;
+use crate::assets::{resolve_color_svg, resolve_icon_path};
+use crate::theme::{NachoPalette, hsla_to_hex};
 use crate::ui_renderer::RenderCtx;
 
 struct ButtonStyle {
@@ -281,6 +281,21 @@ fn apply_action_tooltip(
     }
 }
 
+pub(crate) fn render_ui_icon(name: &str, size_px: f32, color: Hsla) -> AnyElement {
+    if let Some(image) = resolve_color_svg(name, &hsla_to_hex(color)) {
+        return img(image)
+            .size(px(size_px))
+            .flex_shrink_0()
+            .into_any_element();
+    }
+    Icon::empty()
+        .path(resolve_icon_path(name))
+        .size(px(size_px))
+        .text_color(color)
+        .flex_shrink_0()
+        .into_any_element()
+}
+
 pub(super) fn hover_icon_path(
     path: impl Into<SharedString>,
     size_px: f32,
@@ -299,6 +314,25 @@ pub(super) fn hover_icon_path(
         .into_any_element()
 }
 
+pub(super) fn hover_icon(
+    name: &str,
+    size_px: f32,
+    color: Hsla,
+    hover_color: Hsla,
+    group: SharedString,
+) -> AnyElement {
+    if let Some(image) = resolve_color_svg(name, &hsla_to_hex(hover_color)) {
+        return div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(img(image).size(px(size_px)).flex_shrink_0())
+            .into_any_element();
+    }
+    hover_icon_path(resolve_icon_path(name), size_px, color, hover_color, group)
+}
+
 fn action_button_icon(
     name: &str,
     size_px: f32,
@@ -306,7 +340,7 @@ fn action_button_icon(
     hover_color: Hsla,
     group: SharedString,
 ) -> AnyElement {
-    hover_icon_path(resolve_icon_path(name), size_px, color, hover_color, group)
+    hover_icon(name, size_px, color, hover_color, group)
 }
 
 fn styled_action_shell(
@@ -367,11 +401,7 @@ fn circle_glyph(
             .size(px(size_px))
             .flex_shrink_0()
             .into_any_element(),
-        Some(color) => Icon::empty()
-            .path(resolve_icon_path(icon_name))
-            .size(px(size_px))
-            .text_color(color)
-            .into_any_element(),
+        Some(color) => render_ui_icon(icon_name, size_px, color),
     }
 }
 

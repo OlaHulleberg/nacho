@@ -1,5 +1,4 @@
 mod accounts;
-mod providers;
 mod runtimes;
 
 use nacho_contracts::projects::ProjectInfo;
@@ -17,15 +16,12 @@ use crate::host::{Host, call_json};
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
 use crate::projects::{self, ProjectsView};
-use crate::providers::ProvidersView;
-use self::providers::providers_section;
 use self::runtimes::runtimes_section;
 use crate::runtime;
 use crate::state::StudioState;
-const SECTIONS: [(&str, &str, &str, i32); 6] = [
-    ("models", "Model providers", "sparkles", 15),
-    ("accounts", "Accounts", "user", 30),
+const SECTIONS: [(&str, &str, &str, i32); 5] = [
     ("runtimes", "Runtimes", "cpu", 20),
+    ("accounts", "Accounts", "user", 30),
     ("workspaces", "Workspaces", "folder", 40),
     ("appearance", "Appearance", "monitor", 50),
     ("permissions", "Permissions", "shield", 60),
@@ -95,18 +91,21 @@ fn replacement_for<'a>(id: &str, extras: &'a [ExtraSection]) -> Option<&'a str> 
         .map(|extra| extra.id.as_str())
 }
 
+pub(crate) async fn resolve_tab<H: Host>(host: &H, tab: &str) -> String {
+    let extras = load_extra_sections(host).await;
+    resolve_tab_with_extras(tab, &extras)
+}
+
 pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let extras = load_extra_sections(host).await;
     let tab = active_tab(studio, &extras);
     let label = tab_label(&tab, &extras);
-    let providers = crate::providers::load(host, &studio.selected_provider_id).await;
     let runtimes = runtime::list(host).await;
     let projects = projects::load(host, None).await;
     let perms = load_permissions(host).await;
     let view = NavView {
         current: &tab,
         studio,
-        providers: &providers,
         runtimes: &runtimes,
         projects: &projects,
         extras: &extras,
@@ -117,7 +116,6 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
         &NavView {
             current: &tab,
             studio,
-            providers: &providers,
             runtimes: &runtimes,
             projects: &projects,
             extras: &extras,
@@ -170,18 +168,30 @@ async fn pane_content<H: Host>(
         return children;
     }
     children.push(match view.current {
-        "runtimes" => runtimes_section(view.runtimes),
         "accounts" => accounts::section(host).await,
         "workspaces" => projects_section(view.projects),
         "appearance" => appearance_section(view.studio),
         "permissions" => permissions_section(perms),
-        _ => providers_section(view.providers),
+        _ => runtimes_section(view.runtimes),
     });
     children
 }
 
-fn active_tab(studio: &StudioState, extras: &[ExtraSection]) -> String {
-    let tab = studio.settings_tab.as_str();
+fn default_tab(extras: &[ExtraSection]) -> String {
+    let builtin_min = SECTIONS
+        .iter()
+        .filter(|(id, _, _, _)| !is_replaced(id, extras))
+        .map(|(id, _, _, order)| (*order, *id));
+    let extra_min = extras
+        .iter()
+        .map(|extra| (extra.order, extra.id.as_str()));
+    builtin_min
+        .chain(extra_min)
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
+        .map_or_else(|| "runtimes".to_owned(), |(_, id)| id.to_owned())
+}
+
+fn resolve_tab_with_extras(tab: &str, extras: &[ExtraSection]) -> String {
     if extras.iter().any(|s| s.id == tab) {
         return tab.to_owned();
     }
@@ -194,10 +204,11 @@ fn active_tab(studio: &StudioState, extras: &[ExtraSection]) -> String {
     {
         return tab.to_owned();
     }
-    if let Some(target) = replacement_for("models", extras) {
-        return target.to_owned();
-    }
-    "models".to_owned()
+    default_tab(extras)
+}
+
+fn active_tab(studio: &StudioState, extras: &[ExtraSection]) -> String {
+    resolve_tab_with_extras(studio.settings_tab.as_str(), extras)
 }
 
 fn tab_label(tab: &str, extras: &[ExtraSection]) -> String {
@@ -205,12 +216,11 @@ fn tab_label(tab: &str, extras: &[ExtraSection]) -> String {
         return extra.label.clone();
     }
     match tab {
-        "runtimes" => "Runtimes",
+        "accounts" => "Accounts",
         "workspaces" => "Workspaces",
         "appearance" => "Appearance",
         "permissions" => "Permissions",
-        "accounts" => "Accounts",
-        _ => "Model providers",
+        _ => "Runtimes",
     }
     .to_owned()
 }
@@ -251,7 +261,6 @@ fn top_bar(label: &str, sidebar_open: bool) -> UiNode {
 struct NavView<'a> {
     current: &'a str,
     studio: &'a StudioState,
-    providers: &'a ProvidersView,
     runtimes: &'a ListRuntimesRes,
     projects: &'a ProjectsView,
     extras: &'a [ExtraSection],
@@ -316,7 +325,6 @@ fn settings_nav(view: NavView<'_>) -> UiNode {
 
 fn builtin_nav_badge(id: &str, view: &NavView<'_>) -> Option<String> {
     match id {
-        "models" => Some(if view.providers.state.ready { "Ready" } else { "Setup" }.to_owned()),
         "runtimes" => Some(view.runtimes.runtimes.len().to_string()),
         "workspaces" => Some(view.projects.projects.len().to_string()),
         "appearance" => Some(if view.studio.theme_mode == "light" {

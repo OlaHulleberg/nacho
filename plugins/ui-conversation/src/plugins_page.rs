@@ -567,7 +567,7 @@ fn row_controls(
     if let Some(link) = configure_link {
         let payload = match link {
             ConfigureLink::Provider(provider_id) => {
-                json!({ "tab": "models", "provider_id": provider_id })
+                json!({ "tab": "agents", "provider_id": provider_id })
             }
             ConfigureLink::Runtime => json!({ "tab": "runtimes" }),
         };

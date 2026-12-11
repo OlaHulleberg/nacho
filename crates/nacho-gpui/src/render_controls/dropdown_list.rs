@@ -17,7 +17,7 @@ use crate::assets::resolve_icon_path;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::RenderCtx;
 
-use super::buttons::hover_icon_path;
+use super::buttons::{hover_icon, render_ui_icon};
 use super::dropdown::{DROPDOWN_SEARCH_THRESHOLD, DROPDOWN_VISIBLE_LIMIT};
 
 pub(super) struct DropdownMainCol<'a> {
@@ -298,8 +298,8 @@ fn render_rail_tab(rctx: &mut RenderCtx<'_, '_>, data: RailTabData<'_>) -> AnyEl
         .hover(move |s| s.bg(palette.hover))
         .active(move |s| s.bg(palette.pressed))
         .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
-        .child(hover_icon_path(
-            resolve_icon_path(data.icon),
+        .child(hover_icon(
+            data.icon,
             15.,
             icon_color,
             palette.text,
@@ -336,10 +336,9 @@ fn render_dropdown_action_icon(
     group_id: SharedString,
     palette: NachoPalette,
 ) -> AnyElement {
-    let icon_path = resolve_icon_path(&action.icon);
     if spinning {
         return svg()
-            .path(icon_path)
+            .path(resolve_icon_path(&action.icon))
             .size(px(icon_px))
             .text_color(palette.accent)
             .flex_shrink_0()
@@ -350,7 +349,7 @@ fn render_dropdown_action_icon(
             )
             .into_any_element();
     }
-    hover_icon_path(icon_path, icon_px, palette.muted, palette.text, group_id)
+    hover_icon(&action.icon, icon_px, palette.muted, palette.text, group_id)
 }
 
 fn render_dropdown_action_button(
@@ -650,13 +649,7 @@ fn render_dropdown_group_header(
         .pt_1p5()
         .pb_1();
     if let Some(icon_name) = icon {
-        row = row.child(
-            Icon::empty()
-                .path(resolve_icon_path(icon_name))
-                .size(px(12.))
-                .text_color(palette.muted)
-                .flex_shrink_0(),
-        );
+        row = row.child(render_ui_icon(icon_name, 12., palette.muted));
     }
     row.child(
         div()
@@ -771,8 +764,8 @@ fn render_dropdown_item(
             gpui::transparent_black()
         });
     if let Some(icon_name) = item.icon.as_deref() {
-        row = row.child(hover_icon_path(
-            resolve_icon_path(icon_name),
+        row = row.child(hover_icon(
+            icon_name,
             13.,
             icon_fg,
             icon_hover,

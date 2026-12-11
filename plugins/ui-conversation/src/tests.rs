@@ -44,6 +44,7 @@ struct FakeHost {
     command_reply: Mutex<Option<Result<Value, HostError>>>,
     command_requests: Mutex<Vec<Value>>,
     command_list: Mutex<Value>,
+    settings_sections: Mutex<Vec<Value>>,
 }
 
 impl FakeHost {
@@ -173,7 +174,14 @@ impl FakeHost {
                     Ok(json!({ "nodes": [] }))
                 }
             }
-            "list_extensions" => Ok(json!({ "settings_sections": [] })),
+            "list_extensions" => {
+                let sections = self
+                    .settings_sections
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                Ok(json!({ "settings_sections": sections }))
+            }
             _ => Err(HostError::new("unknown", format!("shell.{method}"))),
         }
     }
@@ -653,7 +661,7 @@ fn plugin_filters_narrow_visible_rows() {
 }
 
 #[test]
-fn settings_page_renders_models_tab() {
+fn settings_page_omits_models_tab_and_defaults_to_lowest_ordered_section() {
     let host = FakeHost {
         providers: Mutex::new(provider_state(true)),
         runtimes: Mutex::new(runtimes(false)),
@@ -662,34 +670,50 @@ fn settings_page_renders_models_tab() {
     };
     host.seed_studio(json!({
         "active_view": "settings",
-        "selected_provider_id": "anthropic"
+        "settings_tab": "models"
     }));
-    let models_tree = render(&host);
+    let fallback_tree = render(&host);
+    assert!(!fallback_tree.contains("Model providers"));
+    assert!(!fallback_tree.contains("settings-tab-models"));
     for needle in [
         "Settings",
-        "settings-tab-models",
         "settings-tab-runtimes",
         "settings-tab-workspaces",
-        "Default model",
-        "settings-default-model-dd",
-        "CONNECTED · 2",
-        "Anthropic",
-        "claude-sonnet-4-5",
-        "settings-model-dd",
-        "provider_api_key_anthropic",
-        "\"masked\":true",
-        "Test connection",
-        "Disconnect",
-        "\"icon\":\"trash\"",
+        "Execution Runtimes",
         "fade_in",
     ] {
-        assert!(models_tree.contains(needle), "missing {needle}");
+        assert!(fallback_tree.contains(needle), "missing {needle}");
     }
-    assert!(!models_tree.contains("trash-2"));
+
+    let resolved_without_agents = action(&host, "set_settings_tab", json!({ "tab": "models" }));
+    assert!(resolved_without_agents.ok);
+    assert_eq!(resolved_without_agents.data["settings_tab"], "runtimes");
+
+    host.settings_sections
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(json!({
+            "id": "agents",
+            "label": "Agents",
+            "icon": "bot",
+            "slot": "settings:agents",
+            "order": 10,
+            "replaces": ["sandboxes", "acp-agents", "compute"]
+        }));
+    host.seed_studio(json!({ "active_view": "settings" }));
+    let agents_tree = render(&host);
+    assert!(!agents_tree.contains("Model providers"));
+    assert!(!agents_tree.contains("settings-tab-models"));
+    assert!(agents_tree.contains("settings-tab-agents"));
+    assert!(agents_tree.contains("Agents"));
+
+    let resolved_with_agents = action(&host, "set_settings_tab", json!({ "tab": "models" }));
+    assert!(resolved_with_agents.ok);
+    assert_eq!(resolved_with_agents.data["settings_tab"], "agents");
 }
 
 #[test]
-fn disconnected_provider_hides_models_until_connected_and_banner_is_semantic() {
+fn settings_page_renders_semantic_status_banner() {
     let host = FakeHost {
         providers: Mutex::new(provider_state(false)),
         runtimes: Mutex::new(runtimes(false)),
@@ -698,14 +722,10 @@ fn disconnected_provider_hides_models_until_connected_and_banner_is_semantic() {
     };
     host.seed_studio(json!({
         "active_view": "settings",
-        "selected_provider_id": "anthropic",
         "status_banner": "Connected — claude-sonnet-4-5"
     }));
     let tree = render(&host);
-    assert!(tree.contains("AVAILABLE"));
-    assert!(tree.contains("Paste API key..."));
-    assert!(tree.contains("Connect"));
-    assert!(!tree.contains("settings-model-dd"));
+    assert!(tree.contains("Execution Runtimes"));
     assert!(tree.contains("circle-check"));
     assert!(tree.contains("success_soft"));
 }

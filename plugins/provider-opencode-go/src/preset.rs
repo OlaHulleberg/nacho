@@ -5,7 +5,7 @@ use crate::manifest::{ID, SERVICE};
 pub(crate) const ROOT_URL: &str = "https://opencode.ai/inference/go";
 pub(crate) const OPENAI_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 
-const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="3"/><rect x="8.5" y="7.5" width="7" height="9" rx="1"/></svg>"#;
+const ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M16.5 18.75h-9v-9h9v9Z" fill="#6E6E73"/><path d="M16.5 5.25h-9v13.5h9V5.25ZM21 23.25H3V.75h18v22.5Z" fill="currentColor" fill-rule="evenodd"/></svg>"##;
 
 pub(crate) fn preset() -> ProviderPreset {
     ProviderPreset {

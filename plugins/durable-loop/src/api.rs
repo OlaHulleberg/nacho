@@ -46,12 +46,12 @@ pub(crate) async fn dispatch<H: Host>(
     }
 }
 
-const ENGINE_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10V5.5L8.5 8h7L19 5.5V10a7 7 0 0 1-14 0Z"/><circle cx="9.5" cy="12" r="0.9" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="0.9" fill="currentColor" stroke="none"/><path d="M10.8 14.5h2.4"/></svg>"#;
+const ENGINE_ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11V4.2a.8.8 0 0 1 1.32-.6L8.9 6.6a10.3 10.3 0 0 1 6.2 0l3.58-3a.8.8 0 0 1 1.32.6V11c0 5-3.58 9-8 9s-8-4-8-9Z" fill="#EF9869"/><path d="M5.8 6.4 8.1 8.3l-2.3.8V6.4Zm12.4 0-2.3 1.9 2.3.8V6.4Z" fill="#F6C8A0"/><ellipse cx="12" cy="15.3" rx="3.4" ry="2.3" fill="#F6C8A0"/><circle cx="9.1" cy="12" r="1.25" fill="#2B1B14"/><circle cx="14.9" cy="12" r="1.25" fill="#2B1B14"/><path d="M10.9 14.3h2.2L12 15.6Z" fill="#2B1B14"/></svg>"##;
 
 fn describe() -> Result<Value, HostError> {
     encode(&AgentEngineDescriptor {
         id: "durable-loop".to_owned(),
-        label: "Durable Loop".to_owned(),
+        label: "Nacho".to_owned(),
         icon: ENGINE_ICON_SVG.to_owned(),
         description: "Nacho's own agent".to_owned(),
     })

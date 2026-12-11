@@ -258,11 +258,6 @@ impl Dropdown {
         self
     }
 
-    pub(crate) fn variant(mut self, variant: ButtonVariant) -> Self {
-        self.variant = variant;
-        self
-    }
-
     pub(crate) fn placement(mut self, placement: MenuPlacement) -> Self {
         self.placement = placement;
         self

@@ -11,30 +11,19 @@ use nacho_contracts::providers::{
 use nacho_contracts::runtime::{SetDefaultRuntimeReq, SetThreadRuntimeReq};
 use nacho_contracts::services;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::providers;
 use crate::render;
+use crate::settings_page;
 use crate::state::{self, StudioState};
 
 use self::plugins::plugin_action;
 use self::turns::{fork_session, open_file, quick_prompt, resume, send_prompt, stop_turn};
 
 pub(crate) const PRIORITY: i32 = 100;
-
-#[derive(Debug, Default, Deserialize)]
-struct ShellSectionExt {
-    id: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ShellExtRes {
-    #[serde(default)]
-    settings_sections: Vec<ShellSectionExt>,
-}
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let request = json!({
@@ -170,25 +159,7 @@ async fn set_settings_tab<H: Host>(host: &H, payload: &Value) -> Result<UiAction
 }
 
 async fn resolve_settings_tab<H: Host>(host: &H, tab: &str) -> String {
-    if matches!(
-        tab,
-        "models" | "runtimes" | "accounts" | "workspaces" | "appearance" | "permissions"
-    ) {
-        return tab.to_owned();
-    }
-    let found = call_json::<_, _, ShellExtRes>(
-        host,
-        "service.ui.shell",
-        "list_extensions",
-        &Value::Null,
-    )
-    .await
-    .is_ok_and(|ext| ext.settings_sections.iter().any(|s| s.id == tab));
-    if found {
-        tab.to_owned()
-    } else {
-        "models".to_owned()
-    }
+    settings_page::resolve_tab(host, tab).await
 }
 
 async fn set_provider<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
