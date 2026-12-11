@@ -27,6 +27,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: publish-plugins-${{ github.ref }}
@@ -76,11 +77,32 @@ jobs:
 
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.rebuild_all }}" = "true" ]; then
             PLUGINS="$(bash scripts/detect-changed-plugins.sh --all)"
+            WORKER_CHANGED=true
           elif [[ "${{ github.ref }}" == refs/tags/* ]] || [ ! -s target/merge/existing-index.json ]; then
             PLUGINS="$(bash scripts/detect-changed-plugins.sh --all)"
+            WORKER_CHANGED=true
           else
-            PLUGINS="$(bash scripts/detect-changed-plugins.sh "${{ github.event.before }}" "${{ github.sha }}")"
+            LAST_SUCCESS_SHA="$(gh run list \
+              --workflow=publish-plugins.yml \
+              --branch=main \
+              --status=success \
+              --limit=1 \
+              --json headSha \
+              --jq '.[0].headSha // empty' 2>/dev/null || true)"
+            if [ -n "$LAST_SUCCESS_SHA" ] && git cat-file -e "$LAST_SUCCESS_SHA^{commit}" 2>/dev/null; then
+              BASE_SHA="$LAST_SUCCESS_SHA"
+            else
+              BASE_SHA="${{ github.event.before }}"
+            fi
+            echo "Diffing plugin changes from $BASE_SHA to ${{ github.sha }}"
+            PLUGINS="$(bash scripts/detect-changed-plugins.sh "$BASE_SHA" "${{ github.sha }}")"
+            if git diff --name-only "$BASE_SHA" "${{ github.sha }}" | grep -q '^plugins/plugin-repos/worker/'; then
+              WORKER_CHANGED=true
+            else
+              WORKER_CHANGED=false
+            fi
           fi
+          echo "worker_changed=$WORKER_CHANGED" >> "$GITHUB_OUTPUT"
 
           echo "plugins<<EOF" >> "$GITHUB_OUTPUT"
           echo "$PLUGINS" >> "$GITHUB_OUTPUT"
@@ -151,7 +173,7 @@ jobs:
           fi
 
       - name: Deploy repo.nachoapp.dev Cloudflare Worker
-        if: steps.sign.outputs.changed == 'true'
+        if: steps.sign.outputs.changed == 'true' || steps.plan.outputs.worker_changed == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -160,5 +182,8 @@ jobs:
           if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
             echo "CLOUDFLARE_API_TOKEN not configured; skipping repo worker deploy."
             exit 0
+          fi
+          if [ "${{ steps.sign.outputs.changed }}" != "true" ] && [ -s "../../../target/merge/existing-index.json" ]; then
+            cp "../../../target/merge/existing-index.json" repo-index.json
           fi
           npx --yes wrangler deploy
