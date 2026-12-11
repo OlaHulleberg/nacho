@@ -43,10 +43,18 @@ pub(crate) fn render_overlay(view: &ComputeView, ui_state: &ComputeUiState) -> U
             harness_auth_sheet(view, harness, attempt.as_ref(), error.as_deref())
         }
     };
+    let busy_auth = matches!(
+        sheet,
+        ActiveSheet::HarnessAuth {
+            attempt: None,
+            error: None,
+            ..
+        }
+    );
     UiNode::Overlay {
         id: "compute-active-sheet".to_owned(),
         dim_backdrop: true,
-        dismiss: Some(UiActionTarget {
+        dismiss: (!busy_auth).then(|| UiActionTarget {
             service: UI_SERVICE.to_owned(),
             plugin_id: ID.to_owned(),
             action_id: "close_sheet".to_owned(),

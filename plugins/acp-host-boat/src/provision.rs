@@ -161,12 +161,16 @@ pub(crate) fn build_install_script(try_release_binary: bool) -> String {
         String::new()
     };
     format!(
-        "LOG=/tmp/nacho-install.log; : > \"$LOG\"; \
+        "LOG=/tmp/nacho-install.log; \
+         exec 9>/tmp/nacho-install.lock; \
+         if command -v flock >/dev/null 2>&1; then flock 9; fi; \
+         : > \"$LOG\"; \
          fail() {{ tail -n 10 \"$LOG\" >&2; exit 1; }}; \
          export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH\"; \
-         pkill -x nacho-acp-proxy >/dev/null 2>&1 || true; \
          DEST=/usr/local/bin/nacho-acp-proxy; \
          if [ ! -w /usr/local/bin ]; then mkdir -p \"$HOME/.local/bin\"; DEST=\"$HOME/.local/bin/nacho-acp-proxy\"; fi; \
+         if [ -f /tmp/nacho-install.v2.ok ] && [ -x \"$DEST\" ]; then exit 0; fi; \
+         pkill -x nacho-acp-proxy >/dev/null 2>&1 || true; \
          {release_step}\
          if ! command -v cc >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then \
            (apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config) >>\"$LOG\" 2>&1 || true; \
@@ -182,7 +186,7 @@ pub(crate) fn build_install_script(try_release_binary: bool) -> String {
            curl -fsSL \"{PROXY_REPO_TARBALL_FALLBACK}\" | tar -xz --strip-components=1 -C \"$WORK\" >>\"$LOG\" 2>&1 || fail; \
          fi; \
          cargo build --release --manifest-path \"$WORK/plugins/acp-remote/proxy/Cargo.toml\" >>\"$LOG\" 2>&1 || fail; \
-         cp \"$WORK/plugins/acp-remote/proxy/target/release/nacho-acp-proxy\" \"$DEST\" && chmod +x \"$DEST\" || fail; \
+         cp \"$WORK/plugins/acp-remote/proxy/target/release/nacho-acp-proxy\" \"$DEST\" && chmod +x \"$DEST\" && touch /tmp/nacho-install.v2.ok || fail; \
          rm -rf \"$WORK\""
     )
 }
