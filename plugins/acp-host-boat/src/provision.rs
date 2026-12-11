@@ -74,7 +74,7 @@ async fn probe_proxy<H: Host>(
     let cmd = format!(
         "export PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\"; \
          H=$(curl -sf http://127.0.0.1:{port}/health 2>/dev/null || true); \
-         case \"$H\" in *'\"proxy_api\":2'*) echo READY; exit 0 ;; esac; \
+         case \"$H\" in *'\"proxy_api\":3'*) echo READY; exit 0 ;; esac; \
          if [ -n \"$H\" ]; then echo OUTDATED; exit 0; fi; \
          if command -v {bin} >/dev/null 2>&1 || [ -x {bin} ]; then echo STOPPED; exit 0; fi; \
          echo MISSING"
@@ -152,7 +152,7 @@ pub(crate) async fn resolve_install_spec<H: Host>(
 ) -> ProxyInstallSpec {
     let channel = effective_channel(cfg);
     let custom_url = effective_binary_url(cfg);
-    let dev_mode = channel == "dev" || (channel == "auto" && is_dev_runtime());
+    let allow_dev_branch = channel != "release";
     let mut binary_urls = Vec::new();
     if let Some(url) = custom_url {
         binary_urls.push(url);
@@ -162,7 +162,7 @@ pub(crate) async fn resolve_install_spec<H: Host>(
         binary_urls.push(format!("{PROXY_LATEST_RELEASE_BASE}-{{arch}}"));
     }
     let mut source_refs = Vec::new();
-    if let Some(dev_ref) = effective_source_ref(host, cfg, dev_mode).await
+    if let Some(dev_ref) = effective_source_ref(host, cfg, allow_dev_branch).await
         && dev_ref != "main"
     {
         source_refs.push(dev_ref);
@@ -219,9 +219,71 @@ async fn effective_source_ref<H: Host>(
         return Some(env_ref);
     }
     if dev_mode {
-        return detect_local_nacho_branch(host).await;
+        if let Some(branch) = detect_local_nacho_branch(host).await {
+            return Some(branch);
+        }
+        return detect_native_checkout_branch();
     }
     None
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn detect_native_checkout_branch() -> Option<String> {
+    let mut starts = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        starts.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        starts.push(dir.to_path_buf());
+    }
+    for start in starts {
+        if let Some(root) = find_nacho_repo_root(&start)
+            && let Some(branch) = read_git_branch(&root)
+            && is_safe_git_ref(&branch)
+        {
+            return Some(branch);
+        }
+    }
+    None
+}
+
+#[cfg(not(feature = "native"))]
+pub(crate) fn detect_native_checkout_branch() -> Option<String> {
+    None
+}
+
+#[cfg(feature = "native")]
+fn find_nacho_repo_root(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    for dir in start.ancestors() {
+        if dir.join("plugins/acp-remote/proxy/Cargo.toml").is_file() {
+            return Some(dir.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(feature = "native")]
+fn read_git_branch(repo_root: &std::path::Path) -> Option<String> {
+    let dot_git = repo_root.join(".git");
+    let head_path = if dot_git.is_dir() {
+        dot_git.join("HEAD")
+    } else if dot_git.is_file() {
+        let content = std::fs::read_to_string(&dot_git).ok()?;
+        let raw_dir = content.trim().strip_prefix("gitdir:")?.trim();
+        let resolved = std::path::Path::new(raw_dir);
+        if resolved.is_absolute() {
+            resolved.join("HEAD")
+        } else {
+            repo_root.join(resolved).join("HEAD")
+        }
+    } else {
+        return None;
+    };
+    let head = std::fs::read_to_string(head_path).ok()?;
+    let branch = head.trim().strip_prefix("ref: refs/heads/")?.trim();
+    (!branch.is_empty()).then(|| branch.to_owned())
 }
 
 async fn detect_local_nacho_branch<H: Host>(host: &H) -> Option<String> {
@@ -252,10 +314,6 @@ fn is_safe_git_ref(value: &str) -> bool {
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
-}
-
-fn is_dev_runtime() -> bool {
-    cfg!(debug_assertions)
 }
 
 #[cfg(feature = "native")]
@@ -306,7 +364,7 @@ fn pick_error_line(text: &str) -> Option<&str> {
 
 pub(crate) fn build_install_script(spec: &ProxyInstallSpec) -> String {
     let cache_guard = if spec.use_cache_stamp {
-        "if [ -f /tmp/nacho-install.v2.ok ] && [ -x \"$DEST\" ]; then exit 0; fi; "
+        "if [ -f /tmp/nacho-install.v3.ok ] && [ -x \"$DEST\" ]; then exit 0; fi; "
     } else {
         ""
     };
@@ -334,10 +392,10 @@ pub(crate) fn build_install_script(spec: &ProxyInstallSpec) -> String {
          fi; \
          WORK=/tmp/nacho-proxy-build; rm -rf \"$WORK\"; \
          {source_steps}\
-         if [ ! -f \"$WORK/plugins/acp-remote/proxy/src/models.rs\" ]; then echo 'proxy source missing models.rs' >>\"$LOG\"; fail; fi; \
+         if [ ! -f \"$WORK/plugins/acp-remote/proxy/src/acp_auth.rs\" ]; then echo 'proxy source missing acp_auth.rs' >>\"$LOG\"; fail; fi; \
          CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR=/tmp/nacho-proxy-target \
            cargo build --manifest-path \"$WORK/plugins/acp-remote/proxy/Cargo.toml\" >>\"$LOG\" 2>&1 || fail; \
-         cp /tmp/nacho-proxy-target/debug/nacho-acp-proxy \"$DEST\" && chmod +x \"$DEST\" && touch /tmp/nacho-install.v2.ok || fail; \
+         cp /tmp/nacho-proxy-target/debug/nacho-acp-proxy \"$DEST\" && chmod +x \"$DEST\" && touch /tmp/nacho-install.v3.ok || fail; \
          rm -rf \"$WORK\""
     )
 }
@@ -348,8 +406,8 @@ fn build_binary_download_steps(urls: &[String]) -> String {
         let expanded = raw.replace("{arch}", "$ARCH");
         let safe = expanded.replace('"', "");
         out.push_str(&format!(
-            "if curl -fsSL \"{safe}\" -o /tmp/nacho-acp-proxy.dl 2>>\"$LOG\" && [ -s /tmp/nacho-acp-proxy.dl ]; then \
-               chmod +x /tmp/nacho-acp-proxy.dl && mv /tmp/nacho-acp-proxy.dl \"$DEST\" && touch /tmp/nacho-install.v2.ok && exit 0; \
+            "if curl -fsSL \"{safe}\" -o /tmp/nacho-acp-proxy.dl 2>/dev/null && [ -s /tmp/nacho-acp-proxy.dl ]; then \
+               chmod +x /tmp/nacho-acp-proxy.dl && mv /tmp/nacho-acp-proxy.dl \"$DEST\" && touch /tmp/nacho-install.v3.ok && exit 0; \
              fi; \
              rm -f /tmp/nacho-acp-proxy.dl; "
         ));
@@ -362,7 +420,7 @@ fn build_source_fetch_steps(refs: &[String]) -> String {
     for git_ref in refs {
         let url = format!("{PROXY_REPO_ARCHIVE_BASE}/{git_ref}.tar.gz");
         out.push_str(&format!(
-            "if [ ! -f \"$WORK/plugins/acp-remote/proxy/src/models.rs\" ]; then \
+            "if [ ! -f \"$WORK/plugins/acp-remote/proxy/src/acp_auth.rs\" ]; then \
                rm -rf \"$WORK\"; mkdir -p \"$WORK\"; \
                curl -fsSL \"{url}\" | tar -xz --strip-components=1 -C \"$WORK\" >>\"$LOG\" 2>&1 || true; \
              fi; "
@@ -426,7 +484,7 @@ async fn verify_proxy_health<H: Host>(
     let wait_cmd = format!(
         "for i in $(seq 1 32); do \
            H=$(curl -sf http://127.0.0.1:{port}/health 2>/dev/null || true); \
-           case \"$H\" in *'\"proxy_api\":2'*) echo STARTED; exit 0 ;; esac; \
+           case \"$H\" in *'\"proxy_api\":3'*) echo STARTED; exit 0 ;; esac; \
            if [ -n \"$H\" ]; then echo OUTDATED; exit 2; fi; \
            sleep 0.25; \
          done; \

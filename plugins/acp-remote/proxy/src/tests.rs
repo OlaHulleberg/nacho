@@ -259,6 +259,7 @@ async fn auth_paste_code_flow_works() {
             help_url: None,
             prompt_hint: None,
             install_command: None,
+            acp_auth_method: None,
         }),
         models: Vec::new(),
         model_labels: BTreeMap::new(),
@@ -422,4 +423,103 @@ fn parses_control_initialize_and_jsonrpc_model_lists() {
     assert_eq!(rpc.models[0].id, "m-1");
     assert_eq!(rpc.models[0].label, "Model One");
     assert_eq!(rpc.models[0].reasoning_levels, vec![ReasoningEffort::Low, ReasoningEffort::Extra]);
+}
+
+const MOCK_ACP_AUTH_SCRIPT: &str = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    rid, m = req["id"], req["method"]
+    if m == "initialize":
+        assert req["params"]["clientCapabilities"]["_meta"]["browser-auth-delegated"] is True
+        res = {"protocolVersion": 1, "authMethods": [{"id": "browser-auth-delegated"}]}
+    elif m == "_auth/status":
+        res = {"authenticated": True, "authState": "env_file"}
+    elif m == "_auth/signOut":
+        res = {}
+    elif m == "authenticate":
+        meta = req["params"]["_meta"]
+        if meta["action"] == "start":
+            res = {"_meta": {"browser-auth-delegated": {"attemptId": "att-1", "signInUrl": "https://console.example.test/auth"}}}
+        else:
+            assert meta["attemptId"] == "att-1"
+            res = {"_meta": {"browser-auth-delegated": {"attemptId": "att-1", "status": "completed"}}}
+    else:
+        res = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)
+"#;
+
+fn mock_acp_browser_harness() -> AcpHarnessProfile {
+    use nacho_contracts::acp_remote::{AcpAuthChallengeKind, AcpHarnessAuthSpec};
+
+    AcpHarnessProfile {
+        id: "mock-acp-browser".to_owned(),
+        plugin_id: None,
+        label: "Mock ACP Browser".to_owned(),
+        icon: None,
+        description: String::new(),
+        command: "python3".to_owned(),
+        args: vec![
+            "-u".to_owned(),
+            "-c".to_owned(),
+            MOCK_ACP_AUTH_SCRIPT.to_owned(),
+        ],
+        protocol: AcpProtocol::AcpStdio,
+        priority: 95,
+        disable_default_tools: true,
+        enabled: true,
+        launch: AcpHarnessLaunchSpec::default(),
+        auth: Some(AcpHarnessAuthSpec {
+            challenge_kind: AcpAuthChallengeKind::AwaitApproval,
+            acp_auth_method: Some("browser-auth-delegated".to_owned()),
+            ..AcpHarnessAuthSpec::default()
+        }),
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn acp_delegated_browser_auth_flow_works() {
+    use nacho_contracts::acp_remote::{
+        AcpAuthState, AcpProxyAuthStartReq, AcpProxyAuthStatusReq,
+    };
+
+    let harness = mock_acp_browser_harness();
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let started = crate::auth::start_auth(
+        &state,
+        AcpProxyAuthStartReq {
+            harness: harness.clone(),
+            timeout_secs: Some(30),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        started.verification_url.as_deref(),
+        Some("https://console.example.test/auth")
+    );
+    let mut final_state = started.state;
+    for _ in 0..20 {
+        final_state = crate::auth::poll_auth(&state, &started.attempt_id)
+            .await
+            .unwrap()
+            .state;
+        if final_state != AcpAuthState::Pending {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_state, AcpAuthState::SignedIn);
+    let status = crate::auth::check_status(&AcpProxyAuthStatusReq {
+        harness: harness.clone(),
+    })
+    .await;
+    assert_eq!(status.state, AcpAuthState::SignedIn);
+    let logged_out = crate::auth::logout_auth(&AcpProxyAuthStatusReq { harness })
+        .await
+        .unwrap();
+    assert_eq!(logged_out.state, AcpAuthState::SignedOut);
 }

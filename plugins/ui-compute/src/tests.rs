@@ -389,6 +389,7 @@ fn sample_harness() -> AcpHarnessProfile {
             help_url: None,
             prompt_hint: Some("Open link and paste code".to_owned()),
             install_command: None,
+            acp_auth_method: None,
         }),
         models: Vec::new(),
         model_labels: BTreeMap::new(),

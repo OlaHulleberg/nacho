@@ -50,16 +50,17 @@ pub fn profile() -> AcpHarnessProfile {
             ..AcpHarnessLaunchSpec::default()
         },
         auth: Some(AcpHarnessAuthSpec {
-            challenge_kind: AcpAuthChallengeKind::Secret,
+            challenge_kind: AcpAuthChallengeKind::AwaitApproval,
             login_args: Vec::new(),
             status_args: Vec::new(),
             logout_args: Vec::new(),
             api_key_env: Some("MISTRAL_API_KEY".to_owned()),
-            help_url: Some("https://console.mistral.ai/api-keys".to_owned()),
+            help_url: Some("https://console.mistral.ai".to_owned()),
             prompt_hint: Some(
-                "Paste a Mistral API key to store securely on the active compute host.".to_owned(),
+                "Open the sign-in link to authenticate with your Mistral account, then click Check status.".to_owned(),
             ),
             install_command: Some("curl -LsSf https://mistral.ai/vibe/install.sh | bash".to_owned()),
+            acp_auth_method: Some("browser-auth-delegated".to_owned()),
         }),
         models: Vec::new(),
         model_labels: BTreeMap::new(),

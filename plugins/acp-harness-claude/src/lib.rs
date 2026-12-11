@@ -99,5 +99,6 @@ fn auth_spec() -> AcpHarnessAuthSpec {
                 .to_owned(),
         ),
         install_command: Some("curl -fsSL https://claude.ai/install.sh | bash".to_owned()),
+        acp_auth_method: None,
     }
 }

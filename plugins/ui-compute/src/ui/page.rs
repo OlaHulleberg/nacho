@@ -50,7 +50,7 @@ fn header_row() -> UiNode {
         vec![
             bold("Agents", TextSize::Lg, UiTone::Default),
             text(
-                "Who does the work, what it thinks with, and where it runs.",
+                "Configure your agents, model providers, and where they run.",
                 TextSize::Sm,
                 UiTone::Muted,
             ),

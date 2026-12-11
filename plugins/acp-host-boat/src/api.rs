@@ -228,9 +228,16 @@ async fn persist_auth<H: Host>(host: &H) -> Result<Value, HostError> {
 }
 
 async fn export_config<H: Host>(host: &H) -> Result<Value, HostError> {
-    let cfg = load_effective_config(host).await?;
+    let mut cfg = load_effective_config(host).await?;
     if cfg.api_key.trim().is_empty() {
         return Ok(Value::Null);
+    }
+    if cfg.proxy_source_ref.is_none()
+        && cfg.proxy_channel.as_deref() != Some("release")
+        && let Some(branch) = provision::detect_native_checkout_branch()
+        && branch != "main"
+    {
+        cfg.proxy_source_ref = Some(branch);
     }
     let sandbox_id = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY)
         .await

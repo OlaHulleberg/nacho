@@ -109,7 +109,7 @@ fn engine_expanded_panel(view: &ComputeView, ui_state: &ComputeUiState) -> UiNod
         children.push(engine_runs_on_row(runtimes));
     }
     if view.providers.is_some() {
-        children.push(bold("Thinks with", TextSize::Xs, UiTone::Muted));
+        children.push(bold("Model providers", TextSize::Xs, UiTone::Muted));
         children.extend(api_provider_blocks(view, ui_state));
     }
     if children.is_empty() {
@@ -469,7 +469,7 @@ fn harness_row(
     } else {
         "Signed out".to_owned()
     };
-    let subtitle = format!("{auth_text} · thinks on {host_label}");
+    let subtitle = format!("{auth_text} · runs on {host_label}");
     let trailing = (!signed_in).then(|| harness_sign_in_btn(harness, host_ready));
     let header = agent_row_header(AgentRowSpec {
         id: &harness.id,
@@ -565,7 +565,7 @@ fn harness_auth_row(harness: &AcpHarnessProfile, auth: &HarnessAuthView<'_>) -> 
         vec![harness_sign_in_btn(harness, auth.host_ready)]
     };
     let mut left_lines = vec![
-        bold("Thinks with", TextSize::Xs, UiTone::Muted),
+        bold("Account", TextSize::Xs, UiTone::Muted),
         text(auth.auth_text, TextSize::Xs, UiTone::Default),
     ];
     if let Some(note) = auth.checked_note {
@@ -624,7 +624,7 @@ fn harness_host_row(acp: &ListAcpRemoteRes, harness: &AcpHarnessProfile) -> UiNo
         12,
         Justify::Between,
         vec![
-            bold("Thinks on", TextSize::Xs, UiTone::Muted),
+            bold("ACP runs on", TextSize::Xs, UiTone::Muted),
             segmented(host_items),
         ],
     )

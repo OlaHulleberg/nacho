@@ -10,7 +10,9 @@ use nacho_contracts::acp_remote::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
+
+use crate::acp_auth;
 
 use crate::auth_parse::{
     contains_http_scheme, extract_device_code, extract_identity, extract_url, is_safe_env_name,
@@ -29,6 +31,7 @@ pub(crate) struct AuthAttemptRecord {
     pub output: String,
     pub stdin: Option<ChildStdin>,
     pub child: Option<Child>,
+    pub cancel_tx: Option<oneshot::Sender<()>>,
     pub expires_at: Instant,
 }
 
@@ -56,6 +59,9 @@ pub(crate) async fn check_status(req: &AcpProxyAuthStatusReq) -> AcpAuthStatus {
             detail: Some("API key configured".to_owned()),
             checked_at_ms,
         };
+    }
+    if let Some(method_id) = spec.acp_auth_method.as_deref() {
+        return acp_auth::check_status(harness, method_id, checked_at_ms).await;
     }
     if spec.status_args.is_empty() {
         return AcpAuthStatus {
@@ -149,6 +155,9 @@ pub(crate) async fn start_auth(
         .auth
         .clone()
         .ok_or_else(|| "Harness does not declare an interactive login flow".to_owned())?;
+    if let Some(method_id) = spec.acp_auth_method.clone() {
+        return acp_auth::start_auth(state, req, &spec, &method_id).await;
+    }
     if spec.challenge_kind == AcpAuthChallengeKind::Secret || spec.login_args.is_empty() {
         return Err("Harness uses secret key authentication rather than interactive login".to_owned());
     }
@@ -175,6 +184,7 @@ pub(crate) async fn start_auth(
         output: String::new(),
         stdin,
         child: Some(child),
+        cancel_tx: None,
         expires_at: Instant::now() + Duration::from_secs(timeout_secs),
     }));
     state.insert_auth_attempt(attempt_id.clone(), record.clone()).await;
@@ -234,6 +244,9 @@ pub(crate) async fn cancel_auth(state: &ProxyState, attempt_id: &str) -> bool {
     };
     let mut guard = record.lock().await;
     guard.stdin = None;
+    if let Some(tx) = guard.cancel_tx.take() {
+        let _ = tx.send(());
+    }
     if let Some(child) = guard.child.as_mut() {
         let _ = child.kill().await;
     }
@@ -268,17 +281,20 @@ pub(crate) async fn set_auth_key(req: &AcpProxyAuthKeyReq) -> Result<AcpAuthStat
 
 pub(crate) async fn logout_auth(req: &AcpProxyAuthStatusReq) -> Result<AcpAuthStatus, String> {
     delete_saved_env(&req.harness.id);
-    if let Some(spec) = req.harness.auth.as_ref()
-        && !spec.logout_args.is_empty()
-    {
-        let mut cmd = Command::new(&req.harness.command);
-        cmd.args(&spec.logout_args)
-            .env("PATH", extended_path())
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let _ = tokio::time::timeout(Duration::from_secs(STATUS_TIMEOUT_SECS), cmd.status()).await;
+    if let Some(spec) = req.harness.auth.as_ref() {
+        if let Some(method_id) = spec.acp_auth_method.as_deref() {
+            acp_auth::logout(&req.harness, method_id).await;
+        } else if !spec.logout_args.is_empty() {
+            let mut cmd = Command::new(&req.harness.command);
+            cmd.args(&spec.logout_args)
+                .env("PATH", extended_path())
+                .env("NO_COLOR", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ =
+                tokio::time::timeout(Duration::from_secs(STATUS_TIMEOUT_SECS), cmd.status()).await;
+        }
     }
     Ok(AcpAuthStatus {
         harness_id: req.harness.id.clone(),
@@ -322,7 +338,10 @@ fn spawn_login_command(
         .map_err(|err| format!("Failed spawning `{program}` for sign-in: {err}"))
 }
 
-async fn ensure_cli_installed(program: &str, spec: &AcpHarnessAuthSpec) -> Result<(), String> {
+pub(crate) async fn ensure_cli_installed(
+    program: &str,
+    spec: &AcpHarnessAuthSpec,
+) -> Result<(), String> {
     if binary_exists(program) {
         return Ok(());
     }
@@ -385,7 +404,7 @@ pub(crate) fn resolve_binary(program: &str) -> String {
     program.to_owned()
 }
 
-fn binary_exists(program: &str) -> bool {
+pub(crate) fn binary_exists(program: &str) -> bool {
     if program.contains('/') {
         return std::path::Path::new(program).is_file();
     }
@@ -529,6 +548,9 @@ pub(crate) async fn refresh_attempt_exit(record: &Arc<Mutex<AuthAttemptRecord>>)
         return;
     }
     if Instant::now() >= guard.expires_at {
+        if let Some(tx) = guard.cancel_tx.take() {
+            let _ = tx.send(());
+        }
         if let Some(child) = guard.child.as_mut() {
             let _ = child.kill().await;
         }

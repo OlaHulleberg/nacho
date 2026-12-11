@@ -101,5 +101,6 @@ fn auth_spec() -> AcpHarnessAuthSpec {
             "Open the sign-in link and enter the one-time device code shown below.".to_owned(),
         ),
         install_command: Some("npm install -g @openai/codex".to_owned()),
+        acp_auth_method: None,
     }
 }
