@@ -117,6 +117,7 @@ jobs:
         with:
           workspaces: "crates/nacho-gpui -> target"
           key: ${{ matrix.platform }}
+          cache-on-failure: true
 
       - name: Install cargo-packager
         uses: taiki-e/install-action@v2
@@ -166,6 +167,14 @@ jobs:
           p.write_text(txt)
           '
           mkdir -p dist upload
+          if [ "$UPDATER_FORMAT" = "appimage" ]; then
+            APPIMAGE_ARCH="${TARGET%%-*}"
+            CACHE_DIR="$HOME/.cache/.cargo-packager/AppImage"
+            mkdir -p "$CACHE_DIR"
+            curl -fsSL "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-${APPIMAGE_ARCH}" \
+              -o "${CACHE_DIR}/AppRun-${APPIMAGE_ARCH}"
+            chmod 0755 "${CACHE_DIR}/AppRun-${APPIMAGE_ARCH}"
+          fi
           cargo packager \
             --config Packager.toml \
             --formats "$FORMATS" \
