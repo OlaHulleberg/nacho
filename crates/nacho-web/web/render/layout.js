@@ -204,7 +204,7 @@ export function planLayout(root, width) {
     hasRight = innerSplit.right.length > 0;
   }
   if (!hasLeft && !hasRight) return EMPTY_PLAN;
-  const topbar = findTopbar(outerStage ?? innerSplit?.stage ?? root);
+  const topbar = findTopbar(outerStage ?? root) ?? (innerSplit ? findTopbar(innerSplit.stage) : null);
   if (topbar) roles.set(topbar, "topbar");
   return { roles, left: hasLeft, inner: hasInner, right: hasRight, topbar: topbar !== null };
 }
@@ -344,6 +344,13 @@ export function boxStyle(input, options) {
   const css = {};
   /** @type {Record<string, string>} */
   const attrs = {};
+  if (style.font_family === "serif") classes.push("n-serif");
+  if (style.font_family) css["font-family"] = {
+    serif: 'Georgia, "Liberation Serif", "Times New Roman", serif',
+    sans: 'Inter, system-ui, sans-serif',
+    mono: 'ui-monospace, monospace',
+  }[style.font_family];
+  if (style.italic !== undefined) css["font-style"] = style.italic ? "italic" : "normal";
   const grow = style.flex_grow ?? 0;
   if (style.gap !== null && style.gap !== undefined) css.gap = px(style.gap);
   if (style.width) {
@@ -660,6 +667,10 @@ function renderBox(node, ctx) {
   const styled = boxStyle(style, { clipWhenSized: true });
   const role = ctx.layout.roles.get(node);
   const children = node.children ?? [];
+  const first = children[0];
+  if (style.position?.kind === "relative" && first?.type === "box" && first.style?.position?.kind === "absolute" && first.children?.[0]?.type === "image") {
+    styled.classes.push("n-illustrated");
+  }
   if (!style.width && !style.flex_grow && style.justify === "between") styled.style.width = "100%";
   const scrollable = style.overflow === "scroll_x" || style.overflow === "scroll_y";
   if (scrollable) styled.classes.push("n-scrollbar");
@@ -677,7 +688,9 @@ function renderBox(node, ctx) {
   }
   /** @type {VChild[]} */
   let rendered;
-  if (role === "row") {
+  if (style.change_action && children.length === 1 && children[0]?.type === "text_input") {
+    rendered = [renderNode({ ...children[0], change_action: style.change_action }, ctx)];
+  } else if (role === "row") {
     styled.classes.push("n-promoted");
     rendered = promotedRowChildren(node, ctx);
   } else if (role === "rows") {
@@ -1006,7 +1019,7 @@ export function renderLayoutNode(node, ctx) {
       const columns = effectiveGridColumns(node.columns, ctx.viewport.width);
       return h(
         "div",
-        { class: "n-grid", style: { gap: px(node.gap ?? 0), "grid-template-columns": columns === 1 ? "minmax(0, 1fr)" : `repeat(${columns}, minmax(0, 1fr))` } },
+        { class: "n-grid", style: { gap: px(node.gap ?? 0), "grid-template-columns": columns === 1 ? "minmax(0, 1fr)" : `repeat(auto-fill, minmax(min(100%, max(212px, (100% - ${(node.gap ?? 0) * (columns - 1)}px) / ${columns})), 1fr))` } },
         (node.children ?? []).map((child) => h("div", { class: "n-grid-cell" }, renderNode(child, ctx))),
       );
     }

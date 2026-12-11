@@ -75,15 +75,10 @@ fn repo_input(field_id: &str, placeholder: &str, icon: &str, submit: Option<&str
 }
 
 pub(super) fn add_repo_card() -> UiNode {
-    let url_input = repo_input(
-        "repo_add_url",
-        "https://plugins.example.com",
-        "globe",
-        Some("add_plugin_repo"),
-    );
+    let url_input = repo_input("repo_add_url", "Repository URL", "globe", None);
     let fp_input = repo_input(
         "repo_add_fingerprint",
-        "Optional Ed25519 fingerprint (TOFU if blank)",
+        "Expected Ed25519 fingerprint (optional)",
         "shield-check",
         None,
     );
@@ -106,7 +101,7 @@ pub(super) fn add_repo_card() -> UiNode {
             vec![
                 nodes::bold("Add repository source", TextSize::Sm, UiTone::Default),
                 nodes::text(
-                    "Add any F-Droid-style Nacho repository URL. Indexes are verified with Ed25519, binaries download directly from release URLs, and private repos advertise browser or account sign-in automatically.",
+                    "Enter the fingerprint to check the signing key. Leave it blank to trust the first key you receive. Private repositories can request sign-in.",
                     TextSize::Xs,
                     UiTone::Muted,
                 ),

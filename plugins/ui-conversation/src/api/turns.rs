@@ -366,6 +366,7 @@ pub(super) async fn open_file<H: Host>(host: &H, payload: &Value) -> Result<UiAc
         return Ok(failed("missing path".to_owned()));
     };
     update(host, |studio| {
+        studio.preferences.remove("focus");
         studio.selected_file = Some(path.clone());
         studio.drawer = "files".to_owned();
         studio.active_view = state::CHAT.to_owned();

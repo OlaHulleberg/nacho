@@ -21,6 +21,7 @@ use crate::model::{
 };
 
 mod official_catalog;
+mod updates;
 
 type HttpHandler = Box<dyn Fn(&HttpRequest) -> Option<HttpResponse> + Send + Sync>;
 type SeenAuth = (String, Option<String>, Option<String>);

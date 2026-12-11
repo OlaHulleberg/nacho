@@ -57,7 +57,7 @@ fn handle_ctrl_c(state: &mut TuiState) -> EventOutcome {
         if let Some(buf) = state.inputs.get_mut(&field_id) {
             buf.clear();
         }
-        return EventOutcome::Redraw;
+        return input_changed(state, &field_id);
     }
     state.quit_requested = true;
     EventOutcome::Quit
@@ -108,7 +108,9 @@ fn handle_input_key(
         }
         return EventOutcome::None;
     }
+    let live = state.change_actions.contains_key(field_id);
     let buf = state.ensure_input(field_id, "");
+    let previous = live.then(|| buf.text().to_owned());
     match key.code {
         KeyCode::Backspace => buf.backspace(),
         KeyCode::Delete => buf.delete(),
@@ -125,7 +127,19 @@ fn handle_input_key(
         }
         _ => return EventOutcome::None,
     }
+    if previous.as_deref().is_some_and(|old| old != buf.text()) {
+        return input_changed(state, field_id);
+    }
     EventOutcome::Redraw
+}
+
+fn input_changed(state: &mut TuiState, field_id: &str) -> EventOutcome {
+    let Some(spec) = state.change_actions.get(field_id) else {
+        return EventOutcome::Redraw;
+    };
+    let mut request = spec.into_request(state.collect_fields(&spec.field_ids));
+    request.payload["value"] = request.payload["fields"][field_id].clone();
+    EventOutcome::Dispatch(request)
 }
 
 fn handle_control_key(key: KeyEvent, state: &mut TuiState, action: HitAction) -> EventOutcome {
@@ -152,7 +166,7 @@ pub fn handle_paste(text: &str, state: &mut TuiState) -> EventOutcome {
         text.replace(['\r', '\n'], " ")
     };
     state.ensure_input(&field_id, "").insert_str(&clean);
-    EventOutcome::Redraw
+    input_changed(state, &field_id)
 }
 
 pub fn handle_mouse(mouse: MouseEvent, state: &mut TuiState) -> EventOutcome {

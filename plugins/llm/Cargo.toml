@@ -2,6 +2,7 @@
 name = "llm"
 version = "0.1.0"
 edition = "2024"
+description = "Send model requests and stream responses through a shared interface."
 
 [lib]
 crate-type = ["cdylib", "rlib"]

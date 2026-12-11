@@ -69,6 +69,7 @@ pub struct TextInputSpec<'a> {
     pub service: &'a str,
     pub plugin_id: &'a str,
     pub submit_action: Option<&'a str>,
+    pub change_action: Option<&'a str>,
 }
 
 pub struct ComposerSpec<'a> {

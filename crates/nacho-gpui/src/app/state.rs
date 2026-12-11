@@ -737,7 +737,7 @@ impl NachoApp {
     pub fn toggle_dropdown(
         &mut self,
         id: String,
-        searchable: bool,
+        search: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -746,8 +746,8 @@ impl NachoApp {
             return;
         }
         self.open_dropdown = Some(id.clone());
-        if searchable {
-            let state = cx.new(|cx| InputState::new(window, cx).placeholder("Search..."));
+        if let Some(placeholder) = search {
+            let state = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             cx.subscribe_in(&state, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -848,13 +848,19 @@ impl NachoApp {
             }
             input
         });
-        if let Some(action_id) = spec.submit_action {
+        if spec.submit_action.is_some() || spec.change_action.is_some() {
+            let change = spec.change_action.filter(|_| !masked).map(str::to_owned);
             let field_id = spec.field_id.to_owned();
             let service = spec.service.to_owned();
             let plugin_id = spec.plugin_id.to_owned();
-            let action = action_id.to_owned();
+            let submit = spec.submit_action.map(str::to_owned);
             cx.subscribe_in(&state, window, move |this, entity, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+                let action = match event {
+                    InputEvent::PressEnter { .. } => submit.as_ref(),
+                    InputEvent::Change => change.as_ref(),
+                    _ => None,
+                };
+                if let Some(action) = action {
                     let text = entity.read(cx).value().to_string();
                     if masked {
                         entity.update(cx, |s, cx| s.set_value("", window, cx));

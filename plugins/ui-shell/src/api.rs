@@ -31,6 +31,12 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let keybindings = RegisterKeybindingsReq {
         plugin_id: ID.to_owned(),
         bindings: vec![
+            shortcut("cmd+shift+f", "toggle_focus", json!({})),
+            shortcut(
+                "cmd+,",
+                "set_view",
+                json!({"view":"settings", "tab":"appearance"}),
+            ),
             UiKeybinding {
                 id: "nacho.ui.shell.toggle-sidebar".to_owned(),
                 plugin_id: ID.to_owned(),
@@ -58,6 +64,19 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         push_layout_patch(host, studio.use_system_titlebar).await;
     }
     Ok(())
+}
+
+fn shortcut(chord: &str, action: &str, payload: Value) -> UiKeybinding {
+    UiKeybinding {
+        id: format!("{ID}.{action}"),
+        plugin_id: ID.to_owned(),
+        chord: chord.to_owned(),
+        scope: KeybindingScope::Global,
+        service: SERVICE.to_owned(),
+        action_id: action.to_owned(),
+        payload,
+        priority: 0,
+    }
 }
 
 pub(crate) async fn dispatch<H: Host>(
@@ -106,6 +125,7 @@ pub(crate) async fn dispatch<H: Host>(
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
     let response = match request.action_id.as_str() {
+        "toggle_focus" => toggle_focus(host).await?,
         "toggle_sidebar" => toggle_sidebar(host).await?,
         "set_view" => set_view(host, &request.payload).await?,
         "back" => back(host).await?,
@@ -120,8 +140,20 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
     encode(&response)
 }
 
+async fn toggle_focus<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let mut studio = state::load(host).await?;
+    if studio.active_view != CHAT {
+        return Ok(done(Value::Null));
+    }
+    let focus = !studio.focused();
+    studio.preferences.insert("focus".into(), json!(focus));
+    persist(host, &studio).await?;
+    Ok(done(json!({ "focus": focus })))
+}
+
 async fn toggle_sidebar<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut studio = state::load(host).await?;
+    studio.preferences.remove("focus");
     studio.sidebar_open = !studio.sidebar_open;
     persist(host, &studio).await?;
     Ok(done(json!({ "sidebar_open": studio.sidebar_open })))
@@ -137,6 +169,11 @@ async fn set_view<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Hos
     let mut studio = state::load(host).await?;
     if studio.active_view != view {
         state::save_previous_view(host, Some(&studio.active_view)).await?;
+    }
+    if view == "settings"
+        && let Some(tab) = state::payload_string(payload, "tab")
+    {
+        studio.settings_tab = tab;
     }
     studio.active_view = view.clone();
     studio.selected_file = None;
@@ -219,7 +256,11 @@ async fn toggle_panel<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 
 async fn close_drawer<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut studio = state::load(host).await?;
-    studio.drawer = CLOSED.to_owned();
+    if studio.focused() {
+        studio.preferences.remove("focus");
+    } else {
+        studio.drawer = CLOSED.to_owned();
+    }
     persist(host, &studio).await?;
     Ok(done(Value::Null))
 }

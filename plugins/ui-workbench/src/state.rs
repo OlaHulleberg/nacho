@@ -26,6 +26,8 @@ pub(crate) struct StudioState {
     pub selected_provider_id: String,
     pub settings_tab: String,
     pub theme_mode: String,
+    #[serde(flatten)]
+    pub preferences: serde_json::Map<String, serde_json::Value>,
     pub status_banner: Option<String>,
 }
 
@@ -42,6 +44,7 @@ impl Default for StudioState {
             selected_provider_id: String::new(),
             settings_tab: "models".to_owned(),
             theme_mode: "dark".to_owned(),
+            preferences: Default::default(),
             status_banner: None,
         }
     }

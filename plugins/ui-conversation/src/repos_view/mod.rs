@@ -1,4 +1,9 @@
+mod catalog;
+mod collections;
+mod navigation;
 mod sources;
+pub(crate) use catalog::{browse, name, tile, title, updates};
+pub(crate) use navigation::{rail, search};
 
 use nacho_contracts::services;
 use nacho_contracts::ui::{
@@ -94,9 +99,23 @@ pub(crate) struct RepoSourceView {
 pub(crate) struct CatalogItemView {
     pub id: String,
     pub name: String,
+    #[serde(skip)]
+    pub display_name: Option<String>,
     pub version: String,
     #[serde(default)]
     pub summary: String,
+    #[serde(default)]
+    pub provides: Vec<String>,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub source_url: String,
+    #[serde(default)]
+    pub wasm_url: String,
+    #[serde(default)]
+    pub installed_version: Option<String>,
     #[serde(default)]
     pub category: String,
     #[serde(default)]
@@ -113,395 +132,35 @@ pub(crate) struct CatalogItemView {
     pub status: String,
     #[serde(default)]
     pub persisted_wasm: bool,
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 pub(crate) async fn load<H: Host>(host: &H) -> Option<ReposState> {
-    host.call(services::PLUGIN_REPOS, "get_state", Value::Null)
+    let data = host
+        .call(services::PLUGIN_REPOS, "get_state", Value::Null)
         .await
-        .ok()
-        .and_then(|value| serde_json::from_value(value).ok())
-}
-
-pub(crate) fn tabs_bar(
-    view: &PluginsViewState,
-    installed_count: usize,
-    repos: &ReposState,
-) -> UiNode {
-    let tab = active_tab(view);
-    let browse_label = if repos.updates_available > 0 {
-        format!("Browse ({} · {} updates)", repos.catalog.len(), repos.updates_available)
-    } else {
-        format!("Browse ({})", repos.catalog.len())
-    };
-    let left = nodes::row(
-        6,
-        vec![
-            tab_button("installed", &format!("Installed ({installed_count})"), "puzzle", tab),
-            tab_button("browse", &browse_label, "package", tab),
-            tab_button(
-                "repos",
-                &format!("Repositories ({})", repos.sources.len()),
-                "globe",
-                tab,
-            ),
-        ],
-    );
-    let mut right = vec![
-        Action::new("repos-refresh-all", SERVICE, "refresh_plugin_repos")
-            .icon("refresh-cw")
-            .label("Sync")
-            .variant(ButtonVariant::Secondary)
-            .build(),
-    ];
-    if repos.updates_available > 0 {
-        right.push(
-            Action::new("repos-update-all", SERVICE, "update_all_plugins")
-                .icon("download")
-                .label(&format!("Update all ({})", repos.updates_available))
-                .variant(ButtonVariant::Primary)
-                .build(),
-        );
-    }
-    nodes::justify_row(10, Justify::Between, vec![left, nodes::row(8, right)])
-}
-
-pub(crate) fn active_tab(view: &PluginsViewState) -> &str {
-    match view.tab.as_str() {
-        "browse" => "browse",
-        "repos" => "repos",
-        _ => "installed",
-    }
-}
-
-pub(crate) fn browse_section(view: &PluginsViewState, repos: &ReposState) -> Vec<UiNode> {
-    let items: Vec<&CatalogItemView> = repos
-        .catalog
-        .iter()
-        .filter(|item| matches_browse(item, view))
-        .collect();
-    let list = if repos.catalog.is_empty() {
-        empty_catalog_card()
-    } else if items.is_empty() {
-        empty_box("No plugins match the current search or category.")
-    } else {
-        catalog_grid(&items)
-    };
-    vec![storefront_banner(repos), browse_toolbar(view, repos), list]
+        .ok()?;
+    let mut state: ReposState = serde_json::from_value(data).ok()?;
+    catalog::prepare(&mut state.catalog);
+    Some(state)
 }
 
 pub(crate) fn repos_section(repos: &ReposState) -> Vec<UiNode> {
-    vec![
-        auto_update_card(repos),
+    let mut rows = vec![crate::art::display("Repositories", 32, false, None)];
+    if !repos.contracts_version.is_empty() {
+        rows.push(nodes::text(
+            format!("Host contracts v{}", repos.contracts_version),
+            TextSize::Sm,
+            UiTone::Muted,
+        ));
+    }
+    rows.extend([
         add_repo_card(),
         sources_card(&repos.sources),
-    ]
-}
-
-fn tab_button(id: &str, label: &str, icon: &str, current: &str) -> UiNode {
-    Action::new(&format!("plugins-tab-{id}"), SERVICE, "set_plugin_tab")
-        .icon(icon)
-        .label(label)
-        .variant(if current == id {
-            ButtonVariant::Secondary
-        } else {
-            ButtonVariant::Ghost
-        })
-        .payload(json!({ "tab": id }))
-        .build()
-}
-
-fn browse_toolbar(view: &PluginsViewState, repos: &ReposState) -> UiNode {
-    let search = nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            flex_grow: Some(1),
-            ..NodeStyle::default()
-        },
-        vec![UiNode::TextInput {
-            field_id: "plugins_search".to_owned(),
-            placeholder: "Search repositories for plugins...".to_owned(),
-            value: view.query.clone(),
-            icon: Some("search".to_owned()),
-            shortcut_hint: None,
-            masked: false,
-            service: SERVICE.to_owned(),
-            plugin_id: ID.to_owned(),
-            submit_action: Some("set_plugin_search".to_owned()),
-        }],
-    );
-    let categories = ["all", "providers", "ui", "runtimes", "tools", "core", "themes"];
-    let pills: Vec<UiNode> = categories
-        .iter()
-        .map(|cat| category_button(cat, &view.category))
-        .collect();
-    let host_badge = nodes::badge(
-        format!("Host API v{}", repos.contracts_version),
-        UiTone::Muted,
-    );
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(10),
-            ..NodeStyle::default()
-        },
-        vec![
-            nodes::justify_row(10, Justify::Between, vec![search, host_badge]),
-            nodes::row(6, pills),
-        ],
-    )
-}
-
-fn category_button(cat: &str, current: &str) -> UiNode {
-    let active = current == cat || (cat == "all" && current.is_empty());
-    let label = match cat {
-        "providers" => "Providers",
-        "runtimes" => "Runtimes",
-        "ui" => "UI",
-        "tools" => "Tools",
-        "core" => "Core",
-        "themes" => "Themes",
-        _ => "All",
-    };
-    Action::new(&format!("plugins-cat-{cat}"), SERVICE, "set_plugin_category")
-        .label(label)
-        .variant(if active {
-            ButtonVariant::Secondary
-        } else {
-            ButtonVariant::Ghost
-        })
-        .payload(json!({ "category": cat }))
-        .build()
-}
-
-fn matches_browse(item: &CatalogItemView, view: &PluginsViewState) -> bool {
-    let cat = view.category.trim();
-    if !cat.is_empty() && cat != "all" && item.category != cat {
-        return false;
-    }
-    let query = view.query.trim().to_ascii_lowercase();
-    if query.is_empty() {
-        return true;
-    }
-    item.id.to_ascii_lowercase().contains(&query)
-        || item.name.to_ascii_lowercase().contains(&query)
-        || item.summary.to_ascii_lowercase().contains(&query)
-        || item.repo_name.to_ascii_lowercase().contains(&query)
-        || item.repo_owner.to_ascii_lowercase().contains(&query)
-}
-
-fn empty_catalog_card() -> UiNode {
-    let sync = Action::new("repos-sync-empty", SERVICE, "refresh_plugin_repos")
-        .icon("refresh-cw")
-        .label("Sync repositories now")
-        .variant(ButtonVariant::Primary)
-        .build();
-    nodes::boxed(
-        group_style(),
-        vec![nodes::boxed(
-            NodeStyle {
-                axis: Axis::Horizontal,
-                align: Some(Align::Center),
-                justify: Some(Justify::Between),
-                padding_x: Some(16),
-                padding_y: Some(16),
-                gap: Some(12),
-                ..NodeStyle::default()
-            },
-            vec![
-                nodes::boxed(
-                    NodeStyle {
-                        axis: Axis::Vertical,
-                        gap: Some(3),
-                        flex_grow: Some(1),
-                        ..NodeStyle::default()
-                    },
-                    vec![
-                        nodes::bold("No cached repository catalog yet", TextSize::Sm, UiTone::Default),
-                        nodes::text(
-                            "Sync your configured repositories to fetch signed plugin indexes and verify Ed25519 signatures.",
-                            TextSize::Xs,
-                            UiTone::Muted,
-                        ),
-                    ],
-                ),
-                sync,
-            ],
-        )],
-    )
-}
-
-struct CategoryTheme {
-    icon: &'static str,
-    label: &'static str,
-    bg: &'static str,
-    border: &'static str,
-    fg: &'static str,
-    card_hover: &'static str,
-}
-
-fn category_theme(category: &str) -> CategoryTheme {
-    let (icon, label, bg, border, fg, card_hover) = match category.trim().to_ascii_lowercase().as_str() {
-        "providers" => ("cpu", "Providers", "#f59e0b26", "#f59e0b55", "#fbbf24", "#f59e0b14"),
-        "ui" => ("layout-grid", "UI", "#8b5cf626", "#a78bfa55", "#c4b5fd", "#8b5cf614"),
-        "runtimes" => ("cloud", "Runtimes", "#06b6d426", "#22d3ee55", "#67e8f9", "#06b6d414"),
-        "tools" => ("wrench", "Tools", "#10b98126", "#34d39955", "#6ee7b7", "#10b98114"),
-        "core" => ("layers", "Core", "#3b82f626", "#60a5fa55", "#93c5fd", "#3b82f614"),
-        "themes" => ("palette", "Themes", "#ec489926", "#f472b655", "#f9a8d4", "#ec489914"),
-        _ => ("package", "Plugin", "#6366f124", "#818cf850", "#a5b4fc", "#6366f112"),
-    };
-    CategoryTheme {
-        icon,
-        label,
-        bg,
-        border,
-        fg,
-        card_hover,
-    }
-}
-
-fn storefront_banner(repos: &ReposState) -> UiNode {
-    let active_repos = repos.sources.iter().filter(|s| s.enabled).count();
-    let subtitle = format!(
-        "{} signed WASM plugins across {} active repositories · Ed25519 verified",
-        repos.catalog.len(),
-        active_repos
-    );
-    let badge = color_pill("OFFICIAL STORE", "#ff6b2c2a", "#ff6b2c66", "#ffb088");
-    let title = UiNode::RichText {
-        value: "Discover Plugins".to_owned(),
-        size: TextSize::Lg,
-        tone: UiTone::Default,
-        bold: true,
-        mono: false,
-        color: None,
-        size_px: Some(18),
-        weight: Some(FontWeightSpec::Bold),
-    };
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            gap: Some(14),
-            padding_x: Some(18),
-            padding_y: Some(16),
-            radius: Some(14),
-            border: Some(BorderSide::All),
-            colors: Some(NodeColors {
-                bg: Some("#1c1732".to_owned()),
-                border: Some("#8b5cf648".to_owned()),
-                hover_bg: None,
-                hover_border: None,
-                text: None,
-                hover_text: None,
-            }),
-            ..NodeStyle::default()
-        },
-        vec![
-            nodes::boxed(
-                NodeStyle {
-                    axis: Axis::Vertical,
-                    gap: Some(5),
-                    flex_grow: Some(1),
-                    ..NodeStyle::default()
-                },
-                vec![
-                    nodes::row(8, vec![badge, title]),
-                    nodes::text(subtitle, TextSize::Xs, UiTone::Muted),
-                ],
-            ),
-            colored_icon_tile("sparkles", "#ff6b2c2e", "#ff6b2c66", "#ff8b52", 42),
-        ],
-    )
-}
-
-fn catalog_grid(items: &[&CatalogItemView]) -> UiNode {
-    UiNode::Grid {
-        columns: 2,
-        gap: 12,
-        children: items.iter().map(|item| catalog_card(item)).collect(),
-    }
-}
-
-fn catalog_card_head(item: &CatalogItemView, theme: &CategoryTheme) -> UiNode {
-    let byline = if !item.repo_owner.trim().is_empty() {
-        format!("by {} · {}", item.repo_owner.trim(), item.repo_name)
-    } else {
-        item.repo_name.clone()
-    };
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            gap: Some(11),
-            ..NodeStyle::default()
-        },
-        vec![
-            colored_icon_tile(theme.icon, theme.bg, theme.border, theme.fg, 40),
-            nodes::boxed(
-                NodeStyle {
-                    axis: Axis::Vertical,
-                    gap: Some(2),
-                    flex_grow: Some(1),
-                    ..NodeStyle::default()
-                },
-                vec![
-                    nodes::bold(&item.name, TextSize::Sm, UiTone::Default),
-                    nodes::text(byline, TextSize::Xs, UiTone::Muted),
-                ],
-            ),
-            color_pill(theme.label, theme.bg, theme.border, theme.fg),
-        ],
-    )
-}
-
-fn catalog_card(item: &CatalogItemView) -> UiNode {
-    let theme = category_theme(&item.category);
-    let summary = if item.summary.trim().is_empty() {
-        item.id.clone()
-    } else {
-        item.summary.clone()
-    };
-    let size_label = if item.size_bytes > 0 {
-        format!("v{} · {} KB", item.version, item.size_bytes.div_ceil(1024))
-    } else {
-        format!("v{}", item.version)
-    };
-    let foot = nodes::justify_row(
-        8,
-        Justify::Between,
-        vec![
-            nodes::text(size_label, TextSize::Xs, UiTone::Muted),
-            catalog_action(item),
-        ],
-    );
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(11),
-            padding_x: Some(15),
-            padding_y: Some(14),
-            radius: Some(14),
-            bg: Some(SurfaceBg::Card),
-            border: Some(BorderSide::All),
-            full_height: true,
-            colors: Some(NodeColors {
-                bg: None,
-                border: Some(theme.border.to_owned()),
-                hover_bg: Some(theme.card_hover.to_owned()),
-                hover_border: Some(theme.fg.to_owned()),
-                text: None,
-                hover_text: None,
-            }),
-            ..NodeStyle::default()
-        },
-        vec![
-            catalog_card_head(item, &theme),
-            nodes::text(summary, TextSize::Xs, UiTone::Muted),
-            UiNode::Spacer,
-            foot,
-        ],
-    )
+        auto_update_card(repos),
+    ]);
+    rows
 }
 
 pub(super) fn colored_icon_tile(icon: &str, bg: &str, border: &str, fg: &str, size: u16) -> UiNode {
@@ -510,7 +169,7 @@ pub(super) fn colored_icon_tile(icon: &str, bg: &str, border: &str, fg: &str, si
             axis: Axis::Horizontal,
             width: Some(size),
             height: Some(size),
-            radius: Some(11),
+            radius: Some(size * 27 / 100),
             border: Some(BorderSide::All),
             align: Some(Align::Center),
             justify: Some(Justify::Center),
@@ -526,7 +185,7 @@ pub(super) fn colored_icon_tile(icon: &str, bg: &str, border: &str, fg: &str, si
         },
         vec![UiNode::Icon {
             name: icon.to_owned(),
-            size: Some(size / 2 - 2),
+            size: Some(size * 65 / 100),
             tone: UiTone::Default,
             color: Some(fg.to_owned()),
         }],
@@ -565,7 +224,7 @@ pub(super) fn color_pill(label: &str, bg: &str, border: &str, fg: &str) -> UiNod
     )
 }
 
-fn catalog_action(item: &CatalogItemView) -> UiNode {
+pub(crate) fn catalog_action(item: &CatalogItemView) -> UiNode {
     let payload = json!({ "plugin_id": &item.id, "repo_id": &item.repo_id });
     match item.status.as_str() {
         "incompatible" => nodes::badge(

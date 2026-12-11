@@ -138,7 +138,7 @@ pub(super) fn render_dropdown_group_rail(
     data: DropdownRailData<'_>,
 ) -> AnyElement {
     let palette = rctx.palette;
-    let star_tip = if data.has_pinnable { "Pinned" } else { "All" };
+    let star_tip = if data.has_pinnable { "Favorites" } else { "All" };
     let mut buttons = vec![render_rail_tab(
         rctx,
         RailTabData {
@@ -192,7 +192,7 @@ fn render_rail_tab(rctx: &mut RenderCtx<'_, '_>, data: RailTabData<'_>) -> AnyEl
     let tip_text = data.tooltip.to_owned();
     let group_id = SharedString::from(format!("rail-grp-{}", data.tab_key));
     let icon_color = if data.active {
-        palette.text
+        palette.accent
     } else {
         palette.muted
     };
@@ -206,7 +206,7 @@ fn render_rail_tab(rctx: &mut RenderCtx<'_, '_>, data: RailTabData<'_>) -> AnyEl
         .justify_center()
         .cursor_pointer()
         .bg(if data.active {
-            palette.hover
+            palette.accent_soft
         } else {
             gpui::transparent_black()
         })
@@ -224,9 +224,9 @@ fn render_rail_tab(rctx: &mut RenderCtx<'_, '_>, data: RailTabData<'_>) -> AnyEl
         btn = btn.child(
             div()
                 .absolute()
-                .right(px(-5.))
-                .w(px(2.))
-                .h(px(16.))
+                .left(px(-6.))
+                .w(px(3.))
+                .h(px(20.))
                 .rounded(px(2.))
                 .bg(palette.accent),
         );
@@ -292,7 +292,7 @@ fn render_dropdown_search(
                 .font_family("monospace")
                 .text_color(palette.muted)
                 .flex_shrink_0()
-                .child(matched.to_string()),
+                .child(format!("{matched}   Esc")),
         )
         .into_any_element()
 }
@@ -522,7 +522,7 @@ fn render_dropdown_item(
         .py_1p5()
         .rounded(px(7.))
         .bg(if item.active {
-            palette.hover
+            palette.accent_soft
         } else {
             gpui::transparent_black()
         });

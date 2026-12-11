@@ -232,6 +232,7 @@ pub(crate) struct Dropdown {
     placement: MenuPlacement,
     items: Vec<DropdownItem>,
     side_panel: Option<DropdownSidePanel>,
+    search_placeholder: Option<String>,
 }
 
 impl Dropdown {
@@ -244,6 +245,7 @@ impl Dropdown {
             placement: MenuPlacement::Bottom,
             items: Vec::new(),
             side_panel: None,
+            search_placeholder: None,
         }
     }
 
@@ -267,6 +269,11 @@ impl Dropdown {
         self
     }
 
+    pub(crate) fn search(mut self, placeholder: &str) -> Self {
+        self.search_placeholder = Some(placeholder.to_owned());
+        self
+    }
+
     pub(crate) fn side_panel(mut self, panel: Option<DropdownSidePanel>) -> Self {
         self.side_panel = panel;
         self
@@ -286,6 +293,7 @@ impl Dropdown {
             menu_animation: Some(menu_slide_down()),
             items: self.items,
             side_panel: self.side_panel,
+            search_placeholder: self.search_placeholder,
         }
     }
 }

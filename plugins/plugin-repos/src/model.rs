@@ -220,7 +220,17 @@ pub(crate) struct InstalledRecord {
     pub plugin_id: String,
     pub version: String,
     pub repo_id: String,
+    #[serde(default)]
+    pub repo_public_key: String,
     pub sha256: String,
+}
+
+impl InstalledRecord {
+    pub fn matches_source(&self, source: &RepoSource) -> bool {
+        self.repo_id == source.id
+            && (self.repo_public_key.is_empty()
+                || self.repo_public_key.eq_ignore_ascii_case(&source.public_key))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

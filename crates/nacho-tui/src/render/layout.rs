@@ -111,6 +111,33 @@ fn render_box<'a>(
     }
     let inner = draw_box_border(ctx, style, boxed, bg, buf);
     let inner = inset_rect(inner, pad_x(style), pad_y(style));
+    let prev_italic = ctx.italic;
+    ctx.italic = style.italic.unwrap_or(prev_italic);
+    if let (
+        Some(action),
+        [
+            UiNode::TextInput {
+                service,
+                plugin_id,
+                field_id,
+                masked: false,
+                ..
+            },
+        ],
+    ) = (&style.change_action, children)
+    {
+        ctx.state.change_actions.insert(
+            field_id.clone(),
+            ActionSpec {
+                surface_id: field_id.clone(),
+                service: service.clone(),
+                plugin_id: plugin_id.clone(),
+                action_id: action.clone(),
+                payload: serde_json::Value::Null,
+                field_ids: vec![field_id.clone()],
+            },
+        );
+    }
     let prev_bg = ctx.parent_bg;
     if let Some(bg_color) = bg {
         ctx.parent_bg = bg_color;
@@ -135,6 +162,7 @@ fn render_box<'a>(
             buf,
         ),
     }
+    ctx.italic = prev_italic;
     ctx.parent_bg = prev_bg;
 }
 

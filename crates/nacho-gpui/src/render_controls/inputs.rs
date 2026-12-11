@@ -31,7 +31,11 @@ fn text_input_shell(focused: bool, palette: NachoPalette) -> gpui::Div {
         .hover(move |s| s.border_color(hover_border))
 }
 
-pub(super) fn render_text_input(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElement {
+pub(crate) fn render_text_input(
+    rctx: &mut RenderCtx<'_, '_>,
+    node: &UiNode,
+    change_action: Option<&str>,
+) -> AnyElement {
     let UiNode::TextInput {
         field_id,
         placeholder,
@@ -54,6 +58,7 @@ pub(super) fn render_text_input(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> 
         service,
         plugin_id,
         submit_action: submit_action.as_deref(),
+        change_action,
     };
     let state = rctx.app.ensure_text_input(&spec, rctx.window, rctx.cx);
     let focused = state.focus_handle(rctx.cx).is_focused(rctx.window);

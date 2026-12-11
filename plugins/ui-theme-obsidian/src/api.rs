@@ -28,15 +28,22 @@ pub(crate) async fn dispatch<H: Host>(
 }
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
-    if request.action_id == "toggle_mode" {
-        return toggle_mode(host).await;
+    match request.action_id.as_str() {
+        "toggle_mode" => return set_mode(host, None).await,
+        "set_mode" => match request.payload["mode"].as_str() {
+            Some(mode @ ("light" | "dark")) => return set_mode(host, Some(mode)).await,
+            _ => return encode(&failed("Invalid theme mode".to_owned())),
+        },
+        _ => {}
     }
     encode(&failed(format!("unsupported action {}", request.action_id)))
 }
 
-async fn toggle_mode<H: Host>(host: &H) -> Result<Value, HostError> {
+async fn set_mode<H: Host>(host: &H, mode: Option<&str>) -> Result<Value, HostError> {
     let mut studio = state::load(host).await?;
-    studio.theme_mode = if mode_is_light(&studio.theme_mode) {
+    studio.theme_mode = if let Some(mode) = mode {
+        mode.to_owned()
+    } else if mode_is_light(&studio.theme_mode) {
         "dark".to_owned()
     } else {
         "light".to_owned()

@@ -1,6 +1,6 @@
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant, Justify,
-    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    NodeStyle, ShadowSize, SurfaceBg, TextSize, UiNode, UiTone,
 };
 
 use crate::manifest::ID;
@@ -10,9 +10,10 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
         style: NodeStyle {
             axis: Axis::Vertical,
             max_height_pct: Some(100),
-            bg: Some(SurfaceBg::Panel),
+            bg: Some(SurfaceBg::Card),
             border: Some(BorderSide::All),
-            radius: Some(12),
+            radius: Some(14),
+            shadow: Some(ShadowSize::Sm),
             animation: Some(AnimationSpec {
                 kind: AnimationKind::SlideLeft,
                 duration_ms: 160,
@@ -27,11 +28,11 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
-            width: Some(312),
+            width: Some(354),
             full_height: true,
             justify: Some(Justify::Start),
-            padding_x: Some(12),
-            padding_y: Some(12),
+            padding_x: Some(14),
+            padding_y: Some(16),
             ..NodeStyle::default()
         },
         children: vec![card],
@@ -101,14 +102,15 @@ pub(crate) fn badge(label: impl Into<String>, tone: UiTone) -> UiNode {
     }
 }
 
-pub(crate) fn header_style() -> NodeStyle {
+pub(crate) fn row_style() -> NodeStyle {
     NodeStyle {
         axis: Axis::Horizontal,
-        height: Some(40),
+        gap: Some(8),
         padding_x: Some(8),
-        border: Some(BorderSide::Bottom),
+        padding_y: Some(6),
+        radius: Some(8),
         align: Some(Align::Center),
-        justify: Some(Justify::Start),
+        justify: Some(Justify::Between),
         ..NodeStyle::default()
     }
 }
@@ -194,12 +196,16 @@ pub(crate) struct ListEntry {
 }
 
 impl ListEntry {
-    pub(crate) fn new(id: &str, title: &str) -> Self {
+    pub(crate) fn new(id: &str, path: &str) -> Self {
+        let (title, subtitle) = match path.rsplit_once('/') {
+            Some((parent, name)) if path.chars().count() > 23 => (name, Some(parent.to_owned())),
+            _ => (path, None),
+        };
         Self {
             id: id.to_owned(),
             title: title.to_owned(),
             icon: None,
-            subtitle: None,
+            subtitle,
             badge: None,
             trailing: None,
             active: false,

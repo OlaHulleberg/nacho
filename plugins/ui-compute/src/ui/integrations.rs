@@ -236,6 +236,7 @@ fn add_provider_dropdown(
         .map(|item| integration_dropdown_item(&harness.id, item))
         .collect();
     UiNode::Dropdown {
+        search_placeholder: None,
         id: format!("compute-add-provider-dd-{}", harness.id),
         label: "Add provider".to_owned(),
         subtitle: None,

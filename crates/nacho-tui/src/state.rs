@@ -151,6 +151,7 @@ pub struct DragSplitState {
 #[derive(Debug, Default)]
 pub struct TuiState {
     pub focused_id: Option<String>,
+    pub change_actions: BTreeMap<String, ActionSpec>,
     pub inputs: BTreeMap<String, InputBuffer>,
     pub scrolls: BTreeMap<String, ScrollState>,
     pub collapsibles: BTreeMap<String, bool>,
@@ -169,6 +170,7 @@ pub struct TuiState {
 impl TuiState {
     pub fn begin_frame(&mut self) {
         self.hit_regions.clear();
+        self.change_actions.clear();
         self.scroll_regions.clear();
         self.cursor_pos = None;
         self.has_overlay = false;

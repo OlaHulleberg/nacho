@@ -497,7 +497,7 @@ fn merges_runtime_sandbox_and_acp_host_by_connection_id() {
 }
 
 #[test]
-fn mount_registers_agents_section_replacing_split_tabs() {
+fn mount_keeps_provider_and_runtime_settings_reachable() {
     let host = MockHost::full();
     block_on(api::mount(&host)).unwrap();
     let calls = host.shell_calls.lock().unwrap();
@@ -511,10 +511,7 @@ fn mount_registers_agents_section_replacing_split_tabs() {
     assert_eq!(section["id"], "agents");
     assert_eq!(section["label"], "Agents");
     assert_eq!(section["order"], 10);
-    assert_eq!(
-        section["replaces"],
-        json!(["models", "runtimes", "sandboxes", "acp-agents", "compute"])
-    );
+    assert_eq!(section["replaces"], json!(["sandboxes", "acp-agents", "compute"]));
 }
 
 #[test]

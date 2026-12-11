@@ -20,6 +20,7 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
+mod profile;
 mod remote;
 
 #[derive(Default)]
@@ -31,6 +32,7 @@ struct FakeHost {
     projects: Mutex<ListProjectsRes>,
     runtimes: Mutex<Option<ListRuntimesRes>>,
     accounts: Mutex<Option<Value>>,
+    updates: u64,
     assignments: Mutex<BTreeMap<String, String>>,
     bindings: Mutex<Vec<ProjectSessionReq>>,
     runtime_sets: Mutex<Vec<SetThreadRuntimeReq>>,
@@ -74,6 +76,7 @@ impl FakeHost {
             ("service.ui.shell", "register_slot_provider") => Ok(Value::Null),
             ("service.ui.shell", "render_slot") => Ok(json!({ "nodes": [] })),
             ("service.ui.shell", "list_extensions") => Ok(json!({ "views": [] })),
+            (services::PLUGIN_REPOS, "get_state") => Ok(json!({"updates_available": self.updates})),
             (services::UI, "register_keybindings") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
@@ -446,7 +449,8 @@ fn thread_list_omits_workspace_shelf_and_shows_project_on_cards() {
 
     host.seed_session("sess-1", "Build feature", None);
     let tree = render(&host);
-    assert!(tree.contains("\"NO\""));
+    assert!(tree.contains("\"folder\""));
+    assert!(!tree.contains("\"NO\""));
     assert!(tree.contains("\"nacho\""));
     assert!(tree.contains("Build feature"));
 }
@@ -603,6 +607,9 @@ fn collapsed_sidebar_renders_compact_icon_rail() {
     assert!(tree.contains("toggle_sidebar"));
     assert!(tree.contains("panel-left"));
     assert!(tree.contains("new_thread"));
+    for icon in ["compact-cpu", "compact-puzzle", "compact-sliders-horizontal", "sidebar-theme"] {
+        assert!(tree.contains(icon));
+    }
     assert!(tree.contains("nav-plugins"));
     assert!(tree.contains("nav-settings"));
 }
@@ -699,4 +706,19 @@ fn runtime_list(remote_readiness: RuntimeReadiness, default_runtime_id: &str) ->
         ],
         default_runtime_id: default_runtime_id.to_owned(),
     }
+}
+
+#[test]
+fn modal_rename_and_search_keep_the_selected_session() {
+    let host = FakeHost::default();
+    host.seed_session("s", "Old title", None);
+    assert!(action(&host, "rename_thread", json!({"session_id":"s"})).ok);
+    assert!(render(&host).contains("title-s"));
+    assert!(action(&host, "save_title", json!({"fields":{"title-s":"New title"}})).ok);
+    assert!(action(&host, "open_search", Value::Null).ok);
+    assert!(render(&host).contains("thread-dialog"));
+    assert!(action(&host, "search_submit", json!({"value":"new title"})).ok);
+    assert_eq!(host.studio()["selected_session_id"], "s");
+    assert!(!render(&host).contains("thread-dialog"));
+    assert!(render(&host).contains("New title"));
 }

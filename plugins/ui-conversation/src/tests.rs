@@ -542,6 +542,7 @@ fn kernel() -> Value {
 
 mod attachments;
 mod commands;
+mod editorial;
 mod suggest;
 
 #[test]
@@ -570,14 +571,23 @@ fn plugins_page_exposes_all_plugins_uniformly_with_controls() {
         "plugin-toggle-nacho.host.kernel-control",
         "plugin-unload-nacho.ui.shell",
         "plugin-unload-nacho.provider.anthropic",
-        "Provides: service.provider.anthropic",
+        "Provider Anthropic",
         "toggle_plugin",
-        "unload_plugin",
+        "confirm_remove",
         "load_plugin_file",
         "<svg viewBox=\\\"0 0 24 24\\\"></svg>",
     ] {
         assert!(tree.contains(needle), "missing {needle}");
     }
+    assert!(
+        action(
+            &host,
+            "browse_plugins",
+            json!({"detail":"nacho.ui.shell","confirm_remove":true})
+        )
+        .ok
+    );
+    assert!(render(&host).contains("unload_plugin"));
     assert!(!tree.contains("Protected core runtime"));
     assert!(!tree.contains("Providers & Runtimes"));
     assert!(!tree.contains("Marketplace"));
@@ -784,7 +794,8 @@ fn chat_composer_exposes_runtime_project_and_model_dropdowns() {
     assert!(tree.contains("claude-sonnet-4-5"));
     assert!(tree.contains("menu_animation"));
     assert!(tree.contains("slide_down"));
-    assert!(tree.contains("Inspect changes"));
+    assert!(!tree.contains("Inspect changes"));
+    assert!(!tree.contains("Connect model"));
     assert!(tree.contains("feature/app-store"));
     assert!(tree.contains("fade_in"));
 }
@@ -800,6 +811,8 @@ fn chat_header_shows_real_git_totals_only_in_active_threads() {
     let empty_tree = render(&host);
     assert!(!empty_tree.contains("conv-drawer-changes"));
     assert!(!empty_tree.contains("mock-right-drawer"));
+    assert!(empty_tree.contains("composer-project-dd"));
+    assert!(!empty_tree.contains("\"name\":\"git-branch\""));
 
     host.seed_studio(json!({ "selected_session_id": "sess-1" }));
     host.events
@@ -813,6 +826,8 @@ fn chat_header_shows_real_git_totals_only_in_active_threads() {
     assert!(tree.contains("file-diff"));
     assert!(tree.contains("+7 -2"));
     assert!(tree.contains("mock-right-drawer"));
+    assert!(!tree.contains("composer-project-dd"));
+    assert!(!tree.contains("\"name\":\"git-branch\""));
 }
 
 #[test]
@@ -1025,7 +1040,7 @@ fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
         );
     let tree = render(&host);
     for needle in [
-        "claude-sonnet-4-5 · High",
+        "claude-sonnet-4-5 High",
         "\"title\":\"Thinking Level\"",
         "\"subtitle\":\"claude-sonnet-4-5\"",
         "\"id\":\"reasoning-level-auto\"",

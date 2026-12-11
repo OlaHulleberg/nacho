@@ -119,7 +119,10 @@ function renderImage(node, ctx) {
             alt: node.alt ?? "",
             loading: "lazy",
             decoding: "async",
-            style: { "object-fit": (node.fit ?? "contain").replace("_", "-") },
+            style: {
+              "object-fit": (node.fit ?? "contain").replace("_", "-"),
+              "image-rendering": node.fit === "cover" && node.source.kind === "base64" && node.source.mime_type === "image/png" ? "pixelated" : undefined,
+            },
             on: IMAGE_EVENTS,
           }),
       h("span", { class: cx("n-img-fallback", src === null && "is-shown") }, icon("image-off", 16)),

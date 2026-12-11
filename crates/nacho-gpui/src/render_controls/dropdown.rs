@@ -33,6 +33,7 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
         id,
         label,
         items,
+        search_placeholder,
         placement,
         trigger_style,
         ..
@@ -42,8 +43,9 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
     };
     let full_width_profile =
         matches!(trigger_style, DropdownTriggerStyle::Profile) && !label.trim().is_empty();
-    let searchable =
-        items.len() > DROPDOWN_SEARCH_THRESHOLD || items.iter().any(|item| item.pin.is_some());
+    let searchable = search_placeholder.is_some()
+        || items.len() > DROPDOWN_SEARCH_THRESHOLD
+        || items.iter().any(|item| item.pin.is_some());
     let is_open = rctx.app.open_dropdown.as_deref() == Some(id.as_str());
     let trigger_bounds = rctx
         .window
@@ -116,6 +118,7 @@ fn render_dropdown_trigger(
         id,
         label,
         subtitle,
+        search_placeholder,
         icon,
         avatar,
         status_tone,
@@ -141,6 +144,23 @@ fn render_dropdown_trigger(
             },
         );
     }
+    let search = searchable.then(|| search_placeholder.clone().unwrap_or_else(|| "Search…".into()));
+    render_standard_trigger(
+        rctx,
+        (id, path, label),
+        (*variant, icon.as_deref()),
+        is_open,
+        search,
+    )
+}
+
+fn render_standard_trigger(
+    rctx: &mut RenderCtx<'_, '_>,
+    (id, path, label): (&str, &str, &str),
+    (variant, icon): (ButtonVariant, Option<&str>),
+    is_open: bool,
+    search: Option<String>,
+) -> AnyElement {
     let palette = rctx.palette;
     let is_secondary = matches!(variant, ButtonVariant::Secondary);
     let group_id = SharedString::from(format!("dd-trig-grp-{id}-{path}"));
@@ -152,15 +172,15 @@ fn render_dropdown_trigger(
         is_open,
         palette,
     );
-    let left = render_dropdown_trigger_left(
-        label,
-        icon.as_deref(),
-        is_secondary,
-        palette,
-        group_id.clone(),
+    let left = render_dropdown_trigger_left(label, icon, is_secondary, palette, group_id.clone());
+    let chevron = hover_icon_path(
+        "icons/chevron-down.svg",
+        12.,
+        palette.muted,
+        palette.text,
+        group_id,
     );
-    let chevron = hover_icon_path("icons/chevron-down.svg", 12., palette.muted, palette.text, group_id);
-    let dropdown_id = id.clone();
+    let dropdown_id = id.to_owned();
     trigger
         .child(left)
         .child(chevron)
@@ -168,7 +188,7 @@ fn render_dropdown_trigger(
             window.prevent_default();
         })
         .on_click(rctx.cx.listener(move |this, _, window, cx| {
-            this.toggle_dropdown(dropdown_id.clone(), searchable, window, cx);
+            this.toggle_dropdown(dropdown_id.clone(), search.clone(), window, cx);
         }))
         .into_any_element()
 }
@@ -244,7 +264,12 @@ fn render_profile_trigger(rctx: &mut RenderCtx<'_, '_>, data: ProfileTriggerData
             .active(move |s| s.bg(palette.pressed))
             .child(avatar)
             .on_click(rctx.cx.listener(move |this, _, window, cx| {
-                this.toggle_dropdown(dropdown_id.clone(), searchable, window, cx);
+                this.toggle_dropdown(
+                    dropdown_id.clone(),
+                    searchable.then(|| "Search…".into()),
+                    window,
+                    cx,
+                );
             }))
             .into_any_element();
     }
@@ -257,7 +282,12 @@ fn render_profile_trigger(rctx: &mut RenderCtx<'_, '_>, data: ProfileTriggerData
         .child(text)
         .child(chevrons)
         .on_click(rctx.cx.listener(move |this, _, window, cx| {
-            this.toggle_dropdown(dropdown_id.clone(), searchable, window, cx);
+            this.toggle_dropdown(
+                dropdown_id.clone(),
+                searchable.then(|| "Search…".into()),
+                window,
+                cx,
+            );
         }))
         .into_any_element()
 }
@@ -482,8 +512,8 @@ pub(crate) fn dropdown_menu_shell(
         v_flex()
             .id(id)
             .occlude()
-            .rounded(px(12.))
-            .bg(palette.panel)
+            .rounded(px(15.))
+            .bg(palette.card)
             .border_1()
             .border_color(palette.border)
             .shadow_lg()
@@ -762,7 +792,7 @@ fn render_side_panel_item(
         .py(px(7.))
         .rounded(px(7.))
         .bg(if item.active {
-            palette.hover
+            palette.accent_soft
         } else {
             gpui::transparent_black()
         })

@@ -268,6 +268,16 @@ function renderTextInput(node, ctx) {
         input: (/** @type {Event} */ event) => {
           entry.value = /** @type {HTMLInputElement} */ (event.currentTarget).value;
           entry.dirty = true;
+          if (node.change_action && !node.masked) {
+            const text = entry.value;
+            void ctx.dispatch({
+              surface_id: node.field_id,
+              plugin_id: node.plugin_id ?? "",
+              service: node.service ?? "",
+              action_id: node.change_action,
+              payload: { value: text, text, field_id: node.field_id, fields: { [node.field_id]: text } },
+            });
+          }
         },
         keydown: (/** @type {KeyboardEvent} */ event) => {
           if (event.key !== "Enter" || event.isComposing || !node.submit_action) return;
