@@ -12,20 +12,20 @@ use crate::auth::AuthAttemptRecord;
 
 pub(crate) struct WarmAcpProcess {
     pub command: String,
-    pub args: Vec<String>,
-    pub disable_default_tools: bool,
+    pub match_key: String,
     pub child: Child,
     pub stdin: ChildStdin,
     pub reader: Lines<BufReader<ChildStdout>>,
     pub next_rpc_id: u64,
     pub open_session_id: Option<String>,
+    pub applied_mode: Option<String>,
+    pub applied_model: Option<String>,
+    pub applied_effort: Option<String>,
 }
 
 impl WarmAcpProcess {
-    pub(crate) fn matches(&self, command: &str, args: &[String], disable_default_tools: bool) -> bool {
-        self.command == command
-            && self.args == args
-            && self.disable_default_tools == disable_default_tools
+    pub(crate) fn matches(&self, command: &str, match_key: &str) -> bool {
+        self.command == command && self.match_key == match_key
     }
 
     pub(crate) fn is_alive(&mut self) -> bool {
@@ -502,8 +502,7 @@ pub(crate) fn render_template(
 }
 
 pub(crate) fn command_in_path(bin: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
+    let extra = vec![format!("~/.{bin}/bin")];
+    let path_var = crate::auth::extended_path_with(&extra);
     std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
 }

@@ -37,10 +37,11 @@ struct ProbeChild {
 }
 
 fn spawn_probe(harness: &AcpHarnessProfile, args: &[String]) -> Result<ProbeChild, String> {
-    let program = auth::resolve_binary(&harness.command);
+    let extra = &harness.launch.extra_path_dirs;
+    let program = auth::resolve_binary_with(&harness.command, extra);
     let mut cmd = Command::new(&program);
     cmd.args(args)
-        .env("PATH", auth::extended_path())
+        .env("PATH", auth::extended_path_with(extra))
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -155,15 +156,32 @@ async fn discover_acp_session(
     }
     let result = resp.get("result").cloned().unwrap_or(Value::Null);
     if let Some(sid) = result.get("sessionId").and_then(Value::as_str) {
-        let close = json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "session/close",
-            "params": { "sessionId": sid },
-        });
-        let _ = write_line(&mut proc.stdin, &close).await;
+        cleanup_probe_session(&mut proc, sid).await;
     }
     Ok(parse_acp_session_catalog(&result))
+}
+
+async fn cleanup_probe_session(proc: &mut ProbeChild, sid: &str) {
+    let close = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/close",
+        "params": { "sessionId": sid },
+    });
+    let _ = write_line(&mut proc.stdin, &close).await;
+    let del = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "session/delete",
+        "params": { "sessionId": sid },
+    });
+    if write_line(&mut proc.stdin, &del).await.is_ok() {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            wait_matching(proc, |v| v.get("id").and_then(Value::as_u64) == Some(4)),
+        )
+        .await;
+    }
 }
 
 async fn discover_control_initialize(

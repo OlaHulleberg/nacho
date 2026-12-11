@@ -59,8 +59,10 @@ pub(crate) async fn delete_cli_session(harness: &AcpHarnessProfile, ext_id: &str
         .iter()
         .map(|arg| arg.replace("{session_id}", ext_id))
         .collect();
-    let _ = Command::new(&harness.command)
+    let extra = &harness.launch.extra_path_dirs;
+    let _ = Command::new(crate::auth::resolve_binary_with(&harness.command, extra))
         .args(&args)
+        .env("PATH", crate::auth::extended_path_with(extra))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -474,9 +476,10 @@ async fn execute_cli_spec(
 }
 
 fn spawn_cli_child(req: &AcpProxyTurnReq, spec: &CliSpec) -> Result<tokio::process::Child, String> {
-    let mut cmd = Command::new(crate::auth::resolve_binary(&spec.program));
+    let extra = &req.harness.launch.extra_path_dirs;
+    let mut cmd = Command::new(crate::auth::resolve_binary_with(&spec.program, extra));
     cmd.args(&spec.args)
-        .env("PATH", crate::auth::extended_path())
+        .env("PATH", crate::auth::extended_path_with(extra))
         .stdin(if spec.stdin_payload.is_some() {
             Stdio::piped()
         } else {

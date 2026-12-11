@@ -65,6 +65,7 @@ async fn acp_remote_mounts_hosts_harnesses_and_enforces_scoped_mcp_tokens()
     assert!(state.hosts.iter().any(|h| h.id == "boat"));
     assert!(state.harnesses.iter().any(|h| h.id == "claude"));
     assert!(state.harnesses.iter().any(|h| h.id == "codex"));
+    assert!(state.harnesses.iter().any(|h| h.id == "opencode"));
     assert!(state.harnesses.iter().any(|h| h.id == "vibe"));
 
     let _: Value = call_json(

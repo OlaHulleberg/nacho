@@ -258,8 +258,8 @@ fn format_proxy_tool_status(raw: &str) -> String {
         "read_file" => "Reading file...".to_owned(),
         "write_file" => "Writing file...".to_owned(),
         "edit_file" => "Editing file...".to_owned(),
-        "glob" | "list_dir" => "Searching files...".to_owned(),
-        "grep" => "Searching code...".to_owned(),
+        "glob" | "list_dir" | "list_files" => "Searching files...".to_owned(),
+        "grep" | "search_files" => "Searching code...".to_owned(),
         "run_command" => "Running command...".to_owned(),
         "code_exec" => "Running code...".to_owned(),
         other => format!("Running {other}..."),
@@ -274,6 +274,11 @@ fn strip_mcp_tool_prefix(name: &str) -> &str {
         return tail;
     }
     if let Some((_, tail)) = name.rsplit_once('.')
+        && !tail.is_empty()
+    {
+        return tail;
+    }
+    if let Some(tail) = name.strip_prefix("nacho_")
         && !tail.is_empty()
     {
         return tail;

@@ -84,8 +84,8 @@ fn find_dropdown<'a>(node: &'a UiNode, target_id: &str) -> Option<&'a UiNode> {
 async fn verify_providers_are_pluggable(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
     let state: ProviderStateRes =
         call_json(kernel, services::PROVIDERS, "get_state", &Value::Null).await?;
-    assert_eq!(state.providers.len(), 11);
-    for id in ["acp_claude", "acp_codex", "acp_vibe"] {
+    assert_eq!(state.providers.len(), 12);
+    for id in ["acp_claude", "acp_codex", "acp_opencode", "acp_vibe"] {
         assert!(state.providers.iter().any(|p| p.id == id));
     }
     for id in [
@@ -133,7 +133,7 @@ async fn verify_providers_are_pluggable(kernel: &Kernel) -> Result<(), Box<dyn E
     .await?;
     let after: ProviderStateRes =
         call_json(kernel, services::PROVIDERS, "get_state", &Value::Null).await?;
-    assert_eq!(after.providers.len(), 10);
+    assert_eq!(after.providers.len(), 11);
     assert!(!after.providers.iter().any(|p| p.id == "openai"));
     Ok(())
 }

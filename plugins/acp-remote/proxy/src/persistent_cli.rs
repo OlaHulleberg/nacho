@@ -126,9 +126,10 @@ fn spawn_child(
     temp_files: Vec<PathBuf>,
     match_key: &str,
 ) -> Result<WarmCliProcess, String> {
-    let mut cmd = Command::new(crate::auth::resolve_binary(&req.harness.command));
+    let extra = &req.harness.launch.extra_path_dirs;
+    let mut cmd = Command::new(crate::auth::resolve_binary_with(&req.harness.command, extra));
     cmd.args(&args)
-        .env("PATH", crate::auth::extended_path())
+        .env("PATH", crate::auth::extended_path_with(extra))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

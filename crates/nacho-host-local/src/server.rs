@@ -189,6 +189,7 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_acp_host_boat::AcpHostBoatNativePlugin::new()),
         Arc::new(nacho_acp_harness_claude::AcpHarnessClaudePlugin::new()),
         Arc::new(nacho_acp_harness_codex::AcpHarnessCodexPlugin::new()),
+        Arc::new(nacho_acp_harness_opencode::AcpHarnessOpencodePlugin::new()),
         Arc::new(nacho_acp_harness_vibe::AcpHarnessVibePlugin::new()),
         Arc::new(nacho_ui_compute::UiComputeNativePlugin::new()),
         Arc::new(nacho_ui_sidebar::SidebarNativePlugin::new()),
