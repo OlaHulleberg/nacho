@@ -79,6 +79,7 @@ jobs:
       - name: Publish binaries to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="${{ steps.tag.outputs.name }}"
           chmod +x dist/nacho-acp-proxy-linux-*
@@ -86,6 +87,7 @@ jobs:
             gh release upload "$TAG" dist/nacho-acp-proxy-linux-* --clobber
           else
             gh release create "$TAG" dist/nacho-acp-proxy-linux-* \
+              --target "${{ github.sha }}" \
               --title "Nacho ACP Proxy ($TAG)" \
               --notes "Prebuilt static Linux binaries for nacho-acp-proxy."
           fi
