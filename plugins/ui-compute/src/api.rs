@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::agent_actions;
 use crate::auth_actions;
 use crate::host::{Host, HostError, call_void, decode, encode};
+use crate::integration_actions;
 use crate::manifest::{
     ID, OVERLAY_SERVICE, OVERLAY_SLOT, REPLACED_SECTIONS, SETTINGS_ORDER, SETTINGS_SECTION_ID,
     SETTINGS_SLOT, UI_SERVICE, UI_SHELL_SERVICE,
@@ -148,6 +149,9 @@ async fn dispatch_secondary_action<H: Host>(
     if let Some(res) = dispatch_agent_action(host, req).await? {
         return Ok(res);
     }
+    if let Some(res) = dispatch_integration_action(host, req).await? {
+        return Ok(res);
+    }
     dispatch_auth_action(host, req).await
 }
 
@@ -180,6 +184,33 @@ async fn dispatch_agent_action<H: Host>(
         "save_api_provider" => agent_actions::save_api_provider(host, &req.payload).await?,
         "test_api_provider" => agent_actions::test_api_provider(host, &req.payload).await?,
         "clear_api_provider" => agent_actions::clear_api_provider(host, &req.payload).await?,
+        _ => return Ok(None),
+    };
+    Ok(Some(res))
+}
+
+async fn dispatch_integration_action<H: Host>(
+    host: &H,
+    req: &UiActionReq,
+) -> Result<Option<UiActionRes>, HostError> {
+    let res = match req.action_id.as_str() {
+        "install_harness" => integration_actions::install_harness(host, &req.payload).await?,
+        "refresh_integrations" => {
+            integration_actions::refresh_integrations(host, &req.payload).await?
+        }
+        "open_integration_connect" => {
+            integration_actions::open_integration_connect(host, &req.payload).await?
+        }
+        "start_integration_oauth" => {
+            integration_actions::start_integration_oauth(host, &req.payload).await?
+        }
+        "connect_integration_key" => {
+            integration_actions::connect_integration_key(host, &req.payload).await?
+        }
+        "disconnect_integration" => {
+            integration_actions::disconnect_integration(host, &req.payload).await?
+        }
+        "reset_integration_attempt" => integration_actions::reset_integration_attempt(host).await?,
         _ => return Ok(None),
     };
     Ok(Some(res))
@@ -219,10 +250,15 @@ async fn action_check_all<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         let _ = host.call(services::ACP_REMOTE, "check_health", Value::Null).await;
         for h in &acp.harnesses {
             if h.auth.is_some() {
+                let method = if model::is_multi_provider_harness(h) {
+                    "list_integrations"
+                } else {
+                    "auth_status"
+                };
                 let _ = call_void(
                     host,
                     services::ACP_REMOTE,
-                    "auth_status",
+                    method,
                     &AcpHarnessAuthReq {
                         harness_id: h.id.clone(),
                     },

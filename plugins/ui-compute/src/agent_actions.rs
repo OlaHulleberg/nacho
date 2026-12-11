@@ -1,3 +1,4 @@
+use nacho_contracts::acp_remote::{AcpHarnessAuthReq, AcpHarnessIntegrations};
 use nacho_contracts::providers::{SaveProviderReq, TestProviderReq, TestProviderRes};
 use nacho_contracts::runtime::{RuntimeReadiness, SetDefaultRuntimeReq, SetRuntimeEnabledReq};
 use nacho_contracts::services;
@@ -18,15 +19,53 @@ pub(crate) async fn toggle_expand_agent<H: Host>(
         return Ok(failed("Missing agent id".to_owned()));
     };
     let mut ui_state = state::load(host).await;
-    if ui_state.expanded_agent.as_deref() == Some(id) {
-        ui_state.expanded_agent = None;
-    } else {
+    let expanding = ui_state.expanded_agent.as_deref() != Some(id);
+    if expanding {
         ui_state.expanded_agent = Some(id.to_owned());
+    } else {
+        ui_state.expanded_agent = None;
     }
     ui_state.provider_feedback = None;
     state::save(host, &ui_state).await?;
     emit_updated(host).await?;
+    if expanding {
+        maybe_probe_multi_provider(host, id).await;
+    }
     Ok(ok_res(None))
+}
+
+async fn maybe_probe_multi_provider<H: Host>(host: &H, harness_id: &str) {
+    let view = model::load(host).await;
+    if !view.active_host_ready() || view.integrations_for(harness_id).is_some() {
+        return;
+    }
+    let is_multi = view
+        .acp
+        .as_ref()
+        .and_then(|acp| acp.harnesses.iter().find(|h| h.id == harness_id))
+        .is_some_and(model::is_multi_provider_harness);
+    if !is_multi {
+        return;
+    }
+    let mut ui_state = state::load(host).await;
+    ui_state.loading_integrations = Some(harness_id.to_owned());
+    let _ = state::save(host, &ui_state).await;
+    let _ = emit_updated(host).await;
+    let _ = call_json::<_, _, AcpHarnessIntegrations>(
+        host,
+        services::ACP_REMOTE,
+        "list_integrations",
+        &AcpHarnessAuthReq {
+            harness_id: harness_id.to_owned(),
+        },
+    )
+    .await;
+    let mut ui_state = state::load(host).await;
+    if ui_state.loading_integrations.as_deref() == Some(harness_id) {
+        ui_state.loading_integrations = None;
+        let _ = state::save(host, &ui_state).await;
+    }
+    let _ = emit_updated(host).await;
 }
 
 pub(crate) async fn toggle_expand_api_provider<H: Host>(

@@ -394,6 +394,7 @@ fn sample_harness() -> AcpHarnessProfile {
             prompt_hint: Some("Open link and paste code".to_owned()),
             install_command: None,
             acp_auth_method: None,
+            integration_api: None,
         }),
         models: Vec::new(),
         model_labels: BTreeMap::new(),
@@ -450,6 +451,7 @@ fn sample_acp() -> ListAcpRemoteRes {
             detail: None,
             checked_at_ms: None,
         }],
+        harness_integrations: Vec::new(),
     }
 }
 

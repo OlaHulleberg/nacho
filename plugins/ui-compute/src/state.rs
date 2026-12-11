@@ -30,6 +30,14 @@ pub(crate) enum ActiveSheet {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    IntegrationConnect {
+        harness_id: String,
+        integration_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<AcpAuthAttempt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +52,10 @@ pub(crate) struct ComputeUiState {
     pub expanded_api_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_feedback: Option<SheetFeedback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installing_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loading_integrations: Option<String>,
     #[serde(default)]
     pub custom_overage_cap: bool,
 }

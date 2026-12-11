@@ -301,6 +301,7 @@ async fn auth_paste_code_flow_works() {
             prompt_hint: None,
             install_command: None,
             acp_auth_method: None,
+            integration_api: None,
         }),
         models: Vec::new(),
         model_labels: BTreeMap::new(),
@@ -326,7 +327,7 @@ async fn auth_paste_code_flow_works() {
     assert_eq!(done.state, AcpAuthState::SignedIn);
     assert_eq!(done.identity.as_deref(), Some("user@example.com"));
 
-    let status = crate::auth::check_status(&AcpProxyAuthStatusReq { harness }).await;
+    let status = crate::auth::check_status(&state, &AcpProxyAuthStatusReq { harness }).await;
     assert_eq!(status.state, AcpAuthState::SignedIn);
     assert_eq!(status.identity.as_deref(), Some("user@example.com"));
 }
@@ -554,9 +555,12 @@ async fn acp_delegated_browser_auth_flow_works() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(final_state, AcpAuthState::SignedIn);
-    let status = crate::auth::check_status(&AcpProxyAuthStatusReq {
-        harness: harness.clone(),
-    })
+    let status = crate::auth::check_status(
+        &state,
+        &AcpProxyAuthStatusReq {
+            harness: harness.clone(),
+        },
+    )
     .await;
     assert_eq!(status.state, AcpAuthState::SignedIn);
     let logged_out = crate::auth::logout_auth(&AcpProxyAuthStatusReq { harness })
@@ -815,4 +819,50 @@ for line in sys.stdin:
     let _ = cancel_tx.send(());
     let res = handle.await.unwrap();
     assert_eq!(res.unwrap_err(), "turn cancelled");
+}
+
+#[test]
+fn integrations_parse_sorts_validates_and_merges_defaults() {
+    use crate::integrations_parse::{
+        classify_oauth_challenge, extract_api_error, extract_oauth_code, is_safe_segment,
+        merge_form_answers, parse_integrations_json,
+    };
+    use nacho_contracts::acp_remote::AcpAuthChallengeKind;
+
+    assert!(is_safe_segment("prov-1_2.3"));
+    assert!(!is_safe_segment(""));
+    assert!(!is_safe_segment("."));
+    assert!(!is_safe_segment(".."));
+    assert!(!is_safe_segment("a/b"));
+
+    let raw = r#"{"data":[
+        {"id":"key-only","name":"Key Only","methods":[{"type":"key"}]},
+        {"id":"oauth-prov","name":"OAuth Prov","methods":[{"type":"oauth","id":"dev","form":[{"key":"region","choices":[{"value":"us","label":"US"}]}]}]},
+        {"id":"demo-go","name":"Demo Go","methods":[{"type":"key"}]},
+        {"id":"connected-prov","name":"Connected","methods":[{"type":"key"}],"connections":[{"id":"cred_1","label":"Work","method":"key"}]}
+    ]}"#;
+    let parsed = parse_integrations_json(raw, "demo").unwrap();
+    let ids: Vec<&str> = parsed.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, vec!["connected-prov", "demo-go", "oauth-prov", "key-only"]);
+
+    let merged = merge_form_answers(Some(&parsed[2].methods[0]), &BTreeMap::new());
+    assert_eq!(merged.get("region").and_then(|v| v.as_str()), Some("us"));
+
+    assert_eq!(
+        extract_oauth_code(None, Some("https://auth.example.test/device?user_code=ABCD-1234"))
+            .as_deref(),
+        Some("ABCD-1234")
+    );
+    assert_eq!(
+        classify_oauth_challenge(Some("code"), None),
+        AcpAuthChallengeKind::PasteCodeBack
+    );
+    assert_eq!(
+        classify_oauth_challenge(None, Some("ABCD-1234")),
+        AcpAuthChallengeKind::EnterCodeOnSite
+    );
+    assert_eq!(
+        extract_api_error(r#"{"data":{"message":"Bad key"}}"#, 401),
+        "Bad key"
+    );
 }

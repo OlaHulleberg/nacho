@@ -8,8 +8,9 @@ use nacho_contracts::ui::{
 use serde_json::json;
 
 use crate::manifest::{ID, UI_SERVICE};
-use crate::model::{ComputeView, provider_ready};
+use crate::model::{ComputeView, is_multi_provider_harness, provider_ready};
 use crate::state::{ActiveSheet, ComputeUiState};
+use crate::ui::integrations;
 use crate::ui::primitives::{
     Btn, SegItem, bold, boxed, feedback_box, hrow, icon_badge, input_with_action, segmented, text,
     vcol,
@@ -449,6 +450,9 @@ fn harness_row(
     acp: &ListAcpRemoteRes,
     harness: &AcpHarnessProfile,
 ) -> UiNode {
+    if is_multi_provider_harness(harness) {
+        return multi_provider_harness_row(view, ui_state, acp, harness);
+    }
     let auth = view.auth_for(&harness.id);
     let signed_in = auth.is_some_and(|st| st.state == AcpAuthState::SignedIn);
     let host_ready = view.active_host_ready();
@@ -496,6 +500,64 @@ fn harness_row(
         0,
         vec![header, harness_expanded_panel(acp, harness, &auth_view)],
     )
+}
+
+fn multi_provider_harness_row(
+    view: &ComputeView,
+    ui_state: &ComputeUiState,
+    acp: &ListAcpRemoteRes,
+    harness: &AcpHarnessProfile,
+) -> UiNode {
+    let host_ready = view.active_host_ready();
+    let expanded = ui_state.expanded_agent.as_deref() == Some(harness.id.as_str());
+    let host_label = view
+        .active_acp_host()
+        .map_or_else(|| "no host".to_owned(), |h| h.label.clone());
+    let (dot_tone, subtitle) =
+        integrations::multi_provider_subtitle(view, ui_state, harness, &host_label);
+    let trailing = integrations::multi_provider_trailing(view, ui_state, harness, host_ready);
+    let header = agent_row_header(AgentRowSpec {
+        id: &harness.id,
+        icon: harness.icon.as_deref().unwrap_or("terminal"),
+        label: &harness.label,
+        subtitle: &subtitle,
+        dot_tone,
+        expanded,
+        trailing,
+    });
+    if !expanded {
+        return header;
+    }
+    let mut rows = integrations::multi_provider_section(view, ui_state, harness, &host_label);
+    append_harness_settings_rows(&mut rows, acp, harness);
+    vcol(0, vec![header, inline_panel(rows)])
+}
+
+fn append_harness_settings_rows(
+    rows: &mut Vec<UiNode>,
+    acp: &ListAcpRemoteRes,
+    harness: &AcpHarnessProfile,
+) {
+    if !acp.hosts.is_empty() {
+        rows.push(harness_host_row(acp, harness));
+    }
+    rows.push(harness_toggle_row(
+        &format!("compute-picker-{}", harness.id),
+        "Show in model picker",
+        harness.enabled,
+        "toggle_harness",
+        json!({ "harness_id": harness.id, "enabled": !harness.enabled }),
+    ));
+    rows.push(harness_toggle_row(
+        &format!("compute-mcp-only-{}", harness.id),
+        "Nacho MCP tools only",
+        harness.disable_default_tools,
+        "toggle_mcp_only",
+        json!({
+            "harness_id": harness.id,
+            "disable_default_tools": !harness.disable_default_tools,
+        }),
+    ));
 }
 
 fn harness_auth_control(
@@ -567,26 +629,7 @@ fn harness_expanded_panel(
     auth: &HarnessAuthView<'_>,
 ) -> UiNode {
     let mut rows = vec![harness_auth_row(harness, auth)];
-    if !acp.hosts.is_empty() {
-        rows.push(harness_host_row(acp, harness));
-    }
-    rows.push(harness_toggle_row(
-        &format!("compute-picker-{}", harness.id),
-        "Show in model picker",
-        harness.enabled,
-        "toggle_harness",
-        json!({ "harness_id": harness.id, "enabled": !harness.enabled }),
-    ));
-    rows.push(harness_toggle_row(
-        &format!("compute-mcp-only-{}", harness.id),
-        "Nacho MCP tools only",
-        harness.disable_default_tools,
-        "toggle_mcp_only",
-        json!({
-            "harness_id": harness.id,
-            "disable_default_tools": !harness.disable_default_tools,
-        }),
-    ));
+    append_harness_settings_rows(&mut rows, acp, harness);
     inline_panel(rows)
 }
 

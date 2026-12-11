@@ -149,6 +149,7 @@ pub(crate) async fn start_auth(
         stdin: None,
         child: None,
         cancel_tx: Some(cancel_tx),
+        remote_oauth: None,
         expires_at: Instant::now() + Duration::from_secs(timeout_secs),
     }));
     state

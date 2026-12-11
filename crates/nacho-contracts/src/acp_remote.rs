@@ -284,6 +284,22 @@ pub enum AcpAuthState {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpIntegrationApiSpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub serve_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basic_user: Option<String>,
+    pub list_path: String,
+    pub connect_key_path: String,
+    pub connect_oauth_path: String,
+    pub poll_oauth_path: String,
+    pub complete_oauth_path: String,
+    pub delete_credential_path: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpHarnessAuthSpec {
     #[serde(default)]
     pub challenge_kind: AcpAuthChallengeKind,
@@ -303,6 +319,82 @@ pub struct AcpHarnessAuthSpec {
     pub install_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_auth_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_api: Option<AcpIntegrationApiSpec>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpIntegrationMethodKind {
+    #[default]
+    Key,
+    OAuth,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpIntegrationFormChoice {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpIntegrationFormField {
+    pub key: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<AcpIntegrationFormChoice>,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpIntegrationMethod {
+    pub id: String,
+    #[serde(default)]
+    pub kind: AcpIntegrationMethodKind,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub form: Vec<AcpIntegrationFormField>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpIntegrationConnection {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub removable: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpIntegrationInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<AcpIntegrationMethod>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<AcpIntegrationConnection>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpHarnessIntegrations {
+    pub harness_id: String,
+    #[serde(default)]
+    pub host_id: String,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integrations: Vec<AcpIntegrationInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,6 +475,66 @@ pub struct AcpAuthSubmitReq {
 pub struct AcpAuthSetKeyReq {
     pub harness_id: String,
     pub secret: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpConnectIntegrationKeyReq {
+    pub harness_id: String,
+    pub integration_id: String,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub answers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpStartIntegrationOAuthReq {
+    pub harness_id: String,
+    pub integration_id: String,
+    pub method_id: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub answers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpDisconnectIntegrationReq {
+    pub harness_id: String,
+    pub credential_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyInstallReq {
+    pub harness: AcpHarnessProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyIntegrationsListReq {
+    pub harness: AcpHarnessProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyIntegrationKeyReq {
+    pub harness: AcpHarnessProfile,
+    pub integration_id: String,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub answers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyIntegrationOAuthReq {
+    pub harness: AcpHarnessProfile,
+    pub integration_id: String,
+    pub method_id: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub answers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyIntegrationDisconnectReq {
+    pub harness: AcpHarnessProfile,
+    pub credential_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,6 +626,8 @@ pub struct ListAcpRemoteRes {
     pub harnesses: Vec<AcpHarnessProfile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auth_statuses: Vec<AcpAuthStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harness_integrations: Vec<AcpHarnessIntegrations>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
