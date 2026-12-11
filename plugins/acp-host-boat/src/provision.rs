@@ -42,47 +42,20 @@ pub(crate) async fn ensure_proxy_ready<H: Host>(
         return Ok(());
     }
     if state == ProxyProbe::Stopped {
-        report_status(
-            host,
-            cfg,
-            session_id,
-            "Starting Nacho agent runtime on Boat.dev...",
-        )
-        .await;
-        if start_and_verify(host, cfg, sandbox_id, idle_secs).await? {
+        if start_proxy_with_status(host, cfg, sandbox_id, idle_secs, session_id).await? {
             return Ok(());
         }
         install_or_update(host, cfg, sandbox_id, true, session_id).await?;
     } else {
-        install_or_update(
-            host,
-            cfg,
-            sandbox_id,
-            state == ProxyProbe::Outdated,
-            session_id,
-        )
-        .await?;
+        let outdated = state == ProxyProbe::Outdated;
+        install_or_update(host, cfg, sandbox_id, outdated, session_id).await?;
     }
-    report_status(
-        host,
-        cfg,
-        session_id,
-        "Starting Nacho agent runtime on Boat.dev...",
-    )
-    .await;
-    if start_and_verify(host, cfg, sandbox_id, idle_secs).await? {
+    if start_proxy_with_status(host, cfg, sandbox_id, idle_secs, session_id).await? {
         return Ok(());
     }
     if state == ProxyProbe::Missing {
         install_or_update(host, cfg, sandbox_id, true, session_id).await?;
-        report_status(
-            host,
-            cfg,
-            session_id,
-            "Starting Nacho agent runtime on Boat.dev...",
-        )
-        .await;
-        if start_and_verify(host, cfg, sandbox_id, idle_secs).await? {
+        if start_proxy_with_status(host, cfg, sandbox_id, idle_secs, session_id).await? {
             return Ok(());
         }
     }
@@ -90,6 +63,18 @@ pub(crate) async fn ensure_proxy_ready<H: Host>(
         "boat_acp_proxy_start",
         "Nacho agent runtime installed on Boat.dev, but failed to start cleanly.",
     ))
+}
+
+async fn start_proxy_with_status<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    sandbox_id: &str,
+    idle_secs: u64,
+    session_id: Option<&str>,
+) -> Result<bool, HostError> {
+    let msg = "Starting Nacho agent runtime on Boat.dev...";
+    report_status(host, cfg, session_id, msg).await;
+    start_and_verify(host, cfg, sandbox_id, idle_secs).await
 }
 
 async fn probe_proxy<H: Host>(

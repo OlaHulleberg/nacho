@@ -300,7 +300,12 @@ fn paste_code_challenge_body(
         });
         nodes.push(poll_button(&att.attempt_id, "Refresh link"));
     }
-    let field_id = format!("compute-code-{}", harness.id);
+    nodes.push(paste_code_form(&harness.id, &att.attempt_id));
+    nodes
+}
+
+fn paste_code_form(harness_id: &str, attempt_id: &str) -> UiNode {
+    let field_id = format!("compute-code-{harness_id}");
     let input = UiNode::TextInput {
         field_id: field_id.clone(),
         placeholder: "Paste authorization code from browser".to_owned(),
@@ -316,19 +321,18 @@ fn paste_code_challenge_body(
         .label("Verify & Sign in")
         .variant(ButtonVariant::Primary)
         .payload(json!({
-            "harness_id": harness.id,
-            "attempt_id": att.attempt_id,
+            "harness_id": harness_id,
+            "attempt_id": attempt_id,
         }))
         .fields(vec![field_id])
         .build();
-    nodes.push(vcol(
+    vcol(
         6,
         vec![
             text("Authorization code", TextSize::Xs, UiTone::Muted),
             input_with_action(input, submit),
         ],
-    ));
-    nodes
+    )
 }
 
 fn device_code_challenge_body(

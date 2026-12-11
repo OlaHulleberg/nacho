@@ -401,13 +401,12 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
     );
     let registered = state::find_registered(&loaded, &preset.id).unwrap_or(preset);
     let key_src = presets::key_source(registered, account_config.as_ref());
-    let ready = key_src != KeySource::Missing && !model.is_empty();
     Ok(ResolveModelRes {
         config,
         provider_label: preset.label.clone(),
         supports_vision,
         context_window: catalog_caps.as_ref().and_then(|caps| caps.context_window),
-        ready,
+        ready: key_src != KeySource::Missing && !model.is_empty(),
     })
 }
 

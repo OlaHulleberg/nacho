@@ -340,63 +340,22 @@ struct CategoryTheme {
 }
 
 fn category_theme(category: &str) -> CategoryTheme {
-    match category.trim().to_ascii_lowercase().as_str() {
-        "providers" => CategoryTheme {
-            icon: "cpu",
-            label: "Providers",
-            bg: "#f59e0b26",
-            border: "#f59e0b55",
-            fg: "#fbbf24",
-            card_hover: "#f59e0b14",
-        },
-        "ui" => CategoryTheme {
-            icon: "layout-grid",
-            label: "UI",
-            bg: "#8b5cf626",
-            border: "#a78bfa55",
-            fg: "#c4b5fd",
-            card_hover: "#8b5cf614",
-        },
-        "runtimes" => CategoryTheme {
-            icon: "cloud",
-            label: "Runtimes",
-            bg: "#06b6d426",
-            border: "#22d3ee55",
-            fg: "#67e8f9",
-            card_hover: "#06b6d414",
-        },
-        "tools" => CategoryTheme {
-            icon: "wrench",
-            label: "Tools",
-            bg: "#10b98126",
-            border: "#34d39955",
-            fg: "#6ee7b7",
-            card_hover: "#10b98114",
-        },
-        "core" => CategoryTheme {
-            icon: "layers",
-            label: "Core",
-            bg: "#3b82f626",
-            border: "#60a5fa55",
-            fg: "#93c5fd",
-            card_hover: "#3b82f614",
-        },
-        "themes" => CategoryTheme {
-            icon: "palette",
-            label: "Themes",
-            bg: "#ec489926",
-            border: "#f472b655",
-            fg: "#f9a8d4",
-            card_hover: "#ec489914",
-        },
-        _ => CategoryTheme {
-            icon: "package",
-            label: "Plugin",
-            bg: "#6366f124",
-            border: "#818cf850",
-            fg: "#a5b4fc",
-            card_hover: "#6366f112",
-        },
+    let (icon, label, bg, border, fg, card_hover) = match category.trim().to_ascii_lowercase().as_str() {
+        "providers" => ("cpu", "Providers", "#f59e0b26", "#f59e0b55", "#fbbf24", "#f59e0b14"),
+        "ui" => ("layout-grid", "UI", "#8b5cf626", "#a78bfa55", "#c4b5fd", "#8b5cf614"),
+        "runtimes" => ("cloud", "Runtimes", "#06b6d426", "#22d3ee55", "#67e8f9", "#06b6d414"),
+        "tools" => ("wrench", "Tools", "#10b98126", "#34d39955", "#6ee7b7", "#10b98114"),
+        "core" => ("layers", "Core", "#3b82f626", "#60a5fa55", "#93c5fd", "#3b82f614"),
+        "themes" => ("palette", "Themes", "#ec489926", "#f472b655", "#f9a8d4", "#ec489914"),
+        _ => ("package", "Plugin", "#6366f124", "#818cf850", "#a5b4fc", "#6366f112"),
+    };
+    CategoryTheme {
+        icon,
+        label,
+        bg,
+        border,
+        fg,
+        card_hover,
     }
 }
 

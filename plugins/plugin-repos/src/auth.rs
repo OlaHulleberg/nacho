@@ -323,16 +323,7 @@ async fn start_pkce_flow<H: Host>(
         registration_endpoint.as_deref(),
     )
     .await?;
-    let loopback: StartLoopbackRes = call_json(
-        host,
-        services::BROWSER_AUTH,
-        "start_loopback_callback",
-        &StartLoopbackReq {
-            path: Some("/callback".to_owned()),
-            port: None,
-        },
-    )
-    .await?;
+    let loopback = start_pkce_loopback(host).await?;
     let effective_client_id =
         resolve_pkce_client_id(host, client_id, reg_ep.as_deref(), &loopback.redirect_uri).await?;
     let verifier = random_urlsafe(32)?;
@@ -361,6 +352,19 @@ async fn start_pkce_flow<H: Host>(
         allowed_hosts,
     };
     finish_pkce_flow(host, repo_id, loopback.callback_id, &state, session).await
+}
+
+async fn start_pkce_loopback<H: Host>(host: &H) -> Result<StartLoopbackRes, HostError> {
+    call_json(
+        host,
+        services::BROWSER_AUTH,
+        "start_loopback_callback",
+        &StartLoopbackReq {
+            path: Some("/callback".to_owned()),
+            port: None,
+        },
+    )
+    .await
 }
 
 async fn finish_pkce_flow<H: Host>(
