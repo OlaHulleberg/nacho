@@ -23,6 +23,7 @@ use crate::state::{ProxyState, command_in_path, random_hex_secret};
 const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 600;
 const INITIAL_WAIT_MS: u64 = 2500;
 const RESPOND_WAIT_MS: u64 = 3000;
+const LOOPBACK_WAIT_MS: u64 = 15_000;
 const STATUS_TIMEOUT_SECS: u64 = 10;
 const INSTALL_TIMEOUT_SECS: u64 = 180;
 
@@ -226,7 +227,7 @@ pub(crate) async fn respond_auth(
             guard.snapshot.detail = Some("Completing browser callback...".to_owned());
         }
         replay_loopback_callback(&local_url).await?;
-        wait_for_exit(&record, RESPOND_WAIT_MS).await;
+        wait_for_exit(&record, LOOPBACK_WAIT_MS).await;
         refresh_attempt_exit(&record).await;
         return Ok(record.lock().await.snapshot.clone());
     }
@@ -266,22 +267,55 @@ fn parse_loopback_callback_url(raw: &str) -> Option<String> {
 
 async fn replay_loopback_callback(url: &str) -> Result<(), String> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| format!("Failed building callback client: {err}"))?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|err| format!("Failed delivering local OAuth callback: {err}"))?;
-    if resp.status().as_u16() >= 500 {
-        return Err(format!(
-            "Local OAuth callback server returned HTTP {}",
-            resp.status().as_u16()
-        ));
+    let mut current = url.to_owned();
+    for _ in 0..5 {
+        let resp = client
+            .get(&current)
+            .send()
+            .await
+            .map_err(|err| format!("Failed delivering local OAuth callback: {err}"))?;
+        let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            let Some(next) = resolve_loopback_redirect(&current, &resp) else {
+                return Ok(());
+            };
+            current = next;
+            continue;
+        }
+        if status >= 400 {
+            let body = resp.text().await.unwrap_or_default();
+            let detail = first_error_line(&strip_ansi(&body))
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(format!("Local OAuth callback failed: {detail}"));
+        }
+        return Ok(());
     }
     Ok(())
+}
+
+fn resolve_loopback_redirect(current: &str, resp: &reqwest::Response) -> Option<String> {
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)?
+        .to_str()
+        .ok()?
+        .trim();
+    if location.is_empty() {
+        return None;
+    }
+    if let Some(abs) = parse_loopback_callback_url(location) {
+        return Some(abs);
+    }
+    if location.starts_with('/') {
+        let (scheme, after) = current.split_once("://")?;
+        let authority = after.split('/').next()?;
+        return Some(format!("{scheme}://{authority}{location}"));
+    }
+    None
 }
 
 pub(crate) async fn cancel_auth(state: &ProxyState, attempt_id: &str) -> bool {

@@ -523,3 +523,89 @@ async fn acp_delegated_browser_auth_flow_works() {
         .unwrap();
     assert_eq!(logged_out.state, AcpAuthState::SignedOut);
 }
+
+const MOCK_LOOPBACK_SERVER_SCRIPT: &str = r#"from http.server import BaseHTTPRequestHandler, HTTPServer
+done = False
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        global done
+        if self.path.startswith("/auth/callback?code=ok"):
+            self.send_response(302)
+            self.send_header("Location", "/success?ok=1")
+            self.end_headers()
+        elif self.path.startswith("/success?ok=1"):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+            done = True
+        else:
+            self.send_response(404)
+            self.end_headers()
+srv = HTTPServer(("127.0.0.1", 0), H)
+port = srv.server_port
+print(f"https://auth.example.test/oauth?redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fauth%2Fcallback", flush=True)
+while not done:
+    srv.handle_request()
+print("Logged in as dev@example.com", flush=True)
+"#;
+
+#[tokio::test]
+async fn loopback_callback_follows_local_success_redirect_and_signs_in() {
+    use nacho_contracts::acp_remote::{
+        AcpAuthChallengeKind, AcpAuthState, AcpHarnessAuthSpec, AcpProxyAuthStartReq,
+    };
+
+    let harness = AcpHarnessProfile {
+        id: "mock-loopback".to_owned(),
+        plugin_id: None,
+        label: "Mock Loopback".to_owned(),
+        icon: None,
+        description: String::new(),
+        command: "python3".to_owned(),
+        args: Vec::new(),
+        protocol: AcpProtocol::AcpStdio,
+        priority: 95,
+        disable_default_tools: true,
+        enabled: true,
+        launch: AcpHarnessLaunchSpec::default(),
+        auth: Some(AcpHarnessAuthSpec {
+            challenge_kind: AcpAuthChallengeKind::AwaitApproval,
+            login_args: vec![
+                "-u".to_owned(),
+                "-c".to_owned(),
+                MOCK_LOOPBACK_SERVER_SCRIPT.to_owned(),
+            ],
+            ..AcpHarnessAuthSpec::default()
+        }),
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
+    };
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let started = crate::auth::start_auth(
+        &state,
+        AcpProxyAuthStartReq {
+            harness,
+            timeout_secs: Some(30),
+        },
+    )
+    .await
+    .unwrap();
+    let url = started.verification_url.unwrap();
+    let port_part = url
+        .split("127.0.0.1%3A")
+        .nth(1)
+        .unwrap()
+        .split("%2F")
+        .next()
+        .unwrap();
+    let scheme = "http";
+    let cb = format!("{scheme}://127.0.0.1:{port_part}/auth/callback?code=ok");
+    let finished = crate::auth::respond_auth(&state, &started.attempt_id, &cb)
+        .await
+        .unwrap();
+    assert_eq!(finished.state, AcpAuthState::SignedIn);
+    assert_eq!(finished.identity.as_deref(), Some("dev@example.com"));
+}
