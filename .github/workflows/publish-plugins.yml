@@ -2,6 +2,16 @@ name: Publish Signed Plugin Repository
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - "plugins/**"
+      - "crates/nacho-contracts/**"
+      - "crates/nacho-sdk/**"
+      - "crates/nacho-wit/**"
+      - "scripts/build-wasm-plugins.sh"
+      - "scripts/detect-changed-plugins.sh"
+      - ".github/workflows/publish-plugins.yml"
     tags:
       - "plugins-v*"
   workflow_dispatch:
@@ -9,10 +19,18 @@ on:
       tag:
         description: "GitHub Release tag for plugin WASM artifacts"
         required: true
-        default: "plugins-v0.1.0"
+        default: "plugins-latest"
+      rebuild_all:
+        description: "Rebuild every WASM plugin instead of only changed ones"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+
+concurrency:
+  group: publish-plugins-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -20,41 +38,80 @@ jobs:
     environment: production
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip2,wasm32-unknown-unknown
 
-      - name: Build all WASM plugins
-        run: bash scripts/build-wasm-plugins.sh target/wasm-plugins
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wasm-plugins-v1
+          cache-all-crates: true
 
-      - name: Determine release tag
-        id: tag
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Publish WASM artifacts to GitHub Release
+      - name: Determine release tag and target plugins
+        id: plan
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ steps.tag.outputs.name }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" target/wasm-plugins/*.wasm --clobber
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
           else
-            gh release create "$TAG" target/wasm-plugins/*.wasm \
-              --title "Nacho Plugins $TAG" \
-              --notes "Signed wasm32-wasip2 components for the Nacho decentralized plugin repository."
+            TAG="plugins-latest"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          mkdir -p target/merge
+          if gh release download "$TAG" -p repo-index.json -O target/merge/existing-index.json 2>/dev/null; then
+            echo "Loaded existing index from release $TAG"
+          elif curl -fsSL "https://repo.nachoapp.dev/index.json" -o target/merge/existing-index.json 2>/dev/null; then
+            echo "Loaded existing index from repo.nachoapp.dev"
+          elif [ -f plugins/plugin-repos/worker/repo-index.json ]; then
+            cp plugins/plugin-repos/worker/repo-index.json target/merge/existing-index.json
+            echo "Loaded baseline index from repo"
           fi
 
-      - name: Build and sign repo-index.json
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.rebuild_all }}" = "true" ]; then
+            PLUGINS="$(bash scripts/detect-changed-plugins.sh --all)"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]] || [ ! -s target/merge/existing-index.json ]; then
+            PLUGINS="$(bash scripts/detect-changed-plugins.sh --all)"
+          else
+            PLUGINS="$(bash scripts/detect-changed-plugins.sh "${{ github.event.before }}" "${{ github.sha }}")"
+          fi
+
+          echo "plugins<<EOF" >> "$GITHUB_OUTPUT"
+          echo "$PLUGINS" >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$(echo "$PLUGINS" | tr -d '[:space:]')" ]; then
+            echo "has_candidates=false" >> "$GITHUB_OUTPUT"
+            echo "No cdylib plugin directories changed."
+          else
+            echo "has_candidates=true" >> "$GITHUB_OUTPUT"
+            echo "Target plugins to build:"
+            echo "$PLUGINS"
+          fi
+
+      - name: Build changed WASM plugins
+        if: steps.plan.outputs.has_candidates == 'true'
+        run: |
+          mapfile -t TARGETS <<< "${{ steps.plan.outputs.plugins }}"
+          bash scripts/build-wasm-plugins.sh target/wasm-plugins "${TARGETS[@]}"
+
+      - name: Diff SHA-256, merge, and sign repo-index.json
+        id: sign
+        if: steps.plan.outputs.has_candidates == 'true'
         env:
           NACHO_REPO_SIGNING_KEY: ${{ secrets.NACHO_REPO_SIGNING_KEY }}
         run: |
-          TAG="${{ steps.tag.outputs.name }}"
+          TAG="${{ steps.plan.outputs.tag }}"
+          MERGE_ARG=()
+          if [ -s target/merge/existing-index.json ]; then
+            MERGE_ARG=(--merge-index target/merge/existing-index.json)
+          fi
           cargo run --manifest-path plugins/plugin-repos/publisher/Cargo.toml --release -- \
             build-index \
             --plugins-dir plugins \
@@ -62,18 +119,46 @@ jobs:
             --release-base-url "https://github.com/${{ github.repository }}/releases/download/${TAG}" \
             --repo-url "https://repo.nachoapp.dev" \
             --repo-owner "Ola Hulleberg" \
+            "${MERGE_ARG[@]}" \
+            --content-hash \
+            --upload-dir target/wasm-upload \
+            --changed-out target/changed-plugins.txt \
             --out plugins/plugin-repos/worker/repo-index.json
           cargo run --manifest-path plugins/plugin-repos/publisher/Cargo.toml --release -- \
             verify plugins/plugin-repos/worker/repo-index.json
+          if [ -s target/changed-plugins.txt ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Changed plugins:"
+            cat target/changed-plugins.txt
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "All rebuilt WASM binaries matched existing SHA-256; skipping release upload."
+          fi
 
-      - name: Deploy Rust Cloudflare Worker
+      - name: Publish changed WASM artifacts and signed index to GitHub Release
+        if: steps.sign.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.plan.outputs.tag }}"
+          cp plugins/plugin-repos/worker/repo-index.json target/wasm-upload/repo-index.json
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" target/wasm-upload/* --clobber
+          else
+            gh release create "$TAG" target/wasm-upload/* \
+              --title "Nacho Plugins ($TAG)" \
+              --notes "Incrementally published, Ed25519-signed wasm32-wasip2 plugins for Nacho."
+          fi
+
+      - name: Deploy repo.nachoapp.dev Cloudflare Worker
+        if: steps.sign.outputs.changed == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         working-directory: plugins/plugin-repos/worker
         run: |
           if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
-            echo "CLOUDFLARE_API_TOKEN not configured; skipping deploy."
+            echo "CLOUDFLARE_API_TOKEN not configured; skipping repo worker deploy."
             exit 0
           fi
           npx --yes wrangler deploy
