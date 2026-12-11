@@ -82,11 +82,10 @@ async fn show_all_previous_agents<H: Host>(host: &H) -> Result<UiActionRes, Host
 }
 
 async fn toggle_changes<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    let next = !state::load_changes_expanded(host).await;
+    let mut studio = state::load(host).await?;
+    let next = studio.selected_file.is_none() && !state::load_changes_expanded(host).await;
     state::save_changes_expanded(host, next).await?;
-    if !next {
-        let mut studio = state::load(host).await?;
-        studio.selected_file = None;
+    if !next && studio.selected_file.take().is_some() {
         state::save(host, &studio).await?;
     }
     state::emit_updated(host).await?;
@@ -136,7 +135,8 @@ async fn sleep_compute<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
             None => return Ok(failed("no active session".to_owned())),
         },
     };
-    match compute::sleep(host, &session_id).await {
+    let sandbox = payload["sandbox"].as_bool().unwrap_or_default();
+    match compute::sleep(host, &session_id, sandbox).await {
         Ok(status) => {
             state::emit_updated(host).await?;
             Ok(done(json!({ "state": status.state })))

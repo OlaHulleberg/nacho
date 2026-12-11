@@ -12,6 +12,8 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
+mod agent_icons;
+mod card;
 mod remote;
 
 #[derive(Default)]
@@ -27,10 +29,18 @@ struct FakeHost {
     remote_status: Mutex<Value>,
     remote_running: Mutex<Vec<String>>,
     calls: Mutex<Vec<String>>,
+    responses: BTreeMap<String, Value>,
 }
 
 impl FakeHost {
+    fn respond(&mut self, service: &str, method: &str, response: Value) {
+        self.responses.insert(format!("{service}.{method}"), response);
+    }
+
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
+        if let Some(response) = self.responses.get(&format!("{service}.{method}")) {
+            return Ok(response.clone());
+        }
         match (service, method) {
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),

@@ -1,72 +1,82 @@
+mod icons;
+
+use std::collections::BTreeSet;
+
+pub(crate) use icons::AgentIcons;
 use nacho_contracts::orchestration::{
     DelegatedTask, ListTasksReq, ListTasksRes, TaskRole, WorkState,
 };
 use nacho_contracts::services;
-use nacho_contracts::session::{ListSessionsRes, SessionMeta};
 use nacho_contracts::swarm::{
     ListSwarmsRes, SwarmBoard, SwarmMember, SwarmMemberState, SwarmMessage, SwarmReadReq,
     SwarmReadRes,
 };
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, DropdownItem, Justify, MenuDivider, NodeStyle,
-    SurfaceBg, TextSize, UiNode, UiTone,
+    Align, Axis, ButtonVariant, DropdownItem, Justify, MenuDivider, NodeStyle, SurfaceBg, TextSize,
+    UiNode, UiTone,
 };
 use serde_json::{Value, json};
 
 use crate::host::{Host, call_json};
+use crate::lineage::{self, LineageView};
 use crate::manifest::ID;
 use crate::nodes::{self, Action};
 use crate::state::StudioState;
 
+const TASK_LIMIT: usize = 12;
+
 pub(crate) struct AgentsView {
-    pub tasks: Vec<DelegatedTask>,
-    pub board: Option<SwarmBoard>,
-    pub messages: Vec<SwarmMessage>,
+    tasks: Vec<DelegatedTask>,
+    board: Option<SwarmBoard>,
+    messages: Vec<SwarmMessage>,
     pub active_count: usize,
+    pub lineage: LineageView,
+    pub icons: AgentIcons,
+}
+
+impl AgentsView {
+    fn use_lineage_panel(&self) -> bool {
+        self.tasks.is_empty() && self.board.is_none() && self.lineage.has_any()
+    }
 }
 
 pub(crate) async fn load<H: Host>(host: &H, studio: &StudioState) -> AgentsView {
-    let root_sid = resolve_root_session(host, studio.selected_session_id.as_deref()).await;
-    let scope = root_sid.as_deref().or(studio.selected_session_id.as_deref());
+    let sessions = lineage::load_sessions(host).await;
+    let selected = studio.selected_session_id.as_deref();
+    let scope = selected.map(|id| lineage::root_of(id, &sessions));
     let tasks = load_tasks(host, scope).await;
-    let (board, messages) = load_swarm(host, studio.selected_session_id.as_deref(), scope).await;
-    let running_tasks = tasks
-        .iter()
-        .filter(|task| matches!(task.work_state, WorkState::Working | WorkState::WaitingForChildren))
-        .count();
-    let active_workers = board.as_ref().map_or(0, |item| {
-        item.members
-            .iter()
-            .filter(|m| !m.is_coordinator && m.state != SwarmMemberState::Killed)
-            .count()
-    });
-    AgentsView {
+    let (board, messages) = load_swarm(host, selected, scope).await;
+    let mut active = active_sessions(&tasks, board.as_ref());
+    let lineage = lineage::load(host, studio, &sessions, &active).await;
+    active.extend(lineage.running.iter().map(|e| e.session.id.clone()));
+    let mut view = AgentsView {
         tasks,
         board,
         messages,
-        active_count: running_tasks + active_workers,
-    }
+        active_count: active.len(),
+        lineage,
+        icons: AgentIcons::default(),
+    };
+    view.icons = icons::load(host, &view, studio.drawer_is("agents")).await;
+    view
 }
 
-async fn resolve_root_session<H: Host>(host: &H, selected: Option<&str>) -> Option<String> {
-    let mut current = selected?.to_owned();
-    let list: ListSessionsRes =
-        call_json(host, services::SESSION, "list_sessions", &Value::Null)
-            .await
-            .ok()?;
-    for _ in 0..8 {
-        let Some(meta) = list.sessions.iter().find(|s: &&SessionMeta| s.id == current) else {
-            break;
-        };
-        if !meta.is_subagent() {
-            return Some(meta.id.clone());
-        }
-        let Some(parent) = meta.parent_session_id.clone() else {
-            break;
-        };
-        current = parent;
-    }
-    Some(current)
+fn active_sessions(tasks: &[DelegatedTask], board: Option<&SwarmBoard>) -> BTreeSet<String> {
+    let tasks = tasks
+        .iter()
+        .filter(|task| {
+            matches!(
+                task.work_state,
+                WorkState::Working | WorkState::WaitingForChildren
+            )
+        })
+        .map(|task| task.child_session_id.clone());
+    let workers = board
+        .into_iter()
+        .flat_map(|board| &board.members)
+        .filter(|m| !m.is_coordinator && m.state == SwarmMemberState::Working)
+        .map(|m| m.session_id.clone());
+    tasks.chain(workers).collect()
 }
 
 async fn load_tasks<H: Host>(host: &H, session_id: Option<&str>) -> Vec<DelegatedTask> {
@@ -132,44 +142,46 @@ async fn load_swarm<H: Host>(
 
 pub(crate) fn panel(view: &AgentsView, studio: &StudioState) -> Vec<UiNode> {
     let mut children = Vec::new();
-    children.push(section_header("Subagents", view.tasks.len()));
-    if view.tasks.is_empty() {
-        children.push(nodes::text(
-            "No delegated subagents yet. Ask Nacho to delegate parallel research, coding, or review.",
-            TextSize::Xs,
-            UiTone::Muted,
-        ));
+    if view.use_lineage_panel() {
+        children.push(lineage::section(&view.lineage, &view.icons, false));
     } else {
-        for task in view.tasks.iter().take(12) {
-            children.push(task_card(task, studio.selected_session_id.as_deref()));
+        children.push(section_header("bot", "Subagents", view.tasks.len()));
+        if view.tasks.is_empty() {
+            children.push(nodes::text(
+                "No delegated tasks in this thread.",
+                TextSize::Xs,
+                UiTone::Muted,
+            ));
+        }
+        for task in view.tasks.iter().take(TASK_LIMIT) {
+            let icon = view.icons.for_session(&task.child_session_id);
+            children.push(task_card(task, studio.selected_session_id.as_deref(), icon));
         }
     }
     children.push(UiNode::Divider);
-    children.extend(swarm_section(view));
+    children.extend(swarm_section(view, studio.selected_session_id.as_deref()));
     children
 }
 
-fn section_header(label: &str, count: usize) -> UiNode {
-    let title = if count > 0 {
-        format!("{label} · {count}")
-    } else {
-        label.to_owned()
-    };
+fn section_header(icon: &str, label: &str, count: usize) -> UiNode {
     nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            padding_y: Some(2),
-            ..NodeStyle::default()
-        },
-        vec![nodes::bold(title, TextSize::Xs, UiTone::Muted)],
+        nodes::row_style(),
+        vec![
+            nodes::row(
+                7,
+                vec![
+                    nodes::icon(icon, 15, UiTone::Accent),
+                    nodes::bold(label, TextSize::Sm, UiTone::Default),
+                ],
+            ),
+            nodes::mono(count.to_string(), TextSize::Xs, UiTone::Muted),
+        ],
     )
 }
 
-fn task_card(task: &DelegatedTask, selected_session: Option<&str>) -> UiNode {
+fn task_card(task: &DelegatedTask, selected_session: Option<&str>, icon: &str) -> UiNode {
     let active = selected_session == Some(task.child_session_id.as_str());
-    let header = task_card_header(task);
+    let header = task_card_header(task, icon);
     let meta = nodes::row(
         6,
         vec![
@@ -179,7 +191,11 @@ fn task_card(task: &DelegatedTask, selected_session: Option<&str>) -> UiNode {
     );
     let mut card_children = vec![header, meta];
     if let Some(summary) = task.summary.as_deref().or(task.error.as_deref()) {
-        card_children.push(nodes::text(truncate(summary, 96), TextSize::Xs, UiTone::Muted));
+        card_children.push(nodes::text(
+            truncate(summary, 96),
+            TextSize::Xs,
+            UiTone::Muted,
+        ));
     }
     UiNode::Clickable {
         id: format!("agent-task-{}", task.task_id),
@@ -189,8 +205,7 @@ fn task_card(task: &DelegatedTask, selected_session: Option<&str>) -> UiNode {
             padding_y: Some(8),
             gap: Some(4),
             radius: Some(8),
-            bg: Some(SurfaceBg::Card),
-            border: Some(BorderSide::All),
+            bg: active.then_some(SurfaceBg::AccentSoft),
             ..NodeStyle::default()
         },
         active,
@@ -203,7 +218,7 @@ fn task_card(task: &DelegatedTask, selected_session: Option<&str>) -> UiNode {
     }
 }
 
-fn task_card_header(task: &DelegatedTask) -> UiNode {
+fn task_card_header(task: &DelegatedTask, icon: &str) -> UiNode {
     let (state_label, state_tone) = work_state_badge(task.work_state);
     let mut right = vec![nodes::badge(state_label, state_tone)];
     if matches!(
@@ -235,7 +250,7 @@ fn task_card_header(task: &DelegatedTask) -> UiNode {
             nodes::row(
                 6,
                 vec![
-                    nodes::icon("bot", 13, state_tone),
+                    nodes::icon(icon, 16, state_tone),
                     nodes::bold(truncate(&task.title, 22), TextSize::Xs, UiTone::Default),
                 ],
             ),
@@ -244,31 +259,35 @@ fn task_card_header(task: &DelegatedTask) -> UiNode {
     )
 }
 
-fn swarm_section(view: &AgentsView) -> Vec<UiNode> {
+fn swarm_section(view: &AgentsView, selected: Option<&str>) -> Vec<UiNode> {
     let Some(board) = &view.board else {
         return vec![
-            section_header("Swarm Board", 0),
+            section_header("users", "Swarm Board", 0),
             nodes::text(
-                "Type /swarm <goal> in chat to launch a shared message board with multiple agents.",
+                "Start a board with /swarm <goal> in chat.",
                 TextSize::Xs,
                 UiTone::Muted,
             ),
         ];
     };
     let mut children = vec![
-        section_header("Swarm Board", board.members.len()),
-        nodes::row(
-            6,
-            vec![
-                nodes::icon("users", 13, UiTone::Accent),
-                nodes::bold(&board.title, TextSize::Sm, UiTone::Default),
-            ],
-        ),
+        section_header("users", "Swarm Board", board.members.len()),
+        nodes::bold(&board.title, TextSize::Sm, UiTone::Default),
     ];
     for member in &board.members {
-        children.push(member_row(board, member));
+        children.push(member_row(
+            board,
+            member,
+            selected == Some(&member.session_id),
+            view.icons.for_session(&member.session_id),
+        ));
     }
-    children.push(nodes::bold("Messages", TextSize::Xs, UiTone::Muted));
+    children.push(UiNode::Divider);
+    children.push(section_header(
+        "message-square",
+        "Messages",
+        view.messages.len(),
+    ));
     if view.messages.is_empty() {
         children.push(nodes::text(
             "No board messages yet.",
@@ -285,7 +304,7 @@ fn swarm_section(view: &AgentsView) -> Vec<UiNode> {
     children
 }
 
-fn member_row(board: &SwarmBoard, member: &SwarmMember) -> UiNode {
+fn member_row(board: &SwarmBoard, member: &SwarmMember, active: bool, icon: &str) -> UiNode {
     let (label, tone) = member_state_badge(member.state);
     let mut right = vec![nodes::badge(label, tone)];
     if !member.is_coordinator && member.state != SwarmMemberState::Killed {
@@ -306,10 +325,7 @@ fn member_row(board: &SwarmBoard, member: &SwarmMember) -> UiNode {
         );
     }
     let mut left = vec![
-        UiNode::StatusDot {
-            tone,
-            size: Some(6),
-        },
+        nodes::icon(icon, 16, tone),
         nodes::mono(format!("@{}", member.name), TextSize::Xs, UiTone::Default),
     ];
     if let Some(seq) = member.last_post_seq {
@@ -318,16 +334,10 @@ fn member_row(board: &SwarmBoard, member: &SwarmMember) -> UiNode {
     UiNode::Clickable {
         id: format!("swarm-member-{}", member.name),
         style: NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            padding_x: Some(8),
-            padding_y: Some(5),
-            radius: Some(7),
-            gap: Some(6),
-            ..NodeStyle::default()
+            bg: active.then_some(SurfaceBg::AccentSoft),
+            ..nodes::row_style()
         },
-        active: false,
+        active,
         service: "service.ui.shell".to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "select_session".to_owned(),
@@ -375,7 +385,7 @@ fn message_row(msg: &SwarmMessage) -> UiNode {
             padding_y: Some(6),
             gap: Some(3),
             radius: Some(7),
-            bg: Some(SurfaceBg::Card),
+            bg: Some(SurfaceBg::Code),
             ..NodeStyle::default()
         },
         vec![

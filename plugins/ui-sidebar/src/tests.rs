@@ -20,6 +20,7 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
+mod profile;
 mod remote;
 
 #[derive(Default)]
@@ -31,6 +32,7 @@ struct FakeHost {
     projects: Mutex<ListProjectsRes>,
     runtimes: Mutex<Option<ListRuntimesRes>>,
     accounts: Mutex<Option<Value>>,
+    updates: u64,
     assignments: Mutex<BTreeMap<String, String>>,
     bindings: Mutex<Vec<ProjectSessionReq>>,
     runtime_sets: Mutex<Vec<SetThreadRuntimeReq>>,
@@ -74,6 +76,7 @@ impl FakeHost {
             ("service.ui.shell", "register_slot_provider") => Ok(Value::Null),
             ("service.ui.shell", "render_slot") => Ok(json!({ "nodes": [] })),
             ("service.ui.shell", "list_extensions") => Ok(json!({ "views": [] })),
+            (services::PLUGIN_REPOS, "get_state") => Ok(json!({"updates_available": self.updates})),
             (services::UI, "register_keybindings") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
@@ -604,6 +607,9 @@ fn collapsed_sidebar_renders_compact_icon_rail() {
     assert!(tree.contains("toggle_sidebar"));
     assert!(tree.contains("panel-left"));
     assert!(tree.contains("new_thread"));
+    for icon in ["compact-cpu", "compact-puzzle", "compact-sliders-horizontal", "sidebar-theme"] {
+        assert!(tree.contains(icon));
+    }
     assert!(tree.contains("nav-plugins"));
     assert!(tree.contains("nav-settings"));
 }
