@@ -24,12 +24,24 @@ fn catalog_uses_contract_families_and_keeps_categories_during_search() {
     let host = catalog_host();
     let page = render(&host);
     for value in [
+        "Customize",
+        "plugins-tab-discover",
+        "plugins-tab-collections",
+        "plugins-tab-all",
+        "plugins-tab-installed",
+        "plugins-tab-updates",
+        "plugins-tab-repos",
+        "plugins-tab-local",
         "Discover",
         "Collections",
         "All plugins",
+        "Installed",
+        "Updates",
+        "Repositories",
         "Load local WASM",
         "FEATURED COLLECTION",
         "Editor’s picks",
+        "plugins-category-all",
         "plugins-category-formats",
         "plugins-category-other",
         "Runtime Registry",
@@ -38,6 +50,7 @@ fn catalog_uses_contract_families_and_keeps_categories_during_search() {
     ] {
         assert!(page.contains(value), "missing {value}");
     }
+    assert!(!page.contains("plugin-sections"));
     assert!(!page.contains("plugins-category-lone"));
     assert!(
         action(
@@ -52,6 +65,39 @@ fn catalog_uses_contract_families_and_keeps_categories_during_search() {
     assert!(!results.contains("Runtime Registry"));
     assert!(!results.contains("Editor’s picks"));
     assert!(results.contains("catalog-rare"));
+}
+
+#[test]
+fn customize_horizontal_tabs_switch_across_all_sections() {
+    let host = catalog_host();
+    for (tab, expected) in [
+        ("discover", "FEATURED COLLECTION"),
+        ("collections", "guide-0"),
+        ("all", "plugins-category-formats"),
+        ("installed", "plugins-filter-all"),
+        ("updates", "Update all"),
+        ("repos", "Repositories"),
+        ("local", "plugin_wasm_path"),
+    ] {
+        assert!(action(&host, "set_plugin_tab", json!({ "tab": tab })).ok);
+        let rendered = render(&host);
+        assert!(
+            rendered.contains(expected),
+            "tab {tab} missing {expected}"
+        );
+        assert!(!rendered.contains("plugin-sections"));
+    }
+    assert!(
+        action(
+            &host,
+            "set_plugin_category",
+            json!({ "category": "formats" })
+        )
+        .ok
+    );
+    let filtered = render(&host);
+    assert!(filtered.contains("Runtime Registry"));
+    assert!(!filtered.contains("catalog-rare"));
 }
 
 #[test]

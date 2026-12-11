@@ -554,11 +554,14 @@ fn plugins_page_exposes_all_plugins_uniformly_with_controls() {
         projects: Mutex::new(projects()),
         ..FakeHost::default()
     };
-    host.seed_studio(json!({ "active_view": "plugins" }));
+    host.seed_studio(json!({ "active_view": "plugins", "sidebar_open": true }));
     let tree = render(&host);
     for needle in [
-        "Plugins",
-        "5 / 6 active",
+        "Customize",
+        "Installed · 6",
+        "plugins-tab-installed",
+        "plugins-tab-local",
+        "Load local WASM",
         "nacho.github",
         "nacho.provider.anthropic",
         "nacho.runtime.local",
@@ -579,6 +582,11 @@ fn plugins_page_exposes_all_plugins_uniformly_with_controls() {
     ] {
         assert!(tree.contains(needle), "missing {needle}");
     }
+    assert!(!tree.contains("plugin-sections"));
+    assert!(!tree.contains("window_controls"));
+    host.seed_studio(json!({ "active_view": "plugins", "sidebar_open": false }));
+    assert!(render(&host).contains("window_controls"));
+    host.seed_studio(json!({ "active_view": "plugins", "sidebar_open": true }));
     assert!(
         action(
             &host,
@@ -587,7 +595,10 @@ fn plugins_page_exposes_all_plugins_uniformly_with_controls() {
         )
         .ok
     );
-    assert!(render(&host).contains("unload_plugin"));
+    let detail = render(&host);
+    assert!(detail.contains("unload_plugin"));
+    assert!(detail.contains("plugin-details-back"));
+    assert!(detail.contains("UI Shell"));
     assert!(!tree.contains("Protected core runtime"));
     assert!(!tree.contains("Providers & Runtimes"));
     assert!(!tree.contains("Marketplace"));

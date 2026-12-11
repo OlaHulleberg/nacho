@@ -620,3 +620,40 @@ fn focus_and_settings_preserve_panel_preferences() {
         assert_eq!(host.studio()["settings_tab"], tab);
     }
 }
+
+#[test]
+fn plugins_view_keeps_left_rail_visible_while_focus_hides_it() {
+    let host = FakeHost::default();
+    call_shell(
+        &host,
+        "register_slot_surface",
+        json!({
+            "id": "left",
+            "plugin_id": "sidebar",
+            "slot": "left_rail",
+            "priority": 10,
+            "root": { "type": "text", "value": "main-sidebar" }
+        }),
+    );
+    call_shell(
+        &host,
+        "register_slot_surface",
+        json!({
+            "id": "center",
+            "plugin_id": "conversation",
+            "slot": "center_stage",
+            "priority": 10,
+            "root": { "type": "text", "value": "main-stage" }
+        }),
+    );
+    assert!(action(&host, "set_view", json!({ "view": "plugins" })).ok);
+    let plugins_rendered = call_shell(&host, "render_ui", Value::Null).to_string();
+    assert!(plugins_rendered.contains("main-sidebar"));
+    assert!(plugins_rendered.contains("main-stage"));
+
+    assert!(action(&host, "set_view", json!({ "view": "chat" })).ok);
+    assert!(action(&host, "toggle_focus", Value::Null).ok);
+    let focused_rendered = call_shell(&host, "render_ui", Value::Null).to_string();
+    assert!(!focused_rendered.contains("main-sidebar"));
+    assert!(focused_rendered.contains("main-stage"));
+}

@@ -449,7 +449,7 @@ async fn navigates_live_views_and_renders_chat_settings_and_plugins() {
     let _ = transport.dispatch_ui_action(&to_plugins).await.expect("plugins");
     let plugins = transport.get_ui_snapshot().await.expect("plugins snap");
     let plugins_frame = render_to_string(&plugins, &mut state, 120, 30);
-    assert!(plugins_frame.contains("Plugins"));
+    assert!(plugins_frame.contains("Customize"));
     if std::env::var_os("NACHO_TUI_DUMP").is_some() {
         eprintln!("=== HERO ===\n{hero_frame}\n=== SETTINGS ===\n{settings_frame}\n=== PLUGINS ===\n{plugins_frame}");
     }

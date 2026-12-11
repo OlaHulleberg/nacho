@@ -124,15 +124,7 @@ pub(crate) fn browse(view: &PluginsViewState, state: &ReposState, night: bool) -
                 && matching(item, &query)
         })
         .collect();
-    let heading = if !query.is_empty() {
-        "Search results".into()
-    } else if view.category != "all" {
-        title(&view.category)
-    } else if view.collection.is_some() {
-        "In this collection".into()
-    } else {
-        "All plugins".into()
-    };
+    let heading = catalog_heading(view, &query);
     rows.push(nodes::row(
         9,
         vec![
@@ -140,6 +132,11 @@ pub(crate) fn browse(view: &PluginsViewState, state: &ReposState, night: bool) -
             nodes::badge(items.len().to_string(), UiTone::Muted),
         ],
     ));
+    if view.collection.is_none()
+        && let Some(chips) = navigation::category_chips(view, state)
+    {
+        rows.push(chips);
+    }
     rows.push(if items.is_empty() {
         empty_box(if state.catalog.is_empty() {
             "No catalog available. Check Repositories to sign in or sync a source."
@@ -150,6 +147,18 @@ pub(crate) fn browse(view: &PluginsViewState, state: &ReposState, night: bool) -
         grid(items, "catalog")
     });
     rows
+}
+
+fn catalog_heading(view: &PluginsViewState, query: &str) -> String {
+    if !query.is_empty() {
+        "Search results".into()
+    } else if view.category != "all" {
+        title(&view.category)
+    } else if view.collection.is_some() {
+        "In this collection".into()
+    } else {
+        "All plugins".into()
+    }
 }
 
 fn picks(view: &PluginsViewState, state: &ReposState) -> Vec<UiNode> {
