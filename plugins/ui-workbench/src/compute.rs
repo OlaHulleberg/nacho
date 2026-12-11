@@ -62,42 +62,21 @@ pub(crate) async fn remote_git_diff<H: Host>(
         .unwrap_or_default()
 }
 
-pub(crate) fn is_visible(status: &ComputeStatus) -> bool {
+pub(crate) fn is_remote(status: &ComputeStatus) -> bool {
     status.state != ComputeState::None
 }
 
+pub(crate) fn is_active(status: &ComputeStatus) -> bool {
+    matches!(status.state, ComputeState::Awake | ComputeState::Waking)
+}
+
+pub(crate) fn is_visible(status: &ComputeStatus, remote_dirty: usize) -> bool {
+    is_active(status) || (status.can_pull_changes && remote_dirty > 0)
+}
+
 pub(crate) fn section(status: &ComputeStatus, remote_dirty: usize) -> UiNode {
-    let (label, tone, icon) = state_meta(status);
-    let mut left_items = vec![
-        nodes::icon(icon, 13, tone),
-        nodes::text(label, TextSize::Xs, tone),
-    ];
-    if let Some(size) = &status.instance_size {
-        left_items.push(nodes::mono(size, TextSize::Xs, UiTone::Muted));
-    }
-    let mut actions = Vec::new();
-    if status.can_pull_changes && remote_dirty > 0 {
-        actions.push(
-            Action::new("compute-pull-changes", SERVICE, "pull_changes")
-                .icon("download")
-                .label("Pull")
-                .tooltip("Pull remote changes to local workspace")
-                .variant(ButtonVariant::Ghost)
-                .payload(json!({ "session_id": &status.session_id }))
-                .build(),
-        );
-    }
-    if status.can_sleep {
-        actions.push(
-            Action::new("compute-sleep", SERVICE, "sleep_compute")
-                .icon("moon")
-                .label("Sleep")
-                .tooltip("Sleep remote build container")
-                .variant(ButtonVariant::Ghost)
-                .payload(json!({ "session_id": &status.session_id }))
-                .build(),
-        );
-    }
+    let left_items = section_left(status);
+    let actions = section_actions(status, remote_dirty);
     let mut row_items = vec![nodes::row(6, left_items)];
     if !actions.is_empty() {
         row_items.push(nodes::row(4, actions));
@@ -114,6 +93,51 @@ pub(crate) fn section(status: &ComputeStatus, remote_dirty: usize) -> UiNode {
         },
         row_items,
     )
+}
+
+fn section_left(status: &ComputeStatus) -> Vec<UiNode> {
+    if !is_active(status) {
+        return vec![
+            nodes::icon("cloud", 13, UiTone::Muted),
+            nodes::text("Cloud changes", TextSize::Xs, UiTone::Muted),
+        ];
+    }
+    let (label, tone, icon) = state_meta(status);
+    let mut items = vec![
+        nodes::icon(icon, 13, tone),
+        nodes::text(label, TextSize::Xs, tone),
+    ];
+    if let Some(size) = &status.instance_size {
+        items.push(nodes::mono(size, TextSize::Xs, UiTone::Muted));
+    }
+    items
+}
+
+fn section_actions(status: &ComputeStatus, remote_dirty: usize) -> Vec<UiNode> {
+    let mut actions = Vec::new();
+    if status.can_pull_changes && remote_dirty > 0 {
+        actions.push(
+            Action::new("compute-pull-changes", SERVICE, "pull_changes")
+                .icon("download")
+                .label("Pull")
+                .tooltip("Pull remote changes to local workspace")
+                .variant(ButtonVariant::Ghost)
+                .payload(json!({ "session_id": &status.session_id }))
+                .build(),
+        );
+    }
+    if is_active(status) && status.can_sleep {
+        actions.push(
+            Action::new("compute-sleep", SERVICE, "sleep_compute")
+                .icon("moon")
+                .label("Sleep")
+                .tooltip("Sleep remote build container")
+                .variant(ButtonVariant::Ghost)
+                .payload(json!({ "session_id": &status.session_id }))
+                .build(),
+        );
+    }
+    actions
 }
 
 fn state_meta(status: &ComputeStatus) -> (&'static str, UiTone, &'static str) {

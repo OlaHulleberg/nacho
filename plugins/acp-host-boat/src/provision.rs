@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
 
+use nacho_contracts::projects::{ShellRunReq, ShellRunRes};
+use nacho_contracts::services;
 use serde_json::{Value, json};
 
 use crate::api::{BoatAcpConfig, boat_json, report_status, shell_quote};
-use crate::host::{Host, HostError};
+use crate::host::{Host, HostError, call_json};
 
-const PROXY_REPO_TARBALL_MAIN: &str =
-    "https://github.com/OlaHulleberg/nacho/archive/refs/heads/main.tar.gz";
-const PROXY_REPO_TARBALL_FALLBACK: &str =
-    "https://github.com/OlaHulleberg/nacho/archive/refs/heads/feat/compute-agents-ui-auth.tar.gz";
-const PROXY_RELEASE_BASE: &str =
+const PROXY_REPO_ARCHIVE_BASE: &str = "https://github.com/OlaHulleberg/nacho/archive/refs/heads";
+const PROXY_ROLLING_RELEASE_BASE: &str =
+    "https://github.com/OlaHulleberg/nacho/releases/download/acp-proxy-latest/nacho-acp-proxy-linux";
+const PROXY_LATEST_RELEASE_BASE: &str =
     "https://github.com/OlaHulleberg/nacho/releases/latest/download/nacho-acp-proxy-linux";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,13 @@ pub(crate) enum ProxyProbe {
     Outdated,
     Stopped,
     Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProxyInstallSpec {
+    pub use_cache_stamp: bool,
+    pub binary_urls: Vec<String>,
+    pub source_refs: Vec<String>,
 }
 
 pub(crate) async fn ensure_proxy_ready<H: Host>(
@@ -112,7 +120,8 @@ async fn install_or_update<H: Host>(
         "Installing Nacho agent runtime on Boat.dev..."
     };
     report_status(host, cfg, msg).await;
-    let cmd = build_install_script(!force_source_update);
+    let spec = resolve_install_spec(host, cfg, force_source_update).await;
+    let cmd = build_install_script(&spec);
     let res = run_vm_cmd(
         host,
         cfg,
@@ -136,42 +145,186 @@ async fn install_or_update<H: Host>(
     ))
 }
 
+pub(crate) async fn resolve_install_spec<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    force_source_update: bool,
+) -> ProxyInstallSpec {
+    let channel = effective_channel(cfg);
+    let custom_url = effective_binary_url(cfg);
+    let dev_mode = channel == "dev" || (channel == "auto" && is_dev_runtime());
+    let mut binary_urls = Vec::new();
+    if let Some(url) = custom_url {
+        binary_urls.push(url);
+    }
+    if !force_source_update && channel != "dev" {
+        binary_urls.push(format!("{PROXY_ROLLING_RELEASE_BASE}-{{arch}}"));
+        binary_urls.push(format!("{PROXY_LATEST_RELEASE_BASE}-{{arch}}"));
+    }
+    let mut source_refs = Vec::new();
+    if let Some(dev_ref) = effective_source_ref(host, cfg, dev_mode).await
+        && dev_ref != "main"
+    {
+        source_refs.push(dev_ref);
+    }
+    source_refs.push("main".to_owned());
+    ProxyInstallSpec {
+        use_cache_stamp: !force_source_update && channel != "dev",
+        binary_urls,
+        source_refs,
+    }
+}
+
+fn effective_channel(cfg: &BoatAcpConfig) -> String {
+    let raw = cfg
+        .proxy_channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| native_env("NACHO_ACP_PROXY_CHANNEL"))
+        .unwrap_or_else(|| "auto".to_owned());
+    match raw.to_ascii_lowercase().as_str() {
+        "release" => "release".to_owned(),
+        "dev" => "dev".to_owned(),
+        _ => "auto".to_owned(),
+    }
+}
+
+fn effective_binary_url(cfg: &BoatAcpConfig) -> Option<String> {
+    cfg.proxy_binary_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| native_env("NACHO_ACP_PROXY_URL"))
+}
+
+async fn effective_source_ref<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    dev_mode: bool,
+) -> Option<String> {
+    if let Some(explicit) = cfg
+        .proxy_source_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_safe_git_ref(s))
+    {
+        return Some(explicit.to_owned());
+    }
+    if let Some(env_ref) = native_env("NACHO_ACP_PROXY_BRANCH")
+        .filter(|s| is_safe_git_ref(s))
+    {
+        return Some(env_ref);
+    }
+    if dev_mode {
+        return detect_local_nacho_branch(host).await;
+    }
+    None
+}
+
+async fn detect_local_nacho_branch<H: Host>(host: &H) -> Option<String> {
+    let req = ShellRunReq {
+        cwd: ".".to_owned(),
+        command: "[ -f plugins/acp-remote/proxy/Cargo.toml ] && git rev-parse --abbrev-ref HEAD"
+            .to_owned(),
+        timeout_ms: Some(2_000),
+        stdin: None,
+        session_id: None,
+    };
+    let res: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &req)
+        .await
+        .ok()?;
+    if res.exit_code != 0 {
+        return None;
+    }
+    let branch = res.stdout.trim();
+    if branch.is_empty() || branch == "HEAD" || !is_safe_git_ref(branch) {
+        return None;
+    }
+    Some(branch.to_owned())
+}
+
+fn is_safe_git_ref(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains("..")
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+}
+
+fn is_dev_runtime() -> bool {
+    cfg!(debug_assertions)
+}
+
+#[cfg(feature = "native")]
+fn native_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(not(feature = "native"))]
+fn native_env(_name: &str) -> Option<String> {
+    None
+}
+
 fn extract_cmd_error(res: &Value) -> String {
     for field in ["stderr", "stdout"] {
         if let Some(text) = res.get(field).and_then(Value::as_str)
-            && let Some(line) = text.lines().rev().find(|l| !l.trim().is_empty())
+            && let Some(line) = pick_error_line(text)
         {
-            return line.trim().chars().take(220).collect();
+            return line.chars().take(220).collect();
         }
     }
     let code = res.get("exitCode").and_then(Value::as_i64).unwrap_or(1);
     format!("installer exited with code {code}")
 }
 
-pub(crate) fn build_install_script(try_release_binary: bool) -> String {
-    let release_step = if try_release_binary {
-        format!(
-            "ARCH=$(uname -m); \
-             if curl -fsSL \"{PROXY_RELEASE_BASE}-$ARCH\" -o /tmp/nacho-acp-proxy.dl 2>>\"$LOG\" && [ -s /tmp/nacho-acp-proxy.dl ]; then \
-               chmod +x /tmp/nacho-acp-proxy.dl && mv /tmp/nacho-acp-proxy.dl \"$DEST\" && exit 0; \
-             fi; \
-             rm -f /tmp/nacho-acp-proxy.dl; "
-        )
+fn pick_error_line(text: &str) -> Option<&str> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines
+        .iter()
+        .rev()
+        .copied()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("killed")
+                || lower.contains("denied")
+                || lower.contains("not found")
+        })
+        .or_else(|| lines.last().copied())
+}
+
+pub(crate) fn build_install_script(spec: &ProxyInstallSpec) -> String {
+    let cache_guard = if spec.use_cache_stamp {
+        "if [ -f /tmp/nacho-install.v2.ok ] && [ -x \"$DEST\" ]; then exit 0; fi; "
     } else {
-        String::new()
+        ""
     };
+    let binary_steps = build_binary_download_steps(&spec.binary_urls);
+    let source_steps = build_source_fetch_steps(&spec.source_refs);
     format!(
         "LOG=/tmp/nacho-install.log; \
          exec 9>/tmp/nacho-install.lock; \
          if command -v flock >/dev/null 2>&1; then flock 9; fi; \
          : > \"$LOG\"; \
-         fail() {{ tail -n 10 \"$LOG\" >&2; exit 1; }}; \
+         fail() {{ tail -n 12 \"$LOG\" >&2; exit 1; }}; \
          export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH\"; \
          DEST=/usr/local/bin/nacho-acp-proxy; \
          if [ ! -w /usr/local/bin ]; then mkdir -p \"$HOME/.local/bin\"; DEST=\"$HOME/.local/bin/nacho-acp-proxy\"; fi; \
-         if [ -f /tmp/nacho-install.v2.ok ] && [ -x \"$DEST\" ]; then exit 0; fi; \
+         {cache_guard}\
          pkill -x nacho-acp-proxy >/dev/null 2>&1 || true; \
-         {release_step}\
+         ARCH=$(uname -m); \
+         {binary_steps}\
          if ! command -v cc >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then \
            (apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config) >>\"$LOG\" 2>&1 || true; \
          fi; \
@@ -179,16 +332,43 @@ pub(crate) fn build_install_script(try_release_binary: bool) -> String {
            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >>\"$LOG\" 2>&1 || fail; \
            export PATH=\"$HOME/.cargo/bin:$PATH\"; \
          fi; \
-         WORK=/tmp/nacho-proxy-build; rm -rf \"$WORK\"; mkdir -p \"$WORK\"; \
-         curl -fsSL \"{PROXY_REPO_TARBALL_MAIN}\" | tar -xz --strip-components=1 -C \"$WORK\" >>\"$LOG\" 2>&1 || fail; \
-         if [ ! -f \"$WORK/plugins/acp-remote/proxy/src/models.rs\" ]; then \
-           rm -rf \"$WORK\"; mkdir -p \"$WORK\"; \
-           curl -fsSL \"{PROXY_REPO_TARBALL_FALLBACK}\" | tar -xz --strip-components=1 -C \"$WORK\" >>\"$LOG\" 2>&1 || fail; \
-         fi; \
-         cargo build --release --manifest-path \"$WORK/plugins/acp-remote/proxy/Cargo.toml\" >>\"$LOG\" 2>&1 || fail; \
-         cp \"$WORK/plugins/acp-remote/proxy/target/release/nacho-acp-proxy\" \"$DEST\" && chmod +x \"$DEST\" && touch /tmp/nacho-install.v2.ok || fail; \
+         WORK=/tmp/nacho-proxy-build; rm -rf \"$WORK\"; \
+         {source_steps}\
+         if [ ! -f \"$WORK/plugins/acp-remote/proxy/src/models.rs\" ]; then echo 'proxy source missing models.rs' >>\"$LOG\"; fail; fi; \
+         CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR=/tmp/nacho-proxy-target \
+           cargo build --manifest-path \"$WORK/plugins/acp-remote/proxy/Cargo.toml\" >>\"$LOG\" 2>&1 || fail; \
+         cp /tmp/nacho-proxy-target/debug/nacho-acp-proxy \"$DEST\" && chmod +x \"$DEST\" && touch /tmp/nacho-install.v2.ok || fail; \
          rm -rf \"$WORK\""
     )
+}
+
+fn build_binary_download_steps(urls: &[String]) -> String {
+    let mut out = String::new();
+    for raw in urls {
+        let expanded = raw.replace("{arch}", "$ARCH");
+        let safe = expanded.replace('"', "");
+        out.push_str(&format!(
+            "if curl -fsSL \"{safe}\" -o /tmp/nacho-acp-proxy.dl 2>>\"$LOG\" && [ -s /tmp/nacho-acp-proxy.dl ]; then \
+               chmod +x /tmp/nacho-acp-proxy.dl && mv /tmp/nacho-acp-proxy.dl \"$DEST\" && touch /tmp/nacho-install.v2.ok && exit 0; \
+             fi; \
+             rm -f /tmp/nacho-acp-proxy.dl; "
+        ));
+    }
+    out
+}
+
+fn build_source_fetch_steps(refs: &[String]) -> String {
+    let mut out = String::new();
+    for git_ref in refs {
+        let url = format!("{PROXY_REPO_ARCHIVE_BASE}/{git_ref}.tar.gz");
+        out.push_str(&format!(
+            "if [ ! -f \"$WORK/plugins/acp-remote/proxy/src/models.rs\" ]; then \
+               rm -rf \"$WORK\"; mkdir -p \"$WORK\"; \
+               curl -fsSL \"{url}\" | tar -xz --strip-components=1 -C \"$WORK\" >>\"$LOG\" 2>&1 || true; \
+             fi; "
+        ));
+    }
+    out
 }
 
 async fn start_and_verify<H: Host>(

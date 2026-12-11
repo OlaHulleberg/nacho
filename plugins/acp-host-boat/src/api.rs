@@ -37,6 +37,12 @@ pub(crate) struct BoatAcpConfig {
     pub start_command: String,
     #[serde(default)]
     pub proxy_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_binary_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_source_ref: Option<String>,
 }
 
 impl Default for BoatAcpConfig {
@@ -49,6 +55,9 @@ impl Default for BoatAcpConfig {
             proxy_port: default_port(),
             start_command: default_start_cmd(),
             proxy_token: String::new(),
+            proxy_channel: None,
+            proxy_binary_url: None,
+            proxy_source_ref: None,
         }
     }
 }
@@ -155,6 +164,15 @@ async fn action_set_field<H: Host>(host: &H, payload: &Value) -> Result<UiAction
             cfg.snapshot_name = (!val.is_empty()).then_some(val);
         }
         "proxy_token" => cfg.proxy_token = val,
+        "proxy_channel" => {
+            cfg.proxy_channel = (!val.is_empty()).then_some(val);
+        }
+        "proxy_binary_url" => {
+            cfg.proxy_binary_url = (!val.is_empty()).then_some(val);
+        }
+        "proxy_source_ref" => {
+            cfg.proxy_source_ref = (!val.is_empty()).then_some(val);
+        }
         "api_key" => cfg.api_key = val,
         other => {
             return Ok(UiActionRes {
@@ -259,7 +277,7 @@ async fn provision_and_expose<H: Host>(
     ttl: u64,
 ) -> Result<Value, HostError> {
     let sandbox_id = ensure_vm_running(host, cfg, ttl).await?;
-    provision::ensure_proxy_ready(host, cfg, &sandbox_id, ttl).await?;
+    ensure_proxy_with_recovery(host, cfg, &sandbox_id, ttl).await?;
     report_status(host, cfg, "Connecting to Boat.dev...").await;
     let hosted_url = expose_proxy_port(host, cfg, &sandbox_id).await?;
     let mut headers = BTreeMap::new();
@@ -275,6 +293,37 @@ async fn provision_and_expose<H: Host>(
         headers,
         ephemeral: true,
     })
+}
+
+async fn ensure_proxy_with_recovery<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    sandbox_id: &str,
+    ttl: u64,
+) -> Result<(), HostError> {
+    match provision::ensure_proxy_ready(host, cfg, sandbox_id, ttl).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.code == "boat_sandbox_unresponsive" => {
+            report_status(host, cfg, "Restarting unresponsive Boat.dev VM...").await;
+            restart_sandbox(host, cfg, sandbox_id, ttl).await?;
+            provision::ensure_proxy_ready(host, cfg, sandbox_id, ttl).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn restart_sandbox<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    sandbox_id: &str,
+    ttl_seconds: u64,
+) -> Result<(), HostError> {
+    let stop_path = format!("/sandboxes/{sandbox_id}/stop");
+    let _ = boat_json(host, cfg, "POST", &stop_path, Some(json!({}))).await;
+    let resume_path = format!("/sandboxes/{sandbox_id}/resume");
+    let body = json!({ "type": cfg.machine_type, "ttlSeconds": ttl_seconds });
+    let _ = boat_json(host, cfg, "POST", &resume_path, Some(body)).await?;
+    Ok(())
 }
 
 pub(crate) async fn report_status<H: Host>(host: &H, cfg: &BoatAcpConfig, detail: &str) {
@@ -481,10 +530,7 @@ async fn get_sandbox<H: Host>(
         return Ok(None);
     }
     if resp.status >= 400 {
-        return Err(HostError::new(
-            "boat_acp_http",
-            format!("Boat API HTTP {}", resp.status),
-        ));
+        return Err(format_boat_http_error(resp.status, &resp.body));
     }
     let val: Value = serde_json::from_str(&resp.body)
         .map_err(|err| HostError::new("boat_decode", err.to_string()))?;
@@ -504,14 +550,40 @@ pub(crate) async fn boat_json<H: Host>(
 ) -> Result<Value, HostError> {
     let resp = send_boat(host, cfg, method, path, body).await?;
     if resp.status >= 400 {
-        let snippet: String = resp.body.trim().chars().take(200).collect();
-        return Err(HostError::new(
-            "boat_acp_http",
-            format!("Boat API HTTP {}: {snippet}", resp.status),
-        ));
+        return Err(format_boat_http_error(resp.status, &resp.body));
     }
     serde_json::from_str(&resp.body)
         .map_err(|err| HostError::new("boat_decode", err.to_string()))
+}
+
+pub(crate) fn format_boat_http_error(status: u16, body: &str) -> HostError {
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        let api_code = val.get("code").and_then(Value::as_str).unwrap_or_default();
+        let err_code = if status == 504 || api_code == "sandbox_unresponsive" {
+            "boat_sandbox_unresponsive"
+        } else {
+            "boat_acp_http"
+        };
+        if let Some(msg) = val
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return HostError::new(err_code, format!("Boat.dev ({status}): {msg}"));
+        }
+    }
+    let err_code = if status == 504 {
+        "boat_sandbox_unresponsive"
+    } else {
+        "boat_acp_http"
+    };
+    let snippet: String = body.trim().chars().take(200).collect();
+    if snippet.is_empty() {
+        HostError::new(err_code, format!("Boat.dev returned HTTP {status}"))
+    } else {
+        HostError::new(err_code, format!("Boat.dev ({status}): {snippet}"))
+    }
 }
 
 async fn send_boat<H: Host>(
@@ -610,24 +682,7 @@ async fn register_host_with_detail<H: Host>(
                 "Configure Boat API key here or in Settings -> Sandboxes".to_owned()
             })
         }),
-        config_fields: vec![
-            AcpConfigField {
-                key: "snapshot_name".to_owned(),
-                label: "Snapshot (optional)".to_owned(),
-                placeholder: "Saved Boat snapshot with pre-logged-in CLIs".to_owned(),
-                action: "set_field".to_owned(),
-                secret: false,
-                current_value: cfg.snapshot_name.clone(),
-            },
-            AcpConfigField {
-                key: "proxy_token".to_owned(),
-                label: "Proxy Token".to_owned(),
-                placeholder: "Optional Bearer token for nacho-acp-proxy".to_owned(),
-                action: "set_field".to_owned(),
-                secret: true,
-                current_value: None,
-            },
-        ],
+        config_fields: boat_config_fields(cfg),
         actions: vec![AcpActionButton {
             id: "sleep-boat-acp".to_owned(),
             label: "Stop ACP VM".to_owned(),
@@ -644,6 +699,43 @@ async fn register_host_with_detail<H: Host>(
     )
     .await;
     Ok(())
+}
+
+fn boat_config_fields(cfg: &BoatAcpConfig) -> Vec<AcpConfigField> {
+    vec![
+        AcpConfigField {
+            key: "snapshot_name".to_owned(),
+            label: "Snapshot (optional)".to_owned(),
+            placeholder: "Saved Boat snapshot with pre-logged-in CLIs".to_owned(),
+            action: "set_field".to_owned(),
+            secret: false,
+            current_value: cfg.snapshot_name.clone(),
+        },
+        AcpConfigField {
+            key: "proxy_channel".to_owned(),
+            label: "Runtime Channel".to_owned(),
+            placeholder: "auto, release, or dev".to_owned(),
+            action: "set_field".to_owned(),
+            secret: false,
+            current_value: cfg.proxy_channel.clone(),
+        },
+        AcpConfigField {
+            key: "proxy_binary_url".to_owned(),
+            label: "Custom Runtime URL (optional)".to_owned(),
+            placeholder: "Optional binary URL (supports {arch})".to_owned(),
+            action: "set_field".to_owned(),
+            secret: false,
+            current_value: cfg.proxy_binary_url.clone(),
+        },
+        AcpConfigField {
+            key: "proxy_token".to_owned(),
+            label: "Proxy Token".to_owned(),
+            placeholder: "Optional Bearer token for nacho-acp-proxy".to_owned(),
+            action: "set_field".to_owned(),
+            secret: true,
+            current_value: None,
+        },
+    ]
 }
 
 fn extract_field(payload: &Value, field_id: &str, key: &str) -> Option<String> {

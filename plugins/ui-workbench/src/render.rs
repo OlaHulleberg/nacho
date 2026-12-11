@@ -89,7 +89,7 @@ async fn load_drawer_context<H: Host>(host: &H, studio: &StudioState) -> DrawerC
     };
     let mut remote_dirty = 0;
     let mut use_remote_diff = false;
-    let status = if compute::is_visible(&compute_status)
+    let status = if compute::is_remote(&compute_status)
         && let Some(sid) = studio.selected_session_id.as_deref()
     {
         let remote = compute::remote_git_status(host, sid).await;
@@ -179,7 +179,10 @@ async fn body<H: Host>(
     } else {
         changes_panel(host, studio, ctx).await
     };
-    if custom_tab.is_none() && compute::is_visible(&ctx.compute) && !studio.drawer_is("agents") {
+    if custom_tab.is_none()
+        && compute::is_visible(&ctx.compute, ctx.remote_dirty)
+        && !studio.drawer_is("agents")
+    {
         children.push(UiNode::Divider);
         children.push(compute::section(&ctx.compute, ctx.remote_dirty));
     }
