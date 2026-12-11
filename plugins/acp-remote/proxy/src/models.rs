@@ -13,7 +13,7 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use crate::acp_stdio;
 use crate::auth;
 
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) async fn discover_models(
     harness: &AcpHarnessProfile,
@@ -116,9 +116,16 @@ async fn wait_matching(
             }
         }
     };
-    tokio::time::timeout(DISCOVERY_TIMEOUT, future)
-        .await
-        .map_err(|_| "model discovery timed out".to_owned())?
+    match tokio::time::timeout(DISCOVERY_TIMEOUT, future).await {
+        Ok(res) => res,
+        Err(_) => {
+            let detail = read_stderr_snippet(&mut proc.stderr).await;
+            Err(match detail {
+                Some(d) => format!("model discovery timed out: {d}"),
+                None => "model discovery timed out".to_owned(),
+            })
+        }
+    }
 }
 
 async fn discover_acp_session(

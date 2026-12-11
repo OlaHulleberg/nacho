@@ -17,6 +17,8 @@ pub struct SessionMeta {
     pub forked_from_seq: Option<u64>,
     #[serde(default)]
     pub kind: SessionKind,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 impl SessionMeta {
@@ -54,6 +56,12 @@ pub struct CreateChildSessionReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteSessionReq {
     pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetArchivedReq {
+    pub id: String,
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

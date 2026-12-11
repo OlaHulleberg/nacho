@@ -13,6 +13,8 @@ const PROXY_ROLLING_RELEASE_BASE: &str =
 const PROXY_LATEST_RELEASE_BASE: &str =
     "https://github.com/OlaHulleberg/nacho/releases/latest/download/nacho-acp-proxy-linux";
 
+const MIN_PROXY_API: u32 = 6;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProxyProbe {
     Ready,
@@ -74,7 +76,8 @@ async fn probe_proxy<H: Host>(
     let cmd = format!(
         "export PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\"; \
          H=$(curl -sf http://127.0.0.1:{port}/health 2>/dev/null || true); \
-         case \"$H\" in *'\"proxy_api\":5'*) echo READY; exit 0 ;; esac; \
+         API=$(printf '%s' \"$H\" | sed -n 's/.*\"proxy_api\":[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p'); \
+         if [ -n \"$API\" ] && [ \"$API\" -ge {MIN_PROXY_API} ]; then echo READY; exit 0; fi; \
          if [ -n \"$H\" ]; then echo OUTDATED; exit 0; fi; \
          if command -v {bin} >/dev/null 2>&1 || [ -x {bin} ]; then echo STOPPED; exit 0; fi; \
          echo MISSING"
@@ -364,7 +367,7 @@ fn pick_error_line(text: &str) -> Option<&str> {
 
 pub(crate) fn build_install_script(spec: &ProxyInstallSpec) -> String {
     let cache_guard = if spec.use_cache_stamp {
-        "if [ -f /tmp/nacho-install.v5.ok ] && [ -x \"$DEST\" ]; then exit 0; fi; "
+        "if [ -f /tmp/nacho-install.v6.ok ] && [ -x \"$DEST\" ]; then exit 0; fi; "
     } else {
         ""
     };
@@ -395,7 +398,7 @@ pub(crate) fn build_install_script(spec: &ProxyInstallSpec) -> String {
          if [ ! -f \"$WORK/plugins/acp-remote/proxy/src/acp_auth.rs\" ]; then echo 'proxy source missing acp_auth.rs' >>\"$LOG\"; fail; fi; \
          CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR=/tmp/nacho-proxy-target \
            cargo build --manifest-path \"$WORK/plugins/acp-remote/proxy/Cargo.toml\" >>\"$LOG\" 2>&1 || fail; \
-         cp /tmp/nacho-proxy-target/debug/nacho-acp-proxy \"$DEST\" && chmod +x \"$DEST\" && touch /tmp/nacho-install.v5.ok || fail; \
+         cp /tmp/nacho-proxy-target/debug/nacho-acp-proxy \"$DEST\" && chmod +x \"$DEST\" && touch /tmp/nacho-install.v6.ok || fail; \
          rm -rf \"$WORK\""
     )
 }
@@ -407,7 +410,7 @@ fn build_binary_download_steps(urls: &[String]) -> String {
         let safe = expanded.replace('"', "");
         out.push_str(&format!(
             "if curl -fsSL \"{safe}\" -o /tmp/nacho-acp-proxy.dl 2>/dev/null && [ -s /tmp/nacho-acp-proxy.dl ]; then \
-               chmod +x /tmp/nacho-acp-proxy.dl && mv /tmp/nacho-acp-proxy.dl \"$DEST\" && touch /tmp/nacho-install.v5.ok && exit 0; \
+               chmod +x /tmp/nacho-acp-proxy.dl && mv /tmp/nacho-acp-proxy.dl \"$DEST\" && touch /tmp/nacho-install.v6.ok && exit 0; \
              fi; \
              rm -f /tmp/nacho-acp-proxy.dl; "
         ));
@@ -484,7 +487,8 @@ async fn verify_proxy_health<H: Host>(
     let wait_cmd = format!(
         "for i in $(seq 1 32); do \
            H=$(curl -sf http://127.0.0.1:{port}/health 2>/dev/null || true); \
-           case \"$H\" in *'\"proxy_api\":5'*) echo STARTED; exit 0 ;; esac; \
+           API=$(printf '%s' \"$H\" | sed -n 's/.*\"proxy_api\":[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p'); \
+           if [ -n \"$API\" ] && [ \"$API\" -ge {MIN_PROXY_API} ]; then echo STARTED; exit 0; fi; \
            if [ -n \"$H\" ]; then echo OUTDATED; exit 2; fi; \
            sleep 0.25; \
          done; \

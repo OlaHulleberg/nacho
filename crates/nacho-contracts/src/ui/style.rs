@@ -100,6 +100,7 @@ pub enum AnimationKind {
     SlideLeft,
     SlideRight,
     ScaleIn,
+    CollapseOut,
     Spin,
     Pulse,
 }

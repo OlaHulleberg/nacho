@@ -1,7 +1,7 @@
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq, CreateChildSessionReq,
     CreateSessionReq, DeleteSessionReq, ForkSessionReq, GetEventsReq, GetEventsRes, GetSessionReq,
-    GetSessionRes, ListSessionsRes, SessionEvent, SessionKind, SessionMeta,
+    GetSessionRes, ListSessionsRes, SessionEvent, SessionKind, SessionMeta, SetArchivedReq,
 };
 use nacho_contracts::topics;
 use nacho_contracts::storage::LogEntry;
@@ -21,6 +21,7 @@ pub async fn handle<S: Store + Sync>(
         "create_child_session" => create_child_session(store, codec::decode(body)?).await,
         "get_session" => get_session(store, codec::decode(body)?).await,
         "delete_session" => delete_session(store, codec::decode(body)?).await,
+        "set_archived" => set_archived(store, codec::decode(body)?).await,
         "append_event" => append_event(store, codec::decode(body)?).await,
         "get_events" => get_events(store, codec::decode(body)?).await,
         "fork_session" => fork_session(store, codec::decode(body)?).await,
@@ -44,6 +45,7 @@ async fn create_session<S: Store + Sync>(
         parent_session_id: None,
         forked_from_seq: None,
         kind: SessionKind::Thread,
+        archived: false,
     };
     save_meta(store, &meta).await?;
     codec::encode(&meta)
@@ -59,6 +61,7 @@ async fn create_child_session<S: Store + Sync>(
         parent_session_id: Some(request.parent_session_id),
         forked_from_seq: None,
         kind: SessionKind::Subagent,
+        archived: false,
     };
     save_meta(store, &meta).await?;
     codec::encode(&meta)
@@ -83,6 +86,22 @@ async fn delete_session<S: Store + Sync>(
     store.kv_delete(SESSIONS, &request.id).await?;
     store.kv_delete(CHECKPOINTS, &request.id).await?;
     Ok(Value::Null)
+}
+
+async fn set_archived<S: Store + Sync>(
+    store: &S,
+    request: SetArchivedReq,
+) -> Result<Value, Fault> {
+    let Some(raw) = store.kv_get(SESSIONS, &request.id).await? else {
+        return Err(Fault::new(
+            "session_not_found",
+            format!("session `{}` not found", request.id),
+        ));
+    };
+    let mut meta: SessionMeta = serde_json::from_value(raw)?;
+    meta.archived = request.archived;
+    save_meta(store, &meta).await?;
+    codec::encode(&meta)
 }
 
 async fn append_event<S: Store + Sync>(
@@ -119,6 +138,7 @@ async fn fork_session<S: Store + Sync>(
         parent_session_id: Some(request.source_session_id),
         forked_from_seq: entries.iter().map(|entry| entry.seq).max(),
         kind: SessionKind::Fork,
+        archived: false,
     };
     save_meta(store, &meta).await?;
     copy_events(store, &request.new_session_id, entries).await?;

@@ -413,6 +413,7 @@ mod tests {
             parent_session_id: parent.map(str::to_owned),
             forked_from_seq: forked,
             kind,
+            archived: false,
         }
     }
 

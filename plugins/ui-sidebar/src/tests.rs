@@ -7,7 +7,9 @@ use nacho_contracts::runtime::{
     ListRuntimesRes, RuntimeReadiness, RuntimeTarget, SetThreadRuntimeReq,
 };
 use nacho_contracts::services;
-use nacho_contracts::session::{CreateSessionReq, DeleteSessionReq, SessionKind, SessionMeta};
+use nacho_contracts::session::{
+    CreateSessionReq, DeleteSessionReq, SessionKind, SessionMeta, SetArchivedReq,
+};
 use nacho_contracts::storage::{KvGetReq, KvPutReq};
 use nacho_contracts::tools::TurnStatusReq;
 use nacho_contracts::topics;
@@ -32,6 +34,8 @@ struct FakeHost {
     assignments: Mutex<BTreeMap<String, String>>,
     bindings: Mutex<Vec<ProjectSessionReq>>,
     runtime_sets: Mutex<Vec<SetThreadRuntimeReq>>,
+    timer_enabled: Mutex<bool>,
+    scheduled_timers: Mutex<Vec<Value>>,
     calls: Mutex<Vec<String>>,
     emitted: Mutex<Vec<String>>,
 }
@@ -44,6 +48,14 @@ impl FakeHost {
             (services::SESSION, "list_sessions") => self.list_sessions(),
             (services::SESSION, "create_session") => self.create_session(input),
             (services::SESSION, "delete_session") => self.delete_session(input),
+            (services::SESSION, "set_archived") => self.set_archived(input),
+            (services::TIMER, "schedule") if self.timer_is_enabled() => {
+                self.scheduled_timers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(input);
+                Ok(json!({ "timer_id": "t", "delay_ms": 210 }))
+            }
             (services::RUNTIMES, "turn_status") if self.remote_mounted() => {
                 self.remote_turn_status(&input)
             }
@@ -65,6 +77,20 @@ impl FakeHost {
             (services::UI, "register_keybindings") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
+    }
+
+    fn timer_is_enabled(&self) -> bool {
+        *self
+            .timer_enabled
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn enable_timer(&self) {
+        *self
+            .timer_enabled
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = true;
     }
 
     fn remote_mounted(&self) -> bool {
@@ -139,6 +165,7 @@ impl FakeHost {
             parent_session_id: None,
             forked_from_seq: None,
             kind: SessionKind::Thread,
+            archived: false,
         };
         self.sessions
             .lock()
@@ -153,6 +180,18 @@ impl FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .retain(|meta| meta.id != request.id);
+        Ok(Value::Null)
+    }
+
+    fn set_archived(&self, input: Value) -> Result<Value, HostError> {
+        let request: SetArchivedReq = decode(input)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(meta) = sessions.iter_mut().find(|m| m.id == request.id) {
+            meta.archived = request.archived;
+        }
         Ok(Value::Null)
     }
 
@@ -216,6 +255,7 @@ impl FakeHost {
                 } else {
                     SessionKind::Thread
                 },
+                archived: false,
             });
     }
 
@@ -229,6 +269,7 @@ impl FakeHost {
                 parent_session_id: Some(parent.to_owned()),
                 forked_from_seq: None,
                 kind: SessionKind::Subagent,
+                archived: false,
             });
     }
 
@@ -489,7 +530,61 @@ fn delete_session_removes_thread_and_clears_selection() {
     let tree = render(&host);
     assert!(!tree.contains("First"));
     assert!(tree.contains("Second"));
-    assert!(tree.contains("thread-del-sess-2"));
+    assert!(tree.contains("thread-archive-sess-2"));
+}
+
+#[test]
+fn archive_and_restore_thread_updates_archived_dock() {
+    let host = FakeHost::default();
+    host.seed_session("sess-1", "First", None);
+    host.seed_session("sess-2", "Second", None);
+    host.select("sess-1");
+    let res = action(&host, "archive_session", json!({ "session_id": "sess-1" }));
+    assert!(res.ok);
+    assert!(host.studio()["selected_session_id"].is_null());
+    let collapsed = render(&host);
+    assert!(!collapsed.contains("First"));
+    assert!(collapsed.contains("Second"));
+    assert!(collapsed.contains("sidebar-archived-toggle"));
+    assert!(collapsed.contains("Archived"));
+
+    let expanded_res = action(&host, "toggle_archived", json!({}));
+    assert!(expanded_res.ok);
+    let expanded = render(&host);
+    assert!(expanded.contains("First"));
+    assert!(expanded.contains("thread-restore-sess-1"));
+
+    let restored = action(&host, "unarchive_session", json!({ "session_id": "sess-1" }));
+    assert!(restored.ok);
+    let final_tree = render(&host);
+    assert!(final_tree.contains("First"));
+    assert!(!final_tree.contains("sidebar-archived-toggle"));
+}
+
+#[test]
+fn archive_with_timer_animates_collapse_out_before_finalizing() {
+    let host = FakeHost::default();
+    host.enable_timer();
+    host.seed_session("sess-1", "First", None);
+    host.seed_session("sess-2", "Second", None);
+    host.select("sess-1");
+
+    let res = action(&host, "archive_session", json!({ "session_id": "sess-1" }));
+    assert!(res.ok);
+    let animating = render(&host);
+    assert!(animating.contains("collapse_out"));
+    assert!(animating.contains("First"));
+
+    block_on(api::on_event(
+        &host,
+        api::ARCHIVE_DONE_TOPIC,
+        json!({ "session_id": "sess-1" }),
+    ));
+    assert!(host.studio()["selected_session_id"].is_null());
+    let done_tree = render(&host);
+    assert!(!done_tree.contains("collapse_out"));
+    assert!(!done_tree.contains("First"));
+    assert!(done_tree.contains("sidebar-archived-toggle"));
 }
 
 #[test]

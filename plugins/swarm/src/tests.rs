@@ -109,6 +109,7 @@ impl FakeHost {
                     parent_session_id: Some(req.parent_session_id),
                     forked_from_seq: None,
                     kind: SessionKind::Subagent,
+                    archived: false,
                 };
                 self.sessions.lock().unwrap().insert(req.id, meta.clone());
                 Ok(serde_json::to_value(meta).unwrap())

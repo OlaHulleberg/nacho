@@ -7,7 +7,7 @@
  * @typedef {"start" | "center" | "end" | "stretch"} Align
  * @typedef {"start" | "center" | "end" | "between"} Justify
  * @typedef {"vertical" | "horizontal"} Axis
- * @typedef {"fade_in" | "slide_up" | "slide_down" | "slide_left" | "slide_right" | "scale_in" | "spin" | "pulse"} AnimationKind
+ * @typedef {"fade_in" | "slide_up" | "slide_down" | "slide_left" | "slide_right" | "scale_in" | "collapse_out" | "spin" | "pulse"} AnimationKind
  * @typedef {"linear" | "ease_out" | "ease_in_out"} AnimationEasing
  * @typedef {{ kind: AnimationKind, duration_ms: number, easing?: AnimationEasing, repeat?: boolean, live?: boolean }} AnimationSpec
  * @typedef {"normal" | "medium" | "semibold" | "bold"} FontWeightSpec

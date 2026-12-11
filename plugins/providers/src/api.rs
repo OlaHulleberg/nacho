@@ -99,6 +99,17 @@ async fn sync_registered_preset_state<H: Host>(
         return Ok(());
     }
     if !preset.models.is_empty() {
+        if let Ok(Some(mut cfg)) = store::load_config(host, &preset.id, None).await
+            && !cfg.fetched_models.is_empty()
+            && cfg.fetched_models != preset.models
+        {
+            cfg.fetched_models.clear();
+            cfg.fetched_labels.clear();
+            cfg.fetched_reasoning.clear();
+            cfg.fetched_vision.clear();
+            cfg.models_synced = false;
+            let _ = store::save_config(host, &preset.id, None, &cfg).await;
+        }
         migrate_stale_active(host, &preset.id, None, &preset.models).await?;
     }
     Ok(())

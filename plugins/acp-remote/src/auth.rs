@@ -211,7 +211,7 @@ async fn persist_attempt_success<H: Host>(
     endpoint: &AcpHostEndpoint,
     attempt: &AcpAuthAttempt,
 ) {
-    let status = AcpAuthStatus {
+    let mut status = AcpAuthStatus {
         harness_id: attempt.harness_id.clone(),
         host_id: endpoint.host_id.clone(),
         state: AcpAuthState::SignedIn,
@@ -219,10 +219,11 @@ async fn persist_attempt_success<H: Host>(
         detail: attempt.detail.clone(),
         checked_at_ms: None,
     };
-    let _ = save_cached_status(host, &status).await;
     if let Ok(harness) = find_harness(host, cfg, &attempt.harness_id).await {
-        let _ = sync_discovered_models(host, endpoint, &harness).await;
+        let model_note = sync_discovered_models(host, endpoint, &harness).await;
+        status.detail = Some(format_auth_summary(&harness.label, &status, &model_note));
     }
+    let _ = save_cached_status(host, &status).await;
     notify_host_persist(host, &cfg.active_host_id).await;
     sync_provider_preset(host, cfg).await;
     let _ = emit_updated(host).await;
