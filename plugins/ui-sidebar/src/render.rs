@@ -104,6 +104,7 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
         let mut children = vec![top_bar()];
         children.extend(top_ext);
         children.push(navigation::action_bar(&studio, &sidebar_ui));
+        children.push(navigation::customize_button(&studio, updates));
         children.push(threads(&list_input));
         if let Some(archived) = archived_dock(&list_input) {
             children.push(archived);

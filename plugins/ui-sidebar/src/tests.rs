@@ -455,6 +455,8 @@ fn render_draws_compact_action_bar_and_flat_thread_list() {
         "\"change_action\":\"set_search\"",
         "\"tooltip\":\"Projects\"",
         "\"tooltip\":\"New thread (Ctrl+N)\"",
+        "rail-customize",
+        "\"title\":\"Customize\"",
         "sun",
         "This machine",
         "nav-settings",

@@ -68,11 +68,44 @@ pub(super) fn action_bar(studio: &StudioState, ui: &SidebarUiState) -> UiNode {
             axis: Axis::Horizontal,
             align: Some(Align::Center),
             padding_x: Some(8),
-            padding_y: Some(8),
+            padding_y: Some(6),
             gap: Some(4),
             ..Default::default()
         },
         children,
+    )
+}
+
+pub(super) fn customize_button(studio: &StudioState, updates: u64) -> UiNode {
+    let item = UiNode::ListItem {
+        id: "rail-customize".into(),
+        title: "Customize".into(),
+        icon: Some("puzzle".into()),
+        subtitle: None,
+        trailing: None,
+        badge: (updates > 0).then(|| updates.to_string()),
+        active: studio.active_view == "plugins",
+        service: "service.ui.shell".into(),
+        plugin_id: ID.into(),
+        action_id: "set_view".into(),
+        payload: json!({ "view": "plugins" }),
+    };
+    let card = nodes::boxed(
+        NodeStyle {
+            bg: Some(SurfaceBg::Card),
+            border: Some(BorderSide::All),
+            radius: Some(9),
+            ..Default::default()
+        },
+        vec![item],
+    );
+    nodes::boxed(
+        NodeStyle {
+            padding_x: Some(8),
+            padding_y: Some(2),
+            ..Default::default()
+        },
+        vec![card],
     )
 }
 
