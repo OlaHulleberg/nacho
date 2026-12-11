@@ -94,7 +94,7 @@ pub(crate) async fn load<H: Host>(host: &H) -> UpdaterState {
         namespace: NAMESPACE.to_owned(),
         key: STATE_KEY.to_owned(),
     };
-    let Ok(res) = call_json::<_, _, KvGetRes>(host, services::STORAGE, "get", &req).await else {
+    let Ok(res) = call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &req).await else {
         return UpdaterState::default();
     };
     let Some(val) = res.value else {
@@ -109,7 +109,7 @@ pub(crate) async fn save<H: Host>(host: &H, state: &UpdaterState) -> Result<(), 
         key: STATE_KEY.to_owned(),
         value: encode(state)?,
     };
-    call_void(host, services::STORAGE, "put", &req).await
+    call_void(host, services::STORAGE, "kv_put", &req).await
 }
 
 pub(crate) async fn fetch_env<H: Host>(host: &H) -> Option<AppEnvironment> {

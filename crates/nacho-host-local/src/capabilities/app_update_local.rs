@@ -182,7 +182,7 @@ fn parse_endpoints(raw: &[String]) -> Result<Vec<Url>, KernelError> {
         })?;
         let is_https = url.scheme() == "https";
         let is_loopback_http = url.scheme() == "http"
-            && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
         if !is_https && !is_loopback_http {
             return Err(KernelError::plugin(
                 "insecure_endpoint",
@@ -397,6 +397,7 @@ mod tests {
     fn rejects_insecure_non_loopback_http_endpoints() {
         assert!(parse_endpoints(&["https://example.com/latest.json".into()]).is_ok());
         assert!(parse_endpoints(&["http://127.0.0.1:9999/latest.json".into()]).is_ok());
+        assert!(parse_endpoints(&["http://[::1]:9999/latest.json".into()]).is_ok());
         assert!(parse_endpoints(&["http://example.com/latest.json".into()]).is_err());
     }
 

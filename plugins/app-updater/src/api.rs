@@ -4,7 +4,7 @@ use nacho_contracts::services;
 use nacho_contracts::timer::CancelOwnerTimersReq;
 use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSurface};
+use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSlotUpdatedEvent, UiSurface};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
@@ -33,6 +33,12 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let mut st = state::load(host).await;
     if let Some(env) = state::fetch_env(host).await {
         let should_schedule = st.auto_check && env.self_update_supported;
+        if st.available.as_ref().is_some_and(|upd| {
+            upd.version == env.current_version || upd.current_version != env.current_version
+        }) {
+            st.available = None;
+            st.status_message = None;
+        }
         st.last_env = Some(env);
         let _ = state::save(host, &st).await;
         if should_schedule {
@@ -248,7 +254,7 @@ async fn action_toggle_auto<H: Host>(host: &H) -> Result<UiActionRes, HostError>
 
 async fn action_save_config<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let mut st = state::load(host).await;
-    if let Some(feed) = payload.get("app_updater_feed_url").and_then(Value::as_str) {
+    if let Some(feed) = read_field(payload, "app_updater_feed_url") {
         let trimmed = feed.trim();
         st.feed_url = if trimmed.is_empty() {
             DEFAULT_FEED_URL.to_owned()
@@ -256,7 +262,7 @@ async fn action_save_config<H: Host>(host: &H, payload: &Value) -> Result<UiActi
             trimmed.to_owned()
         };
     }
-    if let Some(pubkey) = payload.get("app_updater_pubkey").and_then(Value::as_str) {
+    if let Some(pubkey) = read_field(payload, "app_updater_pubkey") {
         st.pubkey = pubkey.trim().to_owned();
     }
     st.last_error = None;
@@ -264,6 +270,26 @@ async fn action_save_config<H: Host>(host: &H, payload: &Value) -> Result<UiActi
     state::save(host, &st).await?;
     emit_updated(host).await;
     Ok(ok_res(st.status_message))
+}
+
+fn read_field<'a>(payload: &'a Value, field_id: &str) -> Option<&'a str> {
+    if let Some(val) = payload
+        .get("fields")
+        .and_then(|fields| fields.get(field_id))
+        .and_then(Value::as_str)
+    {
+        return Some(val);
+    }
+    if let Some(val) = payload.get(field_id).and_then(Value::as_str) {
+        return Some(val);
+    }
+    if payload.get("field_id").and_then(Value::as_str) == Some(field_id) {
+        return payload
+            .get("value")
+            .or_else(|| payload.get("text"))
+            .and_then(Value::as_str);
+    }
+    None
 }
 
 async fn action_reset_feed<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
@@ -277,12 +303,18 @@ async fn action_reset_feed<H: Host>(host: &H) -> Result<UiActionRes, HostError> 
 }
 
 async fn emit_updated<H: Host>(host: &H) {
-    let _ = host
-        .emit(topics::UI_SLOT_UPDATED, json!({ "slot": SETTINGS_SLOT }))
-        .await;
-    let _ = host
-        .emit(topics::UI_SLOT_UPDATED, json!({ "slot": STATUS_BAR_SLOT }))
-        .await;
+    for slot in [SETTINGS_SLOT, STATUS_BAR_SLOT] {
+        let event = UiSlotUpdatedEvent {
+            plugin_id: Some(ID.to_owned()),
+            surface_id: None,
+            slot_id: Some(slot.to_owned()),
+            session_id: None,
+            kind: None,
+        };
+        if let Ok(payload) = encode(&event) {
+            let _ = host.emit(topics::UI_SLOT_UPDATED, payload).await;
+        }
+    }
     let _ = host.emit(topics::UI_UPDATED, json!({})).await;
 }
 
