@@ -217,6 +217,7 @@ fn is_syncable_kv(namespace: &str) -> bool {
         && !namespace.starts_with("cloud_")
         && !namespace.starts_with("runtime_")
         && !namespace.starts_with("projects_")
+        && !namespace.starts_with("vfs:")
 }
 
 fn dispatch(

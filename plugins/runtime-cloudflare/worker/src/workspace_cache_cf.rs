@@ -2,15 +2,16 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::services;
-use nacho_contracts::workspace::{SnapshotReq, SnapshotRes, WriteFileReq};
+use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use nacho_kernel::{Kernel, KernelError, Payload};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use worker::Env;
+use worker::{Env, SqlStorage, SqlStorageValue};
 
 const R2_BINDING: &str = "NACHO_STORAGE";
 const CACHE_PREFIX: &str = "workspace-cache";
 const MAX_CACHE_BYTES: usize = 20 * 1024 * 1024;
+const SQL_BATCH_ROWS: usize = 25;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedWorkspace {
@@ -34,8 +35,49 @@ fn cache_object_key(raw: &str) -> Option<String> {
     Some(format!("{CACHE_PREFIX}/{trimmed}.json"))
 }
 
+fn is_safe_vfs_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.starts_with('\\')
+        && !path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+pub(crate) fn write_vfs_batch(
+    sql: &SqlStorage,
+    session_id: &str,
+    files: &BTreeMap<String, String>,
+) -> Result<usize, KernelError> {
+    let namespace = format!("vfs:{session_id}");
+    let entries: Vec<(&String, &String)> = files
+        .iter()
+        .filter(|(path, _)| is_safe_vfs_path(path))
+        .collect();
+    let mut written = 0_usize;
+    for chunk in entries.chunks(SQL_BATCH_ROWS) {
+        let mut query = String::from("INSERT INTO kv (namespace, key, value) VALUES ");
+        let mut bindings: Vec<SqlStorageValue> = Vec::with_capacity(chunk.len() * 3);
+        for (idx, (path, content)) in chunk.iter().enumerate() {
+            if idx > 0 {
+                query.push(',');
+            }
+            query.push_str("(?,?,?)");
+            let encoded = serde_json::to_string(content)
+                .map_err(|err| KernelError::Serialization(err.to_string()))?;
+            bindings.push(namespace.clone().into());
+            bindings.push((*path).clone().into());
+            bindings.push(encoded.into());
+        }
+        query.push_str(" ON CONFLICT (namespace, key) DO UPDATE SET value = excluded.value");
+        sql.exec(&query, bindings)
+            .map_err(|err| KernelError::plugin("storage", err.to_string()))?;
+        written += chunk.len();
+    }
+    Ok(written)
+}
+
 pub(crate) async fn restore_cache(
     env: &Env,
+    sql: &SqlStorage,
     kernel: &Kernel,
     session_id: &str,
     cache_key: &str,
@@ -58,15 +100,6 @@ pub(crate) async fn restore_cache(
     let Ok(cached) = serde_json::from_slice::<CachedWorkspace>(&bytes) else {
         return Ok(false);
     };
-    apply_cached_workspace(kernel, session_id, cached).await?;
-    Ok(true)
-}
-
-async fn apply_cached_workspace(
-    kernel: &Kernel,
-    session_id: &str,
-    cached: CachedWorkspace,
-) -> Result<(), KernelError> {
     if let Some(hydration) = cached.hydration {
         let payload = json!({
             "session_id": session_id,
@@ -80,17 +113,8 @@ async fn apply_cached_workspace(
             )
             .await?;
     }
-    for (path, content) in cached.files {
-        let write = WriteFileReq {
-            session_id: session_id.to_owned(),
-            path,
-            content,
-        };
-        kernel
-            .call_service(services::WORKSPACE, "write_file", Payload::json(&write)?)
-            .await?;
-    }
-    Ok(())
+    let _ = write_vfs_batch(sql, session_id, &cached.files)?;
+    Ok(true)
 }
 
 pub(crate) async fn save_cache(

@@ -101,6 +101,49 @@ impl Drop for WarmRpcProcess {
     }
 }
 
+const DEFAULT_MAX_WARM_PROCS: usize = 3;
+
+fn max_warm_procs() -> usize {
+    std::env::var("NACHO_ACP_MAX_WARM_PROCS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_MAX_WARM_PROCS)
+}
+
+impl SessionRecord {
+    fn has_warm(&self) -> bool {
+        self.warm_acp.is_some() || self.warm_cli.is_some() || self.warm_rpc.is_some()
+    }
+
+    fn clear_warm(&mut self) {
+        self.warm_acp = None;
+        self.warm_cli = None;
+        self.warm_rpc = None;
+    }
+}
+
+fn evict_excess_warm(sessions: &mut HashMap<String, SessionRecord>, keep_session: &str) {
+    let limit = max_warm_procs();
+    loop {
+        let count = sessions.values().filter(|rec| rec.has_warm()).count();
+        if count <= limit {
+            break;
+        }
+        let oldest = sessions
+            .iter()
+            .filter(|(id, rec)| id.as_str() != keep_session && rec.active_turn.is_none() && rec.has_warm())
+            .min_by_key(|(_, rec)| rec.last_activity)
+            .map(|(id, _)| id.clone());
+        let Some(victim) = oldest else {
+            break;
+        };
+        if let Some(rec) = sessions.get_mut(&victim) {
+            rec.clear_warm();
+        }
+    }
+}
+
 pub(crate) struct ActiveTurn {
     pub cancel_tx: Option<oneshot::Sender<()>>,
 }
@@ -218,6 +261,7 @@ impl ProxyState {
         if let Some(entry) = guard.get_mut(session_id) {
             entry.warm_acp = Some(proc);
             entry.last_activity = Instant::now();
+            evict_excess_warm(&mut guard, session_id);
         }
     }
 
@@ -231,6 +275,7 @@ impl ProxyState {
         if let Some(entry) = guard.get_mut(session_id) {
             entry.warm_cli = Some(proc);
             entry.last_activity = Instant::now();
+            evict_excess_warm(&mut guard, session_id);
         }
     }
 
@@ -244,6 +289,7 @@ impl ProxyState {
         if let Some(entry) = guard.get_mut(session_id) {
             entry.warm_rpc = Some(proc);
             entry.last_activity = Instant::now();
+            evict_excess_warm(&mut guard, session_id);
         }
     }
 

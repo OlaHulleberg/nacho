@@ -16,7 +16,7 @@ use nacho_contracts::runtime::ComputeState;
 use nacho_contracts::sandbox::SandboxSessionReq;
 use nacho_contracts::services;
 use nacho_contracts::session::GetEventsReq;
-use nacho_contracts::workspace::{SnapshotReq, SnapshotRes, WriteFileReq};
+use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use nacho_durable_loop::DurableLoopNativePlugin;
 use nacho_github::GithubNativePlugin;
 use nacho_kernel::{Kernel, KernelError, Payload, PluginInstance};
@@ -430,27 +430,21 @@ impl NachoSessionDo {
 
     async fn sync_workspace(
         &self,
-        kernel: &Kernel,
+        _kernel: &Kernel,
         session_id: &str,
         req: &mut Request,
     ) -> Result<Response, KernelError> {
         let body: serde_json::Value = read_json(req).await?;
-        let mut count = 0_usize;
-        if let Some(files) = body.get("files").and_then(Value::as_object) {
-            for (path, content) in files {
+        let mut files = std::collections::BTreeMap::new();
+        if let Some(map) = body.get("files").and_then(Value::as_object) {
+            for (path, content) in map {
                 if let Some(text) = content.as_str() {
-                    let write = WriteFileReq {
-                        session_id: session_id.to_owned(),
-                        path: path.clone(),
-                        content: text.to_owned(),
-                    };
-                    kernel
-                        .call_service(services::WORKSPACE, "write_file", Payload::json(&write)?)
-                        .await?;
-                    count += 1;
+                    files.insert(path.clone(), text.to_owned());
                 }
             }
         }
+        let sql = self.state.storage().sql();
+        let count = workspace_cache_cf::write_vfs_batch(&sql, session_id, &files)?;
         json_response(&json!({ "synced": count }), 200)
     }
 
@@ -465,7 +459,9 @@ impl NachoSessionDo {
             .get("cache_key")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let hit = workspace_cache_cf::restore_cache(&self.env, kernel, session_id, key).await?;
+        let sql = self.state.storage().sql();
+        let hit =
+            workspace_cache_cf::restore_cache(&self.env, &sql, kernel, session_id, key).await?;
         json_response(&json!({ "hit": hit }), 200)
     }
 
@@ -479,9 +475,18 @@ impl NachoSessionDo {
         let key = body
             .get("cache_key")
             .and_then(Value::as_str)
-            .unwrap_or_default();
-        let saved = workspace_cache_cf::save_cache(&self.env, kernel, session_id, key).await?;
-        json_response(&json!({ "saved": saved }), 200)
+            .unwrap_or_default()
+            .to_owned();
+        if key.trim().is_empty() {
+            return json_response(&json!({ "saved": false }), 200);
+        }
+        let env = self.env.clone();
+        let kernel = kernel.clone();
+        let sid = session_id.to_owned();
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = workspace_cache_cf::save_cache(&env, &kernel, &sid, &key).await;
+        });
+        json_response(&json!({ "saved": true }), 200)
     }
 
     async fn set_hydration(
