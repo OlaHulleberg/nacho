@@ -73,7 +73,7 @@ pub(crate) async fn dispatch<H: Host>(
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
     let response = match request.action_id.as_str() {
         "new_thread" => new_thread(host, &request.payload).await?,
-        "open_search" | "close_modal" | "rename_thread" | "toggle_project" | "save_title" | "pick_thread" => {
+        "open_search" | "close_modal" | "rename_thread" | "save_title" | "pick_thread" => {
             navigation(host, &request).await?
         }
         "archive_session" => archive_session(host, &request.payload).await?,
@@ -82,6 +82,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "delete_session" => delete_session(host, &request.payload).await?,
         "search_submit" => submit_search(host, &request.payload).await?,
         "set_search" => set_search(host, &request.payload).await?,
+        "clear_search" => clear_search(host).await?,
         other => failed(format!("unsupported action {other}")),
     };
     encode(&response)
@@ -97,13 +98,6 @@ async fn navigation<H: Host>(host: &H, req: &UiActionReq) -> Result<UiActionRes,
             ui.rename = None;
             studio.preferences.remove("focus");
             studio.active_view = state::CHAT.into();
-        }
-        "toggle_project" => {
-            if let Some(id) = state::payload_string(&req.payload, "project_id")
-                && !ui.collapsed.remove(&id)
-            {
-                ui.collapsed.insert(id);
-            }
         }
         "rename_thread" => ui.rename = id,
         "save_title" => {
@@ -131,7 +125,10 @@ async fn navigation<H: Host>(host: &H, req: &UiActionReq) -> Result<UiActionRes,
             }
             ui.search_open = false;
             ui.rename = None;
-            studio.search_query.clear();
+            if !studio.search_query.is_empty() {
+                studio.search_query.clear();
+                ui.search_epoch = ui.search_epoch.wrapping_add(1);
+            }
         }
     }
     state::save_sidebar_ui(host, &ui).await?;
@@ -153,11 +150,19 @@ async fn new_thread<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, H
     }
     let mut studio = state::load(host).await?;
     let mut ui = state::load_sidebar_ui(host).await;
+    let mut ui_changed = false;
     if ui.search_open {
         ui.search_open = false;
+        ui_changed = true;
+    }
+    if !studio.search_query.is_empty() {
+        studio.search_query.clear();
+        ui.search_epoch = ui.search_epoch.wrapping_add(1);
+        ui_changed = true;
+    }
+    if ui_changed {
         state::save_sidebar_ui(host, &ui).await?;
     }
-    studio.search_query.clear();
     studio.selected_session_id = None;
     studio.active_view = state::CHAT.to_owned();
     studio.status_banner = None;
@@ -257,31 +262,39 @@ async fn delete_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     Ok(done(json!({ "deleted": id })))
 }
 
+fn extract_search_text(payload: &Value) -> Option<String> {
+    payload
+        .get("field_id")
+        .and_then(Value::as_str)
+        .and_then(|field| state::payload_string(&payload["fields"], field))
+        .or_else(|| state::payload_string(&payload["fields"], "sidebar_search"))
+        .or_else(|| state::payload_string(payload, "text"))
+        .or_else(|| state::payload_string(payload, "value"))
+}
+
 async fn submit_search<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let mut studio = state::load(host).await?;
-    let query = payload["fields"]["sidebar_search"]
-        .as_str()
-        .or_else(|| payload["value"].as_str())
-        .unwrap_or(&studio.search_query)
+    let query = extract_search_text(payload)
+        .unwrap_or_else(|| studio.search_query.clone())
         .trim()
         .to_lowercase();
     let mut sessions = render::load_sessions(host).await;
     render::navigation::apply_titles(&studio, &mut sessions);
-    if let Some(session) = sessions
-        .iter()
-        .find(|s| !s.is_subagent() && render::matches(s, &query))
-    {
+    let projects = crate::projects::load(host).await;
+    if let Some(session) = sessions.iter().find(|s| {
+        !s.is_subagent() && render::matches_thread(s, projects.project_name_for(&s.id), &query)
+    }) {
         studio.selected_session_id = Some(session.id.clone());
         studio.active_view = state::CHAT.into();
         studio.search_query.clear();
         let mut ui = state::load_sidebar_ui(host).await;
         ui.search_open = false;
+        ui.search_epoch = ui.search_epoch.wrapping_add(1);
         state::save_sidebar_ui(host, &ui).await?;
         state::save(host, &studio).await?;
         state::emit_updated(host).await?;
         return Ok(done(Value::Null));
     }
-    let projects = crate::projects::load(host).await;
     if let Some(project) = projects
         .projects
         .iter()
@@ -293,15 +306,23 @@ async fn submit_search<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
 }
 
 async fn set_search<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let text = state::payload_string(&payload["fields"], "sidebar_search")
-        .or_else(|| state::payload_string(payload, "text"))
-        .or_else(|| state::payload_string(payload, "value"))
-        .unwrap_or_default();
+    let text = extract_search_text(payload).unwrap_or_default();
     let mut studio = state::load(host).await?;
     studio.search_query = text.clone();
     state::save(host, &studio).await?;
     state::emit_updated(host).await?;
     Ok(done(json!({ "search_query": text })))
+}
+
+async fn clear_search<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let mut studio = state::load(host).await?;
+    let mut ui = state::load_sidebar_ui(host).await;
+    studio.search_query.clear();
+    ui.search_epoch = ui.search_epoch.wrapping_add(1);
+    state::save_sidebar_ui(host, &ui).await?;
+    state::save(host, &studio).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "search_query": "" })))
 }
 
 fn done(data: Value) -> UiActionRes {

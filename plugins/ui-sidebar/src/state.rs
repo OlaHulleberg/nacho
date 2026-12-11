@@ -17,8 +17,8 @@ pub(crate) struct SidebarUiState {
     pub archived_open: bool,
     pub search_open: bool,
     pub rename: Option<String>,
-    pub collapsed: std::collections::BTreeSet<String>,
     pub archiving_session_id: Option<String>,
+    pub search_epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

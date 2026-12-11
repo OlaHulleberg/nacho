@@ -34,6 +34,7 @@ struct FakeHost {
     accounts: Mutex<Option<Value>>,
     updates: u64,
     assignments: Mutex<BTreeMap<String, String>>,
+    project_assignments: Mutex<BTreeMap<String, String>>,
     bindings: Mutex<Vec<ProjectSessionReq>>,
     runtime_sets: Mutex<Vec<SetThreadRuntimeReq>>,
     timer_enabled: Mutex<bool>,
@@ -63,6 +64,7 @@ impl FakeHost {
             }
             (services::LOOP, "turn_status") => self.turn_status(input),
             (services::PROJECTS, "list") => self.list_projects(),
+            (services::PROJECTS, "list_session_projects") => self.list_session_projects(),
             (services::PROJECTS, "bind_session") => self.bind_session(input),
             (services::RUNTIMES, "list") => self.runtime_list(),
             (services::RUNTIMES, "list_thread_runtimes") => self.list_thread_runtimes(),
@@ -205,6 +207,22 @@ impl FakeHost {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         Ok(json!(list))
+    }
+
+    fn list_session_projects(&self) -> Result<Value, HostError> {
+        let assignments = self
+            .project_assignments
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        Ok(json!({ "assignments": assignments }))
+    }
+
+    fn seed_project_assignment(&self, session_id: &str, project_id: &str) {
+        self.project_assignments
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(session_id.to_owned(), project_id.to_owned());
     }
 
     fn bind_session(&self, input: Value) -> Result<Value, HostError> {
@@ -418,41 +436,132 @@ fn mount_registers_left_rail_provider() {
 }
 
 #[test]
-fn render_draws_dsh_rail_navigation_and_search() {
+fn render_draws_compact_action_bar_and_flat_thread_list() {
     let host = FakeHost::default();
     host.seed_project("main");
     host.seed_session("sess-1", "Refactor kernel", None);
     host.seed_session("sess-2", "Forked thread", Some("sess-1"));
+    host.seed_project_assignment("sess-1", "nacho");
     let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
     assert_eq!(value["root"]["style"]["width"], json!(252));
     let tree = value.to_string();
-    assert!(tree.contains("Refactor kernel"));
-    assert!(tree.contains("git-branch"));
-    assert!(tree.contains("Plugins"));
-    assert!(tree.contains("Settings"));
-    assert!(tree.contains("sliders-horizontal"));
-    assert!(tree.contains("Ctrl+K"));
-    assert!(tree.contains("sun"));
-    assert!(tree.contains("This machine"));
-    assert!(tree.contains("nav-settings"));
-    assert!(tree.contains("slide_right"));
+    for needle in [
+        "Refactor kernel",
+        "git-branch",
+        "Plugins",
+        "Settings",
+        "sliders-horizontal",
+        "sidebar_inline_search",
+        "\"change_action\":\"set_search\"",
+        "\"tooltip\":\"Projects\"",
+        "\"tooltip\":\"New thread (Ctrl+N)\"",
+        "rail-customize",
+        "\"title\":\"Customize\"",
+        "sun",
+        "This machine",
+        "nav-settings",
+        "slide_right",
+    ] {
+        assert!(tree.contains(needle), "missing {needle}");
+    }
+    for absent in ["Without a workspace", "rail-folder-"] {
+        assert!(!tree.contains(absent), "unexpected {absent}");
+    }
 }
 
 #[test]
-fn thread_list_omits_workspace_shelf_and_shows_project_on_cards() {
+fn thread_list_is_flat_without_project_headers_and_shows_project_on_cards() {
     let host = FakeHost::default();
     host.seed_project("feature/app-store");
     let empty_tree = render(&host);
-    assert!(empty_tree.contains("rail-project-switch"));
-    assert!(!empty_tree.contains("feature/app-store"));
-    assert!(!empty_tree.contains("No workspace yet"));
+    for needle in ["rail-project-switch", "No threads yet"] {
+        assert!(empty_tree.contains(needle), "missing {needle}");
+    }
+    for absent in [
+        "feature/app-store",
+        "Without a workspace",
+        "rail-folder-",
+        "No workspace yet",
+    ] {
+        assert!(!empty_tree.contains(absent), "unexpected {absent}");
+    }
 
     host.seed_session("sess-1", "Build feature", None);
+    host.seed_session("sess-2", "Scratch note", None);
+    host.seed_project_assignment("sess-1", "nacho");
     let tree = render(&host);
-    assert!(tree.contains("\"folder\""));
-    assert!(!tree.contains("\"NO\""));
-    assert!(tree.contains("\"nacho\""));
-    assert!(tree.contains("Build feature"));
+    for needle in [
+        "\"folder\"",
+        "nacho · This machine",
+        "Build feature",
+        "Scratch note",
+    ] {
+        assert!(tree.contains(needle), "missing {needle}");
+    }
+    for absent in ["\"NO\"", "Without a workspace", "rail-folder-"] {
+        assert!(!tree.contains(absent), "unexpected {absent}");
+    }
+}
+
+#[test]
+fn compact_top_bar_has_inline_search_projects_and_new_thread_in_one_row() {
+    let host = FakeHost::default();
+    let surface = block_on(crate::render::surface(&host)).expect("surface");
+    let nacho_contracts::ui::UiNode::Box { children, .. } = surface.root else {
+        panic!("expected root box");
+    };
+    let nacho_contracts::ui::UiNode::Box {
+        style,
+        children: row_items,
+    } = &children[1]
+    else {
+        panic!("expected action bar box");
+    };
+    assert_eq!(style.axis, nacho_contracts::ui::Axis::Horizontal);
+    assert_eq!(row_items.len(), 3);
+    assert_eq!(
+        serde_json::to_value(&row_items[0]).expect("search json")["children"][0]["field_id"],
+        json!("sidebar_inline_search")
+    );
+    let search_style = &serde_json::to_value(&row_items[0]).expect("search json")["style"];
+    assert_eq!(
+        (search_style["flex_grow"].clone(), search_style["change_action"].clone()),
+        (json!(1), json!("set_search"))
+    );
+    let projects = serde_json::to_value(&row_items[1]).expect("projects json");
+    assert_eq!(
+        (
+            projects["id"].clone(),
+            projects["icon"].clone(),
+            projects["tooltip"].clone(),
+            projects["service"].clone(),
+            projects["action_id"].clone(),
+            projects["payload"].clone(),
+        ),
+        (
+            json!("rail-project-switch"),
+            json!("folder"),
+            json!("Projects"),
+            json!("service.ui.shell"),
+            json!("set_view"),
+            json!({ "view": "settings", "tab": "workspaces" }),
+        )
+    );
+    let new_thread = serde_json::to_value(&row_items[2]).expect("new thread json");
+    assert_eq!(
+        (
+            new_thread["id"].clone(),
+            new_thread["icon"].clone(),
+            new_thread["tooltip"].clone(),
+            new_thread["action_id"].clone(),
+        ),
+        (
+            json!("rail-new-thread"),
+            json!("square-pen"),
+            json!("New thread (Ctrl+N)"),
+            json!("new_thread"),
+        )
+    );
 }
 
 #[test]
@@ -488,15 +597,32 @@ fn footer_shows_runtime_setup_state_generically() {
 }
 
 #[test]
-fn search_filters_threads() {
+fn search_filters_threads_and_clear_resets_inline_input() {
     let host = FakeHost::default();
+    host.seed_project("main");
     host.seed_session("sess-1", "Alpha", None);
     host.seed_session("sess-2", "Beta", None);
+    host.seed_project_assignment("sess-1", "nacho");
+
     action(&host, "set_search", json!({ "text": "bet" }));
-    let tree = render(&host);
-    assert!(tree.contains("Beta"));
-    assert!(!tree.contains("Alpha"));
+    let filtered = render(&host);
+    assert!(filtered.contains("Beta"));
+    assert!(!filtered.contains("Alpha"));
+    assert!(filtered.contains("rail-search-clear"));
     assert_eq!(host.studio()["search_query"], "bet");
+
+    action(&host, "set_search", json!({ "text": "nacho" }));
+    let by_project = render(&host);
+    assert!(by_project.contains("Alpha"));
+    assert!(!by_project.contains("Beta"));
+
+    assert!(action(&host, "clear_search", Value::Null).ok);
+    let cleared = render(&host);
+    assert!(cleared.contains("Alpha"));
+    assert!(cleared.contains("Beta"));
+    assert!(!cleared.contains("rail-search-clear"));
+    assert!(cleared.contains("sidebar_inline_search_1"));
+    assert_eq!(host.studio()["search_query"], "");
 }
 
 #[test]
@@ -607,6 +733,8 @@ fn collapsed_sidebar_renders_compact_icon_rail() {
     assert!(tree.contains("toggle_sidebar"));
     assert!(tree.contains("panel-left"));
     assert!(tree.contains("new_thread"));
+    assert!(tree.contains("rail-project-switch"));
+    assert!(tree.contains("rail-search"));
     for icon in ["compact-cpu", "compact-puzzle", "compact-sliders-horizontal", "sidebar-theme"] {
         assert!(tree.contains(icon));
     }
