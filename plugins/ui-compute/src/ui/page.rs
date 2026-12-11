@@ -13,7 +13,7 @@ use crate::ui::primitives::{
     Btn, SegItem, badge, bold, boxed, hairline_row, hrow, icon_badge, segmented, text, vcol,
 };
 
-const IDLE_STEPS: [(u64, &str); 3] = [(300, "5m"), (600, "10m"), (1800, "30m")];
+const IDLE_STEPS: [(u64, &str); 4] = [(60, "1m"), (300, "5m"), (600, "10m"), (1800, "30m")];
 
 pub(crate) fn render_page(view: &ComputeView, ui_state: &ComputeUiState) -> UiNode {
     let mut children = vec![header_row()];

@@ -270,7 +270,7 @@ async fn ensure_endpoint<H: Host>(
 ) -> Result<Value, HostError> {
     let mut cfg = require_config(host).await?;
     ensure_proxy_token(host, &mut cfg).await?;
-    let ttl = req.idle_timeout_secs.max(120);
+    let ttl = req.idle_timeout_secs.max(60);
     report_status(host, &cfg, "Waking Boat.dev VM...").await;
     let res = provision_and_expose(host, &cfg, ttl).await;
     let _ = register_host(host, &cfg).await;

@@ -59,7 +59,7 @@ fn parse_args() -> CliArgs {
     let mut idle_timeout_secs = std::env::var("NACHO_ACP_IDLE_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(300_u64);
+        .unwrap_or(60_u64);
     let mut exit_on_idle = env_bool("NACHO_ACP_EXIT_ON_IDLE");
     let mut allow_unauthenticated = env_bool("NACHO_ACP_ALLOW_UNAUTHENTICATED");
     let mut iter = std::env::args().skip(1);

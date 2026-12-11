@@ -532,7 +532,7 @@ fn default_host_id() -> String {
 }
 
 fn default_idle_timeout() -> u64 {
-    300
+    60
 }
 
 fn default_true() -> bool {

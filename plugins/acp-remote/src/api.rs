@@ -699,7 +699,7 @@ async fn action_set_idle_timeout<H: Host>(
     let secs = payload
         .get("idle_timeout_secs")
         .and_then(Value::as_u64)
-        .unwrap_or(300)
+        .unwrap_or(60)
         .clamp(60, 86_400);
     let mut cfg = load_config(host).await?;
     cfg.idle_timeout_secs = secs;
