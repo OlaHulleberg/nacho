@@ -36,106 +36,73 @@ fn destination(id: &str, label: &str, icon: &str, action: &str, payload: Value) 
     }
 }
 
-pub(super) fn shortcuts() -> UiNode {
-    let mut new_thread = destination("new-thread", "New thread", "square-pen", "new_thread", Value::Null);
-    if let UiNode::ListItem { trailing, .. } = &mut new_thread {
-        *trailing = Some("Ctrl+N".into());
+pub(super) fn action_bar(studio: &StudioState, ui: &SidebarUiState) -> UiNode {
+    let mut children = vec![inline_search(studio, ui)];
+    if !studio.search_query.is_empty() {
+        children.push(
+            Action::new("rail-search-clear", SERVICE, "clear_search")
+                .icon("x")
+                .tooltip("Clear search")
+                .variant(ButtonVariant::CompactIcon)
+                .build(),
+        );
     }
-    let new_thread_card = nodes::boxed(
-        NodeStyle {
-            bg: Some(SurfaceBg::Card),
-            border: Some(BorderSide::All),
-            radius: Some(9),
-            ..Default::default()
-        },
-        vec![new_thread],
+    children.push(
+        Action::new("rail-project-switch", "service.ui.shell", "set_view")
+            .icon("folder")
+            .tooltip("Projects")
+            .variant(ButtonVariant::Icon)
+            .payload(json!({ "view": "settings", "tab": "workspaces" }))
+            .build(),
     );
-    let mut search = destination("search", "Search", "search", "open_search", Value::Null);
-    if let UiNode::ListItem { trailing, .. } = &mut search {
-        *trailing = Some("Ctrl+K".into());
-    }
+    children.push(
+        Action::new("rail-new-thread", SERVICE, "new_thread")
+            .icon("square-pen")
+            .tooltip("New thread (Ctrl+N)")
+            .variant(ButtonVariant::Icon)
+            .payload(json!({}))
+            .build(),
+    );
     nodes::boxed(
         NodeStyle {
-            padding_x: Some(9),
-            padding_y: Some(10),
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            padding_x: Some(8),
+            padding_y: Some(8),
             gap: Some(4),
             ..Default::default()
         },
-        vec![new_thread_card, search],
+        children,
     )
 }
 
-pub(super) fn grouped(
-    input: &ThreadListInput<'_>,
-    meta: &ThreadMeta<'_>,
-    sessions: &[&SessionMeta],
-) -> Vec<UiNode> {
-    let mut rows = vec![group_header(
-        "Projects",
-        Action::new(
-            "rail-project-switch",
-            "service.ui.conversation",
-            "set_settings_tab",
-        )
-        .icon("plus")
-        .tooltip("Manage workspaces")
-        .variant(ButtonVariant::CompactIcon)
-        .payload(json!({"tab":"workspaces"}))
-        .build(),
-    )];
-    let projects = input.projects;
-    let mut groups = BTreeMap::<&str, Vec<&SessionMeta>>::new();
-    for session in sessions {
-        let id = projects
-            .assignments
-            .get(&session.id)
-            .map(String::as_str)
-            .unwrap_or_default();
-        groups.entry(id).or_default().push(session);
-    }
-    for project in &projects.projects {
-        let id = &project.id;
-        let open = !input.sidebar_ui.collapsed.contains(id);
-        rows.push(project_header(
-            project,
-            open,
-            projects.active.as_ref() == Some(id),
-        ));
-        if open && let Some(group) = groups.get(id.as_str()) {
-            rows.extend(group.iter().map(|s| thread_card(meta, s)));
-        }
-    }
-    rows.push(group_header("Without a workspace", start("")));
-    if let Some(group) = groups.get("") {
-        rows.extend(group.iter().map(|s| thread_card(meta, s)));
-    }
-    if sessions.is_empty() {
-        rows.extend(empty_threads(""));
-    }
-    rows
-}
-
-fn start(id: &str) -> UiNode {
-    Action::new(&format!("start-in-{id}"), SERVICE, "new_thread")
-        .icon("plus")
-        .tooltip(if id.is_empty() {
-            "New thread without a workspace"
-        } else {
-            "New thread in project"
-        })
-        .variant(ButtonVariant::CompactIcon)
-        .payload(json!({"project_id":id}))
-        .build()
-}
-
-fn group_header(title: &str, action: UiNode) -> UiNode {
+fn inline_search(studio: &StudioState, ui: &SidebarUiState) -> UiNode {
     nodes::boxed(
         NodeStyle {
-            padding_x: Some(6),
-            ..nodes::bar_style(32)
+            flex_grow: Some(1),
+            change_action: Some("set_search".into()),
+            ..Default::default()
         },
-        vec![nodes::label(title, TextSize::Xs, UiTone::Muted, false), action],
+        vec![UiNode::TextInput {
+            field_id: search_field_id(ui),
+            placeholder: "Search".into(),
+            value: studio.search_query.clone(),
+            icon: Some("search".into()),
+            shortcut_hint: None,
+            masked: false,
+            service: SERVICE.into(),
+            plugin_id: ID.into(),
+            submit_action: Some("search_submit".into()),
+        }],
     )
+}
+
+fn search_field_id(ui: &SidebarUiState) -> String {
+    if ui.search_epoch == 0 {
+        "sidebar_inline_search".to_owned()
+    } else {
+        format!("sidebar_inline_search_{}", ui.search_epoch)
+    }
 }
 
 pub(super) fn thread_heading(title: UiNode, selected: bool) -> UiNode {
@@ -201,7 +168,9 @@ fn results(studio: &StudioState, sessions: &[SessionMeta], projects: &ProjectVie
     let query = studio.search_query.to_lowercase();
     let mut rows: Vec<_> = sessions
         .iter()
-        .filter(|s| !s.is_subagent() && matches(s, &query))
+        .filter(|s| {
+            !s.is_subagent() && matches_thread(s, projects.project_name_for(&s.id), &query)
+        })
         .map(|s| {
             destination(
                 &s.id,
@@ -277,51 +246,6 @@ fn input(field: &str, value: &str, action: &str) -> UiNode {
         plugin_id: ID.into(),
         submit_action: Some(action.into()),
     }
-}
-
-fn project_header(project: &nacho_contracts::projects::ProjectInfo, open: bool, active: bool) -> UiNode {
-    let id = &project.id;
-    let toggle = UiNode::Clickable {
-        id: format!("rail-folder-{id}"),
-        active: false,
-        service: SERVICE.into(),
-        plugin_id: ID.into(),
-        action_id: "toggle_project".into(),
-        payload: json!({"project_id":id}),
-        context_menu: vec![],
-        style: NodeStyle {
-            flex_grow: Some(1),
-            ..Default::default()
-        },
-        children: vec![nodes::row(
-            6,
-            vec![
-                nodes::icon(
-                    if open { "chevron-down" } else { "chevron-right" },
-                    13,
-                    UiTone::Muted,
-                ),
-                nodes::icon(
-                    "folder",
-                    14,
-                    if active { UiTone::Accent } else { UiTone::Muted },
-                ),
-                nodes::label(
-                    truncate_label(&project.name, 18),
-                    TextSize::Sm,
-                    UiTone::Default,
-                    false,
-                ),
-            ],
-        )],
-    };
-    nodes::boxed(
-        NodeStyle {
-            padding_x: Some(6),
-            ..nodes::bar_style(30)
-        },
-        vec![toggle, start(id)],
-    )
 }
 
 fn rename(sessions: &[SessionMeta], id: &str) -> Vec<UiNode> {
