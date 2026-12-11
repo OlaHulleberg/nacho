@@ -34,7 +34,16 @@
 
 ---
 
-### Quick Start
+### Download
+
+Prebuilt desktop installers (zero Rust/devtools required, with signed in-app auto-updates):
+
+- **[getnacho.app/download](https://getnacho.app/download/)** — Auto-detects your OS & architecture
+- **[GitHub Releases (`desktop-v0.1.0`)](https://github.com/OlaHulleberg/nacho/releases/tag/desktop-v0.1.0)** — macOS (`.dmg`), Windows (`.exe`), Linux (`.AppImage`, `.deb`, `.flatpak`)
+
+---
+
+### Quick Start (Build from Source)
 
 Requires Rust with the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
 

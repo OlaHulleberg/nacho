@@ -71,10 +71,17 @@
 
   const isDesktopAsset = (name) => {
     const n = name.toLowerCase();
-    if (n.endsWith(".wasm") || n.endsWith(".sig") || n.endsWith(".sha256") || n.includes("checksum")) {
+    if (
+      n.endsWith(".wasm") ||
+      n.endsWith(".sig") ||
+      n.endsWith(".sha256") ||
+      n.endsWith(".json") ||
+      n.endsWith(".app.tar.gz") ||
+      n.includes("checksum")
+    ) {
       return false;
     }
-    return /\.(dmg|appimage|deb|rpm|msi|exe|zip|tar\.gz|tgz|tar\.xz|pkg)$/.test(n);
+    return /\.(dmg|appimage|deb|flatpak|rpm|msi|exe|zip|tar\.gz|tgz|tar\.xz|pkg)$/.test(n);
   };
 
   const matchSlotAssets = (assets) => {
@@ -89,27 +96,27 @@
 
     return {
       "macos-arm64": pick([
-        (n) => (n.includes("arm64") || n.includes("aarch64")) && (n.includes("mac") || n.includes("darwin") || n.endsWith(".dmg")),
+        (n) => n.endsWith(".dmg") && (n.includes("arm64") || n.includes("aarch64")),
         (n) => n.endsWith(".dmg") && !n.includes("x86_64") && !n.includes("x64") && !n.includes("intel"),
       ]),
       "macos-x64": pick([
-        (n) => (n.includes("x86_64") || n.includes("x64") || n.includes("intel")) && (n.includes("mac") || n.includes("darwin") || n.endsWith(".dmg")),
+        (n) => n.endsWith(".dmg") && (n.includes("x86_64") || n.includes("x64") || n.includes("intel")),
       ]),
       "linux-x64-appimage": pick([
         (n) => n.endsWith(".appimage") && !n.includes("arm64") && !n.includes("aarch64"),
-        (n) => (n.includes("linux") && (n.includes("x86_64") || n.includes("x64") || n.includes("amd64"))) && (n.endsWith(".tar.gz") || n.endsWith(".tar.xz")),
       ]),
       "linux-x64-deb": pick([
         (n) => n.endsWith(".deb") && !n.includes("arm64") && !n.includes("aarch64"),
       ]),
+      "linux-x64-flatpak": pick([
+        (n) => n.endsWith(".flatpak") && !n.includes("arm64") && !n.includes("aarch64"),
+      ]),
       "linux-arm64": pick([
-        (n) => (n.includes("arm64") || n.includes("aarch64")) && (n.includes("linux") || n.endsWith(".appimage") || n.endsWith(".deb")),
+        (n) => n.endsWith(".appimage") && (n.includes("arm64") || n.includes("aarch64")),
+        (n) => n.endsWith(".deb") && (n.includes("arm64") || n.includes("aarch64")),
       ]),
       "windows-x64": pick([
-        (n) => (n.endsWith(".msi") || n.endsWith(".exe")) && !n.includes("arm64"),
-      ]),
-      "windows-x64-zip": pick([
-        (n) => n.endsWith(".zip") && (n.includes("win") || n.includes("windows")),
+        (n) => (n.endsWith(".exe") || n.endsWith(".msi")) && !n.includes("arm64"),
       ]),
     };
   };
@@ -141,14 +148,22 @@
       if (res.ok) {
         const list = await res.json();
         if (Array.isArray(list)) {
-          const desktopReleases = list.filter(
-            (r) =>
-              !r.draft &&
-              !(r.tag_name || "").startsWith("plugins-") &&
-              Array.isArray(r.assets) &&
-              r.assets.some((a) => isDesktopAsset(a.name))
-          );
-          release = desktopReleases.find((r) => !r.prerelease) || desktopReleases[0] || null;
+          const desktopReleases = list.filter((r) => {
+            const tag = r.tag_name || "";
+            if (
+              r.draft ||
+              tag.startsWith("plugins-") ||
+              tag.startsWith("acp-proxy-") ||
+              tag === "desktop-latest" ||
+              tag === "desktop-beta"
+            ) {
+              return false;
+            }
+            return Array.isArray(r.assets) && r.assets.some((a) => isDesktopAsset(a.name));
+          });
+          const prefixed = desktopReleases.filter((r) => (r.tag_name || "").startsWith("desktop-v"));
+          const candidates = prefixed.length > 0 ? prefixed : desktopReleases;
+          release = candidates.find((r) => !r.prerelease) || candidates[0] || null;
         }
       }
     } catch (_) {}
@@ -162,7 +177,7 @@
       return;
     }
 
-    const version = release.tag_name;
+    const version = (release.tag_name || "").replace(/^desktop-/, "");
     document.querySelectorAll("[data-release-badge]").forEach((el) => {
       el.textContent = version;
     });
@@ -177,10 +192,10 @@
     const primaryOrder = {
       "macos-arm64": ["macos-arm64", "macos-x64"],
       "macos-x64": ["macos-x64", "macos-arm64"],
-      "linux-x64": ["linux-x64-appimage", "linux-x64-deb"],
+      "linux-x64": ["linux-x64-appimage", "linux-x64-deb", "linux-x64-flatpak"],
       "linux-arm64": ["linux-arm64", "linux-x64-appimage"],
-      "windows-x64": ["windows-x64", "windows-x64-zip"],
-      "windows-arm64": ["windows-x64", "windows-x64-zip"],
+      "windows-x64": ["windows-x64"],
+      "windows-arm64": ["windows-x64"],
     }[platform.key] || ["linux-x64-appimage", "macos-arm64", "windows-x64"];
 
     const bestAsset = primaryOrder.map((k) => slots[k]).find(Boolean) || release.assets.find((a) => isDesktopAsset(a.name));
@@ -223,10 +238,13 @@
     const extraBox = document.querySelector("[data-extra-assets-box]");
     const extraTag = document.querySelector("[data-extra-assets-tag]");
     const extraList = document.querySelector("[data-extra-assets-list]");
-    if (extraBox && extraList && release.assets.length > 0) {
+    const visibleAssets = release.assets.filter(
+      (a) => a.name !== "latest.json" && !a.name.endsWith(".sig")
+    );
+    if (extraBox && extraList && visibleAssets.length > 0) {
       extraBox.hidden = false;
       if (extraTag) extraTag.textContent = version;
-      extraList.innerHTML = release.assets
+      extraList.innerHTML = visibleAssets
         .map((a) => {
           const sz = formatBytes(a.size);
           return `<a class="dl-row" href="${a.browser_download_url}" download="${a.name}">

@@ -72,7 +72,7 @@ const searchIndex = [
     doc: "Product",
     heading: "Download Nacho (macOS, Linux, Windows)",
     href: "/download/",
-    text: "Direct GitHub Releases download for macOS Apple Silicon & Intel, Linux AppImage & .deb, Windows x64, and build from source.",
+    text: "Direct GitHub Releases download for macOS Apple Silicon & Intel (.dmg), Linux (.AppImage, .deb, .flatpak), Windows x64 (.exe), signed in-app auto-updates, and build from source.",
   },
 ];
 

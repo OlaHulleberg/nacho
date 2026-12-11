@@ -85,8 +85,8 @@ export function renderDownloadPage() {
         <div class="platform-downloads" data-platform-links="linux">
           <a class="dl-row" data-asset-slot="linux-x64-appimage" href="${RELEASES_URL}">
             <div>
-              <strong>Linux x86_64 (AppImage / tar.gz)</strong>
-              <span data-asset-meta="linux-x64-appimage">Portable binary</span>
+              <strong>Linux x86_64 (.AppImage)</strong>
+              <span data-asset-meta="linux-x64-appimage">Portable with built-in auto-updates</span>
             </div>
             <span class="dl-row-action">Download</span>
           </a>
@@ -97,10 +97,17 @@ export function renderDownloadPage() {
             </div>
             <span class="dl-row-action">Download</span>
           </a>
+          <a class="dl-row" data-asset-slot="linux-x64-flatpak" href="${RELEASES_URL}">
+            <div>
+              <strong>Flatpak Bundle (.flatpak)</strong>
+              <span data-asset-meta="linux-x64-flatpak">x86_64 sandboxed bundle</span>
+            </div>
+            <span class="dl-row-action">Download</span>
+          </a>
           <a class="dl-row" data-asset-slot="linux-arm64" href="${RELEASES_URL}">
             <div>
-              <strong>Linux ARM64</strong>
-              <span data-asset-meta="linux-arm64">aarch64 binary</span>
+              <strong>Linux ARM64 (.AppImage)</strong>
+              <span data-asset-meta="linux-arm64">aarch64 with built-in auto-updates</span>
             </div>
             <span class="dl-row-action">Download</span>
           </a>
@@ -120,15 +127,8 @@ export function renderDownloadPage() {
         <div class="platform-downloads" data-platform-links="windows">
           <a class="dl-row" data-asset-slot="windows-x64" href="${RELEASES_URL}">
             <div>
-              <strong>Windows x64 Installer</strong>
-              <span data-asset-meta="windows-x64">.msi / .exe</span>
-            </div>
-            <span class="dl-row-action">Download</span>
-          </a>
-          <a class="dl-row" data-asset-slot="windows-x64-zip" href="${RELEASES_URL}">
-            <div>
-              <strong>Windows x64 Portable</strong>
-              <span data-asset-meta="windows-x64-zip">.zip archive</span>
+              <strong>Windows x64 Installer (.exe)</strong>
+              <span data-asset-meta="windows-x64">NSIS installer with built-in auto-updates</span>
             </div>
             <span class="dl-row-action">Download</span>
           </a>

@@ -16,6 +16,10 @@ pub(crate) const REQUIRES: [&str; 1] = [services::STORAGE];
 pub(crate) const DEFAULT_FEED_URL: &str =
     "https://github.com/OlaHulleberg/nacho/releases/download/desktop-latest/latest.json";
 
+pub(crate) const DEFAULT_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA5MzI1NzNEQzQ3RjIwODMKUldTRElIL0VQVmN5Q2I0QitqczVkQS9EVFBqK0krc2JjZ3NFRHRhOGpuaXA1NFhpZlpGRVRUNm4K";
+
 pub(crate) fn default_pubkey() -> &'static str {
-    option_env!("NACHO_UPDATER_PUBKEY").unwrap_or("")
+    option_env!("NACHO_UPDATER_PUBKEY")
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(DEFAULT_PUBKEY)
 }

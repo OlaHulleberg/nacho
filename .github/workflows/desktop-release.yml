@@ -65,6 +65,7 @@ jobs:
 
   build:
     needs: prepare
+    environment: production
     strategy:
       fail-fast: false
       matrix:
@@ -250,6 +251,7 @@ jobs:
   publish:
     needs: [prepare, build, build-flatpak]
     if: always() && needs.build.result == 'success'
+    environment: production
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

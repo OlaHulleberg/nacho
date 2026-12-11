@@ -26,11 +26,11 @@ In-app updates are cryptographically verified using `cargo-packager-updater` (Mi
 1. Generate a signing keypair once on your local machine:
    ```bash
    cargo install cargo-packager --locked
-   cargo packager signer generate -w ~/.nacho/updater.key
+   cargo packager signer generate --path ~/.nacho/updater.key
    ```
-2. Add the generated keys as GitHub repository secrets (**Settings → Secrets and variables → Actions**):
+2. Add the generated keys as secrets in the **`production`** GitHub environment (**Settings → Environments → production**), ensuring `desktop-v*` tags are allowed in its deployment branch/tag policy:
    - `NACHO_UPDATER_SIGNING_KEY`: contents of `~/.nacho/updater.key`
-   - `NACHO_UPDATER_SIGNING_PASSWORD`: the password you chose (leave empty or omit if none)
+   - `NACHO_UPDATER_SIGNING_PASSWORD`: the password you chose
    - `NACHO_UPDATER_PUBKEY`: contents of `~/.nacho/updater.key.pub`
 
 Keep `~/.nacho/updater.key` backed up privately (e.g. password manager). Never commit the private key.
