@@ -67,7 +67,9 @@ async fn execute_rpc_turn(
             json!({ "clientInfo": { "name": "nacho-acp-proxy", "version": "0.1.0" } }),
         )
         .await?;
-        let _ = read_rpc_reply(io, init_id).await?;
+        let _ = read_rpc_reply(io, init_id)
+            .await
+            .map_err(RpcReplyErr::into_message)?;
         send_json_line(
             &mut io.proc.stdin,
             &json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }),
@@ -86,18 +88,26 @@ async fn execute_rpc_turn(
     res
 }
 
-fn rpc_match_key(req: &AcpProxyTurnReq, mcp: Option<&AcpMcpBinding>) -> String {
-    let binding_args = req
-        .harness
-        .launch
-        .permission_modes
+pub(crate) fn rpc_match_key(req: &AcpProxyTurnReq, mcp: Option<&AcpMcpBinding>) -> String {
+    let modes = &req.harness.launch.permission_modes;
+    let binding = modes
         .get(&req.permission_mode)
-        .map(|b| b.args.join(","))
+        .or_else(|| modes.get(&PermissionMode::Supervised));
+    let binding_args = binding.map(|b| b.args.join(",")).unwrap_or_default();
+    let thread_params = binding
+        .map(|b| {
+            b.params
+                .iter()
+                .filter(|(k, _)| k.as_str() != "approvalPolicy")
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
         .unwrap_or_default();
     let mcp_name = mcp.map(|m| m.server_name.as_str()).unwrap_or("");
     format!(
-        "{}|{}|{}|{}",
-        req.harness.id, req.harness.disable_default_tools, binding_args, mcp_name
+        "{}|{}|{}|{}|{}",
+        req.harness.id, req.harness.disable_default_tools, binding_args, thread_params, mcp_name
     )
 }
 
@@ -190,15 +200,21 @@ async fn ensure_thread(
         let resume_id = io.proc.next_id();
         let params = build_thread_resume_params(req, &ext_id);
         send_rpc(&mut io.proc.stdin, resume_id, "thread/resume", params).await?;
-        if read_rpc_reply(io, resume_id).await.is_ok() {
-            io.proc.open_thread_id = Some(ext_id.clone());
-            return Ok(ext_id);
+        match read_rpc_reply(io, resume_id).await {
+            Ok(_) => {
+                io.proc.open_thread_id = Some(ext_id.clone());
+                return Ok(ext_id);
+            }
+            Err(RpcReplyErr::Server(_)) => {}
+            Err(RpcReplyErr::Fatal(err)) => return Err(err),
         }
     }
     let start_id = io.proc.next_id();
     let params = build_thread_start_params(req);
     send_rpc(&mut io.proc.stdin, start_id, "thread/start", params).await?;
-    let res = read_rpc_reply(io, start_id).await?;
+    let res = read_rpc_reply(io, start_id)
+        .await
+        .map_err(RpcReplyErr::into_message)?;
     let thread_id = res
         .pointer("/thread/id")
         .and_then(Value::as_str)
@@ -296,18 +312,34 @@ fn build_turn_params(
     Ok((Value::Object(obj), temp_files))
 }
 
-async fn read_rpc_reply(io: &mut RpcTurnIo<'_>, target_id: u64) -> Result<Value, String> {
+enum RpcReplyErr {
+    Server(String),
+    Fatal(String),
+}
+
+impl RpcReplyErr {
+    fn into_message(self) -> String {
+        match self {
+            Self::Server(msg) | Self::Fatal(msg) => msg,
+        }
+    }
+}
+
+async fn read_rpc_reply(io: &mut RpcTurnIo<'_>, target_id: u64) -> Result<Value, RpcReplyErr> {
     loop {
-        let line = next_line_or_cancel(io).await?;
+        let line = next_line_or_cancel(io).await.map_err(RpcReplyErr::Fatal)?;
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if handle_server_request(io, &val).await? {
+        if handle_server_request(io, &val)
+            .await
+            .map_err(RpcReplyErr::Fatal)?
+        {
             continue;
         }
         if val.get("id").and_then(Value::as_u64) == Some(target_id) {
             if let Some(err) = val.get("error") {
-                return Err(format_rpc_error(err));
+                return Err(RpcReplyErr::Server(format_rpc_error(err)));
             }
             return Ok(val.get("result").cloned().unwrap_or(Value::Null));
         }

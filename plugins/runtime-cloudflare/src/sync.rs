@@ -202,7 +202,10 @@ async fn compute_repo_fingerprint<H: Host>(host: &H, project: &ProjectInfo) -> O
     let raw = run_git(
         host,
         &project.root_path,
-        "git rev-parse HEAD 2>/dev/null; printf '\\n--\\n'; git status --porcelain -uall 2>/dev/null",
+        "git rev-parse HEAD 2>/dev/null || exit 1; printf '\\n--\\n'; \
+         git status --porcelain -uall 2>/dev/null; printf '\\n--\\n'; \
+         git diff HEAD 2>/dev/null | git hash-object --stdin 2>/dev/null; printf '\\n--\\n'; \
+         git ls-files --others --exclude-standard 2>/dev/null | git hash-object --stdin-paths 2>/dev/null || true",
     )
     .await
     .ok()?;
@@ -683,6 +686,58 @@ fn payload_fingerprint(payload: &Value) -> String {
     format!("{hash:016x}")
 }
 
+struct PoolSyncTarget<'a> {
+    service: &'a str,
+    prefix: &'a str,
+}
+
+async fn sync_pool_and_session<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    target: PoolSyncTarget<'_>,
+    payload: &Value,
+) {
+    let fp = payload_fingerprint(payload);
+    let pool_key = format!("{}:v4:{}", target.prefix, config.worker_url);
+    let sess_key = format!("{}:v4:{}:{session_id}", target.prefix, config.worker_url);
+    let action = format!("service/{}/import_sync", target.service);
+    let sess_url = worker_endpoint(config, session_id, &action);
+    if marker_matches(host, &pool_key, &fp).await {
+        let prev_sess = store::get::<String, _>(host, NAMESPACE, &sess_key)
+            .await
+            .ok()
+            .flatten();
+        match prev_sess.as_deref() {
+            None => {
+                let _ = store::put(host, NAMESPACE, &sess_key, &fp).await;
+            }
+            Some(prev) if prev == fp => {}
+            Some(_) => {
+                if post_json::<_, _, Value>(host, config, &sess_url, payload)
+                    .await
+                    .is_ok()
+                {
+                    let _ = store::put(host, NAMESPACE, &sess_key, &fp).await;
+                }
+            }
+        }
+        return;
+    }
+    let pool_url = worker_endpoint(config, SANDBOX_POOL_OBJECT, &action);
+    let (pool_ok, sess_ok) = join2(
+        async { post_json::<_, _, Value>(host, config, &pool_url, payload).await.is_ok() },
+        async { post_json::<_, _, Value>(host, config, &sess_url, payload).await.is_ok() },
+    )
+    .await;
+    if pool_ok {
+        let _ = store::put(host, NAMESPACE, &pool_key, &fp).await;
+    }
+    if sess_ok {
+        let _ = store::put(host, NAMESPACE, &sess_key, &fp).await;
+    }
+}
+
 pub(crate) async fn push_sandbox_pool<H: Host>(
     host: &H,
     config: &CloudflareConfig,
@@ -696,22 +751,11 @@ pub(crate) async fn push_sandbox_pool<H: Host>(
     if payload.is_null() {
         return;
     }
-    let fp = payload_fingerprint(&payload);
-    let pool_key = format!("pool_sync_fp:v4:{}", config.worker_url);
-    if marker_matches(host, &pool_key, &fp).await {
-        return;
-    }
-    let action = format!("service/{}/import_sync", services::SANDBOXES);
-    let pool_url = worker_endpoint(config, SANDBOX_POOL_OBJECT, &action);
-    let sess_url = worker_endpoint(config, session_id, &action);
-    let (pool_ok, _) = join2(
-        async { post_json::<_, _, Value>(host, config, &pool_url, &payload).await.is_ok() },
-        async { post_json::<_, _, Value>(host, config, &sess_url, &payload).await.is_ok() },
-    )
-    .await;
-    if pool_ok {
-        let _ = store::put(host, NAMESPACE, &pool_key, &fp).await;
-    }
+    let target = PoolSyncTarget {
+        service: services::SANDBOXES,
+        prefix: "pool_sync_fp",
+    };
+    sync_pool_and_session(host, config, session_id, target, &payload).await;
 }
 
 pub(crate) async fn pull_sandbox_pool<H: Host>(host: &H, config: &CloudflareConfig) {
@@ -751,20 +795,9 @@ pub(crate) async fn push_acp_remote<H: Host>(
             );
         }
     }
-    let fp = payload_fingerprint(&payload);
-    let pool_key = format!("acp_pool_sync_fp:v4:{}", config.worker_url);
-    if marker_matches(host, &pool_key, &fp).await {
-        return;
-    }
-    let action = format!("service/{}/import_sync", services::ACP_REMOTE);
-    let pool_url = worker_endpoint(config, SANDBOX_POOL_OBJECT, &action);
-    let sess_url = worker_endpoint(config, session_id, &action);
-    let (pool_ok, _) = join2(
-        async { post_json::<_, _, Value>(host, config, &pool_url, &payload).await.is_ok() },
-        async { post_json::<_, _, Value>(host, config, &sess_url, &payload).await.is_ok() },
-    )
-    .await;
-    if pool_ok {
-        let _ = store::put(host, NAMESPACE, &pool_key, &fp).await;
-    }
+    let target = PoolSyncTarget {
+        service: services::ACP_REMOTE,
+        prefix: "acp_pool_sync_fp",
+    };
+    sync_pool_and_session(host, config, session_id, target, &payload).await;
 }

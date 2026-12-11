@@ -650,3 +650,74 @@ async fn loopback_callback_follows_local_success_redirect_and_signs_in() {
     assert_eq!(finished.state, AcpAuthState::SignedIn);
     assert_eq!(finished.identity.as_deref(), Some("dev@example.com"));
 }
+
+#[test]
+fn rpc_match_key_separates_sandbox_permission_modes() {
+    use nacho_contracts::acp_remote::AcpPermissionBinding;
+    use nacho_contracts::llm::PermissionMode;
+
+    let launch = AcpHarnessLaunchSpec {
+        permission_modes: BTreeMap::from([
+            (
+                PermissionMode::Supervised,
+                AcpPermissionBinding {
+                    params: BTreeMap::from([
+                        ("approvalPolicy".to_owned(), "untrusted".to_owned()),
+                        ("sandbox".to_owned(), "read-only".to_owned()),
+                    ]),
+                    ..AcpPermissionBinding::default()
+                },
+            ),
+            (
+                PermissionMode::FullAccess,
+                AcpPermissionBinding {
+                    params: BTreeMap::from([
+                        ("approvalPolicy".to_owned(), "never".to_owned()),
+                        ("sandbox".to_owned(), "danger-full-access".to_owned()),
+                    ]),
+                    ..AcpPermissionBinding::default()
+                },
+            ),
+        ]),
+        ..AcpHarnessLaunchSpec::default()
+    };
+    let mut full = sample_req("codex", AcpProtocol::JsonRpcThreadStream, launch);
+    full.permission_mode = PermissionMode::FullAccess;
+    let mut supervised = full.clone();
+    supervised.permission_mode = PermissionMode::Supervised;
+    assert_ne!(
+        crate::thread_rpc::rpc_match_key(&full, full.mcp.as_ref()),
+        crate::thread_rpc::rpc_match_key(&supervised, supervised.mcp.as_ref())
+    );
+}
+
+#[tokio::test]
+async fn thread_rpc_cancel_during_resume_returns_error_without_panic() {
+    let script = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+    elif msg.get("method") == "thread/resume":
+        sys.stdin.read()
+"#;
+    let launch = AcpHarnessLaunchSpec {
+        base_args: vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()],
+        ..AcpHarnessLaunchSpec::default()
+    };
+    let mut req = sample_req("python3", AcpProtocol::JsonRpcThreadStream, launch);
+    req.fresh = false;
+    req.external_session_id = Some("thread-old".to_owned());
+    req.mcp = None;
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        crate::thread_rpc::run_thread_rpc(&state, &req, &tx, cancel_rx).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let _ = cancel_tx.send(());
+    let res = handle.await.unwrap();
+    assert_eq!(res.unwrap_err(), "turn cancelled");
+}
