@@ -33,6 +33,7 @@ pub mod services {
     pub const DEVTOOLS: &str = "service.devtools";
     pub const TIMER: &str = "service.timer";
     pub const FILE_STORE: &str = "service.file_store";
+    pub const APP_UPDATE: &str = "service.app_update";
 }
 
 pub mod topics {
@@ -83,3 +84,4 @@ pub mod orchestration;
 pub mod swarm;
 pub mod github;
 pub mod file_store;
+pub mod app_update;

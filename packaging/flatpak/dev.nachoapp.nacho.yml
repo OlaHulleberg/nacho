@@ -1,0 +1,30 @@
+id: dev.nachoapp.nacho
+runtime: org.freedesktop.Platform
+runtime-version: "24.08"
+sdk: org.freedesktop.Sdk
+command: nacho-gpui
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=home
+  - --env=NACHO_DISABLE_SELF_UPDATE=1
+modules:
+  - name: nacho
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 nacho-gpui /app/bin/nacho-gpui
+      - install -Dm644 dev.nachoapp.nacho.desktop /app/share/applications/dev.nachoapp.nacho.desktop
+      - install -Dm644 dev.nachoapp.nacho.metainfo.xml /app/share/metainfo/dev.nachoapp.nacho.metainfo.xml
+      - install -Dm644 nacho-logo.png /app/share/icons/hicolor/512x512/apps/dev.nachoapp.nacho.png
+    sources:
+      - type: file
+        path: nacho-gpui
+      - type: file
+        path: dev.nachoapp.nacho.desktop
+      - type: file
+        path: dev.nachoapp.nacho.metainfo.xml
+      - type: file
+        path: ../../assets/nacho-logo.png

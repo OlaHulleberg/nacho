@@ -21,8 +21,9 @@ use tokio::sync::mpsc;
 use crate::WasmtimeLoader;
 use crate::auth::WsTicketStore;
 use crate::capabilities::{
-    KernelControlPlugin, LocalBrowserAuthPlugin, LocalEnvPlugin, LocalHttpPlugin, LocalTimerPlugin,
-    LocalWasmExecPlugin, LocalWorkspacePlugin, SqliteStoragePlugin,
+    KernelControlPlugin, LocalAppUpdatePlugin, LocalBrowserAuthPlugin, LocalEnvPlugin,
+    LocalHttpPlugin, LocalTimerPlugin, LocalWasmExecPlugin, LocalWorkspacePlugin,
+    SqliteStoragePlugin,
 };
 
 const PARSE_ERROR: i32 = -32700;
@@ -73,6 +74,7 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
         services::KERNEL_CONTROL,
         services::PLUGIN_REPOS,
         services::DEVTOOLS,
+        services::APP_UPDATE,
     ] {
         policy = policy.with_service_class(service, CallClass::LongRunning);
     }
@@ -146,6 +148,9 @@ async fn mount_host_capabilities(kernel: &Kernel, db_path: Option<&Path>) -> Res
         .register_plugin(Arc::new(LocalTimerPlugin::new(kernel.clone())), Payload::empty())
         .await?;
     kernel
+        .register_plugin(Arc::new(LocalAppUpdatePlugin::new()), Payload::empty())
+        .await?;
+    kernel
         .register_plugin(Arc::new(KernelControlPlugin::new(kernel.clone())), Payload::empty())
         .await?;
     Ok(())
@@ -195,6 +200,7 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_ui_sidebar::SidebarNativePlugin::new()),
         Arc::new(nacho_ui_conversation::ConversationNativePlugin::new()),
         Arc::new(nacho_ui_workbench::WorkbenchNativePlugin::new()),
+        Arc::new(nacho_app_updater::AppUpdaterNativePlugin::new()),
     ];
     for plugin in core_plugins {
         kernel.register_plugin(plugin, Payload::empty()).await?;

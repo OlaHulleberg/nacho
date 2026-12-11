@@ -1,0 +1,168 @@
+use nacho_contracts::app_update::{AppEnvironment, AvailableUpdate};
+use nacho_contracts::services;
+use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::manifest::{DEFAULT_FEED_URL, NAMESPACE, STATE_KEY, default_pubkey};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UpdaterState {
+    #[serde(default = "default_feed_url")]
+    pub feed_url: String,
+    #[serde(default = "default_pubkey_owned")]
+    pub pubkey: String,
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_env: Option<AppEnvironment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<AvailableUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+fn default_feed_url() -> String {
+    DEFAULT_FEED_URL.to_owned()
+}
+
+fn default_pubkey_owned() -> String {
+    default_pubkey().to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for UpdaterState {
+    fn default() -> Self {
+        Self {
+            feed_url: default_feed_url(),
+            pubkey: default_pubkey_owned(),
+            auto_check: true,
+            dismissed_version: None,
+            last_env: None,
+            available: None,
+            status_message: None,
+            last_error: None,
+        }
+    }
+}
+
+impl UpdaterState {
+    pub(crate) fn effective_feed_url(&self) -> String {
+        let trimmed = self.feed_url.trim();
+        if trimmed.is_empty() {
+            DEFAULT_FEED_URL.to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    pub(crate) fn effective_pubkey(&self) -> String {
+        let trimmed = self.pubkey.trim();
+        if trimmed.is_empty() {
+            default_pubkey().trim().to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    pub(crate) fn visible_banner_update(&self) -> Option<&AvailableUpdate> {
+        let update = self.available.as_ref()?;
+        if self.dismissed_version.as_deref() == Some(update.version.as_str()) {
+            return None;
+        }
+        if self
+            .last_env
+            .as_ref()
+            .is_some_and(|env| !env.self_update_supported)
+        {
+            return None;
+        }
+        Some(update)
+    }
+}
+
+pub(crate) async fn load<H: Host>(host: &H) -> UpdaterState {
+    let req = KvGetReq {
+        namespace: NAMESPACE.to_owned(),
+        key: STATE_KEY.to_owned(),
+    };
+    let Ok(res) = call_json::<_, _, KvGetRes>(host, services::STORAGE, "get", &req).await else {
+        return UpdaterState::default();
+    };
+    let Some(val) = res.value else {
+        return UpdaterState::default();
+    };
+    decode(val).unwrap_or_default()
+}
+
+pub(crate) async fn save<H: Host>(host: &H, state: &UpdaterState) -> Result<(), HostError> {
+    let req = KvPutReq {
+        namespace: NAMESPACE.to_owned(),
+        key: STATE_KEY.to_owned(),
+        value: encode(state)?,
+    };
+    call_void(host, services::STORAGE, "put", &req).await
+}
+
+pub(crate) async fn fetch_env<H: Host>(host: &H) -> Option<AppEnvironment> {
+    call_json(host, services::APP_UPDATE, "get_environment", &json!({}))
+        .await
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nacho_contracts::app_update::InstallKind;
+
+    fn sample_update(version: &str) -> AvailableUpdate {
+        AvailableUpdate {
+            current_version: "0.1.0".to_owned(),
+            version: version.to_owned(),
+            pub_date: None,
+            notes: None,
+            target: "linux-x86_64".to_owned(),
+            format: "appimage".to_owned(),
+            download_url: "https://example.com/app.AppImage".to_owned(),
+        }
+    }
+
+    #[test]
+    fn banner_hides_for_flatpak_and_dismissed_version() {
+        let mut st = UpdaterState {
+            available: Some(sample_update("0.2.0")),
+            last_env: Some(AppEnvironment {
+                current_version: "0.1.0".to_owned(),
+                target: Some("linux-x86_64".to_owned()),
+                install_kind: InstallKind::Flatpak,
+                self_update_supported: false,
+                managed_hint: Some("Managed by Flatpak".to_owned()),
+            }),
+            ..UpdaterState::default()
+        };
+        assert!(st.visible_banner_update().is_none());
+
+        st.last_env = Some(AppEnvironment {
+            current_version: "0.1.0".to_owned(),
+            target: Some("linux-x86_64".to_owned()),
+            install_kind: InstallKind::AppImage,
+            self_update_supported: true,
+            managed_hint: None,
+        });
+        assert_eq!(st.visible_banner_update().map(|u| u.version.as_str()), Some("0.2.0"));
+
+        st.dismissed_version = Some("0.2.0".to_owned());
+        assert!(st.visible_banner_update().is_none());
+
+        st.available = Some(sample_update("0.3.0"));
+        assert_eq!(st.visible_banner_update().map(|u| u.version.as_str()), Some("0.3.0"));
+    }
+}

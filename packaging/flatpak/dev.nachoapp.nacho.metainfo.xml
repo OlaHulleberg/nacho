@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.nachoapp.nacho</id>
+  <name>Nacho</name>
+  <summary>Plugin-first AI coding workbench</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="dev.nachoapp">
+    <name>Ola Hulleberg</name>
+  </developer>
+  <url type="homepage">https://nachoapp.dev</url>
+  <url type="vcs-browser">https://github.com/OlaHulleberg/nacho</url>
+  <launchable type="desktop-id">dev.nachoapp.nacho.desktop</launchable>
+  <description>
+    <p>
+      Nacho is a native, plugin-first AI coding workbench supporting local and cloud runtimes,
+      ACP coding harnesses, sandboxes, and hot-swappable WASM plugins.
+    </p>
+  </description>
+  <content_rating type="oars-1.1" />
+</component>

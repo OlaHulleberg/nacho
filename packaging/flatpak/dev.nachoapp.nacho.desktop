@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Nacho
+Comment=Plugin-first AI coding workbench
+Exec=nacho-gpui
+Icon=dev.nachoapp.nacho
+Categories=Development;IDE;
+Terminal=false
+StartupWMClass=nacho
