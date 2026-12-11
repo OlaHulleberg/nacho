@@ -379,15 +379,16 @@ async fn run_external_turn<H: Host>(
     let harness = find_harness(host, &cfg, harness_key).await?;
     let cached_catalog = models::load_cached_catalog(host, &cfg.active_host_id, &harness.id).await;
     let selected_model = selected_turn_model(&harness, &req.model_config.model);
-    let wake_label = host_wake_label(host, &cfg, &harness.label).await;
+    let wake_label = format!("Connecting to {}...", harness.label);
     set_turn_detail(host, &req.session_id, Some(&wake_label)).await;
-    let endpoint = resolve_active_endpoint(host, &cfg, &req.session_id).await?;
+    let endpoint = resolve_active_endpoint_opt(host, &cfg, &req.session_id, false).await?;
     let key = ext_session_key(&req.session_id);
     let stored_ext_id = load_stored_ext_session(host, &key, &harness.id, req.fresh).await;
     let mcp = stream::mint_mcp_binding(host, cfg.mcp_public_base_url.as_deref(), &req.session_id)
         .await;
     let harness_id = harness.id.clone();
-    let start_label = format!("Starting {}...", harness.label);
+    let harness_label = harness.label.clone();
+    let start_label = format!("Starting {harness_label}...");
     set_turn_detail(host, &req.session_id, Some(&start_label)).await;
     let proxy_req = AcpProxyTurnReq {
         session_id: req.session_id.clone(),
@@ -407,7 +408,14 @@ async fn run_external_turn<H: Host>(
             .as_ref()
             .and_then(|c| c.thought_config_id.clone()),
     };
-    let turn_result = invoke_proxy_turn(host, &endpoint, &proxy_req).await;
+    let turn_result = invoke_proxy_turn_with_wake(
+        host,
+        &cfg,
+        &harness_label,
+        endpoint,
+        &proxy_req,
+    )
+    .await;
     stream::revoke_mcp_binding(host, &mcp).await;
     let outcome = turn_result?;
     if let Some(ext_id) = outcome.external_session_id {
@@ -420,6 +428,41 @@ async fn run_external_turn<H: Host>(
     encode(&ExternalTurnRes {
         answer: outcome.answer,
     })
+}
+
+async fn invoke_proxy_turn_with_wake<H: Host>(
+    host: &H,
+    cfg: &AcpRemoteConfig,
+    harness_label: &str,
+    endpoint: AcpHostEndpoint,
+    proxy_req: &AcpProxyTurnReq,
+) -> Result<stream::SseTurnOutcome, HostError> {
+    let first = invoke_proxy_turn(host, &endpoint, proxy_req).await;
+    let Err(err) = first else {
+        return first;
+    };
+    if !endpoint.ephemeral || !is_stale_endpoint_error(&err) {
+        return Err(err);
+    }
+    let wake_label = host_wake_label(host, cfg, harness_label).await;
+    set_turn_detail(host, &proxy_req.session_id, Some(&wake_label)).await;
+    let fresh = resolve_active_endpoint_opt(host, cfg, &proxy_req.session_id, true).await?;
+    let start_label = format!("Starting {harness_label}...");
+    set_turn_detail(host, &proxy_req.session_id, Some(&start_label)).await;
+    invoke_proxy_turn(host, &fresh, proxy_req).await
+}
+
+fn is_stale_endpoint_error(err: &HostError) -> bool {
+    let lower = err.message.to_ascii_lowercase();
+    err.code == "http"
+        || lower.contains("http 404")
+        || lower.contains("http 502")
+        || lower.contains("http 503")
+        || lower.contains("http 504")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("timed out")
+        || lower.contains("dns")
 }
 
 async fn invoke_proxy_turn<H: Host>(
@@ -601,6 +644,15 @@ pub(crate) async fn resolve_active_endpoint<H: Host>(
     cfg: &AcpRemoteConfig,
     session_id: &str,
 ) -> Result<AcpHostEndpoint, HostError> {
+    resolve_active_endpoint_opt(host, cfg, session_id, false).await
+}
+
+pub(crate) async fn resolve_active_endpoint_opt<H: Host>(
+    host: &H,
+    cfg: &AcpRemoteConfig,
+    session_id: &str,
+    force_refresh: bool,
+) -> Result<AcpHostEndpoint, HostError> {
     if cfg.disabled_hosts.contains(&cfg.active_host_id) {
         return Err(HostError::new(
             "acp_host_paused",
@@ -639,6 +691,7 @@ pub(crate) async fn resolve_active_endpoint<H: Host>(
     let req = EnsureAcpEndpointReq {
         session_id: session_id.to_owned(),
         idle_timeout_secs: cfg.idle_timeout_secs,
+        force_refresh,
     };
     call_json(host, &desc.service, "ensure_endpoint", &req).await
 }

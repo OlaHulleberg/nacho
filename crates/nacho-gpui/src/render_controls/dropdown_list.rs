@@ -89,7 +89,7 @@ pub(super) fn apply_dropdown_menu_width(
 ) -> gpui::Stateful<gpui::Div> {
     match fixed_width {
         Some(width) => menu.w(px(width)),
-        None => menu.min_w(px(DROPDOWN_MENU_MIN_WIDTH)).max_w(px(300.)),
+        None => menu.min_w(px(DROPDOWN_MENU_MIN_WIDTH)).max_w(px(340.)),
     }
 }
 
@@ -610,7 +610,10 @@ fn append_dropdown_item_meta(
                 .text_xs()
                 .font_family("monospace")
                 .text_color(palette.muted)
-                .flex_shrink_0()
+                .max_w(px(128.))
+                .min_w_0()
+                .truncate()
+                .flex_shrink(1.)
                 .child(badge.to_owned()),
         );
     }

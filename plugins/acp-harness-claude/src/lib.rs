@@ -49,6 +49,7 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
         base_args: vec![
             "--output-format".to_owned(),
             "stream-json".to_owned(),
+            "--include-partial-messages".to_owned(),
             "--verbose".to_owned(),
         ],
         prompt_flag: Some("-p".to_owned()),

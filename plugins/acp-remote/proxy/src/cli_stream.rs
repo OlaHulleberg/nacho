@@ -368,6 +368,27 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 struct StreamCollector {
     accumulated: String,
     final_result: Option<String>,
+    streamed_partial: bool,
+    saw_tool_since_text: bool,
+}
+
+impl StreamCollector {
+    fn push_delta(&mut self, text: &str, tx: &mpsc::UnboundedSender<Value>) {
+        if text.is_empty() {
+            return;
+        }
+        if self.saw_tool_since_text
+            && !self.accumulated.is_empty()
+            && !self.accumulated.ends_with('\n')
+            && !text.starts_with('\n')
+        {
+            self.accumulated.push_str("\n\n");
+            let _ = tx.send(json!({ "type": "delta", "text": "\n\n" }));
+        }
+        self.saw_tool_since_text = false;
+        self.accumulated.push_str(text);
+        let _ = tx.send(json!({ "type": "delta", "text": text }));
+    }
 }
 
 async fn execute_cli_spec(
@@ -395,6 +416,7 @@ async fn execute_cli_spec(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn `{}`: {e}", spec.program))?;
+    let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
     if let Some(payload) = &spec.stdin_payload
         && let Some(mut stdin) = child.stdin.take()
     {
@@ -488,6 +510,7 @@ fn extract_assistant_stream(
     collector: &mut StreamCollector,
 ) {
     match val.get("type").and_then(Value::as_str) {
+        Some("stream_event") => extract_claude_stream_event(val, tx, collector),
         Some("assistant") => {
             let Some(items) = val
                 .get("message")
@@ -496,13 +519,69 @@ fn extract_assistant_stream(
             else {
                 return;
             };
+            let had_partial = collector.streamed_partial;
+            collector.streamed_partial = false;
             for item in items {
-                emit_content_block(item, tx, collector);
+                emit_content_block(item, had_partial, tx, collector);
             }
         }
         Some("result") => {
-            if let Some(text) = val.get("result").and_then(Value::as_str) {
+            if let Some(text) = val.get("result").and_then(Value::as_str)
+                && !text.trim().is_empty()
+            {
                 collector.final_result = Some(text.to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_claude_stream_event(
+    val: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    collector: &mut StreamCollector,
+) {
+    let Some(event) = val.get("event") else {
+        return;
+    };
+    match event.get("type").and_then(Value::as_str) {
+        Some("content_block_start") => {
+            let Some(block) = event.get("content_block") else {
+                return;
+            };
+            match block.get("type").and_then(Value::as_str) {
+                Some("tool_use") => {
+                    collector.saw_tool_since_text = true;
+                    let name = block.get("name").cloned().unwrap_or(Value::Null);
+                    let _ = tx.send(json!({
+                        "type": "tool_call",
+                        "tool": name,
+                        "arguments": block.get("input").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+                Some("thinking") => {
+                    let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
+                }
+                _ => {}
+            }
+        }
+        Some("content_block_delta") => {
+            let Some(delta) = event.get("delta") else {
+                return;
+            };
+            match delta.get("type").and_then(Value::as_str) {
+                Some("text_delta") => {
+                    if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                        collector.streamed_partial = true;
+                        collector.push_delta(text, tx);
+                    }
+                }
+                Some("thinking_delta") => {
+                    if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
+                        let _ = tx.send(json!({ "type": "thinking", "detail": text }));
+                    }
+                }
+                _ => {}
             }
         }
         _ => {}
@@ -511,6 +590,7 @@ fn extract_assistant_stream(
 
 fn emit_content_block(
     item: &Value,
+    had_partial: bool,
     tx: &mpsc::UnboundedSender<Value>,
     collector: &mut StreamCollector,
 ) {
@@ -521,6 +601,7 @@ fn emit_content_block(
             }
         }
         Some("tool_use") => {
+            collector.saw_tool_since_text = true;
             let _ = tx.send(json!({
                 "type": "tool_call",
                 "tool": item.get("name").cloned().unwrap_or(Value::Null),
@@ -528,9 +609,10 @@ fn emit_content_block(
             }));
         }
         _ => {
-            if let Some(text) = item.get("text").and_then(Value::as_str) {
-                collector.accumulated.push_str(text);
-                let _ = tx.send(json!({ "type": "delta", "text": text }));
+            if !had_partial
+                && let Some(text) = item.get("text").and_then(Value::as_str)
+            {
+                collector.push_delta(text, tx);
             }
         }
     }
@@ -541,12 +623,52 @@ fn extract_thread_item(
     tx: &mpsc::UnboundedSender<Value>,
     collector: &mut StreamCollector,
 ) {
-    if val.get("type").and_then(Value::as_str) != Some("item.completed") {
-        return;
+    match val.get("type").and_then(Value::as_str) {
+        Some("turn.started") => {
+            let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
+        }
+        Some("item.started") => {
+            let Some(item) = val.get("item") else {
+                return;
+            };
+            match item.get("type").and_then(Value::as_str) {
+                Some("reasoning") => {
+                    let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
+                }
+                Some("mcp_tool_call") => {
+                    collector.saw_tool_since_text = true;
+                    let _ = tx.send(json!({
+                        "type": "tool_call",
+                        "tool": item.get("tool").cloned().unwrap_or(Value::Null),
+                        "arguments": item.get("arguments").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+                Some("command_execution") => {
+                    collector.saw_tool_since_text = true;
+                    let _ = tx.send(json!({
+                        "type": "tool_call",
+                        "tool": "run_command",
+                        "arguments": item.get("command").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+                _ => {}
+            }
+        }
+        Some("item.completed") => {
+            let Some(item) = val.get("item") else {
+                return;
+            };
+            extract_completed_thread_item(item, tx, collector);
+        }
+        _ => {}
     }
-    let Some(item) = val.get("item") else {
-        return;
-    };
+}
+
+fn extract_completed_thread_item(
+    item: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    collector: &mut StreamCollector,
+) {
     match item.get("type").and_then(Value::as_str) {
         Some("reasoning") => {
             if let Some(text) = item.get("text").and_then(Value::as_str) {
@@ -554,6 +676,7 @@ fn extract_thread_item(
             }
         }
         Some("mcp_tool_call") => {
+            collector.saw_tool_since_text = true;
             let tool = item.get("tool").cloned().unwrap_or(Value::Null);
             let _ = tx.send(json!({
                 "type": "tool_call",
@@ -566,8 +689,7 @@ fn extract_thread_item(
         }
         _ => {
             if let Some(text) = item.get("text").and_then(Value::as_str) {
-                collector.accumulated.push_str(text);
-                let _ = tx.send(json!({ "type": "delta", "text": text }));
+                collector.push_delta(text, tx);
             }
         }
     }

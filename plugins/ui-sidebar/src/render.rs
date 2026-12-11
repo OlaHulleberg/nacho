@@ -927,8 +927,6 @@ fn profile_menu(
     views: &[ShellViewExt],
     compact: bool,
 ) -> UiNode {
-    let target = runtimes.default_target();
-    let runtime_label = runtime::footer_label(&target);
     let (title, subtitle, tone) = profile_summary(runtimes, accounts);
     let label = if compact { String::new() } else { title };
     UiNode::Dropdown {
@@ -948,13 +946,7 @@ fn profile_menu(
             repeat: false,
             live: false,
         }),
-        items: profile_menu_items(
-            studio,
-            accounts,
-            views,
-            &runtime_label,
-            runtime::icon(&target),
-        ),
+        items: profile_menu_items(studio, accounts, views),
         side_panel: None,
     }
 }
@@ -963,11 +955,9 @@ fn profile_menu_items(
     studio: &StudioState,
     accounts: &ListAccountsRes,
     views: &[ShellViewExt],
-    runtime_label: &str,
-    runtime_icon: &str,
 ) -> Vec<DropdownItem> {
     let mut items = studio_menu_items(studio, views);
-    items.extend(preference_menu_items(studio, runtime_label, runtime_icon));
+    items.extend(preference_menu_items(studio));
     items.extend(account_menu_items(accounts));
     items
 }
@@ -1116,11 +1106,7 @@ fn studio_menu_items(studio: &StudioState, views: &[ShellViewExt]) -> Vec<Dropdo
     items
 }
 
-fn preference_menu_items(
-    studio: &StudioState,
-    runtime_label: &str,
-    runtime_icon: &str,
-) -> Vec<DropdownItem> {
+fn preference_menu_items(studio: &StudioState) -> Vec<DropdownItem> {
     let (theme_label, theme_icon) = if studio.is_dark() {
         ("Light mode", "sun")
     } else {
@@ -1139,20 +1125,6 @@ fn preference_menu_items(
             service: "service.ui.theme",
             action_id: "toggle_mode",
             payload: Value::Null,
-        }
-        .build(),
-        MenuItemSpec {
-            id: "rail-runtime-settings",
-            label: "Execution runtime",
-            subtitle: None,
-            icon: runtime_icon,
-            badge: Some(runtime_label),
-            group: Some("Preferences"),
-            separator_before: false,
-            active: false,
-            service: "service.ui.conversation",
-            action_id: "set_settings_tab",
-            payload: json!({ "tab": "runtimes" }),
         }
         .build(),
     ]

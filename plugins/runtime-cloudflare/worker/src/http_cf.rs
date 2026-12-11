@@ -2,13 +2,15 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use futures_util::StreamExt;
+use nacho_contracts::storage::KvPutReq;
 use nacho_contracts::{http, services, topics};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
-use serde_json::json;
+use serde_json::{Value, json};
 use worker::{Fetch, Headers, Method, Request, RequestInit};
 
 const PLUGIN_ID: &str = "nacho.cf.http";
 const VERSION: &str = "0.1.0";
+const LOOP_STATUS_NS: &str = "loop_status";
 
 #[derive(Default)]
 pub struct CfHttpPlugin {
@@ -133,13 +135,12 @@ impl CfHttpPlugin {
                 body,
             });
         }
-        let body = read_sse_stream(
-            &mut response,
-            self.context(),
-            &req.session_id,
-            req.delta_extractor.as_ref(),
-        )
-        .await?;
+        let spec = SseLineSpec {
+            session_id: &req.session_id,
+            protocol: &req.protocol,
+            extractor: req.delta_extractor.as_ref(),
+        };
+        let body = read_sse_stream(&mut response, self.context(), &spec).await?;
         Ok(http::HttpResponse {
             status,
             headers,
@@ -148,17 +149,23 @@ impl CfHttpPlugin {
     }
 }
 
+struct SseLineSpec<'a> {
+    session_id: &'a str,
+    protocol: &'a str,
+    extractor: Option<&'a http::SseDeltaExtractor>,
+}
+
 async fn read_sse_stream(
     response: &mut worker::Response,
     ctx: Option<Context>,
-    session_id: &str,
-    extractor: Option<&http::SseDeltaExtractor>,
+    spec: &SseLineSpec<'_>,
 ) -> Result<String, KernelError> {
     let Ok(mut stream) = response.stream() else {
         return response.text().await.map_err(request_failure);
     };
     let mut raw_body = String::new();
     let mut line_buf = String::new();
+    let mut last_status = String::new();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(request_failure)?;
         let text = String::from_utf8_lossy(&bytes);
@@ -167,17 +174,75 @@ async fn read_sse_stream(
         while let Some(pos) = line_buf.find('\n') {
             let line = line_buf[..pos].trim_end_matches('\r').to_owned();
             line_buf.drain(..=pos);
-            if let Some(delta) = extractor.and_then(|ext| ext.extract_line(&line))
-                && let Some(ref ctx) = ctx
-            {
-                let event = json!({ "session_id": session_id, "delta": delta });
-                if let Ok(payload) = Payload::json(&event) {
-                    let _ = ctx.emit(topics::AGENT_DELTA, payload).await;
-                }
+            if let Some(ref ctx) = ctx {
+                process_sse_line(ctx, spec, &line, &mut last_status).await;
             }
         }
     }
     Ok(raw_body)
+}
+
+async fn process_sse_line(
+    ctx: &Context,
+    spec: &SseLineSpec<'_>,
+    line: &str,
+    last_status: &mut String,
+) {
+    if let Some(delta) = spec.extractor.and_then(|ext| ext.extract_line(line)) {
+        let event = json!({ "session_id": spec.session_id, "delta": delta });
+        if let Ok(payload) = Payload::json(&event) {
+            let _ = ctx.emit(topics::AGENT_DELTA, payload).await;
+        }
+        return;
+    }
+    if spec.protocol != "acp-proxy" {
+        return;
+    }
+    let Some(detail) = extract_proxy_status_detail(line) else {
+        return;
+    };
+    if *last_status == detail {
+        return;
+    }
+    *last_status = detail.clone();
+    let req = KvPutReq {
+        namespace: LOOP_STATUS_NS.to_owned(),
+        key: spec.session_id.to_owned(),
+        value: json!({
+            "running": true,
+            "external": true,
+            "step": 0,
+            "detail": detail,
+        }),
+    };
+    if let Ok(payload) = Payload::json(&req) {
+        let _ = ctx.call_service(services::STORAGE, "kv_put", payload).await;
+    }
+}
+
+fn extract_proxy_status_detail(line: &str) -> Option<String> {
+    let data = line.trim().strip_prefix("data:")?.trim();
+    let val: Value = serde_json::from_str(data).ok()?;
+    match val.get("type").and_then(Value::as_str)? {
+        "status" => val
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        "thinking" => Some("Thinking...".to_owned()),
+        "tool_call" => {
+            let tool = val
+                .get("tool")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tool");
+            Some(format!("Running {tool}..."))
+        }
+        "tool_result" => Some("Thinking...".to_owned()),
+        _ => None,
+    }
 }
 
 async fn dispatch(

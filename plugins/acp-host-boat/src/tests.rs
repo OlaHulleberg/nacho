@@ -150,6 +150,7 @@ fn reuses_boat_key_provisions_and_exposes_private_https_proxy() {
             encode(&EnsureAcpEndpointReq {
                 session_id: "s1".to_owned(),
                 idle_timeout_secs: 600,
+                force_refresh: false,
             })
             .unwrap(),
         ))
@@ -169,6 +170,7 @@ fn reuses_boat_key_provisions_and_exposes_private_https_proxy() {
             encode(&EnsureAcpEndpointReq {
                 session_id: "s1".to_owned(),
                 idle_timeout_secs: 600,
+                force_refresh: false,
             })
             .unwrap(),
         ))
@@ -260,6 +262,7 @@ fn dev_channel_uses_local_branch_and_recovers_from_504_unresponsive() {
             encode(&EnsureAcpEndpointReq {
                 session_id: "s504".to_owned(),
                 idle_timeout_secs: 300,
+                force_refresh: false,
             })
             .unwrap(),
         ))
@@ -282,6 +285,7 @@ fn export_import_syncs_sandbox_id_and_adopts_existing_proxy_vm() {
         encode(&EnsureAcpEndpointReq {
             session_id: "s1".to_owned(),
             idle_timeout_secs: 300,
+            force_refresh: false,
         })
         .unwrap(),
     ))
@@ -298,6 +302,7 @@ fn export_import_syncs_sandbox_id_and_adopts_existing_proxy_vm() {
         encode(&EnsureAcpEndpointReq {
             session_id: "s2".to_owned(),
             idle_timeout_secs: 300,
+            force_refresh: false,
         })
         .unwrap(),
     ))
@@ -318,6 +323,7 @@ fn export_import_syncs_sandbox_id_and_adopts_existing_proxy_vm() {
         encode(&EnsureAcpEndpointReq {
             session_id: "s3".to_owned(),
             idle_timeout_secs: 300,
+            force_refresh: false,
         })
         .unwrap(),
     ))

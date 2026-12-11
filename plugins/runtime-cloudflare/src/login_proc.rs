@@ -150,7 +150,7 @@ async fn open_browser_best_effort<H: Host>(host: &H, url: &str) -> bool {
 }
 
 async fn spawn_and_capture_url() -> Result<SpawnedLogin, HostError> {
-    let login_cmd = provision::wrangler_shell_command("login --browser=false", true);
+    let login_cmd = provision::cf_login_shell_command(true);
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(&login_cmd)
@@ -162,7 +162,7 @@ async fn spawn_and_capture_url() -> Result<SpawnedLogin, HostError> {
     cmd.process_group(0);
     let mut child = cmd
         .spawn()
-        .map_err(|err| HostError::new("cloudflare_auth", format!("Failed to start wrangler: {err}")))?;
+        .map_err(|err| HostError::new("cloudflare_auth", format!("Failed to start Cloudflare CLI: {err}")))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let last_error = Arc::new(Mutex::new(String::new()));

@@ -31,6 +31,8 @@ pub(crate) struct LoopStatus {
     pub step: u32,
     #[serde(default)]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 pub(crate) async fn load<H: Host>(
@@ -85,8 +87,18 @@ pub(crate) async fn start_turn_with<H: Host>(host: &H, session_id: &str, externa
         running: true,
         external,
         step: 0,
-        detail: None,
+        detail: (!external).then(|| "Thinking...".to_owned()),
+        owner: Some("loop".to_owned()),
     };
+    let _ = put_status(host, session_id, &status).await;
+}
+
+pub(crate) async fn set_detail<H: Host>(host: &H, session_id: &str, step: u32, detail: &str) {
+    let mut status = load_status(host, session_id).await;
+    status.running = true;
+    status.step = step;
+    status.detail = Some(detail.to_owned());
+    status.owner = Some("loop".to_owned());
     let _ = put_status(host, session_id, &status).await;
 }
 
@@ -267,10 +279,11 @@ pub(crate) async fn reset_stale_running<H: Host>(host: &H) {
     for entry in response.entries {
         if let Ok(mut status) = serde_json::from_value::<LoopStatus>(entry.value)
             && status.running
-            && status.detail.is_none()
+            && (status.owner.as_deref() == Some("loop") || status.detail.is_none())
         {
             status.running = false;
             status.external = false;
+            status.detail = None;
             let _ = put_status(host, &entry.key, &status).await;
         }
     }

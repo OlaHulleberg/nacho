@@ -171,19 +171,17 @@ pub(super) fn context_strip(
             .items(runtime_items(runtimes))
             .build(),
     ];
-    if !projects.projects.is_empty() {
-        let label = projects
-            .active
-            .as_ref()
-            .map_or("Workspace", |project| project.name.as_str());
-        left.push(
-            Dropdown::new("composer-project-dd", label)
-                .icon("folder")
-                .placement(MenuPlacement::Top)
-                .items(project_items(projects))
-                .build(),
-        );
-    }
+    let (ws_label, ws_icon) = match projects.active.as_ref() {
+        Some(project) => (project.name.as_str(), "folder"),
+        None => ("No workspace", "globe"),
+    };
+    left.push(
+        Dropdown::new("composer-project-dd", ws_label)
+            .icon(ws_icon)
+            .placement(MenuPlacement::Top)
+            .items(project_items(projects))
+            .build(),
+    );
     if let Some(branch) = projects
         .active
         .as_ref()
@@ -267,21 +265,58 @@ fn runtime_items(runtimes: &RuntimeView) -> Vec<DropdownItem> {
         .collect()
 }
 
+fn compact_workspace_path(root_path: &str) -> String {
+    let trimmed = root_path.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("/home/")
+        && let Some((_, tail)) = rest.split_once('/')
+    {
+        return format!("~/{tail}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("/Users/")
+        && let Some((_, tail)) = rest.split_once('/')
+    {
+        return format!("~/{tail}");
+    }
+    trimmed.to_owned()
+}
+
 fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
-    let mut items: Vec<DropdownItem> = projects
-        .projects
-        .iter()
-        .map(|project| DropdownItem {
+    let mut items = vec![DropdownItem {
+        id: "composer-project-none".to_owned(),
+        label: "No workspace".to_owned(),
+        subtitle: Some("Chat without a folder".to_owned()),
+        icon: Some("globe".to_owned()),
+        badge: None,
+        group: None,
+        group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
+        divider: MenuDivider::None,
+        active: projects.active.is_none(),
+        disabled: false,
+        tone: UiTone::Default,
+        service: SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "set_project".to_owned(),
+        payload: json!({ "project_id": "" }),
+        pin: None,
+    }];
+    for (idx, project) in projects.projects.iter().enumerate() {
+        items.push(DropdownItem {
             id: format!("composer-project-{}", project.id),
             label: project.name.clone(),
-            subtitle: Some(project.root_path.clone()),
+            subtitle: Some(compact_workspace_path(&project.root_path)),
             icon: Some("folder".to_owned()),
             badge: project.git_branch.clone(),
             group: None,
             group_icon: None,
             subgroup: None,
             subgroup_icon: None,
-            divider: MenuDivider::None,
+            divider: if idx == 0 {
+                MenuDivider::Before
+            } else {
+                MenuDivider::None
+            },
             active: Some(&project.id) == projects.active.as_ref().map(|item| &item.id),
             disabled: false,
             tone: UiTone::Default,
@@ -290,8 +325,8 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
             action_id: "set_project".to_owned(),
             payload: json!({ "project_id": &project.id }),
             pin: None,
-        })
-        .collect();
+        });
+    }
     items.push(DropdownItem {
         id: "composer-project-manage".to_owned(),
         label: "Manage workspaces...".to_owned(),

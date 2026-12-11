@@ -13,15 +13,17 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api::{CloudflareConfig, auth_headers, post_json, worker_endpoint};
-use crate::host::{Host, HostError, call_json, call_void};
+use crate::host::{Host, HostError, call_json, call_void, join_all, join2};
 use crate::manifest::NAMESPACE;
 use crate::store;
 
 const MAX_TOTAL_FILES: usize = 1_500;
 const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SINGLE_FILE_BYTES: u64 = 256 * 1024;
-const BATCH_MAX_FILES: usize = 48;
-const BATCH_MAX_BYTES: usize = 256 * 1024;
+const BATCH_MAX_FILES: usize = 300;
+const BATCH_MAX_BYTES: usize = 2 * 1024 * 1024;
+const READ_CONCURRENCY: usize = 32;
+const UPLOAD_CONCURRENCY: usize = 4;
 const MAX_BUNDLE_B64_BYTES: usize = 6 * 1024 * 1024;
 const MAX_PATCH_BYTES: usize = 512 * 1024;
 const GIT_TIMEOUT_MS: u64 = 25_000;
@@ -156,37 +158,53 @@ async fn sync_dirty_files<H: Host>(
     Ok(())
 }
 
+const GIT_PROBE_DELIM: &str = "___NACHO_GIT_DELIM___";
+
 async fn collect_git_hydration<H: Host>(
     host: &H,
     project: &ProjectInfo,
 ) -> Option<RepoHydration> {
     let root = &project.root_path;
-    let commit = run_git(host, root, "git rev-parse HEAD").await.ok()?;
-    let commit = commit.trim().to_owned();
+    let probe_cmd = format!(
+        "git rev-parse HEAD 2>/dev/null; printf '\\n{GIT_PROBE_DELIM}\\n'; \
+         git rev-parse --abbrev-ref HEAD 2>/dev/null; printf '\\n{GIT_PROBE_DELIM}\\n'; \
+         git remote get-url origin 2>/dev/null; printf '\\n{GIT_PROBE_DELIM}\\n'; \
+         git rev-list --count @{{u}}..HEAD 2>/dev/null || echo 1; printf '\\n{GIT_PROBE_DELIM}\\n'; \
+         git ls-files --others --exclude-standard 2>/dev/null; printf '\\n{GIT_PROBE_DELIM}\\n'; \
+         git diff HEAD 2>/dev/null"
+    );
+    let raw = run_git(host, root, &probe_cmd).await.ok()?;
+    let sep = format!("\n{GIT_PROBE_DELIM}\n");
+    let mut parts = raw.split(&sep);
+    let commit = parts.next()?.trim().to_owned();
     if commit.is_empty() {
         return None;
     }
-    let branch = run_git(host, root, "git rev-parse --abbrev-ref HEAD")
-        .await
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let remote_url = run_git(host, root, "git remote get-url origin")
-        .await
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
-    let needs_bundle = remote_url.is_none() || has_unpushed_commits(host, root).await;
+    let branch = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let remote_url = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .map(str::to_owned);
+    let ahead = parts
+        .next()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(1);
+    let untracked_raw = parts.next().unwrap_or_default();
+    let patch_raw = parts.next().unwrap_or_default();
+    let needs_bundle = remote_url.is_none() || ahead > 0;
     let bundle_base64 = if needs_bundle {
         create_git_bundle(host, root).await
     } else {
         None
     };
-    let patch = run_git(host, root, "git diff HEAD")
-        .await
-        .ok()
-        .filter(|p| !p.is_empty() && p.len() <= MAX_PATCH_BYTES);
-    let untracked_files = collect_untracked_files(host, project).await;
+    let patch = (!patch_raw.is_empty() && patch_raw.len() <= MAX_PATCH_BYTES)
+        .then(|| patch_raw.to_owned());
+    let untracked_files = read_untracked_files(host, project, untracked_raw).await;
     Some(RepoHydration {
         remote_url,
         branch,
@@ -195,13 +213,6 @@ async fn collect_git_hydration<H: Host>(
         patch,
         untracked_files,
     })
-}
-
-async fn has_unpushed_commits<H: Host>(host: &H, root: &str) -> bool {
-    match run_git(host, root, "git rev-list --count @{u}..HEAD").await {
-        Ok(text) => text.trim().parse::<u64>().unwrap_or(1) > 0,
-        Err(_) => true,
-    }
 }
 
 async fn create_git_bundle<H: Host>(host: &H, root: &str) -> Option<String> {
@@ -215,29 +226,26 @@ async fn create_git_bundle<H: Host>(host: &H, root: &str) -> Option<String> {
     }
 }
 
-async fn collect_untracked_files<H: Host>(
+async fn read_untracked_files<H: Host>(
     host: &H,
     project: &ProjectInfo,
+    raw: &str,
 ) -> BTreeMap<String, String> {
-    let Ok(raw) = run_git(
-        host,
-        &project.root_path,
-        "git ls-files --others --exclude-standard",
-    )
-    .await
-    else {
-        return BTreeMap::new();
-    };
+    let paths: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && is_syncable_path(p))
+        .map(str::to_owned)
+        .collect();
+    let loaded = read_files_concurrent(host, &project.root_path, &paths).await;
     let mut out = BTreeMap::new();
     let mut bytes = 0_usize;
-    for path in raw.lines().map(str::trim).filter(|p| !p.is_empty() && is_syncable_path(p)) {
-        if let Some(content) = read_local_file(host, &project.root_path, path).await {
-            if content.len() as u64 > MAX_SINGLE_FILE_BYTES || bytes + content.len() > BATCH_MAX_BYTES {
-                continue;
-            }
-            bytes += content.len();
-            out.insert(path.to_owned(), content);
+    for (path, content) in loaded {
+        if content.len() as u64 > MAX_SINGLE_FILE_BYTES || bytes + content.len() > 256 * 1024 {
+            continue;
         }
+        bytes += content.len();
+        out.insert(path, content);
     }
     out
 }
@@ -279,6 +287,56 @@ async fn collect_project_paths<H: Host>(host: &H, project: &ProjectInfo) -> Vec<
         .collect()
 }
 
+async fn read_files_concurrent<H: Host>(
+    host: &H,
+    root: &str,
+    paths: &[String],
+) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(paths.len());
+    for chunk in paths.chunks(READ_CONCURRENCY) {
+        let futs: Vec<_> = chunk
+            .iter()
+            .map(|path| async move {
+                read_local_file(host, root, path)
+                    .await
+                    .map(|content| (path.clone(), content))
+            })
+            .collect();
+        for item in join_all(futs).await.into_iter().flatten() {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn build_file_batches(files: Vec<(String, String)>) -> Vec<BTreeMap<String, String>> {
+    let mut batches = Vec::new();
+    let mut batch = BTreeMap::new();
+    let mut batch_bytes = 0_usize;
+    let mut total_bytes = 0_usize;
+    for (path, content) in files {
+        if content.len() as u64 > MAX_SINGLE_FILE_BYTES {
+            continue;
+        }
+        if total_bytes + content.len() > MAX_TOTAL_BYTES {
+            break;
+        }
+        if !batch.is_empty()
+            && (batch.len() >= BATCH_MAX_FILES || batch_bytes + content.len() > BATCH_MAX_BYTES)
+        {
+            batches.push(std::mem::take(&mut batch));
+            batch_bytes = 0;
+        }
+        batch_bytes += content.len();
+        total_bytes += content.len();
+        batch.insert(path, content);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
 async fn push_file_batches<H: Host>(
     host: &H,
     config: &CloudflareConfig,
@@ -289,41 +347,28 @@ async fn push_file_batches<H: Host>(
     if paths.is_empty() {
         return Ok(false);
     }
+    let files = read_files_concurrent(host, &project.root_path, paths).await;
+    let batches = build_file_batches(files);
+    if batches.is_empty() {
+        return Ok(false);
+    }
     let url = worker_endpoint(config, session_id, "workspace");
-    let mut batch = BTreeMap::new();
-    let mut batch_bytes = 0_usize;
-    let mut total_bytes = 0_usize;
     let mut pushed_any = false;
-    for path in paths {
-        let Some(content) = read_local_file(host, &project.root_path, path).await else {
-            continue;
-        };
-        if content.len() as u64 > MAX_SINGLE_FILE_BYTES {
-            continue;
-        }
-        if total_bytes + content.len() > MAX_TOTAL_BYTES {
-            break;
-        }
-        if !batch.is_empty()
-            && (batch.len() >= BATCH_MAX_FILES || batch_bytes + content.len() > BATCH_MAX_BYTES)
-        {
-            match post_json::<_, _, Value>(host, config, &url, &json!({ "files": batch })).await {
+    for group in batches.chunks(UPLOAD_CONCURRENCY) {
+        let futs: Vec<_> = group
+            .iter()
+            .map(|batch| {
+                let body = json!({ "files": batch });
+                let url_ref = &url;
+                async move { post_json::<_, _, Value>(host, config, url_ref, &body).await }
+            })
+            .collect();
+        for res in join_all(futs).await {
+            match res {
                 Ok(_) => pushed_any = true,
                 Err(err) if is_auth_error(&err) => return Err(err),
                 Err(_) => {}
             }
-            batch.clear();
-            batch_bytes = 0;
-        }
-        batch_bytes += content.len();
-        total_bytes += content.len();
-        batch.insert(path.clone(), content);
-    }
-    if !batch.is_empty() {
-        match post_json::<_, _, Value>(host, config, &url, &json!({ "files": batch })).await {
-            Ok(_) => pushed_any = true,
-            Err(err) if is_auth_error(&err) => return Err(err),
-            Err(_) => {}
         }
     }
     Ok(pushed_any)
@@ -366,9 +411,8 @@ pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Optio
     if let Ok(res) =
         call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)
             .await
-        && let Some(project) = res.project
     {
-        return Some(project);
+        return res.project;
     }
     let list: ListProjectsRes =
         call_json(host, services::PROJECTS, "list", &Value::Null)
@@ -546,20 +590,62 @@ where
 
 const SANDBOX_POOL_OBJECT: &str = "sandbox-pool";
 
+fn payload_fingerprint(payload: &Value) -> String {
+    let bytes = serde_json::to_vec(payload).unwrap_or_default();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 pub(crate) async fn push_sandbox_pool<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     session_id: &str,
 ) {
-    if let Ok(payload) =
+    let Ok(payload) =
         call_json::<_, _, Value>(host, services::SANDBOXES, "export_sync", &Value::Null).await
-        && !payload.is_null()
-    {
-        let action = format!("service/{}/import_sync", services::SANDBOXES);
-        let pool_url = worker_endpoint(config, SANDBOX_POOL_OBJECT, &action);
-        let _ = post_json::<_, _, Value>(host, config, &pool_url, &payload).await;
-        let session_url = worker_endpoint(config, session_id, &action);
-        let _ = post_json::<_, _, Value>(host, config, &session_url, &payload).await;
+    else {
+        return;
+    };
+    if payload.is_null() {
+        return;
+    }
+    let fp = payload_fingerprint(&payload);
+    let action = format!("service/{}/import_sync", services::SANDBOXES);
+    let pool_key = "pool_sync_fp";
+    let sess_key = format!("pool_sync_fp:{session_id}");
+    let need_pool = !marker_matches(host, pool_key, &fp).await;
+    let need_sess = !marker_matches(host, &sess_key, &fp).await;
+    if !need_pool && !need_sess {
+        return;
+    }
+    let pool_url = worker_endpoint(config, SANDBOX_POOL_OBJECT, &action);
+    let sess_url = worker_endpoint(config, session_id, &action);
+    let (pool_ok, sess_ok) = join2(
+        async {
+            if need_pool {
+                post_json::<_, _, Value>(host, config, &pool_url, &payload).await.is_ok()
+            } else {
+                false
+            }
+        },
+        async {
+            if need_sess {
+                post_json::<_, _, Value>(host, config, &sess_url, &payload).await.is_ok()
+            } else {
+                false
+            }
+        },
+    )
+    .await;
+    if pool_ok {
+        let _ = store::put(host, NAMESPACE, pool_key, &fp).await;
+    }
+    if sess_ok {
+        let _ = store::put(host, NAMESPACE, &sess_key, &fp).await;
     }
 }
 
@@ -600,7 +686,17 @@ pub(crate) async fn push_acp_remote<H: Host>(
             );
         }
     }
+    let fp = payload_fingerprint(&payload);
+    let fp_key = format!("acp_sync_fp:{session_id}");
+    if marker_matches(host, &fp_key, &fp).await {
+        return;
+    }
     let action = format!("service/{}/import_sync", services::ACP_REMOTE);
     let session_url = worker_endpoint(config, session_id, &action);
-    let _ = post_json::<_, _, Value>(host, config, &session_url, &payload).await;
+    if post_json::<_, _, Value>(host, config, &session_url, &payload)
+        .await
+        .is_ok()
+    {
+        let _ = store::put(host, NAMESPACE, &fp_key, &fp).await;
+    }
 }

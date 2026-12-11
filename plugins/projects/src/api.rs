@@ -162,7 +162,19 @@ async fn add_project<H: Host>(host: &H, request: AddProjectReq) -> Result<Value,
     encode(&enrich(host, &project).await)
 }
 
+const NO_PROJECT_SENTINEL: &str = "__none__";
+
+fn is_no_project(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.is_empty() || trimmed == NO_PROJECT_SENTINEL
+}
+
 async fn select_project<H: Host>(host: &H, request: SelectProjectReq) -> Result<Value, HostError> {
+    if is_no_project(&request.project_id) {
+        store::set_active(host, None).await?;
+        emit_ui(host, "select_project", None).await;
+        return Ok(Value::Null);
+    }
     let projects = store::load_projects(host).await?;
     let Some(project) = find_project(&projects, &request.project_id) else {
         return Err(not_found(&request.project_id));
@@ -198,6 +210,11 @@ async fn remove_project_bindings<H: Host>(host: &H, project_id: &str) -> Result<
 }
 
 async fn bind_session<H: Host>(host: &H, request: ProjectSessionReq) -> Result<Value, HostError> {
+    if is_no_project(&request.project_id) {
+        store::bind_session(host, &request.session_id, NO_PROJECT_SENTINEL).await?;
+        emit_ui(host, "bind_session", None).await;
+        return Ok(Value::Null);
+    }
     let projects = store::load_projects(host).await?;
     if find_project(&projects, &request.project_id).is_none() {
         return Err(not_found(&request.project_id));
@@ -476,13 +493,20 @@ async fn resolve_project<H: Host>(
 ) -> Result<Option<StoredProject>, HostError> {
     let projects = store::load_projects(host).await?;
     if let Some(id) = project_id {
+        if is_no_project(id) {
+            return Ok(None);
+        }
         return Ok(find_project(&projects, id));
     }
     if let Some(session_id) = session_id
         && let Some(bound) = store::session_binding(host, session_id).await?
-        && let Some(project) = find_project(&projects, &bound)
     {
-        return Ok(Some(project));
+        if is_no_project(&bound) {
+            return Ok(None);
+        }
+        if let Some(project) = find_project(&projects, &bound) {
+            return Ok(Some(project));
+        }
     }
     let active = store::active_id(host).await?;
     Ok(active.and_then(|id| find_project(&projects, &id)))

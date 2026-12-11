@@ -99,7 +99,7 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let label = tab_label(&tab, &extras);
     let providers = crate::providers::load(host, &studio.selected_provider_id).await;
     let runtimes = runtime::list(host).await;
-    let projects = projects::load(host).await;
+    let projects = projects::load(host, None).await;
     let perms = load_permissions(host).await;
     let view = NavView {
         current: &tab,

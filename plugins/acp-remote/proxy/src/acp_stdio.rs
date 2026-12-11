@@ -45,6 +45,10 @@ pub(crate) async fn run_acp_stdio(
         cancel_rx,
     };
     if io.proc.next_rpc_id == 1 {
+        let _ = tx.send(json!({
+            "type": "status",
+            "detail": format!("Initializing {}...", req.harness.label),
+        }));
         let init_id = io.proc.next_id();
         send_rpc(&mut io.proc.stdin, init_id, "initialize", init_params()).await?;
         let _ = read_until_id(&mut io, init_id).await?;
@@ -52,6 +56,7 @@ pub(crate) async fn run_acp_stdio(
 
     let ext_id = ensure_acp_session(state, req, &mut io).await?;
     apply_acp_session_options(req, &ext_id, &mut io).await;
+    let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
     let prompt_id = io.proc.next_id();
     let prompt_params = json!({
         "sessionId": ext_id,
@@ -439,13 +444,19 @@ async fn read_until_id(io: &mut TurnIo<'_>, target_id: u64) -> Result<Value, Str
             }
             return Ok(val.get("result").cloned().unwrap_or(Value::Null));
         }
-        let mut sink = String::new();
+        let mut sink = AcpStreamAcc::default();
         forward_notification(&val, io.tx, &mut sink);
     }
 }
 
+#[derive(Default)]
+struct AcpStreamAcc {
+    text: String,
+    saw_tool_since_text: bool,
+}
+
 async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<String, String> {
-    let mut accumulated = String::new();
+    let mut acc = AcpStreamAcc::default();
     loop {
         let line = next_line_or_cancel(io).await?;
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
@@ -458,9 +469,9 @@ async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<Strin
             if let Some(err) = val.get("error") {
                 return Err(format!("ACP prompt error: {err}"));
             }
-            return Ok(accumulated);
+            return Ok(acc.text);
         }
-        forward_notification(&val, io.tx, &mut accumulated);
+        forward_notification(&val, io.tx, &mut acc);
     }
 }
 
@@ -528,7 +539,7 @@ async fn next_line_or_cancel(io: &mut TurnIo<'_>) -> Result<String, String> {
     }
 }
 
-fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, accumulated: &mut String) {
+fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, acc: &mut AcpStreamAcc) {
     let Some(update) = val.get("params").and_then(|p| p.get("update")) else {
         return;
     };
@@ -542,8 +553,18 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, accumula
                 .get("content")
                 .and_then(|c| c.get("text"))
                 .and_then(Value::as_str)
+                && !text.is_empty()
             {
-                accumulated.push_str(text);
+                if acc.saw_tool_since_text
+                    && !acc.text.is_empty()
+                    && !acc.text.ends_with('\n')
+                    && !text.starts_with('\n')
+                {
+                    acc.text.push_str("\n\n");
+                    let _ = tx.send(json!({ "type": "delta", "text": "\n\n" }));
+                }
+                acc.saw_tool_since_text = false;
+                acc.text.push_str(text);
                 let _ = tx.send(json!({ "type": "delta", "text": text }));
             }
         }
@@ -557,6 +578,7 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, accumula
             }
         }
         "tool_call" => {
+            acc.saw_tool_since_text = true;
             let _ = tx.send(json!({
                 "type": "tool_call",
                 "tool": update.get("title").cloned().unwrap_or(Value::Null),
@@ -564,6 +586,7 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, accumula
             }));
         }
         "tool_call_update" => {
+            acc.saw_tool_since_text = true;
             let _ = tx.send(json!({
                 "type": "tool_result",
                 "tool": update.get("title").cloned().unwrap_or(Value::Null),

@@ -60,7 +60,7 @@ const SESSION_BINDING: &str = "NACHO_SESSION";
 const API_TOKEN_SECRET: &str = "NACHO_API_TOKEN";
 const NOT_FOUND: &str = "not_found";
 const UI_OBJECT: &str = "ui";
-const WORKER_API_VERSION: u32 = 2;
+const WORKER_API_VERSION: u32 = 3;
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
@@ -225,12 +225,33 @@ pub struct NachoSessionDo {
     env: Env,
 }
 
+fn ui_plugins() -> Vec<Arc<dyn PluginInstance>> {
+    vec![
+        Arc::new(UiRegistryNativePlugin::new()),
+        Arc::new(AccountsNativePlugin::new()),
+        Arc::new(CatalogModelsDevNativePlugin::new()),
+        Arc::new(ProviderAnthropicNativePlugin::new()),
+        Arc::new(ProviderDeepseekNativePlugin::new()),
+        Arc::new(ProviderOpenaiNativePlugin::new()),
+        Arc::new(ProviderOpenrouterNativePlugin::new()),
+        Arc::new(ProviderGeminiNativePlugin::new()),
+        Arc::new(ProviderAlibabaTokenPlanNativePlugin::new()),
+        Arc::new(ProviderOpencodeGoNativePlugin::new()),
+        Arc::new(ThemeObsidianNativePlugin::new()),
+        Arc::new(ShellNativePlugin::new()),
+        Arc::new(nacho_ui_compute::UiComputeNativePlugin::new()),
+        Arc::new(SidebarNativePlugin::new()),
+        Arc::new(ConversationNativePlugin::new()),
+        Arc::new(WorkbenchNativePlugin::new()),
+    ]
+}
+
 impl NachoSessionDo {
     async fn boot_kernel(&self, object_name: &str) -> Result<Kernel, KernelError> {
         let kernel = Kernel::new();
         let storage = DoSqliteStoragePlugin::new(self.state.storage().sql(), self.hub.clone());
         let bridge = CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone());
-        let plugins: Vec<Arc<dyn PluginInstance>> = vec![
+        let mut plugins: Vec<Arc<dyn PluginInstance>> = vec![
             Arc::new(storage),
             Arc::new(CfHttpPlugin::default()),
             Arc::new(sandbox_cf::CfContainerBackendPlugin::new(
@@ -249,20 +270,8 @@ impl NachoSessionDo {
             Arc::new(DurableLoopNativePlugin::new()),
             Arc::new(OrchestrationNativePlugin::new()),
             Arc::new(SwarmNativePlugin::new()),
-            Arc::new(UiRegistryNativePlugin::new()),
-            Arc::new(AccountsNativePlugin::new()),
             Arc::new(GithubNativePlugin::new()),
             Arc::new(ProvidersNativePlugin::new()),
-            Arc::new(CatalogModelsDevNativePlugin::new()),
-            Arc::new(ProviderAnthropicNativePlugin::new()),
-            Arc::new(ProviderDeepseekNativePlugin::new()),
-            Arc::new(ProviderOpenaiNativePlugin::new()),
-            Arc::new(ProviderOpenrouterNativePlugin::new()),
-            Arc::new(ProviderGeminiNativePlugin::new()),
-            Arc::new(ProviderAlibabaTokenPlanNativePlugin::new()),
-            Arc::new(ProviderOpencodeGoNativePlugin::new()),
-            Arc::new(ThemeObsidianNativePlugin::new()),
-            Arc::new(ShellNativePlugin::new()),
             Arc::new(SandboxRegistryNativePlugin::new()),
             Arc::new(SandboxCloudflareNativePlugin::new()),
             Arc::new(SandboxBoatNativePlugin::new()),
@@ -271,11 +280,10 @@ impl NachoSessionDo {
             Arc::new(nacho_acp_harness_claude::AcpHarnessClaudePlugin::new()),
             Arc::new(nacho_acp_harness_codex::AcpHarnessCodexPlugin::new()),
             Arc::new(nacho_acp_harness_vibe::AcpHarnessVibePlugin::new()),
-            Arc::new(nacho_ui_compute::UiComputeNativePlugin::new()),
-            Arc::new(SidebarNativePlugin::new()),
-            Arc::new(ConversationNativePlugin::new()),
-            Arc::new(WorkbenchNativePlugin::new()),
         ];
+        if object_name == UI_OBJECT {
+            plugins.extend(ui_plugins());
+        }
         for plugin in plugins {
             kernel.register_plugin(plugin, Payload::empty()).await?;
         }

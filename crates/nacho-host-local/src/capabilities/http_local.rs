@@ -210,6 +210,7 @@ struct StreamTracker {
     pending_exec: BTreeMap<String, (String, String, Option<String>)>,
     pending_events: Vec<(String, String, Value)>,
     pending_sync: Vec<SyncOp>,
+    last_proxy_status: String,
     last_flush: Instant,
     last_cancel_check: Instant,
 }
@@ -226,6 +227,7 @@ impl StreamTracker {
             pending_exec: BTreeMap::new(),
             pending_events: Vec::new(),
             pending_sync: Vec::new(),
+            last_proxy_status: String::new(),
             last_flush: now.checked_sub(FLUSH_INTERVAL).unwrap_or(now),
             last_cancel_check: now,
         }
@@ -255,6 +257,23 @@ impl StreamTracker {
                 .entry(spec.session_id.to_owned())
                 .or_default()
                 .push_str(&delta);
+            return;
+        }
+        if spec.protocol == "acp-proxy"
+            && let Some(detail) = extract_proxy_status_detail(line)
+            && self.last_proxy_status != detail
+        {
+            self.last_proxy_status = detail.clone();
+            self.pending_sync.push(SyncOp::KvPut {
+                namespace: "loop_status".to_owned(),
+                key: spec.session_id.to_owned(),
+                value: json!({
+                    "running": true,
+                    "external": true,
+                    "step": 0,
+                    "detail": detail,
+                }),
+            });
         }
     }
 
@@ -305,6 +324,31 @@ fn trim_head(text: &mut String, max_bytes: usize) {
         start += 1;
     }
     text.drain(..start);
+}
+
+fn extract_proxy_status_detail(line: &str) -> Option<String> {
+    let data = line.trim().strip_prefix("data:")?.trim();
+    let val: Value = serde_json::from_str(data).ok()?;
+    match val.get("type").and_then(Value::as_str)? {
+        "status" => val
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        "thinking" => Some("Thinking...".to_owned()),
+        "tool_call" => {
+            let tool = val
+                .get("tool")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tool");
+            Some(format!("Running {tool}..."))
+        }
+        "tool_result" => Some("Thinking...".to_owned()),
+        _ => None,
+    }
 }
 
 async fn stream_body(

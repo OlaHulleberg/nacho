@@ -411,10 +411,12 @@ async fn sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
 }
 
 async fn bind_project<H: Host>(host: &H, session_id: &str) {
-    let Some(project) = projects::load(host).await.active else {
-        return;
-    };
-    let request = json!({ "session_id": session_id, "project_id": project.id });
+    let project_id = projects::load(host, None)
+        .await
+        .active
+        .map(|project| project.id)
+        .unwrap_or_default();
+    let request = json!({ "session_id": session_id, "project_id": project_id });
     let _ = call_json::<_, _, Value>(host, services::PROJECTS, "bind_session", &request).await;
 }
 

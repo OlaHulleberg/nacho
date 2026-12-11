@@ -78,6 +78,97 @@ pub(crate) fn decode<T: DeserializeOwned>(value: Value) -> Result<T, HostError> 
     serde_json::from_value(value).map_err(|error| HostError::new("deserialize", error.to_string()))
 }
 
+struct Join2<A: Future, B: Future> {
+    a: Option<Pin<Box<A>>>,
+    b: Option<Pin<Box<B>>>,
+    out_a: Option<A::Output>,
+    out_b: Option<B::Output>,
+}
+
+impl<A: Future, B: Future> Unpin for Join2<A, B> {}
+
+impl<A: Future, B: Future> Future for Join2<A, B> {
+    type Output = (A::Output, B::Output);
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        if let Some(fut) = self.a.as_mut()
+            && let std::task::Poll::Ready(val) = fut.as_mut().poll(cx)
+        {
+            self.out_a = Some(val);
+            self.a = None;
+        }
+        if let Some(fut) = self.b.as_mut()
+            && let std::task::Poll::Ready(val) = fut.as_mut().poll(cx)
+        {
+            self.out_b = Some(val);
+            self.b = None;
+        }
+        if self.out_a.is_some()
+            && self.out_b.is_some()
+            && let (Some(a), Some(b)) = (self.out_a.take(), self.out_b.take())
+        {
+            return std::task::Poll::Ready((a, b));
+        }
+        std::task::Poll::Pending
+    }
+}
+
+pub(crate) async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    Join2 {
+        a: Some(Box::pin(a)),
+        b: Some(Box::pin(b)),
+        out_a: None,
+        out_b: None,
+    }
+    .await
+}
+
+struct JoinAll<F: Future> {
+    futs: Vec<Option<Pin<Box<F>>>>,
+    outs: Vec<Option<F::Output>>,
+}
+
+impl<F: Future> Unpin for JoinAll<F> {}
+
+impl<F: Future> Future for JoinAll<F> {
+    type Output = Vec<F::Output>;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut pending = false;
+        for idx in 0..self.futs.len() {
+            if let Some(fut) = self.futs[idx].as_mut() {
+                match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(val) => {
+                        self.outs[idx] = Some(val);
+                        self.futs[idx] = None;
+                    }
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            return std::task::Poll::Pending;
+        }
+        let results = self.outs.iter_mut().filter_map(Option::take).collect();
+        std::task::Poll::Ready(results)
+    }
+}
+
+pub(crate) async fn join_all<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
+    let len = futs.len();
+    JoinAll {
+        futs: futs.into_iter().map(|f| Some(Box::pin(f))).collect(),
+        outs: (0..len).map(|_| None).collect(),
+    }
+    .await
+}
+
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);

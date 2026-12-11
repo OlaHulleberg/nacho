@@ -4,9 +4,10 @@ use nacho_contracts::services;
 use crate::host::{Host, HostError, call_json};
 
 const WORKER_DIR: &str = "plugins/runtime-cloudflare/worker";
+const WORKER_NAME: &str = "nacho-host-cf";
 const R2_BUCKET: &str = "nacho-storage";
 const SHELL_TIMEOUT_MS: u64 = 600_000;
-pub(crate) const REQUIRED_WORKER_API: u32 = 2;
+pub(crate) const REQUIRED_WORKER_API: u32 = 3;
 
 pub(crate) struct ProvisionedWorker {
     pub account: String,
@@ -18,7 +19,8 @@ pub(crate) async fn login<H: Host>(host: &H) -> Result<String, HostError> {
     if let Some(account) = whoami(host).await? {
         return Ok(account);
     }
-    let res = run_wrangler(host, ".", "login", None).await?;
+    let cmd = cf_login_shell_command(false);
+    let res = run_shell(host, ".", &cmd, None).await?;
     if res.exit_code != 0 {
         return Err(HostError::new(
             "cloudflare_auth",
@@ -42,22 +44,7 @@ pub(crate) async fn provision<H: Host>(
         )
     })?;
     let api_token = generate_token(host).await?;
-    let secret = run_wrangler(
-        host,
-        &dir,
-        "secret put NACHO_API_TOKEN",
-        Some(api_token.clone()),
-    )
-    .await?;
-    if secret.exit_code != 0 {
-        return Err(HostError::new(
-            "cloudflare_provision",
-            non_empty_error(
-                &combined(&secret),
-                "Worker deployed, but setting NACHO_API_TOKEN failed.",
-            ),
-        ));
-    }
+    put_worker_secret(host, &dir, "NACHO_API_TOKEN", &api_token).await?;
     let account = whoami(host)
         .await
         .ok()
@@ -68,6 +55,29 @@ pub(crate) async fn provision<H: Host>(
         worker_url,
         api_token,
     })
+}
+
+async fn put_worker_secret<H: Host>(
+    host: &H,
+    dir: &str,
+    name: &str,
+    value: &str,
+) -> Result<(), HostError> {
+    let cmd = cf_or_wrangler_command(
+        &format!("workers secrets update {name} --worker {WORKER_NAME} --type secret_text --text \"$(cat)\""),
+        &format!("secret put {name}"),
+    );
+    let secret = run_shell(host, dir, &cmd, Some(value.to_owned())).await?;
+    if secret.exit_code != 0 {
+        return Err(HostError::new(
+            "cloudflare_provision",
+            non_empty_error(
+                &combined(&secret),
+                "Worker deployed, but setting NACHO_API_TOKEN failed.",
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) async fn redeploy<H: Host>(
@@ -95,9 +105,16 @@ async fn deploy_worker<H: Host>(host: &H, dir: &str) -> Result<Option<String>, H
 }
 
 pub(crate) async fn whoami<H: Host>(host: &H) -> Result<Option<String>, HostError> {
-    let res = run_wrangler(host, ".", "whoami", None).await?;
+    let cmd = cf_or_wrangler_command("auth whoami", "whoami");
+    let res = run_shell(host, ".", &cmd, None).await?;
     let text = combined(&res);
-    let signed_in = res.exit_code == 0 && !text.to_ascii_lowercase().contains("not authenticated");
+    if res.exit_code != 0 {
+        return Ok(None);
+    }
+    if let Some(cf_auth) = parse_cf_whoami(&text) {
+        return Ok(cf_auth);
+    }
+    let signed_in = !text.to_ascii_lowercase().contains("not authenticated");
     if signed_in {
         Ok(Some(
             extract_account_name(&text).unwrap_or_else(|| "Cloudflare".to_owned()),
@@ -105,6 +122,38 @@ pub(crate) async fn whoami<H: Host>(host: &H) -> Result<Option<String>, HostErro
     } else {
         Ok(None)
     }
+}
+
+pub(crate) fn parse_cf_whoami(output: &str) -> Option<Option<String>> {
+    let start = output.find('{')?;
+    let end = output.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(&output[start..=end]).ok()?;
+    let authed = val.get("authenticated").and_then(serde_json::Value::as_bool)?;
+    if !authed {
+        return Some(None);
+    }
+    if let Some(email) = val
+        .get("email")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(Some(email.to_owned()));
+    }
+    let account = val
+        .get("accounts")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|acc| acc.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Cloudflare".to_owned());
+    Some(Some(account))
 }
 
 async fn resolve_worker_dir<H: Host>(host: &H) -> Result<String, HostError> {
@@ -183,6 +232,25 @@ fn wrangler_dispatch_body(prefix: &str, args: &str, fail_stmt: &str) -> String {
     )
 }
 
+pub(crate) fn cf_or_wrangler_command(cf_args: &str, wrangler_args: &str) -> String {
+    let fallback = wrangler_dispatch_body("", wrangler_args, "exit 127");
+    format!(
+        "{WRANGLER_PATH_PREFIX}; \
+         if command -v cf >/dev/null 2>&1; then cf {cf_args}; \
+         else {fallback}; fi"
+    )
+}
+
+pub(crate) fn cf_login_shell_command(use_exec: bool) -> String {
+    let prefix = if use_exec { "exec " } else { "" };
+    let fallback = wrangler_dispatch_body(prefix, "login --browser=false", "exit 127");
+    format!(
+        "{WRANGLER_PATH_PREFIX}; \
+         if command -v cf >/dev/null 2>&1; then {prefix}cf auth login --no-browser --no-device; \
+         else {fallback}; fi"
+    )
+}
+
 pub(crate) fn wrangler_shell_command(subcommand: &str, use_exec: bool) -> String {
     let prefix = if use_exec { "exec " } else { "" };
     let body = wrangler_dispatch_body(prefix, subcommand, "exit 127");
@@ -224,7 +292,11 @@ async fn ensure_r2_storage<H: Host>(host: &H, cwd: &str) {
     let fn_def = wrangler_shell_fn();
     let cmd = format!(
         "{fn_def}; \
-         run_w r2 bucket create {R2_BUCKET} >/dev/null 2>&1 || true; \
+         if command -v cf >/dev/null 2>&1; then \
+           cf r2 buckets create --name {R2_BUCKET} >/dev/null 2>&1 || true; \
+         else \
+           run_w r2 bucket create {R2_BUCKET} >/dev/null 2>&1 || true; \
+         fi; \
          run_w r2 bucket lifecycle add {R2_BUCKET} nacho-sessions-ttl sessions/ --expire-days 7 --abort-multipart-days 1 -y >/dev/null 2>&1 || true; \
          run_w r2 bucket lifecycle add {R2_BUCKET} nacho-cache-ttl cache/ --expire-days 14 --abort-multipart-days 1 -y >/dev/null 2>&1 || true"
     );

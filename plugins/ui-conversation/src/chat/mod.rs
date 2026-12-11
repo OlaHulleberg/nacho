@@ -212,7 +212,7 @@ async fn load_stage_inputs<H: Host>(
             join2(load_sessions(host), runtime::view(host, sid)),
             join2(
                 providers::load(host, &studio.selected_provider_id),
-                join2(projects::load(host), suggest::command_suggestions(host)),
+                join2(projects::load(host, sid), suggest::command_suggestions(host)),
             ),
         ),
         join2(

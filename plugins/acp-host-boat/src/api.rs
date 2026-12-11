@@ -81,6 +81,10 @@ fn default_start_cmd() -> String {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct BoatAcpVmState {
     sandbox_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint_url: Option<String>,
+    #[serde(default)]
+    verified_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +93,10 @@ struct BoatAcpSyncPayload {
     config: BoatAcpConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sandbox_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint_url: Option<String>,
+    #[serde(default)]
+    verified_at_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -239,15 +247,24 @@ async fn export_config<H: Host>(host: &H) -> Result<Value, HostError> {
     {
         cfg.proxy_source_ref = Some(branch);
     }
-    let sandbox_id = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY)
+    let vm_state = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY)
         .await
         .ok()
-        .flatten()
-        .map(|s| s.sandbox_id)
+        .flatten();
+    let sandbox_id = vm_state
+        .as_ref()
+        .map(|s| s.sandbox_id.clone())
         .filter(|id| !id.trim().is_empty());
+    let endpoint_url = vm_state
+        .as_ref()
+        .and_then(|s| s.endpoint_url.clone())
+        .filter(|u| !u.trim().is_empty());
+    let verified_at_ms = vm_state.as_ref().map_or(0, |s| s.verified_at_ms);
     encode(&BoatAcpSyncPayload {
         config: cfg,
         sandbox_id,
+        endpoint_url,
+        verified_at_ms,
     })
 }
 
@@ -258,7 +275,27 @@ async fn import_config<H: Host>(host: &H, input: Value) -> Result<Value, HostErr
     let synced: BoatAcpSyncPayload = decode(input)?;
     store::put(host, NAMESPACE, CONFIG_KEY, &synced.config).await?;
     if let Some(sandbox_id) = synced.sandbox_id.filter(|id| !id.trim().is_empty()) {
-        store::put(host, NAMESPACE, STATE_KEY, &BoatAcpVmState { sandbox_id }).await?;
+        let existing = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY)
+            .await
+            .ok()
+            .flatten();
+        let keep_local = existing
+            .as_ref()
+            .is_some_and(|st| st.sandbox_id == sandbox_id && st.verified_at_ms > synced.verified_at_ms);
+        let next = if keep_local {
+            existing.unwrap_or(BoatAcpVmState {
+                sandbox_id,
+                endpoint_url: synced.endpoint_url,
+                verified_at_ms: synced.verified_at_ms,
+            })
+        } else {
+            BoatAcpVmState {
+                sandbox_id,
+                endpoint_url: synced.endpoint_url,
+                verified_at_ms: synced.verified_at_ms,
+            }
+        };
+        store::put(host, NAMESPACE, STATE_KEY, &next).await?;
     }
     register_host(host, &synced.config).await?;
     Ok(Value::Null)
@@ -271,11 +308,95 @@ async fn ensure_endpoint<H: Host>(
     let mut cfg = require_config(host).await?;
     ensure_proxy_token(host, &mut cfg).await?;
     let ttl = req.idle_timeout_secs.max(60);
+    if !req.force_refresh
+        && let Some(endpoint) = try_cached_endpoint(host, &cfg, ttl).await
+    {
+        return encode(&endpoint);
+    }
     report_status(host, &cfg, "Waking Boat.dev VM...").await;
     let res = provision_and_expose(host, &cfg, ttl).await;
     let _ = register_host(host, &cfg).await;
     let _ = emit_updated(host).await;
     res
+}
+
+async fn try_cached_endpoint<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    ttl: u64,
+) -> Option<AcpHostEndpoint> {
+    let state = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY)
+        .await
+        .ok()
+        .flatten()?;
+    if state.sandbox_id.trim().is_empty() {
+        return None;
+    }
+    let url = state.endpoint_url.as_deref()?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let now = now_epoch_ms();
+    let hot_window_ms = ((ttl * 1000) / 2).clamp(20_000, 45_000);
+    if state.verified_at_ms > 0 && now.saturating_sub(state.verified_at_ms) < hot_window_ms {
+        return Some(build_endpoint(cfg, url.to_owned()));
+    }
+    if probe_cached_url(host, cfg, url).await {
+        let extend_path = format!("/sandboxes/{}/extend", state.sandbox_id);
+        let _ = boat_json(host, cfg, "POST", &extend_path, Some(json!({ "ttlSeconds": ttl }))).await;
+        let updated = BoatAcpVmState {
+            sandbox_id: state.sandbox_id,
+            endpoint_url: Some(url.to_owned()),
+            verified_at_ms: now,
+        };
+        let _ = store::put(host, NAMESPACE, STATE_KEY, &updated).await;
+        return Some(build_endpoint(cfg, url.to_owned()));
+    }
+    None
+}
+
+async fn probe_cached_url<H: Host>(host: &H, cfg: &BoatAcpConfig, base_url: &str) -> bool {
+    let url = format!("{}/health", base_url.trim_end_matches('/'));
+    let mut headers = BTreeMap::new();
+    if !cfg.proxy_token.trim().is_empty() {
+        headers.insert(
+            "authorization".to_owned(),
+            format!("Bearer {}", cfg.proxy_token.trim()),
+        );
+    }
+    let req = HttpRequest {
+        method: "GET".to_owned(),
+        url,
+        headers,
+        body: None,
+    };
+    let Ok(resp) = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &req).await
+    else {
+        return false;
+    };
+    if resp.status != 200 {
+        return false;
+    }
+    serde_json::from_str::<Value>(&resp.body)
+        .ok()
+        .and_then(|v| v.get("proxy_api").and_then(Value::as_u64))
+        .is_some_and(|api| api >= u64::from(provision::MIN_PROXY_API))
+}
+
+fn build_endpoint(cfg: &BoatAcpConfig, hosted_url: String) -> AcpHostEndpoint {
+    let mut headers = BTreeMap::new();
+    if !cfg.proxy_token.trim().is_empty() {
+        headers.insert(
+            "authorization".to_owned(),
+            format!("Bearer {}", cfg.proxy_token.trim()),
+        );
+    }
+    AcpHostEndpoint {
+        host_id: HOST_ID.to_owned(),
+        endpoint_url: hosted_url,
+        headers,
+        ephemeral: true,
+    }
 }
 
 async fn provision_and_expose<H: Host>(
@@ -287,19 +408,13 @@ async fn provision_and_expose<H: Host>(
     ensure_proxy_with_recovery(host, cfg, &sandbox_id, ttl).await?;
     report_status(host, cfg, "Connecting to Boat.dev...").await;
     let hosted_url = expose_proxy_port(host, cfg, &sandbox_id).await?;
-    let mut headers = BTreeMap::new();
-    if !cfg.proxy_token.trim().is_empty() {
-        headers.insert(
-            "authorization".to_owned(),
-            format!("Bearer {}", cfg.proxy_token.trim()),
-        );
-    }
-    encode(&AcpHostEndpoint {
-        host_id: HOST_ID.to_owned(),
-        endpoint_url: hosted_url,
-        headers,
-        ephemeral: true,
-    })
+    let cached = BoatAcpVmState {
+        sandbox_id,
+        endpoint_url: Some(hosted_url.clone()),
+        verified_at_ms: now_epoch_ms(),
+    };
+    let _ = store::put(host, NAMESPACE, STATE_KEY, &cached).await;
+    encode(&build_endpoint(cfg, hosted_url))
 }
 
 async fn ensure_proxy_with_recovery<H: Host>(
@@ -374,6 +489,8 @@ async fn ensure_vm_running<H: Host>(
             STATE_KEY,
             &BoatAcpVmState {
                 sandbox_id: existing_id.clone(),
+                endpoint_url: None,
+                verified_at_ms: 0,
             },
         )
         .await?;
@@ -433,6 +550,8 @@ async fn create_acp_sandbox<H: Host>(
         STATE_KEY,
         &BoatAcpVmState {
             sandbox_id: id.clone(),
+            endpoint_url: None,
+            verified_at_ms: 0,
         },
     )
     .await?;
@@ -522,6 +641,12 @@ async fn sleep<H: Host>(host: &H) -> Result<Value, HostError> {
     {
         let path = format!("/sandboxes/{}/stop", state.sandbox_id);
         let _ = boat_json(host, &cfg, "POST", &path, Some(json!({}))).await;
+        let cleared = BoatAcpVmState {
+            sandbox_id: state.sandbox_id,
+            endpoint_url: None,
+            verified_at_ms: 0,
+        };
+        let _ = store::put(host, NAMESPACE, STATE_KEY, &cleared).await;
     }
     Ok(Value::Null)
 }
@@ -811,6 +936,18 @@ fn random_bytes_32() -> Option<[u8; 32]> {
     let mut buf = [0_u8; 32];
     arr.copy_to(&mut buf);
     Some(buf)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn now_epoch_ms() -> u64 {
+    js_sys::Date::now() as u64
 }
 
 fn unknown(service: &str, method: &str) -> HostError {

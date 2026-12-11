@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::auth;
 use crate::cancel;
-use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::host::{Host, HostError, call_json, call_void, decode, encode, join2};
 use crate::inventory;
 use crate::manifest::{CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, RUNTIME_ID, SERVICE};
 use crate::provision;
@@ -399,8 +399,11 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     let config = update::ensure_worker_current(host, config, Some(&request.session_id)).await;
     let result = run_turn_synced(host, &config, &request).await;
     finish_turn_local(host, &request.session_id).await;
-    sync::pull_sandbox_pool(host, &config).await;
-    sync_remote_events(host, &config, &request.session_id).await;
+    join2(
+        sync::pull_sandbox_pool(host, &config),
+        sync_remote_events(host, &config, &request.session_id),
+    )
+    .await;
     match result {
         Ok(response) => {
             emit_updated(host).await?;
@@ -418,11 +421,16 @@ async fn run_turn_synced<H: Host>(
     config: &CloudflareConfig,
     request: &RunTurnReq,
 ) -> Result<TurnRes, HostError> {
-    set_loop_phase(host, &request.session_id, "Syncing workspace...").await;
-    sync::sync_project_workspace(host, config, &request.session_id).await?;
-    set_loop_phase(host, &request.session_id, "Syncing compute & agents...").await;
-    sync::push_sandbox_pool(host, config, &request.session_id).await;
-    sync::push_acp_remote(host, config, &request.session_id).await;
+    set_loop_phase(host, &request.session_id, "Preparing Cloud thread...").await;
+    let (ws_res, _) = join2(
+        sync::sync_project_workspace(host, config, &request.session_id),
+        join2(
+            sync::push_sandbox_pool(host, config, &request.session_id),
+            sync::push_acp_remote(host, config, &request.session_id),
+        ),
+    )
+    .await;
+    ws_res?;
     set_loop_phase(host, &request.session_id, "Starting turn in Cloud...").await;
     execute_turn_with_recovery(host, config, request).await
 }
@@ -685,7 +693,6 @@ async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostErro
 }
 
 async fn sync_remote_events<H: Host>(host: &H, config: &CloudflareConfig, session_id: &str) {
-    let url = worker_endpoint(config, session_id, "events");
     let local_req = GetEventsReq {
         session_id: session_id.to_owned(),
         after_seq: 0,
@@ -693,7 +700,13 @@ async fn sync_remote_events<H: Host>(host: &H, config: &CloudflareConfig, sessio
     };
     let existing = call_json::<_, _, GetEventsRes>(host, services::SESSION, "get_events", &local_req)
         .await
-        .map_or(0, |res| res.events.len());
+        .ok()
+        .and_then(|res| res.events.last().map(|ev| ev.seq))
+        .unwrap_or(0);
+    let url = format!(
+        "{}?after_seq={existing}",
+        worker_endpoint(config, session_id, "events")
+    );
     let http_req = HttpRequest {
         method: "GET".to_owned(),
         url,
@@ -710,7 +723,7 @@ async fn sync_remote_events<H: Host>(host: &H, config: &CloudflareConfig, sessio
     let Ok(remote) = serde_json::from_str::<GetEventsRes>(&resp.body) else {
         return;
     };
-    for event in remote.events.into_iter().skip(existing) {
+    for event in remote.events {
         let append = AppendEventReq {
             session_id: session_id.to_owned(),
             kind: event.kind,

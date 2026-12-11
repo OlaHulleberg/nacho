@@ -438,6 +438,7 @@ async fn set_runtime<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, 
     let Some(runtime_id) = state::payload_string(payload, "runtime_id") else {
         return Ok(failed("missing runtime_id".to_owned()));
     };
+    set_default_runtime_id(host, &runtime_id).await?;
     let studio = state::load(host).await?;
     if let Some(session_id) = studio.selected_session_id.as_deref() {
         let request = SetThreadRuntimeReq {
@@ -445,8 +446,6 @@ async fn set_runtime<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, 
             runtime_id: runtime_id.clone(),
         };
         call_json::<_, _, Value>(host, services::RUNTIMES, "set_thread_runtime", &request).await?;
-    } else {
-        set_default_runtime_id(host, &runtime_id).await?;
     }
     state::emit_updated(host).await?;
     Ok(done(json!({ "runtime_id": runtime_id })))
@@ -471,13 +470,24 @@ async fn set_default_runtime_id<H: Host>(host: &H, runtime_id: &str) -> Result<(
 }
 
 async fn set_project<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let Some(project_id) = state::payload_string(payload, "project_id") else {
-        return Ok(failed("missing project_id".to_owned()));
-    };
+    let project_id = payload
+        .get("project_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
     let request = SelectProjectReq {
         project_id: project_id.clone(),
     };
     call_json::<_, _, Value>(host, services::PROJECTS, "select", &request).await?;
+    let studio = state::load(host).await?;
+    if let Some(session_id) = studio.selected_session_id.as_deref() {
+        let bind = json!({
+            "session_id": session_id,
+            "project_id": project_id,
+        });
+        let _ = call_json::<_, _, Value>(host, services::PROJECTS, "bind_session", &bind).await;
+    }
     state::emit_updated(host).await?;
     Ok(done(json!({ "project_id": project_id })))
 }

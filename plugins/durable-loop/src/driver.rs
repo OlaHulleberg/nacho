@@ -322,6 +322,7 @@ async fn model_step<H: Host>(
 ) -> Result<(), HostError> {
     compact::compact_if_needed(host, checkpoint, compact_failed).await;
     prepare_pre_model(host, checkpoint, last_pre_model_step).await?;
+    store::set_detail(host, &checkpoint.session_id, checkpoint.step, "Thinking...").await;
     emit_thinking(host, checkpoint).await;
     store::clear_stream(host, &checkpoint.session_id).await;
     let request = CompleteReq {
@@ -509,6 +510,8 @@ async fn exec_step<H: Host>(
     checkpoint: &mut LoopCheckpoint,
     call: ExecCall,
 ) -> Result<(), HostError> {
+    let detail = format!("Running {}...", call.name);
+    store::set_detail(host, &checkpoint.session_id, checkpoint.step, &detail).await;
     emit_tool_call(host, checkpoint, &call).await?;
     let exposed = tools_expose(host, &call.name).await;
     if store::is_cancelled(host, &checkpoint.session_id).await {
