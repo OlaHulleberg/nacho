@@ -8,13 +8,7 @@ pub(super) fn render(
     status: &KernelStatus,
     ctx: &PluginContext,
 ) -> Vec<UiNode> {
-    let mut rows = vec![
-        Action::new("plugin-details-back", SERVICE, "browse_plugins")
-            .label("Back to plugins")
-            .icon("arrow-left")
-            .variant(ButtonVariant::Ghost)
-            .build(),
-    ];
+    let mut rows = Vec::new();
     let live = status.plugins.iter().find(|row| row.id == id);
     let entry = repos.and_then(|r| r.catalog.iter().find(|entry| entry.id == id));
     let Some(item) = entry.cloned().or_else(|| live.map(local_item)) else {

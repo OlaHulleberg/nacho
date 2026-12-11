@@ -53,27 +53,14 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let mut view = state::load_plugins_view(host).await;
     let mut repos = repos_view::load(host).await;
     let ctx = load_context(host, repos.as_ref()).await;
-    if let Some(state) = &mut repos {
-        if state.catalog.is_empty() && view.tab == "discover" {
-            view.tab = "installed".into();
-        }
-        for item in &mut state.catalog {
-            if let Some(provider) = ctx.providers.get(&item.id) {
-                item.icon.clone_from(&provider.icon);
-            }
-            if let Some(runtime) = ctx.runtimes.get(&item.id) {
-                item.icon = Some(runtime.icon.clone());
-            }
-        }
-        if !state.catalog.iter().any(|item| item.category == view.category) {
-            view.category = "all".into();
-        }
-    } else if view.tab != "local" {
-        view.tab = "installed".into();
-    }
-    let active = status.plugins.iter().filter(|row| is_active(row)).count();
-    let nav = repos_view::rail(&view, repos.as_ref(), status.plugins.len(), active);
-    let mut children = contents(&view, repos.as_ref(), &status, &ctx, studio.theme_mode != "light");
+    prepare_view(&mut view, repos.as_mut(), &ctx);
+    let mut children = contents(
+        &view,
+        repos.as_ref(),
+        &status,
+        &ctx,
+        studio.theme_mode != "light",
+    );
     if let Some(message) = &studio.status_banner {
         children.insert(0, chat::banner(message));
     }
@@ -95,17 +82,54 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
         on_near_end: None,
         children: vec![nodes::centered(1080, 20, children)],
     };
-    let stage = nodes::stage(vec![top_bar(&view, repos.is_some()), scroll]);
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            flex_grow: Some(1),
-            full_height: true,
-            bg: Some(SurfaceBg::Canvas),
-            ..Default::default()
-        },
-        vec![nav, stage],
-    )
+    let detail_name = view
+        .detail
+        .as_deref()
+        .map(|id| detail_title(id, &status, &ctx));
+    let mut stage_children = vec![top_bar(
+        &view,
+        detail_name.as_deref(),
+        repos.is_some(),
+        studio.sidebar_open,
+    )];
+    if view.detail.is_none() {
+        stage_children.push(repos_view::tab_bar(&view, repos.as_ref(), status.plugins.len()));
+    }
+    stage_children.push(scroll);
+    nodes::stage(stage_children)
+}
+
+fn prepare_view(view: &mut PluginsViewState, repos: Option<&mut ReposState>, ctx: &PluginContext) {
+    if let Some(state) = repos {
+        if state.catalog.is_empty() && view.tab == "discover" {
+            view.tab = "installed".into();
+        }
+        for item in &mut state.catalog {
+            if let Some(provider) = ctx.providers.get(&item.id) {
+                item.icon.clone_from(&provider.icon);
+            }
+            if let Some(runtime) = ctx.runtimes.get(&item.id) {
+                item.icon = Some(runtime.icon.clone());
+            }
+        }
+        if !state.catalog.iter().any(|item| item.category == view.category) {
+            view.category = "all".into();
+        }
+    } else if view.tab != "local" {
+        view.tab = "installed".into();
+    }
+}
+
+fn detail_title(detail_id: &str, status: &KernelStatus, ctx: &PluginContext) -> String {
+    if let Some(entry) = ctx.catalog.get(detail_id) {
+        return repos_view::name(entry);
+    }
+    let id = status
+        .plugins
+        .iter()
+        .find(|row| row.id == detail_id)
+        .map_or(detail_id, |row| row.id.as_str());
+    repos_view::title(id.strip_prefix("nacho.").unwrap_or(id))
 }
 
 fn contents(
@@ -244,37 +268,47 @@ fn matches_filter(row: &PluginRow, view: &PluginsViewState) -> bool {
             .any(|svc| svc.to_ascii_lowercase().contains(&query))
 }
 
-fn top_bar(view: &PluginsViewState, connected: bool) -> UiNode {
-    let mut controls = vec![nodes::row(
-        9,
-        vec![
-            UiNode::WindowControls,
-            Action::new("plugins-back", "service.ui.shell", "back")
-                .icon("arrow-left")
-                .tooltip("Back to thread")
-                .variant(ButtonVariant::Icon)
-                .build(),
-            nodes::bold("Plugins", TextSize::Sm, UiTone::Default),
-        ],
-    )];
-    if view.detail.is_none() && !matches!(view.tab.as_str(), "repos" | "updates" | "local") {
-        controls.push(repos_view::search(view));
+fn top_bar(
+    view: &PluginsViewState,
+    detail_name: Option<&str>,
+    connected: bool,
+    sidebar_open: bool,
+) -> UiNode {
+    let mut left = Vec::new();
+    if !sidebar_open {
+        left.push(UiNode::WindowControls);
     }
-    if connected {
-        controls.push(
-            Action::new("repos-refresh-all", SERVICE, "refresh_plugin_repos")
-                .label("Sync")
-                .icon("refresh-cw")
+    if let Some(name) = detail_name {
+        left.push(
+            Action::new("plugin-details-back", SERVICE, "browse_plugins")
+                .icon("arrow-left")
+                .label("Back")
+                .tooltip("Back to Customize")
                 .variant(ButtonVariant::Ghost)
                 .build(),
         );
+        left.push(nodes::row(
+            6,
+            vec![
+                nodes::text("Customize", TextSize::Sm, UiTone::Muted),
+                nodes::text("/", TextSize::Sm, UiTone::Muted),
+                nodes::bold(name, TextSize::Sm, UiTone::Default),
+            ],
+        ));
+    } else {
+        left.push(nodes::bold("Customize", TextSize::Sm, UiTone::Default));
     }
+    let mut controls = vec![nodes::row(8, left)];
+    if view.detail.is_none() && !matches!(view.tab.as_str(), "repos" | "updates" | "local") {
+        controls.push(repos_view::search(view));
+    }
+    controls.push(top_bar_actions(view, connected));
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
-            height: Some(62),
+            height: Some(52),
             padding_x: Some(20),
-            gap: Some(14),
+            gap: Some(12),
             border: Some(BorderSide::Bottom),
             align: Some(Align::Center),
             justify: Some(Justify::Between),
@@ -283,6 +317,32 @@ fn top_bar(view: &PluginsViewState, connected: bool) -> UiNode {
         },
         controls,
     )
+}
+
+fn top_bar_actions(view: &PluginsViewState, connected: bool) -> UiNode {
+    let mut trailing = vec![
+        Action::new("plugins-tab-local", SERVICE, "set_plugin_tab")
+            .icon("upload")
+            .label("Load local WASM")
+            .variant(if view.tab == "local" {
+                ButtonVariant::Secondary
+            } else {
+                ButtonVariant::Ghost
+            })
+            .payload(json!({ "tab": "local" }))
+            .build(),
+    ];
+    if connected {
+        trailing.push(
+            Action::new("repos-refresh-all", SERVICE, "refresh_plugin_repos")
+                .label("Sync")
+                .icon("refresh-cw")
+                .tooltip("Sync plugin repositories")
+                .variant(ButtonVariant::Ghost)
+                .build(),
+        );
+    }
+    nodes::row(6, trailing)
 }
 
 fn toolbar(view: &PluginsViewState, total: usize, active: usize, inactive: usize) -> UiNode {

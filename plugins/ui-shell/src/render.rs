@@ -34,7 +34,7 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
 }
 
 pub(crate) fn visible_rail(studio: &state::StudioState, left: Vec<UiNode>, main: &[UiNode]) -> Vec<UiNode> {
-    if (studio.focused() || studio.active_view == "plugins") && !main.is_empty() {
+    if studio.focused() && !main.is_empty() {
         Vec::new()
     } else {
         left
