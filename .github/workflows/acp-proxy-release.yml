@@ -17,6 +17,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: acp-proxy-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     strategy:
