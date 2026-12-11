@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <img src="./docs/screenshots/workspace.png" alt="Nacho workspace" width="100%" />
+  <img src="./docs/screenshots/workspace.webp" alt="Nacho workspace" width="100%" />
 </p>
 
 ---

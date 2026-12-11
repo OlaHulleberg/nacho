@@ -86,12 +86,7 @@ pub(crate) fn build(
             }
             "assistant_message" => {
                 let show_actions = !next_in_same_turn(&events[idx + 1..]);
-                turn_items.push(assistant_message(
-                    event,
-                    show_actions,
-                    last_model.as_ref(),
-                    providers,
-                ));
+                turn_items.push(assistant_message(event, show_actions));
             }
             "cancelled" => turn_items.push(cancelled_note()),
             "error" => turn_items.push(error_note(event)),
@@ -417,33 +412,7 @@ fn user_message(event: &SessionEvent) -> UiNode {
     )
 }
 
-fn byline(
-    event: &SessionEvent,
-    model: Option<&model_switch::TurnModelMeta>,
-    providers: &ProvidersView,
-) -> UiNode {
-    let (icon, label) = model
-        .map(|m| model_switch::resolve_display(m, providers, false))
-        .unwrap_or_else(|| ("sparkles".into(), "Assistant".into()));
-    let mut parts = vec![
-        nodes::icon(&icon, 16, UiTone::Default),
-        nodes::bold(label, TextSize::Sm, UiTone::Default),
-    ];
-    if let Some(time) = event.payload["timestamp"]
-        .as_str()
-        .or_else(|| event.payload["created_at"].as_str())
-    {
-        parts.push(nodes::text(time, TextSize::Xs, UiTone::Muted));
-    }
-    nodes::row(8, parts)
-}
-
-fn assistant_message(
-    event: &SessionEvent,
-    show_actions: bool,
-    model: Option<&model_switch::TurnModelMeta>,
-    providers: &ProvidersView,
-) -> UiNode {
+fn assistant_message(event: &SessionEvent, show_actions: bool) -> UiNode {
     let group_id = format!("msg-{}", event.seq);
     let text = content(&event.payload);
     let markdown = UiNode::Markdown {
@@ -451,7 +420,7 @@ fn assistant_message(
         content: text.clone(),
         stream_smooth: false,
     };
-    let mut children = vec![byline(event, model, providers)];
+    let mut children = Vec::new();
     if let Some(summary) = event.payload["reasoning_summary"]
         .as_str()
         .filter(|s| !s.is_empty())
