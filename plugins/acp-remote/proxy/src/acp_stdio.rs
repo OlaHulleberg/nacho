@@ -29,6 +29,7 @@ pub(crate) async fn run_acp_stdio(
             &req.harness.command,
             &desired_args,
             req.harness.disable_default_tools,
+            req.permission_mode,
         ) && p.is_alive()
     });
     let proc = if reusable {
@@ -123,9 +124,10 @@ async fn spawn_acp_process(
     req: &AcpProxyTurnReq,
     args: Vec<String>,
 ) -> Result<WarmAcpProcess, String> {
-    let mut cmd = Command::new(crate::auth::resolve_binary(&req.harness.command));
+    let extra = &req.harness.launch.extra_path_dirs;
+    let mut cmd = Command::new(crate::auth::resolve_binary_with(&req.harness.command, extra));
     cmd.args(&args)
-        .env("PATH", crate::auth::extended_path())
+        .env("PATH", crate::auth::extended_path_with(extra))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -139,14 +141,16 @@ async fn spawn_acp_process(
         req.harness.command.clone(),
         args,
         req.harness.disable_default_tools,
+        req.permission_mode,
     )
 }
 
 async fn spawn_bare_acp(harness: &AcpHarnessProfile) -> Result<WarmAcpProcess, String> {
     let args = full_args(harness);
-    let mut cmd = Command::new(crate::auth::resolve_binary(&harness.command));
+    let extra = &harness.launch.extra_path_dirs;
+    let mut cmd = Command::new(crate::auth::resolve_binary_with(&harness.command, extra));
     cmd.args(&args)
-        .env("PATH", crate::auth::extended_path())
+        .env("PATH", crate::auth::extended_path_with(extra))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -157,6 +161,7 @@ async fn spawn_bare_acp(harness: &AcpHarnessProfile) -> Result<WarmAcpProcess, S
         harness.command.clone(),
         args,
         harness.disable_default_tools,
+        PermissionMode::default(),
     )
 }
 
@@ -165,6 +170,7 @@ fn finish_spawn(
     command: String,
     args: Vec<String>,
     disable_default_tools: bool,
+    permission_mode: PermissionMode,
 ) -> Result<WarmAcpProcess, String> {
     let mut child = cmd
         .spawn()
@@ -181,11 +187,15 @@ fn finish_spawn(
         command,
         args,
         disable_default_tools,
+        permission_mode,
         child,
         stdin,
         reader: BufReader::new(stdout).lines(),
         next_rpc_id: 1,
         open_session_id: None,
+        applied_mode: None,
+        applied_model: None,
+        applied_effort: None,
     })
 }
 
@@ -203,9 +213,9 @@ async fn ensure_acp_session(
     close_open_session(io).await;
     let mcp_params = session_mcp_params(state, req).await;
     if let Some(existing) = resume_id
-        && try_load_session(state, &req.session_id, &existing, &mcp_params, io).await?
+        && let Some(live) = try_load_session(state, &req.session_id, &existing, &mcp_params, io).await?
     {
-        return Ok((existing, AcpDiscoveredCatalog::default()));
+        return Ok((existing, live));
     }
     let new_id = io.proc.next_id();
     send_rpc(&mut io.proc.stdin, new_id, "session/new", mcp_params).await?;
@@ -215,15 +225,37 @@ async fn ensure_acp_session(
         .and_then(Value::as_str)
         .unwrap_or(&req.session_id)
         .to_owned();
+    let live = record_live_session_state(&mut io.proc, &created);
+    state.set_external_id(&req.session_id, id.clone()).await;
+    Ok((id, live))
+}
+
+fn record_live_session_state(proc: &mut WarmAcpProcess, result: &Value) -> AcpDiscoveredCatalog {
     let mut live = AcpDiscoveredCatalog::default();
-    let cfg_opts = created
+    let cfg_opts = result
         .get("configOptions")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    crate::models::extract_mode_option(&created, cfg_opts, &mut live);
-    state.set_external_id(&req.session_id, id.clone()).await;
-    Ok((id, live))
+    crate::models::extract_mode_option(result, cfg_opts, &mut live);
+    proc.applied_mode = current_config_value(cfg_opts, "mode", "mode");
+    proc.applied_model = current_config_value(cfg_opts, "model", "model");
+    proc.applied_effort = current_config_value(cfg_opts, "thought_level", "effort")
+        .or_else(|| current_config_value(cfg_opts, "thought_level", "thought_level"));
+    live
+}
+
+fn current_config_value(options: &[Value], category: &str, id: &str) -> Option<String> {
+    options
+        .iter()
+        .find(|o| {
+            o.get("category").and_then(Value::as_str) == Some(category)
+                || o.get("id").and_then(Value::as_str) == Some(id)
+        })
+        .and_then(|o| o.get("currentValue").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 async fn apply_acp_session_options(
@@ -233,47 +265,86 @@ async fn apply_acp_session_options(
     io: &mut TurnIo<'_>,
 ) {
     apply_acp_permission_mode(req, ext_id, live, io).await;
-    if let Some(model) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let config_id = req.model_config_id.as_deref().unwrap_or("model");
-        let id = io.proc.next_id();
-        let ok = send_rpc(
-            &mut io.proc.stdin,
-            id,
-            "session/set_config_option",
-            json!({ "sessionId": ext_id, "configId": config_id, "value": model }),
-        )
-        .await
-        .is_ok()
-            && read_until_id(io, id).await.is_ok();
-        if !ok {
-            let legacy_id = io.proc.next_id();
-            if send_rpc(
-                &mut io.proc.stdin,
-                legacy_id,
-                "session/set_model",
-                json!({ "sessionId": ext_id, "modelId": model }),
-            )
-            .await
-            .is_ok()
-            {
-                let _ = read_until_id(io, legacy_id).await;
-            }
-        }
+    apply_acp_model(req, ext_id, io).await;
+    apply_acp_effort(req, ext_id, io).await;
+}
+
+async fn apply_acp_model(req: &AcpProxyTurnReq, ext_id: &str, io: &mut TurnIo<'_>) {
+    let Some(model) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if io.proc.applied_model.as_deref() == Some(model) {
+        return;
     }
-    if let Some(effort) = req.reasoning_effort {
-        let config_id = req.thought_config_id.as_deref().unwrap_or("thought_level");
-        let value = effort_wire_str(effort);
-        let id = io.proc.next_id();
+    let config_id = req.model_config_id.as_deref().unwrap_or("model");
+    let id = io.proc.next_id();
+    let ok = send_rpc(
+        &mut io.proc.stdin,
+        id,
+        "session/set_config_option",
+        json!({ "sessionId": ext_id, "configId": config_id, "value": model }),
+    )
+    .await
+    .is_ok()
+        && read_until_id(io, id).await.is_ok();
+    if ok {
+        io.proc.applied_model = Some(model.to_owned());
+        return;
+    }
+    let legacy_id = io.proc.next_id();
+    if send_rpc(
+        &mut io.proc.stdin,
+        legacy_id,
+        "session/set_model",
+        json!({ "sessionId": ext_id, "modelId": model }),
+    )
+    .await
+    .is_ok()
+        && read_until_id(io, legacy_id).await.is_ok()
+    {
+        io.proc.applied_model = Some(model.to_owned());
+    }
+}
+
+async fn apply_acp_effort(req: &AcpProxyTurnReq, ext_id: &str, io: &mut TurnIo<'_>) {
+    let Some(effort) = req.reasoning_effort else {
+        return;
+    };
+    let value = effort_wire_str(effort);
+    let alt = (effort == nacho_contracts::llm::ReasoningEffort::Off).then_some("none");
+    if io.proc.applied_effort.as_deref() == Some(value)
+        || alt.is_some() && io.proc.applied_effort.as_deref() == alt
+    {
+        return;
+    }
+    let config_id = req.thought_config_id.as_deref().unwrap_or("thought_level");
+    let id = io.proc.next_id();
+    let ok = send_rpc(
+        &mut io.proc.stdin,
+        id,
+        "session/set_config_option",
+        json!({ "sessionId": ext_id, "configId": config_id, "value": value }),
+    )
+    .await
+    .is_ok()
+        && read_until_id(io, id).await.is_ok();
+    if ok {
+        io.proc.applied_effort = Some(value.to_owned());
+        return;
+    }
+    if let Some(fallback) = alt {
+        let retry_id = io.proc.next_id();
         if send_rpc(
             &mut io.proc.stdin,
-            id,
+            retry_id,
             "session/set_config_option",
-            json!({ "sessionId": ext_id, "configId": config_id, "value": value }),
+            json!({ "sessionId": ext_id, "configId": config_id, "value": fallback }),
         )
         .await
         .is_ok()
+            && read_until_id(io, retry_id).await.is_ok()
         {
-            let _ = read_until_id(io, id).await;
+            io.proc.applied_effort = Some(fallback.to_owned());
         }
     }
 }
@@ -312,6 +383,9 @@ async fn apply_acp_permission_mode(
     let Some(mode_id) = resolve_acp_mode_id(req, live) else {
         return;
     };
+    if io.proc.applied_mode.as_deref() == Some(mode_id) {
+        return;
+    }
     let config_id = live
         .mode_config_id
         .as_deref()
@@ -328,19 +402,22 @@ async fn apply_acp_permission_mode(
     .await
     .is_ok()
         && read_until_id(io, id).await.is_ok();
-    if !ok {
-        let legacy_id = io.proc.next_id();
-        if send_rpc(
-            &mut io.proc.stdin,
-            legacy_id,
-            "session/set_mode",
-            json!({ "sessionId": ext_id, "modeId": mode_id }),
-        )
-        .await
-        .is_ok()
-        {
-            let _ = read_until_id(io, legacy_id).await;
-        }
+    if ok {
+        io.proc.applied_mode = Some(mode_id.to_owned());
+        return;
+    }
+    let legacy_id = io.proc.next_id();
+    if send_rpc(
+        &mut io.proc.stdin,
+        legacy_id,
+        "session/set_mode",
+        json!({ "sessionId": ext_id, "modeId": mode_id }),
+    )
+    .await
+    .is_ok()
+        && read_until_id(io, legacy_id).await.is_ok()
+    {
+        io.proc.applied_mode = Some(mode_id.to_owned());
     }
 }
 
@@ -385,18 +462,19 @@ async fn try_load_session(
     existing: &str,
     mcp_params: &Value,
     io: &mut TurnIo<'_>,
-) -> Result<bool, String> {
+) -> Result<Option<AcpDiscoveredCatalog>, String> {
     let mut params = mcp_params.clone();
     if let Some(obj) = params.as_object_mut() {
         obj.insert("sessionId".to_owned(), Value::String(existing.to_owned()));
     }
     let load_id = io.proc.next_id();
     send_rpc(&mut io.proc.stdin, load_id, "session/load", params).await?;
-    if read_until_id(io, load_id).await.is_ok() {
+    if let Ok(loaded) = read_until_id(io, load_id).await {
+        let live = record_live_session_state(&mut io.proc, &loaded);
         state.set_external_id(session_id, existing.to_owned()).await;
-        return Ok(true);
+        return Ok(Some(live));
     }
-    Ok(false)
+    Ok(None)
 }
 
 async fn session_mcp_params(state: &ProxyState, req: &AcpProxyTurnReq) -> Value {
@@ -536,8 +614,6 @@ async fn read_until_id(io: &mut TurnIo<'_>, target_id: u64) -> Result<Value, Str
             }
             return Ok(val.get("result").cloned().unwrap_or(Value::Null));
         }
-        let mut sink = AcpStreamAcc::default();
-        forward_notification(&val, io.tx, &mut sink);
     }
 }
 

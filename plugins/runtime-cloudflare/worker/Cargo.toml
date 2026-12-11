@@ -45,6 +45,7 @@ nacho-acp-remote = { path = "../../acp-remote", features = ["native"] }
 nacho-acp-host-boat = { path = "../../acp-host-boat", features = ["native"] }
 nacho-acp-harness-claude = { path = "../../acp-harness-claude", features = ["native"] }
 nacho-acp-harness-codex = { path = "../../acp-harness-codex", features = ["native"] }
+nacho-acp-harness-opencode = { path = "../../acp-harness-opencode", features = ["native"] }
 nacho-acp-harness-vibe = { path = "../../acp-harness-vibe", features = ["native"] }
 worker = "0.9"
 futures-channel = "0.3"

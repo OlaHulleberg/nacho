@@ -37,6 +37,7 @@ exclude = [
     "plugins/acp-host-boat",
     "plugins/acp-harness-claude",
     "plugins/acp-harness-codex",
+    "plugins/acp-harness-opencode",
     "plugins/acp-harness-vibe",
     "plugins/providers",
     "plugins/catalog-models-dev",

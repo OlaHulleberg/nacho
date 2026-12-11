@@ -82,9 +82,10 @@ async fn probe_cli_status(
     spec: &AcpHarnessAuthSpec,
     checked_at_ms: Option<u64>,
 ) -> AcpAuthStatus {
-    let mut cmd = Command::new(resolve_binary(&harness.command));
+    let extra = &harness.launch.extra_path_dirs;
+    let mut cmd = Command::new(resolve_binary_with(&harness.command, extra));
     cmd.args(&spec.status_args)
-        .env("PATH", extended_path())
+        .env("PATH", extended_path_with(extra))
         .env("NO_COLOR", "1")
         .env("BROWSER", "none")
         .stdin(Stdio::null())
@@ -128,6 +129,7 @@ fn interpret_status_output(
     let looks_logged_out = lower.contains("not logged in")
         || lower.contains("logged out")
         || lower.contains("unauthenticated")
+        || lower.contains("no authenticated")
         || lower.contains("\"loggedin\":false")
         || lower.contains("\"logged_in\":false");
     let signed_in = out.status.success() && !looks_logged_out;
@@ -165,7 +167,8 @@ pub(crate) async fn start_auth(
     ensure_cli_installed(&req.harness.command, &spec).await?;
     let attempt_id = format!("auth_{}", random_hex_secret()?);
     let timeout_secs = req.timeout_secs.unwrap_or(DEFAULT_AUTH_TIMEOUT_SECS).clamp(30, 900);
-    let mut child = spawn_login_command(&req.harness.command, &spec.login_args, &req.harness.id)?;
+    let extra = &req.harness.launch.extra_path_dirs;
+    let mut child = spawn_login_command(&req.harness.command, &spec.login_args, &req.harness.id, extra)?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -396,16 +399,18 @@ fn spawn_login_command(
     program: &str,
     args: &[String],
     harness_id: &str,
+    extra_dirs: &[String],
 ) -> Result<Child, String> {
     let no_pty = std::env::var("NACHO_ACP_AUTH_NO_PTY")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let resolved = resolve_binary_with(program, extra_dirs);
     let mut cmd = if !no_pty {
-        build_pty_command(program, args)
+        build_pty_command(&resolved, args)
     } else {
-        build_direct_command(program, args)
+        build_direct_command(&resolved, args)
     };
-    cmd.env("PATH", extended_path())
+    cmd.env("PATH", extended_path_with(extra_dirs))
         .env("BROWSER", "none")
         .env("NO_COLOR", "1")
         .env("TERM", "xterm-256color")
@@ -454,12 +459,30 @@ pub(crate) async fn ensure_cli_installed(
 }
 
 pub(crate) fn extended_path() -> String {
+    extended_path_with(&[])
+}
+
+pub(crate) fn extended_path_with(extra_dirs: &[String]) -> String {
     let base = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var("HOME").ok();
     let mut parts: Vec<String> = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        parts.push(format!("{home}/.local/bin"));
-        parts.push(format!("{home}/.cargo/bin"));
-        parts.push(format!("{home}/.npm-global/bin"));
+    for raw in extra_dirs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            if let Some(h) = home.as_deref() {
+                parts.push(format!("{h}/{rest}"));
+            }
+        } else {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    if let Some(h) = home.as_deref() {
+        parts.push(format!("{h}/.local/bin"));
+        parts.push(format!("{h}/.cargo/bin"));
+        parts.push(format!("{h}/.npm-global/bin"));
     }
     parts.push("/usr/local/bin".to_owned());
     if !base.is_empty() {
@@ -469,10 +492,16 @@ pub(crate) fn extended_path() -> String {
 }
 
 pub(crate) fn resolve_binary(program: &str) -> String {
+    resolve_binary_with(program, &[])
+}
+
+pub(crate) fn resolve_binary_with(program: &str, extra_dirs: &[String]) -> String {
     if program.contains('/') {
         return program.to_owned();
     }
-    for dir in extended_path().split(':') {
+    let mut dirs = extra_dirs.to_vec();
+    dirs.push(format!("~/.{program}/bin"));
+    for dir in extended_path_with(&dirs).split(':') {
         if dir.is_empty() {
             continue;
         }
@@ -488,7 +517,8 @@ pub(crate) fn binary_exists(program: &str) -> bool {
     if program.contains('/') {
         return std::path::Path::new(program).is_file();
     }
-    for dir in extended_path().split(':') {
+    let dirs = vec![format!("~/.{program}/bin")];
+    for dir in extended_path_with(&dirs).split(':') {
         if !dir.is_empty() && std::path::Path::new(dir).join(program).is_file() {
             return true;
         }

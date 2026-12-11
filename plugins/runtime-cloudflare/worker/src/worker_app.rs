@@ -280,6 +280,7 @@ impl NachoSessionDo {
             Arc::new(AcpHostBoatNativePlugin::new()),
             Arc::new(nacho_acp_harness_claude::AcpHarnessClaudePlugin::new()),
             Arc::new(nacho_acp_harness_codex::AcpHarnessCodexPlugin::new()),
+            Arc::new(nacho_acp_harness_opencode::AcpHarnessOpencodePlugin::new()),
             Arc::new(nacho_acp_harness_vibe::AcpHarnessVibePlugin::new()),
         ];
         if object_name == UI_OBJECT {

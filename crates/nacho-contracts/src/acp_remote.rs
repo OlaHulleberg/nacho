@@ -147,6 +147,8 @@ pub struct AcpHarnessLaunchSpec {
     pub persistent_stdin_turns: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub persistent_stdin_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_path_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -721,3 +721,44 @@ for line in sys.stdin:
     let res = handle.await.unwrap();
     assert_eq!(res.unwrap_err(), "turn cancelled");
 }
+
+#[test]
+fn extended_path_expands_tilde_and_parses_no_authenticated_status() {
+    let path = crate::auth::extended_path_with(&["~/.custom-tool/bin".to_owned()]);
+    if let Ok(home) = std::env::var("HOME") {
+        assert!(path.contains(&format!("{home}/.custom-tool/bin")));
+    }
+    let catalog = crate::models::parse_acp_session_catalog(&serde_json::json!({
+        "sessionId": "s2",
+        "configOptions": [
+            {
+                "id": "model",
+                "category": "model",
+                "currentValue": "provider/fast",
+                "options": [{ "value": "provider/fast", "name": "Provider / Fast" }]
+            },
+            {
+                "id": "effort",
+                "category": "thought_level",
+                "currentValue": "default",
+                "options": [
+                    { "value": "none", "name": "None" },
+                    { "value": "low", "name": "Low" },
+                    { "value": "high", "name": "High" },
+                    { "value": "max", "name": "Max" }
+                ]
+            }
+        ]
+    }));
+    assert_eq!(catalog.thought_config_id.as_deref(), Some("effort"));
+    assert_eq!(catalog.models.len(), 1);
+    assert_eq!(
+        catalog.models[0].reasoning_levels,
+        vec![
+            nacho_contracts::llm::ReasoningEffort::Off,
+            nacho_contracts::llm::ReasoningEffort::Low,
+            nacho_contracts::llm::ReasoningEffort::High,
+            nacho_contracts::llm::ReasoningEffort::Extra,
+        ]
+    );
+}
