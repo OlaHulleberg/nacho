@@ -820,3 +820,49 @@ for line in sys.stdin:
     let res = handle.await.unwrap();
     assert_eq!(res.unwrap_err(), "turn cancelled");
 }
+
+#[test]
+fn integrations_parse_sorts_validates_and_merges_defaults() {
+    use crate::integrations_parse::{
+        classify_oauth_challenge, extract_api_error, extract_oauth_code, is_safe_segment,
+        merge_form_answers, parse_integrations_json,
+    };
+    use nacho_contracts::acp_remote::AcpAuthChallengeKind;
+
+    assert!(is_safe_segment("prov-1_2.3"));
+    assert!(!is_safe_segment(""));
+    assert!(!is_safe_segment("."));
+    assert!(!is_safe_segment(".."));
+    assert!(!is_safe_segment("a/b"));
+
+    let raw = r#"{"data":[
+        {"id":"key-only","name":"Key Only","methods":[{"type":"key"}]},
+        {"id":"oauth-prov","name":"OAuth Prov","methods":[{"type":"oauth","id":"dev","form":[{"key":"region","choices":[{"value":"us","label":"US"}]}]}]},
+        {"id":"demo-go","name":"Demo Go","methods":[{"type":"key"}]},
+        {"id":"connected-prov","name":"Connected","methods":[{"type":"key"}],"connections":[{"id":"cred_1","label":"Work","method":"key"}]}
+    ]}"#;
+    let parsed = parse_integrations_json(raw, "demo").unwrap();
+    let ids: Vec<&str> = parsed.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, vec!["connected-prov", "demo-go", "oauth-prov", "key-only"]);
+
+    let merged = merge_form_answers(Some(&parsed[2].methods[0]), &BTreeMap::new());
+    assert_eq!(merged.get("region").and_then(|v| v.as_str()), Some("us"));
+
+    assert_eq!(
+        extract_oauth_code(None, Some("https://auth.example.test/device?user_code=ABCD-1234"))
+            .as_deref(),
+        Some("ABCD-1234")
+    );
+    assert_eq!(
+        classify_oauth_challenge(Some("code"), None),
+        AcpAuthChallengeKind::PasteCodeBack
+    );
+    assert_eq!(
+        classify_oauth_challenge(None, Some("ABCD-1234")),
+        AcpAuthChallengeKind::EnterCodeOnSite
+    );
+    assert_eq!(
+        extract_api_error(r#"{"data":{"message":"Bad key"}}"#, 401),
+        "Bad key"
+    );
+}

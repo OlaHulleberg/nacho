@@ -413,7 +413,10 @@ impl ProxyState {
                 guard.child = None;
                 guard.stdin = None;
                 expired_ids.push(id);
-            } else if guard.child.is_some() || guard.remote_oauth.is_some() {
+            } else if guard.child.is_some()
+                || (guard.remote_oauth.is_some()
+                    && guard.snapshot.state == nacho_contracts::acp_remote::AcpAuthState::Pending)
+            {
                 active_pending = true;
             }
         }

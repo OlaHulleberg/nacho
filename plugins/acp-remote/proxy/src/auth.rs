@@ -221,7 +221,11 @@ pub(crate) async fn poll_auth(state: &ProxyState, attempt_id: &str) -> Result<Ac
         let mut snap = record.lock().await.snapshot.clone();
         if snap.state == AcpAuthState::Pending {
             integrations::poll_remote_oauth(state, &remote, &mut snap).await?;
-            record.lock().await.snapshot = snap.clone();
+            let mut guard = record.lock().await;
+            guard.snapshot = snap.clone();
+            if snap.state != AcpAuthState::Pending {
+                guard.remote_oauth = None;
+            }
         }
         return Ok(snap);
     }
@@ -246,7 +250,11 @@ pub(crate) async fn respond_auth(
     if let Some(remote) = remote {
         let mut snap = record.lock().await.snapshot.clone();
         integrations::complete_remote_oauth(state, &remote, trimmed, &mut snap).await?;
-        record.lock().await.snapshot = snap.clone();
+        let mut guard = record.lock().await;
+        guard.snapshot = snap.clone();
+        if snap.state != AcpAuthState::Pending {
+            guard.remote_oauth = None;
+        }
         return Ok(snap);
     }
     if let Some(local_url) = parse_loopback_callback_url(trimmed) {

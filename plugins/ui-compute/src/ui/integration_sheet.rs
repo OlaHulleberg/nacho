@@ -84,7 +84,6 @@ fn oauth_method_block(
         &integration.id,
         &method.id,
         &method.form,
-        "start_integration_oauth",
     );
     let btn = Btn::ui(
         format!("compute-int-oauth-{}-{}-{}", harness.id, integration.id, method.id),
@@ -120,7 +119,6 @@ fn key_method_block(
         &integration.id,
         "key",
         &method.form,
-        "connect_integration_key",
     );
     let key_field = format!("compute-int-key-{}-{}", harness.id, integration.id);
     field_ids.push(key_field.clone());
@@ -160,7 +158,6 @@ fn render_visible_form_fields(
     integration_id: &str,
     method_id: &str,
     fields: &[AcpIntegrationFormField],
-    submit_action: &str,
 ) -> (Vec<UiNode>, Vec<String>) {
     let mut nodes = Vec::new();
     let mut ids = Vec::new();
@@ -202,7 +199,7 @@ fn render_visible_form_fields(
                     masked: false,
                     service: UI_SERVICE.to_owned(),
                     plugin_id: ID.to_owned(),
-                    submit_action: Some(submit_action.to_owned()),
+                    submit_action: None,
                 },
             ],
         ));

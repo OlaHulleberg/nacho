@@ -102,7 +102,7 @@ pub(crate) async fn list_integrations<H: Host>(
         harness: &harness,
         persist_host: false,
     };
-    let res = fetch_and_sync_integrations(host, &target).await?;
+    let (res, _) = fetch_and_sync_integrations(host, &target).await?;
     encode(&res)
 }
 
@@ -201,14 +201,14 @@ pub(crate) async fn refresh_integrations_for_status<H: Host>(
         harness,
         persist_host,
     };
-    let res = fetch_and_sync_integrations(host, &target).await?;
-    Ok(derive_auth_status(harness, &res, None))
+    let (_, status) = fetch_and_sync_integrations(host, &target).await?;
+    Ok(status)
 }
 
 async fn fetch_and_sync_integrations<H: Host>(
     host: &H,
     target: &SyncTarget<'_>,
-) -> Result<AcpHarnessIntegrations, HostError> {
+) -> Result<(AcpHarnessIntegrations, AcpAuthStatus), HostError> {
     let mut res: AcpHarnessIntegrations = post_proxy_json(
         host,
         target.endpoint,
@@ -219,15 +219,15 @@ async fn fetch_and_sync_integrations<H: Host>(
     )
     .await?;
     res.host_id = target.endpoint.host_id.clone();
-    finalize_integrations_update(host, target, &mut res).await?;
-    Ok(res)
+    let status = finalize_integrations_update(host, target, &mut res).await?;
+    Ok((res, status))
 }
 
 async fn finalize_integrations_update<H: Host>(
     host: &H,
     target: &SyncTarget<'_>,
     res: &mut AcpHarnessIntegrations,
-) -> Result<(), HostError> {
+) -> Result<AcpAuthStatus, HostError> {
     let model_note = if res.installed {
         Some(sync_discovered_models(host, target.endpoint, target.harness).await)
     } else {
@@ -242,7 +242,7 @@ async fn finalize_integrations_update<H: Host>(
     }
     sync_provider_preset(host, target.cfg).await;
     emit_updated(host).await?;
-    Ok(())
+    Ok(status)
 }
 
 fn derive_auth_status(

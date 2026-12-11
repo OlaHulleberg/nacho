@@ -303,6 +303,7 @@ pub(crate) fn summarize_connections(integrations: &[AcpIntegrationInfo]) -> Opti
 pub(crate) fn is_safe_segment(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 160
+        && !matches!(value, "." | "..")
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
