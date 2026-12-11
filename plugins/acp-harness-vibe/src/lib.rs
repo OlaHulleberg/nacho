@@ -58,6 +58,7 @@ pub fn profile() -> AcpHarnessProfile {
             ),
             install_command: Some("curl -LsSf https://mistral.ai/vibe/install.sh | bash".to_owned()),
             acp_auth_method: Some("browser-auth-delegated".to_owned()),
+            integration_api: None,
         }),
         models: Vec::new(),
         model_labels: BTreeMap::new(),

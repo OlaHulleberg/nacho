@@ -117,5 +117,6 @@ fn auth_spec() -> AcpHarnessAuthSpec {
         ),
         install_command: Some("npm install -g @openai/codex".to_owned()),
         acp_auth_method: None,
+        integration_api: None,
     }
 }

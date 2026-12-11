@@ -371,7 +371,7 @@ async fn apply_attempt_result<H: Host>(
                 .clone()
                 .unwrap_or_else(|| attempt.harness_id.clone());
             ui_state.active_sheet = None;
-            ui_state.banner = Some(format!("Signed in ({who})"));
+            ui_state.banner = Some(format!("Connected {who}"));
             ui_state.banner.clone()
         }
         AcpAuthState::Error => {
@@ -379,19 +379,11 @@ async fn apply_attempt_result<H: Host>(
                 .detail
                 .clone()
                 .unwrap_or_else(|| "Sign-in failed".to_owned());
-            ui_state.active_sheet = Some(ActiveSheet::HarnessAuth {
-                harness_id: attempt.harness_id.clone(),
-                attempt: Some(attempt),
-                error: Some(err.clone()),
-            });
+            update_sheet_attempt(ui_state, attempt, Some(err.clone()));
             Some(err)
         }
         _ => {
-            ui_state.active_sheet = Some(ActiveSheet::HarnessAuth {
-                harness_id: attempt.harness_id.clone(),
-                attempt: Some(attempt),
-                error: None,
-            });
+            update_sheet_attempt(ui_state, attempt, None);
             None
         }
     };
@@ -400,25 +392,60 @@ async fn apply_attempt_result<H: Host>(
     Ok(ok_res(msg))
 }
 
+fn update_sheet_attempt(
+    ui_state: &mut state::ComputeUiState,
+    attempt: AcpAuthAttempt,
+    error: Option<String>,
+) {
+    match &mut ui_state.active_sheet {
+        Some(ActiveSheet::IntegrationConnect {
+            attempt: slot,
+            error: err_slot,
+            ..
+        }) => {
+            *slot = Some(attempt);
+            *err_slot = error;
+        }
+        _ => {
+            ui_state.active_sheet = Some(ActiveSheet::HarnessAuth {
+                harness_id: attempt.harness_id.clone(),
+                attempt: Some(attempt),
+                error,
+            });
+        }
+    }
+}
+
 fn current_attempt_id(ui_state: &state::ComputeUiState) -> Option<String> {
     match &ui_state.active_sheet {
-        Some(ActiveSheet::HarnessAuth {
-            attempt: Some(att),
-            ..
-        }) if att.state == AcpAuthState::Pending => Some(att.attempt_id.clone()),
+        Some(
+            ActiveSheet::HarnessAuth {
+                attempt: Some(att), ..
+            }
+            | ActiveSheet::IntegrationConnect {
+                attempt: Some(att), ..
+            },
+        ) if att.state == AcpAuthState::Pending => Some(att.attempt_id.clone()),
         _ => None,
     }
 }
 
 fn current_harness_id(ui_state: &state::ComputeUiState) -> Option<String> {
     match &ui_state.active_sheet {
-        Some(ActiveSheet::HarnessAuth { harness_id, .. }) => Some(harness_id.clone()),
+        Some(
+            ActiveSheet::HarnessAuth { harness_id, .. }
+            | ActiveSheet::IntegrationConnect { harness_id, .. },
+        ) => Some(harness_id.clone()),
         _ => None,
     }
 }
 
 fn set_sheet_error(ui_state: &mut state::ComputeUiState, message: String) {
-    if let Some(ActiveSheet::HarnessAuth { error, .. }) = &mut ui_state.active_sheet {
-        *error = Some(message);
+    match &mut ui_state.active_sheet {
+        Some(ActiveSheet::HarnessAuth { error, .. })
+        | Some(ActiveSheet::IntegrationConnect { error, .. }) => {
+            *error = Some(message);
+        }
+        _ => {}
     }
 }

@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
-    AcpImageDelivery, AcpMcpDelivery, AcpModelDiscovery, AcpPermissionBinding, AcpProtocol,
+    AcpImageDelivery, AcpIntegrationApiSpec, AcpMcpDelivery, AcpModelDiscovery,
+    AcpPermissionBinding, AcpProtocol,
 };
 use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
@@ -85,16 +86,35 @@ fn opencode_permission_modes() -> BTreeMap<PermissionMode, AcpPermissionBinding>
 fn auth_spec() -> AcpHarnessAuthSpec {
     AcpHarnessAuthSpec {
         challenge_kind: AcpAuthChallengeKind::AwaitApproval,
-        login_args: vec!["auth".to_owned(), "login".to_owned()],
+        login_args: Vec::new(),
         status_args: vec!["auth".to_owned(), "list".to_owned()],
-        logout_args: vec!["auth".to_owned(), "logout".to_owned()],
-        api_key_env: Some("OPENCODE_API_KEY".to_owned()),
+        logout_args: Vec::new(),
+        api_key_env: None,
         help_url: Some("https://opencode.ai".to_owned()),
         prompt_hint: Some(
-            "Sign in via OpenCode or paste an OpenCode API key to authenticate.".to_owned(),
+            "Install OpenCode and connect one or more providers to use their models.".to_owned(),
         ),
         install_command: Some("curl -fsSL https://opencode.ai/install | bash".to_owned()),
         acp_auth_method: None,
+        integration_api: Some(AcpIntegrationApiSpec {
+            serve_args: vec![
+                "serve".to_owned(),
+                "--hostname".to_owned(),
+                "127.0.0.1".to_owned(),
+                "--port".to_owned(),
+                "{port}".to_owned(),
+            ],
+            password_env: Some("OPENCODE_PASSWORD".to_owned()),
+            basic_user: Some("opencode".to_owned()),
+            list_path: "/api/integration".to_owned(),
+            connect_key_path: "/api/integration/{integration_id}/connect/key".to_owned(),
+            connect_oauth_path: "/api/integration/{integration_id}/connect/oauth".to_owned(),
+            poll_oauth_path: "/api/integration/{integration_id}/connect/oauth/{attempt_id}"
+                .to_owned(),
+            complete_oauth_path:
+                "/api/integration/{integration_id}/connect/oauth/{attempt_id}/complete".to_owned(),
+            delete_credential_path: "/api/credential/{credential_id}".to_owned(),
+        }),
     }
 }
 

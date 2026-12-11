@@ -16,6 +16,7 @@ use crate::api::{
     resolve_active_endpoint, sync_provider_preset,
 };
 use crate::host::{Host, HostError, call_json, encode};
+use crate::integrations;
 use crate::manifest::{NAMESPACE, STATIC_HOST_ID};
 use crate::models;
 use crate::store;
@@ -44,7 +45,10 @@ pub(crate) async fn load_cached_statuses<H: Host>(
         .collect()
 }
 
-async fn save_cached_status<H: Host>(host: &H, status: &AcpAuthStatus) -> Result<(), HostError> {
+pub(crate) async fn save_cached_status<H: Host>(
+    host: &H,
+    status: &AcpAuthStatus,
+) -> Result<(), HostError> {
     let mut map: AuthCacheMap = store::get(host, NAMESPACE, AUTH_CACHE_KEY)
         .await?
         .unwrap_or_default();
@@ -59,6 +63,16 @@ pub(crate) async fn auth_status<H: Host>(
     let cfg = load_config(host).await?;
     let harness = find_harness(host, &cfg, &req.harness_id).await?;
     let endpoint = resolve_active_endpoint(host, &cfg, "auth-status").await?;
+    if harness
+        .auth
+        .as_ref()
+        .is_some_and(|spec| spec.integration_api.is_some())
+    {
+        let status =
+            integrations::refresh_integrations_for_status(host, &cfg, &endpoint, &harness, false)
+                .await?;
+        return encode(&status);
+    }
     let mut status: AcpAuthStatus = post_proxy_json(
         host,
         &endpoint,
@@ -220,6 +234,17 @@ async fn persist_attempt_success<H: Host>(
         checked_at_ms: None,
     };
     if let Ok(harness) = find_harness(host, cfg, &attempt.harness_id).await {
+        if harness
+            .auth
+            .as_ref()
+            .is_some_and(|spec| spec.integration_api.is_some())
+        {
+            let _ = integrations::refresh_integrations_for_status(
+                host, cfg, endpoint, &harness, true,
+            )
+            .await;
+            return;
+        }
         let model_note = sync_discovered_models(host, endpoint, &harness).await;
         status.detail = Some(format_auth_summary(&harness.label, &status, &model_note));
     }
@@ -229,7 +254,7 @@ async fn persist_attempt_success<H: Host>(
     let _ = emit_updated(host).await;
 }
 
-async fn sync_discovered_models<H: Host>(
+pub(crate) async fn sync_discovered_models<H: Host>(
     host: &H,
     endpoint: &AcpHostEndpoint,
     harness: &nacho_contracts::acp_remote::AcpHarnessProfile,
@@ -256,7 +281,7 @@ fn format_auth_summary(
     }
 }
 
-async fn notify_host_persist<H: Host>(host: &H, host_id: &str) {
+pub(crate) async fn notify_host_persist<H: Host>(host: &H, host_id: &str) {
     if host_id == STATIC_HOST_ID {
         return;
     }
@@ -268,7 +293,7 @@ async fn notify_host_persist<H: Host>(host: &H, host_id: &str) {
     }
 }
 
-async fn post_proxy_json<H, Req, Res>(
+pub(crate) async fn post_proxy_json<H, Req, Res>(
     host: &H,
     endpoint: &AcpHostEndpoint,
     path: &str,

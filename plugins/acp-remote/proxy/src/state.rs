@@ -9,6 +9,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, oneshot};
 
 use crate::auth::AuthAttemptRecord;
+use crate::integrations::WarmIntegrationDaemon;
 
 pub(crate) struct WarmAcpProcess {
     pub command: String,
@@ -169,6 +170,7 @@ pub(crate) struct ProxyState {
     pub http_client: reqwest::Client,
     pub sessions: Arc<Mutex<HashMap<String, SessionRecord>>>,
     pub auth_attempts: Arc<Mutex<HashMap<String, Arc<Mutex<AuthAttemptRecord>>>>>,
+    pub integration_daemons: Arc<Mutex<HashMap<String, WarmIntegrationDaemon>>>,
     pub last_global_activity: Arc<Mutex<Instant>>,
 }
 
@@ -192,6 +194,7 @@ impl ProxyState {
             http_client,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             auth_attempts: Arc::new(Mutex::new(HashMap::new())),
+            integration_daemons: Arc::new(Mutex::new(HashMap::new())),
             last_global_activity: Arc::new(Mutex::new(Instant::now())),
         })
     }
@@ -377,6 +380,12 @@ impl ProxyState {
         let empty = guard.is_empty();
         drop(guard);
         let auth_busy = self.reap_expired_auth_attempts(now).await;
+        {
+            let mut daemons = self.integration_daemons.lock().await;
+            daemons.retain(|_, daemon| {
+                daemon.is_alive() && now.duration_since(daemon.last_used) < self.idle_timeout
+            });
+        }
         sweep_stale_temp_files(self.idle_timeout);
         if self.exit_on_idle && empty && !auth_busy {
             let last = *self.last_global_activity.lock().await;
@@ -404,7 +413,7 @@ impl ProxyState {
                 guard.child = None;
                 guard.stdin = None;
                 expired_ids.push(id);
-            } else if guard.child.is_some() {
+            } else if guard.child.is_some() || guard.remote_oauth.is_some() {
                 active_pending = true;
             }
         }

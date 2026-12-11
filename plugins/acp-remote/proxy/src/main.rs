@@ -3,6 +3,8 @@ mod acp_stdio;
 mod auth;
 mod auth_parse;
 mod cli_stream;
+mod integrations;
+mod integrations_parse;
 mod models;
 mod persistent_cli;
 mod state;
@@ -23,7 +25,9 @@ use axum::{Json, Router};
 use futures_util::stream;
 use nacho_contracts::acp_remote::{
     AcpProtocol, AcpProxyAuthKeyReq, AcpProxyAuthRespondReq, AcpProxyAuthStartReq,
-    AcpProxyAuthStatusReq, AcpProxyDeleteReq, AcpProxyModelsReq, AcpProxyTurnReq,
+    AcpProxyAuthStatusReq, AcpProxyDeleteReq, AcpProxyInstallReq,
+    AcpProxyIntegrationDisconnectReq, AcpProxyIntegrationKeyReq, AcpProxyIntegrationOAuthReq,
+    AcpProxyIntegrationsListReq, AcpProxyModelsReq, AcpProxyTurnReq,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -127,6 +131,14 @@ pub(crate) fn router(state: ProxyState) -> Router {
         .route("/v1/auth/{attempt_id}/cancel", post(auth_cancel))
         .route("/v1/auth/key", post(auth_set_key))
         .route("/v1/auth/logout", post(auth_logout))
+        .route("/v1/install", post(install_harness))
+        .route("/v1/integrations/list", post(integrations_list))
+        .route("/v1/integrations/connect/key", post(integrations_connect_key))
+        .route(
+            "/v1/integrations/connect/oauth",
+            post(integrations_connect_oauth),
+        )
+        .route("/v1/integrations/disconnect", post(integrations_disconnect))
         .route("/v1/models", post(discover_models))
         .route("/internal/mcp/{session_id}", post(forward_internal_mcp))
         .with_state(state)
@@ -134,7 +146,7 @@ pub(crate) fn router(state: ProxyState) -> Router {
 
 async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -> Json<Value> {
     if !is_authorized(&state, &headers) {
-        return Json(json!({ "ok": true, "auth_supported": true, "models_supported": true, "proxy_api": 11 }));
+        return Json(json!({ "ok": true, "auth_supported": true, "models_supported": true, "proxy_api": 12 }));
     }
     let bins = uri.query().and_then(|q| {
         q.split('&')
@@ -147,7 +159,7 @@ async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -
         "version": VERSION,
         "auth_supported": true,
         "models_supported": true,
-        "proxy_api": 11,
+        "proxy_api": 12,
         "active_sessions": state.active_count().await,
         "detected_harnesses": state::detect_harnesses(bins),
     }))
@@ -277,7 +289,7 @@ async fn auth_status(
         return unauthorized();
     }
     state.touch_global().await;
-    Json(auth::check_status(&req).await).into_response()
+    Json(auth::check_status(&state, &req).await).into_response()
 }
 
 async fn auth_start(
@@ -379,6 +391,81 @@ async fn discover_models(
     state.touch_global().await;
     match models::discover_models(&req.harness).await {
         Ok(catalog) => Json(catalog).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    }
+}
+
+async fn install_harness(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyInstallReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    match integrations::install_harness(&state, &req).await {
+        Ok(res) => Json(res).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    }
+}
+
+async fn integrations_list(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyIntegrationsListReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    match integrations::list_integrations(&state, &req.harness).await {
+        Ok(res) => Json(res).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    }
+}
+
+async fn integrations_connect_key(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyIntegrationKeyReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    match integrations::connect_key(&state, &req).await {
+        Ok(res) => Json(res).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    }
+}
+
+async fn integrations_connect_oauth(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyIntegrationOAuthReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    match integrations::start_oauth(&state, &req).await {
+        Ok(attempt) => Json(attempt).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    }
+}
+
+async fn integrations_disconnect(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyIntegrationDisconnectReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    match integrations::disconnect_credential(&state, &req).await {
+        Ok(res) => Json(res).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
     }
 }

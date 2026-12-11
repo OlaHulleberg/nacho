@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::auth;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::integrations;
 use crate::manifest::{
     CONFIG_KEY, HARNESSES_KEY, HOSTS_KEY, ID, NAMESPACE, PROVIDER_ID, SETTINGS_SECTION_ID,
     SETTINGS_SLOT, STATIC_HOST_ID, UI_SERVICE, UI_SHELL_SERVICE,
@@ -113,7 +114,10 @@ pub(crate) async fn dispatch<H: Host>(
         "sleep_host" => sleep_host(host, decode(input)?).await,
         "check_health" => encode(&run_health_check(host).await?),
         "auth_status" | "start_auth" | "poll_auth" | "submit_auth" | "cancel_auth"
-        | "set_auth_key" | "logout_auth" => dispatch_auth(host, method, input).await,
+        | "set_auth_key" | "logout_auth" | "install_harness" | "list_integrations"
+        | "connect_integration_key" | "start_integration_oauth" | "disconnect_integration" => {
+            dispatch_auth(host, method, input).await
+        }
         "refresh_models" => models::refresh_models_rpc(host, decode(input)?).await,
         "list_models" => models::list_models_rpc(host, input).await,
         "export_sync" => export_sync(host).await,
@@ -135,6 +139,17 @@ async fn dispatch_auth<H: Host>(
         "cancel_auth" => auth::cancel_auth(host, decode(input)?).await,
         "set_auth_key" => auth::set_auth_key(host, decode(input)?).await,
         "logout_auth" => auth::logout_auth(host, decode(input)?).await,
+        "install_harness" => integrations::install_harness(host, decode(input)?).await,
+        "list_integrations" => integrations::list_integrations(host, decode(input)?).await,
+        "connect_integration_key" => {
+            integrations::connect_integration_key(host, decode(input)?).await
+        }
+        "start_integration_oauth" => {
+            integrations::start_integration_oauth(host, decode(input)?).await
+        }
+        "disconnect_integration" => {
+            integrations::disconnect_integration(host, decode(input)?).await
+        }
         _ => Err(unknown(services::ACP_REMOTE, method)),
     }
 }
@@ -942,6 +957,8 @@ async fn build_snapshot<H: Host>(host: &H) -> Result<ListAcpRemoteRes, HostError
     hosts.sort_by(order_host);
     let harnesses = effective_harnesses(host, &cfg).await?;
     let auth_statuses = auth::load_cached_statuses(host, &cfg.active_host_id).await;
+    let harness_integrations =
+        integrations::load_cached_integrations(host, &cfg.active_host_id).await;
     Ok(ListAcpRemoteRes {
         active_host_id: cfg.active_host_id,
         idle_timeout_secs: cfg.idle_timeout_secs,
@@ -949,6 +966,7 @@ async fn build_snapshot<H: Host>(host: &H) -> Result<ListAcpRemoteRes, HostError
         hosts,
         harnesses,
         auth_statuses,
+        harness_integrations,
     })
 }
 

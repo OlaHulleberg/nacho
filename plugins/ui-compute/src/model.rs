@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
-    AcpAuthStatus, AcpHostDescriptor, AcpHostReadiness, ListAcpRemoteRes,
+    AcpAuthStatus, AcpHarnessIntegrations, AcpHarnessProfile, AcpHostDescriptor, AcpHostReadiness,
+    ListAcpRemoteRes,
 };
 use nacho_contracts::agent::AgentEngineDescriptor;
 use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes};
@@ -103,6 +104,14 @@ impl ComputeView {
             .find(|st| st.harness_id == harness_id)
     }
 
+    pub(crate) fn integrations_for(&self, harness_id: &str) -> Option<&AcpHarnessIntegrations> {
+        self.acp
+            .as_ref()?
+            .harness_integrations
+            .iter()
+            .find(|entry| entry.harness_id == harness_id)
+    }
+
     pub(crate) fn api_providers(&self) -> Vec<&ProviderPreset> {
         let Some(state) = &self.providers else {
             return Vec::new();
@@ -139,6 +148,13 @@ impl ComputeView {
 
 pub(crate) fn provider_ready(provider: &ProviderPreset) -> bool {
     provider.key_source != KeySource::Missing
+}
+
+pub(crate) fn is_multi_provider_harness(harness: &AcpHarnessProfile) -> bool {
+    harness
+        .auth
+        .as_ref()
+        .is_some_and(|spec| spec.integration_api.is_some())
 }
 
 pub(crate) async fn load<H: Host>(host: &H) -> ComputeView {

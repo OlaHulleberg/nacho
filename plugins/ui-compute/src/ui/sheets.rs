@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::manifest::{ID, UI_SERVICE};
 use crate::model::ComputeView;
 use crate::state::{ActiveSheet, ComputeUiState};
+use crate::ui::integration_sheet;
 use crate::ui::primitives::{
     Btn, bold, boxed, hrow, icon_badge, input_with_action, mono, text, vcol,
 };
@@ -19,29 +20,8 @@ pub(crate) fn render_overlay(view: &ComputeView, ui_state: &ComputeUiState) -> U
     let Some(sheet) = &ui_state.active_sheet else {
         return UiNode::Spacer;
     };
-    let content = match sheet {
-        ActiveSheet::Provider {
-            key,
-            connect_probe,
-            feedback,
-        } => match view.find_row(key) {
-            Some(row) => provider_sheet::render(row, view, connect_probe.as_ref(), feedback.as_ref()),
-            None => return UiNode::Spacer,
-        },
-        ActiveSheet::HarnessAuth {
-            harness_id,
-            attempt,
-            error,
-        } => {
-            let Some(harness) = view
-                .acp
-                .as_ref()
-                .and_then(|acp| acp.harnesses.iter().find(|h| h.id == *harness_id))
-            else {
-                return UiNode::Spacer;
-            };
-            harness_auth_sheet(view, harness, attempt.as_ref(), error.as_deref())
-        }
+    let Some(content) = render_sheet_content(view, sheet) else {
+        return UiNode::Spacer;
     };
     let busy_auth = matches!(
         sheet,
@@ -61,6 +41,61 @@ pub(crate) fn render_overlay(view: &ComputeView, ui_state: &ComputeUiState) -> U
             payload: Value::Null,
         }),
         children: vec![sheet_frame(content)],
+    }
+}
+
+fn render_sheet_content(view: &ComputeView, sheet: &ActiveSheet) -> Option<Vec<UiNode>> {
+    match sheet {
+        ActiveSheet::Provider {
+            key,
+            connect_probe,
+            feedback,
+        } => view
+            .find_row(key)
+            .map(|row| provider_sheet::render(row, view, connect_probe.as_ref(), feedback.as_ref())),
+        ActiveSheet::HarnessAuth {
+            harness_id,
+            attempt,
+            error,
+        } => {
+            let harness = view
+                .acp
+                .as_ref()?
+                .harnesses
+                .iter()
+                .find(|h| h.id == *harness_id)?;
+            Some(harness_auth_sheet(
+                view,
+                harness,
+                attempt.as_ref(),
+                error.as_deref(),
+            ))
+        }
+        ActiveSheet::IntegrationConnect {
+            harness_id,
+            integration_id,
+            attempt,
+            error,
+        } => {
+            let harness = view
+                .acp
+                .as_ref()?
+                .harnesses
+                .iter()
+                .find(|h| h.id == *harness_id)?;
+            let integration = view
+                .integrations_for(harness_id)?
+                .integrations
+                .iter()
+                .find(|i| i.id == *integration_id)?;
+            Some(integration_sheet::render(
+                view,
+                harness,
+                integration,
+                attempt.as_ref(),
+                error.as_deref(),
+            ))
+        }
     }
 }
 
@@ -156,7 +191,7 @@ fn harness_auth_sheet(
     children
 }
 
-fn auth_error_box(err: &str) -> UiNode {
+pub(crate) fn auth_error_box(err: &str) -> UiNode {
     boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -422,7 +457,7 @@ fn approval_challenge_body(
     nodes
 }
 
-fn loopback_fallback_paste(harness: &AcpHarnessProfile, attempt_id: &str) -> UiNode {
+pub(crate) fn loopback_fallback_paste(harness: &AcpHarnessProfile, attempt_id: &str) -> UiNode {
     let field_id = format!("compute-code-{}", harness.id);
     let input = UiNode::TextInput {
         field_id: field_id.clone(),
@@ -460,7 +495,7 @@ fn loopback_fallback_paste(harness: &AcpHarnessProfile, attempt_id: &str) -> UiN
     }
 }
 
-fn open_link_block(url: &str) -> UiNode {
+pub(crate) fn open_link_block(url: &str) -> UiNode {
     let open = Btn::ui("compute-open-auth-url", "open_auth_url")
         .label("Open sign-in link")
         .icon("external-link")
@@ -481,7 +516,7 @@ fn open_link_block(url: &str) -> UiNode {
     )
 }
 
-fn poll_button(attempt_id: &str, label: &str) -> UiNode {
+pub(crate) fn poll_button(attempt_id: &str, label: &str) -> UiNode {
     Btn::ui("compute-poll-auth", "poll_harness_auth")
         .label(label)
         .icon("refresh-cw")
@@ -490,7 +525,7 @@ fn poll_button(attempt_id: &str, label: &str) -> UiNode {
         .build()
 }
 
-fn active_host_label(view: &ComputeView) -> String {
+pub(crate) fn active_host_label(view: &ComputeView) -> String {
     let Some(acp) = &view.acp else {
         return "compute host".to_owned();
     };

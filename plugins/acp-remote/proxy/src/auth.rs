@@ -13,6 +13,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, oneshot};
 
 use crate::acp_auth;
+use crate::integrations::{self, RemoteOAuthAttempt};
 
 use crate::auth_parse::{
     contains_http_scheme, extract_device_code, extract_identity, extract_url, is_safe_env_name,
@@ -33,10 +34,14 @@ pub(crate) struct AuthAttemptRecord {
     pub stdin: Option<ChildStdin>,
     pub child: Option<Child>,
     pub cancel_tx: Option<oneshot::Sender<()>>,
+    pub remote_oauth: Option<RemoteOAuthAttempt>,
     pub expires_at: Instant,
 }
 
-pub(crate) async fn check_status(req: &AcpProxyAuthStatusReq) -> AcpAuthStatus {
+pub(crate) async fn check_status(
+    state: &ProxyState,
+    req: &AcpProxyAuthStatusReq,
+) -> AcpAuthStatus {
     let harness = &req.harness;
     let checked_at_ms = Some(now_ms());
     let Some(spec) = harness.auth.as_ref() else {
@@ -49,6 +54,9 @@ pub(crate) async fn check_status(req: &AcpProxyAuthStatusReq) -> AcpAuthStatus {
             checked_at_ms,
         };
     };
+    if spec.integration_api.is_some() {
+        return integrations::check_integration_status(state, harness).await;
+    }
     if let Some(env_var) = spec.api_key_env.as_deref()
         && has_configured_env_secret(&harness.id, env_var)
     {
@@ -189,6 +197,7 @@ pub(crate) async fn start_auth(
         stdin,
         child: Some(child),
         cancel_tx: None,
+        remote_oauth: None,
         expires_at: Instant::now() + Duration::from_secs(timeout_secs),
     }));
     state.insert_auth_attempt(attempt_id.clone(), record.clone()).await;
@@ -207,6 +216,15 @@ pub(crate) async fn poll_auth(state: &ProxyState, attempt_id: &str) -> Result<Ac
     let Some(record) = state.get_auth_attempt(attempt_id).await else {
         return Err("Auth attempt not found or expired".to_owned());
     };
+    let remote = record.lock().await.remote_oauth.clone();
+    if let Some(remote) = remote {
+        let mut snap = record.lock().await.snapshot.clone();
+        if snap.state == AcpAuthState::Pending {
+            integrations::poll_remote_oauth(state, &remote, &mut snap).await?;
+            record.lock().await.snapshot = snap.clone();
+        }
+        return Ok(snap);
+    }
     refresh_attempt_exit(&record).await;
     let snap = record.lock().await.snapshot.clone();
     Ok(snap)
@@ -224,6 +242,13 @@ pub(crate) async fn respond_auth(
     let Some(record) = state.get_auth_attempt(attempt_id).await else {
         return Err("Auth attempt not found or expired".to_owned());
     };
+    let remote = record.lock().await.remote_oauth.clone();
+    if let Some(remote) = remote {
+        let mut snap = record.lock().await.snapshot.clone();
+        integrations::complete_remote_oauth(state, &remote, trimmed, &mut snap).await?;
+        record.lock().await.snapshot = snap.clone();
+        return Ok(snap);
+    }
     if let Some(local_url) = parse_loopback_callback_url(trimmed) {
         {
             let mut guard = record.lock().await;
@@ -252,7 +277,7 @@ pub(crate) async fn respond_auth(
     Ok(record.lock().await.snapshot.clone())
 }
 
-fn parse_loopback_callback_url(raw: &str) -> Option<String> {
+pub(crate) fn parse_loopback_callback_url(raw: &str) -> Option<String> {
     let (scheme, after) = raw.split_once("://")?;
     if scheme != "http" {
         return None;
@@ -268,7 +293,7 @@ fn parse_loopback_callback_url(raw: &str) -> Option<String> {
     Some(format!("{scheme}://127.0.0.1:{port}/{tail}"))
 }
 
-async fn replay_loopback_callback(url: &str) -> Result<(), String> {
+pub(crate) async fn replay_loopback_callback(url: &str) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
@@ -325,13 +350,19 @@ pub(crate) async fn cancel_auth(state: &ProxyState, attempt_id: &str) -> bool {
     let Some(record) = state.remove_auth_attempt(attempt_id).await else {
         return false;
     };
-    let mut guard = record.lock().await;
-    guard.stdin = None;
-    if let Some(tx) = guard.cancel_tx.take() {
-        let _ = tx.send(());
-    }
-    if let Some(child) = guard.child.as_mut() {
-        let _ = child.kill().await;
+    let remote = {
+        let mut guard = record.lock().await;
+        guard.stdin = None;
+        if let Some(tx) = guard.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(child) = guard.child.as_mut() {
+            let _ = child.kill().await;
+        }
+        guard.remote_oauth.take()
+    };
+    if let Some(remote) = remote {
+        integrations::cancel_remote_oauth(state, &remote).await;
     }
     true
 }
@@ -427,7 +458,15 @@ pub(crate) async fn ensure_cli_installed(
     program: &str,
     spec: &AcpHarnessAuthSpec,
 ) -> Result<(), String> {
-    if binary_exists(program) {
+    ensure_cli_installed_with(program, &[], spec).await
+}
+
+pub(crate) async fn ensure_cli_installed_with(
+    program: &str,
+    extra_dirs: &[String],
+    spec: &AcpHarnessAuthSpec,
+) -> Result<(), String> {
+    if binary_exists_with(program, extra_dirs) {
         return Ok(());
     }
     let Some(install_cmd) = spec
@@ -440,7 +479,7 @@ pub(crate) async fn ensure_cli_installed(
     };
     let mut cmd = Command::new("sh");
     cmd.args(["-lc", install_cmd])
-        .env("PATH", extended_path())
+        .env("PATH", extended_path_with(extra_dirs))
         .env("NONINTERACTIVE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -514,10 +553,15 @@ pub(crate) fn resolve_binary_with(program: &str, extra_dirs: &[String]) -> Strin
 }
 
 pub(crate) fn binary_exists(program: &str) -> bool {
+    binary_exists_with(program, &[])
+}
+
+pub(crate) fn binary_exists_with(program: &str, extra_dirs: &[String]) -> bool {
     if program.contains('/') {
         return std::path::Path::new(program).is_file();
     }
-    let dirs = vec![format!("~/.{program}/bin")];
+    let mut dirs = extra_dirs.to_vec();
+    dirs.push(format!("~/.{program}/bin"));
     for dir in extended_path_with(&dirs).split(':') {
         if !dir.is_empty() && std::path::Path::new(dir).join(program).is_file() {
             return true;

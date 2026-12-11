@@ -301,6 +301,7 @@ async fn auth_paste_code_flow_works() {
             prompt_hint: None,
             install_command: None,
             acp_auth_method: None,
+            integration_api: None,
         }),
         models: Vec::new(),
         model_labels: BTreeMap::new(),
@@ -326,7 +327,7 @@ async fn auth_paste_code_flow_works() {
     assert_eq!(done.state, AcpAuthState::SignedIn);
     assert_eq!(done.identity.as_deref(), Some("user@example.com"));
 
-    let status = crate::auth::check_status(&AcpProxyAuthStatusReq { harness }).await;
+    let status = crate::auth::check_status(&state, &AcpProxyAuthStatusReq { harness }).await;
     assert_eq!(status.state, AcpAuthState::SignedIn);
     assert_eq!(status.identity.as_deref(), Some("user@example.com"));
 }
@@ -554,9 +555,12 @@ async fn acp_delegated_browser_auth_flow_works() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(final_state, AcpAuthState::SignedIn);
-    let status = crate::auth::check_status(&AcpProxyAuthStatusReq {
-        harness: harness.clone(),
-    })
+    let status = crate::auth::check_status(
+        &state,
+        &AcpProxyAuthStatusReq {
+            harness: harness.clone(),
+        },
+    )
     .await;
     assert_eq!(status.state, AcpAuthState::SignedIn);
     let logged_out = crate::auth::logout_auth(&AcpProxyAuthStatusReq { harness })
