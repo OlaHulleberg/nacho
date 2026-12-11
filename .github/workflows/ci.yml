@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: 0
       - name: Classify changed areas
         id: filter
         shell: bash
@@ -46,7 +46,11 @@ jobs:
             exit 0
           fi
 
-          CHANGED="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+          if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            CHANGED="$(git diff --name-only HEAD^1 HEAD)"
+          else
+            CHANGED="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
+          fi
           echo "Changed files:"
           echo "$CHANGED"
 
@@ -99,7 +103,7 @@ jobs:
                   touched_plugins["$pdir"]=1
                 fi
                 ;;
-              site/*|docs/screenshots/*)
+              site/*|docs/*|assets/*)
                 web=true
                 ;;
             esac
@@ -113,7 +117,7 @@ jobs:
             plugin_shards="[0]"
           else
             plugins_scope="none"
-            plugin_shards="[]"
+            plugin_shards="[0]"
           fi
 
           echo "rust_workspace=$rust_workspace" >> "$GITHUB_OUTPUT"
@@ -129,7 +133,7 @@ jobs:
     if: needs.changes.outputs.rust_workspace == 'true'
     runs-on: ubuntu-latest
     env:
-      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v4
       - name: Install mold linker
@@ -137,6 +141,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-wasip2
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: workspace
@@ -157,7 +162,7 @@ jobs:
         shard: ${{ fromJson(needs.changes.outputs.plugin_shards) }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-plugins
-      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v4
       - name: Install mold linker
@@ -208,7 +213,7 @@ jobs:
     if: needs.changes.outputs.gpui == 'true'
     runs-on: ubuntu-latest
     env:
-      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux GUI dependencies & mold
