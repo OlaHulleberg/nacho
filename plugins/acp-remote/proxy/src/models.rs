@@ -156,22 +156,32 @@ async fn discover_acp_session(
     }
     let result = resp.get("result").cloned().unwrap_or(Value::Null);
     if let Some(sid) = result.get("sessionId").and_then(Value::as_str) {
-        let close = json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "session/close",
-            "params": { "sessionId": sid },
-        });
-        let _ = write_line(&mut proc.stdin, &close).await;
-        let del = json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "session/delete",
-            "params": { "sessionId": sid },
-        });
-        let _ = write_line(&mut proc.stdin, &del).await;
+        cleanup_probe_session(&mut proc, sid).await;
     }
     Ok(parse_acp_session_catalog(&result))
+}
+
+async fn cleanup_probe_session(proc: &mut ProbeChild, sid: &str) {
+    let close = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/close",
+        "params": { "sessionId": sid },
+    });
+    let _ = write_line(&mut proc.stdin, &close).await;
+    let del = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "session/delete",
+        "params": { "sessionId": sid },
+    });
+    if write_line(&mut proc.stdin, &del).await.is_ok() {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            wait_matching(proc, |v| v.get("id").and_then(Value::as_u64) == Some(4)),
+        )
+        .await;
+    }
 }
 
 async fn discover_control_initialize(

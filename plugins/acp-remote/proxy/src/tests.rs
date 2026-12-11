@@ -762,3 +762,57 @@ fn extended_path_expands_tilde_and_parses_no_authenticated_status() {
         ]
     );
 }
+
+#[test]
+fn acp_match_key_separates_permission_modes_and_mcp() {
+    use nacho_contracts::llm::PermissionMode;
+
+    let mut base = sample_req("opencode", AcpProtocol::AcpStdio, AcpHarnessLaunchSpec::default());
+    base.permission_mode = PermissionMode::FullAccess;
+    let args = vec!["acp".to_owned()];
+
+    let mut supervised = base.clone();
+    supervised.permission_mode = PermissionMode::Supervised;
+    assert_ne!(
+        crate::acp_stdio::acp_match_key(&base, &args),
+        crate::acp_stdio::acp_match_key(&supervised, &args)
+    );
+
+    let mut no_mcp = base.clone();
+    no_mcp.mcp = None;
+    assert_ne!(
+        crate::acp_stdio::acp_match_key(&base, &args),
+        crate::acp_stdio::acp_match_key(&no_mcp, &args)
+    );
+}
+
+#[tokio::test]
+async fn acp_stdio_cancel_during_load_returns_error_without_panic() {
+    let script = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+    elif msg.get("method") == "session/load":
+        sys.stdin.read()
+"#;
+    let launch = AcpHarnessLaunchSpec {
+        base_args: vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()],
+        ..AcpHarnessLaunchSpec::default()
+    };
+    let mut req = sample_req("python3", AcpProtocol::AcpStdio, launch);
+    req.fresh = false;
+    req.external_session_id = Some("acp-old".to_owned());
+    req.mcp = None;
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        crate::acp_stdio::run_acp_stdio(&state, &req, &tx, cancel_rx).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let _ = cancel_tx.send(());
+    let res = handle.await.unwrap();
+    assert_eq!(res.unwrap_err(), "turn cancelled");
+}

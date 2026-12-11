@@ -72,6 +72,7 @@ fn opencode_permission_modes() -> BTreeMap<PermissionMode, AcpPermissionBinding>
         args: Vec::new(),
         env: BTreeMap::from([("OPENCODE_CONFIG_CONTENT".to_owned(), cfg.to_owned())]),
         acp_mode_id: Some("build".to_owned()),
+        ..AcpPermissionBinding::default()
     };
     BTreeMap::from([
         (PermissionMode::Supervised, binding(SUPERVISED_CONFIG)),

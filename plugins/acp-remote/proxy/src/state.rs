@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use nacho_contracts::acp_remote::{AcpMcpBinding, AcpProxyTurnReq};
-use nacho_contracts::llm::PermissionMode;
 use tokio::io::{BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, oneshot};
@@ -13,9 +12,7 @@ use crate::auth::AuthAttemptRecord;
 
 pub(crate) struct WarmAcpProcess {
     pub command: String,
-    pub args: Vec<String>,
-    pub disable_default_tools: bool,
-    pub permission_mode: PermissionMode,
+    pub match_key: String,
     pub child: Child,
     pub stdin: ChildStdin,
     pub reader: Lines<BufReader<ChildStdout>>,
@@ -27,17 +24,8 @@ pub(crate) struct WarmAcpProcess {
 }
 
 impl WarmAcpProcess {
-    pub(crate) fn matches(
-        &self,
-        command: &str,
-        args: &[String],
-        disable_default_tools: bool,
-        permission_mode: PermissionMode,
-    ) -> bool {
-        self.command == command
-            && self.args == args
-            && self.disable_default_tools == disable_default_tools
-            && self.permission_mode == permission_mode
+    pub(crate) fn matches(&self, command: &str, match_key: &str) -> bool {
+        self.command == command && self.match_key == match_key
     }
 
     pub(crate) fn is_alive(&mut self) -> bool {
