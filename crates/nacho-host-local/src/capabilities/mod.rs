@@ -1,3 +1,4 @@
+pub mod app_update_local;
 pub mod browser_auth;
 pub mod env_local;
 pub mod exec_local_wasm;
@@ -7,6 +8,7 @@ pub mod storage_sqlite;
 pub mod timer_local;
 pub mod workspace_local;
 
+pub use app_update_local::LocalAppUpdatePlugin;
 pub use browser_auth::LocalBrowserAuthPlugin;
 pub use env_local::LocalEnvPlugin;
 pub use exec_local_wasm::LocalWasmExecPlugin;
