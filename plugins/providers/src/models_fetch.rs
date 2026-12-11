@@ -111,6 +111,7 @@ async fn http_get<H: Host>(
         url: url.to_owned(),
         headers,
         body: None,
+        timeout_ms: None,
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &req)
         .await

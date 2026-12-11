@@ -370,6 +370,7 @@ async fn probe_cached_url<H: Host>(host: &H, cfg: &BoatAcpConfig, base_url: &str
         url,
         headers,
         body: None,
+        timeout_ms: Some(4_000),
     };
     let Ok(resp) = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &req).await
     else {
@@ -770,6 +771,7 @@ async fn send_boat<H: Host>(
         url,
         headers,
         body: body_str,
+        timeout_ms: None,
     };
     call_json(host, services::HTTP, "request", &req).await
 }

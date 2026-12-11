@@ -29,6 +29,7 @@ use crate::theme::{NachoThemeMode, apply_gpui_theme};
 use crate::transport::parse_launch_args;
 
 fn main() {
+    nacho_host_local::init_tracing_default();
     let launch_mode = parse_launch_args(std::env::args().skip(1));
     let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

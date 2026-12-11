@@ -137,6 +137,7 @@ async fn fetch_raw<H: Host>(host: &H) -> Option<BTreeMap<String, RawProvider>> {
         url: MODELS_DEV_URL.to_owned(),
         headers,
         body: None,
+        timeout_ms: None,
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &req)
         .await

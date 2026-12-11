@@ -295,15 +295,29 @@ pub(crate) async fn dispatch_via_kernel(kernel: &Kernel, request: RpcRequest) ->
             Ok(response) => response,
             Err(error) => internal_failure(id, &error.to_string()),
         },
-        Err(error) => RpcResponse {
-            jsonrpc: "2.0".to_owned(),
-            id,
-            result: None,
-            error: Some(RpcError {
-                code: DOWNSTREAM_ERROR,
-                message: error.to_string(),
-            }),
-        },
+        Err(error) => {
+            log_kernel_dispatch_error(&request.method, &error);
+            RpcResponse {
+                jsonrpc: "2.0".to_owned(),
+                id,
+                result: None,
+                error: Some(RpcError {
+                    code: DOWNSTREAM_ERROR,
+                    message: error.to_string(),
+                }),
+            }
+        }
+    }
+}
+
+fn log_kernel_dispatch_error(method: &str, error: &KernelError) {
+    match error {
+        KernelError::CallTimeout { .. } | KernelError::Loader(_) => {
+            tracing::error!(rpc_method = method, error = %error, "kernel rpc dispatch failed");
+        }
+        _ => {
+            tracing::warn!(rpc_method = method, error = %error, "kernel rpc dispatch error");
+        }
     }
 }
 

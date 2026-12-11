@@ -48,7 +48,7 @@ async fn maybe_probe_multi_provider<H: Host>(host: &H, harness_id: &str) {
         return;
     }
     let mut ui_state = state::load(host).await;
-    ui_state.loading_integrations = Some(harness_id.to_owned());
+    ui_state.set_loading_integrations(Some(harness_id.to_owned()));
     let _ = state::save(host, &ui_state).await;
     let _ = emit_updated(host).await;
     let _ = call_json::<_, _, AcpHarnessIntegrations>(
@@ -62,7 +62,7 @@ async fn maybe_probe_multi_provider<H: Host>(host: &H, harness_id: &str) {
     .await;
     let mut ui_state = state::load(host).await;
     if ui_state.loading_integrations.as_deref() == Some(harness_id) {
-        ui_state.loading_integrations = None;
+        ui_state.set_loading_integrations(None);
         let _ = state::save(host, &ui_state).await;
     }
     let _ = emit_updated(host).await;

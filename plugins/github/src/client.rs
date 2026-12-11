@@ -169,6 +169,7 @@ pub(crate) async fn request_json<H: Host>(
         url: url.clone(),
         headers,
         body: serialized,
+        timeout_ms: None,
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
     parse_github_response(&url, &resp)

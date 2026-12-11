@@ -9,11 +9,10 @@ use nacho_contracts::acp_remote::{
 };
 use serde_json::Value;
 
-use crate::api::{
-    emit_updated, find_harness, load_config, resolve_active_endpoint, sync_provider_preset,
-};
+use crate::api::{emit_updated, find_harness, load_config, sync_provider_preset};
 use crate::auth::{
-    notify_host_persist, post_proxy_json, save_cached_status, sync_discovered_models,
+    PROXY_INSTALL_TIMEOUT_MS, ProxyCall, notify_host_persist, post_proxy_json_with_retry,
+    save_cached_status, sync_discovered_models,
 };
 use crate::host::{Host, HostError, encode};
 use crate::manifest::NAMESPACE;
@@ -68,14 +67,14 @@ pub(crate) async fn install_harness<H: Host>(
 ) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
     let harness = find_harness(host, &cfg, &req.harness_id).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "harness-install").await?;
-    let mut res: AcpHarnessIntegrations = post_proxy_json(
+    let body = AcpProxyInstallReq {
+        harness: harness.clone(),
+    };
+    let (endpoint, mut res): (AcpHostEndpoint, AcpHarnessIntegrations) = post_proxy_json_with_retry(
         host,
-        &endpoint,
-        "/v1/install",
-        &AcpProxyInstallReq {
-            harness: harness.clone(),
-        },
+        &cfg,
+        ProxyCall::new("harness-install", "/v1/install", &body)
+            .with_timeout(PROXY_INSTALL_TIMEOUT_MS),
     )
     .await?;
     res.host_id = endpoint.host_id.clone();
@@ -95,14 +94,7 @@ pub(crate) async fn list_integrations<H: Host>(
 ) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
     let harness = find_harness(host, &cfg, &req.harness_id).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "integrations-list").await?;
-    let target = SyncTarget {
-        cfg: &cfg,
-        endpoint: &endpoint,
-        harness: &harness,
-        persist_host: false,
-    };
-    let (res, _) = fetch_and_sync_integrations(host, &target).await?;
+    let (res, _) = fetch_and_sync_integrations(host, &cfg, &harness, false).await?;
     encode(&res)
 }
 
@@ -112,17 +104,16 @@ pub(crate) async fn connect_integration_key<H: Host>(
 ) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
     let harness = find_harness(host, &cfg, &req.harness_id).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "integrations-key").await?;
-    let mut res: AcpHarnessIntegrations = post_proxy_json(
+    let body = AcpProxyIntegrationKeyReq {
+        harness: harness.clone(),
+        integration_id: req.integration_id,
+        key: req.key,
+        answers: req.answers,
+    };
+    let (endpoint, mut res): (AcpHostEndpoint, AcpHarnessIntegrations) = post_proxy_json_with_retry(
         host,
-        &endpoint,
-        "/v1/integrations/connect/key",
-        &AcpProxyIntegrationKeyReq {
-            harness: harness.clone(),
-            integration_id: req.integration_id,
-            key: req.key,
-            answers: req.answers,
-        },
+        &cfg,
+        ProxyCall::new("integrations-key", "/v1/integrations/connect/key", &body),
     )
     .await?;
     res.host_id = endpoint.host_id.clone();
@@ -142,18 +133,21 @@ pub(crate) async fn start_integration_oauth<H: Host>(
 ) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
     let harness = find_harness(host, &cfg, &req.harness_id).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "integrations-oauth").await?;
-    let mut attempt: AcpAuthAttempt = post_proxy_json(
+    let body = AcpProxyIntegrationOAuthReq {
+        harness,
+        integration_id: req.integration_id,
+        method_id: req.method_id,
+        answers: req.answers,
+        timeout_secs: Some(600),
+    };
+    let (endpoint, mut attempt): (AcpHostEndpoint, AcpAuthAttempt) = post_proxy_json_with_retry(
         host,
-        &endpoint,
-        "/v1/integrations/connect/oauth",
-        &AcpProxyIntegrationOAuthReq {
-            harness,
-            integration_id: req.integration_id,
-            method_id: req.method_id,
-            answers: req.answers,
-            timeout_secs: Some(600),
-        },
+        &cfg,
+        ProxyCall::new(
+            "integrations-oauth",
+            "/v1/integrations/connect/oauth",
+            &body,
+        ),
     )
     .await?;
     attempt.host_id = endpoint.host_id;
@@ -166,15 +160,18 @@ pub(crate) async fn disconnect_integration<H: Host>(
 ) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
     let harness = find_harness(host, &cfg, &req.harness_id).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "integrations-disconnect").await?;
-    let mut res: AcpHarnessIntegrations = post_proxy_json(
+    let body = AcpProxyIntegrationDisconnectReq {
+        harness: harness.clone(),
+        credential_id: req.credential_id,
+    };
+    let (endpoint, mut res): (AcpHostEndpoint, AcpHarnessIntegrations) = post_proxy_json_with_retry(
         host,
-        &endpoint,
-        "/v1/integrations/disconnect",
-        &AcpProxyIntegrationDisconnectReq {
-            harness: harness.clone(),
-            credential_id: req.credential_id,
-        },
+        &cfg,
+        ProxyCall::new(
+            "integrations-disconnect",
+            "/v1/integrations/disconnect",
+            &body,
+        ),
     )
     .await?;
     res.host_id = endpoint.host_id.clone();
@@ -191,35 +188,36 @@ pub(crate) async fn disconnect_integration<H: Host>(
 pub(crate) async fn refresh_integrations_for_status<H: Host>(
     host: &H,
     cfg: &AcpRemoteConfig,
-    endpoint: &AcpHostEndpoint,
     harness: &AcpHarnessProfile,
     persist_host: bool,
 ) -> Result<AcpAuthStatus, HostError> {
-    let target = SyncTarget {
-        cfg,
-        endpoint,
-        harness,
-        persist_host,
-    };
-    let (_, status) = fetch_and_sync_integrations(host, &target).await?;
+    let (_, status) = fetch_and_sync_integrations(host, cfg, harness, persist_host).await?;
     Ok(status)
 }
 
 async fn fetch_and_sync_integrations<H: Host>(
     host: &H,
-    target: &SyncTarget<'_>,
+    cfg: &AcpRemoteConfig,
+    harness: &AcpHarnessProfile,
+    persist_host: bool,
 ) -> Result<(AcpHarnessIntegrations, AcpAuthStatus), HostError> {
-    let mut res: AcpHarnessIntegrations = post_proxy_json(
+    let body = AcpProxyIntegrationsListReq {
+        harness: harness.clone(),
+    };
+    let (endpoint, mut res): (AcpHostEndpoint, AcpHarnessIntegrations) = post_proxy_json_with_retry(
         host,
-        target.endpoint,
-        "/v1/integrations/list",
-        &AcpProxyIntegrationsListReq {
-            harness: target.harness.clone(),
-        },
+        cfg,
+        ProxyCall::new("integrations-list", "/v1/integrations/list", &body),
     )
     .await?;
-    res.host_id = target.endpoint.host_id.clone();
-    let status = finalize_integrations_update(host, target, &mut res).await?;
+    res.host_id = endpoint.host_id.clone();
+    let target = SyncTarget {
+        cfg,
+        endpoint: &endpoint,
+        harness,
+        persist_host,
+    };
+    let status = finalize_integrations_update(host, &target, &mut res).await?;
     Ok((res, status))
 }
 

@@ -24,12 +24,29 @@ struct FakeHost {
     listed_sandboxes: Mutex<Vec<Value>>,
     created_count: Mutex<usize>,
     fail_first_cmd_504: Mutex<bool>,
+    fail_health_probe: Mutex<bool>,
+    last_health_timeout_ms: Mutex<Option<u64>>,
     shell_branch: Mutex<Option<String>>,
 }
 
 impl FakeHost {
+    fn handle_health_probe(&self, req: &HttpRequest) -> Result<Value, HostError> {
+        *self.last_health_timeout_ms.lock().unwrap() = req.timeout_ms;
+        if *self.fail_health_probe.lock().unwrap() {
+            return Err(HostError::new("http", "operation timed out"));
+        }
+        encode(&HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: json!({ "ok": true, "proxy_api": crate::provision::MIN_PROXY_API }).to_string(),
+        })
+    }
+
     fn handle_http(&self, input: Value) -> Result<Value, HostError> {
         let req: HttpRequest = serde_json::from_value(input).unwrap();
+        if req.url.ends_with("/health") {
+            return self.handle_health_probe(&req);
+        }
         if req.url.ends_with("/commands") {
             let mut fail_once = self.fail_first_cmd_504.lock().unwrap();
             if *fail_once {
@@ -56,6 +73,8 @@ impl FakeHost {
             json!({ "ok": true, "sandboxes": self.listed_sandboxes.lock().unwrap().clone() })
         } else if req.method == "GET" && req.url.contains("/sandboxes/bx_acp_1") {
             json!({ "ok": true, "sandbox": { "id": "bx_acp_1", "state": "ready" } })
+        } else if req.method == "GET" && req.url.contains("/sandboxes/bx_archived_1") {
+            json!({ "ok": true, "sandbox": { "id": "bx_archived_1", "state": "archived" } })
         } else if req.url.ends_with("/host") {
             let payload: Value = serde_json::from_str(req.body.as_deref().unwrap_or("{}")).unwrap();
             assert_eq!(payload["public"], json!(true));
@@ -329,4 +348,45 @@ fn export_import_syncs_sandbox_id_and_adopts_existing_proxy_vm() {
     ))
     .unwrap();
     assert_eq!(*fresh.created_count.lock().unwrap(), 0);
+}
+
+#[test]
+fn cached_url_probe_uses_4s_timeout_and_auto_resumes_when_unreachable() {
+    let host = FakeHost::default();
+    block_on(api::mount(&host)).unwrap();
+    host.kv.lock().unwrap().insert(
+        (
+            crate::manifest::NAMESPACE.to_owned(),
+            crate::manifest::STATE_KEY.to_owned(),
+        ),
+        json!({
+            "sandbox_id": "bx_archived_1",
+            "endpoint_url": "https://stale.on.boat.dev",
+            "verified_at_ms": 1
+        }),
+    );
+    host.listed_sandboxes.lock().unwrap().push(json!({
+        "id": "bx_archived_1",
+        "name": "Nacho ACP Proxy",
+        "state": "archived"
+    }));
+    *host.fail_health_probe.lock().unwrap() = true;
+    let ep: AcpHostEndpoint = serde_json::from_value(
+        block_on(api::dispatch(
+            &host,
+            SERVICE,
+            "ensure_endpoint",
+            encode(&EnsureAcpEndpointReq {
+                session_id: "s-heal".to_owned(),
+                idle_timeout_secs: 300,
+                force_refresh: false,
+            })
+            .unwrap(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(*host.last_health_timeout_ms.lock().unwrap(), Some(4_000));
+    assert_eq!(ep.endpoint_url, "https://bx-acp-1-7430.on.boat.dev");
+    assert_eq!(*host.resumed.lock().unwrap(), 1);
 }

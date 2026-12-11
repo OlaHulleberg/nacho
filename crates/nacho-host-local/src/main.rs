@@ -1,8 +1,9 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
-use nacho_host_local::{boot_full_kernel_with_options, serve_stdio, serve_with_token};
-use tracing_subscriber::EnvFilter;
+use nacho_host_local::{
+    boot_full_kernel_with_options, init_tracing_default, serve_stdio, serve_with_token,
+};
 
 struct ServeOptions {
     host: IpAddr,
@@ -14,11 +15,7 @@ struct ServeOptions {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    init_tracing_default();
 
     let args: Vec<String> = std::env::args().collect();
     let bin = args

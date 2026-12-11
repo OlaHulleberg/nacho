@@ -409,6 +409,7 @@ async fn send_raw<H: Host>(
         url,
         headers,
         body: body_str,
+        timeout_ms: None,
     };
     call_json(host, services::HTTP, "request", &req).await
 }

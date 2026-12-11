@@ -57,6 +57,7 @@ async fn probe_ollama_tags<H: Host>(host: &H, url: &str) -> Vec<String> {
         url: url.to_owned(),
         headers: BTreeMap::new(),
         body: None,
+        timeout_ms: None,
     };
     let Ok(encoded) = encode(&req) else {
         return Vec::new();

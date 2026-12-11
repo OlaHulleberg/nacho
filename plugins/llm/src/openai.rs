@@ -69,6 +69,7 @@ pub fn build_request(request: &CompleteReq) -> HttpRequest {
         url: format!("{}{PATH}", base_url(&request.config.base_url)),
         headers: headers(request),
         body: Some(body(request).to_string()),
+        timeout_ms: None,
     }
 }
 

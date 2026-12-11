@@ -49,6 +49,7 @@ pub trait Transport {
                         url: request.url.clone(),
                         headers: request.headers.clone(),
                         body: request.body.clone(),
+                        timeout_ms: None,
                     };
                     self.request(&plain).await
                 }

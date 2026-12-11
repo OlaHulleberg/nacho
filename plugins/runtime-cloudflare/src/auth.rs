@@ -128,6 +128,7 @@ pub(crate) async fn forward_callback<H: Host>(host: &H, raw_input: &str) -> Resu
         url,
         headers: BTreeMap::new(),
         body: None,
+        timeout_ms: None,
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
     if resp.status >= 400 {

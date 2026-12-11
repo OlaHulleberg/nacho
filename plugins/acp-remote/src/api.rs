@@ -577,6 +577,7 @@ async fn invoke_proxy_turn<H: Host>(
                 url: url.clone(),
                 headers,
                 body: Some(body),
+                timeout_ms: None,
             };
             (call_json(host, services::HTTP, "request", &fallback).await?, false)
         }
@@ -619,6 +620,7 @@ async fn cancel_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, 
         url,
         headers: endpoint.headers,
         body: Some("{}".to_owned()),
+        timeout_ms: None,
     };
     let _ = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &http_req).await;
     Ok(Value::Null)
@@ -652,6 +654,7 @@ async fn delete_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, 
         url,
         headers,
         body: serde_json::to_string(&delete_req).ok(),
+        timeout_ms: None,
     };
     let _ = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &http_req).await;
     Ok(Value::Null)
@@ -685,6 +688,7 @@ async fn run_health_check<H: Host>(host: &H) -> Result<AcpHostStatusRes, HostErr
         url,
         headers: endpoint.headers,
         body: None,
+        timeout_ms: None,
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req).await?;
     if resp.status >= 400 {

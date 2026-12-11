@@ -60,6 +60,7 @@ pub(crate) async fn send_get<H: Host>(
         url: url.to_owned(),
         headers,
         body: None,
+        timeout_ms: None,
     };
     call_json(host, services::HTTP, "request", &req).await
 }

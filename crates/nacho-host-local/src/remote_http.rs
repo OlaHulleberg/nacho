@@ -377,6 +377,14 @@ fn kernel_error_response(error: &KernelError) -> Response {
         KernelError::PluginOverloaded { .. } => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
+    match error {
+        KernelError::CallTimeout { .. } | KernelError::Loader(_) => {
+            tracing::error!(status = status.as_u16(), error = %error, "http kernel dispatch failed");
+        }
+        _ => {
+            tracing::warn!(status = status.as_u16(), error = %error, "http kernel dispatch error");
+        }
+    }
     (status, Json(json!({ "error": error.to_string() }))).into_response()
 }
 

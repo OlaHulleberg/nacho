@@ -104,15 +104,13 @@ fn auth_spec() -> AcpHarnessAuthSpec {
                 "--port".to_owned(),
                 "{port}".to_owned(),
             ],
-            password_env: Some("OPENCODE_PASSWORD".to_owned()),
+            password_env: Some("OPENCODE_SERVER_PASSWORD".to_owned()),
             basic_user: Some("opencode".to_owned()),
             list_path: "/api/integration".to_owned(),
             connect_key_path: "/api/integration/{integration_id}/connect/key".to_owned(),
             connect_oauth_path: "/api/integration/{integration_id}/connect/oauth".to_owned(),
-            poll_oauth_path: "/api/integration/{integration_id}/connect/oauth/{attempt_id}"
-                .to_owned(),
-            complete_oauth_path:
-                "/api/integration/{integration_id}/connect/oauth/{attempt_id}/complete".to_owned(),
+            poll_oauth_path: "/api/integration/attempt/{attempt_id}".to_owned(),
+            complete_oauth_path: "/api/integration/attempt/{attempt_id}/complete".to_owned(),
             delete_credential_path: "/api/credential/{credential_id}".to_owned(),
         }),
     }
@@ -142,5 +140,16 @@ mod tests {
                     .is_some_and(|v| v.contains("{mcp_server}_"))
             );
         }
+        let api = p
+            .auth
+            .as_ref()
+            .and_then(|a| a.integration_api.as_ref())
+            .expect("integration api");
+        assert_eq!(api.password_env.as_deref(), Some("OPENCODE_SERVER_PASSWORD"));
+        assert_eq!(api.poll_oauth_path, "/api/integration/attempt/{attempt_id}");
+        assert_eq!(
+            api.complete_oauth_path,
+            "/api/integration/attempt/{attempt_id}/complete"
+        );
     }
 }

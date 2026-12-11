@@ -27,6 +27,8 @@ struct FakeHost {
     last_headers: Mutex<BTreeMap<String, String>>,
     last_extractor: Mutex<Option<SseDeltaExtractor>>,
     mcp_token_seen_in_kv: Mutex<bool>,
+    ensure_refresh_flags: Mutex<Vec<bool>>,
+    fail_stale_proxy_once: Mutex<bool>,
 }
 
 impl FakeHost {
@@ -57,6 +59,40 @@ impl FakeHost {
             }
             other => Err(HostError::new("unknown_method", other)),
         }
+    }
+
+    fn handle_http_request(&self, input: Value) -> Result<Value, HostError> {
+        let req: nacho_contracts::http::HttpRequest = serde_json::from_value(input).unwrap();
+        if req.url.starts_with("https://stale.example.com") {
+            let mut fail = self.fail_stale_proxy_once.lock().unwrap();
+            if *fail {
+                *fail = false;
+                return encode(&HttpResponse {
+                    status: 503,
+                    headers: BTreeMap::new(),
+                    body: "archived".to_owned(),
+                });
+            }
+        }
+        if req.url.ends_with("/v1/models") {
+            return encode(&HttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: serde_json::json!({ "models": [] }).to_string(),
+            });
+        }
+        encode(&HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: serde_json::json!({
+                "harness_id": "demo-cli",
+                "host_id": "",
+                "installed": true,
+                "integrations": [],
+                "detail": "Installed"
+            })
+            .to_string(),
+        })
     }
 
     fn handle_stream(&self, input: Value) -> Result<Value, HostError> {
@@ -99,12 +135,28 @@ impl Host for FakeHost {
         let out = match (service, method) {
             (services::STORAGE, _) => self.handle_storage(method, input),
             (services::HTTP, "request_stream") => self.handle_stream(input),
-            ("service.acp_host.custom", "ensure_endpoint") => encode(&AcpHostEndpoint {
-                host_id: "custom".to_owned(),
-                endpoint_url: "https://custom.example.com".to_owned(),
-                headers: BTreeMap::from([("authorization".to_owned(), "Bearer custom".to_owned())]),
-                ephemeral: true,
-            }),
+            (services::HTTP, "request") => self.handle_http_request(input),
+            ("service.acp_host.custom", "ensure_endpoint") => {
+                let force = input
+                    .get("force_refresh")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.ensure_refresh_flags.lock().unwrap().push(force);
+                let url = if force {
+                    "https://fresh.example.com"
+                } else {
+                    "https://stale.example.com"
+                };
+                encode(&AcpHostEndpoint {
+                    host_id: "custom".to_owned(),
+                    endpoint_url: url.to_owned(),
+                    headers: BTreeMap::from([(
+                        "authorization".to_owned(),
+                        "Bearer custom".to_owned(),
+                    )]),
+                    ephemeral: true,
+                })
+            }
             ("service.ui.shell" | services::PROVIDERS, _) => Ok(Value::Null),
             _ => Err(HostError::new("service_not_found", service)),
         };
@@ -290,4 +342,65 @@ fn assert_stream_extractor_and_events(host: &FakeHost) {
     let emitted = host.emitted.lock().unwrap();
     assert!(emitted.iter().all(|t| t != topics::AGENT_DELTA));
     assert!(emitted.iter().any(|t| t == topics::AGENT_THINKING));
+}
+
+#[test]
+fn proxy_json_auto_repairs_stale_endpoint_with_force_refresh() {
+    use nacho_contracts::acp_remote::{
+        AcpHarnessAuthReq, AcpHarnessIntegrations, AcpHostDescriptor, AcpHostKind,
+        AcpHostReadiness, RegisterAcpHostReq,
+    };
+
+    let host = setup_configured_host();
+    block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "register_host",
+        encode(&RegisterAcpHostReq {
+            host: AcpHostDescriptor {
+                id: "custom".to_owned(),
+                plugin_id: "plugin.custom".to_owned(),
+                service: "service.acp_host.custom".to_owned(),
+                label: "Custom Ephemeral".to_owned(),
+                icon: "cloud".to_owned(),
+                description: "On-demand test host".to_owned(),
+                connection_id: None,
+                kind: AcpHostKind::OnDemand,
+                priority: 50,
+                enabled: true,
+                readiness: AcpHostReadiness::Ready,
+                status_detail: None,
+                config_fields: Vec::new(),
+                actions: Vec::new(),
+            },
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    let mut cfg = sample_http_config();
+    cfg.active_host_id = "custom".to_owned();
+    block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "set_config",
+        encode(&cfg).unwrap(),
+    ))
+    .unwrap();
+    *host.fail_stale_proxy_once.lock().unwrap() = true;
+    let res: AcpHarnessIntegrations = serde_json::from_value(
+        block_on(api::dispatch(
+            &host,
+            services::ACP_REMOTE,
+            "list_integrations",
+            encode(&AcpHarnessAuthReq {
+                harness_id: "demo-cli".to_owned(),
+            })
+            .unwrap(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(res.installed);
+    assert_eq!(res.host_id, "custom");
+    assert_eq!(*host.ensure_refresh_flags.lock().unwrap(), vec![false, true]);
 }

@@ -741,3 +741,48 @@ fn loopback_redirect_extraction_and_row_spinner_during_sign_in() {
     assert!(rendered.contains("Signing in..."));
     assert!(!rendered.contains("compute-auth-alpha"));
 }
+
+#[test]
+fn stale_in_flight_flags_heal_on_mount_and_on_ttl_expiry() {
+    let host = MockHost::full();
+    let legacy_stuck = crate::state::ComputeUiState {
+        installing_harness: Some("opencode".to_owned()),
+        loading_integrations: Some("opencode".to_owned()),
+        banner: Some("Installing agent runtime on host...".to_owned()),
+        ..crate::state::ComputeUiState::default()
+    };
+    block_on(crate::state::save(&host, &legacy_stuck)).unwrap();
+    let loaded = block_on(crate::state::load(&host));
+    assert_eq!(loaded.installing_harness, None);
+    assert_eq!(loaded.loading_integrations, None);
+    assert_eq!(loaded.banner, None);
+
+    let mut fresh = crate::state::ComputeUiState::default();
+    fresh.set_installing(Some("opencode".to_owned()));
+    fresh.set_loading_integrations(Some("opencode".to_owned()));
+    fresh.banner = Some("Installing agent runtime on host...".to_owned());
+    block_on(crate::state::save(&host, &fresh)).unwrap();
+    let still_active = block_on(crate::state::load(&host));
+    assert_eq!(still_active.installing_harness.as_deref(), Some("opencode"));
+    assert_eq!(
+        still_active.loading_integrations.as_deref(),
+        Some("opencode")
+    );
+
+    block_on(api::mount(&host)).unwrap();
+    let after_mount = block_on(crate::state::load(&host));
+    assert_eq!(after_mount.installing_harness, None);
+    assert_eq!(after_mount.loading_integrations, None);
+    assert_eq!(after_mount.banner, None);
+
+    let mut expired = crate::state::ComputeUiState {
+        installing_harness: Some("opencode".to_owned()),
+        installing_started_ms: Some(1_000),
+        loading_integrations: Some("opencode".to_owned()),
+        loading_started_ms: Some(1_000),
+        ..crate::state::ComputeUiState::default()
+    };
+    assert!(expired.expire_stale_in_flight(1_000 + 300_000));
+    assert_eq!(expired.installing_harness, None);
+    assert_eq!(expired.loading_integrations, None);
+}

@@ -31,6 +31,7 @@ pub(crate) async fn probe_worker_api<H: Host>(
         url: format!("{base}/health"),
         headers: auth_headers(config),
         body: None,
+        timeout_ms: Some(10_000),
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &req).await.ok()?;
     if resp.status == 404 {
