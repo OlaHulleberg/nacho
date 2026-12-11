@@ -60,6 +60,7 @@ const SESSION_BINDING: &str = "NACHO_SESSION";
 const API_TOKEN_SECRET: &str = "NACHO_API_TOKEN";
 const NOT_FOUND: &str = "not_found";
 const UI_OBJECT: &str = "ui";
+const WORKER_API_VERSION: u32 = 2;
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
@@ -200,6 +201,13 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
         && let Some(denied) = check_auth(&req, &env)
     {
         return denied;
+    }
+    if req.method().as_ref() == "GET" && path == "/health" {
+        return Response::from_json(&json!({
+            "ok": true,
+            "worker_api": WORKER_API_VERSION,
+            "version": env!("CARGO_PKG_VERSION"),
+        }));
     }
     let Some(name) = object_name(&path) else {
         return not_found_response();

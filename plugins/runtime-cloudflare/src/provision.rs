@@ -6,6 +6,7 @@ use crate::host::{Host, HostError, call_json};
 const WORKER_DIR: &str = "plugins/runtime-cloudflare/worker";
 const R2_BUCKET: &str = "nacho-storage";
 const SHELL_TIMEOUT_MS: u64 = 600_000;
+pub(crate) const REQUIRED_WORKER_API: u32 = 2;
 
 pub(crate) struct ProvisionedWorker {
     pub account: String,
@@ -34,19 +35,7 @@ pub(crate) async fn provision<H: Host>(
     fallback_account: String,
 ) -> Result<ProvisionedWorker, HostError> {
     let dir = resolve_worker_dir(host).await?;
-    ensure_r2_storage(host, &dir).await;
-    let mut deploy = run_wrangler(host, &dir, "deploy", None).await?;
-    if deploy.exit_code != 0 && should_fallback_isolate(&combined(&deploy)) {
-        deploy = run_wrangler(host, &dir, "deploy -c wrangler.isolate.toml", None).await?;
-    }
-    if deploy.exit_code != 0 {
-        return Err(HostError::new(
-            "cloudflare_provision",
-            non_empty_error(&combined(&deploy), "Automatic Cloudflare setup failed."),
-        ));
-    }
-    let output = combined(&deploy);
-    let worker_url = extract_workers_url(&output).ok_or_else(|| {
+    let worker_url = deploy_worker(host, &dir).await?.ok_or_else(|| {
         HostError::new(
             "cloudflare_provision",
             "Worker deployed, but no workers.dev URL was returned.",
@@ -79,6 +68,30 @@ pub(crate) async fn provision<H: Host>(
         worker_url,
         api_token,
     })
+}
+
+pub(crate) async fn redeploy<H: Host>(
+    host: &H,
+    existing_url: &str,
+) -> Result<String, HostError> {
+    let dir = resolve_worker_dir(host).await?;
+    let deployed_url = deploy_worker(host, &dir).await?;
+    Ok(deployed_url.unwrap_or_else(|| existing_url.to_owned()))
+}
+
+async fn deploy_worker<H: Host>(host: &H, dir: &str) -> Result<Option<String>, HostError> {
+    ensure_r2_storage(host, dir).await;
+    let mut deploy = run_wrangler(host, dir, "deploy", None).await?;
+    if deploy.exit_code != 0 && should_fallback_isolate(&combined(&deploy)) {
+        deploy = run_wrangler(host, dir, "deploy -c wrangler.isolate.toml", None).await?;
+    }
+    if deploy.exit_code != 0 {
+        return Err(HostError::new(
+            "cloudflare_provision",
+            non_empty_error(&combined(&deploy), "Automatic Cloudflare setup failed."),
+        ));
+    }
+    Ok(extract_workers_url(&combined(&deploy)))
 }
 
 pub(crate) async fn whoami<H: Host>(host: &H) -> Result<Option<String>, HostError> {

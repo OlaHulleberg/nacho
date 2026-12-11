@@ -24,6 +24,8 @@ mod provision;
 mod store;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod sync;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod update;
 #[cfg(all(test, feature = "native"))]
 mod tests;
 

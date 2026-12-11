@@ -1,3 +1,4 @@
+use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::sandbox::{ListSandboxesRes, LoadBalanceStrategy};
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
@@ -121,6 +122,14 @@ fn compute_host_row(row: &ComputeRow) -> UiNode {
     for cap in &row.capabilities {
         title_parts.push(badge(*cap, UiTone::Muted));
     }
+    if row
+        .runtime
+        .as_ref()
+        .and_then(|rt| rt.inventory.as_ref())
+        .is_some_and(|inv| inv.update_available)
+    {
+        title_parts.push(badge("Update available", UiTone::Warning));
+    }
     let identity = hrow(
         10,
         Justify::Start,
@@ -161,6 +170,22 @@ fn compute_host_trailing(row: &ComputeRow) -> UiNode {
     let mut right = Vec::new();
     if let Some(meter) = provider_meter(row) {
         right.push(meter);
+    }
+    if let Some(rt) = row
+        .runtime
+        .as_ref()
+        .filter(|rt| rt.readiness == RuntimeReadiness::SettingUp)
+    {
+        let label = rt
+            .status_detail
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Updating...".to_owned());
+        right.push(UiNode::Spinner {
+            size: Some(14),
+            label: Some(label),
+        });
+        return hrow(12, Justify::End, right);
     }
     if row.connected {
         if row.has_config() {

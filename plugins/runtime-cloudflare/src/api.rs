@@ -25,6 +25,7 @@ use crate::manifest::{CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, RUNTIME_I
 use crate::provision;
 use crate::store;
 use crate::sync;
+use crate::update;
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub(crate) struct CloudflareConfig {
@@ -32,6 +33,8 @@ pub(crate) struct CloudflareConfig {
     pub worker_url: String,
     #[serde(default)]
     pub api_token: Option<String>,
+    #[serde(default)]
+    pub worker_api: u32,
 }
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
@@ -52,17 +55,31 @@ pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
 }
 
 async fn mount_connected<H: Host>(host: &H, config: CloudflareConfig) -> Result<(), HostError> {
-    let cached = store::get::<RuntimeDeploymentInventory, _>(host, NAMESPACE, INVENTORY_KEY)
+    let mut cached = store::get::<RuntimeDeploymentInventory, _>(host, NAMESPACE, INVENTORY_KEY)
         .await
         .ok()
         .flatten()
         .unwrap_or_else(|| inventory::baseline_inventory(&config));
+    inventory::sync_update_state(&mut cached, &config);
+    register_ready_inventory(host, &config, cached).await
+}
+
+pub(crate) async fn register_ready_inventory<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    inv: RuntimeDeploymentInventory,
+) -> Result<(), HostError> {
+    let detail = if inv.update_available {
+        format!("Connected ({}) · Update available", config.account)
+    } else {
+        format!("Connected ({})", config.account)
+    };
     register_target_full(
         host,
         RuntimeReadiness::Ready,
-        Some(format!("Connected ({})", config.account)),
+        Some(detail),
         None,
-        Some(cached),
+        Some(inv),
     )
     .await
 }
@@ -97,6 +114,7 @@ async fn dispatch_lifecycle<H: Host>(
         "submit_auth_callback" => submit_auth_callback_with_url(host, payload, None).await?,
         "cancel_auth" => cancel_auth(host).await?,
         "refresh_deployments" => refresh_deployments(host).await?,
+        "update_worker" => update::run_update_worker(host).await?,
         "sleep_all" => sleep_all(host).await?,
         "sign_in" => sign_in(host).await?,
         "sign_out" => sign_out(host).await?,
@@ -157,21 +175,20 @@ async fn confirm_deploy<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 }
 
 async fn refresh_deployments<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    let Ok(config) = load_config(host).await else {
+    let Ok(mut config) = load_config(host).await else {
         return Ok(failed(
             "Connect Cloudflare first to inspect deployments.".to_owned(),
         ));
     };
+    if let Some(remote_api) = update::probe_worker_api(host, &config).await
+        && remote_api != config.worker_api
+    {
+        config.worker_api = remote_api;
+        let _ = store::put(host, NAMESPACE, CONFIG_KEY, &config).await;
+    }
     let inv = inventory::fetch_inventory(host, &config).await;
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
-    register_target_full(
-        host,
-        RuntimeReadiness::Ready,
-        Some(format!("Connected ({})", config.account)),
-        None,
-        Some(inv.clone()),
-    )
-    .await?;
+    register_ready_inventory(host, &config, inv.clone()).await?;
     emit_updated(host).await?;
     Ok(UiActionRes {
         ok: true,
@@ -213,7 +230,7 @@ async fn sleep_all<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     })
 }
 
-async fn set_setup_phase<H: Host>(host: &H, detail: &str) -> Result<(), HostError> {
+pub(crate) async fn set_setup_phase<H: Host>(host: &H, detail: &str) -> Result<(), HostError> {
     register_target(host, RuntimeReadiness::SettingUp, Some(detail.to_owned())).await?;
     emit_updated(host).await
 }
@@ -288,6 +305,7 @@ pub(crate) async fn provision_and_finish<H: Host>(
             account: provisioned.account,
             worker_url: provisioned.worker_url,
             api_token: Some(provisioned.api_token),
+            worker_api: provision::REQUIRED_WORKER_API,
         },
     )
     .await
@@ -378,6 +396,7 @@ const MAX_DO_RESET_RETRIES: usize = 2;
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
     begin_turn_local(host, &request).await?;
+    let config = update::ensure_worker_current(host, config, Some(&request.session_id)).await;
     let result = run_turn_synced(host, &config, &request).await;
     finish_turn_local(host, &request.session_id).await;
     sync::pull_sandbox_pool(host, &config).await;
@@ -634,7 +653,7 @@ fn parse_stream_turn(body: &str) -> Result<TurnRes, HostError> {
         .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))
 }
 
-async fn set_loop_phase<H: Host>(host: &H, session_id: &str, detail: &str) {
+pub(crate) async fn set_loop_phase<H: Host>(host: &H, session_id: &str, detail: &str) {
     set_loop_status(host, session_id, true, Some(detail)).await;
     let _ = emit_updated(host).await;
 }
@@ -780,7 +799,7 @@ async fn register_target<H: Host>(
     .await
 }
 
-async fn register_target_full<H: Host>(
+pub(crate) async fn register_target_full<H: Host>(
     host: &H,
     readiness: RuntimeReadiness,
     status_detail: Option<String>,
@@ -813,7 +832,7 @@ async fn set_default<H: Host>(host: &H, runtime_id: &str) -> Result<(), HostErro
     call_void(host, services::RUNTIMES, "set_default", &request).await
 }
 
-async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
+pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
     let data = json!({ "kind": "runtime", "id": RUNTIME_ID });
     host.emit(topics::UI_UPDATED, data).await
 }

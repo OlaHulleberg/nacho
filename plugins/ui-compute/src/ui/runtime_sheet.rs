@@ -17,6 +17,20 @@ pub(crate) fn render_runtime_body(target: &RuntimeTarget) -> Vec<UiNode> {
     if let Some(plan) = &target.deploy_plan {
         return deploy_plan_nodes(target, plan);
     }
+    if target.readiness == RuntimeReadiness::SettingUp {
+        let status = target
+            .status_detail
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Setting up...".to_owned());
+        return vec![boxed(
+            card_style(),
+            vec![UiNode::Spinner {
+                size: Some(14),
+                label: Some(status),
+            }],
+        )];
+    }
     if target.readiness == RuntimeReadiness::Ready
         && let Some(inventory) = &target.inventory
     {
@@ -241,6 +255,9 @@ fn inventory_header(target: &RuntimeTarget, inventory: &RuntimeDeploymentInvento
         ],
     );
     let mut actions = Vec::new();
+    if let Some(btn) = update_action_btn(target, inventory) {
+        actions.push(btn);
+    }
     if let Some(sleep_act) = inventory.sleep_all_action.as_deref()
         && inventory.active_instances > 0
     {
@@ -268,6 +285,34 @@ fn inventory_header(target: &RuntimeTarget, inventory: &RuntimeDeploymentInvento
         ));
     }
     hrow(8, Justify::Between, vec![stats, hrow(4, Justify::End, actions)])
+}
+
+fn update_action_btn(
+    target: &RuntimeTarget,
+    inventory: &RuntimeDeploymentInventory,
+) -> Option<UiNode> {
+    let update_act = inventory.update_action.as_deref()?;
+    let fallback = if inventory.update_available {
+        "Update"
+    } else {
+        "Redeploy"
+    };
+    let label = inventory.update_label.as_deref().unwrap_or(fallback);
+    let variant = if inventory.update_available {
+        ButtonVariant::Primary
+    } else {
+        ButtonVariant::Ghost
+    };
+    Some(runtime_proxy_btn(
+        target,
+        RtBtn {
+            id: format!("compute-rt-update-{}", target.id),
+            label,
+            icon: Some("upload"),
+            variant,
+            action_id: update_act,
+        },
+    ))
 }
 
 fn deployed_resource_row(res: &RuntimeDeployedResource) -> UiNode {

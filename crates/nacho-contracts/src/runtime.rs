@@ -64,6 +64,12 @@ pub struct RuntimeDeploymentInventory {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleep_all_action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_label: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 

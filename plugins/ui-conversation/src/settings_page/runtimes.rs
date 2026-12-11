@@ -358,6 +358,9 @@ fn inventory_summary_row(
         ],
     );
     let mut actions = Vec::new();
+    if let Some(btn) = update_action_btn(target, inventory) {
+        actions.push(btn);
+    }
     if let Some(sleep_action) = inventory.sleep_all_action.as_deref()
         && inventory.active_instances > 0
     {
@@ -389,6 +392,36 @@ fn inventory_summary_row(
         );
     }
     nodes::justify_row(8, Justify::Between, vec![stats, nodes::row(4, actions)])
+}
+
+fn update_action_btn(
+    target: &RuntimeTarget,
+    inventory: &RuntimeDeploymentInventory,
+) -> Option<UiNode> {
+    let update_action = inventory.update_action.as_deref()?;
+    let fallback = if inventory.update_available {
+        "Update"
+    } else {
+        "Redeploy"
+    };
+    let label = inventory.update_label.as_deref().unwrap_or(fallback);
+    let variant = if inventory.update_available {
+        ButtonVariant::Primary
+    } else {
+        ButtonVariant::Ghost
+    };
+    Some(
+        Action::new(
+            &format!("runtime-update-{}", target.id),
+            &target.service,
+            update_action,
+        )
+        .plugin_id(&target.plugin_id)
+        .icon("upload")
+        .label(label)
+        .variant(variant)
+        .build(),
+    )
 }
 
 fn deployed_resource_row(res: &RuntimeDeployedResource) -> UiNode {
