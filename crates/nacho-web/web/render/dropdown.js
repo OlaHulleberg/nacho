@@ -9,6 +9,7 @@ import { DRAWER_BREAKPOINT, swipeHandlers } from "../mobile.js";
  * @typedef {import("./h.js").VElement} VElement
  * @typedef {import("./index.js").RenderCtx} RenderCtx
  * @typedef {import("../types.js").DropdownNode} DropdownNode
+ * @typedef {import("../types.js").DropdownAction} DropdownAction
  * @typedef {import("../types.js").DropdownItem} DropdownItem
  * @typedef {import("../types.js").DropdownSidePanel} DropdownSidePanel
  * @typedef {import("../types.js").ButtonVariant} ButtonVariant
@@ -26,6 +27,8 @@ import { DRAWER_BREAKPOINT, swipeHandlers } from "../mobile.js";
  *   footer: DropdownItem[],
  *   query: string,
  *   sidePanel: DropdownSidePanel | null,
+ *   headerAction: DropdownAction | null,
+ *   railActions: DropdownAction[],
  * }} DropdownModel
  */
 
@@ -127,7 +130,9 @@ export function dropdownModel(node, state) {
     node.side_panel && ((node.side_panel.items ?? []).length > 0 || (node.side_panel.footer_picker?.options ?? []).length > 0)
       ? node.side_panel
       : null;
-  return { searchable, placeholder: node.search_placeholder ?? "Search…", groups, hasRail, hasPinnable, selectedGroup, filtered: filterItems(body, query, selectedGroup, hasPinnable), footer, query, sidePanel };
+  const headerAction = node.header_action ?? null;
+  const railActions = node.rail_actions ?? [];
+  return { searchable, placeholder: node.search_placeholder ?? "Search…", groups, hasRail, hasPinnable, selectedGroup, filtered: filterItems(body, query, selectedGroup, hasPinnable), footer, query, sidePanel, headerAction, railActions };
 }
 
 /**
@@ -151,6 +156,106 @@ export function menuWidth(variant, model) {
  */
 function itemRequest(item, surfaceId) {
   return { surface_id: surfaceId, plugin_id: item.plugin_id ?? "", service: item.service ?? "", action_id: item.action_id ?? "", payload: item.payload ?? null };
+}
+
+/**
+ * @param {DropdownAction} action
+ * @returns {import("../types.js").UiActionReq}
+ */
+function actionRequest(action) {
+  return { surface_id: action.id, plugin_id: action.plugin_id ?? "", service: action.service ?? "", action_id: action.action_id, payload: action.payload ?? null };
+}
+
+/**
+ * @param {DropdownAction} action
+ * @param {RenderCtx} ctx
+ * @param {MouseEvent} event
+ */
+function triggerDropdownAction(action, ctx, event) {
+  event.stopPropagation();
+  if (ctx.state.pendingActions.has(action.id)) return;
+  if (!action.keep_open) {
+    ctx.state.dropdown = null;
+    ctx.requestRender();
+  }
+  void ctx.dispatch(actionRequest(action));
+}
+
+/**
+ * @param {DropdownAction} action
+ * @param {RenderCtx} ctx
+ * @returns {VElement}
+ */
+function headerActionButton(action, ctx) {
+  const pending = ctx.state.pendingActions.has(action.id);
+  const spinning = pending && Boolean(action.spin_while_pending);
+  return h(
+    "button",
+    {
+      type: "button",
+      class: cx("n-menu-header-btn", spinning && "is-spinning", pending && "is-pending"),
+      title: action.tooltip,
+      "aria-label": action.tooltip,
+      disabled: pending,
+      on: {
+        mousedown: keepFocus,
+        click: (/** @type {MouseEvent} */ event) => triggerDropdownAction(action, ctx, event),
+      },
+    },
+    icon(action.icon, 13),
+  );
+}
+
+/**
+ * @param {DropdownAction} action
+ * @param {RenderCtx} ctx
+ * @returns {VElement}
+ */
+function railActionButton(action, ctx) {
+  const pending = ctx.state.pendingActions.has(action.id);
+  const spinning = pending && Boolean(action.spin_while_pending);
+  return h(
+    "button",
+    {
+      type: "button",
+      class: cx("n-rail-action", spinning && "is-spinning", pending && "is-pending"),
+      title: action.tooltip,
+      "aria-label": action.tooltip,
+      disabled: pending,
+      on: {
+        mousedown: keepFocus,
+        click: (/** @type {MouseEvent} */ event) => triggerDropdownAction(action, ctx, event),
+      },
+    },
+    icon(action.icon, 15),
+  );
+}
+
+/**
+ * @param {DropdownAction} action
+ * @param {RenderCtx} ctx
+ * @returns {VElement}
+ */
+function fallbackActionItem(action, ctx) {
+  const pending = ctx.state.pendingActions.has(action.id);
+  const spinning = pending && Boolean(action.spin_while_pending);
+  return h(
+    "div",
+    {
+      class: cx("n-menu-item", "n-menu-fallback-action", pending && "is-disabled"),
+      role: "option",
+      "aria-disabled": pending ? "true" : undefined,
+      on: pending
+        ? {}
+        : {
+            click: (/** @type {MouseEvent} */ event) => triggerDropdownAction(action, ctx, event),
+          },
+    },
+    [
+      icon(action.icon, 13, { class: cx("n-menu-icon", spinning && "is-spinning") }),
+      h("span", { class: "n-menu-text" }, h("span", { class: "n-menu-label" }, action.tooltip)),
+    ],
+  );
 }
 
 /**
@@ -337,6 +442,8 @@ function mainColumn(model, ctx) {
           },
           menuRows(model, ctx),
         );
+  const fallbackActions = model.hasRail ? [] : model.railActions;
+  const hasFooter = model.footer.length > 0 || fallbackActions.length > 0;
   return h("div", { class: "n-menu-main" }, [
     model.searchable
       ? h("div", { class: "n-menu-search" }, [
@@ -365,11 +472,17 @@ function mainColumn(model, ctx) {
             },
           }),
           h("span", { class: "n-menu-count" }, String(model.filtered.length)),
+          model.headerAction ? headerActionButton(model.headerAction, ctx) : null,
           !ctx.viewport.coarse ? h("kbd", { class: "n-menu-key" }, "Esc") : null,
         ])
       : null,
     list,
-    model.footer.length > 0 ? h("div", { class: "n-menu-footer" }, model.footer.map((item) => menuItem(item, -1, false, ctx))) : null,
+    hasFooter
+      ? h("div", { class: "n-menu-footer" }, [
+          ...model.footer.map((item) => menuItem(item, -1, false, ctx)),
+          ...fallbackActions.map((action) => fallbackActionItem(action, ctx)),
+        ])
+      : null,
   ]);
 }
 
@@ -409,6 +522,10 @@ function groupRail(node, model, ctx) {
   return h("div", { class: "n-rail" }, [
     tab(null, "star", model.hasPinnable ? "Favorites" : "All"),
     ...model.groups.map((group) => tab(group.name, group.icon ?? "sparkles", group.name)),
+    model.railActions.length > 0 ? h("div", { class: "n-rail-spacer", "aria-hidden": "true" }) : null,
+    model.railActions.length > 0
+      ? h("div", { class: "n-rail-actions" }, model.railActions.map((action) => railActionButton(action, ctx)))
+      : null,
   ]);
 }
 

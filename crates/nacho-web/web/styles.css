@@ -2392,6 +2392,50 @@ button {
   font-variant-numeric: tabular-nums;
 }
 
+.n-menu-header-btn {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nacho-muted);
+  cursor: pointer;
+  transition: background-color 0.1s ease, color 0.1s ease;
+}
+
+@media (any-hover: hover), not all and (pointer: coarse) {
+  .n-menu-header-btn:hover:not(:disabled) {
+    background: var(--nacho-hover);
+    color: var(--nacho-text);
+  }
+}
+
+.n-menu-header-btn:active:not(:disabled) {
+  background: var(--nacho-pressed);
+}
+
+.n-menu-header-btn:disabled,
+.n-menu-header-btn.is-pending {
+  cursor: default;
+  opacity: 0.85;
+}
+
+.n-menu-header-btn.is-spinning,
+.n-rail-action.is-spinning {
+  color: var(--nacho-accent);
+}
+
+.n-menu-header-btn.is-spinning .n-icon,
+.n-rail-action.is-spinning .n-icon,
+.n-menu-icon.is-spinning {
+  animation: n-spin 0.8s linear infinite;
+}
+
 .n-menu-list {
   display: flex;
   flex-direction: column;
@@ -2645,6 +2689,55 @@ button {
   background: var(--nacho-pressed);
 }
 
+.n-rail-spacer {
+  flex: 1 1 auto;
+  min-height: 4px;
+}
+
+.n-rail-actions {
+  display: flex;
+  flex-shrink: 0;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding-top: 6px;
+  border-top: 1px solid var(--nacho-border);
+}
+
+.n-rail-action {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--nacho-muted);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+@media (any-hover: hover), not all and (pointer: coarse) {
+  .n-rail-action:hover:not(:disabled) {
+    background: var(--nacho-hover);
+    color: var(--nacho-text);
+  }
+}
+
+.n-rail-action:active:not(:disabled) {
+  background: var(--nacho-pressed);
+}
+
+.n-rail-action:disabled,
+.n-rail-action.is-pending {
+  cursor: default;
+  opacity: 0.85;
+}
+
 .n-menu-side {
   display: flex;
   flex-shrink: 0;
@@ -2820,6 +2913,25 @@ button {
 }
 
 .n-sheet .n-rail-tab {
+  width: 40px;
+  height: 36px;
+}
+
+.n-sheet .n-rail-spacer {
+  min-width: 4px;
+  min-height: 0;
+}
+
+.n-sheet .n-rail-actions {
+  flex-direction: row;
+  width: auto;
+  padding-top: 0;
+  padding-left: 6px;
+  border-top: 0;
+  border-left: 1px solid var(--nacho-border);
+}
+
+.n-sheet .n-rail-action {
   width: 40px;
   height: 36px;
 }

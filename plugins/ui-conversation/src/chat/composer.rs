@@ -1,7 +1,7 @@
 use nacho_contracts::llm::{PermissionMode, ReasoningEffort};
 use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, DropdownItem, DropdownPin, DropdownSegmentOption,
+    Align, Axis, ButtonVariant, DropdownAction, DropdownItem, DropdownPin, DropdownSegmentOption,
     DropdownSegmentPicker, DropdownSidePanel, Justify, MenuDivider, MenuPlacement, NodeStyle,
     SuggestGroup, TextSize, UiNode, UiTone,
 };
@@ -94,7 +94,9 @@ fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
         .icon(icon.as_deref().unwrap_or("sparkles"))
         .placement(MenuPlacement::Top)
         .search("Search models…")
-        .items(model_items(providers))
+        .header_action(model_refresh_action(providers))
+        .rail_action(model_configure_action())
+        .items(model_choice_items(providers, "composer-model"))
         .side_panel(reasoning_side_panel(providers))
         .build();
     vec![model]
@@ -385,51 +387,35 @@ fn model_item_grouping(
     (Some(choice.provider_label.clone()), icon.clone(), None, None)
 }
 
-fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
-    let mut items = model_choice_items(providers, "composer-model");
-    if providers.state.ready && !providers.state.active_provider_id.is_empty() {
-        items.push(DropdownItem {
-            id: "composer-model-refresh".to_owned(),
-            label: "Refresh models".to_owned(),
-            subtitle: None,
-            icon: Some("refresh-cw".to_owned()),
-            badge: None,
-            group: None,
-            group_icon: None,
-            subgroup: None,
-            subgroup_icon: None,
-            divider: MenuDivider::Before,
-            active: false,
-            disabled: false,
-            tone: UiTone::Default,
-            service: SERVICE.to_owned(),
-            plugin_id: ID.to_owned(),
-            action_id: "refresh_models".to_owned(),
-            payload: json!({ "provider_id": providers.state.active_provider_id }),
-            pin: None,
-        });
+fn model_refresh_action(providers: &ProvidersView) -> Option<DropdownAction> {
+    if !providers.state.ready || providers.state.active_provider_id.is_empty() {
+        return None;
     }
-    items.push(DropdownItem {
+    Some(DropdownAction {
+        id: "composer-model-refresh".to_owned(),
+        icon: "refresh-cw".to_owned(),
+        tooltip: "Refresh models".to_owned(),
+        spin_while_pending: true,
+        keep_open: true,
+        service: SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "refresh_models".to_owned(),
+        payload: json!({ "provider_id": providers.state.active_provider_id }),
+    })
+}
+
+fn model_configure_action() -> DropdownAction {
+    DropdownAction {
         id: "composer-model-configure".to_owned(),
-        label: "Configure agents...".to_owned(),
-        subtitle: None,
-        icon: Some("sliders-horizontal".to_owned()),
-        badge: None,
-        group: None,
-        group_icon: None,
-        subgroup: None,
-        subgroup_icon: None,
-        divider: MenuDivider::Before,
-        active: false,
-        disabled: false,
-        tone: UiTone::Default,
+        icon: "sliders-horizontal".to_owned(),
+        tooltip: "Configure agents...".to_owned(),
+        spin_while_pending: false,
+        keep_open: false,
         service: "service.ui.shell".to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "set_view".to_owned(),
         payload: json!({ "view": "settings", "tab": "agents" }),
-        pin: None,
-    });
-    items
+    }
 }
 
 pub(crate) fn reasoning_side_panel(providers: &ProvidersView) -> Option<DropdownSidePanel> {

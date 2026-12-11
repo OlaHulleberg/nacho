@@ -42,6 +42,8 @@ pub(super) fn dock(
         items,
         side_panel: None,
         search_placeholder: None,
+        header_action: None,
+        rail_actions: Vec::new(),
     };
     nodes::boxed(
         NodeStyle {

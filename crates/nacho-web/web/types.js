@@ -49,6 +49,7 @@
  *   pin?: DropdownPin | null,
  * }} DropdownItem
  *
+ * @typedef {{ id: string, icon: string, tooltip: string, spin_while_pending?: boolean, keep_open?: boolean, service?: string, plugin_id?: string, action_id: string, payload?: unknown }} DropdownAction
  * @typedef {{ id: string, label: string, description?: string, icon: string, active?: boolean, disabled?: boolean, service?: string, plugin_id?: string, action_id?: string, payload?: unknown }} DropdownSegmentOption
  * @typedef {{ title: string, options?: DropdownSegmentOption[] }} DropdownSegmentPicker
  * @typedef {{ title: string, subtitle?: string | null, items?: DropdownItem[], footer_picker?: DropdownSegmentPicker | null }} DropdownSidePanel
@@ -65,7 +66,7 @@
  * @typedef {{ type: "row", gap?: number, children?: UiNode[] }} RowNode
  * @typedef {{ type: "grid", columns: number, gap?: number, children?: UiNode[] }} GridNode
  * @typedef {{ type: "spinner", label?: string | null, size?: number | null }} SpinnerNode
- * @typedef {{ type: "dropdown", id: string, label: string, search_placeholder?: string | null, subtitle?: string | null, icon?: string | null, avatar?: string | null, status_tone?: UiTone | null, variant?: ButtonVariant, trigger_style?: DropdownTriggerStyle, placement?: MenuPlacement, menu_animation?: AnimationSpec | null, items?: DropdownItem[], side_panel?: DropdownSidePanel | null }} DropdownNode
+ * @typedef {{ type: "dropdown", id: string, label: string, search_placeholder?: string | null, subtitle?: string | null, icon?: string | null, avatar?: string | null, status_tone?: UiTone | null, variant?: ButtonVariant, trigger_style?: DropdownTriggerStyle, placement?: MenuPlacement, menu_animation?: AnimationSpec | null, items?: DropdownItem[], side_panel?: DropdownSidePanel | null, header_action?: DropdownAction | null, rail_actions?: DropdownAction[] }} DropdownNode
  * @typedef {{ type: "card", title?: string | null, tone?: UiTone, children?: UiNode[] }} CardNode
  * @typedef {{ type: "text", value: string, tone?: UiTone, bold?: boolean }} TextNode
  * @typedef {{ type: "selectable_text", id: string, value: string, size?: TextSize, tone?: UiTone }} SelectableTextNode
