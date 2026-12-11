@@ -14,7 +14,12 @@ pub struct ScanConfig {
     pub auth_accept: Option<String>,
 }
 
-pub fn scan_plugins(cfg: &ScanConfig) -> Result<Vec<RepoPluginEntry>, String> {
+pub struct ScanResult {
+    pub scanned: Vec<(RepoPluginEntry, String)>,
+    pub active_ids: BTreeMap<String, String>,
+}
+
+pub fn scan_plugins_with_artifacts(cfg: &ScanConfig) -> Result<ScanResult, String> {
     let mut dirs = Vec::new();
     let entries = fs::read_dir(&cfg.plugins_dir)
         .map_err(|err| format!("read {}: {err}", cfg.plugins_dir))?;
@@ -25,16 +30,51 @@ pub fn scan_plugins(cfg: &ScanConfig) -> Result<Vec<RepoPluginEntry>, String> {
         }
     }
     dirs.sort();
-    let mut plugins = Vec::new();
+    let mut scanned = Vec::new();
+    let mut active_ids = BTreeMap::new();
     for dir in dirs {
+        if let Some((id, dir_name)) = inspect_active_plugin_id(&dir)? {
+            active_ids.insert(id, dir_name);
+        }
         if let Some(item) = inspect_plugin_dir(&dir, cfg)? {
-            plugins.push(item);
+            scanned.push(item);
         }
     }
-    Ok(plugins)
+    Ok(ScanResult {
+        scanned,
+        active_ids,
+    })
 }
 
-fn inspect_plugin_dir(dir: &Path, cfg: &ScanConfig) -> Result<Option<RepoPluginEntry>, String> {
+fn inspect_active_plugin_id(dir: &Path) -> Result<Option<(String, String)>, String> {
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let cargo_toml = fs::read_to_string(dir.join("Cargo.toml"))
+        .map_err(|err| format!("read Cargo.toml for {dir_name}: {err}"))?;
+    if !cargo_toml.contains("cdylib") {
+        return Ok(None);
+    }
+    let crate_name = toml_string(&cargo_toml, "name").unwrap_or_else(|| dir_name.clone());
+    let manifest_src = read_manifest_sources(dir);
+    let id = extract_const_str(&manifest_src, "ID").unwrap_or(crate_name);
+    Ok(Some((id, dir_name)))
+}
+
+fn read_manifest_sources(dir: &Path) -> String {
+    let mut combined = fs::read_to_string(dir.join("src/manifest.rs")).unwrap_or_default();
+    if combined.is_empty() {
+        combined = fs::read_to_string(dir.join("src/lib.rs")).unwrap_or_default();
+    }
+    combined
+}
+
+fn inspect_plugin_dir(
+    dir: &Path,
+    cfg: &ScanConfig,
+) -> Result<Option<(RepoPluginEntry, String)>, String> {
     let dir_name = dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -52,7 +92,7 @@ fn inspect_plugin_dir(dir: &Path, cfg: &ScanConfig) -> Result<Option<RepoPluginE
     }
     let bytes =
         fs::read(&wasm_path).map_err(|err| format!("read {}: {err}", wasm_path.display()))?;
-    let manifest_src = fs::read_to_string(dir.join("src/manifest.rs")).unwrap_or_default();
+    let manifest_src = read_manifest_sources(dir);
     let id = extract_const_str(&manifest_src, "ID").unwrap_or_else(|| crate_name.clone());
     let version = extract_const_str(&manifest_src, "VERSION")
         .or_else(|| toml_string(&cargo_toml, "version"))
@@ -64,7 +104,7 @@ fn inspect_plugin_dir(dir: &Path, cfg: &ScanConfig) -> Result<Option<RepoPluginE
     let source_base = cfg.source_base_url.trim_end_matches('/');
     let auth_wasm_url = cfg.auth_asset_urls.get(&artifact_name).cloned();
     let auth_accept = auth_wasm_url.as_ref().and_then(|_| cfg.auth_accept.clone());
-    Ok(Some(RepoPluginEntry {
+    let entry = RepoPluginEntry {
         id,
         name: human_name(dir_name),
         version,
@@ -79,7 +119,8 @@ fn inspect_plugin_dir(dir: &Path, cfg: &ScanConfig) -> Result<Option<RepoPluginE
         sha256: sha256_hex(&bytes),
         size_bytes: bytes.len() as u64,
         source_url: format!("{source_base}/{dir_name}"),
-    }))
+    };
+    Ok(Some((entry, artifact_name)))
 }
 
 fn toml_string(content: &str, key: &str) -> Option<String> {
@@ -188,14 +229,23 @@ fn resolve_service_const(token: &str) -> Option<&'static str> {
         "GIT_LOCAL" => Some("service.git_local"),
         "PLUGIN_REPOS" => Some("service.plugin_repos"),
         "BROWSER_AUTH" => Some("service.browser_auth"),
+        "SANDBOXES" => Some("service.sandboxes"),
+        "ACP_REMOTE" => Some("service.acp_remote"),
+        "APP_UPDATE" => Some("service.app_update"),
         _ => None,
     }
 }
 
 fn infer_category(dir_name: &str) -> &'static str {
-    if dir_name.starts_with("provider-") || dir_name == "providers" || dir_name == "llm" {
+    if dir_name.starts_with("provider-")
+        || dir_name.starts_with("catalog-")
+        || dir_name == "providers"
+        || dir_name == "llm"
+    {
         "providers"
-    } else if dir_name.starts_with("runtime-") {
+    } else if dir_name.starts_with("acp-") {
+        "agents"
+    } else if dir_name.starts_with("runtime-") || dir_name.starts_with("sandbox-") {
         "runtimes"
     } else if dir_name.starts_with("ui-") {
         "ui"

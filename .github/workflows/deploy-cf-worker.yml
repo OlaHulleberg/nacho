@@ -1,0 +1,52 @@
+name: Deploy Cloudflare Runtime Worker
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "plugins/runtime-cloudflare/worker/**"
+      - "crates/nacho-contracts/**"
+      - "crates/nacho-kernel/**"
+      - "plugins/*/src/**"
+      - "plugins/*/Cargo.toml"
+      - ".github/workflows/deploy-cf-worker.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-cf-worker
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugins/runtime-cloudflare/worker
+          shared-key: cf-worker-v1
+
+      - name: Ensure worker-build is installed
+        run: |
+          if ! command -v worker-build >/dev/null 2>&1; then
+            cargo install -q worker-build
+          fi
+
+      - name: Deploy nacho-host-cf to Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        working-directory: plugins/runtime-cloudflare/worker
+        run: |
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "CLOUDFLARE_API_TOKEN not configured in production environment; skipping deploy."
+            exit 0
+          fi
+          npx --yes wrangler deploy

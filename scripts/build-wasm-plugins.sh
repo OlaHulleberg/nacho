@@ -2,23 +2,41 @@
 set -euo pipefail
 
 OUT_DIR="${1:-target/wasm-plugins}"
+shift || true
 mkdir -p "$OUT_DIR"
 
-for dir in plugins/*; do
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/wasm-plugins-build}"
+
+if [ "$#" -gt 0 ]; then
+  DIRS=("$@")
+else
+  DIRS=(plugins/*)
+fi
+
+BUILT=0
+for dir in "${DIRS[@]}"; do
+  dir="${dir%/}"
   if [ ! -f "$dir/Cargo.toml" ]; then
     continue
   fi
   if ! grep -q 'cdylib' "$dir/Cargo.toml"; then
     continue
   fi
-  echo "==> Building $dir (wasm32-wasip2)"
+  crate_name="$(awk -F'"' '/^name[[:space:]]*=/{print $2; exit}' "$dir/Cargo.toml")"
+  artifact_name="${crate_name//-/_}.wasm"
+  echo "==> Building $dir ($artifact_name, wasm32-wasip2)"
   cargo build --manifest-path "$dir/Cargo.toml" --target wasm32-wasip2 --release
-  for wasm in "$dir"/target/wasm32-wasip2/release/*.wasm; do
-    if [ -f "$wasm" ]; then
-      cp "$wasm" "$OUT_DIR/"
-    fi
-  done
+  wasm="$CARGO_TARGET_DIR/wasm32-wasip2/release/$artifact_name"
+  if [ -f "$wasm" ]; then
+    cp "$wasm" "$OUT_DIR/$artifact_name"
+    BUILT=$((BUILT + 1))
+  else
+    echo "error: expected $wasm not found after building $dir" >&2
+    exit 1
+  fi
 done
 
-echo "==> Built WASM plugins in $OUT_DIR:"
-ls -lh "$OUT_DIR"/*.wasm
+echo "==> Built $BUILT WASM plugin(s) in $OUT_DIR"
+if [ "$BUILT" -gt 0 ]; then
+  ls -lh "$OUT_DIR"/*.wasm
+fi

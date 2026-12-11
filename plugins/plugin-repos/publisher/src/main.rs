@@ -1,9 +1,11 @@
 mod crypto;
+mod merge;
 mod scan;
 
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,7 +13,8 @@ use crypto::{
     RepoIndexPayload, RepoMeta, SignedRepoIndex, encode_hex, fingerprint, generate_keypair,
     sign_payload, signing_key_from_hex, verify_signed,
 };
-use scan::{ScanConfig, scan_plugins};
+use merge::{MergeOptions, load_existing_plugins, merge_plugins};
+use scan::{ScanConfig, scan_plugins_with_artifacts};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -42,59 +45,106 @@ fn cmd_keygen() -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_build_index(args: &[String]) -> Result<(), String> {
+struct BuildIndexArgs {
+    cfg: ScanConfig,
+    repo_url: String,
+    repo_name: String,
+    repo_owner: String,
+    repo_desc: String,
+    out_path: String,
+    merge_index: Option<String>,
+    upload_dir: Option<String>,
+    changed_out: Option<String>,
+    content_hash: bool,
+    auth: Option<serde_json::Value>,
+}
+
+fn parse_build_args(args: &[String]) -> Result<BuildIndexArgs, String> {
     let plugins_dir = flag(args, "--plugins-dir").unwrap_or_else(|| "plugins".to_owned());
     let artifacts_dir = flag(args, "--artifacts-dir")
         .ok_or_else(|| "missing --artifacts-dir".to_owned())?;
     let release_base_url = flag(args, "--release-base-url")
         .ok_or_else(|| "missing --release-base-url".to_owned())?;
-    let repo_url = flag(args, "--repo-url")
-        .unwrap_or_else(|| "https://repo.nachoapp.dev".to_owned());
-    let repo_name = flag(args, "--repo-name").unwrap_or_else(|| "Nacho Official".to_owned());
-    let repo_owner = flag(args, "--repo-owner").unwrap_or_else(|| "Ola Hulleberg".to_owned());
-    let repo_desc = flag(args, "--repo-description").unwrap_or_else(|| {
-        "Official signed WASM plugin repository for Nacho.".to_owned()
-    });
     let source_base_url = flag(args, "--source-base-url")
         .unwrap_or_else(|| "https://github.com/OlaHulleberg/nacho/tree/main/plugins".to_owned());
     let min_contracts_version =
         flag(args, "--min-contracts-version").unwrap_or_else(|| "0.1.0".to_owned());
-    let out_path = flag(args, "--out").ok_or_else(|| "missing --out".to_owned())?;
-    let auth = load_auth_config(args)?;
     let (auth_asset_urls, auth_accept) = load_github_release_assets(args)?;
+    Ok(BuildIndexArgs {
+        cfg: ScanConfig {
+            plugins_dir,
+            artifacts_dir,
+            release_base_url,
+            source_base_url,
+            min_contracts_version,
+            auth_asset_urls,
+            auth_accept,
+        },
+        repo_url: flag(args, "--repo-url")
+            .unwrap_or_else(|| "https://repo.nachoapp.dev".to_owned()),
+        repo_name: flag(args, "--repo-name").unwrap_or_else(|| "Nacho Official".to_owned()),
+        repo_owner: flag(args, "--repo-owner").unwrap_or_else(|| "Ola Hulleberg".to_owned()),
+        repo_desc: flag(args, "--repo-description").unwrap_or_else(|| {
+            "Official signed WASM plugin repository for Nacho.".to_owned()
+        }),
+        out_path: flag(args, "--out").ok_or_else(|| "missing --out".to_owned())?,
+        merge_index: flag(args, "--merge-index"),
+        upload_dir: flag(args, "--upload-dir"),
+        changed_out: flag(args, "--changed-out"),
+        content_hash: has_flag(args, "--content-hash"),
+        auth: load_auth_config(args)?,
+    })
+}
+
+fn cmd_build_index(args: &[String]) -> Result<(), String> {
+    let parsed = parse_build_args(args)?;
     let key_hex = load_signing_key(args)?;
     let signing_key = signing_key_from_hex(&key_hex)?;
     let pub_bytes = signing_key.verifying_key().to_bytes();
-    let cfg = ScanConfig {
-        plugins_dir,
-        artifacts_dir,
-        release_base_url,
-        source_base_url,
-        min_contracts_version,
-        auth_asset_urls,
-        auth_accept,
-    };
-    let plugins = scan_plugins(&cfg)?;
+    let scan = scan_plugins_with_artifacts(&parsed.cfg)?;
+    let existing = load_existing_plugins(parsed.merge_index.as_deref())?;
+    let merged = merge_plugins(
+        scan.scanned,
+        &MergeOptions {
+            existing: &existing,
+            active_ids: &scan.active_ids,
+            artifacts_dir: Path::new(&parsed.cfg.artifacts_dir),
+            upload_dir: parsed.upload_dir.as_deref().map(Path::new),
+            release_base_url: &parsed.cfg.release_base_url,
+            content_hash: parsed.content_hash,
+        },
+    )?;
+    if let Some(path) = parsed.changed_out {
+        let lines: Vec<String> = merged
+            .changed
+            .iter()
+            .map(|c| format!("{}\t{}\t{}", c.id, c.version, c.artifact_name))
+            .collect();
+        fs::write(&path, lines.join("\n"))
+            .map_err(|err| format!("write {path}: {err}"))?;
+    }
     let payload = RepoIndexPayload {
         format_version: 1,
         repo: RepoMeta {
-            name: repo_name,
-            owner: repo_owner,
-            description: repo_desc,
-            url: repo_url,
+            name: parsed.repo_name,
+            owner: parsed.repo_owner,
+            description: parsed.repo_desc,
+            url: parsed.repo_url,
             public_key: encode_hex(&pub_bytes),
-            auth,
+            auth: parsed.auth,
         },
         generated_at: iso_timestamp(),
-        plugins,
+        plugins: merged.plugins,
     };
     let signed = sign_payload(payload, &signing_key)?;
     let json = serde_json::to_string_pretty(&signed).map_err(|err| err.to_string())?;
-    fs::write(&out_path, json).map_err(|err| format!("write {out_path}: {err}"))?;
+    fs::write(&parsed.out_path, json)
+        .map_err(|err| format!("write {}: {err}", parsed.out_path))?;
     println!(
-        "signed {} plugins -> {} (fingerprint: {})",
+        "signed {} plugins ({} changed) -> {} (fingerprint: {})",
         signed.plugins.len(),
-        out_path,
+        merged.changed.len(),
+        parsed.out_path,
         fingerprint(&pub_bytes)
     );
     Ok(())
@@ -210,6 +260,10 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|arg| arg == name)
 }
 
 fn iso_timestamp() -> String {
