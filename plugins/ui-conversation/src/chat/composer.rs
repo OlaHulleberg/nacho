@@ -39,7 +39,7 @@ pub(super) struct ComposerData<'a> {
     pub(super) context: &'a str,
     pub(super) runtimes: &'a RuntimeView,
     pub(super) providers: &'a ProvidersView,
-    pub(super) projects: &'a ProjectsView,
+    pub(super) projects: Option<&'a ProjectsView>,
     pub(super) suggest: &'a [SuggestGroup],
     pub(super) running: bool,
     pub(super) attachment_scope: Option<&'a str>,
@@ -137,7 +137,7 @@ fn composer_right(running: bool, providers: &ProvidersView) -> Vec<UiNode> {
 
 pub(super) fn context_strip(
     runtimes: &RuntimeView,
-    projects: &ProjectsView,
+    projects: Option<&ProjectsView>,
     context: &str,
 ) -> UiNode {
     let mut left = vec![
@@ -147,29 +147,18 @@ pub(super) fn context_strip(
             .items(runtime_items(runtimes))
             .build(),
     ];
-    let (ws_label, ws_icon) = match projects.active.as_ref() {
-        Some(project) => (project.name.as_str(), "folder"),
-        None => ("No workspace", "globe"),
-    };
-    left.push(
-        Dropdown::new("composer-project-dd", ws_label)
-            .icon(ws_icon)
-            .placement(MenuPlacement::Top)
-            .items(project_items(projects))
-            .build(),
-    );
-    if let Some(branch) = projects
-        .active
-        .as_ref()
-        .and_then(|project| project.git_branch.as_deref())
-    {
-        left.push(nodes::row(
-            5,
-            vec![
-                nodes::icon("git-branch", 12, UiTone::Muted),
-                nodes::text(branch, TextSize::Xs, UiTone::Muted),
-            ],
-        ));
+    if let Some(projects) = projects {
+        let (ws_label, ws_icon) = match projects.active.as_ref() {
+            Some(project) => (project.name.as_str(), "folder"),
+            None => ("No workspace", "globe"),
+        };
+        left.push(
+            Dropdown::new("composer-project-dd", ws_label)
+                .icon(ws_icon)
+                .placement(MenuPlacement::Top)
+                .items(project_items(projects))
+                .build(),
+        );
     }
     let right = context_strip_right(runtimes, context);
     nodes::boxed(

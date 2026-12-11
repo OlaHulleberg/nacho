@@ -811,6 +811,8 @@ fn chat_header_shows_real_git_totals_only_in_active_threads() {
     let empty_tree = render(&host);
     assert!(!empty_tree.contains("conv-drawer-changes"));
     assert!(!empty_tree.contains("mock-right-drawer"));
+    assert!(empty_tree.contains("composer-project-dd"));
+    assert!(!empty_tree.contains("\"name\":\"git-branch\""));
 
     host.seed_studio(json!({ "selected_session_id": "sess-1" }));
     host.events
@@ -824,6 +826,8 @@ fn chat_header_shows_real_git_totals_only_in_active_threads() {
     assert!(tree.contains("file-diff"));
     assert!(tree.contains("+7 -2"));
     assert!(tree.contains("mock-right-drawer"));
+    assert!(!tree.contains("composer-project-dd"));
+    assert!(!tree.contains("\"name\":\"git-branch\""));
 }
 
 #[test]

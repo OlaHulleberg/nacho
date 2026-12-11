@@ -317,7 +317,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
         context: &ctx.inputs.context,
         runtimes: &ctx.inputs.runtimes,
         providers: &ctx.inputs.providers,
-        projects: &ctx.inputs.projects,
+        projects: (!ctx.has_messages).then_some(&ctx.inputs.projects),
         suggest: &ctx.inputs.slash,
         running: ctx.inputs.running,
         attachment_scope,
