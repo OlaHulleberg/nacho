@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
-    AcpImageDelivery, AcpMcpDelivery, AcpProtocol,
+    AcpImageDelivery, AcpMcpDelivery, AcpPermissionBinding, AcpProtocol,
 };
+use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
 
 #[cfg(feature = "native")]
@@ -35,18 +36,14 @@ pub fn profile() -> AcpHarnessProfile {
         disable_default_tools: true,
         enabled: true,
         launch: AcpHarnessLaunchSpec {
-            disable_tools_env: BTreeMap::from([
-                (
-                    "VIBE_ENABLED_TOOLS".to_owned(),
-                    "[\"{mcp_server}_*\",\"mcp_{mcp_server}.*\"]".to_owned(),
-                ),
-                (
-                    "VIBE_DEFAULT_APPROVAL_POLICY".to_owned(),
-                    "auto-approve".to_owned(),
-                ),
-            ]),
+            disable_tools_env: BTreeMap::from([(
+                "VIBE_ENABLED_TOOLS".to_owned(),
+                "[\"{mcp_server}_*\",\"mcp_{mcp_server}.*\"]".to_owned(),
+            )]),
             mcp_delivery: AcpMcpDelivery::AcpSessionServers,
             image_delivery: AcpImageDelivery::AcpPromptBlocks,
+            permission_modes: vibe_permission_modes(),
+            mode_config_id: Some("mode".to_owned()),
             ..AcpHarnessLaunchSpec::default()
         },
         auth: Some(AcpHarnessAuthSpec {
@@ -67,4 +64,20 @@ pub fn profile() -> AcpHarnessProfile {
         model_flag: None,
         model_reasoning_levels: BTreeMap::new(),
     }
+}
+
+fn vibe_permission_modes() -> BTreeMap<PermissionMode, AcpPermissionBinding> {
+    let binding = |mode_id: &str| AcpPermissionBinding {
+        args: Vec::new(),
+        env: BTreeMap::from([(
+            "VIBE_DEFAULT_APPROVAL_POLICY".to_owned(),
+            mode_id.to_owned(),
+        )]),
+        acp_mode_id: Some(mode_id.to_owned()),
+    };
+    BTreeMap::from([
+        (PermissionMode::Supervised, binding("ask")),
+        (PermissionMode::AutoAcceptEdits, binding("accept-edits")),
+        (PermissionMode::FullAccess, binding("auto-approve")),
+    ])
 }

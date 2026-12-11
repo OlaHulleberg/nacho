@@ -120,6 +120,7 @@ fn mock_model_config(provider_id: Option<&str>, model: Option<&str>) -> ModelCon
         max_tokens: None,
         reasoning_effort: None,
         account_id: None,
+        permission_mode: None,
     }
 }
 

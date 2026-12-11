@@ -269,6 +269,7 @@ fn sample_dropdown_snapshot() -> UiSnapshot {
                     payload: json!({ "level": "high" }),
                     pin: None,
                 }],
+                footer_picker: None,
             }),
         }),
         ..UiSnapshot::default()

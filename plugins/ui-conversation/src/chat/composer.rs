@@ -1,8 +1,9 @@
-use nacho_contracts::llm::ReasoningEffort;
+use nacho_contracts::llm::{PermissionMode, ReasoningEffort};
 use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, DropdownItem, DropdownPin, DropdownSidePanel, Justify, MenuDivider,
-    MenuPlacement, NodeStyle, SuggestGroup, TextSize, UiNode, UiTone,
+    Align, Axis, ButtonVariant, DropdownItem, DropdownPin, DropdownSegmentOption,
+    DropdownSegmentPicker, DropdownSidePanel, Justify, MenuDivider, MenuPlacement, NodeStyle,
+    SuggestGroup, TextSize, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -134,7 +135,18 @@ fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
         .items(model_items(providers))
         .side_panel(reasoning_side_panel(providers))
         .build();
-    vec![model]
+    let mut controls = vec![model];
+    if providers.state.ready {
+        let mode = providers.state.active_permission_mode;
+        let (perm_label, _, perm_icon) = permission_mode_meta(mode);
+        let perm = Dropdown::new("composer-permission-dd", perm_label)
+            .icon(perm_icon)
+            .placement(MenuPlacement::Top)
+            .items(permission_dropdown_items(providers))
+            .build();
+        controls.push(perm);
+    }
+    controls
 }
 
 fn composer_right(running: bool) -> Vec<UiNode> {
@@ -477,21 +489,111 @@ fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
 
 pub(crate) fn reasoning_side_panel(providers: &ProvidersView) -> Option<DropdownSidePanel> {
     let supported = &providers.state.active_reasoning_levels;
-    if supported.is_empty() {
+    if supported.is_empty() && !providers.state.ready {
         return None;
     }
     let active = providers.state.active_reasoning_effort;
     let subtitle = (!providers.state.active_model.is_empty())
         .then(|| providers::active_model_display(&providers.state));
-    let mut items = vec![reasoning_item(None, "auto", active)];
-    for &effort in supported {
-        items.push(reasoning_item(Some(effort), reasoning_key(effort), active));
+    let mut items = Vec::new();
+    if !supported.is_empty() {
+        items.push(reasoning_item(None, "auto", active));
+        for &effort in supported {
+            items.push(reasoning_item(Some(effort), reasoning_key(effort), active));
+        }
     }
+    let footer_picker = providers.state.ready.then(|| permissions_picker(providers));
     Some(DropdownSidePanel {
         title: "Thinking Level".to_owned(),
         subtitle,
         items,
+        footer_picker,
     })
+}
+
+fn permission_mode_meta(mode: PermissionMode) -> (&'static str, &'static str, &'static str) {
+    match mode {
+        PermissionMode::Supervised => (
+            "Supervised",
+            "Ask before commands and file changes.",
+            "lock",
+        ),
+        PermissionMode::AutoAcceptEdits => (
+            "Auto-accept edits",
+            "Auto-approve edits, ask before other actions.",
+            "pencil",
+        ),
+        PermissionMode::Auto => (
+            "Auto",
+            "Supported agents approve routine actions; others ask.",
+            "shield-check",
+        ),
+        PermissionMode::FullAccess => (
+            "Full access",
+            "Allow commands and edits without prompts.",
+            "shield-off",
+        ),
+    }
+}
+
+fn permissions_picker(providers: &ProvidersView) -> DropdownSegmentPicker {
+    let active = providers.state.active_permission_mode;
+    let supported = &providers.state.active_permission_modes;
+    let options = PermissionMode::ALL
+        .into_iter()
+        .map(|mode| {
+            let (label, description, icon) = permission_mode_meta(mode);
+            let allowed = supported.is_empty() || supported.contains(&mode);
+            DropdownSegmentOption {
+                id: format!("permission-mode-{}", mode.as_str()),
+                label: label.to_owned(),
+                description: description.to_owned(),
+                icon: icon.to_owned(),
+                active: active == mode,
+                disabled: !allowed,
+                service: SERVICE.to_owned(),
+                plugin_id: ID.to_owned(),
+                action_id: "set_permission_mode".to_owned(),
+                payload: json!({ "mode": mode }),
+            }
+        })
+        .collect();
+    DropdownSegmentPicker {
+        title: "Permissions".to_owned(),
+        options,
+    }
+}
+
+fn permission_dropdown_items(providers: &ProvidersView) -> Vec<DropdownItem> {
+    let active = providers.state.active_permission_mode;
+    let supported = &providers.state.active_permission_modes;
+    PermissionMode::ALL
+        .into_iter()
+        .map(|mode| {
+            let (label, description, icon) = permission_mode_meta(mode);
+            let allowed = supported.is_empty() || supported.contains(&mode);
+            DropdownItem {
+                id: format!("composer-perm-{}", mode.as_str()),
+                label: label.to_owned(),
+                subtitle: Some(description.to_owned()),
+                icon: Some(icon.to_owned()),
+                badge: None,
+                group: None,
+                group_icon: None,
+                subgroup: None,
+                subgroup_icon: None,
+                divider: MenuDivider::None,
+                active: active == mode,
+                disabled: !allowed,
+                tone: UiTone::Default,
+                service: SERVICE.to_owned(),
+                plugin_id: ID.to_owned(),
+                action_id: "set_permission_mode".to_owned(),
+                payload: json!({ "mode": mode }),
+                pin: None,
+            }
+        })
+        .collect()
 }
 
 fn reasoning_key(effort: ReasoningEffort) -> &'static str {

@@ -175,6 +175,7 @@ fn sample_providers() -> ProviderStateRes {
                 masked_key: Some("sk-...1234".to_owned()),
                 model_reasoning_levels: BTreeMap::new(),
                 model_vision: BTreeMap::new(),
+                supported_permission_modes: Vec::new(),
             },
             ProviderPreset {
                 id: "acp_remote".to_owned(),
@@ -193,6 +194,7 @@ fn sample_providers() -> ProviderStateRes {
                 masked_key: None,
                 model_reasoning_levels: BTreeMap::new(),
                 model_vision: BTreeMap::new(),
+                supported_permission_modes: Vec::new(),
             },
         ],
         active_provider_id: "api-one".to_owned(),
@@ -200,6 +202,8 @@ fn sample_providers() -> ProviderStateRes {
         active_account_id: None,
         active_reasoning_effort: None,
         active_reasoning_levels: Vec::new(),
+        active_permission_mode: Default::default(),
+        active_permission_modes: Vec::new(),
         active_supports_vision: false,
         ready: true,
     }

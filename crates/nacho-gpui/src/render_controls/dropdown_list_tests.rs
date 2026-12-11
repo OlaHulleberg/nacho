@@ -43,10 +43,10 @@ fn rail_search_and_side_widths_ignore_trigger_width() {
     );
     assert_eq!(
         dropdown_menu_width(secondary, false, false, true, 600.),
-        Some(476.)
+        Some(500.)
     );
     assert_eq!(
         dropdown_menu_width(secondary, true, true, true, 600.),
-        Some(656.)
+        Some(680.)
     );
 }

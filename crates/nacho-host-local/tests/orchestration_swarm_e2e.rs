@@ -259,6 +259,7 @@ async fn seed_remote_checkpoint(kernel: &Kernel, session_id: &str, model: &str) 
             max_tokens: None,
             reasoning_effort: None,
             account_id: None,
+            permission_mode: None,
         },
         max_steps: 4,
         step_budget: None,

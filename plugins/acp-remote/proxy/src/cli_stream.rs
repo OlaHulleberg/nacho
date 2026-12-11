@@ -8,7 +8,7 @@ use nacho_contracts::acp_remote::{
     AcpHarnessProfile, AcpImageDelivery, AcpJsonlDialect, AcpMcpBinding, AcpMcpDelivery,
     AcpProxyTurnReq,
 };
-use nacho_contracts::llm::ImageAttachment;
+use nacho_contracts::llm::{ImageAttachment, PermissionMode};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -95,6 +95,7 @@ pub(crate) fn build_cli_spec(
         args.push(sys.to_owned());
     }
     apply_tool_lockdown(req, is_resume, &mut args, &mut env);
+    apply_permission_mode(req, &mut args, &mut env);
     if let Some(path) = apply_mcp_delivery(req, &mut args, &mut env)? {
         temp_files.push(path);
     }
@@ -253,12 +254,33 @@ fn apply_tool_lockdown(
             args.push(render_template(item, mcp));
         }
     }
-    if mcp.is_some() {
+    if mcp.is_some() && req.permission_mode != PermissionMode::Supervised {
         for item in &launch.disable_tools_with_mcp_args {
             args.push(render_template(item, mcp));
         }
     }
     for (k, v) in &launch.disable_tools_env {
+        env.push((k.clone(), render_template(v, mcp)));
+    }
+}
+
+fn apply_permission_mode(
+    req: &AcpProxyTurnReq,
+    args: &mut Vec<String>,
+    env: &mut Vec<(String, String)>,
+) {
+    let modes = &req.harness.launch.permission_modes;
+    let Some(binding) = modes
+        .get(&req.permission_mode)
+        .or_else(|| modes.get(&PermissionMode::Supervised))
+    else {
+        return;
+    };
+    let mcp = req.mcp.as_ref();
+    for item in &binding.args {
+        args.push(render_template(item, mcp));
+    }
+    for (k, v) in &binding.env {
         env.push((k.clone(), render_template(v, mcp)));
     }
 }

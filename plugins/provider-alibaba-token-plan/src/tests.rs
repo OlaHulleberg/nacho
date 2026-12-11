@@ -86,6 +86,7 @@ fn request() -> CompleteReq {
             max_tokens: None,
             reasoning_effort: None,
             account_id: None,
+            permission_mode: None,
         },
         messages: vec![ChatMessage {
             role: "user".to_owned(),

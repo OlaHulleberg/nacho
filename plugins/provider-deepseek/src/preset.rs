@@ -41,5 +41,6 @@ pub(crate) fn preset() -> ProviderPreset {
         masked_key: None,
         model_reasoning_levels,
         model_vision,
+        supported_permission_modes: Vec::new(),
     }
 }

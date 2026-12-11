@@ -5,7 +5,8 @@ mod turns;
 
 use nacho_contracts::projects::{AddProjectReq, ProjectInfo, SelectProjectReq};
 use nacho_contracts::providers::{
-    SaveProviderReq, SelectModelReq, SetReasoningReq, TestProviderReq, TestProviderRes,
+    SaveProviderReq, SelectModelReq, SetPermissionModeReq, SetReasoningReq, TestProviderReq,
+    TestProviderRes,
 };
 use nacho_contracts::runtime::{SetDefaultRuntimeReq, SetThreadRuntimeReq};
 use nacho_contracts::services;
@@ -67,9 +68,8 @@ pub(crate) async fn dispatch<H: Host>(
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
     let response = match request.action_id.as_str() {
         "set_provider" | "save_provider" | "test_provider" | "refresh_models"
-        | "clear_provider_key" | "set_model" | "set_reasoning" | "toggle_pin_model" => {
-            provider_action(host, &request).await?
-        }
+        | "clear_provider_key" | "set_model" | "set_reasoning" | "set_permission_mode"
+        | "toggle_pin_model" => provider_action(host, &request).await?,
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
         "set_project" | "add_project" => project_action(host, &request).await?,
         "set_settings_tab" => set_settings_tab(host, &request.payload).await?,
@@ -100,6 +100,7 @@ async fn provider_action<H: Host>(
         "refresh_models" => refresh_models(host, &request.payload).await,
         "clear_provider_key" => clear_provider_key(host, &request.payload).await,
         "set_reasoning" => set_reasoning(host, &request.payload).await,
+        "set_permission_mode" => set_permission_mode(host, &request.payload).await,
         "toggle_pin_model" => toggle_pin_model(host, &request.payload).await,
         _ => set_model(host, &request.payload).await,
     }
@@ -432,6 +433,17 @@ async fn set_reasoning<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
     call_json::<_, _, Value>(host, services::PROVIDERS, "set_reasoning", &request).await?;
     state::emit_updated(host).await?;
     Ok(done(json!({ "reasoning_effort": request.reasoning_effort })))
+}
+
+async fn set_permission_mode<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let request: SetPermissionModeReq = serde_json::from_value(payload.clone())
+        .map_err(|error| HostError::new("decode", error.to_string()))?;
+    call_json::<_, _, Value>(host, services::PROVIDERS, "set_permission_mode", &request).await?;
+    state::emit_updated(host).await?;
+    Ok(done(json!({ "mode": request.mode })))
 }
 
 async fn set_runtime<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

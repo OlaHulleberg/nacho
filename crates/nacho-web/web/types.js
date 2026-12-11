@@ -48,7 +48,9 @@
  *   pin?: DropdownPin | null,
  * }} DropdownItem
  *
- * @typedef {{ title: string, subtitle?: string | null, items?: DropdownItem[] }} DropdownSidePanel
+ * @typedef {{ id: string, label: string, description?: string, icon: string, active?: boolean, disabled?: boolean, service?: string, plugin_id?: string, action_id?: string, payload?: unknown }} DropdownSegmentOption
+ * @typedef {{ title: string, options?: DropdownSegmentOption[] }} DropdownSegmentPicker
+ * @typedef {{ title: string, subtitle?: string | null, items?: DropdownItem[], footer_picker?: DropdownSegmentPicker | null }} DropdownSidePanel
  * @typedef {{ service: string, plugin_id?: string, action_id: string, payload?: unknown }} UiActionTarget
  * @typedef {{ id: string, name: string, mime_type: string, size_bytes: number, data_base64: string }} ImageAttachment
  *

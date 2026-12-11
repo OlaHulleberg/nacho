@@ -1,4 +1,4 @@
-use crate::llm::{ModelConfig, ReasoningEffort};
+use crate::llm::{ModelConfig, PermissionMode, ReasoningEffort};
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
@@ -92,6 +92,8 @@ pub struct ProviderPreset {
     pub model_reasoning_levels: BTreeMap<String, Vec<ReasoningEffort>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_vision: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_permission_modes: Vec<PermissionMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +117,10 @@ pub struct ProviderStateRes {
     pub active_reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_reasoning_levels: Vec<ReasoningEffort>,
+    #[serde(default)]
+    pub active_permission_mode: PermissionMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_permission_modes: Vec<PermissionMode>,
     #[serde(default)]
     pub active_supports_vision: bool,
     pub ready: bool,
@@ -150,6 +156,11 @@ pub struct SetReasoningReq {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPermissionModeReq {
+    pub mode: PermissionMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestProviderReq {
     pub provider_id: String,
     #[serde(default)]
@@ -174,6 +185,8 @@ pub struct ResolveModelReq {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
 }

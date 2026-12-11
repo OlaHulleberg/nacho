@@ -218,6 +218,7 @@ pub(crate) fn parse_acp_session_catalog(result: &Value) -> AcpDiscoveredCatalog 
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let default_levels = extract_thought_option(config_options, &mut catalog);
+    extract_mode_option(result, config_options, &mut catalog);
     extract_model_option(config_options, &default_levels, &mut catalog);
     if catalog.models.is_empty() {
         extract_legacy_acp_models(result, &default_levels, &mut catalog);
@@ -233,6 +234,7 @@ fn extract_thought_option(
         let cat = o.get("category").and_then(Value::as_str);
         let id = o.get("id").and_then(Value::as_str);
         cat == Some("thought_level")
+            || cat == Some("thinking")
             || matches!(id, Some("thought_level" | "thinking" | "effort" | "reasoning_effort"))
     }) else {
         return Vec::new();
@@ -243,6 +245,40 @@ fn extract_thought_option(
         .filter_map(|item| item.get("value").and_then(Value::as_str).map(str::to_owned))
         .collect();
     parse_effort_list(&raw)
+}
+
+pub(crate) fn extract_mode_option(
+    result: &Value,
+    options: &[Value],
+    catalog: &mut AcpDiscoveredCatalog,
+) {
+    let mut seen = BTreeSet::new();
+    if let Some(opt) = options.iter().find(|o| {
+        o.get("category").and_then(Value::as_str) == Some("mode")
+            || o.get("id").and_then(Value::as_str) == Some("mode")
+    }) {
+        catalog.mode_config_id = opt.get("id").and_then(Value::as_str).map(str::to_owned);
+        for item in flatten_select_options(opt) {
+            if let Some(val) = item.get("value").and_then(Value::as_str).filter(|s| !s.is_empty())
+                && seen.insert(val.to_owned())
+            {
+                catalog.available_modes.push(val.to_owned());
+            }
+        }
+    }
+    if catalog.available_modes.is_empty()
+        && let Some(modes) = result
+            .pointer("/modes/availableModes")
+            .and_then(Value::as_array)
+    {
+        for mode in modes {
+            if let Some(id) = mode.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                && seen.insert(id.to_owned())
+            {
+                catalog.available_modes.push(id.to_owned());
+            }
+        }
+    }
 }
 
 fn extract_model_option(
@@ -410,8 +446,7 @@ pub(crate) fn parse_control_initialize_catalog(resp: &Value) -> AcpDiscoveredCat
     }
     AcpDiscoveredCatalog {
         models,
-        model_config_id: None,
-        thought_config_id: None,
+        ..AcpDiscoveredCatalog::default()
     }
 }
 
@@ -472,8 +507,7 @@ pub(crate) fn parse_jsonrpc_model_list_catalog(result: &Value) -> AcpDiscoveredC
     }
     AcpDiscoveredCatalog {
         models,
-        model_config_id: None,
-        thought_config_id: None,
+        ..AcpDiscoveredCatalog::default()
     }
 }
 

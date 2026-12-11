@@ -2616,9 +2616,82 @@ button {
   display: flex;
   flex-shrink: 0;
   flex-direction: column;
-  width: 196px;
+  justify-content: space-between;
+  width: 220px;
   min-height: 0;
   border-left: 1px solid var(--nacho-border);
+}
+
+.n-menu-side-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+}
+
+.n-menu-side-footer.has-top {
+  border-top: 1px solid var(--nacho-border);
+}
+
+.n-seg-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--nacho-muted);
+}
+
+.n-seg-bar {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--nacho-border);
+  background: var(--nacho-panel);
+}
+
+.n-seg-btn {
+  flex: 1;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nacho-muted);
+  cursor: pointer;
+}
+
+.n-seg-btn:hover:not(:disabled) {
+  background: var(--nacho-hover);
+  color: var(--nacho-text);
+}
+
+.n-seg-btn.is-active {
+  background: var(--nacho-hover);
+  color: var(--nacho-text);
+}
+
+.n-seg-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.n-seg-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.n-seg-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--nacho-text);
+}
+
+.n-seg-desc {
+  font-size: 11.5px;
+  line-height: 15px;
+  color: var(--nacho-muted);
 }
 
 .n-menu-side-head {

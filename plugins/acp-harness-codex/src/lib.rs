@@ -7,8 +7,10 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
-    AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery, AcpModelDiscovery, AcpProtocol,
+    AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery, AcpModelDiscovery, AcpPermissionBinding,
+    AcpProtocol,
 };
+use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
 
 #[cfg(feature = "native")]
@@ -59,11 +61,7 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
         ],
         resume_positional_id: true,
         first_turn_args: vec!["--ignore-user-config".to_owned()],
-        disable_tools_args: vec![
-            "--disable".to_owned(),
-            "shell_tool".to_owned(),
-            "--dangerously-bypass-approvals-and-sandbox".to_owned(),
-        ],
+        disable_tools_args: vec!["--disable".to_owned(), "shell_tool".to_owned()],
         mcp_delivery: AcpMcpDelivery::TemplatedArgsAndEnv {
             args: vec![
                 "-c".to_owned(),
@@ -85,8 +83,41 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
             "-c".to_owned(),
             "model_reasoning_effort=\"{effort}\"".to_owned(),
         ],
+        permission_modes: codex_permission_modes(),
         ..AcpHarnessLaunchSpec::default()
     }
+}
+
+fn codex_permission_modes() -> BTreeMap<PermissionMode, AcpPermissionBinding> {
+    let args_binding = |items: &[&str]| AcpPermissionBinding {
+        args: items.iter().map(|s| (*s).to_owned()).collect(),
+        ..AcpPermissionBinding::default()
+    };
+    BTreeMap::from([
+        (
+            PermissionMode::Supervised,
+            args_binding(&["--sandbox", "read-only", "-c", "approval_policy=\"untrusted\""]),
+        ),
+        (
+            PermissionMode::AutoAcceptEdits,
+            args_binding(&["--sandbox", "workspace-write", "-c", "approval_policy=\"on-request\""]),
+        ),
+        (
+            PermissionMode::Auto,
+            args_binding(&[
+                "--sandbox",
+                "workspace-write",
+                "-c",
+                "approval_policy=\"on-request\"",
+                "-c",
+                "approvals_reviewer=\"auto_review\"",
+            ]),
+        ),
+        (
+            PermissionMode::FullAccess,
+            args_binding(&["--dangerously-bypass-approvals-and-sandbox"]),
+        ),
+    ])
 }
 
 fn auth_spec() -> AcpHarnessAuthSpec {

@@ -57,7 +57,7 @@ pub(super) fn dropdown_menu_width(
     has_side: bool,
     trigger_width: f32,
 ) -> Option<f32> {
-    let extra = if has_side { 196. } else { 0. };
+    let extra = if has_side { 220. } else { 0. };
     if has_rail {
         Some(
             if matches!(variant, ButtonVariant::Secondary) {

@@ -109,6 +109,7 @@ pub(crate) fn denied_turn(
                 max_tokens: None,
                 reasoning_effort: None,
                 account_id: None,
+                permission_mode: None,
             },
             supports_vision: None,
             context_window: None,

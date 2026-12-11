@@ -8,8 +8,8 @@ use gpui::{
 };
 use gpui_component::{Icon, h_flex, v_flex};
 use nacho_contracts::ui::{
-    ButtonVariant, DropdownItem, DropdownSidePanel, DropdownTriggerStyle, MenuPlacement, UiNode,
-    UiTone,
+    ButtonVariant, DropdownItem, DropdownSegmentOption, DropdownSegmentPicker, DropdownSidePanel,
+    DropdownTriggerStyle, MenuPlacement, UiActionReq, UiNode, UiTone,
 };
 
 use crate::app::NachoApp;
@@ -444,14 +444,14 @@ fn render_dropdown_menu(
     };
     let palette = rctx.palette;
     let trigger_width = f32::from(trigger_bounds.get().size.width);
-    let has_side = side_panel.as_ref().is_some_and(|panel| !panel.items.is_empty());
+    let has_side = side_panel.as_ref().is_some_and(side_panel_visible);
     let (content, has_rail) = render_dropdown_menu_body(
         rctx,
         DropdownMenuSpec {
             id,
             path,
             items,
-            side_panel: side_panel.as_ref().filter(|panel| !panel.items.is_empty()),
+            side_panel: side_panel.as_ref().filter(|panel| side_panel_visible(panel)),
             searchable,
         },
     );
@@ -543,12 +543,56 @@ fn render_dropdown_menu_body(
     (split.into_any_element(), has_rail)
 }
 
+fn side_panel_visible(panel: &DropdownSidePanel) -> bool {
+    !panel.items.is_empty()
+        || panel
+            .footer_picker
+            .as_ref()
+            .is_some_and(|picker| !picker.options.is_empty())
+}
+
 fn render_dropdown_side_panel(
     rctx: &mut RenderCtx<'_, '_>,
     panel: &DropdownSidePanel,
     path: &str,
 ) -> AnyElement {
     let palette = rctx.palette;
+    let mut col = v_flex()
+        .w(px(220.))
+        .flex_shrink_0()
+        .justify_between()
+        .border_l_1()
+        .border_color(palette.border);
+    if !panel.items.is_empty() {
+        let rows: Vec<AnyElement> = panel
+            .items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| render_side_panel_item(rctx, item, path, idx))
+            .collect();
+        col = col.child(
+            v_flex()
+                .w_full()
+                .child(render_side_panel_header(panel, palette))
+                .child(v_flex().w_full().p_1p5().gap_0p5().children(rows)),
+        );
+    }
+    if let Some(picker) = panel
+        .footer_picker
+        .as_ref()
+        .filter(|picker| !picker.options.is_empty())
+    {
+        col = col.child(render_side_panel_footer_picker(
+            rctx,
+            picker,
+            path,
+            !panel.items.is_empty(),
+        ));
+    }
+    col.into_any_element()
+}
+
+fn render_side_panel_header(panel: &DropdownSidePanel, palette: NachoPalette) -> AnyElement {
     let mut header = h_flex()
         .w_full()
         .h(px(37.))
@@ -579,19 +623,123 @@ fn render_dropdown_side_panel(
                 .child(subtitle.to_owned()),
         );
     }
-    let rows: Vec<AnyElement> = panel
-        .items
+    header.into_any_element()
+}
+
+fn render_side_panel_footer_picker(
+    rctx: &mut RenderCtx<'_, '_>,
+    picker: &DropdownSegmentPicker,
+    path: &str,
+    has_top: bool,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let active_opt = picker
+        .options
+        .iter()
+        .find(|opt| opt.active)
+        .or_else(|| picker.options.first());
+    let segs: Vec<AnyElement> = picker
+        .options
         .iter()
         .enumerate()
-        .map(|(idx, item)| render_side_panel_item(rctx, item, path, idx))
+        .map(|(idx, opt)| render_segment_option(rctx, opt, path, idx))
         .collect();
-    v_flex()
-        .w(px(196.))
-        .flex_shrink_0()
-        .border_l_1()
+    let bar = h_flex()
+        .w_full()
+        .gap_0p5()
+        .p(px(2.))
+        .rounded(px(8.))
+        .bg(palette.panel)
+        .border_1()
         .border_color(palette.border)
-        .child(header)
-        .child(v_flex().w_full().p_1p5().gap_0p5().children(rows))
+        .children(segs);
+    let mut box_el = v_flex().w_full().gap_1p5().px_3().py_2p5();
+    if has_top {
+        box_el = box_el.border_t_1().border_color(palette.border);
+    }
+    box_el = box_el
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.muted)
+                .child(picker.title.clone()),
+        )
+        .child(bar);
+    if let Some(opt) = active_opt {
+        box_el = box_el.child(render_segment_meta(opt, palette));
+    }
+    box_el.into_any_element()
+}
+
+fn render_segment_meta(opt: &DropdownSegmentOption, palette: NachoPalette) -> AnyElement {
+    v_flex()
+        .w_full()
+        .gap_0p5()
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text)
+                .child(opt.label.clone()),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(palette.muted)
+                .child(opt.description.clone()),
+        )
+        .into_any_element()
+}
+
+fn render_segment_option(
+    rctx: &mut RenderCtx<'_, '_>,
+    opt: &DropdownSegmentOption,
+    path: &str,
+    idx: usize,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let icon_path = resolve_icon_path(&opt.icon);
+    let btn = h_flex()
+        .id(SharedString::from(format!("dd-seg-{}-{path}-{idx}", opt.id)))
+        .flex_1()
+        .h(px(26.))
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .bg(if opt.active {
+            palette.hover
+        } else {
+            gpui::transparent_black()
+        })
+        .child(
+            Icon::empty()
+                .path(icon_path)
+                .size(px(13.))
+                .text_color(if opt.active {
+                    palette.text
+                } else {
+                    palette.muted
+                }),
+        );
+    if opt.disabled {
+        return btn.opacity(0.35).into_any_element();
+    }
+    let req = UiActionReq {
+        surface_id: opt.id.clone(),
+        plugin_id: opt.plugin_id.clone(),
+        service: opt.service.clone(),
+        action_id: opt.action_id.clone(),
+        payload: opt.payload.clone(),
+    };
+    let hover_bg = palette.hover;
+    let pressed_bg = palette.pressed;
+    btn.cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(pressed_bg))
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            this.dispatch_ui_action(req.clone(), cx);
+        }))
         .into_any_element()
 }
 

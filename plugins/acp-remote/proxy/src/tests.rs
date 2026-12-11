@@ -57,6 +57,9 @@ fn sample_req(
         reasoning_effort: None,
         model_config_id: None,
         thought_config_id: None,
+        permission_mode: nacho_contracts::llm::PermissionMode::FullAccess,
+        mode_config_id: None,
+        available_modes: Vec::new(),
     }
 }
 
@@ -181,10 +184,48 @@ fn permission_request_reply_selects_allow_once() {
         &serde_json::json!(9),
         "session/request_permission",
         Some(&params),
+        nacho_contracts::llm::PermissionMode::FullAccess,
     );
     assert_eq!(reply["id"], 9);
     assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
     assert_eq!(reply["result"]["outcome"]["optionId"], "allow_1");
+
+    let exec_params = serde_json::json!({
+        "toolCall": { "kind": "execute" },
+        "options": [
+            { "optionId": "deny", "kind": "reject_once" },
+            { "optionId": "allow_1", "kind": "allow_once" }
+        ]
+    });
+    let supervised = acp_stdio::build_agent_request_reply(
+        &serde_json::json!(10),
+        "session/request_permission",
+        Some(&exec_params),
+        nacho_contracts::llm::PermissionMode::Supervised,
+    );
+    assert_eq!(supervised["result"]["outcome"]["optionId"], "deny");
+
+    let edit_params = serde_json::json!({
+        "toolCall": { "kind": "edit" },
+        "options": [
+            { "optionId": "deny", "kind": "reject_once" },
+            { "optionId": "allow_1", "kind": "allow_once" }
+        ]
+    });
+    let auto_edits = acp_stdio::build_agent_request_reply(
+        &serde_json::json!(11),
+        "session/request_permission",
+        Some(&edit_params),
+        nacho_contracts::llm::PermissionMode::AutoAcceptEdits,
+    );
+    assert_eq!(auto_edits["result"]["outcome"]["optionId"], "allow_1");
+    let auto_edits_exec = acp_stdio::build_agent_request_reply(
+        &serde_json::json!(12),
+        "session/request_permission",
+        Some(&exec_params),
+        nacho_contracts::llm::PermissionMode::AutoAcceptEdits,
+    );
+    assert_eq!(auto_edits_exec["result"]["outcome"]["optionId"], "deny");
 }
 
 #[test]

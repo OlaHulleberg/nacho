@@ -13,7 +13,7 @@ const PROXY_ROLLING_RELEASE_BASE: &str =
 const PROXY_LATEST_RELEASE_BASE: &str =
     "https://github.com/OlaHulleberg/nacho/releases/latest/download/nacho-acp-proxy-linux";
 
-pub(crate) const MIN_PROXY_API: u32 = 7;
+pub(crate) const MIN_PROXY_API: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProxyProbe {

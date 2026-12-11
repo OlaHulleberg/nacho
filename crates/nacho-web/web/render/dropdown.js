@@ -122,7 +122,10 @@ export function dropdownModel(node, state) {
     selectedGroup = choice === null || groups.some((group) => group.name === choice) ? choice : selectedGroup;
   }
   const query = state.dropdown?.id === node.id ? state.dropdown.query : "";
-  const sidePanel = node.side_panel && (node.side_panel.items ?? []).length > 0 ? node.side_panel : null;
+  const sidePanel =
+    node.side_panel && ((node.side_panel.items ?? []).length > 0 || (node.side_panel.footer_picker?.options ?? []).length > 0)
+      ? node.side_panel
+      : null;
   return { searchable, groups, hasRail, hasPinnable, selectedGroup, filtered: filterItems(body, query, selectedGroup, hasPinnable), footer, query, sidePanel };
 }
 
@@ -414,31 +417,96 @@ function groupRail(node, model, ctx) {
  */
 function sidePanel(panel, ctx) {
   const subtitle = panel.subtitle?.trim();
+  const items = panel.items ?? [];
+  const footer = panel.footer_picker && (panel.footer_picker.options ?? []).length > 0 ? panel.footer_picker : null;
   return h("div", { class: "n-menu-side" }, [
-    h("div", { class: "n-menu-side-head" }, [h("span", { class: "n-menu-side-title" }, panel.title), subtitle ? h("span", { class: "n-menu-side-sub" }, subtitle) : null]),
+    items.length > 0
+      ? h("div", { class: "n-menu-side-top" }, [
+          h("div", { class: "n-menu-side-head" }, [
+            h("span", { class: "n-menu-side-title" }, panel.title),
+            subtitle ? h("span", { class: "n-menu-side-sub" }, subtitle) : null,
+          ]),
+          h(
+            "div",
+            { class: "n-menu-side-list" },
+            items.map((item) =>
+              h(
+                "div",
+                {
+                  class: cx("n-menu-side-item", item.active && "is-active", item.disabled && "is-disabled", item.tone === "danger" && "is-danger"),
+                  role: "option",
+                  "aria-selected": item.active ? "true" : "false",
+                  on: item.disabled
+                    ? {}
+                    : {
+                        click: (/** @type {MouseEvent} */ event) => {
+                          event.stopPropagation();
+                          void ctx.dispatch(itemRequest(item, item.id));
+                        },
+                      },
+                },
+                [h("span", { class: "n-truncate" }, item.label), item.active ? icon("check", 13, { class: "n-menu-check" }) : null],
+              ),
+            ),
+          ),
+        ])
+      : null,
+    footer ? sideFooterPicker(footer, ctx, items.length > 0) : null,
+  ]);
+}
+
+/**
+ * @param {import("../types.js").DropdownSegmentPicker} picker
+ * @param {RenderCtx} ctx
+ * @param {boolean} hasTop
+ * @returns {VElement}
+ */
+function sideFooterPicker(picker, ctx, hasTop) {
+  const options = picker.options ?? [];
+  const active = options.find((opt) => opt.active) ?? options[0] ?? null;
+  return h("div", { class: cx("n-menu-side-footer", hasTop && "has-top") }, [
+    h("div", { class: "n-seg-title" }, picker.title),
     h(
       "div",
-      { class: "n-menu-side-list" },
-      (panel.items ?? []).map((item) =>
+      { class: "n-seg-bar", role: "radiogroup", "aria-label": picker.title },
+      options.map((opt) =>
         h(
-          "div",
+          "button",
           {
-            class: cx("n-menu-side-item", item.active && "is-active", item.disabled && "is-disabled", item.tone === "danger" && "is-danger"),
-            role: "option",
-            "aria-selected": item.active ? "true" : "false",
-            on: item.disabled
+            type: "button",
+            class: cx("n-seg-btn", opt.active && "is-active", opt.disabled && "is-disabled"),
+            role: "radio",
+            "aria-checked": opt.active ? "true" : "false",
+            "aria-label": opt.label,
+            title: opt.label,
+            disabled: Boolean(opt.disabled),
+            on: opt.disabled
               ? {}
               : {
                   click: (/** @type {MouseEvent} */ event) => {
                     event.stopPropagation();
-                    void ctx.dispatch(itemRequest(item, item.id));
+                    void ctx.dispatch(
+                      {
+                        service: opt.service ?? "",
+                        plugin_id: opt.plugin_id ?? "",
+                        action_id: opt.action_id ?? "",
+                        payload: opt.payload ?? {},
+                      },
+                      opt.id,
+                    );
                   },
                 },
           },
-          [h("span", { class: "n-truncate" }, item.label), item.active ? icon("check", 13, { class: "n-menu-check" }) : null],
+          [icon(opt.icon, 13)],
         ),
       ),
     ),
+    active
+      ? h("div", { class: "n-seg-meta" }, [
+          h("div", { class: "n-seg-label" }, active.label),
+          active.description ? h("div", { class: "n-seg-desc" }, active.description) : null,
+        ])
+      : null,
   ]);
 }
 

@@ -451,6 +451,7 @@ mod tests {
                 max_tokens,
                 reasoning_effort: None,
                 account_id: None,
+                permission_mode: None,
             },
             messages: vec![
                 ChatMessage {

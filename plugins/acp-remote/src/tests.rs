@@ -130,6 +130,7 @@ fn intercepts_acp_remote_provider_turns_only() {
             account_id: None,
             max_tokens: None,
             reasoning_effort: None,
+            permission_mode: None,
         },
         external_loop_service: None,
         abort_reason: None,
@@ -222,6 +223,7 @@ fn sample_turn() -> ExternalTurnReq {
             account_id: None,
             max_tokens: None,
             reasoning_effort: None,
+            permission_mode: None,
         },
     }
 }

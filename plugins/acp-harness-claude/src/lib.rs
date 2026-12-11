@@ -7,8 +7,10 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
-    AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery, AcpModelDiscovery, AcpProtocol,
+    AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery, AcpModelDiscovery, AcpPermissionBinding,
+    AcpProtocol,
 };
+use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
 
 #[cfg(feature = "native")]
@@ -55,12 +57,7 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
         prompt_flag: Some("-p".to_owned()),
         system_prompt_flag: Some("--append-system-prompt".to_owned()),
         resume_flag: Some("--resume".to_owned()),
-        disable_tools_args: vec![
-            "--tools".to_owned(),
-            String::new(),
-            "--permission-mode".to_owned(),
-            "dontAsk".to_owned(),
-        ],
+        disable_tools_args: vec!["--tools".to_owned(), String::new()],
         disable_tools_with_mcp_args: vec![
             "--allowedTools".to_owned(),
             "mcp__{mcp_server}__*".to_owned(),
@@ -83,8 +80,22 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
             ],
         },
         effort_flag: Some("--effort".to_owned()),
+        permission_modes: claude_permission_modes(),
         ..AcpHarnessLaunchSpec::default()
     }
+}
+
+fn claude_permission_modes() -> BTreeMap<PermissionMode, AcpPermissionBinding> {
+    let binding = |mode: &str| AcpPermissionBinding {
+        args: vec!["--permission-mode".to_owned(), mode.to_owned()],
+        ..AcpPermissionBinding::default()
+    };
+    BTreeMap::from([
+        (PermissionMode::Supervised, binding("default")),
+        (PermissionMode::AutoAcceptEdits, binding("acceptEdits")),
+        (PermissionMode::Auto, binding("auto")),
+        (PermissionMode::FullAccess, binding("dontAsk")),
+    ])
 }
 
 fn auth_spec() -> AcpHarnessAuthSpec {

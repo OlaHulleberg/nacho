@@ -390,24 +390,17 @@ async fn run_external_turn<H: Host>(
     let harness_label = harness.label.clone();
     let start_label = format!("Starting {harness_label}...");
     set_turn_detail(host, &req.session_id, Some(&start_label)).await;
-    let proxy_req = AcpProxyTurnReq {
-        session_id: req.session_id.clone(),
-        turn_id: req.turn_id,
-        prompt: req.prompt,
-        images: req.images,
-        system_prompt: req.system_prompt,
-        fresh: req.fresh,
-        external_session_id: stored_ext_id,
+    let proxy_req = build_proxy_turn_req(
+        req,
         harness,
-        mcp: mcp.clone(),
-        idle_timeout_secs: cfg.idle_timeout_secs,
-        model: selected_model,
-        reasoning_effort: req.model_config.reasoning_effort,
-        model_config_id: cached_catalog.as_ref().and_then(|c| c.model_config_id.clone()),
-        thought_config_id: cached_catalog
-            .as_ref()
-            .and_then(|c| c.thought_config_id.clone()),
-    };
+        &cfg,
+        stored_ext_id,
+        ProxyTurnMeta {
+            mcp: mcp.clone(),
+            selected_model,
+            catalog: cached_catalog,
+        },
+    );
     let turn_result = invoke_proxy_turn_with_wake(
         host,
         &cfg,
@@ -428,6 +421,44 @@ async fn run_external_turn<H: Host>(
     encode(&ExternalTurnRes {
         answer: outcome.answer,
     })
+}
+
+struct ProxyTurnMeta {
+    mcp: Option<nacho_contracts::acp_remote::AcpMcpBinding>,
+    selected_model: Option<String>,
+    catalog: Option<AcpDiscoveredCatalog>,
+}
+
+fn build_proxy_turn_req(
+    req: ExternalTurnReq,
+    harness: AcpHarnessProfile,
+    cfg: &AcpRemoteConfig,
+    external_session_id: Option<String>,
+    meta: ProxyTurnMeta,
+) -> AcpProxyTurnReq {
+    let harness_mode_config_id = harness.launch.mode_config_id.clone();
+    let cat = meta.catalog.as_ref();
+    AcpProxyTurnReq {
+        session_id: req.session_id,
+        turn_id: req.turn_id,
+        prompt: req.prompt,
+        images: req.images,
+        system_prompt: req.system_prompt,
+        fresh: req.fresh,
+        external_session_id,
+        harness,
+        mcp: meta.mcp,
+        idle_timeout_secs: cfg.idle_timeout_secs,
+        model: meta.selected_model,
+        reasoning_effort: req.model_config.reasoning_effort,
+        model_config_id: cat.and_then(|c| c.model_config_id.clone()),
+        thought_config_id: cat.and_then(|c| c.thought_config_id.clone()),
+        permission_mode: req.model_config.permission_mode.unwrap_or_default(),
+        mode_config_id: cat
+            .and_then(|c| c.mode_config_id.clone())
+            .or(harness_mode_config_id),
+        available_modes: cat.map(|c| c.available_modes.clone()).unwrap_or_default(),
+    }
 }
 
 async fn invoke_proxy_turn_with_wake<H: Host>(
@@ -1032,7 +1063,38 @@ fn preset_for_harness(
         masked_key: None,
         model_reasoning_levels,
         model_vision,
+        supported_permission_modes: resolve_harness_permission_modes(harness, catalog),
     }
+}
+
+fn resolve_harness_permission_modes(
+    harness: &AcpHarnessProfile,
+    catalog: Option<&AcpDiscoveredCatalog>,
+) -> Vec<nacho_contracts::llm::PermissionMode> {
+    use nacho_contracts::llm::PermissionMode;
+
+    if !harness.launch.permission_modes.is_empty() {
+        return PermissionMode::ALL
+            .into_iter()
+            .filter(|m| harness.launch.permission_modes.contains_key(m))
+            .collect();
+    }
+    if let Some(cat) = catalog
+        && !cat.available_modes.is_empty()
+    {
+        let inferred: Vec<PermissionMode> = PermissionMode::ALL
+            .into_iter()
+            .filter(|mode| {
+                cat.available_modes
+                    .iter()
+                    .any(|raw| PermissionMode::parse(raw) == Some(*mode))
+            })
+            .collect();
+        if !inferred.is_empty() {
+            return inferred;
+        }
+    }
+    PermissionMode::ALL.to_vec()
 }
 
 type ResolvedModels = (

@@ -386,10 +386,40 @@ pub struct DropdownItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DropdownSegmentOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    pub icon: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub plugin_id: String,
+    #[serde(default)]
+    pub action_id: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DropdownSegmentPicker {
+    pub title: String,
+    #[serde(default)]
+    pub options: Vec<DropdownSegmentOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DropdownSidePanel {
     pub title: String,
     #[serde(default)]
     pub subtitle: Option<String>,
     #[serde(default)]
     pub items: Vec<DropdownItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer_picker: Option<DropdownSegmentPicker>,
 }

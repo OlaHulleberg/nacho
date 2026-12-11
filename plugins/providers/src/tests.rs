@@ -254,6 +254,7 @@ fn preset(id: &str, requires_key: bool) -> ProviderPreset {
         masked_key: None,
         model_reasoning_levels: Default::default(),
         model_vision: Default::default(),
+        supported_permission_modes: Vec::new(),
     }
 }
 
@@ -685,4 +686,48 @@ fn resolve_model_reports_the_catalog_context_window() {
     let resolved: ResolveModelRes =
         serde_json::from_value(dispatch(&host, "resolve_model", Value::Null)).expect("resolve");
     assert_eq!(resolved.context_window, None);
+}
+
+#[test]
+fn permission_mode_updates_and_clamps_to_provider_capabilities() {
+    use nacho_contracts::llm::PermissionMode;
+
+    let host = FakeHost::default();
+    let mut limited = preset("limited", false);
+    limited.key_source = KeySource::NotRequired;
+    limited.supported_permission_modes = vec![
+        PermissionMode::Supervised,
+        PermissionMode::AutoAcceptEdits,
+        PermissionMode::FullAccess,
+    ];
+    register(&host, limited);
+    let initial = state(&host);
+    assert_eq!(initial.active_permission_mode, PermissionMode::FullAccess);
+    assert_eq!(initial.active_permission_modes.len(), 3);
+
+    let updated: ProviderStateRes = serde_json::from_value(dispatch(
+        &host,
+        "set_permission_mode",
+        json!({ "mode": "auto_accept_edits" }),
+    ))
+    .expect("set auto_accept_edits");
+    assert_eq!(
+        updated.active_permission_mode,
+        PermissionMode::AutoAcceptEdits
+    );
+    let resolved: ResolveModelRes =
+        serde_json::from_value(dispatch(&host, "resolve_model", Value::Null)).expect("resolve");
+    assert_eq!(
+        resolved.config.permission_mode,
+        Some(PermissionMode::AutoAcceptEdits)
+    );
+    assert!(
+        block_on(api::dispatch(
+            &host,
+            SERVICE,
+            "set_permission_mode",
+            json!({ "mode": "auto" }),
+        ))
+        .is_err()
+    );
 }
