@@ -412,32 +412,31 @@ fn plugins_list(rows: &[&PluginRow], ctx: &PluginContext) -> UiNode {
 
 fn plugin_row(row: &PluginRow, ctx: &PluginContext) -> UiNode {
     let (icon_name, label_badge, configure_link) = resolve_meta(row, ctx);
-    let mut title_items = vec![
-        UiNode::StatusDot {
-            tone: tone(row),
-            size: Some(6),
-        },
-        nodes::bold(
-            ctx.catalog
-                .get(&row.id)
-                .map_or_else(|| row.id.clone(), repos_view::name),
-            TextSize::Sm,
-            UiTone::Default,
-        ),
-    ];
-    if let Some(label) = label_badge {
-        title_items.push(nodes::badge(label, UiTone::Accent));
-    }
+    let display = ctx.catalog.get(&row.id).map_or_else(
+        || repos_view::title(row.id.strip_prefix("nacho.").unwrap_or(&row.id)),
+        repos_view::name,
+    );
+    let mut meta_parts = Vec::new();
     if !row.version.is_empty() {
-        title_items.push(nodes::badge(format!("v{}", row.version), UiTone::Muted));
+        meta_parts.push(format!("v{}", row.version));
     }
-    if let Some((badge_text, badge_tone)) = state_badge(row) {
-        title_items.push(nodes::badge(badge_text, badge_tone));
+    if let Some(label) = label_badge {
+        meta_parts.push(label);
     }
-    let mut info_lines = vec![
-        nodes::row(6, title_items),
-        nodes::text(services_summary(row), TextSize::Xs, UiTone::Muted),
-    ];
+    if let Some((badge_text, _)) = state_badge(row) {
+        meta_parts.push(badge_text.to_owned());
+    }
+    let meta_row = nodes::row(
+        6,
+        vec![
+            UiNode::StatusDot {
+                tone: tone(row),
+                size: Some(6),
+            },
+            nodes::text(meta_parts.join(" · "), TextSize::Xs, UiTone::Muted),
+        ],
+    );
+    let mut info_lines = vec![nodes::bold(display, TextSize::Sm, UiTone::Default), meta_row];
     if let Some((detail, detail_tone)) = state_detail(row) {
         info_lines.push(nodes::text(detail, TextSize::Xs, detail_tone));
     }
@@ -526,7 +525,7 @@ fn row_controls(
     }
     items.push(UiNode::ToggleSwitch {
         id: format!("plugin-toggle-{}", row.id),
-        label: Some(if is_disabled(row) { "Enable" } else { "Disable" }.into()),
+        label: None,
         checked: !is_disabled(row),
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
@@ -633,19 +632,6 @@ fn state_detail(row: &PluginRow) -> Option<(String, UiTone)> {
         return Some((format!("Waiting for: {}", missing.join(", ")), UiTone::Warning));
     }
     None
-}
-
-fn services_summary(row: &PluginRow) -> String {
-    let provides = if row.provides.is_empty() {
-        "Provides: none".to_owned()
-    } else {
-        format!("Provides: {}", row.provides.join(", "))
-    };
-    if row.requires.is_empty() {
-        provides
-    } else {
-        format!("{provides} · Requires: {}", row.requires.join(", "))
-    }
 }
 
 fn group_style() -> NodeStyle {

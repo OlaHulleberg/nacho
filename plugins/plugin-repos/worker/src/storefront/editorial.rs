@@ -54,7 +54,7 @@ const PLUGINS: &[(&str, &str, &str)] = &[
     (
         "nacho.ui.theme-obsidian",
         "Obsidian",
-        "Give your workspace a graphite palette with indigo accents and a light mode.",
+        "Warm paper daylight and obsidian night palettes with terracotta accents.",
     ),
     (
         "nacho.provider.gemini",

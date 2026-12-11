@@ -446,7 +446,8 @@ fn thread_list_omits_workspace_shelf_and_shows_project_on_cards() {
 
     host.seed_session("sess-1", "Build feature", None);
     let tree = render(&host);
-    assert!(tree.contains("\"NO\""));
+    assert!(tree.contains("\"folder\""));
+    assert!(!tree.contains("\"NO\""));
     assert!(tree.contains("\"nacho\""));
     assert!(tree.contains("Build feature"));
 }

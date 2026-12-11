@@ -496,58 +496,6 @@ pub(crate) fn matches(session: &SessionMeta, query: &str) -> bool {
         || session.id.to_lowercase().contains(query)
 }
 
-fn project_monogram(name: &str) -> String {
-    let words: Vec<&str> = name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .collect();
-    if words.len() >= 2 {
-        let a = words[0].chars().next().unwrap_or('N');
-        let b = words[1].chars().next().unwrap_or('O');
-        return format!("{a}{b}").to_uppercase();
-    }
-    let chars: Vec<char> = words
-        .first()
-        .copied()
-        .unwrap_or("NO")
-        .chars()
-        .collect();
-    match chars.as_slice() {
-        [] => "NO".to_owned(),
-        [only] => only.to_uppercase().to_string(),
-        [first, .., last] => format!("{first}{last}").to_uppercase(),
-    }
-}
-
-fn project_badge(project_name: &str, highlighted: bool) -> UiNode {
-    if project_name == "No project" {
-        return nodes::icon("folder", 13, UiTone::Muted);
-    }
-    let (bg, tone) = if highlighted {
-        (SurfaceBg::AccentSoft, UiTone::Accent)
-    } else {
-        (SurfaceBg::Hover, UiTone::Muted)
-    };
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            height: Some(18),
-            padding_x: Some(4),
-            radius: Some(5),
-            bg: Some(bg),
-            align: Some(Align::Center),
-            justify: Some(Justify::Center),
-            ..NodeStyle::default()
-        },
-        vec![nodes::label(
-            project_monogram(project_name),
-            TextSize::Xs,
-            tone,
-            true,
-        )],
-    )
-}
-
 fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
     let selected = meta.studio.active_view == "chat"
         && (meta.studio.selected_session_id.as_deref() == Some(session.id.as_str())

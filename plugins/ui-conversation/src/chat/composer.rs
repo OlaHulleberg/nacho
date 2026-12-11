@@ -21,7 +21,6 @@ pub(super) fn hero(
     let mut columns = vec![crate::art::welcome(studio)];
     columns.extend(extra);
     columns.push(composer_surface(composer));
-    columns.push(starters());
     nodes::boxed(
         NodeStyle {
             flex_grow: Some(1),
@@ -77,7 +76,7 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
         bottom_right: composer_right(data.running, data.providers),
         suggest: data.suggest.to_vec(),
     };
-    let strip = context_strip(data.runtimes, data.providers, data.projects, data.context);
+    let strip = context_strip(data.runtimes, data.projects, data.context);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -138,7 +137,6 @@ fn composer_right(running: bool, providers: &ProvidersView) -> Vec<UiNode> {
 
 pub(super) fn context_strip(
     runtimes: &RuntimeView,
-    providers: &ProvidersView,
     projects: &ProjectsView,
     context: &str,
 ) -> UiNode {
@@ -173,7 +171,7 @@ pub(super) fn context_strip(
             ],
         ));
     }
-    let right = context_strip_right(runtimes, providers, context);
+    let right = context_strip_right(runtimes, context);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -187,15 +185,7 @@ pub(super) fn context_strip(
     )
 }
 
-fn context_strip_right(runtimes: &RuntimeView, providers: &ProvidersView, context: &str) -> UiNode {
-    if !providers.state.ready {
-        return Action::new("setup-models", "service.ui.shell", "set_view")
-            .icon("key-round")
-            .label("Connect model")
-            .variant(ButtonVariant::Secondary)
-            .payload(json!({ "view": "settings", "tab": "agents" }))
-            .build();
-    }
+fn context_strip_right(runtimes: &RuntimeView, context: &str) -> UiNode {
     if runtimes.active.readiness != RuntimeReadiness::Ready
         && let Some(action) = runtimes.active.connect_action.as_deref()
     {
@@ -599,48 +589,5 @@ fn reasoning_item(
     }
 }
 
-pub(super) fn starters() -> UiNode {
-    let entries = [
-        (
-            "starter-git",
-            "git-branch",
-            "Inspect changes",
-            "Inspect this workspace structure, git branch, and recent changes, then summarize what this project does.",
-        ),
-        (
-            "starter-arch",
-            "layers",
-            "Map architecture",
-            "Explore the key source files in this workspace and give me a concise architectural overview.",
-        ),
-        (
-            "starter-tests",
-            "terminal",
-            "Find missing tests",
-            "Review the current changes and identify important behaviors that need tests.",
-        ),
-    ];
-    let chips = entries
-        .iter()
-        .map(|(id, icon, label, prompt)| {
-            Action::new(id, "client.input", "insert")
-                .icon(icon)
-                .label(label)
-                .variant(ButtonVariant::Secondary)
-                .payload(json!({ "field_id": "prompt", "text": prompt }))
-                .build()
-        })
-        .collect();
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            justify: Some(Justify::Center),
-            align: Some(Align::Center),
-            gap: Some(8),
-            padding_y: Some(4),
-            ..NodeStyle::default()
-        },
-        chips,
-    )
-}
+
 

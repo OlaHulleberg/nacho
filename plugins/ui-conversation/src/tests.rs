@@ -571,7 +571,7 @@ fn plugins_page_exposes_all_plugins_uniformly_with_controls() {
         "plugin-toggle-nacho.host.kernel-control",
         "plugin-unload-nacho.ui.shell",
         "plugin-unload-nacho.provider.anthropic",
-        "Provides: service.provider.anthropic",
+        "Provider Anthropic",
         "toggle_plugin",
         "confirm_remove",
         "load_plugin_file",
@@ -794,7 +794,8 @@ fn chat_composer_exposes_runtime_project_and_model_dropdowns() {
     assert!(tree.contains("claude-sonnet-4-5"));
     assert!(tree.contains("menu_animation"));
     assert!(tree.contains("slide_down"));
-    assert!(tree.contains("Inspect changes"));
+    assert!(!tree.contains("Inspect changes"));
+    assert!(!tree.contains("Connect model"));
     assert!(tree.contains("feature/app-store"));
     assert!(tree.contains("fade_in"));
 }

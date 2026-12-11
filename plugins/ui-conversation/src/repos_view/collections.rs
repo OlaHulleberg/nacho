@@ -67,12 +67,14 @@ pub(super) fn hero(index: usize, night: bool, open: bool) -> UiNode {
         Action::new("all-collections", SERVICE, "set_plugin_tab")
             .label("All collections")
             .icon("arrow-left")
+            .variant(ButtonVariant::Primary)
             .payload(json!({"tab":"collections"}))
             .build()
     } else {
         Action::new("collection-open", SERVICE, "browse_plugins")
             .label("View collection")
             .icon("arrow-right")
+            .variant(ButtonVariant::Primary)
             .payload(json!({"collection":scene}))
             .build()
     };

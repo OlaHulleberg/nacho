@@ -37,25 +37,31 @@ fn destination(id: &str, label: &str, icon: &str, action: &str, payload: Value) 
 }
 
 pub(super) fn shortcuts() -> UiNode {
-    let mut rows = vec![];
-    for (id, label, icon, action, hint) in [
-        ("new-thread", "New thread", "square-pen", "new_thread", "Ctrl+N"),
-        ("search", "Search", "search", "open_search", "Ctrl+K"),
-    ] {
-        let mut row = destination(id, label, icon, action, Value::Null);
-        if let UiNode::ListItem { trailing, .. } = &mut row {
-            *trailing = Some(hint.into());
-        }
-        rows.push(row);
+    let mut new_thread = destination("new-thread", "New thread", "square-pen", "new_thread", Value::Null);
+    if let UiNode::ListItem { trailing, .. } = &mut new_thread {
+        *trailing = Some("Ctrl+N".into());
+    }
+    let new_thread_card = nodes::boxed(
+        NodeStyle {
+            bg: Some(SurfaceBg::Card),
+            border: Some(BorderSide::All),
+            radius: Some(9),
+            ..Default::default()
+        },
+        vec![new_thread],
+    );
+    let mut search = destination("search", "Search", "search", "open_search", Value::Null);
+    if let UiNode::ListItem { trailing, .. } = &mut search {
+        *trailing = Some("Ctrl+K".into());
     }
     nodes::boxed(
         NodeStyle {
             padding_x: Some(9),
             padding_y: Some(10),
-            gap: Some(3),
+            gap: Some(4),
             ..Default::default()
         },
-        rows,
+        vec![new_thread_card, search],
     )
 }
 
@@ -205,9 +211,9 @@ fn group_header(title: &str, action: UiNode) -> UiNode {
     nodes::boxed(
         NodeStyle {
             padding_x: Some(6),
-            ..nodes::bar_style(34)
+            ..nodes::bar_style(32)
         },
-        vec![nodes::label(title, TextSize::Xs, UiTone::Muted, true), action],
+        vec![nodes::label(title, TextSize::Xs, UiTone::Muted, false), action],
     )
 }
 
@@ -374,17 +380,27 @@ fn project_header(project: &nacho_contracts::projects::ProjectInfo, open: bool, 
                     13,
                     UiTone::Muted,
                 ),
-                project_badge(&project.name, active),
+                nodes::icon(
+                    "folder",
+                    14,
+                    if active { UiTone::Accent } else { UiTone::Muted },
+                ),
                 nodes::label(
                     truncate_label(&project.name, 18),
                     TextSize::Sm,
                     UiTone::Default,
-                    true,
+                    false,
                 ),
             ],
         )],
     };
-    nodes::boxed(nodes::bar_style(30), vec![toggle, start(id)])
+    nodes::boxed(
+        NodeStyle {
+            padding_x: Some(6),
+            ..nodes::bar_style(30)
+        },
+        vec![toggle, start(id)],
+    )
 }
 
 fn rename(sessions: &[SessionMeta], id: &str) -> Vec<UiNode> {

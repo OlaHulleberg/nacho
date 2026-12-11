@@ -100,7 +100,7 @@ fn welcome_art_is_optional_and_active_history_starts_with_the_prompt() {
     let host = FakeHost::default();
     let new = render(&host);
     assert!(new.contains("What should we") && new.contains("build?"));
-    assert!(new.contains("welcome-true") && new.contains("client.input"));
+    assert!(new.contains("welcome-true") && !new.contains("starter-git"));
     assert!(action(&host, "set_artwork", json!({"checked":false})).ok);
     assert!(!render(&host).contains("welcome-true"));
     host.seed_studio(json!({"selected_session_id":"s","focus":true,"artwork":true}));

@@ -49,7 +49,7 @@ pub(super) fn prepare(items: &mut [CatalogItemView]) {
     }
 }
 
-pub(super) fn title(raw: &str) -> String {
+pub(crate) fn title(raw: &str) -> String {
     raw.split(['.', '_', '-', ' '])
         .filter(|s| !s.is_empty())
         .map(|part| {
