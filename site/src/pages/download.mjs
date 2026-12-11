@@ -97,7 +97,7 @@ export function renderDownloadPage() {
             </div>
             <span class="dl-row-action">Download</span>
           </a>
-          <a class="dl-row" data-asset-slot="linux-x64-flatpak" href="${RELEASES_URL}">
+          <a class="dl-row" data-asset-slot="linux-x64-flatpak" data-optional-slot href="${RELEASES_URL}" hidden>
             <div>
               <strong>Flatpak Bundle (.flatpak)</strong>
               <span data-asset-meta="linux-x64-flatpak">x86_64 sandboxed bundle</span>

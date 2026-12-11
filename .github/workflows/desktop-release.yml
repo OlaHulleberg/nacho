@@ -189,7 +189,7 @@ jobs:
               cargo packager signer sign "dist/${TAR_NAME}"
             fi
             UPDATER_FILE="dist/${TAR_NAME}"
-            for f in dist/*.dmg dist/*.app.tar.gz dist/*.sig; do
+            for f in dist/*.dmg "dist/${TAR_NAME}" "dist/${TAR_NAME}.sig" dist/*.dmg.sig; do
               [ -f "$f" ] && cp "$f" upload/
             done
           elif [ "$UPDATER_FORMAT" = "appimage" ]; then
@@ -249,7 +249,7 @@ jobs:
       - name: Install Flatpak tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils
 
       - name: Build Flatpak bundle
         env:

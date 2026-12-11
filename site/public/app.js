@@ -222,12 +222,15 @@
       const meta = document.querySelector(`[data-asset-meta="${slotKey}"]`);
       if (!link) return;
       if (asset) {
+        link.hidden = false;
         link.href = asset.browser_download_url;
         link.setAttribute("download", asset.name);
         if (meta) {
           const sz = formatBytes(asset.size);
           meta.textContent = `${asset.name}${sz ? ` · ${sz}` : ""}`;
         }
+      } else if (link.hasAttribute("data-optional-slot")) {
+        link.hidden = true;
       } else {
         link.href = release.html_url || RELEASES_URL;
         const action = link.querySelector(".dl-row-action");
