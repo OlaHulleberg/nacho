@@ -2,6 +2,7 @@
 name = "session-log"
 version = "0.1.0"
 edition = "2024"
+description = "Store and replay conversation events for each session."
 
 [lib]
 crate-type = ["cdylib", "rlib"]

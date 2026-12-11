@@ -4,6 +4,9 @@ use std::path::Path;
 
 use crate::crypto::{RepoPluginEntry, sha256_hex};
 
+mod contracts;
+use contracts::{declarations, infer_category};
+
 pub struct ScanConfig {
     pub plugins_dir: String,
     pub artifacts_dir: String,
@@ -98,8 +101,8 @@ fn inspect_plugin_dir(
         .or_else(|| toml_string(&cargo_toml, "version"))
         .unwrap_or_else(|| "0.1.0".to_owned());
     let summary = toml_string(&cargo_toml, "description").unwrap_or_default();
-    let provides = extract_provides(&manifest_src);
-    let requires = extract_const_array(&manifest_src, "REQUIRES");
+    let provides = declarations(&manifest_src, "provides");
+    let requires = declarations(&manifest_src, "requires");
     let release_base = cfg.release_base_url.trim_end_matches('/');
     let source_base = cfg.source_base_url.trim_end_matches('/');
     let auth_wasm_url = cfg.auth_asset_urls.get(&artifact_name).cloned();
@@ -109,7 +112,7 @@ fn inspect_plugin_dir(
         name: human_name(dir_name),
         version,
         summary,
-        category: infer_category(dir_name).to_owned(),
+        category: infer_category(&provides, &requires).to_owned(),
         provides,
         requires,
         min_contracts_version: cfg.min_contracts_version.clone(),
@@ -153,107 +156,6 @@ fn extract_const_str(src: &str, name: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn extract_provides(src: &str) -> Vec<String> {
-    let list = extract_const_array(src, "PROVIDES");
-    if !list.is_empty() {
-        return list;
-    }
-    extract_const_str(src, "SERVICE").into_iter().collect()
-}
-
-fn extract_const_array(src: &str, name: &str) -> Vec<String> {
-    let needle = format!("const {name}:");
-    let Some(pos) = src.find(&needle) else {
-        return Vec::new();
-    };
-    let rest = &src[pos..];
-    let Some(eq_pos) = rest.find('=') else {
-        return Vec::new();
-    };
-    let after_eq = &rest[eq_pos + 1..];
-    let Some(open) = after_eq.find('[') else {
-        return Vec::new();
-    };
-    let inside = &after_eq[open + 1..];
-    let Some(close) = inside.find(']') else {
-        return Vec::new();
-    };
-    let block = &inside[..close];
-    parse_array_tokens(block)
-}
-
-fn parse_array_tokens(block: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for part in block.split(',') {
-        let token = part.trim();
-        if token.is_empty() {
-            continue;
-        }
-        if let Some(inner) = token.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-            out.push(inner.to_owned());
-        } else if let Some(svc) = resolve_service_const(token) {
-            out.push(svc.to_owned());
-        }
-    }
-    out
-}
-
-fn resolve_service_const(token: &str) -> Option<&'static str> {
-    let name = token.rsplit("::").next()?;
-    match name {
-        "STORAGE" => Some("service.storage"),
-        "HTTP" => Some("service.http"),
-        "SESSION" => Some("service.session"),
-        "LLM" => Some("service.llm"),
-        "WORKSPACE" => Some("service.workspace"),
-        "EXEC" => Some("service.exec"),
-        "CODEMODE" => Some("service.codemode"),
-        "LOOP" => Some("service.loop"),
-        "RPC" => Some("service.rpc"),
-        "UI" => Some("service.ui"),
-        "KERNEL_CONTROL" => Some("service.kernel_control"),
-        "RUNTIMES" => Some("service.runtimes"),
-        "ACCOUNTS" => Some("service.accounts"),
-        "ENV" => Some("service.env"),
-        "PROVIDERS" => Some("service.providers"),
-        "PROJECTS" => Some("service.projects"),
-        "TOOLS" => Some("service.tools"),
-        "COMMANDS" => Some("service.commands"),
-        "ORCHESTRATION" => Some("service.orchestration"),
-        "SWARM" => Some("service.swarm"),
-        "GITHUB" => Some("service.github"),
-        "FS_LOCAL" => Some("service.fs_local"),
-        "SHELL_LOCAL" => Some("service.shell_local"),
-        "GIT_LOCAL" => Some("service.git_local"),
-        "PLUGIN_REPOS" => Some("service.plugin_repos"),
-        "BROWSER_AUTH" => Some("service.browser_auth"),
-        "SANDBOXES" => Some("service.sandboxes"),
-        "ACP_REMOTE" => Some("service.acp_remote"),
-        "APP_UPDATE" => Some("service.app_update"),
-        _ => None,
-    }
-}
-
-fn infer_category(dir_name: &str) -> &'static str {
-    if dir_name.starts_with("provider-")
-        || dir_name.starts_with("catalog-")
-        || dir_name == "providers"
-        || dir_name == "llm"
-    {
-        "providers"
-    } else if dir_name.starts_with("acp-") {
-        "agents"
-    } else if dir_name.starts_with("runtime-") || dir_name.starts_with("sandbox-") {
-        "runtimes"
-    } else if dir_name.starts_with("ui-") {
-        "ui"
-    } else if dir_name.contains("tools") || dir_name == "github" || dir_name == "codemode" {
-        "tools"
-    } else {
-        "core"
-    }
 }
 
 fn human_name(dir_name: &str) -> String {

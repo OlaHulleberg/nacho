@@ -64,7 +64,15 @@ pub fn merge_plugins(
         if let Some(existing) = prev
             && existing.sha256.eq_ignore_ascii_case(&candidate.sha256)
         {
-            final_by_id.insert(existing.id.clone(), existing.clone());
+            let refreshed = RepoPluginEntry {
+                name: candidate.name,
+                summary: candidate.summary,
+                category: candidate.category,
+                provides: candidate.provides,
+                requires: candidate.requires,
+                ..existing.clone()
+            };
+            final_by_id.insert(refreshed.id.clone(), refreshed);
             continue;
         }
         let updated = finalize_changed_entry(candidate, prev, &source_artifact, opts)?;
@@ -223,6 +231,30 @@ mod tests {
         let same = out.plugins.iter().find(|p| p.id == "p.same").expect("same");
         assert_eq!(same.version, "0.1.2");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refreshes_metadata_without_republishing_unchanged_wasm() {
+        let existing = sample_entry("p", "0.1.4", "aaaa", "https://r/released.wasm");
+        let mut candidate = sample_entry("p", "0.1.0", "aaaa", "https://r/new.wasm");
+        candidate.provides.push("service.llm".to_owned());
+        candidate.category = "providers".to_owned();
+        candidate.summary = "Model requests".to_owned();
+        let opts = MergeOptions {
+            existing: std::slice::from_ref(&existing),
+            active_ids: &BTreeMap::from([("p".to_owned(), "p".to_owned())]),
+            artifacts_dir: Path::new("."),
+            upload_dir: None,
+            release_base_url: "https://r",
+            content_hash: true,
+        };
+        let out = merge_plugins(vec![(candidate, "p.wasm".to_owned())], &opts).unwrap();
+        assert!(out.changed.is_empty());
+        assert_eq!(out.plugins[0].version, existing.version);
+        assert_eq!(out.plugins[0].wasm_url, existing.wasm_url);
+        assert_eq!(out.plugins[0].provides, ["service.llm"]);
+        assert_eq!(out.plugins[0].category, "providers");
+        assert_eq!(out.plugins[0].summary, "Model requests");
     }
 
     #[test]

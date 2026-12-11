@@ -2,6 +2,7 @@
 name = "nacho-durable-loop"
 version = "0.1.0"
 edition = "2024"
+description = "Coordinate model calls and tool use, and resume interrupted agent turns."
 
 [lib]
 crate-type = ["cdylib", "rlib"]

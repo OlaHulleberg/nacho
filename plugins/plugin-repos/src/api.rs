@@ -1,3 +1,5 @@
+mod updates;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
@@ -17,11 +19,12 @@ use crate::crypto;
 use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::model::{
-    AddRepoReq, AutoUpdateReq, CatalogPlugin, CatalogStatus, InstallPluginReq, InstalledRecord,
+    AddRepoReq, AutoUpdateReq, CatalogPlugin, CatalogStatus, InstalledRecord,
     PluginIdReq, PluginReposStateRes, RefreshReposReq, RepoAuthState, RepoIdReq, RepoPluginEntry,
     RepoSource, SignedRepoIndex, StartAuthReq, ToggleRepoReq,
 };
 use crate::store;
+use updates::{apply_available_updates, install_plugin, update_all};
 
 #[derive(Debug, Default, Deserialize)]
 struct KernelStatusSlim {
@@ -56,7 +59,9 @@ pub(crate) async fn dispatch<H: Host>(
         "toggle_repo" => encode(&toggle_repo(host, decode(input)?).await?),
         "set_auto_update" => encode(&set_auto_update(host, decode(input)?).await?),
         "refresh_repos" => encode(&refresh_repos(host, decode_or_default(input)).await?),
-        "install_plugin" | "update_plugin" => encode(&install_plugin(host, decode(input)?).await?),
+        "install_plugin" | "update_plugin" => {
+            encode(&install_plugin(host, decode(input)?, method).await?)
+        }
         "update_all" => encode(&update_all(host).await?),
         "revert_plugin" => encode(&revert_plugin(host, decode(input)?).await?),
         "ui_action" => encode(&ui_action(host, decode(input)?).await?),
@@ -100,7 +105,7 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<UiActionRes, H
             "Repositories synced.",
         ),
         "install_plugin" | "update_plugin" => run_action(
-            install_plugin(host, decode(req.payload)?).await,
+            install_plugin(host, decode(req.payload)?, &req.action_id).await,
             "Plugin installed live.",
         ),
         "update_all" => run_action(update_all(host).await, "Plugins updated live."),
@@ -356,10 +361,10 @@ async fn refresh_repos<H: Host>(
     }
     store::save_sources(host, &sources).await?;
     let settings = store::load_settings(host).await?;
-    if settings.auto_update {
-        let _ = apply_available_updates(host).await;
-    }
     emit_updated(host).await?;
+    if settings.auto_update {
+        apply_available_updates(host, true).await?;
+    }
     build_state(host).await
 }
 
@@ -391,67 +396,6 @@ async fn sync_source_in_place<H: Host>(host: &H, source: &mut RepoSource) -> Res
         }
     }
     Ok(())
-}
-
-async fn install_plugin<H: Host>(
-    host: &H,
-    req: InstallPluginReq,
-) -> Result<PluginReposStateRes, HostError> {
-    let (source, entry) = find_catalog_entry(host, &req.plugin_id, req.repo_id.as_deref()).await?;
-    let host_version = read_contracts_version(host).await;
-    if !crypto::is_compatible(&entry.min_contracts_version, &host_version) {
-        return Err(HostError::new(
-            "incompatible_host",
-            format!(
-                "{} {} requires host contracts >= {} (current: {host_version}).",
-                entry.name, entry.version, entry.min_contracts_version
-            ),
-        ));
-    }
-    let wasm_b64 = download_verified_wasm(host, &source, &entry).await?;
-    load_into_kernel(host, &entry.id, wasm_b64).await?;
-    let mut installed = store::load_installed(host).await?;
-    installed.insert(
-        entry.id.clone(),
-        InstalledRecord {
-            plugin_id: entry.id,
-            version: entry.version,
-            repo_id: source.id,
-            sha256: entry.sha256,
-        },
-    );
-    store::save_installed(host, &installed).await?;
-    emit_updated(host).await?;
-    build_state(host).await
-}
-
-async fn update_all<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError> {
-    let updated = apply_available_updates(host).await?;
-    if updated > 0 {
-        emit_updated(host).await?;
-    }
-    build_state(host).await
-}
-
-async fn apply_available_updates<H: Host>(host: &H) -> Result<usize, HostError> {
-    let state = build_state(host).await?;
-    let targets: Vec<(String, String)> = state
-        .catalog
-        .into_iter()
-        .filter(|item| item.status == CatalogStatus::UpdateAvailable)
-        .map(|item| (item.id, item.repo_id))
-        .collect();
-    let mut count = 0;
-    for (plugin_id, repo_id) in targets {
-        let req = InstallPluginReq {
-            plugin_id,
-            repo_id: Some(repo_id),
-        };
-        if install_plugin(host, req).await.is_ok() {
-            count += 1;
-        }
-    }
-    Ok(count)
 }
 
 async fn revert_plugin<H: Host>(
@@ -675,6 +619,13 @@ async fn merge_catalog<H: Host>(
             continue;
         };
         for entry in index.plugins {
+            if ctx
+                .installed_records
+                .get(&entry.id)
+                .is_some_and(|record| !record.matches_source(source))
+            {
+                continue;
+            }
             let candidate = build_catalog_item(entry, source, ctx);
             let replace = by_id
                 .get(&candidate.id)
@@ -705,7 +656,7 @@ fn build_catalog_item(
             .installed_records
             .get(&entry.id)
             .is_some_and(|rec| !rec.sha256.eq_ignore_ascii_case(&entry.sha256));
-        if crypto::is_newer(&entry.version, current) || sha_changed {
+        if crypto::is_newer(&entry.version, current) || (entry.version == current && sha_changed) {
             CatalogStatus::UpdateAvailable
         } else {
             CatalogStatus::Installed
