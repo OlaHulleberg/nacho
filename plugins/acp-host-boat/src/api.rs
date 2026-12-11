@@ -345,12 +345,15 @@ async fn wake_or_extend<H: Host>(
     Ok(())
 }
 
+const ACP_SANDBOX_NAME: &str = "Nacho ACP Proxy";
+
 async fn create_acp_sandbox<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
     ttl_seconds: u64,
 ) -> Result<String, HostError> {
     let mut body = json!({
+        "name": ACP_SANDBOX_NAME,
         "type": cfg.machine_type,
         "ttlSeconds": ttl_seconds,
         "labels": { "nacho_managed": "true", "nacho_acp_proxy": "true" }
@@ -393,15 +396,25 @@ async fn find_existing_acp_sandbox<H: Host>(
     pick_acp_sandbox(list)
 }
 
+fn is_acp_proxy_sandbox(item: &Value) -> bool {
+    let by_label = item
+        .get("labels")
+        .and_then(|l| l.get("nacho_acp_proxy"))
+        .and_then(Value::as_str)
+        == Some("true");
+    let by_name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case(ACP_SANDBOX_NAME) || n.eq_ignore_ascii_case("nacho-acp-proxy")
+        });
+    by_label || by_name
+}
+
 fn pick_acp_sandbox(sandboxes: &[Value]) -> Option<(String, String)> {
     let mut fallback: Option<(String, String)> = None;
     for item in sandboxes {
-        let is_proxy = item
-            .get("labels")
-            .and_then(|l| l.get("nacho_acp_proxy"))
-            .and_then(Value::as_str)
-            == Some("true");
-        if !is_proxy {
+        if !is_acp_proxy_sandbox(item) {
             continue;
         }
         let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {

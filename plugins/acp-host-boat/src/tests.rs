@@ -28,6 +28,8 @@ impl FakeHost {
     fn handle_http(&self, input: Value) -> Result<Value, HostError> {
         let req: HttpRequest = serde_json::from_value(input).unwrap();
         let body = if req.method == "POST" && req.url.ends_with("/sandboxes") {
+            let payload: Value = serde_json::from_str(req.body.as_deref().unwrap_or("{}")).unwrap();
+            assert_eq!(payload["name"], json!("Nacho ACP Proxy"));
             *self.created_count.lock().unwrap() += 1;
             json!({ "ok": true, "sandbox": { "id": "bx_acp_1", "state": "ready" } })
         } else if req.method == "GET" && req.url.ends_with("/sandboxes") {
@@ -198,8 +200,8 @@ fn export_import_syncs_sandbox_id_and_adopts_existing_proxy_vm() {
     let fresh = FakeHost::default();
     fresh.listed_sandboxes.lock().unwrap().push(json!({
         "id": "bx_existing_auth",
-        "state": "stopped",
-        "labels": { "nacho_managed": "true", "nacho_acp_proxy": "true" }
+        "name": "Nacho ACP Proxy",
+        "state": "stopped"
     }));
     block_on(api::mount(&fresh)).unwrap();
     let _ = block_on(api::dispatch(
