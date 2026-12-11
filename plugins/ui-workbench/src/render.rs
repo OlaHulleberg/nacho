@@ -61,6 +61,8 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let frame_children = vec![
         header(&studio, dirty, ctx.agents_view.active_count, &extra_tabs),
         body,
+        UiNode::Divider,
+        runtime_footer(host, &ctx).await,
     ];
     encode(&UiSurface {
         id: SURFACE_ID.to_owned(),
@@ -69,6 +71,46 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
         priority: PRIORITY,
         root: nodes::frame(frame_children),
     })
+}
+
+async fn runtime_footer<H: Host>(host: &H, ctx: &DrawerContext) -> UiNode {
+    if compute::is_visible(&ctx.compute, ctx.remote_dirty) {
+        return compute::section(&ctx.compute, ctx.remote_dirty);
+    }
+    let list = call_json::<_, _, nacho_contracts::runtime::ListRuntimesRes>(
+        host,
+        nacho_contracts::services::RUNTIMES,
+        "list",
+        &Value::Null,
+    )
+    .await
+    .ok();
+    let target = list.as_ref().and_then(|list| {
+        let id = if ctx.compute.runtime_id.is_empty() {
+            &list.default_runtime_id
+        } else {
+            &ctx.compute.runtime_id
+        };
+        list.runtimes.iter().find(|target| target.id == *id)
+    });
+    let (label, icon) = target.map_or(("Runtime settings", "cpu"), |t| {
+        (t.label.as_str(), t.icon.as_str())
+    });
+    nodes::boxed(
+        NodeStyle {
+            padding_x: Some(10),
+            padding_y: Some(8),
+            ..Default::default()
+        },
+        vec![
+            Action::new("workbench-runtime", "service.ui.shell", "set_view")
+                .icon(icon)
+                .label(label)
+                .variant(ButtonVariant::Ghost)
+                .payload(json!({"view":"settings","tab":"runtimes"}))
+                .build(),
+        ],
+    )
 }
 
 async fn load_extra_tabs<H: Host>(host: &H) -> Vec<DrawerTabExt> {
@@ -139,7 +181,12 @@ fn header(
         buttons.push(tab(studio, &extra.id, &extra.icon, &extra.label));
     }
     let tabs = nodes::row(4, buttons);
-    nodes::boxed(nodes::header_style(), vec![tabs])
+    let close = Action::new("workbench-close", "service.ui.shell", "close_drawer")
+        .icon("x")
+        .tooltip("Close Workbench")
+        .variant(ButtonVariant::CompactIcon)
+        .build();
+    nodes::boxed(nodes::header_style(), vec![tabs, close])
 }
 
 fn tab(studio: &StudioState, name: &str, icon: &str, label: &str) -> UiNode {
@@ -179,13 +226,6 @@ async fn body<H: Host>(
     } else {
         changes_panel(host, studio, ctx).await
     };
-    if custom_tab.is_none()
-        && compute::is_visible(&ctx.compute, ctx.remote_dirty)
-        && !studio.drawer_is("agents")
-    {
-        children.push(UiNode::Divider);
-        children.push(compute::section(&ctx.compute, ctx.remote_dirty));
-    }
     if custom_tab.is_none() && !studio.drawer_is("agents") {
         let lineage_view = lineage::load(host, studio).await;
         if lineage_view.has_any() {
@@ -199,7 +239,8 @@ async fn body<H: Host>(
         id: "drawer-scroll".to_owned(),
         style: NodeStyle {
             axis: Axis::Vertical,
-            padding_x: Some(12),
+            flex_grow: Some(1),
+            padding_x: Some(16),
             padding_y: Some(10),
             gap: Some(6),
             ..NodeStyle::default()

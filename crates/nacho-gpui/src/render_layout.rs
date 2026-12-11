@@ -78,7 +78,16 @@ fn render_box(
     children: &[UiNode],
     path: &str,
 ) -> AnyElement {
-    let rendered = render_children(rctx, children, path, "b");
+    let rendered = match (style.change_action.as_deref(), children) {
+        (Some(action), [input @ UiNode::TextInput { .. }]) => {
+            vec![crate::render_controls::render_text_input(
+                rctx,
+                input,
+                Some(action),
+            )]
+        }
+        _ => render_children(rctx, children, path, "b"),
+    };
     let mut el = apply_node_style(div().flex().min_w_0(), style, rctx.palette);
     el = apply_custom_hover(el, style.colors.as_ref());
     el = apply_overflow_mode(
@@ -151,6 +160,36 @@ fn apply_overflow_mode<E: gpui::Styled>(el: E, mode: OverflowMode, auto_clip: bo
     }
 }
 
+fn overlay_field(children: &[UiNode]) -> Option<&str> {
+    children.iter().find_map(|node| match node {
+        UiNode::TextInput { field_id, .. } => Some(field_id.as_str()),
+        UiNode::Box { children, .. } | UiNode::Row { children, .. }
+        | UiNode::Column { children, .. } => overlay_field(children),
+        _ => None,
+    })
+}
+
+fn overlay_children(
+    rctx: &mut RenderCtx<'_, '_>,
+    id: &str,
+    children: &[UiNode],
+    path: &str,
+) -> Vec<AnyElement> {
+    let first = overlay_field(children).filter(|field| {
+        let key = SharedString::from(format!("overlay-focus-{id}-{field}"));
+        let mounted = rctx.window.use_keyed_state(key, rctx.cx, |_, _| std::cell::Cell::new(false));
+        !mounted.read(rctx.cx).replace(true)
+    });
+    if let Some(field) = first {
+        rctx.app.text_inputs.remove(field);
+    }
+    let rendered = render_children(rctx, children, path, "ov");
+    if let Some(input) = first.and_then(|id| rctx.app.text_inputs.get(id)) {
+        input.update(rctx.cx, |input, cx| input.focus(rctx.window, cx));
+    }
+    rendered
+}
+
 fn render_overlay(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
     let UiNode::Overlay {
         id,
@@ -162,7 +201,7 @@ fn render_overlay(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> An
         return div().into_any_element();
     };
     let layer_at = rctx.overlays.as_ref().map(Vec::len);
-    let rendered = render_children(rctx, children, path, "ov");
+    let rendered = overlay_children(rctx, id, children, path);
     let content = div()
         .id(SharedString::from(format!("overlay-content-{id}")))
         .on_click(|_, _, cx| cx.stop_propagation())
@@ -651,6 +690,32 @@ fn render_card(
 }
 
 fn apply_node_style<E: gpui::Styled>(mut el: E, style: &NodeStyle, palette: NachoPalette) -> E {
+    el = apply_font_style(el, style);
+    apply_size_style(el, style, palette)
+}
+
+fn apply_font_style<E: gpui::Styled>(mut el: E, style: &NodeStyle) -> E {
+    use nacho_contracts::ui::FontFamily;
+    el = match style.font_family {
+        Some(FontFamily::Serif) => el.font_family(if cfg!(target_os = "linux") {
+            "Liberation Serif"
+        } else {
+            "Georgia"
+        }),
+        Some(FontFamily::Sans) => el.font_family(".SystemUIFont"),
+        Some(FontFamily::Mono) => el.font_family("monospace"),
+        None => el,
+    };
+    if style.italic == Some(true) {
+        el = el.italic();
+    }
+    if style.italic == Some(false) {
+        el = el.not_italic();
+    }
+    el
+}
+
+fn apply_size_style<E: gpui::Styled>(mut el: E, style: &NodeStyle, palette: NachoPalette) -> E {
     el = match style.axis {
         Axis::Vertical => el.flex_col(),
         Axis::Horizontal => el.flex_row(),

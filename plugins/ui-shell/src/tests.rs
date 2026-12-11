@@ -605,3 +605,18 @@ fn slot_cache_invalidates_legacy_unscoped_slot_on_stream_events() {
 }
 
 mod back;
+
+#[test]
+fn focus_and_settings_preserve_panel_preferences() {
+    let host = FakeHost::default();
+    assert!(action(&host, "toggle_focus", Value::Null).ok);
+    assert_eq!(host.studio()["focus"], true);
+    assert!(action(&host, "close_drawer", Value::Null).ok);
+    assert!(host.studio()["focus"].is_null());
+    assert_eq!(host.studio()["drawer"], "changes");
+    assert_eq!(host.studio()["sidebar_open"], true);
+    for tab in ["agents", "appearance"] {
+        assert!(action(&host, "set_view", json!({"view":"settings","tab":tab})).ok);
+        assert_eq!(host.studio()["settings_tab"], tab);
+    }
+}

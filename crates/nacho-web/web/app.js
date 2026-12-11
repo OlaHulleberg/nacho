@@ -7,7 +7,7 @@ import { handleDropdownKey } from "./render/dropdown.js";
 import { spinner } from "./render/content.js";
 import { RefreshGate } from "./transport.js";
 import { DARK, applyTheme, applyThemePatch } from "./theme.js";
-import { createClientState } from "./state.js";
+import { createClientState, fieldState } from "./state.js";
 import { isTextEntry, matchKeybinding } from "./keybindings.js";
 import { readViewport, trackViewport } from "./mobile.js";
 import { icon } from "./icons.js";
@@ -243,6 +243,17 @@ export function boot(transport, options = {}) {
    * @returns {Promise<void>}
    */
   async function dispatch(req) {
+    if (req.service === "client.input" && req.action_id === "insert") {
+      const payload = /** @type {{ field_id?: string, text?: string } | null} */ (req.payload);
+      if (!payload?.field_id || typeof payload.text !== "string") return;
+      const field = fieldState(state, payload.field_id);
+      field.value = field.value ? field.value + " " + payload.text : payload.text;
+      field.dirty = true;
+      schedule(true);
+      const target = doc.querySelector('textarea[data-field="' + CSS.escape(payload.field_id) + '"]');
+      if (target instanceof HTMLTextAreaElement) target.focus();
+      return;
+    }
     if (req.service === "client.clipboard") {
       const payload = /** @type {{ text?: unknown } | null} */ (req.payload);
       if (payload && typeof payload.text === "string") ctx.copyText(payload.text);

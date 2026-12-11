@@ -13,69 +13,31 @@ use crate::projects::ProjectsView;
 use crate::providers::{self, ProvidersView};
 use crate::runtime::{self, RuntimeView};
 
-pub(super) fn hero(composer: ComposerData<'_>) -> UiNode {
-    let ComposerData {
-        runtimes,
-        providers,
-        projects,
-        ..
-    } = composer;
-    let headline = match &projects.active {
-        Some(project) => format!("What should we build in {}?", project.name),
-        None => "What should we build?".to_owned(),
-    };
-    let subtitle = hero_subtitle(runtimes, providers, projects);
-    let heading = nodes::boxed(
+pub(super) fn hero(
+    composer: ComposerData<'_>,
+    studio: &crate::state::StudioState,
+    extra: Vec<UiNode>,
+) -> UiNode {
+    let mut columns = vec![crate::art::welcome(studio)];
+    columns.extend(extra);
+    columns.push(composer_surface(composer));
+    columns.push(starters());
+    nodes::boxed(
         NodeStyle {
-            axis: Axis::Vertical,
+            flex_grow: Some(1),
             align: Some(Align::Center),
-            gap: Some(8),
-            padding_y: Some(6),
-            ..NodeStyle::default()
+            justify: Some(Justify::Center),
+            padding_x: Some(28),
+            animation: Some(nodes::fade_in()),
+            ..Default::default()
         },
-        vec![
-            nodes::avatar(34),
-            nodes::bold(headline, TextSize::Xl, UiTone::Default),
-            nodes::text(subtitle, TextSize::Sm, UiTone::Muted),
-        ],
-    );
-    let surface = composer_surface(ComposerData {
-        running: false,
-        ..composer
-    });
-    let columns = vec![heading, surface, starters()];
-    let inner = nodes::centered(720, 18, columns);
-    let mut style = NodeStyle {
-        flex_grow: Some(1),
-        align: Some(Align::Center),
-        justify: Some(Justify::Center),
-        padding_x: Some(28),
-        ..NodeStyle::default()
-    };
-    style.animation = Some(nodes::fade_in());
-    nodes::boxed(style, vec![inner])
-}
-
-fn hero_subtitle(
-    runtimes: &RuntimeView,
-    providers: &ProvidersView,
-    projects: &ProjectsView,
-) -> String {
-    if !providers.state.ready {
-        return "Connect a model provider in Settings to start coding.".to_owned();
-    }
-    match projects
-        .active
-        .as_ref()
-        .and_then(|p| p.git_branch.as_deref())
-    {
-        Some(branch) => format!("Running on {} · branch {branch}", runtimes.active.label),
-        None => format!("Running on {}", runtimes.active.label),
-    }
+        vec![nodes::centered(782, 12, columns)],
+    )
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct ComposerData<'a> {
+    pub(super) context: &'a str,
     pub(super) runtimes: &'a RuntimeView,
     pub(super) providers: &'a ProvidersView,
     pub(super) projects: &'a ProjectsView,
@@ -112,10 +74,10 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
         attachment_scope,
         attachment_hint,
         bottom_left: composer_left(data.providers),
-        bottom_right: composer_right(data.running),
+        bottom_right: composer_right(data.running, data.providers),
         suggest: data.suggest.to_vec(),
     };
-    let strip = context_strip(data.runtimes, data.providers, data.projects);
+    let strip = context_strip(data.runtimes, data.providers, data.projects, data.context);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -132,10 +94,15 @@ fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
     let model = Dropdown::new("composer-model-dd", label.as_str())
         .icon(icon.as_deref().unwrap_or("sparkles"))
         .placement(MenuPlacement::Top)
+        .search("Search models…")
         .items(model_items(providers))
         .side_panel(reasoning_side_panel(providers))
         .build();
-    let mut controls = vec![model];
+    vec![model]
+}
+
+fn composer_right(running: bool, providers: &ProvidersView) -> Vec<UiNode> {
+    let mut controls = Vec::new();
     if providers.state.ready {
         let mode = providers.state.active_permission_mode;
         let (perm_label, _, perm_icon) = permission_mode_meta(mode);
@@ -146,10 +113,6 @@ fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
             .build();
         controls.push(perm);
     }
-    controls
-}
-
-fn composer_right(running: bool) -> Vec<UiNode> {
     let send = Action::new("conv-send", SERVICE, "send_prompt")
         .icon("arrow-up")
         .tooltip(if running {
@@ -161,20 +124,23 @@ fn composer_right(running: bool) -> Vec<UiNode> {
         .fields(&["prompt"])
         .build();
     if !running {
-        return vec![send];
+        controls.push(send);
+        return controls;
     }
     let stop = Action::new("conv-stop", SERVICE, "stop_turn")
         .icon("square")
         .tooltip("Stop generating")
         .variant(ButtonVariant::CircleStop)
         .build();
-    vec![stop, send]
+    controls.extend([stop, send]);
+    controls
 }
 
 pub(super) fn context_strip(
     runtimes: &RuntimeView,
     providers: &ProvidersView,
     projects: &ProjectsView,
+    context: &str,
 ) -> UiNode {
     let mut left = vec![
         Dropdown::new("composer-runtime-dd", runtimes.active.label.as_str())
@@ -207,7 +173,7 @@ pub(super) fn context_strip(
             ],
         ));
     }
-    let right = context_strip_right(runtimes, providers);
+    let right = context_strip_right(runtimes, providers, context);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -221,13 +187,13 @@ pub(super) fn context_strip(
     )
 }
 
-fn context_strip_right(runtimes: &RuntimeView, providers: &ProvidersView) -> UiNode {
+fn context_strip_right(runtimes: &RuntimeView, providers: &ProvidersView, context: &str) -> UiNode {
     if !providers.state.ready {
         return Action::new("setup-models", "service.ui.shell", "set_view")
             .icon("key-round")
             .label("Connect model")
             .variant(ButtonVariant::Secondary)
-            .payload(json!({ "view": "settings" }))
+            .payload(json!({ "view": "settings", "tab": "agents" }))
             .build();
     }
     if runtimes.active.readiness != RuntimeReadiness::Ready
@@ -246,7 +212,7 @@ fn context_strip_right(runtimes: &RuntimeView, providers: &ProvidersView) -> UiN
         .disabled(runtimes.active.readiness == RuntimeReadiness::SettingUp)
         .build();
     }
-    nodes::text("Enter to send", TextSize::Xs, UiTone::Muted)
+    nodes::text(context, TextSize::Xs, UiTone::Muted)
 }
 
 fn runtime_items(runtimes: &RuntimeView) -> Vec<DropdownItem> {
@@ -365,7 +331,7 @@ fn manage_workspaces_item() -> DropdownItem {
         service: "service.ui.shell".to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "set_view".to_owned(),
-        payload: json!({ "view": "settings" }),
+        payload: json!({ "view": "settings", "tab": "agents" }),
         pin: None,
     }
 }
@@ -481,7 +447,7 @@ fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
         service: "service.ui.shell".to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "set_view".to_owned(),
-        payload: json!({ "view": "settings" }),
+        payload: json!({ "view": "settings", "tab": "agents" }),
         pin: None,
     });
     items
@@ -650,18 +616,18 @@ pub(super) fn starters() -> UiNode {
         (
             "starter-tests",
             "terminal",
-            "Run test suite",
-            "Run the project's test or check suite using run_command and report the results.",
+            "Find missing tests",
+            "Review the current changes and identify important behaviors that need tests.",
         ),
     ];
     let chips = entries
         .iter()
         .map(|(id, icon, label, prompt)| {
-            Action::new(id, SERVICE, "send_quick_prompt")
+            Action::new(id, "client.input", "insert")
                 .icon(icon)
                 .label(label)
                 .variant(ButtonVariant::Secondary)
-                .payload(json!({ "prompt": prompt }))
+                .payload(json!({ "field_id": "prompt", "text": prompt }))
                 .build()
         })
         .collect();

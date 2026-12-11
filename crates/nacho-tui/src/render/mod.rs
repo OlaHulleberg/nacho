@@ -24,6 +24,7 @@ pub struct RenderCtx<'a> {
     pub palette: Palette,
     pub state: &'a mut TuiState,
     pub overlays: Vec<PendingOverlay<'a>>,
+    pub italic: bool,
     pub parent_bg: ratatui::style::Color,
 }
 
@@ -51,6 +52,7 @@ pub fn render_snapshot(
         palette,
         state,
         overlays: Vec::new(),
+        italic: false,
         parent_bg: palette.canvas,
     };
 

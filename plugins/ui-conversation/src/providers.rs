@@ -129,7 +129,7 @@ pub(crate) fn model_label(state: &ProviderStateRes) -> String {
     if state.ready && !state.active_model.is_empty() {
         let base = active_model_display(state);
         match state.active_reasoning_effort {
-            Some(effort) => format!("{base} · {}", reasoning_label(Some(effort))),
+            Some(effort) => format!("{base} {}", reasoning_label(Some(effort))),
             None => base,
         }
     } else {

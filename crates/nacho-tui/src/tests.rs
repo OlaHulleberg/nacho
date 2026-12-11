@@ -213,9 +213,38 @@ fn composer_typing_and_enter_dispatches_fields_and_clears() {
     assert!(state.input_text("prompt").is_empty());
 }
 
+fn sample_side_panel() -> DropdownSidePanel {
+    DropdownSidePanel {
+        title: "Reasoning".to_owned(),
+        subtitle: None,
+        items: vec![DropdownItem {
+            id: "r-high".to_owned(),
+            label: "High".to_owned(),
+            subtitle: None,
+            icon: None,
+            badge: None,
+            group: None,
+            group_icon: None,
+            subgroup: None,
+            subgroup_icon: None,
+            divider: MenuDivider::None,
+            active: false,
+            disabled: false,
+            tone: UiTone::Default,
+            service: "svc.m".to_owned(),
+            plugin_id: "p.m".to_owned(),
+            action_id: "set_reasoning".to_owned(),
+            payload: json!({ "level": "high" }),
+            pin: None,
+        }],
+        footer_picker: None,
+    }
+}
+
 fn sample_dropdown_snapshot() -> UiSnapshot {
     UiSnapshot {
         root: Some(UiNode::Dropdown {
+            search_placeholder: None,
             id: "model-dd".to_owned(),
             label: "Model".to_owned(),
             subtitle: None,
@@ -246,31 +275,7 @@ fn sample_dropdown_snapshot() -> UiSnapshot {
                 payload: json!({ "model": "a" }),
                 pin: None,
             }],
-            side_panel: Some(DropdownSidePanel {
-                title: "Reasoning".to_owned(),
-                subtitle: None,
-                items: vec![DropdownItem {
-                    id: "r-high".to_owned(),
-                    label: "High".to_owned(),
-                    subtitle: None,
-                    icon: None,
-                    badge: None,
-                    group: None,
-                    group_icon: None,
-                    subgroup: None,
-                    subgroup_icon: None,
-                    divider: MenuDivider::None,
-                    active: false,
-                    disabled: false,
-                    tone: UiTone::Default,
-                    service: "svc.m".to_owned(),
-                    plugin_id: "p.m".to_owned(),
-                    action_id: "set_reasoning".to_owned(),
-                    payload: json!({ "level": "high" }),
-                    pin: None,
-                }],
-                footer_picker: None,
-            }),
+            side_panel: Some(sample_side_panel()),
         }),
         ..UiSnapshot::default()
     }
@@ -398,7 +403,10 @@ async fn renders_live_in_process_kernel_snapshot_at_desktop_and_tiny_sizes() {
 
     let mut state = TuiState::default();
     let full = render_to_string(&snapshot, &mut state, 140, 40);
-    assert!(full.contains("What should we build"));
+    assert!(
+        full.contains("What should we") && full.contains("build?"),
+        "{full}"
+    );
     assert!(full.contains("Ask anything"));
     assert!(state.is_input_focused());
 
@@ -414,7 +422,10 @@ async fn navigates_live_views_and_renders_chat_settings_and_plugins() {
 
     let hero = transport.get_ui_snapshot().await.expect("hero");
     let hero_frame = render_to_string(&hero, &mut state, 120, 30);
-    assert!(hero_frame.contains("What should we build"));
+    assert!(
+        hero_frame.contains("What should we") && hero_frame.contains("build?"),
+        "{hero_frame}"
+    );
 
     let to_settings = nacho_contracts::ui::UiActionReq {
         surface_id: "test".to_owned(),

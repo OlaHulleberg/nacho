@@ -1,4 +1,5 @@
 mod model_switch;
+mod patch;
 mod tools;
 
 use std::collections::BTreeMap;
@@ -85,7 +86,12 @@ pub(crate) fn build(
             }
             "assistant_message" => {
                 let show_actions = !next_in_same_turn(&events[idx + 1..]);
-                turn_items.push(assistant_message(event, show_actions));
+                turn_items.push(assistant_message(
+                    event,
+                    show_actions,
+                    last_model.as_ref(),
+                    providers,
+                ));
             }
             "cancelled" => turn_items.push(cancelled_note()),
             "error" => turn_items.push(error_note(event)),
@@ -155,11 +161,12 @@ fn flush_tool_run(
             idx += 1;
         }
     }
+    rows.extend(batch.iter().filter_map(|event| patch::preview(event, results)));
     let first_seq = batch.first().map_or(0, |event| event.seq);
     out.push(nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(2),
+            gap: Some(6),
             hover_group: Some(format!("tool-run-{first_seq}")),
             animation: Some(nodes::slide_up()),
             ..NodeStyle::default()
@@ -401,7 +408,7 @@ fn user_message(event: &SessionEvent) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(2),
+            gap: Some(6),
             hover_group: Some(group_id),
             animation: Some(nodes::slide_up()),
             ..NodeStyle::default()
@@ -410,7 +417,33 @@ fn user_message(event: &SessionEvent) -> UiNode {
     )
 }
 
-fn assistant_message(event: &SessionEvent, show_actions: bool) -> UiNode {
+fn byline(
+    event: &SessionEvent,
+    model: Option<&model_switch::TurnModelMeta>,
+    providers: &ProvidersView,
+) -> UiNode {
+    let (icon, label) = model
+        .map(|m| model_switch::resolve_display(m, providers, false))
+        .unwrap_or_else(|| ("sparkles".into(), "Assistant".into()));
+    let mut parts = vec![
+        nodes::icon(&icon, 16, UiTone::Default),
+        nodes::bold(label, TextSize::Sm, UiTone::Default),
+    ];
+    if let Some(time) = event.payload["timestamp"]
+        .as_str()
+        .or_else(|| event.payload["created_at"].as_str())
+    {
+        parts.push(nodes::text(time, TextSize::Xs, UiTone::Muted));
+    }
+    nodes::row(8, parts)
+}
+
+fn assistant_message(
+    event: &SessionEvent,
+    show_actions: bool,
+    model: Option<&model_switch::TurnModelMeta>,
+    providers: &ProvidersView,
+) -> UiNode {
     let group_id = format!("msg-{}", event.seq);
     let text = content(&event.payload);
     let markdown = UiNode::Markdown {
@@ -418,14 +451,31 @@ fn assistant_message(event: &SessionEvent, show_actions: bool) -> UiNode {
         content: text.clone(),
         stream_smooth: false,
     };
-    let mut children = vec![markdown];
+    let mut children = vec![byline(event, model, providers)];
+    if let Some(summary) = event.payload["reasoning_summary"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        children.push(UiNode::Collapsible {
+            id: format!("thought-{}", event.seq),
+            title: "Thinking".into(),
+            subtitle: None,
+            trailing: None,
+            icon: Some("sparkles".into()),
+            tone: UiTone::Muted,
+            default_open: false,
+            live: false,
+            children: vec![nodes::text(summary, TextSize::Sm, UiTone::Muted)],
+        });
+    }
+    children.push(markdown);
     if show_actions {
         children.push(assistant_hover_actions(event.seq, &text, &group_id));
     }
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(2),
+            gap: Some(6),
             hover_group: Some(group_id),
             animation: Some(nodes::slide_up()),
             ..NodeStyle::default()

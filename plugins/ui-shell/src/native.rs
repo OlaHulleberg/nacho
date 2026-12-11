@@ -121,6 +121,7 @@ impl ShellNativePlugin {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .finish_render(version, meta);
+        let left = render::visible_rail(&studio, left, &main);
         let surface = render::assemble_surface(left, main, bar, overlay);
         Payload::json(&surface)
     }

@@ -216,6 +216,20 @@ fn handle_term_event(
             state.quit_requested = true;
             false
         }
+        EventOutcome::Dispatch(req) if req.service == "client.input" && req.action_id == "insert" => {
+            if let (Some(field), Some(text)) =
+                (req.payload["field_id"].as_str(), req.payload["text"].as_str())
+            {
+                let buffer = state.ensure_input(field, "");
+                buffer.move_end();
+                if !buffer.is_empty() {
+                    buffer.insert_char(' ');
+                }
+                buffer.insert_str(text);
+                state.focused_id = Some(format!("composer:{field}"));
+            }
+            true
+        }
         EventOutcome::Dispatch(req) => {
             spawn_action(
                 bus.transport.clone(),

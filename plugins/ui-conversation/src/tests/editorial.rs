@@ -1,0 +1,141 @@
+use super::*;
+
+fn catalog_host() -> FakeHost {
+    let items = json!([
+        {"id":"nacho.runtime.registry","name":"Registry","version":"2.0","installed_version":"1.0",
+            "status":"update_available","repo_id":"r","summary":"Operate a workspace","category":"data",
+            "provides":["service.format.a"], "requires":["service.formats", "service.http"],
+            "size_bytes":4096,"sha256":"c0ffee","source_url":"source-path","wasm_url":"binary-path"},
+        {"id":"nacho.ui.registry","name":"Registry","version":"1.0","installed_version":"1.0",
+            "status":"update_available","repo_id":"r","category":"data","provides":["service.format.b"],"requires":["service.formats"]},
+        {"id":"rare","name":"Rare","version":"1.1","repo_id":"r","category":"unusual","provides":["service.lone.a"]},
+    ]);
+    let host = FakeHost {
+        plugin_repos: Mutex::new(json!({"catalog":items, "updates_available":2,
+            "sources":[{"id":"r","name":"Signed","url":"source","fingerprint":"test-key","enabled":true}]})),
+        ..Default::default()
+    };
+    host.seed_studio(json!({"active_view":"plugins","theme_mode":"light"}));
+    host
+}
+
+#[test]
+fn catalog_uses_contract_families_and_keeps_categories_during_search() {
+    let host = catalog_host();
+    let page = render(&host);
+    for value in [
+        "Discover",
+        "Collections",
+        "All plugins",
+        "Load local WASM",
+        "FEATURED COLLECTION",
+        "Editor’s picks",
+        "plugins-category-formats",
+        "plugins-category-other",
+        "Runtime Registry",
+        "UI Registry",
+        "feature-false",
+    ] {
+        assert!(page.contains(value), "missing {value}");
+    }
+    assert!(!page.contains("plugins-category-lone"));
+    assert!(
+        action(
+            &host,
+            "set_plugin_search",
+            json!({"fields":{"plugins_search":"Rare"}})
+        )
+        .ok
+    );
+    let results = render(&host);
+    assert!(results.contains("plugins-category-formats"));
+    assert!(!results.contains("Runtime Registry"));
+    assert!(!results.contains("Editor’s picks"));
+    assert!(results.contains("catalog-rare"));
+}
+
+#[test]
+fn details_expose_review_data_and_updates_distinguish_rebuilds() {
+    let host = catalog_host();
+    assert!(
+        action(
+            &host,
+            "browse_plugins",
+            json!({"detail":"nacho.runtime.registry"})
+        )
+        .ok
+    );
+    let detail = render(&host);
+    for value in [
+        "Access",
+        "Make network requests",
+        "Dependencies",
+        "Security",
+        "Ed25519",
+        "SHA-256",
+        "c0ffee",
+        "test-key",
+        "source-path",
+        "binary-path",
+        "4096 bytes",
+        "1.0",
+        "install_repo_plugin",
+    ] {
+        assert!(detail.contains(value), "missing {value}");
+    }
+    assert!(action(&host, "set_plugin_tab", json!({"tab":"updates"})).ok);
+    let updates = render(&host);
+    for value in [
+        "v1.0 → v2.0",
+        "Rebuilt package",
+        "Update all",
+        "set_plugin_auto_update",
+    ] {
+        assert!(updates.contains(value), "missing {value}");
+    }
+}
+
+#[test]
+fn welcome_art_is_optional_and_active_history_starts_with_the_prompt() {
+    let host = FakeHost::default();
+    let new = render(&host);
+    assert!(new.contains("What should we") && new.contains("build?"));
+    assert!(new.contains("welcome-true") && new.contains("client.input"));
+    assert!(action(&host, "set_artwork", json!({"checked":false})).ok);
+    assert!(!render(&host).contains("welcome-true"));
+    host.seed_studio(json!({"selected_session_id":"s","focus":true,"artwork":true}));
+    host.events.lock().unwrap().insert(
+        "s".into(),
+        vec![
+            tool_event(1, "user_message", json!({"content":"Inspect changes"})),
+            tool_event(
+                2,
+                "tool_call",
+                json!({"call_id":"x","name":"edit_file",
+            "arguments":{"path":"file.rs","old_text":"a","new_text":"b"}}),
+            ),
+            tool_event(
+                3,
+                "tool_result",
+                json!({"call_id":"x","result":{"ok":true,"additions":1,"deletions":1}}),
+            ),
+        ],
+    );
+    let active = render(&host);
+    assert!(active.contains("diff_view") && active.contains("Exit focus"));
+    assert!(!active.contains("mock-right-drawer"));
+    assert!(!active.contains("data_base64"));
+    let root: Value = serde_json::from_str(&active).unwrap();
+    let stream = find_scroll(&root["root"]).unwrap();
+    assert_eq!(
+        stream["children"][0]["children"][0]["style"]["hover_group"],
+        "msg-1"
+    );
+}
+
+fn find_scroll(node: &Value) -> Option<&Value> {
+    if node["id"] == "chat-scroll" {
+        return Some(node);
+    }
+    node["children"].as_array()?.iter().find_map(find_scroll)
+}

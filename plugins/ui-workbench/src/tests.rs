@@ -314,7 +314,7 @@ fn changes_drawer_renders_branch_summary_and_real_diff() {
     }));
     let tree = render(&host);
     for needle in [
-        "\"width\":312",
+        "\"width\":354",
         "\"max_height_pct\":100",
         "slide_left",
         "Changes 1",

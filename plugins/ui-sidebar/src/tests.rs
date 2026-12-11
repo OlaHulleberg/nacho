@@ -700,3 +700,18 @@ fn runtime_list(remote_readiness: RuntimeReadiness, default_runtime_id: &str) ->
         default_runtime_id: default_runtime_id.to_owned(),
     }
 }
+
+#[test]
+fn modal_rename_and_search_keep_the_selected_session() {
+    let host = FakeHost::default();
+    host.seed_session("s", "Old title", None);
+    assert!(action(&host, "rename_thread", json!({"session_id":"s"})).ok);
+    assert!(render(&host).contains("title-s"));
+    assert!(action(&host, "save_title", json!({"fields":{"title-s":"New title"}})).ok);
+    assert!(action(&host, "open_search", Value::Null).ok);
+    assert!(render(&host).contains("thread-dialog"));
+    assert!(action(&host, "search_submit", json!({"value":"new title"})).ok);
+    assert_eq!(host.studio()["selected_session_id"], "s");
+    assert!(!render(&host).contains("thread-dialog"));
+    assert!(render(&host).contains("New title"));
+}

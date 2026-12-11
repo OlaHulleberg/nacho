@@ -116,6 +116,8 @@ pub enum UiNode {
     },
     Dropdown {
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_placeholder: Option<String>,
         label: String,
         #[serde(default)]
         subtitle: Option<String>,

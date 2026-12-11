@@ -1,3 +1,4 @@
+pub(crate) mod navigation;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::accounts::{AccountProvider, AccountStatus, ListAccountsRes};
@@ -27,7 +28,6 @@ struct ThreadMeta<'a> {
     studio: &'a StudioState,
     sidebar_ui: &'a SidebarUiState,
     runtimes: &'a RuntimeView,
-    project_name: &'a str,
     provider_icon: Option<&'a str>,
     child_counts: &'a BTreeMap<String, usize>,
     running_ids: &'a BTreeSet<String>,
@@ -73,13 +73,15 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
     let (studio, (runtimes, accounts)) =
         join2(state::load(host), join2(runtime::load(host), load_accounts(host))).await;
     let studio = studio?;
-    let views = load_shell_views(host).await;
-    let root = if studio.sidebar_open {
-        let ((sessions, projects), (provider_icon, sidebar_ui)) = join2(
+    let (views, sidebar_ui) = join2(load_shell_views(host), state::load_sidebar_ui(host)).await;
+    let updates = navigation::updates(host).await;
+    let mut root = if studio.sidebar_open {
+        let ((mut sessions, projects), provider_icon) = join2(
             join2(load_sessions(host), projects::load(host)),
-            join2(load_provider_icon(host), state::load_sidebar_ui(host)),
+            load_provider_icon(host),
         )
         .await;
+        navigation::apply_titles(&studio, &mut sessions);
         let running_ids = load_running_sessions(host, &sessions).await;
         let list_input = ThreadListInput {
             studio: &studio,
@@ -97,17 +99,23 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
         .await;
         let mut children = vec![top_bar()];
         children.extend(top_ext);
-        children.push(search(&studio));
+        children.push(navigation::shortcuts());
         children.push(threads(&list_input));
         if let Some(archived) = archived_dock(&list_input) {
             children.push(archived);
         }
         children.extend(footer_ext);
+        children.push(navigation::destinations(&studio, updates));
         children.push(profile_dock(&studio, &runtimes, &accounts, &views));
         nodes::panel(children)
     } else {
-        compact_rail(&studio, &runtimes, &accounts, &views)
+        compact_rail(&studio, &runtimes, &accounts, &views, updates)
     };
+    if (sidebar_ui.search_open || sidebar_ui.rename.is_some())
+        && let UiNode::Box { children, .. } = &mut root
+    {
+        children.push(navigation::modal(host, &studio, &sidebar_ui).await);
+    }
     Ok(UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),
@@ -140,6 +148,7 @@ fn compact_rail(
     runtimes: &RuntimeView,
     accounts: &ListAccountsRes,
     views: &[ShellViewExt],
+    updates: u64,
 ) -> UiNode {
     let expand_bar = nodes::boxed(
         NodeStyle {
@@ -185,10 +194,21 @@ fn compact_rail(
         },
         vec![profile_menu(studio, runtimes, accounts, views, true)],
     );
-    nodes::compact_panel(vec![expand_bar, top_actions, UiNode::Spacer, bottom])
+    nodes::compact_panel(vec![
+        expand_bar,
+        top_actions,
+        Action::new("rail-search", SERVICE, "open_search")
+            .icon("search")
+            .tooltip("Search (Ctrl+K)")
+            .variant(ButtonVariant::Icon)
+            .build(),
+        UiNode::Spacer,
+        navigation::destinations(studio, updates),
+        bottom,
+    ])
 }
 
-async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
+pub(crate) async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
     call_json::<_, _, ListSessionsRes>(host, services::SESSION, "list_sessions", &Value::Null)
         .await
         .map_or_else(|_| Vec::new(), |response| response.sessions)
@@ -235,17 +255,12 @@ fn top_bar() -> UiNode {
             UiNode::WindowControls,
             UiNode::Avatar {
                 asset: "nacho-logo".to_owned(),
-                size: Some(18),
-                rounded: Some(5),
+                size: Some(26),
+                rounded: Some(6),
             },
             nodes::label("Nacho", TextSize::Sm, UiTone::Default, true),
         ],
     );
-    let new_btn = Action::new("rail-new-thread", SERVICE, "new_thread")
-        .icon("square-pen")
-        .tooltip("New thread")
-        .variant(ButtonVariant::Icon)
-        .build();
     let toggle = Action::new("rail-toggle", "service.ui.shell", "toggle_sidebar")
         .icon("panel-left")
         .tooltip("Collapse sidebar")
@@ -255,48 +270,7 @@ fn top_bar() -> UiNode {
     style.padding_x = Some(12);
     style.border = Some(BorderSide::Bottom);
     style.window_region = WindowRegion::Drag;
-    nodes::boxed(style, vec![brand, nodes::row(2, vec![new_btn, toggle])])
-}
-
-fn search(studio: &StudioState) -> UiNode {
-    let input = nodes::boxed(
-        NodeStyle {
-            flex_grow: Some(1),
-            ..NodeStyle::default()
-        },
-        vec![UiNode::TextInput {
-            field_id: "sidebar_search".to_owned(),
-            placeholder: "Search threads".to_owned(),
-            value: studio.search_query.clone(),
-            icon: Some("search".to_owned()),
-            shortcut_hint: Some("Ctrl+K".to_owned()),
-            masked: false,
-            service: SERVICE.to_owned(),
-            plugin_id: ID.to_owned(),
-            submit_action: Some("set_search".to_owned()),
-        }],
-    );
-    let workspaces = Action::new(
-        "rail-project-switch",
-        "service.ui.conversation",
-        "set_settings_tab",
-    )
-    .icon("folder")
-    .tooltip("Workspaces")
-    .variant(ButtonVariant::Icon)
-    .payload(json!({ "tab": "workspaces" }))
-    .build();
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            gap: Some(4),
-            padding_x: Some(10),
-            padding_y: Some(8),
-            ..NodeStyle::default()
-        },
-        vec![input, workspaces],
-    )
+    nodes::boxed(style, vec![brand, toggle])
 }
 
 fn root_ancestor<'a>(session_id: &'a str, sessions: &'a [SessionMeta]) -> &'a str {
@@ -360,7 +334,9 @@ fn threads(input: &ThreadListInput<'_>) -> UiNode {
     let child_counts = count_running_subagents(input.sessions, input.running_ids);
     let effective_running = expand_running_to_roots(input.sessions, input.running_ids);
     let meta = build_thread_meta(input, &child_counts, &effective_running);
-    let children = if matched.is_empty() {
+    let children = if query.is_empty() {
+        navigation::grouped(input, &meta, &matched)
+    } else if matched.is_empty() {
         empty_threads(&query)
     } else {
         matched
@@ -395,16 +371,10 @@ fn build_thread_meta<'a>(
         .selected_session_id
         .as_deref()
         .map(|id| root_ancestor(id, input.sessions));
-    let project_name = input
-        .projects
-        .active
-        .as_ref()
-        .map_or("No project", |project| project.name.as_str());
     ThreadMeta {
         studio: input.studio,
         sidebar_ui: input.sidebar_ui,
         runtimes: input.runtimes,
-        project_name,
         provider_icon: input.provider_icon,
         child_counts,
         running_ids: effective_running,
@@ -520,7 +490,7 @@ fn empty_threads(query: &str) -> Vec<UiNode> {
     )]
 }
 
-fn matches(session: &SessionMeta, query: &str) -> bool {
+pub(crate) fn matches(session: &SessionMeta, query: &str) -> bool {
     query.is_empty()
         || session.title.to_lowercase().contains(query)
         || session.id.to_lowercase().contains(query)
@@ -583,11 +553,11 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
         && (meta.studio.selected_session_id.as_deref() == Some(session.id.as_str())
             || meta.active_root_id == Some(session.id.as_str()));
     let group_id = format!("thread-row-{}", session.id);
-    let top_row = thread_card_top(meta, session, &group_id, selected);
+
     let title = nodes::label(
-        truncate_label(&session.title, 32),
+        truncate_label(&session.title, 31),
         TextSize::Sm,
-        UiTone::Default,
+        if selected { UiTone::Accent } else { UiTone::Default },
         selected,
     );
     let archiving = meta.sidebar_ui.archiving_session_id.as_deref() == Some(session.id.as_str());
@@ -598,14 +568,15 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
         repeat: false,
         live: true,
     });
-    let bottom_row = thread_card_bottom(meta, session);
+    let bottom_row = thread_card_bottom(meta, session, &group_id);
     UiNode::Clickable {
         id: format!("thread-{}", session.id),
         style: NodeStyle {
             axis: Axis::Vertical,
             padding_x: Some(10),
-            padding_y: Some(9),
-            gap: Some(5),
+            padding_y: Some(6),
+            gap: Some(2),
+            bg: selected.then_some(SurfaceBg::AccentSoft),
             radius: Some(9),
             hover_group: Some(group_id),
             animation,
@@ -616,34 +587,22 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
         plugin_id: ID.to_owned(),
         action_id: "select_session".to_owned(),
         payload: json!({ "session_id": &session.id }),
-        children: vec![top_row, title, bottom_row],
+        children: vec![navigation::thread_heading(title, selected), bottom_row],
         context_menu: thread_context_menu(session),
     }
 }
 
 fn thread_context_menu(session: &SessionMeta) -> Vec<DropdownItem> {
-    let mut items = vec![
-        DropdownItem {
-            id: format!("ctx-copy-id-{}", session.id),
-            label: "Copy thread ID".to_owned(),
-            subtitle: Some(session.id.clone()),
-            icon: Some("copy".to_owned()),
-            badge: None,
-            group: None,
-            group_icon: None,
-            subgroup: None,
-            subgroup_icon: None,
-            divider: MenuDivider::None,
-            active: false,
-            disabled: false,
-            tone: UiTone::Default,
-            service: "client.clipboard".to_owned(),
-            plugin_id: ID.to_owned(),
-            action_id: "copy".to_owned(),
-            payload: json!({ "text": &session.id }),
-            pin: None,
-        },
-    ];
+    let mut items = vec![copy_id(session)];
+    items.push(menu_action_item(ThreadMenuSpec {
+        id: format!("ctx-rename-{}", session.id),
+        label: "Rename thread",
+        icon: "pencil",
+        tone: UiTone::Default,
+        action_id: "rename_thread",
+        session_id: &session.id,
+        divider: MenuDivider::None,
+    }));
     if session.archived {
         items.push(menu_action_item(ThreadMenuSpec {
             id: format!("ctx-restore-thread-{}", session.id),
@@ -710,51 +669,6 @@ fn menu_action_item(spec: ThreadMenuSpec<'_>) -> DropdownItem {
     }
 }
 
-fn thread_card_top(
-    meta: &ThreadMeta<'_>,
-    session: &SessionMeta,
-    group_id: &str,
-    selected: bool,
-) -> UiNode {
-    let running = meta.running_ids.contains(&session.id);
-    let left = nodes::row(
-        6,
-        vec![
-            project_badge(meta.project_name, selected || running),
-            nodes::label(
-                truncate_label(meta.project_name, 16),
-                TextSize::Xs,
-                UiTone::Muted,
-                false,
-            ),
-        ],
-    );
-    let mut right_items = Vec::new();
-    if running {
-        right_items.push(UiNode::Spinner {
-            label: None,
-            size: Some(12),
-        });
-        right_items.push(nodes::label("Working", TextSize::Xs, UiTone::Accent, true));
-    } else if session.parent_session_id.is_some() {
-        let (icon_name, kind_label) = child_badge(&session.title);
-        right_items.push(nodes::icon(icon_name, 11, UiTone::Muted));
-        right_items.push(nodes::label(kind_label, TextSize::Xs, UiTone::Muted, false));
-    }
-    right_items.push(archive_trigger(session, group_id));
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            height: Some(18),
-            align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            gap: Some(6),
-            ..NodeStyle::default()
-        },
-        vec![left, nodes::row(5, right_items)],
-    )
-}
-
 fn child_badge(title: &str) -> (&'static str, &'static str) {
     if title.starts_with('@') {
         ("users", "Swarm")
@@ -797,7 +711,7 @@ fn archive_trigger(session: &SessionMeta, group_id: &str) -> UiNode {
     )
 }
 
-fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
+fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta, group_id: &str) -> UiNode {
     let target = meta.runtimes.target_for(&session.id);
     let left = nodes::row(
         6,
@@ -812,6 +726,17 @@ fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
         ],
     );
     let mut right_items = Vec::new();
+    if meta.running_ids.contains(&session.id) {
+        right_items.push(UiNode::Spinner {
+            label: Some("Working".into()),
+            size: Some(12),
+        });
+    } else if session.parent_session_id.is_some() {
+        let (icon, label) = child_badge(&session.title);
+        right_items.push(nodes::icon(icon, 11, UiTone::Muted));
+        right_items.push(nodes::label(label, TextSize::Xs, UiTone::Muted, false));
+    }
+    right_items.push(archive_trigger(session, group_id));
     let child_count = meta.child_counts.get(&session.id).copied().unwrap_or(0);
     if child_count > 0 {
         right_items.push(nodes::icon("bot", 12, UiTone::Warning));
@@ -930,6 +855,7 @@ fn profile_menu(
     let (title, subtitle, tone) = profile_summary(runtimes, accounts);
     let label = if compact { String::new() } else { title };
     UiNode::Dropdown {
+        search_placeholder: None,
         id: "sidebar-profile-menu".to_owned(),
         label,
         subtitle: (!compact).then_some(subtitle),
@@ -1076,7 +1002,7 @@ fn studio_menu_items(studio: &StudioState, views: &[ShellViewExt]) -> Vec<Dropdo
             active: studio.active_view == view,
             service: "service.ui.shell",
             action_id: "set_view",
-            payload: json!({ "view": view }),
+            payload: json!({ "view": view, "tab":"appearance" }),
         }
         .build()
     })
@@ -1170,5 +1096,28 @@ impl MenuItemSpec<'_> {
             payload: self.payload,
             pin: None,
         }
+    }
+}
+
+fn copy_id(session: &SessionMeta) -> DropdownItem {
+    DropdownItem {
+        id: format!("ctx-copy-id-{}", session.id),
+        label: "Copy thread ID".to_owned(),
+        subtitle: Some(session.id.clone()),
+        icon: Some("copy".to_owned()),
+        badge: None,
+        group: None,
+        group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
+        divider: MenuDivider::None,
+        active: false,
+        disabled: false,
+        tone: UiTone::Default,
+        service: "client.clipboard".to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "copy".to_owned(),
+        payload: json!({ "text": &session.id }),
+        pin: None,
     }
 }

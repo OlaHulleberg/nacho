@@ -17,6 +17,7 @@ import { DRAWER_BREAKPOINT, swipeHandlers } from "../mobile.js";
  * @typedef {{ name: string, icon: string | null }} DropdownGroup
  * @typedef {{
  *   searchable: boolean,
+ *   placeholder: string,
  *   groups: DropdownGroup[],
  *   hasRail: boolean,
  *   hasPinnable: boolean,
@@ -112,7 +113,7 @@ export function defaultGroup(groups, body, hasPinnable) {
 export function dropdownModel(node, state) {
   const items = node.items ?? [];
   const hasPinnable = items.some((item) => item.pin !== null && item.pin !== undefined);
-  const searchable = items.length > SEARCH_THRESHOLD || hasPinnable;
+  const searchable = Boolean(node.search_placeholder) || items.length > SEARCH_THRESHOLD || hasPinnable;
   const groups = collectGroups(items);
   const hasRail = searchable && groups.length > 0;
   const { body, footer } = splitFooterItems(items, hasRail);
@@ -126,7 +127,7 @@ export function dropdownModel(node, state) {
     node.side_panel && ((node.side_panel.items ?? []).length > 0 || (node.side_panel.footer_picker?.options ?? []).length > 0)
       ? node.side_panel
       : null;
-  return { searchable, groups, hasRail, hasPinnable, selectedGroup, filtered: filterItems(body, query, selectedGroup, hasPinnable), footer, query, sidePanel };
+  return { searchable, placeholder: node.search_placeholder ?? "Search…", groups, hasRail, hasPinnable, selectedGroup, filtered: filterItems(body, query, selectedGroup, hasPinnable), footer, query, sidePanel };
 }
 
 /**
@@ -343,8 +344,8 @@ function mainColumn(model, ctx) {
           h("input", {
             class: "n-menu-search-input",
             type: "search",
-            placeholder: "Search…",
-            "aria-label": "Search",
+            placeholder: model.placeholder,
+            "aria-label": model.placeholder,
             autocomplete: "off",
             spellcheck: "false",
             on: {
@@ -364,6 +365,7 @@ function mainColumn(model, ctx) {
             },
           }),
           h("span", { class: "n-menu-count" }, String(model.filtered.length)),
+          !ctx.viewport.coarse ? h("kbd", { class: "n-menu-key" }, "Esc") : null,
         ])
       : null,
     list,
@@ -405,7 +407,7 @@ function groupRail(node, model, ctx) {
       icon(iconName, 15),
     );
   return h("div", { class: "n-rail" }, [
-    tab(null, "star", model.hasPinnable ? "Pinned" : "All"),
+    tab(null, "star", model.hasPinnable ? "Favorites" : "All"),
     ...model.groups.map((group) => tab(group.name, group.icon ?? "sparkles", group.name)),
   ]);
 }
@@ -485,15 +487,13 @@ function sideFooterPicker(picker, ctx, hasTop) {
               : {
                   click: (/** @type {MouseEvent} */ event) => {
                     event.stopPropagation();
-                    void ctx.dispatch(
-                      {
-                        service: opt.service ?? "",
-                        plugin_id: opt.plugin_id ?? "",
-                        action_id: opt.action_id ?? "",
-                        payload: opt.payload ?? {},
-                      },
-                      opt.id,
-                    );
+                    void ctx.dispatch({
+                      surface_id: opt.id,
+                      service: opt.service ?? "",
+                      plugin_id: opt.plugin_id ?? "",
+                      action_id: opt.action_id ?? "",
+                      payload: opt.payload ?? {},
+                    });
                   },
                 },
           },

@@ -24,7 +24,7 @@ use crate::ui_renderer::{RenderCtx, render_children, tone_badge_colors, tone_fg}
 use self::buttons::{hover_icon_path, render_action_button, render_button};
 use self::dropdown::render_dropdown;
 pub(crate) use self::dropdown::{dropdown_menu_shell, render_dropdown_anchor};
-use self::inputs::render_text_input;
+pub(crate) use self::inputs::render_text_input;
 
 pub fn render_control_node(
     rctx: &mut RenderCtx<'_, '_>,
@@ -38,7 +38,7 @@ pub fn render_control_node(
         UiNode::ListItem { .. } => render_list_item(rctx, node, path),
         UiNode::ToggleSwitch { .. } => render_toggle_switch(rctx, node, path),
         UiNode::Collapsible { .. } => render_collapsible(rctx, node, path),
-        UiNode::TextInput { .. } => render_text_input(rctx, node),
+        UiNode::TextInput { .. } => render_text_input(rctx, node, None),
         UiNode::Composer { .. } => crate::render_composer::render_composer(rctx, node, path),
         UiNode::WindowControls => render_window_controls(rctx),
         _ => div().into_any_element(),

@@ -1,6 +1,8 @@
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod api;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod art;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod cache;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod chat;

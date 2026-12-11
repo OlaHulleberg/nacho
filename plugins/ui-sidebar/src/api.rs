@@ -27,16 +27,28 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let _ = call_void(host, "service.ui.shell", "register_slot_provider", &request).await;
     let keybindings = RegisterKeybindingsReq {
         plugin_id: ID.to_owned(),
-        bindings: vec![UiKeybinding {
-            id: "nacho.ui.sidebar.new-thread".to_owned(),
-            plugin_id: ID.to_owned(),
-            chord: "cmd+n".to_owned(),
-            scope: KeybindingScope::Global,
-            service: SERVICE.to_owned(),
-            action_id: "new_thread".to_owned(),
-            payload: json!({}),
-            priority: 0,
-        }],
+        bindings: vec![
+            UiKeybinding {
+                id: "nacho.ui.sidebar.search".to_owned(),
+                plugin_id: ID.to_owned(),
+                chord: "cmd+k".to_owned(),
+                scope: KeybindingScope::Global,
+                service: SERVICE.into(),
+                action_id: "open_search".into(),
+                payload: Value::Null,
+                priority: 0,
+            },
+            UiKeybinding {
+                id: "nacho.ui.sidebar.new-thread".to_owned(),
+                plugin_id: ID.to_owned(),
+                chord: "cmd+n".to_owned(),
+                scope: KeybindingScope::Global,
+                service: SERVICE.to_owned(),
+                action_id: "new_thread".to_owned(),
+                payload: json!({}),
+                priority: 0,
+            },
+        ],
     };
     let _ = call_void(host, services::UI, "register_keybindings", &keybindings).await;
     Ok(())
@@ -60,19 +72,92 @@ pub(crate) async fn dispatch<H: Host>(
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
     let response = match request.action_id.as_str() {
-        "new_thread" => new_thread(host).await?,
+        "new_thread" => new_thread(host, &request.payload).await?,
+        "open_search" | "close_modal" | "rename_thread" | "toggle_project" | "save_title" | "pick_thread" => {
+            navigation(host, &request).await?
+        }
         "archive_session" => archive_session(host, &request.payload).await?,
         "unarchive_session" => unarchive_session(host, &request.payload).await?,
         "toggle_archived" => toggle_archived(host).await?,
         "delete_session" => delete_session(host, &request.payload).await?,
+        "search_submit" => submit_search(host, &request.payload).await?,
         "set_search" => set_search(host, &request.payload).await?,
         other => failed(format!("unsupported action {other}")),
     };
     encode(&response)
 }
 
-async fn new_thread<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+async fn navigation<H: Host>(host: &H, req: &UiActionReq) -> Result<UiActionRes, HostError> {
+    let mut ui = state::load_sidebar_ui(host).await;
     let mut studio = state::load(host).await?;
+    let id = state::payload_string(&req.payload, "session_id");
+    match req.action_id.as_str() {
+        "open_search" => {
+            ui.search_open = true;
+            ui.rename = None;
+            studio.preferences.remove("focus");
+            studio.active_view = state::CHAT.into();
+        }
+        "toggle_project" => {
+            if let Some(id) = state::payload_string(&req.payload, "project_id")
+                && !ui.collapsed.remove(&id)
+            {
+                ui.collapsed.insert(id);
+            }
+        }
+        "rename_thread" => ui.rename = id,
+        "save_title" => {
+            let Some(id) = ui.rename.take() else {
+                return Ok(failed("No thread selected".into()));
+            };
+            let field = format!("title-{id}");
+            let title = req.payload["fields"][&field]
+                .as_str()
+                .or_else(|| req.payload["value"].as_str())
+                .unwrap_or_default()
+                .trim();
+            if title.is_empty() {
+                return Ok(failed("Enter a title".into()));
+            }
+            studio
+                .preferences
+                .entry("thread_titles")
+                .or_insert_with(|| json!({}))[&id] = json!(title.chars().take(160).collect::<String>());
+        }
+        _ => {
+            if req.action_id == "pick_thread" && id.is_some() {
+                studio.selected_session_id = id;
+                studio.active_view = state::CHAT.into();
+            }
+            ui.search_open = false;
+            ui.rename = None;
+            studio.search_query.clear();
+        }
+    }
+    state::save_sidebar_ui(host, &ui).await?;
+    state::save(host, &studio).await?;
+    state::emit_updated(host).await?;
+    Ok(done(Value::Null))
+}
+
+async fn new_thread<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    if let Some(project) = state::payload_string(payload, "project_id") {
+        let result = host
+            .call(services::PROJECTS, "select", json!({"project_id":project}))
+            .await;
+        if let Err(error) = result
+            && !project.is_empty()
+        {
+            return Ok(failed(error.message));
+        }
+    }
+    let mut studio = state::load(host).await?;
+    let mut ui = state::load_sidebar_ui(host).await;
+    if ui.search_open {
+        ui.search_open = false;
+        state::save_sidebar_ui(host, &ui).await?;
+    }
+    studio.search_query.clear();
     studio.selected_session_id = None;
     studio.active_view = state::CHAT.to_owned();
     studio.status_banner = None;
@@ -172,8 +257,44 @@ async fn delete_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     Ok(done(json!({ "deleted": id })))
 }
 
+async fn submit_search<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let mut studio = state::load(host).await?;
+    let query = payload["fields"]["sidebar_search"]
+        .as_str()
+        .or_else(|| payload["value"].as_str())
+        .unwrap_or(&studio.search_query)
+        .trim()
+        .to_lowercase();
+    let mut sessions = render::load_sessions(host).await;
+    render::navigation::apply_titles(&studio, &mut sessions);
+    if let Some(session) = sessions
+        .iter()
+        .find(|s| !s.is_subagent() && render::matches(s, &query))
+    {
+        studio.selected_session_id = Some(session.id.clone());
+        studio.active_view = state::CHAT.into();
+        studio.search_query.clear();
+        let mut ui = state::load_sidebar_ui(host).await;
+        ui.search_open = false;
+        state::save_sidebar_ui(host, &ui).await?;
+        state::save(host, &studio).await?;
+        state::emit_updated(host).await?;
+        return Ok(done(Value::Null));
+    }
+    let projects = crate::projects::load(host).await;
+    if let Some(project) = projects
+        .projects
+        .iter()
+        .find(|p| p.name.to_lowercase().contains(&query))
+    {
+        return new_thread(host, &json!({"project_id":project.id})).await;
+    }
+    Ok(failed("No matching thread or project".into()))
+}
+
 async fn set_search<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let text = state::payload_string(payload, "text")
+    let text = state::payload_string(&payload["fields"], "sidebar_search")
+        .or_else(|| state::payload_string(payload, "text"))
         .or_else(|| state::payload_string(payload, "value"))
         .unwrap_or_default();
     let mut studio = state::load(host).await?;

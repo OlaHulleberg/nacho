@@ -542,6 +542,7 @@ fn kernel() -> Value {
 
 mod attachments;
 mod commands;
+mod editorial;
 mod suggest;
 
 #[test]
@@ -572,12 +573,21 @@ fn plugins_page_exposes_all_plugins_uniformly_with_controls() {
         "plugin-unload-nacho.provider.anthropic",
         "Provides: service.provider.anthropic",
         "toggle_plugin",
-        "unload_plugin",
+        "confirm_remove",
         "load_plugin_file",
         "<svg viewBox=\\\"0 0 24 24\\\"></svg>",
     ] {
         assert!(tree.contains(needle), "missing {needle}");
     }
+    assert!(
+        action(
+            &host,
+            "browse_plugins",
+            json!({"detail":"nacho.ui.shell","confirm_remove":true})
+        )
+        .ok
+    );
+    assert!(render(&host).contains("unload_plugin"));
     assert!(!tree.contains("Protected core runtime"));
     assert!(!tree.contains("Providers & Runtimes"));
     assert!(!tree.contains("Marketplace"));
@@ -1025,7 +1035,7 @@ fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
         );
     let tree = render(&host);
     for needle in [
-        "claude-sonnet-4-5 · High",
+        "claude-sonnet-4-5 High",
         "\"title\":\"Thinking Level\"",
         "\"subtitle\":\"claude-sonnet-4-5\"",
         "\"id\":\"reasoning-level-auto\"",

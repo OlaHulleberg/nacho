@@ -1,3 +1,4 @@
+mod accounts;
 mod providers;
 mod runtimes;
 
@@ -21,8 +22,9 @@ use self::providers::providers_section;
 use self::runtimes::runtimes_section;
 use crate::runtime;
 use crate::state::StudioState;
-const SECTIONS: [(&str, &str, &str, i32); 5] = [
-    ("models", "Models", "sparkles", 10),
+const SECTIONS: [(&str, &str, &str, i32); 6] = [
+    ("models", "Model providers", "sparkles", 15),
+    ("accounts", "Accounts", "user", 30),
     ("runtimes", "Runtimes", "cpu", 20),
     ("workspaces", "Workspaces", "folder", 40),
     ("appearance", "Appearance", "monitor", 50),
@@ -169,6 +171,7 @@ async fn pane_content<H: Host>(
     }
     children.push(match view.current {
         "runtimes" => runtimes_section(view.runtimes),
+        "accounts" => accounts::section(host).await,
         "workspaces" => projects_section(view.projects),
         "appearance" => appearance_section(view.studio),
         "permissions" => permissions_section(perms),
@@ -206,7 +209,8 @@ fn tab_label(tab: &str, extras: &[ExtraSection]) -> String {
         "workspaces" => "Workspaces",
         "appearance" => "Appearance",
         "permissions" => "Permissions",
-        _ => "Models",
+        "accounts" => "Accounts",
+        _ => "Model providers",
     }
     .to_owned()
 }
@@ -283,7 +287,7 @@ fn settings_nav(view: NavView<'_>) -> UiNode {
             padding_y: Some(6),
             ..NodeStyle::default()
         },
-        vec![nodes::text("Configuration", TextSize::Xs, UiTone::Muted)],
+        vec![crate::art::display("Settings", 26, false, None)],
     )];
     for (_, id, label, icon, badge) in entries {
         items.push(settings_nav_item(
@@ -313,16 +317,12 @@ fn settings_nav(view: NavView<'_>) -> UiNode {
 fn builtin_nav_badge(id: &str, view: &NavView<'_>) -> Option<String> {
     match id {
         "models" => Some(if view.providers.state.ready { "Ready" } else { "Setup" }.to_owned()),
-        "runtimes" => Some(if view.runtimes.default_runtime_id == "local" {
-            "Local".to_owned()
-        } else {
-            "Cloud".to_owned()
-        }),
+        "runtimes" => Some(view.runtimes.runtimes.len().to_string()),
         "workspaces" => Some(view.projects.projects.len().to_string()),
         "appearance" => Some(if view.studio.theme_mode == "light" {
-            "Light".to_owned()
+            "Day".to_owned()
         } else {
-            "Dark".to_owned()
+            "Night".to_owned()
         }),
         _ => None,
     }
@@ -358,7 +358,7 @@ pub(super) fn section_title(title: &str, subtitle: &str) -> UiNode {
             ..NodeStyle::default()
         },
         vec![
-            nodes::bold(title, TextSize::Lg, UiTone::Default),
+            crate::art::display(title, 32, false, None),
             nodes::text(subtitle, TextSize::Xs, UiTone::Muted),
         ],
     )
@@ -494,21 +494,15 @@ pub(super) fn group_row(children: Vec<UiNode>) -> UiNode {
 }
 
 fn appearance_section(studio: &StudioState) -> UiNode {
-    let heading = nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(4),
-            ..NodeStyle::default()
-        },
-        vec![
-            nodes::bold("Appearance & Window", TextSize::Lg, UiTone::Default),
-            nodes::text(
-                "Customize window decorations and theme mode.",
-                TextSize::Xs,
-                UiTone::Muted,
-            ),
+    let heading = section_title("Appearance", "Choose a reading theme and window style.");
+    let themes = UiNode::Grid {
+        columns: 2,
+        gap: 14,
+        children: vec![
+            theme_choice(studio, "light", "Day"),
+            theme_choice(studio, "dark", "Night"),
         ],
-    );
+    };
     let titlebar_row = toggle_setting_row(ToggleRowSpec {
         id: "settings-system-titlebar",
         title: "System titlebar",
@@ -517,20 +511,20 @@ fn appearance_section(studio: &StudioState) -> UiNode {
         service: "service.ui.shell",
         action_id: "set_system_titlebar",
     });
-    let dark_mode_row = toggle_setting_row(ToggleRowSpec {
-        id: "settings-dark-mode",
-        title: "Dark mode",
-        subtitle: "Use OLED dark canvas or crisp light appearance.",
-        checked: studio.theme_mode != "light",
-        service: "service.ui.theme",
-        action_id: "toggle_mode",
+    let artwork = toggle_setting_row(ToggleRowSpec {
+        id: "settings-artwork",
+        title: "Landscape artwork",
+        subtitle: "Show a landscape above the composer in new threads.",
+        checked: crate::art::enabled(studio),
+        service: SERVICE,
+        action_id: "set_artwork",
     });
     let card = nodes::boxed(
         settings_group_style(),
         vec![
             group_row(vec![titlebar_row]),
             UiNode::Divider,
-            group_row(vec![dark_mode_row]),
+            group_row(vec![artwork]),
         ],
     );
     nodes::boxed(
@@ -539,8 +533,37 @@ fn appearance_section(studio: &StudioState) -> UiNode {
             gap: Some(16),
             ..NodeStyle::default()
         },
-        vec![heading, card],
+        vec![heading, themes, card],
     )
+}
+
+fn theme_choice(studio: &StudioState, mode: &str, label: &str) -> UiNode {
+    let active = studio.theme_mode == mode;
+    let mut copy = vec![nodes::bold(label, TextSize::Base, UiTone::Default)];
+    if active {
+        copy.push(nodes::icon("check", 16, UiTone::Accent));
+    }
+    UiNode::Clickable {
+        id: format!("theme-{mode}"),
+        active,
+        style: NodeStyle {
+            bg: Some(if active {
+                SurfaceBg::AccentSoft
+            } else {
+                SurfaceBg::Card
+            }),
+            ..settings_group_style()
+        },
+        service: "service.ui.theme".into(),
+        plugin_id: String::new(),
+        action_id: "set_mode".into(),
+        payload: json!({"mode":mode}),
+        context_menu: vec![],
+        children: vec![
+            crate::art::Scene::Cover(0).image(&format!("theme-preview-{mode}"), mode == "dark", 130),
+            group_row(vec![nodes::justify_row(8, Justify::Between, copy)]),
+        ],
+    }
 }
 
 struct ToggleRowSpec<'a> {

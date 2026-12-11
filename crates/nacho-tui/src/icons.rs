@@ -61,6 +61,16 @@ pub fn glyph(name: &str) -> &'static str {
         "message-square" => "◌",
         "alert-triangle" | "alert-circle" => "!",
         "info" => "i",
+        _ => display_glyph(name),
+    }
+}
+
+fn display_glyph(name: &str) -> &'static str {
+    match name {
+        "maximize" | "minimize" => "⛶",
+        "compass" => "◈",
+        "sun" => "☀",
+        "moon" => "☾",
         _ => "•",
     }
 }

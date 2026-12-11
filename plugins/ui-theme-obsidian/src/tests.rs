@@ -106,9 +106,9 @@ fn mount_applies_obsidian_dark_by_default() {
     block_on(api::mount(&host)).expect("mount");
     let theme = host.last_theme().expect("theme");
     assert_eq!(theme.patch.mode.as_deref(), Some("dark"));
-    assert_eq!(theme.patch.canvas.as_deref(), Some("#09090B"));
-    assert_eq!(theme.patch.panel.as_deref(), Some("#0E0F12"));
-    assert_eq!(theme.patch.accent.as_deref(), Some("#5B76FF"));
+    assert_eq!(theme.patch.canvas.as_deref(), Some("#121317"));
+    assert_eq!(theme.patch.panel.as_deref(), Some("#0F1014"));
+    assert_eq!(theme.patch.accent.as_deref(), Some("#EF9869"));
     assert_eq!(theme.patch.radius, Some(10));
 }
 
@@ -120,8 +120,8 @@ fn toggle_mode_switches_to_editorial_light() {
     assert_eq!(response.data["theme_mode"], "light");
     let theme = host.last_theme().expect("theme");
     assert_eq!(theme.patch.mode.as_deref(), Some("light"));
-    assert_eq!(theme.patch.canvas.as_deref(), Some("#FAFAFB"));
-    assert_eq!(theme.patch.accent.as_deref(), Some("#3B5BDB"));
+    assert_eq!(theme.patch.canvas.as_deref(), Some("#FDFCF9"));
+    assert_eq!(theme.patch.accent.as_deref(), Some("#C95326"));
 }
 
 #[test]

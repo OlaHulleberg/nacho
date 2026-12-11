@@ -167,7 +167,7 @@ pub fn build_markdown_style(palette: NachoPalette) -> TextViewStyle {
     };
     TextViewStyle {
         paragraph_gap: rems(0.55),
-        heading_base_font_size: px(13.5),
+        heading_base_font_size: px(15.),
         is_dark: palette.canvas.l < 0.5,
         ..TextViewStyle::default()
     }
@@ -200,8 +200,8 @@ fn render_markdown(
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .text_size(px(13.5))
-        .line_height(px(20.5))
+        .text_size(px(15.))
+        .line_height(px(24.))
         .text_color(rctx.palette.text)
         .child(TextView::new(&state).style(style).selectable(true))
         .into_any_element()

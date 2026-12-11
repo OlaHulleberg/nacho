@@ -131,7 +131,12 @@ impl NachoPalette {
         if let Some(color) = patch.accent.as_deref().and_then(parse_hex_color) {
             out.accent = color;
             out.accent_soft = with_alpha(color, 0.14);
-            out.accent_hover = color;
+            out.accent_hover = shift_lightness(color, 0.05);
+            out.accent_ink = if color.l > 0.62 {
+                rgb(0x171619).into()
+            } else {
+                rgb(0xFFFFFF).into()
+            };
         }
         apply_tone(&mut out.active_fg, &mut out.active_bg, patch.success.as_deref());
         apply_tone(&mut out.pending_fg, &mut out.pending_bg, patch.warning.as_deref());

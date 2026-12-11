@@ -221,3 +221,27 @@ test("enter in the composer submits text and keeps shift+enter for new lines", a
   assert.deepEqual(transport.actions[0], { surface_id: "fixture.composer", plugin_id: "", service: "fixture.ui", action_id: "send", payload: { text: "line" } });
   app.destroy();
 });
+
+test("styled input delivers change and submit separately and keeps masked fields private", async () => {
+  const { win, doc } = installFakeDom();
+  const field = (masked) => ({
+    type: "box", style: { change_action: "filter", font_family: "serif", italic: true },
+    children: [{ type: "text_input", field_id: masked ? "secret" : "query", service: "ui", submit_action: "accept", masked }],
+  });
+  const transport = fakeTransport({ root: { type: "column", children: [field(false), field(true)] } });
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(transport, { root, window: win });
+  await tick();
+  win.flushFrames();
+  const [query, secret] = root.querySelectorAll(".n-input-field");
+  query.value = "sample";
+  query.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  secret.value = "private";
+  secret.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+  query.dispatchEvent(new FakeEvent("keydown", { key: "Enter", bubbles: true }));
+  assert.deepEqual(transport.actions.map((a) => a.action_id), ["filter", "accept"]);
+  assert.equal(transport.actions[0].payload.fields.query, "sample");
+  assert.equal(root.querySelector(".n-serif").style.getPropertyValue("font-style"), "italic");
+  app.destroy();
+});

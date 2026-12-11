@@ -187,7 +187,26 @@ fn is_drawer_open(drawer: &str) -> bool {
     !drawer.is_empty() && drawer != "closed"
 }
 
+async fn context_label<H: Host>(host: &H, sid: Option<&str>) -> String {
+    let Some(id) = sid else { return "0% context".into() };
+    let Ok(data) = host
+        .call(services::SESSION, "get_checkpoint", json!({"session_id": id}))
+        .await
+    else {
+        return "Enter to send".into();
+    };
+    let checkpoint = &data["checkpoint"];
+    let Some(tokens) = checkpoint["prompt_usage"]["prompt_tokens"].as_u64() else {
+        return "Enter to send".into();
+    };
+    match checkpoint["context_window"].as_u64().filter(|v| *v > 0) {
+        Some(limit) => format!("{}% context", tokens.saturating_mul(100) / limit),
+        None => format!("{tokens} context tokens"),
+    }
+}
+
 struct StageInputs {
+    context: String,
     sessions: Vec<SessionMeta>,
     runtimes: runtime::RuntimeView,
     providers: providers::ProvidersView,
@@ -206,7 +225,7 @@ async fn load_stage_inputs<H: Host>(
     let sid = studio.selected_session_id.as_deref();
     let (
         ((sessions, runtimes), (providers, (projects, slash))),
-        ((loaded_events, status), has_file_store),
+        ((loaded_events, status), (has_file_store, context)),
     ) = join2(
         join2(
             join2(load_sessions(host), runtime::view(host, sid)),
@@ -217,11 +236,12 @@ async fn load_stage_inputs<H: Host>(
         ),
         join2(
             join2(load_events(host, studio), turn_status(host, sid)),
-            file_store_active(host),
+            join2(file_store_active(host), context_label(host, sid)),
         ),
     )
     .await;
     Ok(StageInputs {
+        context,
         sessions,
         runtimes,
         providers,
@@ -247,7 +267,7 @@ pub(crate) async fn stage_with_frame<H: Host>(
         shell_slot(host, "composer_top"),
     )
     .await;
-    let drawer_nodes = if has_messages && is_drawer_open(&studio.drawer) {
+    let drawer_nodes = if has_messages && !studio.focused() && is_drawer_open(&studio.drawer) {
         shell_slot(host, "right_drawer").await
     } else {
         Vec::new()
@@ -294,6 +314,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
     let parent_link = subagent_parent(&ctx.studio, &ctx.inputs.sessions);
     let attachment_scope = ctx.inputs.has_file_store.then(|| sid.unwrap_or("default"));
     let composer = ComposerData {
+        context: &ctx.inputs.context,
         runtimes: &ctx.inputs.runtimes,
         providers: &ctx.inputs.providers,
         projects: &ctx.inputs.projects,
@@ -313,7 +334,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
         header_extra: ctx.header_extra,
     });
     if !ctx.has_messages {
-        let hero_node = hero(composer);
+        let hero_node = hero(composer, &ctx.studio, ctx.composer_top);
         return build_hero_frame(
             ctx.studio.selected_session_id,
             ctx.live,
@@ -655,6 +676,15 @@ async fn project_status<H: Host>(host: &H, projects: &ProjectsView) -> GitStatus
 
 fn thread_title(studio: &StudioState, sessions: &[SessionMeta]) -> String {
     let selected = studio.selected_session_id.as_deref();
+    if let Some(id) = selected
+        && let Some(title) = studio
+            .preferences
+            .get("thread_titles")
+            .and_then(|v| v.get(id))
+            .and_then(Value::as_str)
+    {
+        return title.to_owned();
+    }
     let raw = sessions
         .iter()
         .find(|session| Some(session.id.as_str()) == selected)
@@ -772,46 +802,21 @@ struct HeaderData<'a> {
 }
 
 fn header(data: HeaderData<'_>) -> UiNode {
-    let project_name = data
-        .project
-        .map_or("Workspace", |project| project.name.as_str());
-    let mut left = Vec::new();
-    if !data.studio.sidebar_open {
-        left.push(UiNode::WindowControls);
-    }
-    if let Some((parent_id, parent_title)) = data.parent {
-        let back = Action::new("conv-back-parent", "service.ui.shell", "select_session")
-            .icon("arrow-left")
-            .label(parent_title)
-            .tooltip("Back to parent thread")
-            .variant(ButtonVariant::Ghost)
-            .payload(json!({ "session_id": parent_id }))
-            .build();
-        left.push(nodes::row(
-            6,
-            vec![
-                back,
-                nodes::text("/", TextSize::Sm, UiTone::Muted),
-                nodes::badge("Subagent", UiTone::Accent),
-                nodes::bold(data.title, TextSize::Sm, UiTone::Default),
-            ],
-        ));
-    } else {
-        left.push(nodes::row(
-            6,
-            vec![
-                nodes::icon("folder", 13, UiTone::Muted),
-                nodes::text(project_name, TextSize::Sm, UiTone::Muted),
-                nodes::text("/", TextSize::Sm, UiTone::Muted),
-                nodes::bold(data.title, TextSize::Sm, UiTone::Default),
-            ],
-        ));
-    }
-    if data.has_messages {
-        left.push(nodes::badge(data.active.label.as_str(), UiTone::Muted));
-    }
+    let left = header_identity(&data);
     let mut right = data.header_extra;
-    if data.has_messages {
+    let focus = data.studio.focused();
+    right.push(
+        Action::new("conv-focus", "service.ui.shell", "toggle_focus")
+            .icon(if focus { "minimize" } else { "maximize" })
+            .tooltip(if focus {
+                "Exit focus (Esc)"
+            } else {
+                "Focus mode (Ctrl+Shift+F)"
+            })
+            .variant(ButtonVariant::Icon)
+            .build(),
+    );
+    if data.has_messages && !focus {
         let drawer_open = is_drawer_open(&data.studio.drawer);
         right.push(right_actions(data.git, drawer_open));
     }
@@ -835,19 +840,23 @@ fn header_style() -> NodeStyle {
 fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {
     let dirty = git.total_additions + git.total_deletions > 0;
     let mut toggle = Action::new("conv-drawer-changes", "service.ui.shell", "toggle_panel")
-        .icon(if dirty { "file-diff" } else { "file-code" })
+        .icon(if dirty { "file-diff" } else { "panel-right" })
+        .label("Workbench")
         .tooltip(if drawer_open {
             "Hide workbench"
         } else {
             "Show workbench"
         })
-        .variant(if dirty || drawer_open {
+        .variant(if drawer_open {
             ButtonVariant::Secondary
         } else {
-            ButtonVariant::Icon
+            ButtonVariant::Ghost
         });
     if dirty {
-        toggle = toggle.label(&format!("+{} -{}", git.total_additions, git.total_deletions));
+        toggle = toggle.label(&format!(
+            "Workbench  +{} -{}",
+            git.total_additions, git.total_deletions
+        ));
     }
     toggle.build()
 }
@@ -875,7 +884,7 @@ fn stream(
     if !live_items.is_empty() {
         append_live_items(&mut children, live_items);
     }
-    let inner = nodes::centered(736, 18, children);
+    let inner = nodes::centered(782, 18, children);
     UiNode::Scroll {
         id: "chat-scroll".to_owned(),
         style: NodeStyle {
@@ -979,7 +988,7 @@ fn dock(composer: ComposerData<'_>, composer_top: Vec<UiNode>) -> UiNode {
     let surface = composer_surface(composer);
     let mut children = composer_top;
     children.push(surface);
-    let inner = nodes::centered(736, 8, children);
+    let inner = nodes::centered(782, 8, children);
     nodes::boxed(
         NodeStyle {
             padding_x: Some(24),
@@ -988,4 +997,56 @@ fn dock(composer: ComposerData<'_>, composer_top: Vec<UiNode>) -> UiNode {
         },
         vec![inner],
     )
+}
+
+fn header_identity(data: &HeaderData<'_>) -> Vec<UiNode> {
+    let project_name = data
+        .project
+        .map_or("No workspace", |project| project.name.as_str());
+    let mut left = Vec::new();
+    if !data.studio.sidebar_open || data.studio.focused() {
+        left.push(UiNode::WindowControls);
+    }
+    if let Some((parent_id, parent_title)) = data.parent {
+        let back = Action::new("conv-back-parent", "service.ui.shell", "select_session")
+            .icon("arrow-left")
+            .label(parent_title)
+            .tooltip("Back to parent thread")
+            .variant(ButtonVariant::Ghost)
+            .payload(json!({ "session_id": parent_id }))
+            .build();
+        left.push(nodes::row(
+            6,
+            vec![
+                back,
+                nodes::text("/", TextSize::Sm, UiTone::Muted),
+                nodes::badge("Subagent", UiTone::Accent),
+                nodes::bold(data.title, TextSize::Sm, UiTone::Default),
+            ],
+        ));
+    } else {
+        left.push(nodes::row(
+            6,
+            vec![
+                nodes::icon("folder", 13, UiTone::Muted),
+                nodes::text(project_name, TextSize::Sm, UiTone::Muted),
+                nodes::text("/", TextSize::Sm, UiTone::Muted),
+                nodes::bold(
+                    if data.has_messages {
+                        data.title
+                    } else {
+                        data.project
+                            .and_then(|p| p.git_branch.as_deref())
+                            .unwrap_or(data.title)
+                    },
+                    TextSize::Sm,
+                    UiTone::Default,
+                ),
+            ],
+        ));
+    }
+    if data.has_messages {
+        left.push(nodes::badge(data.active.label.as_str(), UiTone::Muted));
+    }
+    left
 }

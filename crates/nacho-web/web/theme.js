@@ -174,6 +174,8 @@ export function applyThemePatch(patch, base = DARK) {
     out.accent = accent;
     out.accentSoft = withAlpha(accent, 0.14);
     out.accentHover = shiftLightness(accent, 0.05);
+    const channels = hexToRgb(accent);
+    out.accentInk = Math.min(...channels) + Math.max(...channels) > 316 ? "#171619" : "#FFFFFF";
   }
   for (const [key, fg, bg] of /** @type {const} */ ([
     ["success", "successFg", "successBg"],

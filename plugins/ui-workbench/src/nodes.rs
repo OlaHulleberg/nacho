@@ -11,8 +11,8 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
             axis: Axis::Vertical,
             max_height_pct: Some(100),
             bg: Some(SurfaceBg::Panel),
-            border: Some(BorderSide::All),
-            radius: Some(12),
+            border: Some(BorderSide::Left),
+            full_height: true,
             animation: Some(AnimationSpec {
                 kind: AnimationKind::SlideLeft,
                 duration_ms: 160,
@@ -27,11 +27,10 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
-            width: Some(312),
+            width: Some(354),
             full_height: true,
             justify: Some(Justify::Start),
-            padding_x: Some(12),
-            padding_y: Some(12),
+
             ..NodeStyle::default()
         },
         children: vec![card],
@@ -104,11 +103,11 @@ pub(crate) fn badge(label: impl Into<String>, tone: UiTone) -> UiNode {
 pub(crate) fn header_style() -> NodeStyle {
     NodeStyle {
         axis: Axis::Horizontal,
-        height: Some(40),
+        height: Some(48),
         padding_x: Some(8),
         border: Some(BorderSide::Bottom),
         align: Some(Align::Center),
-        justify: Some(Justify::Start),
+        justify: Some(Justify::Between),
         ..NodeStyle::default()
     }
 }

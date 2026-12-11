@@ -49,9 +49,15 @@ fn header_row() -> UiNode {
             ..NodeStyle::default()
         },
         vec![
-            bold("Agents", TextSize::Lg, UiTone::Default),
+            boxed(
+                NodeStyle {
+                    font_family: Some(nacho_contracts::ui::FontFamily::Serif),
+                    ..Default::default()
+                },
+                vec![text("Agents", TextSize::Xl, UiTone::Default)],
+            ),
             text(
-                "Configure your agents, model providers, and where they run.",
+                "Manage agents, their model connections and where they run.",
                 TextSize::Sm,
                 UiTone::Muted,
             ),

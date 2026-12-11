@@ -15,6 +15,9 @@ pub(crate) const CHAT: &str = "chat";
 #[serde(default)]
 pub(crate) struct SidebarUiState {
     pub archived_open: bool,
+    pub search_open: bool,
+    pub rename: Option<String>,
+    pub collapsed: std::collections::BTreeSet<String>,
     pub archiving_session_id: Option<String>,
 }
 
@@ -30,6 +33,8 @@ pub(crate) struct StudioState {
     pub selected_provider_id: String,
     pub settings_tab: String,
     pub theme_mode: String,
+    #[serde(flatten)]
+    pub preferences: serde_json::Map<String, serde_json::Value>,
     pub status_banner: Option<String>,
 }
 
@@ -45,6 +50,7 @@ impl Default for StudioState {
             selected_provider_id: String::new(),
             settings_tab: "models".to_owned(),
             theme_mode: "dark".to_owned(),
+            preferences: Default::default(),
             status_banner: None,
         }
     }

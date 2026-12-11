@@ -26,19 +26,32 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
         .await
         .unwrap_or_default();
     encode(&assemble_surface(
-        left_nodes,
+        visible_rail(&studio, left_nodes, &main_nodes),
         main_nodes,
         bar_nodes,
         overlay_nodes,
     ))
 }
 
+pub(crate) fn visible_rail(studio: &state::StudioState, left: Vec<UiNode>, main: &[UiNode]) -> Vec<UiNode> {
+    if (studio.focused() || studio.active_view == "plugins") && !main.is_empty() {
+        Vec::new()
+    } else {
+        left
+    }
+}
+
 pub(crate) fn assemble_surface(
-    left_nodes: Vec<UiNode>,
+    mut left_nodes: Vec<UiNode>,
     main_nodes: Vec<UiNode>,
     bar_nodes: Vec<UiNode>,
-    overlay_nodes: Vec<UiNode>,
+    mut overlay_nodes: Vec<UiNode>,
 ) -> UiSurface {
+    for node in &mut left_nodes {
+        if let UiNode::Box { children, .. } = node {
+            overlay_nodes.extend(children.extract_if(.., |child| matches!(child, UiNode::Overlay { .. })));
+        }
+    }
     let mut stage_children = Vec::new();
     if let Some(main) = nodes::wrap_nodes(main_nodes) {
         stage_children.push(main);

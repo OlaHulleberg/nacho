@@ -35,6 +35,7 @@
  *   window_region?: "none" | "drag", colors?: NodeColors, position?: PositionSpec,
  *   overflow?: OverflowMode, z_index?: number, opacity?: number, shadow?: ShadowSize,
  *   drag?: DragSpec, drop?: DropSpec,
+ *   font_family?: "sans" | "serif" | "mono", italic?: boolean, change_action?: string,
  * }} NodeStyle
  *
  * @typedef {{ pinned?: boolean, action_id?: string, payload?: unknown }} DropdownPin
@@ -64,7 +65,7 @@
  * @typedef {{ type: "row", gap?: number, children?: UiNode[] }} RowNode
  * @typedef {{ type: "grid", columns: number, gap?: number, children?: UiNode[] }} GridNode
  * @typedef {{ type: "spinner", label?: string | null, size?: number | null }} SpinnerNode
- * @typedef {{ type: "dropdown", id: string, label: string, subtitle?: string | null, icon?: string | null, avatar?: string | null, status_tone?: UiTone | null, variant?: ButtonVariant, trigger_style?: DropdownTriggerStyle, placement?: MenuPlacement, menu_animation?: AnimationSpec | null, items?: DropdownItem[], side_panel?: DropdownSidePanel | null }} DropdownNode
+ * @typedef {{ type: "dropdown", id: string, label: string, search_placeholder?: string | null, subtitle?: string | null, icon?: string | null, avatar?: string | null, status_tone?: UiTone | null, variant?: ButtonVariant, trigger_style?: DropdownTriggerStyle, placement?: MenuPlacement, menu_animation?: AnimationSpec | null, items?: DropdownItem[], side_panel?: DropdownSidePanel | null }} DropdownNode
  * @typedef {{ type: "card", title?: string | null, tone?: UiTone, children?: UiNode[] }} CardNode
  * @typedef {{ type: "text", value: string, tone?: UiTone, bold?: boolean }} TextNode
  * @typedef {{ type: "selectable_text", id: string, value: string, size?: TextSize, tone?: UiTone }} SelectableTextNode
@@ -82,7 +83,7 @@
  * @typedef {{ type: "list_item", id: string, icon?: string | null, title: string, subtitle?: string | null, trailing?: string | null, badge?: string | null, active?: boolean, service?: string, plugin_id?: string, action_id: string, payload?: unknown }} ListItemNode
  * @typedef {{ type: "toggle_switch", id: string, label?: string | null, checked: boolean, service?: string, plugin_id?: string, action_id: string, payload?: unknown }} ToggleSwitchNode
  * @typedef {{ type: "collapsible", id: string, title: string, subtitle?: string | null, trailing?: string | null, icon?: string | null, tone?: UiTone, default_open?: boolean, live?: boolean, children?: UiNode[] }} CollapsibleNode
- * @typedef {{ type: "text_input", field_id: string, placeholder?: string, value?: string, icon?: string | null, shortcut_hint?: string | null, masked?: boolean, service?: string, plugin_id?: string, submit_action?: string | null }} TextInputNode
+ * @typedef {{ type: "text_input", field_id: string, placeholder?: string, value?: string, icon?: string | null, shortcut_hint?: string | null, masked?: boolean, service?: string, plugin_id?: string, submit_action?: string | null, change_action?: string }} TextInputNode
  * @typedef {{ label: string, detail?: string | null, insert: string }} Suggestion
  * @typedef {{ trigger: string, items?: Suggestion[] }} SuggestGroup
  * @typedef {{ type: "composer", field_id: string, placeholder?: string, service?: string, plugin_id?: string, action_id: string, supports_attachments?: boolean, attachment_hint?: string | null, bottom_left?: UiNode[], bottom_right?: UiNode[], suggest?: SuggestGroup[] }} ComposerNode

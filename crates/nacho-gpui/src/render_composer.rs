@@ -148,7 +148,7 @@ fn composer_shell(
                 s.border_color(palette.border_strong)
             }
         })
-        .shadow_sm()
+        .shadow_md()
         .px_4()
         .pt_3p5()
         .pb_2p5()

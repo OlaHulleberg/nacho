@@ -139,6 +139,9 @@ fn render_text(ctx: &RenderCtx<'_>, spec: TextStyle<'_>, area: Rect, buf: &mut B
         .and_then(parse_hex_color)
         .unwrap_or_else(|| ctx.palette.tone(spec.tone));
     let mut style = Style::default().fg(fg).bg(ctx.parent_bg);
+    if ctx.italic {
+        style = style.add_modifier(Modifier::ITALIC);
+    }
     if spec.bold {
         style = style.add_modifier(Modifier::BOLD);
     }

@@ -72,10 +72,19 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         | "toggle_pin_model" => provider_action(host, &request).await?,
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
         "set_project" | "add_project" => project_action(host, &request).await?,
+        "set_artwork" => {
+            let enabled = request.payload["checked"].as_bool().unwrap_or(true);
+            update(host, |studio| {
+                studio.preferences.insert("artwork".into(), json!(enabled));
+            })
+            .await?;
+            done(json!({"artwork": enabled}))
+        }
         "set_settings_tab" => set_settings_tab(host, &request.payload).await?,
-        "send_prompt" | "send_quick_prompt" | "stop_turn" | "resume" | "fork_session"
-        | "open_file" => thread_action(host, &request).await?,
-        "set_plugin_search" | "set_plugin_filter" | "set_plugin_tab" | "set_plugin_category"
+        "send_prompt" | "send_quick_prompt" | "stop_turn" | "resume" | "fork_session" | "open_file" => {
+            thread_action(host, &request).await?
+        }
+        "browse_plugins" | "set_plugin_search" | "set_plugin_filter" | "set_plugin_tab" | "set_plugin_category"
         | "toggle_plugin" | "unload_plugin" | "load_plugin_file" | "refresh_plugin_repos"
         | "add_plugin_repo" | "remove_plugin_repo" | "toggle_plugin_repo"
         | "set_plugin_auto_update" | "install_repo_plugin" | "update_all_plugins"
@@ -163,7 +172,7 @@ async fn set_settings_tab<H: Host>(host: &H, payload: &Value) -> Result<UiAction
 async fn resolve_settings_tab<H: Host>(host: &H, tab: &str) -> String {
     if matches!(
         tab,
-        "models" | "runtimes" | "workspaces" | "appearance" | "permissions"
+        "models" | "runtimes" | "accounts" | "workspaces" | "appearance" | "permissions"
     ) {
         return tab.to_owned();
     }

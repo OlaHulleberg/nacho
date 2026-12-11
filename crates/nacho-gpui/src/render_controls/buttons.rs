@@ -241,6 +241,24 @@ fn bind_action_click(
         .on_click(rctx.cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
             let mut req = base_req.clone();
+            if req.service == "client.input" && req.action_id == "insert" {
+                if let (Some(id), Some(text)) =
+                    (req.payload["field_id"].as_str(), req.payload["text"].as_str())
+                    && let Some(field) = this.composers.get(id)
+                {
+                    field.update(cx, |state, cx| {
+                        let current = state.value();
+                        let next = if current.is_empty() {
+                            text.to_owned()
+                        } else {
+                            format!("{current} {text}")
+                        };
+                        state.set_value(next, window, cx);
+                        state.focus(window, cx);
+                    });
+                }
+                return;
+            }
             if !field_ids.is_empty() {
                 req.payload = inject_fields(this, &req.payload, &field_ids, cx);
                 this.clear_masked_fields(&field_ids, window, cx);

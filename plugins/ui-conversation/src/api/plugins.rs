@@ -13,6 +13,7 @@ pub(super) async fn plugin_action<H: Host>(
     request: &UiActionReq,
 ) -> Result<UiActionRes, HostError> {
     match request.action_id.as_str() {
+        "browse_plugins" => browse_plugins(host, &request.payload).await,
         "set_plugin_search" => set_plugin_search(host, &request.payload).await,
         "set_plugin_filter" => set_plugin_filter(host, &request.payload).await,
         "set_plugin_tab" => set_plugin_tab(host, &request.payload).await,
@@ -55,9 +56,31 @@ pub(super) async fn plugin_repo_auth_action<H: Host>(
 }
 
 
+async fn browse_plugins<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let mut view = state::load_plugins_view(host).await;
+    view.confirm_remove = payload["confirm_remove"].as_bool().unwrap_or(false);
+    view.detail = state::payload_string(payload, "detail");
+    if let Some(slide) = payload["slide"].as_u64() {
+        view.slide = (slide % 3) as usize;
+    }
+    if let Some(offset) = payload["picks"].as_u64() {
+        view.picks = offset as usize;
+    }
+    if let Some(collection) = payload["collection"].as_u64() {
+        view.tab = "collections".into();
+        view.collection = Some((collection % 3) as usize);
+    }
+    state::save_plugins_view(host, &view).await?;
+    state::emit_updated(host).await?;
+    Ok(done(Value::Null))
+}
+
 async fn set_plugin_search<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let mut view = state::load_plugins_view(host).await;
-    view.query = state::payload_text(payload, "query").unwrap_or_default();
+    view.query = field(payload, "plugins_search")
+        .or_else(|| state::payload_text(payload, "query"))
+        .unwrap_or_default();
+    view.detail = None;
     state::save_plugins_view(host, &view).await?;
     state::emit_updated(host).await?;
     Ok(done(json!({ "query": view.query })))
@@ -81,12 +104,19 @@ async fn set_plugin_filter<H: Host>(host: &H, payload: &Value) -> Result<UiActio
 
 async fn set_plugin_tab<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let tab = match state::payload_string(payload, "tab").as_deref() {
-        Some("browse") => "browse",
+        Some("discover") => "discover",
+        Some("collections") => "collections",
+        Some("updates") => "updates",
+        Some("browse" | "all") => "all",
+        Some("local") => "local",
         Some("repos") => "repos",
         _ => "installed",
     };
     let mut view = state::load_plugins_view(host).await;
     view.tab = tab.to_owned();
+    view.collection = None;
+    view.detail = None;
+    view.category = "all".into();
     state::save_plugins_view(host, &view).await?;
     state::emit_updated(host).await?;
     Ok(done(json!({ "tab": tab })))
@@ -99,6 +129,9 @@ async fn set_plugin_category<H: Host>(
     let cat = state::payload_string(payload, "category").unwrap_or_else(|| "all".to_owned());
     let mut view = state::load_plugins_view(host).await;
     view.category = cat.clone();
+    view.tab = "all".into();
+    view.detail = None;
+    view.collection = None;
     state::save_plugins_view(host, &view).await?;
     state::emit_updated(host).await?;
     Ok(done(json!({ "category": cat })))
@@ -156,7 +189,7 @@ async fn add_plugin_repo<H: Host>(host: &H, payload: &Value) -> Result<UiActionR
         host,
         "add_repo",
         json!({ "url": url, "fingerprint": fingerprint }),
-        "Connected repository and verified Ed25519 signature.",
+        "Repository added. Check its status for sign-in or sync details.",
     )
     .await
 }
@@ -422,7 +455,11 @@ async fn unload_plugin<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
     match call_json::<_, _, Value>(host, services::KERNEL_CONTROL, "unload_plugin", &request).await
     {
         Ok(_) => {
-            let _ = state::emit_updated(host).await;
+            let mut view = state::load_plugins_view(host).await;
+            view.detail = None;
+            view.confirm_remove = false;
+            state::save_plugins_view(host, &view).await?;
+            state::emit_updated(host).await?;
             Ok(done(json!({ "plugin_id": plugin_id, "unloaded": true })))
         }
         Err(error) => {

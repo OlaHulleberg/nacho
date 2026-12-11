@@ -212,7 +212,7 @@ pub fn render_image_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElem
         alt: alt.as_deref(),
         lightbox: *lightbox,
     };
-    let state = resolve_image_source(rctx, id, source);
+    let state = resolve_image_source(rctx, &spec, source);
     match state {
         RemoteImageState::Ready(image) => render_ready_image(rctx, &spec, image),
         RemoteImageState::Loading => render_placeholder(&spec, rctx.palette, false),
@@ -222,7 +222,7 @@ pub fn render_image_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElem
 
 fn resolve_image_source(
     rctx: &mut RenderCtx<'_, '_>,
-    id: &str,
+    spec: &ImageRenderSpec<'_>,
     source: &ImageSourceSpec,
 ) -> RemoteImageState {
     match source {
@@ -237,7 +237,11 @@ fn resolve_image_source(
             mime_type,
             data_base64,
         } => {
-            let cache_key = format!("img-b64:{id}:{}", data_base64.len());
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hash = DefaultHasher::new();
+            (mime_type, data_base64).hash(&mut hash);
+            let scale_height = (spec.fit == ImageFit::Cover).then_some(spec.height).flatten();
+            let cache_key = format!("img-b64:{}:{scale_height:?}", hash.finish());
             if let Some(cached) = rctx.app.image_cache.get(&cache_key) {
                 return RemoteImageState::Ready(Arc::clone(cached));
             }
@@ -247,12 +251,43 @@ fn resolve_image_source(
             let Some(format) = detect_image_format(Some(mime_type), &bytes) else {
                 return RemoteImageState::Failed;
             };
+            let bytes = if format == ImageFormat::Png {
+                scale_pixel_art(bytes, scale_height)
+            } else {
+                bytes
+            };
             let image = Arc::new(Image::from_bytes(format, bytes));
             rctx.app.image_cache.insert(cache_key, Arc::clone(&image));
             RemoteImageState::Ready(image)
         }
         ImageSourceSpec::Url { url } => resolve_remote_url(rctx, url),
     }
+}
+
+fn scale_pixel_art(bytes: Vec<u8>, height: Option<u16>) -> Vec<u8> {
+    use image::{ImageFormat as Format, imageops::FilterType};
+    let Some(target) = height.map(u32::from) else {
+        return bytes;
+    };
+    let Ok(reader) =
+        image::ImageReader::with_format(std::io::Cursor::new(&bytes), Format::Png).into_dimensions()
+    else {
+        return bytes;
+    };
+    let (width, height) = reader;
+    if height == 0 || height >= target || width > 1024 || height > 512 {
+        return bytes;
+    }
+    let scale = target.div_ceil(height).min(4);
+    let Ok(src) = image::load_from_memory_with_format(&bytes, Format::Png) else {
+        return bytes;
+    };
+    let enlarged = src.resize_exact(width * scale, height * scale, FilterType::Nearest);
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    if enlarged.write_to(&mut buffer, Format::Png).is_err() {
+        return bytes;
+    }
+    buffer.into_inner()
 }
 
 fn resolve_remote_url(rctx: &mut RenderCtx<'_, '_>, url: &str) -> RemoteImageState {
@@ -383,6 +418,21 @@ mod tests {
             detect_image_format(Some("image/webp"), b"xxxx"),
             Some(ImageFormat::Webp)
         );
+    }
+
+    #[test]
+    fn small_cover_keeps_sharp_pixels_and_invalid_input_is_unchanged() {
+        let mut src = image::RgbImage::new(2, 1);
+        src.put_pixel(0, 0, image::Rgb([255, 0, 0]));
+        src.put_pixel(1, 0, image::Rgb([0, 0, 255]));
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        src.write_to(&mut encoded, image::ImageFormat::Png).expect("encode");
+        let scaled = scale_pixel_art(encoded.into_inner(), Some(3));
+        let decoded = image::load_from_memory(&scaled).expect("decode").to_rgb8();
+        assert_eq!(decoded.dimensions(), (6, 3));
+        assert_eq!(decoded.get_pixel(2, 1), src.get_pixel(0, 0));
+        assert_eq!(decoded.get_pixel(3, 1), src.get_pixel(1, 0));
+        assert_eq!(scale_pixel_art(vec![1, 2], Some(3)), vec![1, 2]);
     }
 
     #[test]
