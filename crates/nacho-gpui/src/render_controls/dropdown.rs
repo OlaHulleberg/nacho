@@ -8,8 +8,8 @@ use gpui::{
 };
 use gpui_component::{Icon, h_flex, v_flex};
 use nacho_contracts::ui::{
-    ButtonVariant, DropdownItem, DropdownSegmentOption, DropdownSegmentPicker, DropdownSidePanel,
-    DropdownTriggerStyle, MenuPlacement, UiActionReq, UiNode, UiTone,
+    ButtonVariant, DropdownAction, DropdownItem, DropdownSegmentOption, DropdownSegmentPicker,
+    DropdownSidePanel, DropdownTriggerStyle, MenuPlacement, UiActionReq, UiNode, UiTone,
 };
 
 use crate::app::NachoApp;
@@ -451,6 +451,8 @@ struct DropdownMenuSpec<'a> {
     path: &'a str,
     items: &'a [DropdownItem],
     side_panel: Option<&'a DropdownSidePanel>,
+    header_action: Option<&'a DropdownAction>,
+    rail_actions: &'a [DropdownAction],
     searchable: bool,
 }
 
@@ -467,6 +469,8 @@ fn render_dropdown_menu(
         menu_animation,
         items,
         side_panel,
+        header_action,
+        rail_actions,
         ..
     } = node
     else {
@@ -482,6 +486,8 @@ fn render_dropdown_menu(
             path,
             items,
             side_panel: side_panel.as_ref().filter(|panel| side_panel_visible(panel)),
+            header_action: header_action.as_ref(),
+            rail_actions,
             searchable,
         },
     );
@@ -547,6 +553,8 @@ fn render_dropdown_menu_body(
             path: spec.path,
             filtered: &filtered,
             footer_items: &footer_items,
+            header_action: spec.header_action,
+            fallback_actions: if has_rail { &[] } else { spec.rail_actions },
             empty_hint,
         },
     );
@@ -563,6 +571,7 @@ fn render_dropdown_menu_body(
                 groups: &groups,
                 selected: selected_group.as_deref(),
                 has_pinnable,
+                rail_actions: spec.rail_actions,
             },
         ));
     }

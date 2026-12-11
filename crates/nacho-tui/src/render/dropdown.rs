@@ -1,4 +1,4 @@
-use nacho_contracts::ui::{DropdownItem, MenuDivider, MenuPlacement};
+use nacho_contracts::ui::{DropdownAction, DropdownItem, MenuDivider, MenuPlacement};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -9,7 +9,7 @@ use crate::icons;
 use crate::markdown;
 use crate::measure;
 use crate::render::RenderCtx;
-use crate::state::{DropdownPopupState, HitAction, HitRegion};
+use crate::state::{DropdownPopupSpec, DropdownPopupState, HitAction, HitRegion};
 
 pub fn render_popup(
     ctx: &mut RenderCtx<'_>,
@@ -23,12 +23,7 @@ pub fn render_popup(
         action: HitAction::CloseDropdown,
         focusable: false,
     });
-    let main_rect = compute_menu_rect(
-        popup.spec.anchor,
-        popup.spec.placement,
-        &popup.spec.items,
-        viewport,
-    );
+    let main_rect = compute_menu_rect(&popup.spec, viewport);
     render_menu_panel(
         ctx,
         MenuPanelSpec {
@@ -37,6 +32,8 @@ pub fn render_popup(
             focused_panel: !popup.side_focused,
             in_side_panel: false,
             title: None,
+            header_action: popup.spec.header_action.as_ref(),
+            rail_actions: &popup.spec.rail_actions,
         },
         main_rect,
         buf,
@@ -51,6 +48,8 @@ pub fn render_popup(
                 focused_panel: popup.side_focused,
                 in_side_panel: true,
                 title: Some(&side.title),
+                header_action: None,
+                rail_actions: &[],
             },
             side_rect,
             buf,
@@ -58,39 +57,57 @@ pub fn render_popup(
     }
 }
 
-fn compute_menu_rect(
-    anchor: Rect,
-    placement: MenuPlacement,
-    items: &[DropdownItem],
-    viewport: Rect,
-) -> Rect {
-    let desired_w = items
+fn compute_menu_rect(spec: &DropdownPopupSpec, viewport: Rect) -> Rect {
+    let header_w = spec
+        .header_action
+        .as_ref()
+        .map_or(0, |act| measure::str_cols(&act.tooltip).saturating_add(10));
+    let rail_w = spec
+        .rail_actions
+        .iter()
+        .map(|act| measure::str_cols(&act.tooltip).saturating_add(8))
+        .max()
+        .unwrap_or(0);
+    let desired_w = spec
+        .items
         .iter()
         .map(item_width)
         .max()
         .unwrap_or(20)
+        .max(header_w)
+        .max(rail_w)
         .clamp(22, 46)
         .min(viewport.width.saturating_sub(2).max(1));
-    let desired_h = (menu_rows(items) + 2)
-        .min(18)
+    let header_rows = if spec.header_action.is_some() { 2 } else { 0 };
+    let rail_rows = if spec.rail_actions.is_empty() {
+        0
+    } else {
+        (spec.rail_actions.len() as u16).saturating_add(1)
+    };
+    let desired_h = menu_rows(&spec.items)
+        .saturating_add(header_rows)
+        .saturating_add(rail_rows)
+        .saturating_add(2)
+        .min(20)
         .min(viewport.height.saturating_sub(2).max(3));
-    let x = anchor
+    let x = spec
+        .anchor
         .x
         .min(viewport.x + viewport.width.saturating_sub(desired_w));
-    let y = match placement {
+    let y = match spec.placement {
         MenuPlacement::Top => {
-            if anchor.y >= viewport.y + desired_h {
-                anchor.y - desired_h
+            if spec.anchor.y >= viewport.y + desired_h {
+                spec.anchor.y - desired_h
             } else {
                 viewport.y
             }
         }
         MenuPlacement::Bottom => {
-            let below = anchor.y.saturating_add(anchor.height);
+            let below = spec.anchor.y.saturating_add(spec.anchor.height);
             if below + desired_h <= viewport.y + viewport.height {
                 below
             } else {
-                anchor.y.saturating_sub(desired_h).max(viewport.y)
+                spec.anchor.y.saturating_sub(desired_h).max(viewport.y)
             }
         }
     };
@@ -153,6 +170,8 @@ struct MenuPanelSpec<'a> {
     focused_panel: bool,
     in_side_panel: bool,
     title: Option<&'a str>,
+    header_action: Option<&'a DropdownAction>,
+    rail_actions: &'a [DropdownAction],
 }
 
 fn render_menu_panel(
@@ -177,7 +196,54 @@ fn render_menu_panel(
     }
     let inner = block.inner(rect);
     block.render(rect, buf);
+    let list_area = render_panel_chrome(ctx, &spec, inner, buf);
+    render_menu_items(ctx, &spec, list_area, buf);
+}
 
+fn render_panel_chrome(
+    ctx: &mut RenderCtx<'_>,
+    spec: &MenuPanelSpec<'_>,
+    inner: Rect,
+    buf: &mut Buffer,
+) -> Rect {
+    let mut area = inner;
+    if let Some(action) = spec.header_action
+        && area.height >= 2
+    {
+        draw_action_row(
+            ctx,
+            Rect::new(area.x, area.y, area.width, 1),
+            action,
+            Some("[r] "),
+            buf,
+        );
+        area.y = area.y.saturating_add(1);
+        area.height = area.height.saturating_sub(1);
+        if area.height >= 2 {
+            draw_divider_line(ctx, Rect::new(area.x, area.y, area.width, 1), buf);
+            area.y = area.y.saturating_add(1);
+            area.height = area.height.saturating_sub(1);
+        }
+    }
+    let needed = (spec.rail_actions.len() as u16).saturating_add(1);
+    if !spec.rail_actions.is_empty() && area.height > needed {
+        let footer_y = area.y + area.height - needed;
+        draw_divider_line(ctx, Rect::new(area.x, footer_y, area.width, 1), buf);
+        for (idx, action) in spec.rail_actions.iter().enumerate() {
+            let y = footer_y + 1 + idx as u16;
+            draw_action_row(ctx, Rect::new(area.x, y, area.width, 1), action, None, buf);
+        }
+        area.height = area.height.saturating_sub(needed);
+    }
+    area
+}
+
+fn render_menu_items(
+    ctx: &mut RenderCtx<'_>,
+    spec: &MenuPanelSpec<'_>,
+    inner: Rect,
+    buf: &mut Buffer,
+) {
     let scroll = menu_scroll(spec.items, spec.selected, usize::from(inner.height));
     let mut row = 0usize;
     let mut last_group: Option<&str> = None;
@@ -209,6 +275,40 @@ fn render_menu_panel(
         );
         row += 1;
     }
+}
+
+fn draw_divider_line(ctx: &RenderCtx<'_>, rect: Rect, buf: &mut Buffer) {
+    let line = "─".repeat(usize::from(rect.width));
+    Paragraph::new(line)
+        .style(Style::default().fg(ctx.palette.border).bg(ctx.palette.surface))
+        .render(rect, buf);
+}
+
+fn draw_action_row(
+    ctx: &mut RenderCtx<'_>,
+    row_rect: Rect,
+    action: &DropdownAction,
+    prefix: Option<&str>,
+    buf: &mut Buffer,
+) {
+    let glyph = icons::glyph(&action.icon);
+    let hint = prefix.unwrap_or("");
+    let label = markdown::truncate(
+        &format!(" {hint}{glyph} {}", action.tooltip),
+        usize::from(row_rect.width),
+    );
+    Paragraph::new(Line::from(Span::styled(
+        label,
+        Style::default().fg(ctx.palette.muted).bg(ctx.palette.surface),
+    )))
+    .style(Style::default().bg(ctx.palette.surface))
+    .render(row_rect, buf);
+    ctx.record_hit(HitRegion {
+        id: format!("dd-action:{}", action.id),
+        rect: row_rect,
+        action: HitAction::TriggerDropdownAction(Box::new(action.clone())),
+        focusable: false,
+    });
 }
 
 struct MenuRowCtx {

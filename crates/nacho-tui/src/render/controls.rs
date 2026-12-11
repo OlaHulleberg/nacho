@@ -576,11 +576,23 @@ fn render_dropdown_trigger(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, b
         placement,
         items,
         side_panel,
+        header_action,
+        rail_actions,
         ..
     } = node
     else {
         return;
     };
+    let spec = DropdownPopupSpec {
+        id: id.clone(),
+        anchor: area,
+        placement: *placement,
+        items: items.clone(),
+        side_panel: side_panel.clone(),
+        header_action: header_action.clone(),
+        rail_actions: rail_actions.clone(),
+    };
+    sync_open_dropdown(ctx.state, id, &spec);
     let focused = ctx.is_focused(id);
     let is_open = ctx
         .state
@@ -609,13 +621,28 @@ fn render_dropdown_trigger(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, b
     ctx.record_hit(HitRegion {
         id: id.clone(),
         rect: area,
-        action: HitAction::OpenDropdown(DropdownPopupSpec {
-            id: id.clone(),
-            anchor: area,
-            placement: *placement,
-            items: items.clone(),
-            side_panel: side_panel.clone(),
-        }),
+        action: HitAction::OpenDropdown(Box::new(spec)),
         focusable: true,
     });
+}
+
+fn sync_open_dropdown(state: &mut crate::state::TuiState, id: &str, spec: &DropdownPopupSpec) {
+    let Some(open) = state.open_dropdown.as_mut() else {
+        return;
+    };
+    if open.spec.id != id {
+        return;
+    }
+    open.spec = spec.clone();
+    open.selected = open
+        .selected
+        .min(open.spec.items.len().saturating_sub(1));
+    if let Some(panel) = &open.spec.side_panel
+        && !panel.items.is_empty()
+    {
+        open.side_selected = open.side_selected.min(panel.items.len() - 1);
+    } else {
+        open.side_selected = 0;
+        open.side_focused = false;
+    }
 }

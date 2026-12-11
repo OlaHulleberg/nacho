@@ -429,6 +429,24 @@ pub struct DropdownSegmentPicker {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DropdownAction {
+    pub id: String,
+    pub icon: String,
+    pub tooltip: String,
+    #[serde(default)]
+    pub spin_while_pending: bool,
+    #[serde(default)]
+    pub keep_open: bool,
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub plugin_id: String,
+    pub action_id: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DropdownSidePanel {
     pub title: String,
     #[serde(default)]

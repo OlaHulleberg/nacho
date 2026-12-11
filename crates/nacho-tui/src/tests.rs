@@ -276,6 +276,8 @@ fn sample_dropdown_snapshot() -> UiSnapshot {
                 pin: None,
             }],
             side_panel: Some(sample_side_panel()),
+            header_action: None,
+            rail_actions: Vec::new(),
         }),
         ..UiSnapshot::default()
     }
@@ -300,6 +302,66 @@ fn dropdown_opens_navigates_side_panel_and_dispatches() {
             assert_eq!(req.payload["level"], "high");
         }
         other => panic!("expected dispatch, got {other:?}"),
+    }
+    assert!(state.open_dropdown.is_none());
+}
+
+#[test]
+fn dropdown_header_action_keeps_open_and_rail_action_closes() {
+    let mut snapshot = sample_dropdown_snapshot();
+    if let Some(UiNode::Dropdown {
+        header_action,
+        rail_actions,
+        ..
+    }) = snapshot.root.as_mut()
+    {
+        *header_action = Some(nacho_contracts::ui::DropdownAction {
+            id: "dd-refresh".to_owned(),
+            icon: "refresh-cw".to_owned(),
+            tooltip: "Refresh items".to_owned(),
+            spin_while_pending: true,
+            keep_open: true,
+            service: "svc.m".to_owned(),
+            plugin_id: "p.m".to_owned(),
+            action_id: "refresh".to_owned(),
+            payload: json!({}),
+        });
+        *rail_actions = vec![nacho_contracts::ui::DropdownAction {
+            id: "dd-config".to_owned(),
+            icon: "sliders-horizontal".to_owned(),
+            tooltip: "Configure".to_owned(),
+            spin_while_pending: false,
+            keep_open: false,
+            service: "svc.shell".to_owned(),
+            plugin_id: "p.m".to_owned(),
+            action_id: "configure".to_owned(),
+            payload: json!({}),
+        }];
+    }
+    let mut state = TuiState::default();
+    let _ = render_to_string(&snapshot, &mut state, 80, 20);
+    let _ = handle_mouse(click(2, 0), &mut state);
+    let popup_screen = render_to_string(&snapshot, &mut state, 80, 20);
+    assert!(popup_screen.contains("Refresh items"));
+    assert!(popup_screen.contains("Configure"));
+
+    let refresh = handle_key(press(KeyCode::Char('r'), KeyModifiers::NONE), &snapshot, &mut state);
+    match refresh {
+        EventOutcome::Dispatch(req) => assert_eq!(req.action_id, "refresh"),
+        other => panic!("expected refresh dispatch, got {other:?}"),
+    }
+    assert!(state.open_dropdown.is_some());
+
+    let rail_hit = state
+        .hit_regions
+        .iter()
+        .find(|region| region.id == "dd-action:dd-config")
+        .expect("rail action hit region")
+        .rect;
+    let config = handle_mouse(click(rail_hit.x, rail_hit.y), &mut state);
+    match config {
+        EventOutcome::Dispatch(req) => assert_eq!(req.action_id, "configure"),
+        other => panic!("expected configure dispatch, got {other:?}"),
     }
     assert!(state.open_dropdown.is_none());
 }

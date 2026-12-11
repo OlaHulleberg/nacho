@@ -2,7 +2,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use nacho_contracts::ui::{
-    Axis, DropdownItem, ScrollMode, UiActionReq, UiActionTarget, UiSnapshot,
+    Axis, DropdownAction, DropdownItem, ScrollMode, UiActionReq, UiActionTarget, UiSnapshot,
 };
 
 use crate::keybindings;
@@ -223,11 +223,12 @@ fn activate_hit(state: &mut TuiState, action: HitAction) -> EventOutcome {
             state.toggle_collapsible(&id, false);
             EventOutcome::Redraw
         }
-        HitAction::OpenDropdown(spec) => toggle_dropdown(state, spec),
+        HitAction::OpenDropdown(spec) => toggle_dropdown(state, *spec),
         HitAction::SelectDropdownItem {
             in_side_panel,
             index,
         } => select_dropdown_item(state, in_side_panel, index),
+        HitAction::TriggerDropdownAction(action) => trigger_dropdown_action(state, *action),
         HitAction::CloseDropdown => {
             state.open_dropdown = None;
             EventOutcome::Redraw
@@ -293,6 +294,13 @@ fn handle_dropdown_key(key: KeyEvent, state: &mut TuiState) -> EventOutcome {
         KeyCode::Down | KeyCode::Char('j') => {
             step_dropdown_selection(popup, 1);
             EventOutcome::Redraw
+        }
+        KeyCode::Char('r') if popup.spec.header_action.is_some() => {
+            if let Some(action) = popup.spec.header_action.clone() {
+                trigger_dropdown_action(state, action)
+            } else {
+                EventOutcome::None
+            }
         }
         KeyCode::Enter | KeyCode::Char(' ') => {
             let in_side = popup.side_focused;
@@ -361,6 +369,19 @@ fn select_dropdown_item(state: &mut TuiState, in_side_panel: bool, index: usize)
         service: item.service,
         action_id: item.action_id,
         payload: item.payload,
+    })
+}
+
+fn trigger_dropdown_action(state: &mut TuiState, action: DropdownAction) -> EventOutcome {
+    if !action.keep_open {
+        state.open_dropdown = None;
+    }
+    EventOutcome::Dispatch(UiActionReq {
+        surface_id: action.id,
+        plugin_id: action.plugin_id,
+        service: action.service,
+        action_id: action.action_id,
+        payload: action.payload,
     })
 }
 
