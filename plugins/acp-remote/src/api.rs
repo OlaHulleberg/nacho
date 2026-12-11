@@ -379,17 +379,20 @@ async fn run_external_turn<H: Host>(
     let harness = find_harness(host, &cfg, harness_key).await?;
     let cached_catalog = models::load_cached_catalog(host, &cfg.active_host_id, &harness.id).await;
     let selected_model = selected_turn_model(&harness, &req.model_config.model);
-    let wake_label = format!("Connecting to {}...", harness.label);
-    set_turn_detail(host, &req.session_id, Some(&wake_label)).await;
-    let endpoint = resolve_active_endpoint_opt(host, &cfg, &req.session_id, false).await?;
+    let start_label = format!("Starting {}...", harness.label);
+    set_turn_detail(host, &req.session_id, Some(&start_label)).await;
     let key = ext_session_key(&req.session_id);
-    let stored_ext_id = load_stored_ext_session(host, &key, &harness.id, req.fresh).await;
-    let mcp = stream::mint_mcp_binding(host, cfg.mcp_public_base_url.as_deref(), &req.session_id)
-        .await;
+    let (endpoint_res, (stored_ext_id, mcp)) = crate::host::join2(
+        resolve_active_endpoint_opt(host, &cfg, &req.session_id, false),
+        crate::host::join2(
+            load_stored_ext_session(host, &key, &harness.id, req.fresh),
+            stream::mint_mcp_binding(host, cfg.mcp_public_base_url.as_deref(), &req.session_id),
+        ),
+    )
+    .await;
+    let endpoint = endpoint_res?;
     let harness_id = harness.id.clone();
     let harness_label = harness.label.clone();
-    let start_label = format!("Starting {harness_label}...");
-    set_turn_detail(host, &req.session_id, Some(&start_label)).await;
     let proxy_req = build_proxy_turn_req(
         req,
         harness,
@@ -438,12 +441,18 @@ fn build_proxy_turn_req(
 ) -> AcpProxyTurnReq {
     let harness_mode_config_id = harness.launch.mode_config_id.clone();
     let cat = meta.catalog.as_ref();
+    let system_prompt = enrich_system_prompt(
+        req.system_prompt,
+        meta.mcp.as_ref(),
+        harness.disable_default_tools,
+        req.fresh,
+    );
     AcpProxyTurnReq {
         session_id: req.session_id,
         turn_id: req.turn_id,
         prompt: req.prompt,
         images: req.images,
-        system_prompt: req.system_prompt,
+        system_prompt,
         fresh: req.fresh,
         external_session_id,
         harness,
@@ -458,6 +467,28 @@ fn build_proxy_turn_req(
             .and_then(|c| c.mode_config_id.clone())
             .or(harness_mode_config_id),
         available_modes: cat.map(|c| c.available_modes.clone()).unwrap_or_default(),
+    }
+}
+
+fn enrich_system_prompt(
+    base: Option<String>,
+    mcp: Option<&nacho_contracts::acp_remote::AcpMcpBinding>,
+    disable_default_tools: bool,
+    fresh: bool,
+) -> Option<String> {
+    if !fresh || !disable_default_tools {
+        return base;
+    }
+    let Some(binding) = mcp else {
+        return base;
+    };
+    let hint = format!(
+        "Workspace files and commands live in the `{}` MCP server (tools like read_file, list_files, edit_file, write_file, search_files, run_command). Always call those `{}` MCP tools directly instead of built-in local shell or filesystem tools.",
+        binding.server_name, binding.server_name
+    );
+    match base.filter(|s| !s.trim().is_empty()) {
+        Some(existing) => Some(format!("{existing}\n\n{hint}")),
+        None => Some(hint),
     }
 }
 

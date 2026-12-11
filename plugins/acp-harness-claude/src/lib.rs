@@ -81,6 +81,8 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
         },
         effort_flag: Some("--effort".to_owned()),
         permission_modes: claude_permission_modes(),
+        persistent_stdin_turns: true,
+        persistent_stdin_args: vec!["--input-format".to_owned(), "stream-json".to_owned()],
         ..AcpHarnessLaunchSpec::default()
     }
 }

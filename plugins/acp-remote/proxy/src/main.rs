@@ -4,7 +4,9 @@ mod auth;
 mod auth_parse;
 mod cli_stream;
 mod models;
+mod persistent_cli;
 mod state;
+mod thread_rpc;
 #[cfg(test)]
 mod tests;
 
@@ -132,7 +134,7 @@ pub(crate) fn router(state: ProxyState) -> Router {
 
 async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -> Json<Value> {
     if !is_authorized(&state, &headers) {
-        return Json(json!({ "ok": true, "auth_supported": true, "models_supported": true, "proxy_api": 8 }));
+        return Json(json!({ "ok": true, "auth_supported": true, "models_supported": true, "proxy_api": 9 }));
     }
     let bins = uri.query().and_then(|q| {
         q.split('&')
@@ -145,7 +147,7 @@ async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -
         "version": VERSION,
         "auth_supported": true,
         "models_supported": true,
-        "proxy_api": 8,
+        "proxy_api": 9,
         "active_sessions": state.active_count().await,
         "detected_harnesses": state::detect_harnesses(bins),
     }))
@@ -171,6 +173,9 @@ async fn run_turn_stream(
             }
             AcpProtocol::CliJsonStream => {
                 cli_stream::run_cli_stream(&task_state, &req, &tx, cancel_rx).await
+            }
+            AcpProtocol::JsonRpcThreadStream => {
+                thread_rpc::run_thread_rpc(&task_state, &req, &tx, cancel_rx).await
             }
         };
         let ext_id = task_state.external_id(&req.session_id).await;
@@ -255,7 +260,9 @@ async fn delete_session(
     if let (Some(harness), Some(ext_id)) = (req.harness.as_ref(), ext_id.as_deref()) {
         match harness.protocol {
             AcpProtocol::AcpStdio => acp_stdio::delete_acp_session(warm_proc, harness, ext_id).await,
-            AcpProtocol::CliJsonStream => cli_stream::delete_cli_session(harness, ext_id).await,
+            AcpProtocol::CliJsonStream | AcpProtocol::JsonRpcThreadStream => {
+                cli_stream::delete_cli_session(harness, ext_id).await
+            }
         }
     }
     Json(json!({ "ok": true, "deleted": ext_id.is_some() })).into_response()

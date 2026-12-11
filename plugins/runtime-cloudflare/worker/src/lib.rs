@@ -17,6 +17,8 @@ mod storage_do;
 mod stream_cf;
 #[cfg(target_arch = "wasm32")]
 mod worker_app;
+#[cfg(target_arch = "wasm32")]
+mod workspace_cache_cf;
 
 #[cfg(target_arch = "wasm32")]
 pub use worker_app::*;

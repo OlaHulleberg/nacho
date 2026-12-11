@@ -269,7 +269,7 @@ impl NachoApp {
         let snapshot_gen = Arc::clone(&self.snapshot_gen);
         let action_in_flight = Arc::clone(&self.action_in_flight);
         cx.spawn(async move |this, cx| {
-            let min_gap = Duration::from_millis(24);
+            let min_gap = Duration::from_millis(12);
             let mut last_fetch: Option<Instant> = None;
             let mut gate = RefreshGate::default();
             while let Some(first) = notify_rx.recv().await {

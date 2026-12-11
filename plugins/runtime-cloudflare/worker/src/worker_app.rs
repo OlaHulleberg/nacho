@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::{
     container_cf, exec_cf, http_cf, kernel_control_cf, mcp_cf, sandbox_cf, storage_do, stream_cf,
+    workspace_cache_cf,
 };
 
 use llm::LlmNativePlugin;
@@ -60,7 +61,7 @@ const SESSION_BINDING: &str = "NACHO_SESSION";
 const API_TOKEN_SECRET: &str = "NACHO_API_TOKEN";
 const NOT_FOUND: &str = "not_found";
 const UI_OBJECT: &str = "ui";
-const WORKER_API_VERSION: u32 = 3;
+const WORKER_API_VERSION: u32 = 4;
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
@@ -453,6 +454,36 @@ impl NachoSessionDo {
         json_response(&json!({ "synced": count }), 200)
     }
 
+    async fn restore_workspace_cache(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let body: Value = read_json(req).await?;
+        let key = body
+            .get("cache_key")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let hit = workspace_cache_cf::restore_cache(&self.env, kernel, session_id, key).await?;
+        json_response(&json!({ "hit": hit }), 200)
+    }
+
+    async fn save_workspace_cache(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let body: Value = read_json(req).await?;
+        let key = body
+            .get("cache_key")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let saved = workspace_cache_cf::save_cache(&self.env, kernel, session_id, key).await?;
+        json_response(&json!({ "saved": saved }), 200)
+    }
+
     async fn set_hydration(
         &self,
         kernel: &Kernel,
@@ -679,6 +710,8 @@ impl NachoSessionDo {
             "resume" => self.resume(kernel, session_id, req).await,
             "resume/stream" => self.resume_stream(kernel, session_id, req).await,
             "workspace" => self.sync_workspace(kernel, session_id, req).await,
+            "workspace/restore-cache" => self.restore_workspace_cache(kernel, session_id, req).await,
+            "workspace/save-cache" => self.save_workspace_cache(kernel, session_id, req).await,
             "hydrate" => self.set_hydration(kernel, session_id, req).await,
             "compute/sleep" => self.compute_sleep(kernel, session_id).await,
             "mcp" => self.handle_mcp(kernel, session_id, req).await,

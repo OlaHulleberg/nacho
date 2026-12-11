@@ -28,6 +28,7 @@ pub enum AcpProtocol {
     #[default]
     AcpStdio,
     CliJsonStream,
+    JsonRpcThreadStream,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -96,6 +97,8 @@ pub struct AcpPermissionBinding {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_mode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +143,10 @@ pub struct AcpHarnessLaunchSpec {
     pub permission_modes: BTreeMap<PermissionMode, AcpPermissionBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_config_id: Option<String>,
+    #[serde(default)]
+    pub persistent_stdin_turns: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persistent_stdin_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

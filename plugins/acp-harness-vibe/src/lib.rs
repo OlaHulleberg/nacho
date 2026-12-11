@@ -74,6 +74,7 @@ fn vibe_permission_modes() -> BTreeMap<PermissionMode, AcpPermissionBinding> {
             mode_id.to_owned(),
         )]),
         acp_mode_id: Some(mode_id.to_owned()),
+        ..AcpPermissionBinding::default()
     };
     BTreeMap::from([
         (PermissionMode::Supervised, binding("ask")),

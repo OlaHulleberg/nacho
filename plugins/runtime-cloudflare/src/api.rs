@@ -393,21 +393,26 @@ async fn reset_onboarding<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 
 const MAX_DO_RESET_RETRIES: usize = 2;
 
+struct StreamTurnOutcome {
+    turn: TurnRes,
+    needs_event_sync: bool,
+}
+
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
     begin_turn_local(host, &request).await?;
     let config = update::ensure_worker_current(host, config, Some(&request.session_id)).await;
     let result = run_turn_synced(host, &config, &request).await;
     finish_turn_local(host, &request.session_id).await;
-    join2(
-        sync::pull_sandbox_pool(host, &config),
-        sync_remote_events(host, &config, &request.session_id),
-    )
-    .await;
+    let (needs_events, pull_pool) = match &result {
+        Ok(out) => (out.needs_event_sync, out.turn.step > 1),
+        Err(_) => (true, false),
+    };
+    post_turn_sync(host, &config, &request.session_id, needs_events, pull_pool).await;
     match result {
-        Ok(response) => {
+        Ok(outcome) => {
             emit_updated(host).await?;
-            encode(&response)
+            encode(&outcome.turn)
         }
         Err(error) => {
             record_turn_error(host, &request.session_id, &error).await?;
@@ -416,12 +421,32 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     }
 }
 
+async fn post_turn_sync<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    needs_events: bool,
+    pull_pool: bool,
+) {
+    match (pull_pool, needs_events) {
+        (true, true) => {
+            join2(
+                sync::pull_sandbox_pool(host, config),
+                sync_remote_events(host, config, session_id),
+            )
+            .await;
+        }
+        (true, false) => sync::pull_sandbox_pool(host, config).await,
+        (false, true) => sync_remote_events(host, config, session_id).await,
+        (false, false) => {}
+    }
+}
+
 async fn run_turn_synced<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     request: &RunTurnReq,
-) -> Result<TurnRes, HostError> {
-    set_loop_phase(host, &request.session_id, "Preparing Cloud thread...").await;
+) -> Result<StreamTurnOutcome, HostError> {
     let (ws_res, _) = join2(
         sync::sync_project_workspace(host, config, &request.session_id),
         join2(
@@ -431,7 +456,6 @@ async fn run_turn_synced<H: Host>(
     )
     .await;
     ws_res?;
-    set_loop_phase(host, &request.session_id, "Starting turn in Cloud...").await;
     execute_turn_with_recovery(host, config, request).await
 }
 
@@ -486,7 +510,7 @@ async fn execute_turn_with_recovery<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     request: &RunTurnReq,
-) -> Result<TurnRes, HostError> {
+) -> Result<StreamTurnOutcome, HostError> {
     let mut result = post_stream(host, config, &request.session_id, "turn", request).await;
     let resume_req = ResumeReq {
         session_id: request.session_id.clone(),
@@ -502,7 +526,12 @@ async fn execute_turn_with_recovery<H: Host>(
         sync_remote_events(host, config, &request.session_id).await;
         result = post_stream(host, config, &request.session_id, "resume", &resume_req).await;
     }
-    result
+    result.map(|mut outcome| {
+        if attempt > 0 {
+            outcome.needs_event_sync = true;
+        }
+        outcome
+    })
 }
 
 pub(crate) fn is_transient_do_reset(error: &HostError) -> bool {
@@ -583,7 +612,7 @@ async fn post_stream<H, Req>(
     session_id: &str,
     action: &str,
     request: &Req,
-) -> Result<TurnRes, HostError>
+) -> Result<StreamTurnOutcome, HostError>
 where
     H: Host,
     Req: Serialize,
@@ -606,11 +635,15 @@ where
     match call_json::<_, _, HttpResponse>(host, services::HTTP, "request_stream", &stream_req).await
     {
         Ok(resp) if resp.status < 400 => parse_stream_turn(&resp.body),
-        Ok(resp) if resp.status == 404 => post_json(host, config, &fallback_url, request).await,
+        Ok(resp) if resp.status == 404 => Ok(StreamTurnOutcome {
+            turn: post_json(host, config, &fallback_url, request).await?,
+            needs_event_sync: true,
+        }),
         Ok(resp) => Err(http_status_error(&stream_url, resp.status, &resp.body)),
-        Err(err) if err.code == "unknown_method" || err.code == "unknown" => {
-            post_json(host, config, &fallback_url, request).await
-        }
+        Err(err) if err.code == "unknown_method" || err.code == "unknown" => Ok(StreamTurnOutcome {
+            turn: post_json(host, config, &fallback_url, request).await?,
+            needs_event_sync: true,
+        }),
         Err(err) => Err(err),
     }
 }
@@ -633,7 +666,7 @@ fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
     HostError::new("cloudflare_http", msg)
 }
 
-fn parse_stream_turn(body: &str) -> Result<TurnRes, HostError> {
+fn parse_stream_turn(body: &str) -> Result<StreamTurnOutcome, HostError> {
     for line in body.lines() {
         let Some(data) = line.trim().strip_prefix("data:") else {
             continue;
@@ -644,8 +677,12 @@ fn parse_stream_turn(body: &str) -> Result<TurnRes, HostError> {
         match value.get("type").and_then(Value::as_str) {
             Some("done") => {
                 let turn = value.get("turn").cloned().unwrap_or(Value::Null);
-                return serde_json::from_value(turn)
-                    .map_err(|error| HostError::new("cloudflare_decode", error.to_string()));
+                let parsed = serde_json::from_value(turn)
+                    .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))?;
+                return Ok(StreamTurnOutcome {
+                    turn: parsed,
+                    needs_event_sync: false,
+                });
             }
             Some("error") => {
                 let msg = value
@@ -657,8 +694,12 @@ fn parse_stream_turn(body: &str) -> Result<TurnRes, HostError> {
             _ => {}
         }
     }
-    serde_json::from_str(body)
-        .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))
+    let turn = serde_json::from_str(body)
+        .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))?;
+    Ok(StreamTurnOutcome {
+        turn,
+        needs_event_sync: true,
+    })
 }
 
 pub(crate) async fn set_loop_phase<H: Host>(host: &H, session_id: &str, detail: &str) {

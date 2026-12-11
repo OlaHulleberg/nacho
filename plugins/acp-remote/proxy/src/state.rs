@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -38,6 +39,68 @@ impl WarmAcpProcess {
     }
 }
 
+pub(crate) struct WarmCliProcess {
+    pub command: String,
+    pub match_key: String,
+    pub child: Child,
+    pub stdin: ChildStdin,
+    pub reader: Lines<BufReader<ChildStdout>>,
+    pub temp_files: Vec<PathBuf>,
+}
+
+impl WarmCliProcess {
+    pub(crate) fn matches(&self, command: &str, match_key: &str) -> bool {
+        self.command == command && self.match_key == match_key
+    }
+
+    pub(crate) fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for WarmCliProcess {
+    fn drop(&mut self) {
+        for path in &self.temp_files {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+pub(crate) struct WarmRpcProcess {
+    pub command: String,
+    pub match_key: String,
+    pub child: Child,
+    pub stdin: ChildStdin,
+    pub reader: Lines<BufReader<ChildStdout>>,
+    pub next_rpc_id: u64,
+    pub open_thread_id: Option<String>,
+    pub temp_files: Vec<PathBuf>,
+}
+
+impl WarmRpcProcess {
+    pub(crate) fn matches(&self, command: &str, match_key: &str) -> bool {
+        self.command == command && self.match_key == match_key
+    }
+
+    pub(crate) fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub(crate) fn next_id(&mut self) -> u64 {
+        let id = self.next_rpc_id;
+        self.next_rpc_id += 1;
+        id
+    }
+}
+
+impl Drop for WarmRpcProcess {
+    fn drop(&mut self) {
+        for path in &self.temp_files {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub(crate) struct ActiveTurn {
     pub cancel_tx: Option<oneshot::Sender<()>>,
 }
@@ -49,6 +112,8 @@ pub(crate) struct SessionRecord {
     pub active_turn: Option<ActiveTurn>,
     pub active_mcp: Option<AcpMcpBinding>,
     pub warm_acp: Option<WarmAcpProcess>,
+    pub warm_cli: Option<WarmCliProcess>,
+    pub warm_rpc: Option<WarmRpcProcess>,
 }
 
 #[derive(Clone)]
@@ -94,6 +159,20 @@ impl ProxyState {
 
     pub(crate) async fn listen_port(&self) -> u16 {
         *self.listen_port.lock().await
+    }
+
+    pub(crate) async fn loopback_mcp(
+        &self,
+        session_id: &str,
+        mcp: Option<&AcpMcpBinding>,
+    ) -> Option<AcpMcpBinding> {
+        let mcp = mcp?;
+        let port = self.listen_port().await;
+        Some(AcpMcpBinding {
+            server_name: mcp.server_name.clone(),
+            url: format!("http://localhost:{port}/internal/mcp/{session_id}"),
+            token: self.internal_secret.clone(),
+        })
     }
 
     pub(crate) async fn active_mcp(&self, session_id: &str) -> Option<AcpMcpBinding> {
@@ -142,6 +221,32 @@ impl ProxyState {
         }
     }
 
+    pub(crate) async fn take_warm_cli(&self, session_id: &str) -> Option<WarmCliProcess> {
+        let mut guard = self.sessions.lock().await;
+        guard.get_mut(session_id).and_then(|r| r.warm_cli.take())
+    }
+
+    pub(crate) async fn put_warm_cli(&self, session_id: &str, proc: WarmCliProcess) {
+        let mut guard = self.sessions.lock().await;
+        if let Some(entry) = guard.get_mut(session_id) {
+            entry.warm_cli = Some(proc);
+            entry.last_activity = Instant::now();
+        }
+    }
+
+    pub(crate) async fn take_warm_rpc(&self, session_id: &str) -> Option<WarmRpcProcess> {
+        let mut guard = self.sessions.lock().await;
+        guard.get_mut(session_id).and_then(|r| r.warm_rpc.take())
+    }
+
+    pub(crate) async fn put_warm_rpc(&self, session_id: &str, proc: WarmRpcProcess) {
+        let mut guard = self.sessions.lock().await;
+        if let Some(entry) = guard.get_mut(session_id) {
+            entry.warm_rpc = Some(proc);
+            entry.last_activity = Instant::now();
+        }
+    }
+
     pub(crate) async fn register_turn(
         &self,
         req: &AcpProxyTurnReq,
@@ -156,6 +261,8 @@ impl ProxyState {
         if req.fresh {
             entry.external_session_id = None;
             entry.warm_acp = None;
+            entry.warm_cli = None;
+            entry.warm_rpc = None;
         }
         entry.last_activity = Instant::now();
         entry.active_mcp = req.mcp.clone();
@@ -273,6 +380,8 @@ fn new_record(idle_timeout: Duration) -> SessionRecord {
         active_turn: None,
         active_mcp: None,
         warm_acp: None,
+        warm_cli: None,
+        warm_rpc: None,
     }
 }
 

@@ -167,12 +167,24 @@ pub(crate) async fn sync_from_pool_if_needed(kernel: &Kernel, env: &Env, object_
     if object_name == SANDBOX_POOL_OBJECT {
         return;
     }
-    if let Ok(sync_payload) =
-        pool_call::<_, SandboxPoolSyncPayload>(env, "export_sync", &Value::Null).await
+    let (sb_res, acp_res) = futures_util::future::join(
+        pool_call::<_, SandboxPoolSyncPayload>(env, "export_sync", &Value::Null),
+        pool_service_call::<_, Value>(env, services::ACP_REMOTE, "export_sync", &Value::Null),
+    )
+    .await;
+    if let Ok(sync_payload) = sb_res
         && let Ok(payload) = Payload::json(&sync_payload)
     {
         let _ = kernel
             .call_service(services::SANDBOXES, "import_sync", payload)
+            .await;
+    }
+    if let Ok(acp_payload) = acp_res
+        && !acp_payload.is_null()
+        && let Ok(payload) = Payload::json(&acp_payload)
+    {
+        let _ = kernel
+            .call_service(services::ACP_REMOTE, "import_sync", payload)
             .await;
     }
 }
