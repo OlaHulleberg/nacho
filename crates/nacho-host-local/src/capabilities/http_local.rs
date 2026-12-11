@@ -14,7 +14,7 @@ use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginIns
 use serde_json::{Value, json};
 
 const PLUGIN_ID: &str = "nacho.host.http-local";
-const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
+const FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 const STREAM_NS: &str = "loop_stream";
 const EXEC_STREAM_NS: &str = "exec_stream";

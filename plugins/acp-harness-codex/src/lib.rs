@@ -7,8 +7,7 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
-    AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery, AcpModelDiscovery, AcpPermissionBinding,
-    AcpProtocol,
+    AcpImageDelivery, AcpMcpDelivery, AcpModelDiscovery, AcpPermissionBinding, AcpProtocol,
 };
 use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
@@ -29,11 +28,11 @@ pub fn profile() -> AcpHarnessProfile {
         plugin_id: Some(ID.to_owned()),
         label: "Codex".to_owned(),
         icon: Some(ICON_SVG.to_owned()),
-        description: "Runs codex exec in JSONL mode with shell disabled and Nacho HTTP MCP."
+        description: "Runs persistent codex app-server with live streaming and Nacho HTTP MCP."
             .to_owned(),
         command: "codex".to_owned(),
         args: Vec::new(),
-        protocol: AcpProtocol::CliJsonStream,
+        protocol: AcpProtocol::JsonRpcThreadStream,
         priority: 98,
         disable_default_tools: true,
         enabled: true,
@@ -48,19 +47,7 @@ pub fn profile() -> AcpHarnessProfile {
 
 fn launch_spec() -> AcpHarnessLaunchSpec {
     AcpHarnessLaunchSpec {
-        base_args: vec![
-            "exec".to_owned(),
-            "--json".to_owned(),
-            "--skip-git-repo-check".to_owned(),
-        ],
-        resume_prefix_args: vec![
-            "exec".to_owned(),
-            "resume".to_owned(),
-            "--json".to_owned(),
-            "--skip-git-repo-check".to_owned(),
-        ],
-        resume_positional_id: true,
-        first_turn_args: vec!["--ignore-user-config".to_owned()],
+        base_args: vec!["app-server".to_owned()],
         disable_tools_args: vec!["--disable".to_owned(), "shell_tool".to_owned()],
         mcp_delivery: AcpMcpDelivery::TemplatedArgsAndEnv {
             args: vec![
@@ -75,47 +62,44 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
             flag: "-i".to_owned(),
         },
         delete_session_args: vec!["delete".to_owned(), "{session_id}".to_owned()],
-        jsonl_dialect: AcpJsonlDialect::ThreadItemStream,
         model_discovery: AcpModelDiscovery::JsonRpcModelList {
             args: vec!["app-server".to_owned()],
         },
-        effort_args: vec![
-            "-c".to_owned(),
-            "model_reasoning_effort=\"{effort}\"".to_owned(),
-        ],
         permission_modes: codex_permission_modes(),
         ..AcpHarnessLaunchSpec::default()
     }
 }
 
 fn codex_permission_modes() -> BTreeMap<PermissionMode, AcpPermissionBinding> {
-    let args_binding = |items: &[&str]| AcpPermissionBinding {
-        args: items.iter().map(|s| (*s).to_owned()).collect(),
-        ..AcpPermissionBinding::default()
+    let rpc_binding = |approval: &str, sandbox: &str, extra_args: &[&str]| AcpPermissionBinding {
+        args: extra_args.iter().map(|s| (*s).to_owned()).collect(),
+        env: BTreeMap::new(),
+        acp_mode_id: None,
+        params: BTreeMap::from([
+            ("approvalPolicy".to_owned(), approval.to_owned()),
+            ("sandbox".to_owned(), sandbox.to_owned()),
+        ]),
     };
     BTreeMap::from([
         (
             PermissionMode::Supervised,
-            args_binding(&["--sandbox", "read-only", "-c", "approval_policy=\"untrusted\""]),
+            rpc_binding("untrusted", "read-only", &[]),
         ),
         (
             PermissionMode::AutoAcceptEdits,
-            args_binding(&["--sandbox", "workspace-write", "-c", "approval_policy=\"on-request\""]),
+            rpc_binding("on-request", "workspace-write", &[]),
         ),
         (
             PermissionMode::Auto,
-            args_binding(&[
-                "--sandbox",
+            rpc_binding(
+                "on-request",
                 "workspace-write",
-                "-c",
-                "approval_policy=\"on-request\"",
-                "-c",
-                "approvals_reviewer=\"auto_review\"",
-            ]),
+                &["-c", "approvals_reviewer=\"auto_review\""],
+            ),
         ),
         (
             PermissionMode::FullAccess,
-            args_binding(&["--dangerously-bypass-approvals-and-sandbox"]),
+            rpc_binding("never", "danger-full-access", &[]),
         ),
     ])
 }

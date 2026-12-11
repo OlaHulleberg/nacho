@@ -30,6 +30,9 @@ pub(crate) async fn run_cli_stream(
     tx: &mpsc::UnboundedSender<Value>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<String, String> {
+    if req.harness.launch.persistent_stdin_turns {
+        return crate::persistent_cli::run_persistent_cli(state, req, tx, cancel_rx).await;
+    }
     let resume_id = if req.fresh {
         None
     } else {
@@ -94,9 +97,9 @@ pub(crate) fn build_cli_spec(
         args.push(flag.to_owned());
         args.push(sys.to_owned());
     }
-    apply_tool_lockdown(req, is_resume, &mut args, &mut env);
-    apply_permission_mode(req, &mut args, &mut env);
-    if let Some(path) = apply_mcp_delivery(req, &mut args, &mut env)? {
+    apply_tool_lockdown(req, req.mcp.as_ref(), is_resume, &mut args, &mut env);
+    apply_permission_mode(req, req.mcp.as_ref(), &mut args, &mut env);
+    if let Some(path) = apply_mcp_delivery(req, req.mcp.as_ref(), &mut args, &mut env)? {
         temp_files.push(path);
     }
     apply_model_and_effort_args(req, &mut args);
@@ -111,7 +114,17 @@ pub(crate) fn build_cli_spec(
     })
 }
 
-fn apply_model_and_effort_args(req: &AcpProxyTurnReq, args: &mut Vec<String>) {
+pub(crate) fn effort_str(effort: nacho_contracts::llm::ReasoningEffort) -> &'static str {
+    match effort {
+        nacho_contracts::llm::ReasoningEffort::Off => "off",
+        nacho_contracts::llm::ReasoningEffort::Low => "low",
+        nacho_contracts::llm::ReasoningEffort::Medium => "medium",
+        nacho_contracts::llm::ReasoningEffort::High => "high",
+        nacho_contracts::llm::ReasoningEffort::Extra => "max",
+    }
+}
+
+pub(crate) fn apply_model_and_effort_args(req: &AcpProxyTurnReq, args: &mut Vec<String>) {
     if let Some(model) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && let Some(flag) = req.harness.model_flag.as_deref().filter(|s| !s.is_empty())
         && !args.iter().any(|a| a == flag)
@@ -120,19 +133,13 @@ fn apply_model_and_effort_args(req: &AcpProxyTurnReq, args: &mut Vec<String>) {
         args.push(model.to_owned());
     }
     if let Some(effort) = req.reasoning_effort {
-        let effort_str = match effort {
-            nacho_contracts::llm::ReasoningEffort::Off => "off",
-            nacho_contracts::llm::ReasoningEffort::Low => "low",
-            nacho_contracts::llm::ReasoningEffort::Medium => "medium",
-            nacho_contracts::llm::ReasoningEffort::High => "high",
-            nacho_contracts::llm::ReasoningEffort::Extra => "max",
-        };
+        let level = effort_str(effort);
         if let Some(flag) = req.harness.launch.effort_flag.as_deref().filter(|s| !s.is_empty()) {
             args.push(flag.to_owned());
-            args.push(effort_str.to_owned());
+            args.push(level.to_owned());
         } else {
             for arg in &req.harness.launch.effort_args {
-                args.push(arg.replace("{effort}", effort_str));
+                args.push(arg.replace("{effort}", level));
             }
         }
     }
@@ -183,7 +190,7 @@ fn apply_images_and_prompt(
     Ok(None)
 }
 
-fn build_stdin_user_message(images: &[ImageAttachment], prompt: &str) -> String {
+pub(crate) fn build_stdin_user_message(images: &[ImageAttachment], prompt: &str) -> String {
     let mut content = Vec::with_capacity(images.len() + 1);
     for img in images {
         content.push(json!({
@@ -203,7 +210,7 @@ fn build_stdin_user_message(images: &[ImageAttachment], prompt: &str) -> String 
     format!("{line}\n")
 }
 
-fn write_temp_image(
+pub(crate) fn write_temp_image(
     session_id: &str,
     turn_id: u64,
     idx: usize,
@@ -234,8 +241,9 @@ fn image_extension(media_type: &str) -> &'static str {
     }
 }
 
-fn apply_tool_lockdown(
+pub(crate) fn apply_tool_lockdown(
     req: &AcpProxyTurnReq,
+    mcp: Option<&AcpMcpBinding>,
     is_resume: bool,
     args: &mut Vec<String>,
     env: &mut Vec<(String, String)>,
@@ -244,7 +252,6 @@ fn apply_tool_lockdown(
         return;
     }
     let launch = &req.harness.launch;
-    let mcp = req.mcp.as_ref();
     env.push(("NACHO_DISABLE_DEFAULT_TOOLS".to_owned(), "1".to_owned()));
     for item in &launch.disable_tools_args {
         args.push(render_template(item, mcp));
@@ -264,8 +271,9 @@ fn apply_tool_lockdown(
     }
 }
 
-fn apply_permission_mode(
+pub(crate) fn apply_permission_mode(
     req: &AcpProxyTurnReq,
+    mcp: Option<&AcpMcpBinding>,
     args: &mut Vec<String>,
     env: &mut Vec<(String, String)>,
 ) {
@@ -276,7 +284,6 @@ fn apply_permission_mode(
     else {
         return;
     };
-    let mcp = req.mcp.as_ref();
     for item in &binding.args {
         args.push(render_template(item, mcp));
     }
@@ -285,12 +292,13 @@ fn apply_permission_mode(
     }
 }
 
-fn apply_mcp_delivery(
+pub(crate) fn apply_mcp_delivery(
     req: &AcpProxyTurnReq,
+    mcp: Option<&AcpMcpBinding>,
     args: &mut Vec<String>,
     env: &mut Vec<(String, String)>,
 ) -> Result<Option<PathBuf>, String> {
-    let Some(mcp) = &req.mcp else {
+    let Some(mcp) = mcp else {
         return Ok(None);
     };
     match &req.harness.launch.mcp_delivery {
@@ -386,16 +394,25 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TurnLifecycle {
+    #[default]
+    Running,
+    Completed,
+}
+
 #[derive(Default)]
-struct StreamCollector {
-    accumulated: String,
-    final_result: Option<String>,
-    streamed_partial: bool,
-    saw_tool_since_text: bool,
+pub(crate) struct StreamCollector {
+    pub accumulated: String,
+    pub final_result: Option<String>,
+    pub last_error: Option<String>,
+    pub lifecycle: TurnLifecycle,
+    pub streamed_partial: bool,
+    pub saw_tool_since_text: bool,
 }
 
 impl StreamCollector {
-    fn push_delta(&mut self, text: &str, tx: &mpsc::UnboundedSender<Value>) {
+    pub(crate) fn push_delta(&mut self, text: &str, tx: &mpsc::UnboundedSender<Value>) {
         if text.is_empty() {
             return;
         }
@@ -420,24 +437,7 @@ async fn execute_cli_spec(
     tx: &mpsc::UnboundedSender<Value>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<String, String> {
-    let mut cmd = Command::new(crate::auth::resolve_binary(&spec.program));
-    cmd.args(&spec.args)
-        .env("PATH", crate::auth::extended_path())
-        .stdin(if spec.stdin_payload.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    crate::auth::apply_saved_env(&mut cmd, &req.harness.id);
-    for (k, v) in &spec.env {
-        cmd.env(k, v);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn `{}`: {e}", spec.program))?;
+    let mut child = spawn_cli_child(req, spec)?;
     let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
     if let Some(payload) = &spec.stdin_payload
         && let Some(mut stdin) = child.stdin.take()
@@ -470,17 +470,53 @@ async fn execute_cli_spec(
             Err(e) => return Err(format!("read error: {e}")),
         }
     }
+    finish_cli_child(child, &spec.program, collector).await
+}
+
+fn spawn_cli_child(req: &AcpProxyTurnReq, spec: &CliSpec) -> Result<tokio::process::Child, String> {
+    let mut cmd = Command::new(crate::auth::resolve_binary(&spec.program));
+    cmd.args(&spec.args)
+        .env("PATH", crate::auth::extended_path())
+        .stdin(if spec.stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    crate::auth::apply_saved_env(&mut cmd, &req.harness.id);
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("failed to spawn `{}`: {e}", spec.program))
+}
+
+async fn finish_cli_child(
+    mut child: tokio::process::Child,
+    program: &str,
+    collector: StreamCollector,
+) -> Result<String, String> {
     let status = child
         .wait()
         .await
-        .map_err(|e| format!("failed waiting for `{}`: {e}", spec.program))?;
+        .map_err(|e| format!("failed waiting for `{program}`: {e}"))?;
     if !status.success() && collector.accumulated.is_empty() && collector.final_result.is_none() {
-        return Err(format!("`{}` exited with status {status}", spec.program));
+        return Err(collector
+            .last_error
+            .unwrap_or_else(|| format!("`{program}` exited with status {status}")));
+    }
+    if let Some(err) = collector.last_error
+        && collector.accumulated.is_empty()
+        && collector.final_result.is_none()
+    {
+        return Err(err);
     }
     Ok(collector.final_result.unwrap_or(collector.accumulated))
 }
 
-async fn process_stream_line(
+pub(crate) async fn process_stream_line(
     state: &ProxyState,
     req: &AcpProxyTurnReq,
     line: &str,
@@ -548,10 +584,23 @@ fn extract_assistant_stream(
             }
         }
         Some("result") => {
+            collector.lifecycle = TurnLifecycle::Completed;
+            let is_error = val.get("is_error").and_then(Value::as_bool).unwrap_or(false);
             if let Some(text) = val.get("result").and_then(Value::as_str)
                 && !text.trim().is_empty()
             {
-                collector.final_result = Some(text.to_owned());
+                if is_error {
+                    collector.last_error = Some(text.to_owned());
+                } else {
+                    collector.final_result = Some(text.to_owned());
+                }
+            } else if is_error {
+                collector.last_error = val
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
             }
         }
         _ => {}
@@ -674,6 +723,26 @@ fn extract_thread_item(
                     }));
                 }
                 _ => {}
+            }
+        }
+        Some("error") => {
+            if let Some(msg) = val
+                .get("message")
+                .or_else(|| val.pointer("/error/message"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                collector.last_error = Some(msg.to_owned());
+            }
+        }
+        Some("turn.failed") => {
+            if let Some(msg) = val
+                .pointer("/error/message")
+                .or_else(|| val.get("message"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                collector.last_error = Some(msg.to_owned());
             }
         }
         Some("item.completed") => {

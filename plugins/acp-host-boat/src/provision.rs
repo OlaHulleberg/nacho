@@ -13,7 +13,7 @@ const PROXY_ROLLING_RELEASE_BASE: &str =
 const PROXY_LATEST_RELEASE_BASE: &str =
     "https://github.com/OlaHulleberg/nacho/releases/latest/download/nacho-acp-proxy-linux";
 
-pub(crate) const MIN_PROXY_API: u32 = 8;
+pub(crate) const MIN_PROXY_API: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProxyProbe {
@@ -378,10 +378,11 @@ fn pick_error_line(text: &str) -> Option<&str> {
 }
 
 pub(crate) fn build_install_script(spec: &ProxyInstallSpec) -> String {
+    let stamp = format!("/tmp/nacho-install.v{MIN_PROXY_API}.ok");
     let cache_guard = if spec.use_cache_stamp {
-        "if [ -f /tmp/nacho-install.v6.ok ] && [ -x \"$DEST\" ]; then exit 0; fi; "
+        format!("if [ -f {stamp} ] && [ -x \"$DEST\" ]; then exit 0; fi; ")
     } else {
-        ""
+        String::new()
     };
     let binary_steps = build_binary_download_steps(&spec.binary_urls);
     let source_steps = build_source_fetch_steps(&spec.source_refs);
@@ -410,19 +411,20 @@ pub(crate) fn build_install_script(spec: &ProxyInstallSpec) -> String {
          if [ ! -f \"$WORK/plugins/acp-remote/proxy/src/acp_auth.rs\" ]; then echo 'proxy source missing acp_auth.rs' >>\"$LOG\"; fail; fi; \
          CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR=/tmp/nacho-proxy-target \
            cargo build --manifest-path \"$WORK/plugins/acp-remote/proxy/Cargo.toml\" >>\"$LOG\" 2>&1 || fail; \
-         cp /tmp/nacho-proxy-target/debug/nacho-acp-proxy \"$DEST\" && chmod +x \"$DEST\" && touch /tmp/nacho-install.v6.ok || fail; \
+         cp /tmp/nacho-proxy-target/debug/nacho-acp-proxy \"$DEST\" && chmod +x \"$DEST\" && touch {stamp} || fail; \
          rm -rf \"$WORK\""
     )
 }
 
 fn build_binary_download_steps(urls: &[String]) -> String {
+    let stamp = format!("/tmp/nacho-install.v{MIN_PROXY_API}.ok");
     let mut out = String::new();
     for raw in urls {
         let expanded = raw.replace("{arch}", "$ARCH");
         let safe = expanded.replace('"', "");
         out.push_str(&format!(
             "if curl -fsSL \"{safe}\" -o /tmp/nacho-acp-proxy.dl 2>/dev/null && [ -s /tmp/nacho-acp-proxy.dl ]; then \
-               chmod +x /tmp/nacho-acp-proxy.dl && mv /tmp/nacho-acp-proxy.dl \"$DEST\" && touch /tmp/nacho-install.v6.ok && exit 0; \
+               chmod +x /tmp/nacho-acp-proxy.dl && mv /tmp/nacho-acp-proxy.dl \"$DEST\" && touch {stamp} && exit 0; \
              fi; \
              rm -f /tmp/nacho-acp-proxy.dl; "
         ));

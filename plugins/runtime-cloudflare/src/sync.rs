@@ -22,8 +22,8 @@ const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SINGLE_FILE_BYTES: u64 = 256 * 1024;
 const BATCH_MAX_FILES: usize = 300;
 const BATCH_MAX_BYTES: usize = 2 * 1024 * 1024;
-const READ_CONCURRENCY: usize = 32;
-const UPLOAD_CONCURRENCY: usize = 4;
+const READ_CONCURRENCY: usize = 64;
+const UPLOAD_CONCURRENCY: usize = 8;
 const MAX_BUNDLE_B64_BYTES: usize = 6 * 1024 * 1024;
 const MAX_PATCH_BYTES: usize = 512 * 1024;
 const GIT_TIMEOUT_MS: u64 = 25_000;
@@ -53,20 +53,103 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     if fingerprint_matches(host, &fp_key, current_fp.as_deref()).await {
         return Ok(());
     }
-    let commit = push_hydration(host, config, session_id, &project).await?;
-    let marker_key = format!("synced:{session_id}");
-    let marker_val = format!("{}:{commit}", project.id);
-    if marker_matches(host, &marker_key, &marker_val).await {
-        sync_dirty_files(host, config, session_id, &project).await?;
-        save_fingerprint(host, &fp_key, current_fp.as_deref()).await;
+    if let Some(fp) = current_fp.as_deref()
+        && try_restore_workspace_cache(host, config, session_id, fp).await?
+    {
+        save_fingerprint(host, &fp_key, Some(fp)).await;
         return Ok(());
     }
-    let paths = collect_project_paths(host, &project).await;
-    if push_file_batches(host, config, session_id, &project, &paths).await? {
+    sync_project_workspace_uncached(host, config, session_id, &project, current_fp.as_deref()).await
+}
+
+async fn sync_project_workspace_uncached<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    project: &ProjectInfo,
+    current_fp: Option<&str>,
+) -> Result<(), HostError> {
+    let fp_key = format!("sync_fp:{session_id}");
+    let marker_key = format!("synced:{session_id}");
+    let has_prev_sync = store::get::<String, _>(host, NAMESPACE, &marker_key)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    if has_prev_sync {
+        return sync_existing_workspace(host, config, session_id, project, current_fp).await;
+    }
+    let (hyd_res, files_res) = join2(
+        push_hydration(host, config, session_id, project),
+        async {
+            let paths = collect_project_paths(host, project).await;
+            push_file_batches(host, config, session_id, project, &paths).await
+        },
+    )
+    .await;
+    let commit = hyd_res?;
+    if files_res? {
+        let marker_val = format!("{}:{commit}", project.id);
         let _ = store::put(host, NAMESPACE, &marker_key, &marker_val).await;
-        save_fingerprint(host, &fp_key, current_fp.as_deref()).await;
+        save_fingerprint(host, &fp_key, current_fp).await;
+        if let Some(fp) = current_fp {
+            save_workspace_cache(host, config, session_id, fp).await;
+        }
     }
     Ok(())
+}
+
+async fn sync_existing_workspace<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    project: &ProjectInfo,
+    current_fp: Option<&str>,
+) -> Result<(), HostError> {
+    let fp_key = format!("sync_fp:{session_id}");
+    let marker_key = format!("synced:{session_id}");
+    let commit = push_hydration(host, config, session_id, project).await?;
+    let marker_val = format!("{}:{commit}", project.id);
+    if marker_matches(host, &marker_key, &marker_val).await {
+        sync_dirty_files(host, config, session_id, project).await?;
+        save_fingerprint(host, &fp_key, current_fp).await;
+        return Ok(());
+    }
+    let paths = collect_project_paths(host, project).await;
+    if push_file_batches(host, config, session_id, project, &paths).await? {
+        let _ = store::put(host, NAMESPACE, &marker_key, &marker_val).await;
+        save_fingerprint(host, &fp_key, current_fp).await;
+        if let Some(fp) = current_fp {
+            save_workspace_cache(host, config, session_id, fp).await;
+        }
+    }
+    Ok(())
+}
+
+async fn try_restore_workspace_cache<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    cache_key: &str,
+) -> Result<bool, HostError> {
+    let url = worker_endpoint(config, session_id, "workspace/restore-cache");
+    let body = json!({ "cache_key": cache_key });
+    match post_json::<_, _, Value>(host, config, &url, &body).await {
+        Ok(val) => Ok(val.get("hit").and_then(Value::as_bool) == Some(true)),
+        Err(err) if is_auth_error(&err) => Err(err),
+        Err(_) => Ok(false),
+    }
+}
+
+async fn save_workspace_cache<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    cache_key: &str,
+) {
+    let url = worker_endpoint(config, session_id, "workspace/save-cache");
+    let body = json!({ "cache_key": cache_key });
+    let _ = post_json::<_, _, Value>(host, config, &url, &body).await;
 }
 
 async fn push_hydration<H: Host>(
@@ -119,7 +202,10 @@ async fn compute_repo_fingerprint<H: Host>(host: &H, project: &ProjectInfo) -> O
     let raw = run_git(
         host,
         &project.root_path,
-        "git rev-parse HEAD 2>/dev/null; printf '\\n--\\n'; git status --porcelain -uall 2>/dev/null",
+        "git rev-parse HEAD 2>/dev/null || exit 1; printf '\\n--\\n'; \
+         git status --porcelain -uall 2>/dev/null; printf '\\n--\\n'; \
+         git diff HEAD 2>/dev/null | git hash-object --stdin 2>/dev/null; printf '\\n--\\n'; \
+         git ls-files --others --exclude-standard 2>/dev/null | git hash-object --stdin-paths 2>/dev/null || true",
     )
     .await
     .ok()?;
@@ -600,6 +686,58 @@ fn payload_fingerprint(payload: &Value) -> String {
     format!("{hash:016x}")
 }
 
+struct PoolSyncTarget<'a> {
+    service: &'a str,
+    prefix: &'a str,
+}
+
+async fn sync_pool_and_session<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    target: PoolSyncTarget<'_>,
+    payload: &Value,
+) {
+    let fp = payload_fingerprint(payload);
+    let pool_key = format!("{}:v4:{}", target.prefix, config.worker_url);
+    let sess_key = format!("{}:v4:{}:{session_id}", target.prefix, config.worker_url);
+    let action = format!("service/{}/import_sync", target.service);
+    let sess_url = worker_endpoint(config, session_id, &action);
+    if marker_matches(host, &pool_key, &fp).await {
+        let prev_sess = store::get::<String, _>(host, NAMESPACE, &sess_key)
+            .await
+            .ok()
+            .flatten();
+        match prev_sess.as_deref() {
+            None => {
+                let _ = store::put(host, NAMESPACE, &sess_key, &fp).await;
+            }
+            Some(prev) if prev == fp => {}
+            Some(_) => {
+                if post_json::<_, _, Value>(host, config, &sess_url, payload)
+                    .await
+                    .is_ok()
+                {
+                    let _ = store::put(host, NAMESPACE, &sess_key, &fp).await;
+                }
+            }
+        }
+        return;
+    }
+    let pool_url = worker_endpoint(config, SANDBOX_POOL_OBJECT, &action);
+    let (pool_ok, sess_ok) = join2(
+        async { post_json::<_, _, Value>(host, config, &pool_url, payload).await.is_ok() },
+        async { post_json::<_, _, Value>(host, config, &sess_url, payload).await.is_ok() },
+    )
+    .await;
+    if pool_ok {
+        let _ = store::put(host, NAMESPACE, &pool_key, &fp).await;
+    }
+    if sess_ok {
+        let _ = store::put(host, NAMESPACE, &sess_key, &fp).await;
+    }
+}
+
 pub(crate) async fn push_sandbox_pool<H: Host>(
     host: &H,
     config: &CloudflareConfig,
@@ -613,40 +751,11 @@ pub(crate) async fn push_sandbox_pool<H: Host>(
     if payload.is_null() {
         return;
     }
-    let fp = payload_fingerprint(&payload);
-    let action = format!("service/{}/import_sync", services::SANDBOXES);
-    let pool_key = "pool_sync_fp";
-    let sess_key = format!("pool_sync_fp:{session_id}");
-    let need_pool = !marker_matches(host, pool_key, &fp).await;
-    let need_sess = !marker_matches(host, &sess_key, &fp).await;
-    if !need_pool && !need_sess {
-        return;
-    }
-    let pool_url = worker_endpoint(config, SANDBOX_POOL_OBJECT, &action);
-    let sess_url = worker_endpoint(config, session_id, &action);
-    let (pool_ok, sess_ok) = join2(
-        async {
-            if need_pool {
-                post_json::<_, _, Value>(host, config, &pool_url, &payload).await.is_ok()
-            } else {
-                false
-            }
-        },
-        async {
-            if need_sess {
-                post_json::<_, _, Value>(host, config, &sess_url, &payload).await.is_ok()
-            } else {
-                false
-            }
-        },
-    )
-    .await;
-    if pool_ok {
-        let _ = store::put(host, NAMESPACE, pool_key, &fp).await;
-    }
-    if sess_ok {
-        let _ = store::put(host, NAMESPACE, &sess_key, &fp).await;
-    }
+    let target = PoolSyncTarget {
+        service: services::SANDBOXES,
+        prefix: "pool_sync_fp",
+    };
+    sync_pool_and_session(host, config, session_id, target, &payload).await;
 }
 
 pub(crate) async fn pull_sandbox_pool<H: Host>(host: &H, config: &CloudflareConfig) {
@@ -686,17 +795,9 @@ pub(crate) async fn push_acp_remote<H: Host>(
             );
         }
     }
-    let fp = payload_fingerprint(&payload);
-    let fp_key = format!("acp_sync_fp:{session_id}");
-    if marker_matches(host, &fp_key, &fp).await {
-        return;
-    }
-    let action = format!("service/{}/import_sync", services::ACP_REMOTE);
-    let session_url = worker_endpoint(config, session_id, &action);
-    if post_json::<_, _, Value>(host, config, &session_url, &payload)
-        .await
-        .is_ok()
-    {
-        let _ = store::put(host, NAMESPACE, &fp_key, &fp).await;
-    }
+    let target = PoolSyncTarget {
+        service: services::ACP_REMOTE,
+        prefix: "acp_pool_sync_fp",
+    };
+    sync_pool_and_session(host, config, session_id, target, &payload).await;
 }
