@@ -60,7 +60,8 @@ impl LocalBrowserAuthPlugin {
             input.parse_json()?
         };
         let path = normalize_callback_path(req.path.as_deref());
-        let listener = TcpListener::bind("127.0.0.1:0")
+        let bind_addr = format!("127.0.0.1:{}", req.port.unwrap_or(0));
+        let listener = TcpListener::bind(&bind_addr)
             .await
             .map_err(|err| KernelError::plugin("loopback_bind", err.to_string()))?;
         let port = listener

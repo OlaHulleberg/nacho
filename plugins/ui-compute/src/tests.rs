@@ -708,3 +708,33 @@ fn unified_spend_limit_supports_range_pct_and_usd_overage_cap() {
             && v["budget"]["max_overage_cents"] == 750
     }));
 }
+
+#[test]
+fn loopback_redirect_extraction_and_row_spinner_during_sign_in() {
+    let url = "https://auth.example.test/oauth/authorize?response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&state=abc";
+    let target = crate::loopback::extract_loopback_redirect(url).unwrap();
+    assert_eq!(target.port, 1455);
+    assert_eq!(target.path, "/auth/callback");
+    let mut params = BTreeMap::new();
+    params.insert("code".to_owned(), "xyz".to_owned());
+    params.insert("state".to_owned(), "abc".to_owned());
+    assert_eq!(
+        crate::loopback::build_callback_url(&target, &params),
+        "http://127.0.0.1:1455/auth/callback?code=xyz&state=abc"
+    );
+
+    let host = MockHost::full();
+    let ui_state = crate::state::ComputeUiState {
+        active_sheet: Some(crate::state::ActiveSheet::HarnessAuth {
+            harness_id: "alpha".to_owned(),
+            attempt: None,
+            error: None,
+        }),
+        ..crate::state::ComputeUiState::default()
+    };
+    block_on(crate::state::save(&host, &ui_state)).unwrap();
+    let page_val = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
+    let rendered = serde_json::to_string(&page_val).unwrap();
+    assert!(rendered.contains("Signing in..."));
+    assert!(!rendered.contains("compute-auth-alpha"));
+}

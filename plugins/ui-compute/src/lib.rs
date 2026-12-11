@@ -2,6 +2,7 @@ mod agent_actions;
 mod api;
 mod auth_actions;
 mod host;
+mod loopback;
 mod manifest;
 mod model;
 mod provider_actions;

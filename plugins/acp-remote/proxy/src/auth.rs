@@ -220,6 +220,16 @@ pub(crate) async fn respond_auth(
     let Some(record) = state.get_auth_attempt(attempt_id).await else {
         return Err("Auth attempt not found or expired".to_owned());
     };
+    if let Some(local_url) = parse_loopback_callback_url(trimmed) {
+        {
+            let mut guard = record.lock().await;
+            guard.snapshot.detail = Some("Completing browser callback...".to_owned());
+        }
+        replay_loopback_callback(&local_url).await?;
+        wait_for_exit(&record, RESPOND_WAIT_MS).await;
+        refresh_attempt_exit(&record).await;
+        return Ok(record.lock().await.snapshot.clone());
+    }
     {
         let mut guard = record.lock().await;
         let Some(stdin) = guard.stdin.as_mut() else {
@@ -236,6 +246,42 @@ pub(crate) async fn respond_auth(
     wait_for_exit(&record, RESPOND_WAIT_MS).await;
     refresh_attempt_exit(&record).await;
     Ok(record.lock().await.snapshot.clone())
+}
+
+fn parse_loopback_callback_url(raw: &str) -> Option<String> {
+    let (scheme, after) = raw.split_once("://")?;
+    if scheme != "http" {
+        return None;
+    }
+    let rest = after
+        .strip_prefix("127.0.0.1:")
+        .or_else(|| after.strip_prefix("localhost:"))?;
+    let (port_str, tail) = rest.split_once('/')?;
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(format!("{scheme}://127.0.0.1:{port}/{tail}"))
+}
+
+async fn replay_loopback_callback(url: &str) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| format!("Failed building callback client: {err}"))?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|err| format!("Failed delivering local OAuth callback: {err}"))?;
+    if resp.status().as_u16() >= 500 {
+        return Err(format!(
+            "Local OAuth callback server returned HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) async fn cancel_auth(state: &ProxyState, attempt_id: &str) -> bool {

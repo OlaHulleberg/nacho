@@ -377,7 +377,7 @@ fn device_code_challenge_body(
 }
 
 fn approval_challenge_body(
-    _harness: &AcpHarnessProfile,
+    harness: &AcpHarnessProfile,
     hint: &str,
     attempt: Option<&AcpAuthAttempt>,
     host_status: Option<&str>,
@@ -394,6 +394,10 @@ fn approval_challenge_body(
         });
         return nodes;
     };
+    let has_loopback = att
+        .verification_url
+        .as_deref()
+        .is_some_and(|u| crate::loopback::extract_loopback_redirect(u).is_some());
     if let Some(url) = &att.verification_url {
         nodes.push(open_link_block(url));
     }
@@ -408,7 +412,48 @@ fn approval_challenge_body(
             poll_button(&att.attempt_id, "Check status"),
         ],
     ));
+    if has_loopback {
+        nodes.push(loopback_fallback_paste(harness, &att.attempt_id));
+    }
     nodes
+}
+
+fn loopback_fallback_paste(harness: &AcpHarnessProfile, attempt_id: &str) -> UiNode {
+    let field_id = format!("compute-code-{}", harness.id);
+    let input = UiNode::TextInput {
+        field_id: field_id.clone(),
+        placeholder: "Paste the localhost callback URL from your browser".to_owned(),
+        value: String::new(),
+        icon: Some("link".to_owned()),
+        shortcut_hint: None,
+        masked: false,
+        service: UI_SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
+        submit_action: Some("submit_harness_code".to_owned()),
+    };
+    let submit = Btn::ui(
+        format!("compute-submit-code-{}", harness.id),
+        "submit_harness_code",
+    )
+    .label("Finish")
+    .variant(ButtonVariant::Secondary)
+    .payload(json!({
+        "harness_id": harness.id,
+        "attempt_id": attempt_id,
+    }))
+    .fields(vec![field_id])
+    .build();
+    UiNode::Collapsible {
+        id: format!("compute-loopback-fallback-{}", harness.id),
+        title: "Browser didn't redirect back automatically?".to_owned(),
+        subtitle: None,
+        trailing: None,
+        icon: None,
+        tone: UiTone::Muted,
+        default_open: false,
+        live: false,
+        children: vec![input_with_action(input, submit)],
+    }
 }
 
 fn open_link_block(url: &str) -> UiNode {

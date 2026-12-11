@@ -2,13 +2,17 @@ use nacho_contracts::acp_remote::{
     AcpAuthAttempt, AcpAuthChallengeKind, AcpAuthPollReq, AcpAuthSetKeyReq, AcpAuthState,
     AcpAuthStatus, AcpAuthSubmitReq, AcpHarnessAuthReq,
 };
-use nacho_contracts::browser_auth::OpenUrlReq;
+use nacho_contracts::browser_auth::{
+    AwaitLoopbackReq, AwaitLoopbackRes, CancelLoopbackReq, OpenUrlReq, StartLoopbackReq,
+    StartLoopbackRes,
+};
 use nacho_contracts::services;
 use nacho_contracts::ui::UiActionRes;
 use serde_json::Value;
 
 use crate::api::{emit_updated, extract_input, failed, ok_res};
 use crate::host::{Host, HostError, call_json, call_void};
+use crate::loopback;
 use crate::model;
 use crate::state::{self, ActiveSheet};
 
@@ -247,16 +251,100 @@ pub(crate) async fn open_auth_url<H: Host>(
     let Some(url) = payload.get("url").and_then(Value::as_str) else {
         return Ok(failed("Missing sign-in URL".to_owned()));
     };
+    let ui_state = state::load(host).await;
+    let pending_attempt = current_attempt_id(&ui_state);
+    let loopback_target = pending_attempt
+        .as_deref()
+        .and_then(|_| loopback::extract_loopback_redirect(url));
+    let started_loopback = match &loopback_target {
+        Some(target) => start_local_loopback(host, target).await,
+        None => None,
+    };
     let req = OpenUrlReq {
         url: url.to_owned(),
     };
     if let Err(err) = call_void(host, services::BROWSER_AUTH, "open_url", &req).await {
+        if let Some(cb) = started_loopback {
+            let _ = call_void(
+                host,
+                services::BROWSER_AUTH,
+                "cancel_loopback_callback",
+                &CancelLoopbackReq {
+                    callback_id: cb.callback_id,
+                },
+            )
+            .await;
+        }
         return Ok(failed(format!(
             "Could not launch browser ({}); copy the link below instead.",
             err.message
         )));
     }
+    if let (Some(attempt_id), Some(target), Some(cb)) =
+        (pending_attempt, loopback_target, started_loopback)
+    {
+        return relay_loopback_callback(host, &attempt_id, &target, &cb.callback_id).await;
+    }
     Ok(ok_res(Some("Opened sign-in page in browser".to_owned())))
+}
+
+async fn start_local_loopback<H: Host>(
+    host: &H,
+    target: &loopback::LoopbackTarget,
+) -> Option<StartLoopbackRes> {
+    call_json(
+        host,
+        services::BROWSER_AUTH,
+        "start_loopback_callback",
+        &StartLoopbackReq {
+            path: Some(target.path.clone()),
+            port: Some(target.port),
+        },
+    )
+    .await
+    .ok()
+}
+
+async fn relay_loopback_callback<H: Host>(
+    host: &H,
+    attempt_id: &str,
+    target: &loopback::LoopbackTarget,
+    callback_id: &str,
+) -> Result<UiActionRes, HostError> {
+    let Ok(cb_res) = call_json::<_, _, AwaitLoopbackRes>(
+        host,
+        services::BROWSER_AUTH,
+        "await_loopback_callback",
+        &AwaitLoopbackReq {
+            callback_id: callback_id.to_owned(),
+            timeout_ms: Some(180_000),
+        },
+    )
+    .await
+    else {
+        return Ok(ok_res(Some("Opened sign-in page in browser".to_owned())));
+    };
+    let callback_url = loopback::build_callback_url(target, &cb_res.params);
+    let mut ui_state = state::load(host).await;
+    match call_json::<_, _, AcpAuthAttempt>(
+        host,
+        services::ACP_REMOTE,
+        "submit_auth",
+        &AcpAuthSubmitReq {
+            attempt_id: attempt_id.to_owned(),
+            response: callback_url,
+        },
+    )
+    .await
+    {
+        Ok(att) => apply_attempt_result(host, &mut ui_state, att).await,
+        Err(err) => {
+            set_sheet_error(&mut ui_state, clean_error(&err.message));
+            state::save(host, &ui_state).await?;
+            emit_updated(host).await?;
+            Ok(failed(clean_error(&err.message)))
+        }
+    }
 }
 
 pub(crate) async fn cancel_pending_if_any<H: Host>(host: &H, ui_state: &state::ComputeUiState) {

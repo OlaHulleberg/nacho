@@ -329,6 +329,7 @@ async fn start_pkce_flow<H: Host>(
         "start_loopback_callback",
         &StartLoopbackReq {
             path: Some("/callback".to_owned()),
+            port: None,
         },
     )
     .await?;

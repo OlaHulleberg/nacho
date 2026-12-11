@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::manifest::{ID, UI_SERVICE};
 use crate::model::{ComputeView, provider_ready};
-use crate::state::ComputeUiState;
+use crate::state::{ActiveSheet, ComputeUiState};
 use crate::ui::primitives::{
     Btn, SegItem, bold, boxed, feedback_box, hrow, icon_badge, input_with_action, segmented, text,
     vcol,
@@ -469,8 +469,9 @@ fn harness_row(
     } else {
         "Signed out".to_owned()
     };
+    let control = harness_auth_control(ui_state, &harness.id, signed_in, host_ready);
     let subtitle = format!("{auth_text} · runs on {host_label}");
-    let trailing = (!signed_in).then(|| harness_sign_in_btn(harness, host_ready));
+    let trailing = harness_row_trailing(harness, control);
     let header = agent_row_header(AgentRowSpec {
         id: &harness.id,
         icon: harness.icon.as_deref().unwrap_or("terminal"),
@@ -487,8 +488,7 @@ fn harness_row(
         .and_then(|s| s.checked_at_ms)
         .map(format_checked_time);
     let auth_view = HarnessAuthView {
-        signed_in,
-        host_ready,
+        control,
         auth_text: &auth_text,
         checked_note: checked_note.as_deref(),
     };
@@ -498,9 +498,53 @@ fn harness_row(
     )
 }
 
-struct HarnessAuthView<'a> {
+fn harness_auth_control(
+    ui_state: &ComputeUiState,
+    harness_id: &str,
     signed_in: bool,
     host_ready: bool,
+) -> HarnessAuthControl {
+    if signed_in {
+        return HarnessAuthControl::SignedIn;
+    }
+    let signing_in = matches!(
+        &ui_state.active_sheet,
+        Some(ActiveSheet::HarnessAuth {
+            harness_id: active_id,
+            error: None,
+            ..
+        }) if active_id == harness_id
+    );
+    if signing_in {
+        HarnessAuthControl::SigningIn
+    } else {
+        HarnessAuthControl::SignedOut { host_ready }
+    }
+}
+
+fn harness_row_trailing(
+    harness: &AcpHarnessProfile,
+    control: HarnessAuthControl,
+) -> Option<UiNode> {
+    match control {
+        HarnessAuthControl::SignedIn => None,
+        HarnessAuthControl::SigningIn => Some(UiNode::Spinner {
+            label: Some("Signing in...".to_owned()),
+            size: Some(14),
+        }),
+        HarnessAuthControl::SignedOut { host_ready } => Some(harness_sign_in_btn(harness, host_ready)),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HarnessAuthControl {
+    SignedIn,
+    SigningIn,
+    SignedOut { host_ready: bool },
+}
+
+struct HarnessAuthView<'a> {
+    control: HarnessAuthControl,
     auth_text: &'a str,
     checked_note: Option<&'a str>,
 }
@@ -547,8 +591,8 @@ fn harness_expanded_panel(
 }
 
 fn harness_auth_row(harness: &AcpHarnessProfile, auth: &HarnessAuthView<'_>) -> UiNode {
-    let auth_actions = if auth.signed_in {
-        vec![
+    let auth_actions = match auth.control {
+        HarnessAuthControl::SignedIn => vec![
             Btn::ui(format!("compute-recheck-{}", harness.id), "check_harness_auth")
                 .label("Re-check")
                 .icon("refresh-cw")
@@ -560,9 +604,14 @@ fn harness_auth_row(harness: &AcpHarnessProfile, auth: &HarnessAuthView<'_>) -> 
                 .variant(ButtonVariant::Danger)
                 .payload(json!({ "harness_id": harness.id }))
                 .build(),
-        ]
-    } else {
-        vec![harness_sign_in_btn(harness, auth.host_ready)]
+        ],
+        HarnessAuthControl::SigningIn => vec![UiNode::Spinner {
+            label: Some("Signing in...".to_owned()),
+            size: Some(14),
+        }],
+        HarnessAuthControl::SignedOut { host_ready } => {
+            vec![harness_sign_in_btn(harness, host_ready)]
+        }
     };
     let mut left_lines = vec![
         bold("Account", TextSize::Xs, UiTone::Muted),

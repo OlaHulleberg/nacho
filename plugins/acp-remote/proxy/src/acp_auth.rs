@@ -7,8 +7,8 @@ use nacho_contracts::acp_remote::{
     AcpProxyAuthStartReq,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, oneshot};
 
 use crate::auth::{
@@ -17,13 +17,14 @@ use crate::auth::{
 };
 use crate::state::{ProxyState, random_hex_secret};
 
-const RPC_STEP_TIMEOUT: Duration = Duration::from_secs(20);
+const RPC_STEP_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_COMPLETE_TIMEOUT_SECS: u64 = 600;
 
 struct AcpAuthProc {
     child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
+    stderr_buf: Arc<Mutex<String>>,
 }
 
 pub(crate) async fn check_status(
@@ -225,7 +226,7 @@ fn spawn_acp_proc(harness: &AcpHarnessProfile) -> Result<AcpAuthProc, String> {
         .env("BROWSER", "none")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     apply_saved_env(&mut cmd, &harness.id);
     let mut child = cmd
@@ -239,11 +240,42 @@ fn spawn_acp_proc(harness: &AcpHarnessProfile) -> Result<AcpAuthProc, String> {
         .stdout
         .take()
         .ok_or_else(|| "Auth child stdout unavailable".to_owned())?;
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        spawn_stderr_drain(stderr, stderr_buf.clone());
+    }
     Ok(AcpAuthProc {
         child,
         stdin,
         lines: BufReader::new(stdout).lines(),
+        stderr_buf,
     })
+}
+
+fn spawn_stderr_drain(mut stderr: ChildStderr, buf: Arc<Mutex<String>>) {
+    tokio::spawn(async move {
+        let mut chunk = [0_u8; 1024];
+        while let Ok(n) = stderr.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&chunk[..n]);
+            let mut guard = buf.lock().await;
+            if guard.len() < 8192 {
+                guard.push_str(&text);
+            }
+        }
+    });
+}
+
+async fn last_stderr_line(buf: &Arc<Mutex<String>>) -> Option<String> {
+    let guard = buf.lock().await;
+    guard
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(180).collect())
 }
 
 async fn send_initialize(proc: &mut AcpAuthProc, method_id: &str) -> Result<(), String> {
@@ -293,14 +325,27 @@ async fn call_rpc(
                         return Ok(val);
                     }
                 }
-                Ok(None) => return Err("ACP auth process exited before responding".to_owned()),
-                Err(err) => return Err(format!("ACP auth read failed: {err}")),
+                Ok(None) => {
+                    let detail = last_stderr_line(&proc.stderr_buf).await;
+                    return Err(match detail {
+                        Some(msg) => format!("ACP `{method}` exited early: {msg}"),
+                        None => format!("ACP `{method}` process exited before responding"),
+                    });
+                }
+                Err(err) => return Err(format!("ACP `{method}` read failed: {err}")),
             }
         }
     };
-    tokio::time::timeout(timeout, wait)
-        .await
-        .map_err(|_| "ACP auth request timed out".to_owned())?
+    match tokio::time::timeout(timeout, wait).await {
+        Ok(result) => result,
+        Err(_) => {
+            let detail = last_stderr_line(&proc.stderr_buf).await;
+            Err(match detail {
+                Some(msg) => format!("ACP `{method}` timed out: {msg}"),
+                None => format!("ACP `{method}` timed out"),
+            })
+        }
+    }
 }
 
 fn extract_delegated_start(res: &Value, method_id: &str) -> Result<(String, String), String> {
