@@ -2,9 +2,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use nacho_contracts::ui::{
-    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant, DropdownItem,
-    DropdownSidePanel, DropdownTriggerStyle, Justify, MenuPlacement, NodeStyle, SurfaceBg,
-    TextSize, UiNode, UiTone,
+    Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant, DropdownAction,
+    DropdownItem, DropdownSidePanel, DropdownTriggerStyle, Justify, MenuPlacement, NodeStyle,
+    SurfaceBg, TextSize, UiNode, UiTone,
 };
 
 use crate::manifest::ID;
@@ -233,6 +233,8 @@ pub(crate) struct Dropdown {
     items: Vec<DropdownItem>,
     side_panel: Option<DropdownSidePanel>,
     search_placeholder: Option<String>,
+    header_action: Option<DropdownAction>,
+    rail_actions: Vec<DropdownAction>,
 }
 
 impl Dropdown {
@@ -246,6 +248,8 @@ impl Dropdown {
             items: Vec::new(),
             side_panel: None,
             search_placeholder: None,
+            header_action: None,
+            rail_actions: Vec::new(),
         }
     }
 
@@ -274,6 +278,16 @@ impl Dropdown {
         self
     }
 
+    pub(crate) fn header_action(mut self, action: Option<DropdownAction>) -> Self {
+        self.header_action = action;
+        self
+    }
+
+    pub(crate) fn rail_action(mut self, action: DropdownAction) -> Self {
+        self.rail_actions.push(action);
+        self
+    }
+
     pub(crate) fn build(self) -> UiNode {
         UiNode::Dropdown {
             id: self.id,
@@ -289,6 +303,8 @@ impl Dropdown {
             items: self.items,
             side_panel: self.side_panel,
             search_placeholder: self.search_placeholder,
+            header_action: self.header_action,
+            rail_actions: self.rail_actions,
         }
     }
 }

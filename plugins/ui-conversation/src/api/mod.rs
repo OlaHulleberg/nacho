@@ -221,10 +221,7 @@ async fn refresh_models<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
             })
             .unwrap_or_else(|| (provider_id.clone(), 0));
             let msg = format!("Synced {count} models for {label}.");
-            update(host, |studio| {
-                studio.status_banner = Some(msg.clone());
-            })
-            .await?;
+            state::emit_updated(host).await?;
             Ok(UiActionRes {
                 ok: true,
                 message: Some(msg),

@@ -1,12 +1,17 @@
+use std::time::Duration;
+
 use gpui::{
-    AnyElement, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    Animation, AnimationExt as _, AnyElement, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Transformation, div, percentage, px, svg,
 };
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{FocusableExt as _, Icon, Sizable as _, Size, h_flex, v_flex};
-use nacho_contracts::ui::{ButtonVariant, DropdownItem, DropdownPin, MenuDivider, UiActionReq, UiTone};
+use nacho_contracts::ui::{
+    ButtonVariant, DropdownAction, DropdownItem, DropdownPin, MenuDivider, UiActionReq, UiTone,
+};
 
 use crate::assets::resolve_icon_path;
 use crate::theme::NachoPalette;
@@ -20,7 +25,39 @@ pub(super) struct DropdownMainCol<'a> {
     pub(super) path: &'a str,
     pub(super) filtered: &'a [&'a DropdownItem],
     pub(super) footer_items: &'a [&'a DropdownItem],
+    pub(super) header_action: Option<&'a DropdownAction>,
+    pub(super) fallback_actions: &'a [DropdownAction],
     pub(super) empty_hint: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DropdownActionClick {
+    IgnorePending,
+    Dispatch { close_menu: bool },
+}
+
+pub(super) fn dropdown_action_click(action: &DropdownAction, pending: bool) -> DropdownActionClick {
+    if pending {
+        DropdownActionClick::IgnorePending
+    } else {
+        DropdownActionClick::Dispatch {
+            close_menu: !action.keep_open,
+        }
+    }
+}
+
+pub(super) fn dropdown_action_spins(action: &DropdownAction, pending: bool) -> bool {
+    pending && action.spin_while_pending
+}
+
+pub(super) fn dropdown_action_req(action: &DropdownAction) -> UiActionReq {
+    UiActionReq {
+        surface_id: action.id.clone(),
+        plugin_id: action.plugin_id.clone(),
+        service: action.service.clone(),
+        action_id: action.action_id.clone(),
+        payload: action.payload.clone(),
+    }
 }
 
 pub(super) fn render_dropdown_main_col(
@@ -30,9 +67,11 @@ pub(super) fn render_dropdown_main_col(
     let mut main_col = v_flex().flex_1().min_w_0();
     if let Some(search_entity) = rctx.app.dropdown_search_entity(data.id) {
         main_col = main_col.child(render_dropdown_search(
+            rctx,
             search_entity,
             data.filtered.len(),
-            rctx.palette,
+            data.header_action,
+            data.path,
         ));
     }
     main_col = main_col.child(render_dropdown_list(
@@ -42,8 +81,13 @@ pub(super) fn render_dropdown_main_col(
         data.filtered,
         data.empty_hint,
     ));
-    if !data.footer_items.is_empty() {
-        main_col = main_col.child(render_dropdown_footer(rctx, data.footer_items, data.path));
+    if !data.footer_items.is_empty() || !data.fallback_actions.is_empty() {
+        main_col = main_col.child(render_dropdown_footer(
+            rctx,
+            data.footer_items,
+            data.fallback_actions,
+            data.path,
+        ));
     }
     main_col.into_any_element()
 }
@@ -131,6 +175,7 @@ pub(super) struct DropdownRailData<'a> {
     pub(super) groups: &'a [(String, Option<String>)],
     pub(super) selected: Option<&'a str>,
     pub(super) has_pinnable: bool,
+    pub(super) rail_actions: &'a [DropdownAction],
 }
 
 pub(super) fn render_dropdown_group_rail(
@@ -163,16 +208,56 @@ pub(super) fn render_dropdown_group_rail(
             },
         ));
     }
-    v_flex()
+    let mut rail = v_flex()
         .w(px(44.))
         .flex_shrink_0()
         .items_center()
+        .justify_between()
         .py_1p5()
-        .gap_1()
+        .gap_2()
         .bg(palette.code_bg)
         .border_r_1()
         .border_color(palette.border)
-        .children(buttons)
+        .child(v_flex().w_full().items_center().gap_1().children(buttons));
+    if !data.rail_actions.is_empty() {
+        rail = rail.child(render_dropdown_rail_actions(
+            rctx,
+            data.rail_actions,
+            data.path,
+        ));
+    }
+    rail.into_any_element()
+}
+
+fn render_dropdown_rail_actions(
+    rctx: &mut RenderCtx<'_, '_>,
+    rail_actions: &[DropdownAction],
+    path: &str,
+) -> AnyElement {
+    let actions: Vec<AnyElement> = rail_actions
+        .iter()
+        .enumerate()
+        .map(|(idx, action)| {
+            render_dropdown_action_button(
+                rctx,
+                action,
+                &format!("rail-act-{idx}-{}-{path}", action.id),
+                DropdownActionBtnStyle {
+                    box_px: 32.,
+                    radius_px: 7.,
+                    icon_px: 15.,
+                },
+            )
+        })
+        .collect();
+    v_flex()
+        .w_full()
+        .items_center()
+        .pt_1p5()
+        .gap_1()
+        .border_t_1()
+        .border_color(rctx.palette.border)
+        .children(actions)
         .into_any_element()
 }
 
@@ -237,16 +322,151 @@ fn render_rail_tab(rctx: &mut RenderCtx<'_, '_>, data: RailTabData<'_>) -> AnyEl
     .into_any_element()
 }
 
+#[derive(Clone, Copy)]
+struct DropdownActionBtnStyle {
+    box_px: f32,
+    radius_px: f32,
+    icon_px: f32,
+}
+
+fn render_dropdown_action_icon(
+    action: &DropdownAction,
+    icon_px: f32,
+    spinning: bool,
+    group_id: SharedString,
+    palette: NachoPalette,
+) -> AnyElement {
+    if spinning {
+        return svg()
+            .path(resolve_icon_path(&action.icon))
+            .size(px(icon_px))
+            .text_color(palette.accent)
+            .flex_shrink_0()
+            .with_animation(
+                SharedString::from(format!("spin-{group_id}")),
+                Animation::new(Duration::from_millis(800)).repeat(),
+                |el, delta| el.with_transformation(Transformation::rotate(percentage(delta))),
+            )
+            .into_any_element();
+    }
+    hover_icon(&action.icon, icon_px, palette.muted, palette.text, group_id)
+}
+
+fn render_dropdown_action_button(
+    rctx: &mut RenderCtx<'_, '_>,
+    action: &DropdownAction,
+    key: &str,
+    style: DropdownActionBtnStyle,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let pending = rctx.app.pending_actions.contains(action.id.as_str());
+    let spinning = dropdown_action_spins(action, pending);
+    let group_id = SharedString::from(format!("dd-act-grp-{key}"));
+    let tip_text = action.tooltip.clone();
+    let icon_el =
+        render_dropdown_action_icon(action, style.icon_px, spinning, group_id.clone(), palette);
+    let btn = h_flex()
+        .id(SharedString::from(key.to_owned()))
+        .group(group_id)
+        .size(px(style.box_px))
+        .rounded(px(style.radius_px))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .child(icon_el);
+    let decision = dropdown_action_click(action, pending);
+    let DropdownActionClick::Dispatch { close_menu } = decision else {
+        return btn.opacity(0.85).into_any_element();
+    };
+    let req = dropdown_action_req(action);
+    btn.cursor_pointer()
+        .hover(move |s| s.bg(palette.hover))
+        .active(move |s| s.bg(palette.pressed))
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            if this.pending_actions.contains(req.surface_id.as_str()) {
+                return;
+            }
+            if close_menu {
+                this.close_dropdown(cx);
+            }
+            this.dispatch_ui_action(req.clone(), cx);
+        }))
+        .into_any_element()
+}
+
+fn render_dropdown_fallback_action(
+    rctx: &mut RenderCtx<'_, '_>,
+    action: &DropdownAction,
+    path: &str,
+    idx: usize,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let pending = rctx.app.pending_actions.contains(action.id.as_str());
+    let spinning = dropdown_action_spins(action, pending);
+    let group_id = SharedString::from(format!("dd-fb-grp-{}-{path}-{idx}", action.id));
+    let icon_el = render_dropdown_action_icon(action, 13., spinning, group_id.clone(), palette);
+    let row = h_flex()
+        .id(SharedString::from(format!("dd-fb-{}-{path}-{idx}", action.id)))
+        .group(group_id)
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .px_2p5()
+        .py_1p5()
+        .rounded(px(7.))
+        .child(icon_el)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text)
+                .truncate()
+                .child(action.tooltip.clone()),
+        );
+    let DropdownActionClick::Dispatch { close_menu } = dropdown_action_click(action, pending)
+    else {
+        return row.opacity(0.75).into_any_element();
+    };
+    let req = dropdown_action_req(action);
+    row.cursor_pointer()
+        .hover(move |s| s.bg(palette.hover))
+        .active(move |s| s.bg(palette.pressed))
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            if this.pending_actions.contains(req.surface_id.as_str()) {
+                return;
+            }
+            if close_menu {
+                this.close_dropdown(cx);
+            }
+            this.dispatch_ui_action(req.clone(), cx);
+        }))
+        .into_any_element()
+}
+
 fn render_dropdown_footer(
     rctx: &mut RenderCtx<'_, '_>,
     items: &[&DropdownItem],
+    fallback_actions: &[DropdownAction],
     path: &str,
 ) -> AnyElement {
-    let rows: Vec<AnyElement> = items
+    let mut rows: Vec<AnyElement> = items
         .iter()
         .enumerate()
         .map(|(idx, item)| render_dropdown_item(rctx, item, path, 900 + idx))
         .collect();
+    for (idx, action) in fallback_actions.iter().enumerate() {
+        rows.push(render_dropdown_fallback_action(rctx, action, path, idx));
+    }
     v_flex()
         .w_full()
         .p_1p5()
@@ -257,11 +477,14 @@ fn render_dropdown_footer(
 }
 
 fn render_dropdown_search(
+    rctx: &mut RenderCtx<'_, '_>,
     state: gpui::Entity<gpui_component::input::InputState>,
     matched: usize,
-    palette: NachoPalette,
+    header_action: Option<&DropdownAction>,
+    path: &str,
 ) -> AnyElement {
-    h_flex()
+    let palette = rctx.palette;
+    let mut bar = h_flex()
         .w_full()
         .h(px(37.))
         .items_center()
@@ -292,9 +515,29 @@ fn render_dropdown_search(
                 .font_family("monospace")
                 .text_color(palette.muted)
                 .flex_shrink_0()
-                .child(format!("{matched}   Esc")),
-        )
-        .into_any_element()
+                .child(format!("{matched}")),
+        );
+    if let Some(action) = header_action {
+        bar = bar.child(render_dropdown_action_button(
+            rctx,
+            action,
+            &format!("dd-hdr-act-{}-{path}", action.id),
+            DropdownActionBtnStyle {
+                box_px: 24.,
+                radius_px: 6.,
+                icon_px: 13.,
+            },
+        ));
+    }
+    bar.child(
+        div()
+            .text_xs()
+            .font_family("monospace")
+            .text_color(palette.muted)
+            .flex_shrink_0()
+            .child("Esc"),
+    )
+    .into_any_element()
 }
 
 fn render_dropdown_list(

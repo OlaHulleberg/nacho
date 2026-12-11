@@ -838,24 +838,23 @@ fn header_style() -> NodeStyle {
 
 fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {
     let dirty = git.total_additions + git.total_deletions > 0;
+    let variant = if !dirty {
+        ButtonVariant::Icon
+    } else if drawer_open {
+        ButtonVariant::Secondary
+    } else {
+        ButtonVariant::Ghost
+    };
     let mut toggle = Action::new("conv-drawer-changes", "service.ui.shell", "toggle_panel")
         .icon(if dirty { "file-diff" } else { "panel-right" })
-        .label("Workbench")
         .tooltip(if drawer_open {
             "Hide workbench"
         } else {
             "Show workbench"
         })
-        .variant(if drawer_open {
-            ButtonVariant::Secondary
-        } else {
-            ButtonVariant::Ghost
-        });
+        .variant(variant);
     if dirty {
-        toggle = toggle.label(&format!(
-            "Workbench  +{} -{}",
-            git.total_additions, git.total_deletions
-        ));
+        toggle = toggle.label(&format!("+{} -{}", git.total_additions, git.total_deletions));
     }
     toggle.build()
 }

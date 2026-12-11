@@ -844,10 +844,66 @@ fn chat_header_shows_real_git_totals_only_in_active_threads() {
         );
     let tree = render(&host);
     assert!(tree.contains("file-diff"));
-    assert!(tree.contains("+7 -2"));
+    assert!(tree.contains("\"label\":\"+7 -2\""));
+    assert!(!tree.contains("Workbench"));
     assert!(tree.contains("mock-right-drawer"));
     assert!(!tree.contains("composer-project-dd"));
     assert!(!tree.contains("\"name\":\"git-branch\""));
+}
+
+fn find_node_by_id<'a>(value: &'a Value, id: &str) -> Option<&'a Value> {
+    if value.get("id").and_then(Value::as_str) == Some(id) {
+        return Some(value);
+    }
+    if let Some(map) = value.as_object() {
+        for child in map.values() {
+            if let Some(found) = find_node_by_id(child, id) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(found) = find_node_by_id(item, id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn chat_header_workbench_toggle_is_icon_only_without_diff_totals() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({ "selected_session_id": "sess-clean" }));
+    host.events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            "sess-clean".to_owned(),
+            vec![tool_event(1, "user_message", json!({ "content": "hi" }))],
+        );
+
+    let open_val = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
+    let open_btn = find_node_by_id(&open_val, "conv-drawer-changes").expect("workbench toggle");
+    assert_eq!(open_btn["icon"], "panel-right");
+    assert!(open_btn["label"].is_null());
+    assert_eq!(open_btn["variant"], "icon");
+    assert_eq!(open_btn["tooltip"], "Hide workbench");
+    assert!(!open_val.to_string().contains("Workbench"));
+
+    host.seed_studio(json!({ "selected_session_id": "sess-clean", "drawer": "closed" }));
+    let closed_val = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
+    let closed_btn = find_node_by_id(&closed_val, "conv-drawer-changes").expect("workbench toggle");
+    assert_eq!(closed_btn["icon"], "panel-right");
+    assert!(closed_btn["label"].is_null());
+    assert_eq!(closed_btn["variant"], "icon");
+    assert_eq!(closed_btn["tooltip"], "Show workbench");
+    assert!(!closed_val.to_string().contains("Workbench"));
 }
 
 #[test]
@@ -1502,4 +1558,128 @@ fn set_project_empty_selects_no_workspace() {
     assert_eq!(bindings.len(), 1);
     assert_eq!(bindings[0]["session_id"], "sess-nw");
     assert_eq!(bindings[0]["project_id"], "");
+}
+
+fn find_dropdown<'a>(node: &'a nacho_contracts::ui::UiNode, target_id: &str) -> Option<&'a nacho_contracts::ui::UiNode> {
+    use nacho_contracts::ui::UiNode;
+    match node {
+        UiNode::Dropdown { id, .. } if id == target_id => Some(node),
+        UiNode::Box { children, .. }
+        | UiNode::Clickable { children, .. }
+        | UiNode::Scroll { children, .. }
+        | UiNode::Overlay { children, .. }
+        | UiNode::Column { children, .. }
+        | UiNode::Row { children, .. }
+        | UiNode::Grid { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Collapsible { children, .. } => {
+            children.iter().find_map(|child| find_dropdown(child, target_id))
+        }
+        UiNode::SplitPane { first, second, .. } => {
+            find_dropdown(first, target_id).or_else(|| find_dropdown(second, target_id))
+        }
+        UiNode::Composer {
+            bottom_left,
+            bottom_right,
+            ..
+        } => bottom_left
+            .iter()
+            .chain(bottom_right.iter())
+            .find_map(|child| find_dropdown(child, target_id)),
+        _ => None,
+    }
+}
+
+#[test]
+fn composer_model_dropdown_places_refresh_in_header_and_configure_in_rail() {
+    use nacho_contracts::ui::{DropdownAction, UiNode};
+
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
+    let surface: UiSurface = serde_json::from_value(value).expect("surface");
+    let Some(UiNode::Dropdown {
+        items,
+        header_action,
+        rail_actions,
+        ..
+    }) = find_dropdown(&surface.root, "composer-model-dd")
+    else {
+        panic!("missing composer-model-dd");
+    };
+    assert!(!items.iter().any(|item| {
+        item.id == "composer-model-refresh" || item.id == "composer-model-configure"
+    }));
+    assert_eq!(
+        header_action.as_ref(),
+        Some(&DropdownAction {
+            id: "composer-model-refresh".to_owned(),
+            icon: "refresh-cw".to_owned(),
+            tooltip: "Refresh models".to_owned(),
+            spin_while_pending: true,
+            keep_open: true,
+            service: SERVICE.to_owned(),
+            plugin_id: crate::manifest::ID.to_owned(),
+            action_id: "refresh_models".to_owned(),
+            payload: json!({ "provider_id": "anthropic" }),
+        })
+    );
+    assert_eq!(
+        rail_actions,
+        &vec![DropdownAction {
+            id: "composer-model-configure".to_owned(),
+            icon: "sliders-horizontal".to_owned(),
+            tooltip: "Configure agents...".to_owned(),
+            spin_while_pending: false,
+            keep_open: false,
+            service: "service.ui.shell".to_owned(),
+            plugin_id: crate::manifest::ID.to_owned(),
+            action_id: "set_view".to_owned(),
+            payload: json!({ "view": "settings", "tab": "agents" }),
+        }]
+    );
+}
+
+#[test]
+fn composer_model_dropdown_hides_refresh_when_unready_but_keeps_configure_in_rail() {
+    use nacho_contracts::ui::UiNode;
+
+    let unready_host = FakeHost {
+        providers: Mutex::new(provider_state(false)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    let unready_value =
+        block_on(api::dispatch(&unready_host, SERVICE, "render_ui", Value::Null)).expect("render");
+    let unready_surface: UiSurface = serde_json::from_value(unready_value).expect("surface");
+    let Some(UiNode::Dropdown {
+        header_action,
+        rail_actions,
+        ..
+    }) = find_dropdown(&unready_surface.root, "composer-model-dd")
+    else {
+        panic!("missing unready composer-model-dd");
+    };
+    assert!(header_action.is_none());
+    assert_eq!(rail_actions.len(), 1);
+    assert_eq!(rail_actions[0].id, "composer-model-configure");
+}
+
+#[test]
+fn refresh_models_action_emits_update_without_setting_status_banner() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    let res = action(&host, "refresh_models", json!({ "provider_id": "anthropic" }));
+    assert!(res.ok);
+    assert!(res.message.as_deref().is_some_and(|msg| msg.contains("Synced")));
+    assert!(host.studio()["status_banner"].is_null());
 }

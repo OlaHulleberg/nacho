@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use nacho_contracts::ui::{
-    Axis, DropdownItem, DropdownSidePanel, MenuPlacement, ScrollMode, UiActionReq, UiActionTarget,
+    Axis, DropdownAction, DropdownItem, DropdownSidePanel, MenuPlacement, ScrollMode, UiActionReq,
+    UiActionTarget,
 };
 use ratatui::layout::Rect;
 use serde_json::Value;
@@ -57,11 +58,12 @@ pub enum HitAction {
         multiline: bool,
     },
     ToggleCollapsible(String),
-    OpenDropdown(DropdownPopupSpec),
+    OpenDropdown(Box<DropdownPopupSpec>),
     SelectDropdownItem {
         in_side_panel: bool,
         index: usize,
     },
+    TriggerDropdownAction(Box<DropdownAction>),
     DismissOverlay(Option<UiActionTarget>),
     DragSplit {
         id: String,
@@ -78,6 +80,8 @@ pub struct DropdownPopupSpec {
     pub placement: MenuPlacement,
     pub items: Vec<DropdownItem>,
     pub side_panel: Option<DropdownSidePanel>,
+    pub header_action: Option<DropdownAction>,
+    pub rail_actions: Vec<DropdownAction>,
 }
 
 #[derive(Debug, Clone)]

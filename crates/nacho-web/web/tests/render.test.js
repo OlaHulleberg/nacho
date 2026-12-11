@@ -245,3 +245,145 @@ test("styled input delivers change and submit separately and keeps masked fields
   assert.equal(root.querySelector(".n-serif").style.getPropertyValue("font-style"), "italic");
   app.destroy();
 });
+
+test("dropdown header_action keeps menu open while spinning and rail_actions pin to rail", async () => {
+  const { win, doc } = installFakeDom({ width: 1280 });
+  /** @type {(() => void) | null} */
+  let finishRefresh = null;
+  const snapshot = {
+    root: {
+      type: "dropdown",
+      id: "picker-dd",
+      label: "Alpha",
+      search_placeholder: "Search…",
+      header_action: {
+        id: "picker-refresh",
+        icon: "refresh-cw",
+        tooltip: "Refresh items",
+        spin_while_pending: true,
+        keep_open: true,
+        service: "fixture.ui",
+        plugin_id: "fixture.plugin",
+        action_id: "refresh",
+        payload: { group: "One" },
+      },
+      rail_actions: [
+        {
+          id: "picker-configure",
+          icon: "sliders-horizontal",
+          tooltip: "Configure",
+          spin_while_pending: false,
+          keep_open: false,
+          service: "fixture.shell",
+          plugin_id: "fixture.plugin",
+          action_id: "open_settings",
+          payload: { tab: "main" },
+        },
+      ],
+      items: [
+        { id: "i1", label: "Alpha", group: "One", active: true, service: "fixture.ui", action_id: "select" },
+        { id: "i2", label: "Beta", group: "Two", service: "fixture.ui", action_id: "select" },
+      ],
+    },
+  };
+  const base = fakeTransport(snapshot);
+  const transport = {
+    ...base,
+    /** @param {any} req */
+    dispatchAction: (req) => {
+      base.actions.push(req);
+      if (req.action_id === "refresh") {
+        return new Promise((resolve) => {
+          finishRefresh = () => resolve({ ok: true, message: null, data: null });
+        });
+      }
+      return Promise.resolve({ ok: true, message: null, data: null });
+    },
+  };
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(/** @type {any} */ (transport), { root, window: /** @type {any} */ (win) });
+  await tick();
+  win.flushFrames();
+
+  const trigger = root.querySelector('[data-dd-trigger="picker-dd"]');
+  assert.ok(trigger);
+  trigger.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  win.flushFrames();
+
+  const headerBtn = root.querySelector(".n-menu-search .n-menu-header-btn");
+  const railBtn = root.querySelector(".n-rail .n-rail-actions .n-rail-action");
+  assert.ok(headerBtn);
+  assert.ok(railBtn);
+  assert.equal(root.querySelector(".n-menu-footer"), null);
+
+  headerBtn.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  win.flushFrames();
+  assert.equal(app.state.dropdown?.id, "picker-dd");
+  assert.equal(app.state.pendingActions.has("picker-refresh"), true);
+  assert.equal(headerBtn.classList.contains("is-spinning"), true);
+  assert.equal(base.actions.length, 1);
+
+  headerBtn.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  assert.equal(base.actions.length, 1);
+
+  assert.ok(finishRefresh);
+  finishRefresh();
+  await tick();
+  await tick();
+  win.flushFrames();
+  assert.equal(app.state.pendingActions.has("picker-refresh"), false);
+  assert.equal(app.state.dropdown?.id, "picker-dd");
+  assert.equal(root.querySelector(".n-menu-header-btn").classList.contains("is-spinning"), false);
+
+  const railBtnAfter = root.querySelector(".n-rail .n-rail-actions .n-rail-action");
+  railBtnAfter.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  await tick();
+  win.flushFrames();
+  assert.equal(app.state.dropdown, null);
+  assert.equal(base.actions.at(-1)?.action_id, "open_settings");
+  app.destroy();
+});
+
+test("dropdown falls back to footer rows for rail_actions when no rail is present", async () => {
+  const { win, doc } = installFakeDom({ width: 1280 });
+  const transport = fakeTransport({
+    root: {
+      type: "dropdown",
+      id: "empty-dd",
+      label: "Empty",
+      search_placeholder: "Search…",
+      rail_actions: [
+        {
+          id: "empty-configure",
+          icon: "sliders-horizontal",
+          tooltip: "Configure items",
+          spin_while_pending: false,
+          keep_open: false,
+          service: "fixture.shell",
+          action_id: "open_settings",
+          payload: {},
+        },
+      ],
+      items: [],
+    },
+  });
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(/** @type {any} */ (transport), { root, window: /** @type {any} */ (win) });
+  await tick();
+  win.flushFrames();
+
+  root.querySelector('[data-dd-trigger="empty-dd"]').dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  win.flushFrames();
+  assert.equal(root.querySelector(".n-rail"), null);
+  const fallback = root.querySelector(".n-menu-footer .n-menu-fallback-action");
+  assert.ok(fallback);
+  assert.equal(fallback.textContent, "Configure items");
+  fallback.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  await tick();
+  win.flushFrames();
+  assert.equal(app.state.dropdown, null);
+  assert.equal(transport.actions.at(-1)?.action_id, "open_settings");
+  app.destroy();
+});

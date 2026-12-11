@@ -139,6 +139,10 @@ pub enum UiNode {
         items: Vec<DropdownItem>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         side_panel: Option<DropdownSidePanel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header_action: Option<DropdownAction>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rail_actions: Vec<DropdownAction>,
     },
     Card {
         #[serde(default)]
