@@ -81,12 +81,12 @@ jobs:
             formats: appimage,deb
             updater_format: appimage
           - platform: macos-aarch64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             formats: app,dmg
             updater_format: app
           - platform: macos-x86_64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             formats: app,dmg
             updater_format: app
@@ -112,6 +112,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "crates/nacho-gpui -> target"
+          key: ${{ matrix.platform }}
 
       - name: Install cargo-packager
         uses: taiki-e/install-action@v2
@@ -148,17 +153,23 @@ jobs:
           import os, pathlib, re
           p = pathlib.Path("Packager.toml")
           ver = os.environ["VERSION"]
+          target = os.environ["TARGET"]
           txt = p.read_text()
           txt = re.sub(r"^version\s*=\s*\"[^\"]+\"", f"version = \"{ver}\"", txt, count=1, flags=re.M)
+          txt = re.sub(
+              r"^binaries-dir\s*=\s*\"[^\"]+\"",
+              f"binaries-dir = \"./crates/nacho-gpui/target/{target}/release\"",
+              txt,
+              count=1,
+              flags=re.M,
+          )
           p.write_text(txt)
           '
           mkdir -p dist upload
-          BIN_DIR="crates/nacho-gpui/target/${TARGET}/release"
           cargo packager \
             --config Packager.toml \
             --formats "$FORMATS" \
             --target "$TARGET" \
-            --binaries-dir "$BIN_DIR" \
             --out-dir dist
 
           UPDATER_FILE=""
@@ -207,6 +218,13 @@ jobs:
           name: desktop-${{ matrix.platform }}
           path: upload/*
 
+      - name: Upload raw Linux x86_64 binary for Flatpak
+        if: matrix.platform == 'linux-x86_64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: raw-bin-linux-x86_64
+          path: crates/nacho-gpui/target/${{ matrix.target }}/release/nacho-gpui
+
   build-flatpak:
     needs: [prepare, build]
     runs-on: ubuntu-22.04
@@ -214,27 +232,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: raw-bin-linux-x86_64
+          path: packaging/flatpak
 
-      - name: Install Flatpak tooling and GUI deps
+      - name: Install Flatpak tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            flatpak flatpak-builder pkg-config libasound2-dev libfontconfig1-dev \
-            libvulkan-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev \
-            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
-
-      - name: Build nacho-gpui binary for Flatpak
-        env:
-          NACHO_APP_VERSION: ${{ needs.prepare.outputs.version }}
-          NACHO_DISABLE_SELF_UPDATE: "1"
-        run: cargo build --release --manifest-path crates/nacho-gpui/Cargo.toml
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
 
       - name: Build Flatpak bundle
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          cp crates/nacho-gpui/target/release/nacho-gpui packaging/flatpak/nacho-gpui
+          chmod +x packaging/flatpak/nacho-gpui
           flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           flatpak-builder --user --force-clean --install-deps-from=flathub \
             --repo=flatpak-repo flatpak-build packaging/flatpak/dev.nachoapp.nacho.yml
