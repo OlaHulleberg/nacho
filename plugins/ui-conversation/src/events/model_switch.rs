@@ -77,7 +77,7 @@ fn hairline() -> UiNode {
     )
 }
 
-pub(super) fn resolve_display(
+fn resolve_display(
     meta: &TurnModelMeta,
     providers: &ProvidersView,
     show_reasoning: bool,

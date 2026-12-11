@@ -31,7 +31,7 @@ copyFile(path.join(__dirname, "public", "styles.css"), "styles.css");
 copyFile(path.join(__dirname, "public", "app.js"), "app.js");
 copyFile(path.join(repoRoot, "assets", "nacho-logo.png"), "assets/nacho-logo.png");
 copyFile(path.join(repoRoot, "assets", "nacho-spinner.webp"), "assets/nacho-spinner.webp");
-copyFile(path.join(repoRoot, "docs", "screenshots", "workspace.png"), "assets/workspace.png");
+copyFile(path.join(repoRoot, "docs", "screenshots", "workspace.webp"), "assets/workspace.webp");
 
 writeOut(
   "index.html",

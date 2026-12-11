@@ -40,7 +40,7 @@ export function renderHomePage() {
 
     <div class="showcase-wrap">
       <div class="window-frame">
-        <img class="showcase-img" src="/assets/workspace.png" alt="Nacho native GPUI desktop workspace showing thread sidebar, streaming agent turn, grouped file diffs, and changes drawer" width="1320" height="820" />
+        <img class="showcase-img" src="/assets/workspace.webp" alt="Nacho native GPUI desktop workspace showing thread sidebar, streaming agent turn, grouped file diffs, and changes drawer" width="1320" height="820" />
       </div>
       <div class="showcase-pills">
         <div class="pill-item"><span class="pill-dot pill-cobalt"></span>Native GPUI</div>

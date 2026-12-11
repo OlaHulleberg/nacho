@@ -119,12 +119,14 @@ fn welcome_art_is_optional_and_active_history_starts_with_the_prompt() {
                 "tool_result",
                 json!({"call_id":"x","result":{"ok":true,"additions":1,"deletions":1}}),
             ),
+            tool_event(4, "assistant_message", json!({"content":"Done."})),
         ],
     );
     let active = render(&host);
     assert!(active.contains("diff_view") && active.contains("Exit focus"));
     assert!(!active.contains("mock-right-drawer"));
     assert!(!active.contains("data_base64"));
+    assert!(!active.contains("\"Assistant\""));
     let root: Value = serde_json::from_str(&active).unwrap();
     let stream = find_scroll(&root["root"]).unwrap();
     assert_eq!(

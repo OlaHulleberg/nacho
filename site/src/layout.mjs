@@ -81,11 +81,11 @@ export function renderPage({
   <meta property="og:title" content="${escapeHtml(fullTitle)}" />
   <meta property="og:description" content="${escapeHtml(desc)}" />
   <meta property="og:type" content="website" />
-  <meta property="og:image" content="/assets/workspace.png" />
+  <meta property="og:image" content="/assets/workspace.webp" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="${escapeHtml(fullTitle)}" />
   <meta name="twitter:description" content="${escapeHtml(desc)}" />
-  <meta name="twitter:image" content="/assets/workspace.png" />
+  <meta name="twitter:image" content="/assets/workspace.webp" />
   <meta name="theme-color" content="#09090B" />
   <link rel="icon" type="image/png" href="/assets/nacho-logo.png" />
   <link rel="apple-touch-icon" href="/assets/nacho-logo.png" />
