@@ -16,12 +16,12 @@ use nacho_contracts::ui::{
 };
 use serde_json::{Value, json};
 
-use crate::assets::resolve_icon_path;
 use crate::render_anim::{apply_animation, apply_collapse_animation};
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, render_children, tone_badge_colors, tone_fg};
 
-use self::buttons::{hover_icon_path, render_action_button, render_button};
+pub(crate) use self::buttons::render_ui_icon;
+use self::buttons::{hover_icon, hover_icon_path, render_action_button, render_button};
 use self::dropdown::render_dropdown;
 pub(crate) use self::dropdown::{dropdown_menu_shell, render_dropdown_anchor};
 pub(crate) use self::inputs::render_text_input;
@@ -199,8 +199,8 @@ fn render_list_item(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
     );
     if let Some(icon_name) = icon {
         let icon_color = if *active { palette.text } else { palette.muted };
-        row = row.child(hover_icon_path(
-            resolve_icon_path(icon_name),
+        row = row.child(hover_icon(
+            icon_name,
             14.,
             icon_color,
             palette.text,
@@ -508,8 +508,8 @@ fn render_collapsible_left(
         } else {
             base_color
         };
-        left = left.child(hover_icon_path(
-            resolve_icon_path(icon_name),
+        left = left.child(hover_icon(
+            icon_name,
             14.,
             base_color,
             hover_color,

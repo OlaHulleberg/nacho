@@ -254,29 +254,43 @@ function decodeShapes(encoded) {
   });
 }
 
+const LOCAL_URL_REF = /^url\(#([\w-]+)\)$/i;
+const SAFE_ID = /^[\w-]+$/;
+let svgScopeCounter = 0;
+
 /**
  * @param {string} value
  * @returns {boolean}
  */
 function safeAttributeValue(value) {
   const lower = value.toLowerCase().replace(/\s+/g, "");
-  return !lower.includes("javascript:") && !lower.includes("url(") && !lower.includes("expression(");
+  if (lower.includes("javascript:") || lower.includes("expression(")) return false;
+  if (lower.includes("url(")) return LOCAL_URL_REF.test(value.trim());
+  return true;
 }
 
 /**
  * @param {string} raw
+ * @param {string} [idSuffix]
  * @returns {Record<string, string>}
  */
-function parseAttributes(raw) {
+function parseAttributes(raw, idSuffix = "") {
   /** @type {Record<string, string>} */
   const attrs = {};
   for (const match of raw.matchAll(/([a-zA-Z_:][\w:.-]*)\s*=\s*("([^"]*)"|'([^']*)')/g)) {
     const name = match[1].toLowerCase();
     const value = match[3] ?? match[4] ?? "";
     if (SVG_ATTRIBUTES.has(name) && safeAttributeValue(value)) {
-      attrs[CASED_ATTRIBUTES[name] ?? name] = value;
+      const key = CASED_ATTRIBUTES[name] ?? name;
+      if (name === "id" && idSuffix && SAFE_ID.test(value)) {
+        attrs[key] = `${value}${idSuffix}`;
+      } else {
+        const urlMatch = idSuffix ? value.trim().match(LOCAL_URL_REF) : null;
+        attrs[key] = urlMatch ? `url(#${urlMatch[1]}${idSuffix})` : value;
+      }
     } else if ((name === "href" || name === "xlink:href") && value.startsWith("#")) {
-      attrs.href = value;
+      const target = value.slice(1);
+      attrs.href = idSuffix && SAFE_ID.test(target) ? `#${target}${idSuffix}` : value;
     }
   }
   return attrs;
@@ -284,9 +298,10 @@ function parseAttributes(raw) {
 
 /**
  * @param {string} markup
+ * @param {string} [idSuffix]
  * @returns {VElement | null}
  */
-export function sanitizeSvg(markup) {
+export function sanitizeSvg(markup, idSuffix = "") {
   /** @type {{ tag: string, attrs: Record<string, string>, children: VElement[] }[]} */
   const stack = [{ tag: "#root", attrs: {}, children: [] }];
   let skipDepth = 0;
@@ -309,7 +324,7 @@ export function sanitizeSvg(markup) {
       if (!selfClosing) skipDepth = 1;
       continue;
     }
-    const frame = { tag: name, attrs: parseAttributes(match[3]), children: [] };
+    const frame = { tag: name, attrs: parseAttributes(match[3], idSuffix), children: [] };
     if (selfClosing) {
       stack[stack.length - 1].children.push(s(CASED_ELEMENTS[name] ?? name, frame.attrs));
     } else {
@@ -349,7 +364,7 @@ export function icon(name, size, options = {}) {
   const raw = (name ?? "").trim();
   const inline = inlineSvgMarkup(raw);
   if (inline) {
-    const parsed = sanitizeSvg(inline);
+    const parsed = sanitizeSvg(inline, `-i${++svgScopeCounter}`);
     const attrs = parsed ? parsed.attrs : {};
     return s(
       "svg",
@@ -358,6 +373,7 @@ export function icon(name, size, options = {}) {
         style,
         viewBox: attrs.viewBox ?? "0 0 24 24",
         fill: attrs.fill ?? "none",
+        "fill-rule": attrs["fill-rule"],
         stroke: attrs.stroke,
         "stroke-width": attrs["stroke-width"],
         "stroke-linecap": attrs["stroke-linecap"],

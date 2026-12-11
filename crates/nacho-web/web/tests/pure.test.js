@@ -137,6 +137,37 @@ test("icons: lucide table, aliases and sanitized inline svg", () => {
   assert.equal(sanitizeSvg("<div>no svg</div>"), null);
 });
 
+test("icons: colored inline svg preserves brand fills, scopes local gradients, and blocks external urls", () => {
+  const brand = '<svg viewBox="0 0 24 24"><path d="M0 0h24v24H0z" fill="#D97757" fill-rule="nonzero"/></svg>';
+  const renderedBrand = icon(brand, 16);
+  const brandPath = /** @type {any} */ (renderedBrand.children[0]);
+  assert.equal(brandPath.attrs.fill, "#D97757");
+  assert.equal(brandPath.attrs["fill-rule"], "nonzero");
+
+  const gradientSvg =
+    '<svg viewBox="0 0 24 24"><path d="M0 0h24" fill="url(#g0)"/><defs><linearGradient id="g0"><stop stop-color="#08B962"/><stop offset="1" stop-color="#FABC12" stop-opacity="0"/></linearGradient></defs></svg>';
+  const first = icon(gradientSvg, 16);
+  const second = icon(gradientSvg, 16);
+  const firstFill = /** @type {any} */ (first.children[0]).attrs.fill;
+  const firstGradId = /** @type {any} */ (first.children[1]).children[0].attrs.id;
+  const secondFill = /** @type {any} */ (second.children[0]).attrs.fill;
+  const secondGradId = /** @type {any} */ (second.children[1]).children[0].attrs.id;
+  assert.match(firstGradId, /^g0-i\d+$/);
+  assert.equal(firstFill, `url(#${firstGradId})`);
+  assert.match(secondGradId, /^g0-i\d+$/);
+  assert.equal(secondFill, `url(#${secondGradId})`);
+  assert.notEqual(firstGradId, secondGradId);
+
+  const unsafe = sanitizeSvg(
+    '<svg viewBox="0 0 24 24"><path d="M0 0h24" fill="url(https://evil.example/a.svg#g)" stroke="url(#ok) url(https://evil.example/b)" clip-path="url(javascript:alert(1))"/></svg>',
+  );
+  assert.ok(unsafe);
+  const unsafePath = /** @type {any} */ (unsafe.children[0]);
+  assert.equal(unsafePath.attrs.fill, undefined);
+  assert.equal(unsafePath.attrs.stroke, undefined);
+  assert.equal(unsafePath.attrs["clip-path"], undefined);
+});
+
 test("icons: every built-in icon decodes to valid non-empty attributes", () => {
   assert.ok(ICON_NAMES.length > 0);
   for (const name of ICON_NAMES) {

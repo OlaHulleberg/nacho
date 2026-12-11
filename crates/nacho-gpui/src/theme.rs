@@ -157,6 +157,14 @@ pub fn parse_hex_color(raw: &str) -> Option<Hsla> {
     Some(rgb(value).into())
 }
 
+pub fn hsla_to_hex(color: Hsla) -> String {
+    let rgba: gpui::Rgba = color.into();
+    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
 pub fn effective_theme_mode(base: NachoThemeMode, patch: &ThemePatch) -> NachoThemeMode {
     match patch.mode.as_deref().map(str::trim) {
         Some(m) if m.eq_ignore_ascii_case("light") => NachoThemeMode::Light,
@@ -292,6 +300,14 @@ mod tests {
         assert_eq!(patched.pending_fg, rgb(0xEAB308).into());
         assert_eq!(patched.failed_fg, rgb(0xEF4444).into());
         assert_eq!(patched.radius, 14.0);
+    }
+
+    #[test]
+    fn converts_hsla_to_hex_roundtrip() {
+        let dark_text: Hsla = rgb(0xF4F5F7).into();
+        let light_text: Hsla = rgb(0x18181B).into();
+        assert_eq!(hsla_to_hex(dark_text), "#F4F5F7");
+        assert_eq!(hsla_to_hex(light_text), "#18181B");
     }
 
     #[test]

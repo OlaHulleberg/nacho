@@ -5,7 +5,7 @@ use nacho_contracts::providers::{KeySource, ProviderPreset};
 
 use crate::manifest::{ID, SERVICE};
 
-const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h6l5-6h7"/><path d="M18 3l3 3-3 3"/><path d="M9 12l5 6h7"/><path d="M18 15l3 3-3 3"/></svg>"#;
+const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M18.654 3.87a5.087 5.087 0 110 10.174L23.7 19.09c.64.641.187 1.737-.72 1.737H8.48a8.479 8.479 0 010-16.958h10.175zM8.479 7.26a5.087 5.087 0 100 10.176 5.087 5.087 0 000-10.175z"/></svg>"#;
 
 pub(crate) fn preset() -> ProviderPreset {
     let mut model_reasoning_levels = BTreeMap::new();

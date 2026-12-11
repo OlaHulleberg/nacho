@@ -2,27 +2,81 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
-use gpui::{AssetSource, Result, SharedString};
+use gpui::{AssetSource, Image, ImageFormat, Result, SharedString};
 
 static PLUGIN_SVGS: OnceLock<RwLock<HashMap<String, Vec<u8>>>> = OnceLock::new();
+static COLOR_SVGS: OnceLock<RwLock<HashMap<String, Arc<Image>>>> = OnceLock::new();
 
 fn svg_registry() -> &'static RwLock<HashMap<String, Vec<u8>>> {
     PLUGIN_SVGS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-pub fn resolve_icon_path(icon: &str) -> String {
+fn color_svg_registry() -> &'static RwLock<HashMap<String, Arc<Image>>> {
+    COLOR_SVGS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn inline_svg(icon: &str) -> Option<&str> {
     let trimmed = icon.trim();
-    let inline = trimmed
+    trimmed
         .strip_prefix("svg:")
         .map(str::trim)
         .filter(|body| body.starts_with("<svg"))
-        .or_else(|| trimmed.starts_with("<svg").then_some(trimmed));
-    if let Some(svg) = inline {
+        .or_else(|| trimmed.starts_with("<svg").then_some(trimmed))
+}
+
+fn has_explicit_color(svg: &str) -> bool {
+    let lower = svg.to_ascii_lowercase();
+    lower.contains("fill=\"#")
+        || lower.contains("fill='#")
+        || lower.contains("stroke=\"#")
+        || lower.contains("stroke='#")
+        || lower.contains("stop-color=\"#")
+        || lower.contains("stop-color='#")
+}
+
+fn replace_current_color(svg: &str, hex: &str) -> String {
+    let lower = svg.to_ascii_lowercase();
+    let needle = "currentcolor";
+    let mut out = String::with_capacity(svg.len());
+    let mut rest_idx = 0;
+    while let Some(rel) = lower[rest_idx..].find(needle) {
+        let start = rest_idx + rel;
+        out.push_str(&svg[rest_idx..start]);
+        out.push_str(hex);
+        rest_idx = start + needle.len();
+    }
+    out.push_str(&svg[rest_idx..]);
+    out
+}
+
+pub fn resolve_color_svg(icon: &str, current_color_hex: &str) -> Option<Arc<Image>> {
+    let svg = inline_svg(icon)?;
+    if !has_explicit_color(svg) {
+        return None;
+    }
+    let resolved = replace_current_color(svg, current_color_hex);
+    if let Ok(map) = color_svg_registry().read()
+        && let Some(image) = map.get(&resolved)
+    {
+        return Some(Arc::clone(image));
+    }
+    let image = Arc::new(Image::from_bytes(
+        ImageFormat::Svg,
+        resolved.as_bytes().to_vec(),
+    ));
+    if let Ok(mut map) = color_svg_registry().write() {
+        return Some(Arc::clone(map.entry(resolved).or_insert_with(|| image)));
+    }
+    Some(image)
+}
+
+pub fn resolve_icon_path(icon: &str) -> String {
+    if let Some(svg) = inline_svg(icon) {
         return register_svg(svg);
     }
-    format!("icons/{trimmed}.svg")
+    format!("icons/{}.svg", icon.trim())
 }
 
 fn register_svg(svg: &str) -> String {
@@ -51,5 +105,44 @@ impl AssetSource for NachoAssets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         gpui_kit_assets::AllAssets.list(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monochrome_and_named_icons_return_none_for_color_svg() {
+        assert!(resolve_color_svg("sparkles", "#F4F5F7").is_none());
+        let mono = r#"<svg viewBox="0 0 24 24"><path d="M0 0h24" fill="currentColor"/></svg>"#;
+        assert!(resolve_color_svg(mono, "#F4F5F7").is_none());
+    }
+
+    #[test]
+    fn explicit_color_svg_renders_cached_and_substitutes_current_color() {
+        let colored = r##"<svg viewBox="0 0 24 24"><path d="M0 0h8" fill="#6E6E73"/><path d="M8 0h8" fill="currentColor"/></svg>"##;
+        let dark = resolve_color_svg(colored, "#F4F5F7");
+        let dark_again = resolve_color_svg(colored, "#F4F5F7");
+        let light = resolve_color_svg(colored, "#18181B");
+        assert!(dark.is_some());
+        assert!(dark_again.is_some());
+        assert!(light.is_some());
+        if let (Some(a), Some(b), Some(c)) = (dark, dark_again, light) {
+            assert!(Arc::ptr_eq(&a, &b));
+            assert!(!Arc::ptr_eq(&a, &c));
+            assert_eq!(a.format(), ImageFormat::Svg);
+            let a_str = std::str::from_utf8(a.bytes()).unwrap_or_default();
+            let c_str = std::str::from_utf8(c.bytes()).unwrap_or_default();
+            assert!(a_str.contains("fill=\"#F4F5F7\""));
+            assert!(c_str.contains("fill=\"#18181B\""));
+            assert!(!a_str.contains("currentColor"));
+        }
+    }
+
+    #[test]
+    fn gradient_stop_color_is_detected_as_color_svg() {
+        let grad = r##"svg:<svg viewBox="0 0 24 24"><defs><linearGradient id="g0"><stop stop-color="#08B962"/></linearGradient></defs><path d="M0 0h24" fill="url(#g0)"/></svg>"##;
+        assert!(resolve_color_svg(grad, "#FFFFFF").is_some());
     }
 }

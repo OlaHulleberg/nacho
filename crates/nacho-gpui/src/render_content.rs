@@ -214,15 +214,10 @@ fn render_icon(
     color: Option<&str>,
     palette: NachoPalette,
 ) -> AnyElement {
-    let px_size = px(f32::from(size.unwrap_or(16)));
     let fg = color
         .and_then(crate::theme::parse_hex_color)
         .unwrap_or_else(|| tone_fg(tone, palette));
-    Icon::empty()
-        .path(crate::assets::resolve_icon_path(name))
-        .size(px_size)
-        .text_color(fg)
-        .into_any_element()
+    crate::render_controls::render_ui_icon(name, f32::from(size.unwrap_or(16)), fg)
 }
 
 fn render_avatar(

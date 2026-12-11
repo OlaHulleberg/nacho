@@ -13,12 +13,11 @@ use nacho_contracts::ui::{
 };
 
 use crate::app::NachoApp;
-use crate::assets::resolve_icon_path;
 use crate::render_anim::apply_animation;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, tone_dot_color};
 
-use super::buttons::hover_icon_path;
+use super::buttons::{hover_icon, hover_icon_path, render_ui_icon};
 use super::dropdown_list::{
     DropdownMainCol, DropdownRailData, apply_dropdown_menu_width, collect_dropdown_groups,
     dropdown_item_colors, dropdown_item_req, dropdown_menu_width, filter_dropdown_items,
@@ -427,8 +426,8 @@ fn render_dropdown_trigger_left(
         } else {
             palette.text
         };
-        left = left.child(hover_icon_path(
-            resolve_icon_path(icon_name),
+        left = left.child(hover_icon(
+            icon_name,
             13.,
             base_color,
             hover_color,
@@ -729,7 +728,6 @@ fn render_segment_option(
     idx: usize,
 ) -> AnyElement {
     let palette = rctx.palette;
-    let icon_path = resolve_icon_path(&opt.icon);
     let btn = h_flex()
         .id(SharedString::from(format!("dd-seg-{}-{path}-{idx}", opt.id)))
         .flex_1()
@@ -742,16 +740,15 @@ fn render_segment_option(
         } else {
             gpui::transparent_black()
         })
-        .child(
-            Icon::empty()
-                .path(icon_path)
-                .size(px(13.))
-                .text_color(if opt.active {
-                    palette.text
-                } else {
-                    palette.muted
-                }),
-        );
+        .child(render_ui_icon(
+            &opt.icon,
+            13.,
+            if opt.active {
+                palette.text
+            } else {
+                palette.muted
+            },
+        ));
     if opt.disabled {
         return btn.opacity(0.35).into_any_element();
     }

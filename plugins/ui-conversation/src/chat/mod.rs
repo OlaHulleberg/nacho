@@ -27,7 +27,6 @@ use crate::providers;
 use crate::runtime;
 use crate::state::{self, StudioState};
 
-pub(crate) use self::composer::{model_choice_items, reasoning_side_panel};
 use self::composer::{ComposerData, composer_surface, hero};
 
 struct CachedEventUi {

@@ -42,7 +42,7 @@ impl Default for StudioState {
             selected_file: None,
             search_query: String::new(),
             selected_provider_id: String::new(),
-            settings_tab: "models".to_owned(),
+            settings_tab: "agents".to_owned(),
             theme_mode: "dark".to_owned(),
             preferences: Default::default(),
             status_banner: None,

@@ -149,7 +149,7 @@ impl Host for MockHost {
 fn sample_engine() -> AgentEngineDescriptor {
     AgentEngineDescriptor {
         id: "durable-loop".to_owned(),
-        label: "Durable Loop".to_owned(),
+        label: "Nacho".to_owned(),
         icon: "sparkles".to_owned(),
         description: "Nacho's own agent".to_owned(),
     }
@@ -520,7 +520,7 @@ fn page_renders_peer_agents_without_hero_box_and_expands_engine_inline() {
     let page_val = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
     let serialized = serde_json::to_string(&page_val).unwrap();
     assert!(!serialized.contains("New threads use"));
-    assert!(serialized.contains("Durable Loop"));
+    assert!(serialized.contains("Nacho"));
     assert!(serialized.contains("Compute & hosts"));
     assert!(serialized.contains("<svg viewBox=\\\"0 0 24 24\\\">"));
     assert!(serialized.contains("Compute spend limit"));
