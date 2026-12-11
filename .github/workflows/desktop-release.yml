@@ -2,13 +2,23 @@ name: Desktop Release
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - "crates/**"
+      - "Packager.toml"
+      - "packaging/**"
+      - "assets/icons/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
     tags:
       - "desktop-v*"
   workflow_dispatch:
     inputs:
       version:
-        description: "SemVer version to release (e.g. 0.1.0)"
-        required: true
+        description: "SemVer version to release (leave empty to auto-bump next patch)"
+        required: false
+        default: ""
       channel:
         description: "Rolling manifest release tag (desktop-latest or desktop-beta)"
         required: true
@@ -19,6 +29,10 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+
 permissions:
   contents: write
 
@@ -26,45 +40,31 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       channel: ${{ steps.meta.outputs.channel }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Resolve release metadata
         id: meta
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            RAW="$INPUT_VERSION"
-            VERSION="${RAW#desktop-v}"
-            VERSION="${VERSION#v}"
-            CHANNEL="$INPUT_CHANNEL"
-            PRE="$INPUT_PRERELEASE"
-          else
-            RAW="$REF_NAME"
-            VERSION="${RAW#desktop-v}"
-            if [[ "$VERSION" == *-* ]]; then
-              CHANNEL="desktop-beta"
-              PRE="true"
-            else
-              CHANNEL="desktop-latest"
-              PRE="false"
-            fi
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=desktop-v$VERSION" >> "$GITHUB_OUTPUT"
-          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
+        run: bash scripts/resolve-desktop-release.sh
 
   build:
     needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     environment: production
     strategy:
       fail-fast: false
@@ -236,6 +236,7 @@ jobs:
 
   build-flatpak:
     needs: [prepare, build]
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-22.04
     continue-on-error: true
     steps:
@@ -271,7 +272,7 @@ jobs:
 
   publish:
     needs: [prepare, build, build-flatpak]
-    if: always() && needs.build.result == 'success'
+    if: needs.prepare.outputs.should_release == 'true' && needs.build.result == 'success' && !cancelled()
     environment: production
     runs-on: ubuntu-latest
     steps:
