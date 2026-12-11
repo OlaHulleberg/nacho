@@ -5,34 +5,321 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 
 jobs:
-  workspace-and-guardrails:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust_workspace: ${{ steps.filter.outputs.rust_workspace }}
+      plugins_scope: ${{ steps.filter.outputs.plugins_scope }}
+      plugin_shards: ${{ steps.filter.outputs.plugin_shards }}
+      gpui: ${{ steps.filter.outputs.gpui }}
+      workers: ${{ steps.filter.outputs.workers }}
+      web: ${{ steps.filter.outputs.web }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+      - name: Classify changed areas
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "rust_workspace=true" >> "$GITHUB_OUTPUT"
+            echo "plugins_scope=all" >> "$GITHUB_OUTPUT"
+            echo "plugin_shards=[0,1,2,3]" >> "$GITHUB_OUTPUT"
+            echo "gpui=true" >> "$GITHUB_OUTPUT"
+            echo "workers=true" >> "$GITHUB_OUTPUT"
+            echo "web=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          rust_workspace=false
+          plugins_all=false
+          gpui=false
+          workers=false
+          web=false
+          declare -A touched_plugins=()
+
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              Cargo.toml|Cargo.lock|clippy.toml|.github/workflows/ci.yml)
+                rust_workspace=true
+                plugins_all=true
+                gpui=true
+                workers=true
+                web=true
+                ;;
+              crates/nacho-contracts/*|crates/nacho-sdk/*|crates/nacho-wit/*)
+                rust_workspace=true
+                plugins_all=true
+                gpui=true
+                workers=true
+                ;;
+              crates/nacho-gpui/*)
+                rust_workspace=true
+                gpui=true
+                ;;
+              crates/nacho-host-local/*|crates/nacho-kernel/*)
+                rust_workspace=true
+                gpui=true
+                ;;
+              crates/nacho-web/*)
+                rust_workspace=true
+                web=true
+                ;;
+              crates/*)
+                rust_workspace=true
+                ;;
+              plugins/runtime-cloudflare/worker/*|plugins/plugin-repos/worker/*|plugins/plugin-repos/publisher/*)
+                rust_workspace=true
+                workers=true
+                ;;
+              plugins/*)
+                rust_workspace=true
+                pdir="plugins/$(echo "$file" | cut -d/ -f2)"
+                if [ -f "$pdir/Cargo.toml" ] && grep -q 'native = \[' "$pdir/Cargo.toml"; then
+                  touched_plugins["$pdir"]=1
+                fi
+                ;;
+              site/*|docs/screenshots/*)
+                web=true
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          if [ "$plugins_all" = "true" ]; then
+            plugins_scope="all"
+            plugin_shards="[0,1,2,3]"
+          elif [ "${#touched_plugins[@]}" -gt 0 ]; then
+            plugins_scope="$(printf '%s\n' "${!touched_plugins[@]}" | sort | tr '\n' ' ' | sed 's/ $//')"
+            plugin_shards="[0]"
+          else
+            plugins_scope="none"
+            plugin_shards="[]"
+          fi
+
+          echo "rust_workspace=$rust_workspace" >> "$GITHUB_OUTPUT"
+          echo "plugins_scope=$plugins_scope" >> "$GITHUB_OUTPUT"
+          echo "plugin_shards=$plugin_shards" >> "$GITHUB_OUTPUT"
+          echo "gpui=$gpui" >> "$GITHUB_OUTPUT"
+          echo "workers=$workers" >> "$GITHUB_OUTPUT"
+          echo "web=$web" >> "$GITHUB_OUTPUT"
+
+  workspace:
+    name: Workspace Clippy & Guardrails
+    needs: changes
+    if: needs.changes.outputs.rust_workspace == 'true'
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mold linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: workspace
+          cache-on-failure: true
+      - name: Strict Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Core Architecture Guardrails & Workspace Tests
+        run: cargo test --workspace
+
+  plugins-native:
+    name: Native Plugins (shard ${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.plugins_scope != 'none'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.changes.outputs.plugin_shards) }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-plugins
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mold linker
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target-plugins"
+          shared-key: plugins-shard-${{ matrix.shard }}
+          cache-on-failure: true
+      - name: Strict Clippy & Tests (native plugins)
+        env:
+          PLUGINS_SCOPE: ${{ needs.changes.outputs.plugins_scope }}
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: 4
+        run: |
+          set -euo pipefail
+          if [ "$PLUGINS_SCOPE" = "all" ]; then
+            mapfile -t all_plugins < <(
+              for dir in plugins/*; do
+                if [ -f "$dir/Cargo.toml" ] && grep -q 'native = \[' "$dir/Cargo.toml"; then
+                  echo "$dir"
+                fi
+              done | sort
+            )
+            plugins=()
+            for i in "${!all_plugins[@]}"; do
+              if [ $((i % SHARD_COUNT)) -eq "$SHARD" ]; then
+                plugins+=("${all_plugins[$i]}")
+              fi
+            done
+          else
+            read -r -a plugins <<< "$PLUGINS_SCOPE"
+          fi
+
+          for dir in "${plugins[@]}"; do
+            [ -z "$dir" ] && continue
+            echo "=== $dir ==="
+            cargo clippy --manifest-path "$dir/Cargo.toml" --features native --all-targets -- -D warnings
+            cargo test --manifest-path "$dir/Cargo.toml" --features native
+          done
+
+  gpui:
+    name: GPUI Clippy & Tests
+    needs: changes
+    if: needs.changes.outputs.gpui == 'true'
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux GUI dependencies & mold
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mold pkg-config libasound2-dev libfontconfig1-dev libvulkan-dev \
+            libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "crates/nacho-gpui -> target"
+          shared-key: gpui
+          cache-on-failure: true
+      - name: Strict Clippy (nacho-gpui)
+        run: cargo clippy --manifest-path crates/nacho-gpui/Cargo.toml --all-targets -- -D warnings
+      - name: Tests (nacho-gpui)
+        run: cargo test --manifest-path crates/nacho-gpui/Cargo.toml
+
+  workers-and-publisher:
+    name: Workers & Publisher
+    needs: changes
+    if: needs.changes.outputs.workers == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: wasm32-unknown-unknown,wasm32-wasip2
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - name: Strict Clippy (workspace)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Core Architecture Guardrails & Workspace Tests
-        run: cargo test --workspace
-      - name: Strict Clippy & Tests (all native plugins)
+        with:
+          workspaces: |
+            plugins/runtime-cloudflare/worker -> target
+            plugins/plugin-repos/worker -> target
+            plugins/plugin-repos/publisher -> target
+          shared-key: workers
+          cache-on-failure: true
+      - name: Strict Clippy (runtime-cloudflare worker wasm32)
+        run: cargo clippy --manifest-path plugins/runtime-cloudflare/worker/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+      - name: Strict Clippy & Tests (plugin-repos worker)
         run: |
-          export CARGO_TARGET_DIR="${{ github.workspace }}/target-plugins"
-          for dir in plugins/*; do
-            if [ -f "$dir/Cargo.toml" ] && grep -q 'native = \[' "$dir/Cargo.toml"; then
-              echo "=== $dir ==="
-              cargo clippy --manifest-path "$dir/Cargo.toml" --features native --all-targets -- -D warnings
-              cargo test --manifest-path "$dir/Cargo.toml" --features native
+          cargo clippy --manifest-path plugins/plugin-repos/worker/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+          cargo test --manifest-path plugins/plugin-repos/worker/Cargo.toml
+      - name: Strict Clippy & Tests (plugin-repos publisher)
+        run: |
+          cargo clippy --manifest-path plugins/plugin-repos/publisher/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path plugins/plugin-repos/publisher/Cargo.toml
+
+  web-and-site:
+    name: Web Tests, Typecheck & Site Build
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Web unit tests
+        run: node --test crates/nacho-web/web/tests/*.test.js
+      - name: Web TypeScript check
+        run: npx --yes -p typescript tsc -p crates/nacho-web/web/tsconfig.json --noEmit
+      - name: Site build
+        run: node site/build.mjs
+
+  workspace-and-guardrails:
+    name: workspace-and-guardrails
+    needs: [changes, workspace, plugins-native, gpui, workers-and-publisher, web-and-site]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all CI gates
+        env:
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_WORKSPACE: ${{ needs.workspace.result }}
+          RES_PLUGINS: ${{ needs.plugins-native.result }}
+          RES_GPUI: ${{ needs.gpui.result }}
+          RES_WORKERS: ${{ needs.workers-and-publisher.result }}
+          RES_WEB: ${{ needs.web-and-site.result }}
+        run: |
+          set -euo pipefail
+          {
+            echo "| Gate | Result |"
+            echo "|---|---|"
+            echo "| changes | $RES_CHANGES |"
+            echo "| workspace | $RES_WORKSPACE |"
+            echo "| plugins-native | $RES_PLUGINS |"
+            echo "| gpui | $RES_GPUI |"
+            echo "| workers-and-publisher | $RES_WORKERS |"
+            echo "| web-and-site | $RES_WEB |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$RES_CHANGES" != "success" ]; then
+            echo "changes job failed ($RES_CHANGES)" >&2
+            exit 1
+          fi
+          for pair in \
+            "workspace:$RES_WORKSPACE" \
+            "plugins-native:$RES_PLUGINS" \
+            "gpui:$RES_GPUI" \
+            "workers-and-publisher:$RES_WORKERS" \
+            "web-and-site:$RES_WEB"; do
+            name="${pair%%:*}"
+            res="${pair#*:}"
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "CI gate '$name' did not pass ($res)" >&2
+              exit 1
             fi
           done
-          rm -rf "$CARGO_TARGET_DIR"
-      - name: Strict Clippy (Cloudflare Worker wasm32)
-        run: cargo clippy --manifest-path plugins/runtime-cloudflare/worker/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
