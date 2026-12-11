@@ -69,6 +69,7 @@ pub fn build_request(request: &CompleteReq) -> HttpRequest {
         url: endpoint(request),
         headers: headers(request),
         body: Some(body(request).to_string()),
+        timeout_ms: None,
     }
 }
 

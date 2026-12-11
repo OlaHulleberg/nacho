@@ -21,7 +21,7 @@ pub(crate) async fn install_harness<H: Host>(
         return Ok(failed("Missing harness_id".to_owned()));
     };
     let mut ui_state = state::load(host).await;
-    ui_state.installing_harness = Some(harness_id.to_owned());
+    ui_state.set_installing(Some(harness_id.to_owned()));
     ui_state.banner = Some("Installing agent runtime on host...".to_owned());
     state::save(host, &ui_state).await?;
     emit_updated(host).await?;
@@ -35,7 +35,7 @@ pub(crate) async fn install_harness<H: Host>(
     )
     .await;
     let mut ui_state = state::load(host).await;
-    ui_state.installing_harness = None;
+    ui_state.set_installing(None);
     let res = match outcome {
         Ok(info) => {
             ui_state.expanded_agent = Some(harness_id.to_owned());
@@ -64,7 +64,7 @@ pub(crate) async fn refresh_integrations<H: Host>(
         return Ok(failed("Missing harness_id".to_owned()));
     };
     let mut ui_state = state::load(host).await;
-    ui_state.loading_integrations = Some(harness_id.to_owned());
+    ui_state.set_loading_integrations(Some(harness_id.to_owned()));
     state::save(host, &ui_state).await?;
     emit_updated(host).await?;
     let outcome = call_json::<_, _, AcpHarnessIntegrations>(
@@ -77,7 +77,7 @@ pub(crate) async fn refresh_integrations<H: Host>(
     )
     .await;
     let mut ui_state = state::load(host).await;
-    ui_state.loading_integrations = None;
+    ui_state.set_loading_integrations(None);
     let res = match outcome {
         Ok(info) => {
             let msg = info.detail.unwrap_or_else(|| "Providers refreshed".to_owned());

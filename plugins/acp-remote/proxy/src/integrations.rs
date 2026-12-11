@@ -5,11 +5,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nacho_contracts::acp_remote::{
     AcpAuthAttempt, AcpAuthState, AcpAuthStatus, AcpHarnessIntegrations, AcpHarnessProfile,
-    AcpIntegrationApiSpec, AcpIntegrationMethod, AcpProxyInstallReq,
-    AcpProxyIntegrationDisconnectReq, AcpProxyIntegrationKeyReq, AcpProxyIntegrationOAuthReq,
+    AcpIntegrationApiSpec, AcpIntegrationInfo, AcpIntegrationMethod, AcpIntegrationMethodKind,
+    AcpProxyInstallReq, AcpProxyIntegrationDisconnectReq, AcpProxyIntegrationKeyReq,
+    AcpProxyIntegrationOAuthReq,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -17,15 +19,19 @@ use crate::auth::{
     AuthAttemptRecord, apply_saved_env, binary_exists_with, ensure_cli_installed_with,
     extended_path_with, parse_loopback_callback_url, replay_loopback_callback, resolve_binary_with,
 };
+use crate::auth_parse::strip_ansi;
 use crate::integrations_parse::{
     classify_oauth_challenge, extract_api_error, extract_oauth_code, is_safe_segment,
     merge_form_answers, parse_integrations_json, render_path, summarize_connections,
 };
 use crate::state::{ProxyState, random_hex_secret};
 
-const DAEMON_BOOT_TIMEOUT_MS: u64 = 12_000;
+const DAEMON_BOOT_TIMEOUT_MS: u64 = 20_000;
+const DAEMON_PROBE_TIMEOUT_MS: u64 = 1_500;
+const DAEMON_REQUEST_TIMEOUT_SECS: u64 = 20;
 const CATALOG_POPULATE_WAIT_MS: u64 = 5_000;
 const DEFAULT_OAUTH_TIMEOUT_SECS: u64 = 600;
+const MAX_STDERR_BYTES: usize = 8_192;
 
 pub(crate) struct WarmIntegrationDaemon {
     pub port: u16,
@@ -47,6 +53,33 @@ struct DaemonEndpoint {
     password: String,
     basic_user: Option<String>,
     freshly_spawned: bool,
+}
+
+struct DaemonCall<'a> {
+    method: Method,
+    path: &'a str,
+    body: Option<Value>,
+    timeout: Duration,
+}
+
+impl<'a> DaemonCall<'a> {
+    fn new(method: Method, path: &'a str, body: Option<Value>) -> Self {
+        Self {
+            method,
+            path,
+            body,
+            timeout: Duration::from_secs(DAEMON_REQUEST_TIMEOUT_SECS),
+        }
+    }
+
+    fn probe(path: &'a str, timeout: Duration) -> Self {
+        Self {
+            method: Method::GET,
+            path,
+            body: None,
+            timeout,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -102,9 +135,7 @@ pub(crate) async fn list_integrations(
             checked_at_ms: Some(now_ms()),
         });
     }
-    let endpoint = ensure_daemon(state, harness, api).await?;
-    let integrations =
-        fetch_integrations_populated(state, &endpoint, &api.list_path, &harness.id).await?;
+    let integrations = fetch_integrations_populated(state, harness, api).await?;
     let detail = integrations_detail(&integrations);
     Ok(AcpHarnessIntegrations {
         harness_id: harness.id.clone(),
@@ -169,19 +200,18 @@ pub(crate) async fn connect_key(
     if secret.is_empty() {
         return Err("API key must not be empty".to_owned());
     }
-    let endpoint = ensure_daemon(state, &req.harness, api).await?;
-    let current =
-        fetch_integrations_populated(state, &endpoint, &api.list_path, &req.harness.id).await?;
+    let current = fetch_integrations_populated(state, &req.harness, api).await?;
     let method = find_key_method(&current, &req.integration_id);
     let answers = merge_form_answers(method, &req.answers);
     let mut payload = json!({ "key": secret });
-    if !answers.is_empty()
+    if let Some(label) = answers.get("label").cloned()
         && let Some(obj) = payload.as_object_mut()
     {
-        obj.insert("answer".to_owned(), Value::Object(answers));
+        obj.insert("label".to_owned(), label);
     }
     let path = render_path(&api.connect_key_path, &[("integration_id", &req.integration_id)]);
-    let (status, body) = daemon_request(state, &endpoint, Method::POST, &path, Some(payload)).await?;
+    let call = DaemonCall::new(Method::POST, &path, Some(payload));
+    let (status, body) = call_daemon_with_repair(state, &req.harness, api, &call).await?;
     if status >= 400 {
         return Err(extract_api_error(&body, status));
     }
@@ -196,19 +226,16 @@ pub(crate) async fn start_oauth(
     if !is_safe_segment(&req.integration_id) || !is_safe_segment(&req.method_id) {
         return Err("Invalid integration or method identifier".to_owned());
     }
-    let endpoint = ensure_daemon(state, &req.harness, api).await?;
-    let current =
-        fetch_integrations_populated(state, &endpoint, &api.list_path, &req.harness.id).await?;
+    let current = fetch_integrations_populated(state, &req.harness, api).await?;
     let (integration_name, method) = find_oauth_method(&current, &req.integration_id, &req.method_id);
     let answers = merge_form_answers(method, &req.answers);
-    let mut payload = json!({ "methodID": req.method_id });
-    if !answers.is_empty()
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("answer".to_owned(), Value::Object(answers));
-    }
+    let payload = json!({
+        "methodID": req.method_id,
+        "inputs": Value::Object(answers),
+    });
     let path = render_path(&api.connect_oauth_path, &[("integration_id", &req.integration_id)]);
-    let (status, body) = daemon_request(state, &endpoint, Method::POST, &path, Some(payload)).await?;
+    let call = DaemonCall::new(Method::POST, &path, Some(payload));
+    let (status, body) = call_daemon_with_repair(state, &req.harness, api, &call).await?;
     if status >= 400 {
         return Err(extract_api_error(&body, status));
     }
@@ -232,12 +259,7 @@ async fn build_oauth_attempt(
         .ok_or_else(|| "OAuth response missing attemptID".to_owned())?
         .to_owned();
     let attempt_id = format!("auth_{}", random_hex_secret()?);
-    let snapshot = build_oauth_snapshot(
-        &attempt_id,
-        &req.harness.id,
-        &integration_name,
-        data,
-    );
+    let snapshot = build_oauth_snapshot(&attempt_id, &req.harness.id, &integration_name, data);
     let timeout_secs = req
         .timeout_secs
         .unwrap_or(DEFAULT_OAUTH_TIMEOUT_SECS)
@@ -300,7 +322,6 @@ pub(crate) async fn poll_remote_oauth(
     snapshot: &mut AcpAuthAttempt,
 ) -> Result<(), String> {
     let api = require_api(&remote.harness)?;
-    let endpoint = ensure_daemon(state, &remote.harness, api).await?;
     let path = render_path(
         &api.poll_oauth_path,
         &[
@@ -308,7 +329,8 @@ pub(crate) async fn poll_remote_oauth(
             ("attempt_id", &remote.remote_attempt_id),
         ],
     );
-    let (status, body) = daemon_request(state, &endpoint, Method::GET, &path, None).await?;
+    let call = DaemonCall::new(Method::GET, &path, None);
+    let (status, body) = call_daemon_with_repair(state, &remote.harness, api, &call).await?;
     if status >= 400 {
         return Err(extract_api_error(&body, status));
     }
@@ -363,7 +385,6 @@ pub(crate) async fn complete_remote_oauth(
         return Ok(());
     }
     let api = require_api(&remote.harness)?;
-    let endpoint = ensure_daemon(state, &remote.harness, api).await?;
     let path = render_path(
         &api.complete_oauth_path,
         &[
@@ -371,14 +392,8 @@ pub(crate) async fn complete_remote_oauth(
             ("attempt_id", &remote.remote_attempt_id),
         ],
     );
-    let (status, body) = daemon_request(
-        state,
-        &endpoint,
-        Method::POST,
-        &path,
-        Some(json!({ "code": code })),
-    )
-    .await?;
+    let call = DaemonCall::new(Method::POST, &path, Some(json!({ "code": code })));
+    let (status, body) = call_daemon_with_repair(state, &remote.harness, api, &call).await?;
     if status >= 400 {
         return Err(extract_api_error(&body, status));
     }
@@ -392,9 +407,6 @@ pub(crate) async fn cancel_remote_oauth(state: &ProxyState, remote: &RemoteOAuth
     let Ok(api) = require_api(&remote.harness) else {
         return;
     };
-    let Ok(endpoint) = ensure_daemon(state, &remote.harness, api).await else {
-        return;
-    };
     let path = render_path(
         &api.poll_oauth_path,
         &[
@@ -402,7 +414,8 @@ pub(crate) async fn cancel_remote_oauth(state: &ProxyState, remote: &RemoteOAuth
             ("attempt_id", &remote.remote_attempt_id),
         ],
     );
-    let _ = daemon_request(state, &endpoint, Method::DELETE, &path, None).await;
+    let call = DaemonCall::new(Method::DELETE, &path, None);
+    let _ = call_daemon_with_repair(state, &remote.harness, api, &call).await;
 }
 
 pub(crate) async fn disconnect_credential(
@@ -413,12 +426,12 @@ pub(crate) async fn disconnect_credential(
     if !is_safe_segment(&req.credential_id) {
         return Err("Invalid credential identifier".to_owned());
     }
-    let endpoint = ensure_daemon(state, &req.harness, api).await?;
     let path = render_path(
         &api.delete_credential_path,
         &[("credential_id", &req.credential_id)],
     );
-    let (status, body) = daemon_request(state, &endpoint, Method::DELETE, &path, None).await?;
+    let call = DaemonCall::new(Method::DELETE, &path, None);
+    let (status, body) = call_daemon_with_repair(state, &req.harness, api, &call).await?;
     if status >= 400 {
         return Err(extract_api_error(&body, status));
     }
@@ -431,6 +444,31 @@ fn require_api(harness: &AcpHarnessProfile) -> Result<&AcpIntegrationApiSpec, St
         .as_ref()
         .and_then(|a| a.integration_api.as_ref())
         .ok_or_else(|| format!("Harness `{}` does not declare an integration API", harness.id))
+}
+
+async fn call_daemon_with_repair(
+    state: &ProxyState,
+    harness: &AcpHarnessProfile,
+    api: &AcpIntegrationApiSpec,
+    call: &DaemonCall<'_>,
+) -> Result<(u16, String), String> {
+    let endpoint = ensure_daemon(state, harness, api).await?;
+    match daemon_request(state, &endpoint, call).await {
+        Ok(res) => Ok(res),
+        Err(err) if !endpoint.freshly_spawned => {
+            evict_daemon(state, &harness.id).await;
+            let fresh = ensure_daemon(state, harness, api).await?;
+            daemon_request(state, &fresh, call).await.map_err(|_| err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn evict_daemon(state: &ProxyState, harness_id: &str) {
+    let removed = state.integration_daemons.lock().await.remove(harness_id);
+    if let Some(mut daemon) = removed {
+        let _ = daemon.child.kill().await;
+    }
 }
 
 async fn ensure_daemon(
@@ -473,6 +511,37 @@ async fn spawn_daemon(
     harness: &AcpHarnessProfile,
     api: &AcpIntegrationApiSpec,
 ) -> Result<WarmIntegrationDaemon, String> {
+    let port = bind_ephemeral_port()?;
+    let password = random_hex_secret()?;
+    let mut child = build_daemon_command(harness, api, port, &password)
+        .spawn()
+        .map_err(|err| format!("Failed spawning `{}` integration daemon: {err}", harness.command))?;
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        spawn_stderr_drain(stderr, Arc::clone(&stderr_tail));
+    }
+    let probe_ep = DaemonEndpoint {
+        port,
+        password: password.clone(),
+        basic_user: api.basic_user.clone(),
+        freshly_spawned: true,
+    };
+    if let Err(err) =
+        wait_for_daemon_ready(state, &mut child, &probe_ep, &api.list_path, &stderr_tail).await
+    {
+        let _ = child.kill().await;
+        return Err(err);
+    }
+    Ok(WarmIntegrationDaemon {
+        port,
+        password,
+        basic_user: api.basic_user.clone(),
+        child,
+        last_used: Instant::now(),
+    })
+}
+
+fn bind_ephemeral_port() -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|err| format!("Failed binding ephemeral port for integration daemon: {err}"))?;
     let port = listener
@@ -480,7 +549,15 @@ async fn spawn_daemon(
         .map_err(|err| format!("Failed reading bound port: {err}"))?
         .port();
     drop(listener);
-    let password = random_hex_secret()?;
+    Ok(port)
+}
+
+fn build_daemon_command(
+    harness: &AcpHarnessProfile,
+    api: &AcpIntegrationApiSpec,
+    port: u16,
+    password: &str,
+) -> Command {
     let port_str = port.to_string();
     let args: Vec<String> = api
         .serve_args
@@ -496,29 +573,48 @@ async fn spawn_daemon(
         .env("BROWSER", "none")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     if let Some(pw_env) = api.password_env.as_deref() {
-        cmd.env(pw_env, &password);
+        cmd.env(pw_env, password);
     }
     apply_saved_env(&mut cmd, &harness.id);
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Failed spawning `{}` integration daemon: {err}", harness.command))?;
-    let probe_ep = DaemonEndpoint {
-        port,
-        password: password.clone(),
-        basic_user: api.basic_user.clone(),
-        freshly_spawned: true,
-    };
-    wait_for_daemon_ready(state, &mut child, &probe_ep, &api.list_path).await?;
-    Ok(WarmIntegrationDaemon {
-        port,
-        password,
-        basic_user: api.basic_user.clone(),
-        child,
-        last_used: Instant::now(),
-    })
+    cmd
+}
+
+fn spawn_stderr_drain<R: AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
+    buffer: Arc<Mutex<String>>,
+) {
+    tokio::spawn(async move {
+        let mut chunk = [0_u8; 1024];
+        while let Ok(n) = reader.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&chunk[..n]);
+            let mut guard = buffer.lock().await;
+            guard.push_str(&text);
+            if guard.len() > MAX_STDERR_BYTES {
+                let mut start = guard.len() - MAX_STDERR_BYTES;
+                while !guard.is_char_boundary(start) {
+                    start += 1;
+                }
+                guard.drain(..start);
+            }
+        }
+    });
+}
+
+async fn format_stderr_hint(stderr_tail: &Arc<Mutex<String>>) -> Option<String> {
+    let raw = stderr_tail.lock().await.clone();
+    let clean = strip_ansi(&raw);
+    let line = clean
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(line.chars().take(200).collect())
 }
 
 async fn wait_for_daemon_ready(
@@ -526,43 +622,86 @@ async fn wait_for_daemon_ready(
     child: &mut Child,
     endpoint: &DaemonEndpoint,
     list_path: &str,
+    stderr_tail: &Arc<Mutex<String>>,
 ) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_millis(DAEMON_BOOT_TIMEOUT_MS);
-    while Instant::now() < deadline {
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("Integration daemon exited early ({status})"));
+    let mut last_status: Option<u16> = None;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if let Some(err) = check_child_exited(child, stderr_tail).await {
+            return Err(err);
         }
-        if let Ok((code, _)) =
-            daemon_request(state, endpoint, Method::GET, list_path, None).await
-            && (200..300).contains(&code)
-        {
-            return Ok(());
+        let probe_timeout = Duration::from_millis(DAEMON_PROBE_TIMEOUT_MS).min(remaining);
+        let call = DaemonCall::probe(list_path, probe_timeout);
+        if let Ok((code, _)) = daemon_request(state, endpoint, &call).await {
+            if (200..300).contains(&code) {
+                return Ok(());
+            }
+            last_status = Some(code);
+        }
+        if let Some(err) = check_child_exited(child, stderr_tail).await {
+            return Err(err);
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
-    let _ = child.kill().await;
-    Err("Timed out waiting for integration daemon to start".to_owned())
+    let hint = format_stderr_hint(stderr_tail).await;
+    Err(build_boot_timeout_error(last_status, hint.as_deref()))
+}
+
+async fn check_child_exited(
+    child: &mut Child,
+    stderr_tail: &Arc<Mutex<String>>,
+) -> Option<String> {
+    let status = child.try_wait().ok()??;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let hint = format_stderr_hint(stderr_tail).await;
+    match hint {
+        Some(detail) => Some(format!("Integration daemon exited early ({status}): {detail}")),
+        None => Some(format!("Integration daemon exited early ({status})")),
+    }
+}
+
+fn build_boot_timeout_error(last_status: Option<u16>, stderr_hint: Option<&str>) -> String {
+    match (last_status, stderr_hint) {
+        (Some(code), Some(detail)) => {
+            format!("Timed out waiting for integration daemon to start (HTTP {code}): {detail}")
+        }
+        (Some(code), None) => {
+            format!("Timed out waiting for integration daemon to start (last status HTTP {code})")
+        }
+        (None, Some(detail)) => {
+            format!("Timed out waiting for integration daemon to start: {detail}")
+        }
+        (None, None) => "Timed out waiting for integration daemon to start".to_owned(),
+    }
 }
 
 async fn fetch_integrations_populated(
     state: &ProxyState,
-    endpoint: &DaemonEndpoint,
-    list_path: &str,
-    harness_id: &str,
-) -> Result<Vec<nacho_contracts::acp_remote::AcpIntegrationInfo>, String> {
+    harness: &AcpHarnessProfile,
+    api: &AcpIntegrationApiSpec,
+) -> Result<Vec<AcpIntegrationInfo>, String> {
+    let mut endpoint = ensure_daemon(state, harness, api).await?;
     let wait_ms = if endpoint.freshly_spawned {
         CATALOG_POPULATE_WAIT_MS
     } else {
         1_000
     };
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let call = DaemonCall::new(Method::GET, &api.list_path, None);
     loop {
-        let (status, body) =
-            daemon_request(state, endpoint, Method::GET, list_path, None).await?;
+        let (status, body) = match daemon_request(state, &endpoint, &call).await {
+            Ok(res) => res,
+            Err(_) if !endpoint.freshly_spawned => {
+                evict_daemon(state, &harness.id).await;
+                endpoint = ensure_daemon(state, harness, api).await?;
+                daemon_request(state, &endpoint, &call).await?
+            }
+            Err(err) => return Err(err),
+        };
         if status >= 400 {
             return Err(extract_api_error(&body, status));
         }
-        let parsed = parse_integrations_json(&body, harness_id)?;
+        let parsed = parse_integrations_json(&body, &harness.id)?;
         if !parsed.is_empty() || Instant::now() >= deadline {
             return Ok(parsed);
         }
@@ -573,20 +712,18 @@ async fn fetch_integrations_populated(
 async fn daemon_request(
     state: &ProxyState,
     endpoint: &DaemonEndpoint,
-    method: Method,
-    path: &str,
-    body: Option<Value>,
+    call: &DaemonCall<'_>,
 ) -> Result<(u16, String), String> {
     let scheme = "http";
-    let url = format!("{scheme}://127.0.0.1:{}{path}", endpoint.port);
+    let url = format!("{scheme}://127.0.0.1:{}{}", endpoint.port, call.path);
     let mut builder = state
         .http_client
-        .request(method, &url)
-        .timeout(Duration::from_secs(20));
+        .request(call.method.clone(), &url)
+        .timeout(call.timeout);
     if let Some(user) = endpoint.basic_user.as_deref() {
         builder = builder.basic_auth(user, Some(&endpoint.password));
     }
-    if let Some(payload) = body {
+    if let Some(payload) = &call.body {
         builder = builder
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(payload.to_string());
@@ -601,20 +738,18 @@ async fn daemon_request(
 }
 
 fn find_key_method<'a>(
-    list: &'a [nacho_contracts::acp_remote::AcpIntegrationInfo],
+    list: &'a [AcpIntegrationInfo],
     integration_id: &str,
 ) -> Option<&'a AcpIntegrationMethod> {
-    list.iter()
-        .find(|i| i.id == integration_id)
-        .and_then(|i| {
-            i.methods
-                .iter()
-                .find(|m| m.kind == nacho_contracts::acp_remote::AcpIntegrationMethodKind::Key)
-        })
+    list.iter().find(|i| i.id == integration_id).and_then(|i| {
+        i.methods
+            .iter()
+            .find(|m| m.kind == AcpIntegrationMethodKind::Key)
+    })
 }
 
 fn find_oauth_method<'a>(
-    list: &'a [nacho_contracts::acp_remote::AcpIntegrationInfo],
+    list: &'a [AcpIntegrationInfo],
     integration_id: &str,
     method_id: &str,
 ) -> (String, Option<&'a AcpIntegrationMethod>) {
@@ -627,7 +762,7 @@ fn find_oauth_method<'a>(
     }
 }
 
-fn integrations_detail(list: &[nacho_contracts::acp_remote::AcpIntegrationInfo]) -> String {
+fn integrations_detail(list: &[AcpIntegrationInfo]) -> String {
     let connected = list.iter().filter(|i| !i.connections.is_empty()).count();
     match connected {
         0 => format!("Installed · {} providers available", list.len()),

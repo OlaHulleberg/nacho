@@ -58,6 +58,7 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         "scoped_invalidation": true,
     });
     let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &overlay_slot).await;
+    state::clear_stale_on_mount(host).await;
     Ok(())
 }
 

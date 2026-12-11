@@ -14,6 +14,7 @@ use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginIns
 use serde_json::{Value, json};
 
 const PLUGIN_ID: &str = "nacho.host.http-local";
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 const STREAM_NS: &str = "loop_stream";
@@ -28,8 +29,12 @@ pub struct LocalHttpPlugin {
 
 impl LocalHttpPlugin {
     pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            client: reqwest::Client::new(),
+            client,
             ctx: Mutex::new(None),
         }
     }
@@ -43,18 +48,31 @@ impl LocalHttpPlugin {
 
     async fn request(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: HttpRequest = input.parse_json()?;
-        let response = self
-            .build_request(&request.method, &request.url, &request.headers, request.body)?
-            .send()
-            .await
-            .map_err(http_err)?;
+        let mut builder =
+            self.build_request(&request.method, &request.url, &request.headers, request.body)?;
+        if let Some(ms) = request.timeout_ms.filter(|&v| v > 0) {
+            builder = builder.timeout(Duration::from_millis(ms));
+        }
+        let response = builder.send().await.map_err(|err| {
+            log_http_failure(&request.method, &request.url, &err);
+            http_err(err)
+        })?;
         let status = response.status().as_u16();
+        if status >= 500 {
+            log_http_server_error(&request.method, &request.url, status);
+        }
         let headers = collect_headers(response.headers());
         let body = if is_binary_response(&headers, &request.url) {
-            let bytes = response.bytes().await.map_err(http_err)?;
+            let bytes = response.bytes().await.map_err(|err| {
+                log_http_failure(&request.method, &request.url, &err);
+                http_err(err)
+            })?;
             base64::engine::general_purpose::STANDARD.encode(bytes)
         } else {
-            response.text().await.map_err(http_err)?
+            response.text().await.map_err(|err| {
+                log_http_failure(&request.method, &request.url, &err);
+                http_err(err)
+            })?
         };
         Payload::json(&HttpResponse {
             status,
@@ -69,11 +87,20 @@ impl LocalHttpPlugin {
             .build_request(&req.method, &req.url, &req.headers, req.body)?
             .send()
             .await
-            .map_err(http_err)?;
+            .map_err(|err| {
+                log_http_failure(&req.method, &req.url, &err);
+                http_err(err)
+            })?;
         let status = response.status().as_u16();
+        if status >= 500 {
+            log_http_server_error(&req.method, &req.url, status);
+        }
         let headers = collect_headers(response.headers());
         if !(200..300).contains(&status) {
-            let body = response.text().await.map_err(http_err)?;
+            let body = response.text().await.map_err(|err| {
+                log_http_failure(&req.method, &req.url, &err);
+                http_err(err)
+            })?;
             return Payload::json(&HttpResponse {
                 status,
                 headers,
@@ -739,7 +766,31 @@ fn collect_headers(headers: &reqwest::header::HeaderMap) -> BTreeMap<String, Str
         .collect()
 }
 
+fn log_http_failure(method: &str, url: &str, error: &reqwest::Error) {
+    let safe_url = crate::diagnostics::sanitize_url_for_log(url);
+    tracing::warn!(
+        method = method,
+        url = %safe_url,
+        timeout = error.is_timeout(),
+        error = %error,
+        "http request failed"
+    );
+}
+
+fn log_http_server_error(method: &str, url: &str, status: u16) {
+    let safe_url = crate::diagnostics::sanitize_url_for_log(url);
+    tracing::warn!(
+        method = method,
+        url = %safe_url,
+        status = status,
+        "http request returned server error"
+    );
+}
+
 fn http_err(error: reqwest::Error) -> KernelError {
+    if error.is_timeout() {
+        return KernelError::plugin("http_timeout", format!("request timed out: {error}"));
+    }
     KernelError::plugin("http", error.to_string())
 }
 
@@ -853,6 +904,7 @@ mod tests {
             url: format!("http://127.0.0.1:{origin_port}/api/asset"),
             headers,
             body: None,
+            timeout_ms: None,
         };
         let res: HttpResponse = plugin
             .request(Payload::json(&req).expect("req"))
@@ -945,5 +997,46 @@ mod tests {
                 .as_deref(),
             Some("Starting...")
         );
+    }
+
+    #[tokio::test]
+    async fn enforces_per_request_timeout_ms() {
+        use axum::Router;
+        use axum::routing::get;
+
+        let app = Router::new().route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                "ok"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let plugin = LocalHttpPlugin::new();
+        let req = HttpRequest {
+            method: "GET".to_owned(),
+            url: format!("http://127.0.0.1:{port}/slow"),
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_ms: Some(150),
+        };
+        let started = Instant::now();
+        let err = plugin
+            .request(Payload::json(&req).expect("req"))
+            .await
+            .expect_err("should time out");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("timed out")
+                || err.to_string().to_ascii_lowercase().contains("timeout"),
+            "unexpected err: {err}"
+        );
+        srv.abort();
     }
 }

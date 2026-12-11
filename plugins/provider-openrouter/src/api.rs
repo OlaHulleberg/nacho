@@ -61,6 +61,7 @@ async fn list_models<H: Host>(host: &H, input: Value) -> Result<Value, HostError
         url,
         headers,
         body: None,
+        timeout_ms: None,
     };
     let Ok(raw) = host.call(services::HTTP, "request", encode(&req)?).await else {
         return Ok(json!({ "models": [] }));

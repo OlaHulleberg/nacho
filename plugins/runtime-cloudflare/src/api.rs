@@ -753,6 +753,7 @@ async fn sync_remote_events<H: Host>(host: &H, config: &CloudflareConfig, sessio
         url,
         headers: auth_headers(config),
         body: None,
+        timeout_ms: None,
     };
     let Ok(resp) = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &http_req).await
     else {
@@ -818,6 +819,7 @@ where
         url: url.to_owned(),
         headers,
         body: Some(body),
+        timeout_ms: None,
     };
     let response: HttpResponse = call_json(host, services::HTTP, "request", &http_request).await?;
     if response.status >= 400 {

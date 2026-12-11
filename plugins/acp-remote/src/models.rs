@@ -161,6 +161,7 @@ pub(crate) async fn fetch_and_cache<H: Host>(
         url: append_url_path(&endpoint.endpoint_url, "/v1/models"),
         headers,
         body: Some(serialized),
+        timeout_ms: None,
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req).await?;
     if resp.status >= 400 {

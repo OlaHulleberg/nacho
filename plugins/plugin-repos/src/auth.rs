@@ -471,6 +471,7 @@ async fn resolve_pkce_client_id<H: Host>(
         url: endpoint.to_owned(),
         headers,
         body: Some(body),
+        timeout_ms: None,
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
     if !(200..300).contains(&resp.status) {
@@ -719,6 +720,7 @@ async fn http_get_json<H: Host>(host: &H, url: &str) -> Result<HttpResponse, Hos
         url: url.to_owned(),
         headers,
         body: None,
+        timeout_ms: None,
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
     if !(200..300).contains(&resp.status) {
@@ -747,6 +749,7 @@ async fn http_post_form<H: Host>(
         url: url.to_owned(),
         headers,
         body: Some(form_body),
+        timeout_ms: None,
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
     if !(200..500).contains(&resp.status) {

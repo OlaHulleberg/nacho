@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::context::Context;
 use crate::dispatch::{DispatchCall, DispatchPolicy, PluginLane};
@@ -314,15 +314,20 @@ impl KernelInner {
                 caller: call.caller.clone(),
             });
         }
-        lane.dispatch(DispatchCall {
-            caller: call.caller.clone(),
-            instance,
-            service: call.service,
-            method: call.method,
-            input: call.input,
-            timeout: call.timeout,
-        })
-        .await
+        let result = lane
+            .dispatch(DispatchCall {
+                caller: call.caller.clone(),
+                instance,
+                service: call.service,
+                method: call.method,
+                input: call.input,
+                timeout: call.timeout,
+            })
+            .await;
+        if let Err(ref err) = result {
+            log_service_call_error(call.service, call.method, call.caller, err);
+        }
+        result
     }
 
     pub(crate) async fn emit(
@@ -358,6 +363,32 @@ impl KernelInner {
         }
 
         Ok(payload)
+    }
+}
+
+fn log_service_call_error(service: &str, method: &str, caller: &Caller, err: &KernelError) {
+    match err {
+        KernelError::CallTimeout { .. } | KernelError::Loader(_) => {
+            error!(
+                service = service,
+                method = method,
+                caller = %caller,
+                error = %err,
+                "kernel service dispatch failed"
+            );
+        }
+        KernelError::PluginOverloaded { .. }
+        | KernelError::Plugin { .. }
+        | KernelError::Serialization(_) => {
+            warn!(
+                service = service,
+                method = method,
+                caller = %caller,
+                error = %err,
+                "kernel service dispatch returned error"
+            );
+        }
+        _ => {}
     }
 }
 

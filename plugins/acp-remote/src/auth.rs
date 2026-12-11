@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use nacho_contracts::acp_remote::{
     AcpAuthAttempt, AcpAuthPollReq, AcpAuthSetKeyReq, AcpAuthState, AcpAuthStatus,
     AcpAuthSubmitReq, AcpHarnessAuthReq, AcpHostEndpoint, AcpProxyAuthKeyReq,
-    AcpProxyAuthRespondReq, AcpProxyAuthStartReq, AcpProxyAuthStatusReq,
+    AcpProxyAuthRespondReq, AcpProxyAuthStartReq, AcpProxyAuthStatusReq, AcpRemoteConfig,
 };
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::api::{
     append_url_path, emit_updated, filtered_hosts, find_harness, load_config,
-    resolve_active_endpoint, sync_provider_preset,
+    resolve_active_endpoint, resolve_active_endpoint_opt, sync_provider_preset,
 };
 use crate::host::{Host, HostError, call_json, encode};
 use crate::integrations;
@@ -22,8 +22,46 @@ use crate::models;
 use crate::store;
 
 const AUTH_CACHE_KEY: &str = "auth_statuses";
+pub(crate) const PROXY_JSON_TIMEOUT_MS: u64 = 45_000;
+pub(crate) const PROXY_INSTALL_TIMEOUT_MS: u64 = 240_000;
 
 type AuthCacheMap = BTreeMap<String, AcpAuthStatus>;
+
+pub(crate) struct ProxyCall<'a, Req> {
+    pub session_id: &'a str,
+    pub path: &'a str,
+    pub body: &'a Req,
+    pub timeout_ms: Option<u64>,
+}
+
+impl<'a, Req> ProxyCall<'a, Req> {
+    pub(crate) fn new(session_id: &'a str, path: &'a str, body: &'a Req) -> Self {
+        Self {
+            session_id,
+            path,
+            body,
+            timeout_ms: Some(PROXY_JSON_TIMEOUT_MS),
+        }
+    }
+
+    pub(crate) fn with_timeout(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = Some(timeout_ms);
+        self
+    }
+}
+
+enum ProxyPostError {
+    Retryable(HostError),
+    Fatal(HostError),
+}
+
+impl ProxyPostError {
+    fn into_host_error(self) -> HostError {
+        match self {
+            Self::Retryable(err) | Self::Fatal(err) => err,
+        }
+    }
+}
 
 fn cache_key(host_id: &str, harness_id: &str) -> String {
     format!("{host_id}:{harness_id}")
@@ -62,24 +100,22 @@ pub(crate) async fn auth_status<H: Host>(
 ) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
     let harness = find_harness(host, &cfg, &req.harness_id).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "auth-status").await?;
     if harness
         .auth
         .as_ref()
         .is_some_and(|spec| spec.integration_api.is_some())
     {
         let status =
-            integrations::refresh_integrations_for_status(host, &cfg, &endpoint, &harness, false)
-                .await?;
+            integrations::refresh_integrations_for_status(host, &cfg, &harness, false).await?;
         return encode(&status);
     }
-    let mut status: AcpAuthStatus = post_proxy_json(
+    let body = AcpProxyAuthStatusReq {
+        harness: harness.clone(),
+    };
+    let (endpoint, mut status): (AcpHostEndpoint, AcpAuthStatus) = post_proxy_json_with_retry(
         host,
-        &endpoint,
-        "/v1/auth/status",
-        &AcpProxyAuthStatusReq {
-            harness: harness.clone(),
-        },
+        &cfg,
+        ProxyCall::new("auth-status", "/v1/auth/status", &body),
     )
     .await?;
     status.host_id = endpoint.host_id.clone();
@@ -101,15 +137,14 @@ pub(crate) async fn start_auth<H: Host>(
 ) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
     let harness = find_harness(host, &cfg, &req.harness_id).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "auth-start").await?;
-    let mut attempt: AcpAuthAttempt = post_proxy_json(
+    let body = AcpProxyAuthStartReq {
+        harness,
+        timeout_secs: Some(600),
+    };
+    let (endpoint, mut attempt): (AcpHostEndpoint, AcpAuthAttempt) = post_proxy_json_with_retry(
         host,
-        &endpoint,
-        "/v1/auth/start",
-        &AcpProxyAuthStartReq {
-            harness,
-            timeout_secs: Some(600),
-        },
+        &cfg,
+        ProxyCall::new("auth-start", "/v1/auth/start", &body),
     )
     .await?;
     attempt.host_id = endpoint.host_id.clone();
@@ -121,9 +156,10 @@ pub(crate) async fn start_auth<H: Host>(
 
 pub(crate) async fn poll_auth<H: Host>(host: &H, req: AcpAuthPollReq) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "auth-poll").await?;
     let path = format!("/v1/auth/{}/poll", req.attempt_id);
-    let mut attempt: AcpAuthAttempt = post_proxy_json(host, &endpoint, &path, &json!({})).await?;
+    let body = json!({});
+    let (endpoint, mut attempt): (AcpHostEndpoint, AcpAuthAttempt) =
+        post_proxy_json_with_retry(host, &cfg, ProxyCall::new("auth-poll", &path, &body)).await?;
     attempt.host_id = endpoint.host_id.clone();
     if attempt.state == AcpAuthState::SignedIn {
         persist_attempt_success(host, &cfg, &endpoint, &attempt).await;
@@ -136,17 +172,13 @@ pub(crate) async fn submit_auth<H: Host>(
     req: AcpAuthSubmitReq,
 ) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "auth-respond").await?;
     let path = format!("/v1/auth/{}/respond", req.attempt_id);
-    let mut attempt: AcpAuthAttempt = post_proxy_json(
-        host,
-        &endpoint,
-        &path,
-        &AcpProxyAuthRespondReq {
-            response: req.response,
-        },
-    )
-    .await?;
+    let body = AcpProxyAuthRespondReq {
+        response: req.response,
+    };
+    let (endpoint, mut attempt): (AcpHostEndpoint, AcpAuthAttempt) =
+        post_proxy_json_with_retry(host, &cfg, ProxyCall::new("auth-respond", &path, &body))
+            .await?;
     attempt.host_id = endpoint.host_id.clone();
     if attempt.state == AcpAuthState::SignedIn {
         persist_attempt_success(host, &cfg, &endpoint, &attempt).await;
@@ -159,9 +191,10 @@ pub(crate) async fn cancel_auth<H: Host>(
     req: AcpAuthPollReq,
 ) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "auth-cancel").await?;
     let path = format!("/v1/auth/{}/cancel", req.attempt_id);
-    let _: Value = post_proxy_json(host, &endpoint, &path, &json!({})).await?;
+    let body = json!({});
+    let (_, _): (AcpHostEndpoint, Value) =
+        post_proxy_json_with_retry(host, &cfg, ProxyCall::new("auth-cancel", &path, &body)).await?;
     Ok(json!({ "ok": true }))
 }
 
@@ -171,15 +204,14 @@ pub(crate) async fn set_auth_key<H: Host>(
 ) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
     let harness = find_harness(host, &cfg, &req.harness_id).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "auth-key").await?;
-    let mut status: AcpAuthStatus = post_proxy_json(
+    let body = AcpProxyAuthKeyReq {
+        harness: harness.clone(),
+        secret: req.secret,
+    };
+    let (endpoint, mut status): (AcpHostEndpoint, AcpAuthStatus) = post_proxy_json_with_retry(
         host,
-        &endpoint,
-        "/v1/auth/key",
-        &AcpProxyAuthKeyReq {
-            harness: harness.clone(),
-            secret: req.secret,
-        },
+        &cfg,
+        ProxyCall::new("auth-key", "/v1/auth/key", &body),
     )
     .await?;
     status.host_id = endpoint.host_id.clone();
@@ -200,14 +232,13 @@ pub(crate) async fn logout_auth<H: Host>(
 ) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
     let harness = find_harness(host, &cfg, &req.harness_id).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "auth-logout").await?;
-    let mut status: AcpAuthStatus = post_proxy_json(
+    let body = AcpProxyAuthStatusReq {
+        harness: harness.clone(),
+    };
+    let (endpoint, mut status): (AcpHostEndpoint, AcpAuthStatus) = post_proxy_json_with_retry(
         host,
-        &endpoint,
-        "/v1/auth/logout",
-        &AcpProxyAuthStatusReq {
-            harness: harness.clone(),
-        },
+        &cfg,
+        ProxyCall::new("auth-logout", "/v1/auth/logout", &body),
     )
     .await?;
     status.host_id = endpoint.host_id.clone();
@@ -221,7 +252,7 @@ pub(crate) async fn logout_auth<H: Host>(
 
 async fn persist_attempt_success<H: Host>(
     host: &H,
-    cfg: &nacho_contracts::acp_remote::AcpRemoteConfig,
+    cfg: &AcpRemoteConfig,
     endpoint: &AcpHostEndpoint,
     attempt: &AcpAuthAttempt,
 ) {
@@ -239,10 +270,7 @@ async fn persist_attempt_success<H: Host>(
             .as_ref()
             .is_some_and(|spec| spec.integration_api.is_some())
         {
-            let _ = integrations::refresh_integrations_for_status(
-                host, cfg, endpoint, &harness, true,
-            )
-            .await;
+            let _ = integrations::refresh_integrations_for_status(host, cfg, &harness, true).await;
             return;
         }
         let model_note = sync_discovered_models(host, endpoint, &harness).await;
@@ -293,12 +321,38 @@ pub(crate) async fn notify_host_persist<H: Host>(host: &H, host_id: &str) {
     }
 }
 
-pub(crate) async fn post_proxy_json<H, Req, Res>(
+pub(crate) async fn post_proxy_json_with_retry<H, Req, Res>(
+    host: &H,
+    cfg: &AcpRemoteConfig,
+    call: ProxyCall<'_, Req>,
+) -> Result<(AcpHostEndpoint, Res), HostError>
+where
+    H: Host,
+    Req: Serialize,
+    Res: DeserializeOwned,
+{
+    let endpoint = resolve_active_endpoint(host, cfg, call.session_id).await?;
+    match post_proxy_json_attempt(host, &endpoint, call.path, call.body, call.timeout_ms).await {
+        Ok(res) => Ok((endpoint, res)),
+        Err(ProxyPostError::Retryable(_)) if cfg.active_host_id != STATIC_HOST_ID => {
+            let refreshed = resolve_active_endpoint_opt(host, cfg, call.session_id, true).await?;
+            let res =
+                post_proxy_json_attempt(host, &refreshed, call.path, call.body, call.timeout_ms)
+                    .await
+                    .map_err(ProxyPostError::into_host_error)?;
+            Ok((refreshed, res))
+        }
+        Err(err) => Err(err.into_host_error()),
+    }
+}
+
+async fn post_proxy_json_attempt<H, Req, Res>(
     host: &H,
     endpoint: &AcpHostEndpoint,
     path: &str,
     body: &Req,
-) -> Result<Res, HostError>
+    timeout_ms: Option<u64>,
+) -> Result<Res, ProxyPostError>
 where
     H: Host,
     Req: Serialize,
@@ -307,38 +361,53 @@ where
     let mut headers = endpoint.headers.clone();
     headers.insert("content-type".to_owned(), "application/json".to_owned());
     let serialized = serde_json::to_string(body)
-        .map_err(|err| HostError::new("encode_error", err.to_string()))?;
+        .map_err(|err| ProxyPostError::Fatal(HostError::new("encode_error", err.to_string())))?;
     let http_req = HttpRequest {
         method: "POST".to_owned(),
         url: append_url_path(&endpoint.endpoint_url, path),
         headers,
         body: Some(serialized),
+        timeout_ms,
     };
-    let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req).await?;
+    let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req)
+        .await
+        .map_err(ProxyPostError::Retryable)?;
     if resp.status >= 400 {
-        let detail = serde_json::from_str::<Value>(&resp.body)
-            .ok()
-            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
-            .unwrap_or_else(|| {
-                let snippet: String = resp.body.trim().chars().take(120).collect();
-                if resp.status == 404 {
-                    if snippet.is_empty() {
-                        "Agent runtime on this host returned HTTP 404 for /v1/auth.".to_owned()
-                    } else {
-                        format!("Agent runtime returned HTTP 404 ({snippet})")
-                    }
-                } else if snippet.is_empty() {
-                    format!("Agent runtime auth returned HTTP {}", resp.status)
-                } else {
-                    format!("Agent runtime auth returned HTTP {} ({snippet})", resp.status)
-                }
-            });
-        return Err(HostError::new("acp_auth", detail));
+        let err = build_proxy_http_error(resp.status, &resp.body);
+        if is_retryable_status(resp.status) {
+            return Err(ProxyPostError::Retryable(err));
+        }
+        return Err(ProxyPostError::Fatal(err));
     }
     serde_json::from_str(&resp.body).map_err(|err| {
-        HostError::new(
+        ProxyPostError::Fatal(HostError::new(
             "acp_auth_decode",
             format!("Invalid auth response from ACP proxy: {err}"),
-        )
+        ))
     })
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 502..=504)
+}
+
+fn build_proxy_http_error(status: u16, body: &str) -> HostError {
+    let detail = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| {
+            let snippet: String = body.trim().chars().take(120).collect();
+            if status == 404 {
+                if snippet.is_empty() {
+                    "Agent runtime on this host returned HTTP 404 for /v1/auth.".to_owned()
+                } else {
+                    format!("Agent runtime returned HTTP 404 ({snippet})")
+                }
+            } else if snippet.is_empty() {
+                format!("Agent runtime auth returned HTTP {status}")
+            } else {
+                format!("Agent runtime auth returned HTTP {status} ({snippet})")
+            }
+        });
+    HostError::new("acp_auth", detail)
 }

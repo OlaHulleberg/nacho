@@ -35,6 +35,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::state::ProxyState;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const PROXY_API: u32 = 13;
 const SSE_KEEPALIVE_SECS: u64 = 15;
 
 struct CliArgs {
@@ -146,7 +147,7 @@ pub(crate) fn router(state: ProxyState) -> Router {
 
 async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -> Json<Value> {
     if !is_authorized(&state, &headers) {
-        return Json(json!({ "ok": true, "auth_supported": true, "models_supported": true, "proxy_api": 12 }));
+        return Json(json!({ "ok": true, "auth_supported": true, "models_supported": true, "proxy_api": PROXY_API }));
     }
     let bins = uri.query().and_then(|q| {
         q.split('&')
@@ -159,7 +160,7 @@ async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -
         "version": VERSION,
         "auth_supported": true,
         "models_supported": true,
-        "proxy_api": 12,
+        "proxy_api": PROXY_API,
         "active_sessions": state.active_count().await,
         "detected_harnesses": state::detect_harnesses(bins),
     }))

@@ -662,6 +662,7 @@ where
         url: url.to_owned(),
         headers: auth_headers(config),
         body: None,
+        timeout_ms: None,
     };
     let response: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
     if response.status >= 400 {

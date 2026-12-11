@@ -866,3 +866,107 @@ fn integrations_parse_sorts_validates_and_merges_defaults() {
         "Bad key"
     );
 }
+
+fn mock_integration_harness(id: &str, script: &str) -> AcpHarnessProfile {
+    use nacho_contracts::acp_remote::{
+        AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpIntegrationApiSpec,
+    };
+
+    AcpHarnessProfile {
+        id: id.to_owned(),
+        plugin_id: None,
+        label: "Mock Daemon".to_owned(),
+        icon: None,
+        description: String::new(),
+        command: "python3".to_owned(),
+        args: Vec::new(),
+        protocol: AcpProtocol::AcpStdio,
+        priority: 95,
+        disable_default_tools: true,
+        enabled: true,
+        launch: AcpHarnessLaunchSpec::default(),
+        auth: Some(AcpHarnessAuthSpec {
+            challenge_kind: AcpAuthChallengeKind::AwaitApproval,
+            integration_api: Some(AcpIntegrationApiSpec {
+                serve_args: vec!["-u".to_owned(), "-c".to_owned(), script.to_owned(), "{port}".to_owned()],
+                password_env: Some("MOCK_DAEMON_PASSWORD".to_owned()),
+                basic_user: Some("mock".to_owned()),
+                list_path: "/api/integration".to_owned(),
+                connect_key_path: "/api/integration/{integration_id}/connect/key".to_owned(),
+                connect_oauth_path: "/api/integration/{integration_id}/connect/oauth".to_owned(),
+                poll_oauth_path: "/api/integration/attempt/{attempt_id}".to_owned(),
+                complete_oauth_path: "/api/integration/attempt/{attempt_id}/complete".to_owned(),
+                delete_credential_path: "/api/credential/{credential_id}".to_owned(),
+            }),
+            ..AcpHarnessAuthSpec::default()
+        }),
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn integration_daemon_early_exit_surfaces_stderr() {
+    let script = "import sys; sys.stderr.write('boom: missing runtime lib\\n'); sys.exit(2)";
+    let harness = mock_integration_harness("mock-crash", script);
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let err = crate::integrations::list_integrations(&state, &harness)
+        .await
+        .unwrap_err();
+    assert!(err.contains("exited early"), "unexpected err: {err}");
+    assert!(
+        err.contains("boom: missing runtime lib"),
+        "missing stderr detail: {err}"
+    );
+}
+
+#[tokio::test]
+async fn integration_daemon_recovers_from_hung_first_probe_and_dead_handle() {
+    let script = r#"
+import base64, json, os, socket, sys
+port = int(sys.argv[1])
+pw = os.environ.get("MOCK_DAEMON_PASSWORD", "")
+expected = "Basic " + base64.b64encode(f"mock:{pw}".encode()).decode()
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(8)
+count = 0
+held = []
+while True:
+    conn, _ = srv.accept()
+    count += 1
+    data = conn.recv(4096).decode("utf-8", "ignore")
+    if count == 1:
+        held.append(conn)
+        continue
+    if expected not in data:
+        body = json.dumps({"error": "unauthorized"}).encode()
+        resp = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+    else:
+        body = json.dumps({"data": [{"id": "demo", "name": "Demo", "methods": [{"type": "key"}], "connections": []}]}).encode()
+        resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+    conn.sendall(resp)
+    conn.close()
+"#;
+    let harness = mock_integration_harness("mock-hang-first", script);
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let res = crate::integrations::list_integrations(&state, &harness)
+        .await
+        .unwrap();
+    assert!(res.installed);
+    assert_eq!(res.integrations.len(), 1);
+    assert_eq!(res.integrations[0].id, "demo");
+    {
+        let mut daemons = state.integration_daemons.lock().await;
+        if let Some(d) = daemons.get_mut("mock-hang-first") {
+            let _ = d.child.kill().await;
+        }
+    }
+    let repaired = crate::integrations::list_integrations(&state, &harness)
+        .await
+        .unwrap();
+    assert_eq!(repaired.integrations.len(), 1);
+}

@@ -248,41 +248,60 @@ pub(crate) async fn respond_auth(
     };
     let remote = record.lock().await.remote_oauth.clone();
     if let Some(remote) = remote {
-        let mut snap = record.lock().await.snapshot.clone();
-        integrations::complete_remote_oauth(state, &remote, trimmed, &mut snap).await?;
-        let mut guard = record.lock().await;
-        guard.snapshot = snap.clone();
-        if snap.state != AcpAuthState::Pending {
-            guard.remote_oauth = None;
-        }
-        return Ok(snap);
+        return respond_remote_oauth(state, &record, &remote, trimmed).await;
     }
     if let Some(local_url) = parse_loopback_callback_url(trimmed) {
-        {
-            let mut guard = record.lock().await;
-            guard.snapshot.detail = Some("Completing browser callback...".to_owned());
-        }
-        replay_loopback_callback(&local_url).await?;
-        wait_for_exit(&record, LOOPBACK_WAIT_MS).await;
-        refresh_attempt_exit(&record).await;
-        return Ok(record.lock().await.snapshot.clone());
+        return respond_loopback(&record, &local_url).await;
     }
-    {
-        let mut guard = record.lock().await;
-        let Some(stdin) = guard.stdin.as_mut() else {
-            return Err("Login process is no longer accepting input".to_owned());
-        };
-        let line = format!("{trimmed}\n");
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|err| format!("Failed sending response to login CLI: {err}"))?;
-        let _ = stdin.flush().await;
-        guard.snapshot.detail = Some("Verifying sign-in...".to_owned());
-    }
+    write_stdin_response(&record, trimmed).await?;
     wait_for_exit(&record, RESPOND_WAIT_MS).await;
     refresh_attempt_exit(&record).await;
     Ok(record.lock().await.snapshot.clone())
+}
+
+async fn respond_remote_oauth(
+    state: &ProxyState,
+    record: &Arc<Mutex<AuthAttemptRecord>>,
+    remote: &RemoteOAuthAttempt,
+    code: &str,
+) -> Result<AcpAuthAttempt, String> {
+    let mut snap = record.lock().await.snapshot.clone();
+    integrations::complete_remote_oauth(state, remote, code, &mut snap).await?;
+    let mut guard = record.lock().await;
+    guard.snapshot = snap.clone();
+    if snap.state != AcpAuthState::Pending {
+        guard.remote_oauth = None;
+    }
+    Ok(snap)
+}
+
+async fn respond_loopback(
+    record: &Arc<Mutex<AuthAttemptRecord>>,
+    local_url: &str,
+) -> Result<AcpAuthAttempt, String> {
+    record.lock().await.snapshot.detail = Some("Completing browser callback...".to_owned());
+    replay_loopback_callback(local_url).await?;
+    wait_for_exit(record, LOOPBACK_WAIT_MS).await;
+    refresh_attempt_exit(record).await;
+    Ok(record.lock().await.snapshot.clone())
+}
+
+async fn write_stdin_response(
+    record: &Arc<Mutex<AuthAttemptRecord>>,
+    trimmed: &str,
+) -> Result<(), String> {
+    let mut guard = record.lock().await;
+    let Some(stdin) = guard.stdin.as_mut() else {
+        return Err("Login process is no longer accepting input".to_owned());
+    };
+    let line = format!("{trimmed}\n");
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|err| format!("Failed sending response to login CLI: {err}"))?;
+    let _ = stdin.flush().await;
+    guard.snapshot.detail = Some("Verifying sign-in...".to_owned());
+    Ok(())
 }
 
 pub(crate) fn parse_loopback_callback_url(raw: &str) -> Option<String> {
