@@ -122,11 +122,31 @@ impl Owner {
         {
             return Err(failure("Invalid VM identity"));
         }
-        let cfg = Connection::load(&self.storage, self.pool)?;
+        let cfg = Connection::load(&self.storage, &self.env, self.pool)?;
         if cfg.scope() != scope {
             return Err(failure("VM connection changed"));
         }
         Ok(cfg)
+    }
+
+    pub async fn hold_turn(&self) -> Result<serde_json::Value, KernelError> {
+        let state = boat::read(&self.storage, "acp_host_boat", "vm_state")?;
+        let vm = state["sandbox_id"]
+            .as_str()
+            .ok_or_else(|| failure("Missing VM binding"))?
+            .to_owned();
+        let scope = Connection::load(&self.storage, &self.env, true)?.scope();
+        let reply = self
+            .apply(Command::Acquire {
+                vm,
+                scope,
+                deadline: now() + MAX_OPERATION,
+            })
+            .await?;
+        let Reply::Acquired(ticket, _) = reply else {
+            return Err(failure("Missing turn lease"));
+        };
+        Ok(serde_json::json!(ticket))
     }
 
     pub async fn apply(&self, command: Command) -> Result<Reply, KernelError> {

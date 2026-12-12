@@ -32,6 +32,7 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
+        "pool_operation" => pool_operation(host, input).await,
         "register" => register(host, decode(input)?).await,
         "unregister" => unregister(host, decode(input)?).await,
         "list" => list(host).await,
@@ -437,4 +438,22 @@ fn unknown(service: &str, method: &str) -> HostError {
         "unknown_method",
         format!("unsupported call {service}.{method}"),
     )
+}
+
+async fn pool_operation<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let selected: Option<String> = store::get(host, NAMESPACE, DEFAULT_KEY).await?;
+    let target = filtered_targets(host)
+        .await?
+        .remove(selected.as_deref().unwrap_or_default())
+        .filter(|target| target.id != LOCAL && target.readiness == RuntimeReadiness::Ready)
+        .ok_or_else(|| {
+            HostError::new("pool_unavailable", "Selected cloud runtime is unavailable")
+        })?;
+    if load_disabled(host).await?.contains(&target.id) {
+        return Err(HostError::new(
+            "pool_unavailable",
+            "Selected cloud runtime is disabled",
+        ));
+    }
+    host.call(&target.service, "pool_operation", input).await
 }

@@ -40,6 +40,15 @@ pub(crate) async fn dispatch(
             }
             json_response(&projection::snapshot(kernel, &sql, now_ms).await?, 200)
         }
+        ("POST", "manage") => {
+            let body = req.text().await.map_err(worker_failure)?;
+            super::management::manage(
+                kernel,
+                &state.storage().sql(),
+                serde_json::from_str(&body).map_err(json_failure)?,
+            )
+            .await
+        }
         ("POST", "apply") => {
             let body = req.text().await.map_err(worker_failure)?;
             match serde_json::from_str::<Edit>(&body) {
@@ -99,7 +108,11 @@ fn replay(sql: &SqlStorage, id: &str, digest: &str) -> Result<Option<Response>, 
     json_response(&receipt.result, 200).map(Some)
 }
 
-fn apply(sql: &SqlStorage, kernel: &Kernel, edit: Edit) -> Result<Response, KernelError> {
+pub(super) fn apply(
+    sql: &SqlStorage,
+    kernel: &Kernel,
+    edit: Edit,
+) -> Result<Response, KernelError> {
     if !active(kernel, services::STORAGE) {
         return unavailable();
     }

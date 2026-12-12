@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth;
+use crate::cloud;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::integrations;
 use crate::manifest::{
@@ -82,6 +83,9 @@ pub(crate) async fn handle_event<H: Host>(
     topic: &str,
     payload: Value,
 ) -> Result<(), HostError> {
+    if cloud::selected(host).await? {
+        return Ok(());
+    }
     updates::handle_event(host, topic, payload).await
 }
 
@@ -133,12 +137,57 @@ pub(crate) async fn dispatch<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    if !matches!(
+        method,
+        "register_host"
+            | "unregister_host"
+            | "register_harness"
+            | "unregister_harness"
+            | "run_external_turn"
+            | "delete_session"
+    ) && cloud::selected(host).await?
+    {
+        if matches!(method, "export_sync" | "import_sync") {
+            let allowed = host
+                .call(
+                    services::RUNTIMES,
+                    "pool_operation",
+                    json!({"method":"legacy_sync_allowed"}),
+                )
+                .await?;
+            if allowed == true {
+                return dispatch_local(host, service, method, input).await;
+            }
+            return Err(HostError::new(
+                "pool_managed",
+                "Configuration sync is disabled for this deployment",
+            ));
+        }
+        return cloud::forward(host, service, method, input).await;
+    }
+    dispatch_local(host, service, method, input).await
+}
+
+async fn dispatch_local<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
     if service == UI_SERVICE {
         return dispatch_ui(host, method, input).await;
     }
     if service != services::ACP_REMOTE {
         return Err(unknown(service, method));
     }
+    dispatch_remote(host, method, input).await
+}
+
+async fn dispatch_remote<H: Host>(
+    host: &H,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
     match method {
         "register_host" | "unregister_host" | "set_host_enabled" | "register_harness"
         | "unregister_harness" | "list" | "set_config" | "set_mcp_base_url" => {
@@ -146,16 +195,24 @@ pub(crate) async fn dispatch<H: Host>(
         }
         "run_external_turn" | "cancel_session" | "delete_session" | "sleep_host"
         | "check_health" => dispatch_session(host, method, input).await,
-        "auth_status" | "start_auth" | "poll_auth" | "submit_auth" | "cancel_auth"
-        | "set_auth_key" | "logout_auth" | "install_harness" | "list_integrations"
-        | "connect_integration_key" | "start_integration_oauth" | "disconnect_integration" => {
-            dispatch_auth(host, method, input).await
-        }
+        "auth_status"
+        | "start_auth"
+        | "poll_auth"
+        | "submit_auth"
+        | "cancel_auth"
+        | "set_auth_key"
+        | "logout_auth"
+        | "install_harness"
+        | "list_integrations"
+        | "connect_integration_key"
+        | "start_integration_oauth"
+        | "disconnect_integration" => dispatch_auth(host, method, input).await,
         "refresh_models" => models::refresh_models_rpc(host, decode(input)?).await,
         "list_models" => models::list_models_rpc(host, input).await,
         "check_versions" | "update_harness" | "update_all_harnesses" | "dismiss_update"
         | "sync_stale_status" => dispatch_updates(host, method, input).await,
         "read_usage_limits" => usage::read_usage_limits_rpc(host, input).await,
+        "prepare_endpoint" => crate::grant::prepare(host, input).await,
         "export_sync" => export_sync(host).await,
         "import_sync" => import_sync(host, decode(input)?).await,
         _ => Err(unknown(services::ACP_REMOTE, method)),
@@ -234,7 +291,15 @@ async fn dispatch_registry<H: Host>(
         "set_host_enabled" => set_host_enabled(host, decode(input)?).await,
         "register_harness" => register_harness(host, decode(input)?).await,
         "unregister_harness" => unregister_harness(host, decode(input)?).await,
-        "list" => encode(&build_snapshot(host).await?),
+        "list" => {
+            let snapshot = build_snapshot(host).await?;
+            let mut result = encode(&snapshot)?;
+            if input["include_catalogs"] == true {
+                result["catalogs"] =
+                    encode(&models::load_cached_for_host(host, &snapshot.active_host_id).await)?;
+            }
+            Ok(result)
+        }
         "set_config" => set_config(host, decode(input)?).await,
         "set_mcp_base_url" => set_mcp_base_url(host, input).await,
         _ => Err(unknown(services::ACP_REMOTE, method)),
@@ -477,23 +542,23 @@ async fn load_stored_ext_session<H: Host>(
         .map(|rec| rec.external_session_id)
 }
 
-async fn run_external_turn<H: Host>(
-    host: &H,
-    req: ExternalTurnReq,
-) -> Result<Value, HostError> {
-    let cfg = load_config(host).await?;
+async fn run_external_turn<H: Host>(host: &H, req: ExternalTurnReq) -> Result<Value, HostError> {
     let harness_key = req
         .model_config
         .provider
         .strip_prefix("acp:")
         .unwrap_or(req.model_config.model.as_str());
-    let harness = find_harness(host, &cfg, harness_key).await?;
-    let cached_catalog = models::load_cached_catalog(host, &cfg.active_host_id, &harness.id).await;
+    let grant = crate::grant::acquire(host, &req.session_id, Some(harness_key)).await?;
+    let cfg = grant.config();
+    let harness = grant
+        .harness
+        .ok_or_else(|| HostError::new("acp_harness", "Missing selected harness"))?;
+    let cached_catalog = grant.catalog;
     let selected_model = selected_turn_model(&harness, &req.model_config.model);
     let start_label = format!("Starting {}...", harness.label);
     set_turn_detail(host, &req.session_id, Some(&start_label)).await;
     let key = ext_session_key(&req.session_id);
-    let endpoint = resolve_active_endpoint_opt(host, &cfg, Some(&req.session_id), false).await?;
+    let endpoint = grant.endpoint;
     let (stored_ext_id, mcp) = crate::host::join2(
         load_stored_ext_session(host, &key, &harness.id, req.fresh),
         stream::mint_mcp_binding(host, cfg.mcp_public_base_url.as_deref(), &req.session_id),
@@ -511,7 +576,10 @@ async fn run_external_turn<H: Host>(
             catalog: cached_catalog,
         },
     );
-    let turn_result = invoke_proxy_turn(host, &endpoint, &proxy_req).await;
+    let turn_result = invoke_proxy_turn(host, &endpoint, &proxy_req)
+        .await
+        .map_err(|err| crate::grant::redact(&endpoint, err));
+    crate::grant::release(host, grant.ticket).await;
     stream::revoke_mcp_binding(host, &mcp).await;
     finalize_external_turn(
         host,
@@ -728,18 +796,16 @@ async fn cancel_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, 
 }
 
 async fn delete_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, HostError> {
-    let cfg = load_config(host).await?;
     let key = ext_session_key(&req.session_id);
-    let stored: Option<StoredExternalSession> =
-        store::get(host, NAMESPACE, &key).await.ok().flatten();
-    let _ = store::delete(host, NAMESPACE, &key).await;
-    let Ok(endpoint) = resolve_active_endpoint(host, &cfg, Some(&req.session_id)).await else {
-        return Ok(Value::Null);
-    };
-    let harness = match stored.as_ref() {
-        Some(rec) => find_harness(host, &cfg, &rec.harness_id).await.ok(),
-        None => None,
-    };
+    let stored: Option<StoredExternalSession> = store::get(host, NAMESPACE, &key).await?;
+    let grant = crate::grant::acquire(
+        host,
+        &req.session_id,
+        stored.as_ref().map(|s| s.harness_id.as_str()),
+    )
+    .await?;
+    let endpoint = grant.endpoint;
+    let harness = grant.harness;
     let delete_req = AcpProxyDeleteReq {
         external_session_id: stored.map(|rec| rec.external_session_id),
         harness,
@@ -758,6 +824,8 @@ async fn delete_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, 
         timeout_ms: Some(15_000),
     };
     let _ = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &http_req).await;
+    crate::grant::release(host, grant.ticket).await;
+    store::delete(host, NAMESPACE, &key).await?;
     Ok(Value::Null)
 }
 
@@ -768,7 +836,7 @@ async fn sleep_host<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, Host
     }
     let hosts = filtered_hosts(host).await?;
     if let Some(desc) = hosts.get(&cfg.active_host_id) {
-        let _ = host.call(&desc.service, "sleep", encode(&req)?).await;
+        host.call(&desc.service, "sleep", encode(&req)?).await?;
     }
     Ok(Value::Null)
 }
@@ -1274,7 +1342,7 @@ pub(crate) async fn sync_provider_preset<H: Host>(host: &H, cfg: &AcpRemoteConfi
     }
 }
 
-fn preset_for_harness(
+pub(crate) fn preset_for_harness(
     harness: &AcpHarnessProfile,
     catalog: Option<&AcpDiscoveredCatalog>,
     ready: bool,

@@ -277,3 +277,27 @@ fn pool_revisions_require_a_live_capability_on_this_deployment() {
         assert!(current.compatible());
     }
 }
+
+#[test]
+fn migrated_turn_never_exports_or_merges_session_configuration() {
+    let mut body = turn_body("managed");
+    body["step"] = json!(2);
+    let host = with_http(body);
+    let mut cfg = config();
+    cfg.observe(crate::release::Observation {
+        capabilities: vec!["pool_revisions_v1".into()],
+        worker_api: 5,
+        release: Some(release(1)),
+        observed_at_ms: crate::release::now_ms(),
+        highest_sequence: 1,
+        manifest_digest: None,
+    });
+    set_config(&host, cfg);
+    dispatch(&host, "run_turn", run_input("managed")).expect("turn");
+    assert!(host.calls().iter().all(|call| !call.ends_with("_sync")));
+    assert!(
+        host.http_requests()
+            .iter()
+            .all(|req| !req["url"].as_str().unwrap().contains("_sync"))
+    );
+}

@@ -137,6 +137,7 @@ pub(crate) async fn register_ready_inventory<H: Host>(
     config: &CloudflareConfig,
     inv: RuntimeDeploymentInventory,
 ) -> Result<(), HostError> {
+    crate::pool::isolate_legacy_binding(host, config).await?;
     let detail = if inv.update_available {
         format!("Connected ({}) · Update available", config.account)
     } else {
@@ -201,6 +202,7 @@ async fn dispatch_runtime<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     match method {
+        "pool_operation" => crate::pool::operation(host, input).await,
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
         "cancel_turn" => cancel::cancel_turn(host, decode(input)?).await,
@@ -365,14 +367,7 @@ async fn finish_sign_in<H: Host>(
     update::clear_update_state(host).await;
     let inv = inventory::baseline_inventory(&config);
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
-    register_target_full(
-        host,
-        RuntimeReadiness::Ready,
-        Some(format!("Connected ({})", config.account)),
-        None,
-        Some(inv),
-    )
-    .await?;
+    register_ready_inventory(host, &config, inv).await?;
     emit_sidebar_slots_updated(host).await;
     emit_updated(host).await?;
     Ok(UiActionRes {
@@ -495,7 +490,7 @@ async fn post_turn_sync<H: Host>(
     needs_events: bool,
     pull_pool: bool,
 ) {
-    match (pull_pool, needs_events) {
+    match (pull_pool && !config.managed_pool(), needs_events) {
         (true, true) => {
             join2(
                 sync::pull_sandbox_pool(host, config),
@@ -514,6 +509,10 @@ async fn run_turn_synced<H: Host>(
     config: &CloudflareConfig,
     request: &RunTurnReq,
 ) -> Result<StreamTurnOutcome, HostError> {
+    if config.managed_pool() {
+        sync::sync_project_workspace(host, config, &request.session_id).await?;
+        return execute_turn_with_recovery(host, config, request).await;
+    }
     let (ws_res, _) = join2(
         sync::sync_project_workspace(host, config, &request.session_id),
         join2(

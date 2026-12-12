@@ -40,6 +40,12 @@ export class NachoSessionDo {
     this.owner = new Session(ctx, env);
   }
   async fetch(req) {
+    if (new URL(req.url).pathname === "/fixture") {
+      const sql = this.ctx.storage.sql;
+      sql.exec("CREATE TABLE IF NOT EXISTS kv (namespace TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(namespace,key))");
+      for (const [ns,key,value] of await req.json()) sql.exec("INSERT INTO kv VALUES (?,?,?)",ns,key,JSON.stringify(value));
+      return Response.json(true);
+    }
     if (new URL(req.url).pathname !== "/clock") return this.owner.fetch(req);
     const tick = await req.json();
     now = tick.now;
@@ -103,6 +109,7 @@ export async function exerciseLeases(config, token) {
     return new Response(null, { status: 403 });
   }
 
+  config.env.BOAT_API_KEY = {type:"text",value:token};
   config.manifest.modules["driver.js"] = { type: "esm", contents: Buffer.from(driver) };
   config.manifest.mainModule = "driver.js";
   const mf = new Miniflare({
@@ -121,23 +128,21 @@ export async function exerciseLeases(config, token) {
   try {
     const ns = await mf.getDurableObjectNamespace("NACHO_SESSION");
     const pool = ns.get(ns.idFromName("sandbox-pool"));
+    workspace.bind("pool-" + ns.idFromName("sandbox-pool").toString());
     const clock = async (fire = false, restart = false, owner = pool) => {
       const res = await owner.fetch("https://test/clock", {
         method: "POST", body: JSON.stringify({ now, fire, restart }),
       });
       return res.json();
     };
-    const seed = async id => {
-      const put = (namespace, key, value) =>
-        post(id, "service/service.storage/kv_put", { namespace, key, value });
-      await put("acp_host_boat", "config", {
-        api_key: token, api_base: "https://boat.test", proxy_token: token, deployment_id: deployment,
-      });
-      await put("acp_host_boat", "vm_state", { sandbox_id: "shared", endpoint_url: "https://proxy.test", identity });
-      await put("acp_remote", "config", { active_host_id: "boat" });
-    };
-    await seed("sandbox-pool");
-    await Promise.all(["a", "b"].map(seed));
+    const seed = async (id, rows) => ns.get(ns.idFromName(id)).fetch("https://test/fixture", {
+      method:"POST", body: JSON.stringify(rows),
+    });
+    await seed("sandbox-pool", [
+      ["acp_host_boat", "config", {api_key:token,api_base:"https://boat.test",proxy_token:token,deployment_id:deployment}],
+      ["acp_host_boat", "vm_state", {sandbox_id:"shared",endpoint_url:"https://proxy.test",identity}],
+      ["acp_remote", "config", {active_host_id:"boat"}],
+    ]);
     const clients = await Promise.all(["a", "b"].map(session_id => post(session_id, "turn/stream", {
       session_id, prompt: "long task", model_config: { provider: "acp:codex", model: "codex" },
     })));
@@ -172,10 +177,11 @@ export async function exerciseLeases(config, token) {
     assert.deepEqual(stops, [now]);
     assert.deepEqual(renewals, Array.from({ length: 13 }, (_, i) => start + minute * i));
     const session = ns.get(ns.idFromName("workspace"));
+    await seed("workspace", [["sandbox_boat","config",{api_base:"https://workspace.test",org:"workspace-org"}]]);
     await workspace.exercise(post, async (advance, restart) => {
       now += advance;
       return clock(true, restart, session);
-    }, token);
+    });
     assert.deepEqual((await clock()).leases, {});
     console.log("Worker lease test passed with two disconnected turns, 12 minutes, one stop");
   } finally {
@@ -209,12 +215,9 @@ function workspaceFixture(time) {
     const archiveAfter = new Date(time() + (patches === 1 ? 40_000 : 300_000)).toISOString();
     return Response.json({ sandbox: { ...work, archiveAfter } });
   }
-  async function exercise(post, tick, token) {
+  async function exercise(post, tick) {
     const put = (namespace, key, value) =>
       post("workspace", "service/service.storage/kv_put", { namespace, key, value });
-    await put("sandbox_boat", "config", {
-      api_base: "https://workspace.test", api_key: token, org: "workspace-org", deployment_id: deployment,
-    });
     await put("sandbox_boat_sessions", "workspace", { sandbox_id: "work", hydrated: true });
     const run = () => post("workspace", "service/service.sandbox.boat/exec", {
       exec: { session_id: "workspace", code: "test", timeout_ms: 120_000 },
@@ -251,5 +254,8 @@ function workspaceFixture(time) {
       for (const finish of commands) finish();
     }
   }
-  return { handle, exercise };
+  return { handle, exercise, bind(id) {
+    work.labels.nacho_deployment = id;
+    work.labels.nacho_claim = digest(JSON.stringify(["workspace-org",id,"workspace",0,"workspace"]));
+  } };
 }

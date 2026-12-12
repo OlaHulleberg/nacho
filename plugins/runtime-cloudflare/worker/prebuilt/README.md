@@ -43,12 +43,38 @@ while turn and workspace routes require an ordinary session ID.
 Use one unique ID per operation across the deployment. Retry an uncertain
 result with the same request and ID. SQLite saves the receipt with the
 change and returns the original result on replay. Reusing the ID with
-different inputs returns HTTP 409. Legacy policy writers remain active and
-advance the revision when their stored settings change.
+different inputs returns HTTP 409. On Workers with `pool_revisions_v1`, the
+desktop skips the old pool and session imports, exports and VM state merges.
+The Worker rejects direct writes to those settings through session RPCs.
+
+## Shared ACP host
+
+Configure `BOAT_API_KEY` once as a Worker secret for a new deployment using
+Boat. A migrated pool can keep its existing deployment binding. Sessions
+discard legacy copies of ACP connection settings at boot and keep their
+external session IDs. The desktop never seeds the Worker from a local key.
+A desktop that previously shared an ACP VM with this deployment uses a
+separate VM identity when switched back to local mode.
+
+Authenticated `POST /pool/manage` routes ACP settings, sign-in, CLI updates
+and model discovery to the named `sandbox-pool` object. For example,
+`{"service":"service.acp_remote","method":"check_health","input":null}`
+returns the host status without a private endpoint. Policy edits also
+require `expected_revision` and `operation_id`. An unreachable pool returns
+an error and leaves local VMs untouched.
+
+Only the pool mounts the Boat ACP host. After turn admission the session
+requests an internal grant for its harness and streams directly to the
+proxy. The grant has a 30-second admission window. The alarm-backed VM
+lease lives until the turn finishes or its operation deadline expires.
+Neither the endpoint grant nor the lease RPC is a public Worker route.
 
 The isolate smoke test seeds old SQLite rows, counts kernel mounts under
 concurrent first requests, races two clients, compares projections to
 legacy reads and retries edits and usage after restarting the pool.
+The ownership test races Settings and two sessions on a sleeping host,
+checks for one wake and repair, inspects session SQLite writes and verifies
+that an expired grant releases its lease without contacting the proxy.
 
 ## Lease smoke test
 

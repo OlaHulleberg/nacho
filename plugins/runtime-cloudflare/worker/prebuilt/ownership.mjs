@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { Miniflare } from "miniflare";
+
+const driver = `
+import { NachoSessionDo as Session } from "./entry.js";
+export { default, SandboxContainer } from "./entry.js";
+export class NachoSessionDo {
+  constructor(ctx,env) {
+    this.ctx = ctx;
+    this.grants = [];
+    this.writes = [];
+    const sql = ctx.storage.sql;
+    const exec = sql.exec.bind(sql);
+    this.legacy = () => {
+      exec("CREATE TABLE kv (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (namespace, key))");
+      exec("INSERT INTO kv VALUES ('acp_host_boat','config',?)",JSON.stringify({proxy_token:"old-secret"}));
+      exec("INSERT INTO kv VALUES ('acp_host_boat','vm_state',?)",JSON.stringify({endpoint_url:"old-private"}));
+      exec("INSERT INTO kv VALUES ('sandbox_boat','config',?)",JSON.stringify({api_key:"old-key"}));
+      exec("INSERT INTO kv VALUES ('acp_remote','config',?)",JSON.stringify({active_host_id:"ignored"}));
+    };
+    sql.exec = (query,...args) => {
+      if (query.startsWith("INSERT")) this.writes.push(args);
+      return exec(query,...args);
+    };
+    this.owner = new Session(ctx,env);
+  }
+  async fetch(req) {
+    const path = new URL(req.url).pathname;
+    if (path === "/legacy") {
+      this.legacy();
+      return Response.json(true);
+    }
+    if (path === "/inspect") {
+      const sql = this.ctx.storage.sql;
+      return Response.json({ grants:this.grants, writes:this.writes,
+        kv:sql.exec("SELECT * FROM kv").toArray(),logs:sql.exec("SELECT * FROM logs").toArray(),
+        schedule:JSON.parse(await this.ctx.storage.get("alarm-schedule-v1") ?? "{}") });
+    }
+    const result = await this.owner.fetch(req);
+    if (path === "/internal/acp-grant" && result.ok) {
+      const value = await result.clone().json();
+      const {revision,ticket,expires_at_ms} = value;
+      this.grants.push({ revision,ticket,ttl:expires_at_ms-Date.now() });
+      if (this.grants.length === 3) return Response.json({...value,expires_at_ms:0});
+    }
+    return result;
+  }
+  alarm(){return this.owner.alarm();}
+}
+`;
+
+const digest = value => createHash("sha256").update(value).digest("hex");
+
+export async function exerciseOwnership(config, token) {
+  const key = randomUUID();
+  const proxy = "https://private-proxy.test";
+  const identity = {ok:true,version:"test",proxy_api:16,build_id:"fixture",instance_generation:"1"};
+  const vm = {id:"shared", state:"stopped"};
+  const streams = new Map();
+  let wakes = 0, repairs = 0, bearer;
+  async function outbound(req) {
+    const url = new URL(req.url);
+    if (url.origin === proxy) {
+      assert.equal(req.headers.get("authorization"), "Bearer " + bearer);
+      if (url.pathname === "/health") return Response.json(identity);
+      assert.equal(url.pathname, "/v1/turns/stream");
+      const turn = await req.json();
+      assert.equal(turn.harness.id,"codex");
+      assert.equal(turn.mcp.url, "http://localhost/sessions/"+turn.session_id+"/mcp");
+      return new Response(new ReadableStream({ start(controller) {
+        streams.set(turn.session_id,controller);
+        controller.enqueue(Buffer.from('data: {"type":"delta","text":"hi"}\n\n'));
+      }}),{headers:{"content-type":"text/event-stream"}});
+    }
+    assert.equal(url.origin,"https://boat.dev");
+    assert.equal(req.headers.get("authorization"),"Bearer " + key);
+    switch (req.method + " " + url.pathname.replace("/api/v1/sandboxes","")) {
+      case "GET ": return Response.json({sandboxes:[vm]});
+      case "GET /shared": return Response.json(vm);
+      case "POST /shared/resume":
+        wakes++;
+        await delay(80);
+        vm.state = "running";
+        return Response.json({sandbox:vm});
+      case "PATCH /shared":
+        vm.archiveAfter = new Date(Date.now()+300000).toISOString();
+        return Response.json(vm);
+      case "POST /shared/commands":
+        repairs++;
+        bearer = (await req.json()).env.NACHO_ACP_TOKEN;
+        assert.ok(bearer);
+        return Response.json({exitCode:0,stdout:JSON.stringify(identity)});
+      case "POST /shared/host": return Response.json({url:proxy});
+      default: assert.fail(req.method+" "+url.pathname);
+    }
+  }
+  config.env.BOAT_API_KEY = { type:"text",value:key };
+  config.manifest.modules["ownership.js"] = {type:"esm",contents:Buffer.from(driver)};
+  config.manifest.mainModule = "ownership.js";
+  const mf = new Miniflare({cf:false,workers:[{config,dev:{outboundService:{type:"fetcher",handler:outbound}}}]});
+  const post = (path,input) => mf.dispatchFetch("http://localhost"+path,{
+    method:"POST",headers:{authorization:"Bearer "+token},body:JSON.stringify(input),
+  });
+  try {
+    const ns = await mf.getDurableObjectNamespace("NACHO_SESSION");
+    const inspect = async id => (await ns.get(ns.idFromName(id)).fetch("https://test/inspect")).json();
+    const deployment = "pool-" + ns.idFromName("sandbox-pool").toString();
+    const org = "key-" + digest(key);
+    vm.labels = {nacho_managed:"true",nacho_deployment:deployment,nacho_org:org,
+      nacho_role:"acp-proxy",nacho_generation:"0",
+      nacho_claim:digest(JSON.stringify([org,deployment,"acp-proxy",0,null]))};
+    assert.equal((await post("/internal/acp-grant",{})).status,404);
+    assert.equal((await post("/pool/manage",{service:"service.acp_remote",method:"prepare_endpoint"})).status,403);
+    const ids = ["one","two"];
+    await ns.get(ns.idFromName("one")).fetch("https://test/legacy");
+    const [settings,...turns] = await Promise.all([
+      post("/pool/manage",{service:"service.acp_remote",method:"check_health",input:null}),
+      ...ids.map(session_id=>post("/sessions/"+session_id+"/turn/stream",{
+        session_id,prompt:"test",model_config:{provider:"acp:codex",model:"codex"},
+      })),
+    ]);
+    const status = await settings.json();
+    assert.equal(status.state,"healthy",JSON.stringify(status));
+    assert.ok(!JSON.stringify(status).includes(proxy));
+    for(let n=0;n<200 && streams.size<2;n++) await delay(10);
+    assert.equal(wakes,1);
+    assert.equal(repairs,1);
+    assert.equal(streams.size,2);
+    const pool = await inspect("sandbox-pool");
+    assert.equal(pool.grants.length,2);
+    assert.equal(Object.keys(pool.schedule.leases.shared.holders).length,2);
+    for(const {ttl,revision,ticket} of pool.grants) {
+      assert.ok(ttl>0 && ttl<=30000);
+      assert.equal(revision,1);
+      assert.ok(pool.schedule.leases.shared.holders[ticket.operation_id]);
+    }
+    for (const [id,controller] of streams) {
+      controller.enqueue(Buffer.from('data: {"type":"done","answer":"ok","external_session_id":"ext-'+id+'"}\n\n'));
+      controller.close();
+    }
+    streams.clear();
+    for (const turn of turns) assert.match(await turn.text(),/"answer":"ok"/);
+    for(const id of ids) {
+      const session = await inspect(id);
+      for (const secret of [key,proxy,bearer,"old-secret","old-private","old-key"]) assert.ok(!JSON.stringify(session).includes(secret));
+      assert.ok(!session.writes.some(([ns,k])=>ns==="acp_host_boat" || (["acp_remote","sandbox_boat"].includes(ns) && k==="config")));
+      assert.ok(session.kv.some(row=>row.value.includes("ext-"+id)));
+    }
+    assert.ok((await inspect("sandbox-pool")).schedule.leases.shared.idle_at);
+    const rejected = await post("/sessions/expired/turn/stream", {
+      session_id:"expired", prompt:"test", model_config:{provider:"acp:codex",model:"codex"},
+    });
+    assert.match(await rejected.text(), /Invalid or expired pool grant/);
+    const released = await inspect("sandbox-pool");
+    assert.equal(released.grants.length,3);
+    assert.deepEqual(released.schedule.leases.shared.holders,{});
+    assert.equal(streams.size,0);
+    console.log("Settings and two direct streams shared one wake and repair, with two expiring grants and no session secrets");
+  } finally {
+    for(const stream of streams.values()) stream.close();
+    await mf.dispose();
+  }
+}

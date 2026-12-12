@@ -30,6 +30,8 @@ const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct BoatAcpConfig {
+    #[serde(skip)]
+    pub separate_local: bool,
     #[serde(flatten)]
     pub connection: nacho_boat_client::Connection,
     #[serde(default = "default_machine")]
@@ -53,6 +55,7 @@ pub(crate) struct BoatAcpConfig {
 impl Default for BoatAcpConfig {
     fn default() -> Self {
         Self {
+            separate_local: false,
             connection: Default::default(),
             machine_type: default_machine(),
             snapshot_name: None,
@@ -123,6 +126,39 @@ pub(crate) async fn dispatch<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    if cloud_selected(host).await? {
+        if matches!(method, "export_config" | "import_config") {
+            let allowed = host
+                .call(
+                    services::RUNTIMES,
+                    "pool_operation",
+                    json!({"method":"legacy_sync_allowed"}),
+                )
+                .await?;
+            if allowed == true {
+                return dispatch_local(host, service, method, input).await;
+            }
+            return Err(HostError::new(
+                "pool_managed",
+                "Configuration sync is disabled for this deployment",
+            ));
+        }
+        let request = json!({"service":service,"method":method,"input":input});
+        let result = host
+            .call(services::RUNTIMES, "pool_operation", request)
+            .await?;
+        emit_updated(host).await?;
+        return Ok(result);
+    }
+    dispatch_local(host, service, method, input).await
+}
+
+async fn dispatch_local<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
     if service != SERVICE {
         return Err(unknown(service, method));
     }
@@ -167,6 +203,13 @@ async fn action_set_field<H: Host>(host: &H, payload: &Value) -> Result<UiAction
     match field {
         "snapshot_name" => {
             cfg.snapshot_name = (!val.is_empty()).then_some(val);
+        }
+        "proxy_token"
+            if store::get::<bool, _>(host, "runtimes", "separate_local_acp")
+                .await?
+                .unwrap_or(false) =>
+        {
+            store::put(host, NAMESPACE, "local_proxy_token", &val).await?
         }
         "proxy_token" => cfg.proxy_token = val,
         "proxy_binary_url" => {
@@ -225,7 +268,8 @@ async fn persist_auth<H: Host>(host: &H) -> Result<Value, HostError> {
     else {
         return Ok(Value::Null);
     };
-    let Ok(Some(state)) = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY).await else {
+    let Ok(Some(state)) = store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key()).await
+    else {
         return Ok(Value::Null);
     };
     if state.sandbox_id.is_empty() {
@@ -255,7 +299,7 @@ async fn export_config<H: Host>(host: &H) -> Result<Value, HostError> {
         return Ok(Value::Null);
     }
     cfg.connection.deployment_id = Some(cfg.deployment(host).await?);
-    let vm_state = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY)
+    let vm_state = store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key())
         .await
         .ok()
         .flatten();
@@ -363,7 +407,7 @@ async fn peek_endpoint<H: Host>(host: &H) -> Result<Value, HostError> {
 }
 
 async fn peek_cached_endpoint<H: Host>(host: &H, cfg: &BoatAcpConfig) -> Option<AcpHostEndpoint> {
-    let state = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY)
+    let state = store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key())
         .await
         .ok()
         .flatten()?;
@@ -398,7 +442,7 @@ async fn try_active_cached_endpoint<H: Host>(
     policy: &LeasePolicy,
     op_ttl_secs: u64,
 ) -> Result<Option<AcpHostEndpoint>, HostError> {
-    let Some(state) = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY)
+    let Some(state) = store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key())
         .await
         .ok()
         .flatten()
@@ -451,7 +495,7 @@ async fn try_active_cached_endpoint<H: Host>(
         archive_after_ms: Some(grant.effective_deadline_ms),
         identity: state.identity,
     };
-    let _ = store::put(host, NAMESPACE, STATE_KEY, &updated).await;
+    let _ = store::put(host, NAMESPACE, cfg.state_key(), &updated).await;
     Ok(Some(build_endpoint(cfg, url.to_owned())))
 }
 
@@ -536,7 +580,7 @@ async fn provision_and_expose<H: Host>(
         verified_at_ms: now_epoch_ms(),
         archive_after_ms: Some(lease_grant.effective_deadline_ms),
     };
-    let _ = store::put(host, NAMESPACE, STATE_KEY, &cached).await;
+    let _ = store::put(host, NAMESPACE, cfg.state_key(), &cached).await;
     encode(&build_endpoint(cfg, hosted_url))
 }
 
@@ -646,6 +690,11 @@ async fn ensure_proxy_token<H: Host>(host: &H, cfg: &mut BoatAcpConfig) -> Resul
             cfg.api_key.trim()
         ))
     );
+    if cfg.separate_local {
+        store::put(host, NAMESPACE, "local_proxy_token", &token).await?;
+        cfg.proxy_token = token;
+        return Ok(());
+    }
     let mut stored = store::get::<BoatAcpConfig, _>(host, NAMESPACE, CONFIG_KEY)
         .await?
         .unwrap_or_default();
@@ -661,7 +710,7 @@ async fn ensure_vm_running_with_lease<H: Host>(
     policy: &LeasePolicy,
     op_ttl_secs: u64,
 ) -> Result<(String, LeaseGrant), HostError> {
-    let state = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY).await?;
+    let state = store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key()).await?;
     let cached = state
         .as_ref()
         .map(|vm| vm.sandbox_id.as_str())
@@ -683,7 +732,7 @@ async fn ensure_vm_running_with_lease<H: Host>(
         store::put(
             host,
             NAMESPACE,
-            STATE_KEY,
+            cfg.state_key(),
             &BoatAcpVmState {
                 sandbox_id: sandbox_id.clone(),
                 ..Default::default()
@@ -743,7 +792,7 @@ async fn sleep<H: Host>(host: &H) -> Result<Value, HostError> {
     let Ok(cfg) = require_config(host).await else {
         return Ok(Value::Null);
     };
-    if let Some(state) = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY).await?
+    if let Some(state) = store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key()).await?
         && !state.sandbox_id.is_empty()
     {
         if get_sandbox_record(host, &cfg, &state.sandbox_id)
@@ -760,7 +809,7 @@ async fn sleep<H: Host>(host: &H) -> Result<Value, HostError> {
             archive_after_ms: None,
             identity: None,
         };
-        let _ = store::put(host, NAMESPACE, STATE_KEY, &cleared).await;
+        let _ = store::put(host, NAMESPACE, cfg.state_key(), &cleared).await;
     }
     Ok(Value::Null)
 }
@@ -798,7 +847,29 @@ async fn load_effective_config<H: Host>(host: &H) -> Result<BoatAcpConfig, HostE
             cfg.connection.deployment_id = shared.deployment_id;
         }
     }
+    if !cfg.api_key.trim().is_empty()
+        && store::get::<bool, _>(host, "runtimes", "separate_local_acp")
+            .await?
+            .unwrap_or(false)
+    {
+        let id = Connection::default().deployment(host).await?;
+        cfg.separate_local = true;
+        cfg.connection.deployment_id = Some(format!("local-{id}"));
+        cfg.proxy_token = store::get(host, NAMESPACE, "local_proxy_token")
+            .await?
+            .unwrap_or_default();
+    }
     Ok(cfg)
+}
+
+impl BoatAcpConfig {
+    fn state_key(&self) -> &'static str {
+        if self.separate_local {
+            "local_vm_state"
+        } else {
+            STATE_KEY
+        }
+    }
 }
 
 async fn require_config<H: Host>(host: &H) -> Result<BoatAcpConfig, HostError> {
@@ -944,4 +1015,10 @@ impl std::ops::Deref for BoatAcpConfig {
     fn deref(&self) -> &Self::Target {
         &self.connection
     }
+}
+
+async fn cloud_selected<H: Host>(host: &H) -> Result<bool, HostError> {
+    Ok(store::get::<String, _>(host, "runtimes", "default")
+        .await?
+        .is_some_and(|id| id != "local"))
 }

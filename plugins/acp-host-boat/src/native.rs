@@ -9,12 +9,16 @@ use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 
 pub struct AcpHostBoatNativePlugin {
     ctx: Mutex<Option<Context>>,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    lifecycle: futures_util::lock::Mutex<()>,
 }
 
 impl AcpHostBoatNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            lifecycle: futures_util::lock::Mutex::new(()),
         }
     }
 
@@ -133,6 +137,8 @@ impl PluginInstance for AcpHostBoatNativePlugin {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
             let value = request_json(&input)?;
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            let _guard = self.lifecycle.lock().await;
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;

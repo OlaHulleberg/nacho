@@ -648,7 +648,7 @@ fn is_safe_rel(path: &str) -> bool {
         && !path.split(['/', '\\']).any(|seg| seg == "..")
 }
 
-async fn get_json<H, Res>(
+pub(crate) async fn get_json<H, Res>(
     host: &H,
     config: &CloudflareConfig,
     url: &str,

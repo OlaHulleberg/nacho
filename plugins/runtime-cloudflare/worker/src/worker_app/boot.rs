@@ -89,7 +89,6 @@ fn compute_plugins() -> Plugins {
         Arc::new(SandboxCloudflareNativePlugin::new()),
         Arc::new(SandboxBoatNativePlugin::new()),
         Arc::new(AcpRemoteNativePlugin::new()),
-        Arc::new(AcpHostBoatNativePlugin::new()),
         Arc::new(nacho_acp_harness_claude::AcpHarnessClaudePlugin::new()),
         Arc::new(nacho_acp_harness_codex::AcpHarnessCodexPlugin::new()),
         Arc::new(nacho_acp_harness_opencode::AcpHarnessOpencodePlugin::new()),
@@ -117,7 +116,11 @@ impl NachoSessionDo {
     }
 
     fn plugins(&self, kernel: &Kernel, restoring: bool) -> Plugins {
-        let storage = DoSqliteStoragePlugin::new(self.state.storage().sql(), self.hub.clone());
+        let storage = DoSqliteStoragePlugin::new(
+            self.state.storage().sql(),
+            self.hub.clone(),
+            self.env.clone(),
+        );
         let storage = if self.role == Role::Pool {
             storage.for_pool()
         } else {
@@ -135,11 +138,16 @@ impl NachoSessionDo {
             )),
         ];
         if self.role != Role::Pool {
+            plugins.push(Arc::new(pool::Bridge(
+                self.env.clone(),
+                self.origin.clone(),
+            )));
             plugins.extend(self.session_plugins(kernel));
         }
         plugins.extend(compute_plugins());
         match self.role {
             Role::Pool => {
+                plugins.push(Arc::new(AcpHostBoatNativePlugin::new()));
                 let timer = Arc::new(alarm::TimerPlugin(self.alarms.clone()));
                 if restoring {
                     plugins.push(timer);
@@ -158,10 +166,6 @@ impl NachoSessionDo {
         let plugins = self.plugins(&kernel, restoring);
         for plugin in plugins {
             kernel.register_plugin(plugin, Payload::empty()).await?;
-        }
-        sandbox_cf::seed_boat_secret(&kernel, &self.env).await;
-        if self.role != Role::Pool {
-            sandbox_cf::sync_from_pool(&kernel, &self.env).await;
         }
         kernel_control_cf::apply_persisted_disabled(&kernel).await;
         tracing::debug!("cloud kernel booted");

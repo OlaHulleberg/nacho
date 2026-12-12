@@ -48,6 +48,8 @@ try {
 if (!config.env.NACHO_STORAGE) {
   const { exercisePool } = await import("./pool.mjs");
   await exercisePool(structuredClone(config), token);
+  const { exerciseOwnership } = await import("./ownership.mjs");
+  await exerciseOwnership(structuredClone(config),token);
   const { exerciseLeases } = await import("./leases.mjs");
   await exerciseLeases(config, token);
 }

@@ -1,0 +1,95 @@
+use nacho_contracts::acp_remote::{
+    AcpDiscoveredCatalog, AcpHarnessProfile, AcpHostEndpoint, AcpRemoteConfig,
+};
+use nacho_contracts::services;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::api::{find_harness, load_config, resolve_active_endpoint};
+use crate::host::{Host, HostError, decode};
+use crate::{models, updates};
+
+#[derive(Deserialize)]
+pub(crate) struct Grant {
+    pub endpoint: AcpHostEndpoint,
+    pub ticket: Option<Value>,
+    pub harness: Option<AcpHarnessProfile>,
+    pub catalog: Option<AcpDiscoveredCatalog>,
+    idle_timeout_secs: u64,
+    mcp_public_base_url: Option<String>,
+}
+
+impl Grant {
+    pub fn config(&self) -> AcpRemoteConfig {
+        AcpRemoteConfig {
+            active_host_id: self.endpoint.host_id.clone(),
+            idle_timeout_secs: self.idle_timeout_secs,
+            mcp_public_base_url: self.mcp_public_base_url.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+pub(crate) async fn prepare<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let cfg = load_config(host).await?;
+    let sid = input["session_id"].as_str();
+    let mut result = json!({"idle_timeout_secs":cfg.idle_timeout_secs,"mcp_public_base_url":cfg.mcp_public_base_url});
+    if let Some(id) = input["harness_id"].as_str() {
+        let harness = find_harness(host, &cfg, id).await?;
+        if !harness.enabled {
+            return Err(HostError::new(
+                "acp_harness",
+                "The selected harness is disabled",
+            ));
+        }
+        result["catalog"] = json!(models::load_cached_catalog(host, &cfg.active_host_id, id).await);
+        result["harness"] = json!(harness);
+    }
+    result["endpoint"] = json!(resolve_active_endpoint(host, &cfg, sid).await?);
+    Ok(result)
+}
+
+pub(crate) async fn acquire<H: Host>(
+    host: &H,
+    sid: &str,
+    id: Option<&str>,
+) -> Result<Grant, HostError> {
+    let input = json!({"session_id":sid,"harness_id":id});
+    if !crate::cloud::selected(host).await? {
+        return decode(prepare(host, input).await?);
+    }
+    if let Some(id) = id {
+        let _ = find_harness(host, &AcpRemoteConfig::default(), id).await?;
+    }
+    let result = host.call(services::RUNTIMES, "acp_grant", input).await?;
+    let ticket = result.get("ticket").cloned();
+    let valid = result["expires_at_ms"]
+        .as_u64()
+        .is_some_and(|at| at > updates::now_epoch_ms())
+        && result["revision"].is_u64()
+        && result["harness"]["id"].as_str() == id;
+    if valid && let Ok(grant) = decode(result) {
+        return Ok(grant);
+    }
+    release(host, ticket).await;
+    Err(HostError::new("acp_grant", "Invalid or expired pool grant"))
+}
+
+pub(crate) async fn release<H: Host>(host: &H, ticket: Option<Value>) {
+    if let Some(ticket) = ticket {
+        let _ = host.call(services::RUNTIMES, "acp_release", ticket).await;
+    }
+}
+
+pub(crate) fn redact(endpoint: &AcpHostEndpoint, mut error: HostError) -> HostError {
+    for value in std::iter::once(&endpoint.endpoint_url).chain(endpoint.headers.values()) {
+        let secret = value
+            .strip_prefix("Bearer ")
+            .unwrap_or(value)
+            .trim_end_matches('/');
+        if !secret.is_empty() {
+            error.message = error.message.replace(secret, "[redacted]");
+        }
+    }
+    error
+}
