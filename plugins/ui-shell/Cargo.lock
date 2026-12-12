@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.0"
+version = "0.1.13"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

@@ -172,3 +172,37 @@ async fn reentrant_ui_wasm_plugins_boot_and_render_without_deadlock() -> Result<
     cleanup_db(&db);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rejected_overrides_are_quarantined_without_losing_healthy_siblings()
+-> Result<(), Box<dyn Error>> {
+    let db = temp_db_path("wasm-quarantine");
+    let wasm = common::build_wasm_plugin("plugins/ui-shell", "nacho_ui_shell", "ui-shell")?;
+    let (kernel, _) = boot_full_kernel_with_options(Some(&db), true).await?;
+    seed_legacy_wasm_record(&kernel, "nacho.ui.shell", &wasm).await?;
+    seed_legacy_wasm_record(&kernel, "nacho.ui-registry", &wasm).await?;
+    seed_legacy_wasm_record(&kernel, "test.invalid", b"not a component").await?;
+    for expected in [2, 0] {
+        let (kernel, _) = boot_full_kernel_with_options(Some(&db), false).await?;
+        assert!(get_snapshot(&kernel).await?.root.is_some());
+        let status: serde_json::Value = kernel
+            .call_service(services::KERNEL_CONTROL, "status", Payload::empty())
+            .await?
+            .parse_json()?;
+        assert_eq!(
+            status["plugin_recovery"].as_array().unwrap().len(),
+            expected
+        );
+        let persisted: PersistedPluginsRes = kernel
+            .call_service(services::KERNEL_CONTROL, "list_persisted", Payload::empty())
+            .await?
+            .parse_json()?;
+        assert_eq!(persisted.plugins.len(), 1);
+        assert_eq!(persisted.plugins[0].plugin_id, "nacho.ui.shell");
+    }
+    cleanup_db(&db);
+    Ok(())
+}
+
+#[path = "wasm_startup_perf/update_all.rs"]
+mod update_all;

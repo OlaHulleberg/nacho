@@ -1,3 +1,5 @@
+mod stage;
+pub(crate) use stage::KvStage;
 mod cache;
 #[cfg(test)]
 mod tests;
@@ -27,10 +29,11 @@ struct NamespacePolicyEntry {
     policy: CallerPolicy,
 }
 
+#[derive(Clone)]
 pub struct SqliteStoragePlugin {
-    connection: Mutex<Connection>,
-    cache: RwLock<MemoryCache>,
-    namespace_policies: RwLock<HashMap<String, NamespacePolicyEntry>>,
+    connection: std::sync::Arc<Mutex<Connection>>,
+    cache: std::sync::Arc<RwLock<MemoryCache>>,
+    namespace_policies: std::sync::Arc<RwLock<HashMap<String, NamespacePolicyEntry>>>,
 }
 
 impl SqliteStoragePlugin {
@@ -86,13 +89,17 @@ impl SqliteStoragePlugin {
             )
             .map_err(storage_err)?;
         Ok(Self {
-            connection: Mutex::new(connection),
-            cache: RwLock::new(MemoryCache::default()),
-            namespace_policies: RwLock::new(HashMap::new()),
+            connection: Mutex::new(connection).into(),
+            cache: RwLock::new(MemoryCache::default()).into(),
+            namespace_policies: RwLock::new(HashMap::new()).into(),
         })
     }
 
-    fn authorize_namespace(&self, caller: &Caller, namespace: &str) -> Result<(), KernelError> {
+    pub(crate) fn authorize_namespace(
+        &self,
+        caller: &Caller,
+        namespace: &str,
+    ) -> Result<(), KernelError> {
         let allowed = self
             .namespace_policies
             .read()
@@ -441,6 +448,12 @@ impl PluginInstance for SqliteStoragePlugin {
         Box::pin(async move {
             if service != services::STORAGE {
                 return Err(KernelError::ServiceNotFound(service.to_owned()));
+            }
+            if let Some(stage) =
+                nacho_kernel::dispatch::staging_context::<super::kernel_control::PluginStage>()
+            {
+                stage.kv.bind(self);
+                return stage.kv.dispatch(self, caller, method, input);
             }
             self.dispatch(caller, method, input)
         })

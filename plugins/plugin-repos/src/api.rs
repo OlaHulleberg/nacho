@@ -5,9 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use nacho_contracts::http::HttpResponse;
-use nacho_contracts::protocol::{
-    PersistedPluginsRes, PluginLoadReq, PluginReloadReq, PluginRevertReq,
-};
+use nacho_contracts::protocol::{PersistedPluginsRes, PluginRevertReq};
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use nacho_contracts::{CONTRACTS_VERSION, services, topics};
 use serde::Deserialize;
@@ -17,7 +15,7 @@ use crate::auth::{self, PollOutcome};
 use crate::catalog::{index_url, send_get, verify_response};
 use crate::crypto;
 use crate::host::{Host, HostError, decode, encode};
-use crate::manifest::{ID, SERVICE};
+use crate::manifest::SERVICE;
 use crate::model::{
     AddRepoReq, AutoUpdateReq, CatalogPlugin, CatalogStatus, InstalledRecord,
     PluginIdReq, PluginReposStateRes, RefreshReposReq, RepoAuthState, RepoIdReq, RepoPluginEntry,
@@ -415,32 +413,6 @@ async fn revert_plugin<H: Host>(
     build_state(host).await
 }
 
-async fn load_into_kernel<H: Host>(
-    host: &H,
-    plugin_id: &str,
-    wasm_base64: String,
-) -> Result<(), HostError> {
-    if plugin_id == ID {
-        let req = PluginReloadReq {
-            plugin_id: plugin_id.to_owned(),
-            wasm_base64,
-        };
-        let _ = host
-            .call(
-                services::KERNEL_CONTROL,
-                "schedule_reload_plugin",
-                encode(&req)?,
-            )
-            .await?;
-        return Ok(());
-    }
-    let req = PluginLoadReq { wasm_base64 };
-    let _ = host
-        .call(services::KERNEL_CONTROL, "load_plugin", encode(&req)?)
-        .await?;
-    Ok(())
-}
-
 async fn download_verified_wasm<H: Host>(
     host: &H,
     source: &RepoSource,
@@ -648,16 +620,18 @@ fn build_catalog_item(
     let installed_version = ctx
         .installed_records
         .get(&entry.id)
+        .filter(|_| ctx.persisted.contains(&entry.id))
         .map(|rec| rec.version.clone())
         .or_else(|| ctx.live_versions.get(&entry.id).cloned());
     let compatible = crypto::is_compatible(&entry.min_contracts_version, &ctx.host_version);
     let status = if !compatible {
         CatalogStatus::Incompatible
     } else if let Some(current) = installed_version.as_deref() {
-        let sha_changed = ctx
-            .installed_records
-            .get(&entry.id)
-            .is_some_and(|rec| !rec.sha256.eq_ignore_ascii_case(&entry.sha256));
+        let sha_changed = ctx.persisted.contains(&entry.id)
+            && ctx
+                .installed_records
+                .get(&entry.id)
+                .is_some_and(|rec| !rec.sha256.eq_ignore_ascii_case(&entry.sha256));
         if crypto::is_newer(&entry.version, current) || (entry.version == current && sha_changed) {
             CatalogStatus::UpdateAvailable
         } else {

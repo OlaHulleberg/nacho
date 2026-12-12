@@ -366,7 +366,7 @@ impl RegistryCache {
     }
 
     pub(crate) fn finish_build(&mut self, done: CompletedBuild) {
-        if self.version != done.version {
+        if self.version != done.version || done.snapshot.root.is_none() {
             return;
         }
         let now = Instant::now();

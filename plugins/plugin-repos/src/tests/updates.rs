@@ -79,7 +79,7 @@ fn disabled_removed_and_reused_sources_do_not_redirect_updates() {
 }
 
 #[test]
-fn batch_and_auto_updates_report_each_failure_and_continue() {
+fn batch_and_auto_updates_report_each_failure_and_leave_batch_untouched() {
     let host = FakeHost::default();
     install(&host, &["broken", "missing", "working"]);
     let plugins: Vec<_> = ["broken", "missing", "working"]
@@ -97,8 +97,8 @@ fn batch_and_auto_updates_report_each_failure_and_continue() {
     );
     assert!(err.message.contains("missing (origin-test): HTTP 404"));
     let state = dispatch_state(&host, "get_state", Value::Null);
-    assert_eq!(state.updates_available, 2);
-    assert_eq!(state.catalog[2].installed_version.as_deref(), Some("2.0.0"));
+    assert_eq!(state.updates_available, 3);
+    assert_eq!(state.catalog[2].installed_version.as_deref(), Some("1.0.0"));
     dispatch_state(&host, "set_auto_update", json!({"enabled": true}));
     let req = json!({
         "surface_id": "plugins", "plugin_id": "nacho.plugin-repos",
@@ -219,9 +219,9 @@ fn bundled_live_plugins_update_via_update_all_from_pinned_official_repo_in_depen
         vec![
             STANDARD.encode(b"wasm-provider"),
             STANDARD.encode(b"wasm-consumer"),
+            STANDARD.encode(b"wasm-self"),
         ]
     );
-    assert_eq!(*host.scheduled.lock().unwrap(), vec![ID.to_owned()]);
     let installed_key = ("plugin_repos".to_owned(), "installed".to_owned());
     let installed = host.store.lock().unwrap()[&installed_key].clone();
     assert_eq!(installed[ID]["version"], "0.2.0");

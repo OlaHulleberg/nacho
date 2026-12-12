@@ -22,6 +22,10 @@ pub trait PluginInstance: Send + Sync {
         None
     }
 
+    fn isolates_interactive_calls(&self) -> bool {
+        false
+    }
+
     fn mount<'a>(
         &'a self,
         ctx: Context,

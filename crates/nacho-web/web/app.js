@@ -154,6 +154,10 @@ export function boot(transport, options = {}) {
 
   /** @param {UiSnapshot} next */
   const applySnapshot = (next) => {
+    if (!next.root) {
+      handleFailure(new Error(snapshot ? "UI refresh failed. Keeping the last working view." : "No UI root is available. Retry or check disabled plugins on the host."));
+      return;
+    }
     if (!snapshot || !deepEqual(snapshot.theme, next.theme)) applyTheme(doc, applyThemePatch(next.theme));
     snapshot = next;
     mode = "ready";

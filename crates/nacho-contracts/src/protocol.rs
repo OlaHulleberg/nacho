@@ -99,3 +99,18 @@ pub struct PersistedPluginsRes {
     #[serde(default)]
     pub plugins: Vec<PersistedPluginEntry>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginBatchReq {
+    pub plugins: Vec<PluginArtifact>,
+    pub receipt: Option<crate::storage::KvPutReq>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginArtifact {
+    pub plugin_id: String,
+    pub version: String,
+    pub min_contracts_version: String,
+    pub sha256: String,
+    pub wasm_base64: String,
+}

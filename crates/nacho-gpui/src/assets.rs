@@ -100,6 +100,10 @@ impl AssetSource for NachoAssets {
         {
             return Ok(Some(Cow::Owned(bytes.clone())));
         }
+        let path = match path {
+            "icons/bar-chart-2.svg" => "icons/chart-column.svg",
+            other => other,
+        };
         gpui_kit_assets::AllAssets.load(path)
     }
 
@@ -111,6 +115,23 @@ impl AssetSource for NachoAssets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_view_icons_resolve() {
+        for icon in [
+            "bar-chart-2",
+            "sparkles",
+            "settings",
+            "puzzle",
+            "message-square",
+        ] {
+            let path = resolve_icon_path(icon);
+            assert!(
+                NachoAssets.load(&path).is_ok_and(|asset| asset.is_some()),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn monochrome_and_named_icons_return_none_for_color_svg() {

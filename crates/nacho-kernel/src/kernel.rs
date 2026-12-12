@@ -31,6 +31,7 @@ pub(crate) struct ServiceCall<'a> {
     pub(crate) timeout: Option<Duration>,
 }
 
+#[derive(Clone)]
 struct ServiceEntry {
     handle: Handle,
     owner: PluginId,
@@ -39,17 +40,20 @@ struct ServiceEntry {
     lane: Arc<PluginLane>,
 }
 
+#[derive(Clone)]
 struct SubscriptionEntry {
     handle: Handle,
     instance: Arc<dyn PluginInstance>,
 }
 
+#[derive(Clone)]
 struct InterceptorEntry {
     handle: Handle,
     priority: i32,
     instance: Arc<dyn PluginInstance>,
 }
 
+#[derive(Clone)]
 struct PluginSlot {
     manifest: Manifest,
     instance: Arc<dyn PluginInstance>,
@@ -73,22 +77,56 @@ struct SlotSpec {
     should_activate: bool,
 }
 
-struct Registry {
-    scopes: ScopeTree,
+#[cfg(not(target_arch = "wasm32"))]
+mod staging;
+
+#[derive(Clone, Default)]
+struct Routes {
     plugins: HashMap<PluginId, PluginSlot>,
     services: HashMap<String, ServiceEntry>,
     subscriptions: HashMap<String, Vec<SubscriptionEntry>>,
     interceptors: HashMap<String, Vec<InterceptorEntry>>,
 }
 
+struct Registry {
+    scopes: ScopeTree,
+    live: Routes,
+    staged: Option<Routes>,
+    revision: u64,
+}
+
+impl std::ops::Deref for Registry {
+    type Target = Routes;
+
+    fn deref(&self) -> &Routes {
+        if crate::dispatch::is_staging()
+            && let Some(staged) = &self.staged
+        {
+            return staged;
+        }
+        &self.live
+    }
+}
+
+impl std::ops::DerefMut for Registry {
+    fn deref_mut(&mut self) -> &mut Routes {
+        if crate::dispatch::is_staging()
+            && let Some(staged) = &mut self.staged
+        {
+            return staged;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        &mut self.live
+    }
+}
+
 impl Registry {
     fn new() -> Self {
         Self {
             scopes: ScopeTree::new(),
-            plugins: HashMap::new(),
-            services: HashMap::new(),
-            subscriptions: HashMap::new(),
-            interceptors: HashMap::new(),
+            live: Routes::default(),
+            staged: None,
+            revision: 0,
         }
     }
 
@@ -291,6 +329,10 @@ impl KernelInner {
         &self,
         call: ServiceCall<'_>,
     ) -> Result<Payload, KernelError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::dispatch::RETIRING.try_with(|_| ()).is_ok() {
+            return Err(KernelError::plugin("retired", "plugin has been replaced"));
+        }
         let (instance, policy, lane) = {
             let reg = self.read_reg();
             let entry = reg
@@ -316,6 +358,9 @@ impl KernelInner {
         }
         let result = lane
             .dispatch(DispatchCall {
+                #[cfg(not(target_arch = "wasm32"))]
+                interactive: self.policy.resolve_class(call.service, call.method)
+                    == crate::CallClass::Interactive,
                 caller: call.caller.clone(),
                 instance,
                 service: call.service,
@@ -335,6 +380,10 @@ impl KernelInner {
         topic: &str,
         mut payload: Payload,
     ) -> Result<Payload, KernelError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::dispatch::is_staging() || crate::dispatch::RETIRING.try_with(|_| ()).is_ok() {
+            return Ok(payload);
+        }
         let interceptors: Vec<Arc<dyn PluginInstance>> = self
             .read_reg()
             .interceptors
@@ -463,11 +512,7 @@ impl Kernel {
         loader.load(bytes)
     }
 
-    pub async fn load_bytes(
-        &self,
-        bytes: &[u8],
-        config: Payload,
-    ) -> Result<PluginId, KernelError> {
+    pub async fn load_bytes(&self, bytes: &[u8], config: Payload) -> Result<PluginId, KernelError> {
         let instance = self.load_instance_bytes(bytes)?;
         self.register_plugin(instance, config).await
     }
@@ -585,7 +630,8 @@ impl Kernel {
         new_config: Option<Payload>,
     ) -> Result<(), KernelError> {
         let new_instance = self.load_instance_bytes(bytes)?;
-        self.reload_plugin(plugin_id, new_instance, new_config).await
+        self.reload_plugin(plugin_id, new_instance, new_config)
+            .await
     }
 
     pub async fn reload_plugin(
@@ -923,7 +969,12 @@ impl Kernel {
             {
                 slot.active_scope = Some(scope_id);
                 slot.state = PluginState::Active;
-                list.push((id, Arc::clone(&slot.instance), slot.config.clone(), scope_id));
+                list.push((
+                    id,
+                    Arc::clone(&slot.instance),
+                    slot.config.clone(),
+                    scope_id,
+                ));
             }
         }
         list
@@ -1151,6 +1202,115 @@ mod tests {
                 missing: vec!["service.greet".into()]
             }
         );
+    }
+
+    fn staged_provider(prefix: &str, fail_mount: bool) -> Arc<dyn PluginInstance> {
+        Arc::new(ProviderPlugin {
+            version: prefix.to_owned(),
+            prefix: prefix.to_owned(),
+            fail_mount,
+            dispose_log: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    async fn greet(kernel: &Kernel) -> String {
+        kernel
+            .call_service("service.greet", "say", Payload::json(&"test").unwrap())
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn activation_is_private_until_commit_and_rolls_back_on_any_failure() {
+        let kernel = Kernel::new();
+        kernel
+            .register_plugin(staged_provider("old", false), Payload::empty())
+            .await
+            .unwrap();
+        let before = kernel.status();
+        let failed = kernel
+            .replace_batch(
+                vec![staged_provider("broken", true)],
+                Arc::new(()),
+                async { Ok(()) },
+                || Ok(()),
+            )
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(kernel.status(), before);
+        let validate = async {
+            assert_eq!(greet(&kernel).await, "new: test");
+            let external = kernel.clone();
+            assert_eq!(
+                tokio::spawn(async move { greet(&external).await })
+                    .await
+                    .unwrap(),
+                "old: test"
+            );
+            Ok(())
+        };
+        let commit = || Err(KernelError::plugin("commit", "storage unavailable"));
+        let failed = kernel
+            .replace_batch(
+                vec![staged_provider("new", false)],
+                Arc::new(()),
+                validate,
+                commit,
+            )
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(kernel.status(), before);
+        let stalled = kernel.replace_batch(
+            vec![staged_provider("new", false)],
+            Arc::new(()),
+            std::future::pending(),
+            || Ok(()),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), stalled)
+                .await
+                .is_err()
+        );
+        assert_eq!(kernel.status(), before);
+        assert_eq!(greet(&kernel).await, "old: test");
+    }
+
+    #[tokio::test]
+    async fn successful_batches_replace_scopes_and_keep_disabled_plugins_disabled() {
+        let kernel = Kernel::new();
+        kernel
+            .register_plugin(staged_provider("old", false), Payload::empty())
+            .await
+            .unwrap();
+        let before = kernel.status();
+        kernel
+            .replace_batch(
+                vec![staged_provider("new", false)],
+                Arc::new(()),
+                async { Ok(()) },
+                || Ok(()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(greet(&kernel).await, "new: test");
+        let after = kernel.status();
+        assert_eq!(after.active_handles, before.active_handles);
+        assert_eq!(after.active_subscriptions, before.active_subscriptions);
+        kernel.disable("test.provider").await.unwrap();
+        kernel
+            .replace_batch(
+                vec![staged_provider("next", false)],
+                Arc::new(()),
+                async { Ok(()) },
+                || Ok(()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(kernel.status().plugins[0].state, PluginState::Disabled);
+        kernel.enable("test.provider").await.unwrap();
+        assert_eq!(greet(&kernel).await, "next: test");
     }
 
     #[tokio::test]

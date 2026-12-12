@@ -303,6 +303,13 @@ impl PluginInstance for ShellNativePlugin {
         Box::pin(async move {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
+            if nacho_kernel::dispatch::is_staging() {
+                let value = request_json(&input)?;
+                let output = api::dispatch(&host, service, method, value)
+                    .await
+                    .map_err(kernel_error)?;
+                return Payload::json(&output);
+            }
             if service == SERVICE && method == "render_ui" {
                 return self.render_window(&host, &input).await;
             }

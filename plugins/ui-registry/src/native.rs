@@ -285,6 +285,13 @@ impl PluginInstance for UiRegistryNativePlugin {
         Box::pin(async move {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
+            if nacho_kernel::dispatch::is_staging() {
+                let value = request_json(&input)?;
+                let output = api::dispatch(&host, service, method, value)
+                    .await
+                    .map_err(kernel_error)?;
+                return Payload::json(&output);
+            }
             if service == services::UI && method == "get_snapshot" {
                 return self.serve_snapshot(&host, &input).await;
             }

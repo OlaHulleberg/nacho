@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-repos"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "base64",
  "ed25519-dalek",

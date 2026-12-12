@@ -702,3 +702,21 @@ test("compact progress keeps its marker, accessible name and custom fill across 
   assert.equal(root.querySelector(".n-progress-fill").style.getPropertyValue("width"), "0%");
   app.destroy();
 });
+
+test("an empty snapshot cannot replace a working view", async () => {
+  const { win, doc } = installFakeDom({ width: 1280 });
+  const data = structuredClone(fixture);
+  const transport = fakeTransport(data);
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(/** @type {any} */ (transport), { root, window: /** @type {any} */ (win) });
+  await tick();
+  win.flushFrames();
+  const composer = root.querySelector(".n-composer");
+  assert.ok(composer);
+  data.root = null;
+  await app.refresh();
+  win.flushFrames();
+  assert.equal(root.querySelector(".n-composer"), composer);
+  app.destroy();
+});

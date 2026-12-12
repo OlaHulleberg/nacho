@@ -679,3 +679,22 @@ fn registry_cache_scopes_slot_updates_and_falls_back_on_full_invalidation() {
     assert!(full_plan.cached_meta.is_none());
     assert!(full_plan.dirty_providers.is_none());
 }
+
+#[test]
+fn unknown_nodes_do_not_hide_valid_surfaces() {
+    let host = FakeHost::default();
+    active(&host, "shell");
+    provider(&host, "root", "service.root", 10);
+    render(
+        &host,
+        "service.root",
+        &root_surface("root", "shell", 10, text("working")),
+    );
+    let mut invalid = encode(&root_surface("obsolete", "shell", 100, text("old")));
+    invalid["root"] = json!({"type":"unknown_widget"});
+    host.store()
+        .entry(crate::store::SURFACES.to_owned())
+        .or_default()
+        .insert("obsolete".to_owned(), invalid);
+    assert_eq!(snapshot(&host).root, Some(text("working")));
+}

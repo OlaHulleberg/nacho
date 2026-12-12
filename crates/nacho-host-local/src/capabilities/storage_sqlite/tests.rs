@@ -434,3 +434,41 @@ fn with_namespace_policy_enforces_host_configured_policy() {
         Err(KernelError::AccessDenied { .. })
     ));
 }
+
+#[test]
+fn staged_writes_remain_private_and_sql_errors_roll_back_the_entire_batch() {
+    let storage = SqliteStoragePlugin::in_memory().unwrap();
+    put(&storage, "a", "old", json!(1));
+    let stage = KvStage::default();
+    stage.delete("a", "old");
+    stage.put(kv_put_req("a", "new", json!(2)));
+    stage.put(kv_put_req("b", "receipt", json!(3)));
+    let req = KvListReq {
+        namespace: "a".to_owned(),
+        prefix: String::new(),
+    };
+    let input = Payload::json(&req).unwrap();
+    let staged: KvListRes = stage
+        .dispatch(&storage, &Caller::Host, "kv_list", input)
+        .unwrap()
+        .parse_json()
+        .unwrap();
+    assert_eq!(staged.entries.len(), 1);
+    assert_eq!(staged.entries[0].key, "new");
+    assert_eq!(list_keys(&storage, "a", "")[0].key, "old");
+    storage.connection().unwrap().execute_batch(
+        "CREATE TRIGGER reject BEFORE INSERT ON kv WHEN NEW.namespace='b' BEGIN SELECT RAISE(ABORT,'failed receipt'); END;"
+    ).unwrap();
+    assert!(stage.commit(&storage).is_err());
+    assert_eq!(get(&storage, "a", "old"), Some(json!(1)));
+    assert_eq!(get(&storage, "a", "new"), None);
+    storage
+        .connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject")
+        .unwrap();
+    stage.commit(&storage).unwrap();
+    assert_eq!(get(&storage, "a", "old"), None);
+    assert_eq!(get(&storage, "a", "new"), Some(json!(2)));
+    assert_eq!(get(&storage, "b", "receipt"), Some(json!(3)));
+}

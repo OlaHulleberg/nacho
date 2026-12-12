@@ -42,6 +42,8 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
         .with_default_method_class("resume", CallClass::Stream)
         .with_default_method_class("run_external_turn", CallClass::Stream)
         .with_default_method_class("exec", CallClass::Stream)
+        .with_method_class(services::UI, "get_snapshot", CallClass::Interactive)
+        .with_method_class(services::UI, "get_update", CallClass::Interactive)
         .with_method_timeout(services::UI, "get_snapshot", Some(UI_SNAPSHOT_TIMEOUT))
         .with_method_timeout(services::UI, "get_update", Some(UI_SNAPSHOT_TIMEOUT))
         .with_method_class(services::UI, "dispatch_action", CallClass::Stream)
@@ -142,9 +144,16 @@ async fn mount_host_capabilities(
         Some(path) => SqliteStoragePlugin::open(path)?,
         None => SqliteStoragePlugin::in_memory()?,
     };
-    kernel.register_plugin(Arc::new(storage), Payload::empty()).await?;
-    kernel.register_plugin(Arc::new(LocalHttpPlugin::new()), Payload::empty()).await?;
-    kernel.register_plugin(Arc::new(LocalWasmExecPlugin::new()), Payload::empty()).await?;
+    let storage = Arc::new(storage);
+    kernel
+        .register_plugin(storage.clone(), Payload::empty())
+        .await?;
+    kernel
+        .register_plugin(Arc::new(LocalHttpPlugin::new()), Payload::empty())
+        .await?;
+    kernel
+        .register_plugin(Arc::new(LocalWasmExecPlugin::new()), Payload::empty())
+        .await?;
     kernel
         .register_plugin(Arc::new(LocalEnvPlugin::new()), Payload::empty())
         .await?;
@@ -154,13 +163,19 @@ async fn mount_host_capabilities(
     kernel
         .register_plugin(Arc::new(LocalBrowserAuthPlugin::new()), Payload::empty())
         .await?;
+    let timers = Arc::new(LocalTimerPlugin::new(kernel.clone()));
     kernel
-        .register_plugin(Arc::new(LocalTimerPlugin::new(kernel.clone())), Payload::empty())
+        .register_plugin(timers.clone(), Payload::empty())
         .await?;
     kernel
         .register_plugin(Arc::new(LocalAppUpdatePlugin::new()), Payload::empty())
         .await?;
-    let kernel_control = Arc::new(KernelControlPlugin::with_loader(kernel.clone(), loader));
+    let kernel_control = Arc::new(KernelControlPlugin::with_loader(
+        kernel.clone(),
+        loader,
+        storage,
+        timers,
+    ));
     kernel
         .register_plugin(
             Arc::clone(&kernel_control) as Arc<dyn nacho_kernel::PluginInstance>,

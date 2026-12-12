@@ -1,16 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    build_state, download_verified_wasm, emit_updated, find_catalog_entry, load_into_kernel,
-    read_contracts_version,
+    build_state, download_verified_wasm, emit_updated, find_catalog_entry, read_contracts_version,
 };
-use crate::host::{Host, HostError};
+use crate::host::{Host, HostError, encode};
+use nacho_contracts::protocol::{PluginArtifact, PluginBatchReq};
+use nacho_contracts::services;
+
 use crate::manifest::{ID, OFFICIAL_PUBLIC_KEY, OFFICIAL_REPO_ID};
 use crate::model::{
     CatalogPlugin, CatalogStatus, InstallPluginReq, InstalledRecord, PluginReposStateRes,
     RepoSource,
 };
 use crate::{crypto, store};
+
+type Prepared = (PluginArtifact, InstalledRecord);
 
 pub(super) async fn install_plugin<H: Host>(
     host: &H,
@@ -23,18 +27,21 @@ pub(super) async fn install_plugin<H: Host>(
         .filter(|_| method == "update_plugin" || req.repo_id.is_none());
     let _ = store::save_updating(host, std::slice::from_ref(&req.plugin_id)).await;
     let _ = emit_updated(host).await;
-    let outcome = install(host, &req, pin).await;
+    let outcome = match prepare(host, &req, pin).await {
+        Ok(plugin) => commit(host, vec![plugin]).await,
+        Err(error) => Err(error),
+    };
     store::clear_updating(host).await;
     let _ = emit_updated(host).await;
     outcome?;
     build_state(host).await
 }
 
-async fn install<H: Host>(
+async fn prepare<H: Host>(
     host: &H,
     req: &InstallPluginReq,
     pin: Option<&InstalledRecord>,
-) -> Result<(), HostError> {
+) -> Result<Prepared, HostError> {
     let wanted = req
         .repo_id
         .as_deref()
@@ -64,35 +71,48 @@ async fn install<H: Host>(
         repo_public_key: source.public_key,
         sha256: entry.sha256,
     };
-    if entry.id == ID {
-        return install_self_plugin(host, &entry.id, wasm_b64, record).await;
-    }
-    load_into_kernel(host, &entry.id, wasm_b64).await?;
-    let mut installed = store::load_installed(host).await?;
-    installed.insert(entry.id, record);
-    store::save_installed(host, &installed).await
+    let artifact = PluginArtifact {
+        plugin_id: entry.id,
+        version: record.version.clone(),
+        min_contracts_version: entry.min_contracts_version,
+        sha256: record.sha256.clone(),
+        wasm_base64: wasm_b64,
+    };
+    Ok((artifact, record))
 }
 
-async fn install_self_plugin<H: Host>(
-    host: &H,
-    plugin_id: &str,
-    wasm_b64: String,
-    record: InstalledRecord,
-) -> Result<(), HostError> {
+async fn commit<H: Host>(host: &H, prepared: Vec<Prepared>) -> Result<(), HostError> {
+    if prepared.is_empty() {
+        return Ok(());
+    }
     let mut installed = store::load_installed(host).await?;
-    let previous = installed.insert(plugin_id.to_owned(), record);
-    store::save_installed(host, &installed).await?;
-    if let Err(err) = load_into_kernel(host, plugin_id, wasm_b64).await {
-        match previous {
-            Some(prev) => {
-                installed.insert(plugin_id.to_owned(), prev);
-            }
-            None => {
-                installed.remove(plugin_id);
-            }
-        }
-        let _ = store::save_installed(host, &installed).await;
-        return Err(err);
+    let mut plugins = Vec::new();
+    for (artifact, record) in prepared {
+        installed.insert(artifact.plugin_id.clone(), record);
+        plugins.push(artifact);
+    }
+    let receipt = Some(store::install_receipt(&installed)?);
+    let request = PluginBatchReq { plugins, receipt };
+    let result = host
+        .call(services::KERNEL_CONTROL, "install_batch", encode(&request)?)
+        .await
+        .map_err(|error| {
+            let detail = error.message.lines().next().unwrap_or("Activation failed");
+            let hint = if matches!(error.code.as_str(), "unknown_method" | "incompatible_host") {
+                "Check for a desktop update."
+            } else {
+                "See diagnostics for details."
+            };
+            HostError::new(
+                "update_failed",
+                format!("No plugins changed. {detail} {hint}"),
+            )
+        })?;
+    if result["committed"] != true {
+        return Err(HostError::new(
+            "update_failed",
+            "Host did not confirm plugin activation.",
+        ));
     }
     Ok(())
 }
@@ -103,7 +123,7 @@ pub(super) async fn update_all<H: Host>(host: &H) -> Result<PluginReposStateRes,
 }
 
 enum UpdateStep {
-    Updated,
+    Ready(Box<Prepared>),
     Skipped,
     Failed(String),
 }
@@ -128,21 +148,43 @@ pub(super) async fn apply_available_updates<H: Host>(
     let _ = store::save_updating(host, &remaining_ids).await;
     let _ = emit_updated(host).await;
 
-    let mut updated = 0;
+    let mut prepared = Vec::new();
     let mut failures = Vec::new();
     for item in ordered {
         let plugin_id = item.id.clone();
         match apply_single_update(host, item, &state.sources, &installed, automatic).await {
-            UpdateStep::Updated => updated += 1,
+            UpdateStep::Ready(plugin) => prepared.push(*plugin),
             UpdateStep::Skipped => {}
             UpdateStep::Failed(message) => failures.push(message),
         }
         remaining_ids.retain(|id| id != &plugin_id);
-        let _ = store::save_updating(host, &remaining_ids).await;
-        let _ = emit_updated(host).await;
+        if !remaining_ids.is_empty() {
+            let _ = store::save_updating(host, &remaining_ids).await;
+            let _ = emit_updated(host).await;
+        }
     }
+    let outcome = finish(host, prepared, failures).await;
     store::clear_updating(host).await;
-    finish_update_batch(updated, failures)
+    let _ = emit_updated(host).await;
+    outcome
+}
+
+async fn finish<H: Host>(
+    host: &H,
+    prepared: Vec<Prepared>,
+    failures: Vec<String>,
+) -> Result<(), HostError> {
+    if failures.is_empty() {
+        commit(host, prepared).await
+    } else {
+        Err(HostError::new(
+            "update_failed",
+            format!(
+                "No plugins changed. Failed downloads:\n{}",
+                failures.join("\n")
+            ),
+        ))
+    }
 }
 
 async fn apply_single_update<H: Host>(
@@ -166,23 +208,10 @@ async fn apply_single_update<H: Host>(
         plugin_id: item.id,
         repo_id: Some(repo_id.clone()),
     };
-    match install(host, &req, pin).await {
-        Ok(()) => UpdateStep::Updated,
+    match prepare(host, &req, pin).await {
+        Ok(plugin) => UpdateStep::Ready(Box::new(plugin)),
         Err(err) => UpdateStep::Failed(format!("{} ({}): {}", req.plugin_id, repo_id, err.message)),
     }
-}
-
-fn finish_update_batch(updated: usize, failures: Vec<String>) -> Result<(), HostError> {
-    if failures.is_empty() {
-        return Ok(());
-    }
-    Err(HostError::new(
-        "update_failed",
-        format!(
-            "{updated} updated. Failed updates:\n{}",
-            failures.join("\n")
-        ),
-    ))
 }
 
 fn resolve_update_target<'a>(

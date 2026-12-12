@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use super::kernel_control::PluginStage;
+use nacho_kernel::dispatch::staging_context;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,6 +33,52 @@ struct TimerSpec {
     delay_ms: u64,
     topic: String,
     payload: serde_json::Value,
+}
+
+#[derive(Default)]
+pub(crate) struct TimerStage(Mutex<HashMap<String, TimerSpec>>);
+
+impl TimerStage {
+    fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<String, TimerSpec>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn insert(&self, spec: TimerSpec) -> Result<(), KernelError> {
+        let mut pending = self.pending();
+        let count = pending
+            .values()
+            .filter(|s| s.owner == spec.owner && s.timer_id != spec.timer_id)
+            .count();
+        if count >= MAX_TIMERS_PER_OWNER {
+            return Err(KernelError::plugin(
+                "timer_limit",
+                "too many pending timers",
+            ));
+        }
+        pending.insert(spec.timer_id.clone(), spec);
+        Ok(())
+    }
+
+    fn cancel_owner(&self, owner: &str) -> u32 {
+        let mut pending = self.pending();
+        let previous = pending.len();
+        pending.retain(|_, spec| spec.owner != owner);
+        u32::try_from(previous - pending.len()).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn publish(&self, timer: &LocalTimerPlugin, owners: &BTreeSet<String>) {
+        let mut active = timer.timers.lock().unwrap_or_else(|e| e.into_inner());
+        active.retain(|_, entry| {
+            if owners.contains(&entry.owner_plugin_id) {
+                entry.handle.abort();
+                return false;
+            }
+            true
+        });
+        for (_, spec) in self.pending().drain() {
+            timer.arm(&mut active, spec);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -78,7 +126,11 @@ impl LocalTimerPlugin {
             topic,
             payload: req.payload,
         };
-        self.insert_timer(spec)?;
+        if let Some(stage) = staging_context::<PluginStage>() {
+            stage.timers.insert(spec)?;
+        } else {
+            self.insert_timer(spec)?;
+        }
         Payload::json(&ScheduleTimerRes { timer_id, delay_ms })
     }
 
@@ -100,6 +152,11 @@ impl LocalTimerPlugin {
                 ),
             ));
         }
+        self.arm(&mut guard, spec);
+        Ok(())
+    }
+
+    fn arm(&self, guard: &mut HashMap<String, ActiveTimer>, spec: TimerSpec) {
         if let Some(prev) = guard.remove(&spec.timer_id) {
             prev.handle.abort();
         }
@@ -115,11 +172,14 @@ impl LocalTimerPlugin {
                 handle,
             },
         );
-        Ok(())
     }
 
     fn cancel(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: CancelTimerReq = input.parse_json()?;
+        if let Some(stage) = staging_context::<PluginStage>() {
+            let cancelled = stage.timers.pending().remove(req.timer_id.trim()).is_some();
+            return Payload::json(&CancelTimerRes { cancelled });
+        }
         let mut guard = self.timers.lock().unwrap_or_else(|e| e.into_inner());
         let cancelled = if let Some(entry) = guard.remove(req.timer_id.trim()) {
             entry.handle.abort();
@@ -148,7 +208,11 @@ impl LocalTimerPlugin {
 
     fn cancel_owner(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: CancelOwnerTimersReq = input.parse_json()?;
-        let cancelled = self.cancel_owner_id(req.owner_plugin_id.trim());
+        let owner = req.owner_plugin_id.trim();
+        let cancelled = match staging_context::<PluginStage>() {
+            Some(stage) => stage.timers.cancel_owner(owner),
+            None => self.cancel_owner_id(owner),
+        };
         Payload::json(&CancelOwnerTimersRes { cancelled })
     }
 
@@ -322,10 +386,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timers_follow_batch_commit_and_rollback() {
+        let kernel = Kernel::new();
+        let timer = Arc::new(LocalTimerPlugin::new(kernel.clone()));
+        kernel
+            .register_plugin(timer.clone(), Payload::empty())
+            .await
+            .unwrap();
+        schedule_tick(&kernel, "previous", 30000, 1).await;
+        for commit in [false, true] {
+            let stage = Arc::new(PluginStage::default());
+            let owners = BTreeSet::from(["test.owner".to_owned()]);
+            let result = kernel
+                .replace_batch(
+                    Vec::new(),
+                    stage.clone(),
+                    async {
+                        schedule_tick(&kernel, "candidate", 30000, 2).await;
+                        assert!(!timer.timers.lock().unwrap().contains_key("candidate"));
+                        if !commit {
+                            return Err(KernelError::plugin("rollback", "invalid plugin"));
+                        }
+                        Ok(())
+                    },
+                    || {
+                        stage.timers.publish(&timer, &owners);
+                        Ok(())
+                    },
+                )
+                .await;
+            assert_eq!(result.is_ok(), commit);
+            let active = timer.timers.lock().unwrap();
+            assert_eq!(active.contains_key("previous"), !commit);
+            assert_eq!(active.contains_key("candidate"), commit);
+        }
+        timer.cancel_all();
+    }
+
+    #[tokio::test]
     async fn timer_fires_cancels_and_auto_cleans_on_owner_unload() {
         let kernel = Kernel::new();
         kernel
-            .register_plugin(Arc::new(LocalTimerPlugin::new(kernel.clone())), Payload::empty())
+            .register_plugin(
+                Arc::new(LocalTimerPlugin::new(kernel.clone())),
+                Payload::empty(),
+            )
             .await
             .expect("mount timer");
         let hits = Arc::new(Mutex::new(Vec::new()));

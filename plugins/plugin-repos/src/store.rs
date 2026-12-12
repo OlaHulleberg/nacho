@@ -112,6 +112,16 @@ pub(crate) async fn load_installed<H: Host>(
     }
 }
 
+pub(crate) fn install_receipt(
+    installed: &BTreeMap<String, InstalledRecord>,
+) -> Result<KvPutReq, HostError> {
+    Ok(KvPutReq {
+        namespace: NAMESPACE.to_owned(),
+        key: INSTALLED_KEY.to_owned(),
+        value: encode(installed)?,
+    })
+}
+
 pub(crate) async fn save_installed<H: Host>(
     host: &H,
     installed: &BTreeMap<String, InstalledRecord>,
