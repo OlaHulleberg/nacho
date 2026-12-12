@@ -243,10 +243,10 @@ async fn exec<H: Host>(host: &H, req: SandboxExecReq) -> Result<Value, HostError
     let cmd_res = lease::run_with_lease_renewal(host, &cfg, &mut lease_ctx, async {
         hydrate::ensure_workspace_synced(host, &cfg, &mut session, &req.exec, &req.pending_deletes)
             .await?;
+        store::put(host, SESSIONS_NAMESPACE, &req.exec.session_id, &session).await?;
         client::run_command(host, &cfg, &sandbox_id, cmd_body).await
     })
     .await?;
-    store::put(host, SESSIONS_NAMESPACE, &req.exec.session_id, &session).await?;
     build_exec_response(&req.exec.session_id, &cfg, &session, cmd_res)
 }
 
@@ -353,19 +353,22 @@ async fn sleep<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostE
 }
 
 async fn changes<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostError> {
-    let cfg = require_config(host).await?;
     let Some(session) =
         store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &req.session_id).await?
     else {
         return Ok(Value::Null);
     };
-    let Ok(Some(record)) = inspect_session(host, &cfg, &req.session_id, &session).await else {
-        return Ok(Value::Null);
+    let cfg = require_config(host).await?;
+    let Some(record) = inspect_session(host, &cfg, &req.session_id, &session).await? else {
+        return Err(HostError::new("boat_missing", "Workspace VM unavailable"));
     };
     if !client::is_active_state(&record.state)
         || lease::is_record_expired(&record, lease::now_epoch_ms())
     {
-        return Ok(Value::Null);
+        return Err(HostError::new(
+            "boat_sleeping",
+            "Resume the workspace before collecting changes",
+        ));
     }
     hydrate::collect_changes(host, &cfg, &session.sandbox_id).await
 }

@@ -1,6 +1,4 @@
-use nacho_boat_client::http::{
-    BoatCall, DEFAULT_BOAT_TIMEOUT_MS, map_http_error, percent_encode, request_json, send_raw,
-};
+use nacho_boat_client::http::{BoatCall, DEFAULT_BOAT_TIMEOUT_MS, request_json};
 pub(crate) use nacho_boat_client::{
     http::{resume_sandbox, stop_sandbox},
     lease::{SandboxRecord as BoatSandboxRecord, is_active_state, is_waking_state},
@@ -124,6 +122,7 @@ pub(crate) struct BoatStartWindow {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BoatCommandRes {
+    pub ok: Option<bool>,
     #[serde(default)]
     pub exit_code: Option<i32>,
     #[serde(default)]
@@ -169,7 +168,7 @@ pub(crate) async fn write_file<H: Host>(
         "content": content,
         "encoding": "utf8",
     });
-    let _: Value = request_json(
+    let result: Value = request_json(
         host,
         cfg,
         BoatCall {
@@ -181,33 +180,10 @@ pub(crate) async fn write_file<H: Host>(
         },
     )
     .await?;
-    Ok(())
-}
-
-pub(crate) async fn delete_file<H: Host>(
-    host: &H,
-    cfg: &BoatConfig,
-    sandbox_id: &str,
-    path: &str,
-) -> Result<(), HostError> {
-    let encoded = percent_encode(path);
-    let endpoint = format!("/sandboxes/{sandbox_id}/files?path={encoded}");
-    let resp = send_raw(
-        host,
-        cfg,
-        BoatCall {
-            method: "DELETE",
-            path: &endpoint,
-            body: None,
-            idem_key: None,
-            timeout_ms: Some(DEFAULT_BOAT_TIMEOUT_MS),
-        },
-    )
-    .await?;
-    if resp.status == 404 || resp.status < 400 {
-        return Ok(());
+    if result["ok"] == false {
+        return Err(HostError::new("boat_workspace", "Workspace staging failed"));
     }
-    Err(map_http_error(resp.status, &resp.body))
+    Ok(())
 }
 
 pub(crate) async fn run_command<H: Host>(

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Miniflare } from "miniflare";
@@ -40,6 +40,7 @@ try {
   const session = await mf.dispatchFetch("http://localhost/sessions/test/events", { headers });
   assert.equal(session.status, 200);
   assert.deepEqual((await session.json()).events, []);
+  await exerciseWorkspace(headers);
   await exerciseLegacyState(headers, release);
 } finally {
   await mf.dispose();
@@ -112,4 +113,47 @@ async function exerciseLegacyState(headers, release) {
   } finally {
     await local.dispose();
   }
+}
+
+async function exerciseWorkspace(headers) {
+  const session = "manifest";
+  const request = async (action, body, status = 200) => {
+    const res = await mf.dispatchFetch(`http://localhost/sessions/${session}/${action}`, {
+      headers, ...(body && { method: "POST", body: JSON.stringify(body) }),
+    });
+    const value = await res.json();
+    assert.equal(res.status, status, JSON.stringify(value));
+    return value;
+  };
+  const hash = value => createHash("sha256").update(value).digest("hex");
+  const stamp = text => ({sha256: hash(text), size: Buffer.byteLength(text)});
+  const manifest = (files, parent = "", deleted_files = []) => ({
+    files, parent, project: "test", deleted_files,
+    revision: hash(JSON.stringify([session, parent, "test", files, deleted_files, null])),
+  });
+  const stage = (revision, files) => request("workspace/batch", {revision, files});
+  const commit = (manifest, status) => request("workspace/commit", {manifest, hydration:null}, status);
+  const snapshot = async () => (await request("workspace")).files;
+  const first = manifest({a: stamp("abc"), b: stamp("ü")});
+  assert.deepEqual(await stage(first.revision, {a:"abc"}), {revision:first.revision, staged:{a:stamp("abc")}});
+  await commit(first, 409);
+  assert.deepEqual(await snapshot(), {});
+  assert.deepEqual(await request("workspace/manifest"), {committed:null,pending:{revision:first.revision,staged:{a:stamp("abc")}}});
+  await stage(first.revision, {b:"invalid"});
+  await commit(first, 409);
+  await stage(first.revision, {b:"ü"});
+  assert.deepEqual(await commit(first), {committed:first});
+  assert.deepEqual(await commit(first), {committed:first});
+  assert.deepEqual(await snapshot(), {a:"abc",b:"ü"});
+  const second = manifest({a:stamp("abc")}, first.revision, ["b"]);
+  assert.deepEqual(await commit(second), {committed:second});
+  assert.deepEqual(await snapshot(), {a:"abc"});
+  await commit(first, 409);
+  await request("service/service.storage/kv_put", {namespace:"vfs:manifest",key:"a",value:"remote"});
+  const third = manifest({a:stamp("local")}, second.revision);
+  await stage(third.revision, {a:"local"});
+  await commit(third, 409);
+  assert.deepEqual(await snapshot(), {a:"remote"});
+  assert.deepEqual((await request("changes")).files, {a:"remote"});
+  assert.deepEqual((await request("workspace/manifest")).committed, second);
 }

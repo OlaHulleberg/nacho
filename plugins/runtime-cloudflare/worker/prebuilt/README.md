@@ -47,6 +47,38 @@ different inputs returns HTTP 409. On Workers with `pool_revisions_v1`, the
 desktop skips the old pool and session imports, exports and VM state merges.
 The Worker rejects direct writes to those settings through session RPCs.
 
+## Workspace revisions
+
+Deploy the Worker before using the new desktop uploader. A Worker without
+the manifest endpoint cannot acknowledge a revision, so a project-backed
+turn stops before dispatch. The old workspace and cache routes remain
+available to older clients until a session has committed its first revision.
+
+All three routes are relative to `/sessions/{id}/`.
+
+- `GET workspace/manifest` returns the committed receipt and any pending
+  upload. Pending entries are reusable only for the same revision and
+  matching file size and SHA-256.
+- `POST workspace/batch` stages UTF-8 files outside the live VFS. Its
+  response names the revision and each staged file's size and SHA-256.
+- `POST workspace/commit` checks the parent revision, deletion set,
+  hydration data, file contents and concurrent VFS edits. One SQLite
+  transaction publishes the changes and receipt. If the response is lost,
+  the next turn reads the committed receipt before uploading.
+
+A desktop pull checks all incoming paths against the receipt and any Boat
+baseline digests. On conflict, save both versions and reconcile the files
+before retrying. A sleeping VM must resume through workspace execution
+before its changes can be read. Reading status never wakes it.
+
+Boat uses Python 3.8+ and Git on the VM. A sibling file outside the checkout
+holds the baseline, including the original text needed for unified diffs.
+Do not remove it while the workspace is in use. A legacy VM can reconstruct
+its baseline on execution when its original input hashes still match.
+Changed binary files and symbolic links require separate collection. The
+collector reports an error and leaves them in place. Generated directories
+(`target`, `node_modules`, `dist` and `build`) and Git internals are excluded.
+
 ## Shared ACP host
 
 Configure `BOAT_API_KEY` once as a Worker secret for a new deployment using

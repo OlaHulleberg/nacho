@@ -26,3 +26,8 @@ mod workspace_cache_cf;
 
 #[cfg(target_arch = "wasm32")]
 pub use worker_app::*;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../src/workspace.rs"]
+mod workspace;
+#[cfg(target_arch = "wasm32")]
+mod workspace_commit;

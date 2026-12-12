@@ -26,7 +26,6 @@ struct ComputeEntry {
 struct ChangesEntry {
     value: RemoteChangesPayload,
     updated_at: Instant,
-    refreshing: bool,
 }
 
 #[derive(Clone, Default)]
@@ -109,22 +108,30 @@ impl RemoteCache {
         ctx: Context,
         session_id: &str,
     ) -> Result<RemoteChangesPayload, String> {
-        if let Some((cached, should_refresh)) = self.take_changes(session_id) {
-            if should_refresh {
-                self.spawn_changes_refresh(ctx, session_id.to_owned());
-            }
-            return Ok(cached);
+        if let Some(cached) = self
+            .changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .filter(|entry| entry.updated_at.elapsed() < CHANGES_TTL)
+        {
+            return Ok(cached.value.clone());
         }
-        let host = ContextHost::new(ctx.clone());
+        let host = ContextHost::new(ctx);
         let config = api::load_config(&host).await.map_err(|e| e.message)?;
-        if tokio::runtime::Handle::try_current().is_ok() {
-            let empty = RemoteChangesPayload::default();
-            self.insert_changes_pending(session_id, empty.clone());
-            self.spawn_changes_with_config(ctx, config, session_id.to_owned());
-            return Ok(empty);
-        }
-        let fresh = sync::fetch_remote_changes(&host, &config, session_id).await;
-        self.store_changes(session_id.to_owned(), fresh.clone());
+        let fresh = sync::fetch_remote_changes(&host, &config, session_id)
+            .await
+            .map_err(|e| e.message)?;
+        self.changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                session_id.to_owned(),
+                ChangesEntry {
+                    value: fresh.clone(),
+                    updated_at: Instant::now(),
+                },
+            );
         Ok(fresh)
     }
 
@@ -167,47 +174,6 @@ impl RemoteCache {
         changed
     }
 
-    fn take_changes(&self, session_id: &str) -> Option<(RemoteChangesPayload, bool)> {
-        let mut guard = self.changes.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.get_mut(session_id)?;
-        let stale = entry.updated_at.elapsed() >= CHANGES_TTL;
-        let should_refresh = stale && !entry.refreshing;
-        if should_refresh {
-            entry.refreshing = true;
-        }
-        Some((entry.value.clone(), should_refresh))
-    }
-
-    fn insert_changes_pending(&self, session_id: &str, value: RemoteChangesPayload) {
-        self.changes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                session_id.to_owned(),
-                ChangesEntry {
-                    value,
-                    updated_at: Instant::now(),
-                    refreshing: true,
-                },
-            );
-    }
-
-    fn store_changes(&self, session_id: String, value: RemoteChangesPayload) -> bool {
-        let mut guard = self.changes.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = guard
-            .get(&session_id)
-            .is_none_or(|e| e.value.status != value.status || e.value.diffs.len() != value.diffs.len());
-        guard.insert(
-            session_id,
-            ChangesEntry {
-                value,
-                updated_at: Instant::now(),
-                refreshing: false,
-            },
-        );
-        changed
-    }
-
     fn spawn_compute_refresh(&self, ctx: Context, session_id: String) {
         let cache = self.clone();
         tokio::spawn(async move {
@@ -234,37 +200,6 @@ impl RemoteCache {
             let host = ContextHost::new(ctx);
             let fresh = sync::compute_status(&host, &config, &session_id).await;
             if cache.store_compute(session_id, fresh) {
-                emit_ui_updated(&host).await;
-            }
-        });
-    }
-
-    fn spawn_changes_refresh(&self, ctx: Context, session_id: String) {
-        let cache = self.clone();
-        tokio::spawn(async move {
-            let host = ContextHost::new(ctx.clone());
-            let Ok(config) = api::load_config(&host).await else {
-                cache.invalidate(&session_id);
-                return;
-            };
-            let fresh = sync::fetch_remote_changes(&host, &config, &session_id).await;
-            if cache.store_changes(session_id, fresh) {
-                emit_ui_updated(&host).await;
-            }
-        });
-    }
-
-    fn spawn_changes_with_config(
-        &self,
-        ctx: Context,
-        config: CloudflareConfig,
-        session_id: String,
-    ) {
-        let cache = self.clone();
-        tokio::spawn(async move {
-            let host = ContextHost::new(ctx);
-            let fresh = sync::fetch_remote_changes(&host, &config, &session_id).await;
-            if cache.store_changes(session_id, fresh) {
                 emit_ui_updated(&host).await;
             }
         });

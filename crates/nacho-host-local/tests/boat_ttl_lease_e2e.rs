@@ -60,6 +60,7 @@ struct MockSandbox {
 
 #[derive(Default)]
 struct MockBoatTelemetry {
+    disk: Option<std::path::PathBuf>,
     create_keys: Vec<String>,
     org_headers: Vec<String>,
     list_offsets: Vec<usize>,
@@ -367,6 +368,7 @@ async fn handle_stop(
 async fn handle_put_file(
     State(state): State<Arc<MockBoatState>>,
     Path(id): Path<String>,
+    Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     let mut map = state.lock_sandboxes();
     let Some(sb) = map.get_mut(&id) else {
@@ -382,6 +384,11 @@ async fn handle_put_file(
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "message": "sandbox not ready for file write" })),
         );
+    }
+    if let Some(disk) = &state.lock_telemetry().disk
+        && workspace::stage(disk, &body).is_err()
+    {
+        return (StatusCode::BAD_REQUEST, Json(Value::Null));
     }
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
@@ -465,6 +472,9 @@ async fn handle_command(
     state.lock_telemetry().commands_seen.push(cmd.clone());
     if let Some(err) = check_ready_for_command(&state, &id) {
         return err;
+    }
+    if let Some(disk) = &state.lock_telemetry().disk {
+        return workspace::execute(disk, &cmd);
     }
     let is_long = cmd.contains("NACHO_ACP_DEPLOY") || cmd.contains("LONG_WORK");
     if is_long && let Some(err) = run_long_command_with_archive_check(&state, &id).await {
@@ -939,3 +949,5 @@ async fn mid_flight_expired_renewal_surfaces_error_during_long_command()
 mod claims;
 #[path = "boat_ttl_lease_e2e/pool.rs"]
 mod pool;
+#[path = "boat_ttl_lease_e2e/workspace.rs"]
+mod workspace;
