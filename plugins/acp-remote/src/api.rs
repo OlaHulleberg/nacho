@@ -32,6 +32,7 @@ use crate::models;
 use crate::sidebar_ui;
 use crate::store;
 use crate::stream;
+use crate::sync;
 use crate::ui;
 use crate::updates;
 
@@ -154,9 +155,8 @@ pub(crate) async fn dispatch<H: Host>(
         }
         "refresh_models" => models::refresh_models_rpc(host, decode(input)?).await,
         "list_models" => models::list_models_rpc(host, input).await,
-        "check_versions" | "update_harness" | "update_all_harnesses" | "dismiss_update" => {
-            dispatch_updates(host, method, input).await
-        }
+        "check_versions" | "update_harness" | "update_all_harnesses" | "dismiss_update"
+        | "sync_stale_status" => dispatch_updates(host, method, input).await,
         "export_sync" => export_sync(host).await,
         "import_sync" => import_sync(host, decode(input)?).await,
         _ => Err(unknown(services::ACP_REMOTE, method)),
@@ -176,6 +176,7 @@ async fn dispatch_updates<H: Host>(
         }
         "update_all_harnesses" => encode(&updates::update_all_harnesses_rpc(host).await?),
         "dismiss_update" => updates::dismiss_update_rpc(host, input).await,
+        "sync_stale_status" => sync::sync_stale_status_rpc(host, input).await,
         _ => Err(unknown(services::ACP_REMOTE, method)),
     }
 }
@@ -507,8 +508,7 @@ async fn run_external_turn<H: Host>(
             catalog: cached_catalog,
         },
     );
-    let endpoint_for_check = endpoint.clone();
-    let turn_result = invoke_proxy_turn_with_wake(
+    let (used_endpoint, turn_result) = invoke_proxy_turn_with_wake(
         host,
         &cfg,
         &harness_label,
@@ -517,18 +517,56 @@ async fn run_external_turn<H: Host>(
     )
     .await;
     stream::revoke_mcp_binding(host, &mcp).await;
-    let outcome = turn_result?;
-    if let Some(ext_id) = outcome.external_session_id {
-        let rec = StoredExternalSession {
-            harness_id: harness_id.clone(),
-            external_session_id: ext_id,
-        };
-        let _ = store::put(host, NAMESPACE, &key, &rec).await;
+    finalize_external_turn(
+        host,
+        &cfg,
+        TurnFinalizeCtx {
+            endpoint: &used_endpoint,
+            harness_id: &harness_id,
+            session_key: &key,
+        },
+        turn_result,
+    )
+    .await
+}
+
+struct TurnFinalizeCtx<'a> {
+    endpoint: &'a AcpHostEndpoint,
+    harness_id: &'a str,
+    session_key: &'a str,
+}
+
+async fn finalize_external_turn<H: Host>(
+    host: &H,
+    cfg: &AcpRemoteConfig,
+    ctx: TurnFinalizeCtx<'_>,
+    turn_result: Result<stream::SseTurnOutcome, HostError>,
+) -> Result<Value, HostError> {
+    match turn_result {
+        Ok(outcome) => {
+            if auth::looks_like_turn_answer_auth_error(&outcome.answer) {
+                auth::mark_session_expired(host, cfg, &ctx.endpoint.host_id, ctx.harness_id).await;
+            }
+            if let Some(ext_id) = outcome.external_session_id {
+                let rec = StoredExternalSession {
+                    harness_id: ctx.harness_id.to_owned(),
+                    external_session_id: ext_id,
+                };
+                let _ = store::put(host, NAMESPACE, ctx.session_key, &rec).await;
+            }
+            updates::maybe_schedule_piggyback(host, ctx.endpoint, Some(ctx.harness_id)).await;
+            encode(&ExternalTurnRes {
+                answer: outcome.answer,
+            })
+        }
+        Err(err) => {
+            if err.code != "acp_proxy_http" && auth::looks_like_auth_error(&err.message) {
+                auth::mark_session_expired(host, cfg, &ctx.endpoint.host_id, ctx.harness_id).await;
+            }
+            updates::maybe_schedule_piggyback(host, ctx.endpoint, Some(ctx.harness_id)).await;
+            Err(err)
+        }
     }
-    updates::maybe_schedule_piggyback(host, &endpoint_for_check, Some(&harness_id)).await;
-    encode(&ExternalTurnRes {
-        answer: outcome.answer,
-    })
 }
 
 struct ProxyTurnMeta {
@@ -611,20 +649,24 @@ async fn invoke_proxy_turn_with_wake<H: Host>(
     harness_label: &str,
     endpoint: AcpHostEndpoint,
     proxy_req: &AcpProxyTurnReq,
-) -> Result<stream::SseTurnOutcome, HostError> {
+) -> (AcpHostEndpoint, Result<stream::SseTurnOutcome, HostError>) {
     let first = invoke_proxy_turn(host, &endpoint, proxy_req).await;
     let Err(err) = first else {
-        return first;
+        return (endpoint, first);
     };
     if !endpoint.ephemeral || !is_stale_endpoint_error(&err) {
-        return Err(err);
+        return (endpoint, Err(err));
     }
     let wake_label = host_wake_label(host, cfg, harness_label).await;
     set_turn_detail(host, &proxy_req.session_id, Some(&wake_label)).await;
-    let fresh = resolve_active_endpoint_opt(host, cfg, &proxy_req.session_id, true).await?;
+    let fresh = match resolve_active_endpoint_opt(host, cfg, &proxy_req.session_id, true).await {
+        Ok(ep) => ep,
+        Err(wake_err) => return (endpoint, Err(wake_err)),
+    };
     let start_label = format!("Starting {harness_label}...");
     set_turn_detail(host, &proxy_req.session_id, Some(&start_label)).await;
-    invoke_proxy_turn(host, &fresh, proxy_req).await
+    let second = invoke_proxy_turn(host, &fresh, proxy_req).await;
+    (fresh, second)
 }
 
 pub(crate) fn is_stale_endpoint_error(err: &HostError) -> bool {

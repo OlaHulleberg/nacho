@@ -256,6 +256,20 @@ pub(crate) fn text(value: impl Into<String>, size: TextSize, tone: UiTone) -> Ui
     }
 }
 
+pub(crate) fn text_truncated(value: impl Into<String>, size: TextSize, tone: UiTone) -> UiNode {
+    UiNode::RichText {
+        value: value.into(),
+        size,
+        tone,
+        bold: false,
+        mono: false,
+        truncate: true,
+        color: None,
+        size_px: None,
+        weight: None,
+    }
+}
+
 pub(crate) fn bold(value: impl Into<String>, size: TextSize, tone: UiTone) -> UiNode {
     UiNode::RichText {
         value: value.into(),
@@ -264,6 +278,20 @@ pub(crate) fn bold(value: impl Into<String>, size: TextSize, tone: UiTone) -> Ui
         bold: true,
         mono: false,
         truncate: false,
+        color: None,
+        size_px: None,
+        weight: None,
+    }
+}
+
+pub(crate) fn bold_truncated(value: impl Into<String>, size: TextSize, tone: UiTone) -> UiNode {
+    UiNode::RichText {
+        value: value.into(),
+        size,
+        tone,
+        bold: true,
+        mono: false,
+        truncate: true,
         color: None,
         size_px: None,
         weight: None,

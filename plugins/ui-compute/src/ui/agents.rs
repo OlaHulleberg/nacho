@@ -14,8 +14,8 @@ use crate::model::{ComputeView, is_multi_provider_harness, provider_ready};
 use crate::state::{ActiveSheet, ComputeUiState};
 use crate::ui::integrations;
 use crate::ui::primitives::{
-    Btn, SegItem, bold, boxed, feedback_box, hrow, icon_badge, input_with_action, segmented, text,
-    vcol,
+    Btn, SegItem, bold, bold_truncated, boxed, feedback_box, hrow, icon_badge, input_with_action,
+    segmented, text, vcol,
 };
 
 pub(crate) fn render(view: &ComputeView, ui_state: &ComputeUiState) -> Option<UiNode> {
@@ -533,7 +533,7 @@ fn harness_row(
         .map(format_checked_time);
     let auth_view = HarnessAuthView {
         control,
-        auth_text: &auth_text,
+        auth_text: harness_panel_auth_text(signed_in, auth, &auth_text),
         checked_note: checked_note.as_deref(),
     };
     vcol(
@@ -543,6 +543,19 @@ fn harness_row(
             harness_expanded_panel(acp, harness, &auth_view, version, host_ready),
         ],
     )
+}
+
+fn harness_panel_auth_text<'a>(
+    signed_in: bool,
+    auth: Option<&'a nacho_contracts::acp_remote::AcpAuthStatus>,
+    fallback: &'a str,
+) -> &'a str {
+    if signed_in {
+        return fallback;
+    }
+    auth.and_then(|s| s.detail.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback)
 }
 
 fn multi_provider_harness_row(
@@ -739,7 +752,6 @@ fn harness_update_trailing(
         return Some(
             Btn::ui(format!("agents-update-{}", harness.id), "update_cli_harness")
                 .label(label)
-                .icon("arrow-up-circle")
                 .variant(ButtonVariant::Primary)
                 .disabled(!host_ready)
                 .payload(json!({ "harness_id": harness.id }))
@@ -833,7 +845,6 @@ fn version_row_action(
             "update_cli_harness",
         )
         .label("Update")
-        .icon("arrow-up-circle")
         .variant(ButtonVariant::Primary)
         .disabled(!host_ready)
         .payload(json!({ "harness_id": harness.id }))
@@ -996,10 +1007,15 @@ fn agent_row_header(spec: AgentRowSpec<'_>) -> UiNode {
                 size: Some(7),
             },
             icon_badge(spec.icon, true),
-            vcol(
-                2,
+            boxed(
+                NodeStyle {
+                    axis: Axis::Vertical,
+                    gap: Some(2),
+                    flex_grow: Some(1),
+                    ..NodeStyle::default()
+                },
                 vec![
-                    bold(spec.label, TextSize::Sm, UiTone::Default),
+                    bold_truncated(spec.label, TextSize::Sm, UiTone::Default),
                     text(spec.subtitle, TextSize::Xs, UiTone::Muted),
                 ],
             ),

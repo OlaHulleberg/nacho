@@ -10,7 +10,8 @@ use crate::model::{ComputeRow, ComputeView};
 use crate::state::ComputeUiState;
 use crate::ui::{agents, spend_limit};
 use crate::ui::primitives::{
-    Btn, SegItem, badge, bold, boxed, hairline_row, hrow, icon_badge, segmented, text, vcol,
+    Btn, SegItem, badge, bold, bold_truncated, boxed, hairline_row, hrow, icon_badge, segmented,
+    text, text_truncated, vcol,
 };
 
 const IDLE_STEPS: [(u64, &str); 4] = [(60, "1m"), (300, "5m"), (600, "10m"), (1800, "30m")];
@@ -124,7 +125,7 @@ fn compute_hosts_section(view: &ComputeView) -> UiNode {
 }
 
 fn compute_host_row(row: &ComputeRow) -> UiNode {
-    let mut title_parts = vec![bold(&row.label, TextSize::Sm, UiTone::Default)];
+    let mut title_parts = vec![bold_truncated(&row.label, TextSize::Sm, UiTone::Default)];
     for cap in &row.capabilities {
         title_parts.push(badge(*cap, UiTone::Muted));
     }
@@ -136,9 +137,15 @@ fn compute_host_row(row: &ComputeRow) -> UiNode {
     {
         title_parts.push(badge("Update available", UiTone::Warning));
     }
-    let identity = hrow(
-        10,
-        Justify::Start,
+    let identity = boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            gap: Some(10),
+            align: Some(Align::Center),
+            justify: Some(Justify::Start),
+            flex_grow: Some(1),
+            ..NodeStyle::default()
+        },
         vec![
             UiNode::StatusDot {
                 tone: row.tone,
@@ -154,22 +161,12 @@ fn compute_host_row(row: &ComputeRow) -> UiNode {
                 },
                 vec![
                     hrow(6, Justify::Start, title_parts),
-                    text(&row.subtitle, TextSize::Xs, UiTone::Muted),
+                    text_truncated(&row.subtitle, TextSize::Xs, UiTone::Muted),
                 ],
             ),
         ],
     );
-    hairline_row(vec![
-        boxed(
-            NodeStyle {
-                axis: Axis::Horizontal,
-                flex_grow: Some(1),
-                ..NodeStyle::default()
-            },
-            vec![identity],
-        ),
-        compute_host_trailing(row),
-    ])
+    hairline_row(vec![identity, compute_host_trailing(row)])
 }
 
 fn compute_host_trailing(row: &ComputeRow) -> UiNode {

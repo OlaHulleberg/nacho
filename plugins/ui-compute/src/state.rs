@@ -63,6 +63,8 @@ pub(crate) struct ComputeUiState {
     pub loading_integrations: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loading_started_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_acp_sync_ms: Option<u64>,
     #[serde(default)]
     pub custom_overage_cap: bool,
 }
@@ -128,14 +130,14 @@ fn is_expired(started_ms: Option<u64>, now_ms: u64) -> bool {
     started == 0 || now_ms.saturating_sub(started) >= IN_FLIGHT_TTL_MS
 }
 
-#[cfg(feature = "native")]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-#[cfg(not(feature = "native"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) fn now_epoch_ms() -> u64 {
     0
 }
