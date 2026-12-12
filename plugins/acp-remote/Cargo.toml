@@ -1,6 +1,6 @@
 [package]
 name = "nacho-acp-remote"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 license = "MIT"
 description = "Pluggable remote ACP agent bridge and host registry for Nacho."

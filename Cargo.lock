@@ -2147,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-app-updater"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2346,7 +2346,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-devtools"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2357,7 +2357,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-repos"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2538,7 +2538,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-registry"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2600,7 +2600,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-compute"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2611,7 +2611,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2622,7 +2622,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-registry"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2633,7 +2633,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2644,7 +2644,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2666,7 +2666,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

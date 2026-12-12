@@ -1,6 +1,6 @@
 [package]
 name = "nacho-plugin-devtools"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 license = "MIT"
 description = "Live plugin authoring, UI customization, documentation, and scoped self-management tools for Nacho."
