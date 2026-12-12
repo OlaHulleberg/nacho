@@ -206,3 +206,6 @@ async fn rejected_overrides_are_quarantined_without_losing_healthy_siblings()
 
 #[path = "wasm_startup_perf/update_all.rs"]
 mod update_all;
+
+#[path = "wasm_startup_perf/staged_providers.rs"]
+mod staged_providers;

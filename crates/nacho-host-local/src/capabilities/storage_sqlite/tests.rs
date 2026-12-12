@@ -472,3 +472,5 @@ fn staged_writes_remain_private_and_sql_errors_roll_back_the_entire_batch() {
     assert_eq!(get(&storage, "a", "new"), Some(json!(2)));
     assert_eq!(get(&storage, "b", "receipt"), Some(json!(3)));
 }
+
+mod staging;

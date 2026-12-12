@@ -24,6 +24,34 @@ const PLUGIN_ID: &str = "nacho.host.storage-sqlite";
 const DEFAULT_LOG_LIMIT: usize = 1_000;
 const JSON_CT: &str = "application/json";
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StorageMethod {
+    KvGet,
+    KvPut,
+    KvComparePut,
+    KvDelete,
+    KvList,
+    LogAppend,
+    LogCompareAppend,
+    LogRead,
+    LogTail,
+    ScopeNamespace,
+    UnscopeNamespace,
+}
+
+impl StorageMethod {
+    fn parse(method: &str) -> Result<Self, KernelError> {
+        use serde::de::value::{Error, StrDeserializer};
+        serde::Deserialize::deserialize(StrDeserializer::<Error>::new(method)).map_err(|_| {
+            KernelError::plugin(
+                "unknown_method",
+                format!("unknown storage method: {method}"),
+            )
+        })
+    }
+}
+
 struct NamespacePolicyEntry {
     owner: Caller,
     policy: CallerPolicy,
@@ -293,15 +321,7 @@ impl SqliteStoragePlugin {
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_err)?;
-        let current = tx
-            .query_row(
-                "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
-                params![req.namespace, req.key],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(storage_err)?;
-        let value = current.as_deref().map(serde_json::from_str).transpose().map_err(json_err)?;
+        let value = stored_value(&tx, &req.namespace, &req.key)?;
         if value != request.expected {
             return if append.is_some() {
                 Payload::json(&0_u64)
@@ -414,14 +434,24 @@ impl SqliteStoragePlugin {
 
     fn log_tail(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: nacho_contracts::storage::LogTailReq = input.parse_json()?;
+        let entries = self.tail_entries(&req.stream, i64::MAX as u64, req.limit)?;
+        Payload::json(&LogReadRes { entries })
+    }
+
+    fn tail_entries(
+        &self,
+        stream: &str,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<LogEntry>, KernelError> {
         let connection = self.connection()?;
         let mut stmt = connection
             .prepare_cached(
-                "SELECT seq, data FROM logs WHERE stream = ?1 ORDER BY seq DESC LIMIT ?2",
+                "SELECT seq, data FROM logs WHERE stream = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3",
             )
             .map_err(storage_err)?;
         let mut rows = stmt
-            .query(params![req.stream, req.limit as i64])
+            .query(params![stream, through as i64, limit as i64])
             .map_err(storage_err)?;
         let mut entries = Vec::new();
         while let Some(row) = rows.next().map_err(storage_err)? {
@@ -432,7 +462,7 @@ impl SqliteStoragePlugin {
             });
         }
         entries.reverse();
-        Payload::json(&LogReadRes { entries })
+        Ok(entries)
     }
 
     fn log_read(&self, input: Payload) -> Result<Payload, KernelError> {
@@ -471,25 +501,21 @@ impl SqliteStoragePlugin {
         method: &str,
         input: Payload,
     ) -> Result<Payload, KernelError> {
-        match method {
-            "kv_get" => self.kv_get(caller, input),
-            "kv_put" => self.kv_put(caller, input),
-            "kv_compare_put" => self.compare_write(caller, input.parse_json()?, None),
-            "log_compare_append" => {
+        match StorageMethod::parse(method)? {
+            StorageMethod::KvGet => self.kv_get(caller, input),
+            StorageMethod::KvPut => self.kv_put(caller, input),
+            StorageMethod::KvComparePut => self.compare_write(caller, input.parse_json()?, None),
+            StorageMethod::LogCompareAppend => {
                 let req: nacho_contracts::storage::LogCompareAppendReq = input.parse_json()?;
                 self.compare_write(caller, req.checkpoint, Some(req.append))
             }
-            "log_tail" => self.log_tail(input),
-            "kv_delete" => self.kv_delete(caller, input),
-            "kv_list" => self.kv_list(caller, input),
-            "scope_namespace" => self.scope_namespace(caller, input),
-            "unscope_namespace" => self.unscope_namespace(caller, input),
-            "log_append" => self.log_append(input),
-            "log_read" => self.log_read(input),
-            other => Err(KernelError::plugin(
-                "unknown_method",
-                format!("unknown storage method: {other}"),
-            )),
+            StorageMethod::LogTail => self.log_tail(input),
+            StorageMethod::KvDelete => self.kv_delete(caller, input),
+            StorageMethod::KvList => self.kv_list(caller, input),
+            StorageMethod::ScopeNamespace => self.scope_namespace(caller, input),
+            StorageMethod::UnscopeNamespace => self.unscope_namespace(caller, input),
+            StorageMethod::LogAppend => self.log_append(input),
+            StorageMethod::LogRead => self.log_read(input),
         }
     }
 }
@@ -561,21 +587,48 @@ fn append_log_tx(
     Ok(next_seq)
 }
 
+fn stored_value(
+    connection: &Connection,
+    namespace: &str,
+    key: &str,
+) -> Result<Option<serde_json::Value>, KernelError> {
+    let current = connection
+        .query_row(
+            "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+            params![namespace, key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage_err)?;
+    current
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(json_err)
+}
+
+fn log_position(connection: &Connection, stream: &str) -> Result<u64, KernelError> {
+    connection
+        .prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM logs WHERE stream = ?1")
+        .map_err(storage_err)?
+        .query_row(params![stream], |row| row.get::<_, i64>(0))
+        .map(|seq| seq as u64)
+        .map_err(storage_err)
+}
+
+fn next_log_seq(current: u64) -> Result<u64, KernelError> {
+    if current >= i64::MAX as u64 {
+        return Err(KernelError::plugin("storage", "log sequence exhausted"));
+    }
+    Ok(current + 1)
+}
+
 fn insert_log(
     tx: &rusqlite::Transaction<'_>,
     stream: &str,
     data_text: &str,
 ) -> Result<u64, KernelError> {
-    let current_seq: u64 = {
-        let mut max_stmt = tx
-            .prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM logs WHERE stream = ?1")
-            .map_err(storage_err)?;
-        let current: i64 = max_stmt
-            .query_row(params![stream], |row| row.get(0))
-            .map_err(storage_err)?;
-        current as u64
-    };
-    let next_seq = current_seq + 1;
+    let next_seq = next_log_seq(log_position(tx, stream)?)?;
     {
         let mut ins_stmt = tx
             .prepare_cached("INSERT INTO logs (stream, seq, data) VALUES (?1, ?2, ?3)")
