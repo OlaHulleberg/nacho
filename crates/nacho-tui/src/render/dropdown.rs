@@ -147,6 +147,13 @@ fn item_width(item: &DropdownItem) -> u16 {
         .saturating_add(8)
 }
 
+fn item_section(item: &DropdownItem) -> Option<&str> {
+    if item.pin.as_ref().is_some_and(|pin| pin.pinned) {
+        return Some("Pinned");
+    }
+    item.subgroup.as_deref().or(item.group.as_deref())
+}
+
 fn menu_rows(items: &[DropdownItem]) -> u16 {
     let mut rows = 0u16;
     let mut last_group: Option<&str> = None;
@@ -154,7 +161,7 @@ fn menu_rows(items: &[DropdownItem]) -> u16 {
         if item.divider == MenuDivider::Before && idx > 0 {
             rows = rows.saturating_add(1);
         }
-        let section = item.subgroup.as_deref().or(item.group.as_deref());
+        let section = item_section(item);
         if section != last_group && section.is_some() {
             rows = rows.saturating_add(1);
             last_group = section;
@@ -252,7 +259,7 @@ fn render_menu_items(
             draw_menu_divider(ctx, inner, (row, scroll), buf);
             row += 1;
         }
-        let section = item.subgroup.as_deref().or(item.group.as_deref());
+        let section = item_section(item);
         if section != last_group
             && let Some(group) = section
         {
@@ -330,7 +337,7 @@ fn menu_scroll(items: &[DropdownItem], selected: usize, view_h: usize) -> usize 
         if item.divider == MenuDivider::Before && idx > 0 {
             target_row += 1;
         }
-        let section = item.subgroup.as_deref().or(item.group.as_deref());
+        let section = item_section(item);
         if section != last_group && section.is_some() {
             target_row += 1;
             last_group = section;

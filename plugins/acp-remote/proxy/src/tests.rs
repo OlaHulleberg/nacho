@@ -970,3 +970,34 @@ while True:
         .unwrap();
     assert_eq!(repaired.integrations.len(), 1);
 }
+
+#[tokio::test]
+async fn jsonrpc_model_list_paginates_all_cursors_and_deduplicates() {
+    use nacho_contracts::acp_remote::AcpModelDiscovery;
+
+    let script = concat!(
+        "import json, sys\n",
+        "for line in sys.stdin:\n",
+        "    msg = json.loads(line)\n",
+        "    m = msg.get('method')\n",
+        "    if m == 'initialize':\n",
+        "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{}}), flush=True)\n",
+        "    elif m == 'model/list':\n",
+        "        cur = (msg.get('params') or {}).get('cursor')\n",
+        "        res = {'data':[{'model':'gpt-6.3-astra','displayName':'GPT-6.3-Astra','hidden':False,'supportedReasoningEfforts':[{'reasoningEffort':'high'}]},{'model':'gpt-hidden','hidden':True}],'nextCursor':'p2'} if cur is None else {'data':[{'model':'gpt-6.3-astra','displayName':'GPT-6.3-Astra'},{'model':'gpt-6.2-sol','displayName':'GPT-6.2-Sol'}],'nextCursor':None}\n",
+        "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':res}), flush=True)\n",
+    );
+    let mut harness = mock_integration_harness("mock-codex", "");
+    harness.auth = None;
+    harness.protocol = AcpProtocol::JsonRpcThreadStream;
+    harness.launch = AcpHarnessLaunchSpec {
+        model_discovery: AcpModelDiscovery::JsonRpcModelList {
+            args: vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()],
+        },
+        ..AcpHarnessLaunchSpec::default()
+    };
+    let catalog = crate::models::discover_models(&harness).await.unwrap();
+    let ids: Vec<&str> = catalog.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["gpt-6.3-astra", "gpt-6.2-sol"]);
+    assert_eq!(catalog.models[0].label, "GPT-6.3-Astra");
+}

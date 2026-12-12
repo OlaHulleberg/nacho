@@ -185,7 +185,6 @@ pub(super) struct DropdownRailData<'a> {
     pub(super) path: &'a str,
     pub(super) groups: &'a [(String, Option<String>)],
     pub(super) selected: Option<&'a str>,
-    pub(super) has_pinnable: bool,
     pub(super) rail_actions: &'a [DropdownAction],
 }
 
@@ -194,15 +193,14 @@ pub(super) fn render_dropdown_group_rail(
     data: DropdownRailData<'_>,
 ) -> AnyElement {
     let palette = rctx.palette;
-    let star_tip = if data.has_pinnable { "Favorites" } else { "All" };
     let mut buttons = vec![render_rail_tab(
         rctx,
         RailTabData {
             dropdown_id: data.id,
             tab_key: &format!("rail-all-{}-{}", data.id, data.path),
             group: None,
-            tooltip: star_tip,
-            icon: "star",
+            tooltip: "All",
+            icon: "layout-grid",
             active: data.selected.is_none(),
         },
     )];
@@ -617,15 +615,9 @@ fn build_dropdown_rows(
         if has_divider && !rows.is_empty() {
             rows.push(dropdown_divider(palette));
         }
-        let sub = item.subgroup.as_deref().filter(|g| !g.trim().is_empty());
-        let next_group = sub.or_else(|| item.group.as_deref().filter(|g| !g.trim().is_empty()));
-        let header_icon = if sub.is_some() {
-            item.subgroup_icon.as_deref().or(item.group_icon.as_deref())
-        } else {
-            item.group_icon.as_deref()
-        };
+        let (next_group, header_icon) = dropdown_row_section(item);
         if next_group != current_group {
-            if next_group.is_some() && !rows.is_empty() && !has_divider {
+            if (next_group.is_some() || current_group.is_some()) && !rows.is_empty() && !has_divider {
                 rows.push(dropdown_divider(palette));
             }
             if let Some(group) = next_group {
@@ -636,6 +628,24 @@ fn build_dropdown_rows(
         rows.push(render_dropdown_item(rctx, item, path, idx));
     }
     rows
+}
+
+pub(super) fn is_item_pinned(item: &DropdownItem) -> bool {
+    item.pin.as_ref().is_some_and(|pin| pin.pinned)
+}
+
+pub(super) fn dropdown_row_section(item: &DropdownItem) -> (Option<&str>, Option<&str>) {
+    if is_item_pinned(item) {
+        return (Some("Pinned"), Some("star"));
+    }
+    let sub = item.subgroup.as_deref().filter(|g| !g.trim().is_empty());
+    let next_group = sub.or_else(|| item.group.as_deref().filter(|g| !g.trim().is_empty()));
+    let header_icon = if sub.is_some() {
+        item.subgroup_icon.as_deref().or(item.group_icon.as_deref())
+    } else {
+        item.group_icon.as_deref()
+    };
+    (next_group, header_icon)
 }
 
 fn dropdown_divider(palette: NachoPalette) -> AnyElement {
@@ -678,27 +688,27 @@ pub(super) fn filter_dropdown_items<'a>(
     items: &[&'a DropdownItem],
     query: &str,
     selected_group: Option<&str>,
-    has_pinnable: bool,
 ) -> Vec<&'a DropdownItem> {
     let tokens: Vec<&str> = query.split_whitespace().collect();
-    items
-        .iter()
-        .copied()
-        .filter(|item| {
-            if let Some(wanted) = selected_group
-                && item.group.as_deref() != Some(wanted)
-            {
-                return false;
-            }
-            if tokens.is_empty() {
-                if selected_group.is_none() && has_pinnable {
-                    return item.pin.as_ref().is_some_and(|pin| pin.pinned);
-                }
-                return true;
-            }
-            item_matches_tokens(item, &tokens)
-        })
-        .collect()
+    let mut pinned = Vec::new();
+    let mut unpinned = Vec::new();
+    for &item in items {
+        if let Some(wanted) = selected_group
+            && item.group.as_deref() != Some(wanted)
+        {
+            continue;
+        }
+        if !tokens.is_empty() && !item_matches_tokens(item, &tokens) {
+            continue;
+        }
+        if is_item_pinned(item) {
+            pinned.push(item);
+        } else {
+            unpinned.push(item);
+        }
+    }
+    pinned.extend(unpinned);
+    pinned
 }
 
 fn item_matches_tokens(item: &DropdownItem, tokens: &[&str]) -> bool {

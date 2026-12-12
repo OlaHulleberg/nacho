@@ -117,7 +117,7 @@ pub(crate) async fn refresh_models<H: Host>(
     if force {
         clear_targets_backoff(&targets);
     }
-    let (targets, _guard) = acquire_in_flight(targets);
+    let (targets, _guard) = acquire_in_flight(targets, force);
     if targets.is_empty() {
         return Ok((state::build(&loaded), false));
     }
@@ -390,7 +390,7 @@ impl Drop for InFlightGuard {
     }
 }
 
-fn acquire_in_flight(targets: Vec<SyncTarget>) -> (Vec<SyncTarget>, InFlightGuard) {
+fn acquire_in_flight(targets: Vec<SyncTarget>, force: bool) -> (Vec<SyncTarget>, InFlightGuard) {
     let mut set = in_flight_set()
         .lock()
         .unwrap_or_else(|err| err.into_inner());
@@ -400,6 +400,8 @@ fn acquire_in_flight(targets: Vec<SyncTarget>) -> (Vec<SyncTarget>, InFlightGuar
         let key = target.guard_key();
         if set.insert(key.clone()) {
             keys.push(key);
+            acquired.push(target);
+        } else if force {
             acquired.push(target);
         }
     }

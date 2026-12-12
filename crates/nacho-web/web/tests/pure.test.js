@@ -7,7 +7,7 @@ import { DARK, LIGHT, applyThemePatch, parseHexColor, paletteToCssVars, shiftLig
 import { ICON_NAMES, hasIcon, icon, sanitizeSvg } from "../icons.js";
 import { swipeHandlers } from "../mobile.js";
 import { boxStyle, clampSplitRatio, effectiveGridColumns, initialSplitRatio, planLayout, sidePanelWidth } from "../render/layout.js";
-import { collectGroups, defaultGroup, dropdownModel, filterItems, menuWidth, splitFooterItems } from "../render/dropdown.js";
+import { collectGroups, defaultGroup, dropdownModel, filterItems, menuWidth, rowSection, splitFooterItems } from "../render/dropdown.js";
 import { objectPayload, parseDiffTrailing } from "../render/controls.js";
 import { formatBytes } from "../render/content.js";
 import { createClientState } from "../state.js";
@@ -269,31 +269,33 @@ test("layout: split ratio clamps and grid collapse", () => {
   assert.equal(effectiveGridColumns(0, 390), 1);
 });
 
-test("dropdown: groups, footer, pinned filtering and widths", () => {
+test("dropdown: groups, footer, pinned ordering, sections and widths", () => {
   const items = /** @type {any[]} */ ([
-    { id: "a", label: "Alpha", group: "One", pin: { pinned: true } },
-    { id: "b", label: "Beta", group: "One", subtitle: "fast", pin: { pinned: false } },
-    { id: "c", label: "Gamma", group: "Two", active: true, pin: { pinned: false } },
+    { id: "b", label: "Beta", group: "One", group_icon: "terminal", subtitle: "fast", pin: { pinned: false } },
+    { id: "a", label: "Alpha", group: "One", group_icon: "terminal", pin: { pinned: true } },
+    { id: "c", label: "Gamma", group: "Two", group_icon: "sparkles", active: true, pin: { pinned: false } },
+    { id: "d", label: "Delta", group: "Two", group_icon: "sparkles", pin: { pinned: true } },
     { id: "f", label: "Manage", divider: "before" },
   ]);
   assert.deepEqual(collectGroups(items).map((group) => group.name), ["One", "Two"]);
   const { body, footer } = splitFooterItems(items, true);
   assert.deepEqual(footer.map((item) => item.id), ["f"]);
   assert.deepEqual(splitFooterItems(items, false).footer, []);
-  assert.deepEqual(filterItems(body, "", null, true).map((item) => item.id), ["a"]);
-  assert.deepEqual(filterItems(body, "", "Two", true).map((item) => item.id), ["c"]);
-  assert.deepEqual(filterItems(body, "fa", null, true).map((item) => item.id), ["b"]);
-  assert.deepEqual(filterItems(body, "one ta", null, true).map((item) => item.id), ["b"]);
-  assert.equal(defaultGroup(collectGroups(items), body, true), null);
-  const unpinned = body.map((item) => ({ ...item, pin: { pinned: false } }));
-  assert.equal(defaultGroup(collectGroups(items), unpinned, true), "Two");
-  assert.equal(defaultGroup(collectGroups(items), unpinned, false), null);
+  assert.deepEqual(filterItems(body, "", null).map((item) => item.id), ["a", "d", "b", "c"]);
+  assert.deepEqual(filterItems(body, "", "One").map((item) => item.id), ["a", "b"]);
+  assert.deepEqual(filterItems(body, "", "Two").map((item) => item.id), ["d", "c"]);
+  assert.deepEqual(filterItems(body, "fa", null).map((item) => item.id), ["b"]);
+  assert.deepEqual(filterItems(body, "one ta", null).map((item) => item.id), ["b"]);
+  assert.deepEqual(rowSection(items[1]), { group: "Pinned", icon: "star" });
+  assert.deepEqual(rowSection(items[0]), { group: "One", icon: "terminal" });
+  assert.equal(defaultGroup(), null);
 
   const state = createClientState();
   const many = Array.from({ length: 9 }, (_, index) => ({ id: `i${index}`, label: `Item ${index}`, group: index < 5 ? "A" : "B" }));
   const model = dropdownModel(/** @type {any} */ ({ type: "dropdown", id: "d", label: "D", items: many }), state);
   assert.equal(model.searchable, true);
   assert.equal(model.hasRail, true);
+  assert.equal(model.selectedGroup, null);
   assert.equal(menuWidth("secondary", model), 460);
   assert.equal(menuWidth("ghost", model), 400);
   const small = dropdownModel(/** @type {any} */ ({ type: "dropdown", id: "e", label: "E", items: many.slice(0, 3) }), state);

@@ -533,17 +533,9 @@ fn render_dropdown_menu_body(
     let groups = collect_dropdown_groups(spec.items);
     let has_rail = spec.searchable && !groups.is_empty();
     let (body_items, footer_items) = split_footer_items(spec.items, has_rail);
-    let has_pinnable = body_items.iter().any(|item| item.pin.is_some());
-    let selected_group =
-        resolve_dropdown_group(rctx.app, spec.id, &groups, &body_items, has_pinnable);
+    let selected_group = resolve_dropdown_group(rctx.app, spec.id, &groups);
     let query = rctx.app.dropdown_query(spec.id, rctx.cx);
-    let filtered =
-        filter_dropdown_items(&body_items, &query, selected_group.as_deref(), has_pinnable);
-    let empty_hint = if query.is_empty() && has_pinnable && selected_group.is_none() {
-        "Click the star on any item to pin it here."
-    } else {
-        "No matches found"
-    };
+    let filtered = filter_dropdown_items(&body_items, &query, selected_group.as_deref());
     let main_col = render_dropdown_main_col(
         rctx,
         DropdownMainCol {
@@ -553,7 +545,7 @@ fn render_dropdown_menu_body(
             footer_items: &footer_items,
             header_action: spec.header_action,
             fallback_actions: if has_rail { &[] } else { spec.rail_actions },
-            empty_hint,
+            empty_hint: "No matches found",
         },
     );
     if !has_rail && spec.side_panel.is_none() {
@@ -568,7 +560,6 @@ fn render_dropdown_menu_body(
                 path: spec.path,
                 groups: &groups,
                 selected: selected_group.as_deref(),
-                has_pinnable,
                 rail_actions: spec.rail_actions,
             },
         ));
@@ -841,38 +832,17 @@ fn resolve_dropdown_group(
     app: &NachoApp,
     id: &str,
     groups: &[(String, Option<String>)],
-    body_items: &[&DropdownItem],
-    has_pinnable: bool,
 ) -> Option<String> {
-    if let Some(choice) = app.dropdown_group_choice(id) {
-        return match choice {
-            None => None,
-            Some(name) if groups.iter().any(|(group, _)| group == name) => Some(name.to_owned()),
-            Some(_) => default_dropdown_group(groups, body_items, has_pinnable),
-        };
-    }
-    default_dropdown_group(groups, body_items, has_pinnable)
+    resolve_group_selection(app.dropdown_group_choice(id), groups)
 }
 
-fn default_dropdown_group(
+pub(super) fn resolve_group_selection(
+    choice: Option<Option<&str>>,
     groups: &[(String, Option<String>)],
-    body_items: &[&DropdownItem],
-    has_pinnable: bool,
 ) -> Option<String> {
-    if !has_pinnable {
-        return None;
+    match choice {
+        Some(Some(name)) if groups.iter().any(|(group, _)| group == name) => Some(name.to_owned()),
+        _ => None,
     }
-    if body_items
-        .iter()
-        .any(|item| item.pin.as_ref().is_some_and(|pin| pin.pinned))
-    {
-        return None;
-    }
-    body_items
-        .iter()
-        .find(|item| item.active)
-        .and_then(|item| item.group.clone())
-        .filter(|name| groups.iter().any(|(group, _)| group == name))
-        .or_else(|| groups.first().map(|(group, _)| group.clone()))
 }
 

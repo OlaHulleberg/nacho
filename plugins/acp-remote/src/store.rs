@@ -1,5 +1,5 @@
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -51,4 +51,25 @@ pub(crate) async fn delete<H: Host>(
         key: key.to_owned(),
     };
     call_void(host, services::STORAGE, "kv_delete", &req).await
+}
+
+pub(crate) async fn list<T, H>(
+    host: &H,
+    namespace: &str,
+    prefix: &str,
+) -> Result<Vec<(String, T)>, HostError>
+where
+    T: DeserializeOwned,
+    H: Host,
+{
+    let req = KvListReq {
+        namespace: namespace.to_owned(),
+        prefix: prefix.to_owned(),
+    };
+    let res: KvListRes = call_json(host, services::STORAGE, "kv_list", &req).await?;
+    Ok(res
+        .entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry.value).ok().map(|v| (entry.key, v)))
+        .collect())
 }

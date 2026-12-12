@@ -221,6 +221,14 @@ fn host_default_policy_classifies_streams_and_ui_renders() {
     assert_eq!(policy.resolve_timeout("service.runtime.custom", "resume"), None);
     assert_eq!(policy.resolve_timeout("service.agent.custom", "run_external_turn"), None);
     assert_eq!(policy.resolve_timeout(services::RPC, "handle"), None);
+    assert_eq!(
+        policy.resolve_class(services::PROVIDERS, "refresh_models"),
+        CallClass::LongRunning
+    );
+    assert_eq!(
+        policy.resolve_class(services::PROVIDERS, "sync_stale_models"),
+        CallClass::LongRunning
+    );
 
     let render_timeout = policy
         .resolve_timeout("service.custom_widget", "render_ui")
