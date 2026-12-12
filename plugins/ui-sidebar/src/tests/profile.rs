@@ -1,5 +1,7 @@
-use nacho_contracts::ui::{DropdownItem, DropdownTriggerStyle, MenuPlacement, UiNode};
-use serde_json::json;
+use nacho_contracts::ui::{
+    DropdownItem, DropdownTriggerStyle, MenuDivider, MenuPlacement, UiNode, UiTone,
+};
+use serde_json::{Value, json};
 
 use super::{FakeHost, block_on};
 
@@ -28,64 +30,102 @@ fn profile_items(host: &FakeHost) -> Option<Vec<DropdownItem>> {
     Some(items)
 }
 
-#[test]
-fn expanded_sidebar_ends_in_one_profile_trigger_with_all_destinations() {
-    let host = FakeHost {
-        updates: 3,
-        ..Default::default()
-    };
-    let items = profile_items(&host).expect("profile drop-up");
-    for (label, tab) in [
-        ("Settings", "appearance"),
-        ("Agents & compute", "agents"),
-        ("Execution runtime", "runtimes"),
-        ("Account", "accounts"),
-    ] {
-        let item = items
-            .iter()
-            .find(|item| item.label == label)
-            .expect("settings link");
-        assert_eq!(item.service, "service.ui.shell");
-        assert_eq!(item.action_id, "set_view");
-        assert_eq!(item.payload, json!({"view": "settings", "tab": tab}));
+fn github_account(status: &str) -> Value {
+    json!({
+        "accounts": [{
+            "id": "github",
+            "plugin_id": "nacho.account.github",
+            "service": "service.account.github",
+            "label": "GitHub",
+            "icon": "github",
+            "status": status,
+            "identity": (status == "signed_in").then_some("octocat"),
+            "detail": null,
+            "sign_in_action": "sign_in",
+            "sign_out_action": "sign_out"
+        }],
+        "primary_id": "github"
+    })
+}
+
+fn assert_no_clutter(items: &[DropdownItem]) {
+    let removed_labels = [
+        "Account",
+        "Day mode",
+        "Night mode",
+        "Execution runtime",
+        "Agents & compute",
+        "Plugins",
+    ];
+    let removed_groups = ["Preferences", "Profile", "Workspace"];
+    for item in items {
+        assert!(
+            !removed_labels.contains(&item.label.as_str()),
+            "unexpected item {}",
+            item.label
+        );
+        if let Some(group) = item.group.as_deref() {
+            assert!(
+                !removed_groups.contains(&group),
+                "unexpected group {group}"
+            );
+        }
     }
-    let plugins = items
-        .iter()
-        .find(|item| item.label == "Plugins")
-        .expect("plugins");
-    assert_eq!(plugins.badge.as_deref(), Some("3"));
-    assert_eq!(plugins.payload, json!({"view": "plugins"}));
-    let theme = items
-        .iter()
-        .find(|item| item.label == "Day mode")
-        .expect("theme");
-    assert_eq!(theme.icon.as_deref(), Some("sun"));
-    assert_eq!(theme.service, "service.ui.theme");
-    assert_eq!(theme.action_id, "toggle_mode");
 }
 
 #[test]
-fn profile_tracks_active_tab_and_hides_empty_badge() {
+fn expanded_sidebar_profile_menu_has_settings_dynamic_views_and_sign_out() {
     let host = FakeHost::default();
+    host.seed_shell_view("usage", "Usage", "bar-chart-2", Some("Token usage"));
+    host.seed_shell_view("plugins", "Plugins", "puzzle", None);
+    host.seed_accounts(github_account("signed_in"));
+    let items = profile_items(&host).expect("profile drop-up");
+    assert_no_clutter(&items);
+    let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+    assert_eq!(labels, ["Settings", "Usage", "Sign out of GitHub"]);
+
+    assert_eq!(items[0].service, "service.ui.shell");
+    assert_eq!(items[0].action_id, "set_view");
+    assert_eq!(items[0].payload, json!({"view": "settings", "tab": "appearance"}));
+    assert_eq!(items[0].divider, MenuDivider::None);
+
+    assert_eq!(items[1].id, "nav-usage");
+    assert_eq!(items[1].subtitle.as_deref(), Some("Token usage"));
+    assert_eq!(items[1].payload, json!({"view": "usage"}));
+    assert_eq!(items[1].divider, MenuDivider::None);
+
+    assert_eq!(items[2].id, "account-signout-github");
+    assert_eq!(items[2].divider, MenuDivider::Before);
+    assert_eq!(items[2].tone, UiTone::Danger);
+    assert!(items[2].group.is_none());
+}
+
+#[test]
+fn profile_menu_supports_sign_in_active_views_and_clean_degradation() {
+    let host = FakeHost::default();
+    host.seed_accounts(github_account("signed_out"));
     host.store.lock().expect("store").insert(
         ("ui_state".into(), "studio".into()),
         json!({"theme_mode": "light", "active_view": "settings", "settings_tab": "agents"}),
     );
     let items = profile_items(&host).expect("profile drop-up");
-    let selected: Vec<_> = items
+    assert_no_clutter(&items);
+    let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+    assert_eq!(labels, ["Settings", "Sign in to GitHub"]);
+    assert!(items[0].active);
+    assert_eq!(items[1].divider, MenuDivider::Before);
+    assert!(items[1].group.is_none());
+
+    host.seed_shell_view("usage", "Usage", "bar-chart-2", None);
+    host.store.lock().expect("store").insert(
+        ("ui_state".into(), "studio".into()),
+        json!({"theme_mode": "dark", "active_view": "usage"}),
+    );
+    let with_usage = profile_items(&host).expect("profile drop-up");
+    let active: Vec<_> = with_usage
         .iter()
         .filter(|item| item.active)
         .map(|item| item.label.as_str())
         .collect();
-    assert_eq!(selected, ["Agents & compute"]);
-    assert!(
-        items
-            .iter()
-            .any(|item| item.label == "Plugins" && item.badge.is_none())
-    );
-    assert!(
-        items
-            .iter()
-            .any(|item| item.label == "Night mode" && item.icon.as_deref() == Some("moon"))
-    );
+    assert_eq!(active, ["Usage"]);
 }

@@ -32,6 +32,7 @@ struct FakeHost {
     projects: Mutex<ListProjectsRes>,
     runtimes: Mutex<Option<ListRuntimesRes>>,
     accounts: Mutex<Option<Value>>,
+    shell_views: Mutex<Vec<Value>>,
     updates: u64,
     assignments: Mutex<BTreeMap<String, String>>,
     project_assignments: Mutex<BTreeMap<String, String>>,
@@ -77,7 +78,14 @@ impl FakeHost {
                 .unwrap_or_else(|| json!({ "accounts": [], "primary_id": null }))),
             ("service.ui.shell", "register_slot_provider") => Ok(Value::Null),
             ("service.ui.shell", "render_slot") => Ok(json!({ "nodes": [] })),
-            ("service.ui.shell", "list_extensions") => Ok(json!({ "views": [] })),
+            ("service.ui.shell", "list_extensions") => {
+                let views = self
+                    .shell_views
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone();
+                Ok(json!({ "views": views }))
+            }
             (services::PLUGIN_REPOS, "get_state") => Ok(json!({"updates_available": self.updates})),
             (services::UI, "register_keybindings") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
@@ -354,6 +362,25 @@ impl FakeHost {
             .insert(session_id.to_owned(), runtime_id.to_owned());
     }
 
+    fn seed_shell_view(&self, id: &str, title: &str, icon: &str, subtitle: Option<&str>) {
+        self.shell_views
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(json!({
+                "id": id,
+                "title": title,
+                "icon": icon,
+                "subtitle": subtitle,
+            }));
+    }
+
+    fn seed_accounts(&self, value: Value) {
+        *self
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(value);
+    }
+
     fn emitted(&self) -> Vec<String> {
         self.emitted
             .lock()
@@ -448,7 +475,6 @@ fn render_draws_compact_action_bar_and_flat_thread_list() {
     for needle in [
         "Refactor kernel",
         "git-branch",
-        "Plugins",
         "Settings",
         "sliders-horizontal",
         "sidebar_inline_search",
@@ -457,14 +483,27 @@ fn render_draws_compact_action_bar_and_flat_thread_list() {
         "\"tooltip\":\"New thread (Ctrl+N)\"",
         "rail-customize",
         "\"title\":\"Customize\"",
-        "sun",
         "This machine",
         "nav-settings",
         "slide_right",
     ] {
         assert!(tree.contains(needle), "missing {needle}");
     }
-    for absent in ["Without a workspace", "rail-folder-"] {
+    for absent in [
+        "Without a workspace",
+        "rail-folder-",
+        "Plugins",
+        "Agents & compute",
+        "Execution runtime",
+        "Day mode",
+        "Night mode",
+        "Preferences",
+        "nav-plugins",
+        "nav-agents",
+        "nav-runtime",
+        "nav-account",
+        "rail-theme",
+    ] {
         assert!(!tree.contains(absent), "unexpected {absent}");
     }
 }
@@ -738,7 +777,7 @@ fn collapsed_sidebar_renders_compact_icon_rail() {
     for icon in ["compact-cpu", "compact-puzzle", "compact-sliders-horizontal", "sidebar-theme"] {
         assert!(tree.contains(icon));
     }
-    assert!(tree.contains("nav-plugins"));
+    assert!(!tree.contains("nav-plugins"));
     assert!(tree.contains("nav-settings"));
 }
 
@@ -774,11 +813,11 @@ fn account_sign_out_is_last_and_styled_danger() {
     }));
     let tree = render(&host);
     let settings_idx = tree.find("nav-settings").expect("settings item");
-    let theme_idx = tree.find("rail-theme").expect("theme item");
     let signout_idx = tree.find("account-signout-cloudflare").expect("signout item");
-    assert!(settings_idx < theme_idx);
-    assert!(theme_idx < signout_idx);
+    assert!(settings_idx < signout_idx);
+    assert!(!tree.contains("rail-theme"));
     assert!(tree.contains("\"tone\":\"danger\""));
+    assert!(tree.contains("\"divider\":\"before\""));
 }
 
 #[test]
