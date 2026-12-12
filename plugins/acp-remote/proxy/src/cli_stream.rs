@@ -586,8 +586,15 @@ fn extract_assistant_stream(
                 emit_content_block(item, had_partial, tx, collector);
             }
         }
+        Some("rate_limit_event") => {
+            let windows = crate::usage_parse::parse_cli_rate_limit_event(val);
+            if !windows.is_empty() {
+                let _ = tx.send(json!({ "type": "rate_limits", "windows": windows }));
+            }
+        }
         Some("result") => {
             collector.lifecycle = TurnLifecycle::Completed;
+            emit_cli_result_usage(val, tx);
             let is_error = val.get("is_error").and_then(Value::as_bool).unwrap_or(false);
             if let Some(text) = val.get("result").and_then(Value::as_str)
                 && !text.trim().is_empty()
@@ -608,6 +615,66 @@ fn extract_assistant_stream(
         }
         _ => {}
     }
+}
+
+fn emit_cli_result_usage(val: &Value, tx: &mpsc::UnboundedSender<Value>) {
+    let usage = val.get("usage");
+    let model_usage = val.get("modelUsage").and_then(Value::as_object);
+    let model = model_usage
+        .and_then(|map| map.keys().next())
+        .cloned();
+    let (mut input, mut cached, mut cache_write, mut output) = match usage {
+        Some(u) => (
+            u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+            u.get("cache_read_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            u.get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+        ),
+        None => (0, 0, 0, 0),
+    };
+    let mut cost = val.get("total_cost_usd").and_then(Value::as_f64);
+    if input == 0 && cached == 0 && cache_write == 0 && output == 0
+        && let Some(map) = model_usage
+    {
+        let mut sum_cost = 0.0;
+        let mut saw_cost = false;
+        for entry in map.values() {
+            input += entry.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
+            cached += entry
+                .get("cacheReadInputTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            cache_write += entry
+                .get("cacheCreationInputTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            output += entry.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
+            if let Some(c) = entry.get("costUSD").and_then(Value::as_f64) {
+                sum_cost += c;
+                saw_cost = true;
+            }
+        }
+        if cost.is_none() && saw_cost {
+            cost = Some(sum_cost);
+        }
+    }
+    if input == 0 && cached == 0 && cache_write == 0 && output == 0 && cost.is_none() {
+        return;
+    }
+    let _ = tx.send(json!({
+        "type": "usage",
+        "model": model,
+        "input_tokens": input,
+        "cached_input_tokens": cached,
+        "cache_write_tokens": cache_write,
+        "output_tokens": output,
+        "reasoning_tokens": 0,
+        "reported_cost_usd": cost,
+    }));
 }
 
 fn extract_claude_stream_event(

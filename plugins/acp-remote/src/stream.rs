@@ -1,10 +1,12 @@
 use nacho_contracts::acp_remote::AcpMcpBinding;
 use nacho_contracts::topics;
+use nacho_contracts::usage::{UsageLimitWindow, UsageRecord};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError};
 use crate::manifest::MCP_TOKENS_NAMESPACE;
 use crate::store;
+use crate::usage;
 
 pub(crate) async fn mint_mcp_binding<H: Host>(
     host: &H,
@@ -35,6 +37,10 @@ pub(crate) async fn revoke_mcp_binding<H: Host>(host: &H, binding: &Option<AcpMc
 pub(crate) struct SseContext<'a> {
     pub session_id: &'a str,
     pub turn_id: u64,
+    pub host_id: &'a str,
+    pub harness_id: &'a str,
+    pub harness_label: &'a str,
+    pub model: &'a str,
     pub emit_deltas: bool,
 }
 
@@ -106,6 +112,19 @@ async fn handle_sse_value<H: Host>(
             emit_activity_event(host, ctx.session_id, ctx.turn_id, value).await;
             Ok(None)
         }
+        Some("usage") => {
+            emit_usage_record(host, ctx, value).await;
+            Ok(None)
+        }
+        Some("rate_limits") => {
+            if let Some(raw_windows) = value.get("windows")
+                && let Ok(windows) =
+                    serde_json::from_value::<Vec<UsageLimitWindow>>(raw_windows.clone())
+            {
+                usage::record_passive_limits(host, ctx.host_id, ctx.harness_id, windows).await;
+            }
+            Ok(None)
+        }
         Some("done") => {
             let answer = value
                 .get("answer")
@@ -157,6 +176,48 @@ async fn emit_activity_event<H: Host>(host: &H, session_id: &str, turn_id: u64, 
             .await;
         }
         _ => {}
+    }
+}
+
+async fn emit_usage_record<H: Host>(host: &H, ctx: &SseContext<'_>, value: &Value) {
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ctx.model);
+    let record = UsageRecord {
+        timestamp_ms: usage::now_ms(),
+        session_id: ctx.session_id.to_owned(),
+        turn_id: ctx.turn_id,
+        host_id: ctx.host_id.to_owned(),
+        provider_id: format!("acp_{}", ctx.harness_id),
+        provider_label: Some(ctx.harness_label.to_owned()),
+        model: model.to_owned(),
+        input_tokens: value
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cached_input_tokens: value
+            .get("cached_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cache_write_tokens: value
+            .get("cache_write_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        output_tokens: value
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        reasoning_tokens: value
+            .get("reasoning_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        reported_cost_usd: value.get("reported_cost_usd").and_then(Value::as_f64),
+    };
+    if let Ok(encoded) = serde_json::to_value(&record) {
+        emit_best_effort(host, topics::USAGE_RECORDED, encoded).await;
     }
 }
 

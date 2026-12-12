@@ -522,6 +522,7 @@ dependencies = [
 name = "nacho-durable-loop"
 version = "0.1.0"
 dependencies = [
+ "js-sys",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
@@ -565,6 +566,7 @@ dependencies = [
  "nacho-github",
  "nacho-kernel",
  "nacho-orchestration",
+ "nacho-plugin-usage",
  "nacho-projects",
  "nacho-provider-alibaba-token-plan",
  "nacho-provider-anthropic",
@@ -616,6 +618,18 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "nacho-plugin-usage"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

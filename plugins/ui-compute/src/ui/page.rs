@@ -250,6 +250,8 @@ fn provider_meter(row: &ComputeRow) -> Option<UiNode> {
                     label: None,
                     tone: row.tone,
                     compact: true,
+                    marker: None,
+                    color: None,
                 },
             ],
         ));

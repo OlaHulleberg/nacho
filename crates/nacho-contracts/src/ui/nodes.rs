@@ -400,6 +400,10 @@ pub enum UiNode {
         tone: UiTone,
         #[serde(default)]
         compact: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        marker: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
     },
     WindowControls,
     Divider,
