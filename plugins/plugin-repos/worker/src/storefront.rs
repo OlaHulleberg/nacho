@@ -62,6 +62,7 @@ fn client_entry(entry: &crate::PluginEntryView) -> serde_json::Value {
         "provides": entry.provides, "requires": entry.requires,
         "size_bytes": entry.size_bytes, "sha256": entry.sha256,
         "wasm_url": entry.wasm_url, "source_url": entry.source_url,
+        "icon": entry.icon,
     })
 }
 
@@ -88,6 +89,7 @@ fn same_entry((a, b): (&crate::PluginEntryView, &crate::PluginEntryView)) -> boo
         && a.source_url == b.source_url
         && a.sha256 == b.sha256
         && a.size_bytes == b.size_bytes
+        && a.icon == b.icon
 }
 
 fn icon(name: &str, size: u8) -> String {

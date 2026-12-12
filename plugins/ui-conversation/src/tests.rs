@@ -622,7 +622,7 @@ fn plugins_page_exposes_all_plugins_uniformly_with_controls() {
     );
     let detail = render(&host);
     assert!(detail.contains("unload_plugin"));
-    assert!(detail.contains("plugin-details-back"));
+    assert!(detail.contains("plugins-crumb-root"));
     assert!(detail.contains("UI Shell"));
     assert!(!tree.contains("Protected core runtime"));
     assert!(!tree.contains("Providers & Runtimes"));

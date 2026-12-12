@@ -45,6 +45,8 @@ pub(crate) struct PluginEntryView {
     pub(crate) size_bytes: u64,
     #[serde(default)]
     pub(crate) source_url: String,
+    #[serde(default)]
+    pub(crate) icon: Option<String>,
 }
 
 #[event(fetch)]

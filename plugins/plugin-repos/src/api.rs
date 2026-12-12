@@ -684,6 +684,7 @@ fn build_catalog_item(
         installed_version,
         status,
         persisted_wasm,
+        icon: entry.icon,
     }
 }
 
