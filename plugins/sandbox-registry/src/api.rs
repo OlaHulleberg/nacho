@@ -71,11 +71,12 @@ pub(crate) async fn dispatch<H: Host>(
     match method {
         "register" => register(host, decode(input)?).await,
         "unregister" => unregister(host, decode(input)?).await,
-        "list" => list(host, None).await,
+        "list" => list(host, input.get("now_ms").and_then(Value::as_u64)).await,
         "set_strategy" => set_strategy(host, decode(input)?).await,
         "set_budget" => set_budget(host, decode(input)?).await,
         "reset_usage" => reset_usage(host, decode(input)?).await,
         "record_usage" => record_usage(host, decode(input)?).await,
+        "preview_usage" => encode(&preview_usage(host, &decode(input)?).await?),
         _ => dispatch_execution(host, method, input).await,
     }
 }
@@ -297,19 +298,27 @@ async fn reset_usage<H: Host>(host: &H, req: ResetSandboxUsageReq) -> Result<Val
 }
 
 async fn record_usage<H: Host>(host: &H, req: RecordSandboxUsageReq) -> Result<Value, HostError> {
+    let usage = preview_usage(host, &req).await?;
+    let key = usage_key(&usage.period, &req.provider_id);
+    store::put(host, USAGE_NAMESPACE, &key, &usage).await?;
+    emit_updated(host).await?;
+    encode(&usage)
+}
+
+async fn preview_usage<H: Host>(
+    host: &H,
+    req: &RecordSandboxUsageReq,
+) -> Result<SandboxUsageSnapshot, HostError> {
     let now_ms = clock::current_now_ms(req.now_ms);
-    let period = req.period.unwrap_or_else(|| clock::period_for_ms(now_ms));
+    let period = req.period.clone().unwrap_or_else(|| clock::period_for_ms(now_ms));
     let providers = filtered_providers(host).await?;
     let provider = providers.get(&req.provider_id);
     let cfg = load_pool_config(host).await?;
     let policy = effective_policy(&cfg, &req.provider_id, provider);
     let rate_card = provider.map(|p| p.rate_card.clone()).unwrap_or_default();
-    let key = usage_key(&period, &req.provider_id);
     let mut usage = load_usage(host, &period, &req.provider_id).await?;
     budget::apply_delta(&mut usage, &req.delta, &policy, &rate_card, &period);
-    store::put(host, USAGE_NAMESPACE, &key, &usage).await?;
-    emit_updated(host).await?;
-    encode(&usage)
+    Ok(usage)
 }
 
 async fn select<H: Host>(host: &H, req: SelectSandboxReq) -> Result<Value, HostError> {

@@ -1,0 +1,184 @@
+use super::*;
+use crate::{kernel_control_cf, stream_cf::CfStreamBridgePlugin};
+use llm::LlmNativePlugin;
+use nacho_accounts::AccountsNativePlugin;
+use nacho_acp_host_boat::AcpHostBoatNativePlugin;
+use nacho_acp_remote::AcpRemoteNativePlugin;
+use nacho_catalog_models_dev::CatalogModelsDevNativePlugin;
+use nacho_codemode::CodeModeNativePlugin;
+use nacho_commands::CommandsNativePlugin;
+use nacho_durable_loop::DurableLoopNativePlugin;
+use nacho_github::GithubNativePlugin;
+use nacho_kernel::PluginInstance;
+use nacho_orchestration::OrchestrationNativePlugin;
+use nacho_projects::ProjectsNativePlugin;
+use nacho_provider_alibaba_token_plan::ProviderAlibabaTokenPlanNativePlugin;
+use nacho_provider_anthropic::ProviderAnthropicNativePlugin;
+use nacho_provider_deepseek::ProviderDeepseekNativePlugin;
+use nacho_provider_gemini::ProviderGeminiNativePlugin;
+use nacho_provider_openai::ProviderOpenaiNativePlugin;
+use nacho_provider_opencode_go::ProviderOpencodeGoNativePlugin;
+use nacho_provider_openrouter::ProviderOpenrouterNativePlugin;
+use nacho_providers::ProvidersNativePlugin;
+use nacho_sandbox_boat::SandboxBoatNativePlugin;
+use nacho_sandbox_cloudflare::SandboxCloudflareNativePlugin;
+use nacho_sandbox_registry::SandboxRegistryNativePlugin;
+use nacho_swarm::SwarmNativePlugin;
+use nacho_tools_core::ToolsCoreNativePlugin;
+use nacho_ui_conversation::ConversationNativePlugin;
+use nacho_ui_registry::UiRegistryNativePlugin;
+use nacho_ui_shell::ShellNativePlugin;
+use nacho_ui_sidebar::SidebarNativePlugin;
+use nacho_ui_theme_obsidian::ThemeObsidianNativePlugin;
+use nacho_ui_workbench::WorkbenchNativePlugin;
+use session_log::SessionLogNativePlugin;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Role {
+    Pool,
+    Session,
+    Ui,
+}
+
+impl Role {
+    pub(super) fn of(state: &State, env: &Env) -> Self {
+        let id = state.id().to_string();
+        let named = |name| {
+            env.durable_object(SESSION_BINDING)
+                .and_then(|ns| ns.id_from_name(name).map(|object| object.to_string()))
+                .is_ok_and(|candidate| candidate == id)
+        };
+        if named(sandbox_cf::SANDBOX_POOL_OBJECT) {
+            Self::Pool
+        } else if named(UI_OBJECT) {
+            Self::Ui
+        } else {
+            Self::Session
+        }
+    }
+}
+
+type Plugins = Vec<Arc<dyn PluginInstance>>;
+
+fn ui_plugins() -> Plugins {
+    vec![
+        Arc::new(UiRegistryNativePlugin::new()),
+        Arc::new(AccountsNativePlugin::new()),
+        Arc::new(CatalogModelsDevNativePlugin::new()),
+        Arc::new(ProviderAnthropicNativePlugin::new()),
+        Arc::new(ProviderDeepseekNativePlugin::new()),
+        Arc::new(ProviderOpenaiNativePlugin::new()),
+        Arc::new(ProviderOpenrouterNativePlugin::new()),
+        Arc::new(ProviderGeminiNativePlugin::new()),
+        Arc::new(ProviderAlibabaTokenPlanNativePlugin::new()),
+        Arc::new(ProviderOpencodeGoNativePlugin::new()),
+        Arc::new(ThemeObsidianNativePlugin::new()),
+        Arc::new(ShellNativePlugin::new()),
+        Arc::new(nacho_ui_compute::UiComputeNativePlugin::new()),
+        Arc::new(SidebarNativePlugin::new()),
+        Arc::new(ConversationNativePlugin::new()),
+        Arc::new(WorkbenchNativePlugin::new()),
+        Arc::new(nacho_plugin_usage::UsageNativePlugin::new()),
+    ]
+}
+
+fn compute_plugins() -> Plugins {
+    vec![
+        Arc::new(SandboxRegistryNativePlugin::new()),
+        Arc::new(SandboxCloudflareNativePlugin::new()),
+        Arc::new(SandboxBoatNativePlugin::new()),
+        Arc::new(AcpRemoteNativePlugin::new()),
+        Arc::new(AcpHostBoatNativePlugin::new()),
+        Arc::new(nacho_acp_harness_claude::AcpHarnessClaudePlugin::new()),
+        Arc::new(nacho_acp_harness_codex::AcpHarnessCodexPlugin::new()),
+        Arc::new(nacho_acp_harness_opencode::AcpHarnessOpencodePlugin::new()),
+        Arc::new(nacho_acp_harness_vibe::AcpHarnessVibePlugin::new()),
+    ]
+}
+
+impl NachoSessionDo {
+    fn session_plugins(&self, kernel: &Kernel) -> Plugins {
+        vec![
+            Arc::new(CfExecRouterPlugin::new(self.env.clone(), self.hub.clone())),
+            Arc::new(CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone())),
+            Arc::new(SessionLogNativePlugin::new()),
+            Arc::new(LlmNativePlugin::new()),
+            Arc::new(CodeModeNativePlugin::new()),
+            Arc::new(ProjectsNativePlugin::new()),
+            Arc::new(ToolsCoreNativePlugin::new()),
+            Arc::new(CommandsNativePlugin::new()),
+            Arc::new(DurableLoopNativePlugin::new()),
+            Arc::new(OrchestrationNativePlugin::new()),
+            Arc::new(SwarmNativePlugin::new()),
+            Arc::new(GithubNativePlugin::new()),
+            Arc::new(ProvidersNativePlugin::new()),
+        ]
+    }
+
+    fn plugins(&self, kernel: &Kernel, restoring: bool) -> Plugins {
+        let storage = DoSqliteStoragePlugin::new(self.state.storage().sql(), self.hub.clone());
+        let storage = if self.role == Role::Pool {
+            storage.for_pool()
+        } else {
+            storage
+        };
+        let mut plugins: Plugins = vec![
+            Arc::new(storage),
+            Arc::new(CfHttpPlugin::new(self.alarms.clone())),
+            Arc::new(sandbox_cf::CfContainerBackendPlugin::new(
+                self.env.clone(),
+                self.hub.clone(),
+            )),
+            Arc::new(kernel_control_cf::CfKernelControlPlugin::new(
+                kernel.clone(),
+            )),
+        ];
+        if self.role != Role::Pool {
+            plugins.extend(self.session_plugins(kernel));
+        }
+        plugins.extend(compute_plugins());
+        match self.role {
+            Role::Pool => {
+                let timer = Arc::new(alarm::TimerPlugin(self.alarms.clone()));
+                if restoring {
+                    plugins.push(timer);
+                } else {
+                    plugins.insert(0, timer);
+                }
+            }
+            Role::Ui => plugins.extend(ui_plugins()),
+            Role::Session => {}
+        }
+        plugins
+    }
+
+    async fn boot_kernel(&self, restoring: bool) -> Result<Kernel, KernelError> {
+        let kernel = Kernel::new();
+        let plugins = self.plugins(&kernel, restoring);
+        for plugin in plugins {
+            kernel.register_plugin(plugin, Payload::empty()).await?;
+        }
+        sandbox_cf::seed_boat_secret(&kernel, &self.env).await;
+        if self.role != Role::Pool {
+            sandbox_cf::sync_from_pool(&kernel, &self.env).await;
+        }
+        kernel_control_cf::apply_persisted_disabled(&kernel).await;
+        tracing::debug!("cloud kernel booted");
+        Ok(kernel)
+    }
+
+    pub(super) async fn kernel(&self) -> Result<Kernel, KernelError> {
+        self.load_kernel(false).await
+    }
+
+    pub(super) async fn load_kernel(&self, restoring: bool) -> Result<Kernel, KernelError> {
+        let mut slot = self.kernel.lock().await;
+        if let Some(kernel) = slot.as_ref() {
+            return Ok(kernel.clone());
+        }
+        let kernel = self.boot_kernel(restoring).await?;
+        *slot = Some(kernel.clone());
+        Ok(kernel)
+    }
+}

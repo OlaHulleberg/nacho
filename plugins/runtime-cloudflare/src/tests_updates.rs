@@ -260,3 +260,20 @@ fn late_startup_probe_does_not_restore_a_disconnected_worker() {
     assert!(host.config().is_none());
     assert!(host.shell_requests().is_empty());
 }
+
+#[test]
+fn pool_revisions_require_a_live_capability_on_this_deployment() {
+    let host = with_config();
+    let mut cfg = config();
+    for advertised in [true, false] {
+        let mut body = json!({"ok": true, "worker_api": 5, "release": release(1)});
+        if advertised {
+            body["capabilities"] = json!(["pool_revisions_v1"]);
+        }
+        *host.http.lock().unwrap() = Some(json!({"status":200, "body":body.to_string()}));
+        cfg.observe(block_on(crate::release::probe(&host, &cfg)).unwrap());
+        let current = cfg.observed.as_ref().unwrap();
+        assert_eq!(current.capabilities.contains(&"pool_revisions_v1".to_owned()), advertised);
+        assert!(current.compatible());
+    }
+}

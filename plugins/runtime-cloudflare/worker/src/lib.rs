@@ -10,6 +10,8 @@ mod http_cf;
 mod kernel_control_cf;
 #[cfg(target_arch = "wasm32")]
 mod mcp_cf;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod pool;
 #[cfg(target_arch = "wasm32")]
 mod sandbox_cf;
 pub mod shell;

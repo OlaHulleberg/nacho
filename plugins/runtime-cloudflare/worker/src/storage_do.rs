@@ -18,6 +18,7 @@ const CREATE_LOGS: &str = "CREATE TABLE IF NOT EXISTS logs (stream TEXT NOT NULL
 pub struct DoSqliteStoragePlugin {
     sql: SqlStorage,
     hub: StreamHub,
+    pool: bool,
 }
 
 #[derive(Deserialize)]
@@ -62,9 +63,44 @@ fn char_count(text: &str) -> i64 {
     text.chars().count() as i64
 }
 
+pub(crate) fn read_kv<T: DeserializeOwned>(
+    sql: &SqlStorage,
+    namespace: &str,
+    key: &str,
+) -> Result<Option<T>, KernelError> {
+    let rows: Vec<ValueRow> = sql.exec(
+        "SELECT value FROM kv WHERE namespace = ? AND key = ? LIMIT 1",
+        vec![namespace.into(), key.into()],
+    ).and_then(|cursor| cursor.to_array()).map_err(storage_failure)?;
+    rows.first().map(|row| decode(&row.value)).transpose()
+}
+
+pub(crate) fn write_rows(
+    sql: &SqlStorage,
+    rows: &[(&str, &str, serde_json::Value)],
+) -> Result<(), KernelError> {
+    let placeholders = vec!["(?, ?, ?)"; rows.len()].join(",");
+    let query = format!(
+        "INSERT INTO kv (namespace, key, value) VALUES {placeholders} ON CONFLICT (namespace, key) DO UPDATE SET value = excluded.value"
+    );
+    let mut bindings = Vec::with_capacity(rows.len() * 3);
+    for (ns, key, value) in rows {
+        bindings.push(SqlStorageValue::from(*ns));
+        bindings.push((*key).into());
+        bindings.push(encode(value)?.into());
+    }
+    sql.exec(&query, bindings).map_err(storage_failure)?;
+    Ok(())
+}
+
 impl DoSqliteStoragePlugin {
     pub fn new(sql: SqlStorage, hub: StreamHub) -> Self {
-        Self { sql, hub }
+        Self { sql, hub, pool: false }
+    }
+
+    pub(crate) fn for_pool(mut self) -> Self {
+        self.pool = true;
+        self
     }
 
     fn exec(
@@ -109,23 +145,20 @@ impl DoSqliteStoragePlugin {
     }
 
     fn kv_get(&self, req: storage::KvGetReq) -> Result<storage::KvGetRes, KernelError> {
-        let rows: Vec<ValueRow> = self.rows(
-            "SELECT value FROM kv WHERE namespace = ? AND key = ? LIMIT 1",
-            vec![req.namespace.into(), req.key.into()],
-        )?;
-        let value = match rows.first() {
-            Some(row) => Some(decode(&row.value)?),
-            None => None,
-        };
+        let value = read_kv(&self.sql, &req.namespace, &req.key)?;
         Ok(storage::KvGetRes { value })
     }
 
     fn kv_put(&self, req: storage::KvPutReq) -> Result<serde_json::Value, KernelError> {
-        let value = encode(&req.value)?;
-        self.exec(
-            "INSERT INTO kv (namespace, key, value) VALUES (?, ?, ?) ON CONFLICT (namespace, key) DO UPDATE SET value = excluded.value",
-            vec![req.namespace.clone().into(), req.key.clone().into(), value.into()],
-        )?;
+        let handled = self.pool
+            && crate::pool::legacy_change(&self.sql, &req.namespace, &req.key, Some(&req.value))?;
+        if !handled {
+            let value = encode(&req.value)?;
+            self.exec(
+                "INSERT INTO kv (namespace, key, value) VALUES (?, ?, ?) ON CONFLICT (namespace, key) DO UPDATE SET value = excluded.value",
+                vec![req.namespace.clone().into(), req.key.clone().into(), value.into()],
+            )?;
+        }
         if is_syncable_kv(&req.namespace) {
             self.hub.broadcast_all(&json!({
                 "type": "kv_put",
@@ -138,6 +171,9 @@ impl DoSqliteStoragePlugin {
     }
 
     fn kv_delete(&self, req: storage::KvDeleteReq) -> Result<serde_json::Value, KernelError> {
+        if self.pool && crate::pool::legacy_change(&self.sql, &req.namespace, &req.key, None)? {
+            return Ok(json!({ "ok": true }));
+        }
         self.exec(
             "DELETE FROM kv WHERE namespace = ? AND key = ?",
             vec![req.namespace.clone().into(), req.key.clone().into()],

@@ -422,3 +422,18 @@ fn probe_usage_reconciles_live_remaining_vm_time() {
     );
     assert_eq!(err.code, "sandbox_budget_exhausted");
 }
+
+#[test]
+fn preview_usage_is_read_only_and_matches_record_usage() {
+    let host = FakeHost::default();
+    let req = serde_json::json!({
+        "provider_id": "alpha",
+        "delta": { "active_seconds": 42 },
+        "period": "2035-01"
+    });
+    let preview = call(&host, "preview_usage", req.clone());
+    assert_eq!(preview["active_seconds"], 42);
+    assert!(host.kv.lock().unwrap().is_empty());
+    assert!(host.emitted.lock().unwrap().is_empty());
+    assert_eq!(call(&host, "record_usage", req), preview);
+}

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{
-    alarm, container_cf, exec_cf, http_cf, kernel_control_cf, mcp_cf, sandbox_cf, storage_do, stream_cf,
+    alarm, container_cf, exec_cf, http_cf, mcp_cf, pool, sandbox_cf, storage_do, stream_cf,
     workspace_cache_cf,
 };
 
@@ -10,10 +10,6 @@ use futures_channel::oneshot;
 use futures_util::future::{Either, select};
 use futures_util::lock::Mutex;
 use futures_util::pin_mut;
-use llm::LlmNativePlugin;
-use nacho_accounts::AccountsNativePlugin;
-use nacho_codemode::CodeModeNativePlugin;
-use nacho_commands::CommandsNativePlugin;
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
 use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::runtime::ComputeState;
@@ -23,34 +19,7 @@ use nacho_contracts::session::GetEventsReq;
 use nacho_contracts::storage::KvPutReq;
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
-use nacho_durable_loop::DurableLoopNativePlugin;
-use nacho_github::GithubNativePlugin;
-use nacho_kernel::{Kernel, KernelError, Payload, PluginInstance};
-use nacho_orchestration::OrchestrationNativePlugin;
-use nacho_projects::ProjectsNativePlugin;
-use nacho_provider_alibaba_token_plan::ProviderAlibabaTokenPlanNativePlugin;
-use nacho_provider_anthropic::ProviderAnthropicNativePlugin;
-use nacho_provider_deepseek::ProviderDeepseekNativePlugin;
-use nacho_provider_gemini::ProviderGeminiNativePlugin;
-use nacho_provider_openai::ProviderOpenaiNativePlugin;
-use nacho_provider_opencode_go::ProviderOpencodeGoNativePlugin;
-use nacho_provider_openrouter::ProviderOpenrouterNativePlugin;
-use nacho_providers::ProvidersNativePlugin;
-use nacho_acp_host_boat::AcpHostBoatNativePlugin;
-use nacho_acp_remote::AcpRemoteNativePlugin;
-use nacho_sandbox_boat::SandboxBoatNativePlugin;
-use nacho_sandbox_cloudflare::SandboxCloudflareNativePlugin;
-use nacho_sandbox_registry::SandboxRegistryNativePlugin;
-use nacho_catalog_models_dev::CatalogModelsDevNativePlugin;
-use nacho_swarm::SwarmNativePlugin;
-use nacho_tools_core::ToolsCoreNativePlugin;
-use nacho_ui_conversation::ConversationNativePlugin;
-use nacho_ui_registry::UiRegistryNativePlugin;
-use nacho_ui_shell::ShellNativePlugin;
-use nacho_ui_sidebar::SidebarNativePlugin;
-use nacho_ui_theme_obsidian::ThemeObsidianNativePlugin;
-use nacho_ui_workbench::WorkbenchNativePlugin;
-use session_log::SessionLogNativePlugin;
+use nacho_kernel::{Kernel, KernelError, Payload};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -61,7 +30,10 @@ use worker::{
 pub use exec_cf::CfExecRouterPlugin;
 pub use http_cf::CfHttpPlugin;
 pub use storage_do::DoSqliteStoragePlugin;
-use stream_cf::{CfStreamBridgePlugin, StreamHub, sse_frame};
+use stream_cf::{StreamHub, sse_frame};
+
+mod boot;
+use boot::Role;
 
 const SESSION_BINDING: &str = "NACHO_SESSION";
 const API_TOKEN_SECRET: &str = "NACHO_API_TOKEN";
@@ -125,15 +97,15 @@ fn check_auth(req: &Request, env: &Env) -> Option<worker::Result<Response>> {
     }
 }
 
-fn worker_failure(error: worker::Error) -> KernelError {
+pub(crate) fn worker_failure(error: worker::Error) -> KernelError {
     KernelError::plugin("worker", error.to_string())
 }
 
-fn json_failure(error: serde_json::Error) -> KernelError {
+pub(crate) fn json_failure(error: serde_json::Error) -> KernelError {
     KernelError::Serialization(error.to_string())
 }
 
-fn json_response<T: Serialize>(value: &T, status: u16) -> Result<Response, KernelError> {
+pub(crate) fn json_response<T: Serialize>(value: &T, status: u16) -> Result<Response, KernelError> {
     Response::from_json(value)
         .map(|response| response.with_status(status))
         .map_err(worker_failure)
@@ -187,7 +159,15 @@ fn object_name(path: &str) -> Option<&str> {
     if is_ui_path(path) {
         return Some(UI_OBJECT);
     }
-    split_session_path(path).map(|(session_id, _)| session_id)
+    if path.starts_with("/pool/") {
+        return Some(sandbox_cf::SANDBOX_POOL_OBJECT);
+    }
+    let (id, endpoint) = split_session_path(path)?;
+    match id {
+        UI_OBJECT | sandbox_cf::SANDBOX_POOL_OBJECT
+            if endpoint != "status" && !endpoint.starts_with("service/") => None,
+        _ => Some(id),
+    }
 }
 
 fn query_u64(url: &worker::Url, key: &str) -> u64 {
@@ -230,6 +210,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
     if req.method().as_ref() == "GET" && path == "/health" {
         return Response::from_json(&json!({
             "ok": true,
+            "capabilities": ["pool_revisions_v1"],
             "worker_api": WORKER_API_VERSION,
             "release": release(),
             "version": env!("CARGO_PKG_VERSION"),
@@ -245,6 +226,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
 
 #[durable_object(alarm)]
 pub struct NachoSessionDo {
+    role: Role,
     kernel: Mutex<Option<Kernel>>,
     alarms: Arc<alarm::Owner>,
     hub: StreamHub,
@@ -252,102 +234,11 @@ pub struct NachoSessionDo {
     env: Env,
 }
 
-fn ui_plugins() -> Vec<Arc<dyn PluginInstance>> {
-    vec![
-        Arc::new(UiRegistryNativePlugin::new()),
-        Arc::new(AccountsNativePlugin::new()),
-        Arc::new(CatalogModelsDevNativePlugin::new()),
-        Arc::new(ProviderAnthropicNativePlugin::new()),
-        Arc::new(ProviderDeepseekNativePlugin::new()),
-        Arc::new(ProviderOpenaiNativePlugin::new()),
-        Arc::new(ProviderOpenrouterNativePlugin::new()),
-        Arc::new(ProviderGeminiNativePlugin::new()),
-        Arc::new(ProviderAlibabaTokenPlanNativePlugin::new()),
-        Arc::new(ProviderOpencodeGoNativePlugin::new()),
-        Arc::new(ThemeObsidianNativePlugin::new()),
-        Arc::new(ShellNativePlugin::new()),
-        Arc::new(nacho_ui_compute::UiComputeNativePlugin::new()),
-        Arc::new(SidebarNativePlugin::new()),
-        Arc::new(ConversationNativePlugin::new()),
-        Arc::new(WorkbenchNativePlugin::new()),
-        Arc::new(nacho_plugin_usage::UsageNativePlugin::new()),
-    ]
-}
-
 impl NachoSessionDo {
-    async fn boot_kernel(&self, object_name: &str, restoring: bool) -> Result<Kernel, KernelError> {
-        let kernel = Kernel::new();
-        let storage = DoSqliteStoragePlugin::new(self.state.storage().sql(), self.hub.clone());
-        let bridge = CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone());
-        let mut plugins: Vec<Arc<dyn PluginInstance>> = vec![
-            Arc::new(storage),
-            Arc::new(CfHttpPlugin::new(self.alarms.clone())),
-            Arc::new(sandbox_cf::CfContainerBackendPlugin::new(
-                self.env.clone(),
-                self.hub.clone(),
-            )),
-            Arc::new(CfExecRouterPlugin::new(self.env.clone(), self.hub.clone())),
-            Arc::new(bridge),
-            Arc::new(kernel_control_cf::CfKernelControlPlugin::new(kernel.clone())),
-            Arc::new(SessionLogNativePlugin::new()),
-            Arc::new(LlmNativePlugin::new()),
-            Arc::new(CodeModeNativePlugin::new()),
-            Arc::new(ProjectsNativePlugin::new()),
-            Arc::new(ToolsCoreNativePlugin::new()),
-            Arc::new(CommandsNativePlugin::new()),
-            Arc::new(DurableLoopNativePlugin::new()),
-            Arc::new(OrchestrationNativePlugin::new()),
-            Arc::new(SwarmNativePlugin::new()),
-            Arc::new(GithubNativePlugin::new()),
-            Arc::new(ProvidersNativePlugin::new()),
-            Arc::new(SandboxRegistryNativePlugin::new()),
-            Arc::new(SandboxCloudflareNativePlugin::new()),
-            Arc::new(SandboxBoatNativePlugin::new()),
-            Arc::new(AcpRemoteNativePlugin::new()),
-            Arc::new(AcpHostBoatNativePlugin::new()),
-            Arc::new(nacho_acp_harness_claude::AcpHarnessClaudePlugin::new()),
-            Arc::new(nacho_acp_harness_codex::AcpHarnessCodexPlugin::new()),
-            Arc::new(nacho_acp_harness_opencode::AcpHarnessOpencodePlugin::new()),
-            Arc::new(nacho_acp_harness_vibe::AcpHarnessVibePlugin::new()),
-        ];
-        if object_name == sandbox_cf::SANDBOX_POOL_OBJECT {
-            let timer = Arc::new(alarm::TimerPlugin(self.alarms.clone()));
-            if restoring {
-                plugins.push(timer);
-            } else {
-                plugins.insert(0, timer);
-            }
-        }
-        if object_name == UI_OBJECT {
-            plugins.extend(ui_plugins());
-        }
-        for plugin in plugins {
-            kernel.register_plugin(plugin, Payload::empty()).await?;
-        }
-        sandbox_cf::seed_boat_secret(&kernel, &self.env).await;
-        sandbox_cf::sync_from_pool_if_needed(&kernel, &self.env, object_name).await;
-        kernel_control_cf::apply_persisted_disabled(&kernel).await;
-        tracing::debug!("cloud kernel booted");
-        Ok(kernel)
-    }
-
-    async fn kernel(&self, object_name: &str) -> Result<Kernel, KernelError> {
-        self.load_kernel(object_name, false).await
-    }
-
-    async fn load_kernel(&self, object_name: &str, restoring: bool) -> Result<Kernel, KernelError> {
-        let mut slot = self.kernel.lock().await;
-        if let Some(kernel) = slot.as_ref() {
-            return Ok(kernel.clone());
-        }
-        let kernel = self.boot_kernel(object_name, restoring).await?;
-        *slot = Some(kernel.clone());
-        Ok(kernel)
-    }
-
     fn status(&self, kernel: &Kernel) -> Result<Response, KernelError> {
         let mut value = serde_json::to_value(kernel.status()).map_err(json_failure)?;
         value["release"] = release();
+        value["role"] = json!(self.role);
         json_response(&value, 200)
     }
 
@@ -361,6 +252,12 @@ impl NachoSessionDo {
             return json_response(&json!({ "error": "invalid_service_path" }), 400);
         };
         let input = body_payload(req).await?;
+        if self.role == Role::Pool && service == services::SANDBOXES && method == "record_usage" {
+            let value: Value = input.parse_json()?;
+            if value.get("operation_id").is_some() {
+                return pool::usage_request(kernel, &self.state, value);
+            }
+        }
         payload_response(kernel.call_service(service, method, input).await?)
     }
 
@@ -703,7 +600,7 @@ impl NachoSessionDo {
     }
 
     async fn dispatch_ui(&self, path: &str, req: &mut Request) -> Result<Response, KernelError> {
-        let kernel = self.kernel(UI_OBJECT).await?;
+        let kernel = self.kernel().await?;
         match (req.method().as_ref(), path) {
             ("GET", "/ui") => self.ui_snapshot(&kernel).await,
             ("POST", "/ui/action") => self.ui_action(&kernel, req).await,
@@ -717,13 +614,16 @@ impl NachoSessionDo {
             let cmd = read_json(req).await?;
             return json_response(&self.alarms.apply(cmd).await?, 200);
         }
+        if self.role == Role::Pool && let Some(method) = path.strip_prefix("/pool/") {
+            return pool::dispatch(&self.kernel().await?, &self.state, method, req).await;
+        }
         if is_ui_path(&path) {
             return self.dispatch_ui(&path, req).await;
         }
         let Some((session_id, endpoint)) = split_session_path(&path) else {
             return json_response(&json!({ "error": NOT_FOUND }), 404);
         };
-        let kernel = self.kernel(session_id).await?;
+        let kernel = self.kernel().await?;
         self.dispatch_session(&kernel, session_id, endpoint, req)
             .await
     }
@@ -801,9 +701,11 @@ impl NachoSessionDo {
 
 impl DurableObject for NachoSessionDo {
     fn new(state: State, env: Env) -> Self {
+        let role = Role::of(&state, &env);
         Self {
+            role,
             kernel: Mutex::new(None),
-            alarms: Arc::new(alarm::Owner::new(&state, &env)),
+            alarms: Arc::new(alarm::Owner::new(&state, &env, role == Role::Pool)),
             hub: StreamHub::default(),
             state,
             env,
@@ -813,7 +715,7 @@ impl DurableObject for NachoSessionDo {
     async fn alarm(&self) -> worker::Result<Response> {
         let timers = self.alarms.fire().await.map_err(|e| worker::Error::RustError(e.to_string()))?;
         if !timers.is_empty() {
-            let kernel = self.load_kernel(sandbox_cf::SANDBOX_POOL_OBJECT, true).await
+            let kernel = self.load_kernel(true).await
                 .map_err(|e| worker::Error::RustError(e.to_string()))?;
             self.state.wait_until(async move {
                 for timer in timers {
