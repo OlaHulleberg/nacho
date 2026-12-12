@@ -114,7 +114,7 @@ pub(crate) async fn install_harness<H: Host>(
     let (endpoint, mut res): (AcpHostEndpoint, AcpHarnessIntegrations) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new("harness-install", "/v1/install", &body)
+        ProxyCall::new("/v1/install", &body)
             .with_timeout(PROXY_INSTALL_TIMEOUT_MS),
     )
     .await?;
@@ -155,7 +155,7 @@ pub(crate) async fn connect_integration_key<H: Host>(
     let (endpoint, mut res): (AcpHostEndpoint, AcpHarnessIntegrations) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new("integrations-key", "/v1/integrations/connect/key", &body),
+        ProxyCall::new("/v1/integrations/connect/key", &body),
     )
     .await?;
     res.host_id = endpoint.host_id.clone();
@@ -186,11 +186,7 @@ pub(crate) async fn start_integration_oauth<H: Host>(
     let (endpoint, mut attempt): (AcpHostEndpoint, AcpAuthAttempt) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new(
-            "integrations-oauth",
-            "/v1/integrations/connect/oauth",
-            &body,
-        ),
+        ProxyCall::new("/v1/integrations/connect/oauth", &body),
     )
     .await?;
     attempt.host_id = endpoint.host_id;
@@ -210,11 +206,7 @@ pub(crate) async fn disconnect_integration<H: Host>(
     let (endpoint, mut res): (AcpHostEndpoint, AcpHarnessIntegrations) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new(
-            "integrations-disconnect",
-            "/v1/integrations/disconnect",
-            &body,
-        ),
+        ProxyCall::new("/v1/integrations/disconnect", &body),
     )
     .await?;
     res.host_id = endpoint.host_id.clone();
@@ -251,7 +243,7 @@ async fn fetch_and_sync_integrations<H: Host>(
     let (endpoint, mut res): (AcpHostEndpoint, AcpHarnessIntegrations) = post_proxy_json_with_retry(
         host,
         cfg,
-        ProxyCall::new("integrations-list", "/v1/integrations/list", &body),
+        ProxyCall::new("/v1/integrations/list", &body),
     )
     .await?;
     res.host_id = endpoint.host_id.clone();

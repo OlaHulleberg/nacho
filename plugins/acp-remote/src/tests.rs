@@ -30,6 +30,7 @@ struct FakeHost {
     last_extractor: Mutex<Option<SseDeltaExtractor>>,
     mcp_token_seen_in_kv: Mutex<bool>,
     ensure_refresh_flags: Mutex<Vec<bool>>,
+    ensure_session_ids: Mutex<Vec<String>>,
     ensure_endpoint_error: Mutex<Option<HostError>>,
     fail_stale_proxy_once: Mutex<bool>,
     stream_calls: Mutex<usize>,
@@ -39,6 +40,8 @@ struct FakeHost {
     stream_response: Mutex<Option<HttpResponse>>,
     versions_response: Mutex<Option<HttpResponse>>,
     update_response: Mutex<Option<HttpResponse>>,
+    update_calls: Mutex<Vec<String>>,
+    update_phases_seen: Mutex<Vec<BTreeMap<String, nacho_contracts::acp_remote::AcpUpdatePhase>>>,
     upstream_response: Mutex<Option<HttpResponse>>,
     scheduled_timers: Mutex<Vec<String>>,
 }
@@ -116,10 +119,8 @@ impl FakeHost {
         {
             return encode(&resp);
         }
-        if req.url.ends_with("/v1/update")
-            && let Some(resp) = self.update_response.lock().unwrap().clone()
-        {
-            return encode(&resp);
+        if req.url.ends_with("/v1/update") {
+            return self.handle_update_request(req.body.as_deref());
         }
         if req.url.contains("upstream.example.com")
             && let Some(resp) = self.upstream_response.lock().unwrap().clone()
@@ -142,6 +143,54 @@ impl FakeHost {
                 "detail": "Installed"
             })
             .to_string(),
+        })
+    }
+
+    fn handle_update_request(&self, body: Option<&str>) -> Result<Value, HostError> {
+        let harness_id = body
+            .and_then(|b| serde_json::from_str::<Value>(b).ok())
+            .and_then(|v| {
+                v.pointer("/harness/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        self.update_calls.lock().unwrap().push(harness_id.clone());
+        let phases = self
+            .kv
+            .lock()
+            .unwrap()
+            .get(&(
+                crate::manifest::NAMESPACE.to_owned(),
+                "version_statuses".to_owned(),
+            ))
+            .and_then(|v| {
+                serde_json::from_value::<
+                    BTreeMap<String, nacho_contracts::acp_remote::AcpHarnessVersionStatus>,
+                >(v.clone())
+                .ok()
+            })
+            .map(|m| {
+                m.into_values()
+                    .map(|st| (st.harness_id, st.phase))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.update_phases_seen.lock().unwrap().push(phases);
+        if let Some(resp) = self.update_response.lock().unwrap().clone() {
+            return encode(&resp);
+        }
+        encode(&HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: serde_json::to_string(&nacho_contracts::acp_remote::AcpProxyUpdateRes {
+                harness_id,
+                installed: true,
+                installed_version: Some("2.0.0".to_owned()),
+                detail: Some("2.0.0".to_owned()),
+                output: Some("upgraded".to_owned()),
+            })
+            .unwrap(),
         })
     }
 
@@ -205,7 +254,13 @@ impl Host for FakeHost {
                     .get("force_refresh")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let sid = input
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
                 self.ensure_refresh_flags.lock().unwrap().push(force);
+                self.ensure_session_ids.lock().unwrap().push(sid);
                 if let Some(err) = self.ensure_endpoint_error.lock().unwrap().clone() {
                     Err(err)
                 } else {
@@ -1382,4 +1437,193 @@ fn sync_stale_status_deduplicates_and_refreshes_warm_auth_and_versions() {
         .unwrap();
     assert_eq!(third["scheduled"], false);
     assert_eq!(third["stale"], false);
+}
+
+#[test]
+fn non_turn_proxy_calls_use_empty_session_id_and_never_write_loop_status() {
+    use nacho_contracts::acp_remote::{AcpAuthAttempt, AcpAuthChallengeKind, AcpAuthState, AcpHarnessAuthReq};
+
+    let host = setup_ephemeral_host();
+    set_json_resp(
+        &host.auth_response,
+        serde_json::to_string(&AcpAuthAttempt {
+            attempt_id: "att-1".to_owned(),
+            harness_id: "demo-cli".to_owned(),
+            host_id: "custom".to_owned(),
+            challenge_kind: AcpAuthChallengeKind::AwaitApproval,
+            state: AcpAuthState::Pending,
+            verification_url: Some("https://auth.example.com".to_owned()),
+            user_code: None,
+            identity: None,
+            detail: None,
+        })
+        .unwrap(),
+    );
+    let harness_req = encode(&AcpHarnessAuthReq {
+        harness_id: "demo-cli".to_owned(),
+    })
+    .unwrap();
+    let _ = block_on(api::dispatch(&host, services::ACP_REMOTE, "start_auth", harness_req.clone())).unwrap();
+    let _ = block_on(api::dispatch(&host, services::ACP_REMOTE, "install_harness", harness_req.clone())).unwrap();
+    let _ = block_on(api::dispatch(&host, services::ACP_REMOTE, "list_integrations", harness_req.clone())).unwrap();
+    let _ = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "list_models",
+        serde_json::json!({ "protocol": "acp:demo-cli" }),
+    ))
+    .unwrap();
+    let _ = block_on(api::dispatch(&host, services::ACP_REMOTE, "check_health", Value::Null)).unwrap();
+
+    let sids = host.ensure_session_ids.lock().unwrap().clone();
+    assert!(!sids.is_empty());
+    assert!(sids.iter().all(|s| s.is_empty()));
+    let has_loop_status = host
+        .kv
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|(ns, _)| ns == "loop_status");
+    assert!(!has_loop_status);
+}
+
+fn sample_version_status(
+    id: &str,
+    installed_ver: &str,
+    latest_ver: &str,
+    phase: nacho_contracts::acp_remote::AcpUpdatePhase,
+) -> nacho_contracts::acp_remote::AcpHarnessVersionStatus {
+    nacho_contracts::acp_remote::AcpHarnessVersionStatus {
+        harness_id: id.to_owned(),
+        host_id: "http".to_owned(),
+        installed: true,
+        installed_version: Some(installed_ver.to_owned()),
+        latest_version: Some(latest_ver.to_owned()),
+        update_available: true,
+        phase,
+        message: (phase == nacho_contracts::acp_remote::AcpUpdatePhase::Updating)
+            .then(|| format!("Updating {id}...")),
+        checked_at_ms: Some(crate::updates::now_epoch_ms()),
+        updated_at_ms: None,
+    }
+}
+
+#[test]
+fn warm_version_probe_clears_interrupted_updating_phase_and_skips_already_current_reinstall() {
+    use nacho_contracts::acp_remote::{
+        AcpHarnessAuthReq, AcpHarnessVersionStatus, AcpProxyInstalledVersion,
+        AcpProxyVersionsCheckRes, AcpUpdatePhase,
+    };
+
+    let host = setup_updatable_host();
+    let stuck = BTreeMap::from([(
+        "http:demo-cli".to_owned(),
+        sample_version_status("demo-cli", "1.5.0", "2.0.0", AcpUpdatePhase::Updating),
+    )]);
+    block_on(crate::store::put(&host, crate::manifest::NAMESPACE, "version_statuses", &stuck))
+        .unwrap();
+    assert!(crate::updates::version_entry_is_stale(
+        stuck.get("http:demo-cli"),
+        crate::updates::now_epoch_ms(),
+    ));
+
+    set_json_resp(&host.upstream_response, r#"{"version":"2.0.0"}"#.to_owned());
+    set_json_resp(
+        &host.versions_response,
+        serde_json::to_string(&AcpProxyVersionsCheckRes {
+            versions: vec![AcpProxyInstalledVersion {
+                harness_id: "demo-cli".to_owned(),
+                installed: true,
+                version: Some("2.0.0".to_owned()),
+                detail: None,
+            }],
+        })
+        .unwrap(),
+    );
+
+    block_on(api::handle_event(
+        &host,
+        crate::manifest::AUTO_VERSION_CHECK_TOPIC,
+        serde_json::json!({ "mode": "stale_status" }),
+    ))
+    .unwrap();
+    let after_probe = block_on(crate::updates::load_version_statuses(&host, "http"));
+    assert_eq!(after_probe[0].phase, AcpUpdatePhase::Idle);
+    assert_eq!(after_probe[0].message, None);
+    assert_eq!(after_probe[0].installed_version.as_deref(), Some("2.0.0"));
+    assert!(!after_probe[0].update_available);
+
+    let req = encode(&AcpHarnessAuthReq {
+        harness_id: "demo-cli".to_owned(),
+    })
+    .unwrap();
+    let updated: AcpHarnessVersionStatus = serde_json::from_value(
+        block_on(api::dispatch(&host, services::ACP_REMOTE, "update_harness", req)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(updated.phase, AcpUpdatePhase::Succeeded);
+    assert!(!updated.update_available);
+    assert!(host.update_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn update_all_claims_each_cli_only_when_started_and_skips_already_current() {
+    use nacho_contracts::acp_remote::{
+        AcpHarnessVersionStatus, AcpProxyInstalledVersion, AcpProxyVersionsCheckRes, AcpUpdatePhase,
+    };
+
+    let host = setup_configured_host();
+    let mut seeded = BTreeMap::new();
+    for (id, label) in [("cli-a", "CLI A"), ("cli-b", "CLI B"), ("cli-c", "CLI C")] {
+        let _ = block_on(api::dispatch(
+            &host,
+            services::ACP_REMOTE,
+            "register_harness",
+            encode(&RegisterAcpHarnessReq {
+                harness: updatable_harness(id, label),
+            })
+            .unwrap(),
+        ))
+        .unwrap();
+        seeded.insert(
+            format!("http:{id}"),
+            sample_version_status(id, "1.0.0", "2.0.0", AcpUpdatePhase::Idle),
+        );
+    }
+    block_on(crate::store::put(&host, crate::manifest::NAMESPACE, "version_statuses", &seeded))
+        .unwrap();
+    set_json_resp(&host.upstream_response, r#"{"version":"2.0.0"}"#.to_owned());
+    let probed = vec![
+        ("cli-a", "2.0.0"),
+        ("cli-b", "1.0.0"),
+        ("cli-c", "1.0.0"),
+    ]
+    .into_iter()
+    .map(|(id, ver)| AcpProxyInstalledVersion {
+        harness_id: id.to_owned(),
+        installed: true,
+        version: Some(ver.to_owned()),
+        detail: None,
+    })
+    .collect();
+    set_json_resp(
+        &host.versions_response,
+        serde_json::to_string(&AcpProxyVersionsCheckRes { versions: probed }).unwrap(),
+    );
+
+    let results: Vec<AcpHarnessVersionStatus> = serde_json::from_value(
+        block_on(api::dispatch(&host, services::ACP_REMOTE, "update_all_harnesses", Value::Null))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|r| r.phase == AcpUpdatePhase::Succeeded));
+    assert_eq!(
+        *host.update_calls.lock().unwrap(),
+        vec!["cli-b".to_owned(), "cli-c".to_owned()]
+    );
+    let phases_seen = host.update_phases_seen.lock().unwrap().clone();
+    assert_eq!(phases_seen[0].get("cli-b"), Some(&AcpUpdatePhase::Updating));
+    assert_eq!(phases_seen[0].get("cli-c"), Some(&AcpUpdatePhase::Idle));
+    assert_eq!(phases_seen[1].get("cli-c"), Some(&AcpUpdatePhase::Updating));
 }

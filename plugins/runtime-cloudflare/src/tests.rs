@@ -941,6 +941,46 @@ fn turn_status_heals_stale_running_status_when_worker_reports_idle() {
 }
 
 #[test]
+fn turn_status_heals_legacy_starting_thread_status_when_worker_reports_idle() {
+    use nacho_contracts::tools::TurnStatusRes;
+
+    let host = with_config();
+    host.store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            ("loop_status".to_owned(), "s-legacy-start".to_owned()),
+            json!({
+                "running": true,
+                "step": 0,
+                "detail": "Starting thread..."
+            }),
+        );
+    *host.http.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
+        "status": 200,
+        "headers": {},
+        "body": json!({
+            "session_id": "s-legacy-start",
+            "running": false,
+            "step": 0,
+            "detail": Value::Null
+        }).to_string()
+    }));
+    let value =
+        dispatch(&host, "turn_status", json!({ "session_id": "s-legacy-start" })).expect("status");
+    let res: TurnStatusRes = decode(value).expect("decode");
+    assert!(!res.running);
+    let stored = host
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&("loop_status".to_owned(), "s-legacy-start".to_owned()))
+        .cloned()
+        .expect("stored status");
+    assert_eq!(stored["running"], json!(false));
+}
+
+#[test]
 fn turn_status_idle_avoids_network_probe() {
     use nacho_contracts::tools::TurnStatusRes;
 

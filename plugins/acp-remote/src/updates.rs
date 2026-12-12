@@ -156,6 +156,9 @@ pub(crate) fn version_entry_is_stale(entry: Option<&AcpHarnessVersionStatus>, no
     let Some(st) = entry else {
         return true;
     };
+    if st.phase == AcpUpdatePhase::Updating {
+        return true;
+    }
     let Some(checked) = st.checked_at_ms else {
         return true;
     };
@@ -246,7 +249,7 @@ pub(crate) async fn check_versions<H: Host>(
         post_proxy_json_with_retry(
             host,
             &cfg,
-            ProxyCall::new("version-check", "/v1/versions/check", &body),
+            ProxyCall::new("/v1/versions/check", &body),
         )
         .await?;
     merge_probed_statuses(host, &endpoint.host_id, &probed.versions, &latest).await?;
@@ -260,16 +263,86 @@ pub(crate) async fn update_harness_rpc<H: Host>(
 ) -> Result<AcpHarnessVersionStatus, HostError> {
     let cfg = load_config(host).await?;
     let harness = find_harness(host, &cfg, harness_id).await?;
+    if let Some(status) = try_complete_already_at_target(host, &cfg, &harness).await? {
+        return Ok(status);
+    }
     mark_phase_updating(host, &cfg.active_host_id, &harness).await?;
     let body = AcpProxyUpdateReq {
         harness: harness.clone(),
     };
-    let call = ProxyCall::new("harness-update", "/v1/update", &body)
-        .with_timeout(PROXY_INSTALL_TIMEOUT_MS);
+    let call = ProxyCall::new("/v1/update", &body).with_timeout(PROXY_INSTALL_TIMEOUT_MS);
     match post_proxy_json_with_retry::<_, _, AcpProxyUpdateRes>(host, &cfg, call).await {
         Ok((endpoint, res)) => finalize_update_success(host, &cfg, &endpoint, &harness, res).await,
         Err(err) => finalize_update_failure(host, &cfg.active_host_id, &harness, err.message).await,
     }
+}
+
+async fn try_complete_already_at_target<H: Host>(
+    host: &H,
+    cfg: &AcpRemoteConfig,
+    harness: &AcpHarnessProfile,
+) -> Result<Option<AcpHarnessVersionStatus>, HostError> {
+    let Some(endpoint) = resolve_warm_endpoint_no_wake(host, cfg).await else {
+        return Ok(None);
+    };
+    let Ok(probed) = probe_proxy_versions(host, &endpoint, std::slice::from_ref(harness)).await
+    else {
+        return Ok(None);
+    };
+    let Some(item) = probed.versions.into_iter().find(|v| v.harness_id == harness.id) else {
+        return Ok(None);
+    };
+    let Some(installed_ver) = item.version.as_deref().filter(|_| item.installed) else {
+        return Ok(None);
+    };
+    let cached_latest = load_status_map(host)
+        .await
+        .get(&cache_key(&endpoint.host_id, &harness.id))
+        .and_then(|st| st.latest_version.clone());
+    let target_ver = fetch_latest_version(host, harness, false)
+        .await
+        .or(cached_latest);
+    let Some(target) = target_ver.as_deref() else {
+        return Ok(None);
+    };
+    if is_newer(installed_ver, target) {
+        return Ok(None);
+    }
+    let status = complete_already_current(
+        host,
+        &endpoint.host_id,
+        &harness.id,
+        (installed_ver, target),
+    )
+    .await?;
+    Ok(Some(status))
+}
+
+async fn complete_already_current<H: Host>(
+    host: &H,
+    host_id: &str,
+    harness_id: &str,
+    versions: (&str, &str),
+) -> Result<AcpHarnessVersionStatus, HostError> {
+    let (installed_ver, target_ver) = versions;
+    let now = now_epoch_ms();
+    let status = AcpHarnessVersionStatus {
+        harness_id: harness_id.to_owned(),
+        host_id: host_id.to_owned(),
+        installed: true,
+        installed_version: Some(installed_ver.to_owned()),
+        latest_version: Some(target_ver.to_owned()),
+        update_available: false,
+        phase: AcpUpdatePhase::Succeeded,
+        message: Some(format!("Already up to date (v{installed_ver})")),
+        checked_at_ms: Some(now),
+        updated_at_ms: Some(now),
+    };
+    save_single_status(host, &status).await?;
+    clear_dismissed(host, host_id, harness_id).await;
+    schedule_clear_notice(host).await;
+    let _ = emit_updated(host).await;
+    Ok(status)
 }
 
 pub(crate) async fn update_all_harnesses_rpc<H: Host>(
@@ -299,7 +372,6 @@ pub(crate) async fn update_all_harnesses_rpc<H: Host>(
     if outdated_ids.is_empty() {
         return Ok(statuses);
     }
-    mark_batch_updating(host, &cfg.active_host_id, &harnesses, &outdated_ids).await?;
     let mut results = Vec::with_capacity(outdated_ids.len());
     for id in outdated_ids {
         match update_harness_rpc(host, &id).await {
@@ -394,32 +466,6 @@ async fn mark_phase_updating<H: Host>(
     });
     entry.phase = AcpUpdatePhase::Updating;
     entry.message = Some(format!("Updating {}...", harness.label));
-    store::put(host, NAMESPACE, VERSION_STATUSES_KEY, &map).await?;
-    emit_updated(host).await
-}
-
-async fn mark_batch_updating<H: Host>(
-    host: &H,
-    host_id: &str,
-    harnesses: &[AcpHarnessProfile],
-    ids: &[String],
-) -> Result<(), HostError> {
-    let mut map = load_status_map(host).await;
-    for id in ids {
-        let label = harnesses
-            .iter()
-            .find(|h| &h.id == id)
-            .map_or(id.as_str(), |h| h.label.as_str());
-        let key = cache_key(host_id, id);
-        let entry = map.entry(key).or_insert_with(|| AcpHarnessVersionStatus {
-            harness_id: id.clone(),
-            host_id: host_id.to_owned(),
-            installed: true,
-            ..AcpHarnessVersionStatus::default()
-        });
-        entry.phase = AcpUpdatePhase::Updating;
-        entry.message = Some(format!("Updating {label}..."));
-    }
     store::put(host, NAMESPACE, VERSION_STATUSES_KEY, &map).await?;
     emit_updated(host).await
 }
@@ -697,15 +743,6 @@ async fn merge_probed_statuses<H: Host>(
                 (Some(inst), Some(l)) => is_newer(inst, l),
                 _ => false,
             };
-        let keep_phase = prev.is_some_and(|p| p.phase == AcpUpdatePhase::Updating);
-        let (phase, message) = if keep_phase {
-            (
-                AcpUpdatePhase::Updating,
-                prev.and_then(|p| p.message.clone()),
-            )
-        } else {
-            (AcpUpdatePhase::Idle, None)
-        };
         map.insert(
             key,
             AcpHarnessVersionStatus {
@@ -715,8 +752,8 @@ async fn merge_probed_statuses<H: Host>(
                 installed_version: item.version.clone(),
                 latest_version: lat,
                 update_available,
-                phase,
-                message,
+                phase: AcpUpdatePhase::Idle,
+                message: None,
                 checked_at_ms: Some(now),
                 updated_at_ms: prev.and_then(|p| p.updated_at_ms),
             },

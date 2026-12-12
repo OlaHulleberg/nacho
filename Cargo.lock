@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-host-boat"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -2147,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -2213,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -2497,7 +2497,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2626,7 +2626,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

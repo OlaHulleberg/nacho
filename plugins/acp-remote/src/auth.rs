@@ -87,16 +87,14 @@ pub(crate) async fn mark_session_expired<H: Host>(
 type AuthCacheMap = BTreeMap<String, AcpAuthStatus>;
 
 pub(crate) struct ProxyCall<'a, Req> {
-    pub session_id: &'a str,
     pub path: &'a str,
     pub body: &'a Req,
     pub timeout_ms: Option<u64>,
 }
 
 impl<'a, Req> ProxyCall<'a, Req> {
-    pub(crate) fn new(session_id: &'a str, path: &'a str, body: &'a Req) -> Self {
+    pub(crate) fn new(path: &'a str, body: &'a Req) -> Self {
         Self {
-            session_id,
             path,
             body,
             timeout_ms: Some(PROXY_JSON_TIMEOUT_MS),
@@ -227,7 +225,7 @@ pub(crate) async fn auth_status<H: Host>(
     let (endpoint, mut status): (AcpHostEndpoint, AcpAuthStatus) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new("auth-status", "/v1/auth/status", &body),
+        ProxyCall::new("/v1/auth/status", &body),
     )
     .await?;
     status.host_id = endpoint.host_id.clone();
@@ -264,7 +262,7 @@ pub(crate) async fn start_auth<H: Host>(
     let (endpoint, mut attempt): (AcpHostEndpoint, AcpAuthAttempt) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new("auth-start", "/v1/auth/start", &body),
+        ProxyCall::new("/v1/auth/start", &body),
     )
     .await?;
     attempt.host_id = endpoint.host_id.clone();
@@ -279,7 +277,7 @@ pub(crate) async fn poll_auth<H: Host>(host: &H, req: AcpAuthPollReq) -> Result<
     let path = format!("/v1/auth/{}/poll", req.attempt_id);
     let body = json!({});
     let (endpoint, mut attempt): (AcpHostEndpoint, AcpAuthAttempt) =
-        post_proxy_json_with_retry(host, &cfg, ProxyCall::new("auth-poll", &path, &body)).await?;
+        post_proxy_json_with_retry(host, &cfg, ProxyCall::new(&path, &body)).await?;
     attempt.host_id = endpoint.host_id.clone();
     if attempt.state == AcpAuthState::SignedIn {
         persist_attempt_success(host, &cfg, &endpoint, &attempt).await;
@@ -297,7 +295,7 @@ pub(crate) async fn submit_auth<H: Host>(
         response: req.response,
     };
     let (endpoint, mut attempt): (AcpHostEndpoint, AcpAuthAttempt) =
-        post_proxy_json_with_retry(host, &cfg, ProxyCall::new("auth-respond", &path, &body))
+        post_proxy_json_with_retry(host, &cfg, ProxyCall::new(&path, &body))
             .await?;
     attempt.host_id = endpoint.host_id.clone();
     if attempt.state == AcpAuthState::SignedIn {
@@ -314,7 +312,7 @@ pub(crate) async fn cancel_auth<H: Host>(
     let path = format!("/v1/auth/{}/cancel", req.attempt_id);
     let body = json!({});
     let (_, _): (AcpHostEndpoint, Value) =
-        post_proxy_json_with_retry(host, &cfg, ProxyCall::new("auth-cancel", &path, &body)).await?;
+        post_proxy_json_with_retry(host, &cfg, ProxyCall::new(&path, &body)).await?;
     Ok(json!({ "ok": true }))
 }
 
@@ -331,7 +329,7 @@ pub(crate) async fn set_auth_key<H: Host>(
     let (endpoint, mut status): (AcpHostEndpoint, AcpAuthStatus) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new("auth-key", "/v1/auth/key", &body),
+        ProxyCall::new("/v1/auth/key", &body),
     )
     .await?;
     status.host_id = endpoint.host_id.clone();
@@ -363,7 +361,7 @@ pub(crate) async fn logout_auth<H: Host>(
     let (endpoint, mut status): (AcpHostEndpoint, AcpAuthStatus) = post_proxy_json_with_retry(
         host,
         &cfg,
-        ProxyCall::new("auth-logout", "/v1/auth/logout", &body),
+        ProxyCall::new("/v1/auth/logout", &body),
     )
     .await?;
     status.host_id = endpoint.host_id.clone();
@@ -471,11 +469,11 @@ where
     Req: Serialize,
     Res: DeserializeOwned,
 {
-    let endpoint = resolve_active_endpoint(host, cfg, call.session_id).await?;
+    let endpoint = resolve_active_endpoint(host, cfg, None).await?;
     match post_proxy_json_attempt(host, &endpoint, call.path, call.body, call.timeout_ms).await {
         Ok(res) => Ok((endpoint, res)),
         Err(ProxyPostError::Retryable(_)) if cfg.active_host_id != STATIC_HOST_ID => {
-            let refreshed = resolve_active_endpoint_opt(host, cfg, call.session_id, true).await?;
+            let refreshed = resolve_active_endpoint_opt(host, cfg, None, true).await?;
             let res =
                 post_proxy_json_attempt(host, &refreshed, call.path, call.body, call.timeout_ms)
                     .await

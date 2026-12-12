@@ -77,7 +77,7 @@ pub(crate) async fn read_usage_limits_rpc<H: Host>(
     if targets.is_empty() {
         return encode(&UsageLimitsRes::default());
     }
-    let endpoint = match resolve_active_endpoint(host, &cfg, "usage-limits").await {
+    let endpoint = match resolve_active_endpoint(host, &cfg, None).await {
         Ok(ep) => ep,
         Err(_) => return encode(&UsageLimitsRes::default()),
     };

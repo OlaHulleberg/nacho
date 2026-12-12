@@ -122,9 +122,6 @@ pub(crate) async fn turn_status<H: Host>(
     if !local.running || is_local_turn_active(&request.session_id) {
         return encode(&local);
     }
-    if local.detail.as_deref() == Some("Starting thread...") {
-        return encode(&local);
-    }
     if !should_probe_remote(&request.session_id) {
         return encode(&local);
     }
