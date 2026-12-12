@@ -92,7 +92,7 @@ jobs:
               crates/*)
                 rust_workspace=true
                 ;;
-              plugins/runtime-cloudflare/worker/*|plugins/plugin-repos/worker/*|plugins/plugin-repos/publisher/*)
+              plugins/runtime-cloudflare/worker/*|plugins/runtime-cloudflare/sandboxd/*|plugins/plugin-repos/worker/*|plugins/plugin-repos/publisher/*)
                 rust_workspace=true
                 workers=true
                 ;;
@@ -258,6 +258,13 @@ jobs:
           cache-on-failure: true
       - name: Strict Clippy (runtime-cloudflare worker wasm32)
         run: cargo clippy --manifest-path plugins/runtime-cloudflare/worker/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+      - uses: actions/setup-node@v5
+        if: github.event_name == 'pull_request'
+        with:
+          node-version: "24.24.0"
+      - name: Build and verify Cloudflare release without credentials
+        if: github.event_name == 'pull_request'
+        run: plugins/runtime-cloudflare/worker/prebuilt/build.sh "$RUNNER_TEMP/cf-worker"
       - name: Strict Clippy & Tests (plugin-repos worker)
         run: |
           cargo clippy --manifest-path plugins/plugin-repos/worker/Cargo.toml --target wasm32-unknown-unknown -- -D warnings

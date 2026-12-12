@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "plugins/runtime-cloudflare/worker/**"
+      - "plugins/runtime-cloudflare/sandboxd/**"
       - "crates/nacho-contracts/**"
       - "crates/nacho-kernel/**"
       - "plugins/*/src/**"
@@ -20,6 +21,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 concurrency:
   group: deploy-cf-worker
@@ -31,6 +34,12 @@ jobs:
     environment: production
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24.24.0"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -41,105 +50,39 @@ jobs:
           workspaces: plugins/runtime-cloudflare/worker
           shared-key: cf-worker-v1
 
-      - name: Ensure worker-build is installed
-        run: |
-          if ! command -v worker-build >/dev/null 2>&1; then
-            cargo install -q worker-build
-          fi
+      - name: Build, verify and dry-run Worker release assets
+        run: plugins/runtime-cloudflare/worker/prebuilt/build.sh dist/cf-worker
 
-      - name: Build Cloudflare Worker bundle
-        working-directory: plugins/runtime-cloudflare/worker
-        run: worker-build --release
-
-      - name: Package prebuilt worker release bundle
-        run: |
-          python3 - <<'PY'
-          import json, os, re, shutil
-          from pathlib import Path
-
-          worker_dir = Path("plugins/runtime-cloudflare/worker")
-          build_dir = worker_dir / "build"
-          out_dir = Path("dist/cf-worker")
-          out_dir.mkdir(parents=True, exist_ok=True)
-
-          worker_app = (worker_dir / "src/worker_app.rs").read_text(encoding="utf-8")
-          api_match = re.search(r"const\s+WORKER_API_VERSION:\s*u32\s*=\s*(\d+)", worker_app)
-          worker_api = int(api_match.group(1)) if api_match else 5
-
-          wrangler = (worker_dir / "wrangler.toml").read_text(encoding="utf-8")
-          date_match = re.search(r'compatibility_date\s*=\s*"([^"]+)"', wrangler)
-          compat_date = date_match.group(1) if date_match else "2026-11-01"
-          flags_match = re.search(r"compatibility_flags\s*=\s*\[([^\]]*)\]", wrangler)
-          compat_flags = (
-              re.findall(r'"([^"]+)"', flags_match.group(1))
-              if flags_match
-              else ["nodejs_compat"]
-          )
-
-          modules = []
-          shutil.copy2(worker_dir / "entry.mjs", out_dir / "entry.mjs")
-          modules.append({
-              "name": "entry.mjs",
-              "asset": "entry.mjs",
-              "content_type": "application/javascript+module",
-          })
-
-          content_types = {
-              ".js": "application/javascript+module",
-              ".mjs": "application/javascript+module",
-              ".cjs": "application/javascript",
-              ".wasm": "application/wasm",
-              ".txt": "text/plain",
-              ".json": "application/json",
-          }
-
-          for path in sorted(build_dir.rglob("*")):
-              if not path.is_file():
-                  continue
-              suffix = path.suffix.lower()
-              if suffix not in content_types:
-                  continue
-              rel_from_worker = path.relative_to(worker_dir).as_posix()
-              rel_from_build = path.relative_to(build_dir).as_posix()
-              asset_name = rel_from_build.replace("/", "__")
-              shutil.copy2(path, out_dir / asset_name)
-              modules.append({
-                  "name": rel_from_worker,
-                  "asset": asset_name,
-                  "content_type": content_types[suffix],
-              })
-
-          manifest = {
-              "worker_api": worker_api,
-              "main_module": "entry.mjs",
-              "compatibility_date": compat_date,
-              "compatibility_flags": compat_flags,
-              "modules": modules,
-          }
-          (out_dir / "manifest.json").write_text(
-              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-          )
-          print(json.dumps(manifest, indent=2))
-          PY
+      - name: Sign the release checksums
+        id: checksums
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/cf-worker/SHA256SUMS
+          create-storage-record: false
 
       - name: Publish prebuilt worker bundle to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || 'cf-worker-latest' }}
+          TARGET_SHA: ${{ github.sha }}
+          BUNDLE: ${{ steps.checksums.outputs.bundle-path }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="cf-worker-latest"
-          fi
+          set -euo pipefail
+          git check-ref-format "refs/tags/$TAG"
+          [[ "$TAG" != -* ]]
+          cp "$BUNDLE" dist/cf-worker/SHA256SUMS.sigstore.json
+          gh attestation verify dist/cf-worker/SHA256SUMS --bundle "$BUNDLE" \
+            --repo "$GH_REPO" --source-digest "$TARGET_SHA" \
+            --signer-workflow "$GH_REPO/.github/workflows/deploy-cf-worker.yml"
+          (cd dist/cf-worker && sha256sum -c SHA256SUMS)
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/cf-worker/* --clobber
           else
             gh release create "$TAG" dist/cf-worker/* \
-              --target "${{ github.sha }}" \
+              --target "$TARGET_SHA" \
               --title "Nacho Cloudflare Worker ($TAG)" \
-              --notes "Prebuilt Cloudflare Worker ES modules and WASM bundle for zero-repo deployment and 1-click updates."
+              --notes "Account-neutral cf Build Output, sandbox image, legacy Worker modules and signed SHA-256 checksums."
           fi
 
       - name: Deploy nacho-host-cf to Cloudflare
