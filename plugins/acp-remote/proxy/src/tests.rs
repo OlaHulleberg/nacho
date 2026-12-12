@@ -1404,3 +1404,34 @@ async fn authenticated_drain_waits_for_turn_and_excludes_new_work() {
     assert_eq!(drain().await.status(), 204);
     assert!(state.admission.try_read().is_err());
 }
+
+#[tokio::test]
+async fn acp_prompt_disconnect_before_first_frame_never_repeats_side_effect() {
+    let marker = std::env::temp_dir().join(crate::state::random_hex_secret().unwrap());
+    let script = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["method"] == "session/prompt":
+        with open(sys.argv[1], "a") as f:
+            f.write("executed\n")
+        break
+    print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"test"}}), flush=True)
+"#;
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let req = mock_acp_turn_req(
+        "disconnect",
+        "Test",
+        "python3",
+        vec!["-c".into(), script.into(), marker.display().to_string()],
+    );
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_cancel, cancel_rx) = tokio::sync::oneshot::channel();
+    assert!(
+        acp_stdio::run_acp_stdio(&state, &req, &tx, cancel_rx)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "executed\n");
+    std::fs::remove_file(marker).unwrap();
+}

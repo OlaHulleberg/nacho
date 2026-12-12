@@ -35,6 +35,7 @@ struct FakeHost {
     fail_stale_proxy_once: Mutex<bool>,
     stream_calls: Mutex<usize>,
     stream_error: Mutex<Option<HostError>>,
+    recover_terminal: Mutex<bool>,
     models_response: Mutex<Option<HttpResponse>>,
     auth_response: Mutex<Option<HttpResponse>>,
     stream_response: Mutex<Option<HttpResponse>>,
@@ -58,6 +59,16 @@ impl FakeHost {
                     .get(&(req.namespace, req.key))
                     .cloned();
                 encode(&KvGetRes { value })
+            }
+            "kv_compare_put" => {
+                let req: nacho_contracts::storage::KvComparePutReq = serde_json::from_value(input).unwrap();
+                let key = (req.write.namespace, req.write.key);
+                let mut kv = self.kv.lock().unwrap();
+                if kv.get(&key) != req.expected.as_ref() {
+                    return Ok(Value::Bool(false));
+                }
+                kv.insert(key, req.write.value);
+                Ok(Value::Bool(true))
             }
             "kv_put" => {
                 let req: KvPutReq = serde_json::from_value(input).unwrap();
@@ -91,8 +102,25 @@ impl FakeHost {
         }
     }
 
+    fn operation_response(req: nacho_contracts::http::HttpRequest) -> Result<Value, HostError> {
+        assert_eq!(req.method, "GET");
+        let id = req.url.rsplit('/').next().unwrap();
+        assert_eq!(id.len(), 64);
+        encode(&HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: serde_json::json!({
+                "operation_id":id, "phase":"terminal",
+                "receipt":{"type":"done","answer":"recovered"}
+            }).to_string(),
+        })
+    }
+
     fn handle_http_request(&self, input: Value) -> Result<Value, HostError> {
         let req: nacho_contracts::http::HttpRequest = serde_json::from_value(input).unwrap();
+        if *self.recover_terminal.lock().unwrap() && req.url.contains("/v1/operations/") {
+            return Self::operation_response(req);
+        }
         if req.url.starts_with("https://stale.example.com") {
             let mut fail = self.fail_stale_proxy_once.lock().unwrap();
             if *fail {
@@ -1626,4 +1654,72 @@ fn update_all_claims_each_cli_only_when_started_and_skips_already_current() {
     assert_eq!(phases_seen[0].get("cli-b"), Some(&AcpUpdatePhase::Updating));
     assert_eq!(phases_seen[0].get("cli-c"), Some(&AcpUpdatePhase::Idle));
     assert_eq!(phases_seen[1].get("cli-c"), Some(&AcpUpdatePhase::Updating));
+}
+
+#[test]
+fn disconnect_and_repeated_resume_only_read_the_original_operation() {
+    let host = setup_configured_host();
+    *host.recover_terminal.lock().unwrap() = true;
+    *host.stream_error.lock().unwrap() = Some(HostError::new("transport", "dropped"));
+    let req = sample_turn();
+    for method in [
+        "run_external_turn",
+        "resume_external_turn",
+        "run_external_turn",
+    ] {
+        let response = block_on(api::dispatch(
+            &host,
+            services::ACP_REMOTE,
+            method,
+            encode(&req).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(response["answer"], "recovered");
+    }
+    assert_eq!(*host.stream_calls.lock().unwrap(), 1);
+    assert_eq!(mcp_token_count(&host), 0);
+    let key = (
+        crate::manifest::NAMESPACE.to_owned(),
+        "operation:sess-42".to_owned(),
+    );
+    let mut kv = host.kv.lock().unwrap();
+    let receipt = kv.get_mut(&key).unwrap();
+    assert_eq!(receipt["owner_epoch"], 3);
+    assert_eq!(receipt["phase"], "completed");
+    assert!(!receipt.to_string().contains("proxy-secret"));
+    receipt["deadline"] = Value::from(0);
+    drop(kv);
+    let err = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "resume_external_turn",
+        encode(&req).unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "external_turn_interrupted");
+    assert_eq!(*host.stream_calls.lock().unwrap(), 1);
+}
+
+#[test]
+fn stale_operation_cannot_replace_a_new_owner() {
+    let host = setup_configured_host();
+    let req = sample_turn();
+    let grant = block_on(crate::grant::acquire(
+        &host,
+        &req.session_id,
+        Some("demo-cli"),
+    ))
+    .unwrap();
+    let (old, _) = block_on(crate::operation::claim(&host, &req, &grant, None)).unwrap();
+    let (current, attach) = block_on(crate::operation::claim(
+        &host,
+        &req,
+        &grant,
+        Some(old.clone()),
+    ))
+    .unwrap();
+    assert!(attach);
+    let stale = block_on(old.finish(&host, &req.session_id, true)).unwrap_err();
+    assert_eq!(stale.code, "operation_superseded");
+    block_on(current.finish(&host, &req.session_id, true)).unwrap();
 }

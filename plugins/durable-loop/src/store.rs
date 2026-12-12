@@ -127,6 +127,33 @@ pub(crate) async fn set_detail<H: Host>(host: &H, session_id: &str, step: u32, d
     let _ = put_status(host, session_id, &status).await;
 }
 
+pub(crate) async fn resume_external<H: Host>(host: &H, session: &str) -> Result<(), HostError> {
+    let mut status = load_status(host, session).await;
+    status.running = true;
+    status.external = true;
+    status.owner = Some("loop".to_owned());
+    put_status(host, session, &status).await
+}
+
+pub(crate) async fn commit_external<H: Host>(
+    host: &H,
+    previous: &LoopCheckpoint,
+    checkpoint: &LoopCheckpoint,
+) -> Result<(), HostError> {
+    let request = nacho_contracts::storage::KvComparePutReq {
+        write: KvPutReq {
+            namespace: CHECKPOINTS_NS.to_owned(),
+            key: checkpoint.session_id.clone(),
+            value: crate::host::encode(checkpoint)?,
+        },
+        expected: Some(crate::host::encode(previous)?),
+    };
+    if call_json(host, services::STORAGE, "kv_compare_put", &request).await? {
+        return Ok(());
+    }
+    Err(HostError::new("operation_superseded", "External checkpoint changed"))
+}
+
 pub(crate) async fn resume_turn<H: Host>(host: &H, session_id: &str, step: u32) {
     let mut status = load_status(host, session_id).await;
     status.running = true;
@@ -312,7 +339,11 @@ pub(crate) async fn reset_stale_running<H: Host>(host: &H) {
         if let Ok(mut status) = serde_json::from_value::<LoopStatus>(entry.value)
             && status.running
             && (status.owner.as_deref() == Some("loop")
-                || (status.detail.is_none() && !has_inline_claim))
+                || (status.detail.is_none() && !has_inline_claim)
+                || (status.external && !has_inline_claim && status.owner.is_none()
+                    && load(host, &entry.key).await.ok().flatten().is_some_and(|cp| {
+                        matches!(cp.phase, nacho_contracts::agent::LoopPhase::PendingExternal { .. })
+                    })))
         {
             status.running = false;
             status.external = false;

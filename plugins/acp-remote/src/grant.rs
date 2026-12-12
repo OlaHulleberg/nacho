@@ -11,6 +11,7 @@ use crate::{models, updates};
 
 #[derive(Deserialize)]
 pub(crate) struct Grant {
+    pub deployment_id: Option<String>,
     pub endpoint: AcpHostEndpoint,
     pub ticket: Option<Value>,
     pub harness: Option<AcpHarnessProfile>,

@@ -62,7 +62,7 @@ pub(crate) async fn run_turn<H: Host>(
     store::save(host, &checkpoint).await?;
     store::start_turn_with(host, &checkpoint.session_id, is_external).await;
     let result = run_admitted_turn(host, checkpoint, &request, external_fresh).await;
-    store::finish_turn(host, &request.session_id).await;
+    finish_owned(host, &request.session_id, &result).await;
     result
 }
 
@@ -190,8 +190,14 @@ pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Turn
     if machine::terminal(&checkpoint.phase) {
         return Ok(machine::turn_response(&checkpoint, 0));
     }
-    if matches!(checkpoint.phase, LoopPhase::PendingExternal { .. }) {
-        return fail_interrupted_external(host, &mut checkpoint).await;
+    if let LoopPhase::PendingExternal { service } = checkpoint.phase.clone() {
+        if store::status(host, &request.session_id).await?.running {
+            return Err(compact::busy(&request.session_id));
+        }
+        store::resume_external(host, &checkpoint.session_id).await?;
+        let result = external::resume(host, &mut checkpoint, &service).await;
+        finish_owned(host, &request.session_id, &result).await;
+        return result;
     }
     store::resume_turn(host, &checkpoint.session_id, checkpoint.step).await;
     emit_ui(host, &checkpoint).await;
@@ -200,19 +206,10 @@ pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Turn
     result
 }
 
-async fn fail_interrupted_external<H: Host>(
-    host: &H,
-    checkpoint: &mut LoopCheckpoint,
-) -> Result<TurnRes, HostError> {
-    if store::status(host, &checkpoint.session_id).await?.running {
-        return Err(compact::busy(&checkpoint.session_id));
+async fn finish_owned<H: Host>(host: &H, session: &str, result: &Result<TurnRes, HostError>) {
+    if !matches!(result, Err(error) if error.code == "operation_superseded") {
+        store::finish_turn(host, session).await;
     }
-    let error = "external turn interrupted and cannot be resumed";
-    machine::set_failed(checkpoint, error);
-    store::save(host, checkpoint).await?;
-    on_failure(host, checkpoint, error, Some("external_turn_interrupted")).await?;
-    store::finish_turn(host, &checkpoint.session_id).await;
-    Ok(machine::turn_response(checkpoint, 0))
 }
 
 async fn drive<H: Host>(
@@ -654,8 +651,14 @@ pub(crate) async fn cancelled<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
 ) -> Result<(), HostError> {
-    machine::set_completed(checkpoint, "Stopped.");
-    store::save(host, checkpoint).await?;
+    if matches!(checkpoint.phase, LoopPhase::PendingExternal { .. }) {
+        let previous = checkpoint.clone();
+        machine::set_completed(checkpoint, "Stopped.");
+        store::commit_external(host, &previous, checkpoint).await?;
+    } else {
+        machine::set_completed(checkpoint, "Stopped.");
+        store::save(host, checkpoint).await?;
+    }
     store::clear_stream(host, &checkpoint.session_id).await;
     store::clear_steer(host, &checkpoint.session_id).await;
     let payload = json!({

@@ -6,6 +6,7 @@ mod host;
 mod integrations;
 mod manifest;
 mod models;
+mod operation;
 mod semver;
 mod sidebar_ui;
 mod store;

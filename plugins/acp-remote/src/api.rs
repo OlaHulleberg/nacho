@@ -144,6 +144,7 @@ pub(crate) async fn dispatch<H: Host>(
             | "register_harness"
             | "unregister_harness"
             | "run_external_turn"
+            | "resume_external_turn"
             | "delete_session"
     ) && cloud::selected(host).await?
     {
@@ -193,7 +194,7 @@ async fn dispatch_remote<H: Host>(
         | "unregister_harness" | "list" | "set_config" | "set_mcp_base_url" => {
             dispatch_registry(host, method, input).await
         }
-        "run_external_turn" | "cancel_session" | "delete_session" | "sleep_host"
+        "run_external_turn" | "resume_external_turn" | "cancel_session" | "delete_session" | "sleep_host"
         | "check_health" => dispatch_session(host, method, input).await,
         "auth_status"
         | "start_auth"
@@ -225,7 +226,9 @@ async fn dispatch_session<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     match method {
-        "run_external_turn" => run_external_turn(host, decode(input)?).await,
+        "run_external_turn" | "resume_external_turn" => {
+            run_external_turn(host, decode(input)?, method == "resume_external_turn").await
+        }
         "cancel_session" => cancel_session(host, decode(input)?).await,
         "delete_session" => delete_session(host, decode(input)?).await,
         "sleep_host" => sleep_host(host, decode(input)?).await,
@@ -542,28 +545,67 @@ async fn load_stored_ext_session<H: Host>(
         .map(|rec| rec.external_session_id)
 }
 
-async fn run_external_turn<H: Host>(host: &H, req: ExternalTurnReq) -> Result<Value, HostError> {
+async fn run_external_turn<H: Host>(
+    host: &H,
+    req: ExternalTurnReq,
+    resume: bool,
+) -> Result<Value, HostError> {
     let harness_key = req
         .model_config
         .provider
         .strip_prefix("acp:")
         .unwrap_or(req.model_config.model.as_str());
-    let grant = crate::grant::acquire(host, &req.session_id, Some(harness_key)).await?;
+    let pending = if resume {
+        Some(crate::operation::pending(host, &req).await?)
+    } else {
+        None
+    };
+    let grant = match crate::grant::acquire(host, &req.session_id, Some(harness_key)).await {
+        Ok(grant) => grant,
+        Err(err) => {
+            if let Some(receipt) = pending {
+                receipt.revoke(host).await;
+                receipt.release(host).await;
+            }
+            return Err(err);
+        }
+    };
+    let result = run_granted_turn(host, req, &grant, pending).await;
+    crate::grant::release(host, grant.ticket).await;
+    result.map_err(|err| crate::grant::redact(&grant.endpoint, err))
+}
+
+async fn run_granted_turn<H: Host>(
+    host: &H,
+    req: ExternalTurnReq,
+    grant: &crate::grant::Grant,
+    pending: Option<crate::operation::Receipt>,
+) -> Result<Value, HostError> {
     let cfg = grant.config();
     let harness = grant
         .harness
+        .clone()
         .ok_or_else(|| HostError::new("acp_harness", "Missing selected harness"))?;
-    let cached_catalog = grant.catalog;
+    let (receipt, attach) = crate::operation::claim(host, &req, grant, pending).await?;
     let selected_model = selected_turn_model(&harness, &req.model_config.model);
-    let start_label = format!("Starting {}...", harness.label);
-    set_turn_detail(host, &req.session_id, Some(&start_label)).await;
     let key = ext_session_key(&req.session_id);
-    let endpoint = grant.endpoint;
-    let (stored_ext_id, mcp) = crate::host::join2(
-        load_stored_ext_session(host, &key, &harness.id, req.fresh),
-        stream::mint_mcp_binding(host, cfg.mcp_public_base_url.as_deref(), &req.session_id),
-    )
-    .await;
+    let endpoint = &grant.endpoint;
+    let (stored_ext_id, mcp) = if attach {
+        (None, None)
+    } else {
+        let label = format!("Starting {}...", harness.label);
+        set_turn_detail(host, &req.session_id, Some(&label)).await;
+        crate::host::join2(
+            load_stored_ext_session(host, &key, &harness.id, req.fresh),
+            stream::mint_mcp_binding(
+                host,
+                cfg.mcp_public_base_url.as_deref(),
+                &req.session_id,
+                &receipt.operation_id,
+            ),
+        )
+        .await
+    };
     let harness_id = harness.id.clone();
     let proxy_req = build_proxy_turn_req(
         req,
@@ -571,21 +613,24 @@ async fn run_external_turn<H: Host>(host: &H, req: ExternalTurnReq) -> Result<Va
         &cfg,
         stored_ext_id,
         ProxyTurnMeta {
-            mcp: mcp.clone(),
+            mcp,
             selected_model,
-            catalog: cached_catalog,
+            catalog: grant.catalog.clone(),
         },
     );
-    let turn_result = invoke_proxy_turn(host, &endpoint, &proxy_req)
-        .await
-        .map_err(|err| crate::grant::redact(&endpoint, err));
-    crate::grant::release(host, grant.ticket).await;
-    stream::revoke_mcp_binding(host, &mcp).await;
+    let turn_result = if attach {
+        receipt.recover(host, endpoint, &proxy_req).await
+    } else {
+        invoke_proxy_turn(host, endpoint, &proxy_req, &receipt).await
+    };
+    receipt
+        .finish(host, &proxy_req.session_id, turn_result.is_ok())
+        .await?;
     finalize_external_turn(
         host,
         &cfg,
         TurnFinalizeCtx {
-            endpoint: &endpoint,
+            endpoint,
             harness_id: &harness_id,
             session_key: &key,
         },
@@ -711,50 +756,40 @@ async fn invoke_proxy_turn<H: Host>(
     host: &H,
     endpoint: &AcpHostEndpoint,
     proxy_req: &AcpProxyTurnReq,
+    receipt: &crate::operation::Receipt,
 ) -> Result<stream::SseTurnOutcome, HostError> {
-    let url = append_url_path(&endpoint.endpoint_url, "/v1/turns/stream");
-    let body = serde_json::to_string(proxy_req)
-        .map_err(|err| HostError::new("serialize", err.to_string()))?;
-    let mut headers = endpoint.headers.clone();
-    headers.insert("content-type".to_owned(), "application/json".to_owned());
-    headers.insert("accept".to_owned(), "text/event-stream".to_owned());
-    let stream_req = HttpStreamReq {
-        method: "POST".to_owned(),
-        url: url.clone(),
-        headers: headers.clone(),
-        body: Some(body.clone()),
-        session_id: proxy_req.session_id.clone(),
-        protocol: "acp-proxy".to_owned(),
-        delta_extractor: Some(acp_delta_extractor()),
-    };
-    let (resp, streamed) = match call_json::<_, _, HttpResponse>(
+    let mut payload = encode(proxy_req)?;
+    payload["operation_id"] = json!(receipt.operation_id);
+    let response = proxy_stream(
         host,
-        services::HTTP,
-        "request_stream",
-        &stream_req,
+        endpoint,
+        &proxy_req.session_id,
+        "/v1/turns/stream",
+        Some(payload.to_string()),
     )
-    .await
-    {
-        Ok(resp) => (resp, true),
-        Err(err) if err.code == "unknown_method" || err.code == "unknown" => {
-            let fallback = HttpRequest {
-                method: "POST".to_owned(),
-                url: url.clone(),
-                headers,
-                body: Some(body),
-                timeout_ms: None,
-            };
-            (call_json(host, services::HTTP, "request", &fallback).await?, false)
-        }
-        Err(err) => return Err(err),
+    .await;
+    let result = match response {
+        Ok((body, streamed)) => parse_turn(host, endpoint, proxy_req, &body, streamed).await,
+        Err(err) => Err(err),
     };
-    if resp.status >= 400 {
-        let snippet: String = resp.body.trim().chars().take(240).collect();
-        return Err(HostError::new(
-            "acp_proxy_http",
-            format!("ACP proxy returned HTTP {}: {snippet}", resp.status),
-        ));
+    match result {
+        Err(err) if err.code != "acp_remote_turn" => {
+            match receipt.recover(host, endpoint, proxy_req).await {
+                Err(recovery) if recovery.code != "acp_remote_turn" => Err(err),
+                recovered => recovered,
+            }
+        }
+        result => result,
     }
+}
+
+pub(crate) async fn parse_turn<H: Host>(
+    host: &H,
+    endpoint: &AcpHostEndpoint,
+    proxy_req: &AcpProxyTurnReq,
+    body: &str,
+    streamed: bool,
+) -> Result<stream::SseTurnOutcome, HostError> {
     let ctx = stream::SseContext {
         session_id: &proxy_req.session_id,
         turn_id: proxy_req.turn_id,
@@ -764,7 +799,58 @@ async fn invoke_proxy_turn<H: Host>(
         model: proxy_req.model.as_deref().unwrap_or(""),
         emit_deltas: !streamed,
     };
-    stream::parse_and_emit_sse(host, &ctx, &resp.body).await
+    stream::parse_and_emit_sse(host, &ctx, body).await
+}
+
+pub(crate) async fn proxy_stream<H: Host>(
+    host: &H,
+    endpoint: &AcpHostEndpoint,
+    session: &str,
+    path: &str,
+    body: Option<String>,
+) -> Result<(String, bool), HostError> {
+    let url = append_url_path(&endpoint.endpoint_url, path);
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let mut headers = endpoint.headers.clone();
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    headers.insert("accept".to_owned(), "text/event-stream".to_owned());
+    let stream_req = HttpStreamReq {
+        method: method.to_owned(),
+        url: url.clone(),
+        headers: headers.clone(),
+        body: body.clone(),
+        session_id: session.to_owned(),
+        protocol: "acp-proxy".to_owned(),
+        delta_extractor: Some(acp_delta_extractor()),
+    };
+    let (resp, streamed) =
+        match call_json::<_, _, HttpResponse>(host, services::HTTP, "request_stream", &stream_req)
+            .await
+        {
+            Ok(resp) => (resp, true),
+            Err(err) if err.code == "unknown_method" => {
+                let fallback = HttpRequest {
+                    method: method.to_owned(),
+                    url: url.clone(),
+                    headers,
+                    body,
+                    timeout_ms: None,
+                };
+                (
+                    call_json(host, services::HTTP, "request", &fallback).await?,
+                    false,
+                )
+            }
+            Err(err) => return Err(err),
+        };
+    if resp.status >= 400 {
+        let snippet: String = resp.body.trim().chars().take(240).collect();
+        return Err(HostError::new(
+            "acp_proxy_http",
+            format!("ACP proxy returned HTTP {}: {snippet}", resp.status),
+        ));
+    }
+    Ok((resp.body, streamed))
 }
 
 fn acp_delta_extractor() -> SseDeltaExtractor {

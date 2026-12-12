@@ -54,6 +54,7 @@ pub(crate) async fn grant(
     if result["endpoint"]["host_id"] == "boat" {
         result["ticket"] = owner.hold_turn().await?;
     }
+    result["deployment_id"] = state.id().to_string().into();
     result["revision"] = revision.into();
     result["expires_at_ms"] = (js_sys::Date::now() as u64 + 30_000).into();
     json_response(&result, 200)

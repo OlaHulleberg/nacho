@@ -12,9 +12,10 @@ pub(crate) async fn mint_mcp_binding<H: Host>(
     host: &H,
     base_url: Option<&str>,
     session_id: &str,
+    operation_id: &str,
 ) -> Option<AcpMcpBinding> {
     let base = base_url.map(str::trim).filter(|s| !s.is_empty())?;
-    let token = generate_turn_token()?;
+    let token = generate_turn_token(operation_id)?;
     if store::put(host, MCP_TOKENS_NAMESPACE, &token, &session_id.to_owned())
         .await
         .is_err()
@@ -26,12 +27,6 @@ pub(crate) async fn mint_mcp_binding<H: Host>(
         token,
         server_name: "nacho".to_owned(),
     })
-}
-
-pub(crate) async fn revoke_mcp_binding<H: Host>(host: &H, binding: &Option<AcpMcpBinding>) {
-    if let Some(binding) = binding {
-        let _ = store::delete(host, MCP_TOKENS_NAMESPACE, &binding.token).await;
-    }
 }
 
 pub(crate) struct SseContext<'a> {
@@ -225,10 +220,9 @@ async fn emit_best_effort<H: Host>(host: &H, topic: &str, data: Value) {
     let _ = host.emit(topic, data).await;
 }
 
-fn generate_turn_token() -> Option<String> {
+fn generate_turn_token(operation_id: &str) -> Option<String> {
     let bytes = random_bytes_32()?;
-    let mut out = String::with_capacity(5 + 64);
-    out.push_str("nmcp_");
+    let mut out = format!("nmcp_{operation_id}_");
     for b in bytes {
         out.push_str(&format!("{b:02x}"));
     }
@@ -236,14 +230,14 @@ fn generate_turn_token() -> Option<String> {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn random_bytes_32() -> Option<[u8; 32]> {
+pub(crate) fn random_bytes_32() -> Option<[u8; 32]> {
     let mut buf = [0_u8; 32];
     getrandom::fill(&mut buf).ok()?;
     Some(buf)
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-fn random_bytes_32() -> Option<[u8; 32]> {
+pub(crate) fn random_bytes_32() -> Option<[u8; 32]> {
     use js_sys::{Array, Function, Reflect, Uint8Array};
     use wasm_bindgen::{JsCast, JsValue};
 
