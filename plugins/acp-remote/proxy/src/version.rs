@@ -124,18 +124,26 @@ pub(crate) async fn update_harness(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Harness does not declare an update command".to_owned())?;
-    let _guard = HarnessUpdateGuard::acquire(&state.updating_harnesses, &req.harness.id)?;
+    run_install_or_update(state, &req.harness, update_cmd).await
+}
+
+pub(crate) async fn run_install_or_update(
+    state: &ProxyState,
+    harness: &AcpHarnessProfile,
+    command: &str,
+) -> Result<AcpProxyUpdateRes, String> {
+    let _guard = HarnessUpdateGuard::acquire(&state.updating_harnesses, &harness.id)?;
     state
-        .evict_warm_for_harness(&req.harness.id, &req.harness.command)
+        .evict_warm_for_harness(&harness.id, &harness.command)
         .await?;
-    let output = run_update_shell(&req.harness, update_cmd).await;
+    let output = run_update_shell(harness, command).await;
     let _ = state
-        .evict_warm_for_harness(&req.harness.id, &req.harness.command)
+        .evict_warm_for_harness(&harness.id, &harness.command)
         .await;
     let tail = output?;
-    let probed = probe_harness_version(&req.harness).await;
+    let probed = probe_harness_version(harness).await;
     Ok(AcpProxyUpdateRes {
-        harness_id: req.harness.id.clone(),
+        harness_id: harness.id.clone(),
         installed: probed.installed,
         installed_version: probed.version,
         detail: probed.detail,

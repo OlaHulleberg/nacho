@@ -899,8 +899,8 @@ fn mock_integration_harness(id: &str, script: &str) -> AcpHarnessProfile {
                 list_path: "/api/integration".to_owned(),
                 connect_key_path: "/api/integration/{integration_id}/connect/key".to_owned(),
                 connect_oauth_path: "/api/integration/{integration_id}/connect/oauth".to_owned(),
-                poll_oauth_path: "/api/integration/attempt/{attempt_id}".to_owned(),
-                complete_oauth_path: "/api/integration/attempt/{attempt_id}/complete".to_owned(),
+                poll_oauth_path: "/api/integration/{integration_id}/connect/oauth/{attempt_id}".to_owned(),
+                complete_oauth_path: "/api/integration/{integration_id}/connect/oauth/{attempt_id}/complete".to_owned(),
                 delete_credential_path: "/api/credential/{credential_id}".to_owned(),
             }),
             ..AcpHarnessAuthSpec::default()
@@ -950,10 +950,10 @@ while True:
         continue
     if expected not in data:
         body = json.dumps({"error": "unauthorized"}).encode()
-        resp = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+        resp = b"HTTP/1.0 401 Unauthorized\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
     else:
         body = json.dumps({"data": [{"id": "demo", "name": "Demo", "methods": [{"type": "key"}], "connections": []}]}).encode()
-        resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+        resp = b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
     conn.sendall(resp)
     conn.close()
 "#;
@@ -979,6 +979,10 @@ while True:
 
 #[test]
 fn extract_semver_handles_common_cli_outputs() {
+    assert_eq!(
+        crate::version::extract_semver("opencode v2.5.1\n").as_deref(),
+        Some("2.5.1")
+    );
     assert_eq!(
         crate::version::extract_semver("codex-cli 0.118.0\n"),
         Some("0.118.0".to_owned())
@@ -1434,4 +1438,62 @@ for line in sys.stdin:
     );
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "executed\n");
     std::fs::remove_file(marker).unwrap();
+}
+
+#[tokio::test]
+async fn auth_list_distinguishes_empty_and_stored_integrations() {
+    use nacho_contracts::acp_remote::{AcpAuthState, AcpProxyAuthStatusReq};
+
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    for (output, expected) in [
+        ("No authenticated integrations", AcpAuthState::SignedOut),
+        ("Provider  API key                     stored", AcpAuthState::SignedIn),
+    ] {
+        let harness = cli_status_harness("list", &format!("echo '{output}'"));
+        let status = crate::auth::check_status(&state, &AcpProxyAuthStatusReq { harness }).await;
+        assert_eq!(status.state, expected);
+    }
+}
+
+#[tokio::test]
+async fn explicit_integration_install_runs_even_when_cli_exists() {
+    use nacho_contracts::acp_remote::AcpProxyInstallReq;
+
+    let mut harness = mock_integration_harness("existing", "");
+    harness.auth.as_mut().unwrap().install_command =
+        Some("echo 'migration failed' >&2; exit 1".to_owned());
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let error = crate::integrations::install_harness(&state, &AcpProxyInstallReq { harness })
+        .await
+        .unwrap_err();
+    assert!(error.contains("migration failed"), "{error}");
+}
+
+#[tokio::test]
+async fn integration_oauth_uses_form_answer_and_pasted_callback() {
+    use nacho_contracts::acp_remote::{
+        AcpAuthChallengeKind, AcpAuthState, AcpProxyIntegrationOAuthReq,
+    };
+
+    let script = include_str!("../tests/integration_daemon.py");
+    let harness = mock_integration_harness("mock-oauth", script);
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let req = AcpProxyIntegrationOAuthReq {
+        harness,
+        integration_id: "test".to_owned(),
+        method_id: "browser".to_owned(),
+        answers: BTreeMap::new(),
+        timeout_secs: None,
+    };
+    let attempt = crate::integrations::start_oauth(&state, &req).await.unwrap();
+    assert_eq!(attempt.challenge_kind, AcpAuthChallengeKind::AwaitApproval);
+    let pending = crate::auth::poll_auth(&state, &attempt.attempt_id)
+        .await
+        .unwrap();
+    assert_eq!(pending.state, AcpAuthState::Pending);
+    let callback = "http://127.0.0.1:1234/callback?code=test";
+    let done = crate::auth::respond_auth(&state, &attempt.attempt_id, callback)
+        .await
+        .unwrap();
+    assert_eq!(done.state, AcpAuthState::SignedIn);
 }

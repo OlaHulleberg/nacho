@@ -88,6 +88,7 @@ pub(crate) struct RemoteOAuthAttempt {
     pub integration_id: String,
     pub integration_name: String,
     pub remote_attempt_id: String,
+    pub accepts_pasted_callback: bool,
 }
 
 pub(crate) async fn install_harness(
@@ -99,8 +100,14 @@ pub(crate) async fn install_harness(
         .auth
         .as_ref()
         .ok_or_else(|| "Harness does not declare an installation method".to_owned())?;
-    ensure_cli_installed_with(&req.harness.command, &req.harness.launch.extra_path_dirs, spec)
-        .await?;
+    if spec.integration_api.is_some()
+        && let Some(command) = spec.install_command.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        crate::version::run_install_or_update(state, &req.harness, command).await?;
+    } else {
+        ensure_cli_installed_with(&req.harness.command, &req.harness.launch.extra_path_dirs, spec)
+            .await?;
+    }
     if !binary_exists_with(&req.harness.command, &req.harness.launch.extra_path_dirs) {
         return Err(format!(
             "`{}` was not found after running installer",
@@ -202,12 +209,11 @@ pub(crate) async fn connect_key(
     }
     let current = fetch_integrations_populated(state, &req.harness, api).await?;
     let method = find_key_method(&current, &req.integration_id);
-    let answers = merge_form_answers(method, &req.answers);
-    let mut payload = json!({ "key": secret });
-    if let Some(label) = answers.get("label").cloned()
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("label".to_owned(), label);
+    let mut answers = merge_form_answers(method, &req.answers);
+    let label = answers.remove("label");
+    let mut payload = json!({ "key": secret, "answer": answers });
+    if let Some(label) = label {
+        payload["label"] = label;
     }
     let path = render_path(&api.connect_key_path, &[("integration_id", &req.integration_id)]);
     let call = DaemonCall::new(Method::POST, &path, Some(payload));
@@ -231,7 +237,7 @@ pub(crate) async fn start_oauth(
     let answers = merge_form_answers(method, &req.answers);
     let payload = json!({
         "methodID": req.method_id,
-        "inputs": Value::Object(answers),
+        "answer": answers,
     });
     let path = render_path(&api.connect_oauth_path, &[("integration_id", &req.integration_id)]);
     let call = DaemonCall::new(Method::POST, &path, Some(payload));
@@ -275,6 +281,7 @@ async fn build_oauth_attempt(
             integration_id: req.integration_id.clone(),
             integration_name,
             remote_attempt_id,
+            accepts_pasted_callback: data.get("paste").and_then(Value::as_bool).unwrap_or(false),
         }),
         expires_at: Instant::now() + Duration::from_secs(timeout_secs),
     }));
@@ -373,7 +380,9 @@ pub(crate) async fn complete_remote_oauth(
     code: &str,
     snapshot: &mut AcpAuthAttempt,
 ) -> Result<(), String> {
-    if let Some(local_url) = parse_loopback_callback_url(code) {
+    if !remote.accepts_pasted_callback
+        && let Some(local_url) = parse_loopback_callback_url(code)
+    {
         replay_loopback_callback(&local_url).await?;
         for _ in 0..10 {
             poll_remote_oauth(state, remote, snapshot).await?;
@@ -698,6 +707,7 @@ async fn fetch_integrations_populated(
     };
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     let call = DaemonCall::new(Method::GET, &api.list_path, None);
+    let mut previous = Vec::new();
     loop {
         let (status, body) = match daemon_request(state, &endpoint, &call).await {
             Ok(res) => res,
@@ -712,10 +722,12 @@ async fn fetch_integrations_populated(
             return Err(extract_api_error(&body, status));
         }
         let parsed = parse_integrations_json(&body, &harness.id)?;
-        if !parsed.is_empty() || Instant::now() >= deadline {
+        let settled = !endpoint.freshly_spawned || parsed == previous;
+        if (!parsed.is_empty() && settled) || Instant::now() >= deadline {
             return Ok(parsed);
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        previous = parsed;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
