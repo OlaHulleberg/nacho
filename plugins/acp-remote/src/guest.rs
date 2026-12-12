@@ -4,7 +4,10 @@ use serde_json::Value;
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on};
-use crate::manifest::{ID, PROVIDES, REQUIRES, UI_SERVICE, VERSION};
+use crate::manifest::{
+    AUTO_VERSION_CHECK_TOPIC, CLEAR_UPDATE_NOTICE_TOPIC, ID, PROVIDES, REQUIRES, UI_SERVICE,
+    VERSION,
+};
 
 #[derive(Clone, Copy)]
 struct WasmHost {
@@ -54,6 +57,8 @@ impl NachoPlugin for AcpRemotePlugin {
         let _ = ctx.provide_service(services::ACP_REMOTE)?;
         let _ = ctx.provide_service(UI_SERVICE)?;
         let _ = ctx.intercept(topics::AGENT_PRE_TURN, 100)?;
+        let _ = ctx.subscribe(AUTO_VERSION_CHECK_TOPIC)?;
+        let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)
     }
@@ -70,6 +75,12 @@ impl NachoPlugin for AcpRemotePlugin {
         let output =
             block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
         Payload::json(&output)
+    }
+
+    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
+        let value = request_json(&data)?;
+        let host = WasmHost { ctx };
+        block_on(api::handle_event(&host, topic, value)).map_err(plugin_error)
     }
 
     fn on_intercept(

@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
-    AcpImageDelivery, AcpMcpDelivery, AcpPermissionBinding, AcpProtocol,
+    AcpHarnessUpdateSpec, AcpImageDelivery, AcpLatestVersionSource, AcpMcpDelivery,
+    AcpPermissionBinding, AcpProtocol,
 };
 use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
@@ -60,6 +61,7 @@ pub fn profile() -> AcpHarnessProfile {
             acp_auth_method: Some("browser-auth-delegated".to_owned()),
             integration_api: None,
         }),
+        update: Some(update_spec()),
         models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
@@ -82,4 +84,15 @@ fn vibe_permission_modes() -> BTreeMap<PermissionMode, AcpPermissionBinding> {
         (PermissionMode::AutoAcceptEdits, binding("accept-edits")),
         (PermissionMode::FullAccess, binding("auto-approve")),
     ])
+}
+
+fn update_spec() -> AcpHarnessUpdateSpec {
+    AcpHarnessUpdateSpec {
+        version_args: vec!["--version".to_owned()],
+        latest_source: Some(AcpLatestVersionSource::JsonHttp {
+            url: "https://pypi.org/pypi/mistral-vibe/json".to_owned(),
+            pointer: "/info/version".to_owned(),
+        }),
+        update_command: Some("curl -LsSf https://mistral.ai/vibe/install.sh | bash".to_owned()),
+    }
 }

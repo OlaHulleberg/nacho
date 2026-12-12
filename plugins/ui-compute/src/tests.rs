@@ -396,6 +396,7 @@ fn sample_harness() -> AcpHarnessProfile {
             acp_auth_method: None,
             integration_api: None,
         }),
+        update: None,
         models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
@@ -452,6 +453,7 @@ fn sample_acp() -> ListAcpRemoteRes {
             checked_at_ms: None,
         }],
         harness_integrations: Vec::new(),
+        version_statuses: Vec::new(),
     }
 }
 

@@ -9,6 +9,7 @@ mod models;
 mod persistent_cli;
 mod state;
 mod thread_rpc;
+mod version;
 #[cfg(test)]
 mod tests;
 
@@ -27,7 +28,8 @@ use nacho_contracts::acp_remote::{
     AcpProtocol, AcpProxyAuthKeyReq, AcpProxyAuthRespondReq, AcpProxyAuthStartReq,
     AcpProxyAuthStatusReq, AcpProxyDeleteReq, AcpProxyInstallReq,
     AcpProxyIntegrationDisconnectReq, AcpProxyIntegrationKeyReq, AcpProxyIntegrationOAuthReq,
-    AcpProxyIntegrationsListReq, AcpProxyModelsReq, AcpProxyTurnReq,
+    AcpProxyIntegrationsListReq, AcpProxyModelsReq, AcpProxyTurnReq, AcpProxyUpdateReq,
+    AcpProxyVersionsCheckReq,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -35,7 +37,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::state::ProxyState;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PROXY_API: u32 = 13;
+const PROXY_API: u32 = 14;
 const SSE_KEEPALIVE_SECS: u64 = 15;
 
 struct CliArgs {
@@ -133,6 +135,8 @@ pub(crate) fn router(state: ProxyState) -> Router {
         .route("/v1/auth/key", post(auth_set_key))
         .route("/v1/auth/logout", post(auth_logout))
         .route("/v1/install", post(install_harness))
+        .route("/v1/versions/check", post(check_versions))
+        .route("/v1/update", post(update_harness))
         .route("/v1/integrations/list", post(integrations_list))
         .route("/v1/integrations/connect/key", post(integrations_connect_key))
         .route(
@@ -406,6 +410,33 @@ async fn install_harness(
     }
     state.touch_global().await;
     match integrations::install_harness(&state, &req).await {
+        Ok(res) => Json(res).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    }
+}
+
+async fn check_versions(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyVersionsCheckReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    Json(version::check_versions(&req).await).into_response()
+}
+
+async fn update_harness(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyUpdateReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    match version::update_harness(&state, &req).await {
         Ok(res) => Json(res).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
     }

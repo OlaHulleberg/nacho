@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use nacho_contracts::acp_remote::{AcpMcpBinding, AcpProxyTurnReq};
@@ -148,6 +148,7 @@ fn evict_excess_warm(sessions: &mut HashMap<String, SessionRecord>, keep_session
 
 pub(crate) struct ActiveTurn {
     pub cancel_tx: Option<oneshot::Sender<()>>,
+    pub active_command: Option<String>,
 }
 
 pub(crate) struct SessionRecord {
@@ -172,6 +173,7 @@ pub(crate) struct ProxyState {
     pub sessions: Arc<Mutex<HashMap<String, SessionRecord>>>,
     pub auth_attempts: Arc<Mutex<HashMap<String, Arc<Mutex<AuthAttemptRecord>>>>>,
     pub integration_daemons: Arc<Mutex<HashMap<String, WarmIntegrationDaemon>>>,
+    pub updating_harnesses: Arc<StdMutex<HashSet<String>>>,
     pub last_global_activity: Arc<Mutex<Instant>>,
 }
 
@@ -198,6 +200,7 @@ impl ProxyState {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             auth_attempts: Arc::new(Mutex::new(HashMap::new())),
             integration_daemons: Arc::new(Mutex::new(HashMap::new())),
+            updating_harnesses: Arc::new(StdMutex::new(HashSet::new())),
             last_global_activity: Arc::new(Mutex::new(Instant::now())),
         })
     }
@@ -328,7 +331,62 @@ impl ProxyState {
         entry.active_mcp = req.mcp.clone();
         entry.active_turn = Some(ActiveTurn {
             cancel_tx: Some(cancel_tx),
+            active_command: Some(req.harness.command.clone()),
         });
+    }
+
+    pub(crate) async fn evict_warm_for_harness(
+        &self,
+        harness_id: &str,
+        command: &str,
+    ) -> Result<(), String> {
+        let mut acp_victims: Vec<WarmAcpProcess> = Vec::new();
+        let mut cli_victims: Vec<WarmCliProcess> = Vec::new();
+        let mut rpc_victims: Vec<WarmRpcProcess> = Vec::new();
+        {
+            let mut guard = self.sessions.lock().await;
+            let busy = guard.values().any(|rec| {
+                rec.active_turn
+                    .as_ref()
+                    .and_then(|turn| turn.active_command.as_deref())
+                    == Some(command)
+            });
+            if busy {
+                return Err(format!(
+                    "Cannot update `{command}` while an active turn is running"
+                ));
+            }
+            for rec in guard.values_mut() {
+                if rec.warm_acp.as_ref().is_some_and(|p| p.command == command)
+                    && let Some(p) = rec.warm_acp.take()
+                {
+                    acp_victims.push(p);
+                }
+                if rec.warm_cli.as_ref().is_some_and(|p| p.command == command)
+                    && let Some(p) = rec.warm_cli.take()
+                {
+                    cli_victims.push(p);
+                }
+                if rec.warm_rpc.as_ref().is_some_and(|p| p.command == command)
+                    && let Some(p) = rec.warm_rpc.take()
+                {
+                    rpc_victims.push(p);
+                }
+            }
+        }
+        for mut proc in acp_victims {
+            let _ = proc.child.kill().await;
+        }
+        for mut proc in cli_victims {
+            let _ = proc.child.kill().await;
+        }
+        for mut proc in rpc_victims {
+            let _ = proc.child.kill().await;
+        }
+        if let Some(mut daemon) = self.integration_daemons.lock().await.remove(harness_id) {
+            let _ = daemon.child.kill().await;
+        }
+        Ok(())
     }
 
     pub(crate) async fn clear_turn(&self, session_id: &str) {

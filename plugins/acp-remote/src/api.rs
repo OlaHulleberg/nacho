@@ -2,11 +2,12 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::acp_remote::{
-    AcpAuthState, AcpConfigField, AcpDiscoveredCatalog, AcpHarnessProfile, AcpHostDescriptor,
-    AcpHostEndpoint, AcpHostKind, AcpHostReadiness, AcpHostStatusRes, AcpProxyDeleteReq,
-    AcpProxyTurnReq, AcpRemoteConfig, AcpRemoteSyncPayload, AcpSessionReq, EnsureAcpEndpointReq,
-    ListAcpRemoteRes, RegisterAcpHarnessReq, RegisterAcpHostReq, SetAcpHostEnabledReq,
-    UnregisterAcpHarnessReq, UnregisterAcpHostReq,
+    AcpAuthState, AcpCheckVersionsReq, AcpConfigField, AcpDiscoveredCatalog, AcpDismissUpdateReq,
+    AcpHarnessAuthReq, AcpHarnessProfile, AcpHostDescriptor, AcpHostEndpoint, AcpHostKind,
+    AcpHostReadiness, AcpHostStatusRes, AcpProxyDeleteReq, AcpProxyTurnReq, AcpRemoteConfig,
+    AcpRemoteSyncPayload, AcpSessionReq, AcpUpdatePhase, EnsureAcpEndpointReq, ListAcpRemoteRes,
+    RegisterAcpHarnessReq, RegisterAcpHostReq, SetAcpHostEnabledReq, UnregisterAcpHarnessReq,
+    UnregisterAcpHostReq,
 };
 use nacho_contracts::agent::{ExternalTurnReq, ExternalTurnRes, PreTurnPayload};
 use nacho_contracts::http::{
@@ -24,12 +25,15 @@ use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::integrations;
 use crate::manifest::{
     CONFIG_KEY, HARNESSES_KEY, HOSTS_KEY, ID, NAMESPACE, PROVIDER_ID, SETTINGS_SECTION_ID,
-    SETTINGS_SLOT, STATIC_HOST_ID, UI_SERVICE, UI_SHELL_SERVICE,
+    SETTINGS_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_FOOTER_SLOT, SIDEBAR_UPDATES_COMPACT_ID,
+    SIDEBAR_UPDATES_ID, STATIC_HOST_ID, UI_SERVICE, UI_SHELL_SERVICE,
 };
 use crate::models;
+use crate::sidebar_ui;
 use crate::store;
 use crate::stream;
 use crate::ui;
+use crate::updates;
 
 const ACCESS_ID_HEADER: &str = "CF-Access-Client-Id";
 const ACCESS_SECRET_HEADER: &str = "CF-Access-Client-Secret";
@@ -44,22 +48,52 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         "order": 36
     });
     let _ = call_void(host, UI_SHELL_SERVICE, "register_settings_section", &section).await;
-    let slot = json!({
-        "id": "nacho.acp-remote.settings",
-        "plugin_id": ID,
-        "service": UI_SERVICE,
-        "slot": SETTINGS_SLOT,
-        "priority": 100,
-        "scoped_invalidation": true
-    });
-    let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &slot).await;
+    register_slot(host, "nacho.acp-remote.settings", SETTINGS_SLOT, 100).await;
+    register_slot(host, SIDEBAR_UPDATES_ID, SIDEBAR_FOOTER_SLOT, 20).await;
+    register_slot(
+        host,
+        SIDEBAR_UPDATES_COMPACT_ID,
+        SIDEBAR_FOOTER_COMPACT_SLOT,
+        20,
+    )
+    .await;
     let cfg = load_config(host).await?;
     sync_provider_preset(host, &cfg).await;
+    updates::schedule_startup_check(host).await;
     Ok(())
+}
+
+async fn register_slot<H: Host>(host: &H, id: &str, slot: &str, priority: i32) {
+    let req = json!({
+        "id": id,
+        "plugin_id": ID,
+        "service": UI_SERVICE,
+        "slot": slot,
+        "priority": priority,
+        "scoped_invalidation": true
+    });
+    let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &req).await;
+}
+
+pub(crate) async fn handle_event<H: Host>(
+    host: &H,
+    topic: &str,
+    payload: Value,
+) -> Result<(), HostError> {
+    updates::handle_event(host, topic, payload).await
 }
 
 #[cfg(feature = "native")]
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    let _ = call_void(
+        host,
+        services::TIMER,
+        "cancel_owner",
+        &nacho_contracts::timer::CancelOwnerTimersReq {
+            owner_plugin_id: ID.to_owned(),
+        },
+    )
+    .await;
     let _ = call_void(host, UI_SHELL_SERVICE, "unregister_plugin", &json!({ "plugin_id": ID })).await;
     let _ = call_void(
         host,
@@ -120,8 +154,28 @@ pub(crate) async fn dispatch<H: Host>(
         }
         "refresh_models" => models::refresh_models_rpc(host, decode(input)?).await,
         "list_models" => models::list_models_rpc(host, input).await,
+        "check_versions" | "update_harness" | "update_all_harnesses" | "dismiss_update" => {
+            dispatch_updates(host, method, input).await
+        }
         "export_sync" => export_sync(host).await,
         "import_sync" => import_sync(host, decode(input)?).await,
+        _ => Err(unknown(services::ACP_REMOTE, method)),
+    }
+}
+
+async fn dispatch_updates<H: Host>(
+    host: &H,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    match method {
+        "check_versions" => updates::check_versions_rpc(host, input).await,
+        "update_harness" => {
+            let req: AcpHarnessAuthReq = decode(input)?;
+            encode(&updates::update_harness_rpc(host, &req.harness_id).await?)
+        }
+        "update_all_harnesses" => encode(&updates::update_all_harnesses_rpc(host).await?),
+        "dismiss_update" => updates::dismiss_update_rpc(host, input).await,
         _ => Err(unknown(services::ACP_REMOTE, method)),
     }
 }
@@ -178,14 +232,44 @@ async fn dispatch_ui<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     match method {
-        "render_ui" => render_ui(host).await,
+        "render_ui" => render_ui(host, &input).await,
         "ui_action" => ui_action(host, decode(input)?).await,
         _ => Err(unknown(UI_SERVICE, method)),
     }
 }
 
-async fn render_ui<H: Host>(host: &H) -> Result<Value, HostError> {
+async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError> {
+    let slot = input
+        .get("slot")
+        .and_then(Value::as_str)
+        .unwrap_or(SETTINGS_SLOT);
     let snapshot = build_snapshot(host).await?;
+    if slot == SIDEBAR_FOOTER_SLOT {
+        let dismissed = updates::load_dismissed_for_host(host, &snapshot.active_host_id).await;
+        let Some(root) = sidebar_ui::render_sidebar_strip(&snapshot, &dismissed) else {
+            return Ok(Value::Null);
+        };
+        return encode(&UiSurface {
+            id: SIDEBAR_UPDATES_ID.to_owned(),
+            plugin_id: ID.to_owned(),
+            service: UI_SERVICE.to_owned(),
+            priority: 20,
+            root,
+        });
+    }
+    if slot == SIDEBAR_FOOTER_COMPACT_SLOT {
+        let dismissed = updates::load_dismissed_for_host(host, &snapshot.active_host_id).await;
+        let Some(root) = sidebar_ui::render_compact_strip(&snapshot, &dismissed) else {
+            return Ok(Value::Null);
+        };
+        return encode(&UiSurface {
+            id: SIDEBAR_UPDATES_COMPACT_ID.to_owned(),
+            plugin_id: ID.to_owned(),
+            service: UI_SERVICE.to_owned(),
+            priority: 20,
+            root,
+        });
+    }
     let surface = UiSurface {
         id: "nacho.acp-remote.settings".to_owned(),
         plugin_id: ID.to_owned(),
@@ -205,6 +289,10 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
         "toggle_harness" => action_toggle_harness(host, &req.payload).await?,
         "toggle_mcp_only" => action_toggle_mcp_only(host, &req.payload).await?,
         "check_health" => action_check_health(host).await?,
+        "check_versions" => action_check_versions(host, &req.payload).await?,
+        "update_harness" => action_update_harness(host, &req.payload).await?,
+        "update_all_harnesses" => action_update_all_harnesses(host).await?,
+        "dismiss_update" => action_dismiss_update(host, &req.payload).await?,
         other => failed(format!("unsupported ACP action: {other}")),
     };
     encode(&res)
@@ -419,6 +507,7 @@ async fn run_external_turn<H: Host>(
             catalog: cached_catalog,
         },
     );
+    let endpoint_for_check = endpoint.clone();
     let turn_result = invoke_proxy_turn_with_wake(
         host,
         &cfg,
@@ -431,11 +520,12 @@ async fn run_external_turn<H: Host>(
     let outcome = turn_result?;
     if let Some(ext_id) = outcome.external_session_id {
         let rec = StoredExternalSession {
-            harness_id,
+            harness_id: harness_id.clone(),
             external_session_id: ext_id,
         };
         let _ = store::put(host, NAMESPACE, &key, &rec).await;
     }
+    updates::maybe_schedule_piggyback(host, &endpoint_for_check, Some(&harness_id)).await;
     encode(&ExternalTurnRes {
         answer: outcome.answer,
     })
@@ -708,6 +798,7 @@ async fn run_health_check<H: Host>(host: &H) -> Result<AcpHostStatusRes, HostErr
     } else {
         format!("/health?bins={}", bins.join(","))
     };
+    let endpoint_for_check = endpoint.clone();
     let url = append_url_path(&endpoint.endpoint_url, &suffix);
     let http_req = HttpRequest {
         method: "GET".to_owned(),
@@ -723,6 +814,7 @@ async fn run_health_check<H: Host>(host: &H) -> Result<AcpHostStatusRes, HostErr
             format!("ACP proxy health check returned HTTP {}", resp.status),
         ));
     }
+    updates::maybe_schedule_piggyback(host, &endpoint_for_check, None).await;
     let parsed: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
     let detected: Vec<String> = parsed
         .get("detected_harnesses")
@@ -973,6 +1065,87 @@ async fn action_check_health<H: Host>(host: &H) -> Result<UiActionRes, HostError
     }
 }
 
+async fn action_check_versions<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let req = AcpCheckVersionsReq {
+        force: payload
+            .get("force")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        harness_id: payload
+            .get("harness_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    };
+    match updates::check_versions(host, &req).await {
+        Ok(statuses) => {
+            let outdated = statuses.iter().filter(|s| s.update_available).count();
+            let msg = match outdated {
+                0 => "All installed CLIs are up to date".to_owned(),
+                1 => "1 CLI update available".to_owned(),
+                n => format!("{n} CLI updates available"),
+            };
+            Ok(ok_res(Some(msg)))
+        }
+        Err(err) => Ok(failed(err.message)),
+    }
+}
+
+async fn action_update_harness<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(id) = payload.get("harness_id").and_then(Value::as_str) else {
+        return Ok(failed("Missing harness_id".to_owned()));
+    };
+    match updates::update_harness_rpc(host, id).await {
+        Ok(status) => match status.phase {
+            AcpUpdatePhase::Failed => Ok(failed(
+                status.message.unwrap_or_else(|| "Update failed".to_owned()),
+            )),
+            _ => Ok(ok_res(status.message)),
+        },
+        Err(err) => Ok(failed(err.message)),
+    }
+}
+
+async fn action_update_all_harnesses<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    match updates::update_all_harnesses_rpc(host).await {
+        Ok(results) => {
+            let failed_count = results
+                .iter()
+                .filter(|s| s.phase == AcpUpdatePhase::Failed)
+                .count();
+            if failed_count > 0 {
+                Ok(failed(format!("{failed_count} CLI update(s) failed")))
+            } else {
+                Ok(ok_res(Some("CLI updates complete".to_owned())))
+            }
+        }
+        Err(err) => Ok(failed(err.message)),
+    }
+}
+
+async fn action_dismiss_update<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let req = AcpDismissUpdateReq {
+        harness_id: payload
+            .get("harness_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        latest_version: payload
+            .get("latest_version")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    };
+    updates::dismiss_update(host, &req).await?;
+    Ok(ok_res(None))
+}
+
 async fn build_snapshot<H: Host>(host: &H) -> Result<ListAcpRemoteRes, HostError> {
     let cfg = load_config(host).await?;
     let mut hosts: Vec<AcpHostDescriptor> = filtered_hosts(host)
@@ -989,6 +1162,7 @@ async fn build_snapshot<H: Host>(host: &H) -> Result<ListAcpRemoteRes, HostError
     let auth_statuses = auth::load_cached_statuses(host, &cfg.active_host_id).await;
     let harness_integrations =
         integrations::load_cached_integrations(host, &cfg.active_host_id).await;
+    let version_statuses = updates::load_version_statuses(host, &cfg.active_host_id).await;
     Ok(ListAcpRemoteRes {
         active_host_id: cfg.active_host_id,
         idle_timeout_secs: cfg.idle_timeout_secs,
@@ -997,6 +1171,7 @@ async fn build_snapshot<H: Host>(host: &H) -> Result<ListAcpRemoteRes, HostError
         harnesses,
         auth_statuses,
         harness_integrations,
+        version_statuses,
     })
 }
 
@@ -1260,7 +1435,7 @@ async fn load_harnesses<H: Host>(
         .unwrap_or_default())
 }
 
-async fn effective_harnesses<H: Host>(
+pub(crate) async fn effective_harnesses<H: Host>(
     host: &H,
     cfg: &AcpRemoteConfig,
 ) -> Result<Vec<AcpHarnessProfile>, HostError> {

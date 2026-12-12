@@ -20,6 +20,7 @@ use crate::integrations;
 use crate::manifest::{NAMESPACE, STATIC_HOST_ID};
 use crate::models;
 use crate::store;
+use crate::updates;
 
 const AUTH_CACHE_KEY: &str = "auth_statuses";
 pub(crate) const PROXY_JSON_TIMEOUT_MS: u64 = 45_000;
@@ -144,6 +145,7 @@ pub(crate) async fn auth_status<H: Host>(
     }
     save_cached_status(host, &status).await?;
     sync_provider_preset(host, &cfg).await;
+    updates::maybe_schedule_piggyback(host, &endpoint, Some(&harness.id)).await;
     emit_updated(host).await?;
     encode(&status)
 }

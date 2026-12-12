@@ -18,6 +18,7 @@ use crate::host::{Host, HostError, encode};
 use crate::manifest::NAMESPACE;
 use crate::models;
 use crate::store;
+use crate::updates;
 
 const INTEGRATIONS_CACHE_KEY: &str = "harness_integrations";
 
@@ -85,6 +86,7 @@ pub(crate) async fn install_harness<H: Host>(
         persist_host: true,
     };
     finalize_integrations_update(host, &target, &mut res).await?;
+    updates::maybe_schedule_piggyback(host, &endpoint, Some(&harness.id)).await;
     encode(&res)
 }
 
@@ -124,6 +126,7 @@ pub(crate) async fn connect_integration_key<H: Host>(
         persist_host: true,
     };
     finalize_integrations_update(host, &target, &mut res).await?;
+    updates::maybe_schedule_piggyback(host, &endpoint, Some(&harness.id)).await;
     encode(&res)
 }
 
@@ -182,6 +185,7 @@ pub(crate) async fn disconnect_integration<H: Host>(
         persist_host: true,
     };
     finalize_integrations_update(host, &target, &mut res).await?;
+    updates::maybe_schedule_piggyback(host, &endpoint, Some(&harness.id)).await;
     encode(&res)
 }
 

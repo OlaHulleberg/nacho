@@ -4,9 +4,12 @@ mod host;
 mod integrations;
 mod manifest;
 mod models;
+mod semver;
+mod sidebar_ui;
 mod store;
 mod stream;
 mod ui;
+mod updates;
 
 #[cfg(not(feature = "native"))]
 mod guest;

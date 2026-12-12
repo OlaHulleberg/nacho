@@ -538,6 +538,113 @@ pub struct AcpProxyIntegrationDisconnectReq {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AcpLatestVersionSource {
+    JsonHttp { url: String, pointer: String },
+    PlainTextHttp { url: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpHarnessUpdateSpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_source: Option<AcpLatestVersionSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_command: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpUpdatePhase {
+    #[default]
+    Idle,
+    Updating,
+    Succeeded,
+    Unchanged,
+    Failed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpHarnessVersionStatus {
+    pub harness_id: String,
+    #[serde(default)]
+    pub host_id: String,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub phase: AcpUpdatePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyVersionsCheckReq {
+    pub harnesses: Vec<AcpHarnessProfile>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyInstalledVersion {
+    pub harness_id: String,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyVersionsCheckRes {
+    #[serde(default)]
+    pub versions: Vec<AcpProxyInstalledVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyUpdateReq {
+    pub harness: AcpHarnessProfile,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyUpdateRes {
+    pub harness_id: String,
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpCheckVersionsReq {
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpDismissUpdateReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpHarnessProfile {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -562,6 +669,8 @@ pub struct AcpHarnessProfile {
     pub launch: AcpHarnessLaunchSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<AcpHarnessAuthSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<AcpHarnessUpdateSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -628,6 +737,8 @@ pub struct ListAcpRemoteRes {
     pub auth_statuses: Vec<AcpAuthStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub harness_integrations: Vec<AcpHarnessIntegrations>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_statuses: Vec<AcpHarnessVersionStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
