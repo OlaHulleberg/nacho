@@ -15,7 +15,7 @@ tracing = { workspace = true }
 tokio = { version = "1", features = ["sync", "time", "rt"] }
 
 [dev-dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::budget::{self, SelectionInput};
 use crate::clock;
+use crate::cloud;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::manifest::{
     ID, NAMESPACE, POOL_CONFIG_KEY, PROVIDERS_KEY, RR_COUNTER_KEY, SESSIONS_NAMESPACE,
@@ -71,16 +72,9 @@ pub(crate) async fn dispatch<H: Host>(
             | "set_budget"
             | "reset_usage"
             | "probe_usage"
-    ) && cloud_selected(host).await?
+    ) && let Some(runtime) = cloud::runtime(host).await?
     {
-        let request = json!({"service":service,"method":method,"input":input});
-        let result = host
-            .call(services::RUNTIMES, "pool_operation", request)
-            .await?;
-        if !matches!(method, "render_ui" | "list") {
-            emit_updated(host).await?;
-        }
-        return Ok(result);
+        return cloud::forward(host, &runtime, service, method, input).await;
     }
     dispatch_local(host, service, method, input).await
 }
@@ -698,7 +692,7 @@ async fn active_plugins<H: Host>(host: &H) -> Option<BTreeSet<String>> {
     )
 }
 
-async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
+pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
     host.emit(
         topics::UI_UPDATED,
         json!({ "kind": "sandboxes", "plugin_id": ID }),
@@ -736,10 +730,4 @@ fn unknown(service: &str, method: &str) -> HostError {
         "unknown_method",
         format!("unsupported call {service}.{method}"),
     )
-}
-
-async fn cloud_selected<H: Host>(host: &H) -> Result<bool, HostError> {
-    Ok(store::get::<String, _>(host, "runtimes", "default")
-        .await?
-        .is_some_and(|id| id != "local"))
 }

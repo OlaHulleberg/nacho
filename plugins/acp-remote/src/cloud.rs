@@ -5,9 +5,11 @@ use serde_json::{Value, json};
 
 use crate::api::{emit_updated, preset_for_harness};
 use crate::host::{Host, HostError, call_void, decode};
+use crate::manifest::NAMESPACE;
 use crate::store;
+use crate::updates::now_epoch_ms;
 
-#[derive(serde::Deserialize, serde::Serialize, PartialEq)]
+#[derive(serde::Deserialize)]
 pub(crate) struct Projection {
     #[serde(flatten)]
     pub snapshot: ListAcpRemoteRes,
@@ -25,16 +27,101 @@ pub(crate) async fn selected<H: Host>(host: &H) -> Result<bool, HostError> {
     Ok(runtime(host).await?.is_some())
 }
 
+const LIST_TTL_MS: u64 = 5_000;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct CachedList {
+    fetched_ms: u64,
+    result: Value,
+}
+
+impl CachedList {
+    fn fresh(&self, input: &Value) -> bool {
+        self.fetched_ms != 0
+            && now_epoch_ms()
+                .checked_sub(self.fetched_ms)
+                .is_some_and(|age| age < LIST_TTL_MS)
+            && input["force"] != true
+            && input["refresh"] != true
+            && input["force_refresh"] != true
+    }
+}
+
+async fn cache_key<H: Host>(host: &H, runtime: &str) -> Result<String, HostError> {
+    let targets = store::get::<Value, _>(host, "runtimes", "targets")
+        .await?
+        .unwrap_or_default();
+    let target = &targets[runtime];
+    let inventory = &target["inventory"];
+    let scope = json!([
+        runtime,
+        target["service"],
+        target["connection_id"],
+        inventory["account"],
+        inventory["endpoint"]
+    ]);
+    Ok(format!("cloud_list:{scope}"))
+}
+
+fn transient(error: &HostError) -> bool {
+    match error.code.as_str() {
+        "call_timeout" | "timeout" | "http_timeout" | "network" | "network_error" | "http" => true,
+        "kernel" | "pool_management" => {
+            let message = error.message.to_ascii_lowercase();
+            [
+                "timed out",
+                "timeout",
+                "error sending request",
+                "connection reset",
+                "connection refused",
+                "network",
+                "returned status 5",
+                "returned status 408",
+                "returned status 429",
+            ]
+            .iter()
+            .any(|part| message.contains(part))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) async fn cached<H: Host>(
     host: &H,
     runtime: &str,
 ) -> Result<Option<Projection>, HostError> {
-    store::get(
-        host,
-        crate::manifest::NAMESPACE,
-        &format!("projection:{runtime}"),
-    )
-    .await
+    let key = cache_key(host, runtime).await?;
+    let cached = store::get::<CachedList, _>(host, NAMESPACE, &key).await?;
+    cached.map(|entry| decode(entry.result)).transpose()
+}
+
+fn complete_list(result: &Value) -> bool {
+    result["hosts"].is_array() && result["harnesses"].is_array()
+}
+
+async fn fetch_list<H: Host>(host: &H) -> Result<Value, HostError> {
+    let request = json!({
+        "service":services::ACP_REMOTE,"method":"list","input":{"include_catalogs":true}
+    });
+    let result = host
+        .call(services::RUNTIMES, "pool_operation", request)
+        .await?;
+    if !complete_list(&result) {
+        return Err(HostError::new("invalid_response", "Incomplete agent list"));
+    }
+    Ok(result)
+}
+
+async fn list<H: Host>(host: &H, key: &str, input: &Value) -> Result<Value, HostError> {
+    let cached = match store::get::<CachedList, _>(host, NAMESPACE, key).await? {
+        Some(entry) if entry.fresh(input) => return Ok(entry.result),
+        stale => stale,
+    };
+    match fetch_list(host).await {
+        Ok(result) => project(host, key, result).await,
+        Err(error) if transient(&error) => cached.map(|entry| entry.result).ok_or(error),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) async fn forward<H: Host>(
@@ -44,50 +131,67 @@ pub(crate) async fn forward<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
-    let list = service == services::ACP_REMOTE && method == "list";
+    let key = cache_key(host, runtime).await?;
+    if service == services::ACP_REMOTE && method == "list" {
+        return list(host, &key, &input).await;
+    }
     let refresh = !matches!(method, "list" | "read_usage_limits" | "list_models");
-    let input = if list {
-        json!({"include_catalogs":true})
-    } else {
-        input
-    };
     let request = json!({
         "service":service,"method":method,"input":input,"include_acp_projection":refresh
     });
-    let mut result = host
+    let mut response = host
         .call(services::RUNTIMES, "pool_operation", request)
-        .await?;
-    if list {
-        project(host, runtime, &result).await?;
-    } else if refresh {
-        if let Some(snapshot) = result.get("acp_projection") {
-            project(host, runtime, snapshot).await?;
-            return Ok(result["result"].take());
+        .await;
+    if !refresh {
+        return response;
+    }
+    if let Ok(result) = &mut response
+        && let Some(snapshot) = result.get_mut("acp_projection")
+    {
+        if complete_list(snapshot) {
+            project(host, &key, snapshot.take()).await?;
+        } else {
+            invalidate(host, &key).await?;
         }
-        let request = json!({"service":services::ACP_REMOTE,"method":"list","input":{"include_catalogs":true}});
-        if let Ok(snapshot) = host
-            .call(services::RUNTIMES, "pool_operation", request)
-            .await
-        {
-            project(host, runtime, &snapshot).await?;
-        }
+        return Ok(result["result"].take());
+    }
+    invalidate(host, &key).await?;
+    let result = response?;
+    if let Ok(snapshot) = fetch_list(host).await {
+        project(host, &key, snapshot).await?;
     }
     Ok(result)
 }
 
-async fn project<H: Host>(host: &H, runtime: &str, result: &Value) -> Result<(), HostError> {
+async fn invalidate<H: Host>(host: &H, key: &str) -> Result<(), HostError> {
+    if let Some(mut entry) = store::get::<CachedList, _>(host, NAMESPACE, key).await? {
+        entry.fetched_ms = 0;
+        store::put(host, NAMESPACE, key, &entry).await?;
+    }
+    Ok(())
+}
+
+async fn project<H: Host>(host: &H, key: &str, result: Value) -> Result<Value, HostError> {
     let projection: Projection = decode(result.clone())?;
-    if cached(host, runtime).await?.as_ref() != Some(&projection) {
-        store::put(
-            host,
-            crate::manifest::NAMESPACE,
-            &format!("projection:{runtime}"),
-            &projection,
-        )
-        .await?;
+    let previous = store::get::<CachedList, _>(host, NAMESPACE, key).await?;
+    let changed = previous.as_ref().map(|entry| &entry.result) != Some(&result);
+    let entry = CachedList {
+        fetched_ms: now_epoch_ms(),
+        result,
+    };
+    store::put(host, NAMESPACE, key, &entry).await?;
+    if changed {
         emit_updated(host).await?;
     }
-    let snapshot = projection.snapshot;
+    sync_providers(host, projection.snapshot, &entry.result).await?;
+    Ok(entry.result)
+}
+
+async fn sync_providers<H: Host>(
+    host: &H,
+    snapshot: ListAcpRemoteRes,
+    result: &Value,
+) -> Result<(), HostError> {
     let ready = snapshot.hosts.iter().any(|desc| {
         desc.id == snapshot.active_host_id
             && desc.enabled

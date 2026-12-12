@@ -1,6 +1,7 @@
 mod api;
 mod budget;
 mod clock;
+mod cloud;
 mod host;
 mod manifest;
 mod store;

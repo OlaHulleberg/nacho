@@ -238,6 +238,7 @@ mod native_lane {
     use super::{DispatchCall, PluginQueuePolicy};
     use crate::types::{Caller, KernelError, Payload, PluginId};
 
+    const CHILD_HEADROOM: Duration = Duration::from_millis(100);
     const MAX_REENTRY_DEPTH: usize = 8;
 
     tokio::task_local! {
@@ -264,7 +265,14 @@ mod native_lane {
     fn child_budget() -> Option<Duration> {
         INTERACTIVE
             .try_with(|at| {
-                at.map(|deadline| deadline.saturating_duration_since(Instant::now()) / 2)
+                at.map(|deadline| {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining > CHILD_HEADROOM * 2 {
+                        remaining - CHILD_HEADROOM
+                    } else {
+                        remaining / 2
+                    }
+                })
             })
             .ok()
             .flatten()
