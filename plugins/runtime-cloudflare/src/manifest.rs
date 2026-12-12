@@ -7,6 +7,7 @@ pub(crate) const RUNTIME_ID: &str = "cloudflare";
 pub(crate) const PROVIDES: [&str; 1] = [SERVICE];
 pub(crate) const REQUIRES: [&str; 3] = [services::STORAGE, services::RUNTIMES, services::HTTP];
 pub(crate) const NAMESPACE: &str = "runtime_cf";
+pub(crate) const PENDING_CONFIG_KEY: &str = "pending_config";
 pub(crate) const CONFIG_KEY: &str = "config";
 pub(crate) const INVENTORY_KEY: &str = "inventory";
 pub(crate) const UPDATE_UI_KEY: &str = "update_ui";

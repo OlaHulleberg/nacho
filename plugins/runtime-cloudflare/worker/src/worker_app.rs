@@ -70,6 +70,23 @@ const UI_OBJECT: &str = "ui";
 const WORKER_API_VERSION: u32 = 5;
 const SSE_KEEPALIVE_SECS: u64 = 15;
 
+fn release() -> Value {
+    let sequence = option_env!("GITHUB_RUN_NUMBER")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_default();
+    let sha = option_env!("GITHUB_SHA").unwrap_or("local");
+    json!({
+        "worker_api": WORKER_API_VERSION,
+        "min_api": WORKER_API_VERSION,
+        "max_api": WORKER_API_VERSION,
+        "do_schema": storage_do::SCHEMA_VERSION,
+        "tag": option_env!("NACHO_CF_RELEASE_TAG").unwrap_or("cf-worker-latest"),
+        "sequence": sequence,
+        "git_sha": sha,
+        "build_id": format!("cf-{sequence}-{sha}"),
+    })
+}
+
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
@@ -214,6 +231,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
         return Response::from_json(&json!({
             "ok": true,
             "worker_api": WORKER_API_VERSION,
+            "release": release(),
             "version": env!("CARGO_PKG_VERSION"),
         }));
     }
@@ -328,7 +346,9 @@ impl NachoSessionDo {
     }
 
     fn status(&self, kernel: &Kernel) -> Result<Response, KernelError> {
-        json_response(&kernel.status(), 200)
+        let mut value = serde_json::to_value(kernel.status()).map_err(json_failure)?;
+        value["release"] = release();
+        json_response(&value, 200)
     }
 
     async fn call_service(

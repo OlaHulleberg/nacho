@@ -14,13 +14,21 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+sequence = {"upgrade": 2, "failed-update": 3, "incompatible": 4, "wrong-build": 5}.get(sys.argv[2], 1)
+sha = digest(str(sequence).encode())[:40]
+api = 6 if sys.argv[2] == "incompatible" else 5
+release = {
+    "tag": "cf-worker-latest", "sequence": sequence, "git_sha": sha,
+    "build_id": f"cf-{sequence}-{sha}", "worker_api": api,
+    "min_api": api, "max_api": api, "do_schema": 1,
+}
 root = Path(".cloudflare/output/v1")
 worker = root / "workers/default"
 bundle = worker / "bundle"
 data = {
     root / "config.json": b"{}",
     worker / "worker.config.json": b'{"name":"nacho-host-cf"}',
-    bundle / "entry.js": b"export default {}",
+    bundle / "entry.js": f"export default {json.dumps(release)}".encode(),
     bundle / "entry.js.map": b"{}",
     bundle / ("a" * 40 + "-index_bg.wasm"): b"\x00asm" * 65536,
 }
@@ -41,7 +49,7 @@ if sys.argv[2] == "bad-file":
     files[str(root / "config.json")] = "0" * 64
 index = dist / "cf-build-output.json"
 index.write_text(json.dumps({
-    "root": str(root), "worker_api": 5, "tools": {"cf": "1.1.0"},
+    "root": str(root), "worker_api": api, "release": release, "tools": {"cf": "1.1.0"},
     "variants": {variant: {"asset": asset.name, "files": files}},
 }))
 sums = dist / "SHA256SUMS"

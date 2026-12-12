@@ -7,6 +7,7 @@ use worker::{SqlStorage, SqlStorageValue};
 
 use crate::stream_cf::StreamHub;
 
+pub(crate) const SCHEMA_VERSION: u32 = 1;
 const PLUGIN_ID: &str = "nacho.cf.storage-do";
 const VERSION: &str = "0.1.0";
 const DEFAULT_LOG_LIMIT: usize = 512;
@@ -82,6 +83,29 @@ impl DoSqliteStoragePlugin {
         self.exec(query, bindings)?
             .to_array()
             .map_err(storage_failure)
+    }
+
+    fn open_schema(&self) -> Result<(), KernelError> {
+        self.exec(
+            "CREATE TABLE IF NOT EXISTS nacho_schema (id INTEGER PRIMARY KEY, version INTEGER NOT NULL)",
+            Vec::new(),
+        )?;
+        let versions: Vec<SeqRow> = self.rows(
+            "SELECT version AS seq FROM nacho_schema WHERE id = 1",
+            Vec::new(),
+        )?;
+        if versions.first().is_some_and(|row| row.seq != i64::from(SCHEMA_VERSION)) {
+            return Err(KernelError::plugin("storage", "Unsupported Durable Object schema"));
+        }
+        self.exec(CREATE_KV, Vec::new())?;
+        self.exec(CREATE_LOGS, Vec::new())?;
+        if versions.is_empty() {
+            self.exec(
+                "INSERT INTO nacho_schema (id, version) VALUES (1, ?)",
+                vec![i64::from(SCHEMA_VERSION).into()],
+            )?;
+        }
+        Ok(())
     }
 
     fn kv_get(&self, req: storage::KvGetReq) -> Result<storage::KvGetRes, KernelError> {
@@ -253,8 +277,7 @@ impl PluginInstance for DoSqliteStoragePlugin {
         _config: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            self.exec(CREATE_KV, Vec::new())?;
-            self.exec(CREATE_LOGS, Vec::new())?;
+            self.open_schema()?;
             ctx.provide_service(services::STORAGE)?;
             tracing::debug!(plugin = PLUGIN_ID, "mounted");
             Ok(())

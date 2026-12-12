@@ -90,3 +90,27 @@ Run `cargo test --locked -p nacho-host-local --test cloudflare_deploy_e2e`
 from the repository root on Unix with Bash, Python 3, OpenSSL and the
 wasm32-wasip2 target installed. The test uses isolated homes, local signed
 fixtures and executable CLI harnesses for both native and Wasmtime deployments.
+
+## Release negotiation
+
+The release workflow embeds its run number, source SHA and release tag in
+the Worker. Both desktop variants must report the same identity through
+authenticated health checks before packaging. The signed checksums cover
+the resulting index, including the supported API range and SQLite schema.
+Local builds without workflow metadata use sequence zero for smoke tests
+and cannot be installed from a release feed.
+
+Desktop checks health at native startup, on refresh and before a turn if
+the last observation is over five minutes old. Compatible Workers can run
+without CLI access. **Check for updates** verifies the index before showing
+a candidate. An API-only legacy Worker can move to an identified release
+without an API bump. Automatic installation is reserved for an older,
+incompatible API. All installs recheck the live identity and require a
+matching health response before marking the target verified.
+
+In desktop storage, `runtime_cf` keeps `deployment:<account>` for the last
+attempt and `rejected:<account>` for a stale or incompatible candidate.
+The per-account and source SHA log records the claim and outcome. Only
+the first claimant runs deploy. A later matching probe can confirm an
+uncertain outcome. Rollback records identify the previous healthy build
+and its manifest digest when known. They never trigger a downgrade.

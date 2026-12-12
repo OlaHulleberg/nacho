@@ -51,6 +51,8 @@ jobs:
           shared-key: cf-worker-v1
 
       - name: Build, verify and dry-run Worker release assets
+        env:
+          NACHO_CF_RELEASE_TAG: ${{ inputs.tag || 'cf-worker-latest' }}
         run: plugins/runtime-cloudflare/worker/prebuilt/build.sh dist/cf-worker
 
       - name: Sign the release checksums

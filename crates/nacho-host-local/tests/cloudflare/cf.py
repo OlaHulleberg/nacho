@@ -65,6 +65,12 @@ elif args[:2] == ["deploy", "--prebuilt"]:
         (home / "worker-secret-hash").write_text(hashlib.sha256(token.encode()).hexdigest())
     else:
         assert not secret.exists() and (home / "worker-secret-hash").is_file()
+    if scenario == "failed-update":
+        sys.exit("sensitive-output")
+    if scenario != "wrong-build":
+        (home / "health").write_text(json.dumps({
+            "ok": True, "worker_api": index["worker_api"], "release": index["release"],
+        }))
     print("Deployed https://nacho-host-cf.fixture.workers.dev")
 else:
     sys.exit("unexpected cf command")

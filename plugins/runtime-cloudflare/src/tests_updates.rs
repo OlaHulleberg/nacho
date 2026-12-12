@@ -6,6 +6,19 @@ use crate::manifest::{
 use crate::sidebar_ui::{WorkerUpdatePhase, WorkerUpdateState};
 use nacho_contracts::ui::UiSurface;
 
+fn release(sequence: u64) -> crate::release::Release {
+    crate::release::Release {
+        worker_api: 5,
+        min_api: 5,
+        max_api: 5,
+        do_schema: 1,
+        tag: crate::release::default_channel(),
+        sequence,
+        git_sha: format!("{sequence:040x}"),
+        build_id: format!("build-{sequence}"),
+    }
+}
+
 fn set_config(host: &FakeHost, cfg: CloudflareConfig) {
     host.store.lock().unwrap_or_else(|e| e.into_inner()).insert(
         ("runtime_cf".to_owned(), "config".to_owned()),
@@ -35,6 +48,7 @@ fn sidebar_strip_renders_outdated_and_updating_states() {
         &host,
         CloudflareConfig {
             worker_api: 4,
+            available: Some(release(2)),
             ..config()
         },
     );
@@ -101,6 +115,7 @@ fn dismiss_hides_outdated_worker_strip_and_legacy_version_uses_friendly_subtitle
         &host,
         CloudflareConfig {
             worker_api: 0,
+            available: Some(release(2)),
             ..config()
         },
     );
@@ -142,4 +157,106 @@ fn mount_registers_sidebar_slots_and_resets_stale_updating_and_unmount_cleans_up
         host.calls()
             .contains(&"service.ui.shell.unregister_plugin".to_owned())
     );
+}
+
+#[test]
+fn observes_compatible_range_without_cli_or_repeat_probe_on_turn() {
+    let mut live = release(40);
+    live.worker_api = 6;
+    live.max_api = 6;
+    let host = with_http(json!({"ok":true, "worker_api":6, "release":live}));
+    let current = block_on(crate::update::ensure_worker_current(&host, config(), None));
+    let observed = current.observed.as_ref().unwrap();
+    assert!(observed.observed_at_ms > 0);
+    assert_eq!(observed.release.as_ref(), Some(&live));
+    assert!(!current.outdated());
+    assert!(host.config().unwrap().observed.is_some());
+    block_on(crate::update::ensure_worker_current(
+        &host,
+        current,
+        Some("session"),
+    ));
+    assert_eq!(host.http_requests().len(), 1);
+    assert!(host.shell_requests().is_empty());
+}
+
+#[test]
+fn invalid_health_cannot_authorize_replacement() {
+    for (status, body) in [
+        (404, json!({})),
+        (401, json!({"ok":true, "worker_api":4})),
+        (200, json!({"ok":false, "worker_api":4})),
+        (
+            200,
+            json!({"ok":true, "worker_api":4, "release":release(1)}),
+        ),
+        (200, json!({"ok":true, "worker_api":4, "release":{}})),
+    ] {
+        let host = with_config();
+        *host.http.lock().unwrap() = Some(json!({"status":status, "body":body.to_string()}));
+        let before = CloudflareConfig {
+            worker_api: 0,
+            ..config()
+        };
+        let current = block_on(crate::update::ensure_worker_current(&host, before, None));
+        assert!(current.observed.is_none());
+        assert!(host.shell_requests().is_empty());
+    }
+}
+
+#[test]
+fn signed_release_must_advance_identity_and_preserve_api_and_schema() {
+    let channel = crate::release::default_channel();
+    let old = release(7);
+    let next = release(8);
+    assert!(next.supported(&channel));
+    assert!(next.newer_than(&old));
+    assert!(!old.newer_than(&next));
+    assert!(!next.newer_than(&next));
+    let mut same = next.clone();
+    same.build_id.clone_from(&old.build_id);
+    assert!(!same.newer_than(&old));
+    same = next.clone();
+    same.git_sha.clone_from(&old.git_sha);
+    assert!(!same.newer_than(&old));
+    assert!(!next.supported("other-channel"));
+    let mut future = next;
+    future.worker_api = 6;
+    future.max_api = 6;
+    assert!(future.supported(&channel));
+    future.min_api = 6;
+    assert!(!future.supported(&channel));
+    future.min_api = 5;
+    future.do_schema = 2;
+    assert!(!future.supported(&channel));
+    assert!(!release(9).newer_than(&future));
+}
+
+#[test]
+fn stale_health_cannot_reauthorize_a_previously_seen_build() {
+    let host = with_http(json!({"ok":true, "worker_api":5, "release":release(8)}));
+    let mut cfg = block_on(crate::update::ensure_worker_current(&host, config(), None));
+    let stale = with_http(json!({"ok":true, "worker_api":5, "release":release(5)}));
+    block_on(crate::rollout::Record::observe(&stale, &mut cfg)).unwrap();
+    for sequence in [6, 8] {
+        let target = crate::release::Target {
+            release: release(sequence),
+            manifest_digest: "a".repeat(64),
+        };
+        assert!(
+            block_on(crate::rollout::Record::negotiate(
+                &host, &mut cfg, "account", target
+            ))
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn late_startup_probe_does_not_restore_a_disconnected_worker() {
+    let host = with_http(json!({"ok":true, "worker_api":5, "release":release(8)}));
+    assert!(ui_action(&host, "sign_out").ok);
+    block_on(crate::update::ensure_worker_current(&host, config(), None));
+    assert!(host.config().is_none());
+    assert!(host.shell_requests().is_empty());
 }

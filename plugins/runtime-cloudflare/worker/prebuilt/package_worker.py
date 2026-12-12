@@ -118,7 +118,17 @@ def build_variant(project, cf, env, variant, dist):
         subprocess.run([cf, "deploy", "--prebuilt", "--dry-run"], cwd=clean, env=env, check=True)
         if not tag:
             api = json.loads((dist / "manifest.json").read_bytes())["worker_api"]
-            subprocess.run(["node", project / "smoke.mjs", str(api)], cwd=clean, env=env, check=True)
+            observed = Path(clean) / "release.json"
+            subprocess.run(["node", project / "smoke.mjs", str(api), observed], cwd=clean, env=env, check=True)
+            release = json.loads(observed.read_bytes())
+            require(release["git_sha"] == os.environ.get("GITHUB_SHA", "local")
+                    and release["sequence"] == int(os.environ.get("GITHUB_RUN_NUMBER", 0))
+                    and release["tag"] == os.environ.get("NACHO_CF_RELEASE_TAG", "cf-worker-latest"),
+                    "Worker identity differs from release source")
+            identity = project / "release.json"
+            if identity.exists():
+                require(json.loads(identity.read_bytes()) == release, "Worker variants disagree")
+            write_json(identity, release)
     if tag:
         subprocess.run(["docker", "image", "rm", tag], env=env, check=True)
     return record
@@ -134,11 +144,12 @@ def package(dist, desktop_only):
         cf = stage_project(project, env)
         for variant in ("isolate", "r2"):
             variants[variant] = build_variant(project, cf, env, variant, dist)
+        release = json.loads((project / "release.json").read_bytes())
         if not desktop_only:
             stage_container(project)
             variants["container"] = build_variant(project, cf, env, "container", dist)
     write_json(dist / "cf-build-output.json", {
-        "worker_api": api, "tools": PINS, "root": str(OUTPUT), "variants": variants,
+        "worker_api": api, "release": release, "tools": PINS, "root": str(OUTPUT), "variants": variants,
     })
     sums = "".join(f"{sha256(path)}  {path.name}\n" for path in sorted(dist.iterdir()))
     (dist / "SHA256SUMS").write_text(sums)

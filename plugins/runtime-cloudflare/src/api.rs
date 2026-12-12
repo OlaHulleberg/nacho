@@ -22,8 +22,8 @@ use crate::cancel;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode, join2};
 use crate::inventory;
 use crate::manifest::{
-    CLEAR_UPDATE_NOTICE_TOPIC, CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, RUNTIME_ID,
-    SERVICE, SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_FOOTER_SLOT, SIDEBAR_UPDATES_COMPACT_ID,
+    CLEAR_UPDATE_NOTICE_TOPIC, CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, PENDING_CONFIG_KEY,
+    RUNTIME_ID, SERVICE, SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_FOOTER_SLOT, SIDEBAR_UPDATES_COMPACT_ID,
     SIDEBAR_UPDATES_ID, UI_SHELL_SERVICE, UPDATE_UI_KEY,
 };
 use crate::provision;
@@ -44,6 +44,12 @@ pub(crate) struct CloudflareConfig {
     pub api_token: Option<String>,
     #[serde(default)]
     pub worker_api: u32,
+    #[serde(default)]
+    pub observed: Option<crate::release::Observation>,
+    #[serde(default)]
+    pub available: Option<crate::release::Release>,
+    #[serde(default = "crate::release::default_channel")]
+    pub channel: String,
 }
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
@@ -108,13 +114,22 @@ pub(crate) async fn handle_event<H: Host>(host: &H, topic: &str) -> Result<(), H
 }
 
 async fn mount_connected<H: Host>(host: &H, config: CloudflareConfig) -> Result<(), HostError> {
+    let cached = cached_inventory(host, &config).await;
+    register_ready_inventory(host, &config, cached).await
+}
+
+pub(crate) async fn cached_inventory<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+) -> RuntimeDeploymentInventory {
     let mut cached = store::get::<RuntimeDeploymentInventory, _>(host, NAMESPACE, INVENTORY_KEY)
         .await
         .ok()
         .flatten()
-        .unwrap_or_else(|| inventory::baseline_inventory(&config));
-    inventory::sync_update_state(&mut cached, &config);
-    register_ready_inventory(host, &config, cached).await
+        .filter(|inv| inv.endpoint.as_ref() == Some(&config.worker_url))
+        .unwrap_or_else(|| inventory::baseline_inventory(config));
+    inventory::sync_update_state(&mut cached, config);
+    cached
 }
 
 pub(crate) async fn register_ready_inventory<H: Host>(
@@ -167,6 +182,7 @@ async fn dispatch_lifecycle<H: Host>(
         "confirm_deploy" => confirm_deploy(host).await?,
         "cancel_deploy" => cancel_deploy(host).await?,
         "refresh_deployments" => refresh_deployments(host).await?,
+        "check_worker" => update::check_worker(host).await?,
         "update_worker" => update::run_update_worker(host).await?,
         "dismiss_worker_update" => update::dismiss_worker_update(host).await?,
         "sleep_all" => sleep_all(host).await?,
@@ -275,10 +291,7 @@ async fn refresh_deployments<H: Host>(host: &H) -> Result<UiActionRes, HostError
             "Connect Cloudflare first to inspect deployments.".to_owned(),
         ));
     };
-    if let Some(remote_api) = update::probe_worker_api(host, &config).await
-        && remote_api != config.worker_api
-    {
-        config.worker_api = remote_api;
+    if crate::rollout::Record::observe(host, &mut config).await.is_ok() {
         let _ = store::put(host, NAMESPACE, CONFIG_KEY, &config).await;
         emit_sidebar_slots_updated(host).await;
     }
@@ -332,10 +345,13 @@ pub(crate) async fn set_setup_phase<H: Host>(host: &H, detail: &str) -> Result<(
 }
 
 async fn sign_in<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    let existing = store::get(host, NAMESPACE, CONFIG_KEY).await?;
+    let existing = match store::get(host, NAMESPACE, CONFIG_KEY).await? {
+        Some(config) => Some(config),
+        None => store::get(host, NAMESPACE, PENDING_CONFIG_KEY).await?,
+    };
     set_setup_phase(host, "Checking Cloudflare sign-in...").await?;
     match provision::deploy_worker(host, existing, true).await {
-        Ok(config) => finish_sign_in(host, config).await,
+        Ok(deployment) => finish_sign_in(host, deployment.config).await,
         Err(error) => fail(host, error.message).await,
     }
 }
@@ -345,6 +361,7 @@ async fn finish_sign_in<H: Host>(
     config: CloudflareConfig,
 ) -> Result<UiActionRes, HostError> {
     store::put(host, NAMESPACE, CONFIG_KEY, &config).await?;
+    delete_config_key(host, PENDING_CONFIG_KEY).await;
     update::clear_update_state(host).await;
     let inv = inventory::baseline_inventory(&config);
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
@@ -365,13 +382,17 @@ async fn finish_sign_in<H: Host>(
     })
 }
 
+async fn delete_config_key<H: Host>(host: &H, key: &str) {
+    let del = KvDeleteReq {
+        namespace: NAMESPACE.to_owned(),
+        key: key.to_owned(),
+    };
+    let _ = call_void(host, services::STORAGE, "kv_delete", &del).await;
+}
+
 async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    for key in [CONFIG_KEY, INVENTORY_KEY, UPDATE_UI_KEY] {
-        let del = KvDeleteReq {
-            namespace: NAMESPACE.to_owned(),
-            key: key.to_owned(),
-        };
-        let _ = call_void(host, services::STORAGE, "kv_delete", &del).await;
+    for key in [CONFIG_KEY, PENDING_CONFIG_KEY, INVENTORY_KEY, UPDATE_UI_KEY] {
+        delete_config_key(host, key).await;
     }
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
     set_default(host, LOCAL).await?;
@@ -412,11 +433,29 @@ struct StreamTurnOutcome {
     needs_event_sync: bool,
 }
 
+async fn require_compatible_worker<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) -> Result<(), HostError> {
+    if config.observed.as_ref().is_some_and(|obs| !obs.compatible()) {
+        finish_turn_local(host, session_id).await;
+        let error = HostError::new(
+            "cloudflare_api",
+            "Worker API is incompatible with this desktop. Check for updates.",
+        );
+        record_turn_error(host, session_id, &error).await?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
     let _turn_guard = cancel::begin_local_turn(&request.session_id);
     begin_turn_local(host, &request).await?;
     let config = update::ensure_worker_current(host, config, Some(&request.session_id)).await;
+    require_compatible_worker(host, &config, &request.session_id).await?;
     let result = run_turn_synced(host, &config, &request).await;
     let was_cancelled = cancel::is_locally_cancelled(host, &request.session_id).await;
     finish_turn_local(host, &request.session_id).await;

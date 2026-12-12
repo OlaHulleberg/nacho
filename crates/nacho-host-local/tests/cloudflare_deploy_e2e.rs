@@ -1,6 +1,8 @@
 #![cfg(unix)]
 
 mod common;
+#[path = "cloudflare/http.rs"]
+mod http;
 
 use std::error::Error;
 use std::fs;
@@ -54,15 +56,33 @@ fn fixture() -> Result<Fixture> {
 async fn release_server(root: PathBuf) -> Result<String> {
     let app = Router::new().route(
         "/{asset}",
-        get(move |Route(asset): Route<String>| async move {
-            let mime = if asset.ends_with(".gz") {
-                "application/gzip"
-            } else {
-                "application/octet-stream"
-            };
-            let bytes = fs::read(root.join("release").join(asset)).unwrap_or_default();
-            ([("content-type", mime)], bytes)
-        }),
+        get(
+            move |Route(asset): Route<String>, headers: axum::http::HeaderMap| async move {
+                if asset == "health" {
+                    let token = headers["authorization"]
+                        .to_str()
+                        .unwrap_or_default()
+                        .strip_prefix("Bearer ")
+                        .unwrap_or_default();
+                    assert_eq!(
+                        format!("{:x}", Sha256::digest(token.as_bytes())),
+                        fs::read_to_string(root.join("worker-secret-hash")).unwrap_or_default()
+                    );
+                    return (
+                        [("content-type", "application/json")],
+                        fs::read(root.join("health")).unwrap_or_default(),
+                    );
+                }
+                assert!(!headers.contains_key("authorization"));
+                let mime = if asset.ends_with(".gz") {
+                    "application/gzip"
+                } else {
+                    "application/octet-stream"
+                };
+                let bytes = fs::read(root.join("release").join(asset)).unwrap_or_default();
+                ([("content-type", mime)], bytes)
+            },
+        ),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -118,10 +138,13 @@ async fn mount(root: &Path) -> Result<Kernel> {
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
     let kernel = Kernel::with_loader_and_policy(loader, default_host_dispatch_policy());
     let plugins: Vec<Arc<dyn PluginInstance>> = vec![
-        Arc::new(SqliteStoragePlugin::in_memory()?),
+        Arc::new(SqliteStoragePlugin::open(root.join("desktop.db"))?),
         Arc::new(LocalWorkspacePlugin::new()),
         Arc::new(LocalEnvPlugin::new()),
-        Arc::new(LocalHttpPlugin::new()),
+        Arc::new(http::FixtureHttp(
+            LocalHttpPlugin::new(),
+            std::env::var("NACHO_CF_WORKER_BUNDLE_URL")?,
+        )),
         Arc::new(RuntimeRegistryNativePlugin::new()),
     ];
     for plugin in plugins {
@@ -198,13 +221,36 @@ async fn exercise(root: &Path) -> Result<()> {
     if mode == "login" {
         rotate_login(root)?;
     }
-    update(&kernel).await?;
-    assert_eq!(stored(&kernel, "config").await?, original);
-    verify_commands(root, &mode, &original)?;
+    verify_upgrade(root, &kernel, &mode, variant, &original).await?;
+    if mode == "headless" {
+        return verify_negotiation(root, kernel).await;
+    }
     if mode == "login" {
         verify_revocation(&kernel, root).await?;
     }
     check_cleanup(root)
+}
+
+async fn verify_upgrade(
+    root: &Path,
+    kernel: &Kernel,
+    mode: &str,
+    variant: &str,
+    original: &Value,
+) -> Result<()> {
+    release(root, variant, "upgrade")?;
+    let offer = action(kernel, "check_worker").await?;
+    assert_eq!(offer["data"]["available"]["sequence"], 2, "{offer}");
+    assert_eq!(deploys(root)?, 1);
+    update(kernel, "succeeded").await?;
+    let upgraded = stored(kernel, "config").await?;
+    assert_eq!(upgraded["api_token"], original["api_token"]);
+    assert_eq!(upgraded["observed"]["release"]["sequence"], 2);
+    assert_eq!(upgraded["worker_api"], original["worker_api"]);
+    verify_commands(root, mode, original)?;
+    update(kernel, "idle").await?;
+    assert_eq!(deploys(root)?, 2);
+    Ok(())
 }
 
 fn rotate_login(root: &Path) -> Result<()> {
@@ -220,12 +266,131 @@ fn rotate_login(root: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn update(kernel: &Kernel) -> Result<()> {
-    assert_eq!(action(kernel, "update_worker").await?["ok"], true);
+fn deploys(root: &Path) -> Result<usize> {
+    Ok(fs::read_to_string(root.join("log"))?
+        .matches("deploy --prebuilt")
+        .count())
+}
+
+async fn restart_legacy(root: &Path, kernel: Kernel) -> Result<Kernel> {
+    let mut legacy = stored(&kernel, "config").await?;
+    let saved = legacy.as_object_mut().ok_or("missing desktop config")?;
+    for field in ["observed", "channel", "available"] {
+        saved.remove(field);
+    }
+    kernel
+        .call_service(
+            services::STORAGE,
+            "kv_put",
+            Payload::json(&json!({
+                "namespace": "runtime_cf", "key": "config", "value": legacy
+            }))?,
+        )
+        .await?;
+    drop(kernel);
+    let kernel = mount(root).await?;
+    for _ in 0..500 {
+        if stored(&kernel, "config").await?["observed"]["observed_at_ms"].is_i64() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(kernel)
+}
+
+async fn verify_negotiation(root: &Path, kernel: Kernel) -> Result<()> {
+    let account = std::env::var("CLOUDFLARE_ACCOUNT_ID")?;
+    let key = format!("deployment:{account}");
+    let verified = stored(&kernel, &key).await?;
+    assert_eq!(verified["previous"]["release"]["sequence"], 1);
+    assert_eq!(verified["outcome"], "verified");
+    assert_eq!(
+        verified["observed"]["release"],
+        verified["target"]["release"]
+    );
+    let kernel = restart_legacy(root, kernel).await?;
+    let current = stored(&kernel, "config").await?;
+    assert_eq!(current["observed"]["release"]["sequence"], 2);
+    assert_eq!(deploys(root)?, 2);
+    let failed = verify_failed_update(root, &kernel, &key, &verified, &current).await?;
+    verify_rejections(root, &kernel, &account, failed).await?;
+    verify_mismatch(root, &kernel, &key, &current).await?;
+    check_cleanup(root)
+}
+
+async fn verify_failed_update(
+    root: &Path,
+    kernel: &Kernel,
+    key: &str,
+    verified: &Value,
+    current: &Value,
+) -> Result<Value> {
+    release(root, "r2", "failed-update")?;
+    update(kernel, "failed").await?;
+    let failed = stored(kernel, key).await?;
+    assert_eq!(failed["outcome"], "deploy_failed");
+    assert_eq!(failed["previous"]["release"]["sequence"], 2);
+    assert_eq!(failed["target"]["release"]["sequence"], 3);
+    assert_eq!(
+        failed["previous"]["manifest_digest"],
+        verified["target"]["manifest_digest"]
+    );
+    assert!(failed["previous"]["manifest_digest"].is_string());
+    assert_eq!(failed["observed"]["release"], failed["previous"]["release"]);
+    assert!(failed["timestamp_ms"].is_i64());
+    assert!(
+        !failed
+            .to_string()
+            .contains(current["api_token"].as_str().ok_or("missing token")?)
+    );
+    update(kernel, "failed").await?;
+    Ok(failed)
+}
+
+async fn verify_rejections(
+    root: &Path,
+    kernel: &Kernel,
+    account: &str,
+    failed: Value,
+) -> Result<()> {
+    let key = format!("deployment:{account}");
+    for (scenario, outcome) in [("success", "stale"), ("incompatible", "incompatible")] {
+        release(root, "r2", scenario)?;
+        update(kernel, "failed").await?;
+        assert_eq!(
+            stored(kernel, &format!("rejected:{account}")).await?["outcome"],
+            outcome
+        );
+        assert_eq!(stored(kernel, &key).await?, failed);
+    }
+    assert_eq!(deploys(root)?, 3);
+    Ok(())
+}
+
+async fn verify_mismatch(root: &Path, kernel: &Kernel, key: &str, current: &Value) -> Result<()> {
+    release(root, "r2", "wrong-build")?;
+    update(kernel, "failed").await?;
+    update(kernel, "failed").await?;
+    assert_eq!(stored(kernel, key).await?["outcome"], "health_mismatch");
+    assert_eq!(deploys(root)?, 4);
+    assert_eq!(stored(kernel, "config").await?, *current);
+    let receipt = stored(kernel, key).await?;
+    let live = json!({"ok":true, "worker_api":5, "release":receipt["target"]["release"]});
+    fs::write(root.join("health"), serde_json::to_vec(&live)?)?;
+    update(kernel, "idle").await?;
+    assert_eq!(stored(kernel, key).await?["outcome"], "verified");
+    assert_eq!(deploys(root)?, 4);
+    Ok(())
+}
+
+async fn update(kernel: &Kernel, phase: &str) -> Result<()> {
+    let result = action(kernel, "update_worker").await?;
+    assert_eq!(result["ok"], true, "{result}");
     for _ in 0..500 {
         let state = stored(kernel, "update_ui").await?;
         if state["phase"] != "updating" {
-            assert_eq!(state["phase"], "succeeded", "{state}");
+            let actual = state["phase"].as_str().unwrap_or("idle");
+            assert_eq!(actual, phase, "{state}");
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
