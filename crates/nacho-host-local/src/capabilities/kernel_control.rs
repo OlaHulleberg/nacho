@@ -359,7 +359,8 @@ async fn read_persisted_entries(
     kernel: &Kernel,
     cache: &PersistedCache,
 ) -> Vec<PersistedPluginEntry> {
-    {
+    let staging = nacho_kernel::dispatch::is_staging();
+    if !staging {
         let guard = cache.read().unwrap_or_else(PoisonError::into_inner);
         if let Some(map) = guard.as_ref() {
             return map.values().cloned().collect();
@@ -372,7 +373,9 @@ async fn read_persisted_entries(
         meta
     };
     let entries: Vec<PersistedPluginEntry> = map.values().cloned().collect();
-    set_persisted_cache(cache, map);
+    if !staging {
+        set_persisted_cache(cache, map);
+    }
     entries
 }
 

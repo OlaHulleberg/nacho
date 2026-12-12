@@ -1,6 +1,6 @@
 use super::*;
 use nacho_contracts::protocol::{PluginArtifact, PluginBatchReq};
-use nacho_contracts::ui::UiSnapshot;
+use nacho_contracts::ui::{UiSnapshot, UiSurface};
 
 #[derive(Default)]
 pub(crate) struct PluginStage {
@@ -37,7 +37,7 @@ impl PluginStage {
             return;
         }
         let error = match result {
-            Ok(payload) => payload.parse_json::<nacho_contracts::ui::UiSurface>().err(),
+            Ok(payload) => payload.parse_json::<Option<UiSurface>>().err(),
             Err(error) => Some(error.clone()),
         };
         if let Some(error) = error {
