@@ -46,7 +46,7 @@ jobs:
         working-directory: plugins/runtime-cloudflare/worker
         run: |
           if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
-            echo "CLOUDFLARE_API_TOKEN not configured in production environment; skipping deploy."
-            exit 0
+            echo "::error::CLOUDFLARE_API_TOKEN is not configured in the production environment."
+            exit 1
           fi
           npx --yes wrangler deploy

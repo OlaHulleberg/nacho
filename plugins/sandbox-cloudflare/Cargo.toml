@@ -1,6 +1,6 @@
 [package]
 name = "nacho-sandbox-cloudflare"
-version = "0.1.0"
+version = "0.1.3"
 edition = "2024"
 license = "MIT"
 description = "Cloudflare Containers sandbox provider plugin for Nacho's budget-aware sandbox pool."

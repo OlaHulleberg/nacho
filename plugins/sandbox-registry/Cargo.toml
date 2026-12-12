@@ -1,6 +1,6 @@
 [package]
 name = "nacho-sandbox-registry"
-version = "0.1.0"
+version = "0.1.6"
 edition = "2024"
 license = "MIT"
 description = "Budget-aware sandbox provider registry and load balancer for Nacho."

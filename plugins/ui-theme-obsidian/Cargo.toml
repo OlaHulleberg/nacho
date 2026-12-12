@@ -1,6 +1,6 @@
 [package]
 name = "nacho-ui-theme-obsidian"
-version = "0.1.0"
+version = "0.1.4"
 edition = "2024"
 license = "MIT"
 description = "Stateless DeepSeek Harness x T3 Code obsidian theme provider for Nacho Studio."

@@ -17,7 +17,7 @@ use nacho_contracts::services;
 pub use native::AcpHarnessCodexPlugin;
 
 pub(crate) const ID: &str = "nacho.acp-harness-codex";
-pub(crate) const VERSION: &str = "0.1.0";
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const HARNESS_ID: &str = "codex";
 pub(crate) const REQUIRES: [&str; 1] = [services::ACP_REMOTE];
 

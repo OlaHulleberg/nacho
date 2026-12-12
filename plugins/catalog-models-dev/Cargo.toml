@@ -1,6 +1,6 @@
 [package]
 name = "nacho-catalog-models-dev"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Models.dev model capability catalog plugin for Nacho."

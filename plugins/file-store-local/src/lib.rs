@@ -11,7 +11,7 @@ use nacho_contracts::services;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 
 pub const ID: &str = "nacho.file-store-local";
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct FileStoreLocalNativePlugin {
     root_dir: PathBuf,

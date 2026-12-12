@@ -1,7 +1,7 @@
 name = "nacho-gpui"
 product-name = "Nacho"
 identifier = "dev.nachoapp.nacho"
-version = "0.1.0"
+version = "0.1.8"
 description = "Plugin-first AI coding workbench built in Rust."
 homepage = "https://getnacho.app"
 publisher = "Ola Hulleberg"
