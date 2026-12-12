@@ -33,7 +33,7 @@ struct FakeHost {
     http_handler: Mutex<Option<HttpHandler>>,
     kernel_status: Mutex<Value>,
     loaded: Mutex<Vec<String>>,
-    scheduled: Mutex<Vec<String>>,
+    persisted: Mutex<Vec<Value>>,
     reverted: Mutex<Vec<String>>,
     opened_urls: Mutex<Vec<String>>,
     loopback_code: Mutex<Option<String>>,
@@ -215,16 +215,24 @@ impl FakeHost {
                     Ok(status)
                 }
             }
-            "list_persisted" => Ok(json!({ "contracts_version": "0.1.0", "plugins": [] })),
-            "load_plugin" => {
-                let b64 = input["wasm_base64"].as_str().unwrap_or_default().to_owned();
-                self.loaded.lock().unwrap_or_else(|e| e.into_inner()).push(b64);
-                Ok(json!({ "plugin_id": "loaded", "reloaded": false }))
-            }
-            "schedule_reload_plugin" => {
-                let id = input["plugin_id"].as_str().unwrap_or_default().to_owned();
-                self.scheduled.lock().unwrap_or_else(|e| e.into_inner()).push(id);
-                Ok(json!({ "scheduled": true }))
+            "list_persisted" => Ok(
+                json!({ "contracts_version": "0.1.0", "plugins": *self.persisted.lock().unwrap() }),
+            ),
+            "install_batch" => {
+                let req: nacho_contracts::protocol::PluginBatchReq =
+                    serde_json::from_value(input).unwrap();
+                for plugin in req.plugins {
+                    self.loaded.lock().unwrap().push(plugin.wasm_base64);
+                    self.persisted.lock().unwrap().push(
+                        json!({"plugin_id":plugin.plugin_id,"sha256":plugin.sha256,"size_bytes":1}),
+                    );
+                }
+                let receipt = req.receipt.unwrap();
+                self.store
+                    .lock()
+                    .unwrap()
+                    .insert((receipt.namespace, receipt.key), receipt.value);
+                Ok(json!({"committed":true}))
             }
             "revert_plugin" => {
                 let id = input["plugin_id"].as_str().unwrap_or_default().to_owned();
@@ -451,7 +459,7 @@ fn rejects_bad_signature_and_incompatible_host() {
 }
 
 #[test]
-fn self_updates_via_schedule_and_allows_removing_official_repo() {
+fn self_updates_atomically_and_allows_removing_official_repo() {
     let host = FakeHost::default();
     let wasm = b"\0asm\x01\0\0\0self-update";
     let self_entry = plugin_entry("nacho.plugin-repos", "0.2.0", "0.1.0", wasm);
@@ -477,8 +485,8 @@ fn self_updates_via_schedule_and_allows_removing_official_repo() {
     ))
     .expect("self update");
     assert_eq!(
-        host.scheduled.lock().expect("scheduled").as_slice(),
-        &["nacho.plugin-repos"]
+        host.loaded.lock().expect("loaded").as_slice(),
+        &[STANDARD.encode(wasm)]
     );
     host.set_kernel_status(json!({ "contracts_version": "0.1.0", "plugins": [] }));
     let _ = block_on(api::dispatch(

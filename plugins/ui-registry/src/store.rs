@@ -21,7 +21,11 @@ where
         prefix: String::new(),
     };
     let response: KvListRes = call_json(host, services::STORAGE, "kv_list", &request).await?;
-    response.entries.into_iter().map(decode_entry).collect()
+    Ok(response
+        .entries
+        .into_iter()
+        .filter_map(|entry| decode_entry(entry).ok())
+        .collect())
 }
 
 fn decode_entry<T: DeserializeOwned>(entry: KvEntry) -> Result<T, HostError> {

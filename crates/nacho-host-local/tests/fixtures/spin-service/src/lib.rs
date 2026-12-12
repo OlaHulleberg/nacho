@@ -17,7 +17,12 @@ impl NachoPlugin for SpinService {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(SERVICE)?;
+        ctx.subscribe("fixture.busy")?;
         Ok(())
+    }
+
+    fn on_event(&self, ctx: PluginCtx, _topic: &str, data: Payload) -> Result<(), PluginError> {
+        self.invoke_service(ctx, SERVICE, "spin", data).map(|_| ())
     }
 
     fn invoke_service(
@@ -28,7 +33,8 @@ impl NachoPlugin for SpinService {
         _input: Payload,
     ) -> Result<Payload, PluginError> {
         match method {
-            "ping" => Payload::json(&"pong"),
+            "trap" => core::arch::wasm32::unreachable(),
+            "render_ui" | "ping" => Payload::json(&"pong"),
             "call_healthy" => ctx.call_service("service.healthy", "ping", Payload::empty()),
             "ping_reentrant" => ctx.call_service("service.reentry_peer", "bounce", Payload::empty()),
             "spin" => {

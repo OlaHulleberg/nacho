@@ -1,3 +1,5 @@
+use super::timer_local::{LocalTimerPlugin, TimerStage};
+use super::storage_sqlite::{KvStage, SqliteStoragePlugin};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
@@ -13,10 +15,15 @@ use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, P
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::WasmtimeLoader;
+use nacho_kernel::Caller;
+
+mod activation;
+pub(crate) use activation::PluginStage;
+mod recovery;
 
 const PLUGIN_ID: &str = "nacho.host.kernel-control";
 const VERSION: &str = "0.1.0";
@@ -30,6 +37,8 @@ type CompileOutcome = (String, Result<Arc<dyn PluginInstance>, KernelError>);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredWasmRecord {
+    #[serde(default)]
+    contracts_version: Option<String>,
     plugin_id: String,
     wasm_base64: String,
     sha256: String,
@@ -46,43 +55,14 @@ impl StoredWasmRecord {
     }
 }
 
-enum ReloadMode {
-    LoadOrReload,
-    ReloadOnly,
-}
-
-struct DeferredReload {
-    plugin_id: String,
-    instance: Arc<dyn PluginInstance>,
-    bytes: Vec<u8>,
-    mode: ReloadMode,
-    clear_disabled: bool,
-}
-
-struct PendingReloadGuard {
-    plugin_id: String,
-    pending: Arc<Mutex<HashMap<String, usize>>>,
-}
-
-impl Drop for PendingReloadGuard {
-    fn drop(&mut self) {
-        let mut map = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = map.get_mut(&self.plugin_id) {
-            if *count <= 1 {
-                map.remove(&self.plugin_id);
-            } else {
-                *count -= 1;
-            }
-        }
-    }
-}
-
 pub struct KernelControlPlugin {
     kernel: Kernel,
     loader: Option<Arc<WasmtimeLoader>>,
+    storage: Option<Arc<SqliteStoragePlugin>>,
+    timers: Option<Arc<LocalTimerPlugin>>,
     persisted_cache: PersistedCache,
-    reload_tx: Mutex<Option<mpsc::UnboundedSender<DeferredReload>>>,
-    pending_reloads: Arc<Mutex<HashMap<String, usize>>>,
+    recovery: Mutex<Vec<String>>,
+    mutation: tokio::sync::Mutex<()>,
 }
 
 impl KernelControlPlugin {
@@ -90,40 +70,25 @@ impl KernelControlPlugin {
         Self {
             kernel,
             loader: None,
+            storage: None,
+            timers: None,
             persisted_cache: Arc::new(RwLock::new(None)),
-            reload_tx: Mutex::new(None),
-            pending_reloads: Arc::new(Mutex::new(HashMap::new())),
+            recovery: Mutex::default(),
+            mutation: tokio::sync::Mutex::new(()),
         }
     }
 
-    pub(crate) fn with_loader(kernel: Kernel, loader: Arc<WasmtimeLoader>) -> Self {
+    pub(crate) fn with_loader(
+        kernel: Kernel,
+        loader: Arc<WasmtimeLoader>,
+        storage: Arc<SqliteStoragePlugin>,
+        timers: Arc<LocalTimerPlugin>,
+    ) -> Self {
         Self {
-            kernel,
             loader: Some(loader),
-            persisted_cache: Arc::new(RwLock::new(None)),
-            reload_tx: Mutex::new(None),
-            pending_reloads: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    pub(crate) async fn apply_persisted_wasm(&self) {
-        let records = load_persisted_records(&self.kernel).await;
-        let meta_entries = sync_persisted_meta_on_boot(&self.kernel, &records).await;
-        set_persisted_cache(&self.persisted_cache, meta_entries);
-        if records.is_empty() {
-            return;
-        }
-        let compiled =
-            compile_persisted_concurrently(&self.kernel, self.loader.as_ref(), records).await;
-        for instance in order_by_dependencies(compiled) {
-            let plugin_id = instance.describe().id;
-            if let Err(error) = self
-                .kernel
-                .load_or_reload_instance(instance, Payload::empty())
-                .await
-            {
-                tracing::warn!(plugin = %plugin_id, error = %error, "failed to restore persisted wasm plugin");
-            }
+            storage: Some(storage),
+            timers: Some(timers),
+            ..Self::new(kernel)
         }
     }
 
@@ -131,6 +96,10 @@ impl KernelControlPlugin {
         let mut value = serde_json::to_value(self.kernel.status())
             .map_err(|error| KernelError::plugin("encode", error.to_string()))?;
         if let Some(map) = value.as_object_mut() {
+            map.insert(
+                "plugin_recovery".to_owned(),
+                json!(*self.recovery.lock().unwrap_or_else(PoisonError::into_inner)),
+            );
             map.insert(
                 "contracts_version".to_owned(),
                 serde_json::Value::String(CONTRACTS_VERSION.to_owned()),
@@ -142,79 +111,30 @@ impl KernelControlPlugin {
     async fn load_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: PluginLoadReq = input.parse_json()?;
         let bytes = decode_wasm(&request.wasm_base64)?;
-        self.load_or_defer_bytes(bytes).await
+        self.load_bytes(bytes, None).await
     }
 
     async fn load_plugin_file(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: PluginLoadFileReq = input.parse_json()?;
         let trimmed = request.path.trim();
         if trimmed.is_empty() {
-            return Err(KernelError::plugin("invalid_path", "plugin path is required"));
+            return Err(KernelError::plugin(
+                "invalid_path",
+                "plugin path is required",
+            ));
         }
         let bytes = std::fs::read(trimmed)
             .map_err(|error| KernelError::plugin("read_failed", format!("{trimmed}: {error}")))?;
-        self.load_or_defer_bytes(bytes).await
-    }
-
-    async fn load_or_defer_bytes(&self, bytes: Vec<u8>) -> Result<Payload, KernelError> {
-        let instance = load_wasm_instance(&self.kernel, self.loader.as_ref(), &bytes).await?;
-        let manifest = instance.describe();
-        let plugin_id = manifest.id.clone();
-        if self.should_defer_reload(&manifest) {
-            let reloaded = self.kernel.has_plugin(&plugin_id);
-            self.enqueue_reload(DeferredReload {
-                plugin_id: plugin_id.clone(),
-                instance,
-                bytes,
-                mode: ReloadMode::LoadOrReload,
-                clear_disabled: true,
-            });
-            return Payload::json(&json!({
-                "plugin_id": plugin_id,
-                "reloaded": reloaded,
-                "scheduled": true,
-            }));
-        }
-        let (plugin_id, reloaded) = self
-            .kernel
-            .load_or_reload_instance(instance, Payload::empty())
-            .await?;
-        persist_wasm(&self.kernel, &self.persisted_cache, &plugin_id, &bytes).await;
-        set_disabled_flag(&self.kernel, &plugin_id, false).await;
-        emit_ui_updated(&self.kernel).await;
-        Payload::json(&json!({ "plugin_id": plugin_id, "reloaded": reloaded }))
+        self.load_bytes(bytes, None).await
     }
 
     async fn reload_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: PluginReloadReq = input.parse_json()?;
-        let bytes = decode_wasm(&request.wasm_base64)?;
-        let instance = load_wasm_instance(&self.kernel, self.loader.as_ref(), &bytes).await?;
-        let manifest = instance.describe();
-        if manifest.id != request.plugin_id {
-            return Err(KernelError::PluginIdMismatch {
-                expected: request.plugin_id,
-                actual: manifest.id,
-            });
+        if !self.kernel.has_plugin(&request.plugin_id) {
+            return Err(KernelError::PluginNotFound(request.plugin_id));
         }
-        if self.should_defer_reload(&manifest) {
-            self.enqueue_reload(DeferredReload {
-                plugin_id: request.plugin_id.clone(),
-                instance,
-                bytes,
-                mode: ReloadMode::ReloadOnly,
-                clear_disabled: false,
-            });
-            return Payload::json(&json!({
-                "reloaded": request.plugin_id,
-                "scheduled": true,
-            }));
-        }
-        self.kernel
-            .reload_plugin(&request.plugin_id, instance, None)
-            .await?;
-        persist_wasm(&self.kernel, &self.persisted_cache, &request.plugin_id, &bytes).await;
-        emit_ui_updated(&self.kernel).await;
-        Payload::json(&json!({ "reloaded": request.plugin_id }))
+        self.load_bytes(decode_wasm(&request.wasm_base64)?, Some(request.plugin_id))
+            .await
     }
 
     async fn enable_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
@@ -256,131 +176,6 @@ impl KernelControlPlugin {
             plugins,
         })
     }
-
-    async fn schedule_reload_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
-        let request: PluginReloadReq = input.parse_json()?;
-        let bytes = decode_wasm(&request.wasm_base64)?;
-        let instance = load_wasm_instance(&self.kernel, self.loader.as_ref(), &bytes).await?;
-        let manifest = instance.describe();
-        if manifest.id != request.plugin_id {
-            return Err(KernelError::PluginIdMismatch {
-                expected: request.plugin_id,
-                actual: manifest.id,
-            });
-        }
-        self.enqueue_reload(DeferredReload {
-            plugin_id: request.plugin_id.clone(),
-            instance,
-            bytes,
-            mode: ReloadMode::ReloadOnly,
-            clear_disabled: false,
-        });
-        Payload::json(&json!({ "scheduled": true, "plugin_id": request.plugin_id }))
-    }
-
-    fn should_defer_reload(&self, manifest: &Manifest) -> bool {
-        if is_active_or_pending(&manifest.id, &self.pending_reloads) {
-            return true;
-        }
-        let mut required = manifest.requires.clone();
-        for existing in self.kernel.plugin_requires(&manifest.id) {
-            if !required.contains(&existing) {
-                required.push(existing);
-            }
-        }
-        self.kernel
-            .providers_for_services(&required)
-            .iter()
-            .any(|provider| is_active_or_pending(provider, &self.pending_reloads))
-    }
-
-    fn enqueue_reload(&self, job: DeferredReload) {
-        let plugin_id = job.plugin_id.clone();
-        {
-            let mut pending = self
-                .pending_reloads
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            *pending.entry(plugin_id.clone()).or_insert(0) += 1;
-        }
-        let mut guard = self
-            .reload_tx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let needs_worker = guard.as_ref().is_none_or(mpsc::UnboundedSender::is_closed);
-        if needs_worker {
-            let (tx, rx) = mpsc::unbounded_channel();
-            let kernel = self.kernel.clone();
-            let persisted_cache = Arc::clone(&self.persisted_cache);
-            let pending = Arc::clone(&self.pending_reloads);
-            std::mem::drop(tokio::spawn(run_deferred_reloads(
-                kernel,
-                persisted_cache,
-                pending,
-                rx,
-            )));
-            *guard = Some(tx);
-        }
-        if let Some(tx) = guard.as_ref()
-            && tx.send(job).is_err()
-        {
-            let _drop_guard = PendingReloadGuard {
-                plugin_id,
-                pending: Arc::clone(&self.pending_reloads),
-            };
-            tracing::warn!("deferred plugin reload channel closed");
-        }
-    }
-}
-
-fn is_active_or_pending(plugin_id: &str, pending: &Mutex<HashMap<String, usize>>) -> bool {
-    if nacho_kernel::dispatch::is_plugin_in_call_stack(plugin_id) {
-        return true;
-    }
-    pending
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains_key(plugin_id)
-}
-
-async fn run_deferred_reloads(
-    kernel: Kernel,
-    persisted_cache: PersistedCache,
-    pending: Arc<Mutex<HashMap<String, usize>>>,
-    mut rx: mpsc::UnboundedReceiver<DeferredReload>,
-) {
-    while let Some(job) = rx.recv().await {
-        let _guard = PendingReloadGuard {
-            plugin_id: job.plugin_id.clone(),
-            pending: Arc::clone(&pending),
-        };
-        tokio::task::yield_now().await;
-        let result = match job.mode {
-            ReloadMode::ReloadOnly => {
-                kernel.reload_plugin(&job.plugin_id, job.instance, None).await
-            }
-            ReloadMode::LoadOrReload => kernel
-                .load_or_reload_instance(job.instance, Payload::empty())
-                .await
-                .map(|_| ()),
-        };
-        match result {
-            Ok(()) => {
-                persist_wasm(&kernel, &persisted_cache, &job.plugin_id, &job.bytes).await;
-                if job.clear_disabled {
-                    set_disabled_flag(&kernel, &job.plugin_id, false).await;
-                }
-                emit_ui_updated(&kernel).await;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    plugin = %job.plugin_id,
-                    error = %error,
-                    "deferred plugin reload failed"
-                );
-            }
-        }
-    }
 }
 
 impl PluginInstance for KernelControlPlugin {
@@ -410,6 +205,16 @@ impl PluginInstance for KernelControlPlugin {
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        self.invoke_service_with_caller(&Caller::Host, service, method, input)
+    }
+
+    fn invoke_service_with_caller<'a>(
+        &'a self,
+        caller: &'a Caller,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             if service != services::KERNEL_CONTROL {
                 return Err(KernelError::plugin(
@@ -418,16 +223,30 @@ impl PluginInstance for KernelControlPlugin {
                 ));
             }
             match method {
-                "status" => self.status().await,
+                "status" => return self.status().await,
+                "list_persisted" => return self.list_persisted().await,
+                _ => {}
+            }
+            if nacho_kernel::dispatch::is_staging() {
+                return Err(KernelError::plugin(
+                    "staging",
+                    "cannot mutate plugins while mounting",
+                ));
+            }
+            let _guard = self
+                .mutation
+                .try_lock()
+                .map_err(|_| KernelError::plugin("busy", "plugin update in progress"))?;
+            match method {
+                "install_batch" => self.install_batch(caller, input).await,
                 "load_plugin" => self.load_plugin(input).await,
                 "load_plugin_file" => self.load_plugin_file(input).await,
                 "reload_plugin" => self.reload_plugin(input).await,
-                "schedule_reload_plugin" => self.schedule_reload_plugin(input).await,
+                "schedule_reload_plugin" => self.reload_plugin(input).await,
                 "enable_plugin" => self.enable_plugin(input).await,
                 "disable_plugin" => self.disable_plugin(input).await,
                 "unload_plugin" => self.unload_plugin(input).await,
                 "revert_plugin" => self.revert_plugin(input).await,
-                "list_persisted" => self.list_persisted().await,
                 other => Err(KernelError::plugin(
                     "unknown_method",
                     format!("unsupported method kernel_control.{other}"),
@@ -451,57 +270,6 @@ async fn load_wasm_instance(
     tokio::task::spawn_blocking(move || kernel_clone.load_instance_bytes(&owned))
         .await
         .map_err(|error| KernelError::Loader(format!("wasm compile task failed: {error}")))?
-}
-
-async fn compile_persisted_concurrently(
-    kernel: &Kernel,
-    loader: Option<&Arc<WasmtimeLoader>>,
-    records: Vec<StoredWasmRecord>,
-) -> Vec<Arc<dyn PluginInstance>> {
-    let parallelism = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 16))
-        .unwrap_or(4);
-    let permits = Arc::new(Semaphore::new(parallelism));
-    let mut tasks: JoinSet<CompileOutcome> = JoinSet::new();
-
-    for rec in records {
-        let Ok(bytes) = decode_wasm(&rec.wasm_base64) else {
-            tracing::warn!(plugin = %rec.plugin_id, "invalid persisted wasm base64");
-            continue;
-        };
-        if sha256_hex(&bytes) != rec.sha256 {
-            tracing::warn!(plugin = %rec.plugin_id, "persisted wasm checksum mismatch");
-            continue;
-        }
-        let permit_pool = Arc::clone(&permits);
-        let kernel_clone = kernel.clone();
-        let loader_clone = loader.cloned();
-        let plugin_id = rec.plugin_id;
-        tasks.spawn(async move {
-            let Ok(_permit) = permit_pool.acquire_owned().await else {
-                return (
-                    plugin_id,
-                    Err(KernelError::Loader("wasm compile semaphore closed".to_owned())),
-                );
-            };
-            let result = load_wasm_instance(&kernel_clone, loader_clone.as_ref(), &bytes).await;
-            (plugin_id, result)
-        });
-    }
-
-    let mut instances = Vec::new();
-    while let Some(joined) = tasks.join_next().await {
-        match joined {
-            Ok((_, Ok(instance))) => instances.push(instance),
-            Ok((plugin_id, Err(error))) => {
-                tracing::warn!(plugin = %plugin_id, error = %error, "failed to compile persisted wasm plugin");
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "persisted wasm compile task panicked");
-            }
-        }
-    }
-    instances
 }
 
 fn build_dependency_graph(manifests: &[Manifest]) -> (Vec<usize>, Vec<Vec<usize>>) {
@@ -640,33 +408,14 @@ async fn backfill_persisted_meta(kernel: &Kernel) -> BTreeMap<String, PersistedP
     entries
 }
 
-async fn persist_wasm(kernel: &Kernel, cache: &PersistedCache, plugin_id: &str, bytes: &[u8]) {
-    let record = StoredWasmRecord {
-        plugin_id: plugin_id.to_owned(),
-        wasm_base64: STANDARD.encode(bytes),
-        sha256: sha256_hex(bytes),
-        size_bytes: bytes.len() as u64,
-    };
-    let meta = record.meta();
-    if let Ok(value) = serde_json::to_value(&record)
-        && let Ok(input) = Payload::json(&KvPutReq {
-            namespace: WASM_NAMESPACE.to_owned(),
-            key: plugin_id.to_owned(),
-            value,
-        })
-    {
-        let _ = kernel.call_service(services::STORAGE, "kv_put", input).await;
-    }
-    put_persisted_meta(kernel, &meta).await;
-    upsert_persisted_cache(cache, meta);
-}
-
 async fn delete_persisted_wasm(kernel: &Kernel, cache: &PersistedCache, plugin_id: &str) {
     if let Ok(input) = Payload::json(&KvDeleteReq {
         namespace: WASM_NAMESPACE.to_owned(),
         key: plugin_id.to_owned(),
     }) {
-        let _ = kernel.call_service(services::STORAGE, "kv_delete", input).await;
+        let _ = kernel
+            .call_service(services::STORAGE, "kv_delete", input)
+            .await;
     }
     delete_persisted_meta(kernel, plugin_id).await;
     remove_persisted_cache(cache, plugin_id);
@@ -683,7 +432,9 @@ async fn put_persisted_meta(kernel: &Kernel, meta: &PersistedPluginEntry) {
     }) else {
         return;
     };
-    let _ = kernel.call_service(services::STORAGE, "kv_put", input).await;
+    let _ = kernel
+        .call_service(services::STORAGE, "kv_put", input)
+        .await;
 }
 
 async fn delete_persisted_meta(kernel: &Kernel, plugin_id: &str) {
@@ -693,7 +444,9 @@ async fn delete_persisted_meta(kernel: &Kernel, plugin_id: &str) {
     }) else {
         return;
     };
-    let _ = kernel.call_service(services::STORAGE, "kv_delete", input).await;
+    let _ = kernel
+        .call_service(services::STORAGE, "kv_delete", input)
+        .await;
 }
 
 async fn load_persisted_meta(kernel: &Kernel) -> BTreeMap<String, PersistedPluginEntry> {
@@ -703,7 +456,10 @@ async fn load_persisted_meta(kernel: &Kernel) -> BTreeMap<String, PersistedPlugi
     }) else {
         return BTreeMap::new();
     };
-    let Ok(output) = kernel.call_service(services::STORAGE, "kv_list", input).await else {
+    let Ok(output) = kernel
+        .call_service(services::STORAGE, "kv_list", input)
+        .await
+    else {
         return BTreeMap::new();
     };
     let Ok(res) = output.parse_json::<KvListRes>() else {
@@ -723,7 +479,10 @@ async fn load_persisted_records(kernel: &Kernel) -> Vec<StoredWasmRecord> {
     }) else {
         return Vec::new();
     };
-    let Ok(output) = kernel.call_service(services::STORAGE, "kv_list", input).await else {
+    let Ok(output) = kernel
+        .call_service(services::STORAGE, "kv_list", input)
+        .await
+    else {
         return Vec::new();
     };
     let Ok(res) = output.parse_json::<KvListRes>() else {
@@ -731,7 +490,21 @@ async fn load_persisted_records(kernel: &Kernel) -> Vec<StoredWasmRecord> {
     };
     res.entries
         .into_iter()
-        .filter_map(|entry| serde_json::from_value::<StoredWasmRecord>(entry.value).ok())
+        .map(|entry| {
+            let mut record = serde_json::from_value::<StoredWasmRecord>(entry.value)
+                .unwrap_or_else(|_| StoredWasmRecord {
+                    plugin_id: entry.key.clone(),
+                    contracts_version: None,
+                    wasm_base64: String::new(),
+                    sha256: String::new(),
+                    size_bytes: 0,
+                });
+            if record.plugin_id != entry.key {
+                record.plugin_id = entry.key;
+                record.sha256.clear();
+            }
+            record
+        })
         .collect()
 }
 
@@ -759,7 +532,10 @@ async fn load_disabled_set(kernel: &Kernel) -> BTreeSet<String> {
     }) else {
         return BTreeSet::new();
     };
-    let Ok(output) = kernel.call_service(services::STORAGE, "kv_get", input).await else {
+    let Ok(output) = kernel
+        .call_service(services::STORAGE, "kv_get", input)
+        .await
+    else {
         return BTreeSet::new();
     };
     let Ok(res) = output.parse_json::<KvGetRes>() else {
@@ -790,12 +566,20 @@ async fn set_disabled_flag(kernel: &Kernel, plugin_id: &str, disabled: bool) {
     }) else {
         return;
     };
-    let _ = kernel.call_service(services::STORAGE, "kv_put", input).await;
+    let _ = kernel
+        .call_service(services::STORAGE, "kv_put", input)
+        .await;
 }
 
 async fn emit_ui_updated(kernel: &Kernel) {
     if let Ok(payload) = Payload::json(&json!({ "kind": "plugins" })) {
-        let _ = kernel.emit(topics::UI_UPDATED, payload).await;
+        let update = kernel.emit(topics::UI_UPDATED, payload);
+        if tokio::time::timeout(std::time::Duration::from_secs(2), update)
+            .await
+            .is_err()
+        {
+            tracing::warn!("Timed out notifying UI subscribers after plugin changes");
+        }
     }
 }
 

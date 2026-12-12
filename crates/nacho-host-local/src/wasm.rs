@@ -97,9 +97,7 @@ impl Host for HostState {
             code: "no_context".into(),
             message: "plugin context is not active".into(),
         })?;
-        ctx.subscribe(topic)
-            .map(|h| h.0)
-            .map_err(kernel_err_to_wit)
+        ctx.subscribe(topic).map(|h| h.0).map_err(kernel_err_to_wit)
     }
 
     async fn intercept(&mut self, topic: String, priority: i32) -> Result<u64, wit::PluginError> {
@@ -255,6 +253,7 @@ pub struct WasmPluginInstance {
     component: Component,
     runtime: Mutex<WasmRuntime>,
     mounted_ctx: std::sync::Mutex<Option<Context>>,
+    available: tokio::sync::Semaphore,
     reentrant_pool: std::sync::Mutex<Vec<WasmRuntime>>,
     reentrant_events: std::sync::Mutex<VecDeque<(String, Payload)>>,
     poisoned: AtomicBool,
@@ -344,7 +343,14 @@ impl WasmPluginInstance {
         method: &str,
         input: Payload,
     ) -> Result<Payload, KernelError> {
-        let guard = GuestCallGuard::enter(&self.poisoned)?;
+        let _permit = self
+            .available
+            .try_acquire()
+            .map_err(|_| KernelError::PluginOverloaded {
+                plugin: self.manifest.id.clone(),
+                service: service.to_owned(),
+                method: method.to_owned(),
+            })?;
         let mut rt = self.acquire_reentrant_runtime().await?;
         rt.store.data_mut().ctx = self.clone_mounted_ctx();
         rt.store.data_mut().current_caller = Some(caller.clone());
@@ -359,7 +365,6 @@ impl WasmPluginInstance {
             .await;
         rt.store.data_mut().current_caller = None;
         rt.store.data_mut().ctx = None;
-        guard.complete();
         let output = res
             .map_err(trap_to_kernel_err)?
             .map(wit_to_payload)
@@ -394,14 +399,30 @@ impl WasmPluginInstance {
             if let Err(err) = self.hold(rt.deliver_event(&topic, data)).await {
                 let plugin = &self.manifest.id;
                 warn!(%plugin, %topic, error = %err, "event subscriber returned error");
+                if matches!(&err, KernelError::Plugin { code, .. } if code == "wasm_trap") {
+                    self.poisoned.store(true, Ordering::Release);
+                    return;
+                }
             }
         }
     }
 }
 
+async fn lifecycle_call(
+    call: impl Future<Output = Result<(), KernelError>>,
+) -> Result<(), KernelError> {
+    tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .map_err(|_| KernelError::plugin("lifecycle_timeout", "WASM lifecycle call timed out"))?
+}
+
 impl PluginInstance for WasmPluginInstance {
     fn describe(&self) -> Manifest {
         self.manifest.clone()
+    }
+
+    fn isolates_interactive_calls(&self) -> bool {
+        true
     }
 
     fn max_concurrency(&self) -> Option<usize> {
@@ -413,7 +434,7 @@ impl PluginInstance for WasmPluginInstance {
         ctx: Context,
         config: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
-        Box::pin(async move {
+        Box::pin(lifecycle_call(async move {
             let mut rt = self.runtime.lock().await;
             self.recover_if_poisoned(&mut rt).await?;
             let guard = GuestCallGuard::enter(&self.poisoned)?;
@@ -429,23 +450,23 @@ impl PluginInstance for WasmPluginInstance {
                         .await
                 })
                 .await;
-            guard.complete();
-            let res = res.map_err(trap_to_kernel_err);
-            if !matches!(res, Ok(Ok(()))) {
+            let res = res.map_err(trap_to_kernel_err)?;
+            if res.is_err() {
                 self.reentrant_events().clear();
             }
             self.deliver_reentrant_events(&mut rt).await;
-            if let Err(err) = res? {
+            guard.complete();
+            if let Err(err) = res {
                 rt.store.data_mut().ctx = None;
                 self.set_mounted_ctx(None);
                 return Err(wit_to_kernel_err(err));
             }
             Ok(())
-        })
+        }))
     }
 
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
-        Box::pin(async move {
+        Box::pin(lifecycle_call(async move {
             let mut rt = self.runtime.lock().await;
             rt.store.data_mut().current_caller = None;
             self.set_mounted_ctx(None);
@@ -464,12 +485,12 @@ impl PluginInstance for WasmPluginInstance {
                         .await
                 })
                 .await;
-            guard.complete();
-            self.deliver_reentrant_events(&mut rt).await;
             let res = res.map_err(trap_to_kernel_err)?;
+            self.deliver_reentrant_events(&mut rt).await;
+            guard.complete();
             rt.store.data_mut().ctx = None;
             res.map_err(wit_to_kernel_err)
-        })
+        }))
     }
 
     fn invoke_service<'a>(
@@ -489,8 +510,16 @@ impl PluginInstance for WasmPluginInstance {
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
-            if self.is_reentrant_service_call() {
-                return self.invoke_reentrant(caller, service, method, input).await;
+            if nacho_kernel::dispatch::interactive() || self.is_reentrant_service_call() {
+                let result = self.invoke_reentrant(caller, service, method, input).await;
+                if method == "render_ui"
+                    && let Some(stage) = nacho_kernel::dispatch::staging_context::<
+                        crate::capabilities::kernel_control::PluginStage,
+                    >()
+                {
+                    stage.check_render(&self.manifest.id, &result);
+                }
+                return result;
             }
             let mut rt = self.runtime.lock().await;
             self.recover_if_poisoned(&mut rt).await?;
@@ -506,11 +535,10 @@ impl PluginInstance for WasmPluginInstance {
                 })
                 .await;
             rt.store.data_mut().current_caller = None;
-            guard.complete();
+            let res = res.map_err(trap_to_kernel_err)?;
             self.deliver_reentrant_events(&mut rt).await;
-            res.map_err(trap_to_kernel_err)?
-                .map(wit_to_payload)
-                .map_err(wit_to_kernel_err)
+            guard.complete();
+            res.map(wit_to_payload).map_err(wit_to_kernel_err)
         })
     }
 
@@ -528,8 +556,11 @@ impl PluginInstance for WasmPluginInstance {
             self.recover_if_poisoned(&mut rt).await?;
             let guard = GuestCallGuard::enter(&self.poisoned)?;
             let res = self.hold(rt.deliver_event(topic, data)).await;
-            guard.complete();
+            if matches!(&res, Err(KernelError::Plugin { code, .. }) if code == "wasm_trap") {
+                return res;
+            }
             self.deliver_reentrant_events(&mut rt).await;
+            guard.complete();
             res
         })
     }
@@ -553,14 +584,14 @@ impl PluginInstance for WasmPluginInstance {
                         .await
                 })
                 .await;
-            guard.complete();
+            let res = res.map_err(trap_to_kernel_err)?;
             self.deliver_reentrant_events(&mut rt).await;
-            res.map_err(trap_to_kernel_err)?
-                .map(|outcome| match outcome {
-                    wit::InterceptOutcome::Pass(p) => InterceptOutcome::Pass(wit_to_payload(p)),
-                    wit::InterceptOutcome::Halt(p) => InterceptOutcome::Halt(wit_to_payload(p)),
-                })
-                .map_err(wit_to_kernel_err)
+            guard.complete();
+            res.map(|outcome| match outcome {
+                wit::InterceptOutcome::Pass(p) => InterceptOutcome::Pass(wit_to_payload(p)),
+                wit::InterceptOutcome::Halt(p) => InterceptOutcome::Halt(wit_to_payload(p)),
+            })
+            .map_err(wit_to_kernel_err)
         })
     }
 }
@@ -644,17 +675,22 @@ impl WasmtimeLoader {
     pub async fn load_async(&self, bytes: &[u8]) -> Result<Arc<WasmPluginInstance>, KernelError> {
         let engine = self.engine.clone();
         let owned = bytes.to_vec();
-        let component = tokio::task::spawn_blocking(move || Component::from_binary(&engine, &owned))
-            .await
-            .map_err(|e| KernelError::Loader(format!("wasm compile task failed: {e}")))?
-            .map_err(|e| KernelError::Loader(format!("invalid wasm component: {e}")))?;
-        instantiate_component(
-            &self.engine,
-            &self.linker,
-            component,
-            Arc::clone(&self.epoch_ticker),
+        let component =
+            tokio::task::spawn_blocking(move || Component::from_binary(&engine, &owned))
+                .await
+                .map_err(|e| KernelError::Loader(format!("wasm compile task failed: {e}")))?
+                .map_err(|e| KernelError::Loader(format!("invalid wasm component: {e}")))?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            instantiate_component(
+                &self.engine,
+                &self.linker,
+                component,
+                Arc::clone(&self.epoch_ticker),
+            ),
         )
         .await
+        .map_err(|_| KernelError::Loader("component initialization timed out".to_owned()))?
     }
 }
 
@@ -669,7 +705,14 @@ impl PluginLoader for WasmtimeLoader {
 
         let instance = tokio::task::block_in_place(|| {
             handle.block_on(async move {
-                let loaded = instantiate_component(&engine, &linker, component, epoch_ticker).await?;
+                let loaded = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    instantiate_component(&engine, &linker, component, epoch_ticker),
+                )
+                .await
+                .map_err(|_| {
+                    KernelError::Loader("component initialization timed out".to_owned())
+                })??;
                 Ok::<Arc<dyn PluginInstance>, KernelError>(loaded)
             })
         })?;
@@ -731,6 +774,7 @@ async fn instantiate_component(
         component,
         runtime: Mutex::new(rt),
         mounted_ctx: std::sync::Mutex::new(None),
+        available: tokio::sync::Semaphore::new(MAX_REENTRANT_POOL),
         reentrant_pool: std::sync::Mutex::new(Vec::new()),
         reentrant_events: std::sync::Mutex::default(),
         poisoned: AtomicBool::new(false),

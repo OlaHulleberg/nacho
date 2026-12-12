@@ -27,7 +27,7 @@ use super::{ConnectionStatus, NachoApp, ToastItem, WsTarget, resolve_theme_mode}
 
 const INITIAL_SNAPSHOT_RETRY_DELAYS_MS: [u64; 3] = [400, 800, 1600];
 const EMPTY_ROOT_ERROR: &str =
-    "UI root surface failed to render. Check diagnostics logs or click Retry.";
+    "No UI root is available. Retry or launch with --safe-mode to check disabled plugins.";
 
 fn suppresses_live_burst(action_id: &str) -> bool {
     !matches!(
@@ -69,14 +69,18 @@ impl NachoApp {
             let result = run_on_tokio(&runtime, async move {
                 let transport = Arc::new(boot_in_process(db_path, safe_mode, notify_tx).await?);
                 let snapshot = fetch_initial_snapshot_with_backoff(&transport).await;
-                Ok((transport, snapshot))
+                let recovery = transport.recovery_notice().await;
+                Ok((transport, snapshot, recovery))
             })
             .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok((transport, snapshot_res)) => {
+                    Ok((transport, snapshot_res, recovery)) => {
                         this.transport = Some(transport);
                         this.apply_snapshot_result(snapshot_res, cx);
+                        if let Some(message) = recovery {
+                            this.push_toast(message, true, cx);
+                        }
                     }
                     Err(err) => {
                         this.connection = ConnectionStatus::Error(err.to_string());
@@ -453,7 +457,15 @@ impl NachoApp {
         match result {
             Ok(mut snapshot) => {
                 let mut next_root = snapshot.root.take();
-                if next_root.is_none() && self.ui_root.is_none() {
+                if next_root.is_none() && self.ui_root.is_some() {
+                    self.push_toast(
+                        "UI refresh failed. Keeping the last working view.",
+                        true,
+                        cx,
+                    );
+                    return true;
+                }
+                if next_root.is_none() {
                     return self.set_connection_error(EMPTY_ROOT_ERROR.to_owned());
                 }
                 let next_scrolls = next_root

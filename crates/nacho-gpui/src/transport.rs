@@ -97,6 +97,28 @@ pub enum UiTransport {
 }
 
 impl UiTransport {
+    pub async fn recovery_notice(&self) -> Option<String> {
+        let Self::InProcess { kernel } = self else {
+            return None;
+        };
+        let request = kernel.call_service(services::KERNEL_CONTROL, "status", Payload::empty());
+        let response = tokio::time::timeout(std::time::Duration::from_secs(1), request)
+            .await
+            .ok()?
+            .ok()?;
+        let status: serde_json::Value = response.parse_json().ok()?;
+        let reports = status.get("plugin_recovery")?.as_array()?;
+        let first = reports.first()?.as_str()?.split(':').next()?;
+        let count = reports.len();
+        Some(if count == 1 {
+            format!("Skipped a broken update for {first}. See diagnostics for details.")
+        } else {
+            format!(
+                "Skipped {count} broken plugin updates, including {first}. See diagnostics for details."
+            )
+        })
+    }
+
     pub async fn get_ui_snapshot(&self) -> Result<UiSnapshot, ClientError> {
         match self {
             Self::InProcess { kernel } => {

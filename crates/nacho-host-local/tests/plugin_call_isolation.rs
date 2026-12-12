@@ -503,7 +503,7 @@ impl PluginInstance for DependentReloadTarget {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reentrant_load_plugin_defers_instead_of_deadlocking() -> Result<(), Box<dyn Error>> {
+async fn reentrant_load_plugin_commits_without_deadlocking() -> Result<(), Box<dyn Error>> {
     let loader = Arc::new(SelfReloadLoader {
         target_requires: vec!["service.test.reentrant".to_owned()],
         version: std::sync::atomic::AtomicU32::new(0),
@@ -539,7 +539,7 @@ async fn reentrant_load_plugin_defers_instead_of_deadlocking() -> Result<(), Box
         .await?
         .parse_json()?;
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert_eq!(res["scheduled"], true);
+    assert_eq!(res["reloaded"], true);
     assert_eq!(res["plugin_id"], "test.dependent-target");
 
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -620,5 +620,48 @@ async fn remote_http_maps_timeout_and_overloaded_status_codes() -> Result<(), Bo
     gate.notify_one();
     assert!(hold_task.await?.is_ok());
     server.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn wasm_interactive_calls_survive_background_contention_and_traps()
+-> Result<(), Box<dyn Error>> {
+    let wasm = common::build_wasm_plugin(
+        "crates/nacho-host-local/tests/fixtures/spin-service",
+        "nacho_test_spin_service",
+        "spin-service",
+    )?;
+    let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
+    let kernel = Kernel::with_loader_and_policy(loader, default_host_dispatch_policy());
+    kernel.load_bytes(&wasm, Payload::empty()).await?;
+    for event in [true, false] {
+        let background = kernel.clone();
+        let task = tokio::spawn(async move {
+            if event {
+                background.emit("fixture.busy", Payload::empty()).await
+            } else {
+                background
+                    .call_service("fixture.spin", "spin", Payload::empty())
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let render = kernel.call_service("fixture.spin", "render_ui", Payload::empty());
+        let response = tokio::time::timeout(Duration::from_secs(1), render).await??;
+        assert_eq!(response.parse_json::<String>()?, "pong");
+        assert!(!task.is_finished());
+        task.abort();
+        let _ = task.await;
+    }
+    assert!(
+        kernel
+            .call_service("fixture.spin", "trap", Payload::empty())
+            .await
+            .is_err()
+    );
+    let response = kernel
+        .call_service("fixture.spin", "ping", Payload::empty())
+        .await?;
+    assert_eq!(response.parse_json::<String>()?, "pong");
     Ok(())
 }

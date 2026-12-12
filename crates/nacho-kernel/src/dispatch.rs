@@ -216,6 +216,8 @@ impl DispatchPolicy {
 }
 
 pub(crate) struct DispatchCall<'a> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) interactive: bool,
     pub(crate) caller: Caller,
     pub(crate) instance: Arc<dyn PluginInstance>,
     pub(crate) service: &'a str,
@@ -239,7 +241,10 @@ mod native_lane {
     const MAX_REENTRY_DEPTH: usize = 8;
 
     tokio::task_local! {
+        static INTERACTIVE: Option<Instant>;
         static ACTIVE_PLUGINS: Vec<PluginId>;
+        pub(crate) static STAGE: Option<Arc<dyn std::any::Any + Send + Sync>>;
+        pub(crate) static RETIRING: ();
     }
 
     pub(crate) fn is_plugin_in_call_stack(plugin_id: &str) -> bool {
@@ -250,6 +255,19 @@ mod native_lane {
         ACTIVE_PLUGINS
             .try_with(|stack| stack.iter().filter(|id| id.as_str() == plugin_id).count())
             .unwrap_or(0)
+    }
+
+    pub fn interactive() -> bool {
+        INTERACTIVE.try_with(Option::is_some).unwrap_or(false)
+    }
+
+    fn child_budget() -> Option<Duration> {
+        INTERACTIVE
+            .try_with(|at| {
+                at.map(|deadline| deadline.saturating_duration_since(Instant::now()) / 2)
+            })
+            .ok()
+            .flatten()
     }
 
     fn next_call_stack(caller: &Caller, target_plugin: &str) -> Vec<PluginId> {
@@ -330,12 +348,20 @@ mod native_lane {
             }
         }
 
-        pub(crate) async fn dispatch(&self, call: DispatchCall<'_>) -> Result<Payload, KernelError> {
+        pub(crate) async fn dispatch(
+            &self,
+            mut call: DispatchCall<'_>,
+        ) -> Result<Payload, KernelError> {
+            if let Some(budget) = child_budget() {
+                call.interactive = true;
+                call.timeout = Some(call.timeout.map_or(budget, |limit| limit.min(budget)));
+            }
             let depth = plugin_call_depth(&self.plugin_id);
             if depth >= MAX_REENTRY_DEPTH {
                 return Err(self.overloaded(call.service, call.method));
             }
-            let reentrant = depth > 0;
+            let reentrant =
+                depth > 0 || (call.interactive && call.instance.isolates_interactive_calls());
             let admission = if reentrant {
                 None
             } else {
@@ -412,14 +438,17 @@ mod native_lane {
             let caller = call.caller;
             let instance = call.instance;
             let input = call.input;
-            let join = runtime.spawn(ACTIVE_PLUGINS.scope(stack, async move {
+            let stage = STAGE.try_with(Clone::clone).ok().flatten();
+            let task = ACTIVE_PLUGINS.scope(stack, async move {
                 let _admission = admission;
                 let _exec = exec;
                 let result = instance
                     .invoke_service_with_caller(&caller, &service_owned, &method_owned, input)
                     .await;
                 let _ = tx.send(result);
-            }));
+            });
+            let deadline = spec.deadline.filter(|_| call.interactive);
+            let join = runtime.spawn(STAGE.scope(stage, INTERACTIVE.scope(deadline, task)));
             await_isolated(join, rx, &spec).await
         }
 
@@ -565,4 +594,25 @@ pub fn plugin_call_depth(plugin_id: &str) -> usize {
 #[cfg(target_arch = "wasm32")]
 pub fn plugin_call_depth(_plugin_id: &str) -> usize {
     0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use native_lane::{RETIRING, STAGE};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use native_lane::interactive;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn staging_context<T: std::any::Any + Send + Sync>() -> Option<Arc<T>> {
+    STAGE.try_with(Clone::clone).ok().flatten()?.downcast().ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_staging() -> bool {
+    STAGE.try_with(Option::is_some).unwrap_or(false)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn is_staging() -> bool {
+    false
 }
