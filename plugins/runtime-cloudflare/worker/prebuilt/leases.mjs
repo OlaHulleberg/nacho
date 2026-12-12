@@ -1,12 +1,32 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { Miniflare } from "miniflare";
 
 const minute = 60_000;
 const start = Date.UTC(2035, 0, 1);
+const deployment = "lease-test";
 const identity = {
   ok: true, version: "test", proxy_api: 16, build_id: "fixture", instance_generation: "1",
 };
+
+function digest(value) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function ownedSandbox(id, org, session = null) {
+  const role = session === null ? "acp-proxy" : "workspace";
+  const labels = {
+    nacho_managed: "true",
+    nacho_org: org,
+    nacho_deployment: deployment,
+    nacho_role: role,
+    nacho_generation: "0",
+    nacho_claim: digest(JSON.stringify([org, deployment, role, 0, session])),
+  };
+  if (session !== null) labels.nacho_session = digest(session);
+  return { id, state: "running", labels };
+}
 
 const driver = `
 import { NachoSessionDo as Session } from "./entry.js";
@@ -35,6 +55,7 @@ export class NachoSessionDo {
 export async function exerciseLeases(config, token) {
   let now = start;
   let expires = 0;
+  const shared = ownedSandbox("shared", `key-${digest(token)}`);
   const workspace = workspaceFixture(() => now);
   const streams = new Map();
   const renewals = [];
@@ -62,12 +83,18 @@ export async function exerciseLeases(config, token) {
       finish("a");
       return Response.json({});
     }
+    if (url.href === "https://boat.test/sandboxes" && req.method === "GET") {
+      return Response.json({ sandboxes: [shared] });
+    }
+    if (url.href === "https://boat.test/sandboxes/shared" && req.method === "GET") {
+      return Response.json(shared);
+    }
     if (url.href === "https://boat.test/sandboxes/shared" && req.method === "PATCH") {
       assert.deepEqual(await req.json(), { ttlSeconds: 300, extendOnly: true });
       assert.ok(!expires || now < expires);
       renewals.push(now);
       expires = now + 5 * minute;
-      return Response.json({ id: "shared", state: "running", archiveAfter: new Date(expires).toISOString() });
+      return Response.json({ ...shared, archiveAfter: new Date(expires).toISOString() });
     }
     if (url.href === "https://boat.test/sandboxes/shared/stop" && req.method === "POST") {
       stops.push(now);
@@ -103,7 +130,9 @@ export async function exerciseLeases(config, token) {
     const seed = async id => {
       const put = (namespace, key, value) =>
         post(id, "service/service.storage/kv_put", { namespace, key, value });
-      await put("acp_host_boat", "config", { api_key: token, api_base: "https://boat.test", proxy_token: token });
+      await put("acp_host_boat", "config", {
+        api_key: token, api_base: "https://boat.test", proxy_token: token, deployment_id: deployment,
+      });
       await put("acp_host_boat", "vm_state", { sandbox_id: "shared", endpoint_url: "https://proxy.test", identity });
       await put("acp_remote", "config", { active_host_id: "boat" });
     };
@@ -156,11 +185,15 @@ export async function exerciseLeases(config, token) {
 }
 
 function workspaceFixture(time) {
+  const work = ownedSandbox("work", "workspace-org", "workspace");
   const commands = [];
   let patches = 0;
   let stops = 0;
   async function handle(req, path) {
     assert.equal(req.headers.get("x-boat-org"), "workspace-org");
+    if (path === "/sandboxes" && req.method === "GET") {
+      return Response.json({ sandboxes: [work] });
+    }
     if (path === "/sandboxes/work/commands") {
       const { promise, resolve } = Promise.withResolvers();
       commands.push(() => resolve(Response.json({ exitCode: 0 })));
@@ -172,14 +205,15 @@ function workspaceFixture(time) {
     }
     assert.equal(path, "/sandboxes/work");
     if (req.method === "PATCH") patches++;
+    else assert.equal(req.method, "GET");
     const archiveAfter = new Date(time() + (patches === 1 ? 40_000 : 300_000)).toISOString();
-    return Response.json({ sandbox: { id: "work", state: "running", archiveAfter } });
+    return Response.json({ sandbox: { ...work, archiveAfter } });
   }
   async function exercise(post, tick, token) {
     const put = (namespace, key, value) =>
       post("workspace", "service/service.storage/kv_put", { namespace, key, value });
     await put("sandbox_boat", "config", {
-      api_base: "https://workspace.test", api_key: token, org: "workspace-org",
+      api_base: "https://workspace.test", api_key: token, org: "workspace-org", deployment_id: deployment,
     });
     await put("sandbox_boat_sessions", "workspace", { sandbox_id: "work", hydrated: true });
     const run = () => post("workspace", "service/service.sandbox.boat/exec", {
