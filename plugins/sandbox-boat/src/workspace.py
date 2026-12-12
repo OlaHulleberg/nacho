@@ -21,8 +21,9 @@ def digest(data):
 def target(directory, name):
     if "\\" in name or any(p in ("", ".", "..", ".git") for p in name.split("/")):
         raise ValueError(f"Invalid workspace path: {name}")
-    path = directory / name
-    if path.resolve() != path:
+    base = directory.resolve()
+    path = base / name
+    if path.is_symlink() or path.resolve() != path:
         raise ValueError(f"Refusing symbolic link: {name}")
     return path
 
@@ -161,7 +162,10 @@ def changes(state):
         statuses.append(dict(path=name, status="D" if after is None else "A" if before is None else "M",
                              additions=change["additions"], deletions=change["deletions"]))
     repo = (root / ".git").exists()
-    branch = subprocess.check_output(["git", "branch", "--show-current"], cwd=root).decode().strip() if repo else None
+    branch = (
+        subprocess.check_output(["git", "branch", "--show-current"], cwd=root).decode().strip()
+        or None
+    ) if repo else None
     status = dict(is_repo=repo, branch=branch, files=statuses,
                   total_additions=sum(d["additions"] for d in statuses),
                   total_deletions=sum(d["deletions"] for d in statuses))
