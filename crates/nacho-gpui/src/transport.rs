@@ -142,10 +142,7 @@ impl UiTransport {
     pub async fn dispatch_ui_action(&self, req: &UiActionReq) -> Result<UiActionRes, ClientError> {
         match self {
             Self::InProcess { kernel } => {
-                let input =
-                    Payload::json(req).map_err(|err| ClientError::Decode(err.to_string()))?;
-                let payload = kernel
-                    .call_service(services::UI, "dispatch_action", input)
+                let payload = nacho_host_local::dispatch_ui_action(kernel, req)
                     .await
                     .map_err(|err| ClientError::Kernel(err.to_string()))?;
                 payload

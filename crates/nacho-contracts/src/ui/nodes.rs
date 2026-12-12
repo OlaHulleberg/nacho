@@ -284,6 +284,8 @@ pub enum UiNode {
         field_ids: Vec<String>,
         #[serde(default)]
         disabled: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        loading: bool,
     },
     ListItem {
         id: String,

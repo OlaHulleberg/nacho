@@ -32,6 +32,8 @@ pub(crate) struct ReposState {
     pub contracts_version: String,
     #[serde(default)]
     pub updates_available: usize,
+    #[serde(default)]
+    pub updating_plugins: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -225,7 +227,11 @@ pub(super) fn color_pill(label: &str, bg: &str, border: &str, fg: &str) -> UiNod
     )
 }
 
-pub(crate) fn catalog_action(item: &CatalogItemView) -> UiNode {
+pub(crate) fn is_updating(repos: Option<&ReposState>, plugin_id: &str) -> bool {
+    repos.is_some_and(|state| state.updating_plugins.iter().any(|id| id == plugin_id))
+}
+
+pub(crate) fn catalog_action(item: &CatalogItemView, updating: bool) -> UiNode {
     let payload = json!({ "plugin_id": &item.id, "repo_id": &item.repo_id });
     match item.status.as_str() {
         "incompatible" => nodes::badge(
@@ -240,6 +246,7 @@ pub(crate) fn catalog_action(item: &CatalogItemView) -> UiNode {
         .icon("download")
         .label(&format!("Update v{}", item.version))
         .variant(ButtonVariant::Primary)
+        .loading(updating)
         .payload(payload)
         .build(),
         "installed" => nodes::row(
@@ -254,6 +261,7 @@ pub(crate) fn catalog_action(item: &CatalogItemView) -> UiNode {
                 .icon("refresh-cw")
                 .tooltip("Reinstall WASM from repo")
                 .variant(ButtonVariant::Icon)
+                .loading(updating)
                 .payload(payload)
                 .build(),
             ],
@@ -266,6 +274,7 @@ pub(crate) fn catalog_action(item: &CatalogItemView) -> UiNode {
         .icon("download")
         .label("Install")
         .variant(ButtonVariant::Primary)
+        .loading(updating)
         .payload(payload)
         .build(),
     }

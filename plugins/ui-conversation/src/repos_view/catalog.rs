@@ -368,22 +368,25 @@ pub(crate) fn updates(state: &ReposState) -> Vec<UiNode> {
                 nodes::text(note, TextSize::Sm, UiTone::Muted),
             ],
         );
+        let updating = state.updating_plugins.iter().any(|id| id == &item.id);
         rows.push(nodes::boxed(
             NodeStyle {
                 border: Some(BorderSide::Bottom),
                 ..row_style(12, 14)
             },
-            vec![tile(item), copy, catalog_action(item)],
+            vec![tile(item), copy, catalog_action(item, updating)],
         ));
     }
     if rows.is_empty() {
         rows.push(empty_box("All plugins are up to date."));
     } else {
+        let updating_any = !state.updating_plugins.is_empty();
         heading.push(
             Action::new("repos-update-all", SERVICE, "update_all_plugins")
                 .icon("download")
                 .label("Update all")
                 .variant(ButtonVariant::Primary)
+                .loading(updating_any)
                 .build(),
         );
     }

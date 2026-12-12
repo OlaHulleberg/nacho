@@ -37,15 +37,19 @@ fn render_action_button(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf:
         payload,
         field_ids,
         disabled,
+        loading,
         ..
     } = node
     else {
         return;
     };
+    let inactive = *disabled || *loading;
     let focused = ctx.is_focused(id);
-    let (fg, bg) = button_colors(ctx, *variant, *disabled, focused);
+    let (fg, bg) = button_colors(ctx, *variant, inactive, focused);
     let mut parts = Vec::new();
-    if let Some(icon_name) = icon.as_deref() {
+    if *loading {
+        parts.push(icons::spinner_glyph(ctx.state.spinner_frame).to_owned());
+    } else if let Some(icon_name) = icon.as_deref() {
         parts.push(icons::glyph(icon_name).to_owned());
     }
     if let Some(text) = label.as_deref().filter(|s| !s.is_empty()) {
@@ -61,7 +65,7 @@ fn render_action_button(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf:
         style = style.add_modifier(Modifier::UNDERLINED);
     }
     Paragraph::new(text).style(style).render(area, buf);
-    if !*disabled {
+    if !inactive {
         ctx.record_hit(HitRegion {
             id: id.clone(),
             rect: area,

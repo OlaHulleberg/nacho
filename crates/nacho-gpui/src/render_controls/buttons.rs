@@ -179,6 +179,7 @@ pub(super) fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, 
         payload,
         field_ids,
         disabled,
+        loading,
     } = node
     else {
         return div().into_any_element();
@@ -202,7 +203,7 @@ pub(super) fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, 
         &style,
     )
     .group(hover_group.clone());
-    let pending = rctx.app.pending_actions.contains(id.as_str());
+    let pending = *loading || rctx.app.pending_actions.contains(id.as_str());
     let px_size = if *variant == ButtonVariant::CompactIcon { 12. } else { 14. };
     if pending {
         el = el.child(
@@ -218,11 +219,11 @@ pub(super) fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, 
         el = el.child(div().truncate().child(text.clone()));
     }
     el = apply_action_tooltip(el, tooltip.as_deref());
-    if *disabled {
-        return el.opacity(0.45).into_any_element();
-    }
     if pending {
         return el.opacity(0.72).into_any_element();
+    }
+    if *disabled {
+        return el.opacity(0.45).into_any_element();
     }
     bind_action_click(rctx, el, style, base_req, field_ids.clone())
 }
@@ -418,13 +419,15 @@ fn render_circle_action(
         tooltip,
         field_ids,
         disabled,
+        loading,
         ..
     } = node
     else {
         return div().into_any_element();
     };
     let is_stop = variant == ButtonVariant::CircleStop;
-    let pending = rctx.app.pending_actions.contains(id.as_str())
+    let pending = *loading
+        || rctx.app.pending_actions.contains(id.as_str())
         || (!is_stop
             && field_ids
                 .iter()

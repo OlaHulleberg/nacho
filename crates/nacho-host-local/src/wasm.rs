@@ -368,6 +368,24 @@ impl WasmPluginInstance {
         output
     }
 
+    async fn recover_if_poisoned(&self, rt: &mut WasmRuntime) -> Result<(), KernelError> {
+        if !self.poisoned.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let saved_ctx = rt.store.data().ctx.clone();
+        let mut fresh = create_runtime(&self.engine, &self.linker, &self.component).await?;
+        fresh.store.data_mut().ctx = saved_ctx;
+        *rt = fresh;
+        self.reentrant_events().clear();
+        self.clear_reentrant_pool();
+        self.poisoned.store(false, Ordering::Release);
+        warn!(
+            plugin = %self.manifest.id,
+            "recovered interrupted wasm plugin instance"
+        );
+        Ok(())
+    }
+
     async fn deliver_reentrant_events(&self, rt: &mut WasmRuntime) {
         loop {
             let Some((topic, data)) = self.reentrant_events().pop_front() else {
@@ -397,6 +415,7 @@ impl PluginInstance for WasmPluginInstance {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let mut rt = self.runtime.lock().await;
+            self.recover_if_poisoned(&mut rt).await?;
             let guard = GuestCallGuard::enter(&self.poisoned)?;
             self.set_mounted_ctx(Some(ctx.clone()));
             rt.store.data_mut().ctx = Some(ctx);
@@ -474,6 +493,7 @@ impl PluginInstance for WasmPluginInstance {
                 return self.invoke_reentrant(caller, service, method, input).await;
             }
             let mut rt = self.runtime.lock().await;
+            self.recover_if_poisoned(&mut rt).await?;
             let guard = GuestCallGuard::enter(&self.poisoned)?;
             rt.store.data_mut().current_caller = Some(caller.clone());
             let res = self
@@ -505,6 +525,7 @@ impl PluginInstance for WasmPluginInstance {
                 return Ok(());
             }
             let mut rt = self.runtime.lock().await;
+            self.recover_if_poisoned(&mut rt).await?;
             let guard = GuestCallGuard::enter(&self.poisoned)?;
             let res = self.hold(rt.deliver_event(topic, data)).await;
             guard.complete();
@@ -520,6 +541,7 @@ impl PluginInstance for WasmPluginInstance {
     ) -> BoxFuture<'a, Result<InterceptOutcome, KernelError>> {
         Box::pin(async move {
             let mut rt = self.runtime.lock().await;
+            self.recover_if_poisoned(&mut rt).await?;
             let guard = GuestCallGuard::enter(&self.poisoned)?;
             rt.store.data_mut().current_caller = None;
             let res = self
@@ -677,7 +699,6 @@ async fn create_runtime(
     let instance = bindings::Plugin::instantiate_async(&mut store, component, linker)
         .await
         .map_err(|e| KernelError::Loader(format!("wasm instantiation failed: {e}")))?;
-
     Ok(WasmRuntime { store, instance })
 }
 

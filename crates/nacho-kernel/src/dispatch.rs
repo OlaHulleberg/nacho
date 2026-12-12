@@ -335,15 +335,16 @@ mod native_lane {
             if depth >= MAX_REENTRY_DEPTH {
                 return Err(self.overloaded(call.service, call.method));
             }
-            let admission = if depth == 0 {
-                Some(self.try_admit(call.service, call.method)?)
-            } else {
+            let reentrant = depth > 0;
+            let admission = if reentrant {
                 None
+            } else {
+                Some(self.try_admit(call.service, call.method)?)
             };
             let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-                return self.dispatch_inline(admission, depth > 0, call).await;
+                return self.dispatch_inline(admission, reentrant, call).await;
             };
-            self.dispatch_isolated(runtime, admission, depth > 0, call)
+            self.dispatch_isolated(runtime, admission, reentrant, call)
                 .await
         }
 

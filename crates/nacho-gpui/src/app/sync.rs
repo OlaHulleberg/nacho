@@ -29,6 +29,21 @@ const INITIAL_SNAPSHOT_RETRY_DELAYS_MS: [u64; 3] = [400, 800, 1600];
 const EMPTY_ROOT_ERROR: &str =
     "UI root surface failed to render. Check diagnostics logs or click Retry.";
 
+fn suppresses_live_burst(action_id: &str) -> bool {
+    !matches!(
+        action_id,
+        "send_prompt"
+            | "send_quick_prompt"
+            | "resume"
+            | "sign_in"
+            | "update_all_plugins"
+            | "install_repo_plugin"
+            | "update_all"
+            | "install_plugin"
+            | "update_plugin"
+    )
+}
+
 impl NachoApp {
     pub(super) fn begin_initial_sync(&mut self, launch_mode: LaunchMode, cx: &mut Context<Self>) {
         match launch_mode {
@@ -185,10 +200,7 @@ impl NachoApp {
             return;
         };
         let surface_id = req.surface_id.clone();
-        let suppresses_burst = !matches!(
-            req.action_id.as_str(),
-            "send_prompt" | "send_quick_prompt" | "resume" | "sign_in"
-        );
+        let suppresses_burst = suppresses_live_burst(&req.action_id);
         self.mark_action_pending(&surface_id, suppresses_burst, cx);
         let runtime = Arc::clone(&self.runtime);
         let snapshot_gen = Arc::clone(&self.snapshot_gen);

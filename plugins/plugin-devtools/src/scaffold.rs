@@ -291,6 +291,7 @@ fn render_widget(ctx: PluginCtx) -> Result<Payload, PluginError> {
                 payload: json!({}),
                 field_ids: Vec::new(),
                 disabled: false,
+                loading: false,
             },
         ],
     };

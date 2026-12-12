@@ -296,6 +296,7 @@ fn compact_outdated_button(items: &[UpdateItem<'_>]) -> UiNode {
         payload,
         field_ids: Vec::new(),
         disabled: false,
+        loading: false,
     }
 }
 
@@ -318,6 +319,7 @@ fn compact_issue_button(items: &[UpdateItem<'_>]) -> UiNode {
         payload: json!({ "harness_id": first.status.harness_id }),
         field_ids: Vec::new(),
         disabled: false,
+        loading: false,
     }
 }
 
@@ -421,6 +423,7 @@ fn strip_action_btn(spec: StripBtn<'_>) -> UiNode {
         payload: spec.payload,
         field_ids: Vec::new(),
         disabled: false,
+        loading: false,
     }
 }
 
@@ -437,6 +440,7 @@ fn dismiss_button(id: String, payload: Value) -> UiNode {
         payload,
         field_ids: Vec::new(),
         disabled: false,
+        loading: false,
     }
 }
 

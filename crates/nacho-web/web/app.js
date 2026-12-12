@@ -138,7 +138,17 @@ export function boot(transport, options = {}) {
     toast,
   };
 
-  const LIVE_PROGRESS_ACTIONS = new Set(["send_prompt", "send_quick_prompt", "resume", "sign_in"]);
+  const LIVE_PROGRESS_ACTIONS = new Set([
+    "send_prompt",
+    "send_quick_prompt",
+    "resume",
+    "sign_in",
+    "update_all_plugins",
+    "install_repo_plugin",
+    "update_all",
+    "install_plugin",
+    "update_plugin",
+  ]);
   /** @type {Set<string>} */
   const livePendingActions = new Set();
 

@@ -40,6 +40,7 @@ struct FakeHost {
     accounts: Mutex<Vec<Value>>,
     github_token: Mutex<Option<String>>,
     seen_auth_headers: Mutex<Vec<SeenAuth>>,
+    emitted_updating: Mutex<Vec<Vec<String>>>,
 }
 
 impl FakeHost {
@@ -247,6 +248,18 @@ impl Host for FakeHost {
     }
 
     fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        let current = self
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&("plugin_repos".to_owned(), "updating_plugins".to_owned()))
+            .cloned()
+            .and_then(|val| serde_json::from_value::<Vec<String>>(val).ok())
+            .unwrap_or_default();
+        self.emitted_updating
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(current);
         Box::pin(async { Ok(()) })
     }
 }

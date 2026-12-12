@@ -84,6 +84,7 @@ impl<'a> Btn<'a> {
             payload: self.payload,
             field_ids: self.field_ids,
             disabled: self.disabled,
+            loading: false,
         }
     }
 }
@@ -137,6 +138,7 @@ pub(crate) fn segmented(items: Vec<SegItem>) -> UiNode {
             payload: item.payload,
             field_ids: Vec::new(),
             disabled: false,
+            loading: false,
         })
         .collect();
     boxed(

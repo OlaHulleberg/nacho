@@ -70,6 +70,7 @@ function renderActionButton(node, ctx) {
   const tooltip = node.tooltip?.trim() || undefined;
   const label = node.label ?? null;
   const pending =
+    Boolean(node.loading) ||
     ctx.state.pendingActions.has(node.id) ||
     (variant === "circle_send" && fieldIds.some((id) => ctx.state.pendingActions.has(id)));
   const disabled = Boolean(node.disabled) || (!circle && pending);

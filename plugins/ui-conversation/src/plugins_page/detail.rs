@@ -20,7 +20,8 @@ pub(super) fn render(
         art::display(&repos_view::name(&item), 34, false, None),
     ];
     if entry.is_some() && live.is_none() {
-        head.push(repos_view::catalog_action(&item));
+        let updating = repos_view::is_updating(repos, &item.id);
+        head.push(repos_view::catalog_action(&item, updating));
     }
     rows.push(nodes::row(14, head));
     rows.push(nodes::text(&item.summary, TextSize::Base, UiTone::Muted));
@@ -43,7 +44,8 @@ pub(super) fn render(
         if let Some(entry) = entry
             && entry.status == "installed"
         {
-            rows.push(repos_view::catalog_action(entry));
+            let updating = repos_view::is_updating(repos, &entry.id);
+            rows.push(repos_view::catalog_action(entry, updating));
         }
     }
     rows.push(section("Access", access(&item)));

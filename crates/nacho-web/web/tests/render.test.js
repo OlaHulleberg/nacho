@@ -510,3 +510,170 @@ test("dropdown defaults to All rail tab and pins items to top in All and per-gro
   assert.equal(root.querySelector(".n-menu-count").textContent, "2");
   app.destroy();
 });
+
+test("action_button with loading=true renders spinning disabled state and update_all_plugins streams live events", async () => {
+  const { win, doc } = installFakeDom({ width: 1280 });
+  /** @type {(() => void) | null} */
+  let finishUpdateAll = null;
+  let step = 0;
+  const snapshots = [
+    {
+      version: 1,
+      root: {
+        type: "column",
+        children: [
+          {
+            type: "action_button",
+            id: "repos-update-all",
+            label: "Update all",
+            icon: "download",
+            variant: "primary",
+            service: "service.ui.conversation",
+            action_id: "update_all_plugins",
+          },
+          {
+            type: "action_button",
+            id: "repo-update-a",
+            label: "Update v0.2.0",
+            icon: "download",
+            variant: "primary",
+            service: "service.ui.conversation",
+            action_id: "install_repo_plugin",
+          },
+          {
+            type: "action_button",
+            id: "repo-update-b",
+            label: "Update v0.2.0",
+            icon: "download",
+            variant: "primary",
+            service: "service.ui.conversation",
+            action_id: "install_repo_plugin",
+          },
+        ],
+      },
+    },
+    {
+      version: 2,
+      root: {
+        type: "column",
+        children: [
+          {
+            type: "action_button",
+            id: "repos-update-all",
+            label: "Update all",
+            icon: "download",
+            variant: "primary",
+            service: "service.ui.conversation",
+            action_id: "update_all_plugins",
+            loading: true,
+          },
+          {
+            type: "action_button",
+            id: "repo-update-a",
+            label: "Update v0.2.0",
+            icon: "download",
+            variant: "primary",
+            service: "service.ui.conversation",
+            action_id: "install_repo_plugin",
+            loading: true,
+          },
+          {
+            type: "action_button",
+            id: "repo-update-b",
+            label: "Update v0.2.0",
+            icon: "download",
+            variant: "primary",
+            service: "service.ui.conversation",
+            action_id: "install_repo_plugin",
+            loading: true,
+          },
+        ],
+      },
+    },
+    {
+      version: 3,
+      root: {
+        type: "column",
+        children: [
+          {
+            type: "action_button",
+            id: "repos-update-all",
+            label: "Update all",
+            icon: "download",
+            variant: "primary",
+            service: "service.ui.conversation",
+            action_id: "update_all_plugins",
+            loading: true,
+          },
+          {
+            type: "action_button",
+            id: "repo-update-b",
+            label: "Update v0.2.0",
+            icon: "download",
+            variant: "primary",
+            service: "service.ui.conversation",
+            action_id: "install_repo_plugin",
+            loading: true,
+          },
+        ],
+      },
+    },
+  ];
+  const base = fakeTransport(snapshots[0]);
+  const transport = {
+    ...base,
+    fetchSnapshot: async () => snapshots[step],
+    fetchUpdate: async () => ({ kind: "snapshot", snapshot: snapshots[step] }),
+    dispatchAction: async (req) => {
+      base.actions.push(req);
+      await new Promise((resolve) => {
+        finishUpdateAll = () => resolve(undefined);
+      });
+      return { ok: true, message: "Updated plugins live." };
+    },
+  };
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(/** @type {any} */ (transport), { root, window: /** @type {any} */ (win) });
+  await tick();
+  win.flushFrames();
+
+  const initialButtons = root.querySelectorAll("button.n-btn");
+  assert.equal(initialButtons.length, 3);
+  assert.equal(initialButtons[1].classList.contains("is-pending"), false);
+
+  initialButtons[0].dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  win.flushFrames();
+  assert.equal(base.actions.length, 1);
+
+  step = 1;
+  base.hooks.onEvent?.();
+  await tick();
+  await tick();
+  win.flushFrames();
+
+  const spinningButtons = root.querySelectorAll("button.n-btn");
+  assert.equal(spinningButtons.length, 3);
+  for (const btn of spinningButtons) {
+    assert.equal(btn.classList.contains("is-pending"), true);
+    assert.equal(btn.getAttribute("aria-busy"), "true");
+    assert.equal(btn.getAttribute("disabled"), "");
+  }
+
+  step = 2;
+  base.hooks.onEvent?.();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await tick();
+  win.flushFrames();
+
+  const remainingButtons = root.querySelectorAll("button.n-btn");
+  assert.equal(remainingButtons.length, 2);
+  assert.equal(remainingButtons[1].classList.contains("is-pending"), true);
+
+  assert.ok(finishUpdateAll);
+  finishUpdateAll();
+  await tick();
+  await tick();
+  win.flushFrames();
+  app.destroy();
+});

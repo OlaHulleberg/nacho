@@ -187,6 +187,7 @@ fn composer_typing_and_enter_dispatches_fields_and_clears() {
                 payload: json!({}),
                 field_ids: vec!["prompt".to_owned()],
                 disabled: false,
+                loading: false,
             }],
             suggest: Vec::new(),
         }),
@@ -461,6 +462,7 @@ fn virtualized_scroll_pins_tail_scrolls_and_translates_hits() {
             payload: json!({ "idx": idx }),
             field_ids: Vec::new(),
             disabled: false,
+            loading: false,
         })
         .collect();
     let snapshot = UiSnapshot {

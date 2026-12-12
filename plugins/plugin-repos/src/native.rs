@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
-use crate::{api, catalog};
+use crate::{api, catalog, store};
 
 pub struct PluginReposNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -90,6 +90,7 @@ impl PluginInstance for PluginReposNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(services::PLUGIN_REPOS)?;
+            store::clear_updating(&ContextHost { ctx: ctx.clone() }).await;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             Ok(())
         })
