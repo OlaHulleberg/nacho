@@ -4530,11 +4530,12 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-harness-opencode"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
+ "serde_json",
 ]
 
 [[package]]
