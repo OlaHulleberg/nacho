@@ -22,6 +22,7 @@ use crate::manifest::SERVICE;
 
 mod profile;
 mod remote;
+mod thread_card;
 
 #[derive(Default)]
 struct FakeHost {
@@ -1074,7 +1075,8 @@ fn thread_row_subtitle_truncates_on_single_line_next_to_working_badge() {
     let surface = block_on(crate::render::surface(&host)).expect("surface");
     let card = find_clickable(&surface.root, "thread-sess-work").expect("thread card");
     let card_json = serde_json::to_value(card).expect("card json");
-    let title = &card_json["children"][0];
+    let top = &card_json["children"][0];
+    let title = &top["children"][0]["children"][0];
     assert_eq!(title["truncate"], json!(true));
     let bottom = &card_json["children"][1];
     assert_eq!(bottom["style"]["overflow"], json!("hidden"));
