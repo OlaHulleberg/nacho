@@ -2499,13 +2499,19 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "getrandom 0.3.4",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
  "serde",
  "serde_json",
+ "sha2",
+ "tar",
+ "time",
  "tokio",
 ]
 

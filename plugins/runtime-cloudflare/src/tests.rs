@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use nacho_contracts::agent::TurnRes;
-use nacho_contracts::projects::{LocalFsReadReq, LocalFsWriteReq, ShellRunReq};
+use nacho_contracts::projects::ShellRunReq;
 use nacho_contracts::providers::ReadEnvKeyReq;
 use nacho_contracts::runtime::{RegisterRuntimeReq, RuntimeReadiness, SetDefaultRuntimeReq};
 use nacho_contracts::services;
@@ -24,8 +24,6 @@ use crate::provision;
 struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
     env: Mutex<BTreeMap<String, String>>,
-    fs_files: Mutex<BTreeMap<(String, String), String>>,
-    fs_writes_on_shell: Mutex<VecDeque<((String, String), String)>>,
     calls: Mutex<Vec<String>>,
     emitted: Mutex<Vec<String>>,
     registered: Mutex<Vec<Value>>,
@@ -57,10 +55,8 @@ impl FakeHost {
             (services::TIMER, "schedule" | "cancel_owner") => Ok(Value::Null),
             ("service.ui.shell", "register_slot_provider" | "unregister_plugin") => Ok(Value::Null),
             (services::ENV, "read_env_key") => self.read_env_key(input),
-            (services::FS_LOCAL, "read") => self.fs_read(input),
-            (services::FS_LOCAL, "write") => self.fs_write(input),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
-            (services::HTTP, "request" | "request_multipart") => self.http_request(input),
+            (services::HTTP, "request") => self.http_request(input),
             (services::HTTP, "request_stream") => self.http_stream(input),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
@@ -116,28 +112,6 @@ impl FakeHost {
         Ok(json!({ "value": value }))
     }
 
-    fn fs_read(&self, input: Value) -> Result<Value, HostError> {
-        let request: LocalFsReadReq = decode(input)?;
-        let content = self
-            .fs_files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&(request.root, request.path))
-            .cloned()
-            .ok_or_else(|| HostError::new("fs", "file not found"))?;
-        let total_lines = content.lines().count() as u32;
-        Ok(json!({ "content": content, "total_lines": total_lines }))
-    }
-
-    fn fs_write(&self, input: Value) -> Result<Value, HostError> {
-        let request: LocalFsWriteReq = decode(input)?;
-        self.fs_files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert((request.root, request.path.clone()), request.content);
-        Ok(json!({ "ok": true, "path": request.path }))
-    }
-
     fn set_env(&self, key: &str, value: &str) {
         self.env
             .lock()
@@ -145,24 +119,8 @@ impl FakeHost {
             .insert(key.to_owned(), value.to_owned());
     }
 
-    fn set_fs_file(&self, root: &str, path: &str, content: &str) {
-        self.fs_files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert((root.to_owned(), path.to_owned()), content.to_owned());
-    }
-
-    fn read_fs_file(&self, root: &str, path: &str) -> Option<String> {
-        self.fs_files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&(root.to_owned(), path.to_owned()))
-            .cloned()
-    }
-
     fn shell_run(&self, input: Value) -> Result<Value, HostError> {
         let request: ShellRunReq = decode(input)?;
-        let is_whoami = request.command.contains("whoami");
         self.shell_requests
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -173,15 +131,6 @@ impl FakeHost {
             .unwrap_or_else(|error| error.into_inner())
             .pop_front()
             .ok_or_else(|| HostError::new("missing", "missing shell response"))?;
-        if is_whoami
-            && let Some(((root, path), content)) = self
-                .fs_writes_on_shell
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .pop_front()
-        {
-            self.set_fs_file(&root, &path, &content);
-        }
         Ok(resp)
     }
 
@@ -344,7 +293,7 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, HostError> 
 }
 
 fn worker_url() -> String {
-    ["https:", "/", "/nacho.acct.workers.dev"].concat()
+    ["https:", "/", "/nacho-host-cf.acct.workers.dev"].concat()
 }
 
 fn shell_ok(stdout: &str) -> Value {
@@ -368,6 +317,8 @@ fn shell_err(stderr: &str) -> Value {
 fn config() -> CloudflareConfig {
     CloudflareConfig {
         account: "acct".to_owned(),
+        account_id: Some("a".repeat(32)),
+        r2: Some(false),
         worker_url: worker_url(),
         api_token: Some("tok-secret".to_owned()),
         worker_api: crate::provision::REQUIRED_WORKER_API,
@@ -486,25 +437,15 @@ fn preview_deploy_shows_consent_plan_and_cancel_clears_it() {
 
 #[test]
 fn refresh_deployments_filters_only_nacho_resources() {
-    let list_table = "\
-│ ID                                   │ NAME                           │ STATE │ LIVE INSTANCES │ LAST MODIFIED │
-│ a03c7795-eb16-4e3e-ae58-c0a9f7e1007f │ nacho-host-cf-sandboxcontainer │ ready │ 1              │ 2026-11-29    │
-│ 8ea3fe242d704a33808740d156bf8227     │ sbx-sandbox                    │ ready │ 3              │ 2026-10-30    │";
-    let info_json = r#"{"version":4,"max_instances":10,"configuration":{"vcpu":2,"memory":"8GiB","disk":{"size":"16GB"}},"health":{"instances":{"active":1,"assigned":1,"healthy":4,"starting":0}}}"#;
-    let instances_table = "\
-│ INSTANCE │ NAME        │ STATE    │ LOCATION │ VERSION │ CREATED │
-│ abc      │ thread-123  │ running  │ arn09    │ 4       │ 2026-11 │
-│ def      │ thread-456  │ inactive │ -        │ -       │ 2026-11 │";
-    let r2_list = "name:           bot-data\ncreation_date:  2026-01-01\n\nname:           nacho-storage\ncreation_date:  2026-11-29\n";
     let host = with_config();
     *host
         .shell_responses
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = vec![
-        shell_ok(list_table),
-        shell_ok(info_json),
-        shell_ok(instances_table),
-        shell_ok(r2_list),
+        identity_response(),
+        shell_ok(r#"[{"id":"abc","name":"nacho-host-cf-sandboxcontainer","health":{"instances":{"active":1,"healthy":4}}},{"id":"def","name":"sbx-sandbox"}]"#),
+        shell_ok(r#"{"instances":[{"name":"thread-123","state":"running"},{"name":"thread-456","state":"inactive"}]}"#),
+        shell_ok(r#"{"buckets":[{"name":"bot-data"},{"name":"nacho-storage"}]}"#),
     ]
     .into();
     let res = ui_action(&host, "refresh_deployments");
@@ -539,75 +480,6 @@ fn reset_onboarding_marks_needs_auth() {
 }
 
 #[test]
-fn sign_in_provisions_via_shell_and_persists_config() {
-    let token = "a".repeat(64);
-    let host = with_shell(vec![
-        shell_ok("You are logged in with an OAuth Token, associated with the email user@example.com."),
-        shell_ok("plugins/runtime-cloudflare/worker"),
-        shell_ok("Created bucket nacho-storage"),
-        shell_ok(&format!("Published nacho-host-cf\n  {}", worker_url())),
-        shell_ok(&token),
-        shell_ok("Success! Uploaded secret NACHO_API_TOKEN"),
-        shell_ok("│ user@example.com │ 1234 │"),
-    ]);
-    let response = ui_action(&host, "sign_in");
-    assert!(response.ok);
-    assert_eq!(response.message.as_deref(), Some("Connected to Cloudflare"));
-    let saved = host.config().expect("saved config");
-    assert_eq!(saved.worker_url, worker_url());
-    assert_eq!(saved.api_token.as_deref(), Some(token.as_str()));
-    assert_eq!(saved.account, "user@example.com");
-    let request = host.last_registered();
-    assert_eq!(request.target.readiness, RuntimeReadiness::Ready);
-    assert_eq!(
-        request.target.status_detail,
-        Some("Connected (user@example.com)".to_owned())
-    );
-    let shell_calls = host.shell_requests();
-    assert!(shell_calls[2].command.contains("nacho-storage"));
-    assert!(shell_calls[2].command.contains("--expire-days 7"));
-    assert!(shell_calls[2].command.contains("--expire-days 14"));
-    assert_eq!(shell_calls[5].stdin.as_deref(), Some(token.as_str()));
-    assert!(host.emitted().contains(&topics::UI_UPDATED.to_owned()));
-    assert!(host.calls().contains(&"service.shell_local.run".to_owned()));
-}
-
-#[test]
-fn sign_in_failure_marks_runtime_error() {
-    let host = with_shell(vec![
-        shell_err("not authenticated"),
-        shell_err("[ERROR] denied"),
-    ]);
-    let response = ui_action(&host, "sign_in");
-    assert!(!response.ok);
-    assert_eq!(response.message.as_deref(), Some("denied"));
-    let request = host.last_registered();
-    assert_eq!(request.target.readiness, RuntimeReadiness::Error);
-    assert_eq!(request.target.status_detail.as_deref(), Some("denied"));
-    assert!(host.config().is_none());
-}
-
-#[test]
-fn provisioning_failure_marks_runtime_error() {
-    let host = with_shell(vec![
-        shell_ok("│ acct │ 1234 │"),
-        shell_ok("plugins/runtime-cloudflare/worker"),
-        shell_ok("Created bucket nacho-storage"),
-        shell_err("[ERROR] quota exceeded"),
-    ]);
-    let response = ui_action(&host, "sign_in");
-    assert!(!response.ok);
-    assert_eq!(response.message.as_deref(), Some("quota exceeded"));
-    let request = host.last_registered();
-    assert_eq!(request.target.readiness, RuntimeReadiness::Error);
-    assert_eq!(
-        request.target.status_detail.as_deref(),
-        Some("quota exceeded")
-    );
-    assert!(host.config().is_none());
-}
-
-#[test]
 fn sign_out_clears_config_and_resets_default() {
     let host = with_config();
     let response = ui_action(&host, "sign_out");
@@ -618,32 +490,6 @@ fn sign_out_clears_config_and_resets_default() {
         host.last_registered().target.readiness,
         RuntimeReadiness::NeedsAuth
     );
-}
-
-#[test]
-fn extracts_workers_url_and_account_name() {
-    let url = "Deployed to https://nacho-host-cf.demo.workers.dev/ successfully.";
-    assert_eq!(
-        provision::extract_workers_url(url).as_deref(),
-        Some("https://nacho-host-cf.demo.workers.dev")
-    );
-    let table = "│ Account Name │ Account ID │\n│ ──────────── │ ────────── │\n│ Team Nacho   │ abc123     │";
-    assert_eq!(
-        provision::extract_account_name(table).as_deref(),
-        Some("Team Nacho")
-    );
-    let cf_email = "cf v1.1.0\n───\n{\"authenticated\":true,\"email\":\"ola@example.com\",\"accounts\":[{\"name\":\"Team\"}]}";
-    assert_eq!(
-        provision::parse_cf_whoami(cf_email),
-        Some(Some("ola@example.com".to_owned()))
-    );
-    let cf_acct_only = "{\"authenticated\":true,\"accounts\":[{\"name\":\"Team Nacho\"}]}";
-    assert_eq!(
-        provision::parse_cf_whoami(cf_acct_only),
-        Some(Some("Team Nacho".to_owned()))
-    );
-    let cf_unauthed = "{\"authenticated\":false}";
-    assert_eq!(provision::parse_cf_whoami(cf_unauthed), Some(None));
 }
 
 #[test]
@@ -793,41 +639,12 @@ fn native_manifest_matches_cloudflare_contract() {
 }
 
 #[test]
-fn update_worker_redeploys_without_rotating_token() {
-    let host = with_shell(vec![
-        shell_ok("plugins/runtime-cloudflare/worker"),
-        shell_ok(""),
-        shell_ok(&format!("Published {}", worker_url())),
-    ]);
-    let legacy = CloudflareConfig {
-        account: "acct".to_owned(),
-        worker_url: worker_url(),
-        api_token: Some("tok-keep".to_owned()),
-        worker_api: 0,
-    };
-    host.store
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(
-            ("runtime_cf".to_owned(), "config".to_owned()),
-            serde_json::to_value(legacy).expect("legacy"),
-        );
-    let res = ui_action(&host, "update_worker");
-    assert!(res.ok);
-    let updated = host.config().expect("updated config");
-    assert_eq!(updated.api_token.as_deref(), Some("tok-keep"));
-    assert_eq!(updated.worker_api, crate::provision::REQUIRED_WORKER_API);
-    let cmds = host.shell_requests();
-    assert!(!cmds.iter().any(|c| c.command.contains("secret put")));
-    let inv = host.last_registered().target.inventory.expect("inventory");
-    assert!(!inv.update_available);
-}
-
-#[test]
 fn mount_marks_legacy_config_as_update_available() {
     let host = FakeHost::default();
     let legacy = CloudflareConfig {
         account: "acct".to_owned(),
+        account_id: Some("a".repeat(32)),
+        r2: Some(false),
         worker_url: worker_url(),
         api_token: Some("tok-secret".to_owned()),
         worker_api: 0,
@@ -846,34 +663,6 @@ fn mount_marks_legacy_config_as_update_available() {
 }
 
 #[test]
-fn ensure_worker_current_auto_redeploys_when_health_is_404() {
-    let host = with_shell(vec![
-        shell_ok("plugins/runtime-cloudflare/worker"),
-        shell_ok(""),
-        shell_ok(&format!("Published {}", worker_url())),
-    ]);
-    *host.http.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
-        "status": 404,
-        "headers": {},
-        "body": "{\"error\":\"not_found\"}"
-    }));
-    let legacy = CloudflareConfig {
-        account: "acct".to_owned(),
-        worker_url: worker_url(),
-        api_token: Some("tok-keep".to_owned()),
-        worker_api: 0,
-    };
-    let updated = block_on(crate::update::ensure_worker_current(&host, legacy, None));
-    assert_eq!(updated.worker_api, crate::provision::REQUIRED_WORKER_API);
-    assert_eq!(updated.api_token.as_deref(), Some("tok-keep"));
-    assert!(
-        host.shell_requests()
-            .iter()
-            .any(|c| c.command.contains("deploy"))
-    );
-}
-
-#[test]
 fn ensure_worker_current_skips_deploy_when_remote_health_is_current() {
     let host = FakeHost::default();
     *host.http.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
@@ -886,6 +675,8 @@ fn ensure_worker_current_skips_deploy_when_remote_health_is_current() {
     }));
     let legacy = CloudflareConfig {
         account: "acct".to_owned(),
+        account_id: Some("a".repeat(32)),
+        r2: Some(false),
         worker_url: worker_url(),
         api_token: Some("tok-keep".to_owned()),
         worker_api: 0,
@@ -1006,9 +797,76 @@ fn active_turn_cancel_sets_flag_and_finish_turn_clears_it() {
     assert!(!block_on(crate::cancel::is_locally_cancelled(&host, "s-cancel")));
 }
 
-#[path = "tests_auth.rs"]
-mod tests_auth;
-#[path = "tests_credentials.rs"]
-mod tests_credentials;
 #[path = "tests_updates.rs"]
 mod tests_updates;
+
+fn identity_response() -> Value {
+    shell_ok(&json!({
+        "authenticated":true, "tokenValid":true, "profile":{"name":"default"},
+        "accounts":[{"name":"acct", "id":"a".repeat(32)}]
+    }).to_string())
+}
+
+#[test]
+fn only_accept_the_expected_worker_domain() {
+    assert_eq!(provision::workers_url(&format!("Uploaded {}/", worker_url())), Some(worker_url()));
+    for url in ["https://example.workers.dev", "https://nacho-host-cf.acct.workers.dev.bad",
+        "https://nacho-host-cf.a@b.workers.dev", "http://nacho-host-cf.acct.workers.dev"] {
+        assert!(provision::workers_url(url).is_none());
+    }
+}
+
+#[test]
+fn unverified_login_output_is_redacted() {
+    for response in [shell_ok("signed in SECRET"), shell_err("SECRET")] {
+        let host = with_shell(vec![response]);
+        let result = ui_action(&host, "sign_in");
+        assert!(!result.ok);
+        assert!(!result.message.unwrap().contains("SECRET"));
+        assert_eq!(host.last_registered().target.readiness, RuntimeReadiness::Error);
+        assert!(host.config().is_none());
+        assert_eq!(host.shell_requests().len(), 1);
+    }
+}
+
+#[test]
+fn auto_update_never_prompts_or_deploys_with_invalid_auth() {
+    for extra in [json!({"tokenValid":null}), json!({"expiresAt":"2020-01-01T00:00:00Z"}),
+        json!({"scopes":["workers:read"]}), json!({"profile":{"name":"wrong"}})] {
+        let mut payload: Value = serde_json::from_str(identity_response()["stdout"].as_str().unwrap()).unwrap();
+        payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let host = with_shell(vec![shell_ok(&payload.to_string())]);
+        *host.http.lock().unwrap() = Some(json!({"status":404, "body":""}));
+        let outdated = CloudflareConfig { worker_api: 0, ..config() };
+        let unchanged = block_on(crate::update::ensure_worker_current(&host, outdated, None));
+        assert_eq!(unchanged.worker_api, 0);
+        assert_eq!(unchanged.api_token, config().api_token);
+        assert_eq!(host.shell_requests().len(), 1);
+    }
+}
+
+#[test]
+fn legacy_deployment_needs_explicit_account_and_conflicts_fail_closed() {
+    let host = with_shell(vec![identity_response(),identity_response()]);
+    let legacy = CloudflareConfig { account_id: None, ..config() };
+    assert!(block_on(crate::identity::resolve(&host, Some(&legacy), false)).is_err());
+    host.set_env("CLOUDFLARE_ACCOUNT_ID", &"b".repeat(32));
+    assert!(block_on(crate::identity::resolve(&host, Some(&config()), false)).is_err());
+    assert!(host.shell_requests().is_empty());
+    host.set_env("CLOUDFLARE_ACCOUNT_ID", &"a".repeat(32));
+    assert!(block_on(crate::identity::resolve(&host, Some(&legacy), false)).is_ok());
+    let other = CloudflareConfig { account: "different".into(), ..legacy };
+    assert!(block_on(crate::identity::resolve(&host, Some(&other), false)).is_err());
+}
+
+#[test]
+fn multi_account_auth_requires_an_explicit_selection() {
+    let mut payload: Value = serde_json::from_str(identity_response()["stdout"].as_str().unwrap()).unwrap();
+    payload["accounts"].as_array_mut().unwrap().push(json!({"name":"second", "id":"b".repeat(32)}));
+    let host = with_shell(vec![shell_ok(&payload.to_string()); 2]);
+    assert!(block_on(crate::identity::resolve(&host, None, true)).is_err());
+    host.set_env("CLOUDFLARE_ACCOUNT_ID", &"b".repeat(32));
+    let selected = block_on(crate::identity::resolve(&host, None, true)).unwrap();
+    assert_eq!(selected.name, "second");
+    assert!(host.shell_requests().iter().all(|request| request.command.contains("cf auth whoami")));
+}

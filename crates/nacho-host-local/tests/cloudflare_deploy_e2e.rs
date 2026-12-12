@@ -1,0 +1,340 @@
+#![cfg(unix)]
+
+mod common;
+
+use std::error::Error;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{Router, extract::Path as Route, routing::get};
+use nacho_contracts::services;
+use nacho_host_local::{
+    LocalEnvPlugin, LocalHttpPlugin, LocalWorkspacePlugin, SqliteStoragePlugin, WasmtimeLoader,
+    default_host_dispatch_policy,
+};
+use nacho_kernel::{Kernel, Payload, PluginInstance};
+use nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin;
+use nacho_runtime_registry::RuntimeRegistryNativePlugin;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const SERVICE: &str = "service.runtime.cloudflare";
+const FIXTURE: &str = "NACHO_TEST_CF_HOME";
+
+struct Fixture(PathBuf);
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn executable(path: &Path, body: &str) -> Result<()> {
+    fs::write(path, body)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn fixture() -> Result<Fixture> {
+    let root = std::env::temp_dir().join(format!("nacho-test-cf-{}", getrandom::u64()?));
+    fs::create_dir(&root)?;
+    let fixture = Fixture(root.clone());
+    fs::create_dir_all(root.join(".bun/bin"))?;
+    fs::create_dir(root.join("empty"))?;
+    executable(&root.join(".bun/bin/cf"), include_str!("cloudflare/cf.py"))?;
+    executable(&root.join(".bun/bin/gh"), include_str!("cloudflare/gh.sh"))?;
+    Ok(fixture)
+}
+
+async fn release_server(root: PathBuf) -> Result<String> {
+    let app = Router::new().route(
+        "/{asset}",
+        get(move |Route(asset): Route<String>| async move {
+            let mime = if asset.ends_with(".gz") {
+                "application/gzip"
+            } else {
+                "application/octet-stream"
+            };
+            let bytes = fs::read(root.join("release").join(asset)).unwrap_or_default();
+            ([("content-type", mime)], bytes)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(format!("http://{addr}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prebuilt_deploy_from_empty_checkout() -> Result<()> {
+    if let Some(root) = std::env::var_os(FIXTURE) {
+        return exercise(Path::new(&root)).await;
+    }
+    for mode in ["login", "headless", "invalid", "missing", "tamper", "wasm"] {
+        let Fixture(ref root) = fixture()?;
+        if mode == "wasm" {
+            let component = common::build_wasm_plugin(
+                "plugins/runtime-cloudflare",
+                "nacho_runtime_cloudflare",
+                "runtime-cloudflare",
+            )?;
+            fs::write(root.join("plugin.wasm"), component)?;
+        }
+        let url = release_server(root.clone()).await?;
+        let mut child = tokio::process::Command::new(std::env::current_exe()?);
+        child
+            .args([
+                "--exact",
+                "prebuilt_deploy_from_empty_checkout",
+                "--nocapture",
+            ])
+            .current_dir(root.join("empty"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root)
+            .env(FIXTURE, root)
+            .env("NACHO_CF_WORKER_BUNDLE_URL", url)
+            .env("MODE", mode)
+            .env(
+                "CLOUDFLARE_ACCOUNT_ID",
+                if mode == "login" { "a" } else { "b" }.repeat(32),
+            );
+        if matches!(mode, "headless" | "invalid" | "wasm") {
+            child.env("CLOUDFLARE_API_TOKEN", "fixture-token");
+        }
+        assert!(child.status().await?.success(), "{mode}");
+    }
+    Ok(())
+}
+
+async fn mount(root: &Path) -> Result<Kernel> {
+    let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
+    let kernel = Kernel::with_loader_and_policy(loader, default_host_dispatch_policy());
+    let plugins: Vec<Arc<dyn PluginInstance>> = vec![
+        Arc::new(SqliteStoragePlugin::in_memory()?),
+        Arc::new(LocalWorkspacePlugin::new()),
+        Arc::new(LocalEnvPlugin::new()),
+        Arc::new(LocalHttpPlugin::new()),
+        Arc::new(RuntimeRegistryNativePlugin::new()),
+    ];
+    for plugin in plugins {
+        kernel.register_plugin(plugin, Payload::empty()).await?;
+    }
+    if root.join("plugin.wasm").exists() {
+        kernel
+            .load_bytes(&fs::read(root.join("plugin.wasm"))?, Payload::empty())
+            .await?;
+    } else {
+        kernel
+            .register_plugin(
+                Arc::new(RuntimeCloudflareNativePlugin::new()),
+                Payload::empty(),
+            )
+            .await?;
+    }
+    Ok(kernel)
+}
+
+async fn action(kernel: &Kernel, method: &str) -> Result<Value> {
+    let response = kernel
+        .call_service(SERVICE, method, Payload::json(&json!({}))?)
+        .await?;
+    let value = response.parse_json::<Value>()?;
+    assert!(!value.to_string().contains("sensitive-output"));
+    Ok(value)
+}
+
+async fn stored(kernel: &Kernel, key: &str) -> Result<Value> {
+    let request = Payload::json(&json!({"namespace":"runtime_cf", "key":key}))?;
+    let response = kernel
+        .call_service(services::STORAGE, "kv_get", request)
+        .await?;
+    Ok(response.parse_json::<Value>()?["value"].take())
+}
+
+fn release(root: &Path, variant: &str, scenario: &str) -> Result<()> {
+    let status = Command::new("python3")
+        .current_dir(root)
+        .args([
+            "-c",
+            include_str!("cloudflare/release.py"),
+            variant,
+            scenario,
+        ])
+        .status()?;
+    assert!(status.success());
+    fs::write(root.join("scenario"), scenario)?;
+    Ok(())
+}
+
+fn check_cleanup(root: &Path) -> Result<()> {
+    for dir in fs::read_to_string(root.join("stages"))?.lines() {
+        assert!(!Path::new(dir).exists());
+    }
+    assert!(fs::read_dir(root.join("empty"))?.next().is_none());
+    Ok(())
+}
+
+async fn exercise(root: &Path) -> Result<()> {
+    let mode = std::env::var("MODE")?;
+    let kernel = mount(root).await?;
+    fs::write(root.join("scenario"), &mode)?;
+    if matches!(mode.as_str(), "invalid" | "missing") {
+        return verify_auth_error(&kernel, root, &mode).await;
+    }
+    let variant = if mode == "login" { "isolate" } else { "r2" };
+    if mode == "tamper" {
+        return verify_failure_paths(&kernel, root).await;
+    }
+    release(root, variant, "success")?;
+    let original = provision(&kernel, root).await?;
+    if mode == "login" {
+        rotate_login(root)?;
+    }
+    update(&kernel).await?;
+    assert_eq!(stored(&kernel, "config").await?, original);
+    verify_commands(root, &mode, &original)?;
+    if mode == "login" {
+        verify_revocation(&kernel, root).await?;
+    }
+    check_cleanup(root)
+}
+
+fn rotate_login(root: &Path) -> Result<()> {
+    assert!(
+        !fs::read(root.join("default.enc"))?
+            .windows(5)
+            .any(|w| w == b"first")
+    );
+    let status = Command::new("bash").current_dir(root)
+        .args(["-c", "printf rotated | openssl enc -aes-256-cbc -pbkdf2 -pass pass:test-keychain -out default.enc"])
+        .status()?;
+    assert!(status.success());
+    Ok(())
+}
+
+async fn update(kernel: &Kernel) -> Result<()> {
+    assert_eq!(action(kernel, "update_worker").await?["ok"], true);
+    for _ in 0..500 {
+        let state = stored(kernel, "update_ui").await?;
+        if state["phase"] != "updating" {
+            assert_eq!(state["phase"], "succeeded", "{state}");
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Err("update did not complete".into())
+}
+
+async fn verify_failure_paths(kernel: &Kernel, root: &Path) -> Result<()> {
+    for (scenario, expected) in [
+        ("bad-signature", "signature"),
+        ("bad-index", "SHA-256"),
+        ("bad-archive", "SHA-256"),
+        ("bad-file", "SHA-256"),
+        ("extra-entry", "archive"),
+        ("deploy-error", "deployment failed"),
+    ] {
+        release(root, "isolate", scenario)?;
+        let result = action(kernel, "sign_in").await?;
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["message"]
+                .as_str()
+                .is_some_and(|s| s.contains(expected)),
+            "{result}"
+        );
+        if scenario != "deploy-error" {
+            assert!(!fs::read_to_string(root.join("log"))?.contains("deploy"));
+        }
+        assert!(stored(kernel, "config").await?.is_null());
+        check_cleanup(root)?;
+    }
+    Ok(())
+}
+
+async fn verify_revocation(kernel: &Kernel, root: &Path) -> Result<()> {
+    let before = fs::read_to_string(root.join("log"))?;
+    let original = stored(kernel, "config").await?;
+    for (scenario, expected) in [
+        ("mismatch", "account mismatch"),
+        ("revoked", "sign-in failed"),
+    ] {
+        fs::write(root.join("scenario"), scenario)?;
+        let result = action(kernel, "sign_in").await?;
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["message"]
+                .as_str()
+                .is_some_and(|s| s.contains(expected)),
+            "{result}"
+        );
+        assert_eq!(stored(kernel, "config").await?, original);
+    }
+    let after = fs::read_to_string(root.join("log"))?;
+    assert_eq!(
+        before.matches("deploy").count(),
+        after.matches("deploy").count()
+    );
+    assert_eq!(after.matches("auth login").count(), 2);
+    Ok(())
+}
+
+async fn verify_auth_error(kernel: &Kernel, root: &Path, mode: &str) -> Result<()> {
+    if mode == "missing" {
+        executable(
+            &root.join(".bun/bin/cf"),
+            "#!/bin/bash\nexec /nonexistent/cf\n",
+        )?;
+    }
+    let result = action(kernel, "sign_in").await?;
+    assert_eq!(result["ok"], false);
+    let message = if mode == "missing" {
+        "CLI not found"
+    } else {
+        "CLOUDFLARE_API_TOKEN"
+    };
+    assert!(
+        result["message"]
+            .as_str()
+            .is_some_and(|s| s.contains(message)),
+        "{result}"
+    );
+    assert!(stored(kernel, "config").await?.is_null());
+    Ok(())
+}
+
+async fn provision(kernel: &Kernel, root: &Path) -> Result<Value> {
+    let result = action(kernel, "confirm_deploy").await?;
+    assert_eq!(result["ok"], true, "{result}");
+    let original = stored(kernel, "config").await?;
+    assert_eq!(
+        original["account_id"],
+        std::env::var("CLOUDFLARE_ACCOUNT_ID")?
+    );
+    let token = original["api_token"].as_str().ok_or("missing secret")?;
+    assert_eq!(
+        fs::read_to_string(root.join("worker-secret-hash"))?,
+        format!("{:x}", Sha256::digest(token.as_bytes()))
+    );
+    Ok(original)
+}
+
+fn verify_commands(root: &Path, mode: &str, original: &Value) -> Result<()> {
+    let log = fs::read_to_string(root.join("log"))?;
+    assert_eq!(
+        log.matches("auth login").count(),
+        usize::from(mode == "login")
+    );
+    assert_eq!(log.matches("--secrets-file").count(), 1);
+    assert!(log.ends_with("deploy --prebuilt\n"));
+    assert!(!log.contains(original["api_token"].as_str().ok_or("missing secret")?));
+    Ok(())
+}

@@ -47,3 +47,27 @@ classes. Miniflare exercises authentication, health and session events on the
 extracted desktop variants with an ephemeral local token. Before switching
 deployment paths, upgrade two disposable accounts using the same verified
 assets and check session events, bindings, storage and existing secrets.
+
+## Desktop deployment
+
+Install cf 1.1.0 and a GitHub CLI version that supports
+`gh attestation verify --bundle --source-ref`. The desktop plugin looks in
+`~/.bun/bin`, `~/.local/bin`, `~/.volta/bin`, Homebrew and system bin directories.
+It accepts checksums attested by the release workflow on the main branch of
+OlaHulleberg/nacho, including when using a mirror via `NACHO_CF_WORKER_BUNDLE_URL`.
+
+Use the default cf profile for browser sign-in or set `CLOUDFLARE_API_TOKEN`
+in the host environment for headless use. If several accounts are accessible,
+set `CLOUDFLARE_ACCOUNT_ID`. Older installations without a saved account ID
+also need this variable for their first update. Nacho checks the legacy account
+label against the CLI identity and saves the selected ID after deployment.
+
+Desktop setup selects the R2 variant when the CLI can list buckets and the
+isolate variant otherwise. Updates reuse the saved variant. Only initial
+setup supplies the generated Worker secret. CI deploys the container variant
+and restores the matching image before deployment.
+
+Run `cargo test --locked -p nacho-host-local --test cloudflare_deploy_e2e`
+from the repository root on Unix with Bash, Python 3, OpenSSL and the
+wasm32-wasip2 target installed. The test uses isolated homes, local signed
+fixtures and executable CLI harnesses for both native and Wasmtime deployments.

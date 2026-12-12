@@ -1,6 +1,6 @@
 [package]
 name = "nacho-runtime-cloudflare"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 license = "MIT"
 description = "Stateless Cloudflare Workers runtime provider for Nacho's per-thread runtime selection."
@@ -9,10 +9,16 @@ description = "Stateless Cloudflare Workers runtime provider for Nacho's per-thr
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+base64 = "0.22"
+flate2 = "1"
+getrandom = "0.3"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+time = { version = "0.3", features = ["parsing"] }
 nacho-contracts = { path = "../../crates/nacho-contracts" }
 nacho-sdk = { path = "../../crates/nacho-sdk" }
 nacho-kernel = { path = "../../crates/nacho-kernel", optional = true }
-tokio = { version = "1", features = ["rt", "process", "io-util", "time", "sync", "macros"], optional = true }
+tokio = { version = "1", features = ["rt", "sync"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

@@ -1,13 +1,13 @@
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod api;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
-mod auth;
+mod archive;
 #[cfg(feature = "native")]
 mod cache;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod cancel;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
-mod cf_auth_store;
+mod cli;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod deploy;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
@@ -15,9 +15,9 @@ mod guest;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod host;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod identity;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod inventory;
-#[cfg(feature = "native")]
-mod login_proc;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod manifest;
 #[cfg(feature = "native")]
@@ -30,12 +30,10 @@ mod sidebar_ui;
 mod store;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod sync;
-#[cfg(any(target_arch = "wasm32", feature = "native"))]
-mod update;
-#[cfg(any(target_arch = "wasm32", feature = "native"))]
-mod wrangler_config;
 #[cfg(all(test, feature = "native"))]
 mod tests;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod update;
 
 #[cfg(feature = "native")]
 pub use native::RuntimeCloudflareNativePlugin;
