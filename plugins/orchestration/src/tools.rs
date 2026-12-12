@@ -1,13 +1,15 @@
-use nacho_contracts::llm::ToolDef;
+use nacho_contracts::llm::{PermissionMode, ReasoningEffort, ToolDef};
 use nacho_contracts::orchestration::{
-    DelegateTaskReq, LaunchThreadReq, ReadThreadReq, SendThreadReq, TaskCancelReq, TaskMode,
-    TaskRole, TaskStatusReq, ThreadSendMode, WaitThreadReq, WorkspaceIsolation,
+    DelegateTaskReq, LaunchThreadReq, OrchestratorCapabilitiesReq, ReadThreadReq, SendThreadReq,
+    TaskCancelReq, TaskMode, TaskRole, TaskStatusReq, ThreadSendMode, WaitThreadReq,
+    WorkspaceIsolation,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, RegisterToolReq};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::capabilities;
 use crate::host::{Host, HostError, call_void, decode};
 use crate::manifest::ID;
 use crate::tasks;
@@ -39,6 +41,9 @@ pub(crate) async fn invoke_tool<H: Host>(
     request: InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
     match request.tool_name.as_str() {
+        "orchestrator_capabilities" => {
+            run_capabilities(host, &request.session_id, request.arguments).await
+        }
         "delegate_task" => run_delegate(host, &request.session_id, request.arguments).await,
         "task_status" => run_status(host, request.arguments).await,
         "task_cancel" => run_cancel(host, request.arguments).await,
@@ -52,6 +57,38 @@ pub(crate) async fn invoke_tool<H: Host>(
             format!("orchestration does not provide tool {other}"),
         )),
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CapabilitiesToolArgs {
+    #[serde(default)]
+    search: Option<String>,
+    #[serde(default)]
+    provider_id: Option<String>,
+}
+
+async fn run_capabilities<H: Host>(
+    host: &H,
+    caller_session_id: &str,
+    arguments: Value,
+) -> Result<InvokeToolRes, HostError> {
+    let args: CapabilitiesToolArgs = serde_json::from_value(arguments).unwrap_or_default();
+    let session_id = (!caller_session_id.trim().is_empty()).then(|| caller_session_id.to_owned());
+    let res = capabilities::orchestrator_capabilities(
+        host,
+        OrchestratorCapabilitiesReq {
+            session_id,
+            search: args.search,
+            provider_id: args.provider_id,
+        },
+    )
+    .await?;
+    let ready_count = res.providers.iter().filter(|p| p.ready).count();
+    let summary = format!(
+        "Discovered {ready_count} ready provider(s) and {} runtime(s)",
+        res.runtimes.len()
+    );
+    Ok(ok_json(summary, &res))
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,6 +107,10 @@ struct DelegateToolArgs {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    permission_mode: Option<String>,
+    #[serde(default)]
     runtime_id: Option<String>,
 }
 
@@ -79,6 +120,8 @@ async fn run_delegate<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let args: DelegateToolArgs = decode(arguments)?;
+    let reasoning_effort = parse_optional_reasoning(args.reasoning_effort.as_deref())?;
+    let permission_mode = parse_optional_permission(args.permission_mode.as_deref())?;
     let res = tasks::delegate_task(
         host,
         DelegateTaskReq {
@@ -90,6 +133,8 @@ async fn run_delegate<H: Host>(
             isolation: args.isolation,
             provider_id: args.provider_id,
             model: args.model,
+            reasoning_effort,
+            permission_mode,
             runtime_id: args.runtime_id,
         },
     )
@@ -101,6 +146,34 @@ async fn run_delegate<H: Host>(
         res.task.child_session_id
     );
     Ok(ok_json(summary, &res))
+}
+
+fn parse_optional_reasoning(raw: Option<&str>) -> Result<Option<ReasoningEffort>, HostError> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    ReasoningEffort::parse(text).map(Some).ok_or_else(|| {
+        HostError::new(
+            "invalid_reasoning_effort",
+            format!(
+                "Invalid reasoning_effort `{text}`. Expected one of: off, low, medium, high, extra."
+            ),
+        )
+    })
+}
+
+fn parse_optional_permission(raw: Option<&str>) -> Result<Option<PermissionMode>, HostError> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    PermissionMode::parse(text).map(Some).ok_or_else(|| {
+        HostError::new(
+            "invalid_permission_mode",
+            format!(
+                "Invalid permission_mode `{text}`. Expected one of: supervised, auto_accept_edits, auto, full_access."
+            ),
+        )
+    })
 }
 
 async fn run_status<H: Host>(host: &H, arguments: Value) -> Result<InvokeToolRes, HostError> {
@@ -207,6 +280,7 @@ fn ok_json<T: serde::Serialize>(summary: String, value: &T) -> InvokeToolRes {
 
 pub(crate) fn tool_defs() -> Vec<ToolDef> {
     vec![
+        capabilities_tool_def(),
         delegate_tool_def(),
         task_status_def(),
         task_cancel_def(),
@@ -218,21 +292,37 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
     ]
 }
 
-fn delegate_tool_def() -> ToolDef {
+fn capabilities_tool_def() -> ToolDef {
     ToolDef {
-        name: "delegate_task".to_owned(),
-        description: "Spawn an isolated child subagent with its own context and task. Use mode 'async' to run in parallel or 'wait' to await completion. Optionally pick another provider_id, model, or runtime_id.".to_owned(),
+        name: "orchestrator_capabilities".to_owned(),
+        description: "Discover connected harnesses/providers, available models, supported reasoning_effort levels, permission modes, runtimes, and your inherited defaults before calling delegate_task or launch_thread.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "task": { "type": "string", "description": "Clear, self-contained task prompt for the subagent." },
+                "search": { "type": "string", "description": "Optional substring filter matching provider or model ids/labels." },
+                "provider_id": { "type": "string", "description": "Optional provider_id filter to inspect a single harness or provider." }
+            }
+        }),
+    }
+}
+
+fn delegate_tool_def() -> ToolDef {
+    ToolDef {
+        name: "delegate_task".to_owned(),
+        description: "Spawn a child subagent with its own context and task on any connected harness/provider, model, and reasoning_effort. Call orchestrator_capabilities first to discover valid provider_id, model, and reasoning_effort values. Defaults to isolation 'shared' (same filesystem and runtime as parent); pass isolation 'worktree' for an isolated Git worktree checkout. Mode 'async' (default) wakes you automatically when the child finishes.".to_owned(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "task": { "type": "string", "description": "Clear, self-contained task prompt for the subagent (no parent conversation history is included)." },
                 "title": { "type": "string", "description": "Optional short label for the subagent thread." },
                 "role": { "type": "string", "enum": ["implementation", "research", "review", "design", "test", "general"] },
-                "mode": { "type": "string", "enum": ["async", "wait"] },
-                "isolation": { "type": "string", "enum": ["shared", "worktree"], "description": "Use 'worktree' for an isolated Git worktree checkout when editing files in parallel." },
-                "provider_id": { "type": "string", "description": "Optional provider id override." },
-                "model": { "type": "string", "description": "Optional model override." },
-                "runtime_id": { "type": "string", "description": "Optional runtime target override." }
+                "mode": { "type": "string", "enum": ["async", "wait"], "description": "Default 'async'. Use 'wait' only when this turn strictly needs the result immediately." },
+                "isolation": { "type": "string", "enum": ["shared", "worktree"], "description": "'shared' (default) uses parent workspace and runtime; 'worktree' creates an isolated Git worktree checkout and branch." },
+                "provider_id": { "type": "string", "description": "Optional harness/provider id from orchestrator_capabilities (omit to inherit parent)." },
+                "model": { "type": "string", "description": "Optional model id from orchestrator_capabilities (omit to inherit parent or provider default)." },
+                "reasoning_effort": { "type": "string", "enum": ["off", "low", "medium", "high", "extra"], "description": "Optional reasoning/thinking level override." },
+                "permission_mode": { "type": "string", "enum": ["supervised", "auto_accept_edits", "auto", "full_access"], "description": "Optional narrower permission mode (cannot exceed parent's permission mode)." },
+                "runtime_id": { "type": "string", "description": "Optional runtime target override (omit to inherit parent)." }
             },
             "required": ["task"]
         }),
@@ -280,6 +370,8 @@ fn launch_thread_def() -> ToolDef {
                 "mode": { "type": "string", "enum": ["async", "wait"] },
                 "provider_id": { "type": "string" },
                 "model": { "type": "string" },
+                "reasoning_effort": { "type": "string", "enum": ["off", "low", "medium", "high", "extra"] },
+                "permission_mode": { "type": "string", "enum": ["supervised", "auto_accept_edits", "auto", "full_access"] },
                 "runtime_id": { "type": "string" },
                 "project_id": { "type": "string" }
             },

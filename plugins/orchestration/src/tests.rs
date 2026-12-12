@@ -247,7 +247,8 @@ fn mount_registers_all_eight_tools_and_unmount_clears_them() {
     let host = FakeHost::default();
     run(api::mount(&host)).unwrap();
     let tools = host.registered_tools.lock().unwrap().clone();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
+    assert!(tools.contains(&"orchestrator_capabilities".to_owned()));
     assert!(tools.contains(&"delegate_task".to_owned()));
     assert!(tools.contains(&"launch_thread".to_owned()));
     assert!(tools.contains(&"send_to_thread".to_owned()));
@@ -267,6 +268,8 @@ fn delegate_task_creates_child_session_and_returns_summary() {
         isolation: WorkspaceIsolation::Shared,
         provider_id: None,
         model: None,
+        reasoning_effort: None,
+        permission_mode: None,
         runtime_id: None,
     };
     let out = run(api::dispatch(
@@ -309,6 +312,8 @@ fn sample_task(
         error: None,
         provider_id: None,
         model: None,
+        reasoning_effort: None,
+        permission_mode: None,
         runtime_id: None,
         isolation: WorkspaceIsolation::Shared,
         worktree_path: None,
@@ -363,6 +368,8 @@ fn top_level_thread_launch_send_read_and_wait_work_end_to_end() {
             message: Some("Start plan".to_owned()),
             provider_id: None,
             model: None,
+            reasoning_effort: None,
+            permission_mode: None,
             runtime_id: None,
             project_id: None,
             mode: TaskMode::Wait,
@@ -500,6 +507,8 @@ fn send_to_finished_subagent_refreshes_task_status_and_list_threads_hides_subage
             isolation: WorkspaceIsolation::Shared,
             provider_id: None,
             model: None,
+            reasoning_effort: None,
+            permission_mode: None,
             runtime_id: None,
         })
         .unwrap(),

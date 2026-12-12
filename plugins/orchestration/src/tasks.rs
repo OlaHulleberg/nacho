@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+use std::sync::{LazyLock, Mutex};
+
 use nacho_contracts::agent::LoopPhase;
 use nacho_contracts::orchestration::{
     DelegateTaskReq, DelegateTaskRes, DelegatedTask, ListTasksReq, ListTasksRes, TaskCancelReq,
@@ -9,10 +12,40 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::host::{Host, HostError, call_json};
-use crate::runtime;
+use crate::runtime::{self, TargetSpec};
 use crate::store;
 
 const MAX_DEPTH: u32 = 3;
+static WAKING_PARENTS: LazyLock<Mutex<BTreeSet<String>>> =
+    LazyLock::new(|| Mutex::new(BTreeSet::new()));
+
+struct WakeGuard {
+    parent_session_id: String,
+}
+
+impl WakeGuard {
+    fn try_acquire(parent_session_id: &str) -> Option<Self> {
+        let mut set = WAKING_PARENTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if set.insert(parent_session_id.to_owned()) {
+            Some(Self {
+                parent_session_id: parent_session_id.to_owned(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for WakeGuard {
+    fn drop(&mut self) {
+        let mut set = WAKING_PARENTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        set.remove(&self.parent_session_id);
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ExecuteTaskReq {
@@ -70,11 +103,15 @@ async fn create_delegated_task<H: Host>(
             format!("delegation depth {depth} exceeds maximum {MAX_DEPTH}"),
         ));
     }
-    let resolved = runtime::resolve_model(
+    let resolved = runtime::resolve_target(
         host,
         Some(&request.parent_session_id),
-        request.provider_id.as_deref(),
-        request.model.as_deref(),
+        TargetSpec {
+            provider_id: request.provider_id.as_deref(),
+            model: request.model.as_deref(),
+            reasoning_effort: request.reasoning_effort,
+            permission_mode: request.permission_mode,
+        },
     )
     .await?;
     let seq = store::next_seq(host).await?;
@@ -83,13 +120,8 @@ async fn create_delegated_task<H: Host>(
     let child_session_id = format!("sub-{tag}-{seq}");
     let title = task_title(request.title.as_deref(), request.role, prompt_body);
     create_child_session(host, &child_session_id, &title, &request.parent_session_id).await?;
-    let (worktree_path, worktree_branch) = bind_child_context(
-        host,
-        &request,
-        &task_id,
-        &child_session_id,
-    )
-    .await?;
+    let (bound_runtime, worktree_path, worktree_branch) =
+        bind_child_context(host, &request, &task_id, &child_session_id).await?;
     Ok(DelegatedTask {
         task_id,
         parent_session_id: request.parent_session_id,
@@ -101,9 +133,11 @@ async fn create_delegated_task<H: Host>(
         work_state: WorkState::Working,
         summary: None,
         error: None,
-        provider_id: request.provider_id,
-        model: request.model.or(Some(resolved.model)),
-        runtime_id: request.runtime_id,
+        provider_id: Some(resolved.provider_id),
+        model: Some(resolved.config.model),
+        reasoning_effort: resolved.config.reasoning_effort,
+        permission_mode: resolved.config.permission_mode,
+        runtime_id: bound_runtime.or(request.runtime_id),
         isolation: request.isolation,
         worktree_path,
         worktree_branch,
@@ -118,9 +152,9 @@ async fn bind_child_context<H: Host>(
     request: &DelegateTaskReq,
     task_id: &str,
     child_session_id: &str,
-) -> Result<(Option<String>, Option<String>), HostError> {
+) -> Result<(Option<String>, Option<String>, Option<String>), HostError> {
     runtime::bind_project(host, Some(&request.parent_session_id), child_session_id, None).await;
-    runtime::bind_runtime(
+    let bound_runtime = runtime::bind_runtime(
         host,
         Some(&request.parent_session_id),
         child_session_id,
@@ -128,13 +162,18 @@ async fn bind_child_context<H: Host>(
     )
     .await;
     if request.isolation != WorkspaceIsolation::Worktree {
-        return Ok((None, None));
+        return Ok((bound_runtime, None, None));
     }
-    Ok(
-        runtime::create_worktree(host, &request.parent_session_id, task_id, child_session_id)
-            .await?
-            .map_or((None, None), |(path, branch)| (Some(path), Some(branch))),
+    let effective_rt = bound_runtime.as_deref().or(request.runtime_id.as_deref());
+    let (path, branch) = runtime::create_worktree(
+        host,
+        &request.parent_session_id,
+        task_id,
+        child_session_id,
+        effective_rt,
     )
+    .await?;
+    Ok((bound_runtime, Some(path), Some(branch)))
 }
 
 pub(crate) async fn execute_task<H: Host>(
@@ -146,15 +185,19 @@ pub(crate) async fn execute_task<H: Host>(
     if task.work_state == WorkState::Cancelled {
         return Ok(task);
     }
-    let config = match runtime::resolve_model(
+    let config = match runtime::resolve_target(
         host,
         Some(&task.parent_session_id),
-        task.provider_id.as_deref(),
-        task.model.as_deref(),
+        TargetSpec {
+            provider_id: task.provider_id.as_deref(),
+            model: task.model.as_deref(),
+            reasoning_effort: task.reasoning_effort,
+            permission_mode: task.permission_mode,
+        },
     )
     .await
     {
-        Ok(config) => config,
+        Ok(resolved) => resolved.config,
         Err(error) => return fail_task(host, &mut task, error.message).await,
     };
     let prompt = format_subagent_prompt(task.role, &task.task, task.worktree_path.as_deref());
@@ -196,23 +239,11 @@ pub(crate) async fn on_session_done<H: Host>(host: &H, session_id: &str) {
     if !host.can_spawn() {
         return;
     }
-    let active = store::active_children_of(host, session_id)
-        .await
-        .unwrap_or(1);
-    if active > 0 {
-        return;
-    }
     wake_parent_session(host, session_id).await;
 }
 
 async fn maybe_notify_parent<H: Host>(host: &H, task: &DelegatedTask, spawned_async: bool) {
     if !matches!(task.work_state, WorkState::ResultAvailable | WorkState::Failed) {
-        return;
-    }
-    let active_siblings = store::active_children_of(host, &task.parent_session_id)
-        .await
-        .unwrap_or(1);
-    if active_siblings > 0 {
         return;
     }
     if let Ok(Some(parent_task)) = store::find_by_child_session(host, &task.parent_session_id).await
@@ -233,6 +264,9 @@ async fn wake_parent_session<H: Host>(host: &H, parent_session_id: &str) {
     if !host.can_spawn() {
         return;
     }
+    let Some(_guard) = WakeGuard::try_acquire(parent_session_id) else {
+        return;
+    };
     let Ok(mut pending) = store::undelivered_settled_children(host, parent_session_id).await else {
         return;
     };
@@ -243,7 +277,10 @@ async fn wake_parent_session<H: Host>(host: &H, parent_session_id: &str) {
         child.delivered = true;
         let _ = store::save_task(host, child).await;
     }
-    let message = format_completion_notice(&pending);
+    let remaining = store::active_children_of(host, parent_session_id)
+        .await
+        .unwrap_or(0);
+    let message = format_completion_notice(&pending, remaining);
     let _ = host.spawn_call(
         services::ORCHESTRATION.to_owned(),
         "_execute_thread_turn".to_owned(),
@@ -257,7 +294,7 @@ async fn wake_parent_session<H: Host>(host: &H, parent_session_id: &str) {
     );
 }
 
-fn format_completion_notice(tasks: &[DelegatedTask]) -> String {
+fn format_completion_notice(tasks: &[DelegatedTask], active_siblings: usize) -> String {
     let mut lines = vec!["[Delegated Subagent Results]".to_owned()];
     for task in tasks {
         let state = match task.work_state {
@@ -265,18 +302,45 @@ fn format_completion_notice(tasks: &[DelegatedTask]) -> String {
             WorkState::Failed => "failed",
             _ => "settled",
         };
+        let target = format_task_target(task);
         let body = task
             .summary
             .as_deref()
             .or(task.error.as_deref())
             .unwrap_or("(no summary)");
         lines.push(format!(
-            "- {} ({}, {}): {}",
-            task.title, task.task_id, state, body
+            "- {} ({}, {}{}): {}",
+            task.title, task.task_id, state, target, body
+        ));
+    }
+    if active_siblings > 0 {
+        lines.push(format!(
+            "Note: {active_siblings} other delegated subagent(s) are still running; you will be woken again when they finish."
         ));
     }
     lines.push("Synthesize these results and continue or report back to the user.".to_owned());
     lines.join("\n")
+}
+
+fn format_task_target(task: &DelegatedTask) -> String {
+    let mut parts = Vec::new();
+    if let Some(pid) = task.provider_id.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(pid.to_owned());
+    }
+    if let Some(model) = task.model.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(model.to_owned());
+    }
+    if let Some(effort) = task.reasoning_effort {
+        parts.push(effort.as_str().to_owned());
+    }
+    if let Some(branch) = task.worktree_branch.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("branch:{branch}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", parts.join(" / "))
+    }
 }
 
 fn apply_turn_outcome(

@@ -1,3 +1,4 @@
+use crate::llm::{PermissionMode, ReasoningEffort};
 use crate::session::{SessionEvent, SessionMeta};
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +67,10 @@ pub struct DelegatedTask {
     pub provider_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub runtime_id: Option<String>,
     #[serde(default)]
@@ -96,6 +101,10 @@ pub struct DelegateTaskReq {
     pub provider_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub runtime_id: Option<String>,
 }
@@ -152,6 +161,10 @@ pub struct LaunchThreadReq {
     pub provider_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub runtime_id: Option<String>,
     #[serde(default)]
@@ -219,4 +232,64 @@ pub struct WaitThreadRes {
     pub active_children: usize,
     #[serde(default)]
     pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OrchestratorCapabilitiesReq {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrchestratorCapabilitiesRes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_reasoning_effort: Option<ReasoningEffort>,
+    pub inherited_permission_mode: PermissionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_runtime_id: Option<String>,
+    pub providers: Vec<OrchestratorProviderCap>,
+    pub runtimes: Vec<OrchestratorRuntimeCap>,
+    pub isolation_modes: Vec<WorkspaceIsolation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrchestratorProviderCap {
+    pub provider_id: String,
+    pub label: String,
+    pub protocol: String,
+    pub ready: bool,
+    pub models: Vec<OrchestratorModelCap>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub omitted_models: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_modes: Vec<PermissionMode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrchestratorModelCap {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_levels: Vec<ReasoningEffort>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrchestratorRuntimeCap {
+    pub id: String,
+    pub label: String,
+    pub status: String,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }

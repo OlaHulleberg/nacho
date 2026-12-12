@@ -182,14 +182,24 @@ fn section_header(icon: &str, label: &str, count: usize) -> UiNode {
 fn task_card(task: &DelegatedTask, selected_session: Option<&str>, icon: &str) -> UiNode {
     let active = selected_session == Some(task.child_session_id.as_str());
     let header = task_card_header(task, icon);
-    let meta = nodes::row(
-        6,
-        vec![
-            nodes::badge(role_name(task.role), UiTone::Muted),
-            nodes::mono(&task.task_id, TextSize::Xs, UiTone::Muted),
-        ],
-    );
+    let mut meta_items = vec![
+        nodes::badge(role_name(task.role), UiTone::Muted),
+        nodes::mono(&task.task_id, TextSize::Xs, UiTone::Muted),
+    ];
+    if let Some(target) = task_target_label(task) {
+        meta_items.push(nodes::text(truncate(&target, 34), TextSize::Xs, UiTone::Muted));
+    }
+    let meta = nodes::row(6, meta_items);
     let mut card_children = vec![header, meta];
+    if let Some(branch) = task.worktree_branch.as_deref().filter(|b| !b.is_empty()) {
+        card_children.push(nodes::row(
+            4,
+            vec![
+                nodes::icon("git-branch", 12, UiTone::Muted),
+                nodes::mono(truncate(branch, 32), TextSize::Xs, UiTone::Muted),
+            ],
+        ));
+    }
     if let Some(summary) = task.summary.as_deref().or(task.error.as_deref()) {
         card_children.push(nodes::text(
             truncate(summary, 96),
@@ -215,6 +225,21 @@ fn task_card(task: &DelegatedTask, selected_session: Option<&str>, icon: &str) -
         payload: json!({ "session_id": &task.child_session_id }),
         children: card_children,
         context_menu: vec![copy_thread_id_item(&task.child_session_id)],
+    }
+}
+
+fn task_target_label(task: &DelegatedTask) -> Option<String> {
+    let model = task
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let effort = task.reasoning_effort.map(|e| e.as_str());
+    match (model, effort) {
+        (Some(m), Some(e)) => Some(format!("{m} · {e}")),
+        (Some(m), None) => Some(m.to_owned()),
+        (None, Some(e)) => Some(e.to_owned()),
+        (None, None) => None,
     }
 }
 
