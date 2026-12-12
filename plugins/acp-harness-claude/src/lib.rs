@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
-    AcpImageDelivery, AcpJsonlDialect, AcpMcpDelivery, AcpModelDiscovery, AcpPermissionBinding,
-    AcpProtocol,
+    AcpHarnessUpdateSpec, AcpImageDelivery, AcpJsonlDialect, AcpLatestVersionSource,
+    AcpMcpDelivery, AcpModelDiscovery, AcpPermissionBinding, AcpProtocol,
 };
 use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
@@ -39,6 +39,7 @@ pub fn profile() -> AcpHarnessProfile {
         enabled: true,
         launch: launch_spec(),
         auth: Some(auth_spec()),
+        update: Some(update_spec()),
         models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: Some("--model".to_owned()),
@@ -115,5 +116,17 @@ fn auth_spec() -> AcpHarnessAuthSpec {
         install_command: Some("curl -fsSL https://claude.ai/install.sh | bash".to_owned()),
         acp_auth_method: None,
         integration_api: None,
+    }
+}
+
+fn update_spec() -> AcpHarnessUpdateSpec {
+    AcpHarnessUpdateSpec {
+        version_args: vec!["--version".to_owned()],
+        latest_source: Some(AcpLatestVersionSource::PlainTextHttp {
+            url: "https://downloads.claude.ai/claude-code-releases/latest".to_owned(),
+        }),
+        update_command: Some(
+            "claude update || curl -fsSL https://claude.ai/install.sh | bash".to_owned(),
+        ),
     }
 }

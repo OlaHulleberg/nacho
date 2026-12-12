@@ -8,7 +8,10 @@ use serde_json::Value;
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
-use crate::manifest::{ID, PROVIDES, REQUIRES, UI_SERVICE, VERSION};
+use crate::manifest::{
+    AUTO_VERSION_CHECK_TOPIC, CLEAR_UPDATE_NOTICE_TOPIC, ID, PROVIDES, REQUIRES, UI_SERVICE,
+    VERSION,
+};
 
 pub struct AcpRemoteNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -87,6 +90,8 @@ impl PluginInstance for AcpRemoteNativePlugin {
             let _ = ctx.provide_service(services::ACP_REMOTE)?;
             let _ = ctx.provide_service(UI_SERVICE)?;
             let _ = ctx.intercept(topics::AGENT_PRE_TURN, 100)?;
+            let _ = ctx.subscribe(AUTO_VERSION_CHECK_TOPIC)?;
+            let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             api::mount(&host).await.map_err(kernel_error)?;
@@ -123,6 +128,22 @@ impl PluginInstance for AcpRemoteNativePlugin {
                 .await
                 .map_err(kernel_error)?;
             Payload::json(&output)
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        let topic = topic.to_owned();
+        Box::pin(async move {
+            let ctx = self.context()?;
+            let host = ContextHost { ctx };
+            let value = request_json(&data)?;
+            api::handle_event(&host, &topic, value)
+                .await
+                .map_err(kernel_error)
         })
     }
 

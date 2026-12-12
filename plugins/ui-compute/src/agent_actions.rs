@@ -1,4 +1,7 @@
-use nacho_contracts::acp_remote::{AcpHarnessAuthReq, AcpHarnessIntegrations};
+use nacho_contracts::acp_remote::{
+    AcpCheckVersionsReq, AcpHarnessAuthReq, AcpHarnessIntegrations, AcpHarnessVersionStatus,
+    AcpUpdatePhase,
+};
 use nacho_contracts::providers::{SaveProviderReq, TestProviderReq, TestProviderRes};
 use nacho_contracts::runtime::{RuntimeReadiness, SetDefaultRuntimeReq, SetRuntimeEnabledReq};
 use nacho_contracts::services;
@@ -236,6 +239,82 @@ pub(crate) async fn clear_api_provider<H: Host>(
     state::save(host, &ui_state).await?;
     emit_updated(host).await?;
     Ok(ok_res(Some("Disconnected provider".to_owned())))
+}
+
+pub(crate) async fn check_cli_updates<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let req = AcpCheckVersionsReq {
+        force: true,
+        harness_id: None,
+    };
+    let mut ui_state = state::load(host).await;
+    let res = match call_json::<_, _, Vec<AcpHarnessVersionStatus>>(
+        host,
+        services::ACP_REMOTE,
+        "check_versions",
+        &req,
+    )
+    .await
+    {
+        Ok(statuses) => {
+            let outdated = statuses.iter().filter(|s| s.update_available).count();
+            let msg = match outdated {
+                0 => "All installed CLIs are up to date".to_owned(),
+                1 => "1 CLI update available".to_owned(),
+                n => format!("{n} CLI updates available"),
+            };
+            ui_state.banner = Some(msg.clone());
+            ok_res(Some(msg))
+        }
+        Err(err) => {
+            let msg = clean_error(&err.message);
+            ui_state.banner = Some(msg.clone());
+            failed(msg)
+        }
+    };
+    state::save(host, &ui_state).await?;
+    emit_updated(host).await?;
+    Ok(res)
+}
+
+pub(crate) async fn update_cli_harness<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(harness_id) = payload.get("harness_id").and_then(Value::as_str) else {
+        return Ok(failed("Missing harness_id".to_owned()));
+    };
+    let req = AcpHarnessAuthReq {
+        harness_id: harness_id.to_owned(),
+    };
+    let mut ui_state = state::load(host).await;
+    let res = match call_json::<_, _, AcpHarnessVersionStatus>(
+        host,
+        services::ACP_REMOTE,
+        "update_harness",
+        &req,
+    )
+    .await
+    {
+        Ok(status) => {
+            let msg = status.message.clone();
+            if status.phase == AcpUpdatePhase::Failed {
+                let err_msg = msg.unwrap_or_else(|| "CLI update failed".to_owned());
+                ui_state.banner = Some(err_msg.clone());
+                failed(err_msg)
+            } else {
+                ui_state.banner = msg.clone();
+                ok_res(msg)
+            }
+        }
+        Err(err) => {
+            let msg = clean_error(&err.message);
+            ui_state.banner = Some(msg.clone());
+            failed(msg)
+        }
+    };
+    state::save(host, &ui_state).await?;
+    emit_updated(host).await?;
+    Ok(res)
 }
 
 fn resolve_provider_id(payload: &Value) -> Option<String> {

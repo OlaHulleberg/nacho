@@ -31,6 +31,10 @@ struct FakeHost {
     fail_stale_proxy_once: Mutex<bool>,
     models_response: Mutex<Option<HttpResponse>>,
     auth_response: Mutex<Option<HttpResponse>>,
+    versions_response: Mutex<Option<HttpResponse>>,
+    update_response: Mutex<Option<HttpResponse>>,
+    upstream_response: Mutex<Option<HttpResponse>>,
+    scheduled_timers: Mutex<Vec<String>>,
 }
 
 impl FakeHost {
@@ -85,6 +89,21 @@ impl FakeHost {
                 headers: BTreeMap::new(),
                 body: serde_json::json!({ "models": [] }).to_string(),
             });
+        }
+        if req.url.ends_with("/v1/versions/check")
+            && let Some(resp) = self.versions_response.lock().unwrap().clone()
+        {
+            return encode(&resp);
+        }
+        if req.url.ends_with("/v1/update")
+            && let Some(resp) = self.update_response.lock().unwrap().clone()
+        {
+            return encode(&resp);
+        }
+        if req.url.contains("upstream.example.com")
+            && let Some(resp) = self.upstream_response.lock().unwrap().clone()
+        {
+            return encode(&resp);
         }
         if req.url.contains("/v1/auth/")
             && let Some(resp) = self.auth_response.lock().unwrap().clone()
@@ -146,6 +165,13 @@ impl Host for FakeHost {
             (services::STORAGE, _) => self.handle_storage(method, input),
             (services::HTTP, "request_stream") => self.handle_stream(input),
             (services::HTTP, "request") => self.handle_http_request(input),
+            (services::TIMER, "schedule") => {
+                if let Some(topic) = input.get("topic").and_then(Value::as_str) {
+                    self.scheduled_timers.lock().unwrap().push(topic.to_owned());
+                }
+                Ok(Value::Null)
+            }
+            ("service.acp_host.custom", "peek_endpoint") => Ok(Value::Null),
             ("service.acp_host.custom", "ensure_endpoint") => {
                 let force = input
                     .get("force_refresh")
@@ -240,6 +266,7 @@ fn sample_harness() -> AcpHarnessProfile {
         enabled: true,
         launch: AcpHarnessLaunchSpec::default(),
         auth: None,
+        update: None,
         models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
@@ -515,4 +542,240 @@ fn auth_transition_to_signed_in_clears_stale_cache_when_discovery_fails() {
         "demo-cli",
     ));
     assert!(after.is_none());
+}
+
+fn updatable_harness(id: &str, label: &str) -> AcpHarnessProfile {
+    use nacho_contracts::acp_remote::{AcpHarnessUpdateSpec, AcpLatestVersionSource};
+
+    let mut h = sample_harness();
+    h.id = id.to_owned();
+    h.label = label.to_owned();
+    h.command = id.to_owned();
+    h.update = Some(AcpHarnessUpdateSpec {
+        version_args: vec!["--version".to_owned()],
+        latest_source: Some(AcpLatestVersionSource::JsonHttp {
+            url: "https://upstream.example.com/latest".to_owned(),
+            pointer: "/version".to_owned(),
+        }),
+        update_command: Some(format!("upgrade-{id}")),
+    });
+    h
+}
+
+#[test]
+fn semver_comparison_handles_stable_and_prerelease() {
+    assert!(crate::semver::is_newer("1.0.0", "1.0.1"));
+    assert!(crate::semver::is_newer("0.118.0", "0.119.0"));
+    assert!(crate::semver::is_newer("1.0.0-beta.1", "1.0.0"));
+    assert!(crate::semver::is_newer("1.0.0-alpha.2", "1.0.0-alpha.10"));
+    assert!(!crate::semver::is_newer("1.2.3", "1.2.3"));
+    assert!(!crate::semver::is_newer("2.0.0", "1.9.9"));
+    assert_eq!(
+        crate::semver::extract_semver("v2.1.104 (CLI)"),
+        Some("2.1.104".to_owned())
+    );
+}
+
+fn setup_updatable_host() -> FakeHost {
+    let host = setup_configured_host();
+    let _ = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "register_harness",
+        encode(&RegisterAcpHarnessReq {
+            harness: updatable_harness("demo-cli", "Demo CLI"),
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    host
+}
+
+fn render_slot(host: &FakeHost, slot: &str) -> Value {
+    block_on(api::dispatch(
+        host,
+        crate::manifest::UI_SERVICE,
+        "render_ui",
+        serde_json::json!({ "slot": slot }),
+    ))
+    .unwrap()
+}
+
+fn set_json_resp(slot: &Mutex<Option<HttpResponse>>, body: String) {
+    *slot.lock().unwrap() = Some(HttpResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body,
+    });
+}
+
+#[test]
+fn check_versions_renders_sidebar_strip_and_dismisses() {
+    use nacho_contracts::acp_remote::{
+        AcpHarnessVersionStatus, AcpProxyInstalledVersion, AcpProxyVersionsCheckRes,
+    };
+
+    let host = setup_updatable_host();
+    assert!(render_slot(&host, "sidebar_footer").is_null());
+
+    set_json_resp(
+        &host.upstream_response,
+        serde_json::json!({ "version": "2.0.0" }).to_string(),
+    );
+    set_json_resp(
+        &host.versions_response,
+        serde_json::to_string(&AcpProxyVersionsCheckRes {
+            versions: vec![AcpProxyInstalledVersion {
+                harness_id: "demo-cli".to_owned(),
+                installed: true,
+                version: Some("1.5.0".to_owned()),
+                detail: None,
+            }],
+        })
+        .unwrap(),
+    );
+    let checked: Vec<AcpHarnessVersionStatus> = serde_json::from_value(
+        block_on(api::dispatch(
+            &host,
+            services::ACP_REMOTE,
+            "check_versions",
+            serde_json::json!({ "force": true }),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(checked.len() == 1 && checked[0].update_available);
+
+    let strip = render_slot(&host, "sidebar_footer").to_string();
+    assert!(strip.contains("Demo CLI update") && strip.contains("v1.5.0 → v2.0.0"));
+    assert!(render_slot(&host, "sidebar_footer_compact")
+        .to_string()
+        .contains("acp-rail-upd-demo-cli"));
+
+    let _ = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "dismiss_update",
+        serde_json::json!({ "harness_id": "demo-cli", "latest_version": "2.0.0" }),
+    ))
+    .unwrap();
+    assert!(render_slot(&host, "sidebar_footer").is_null());
+}
+
+#[test]
+fn update_harness_refreshes_models_and_schedules_clear_timer() {
+    use nacho_contracts::acp_remote::{
+        AcpDiscoveredCatalog, AcpDiscoveredModel, AcpHarnessAuthReq, AcpHarnessVersionStatus,
+        AcpProxyUpdateRes, AcpUpdatePhase,
+    };
+
+    let host = setup_updatable_host();
+    set_json_resp(&host.upstream_response, r#"{"version":"2.0.0"}"#.to_owned());
+    set_json_resp(
+        &host.update_response,
+        serde_json::to_string(&AcpProxyUpdateRes {
+            harness_id: "demo-cli".to_owned(),
+            installed: true,
+            installed_version: Some("2.0.0".to_owned()),
+            detail: Some("2.0.0".to_owned()),
+            output: Some("upgraded".to_owned()),
+        })
+        .unwrap(),
+    );
+    set_json_resp(
+        &host.models_response,
+        serde_json::to_string(&AcpDiscoveredCatalog {
+            models: vec![AcpDiscoveredModel {
+                id: "model-v2".to_owned(),
+                label: "Model V2".to_owned(),
+                reasoning_levels: Vec::new(),
+            }],
+            ..AcpDiscoveredCatalog::default()
+        })
+        .unwrap(),
+    );
+    let req = encode(&AcpHarnessAuthReq {
+        harness_id: "demo-cli".to_owned(),
+    })
+    .unwrap();
+    let updated: AcpHarnessVersionStatus = serde_json::from_value(
+        block_on(api::dispatch(&host, services::ACP_REMOTE, "update_harness", req)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(updated.phase, AcpUpdatePhase::Succeeded);
+    assert!(!updated.update_available);
+    assert_eq!(updated.installed_version.as_deref(), Some("2.0.0"));
+
+    let cat = block_on(crate::models::load_cached_catalog(&host, "http", "demo-cli")).unwrap();
+    assert_eq!(cat.models[0].id, "model-v2");
+    assert!(
+        host.scheduled_timers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t == crate::manifest::CLEAR_UPDATE_NOTICE_TOPIC)
+    );
+    block_on(api::handle_event(
+        &host,
+        crate::manifest::CLEAR_UPDATE_NOTICE_TOPIC,
+        Value::Null,
+    ))
+    .unwrap();
+    assert!(render_slot(&host, "sidebar_footer").is_null());
+}
+
+#[test]
+fn passive_startup_check_does_not_wake_sleeping_on_demand_host() {
+    use nacho_contracts::acp_remote::{
+        AcpHostDescriptor, AcpHostKind, AcpHostReadiness, RegisterAcpHostReq,
+    };
+
+    let host = FakeHost::default();
+    let _ = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "register_harness",
+        encode(&RegisterAcpHarnessReq {
+            harness: updatable_harness("demo-cli", "Demo CLI"),
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    let _ = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "register_host",
+        encode(&RegisterAcpHostReq {
+            host: AcpHostDescriptor {
+                id: "custom".to_owned(),
+                plugin_id: "plugin.custom".to_owned(),
+                service: "service.acp_host.custom".to_owned(),
+                label: "Custom On-Demand".to_owned(),
+                icon: "cloud".to_owned(),
+                description: "On-demand VM".to_owned(),
+                connection_id: None,
+                kind: AcpHostKind::OnDemand,
+                priority: 90,
+                enabled: true,
+                readiness: AcpHostReadiness::Ready,
+                status_detail: None,
+                config_fields: Vec::new(),
+                actions: Vec::new(),
+            },
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    *host.upstream_response.lock().unwrap() = Some(HttpResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body: serde_json::json!({ "version": "3.0.0" }).to_string(),
+    });
+    block_on(api::handle_event(
+        &host,
+        crate::manifest::AUTO_VERSION_CHECK_TOPIC,
+        Value::Null,
+    ))
+    .unwrap();
+    assert!(host.ensure_refresh_flags.lock().unwrap().is_empty());
 }

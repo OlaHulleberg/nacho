@@ -185,6 +185,8 @@ async fn dispatch_agent_action<H: Host>(
         "save_api_provider" => agent_actions::save_api_provider(host, &req.payload).await?,
         "test_api_provider" => agent_actions::test_api_provider(host, &req.payload).await?,
         "clear_api_provider" => agent_actions::clear_api_provider(host, &req.payload).await?,
+        "check_cli_updates" => agent_actions::check_cli_updates(host).await?,
+        "update_cli_harness" => agent_actions::update_cli_harness(host, &req.payload).await?,
         _ => return Ok(None),
     };
     Ok(Some(res))
@@ -249,6 +251,9 @@ async fn action_check_all<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         && let Some(acp) = &view.acp
     {
         let _ = host.call(services::ACP_REMOTE, "check_health", Value::Null).await;
+        let _ = host
+            .call(services::ACP_REMOTE, "check_versions", json!({ "force": true }))
+            .await;
         for h in &acp.harnesses {
             if h.auth.is_some() {
                 let method = if model::is_multi_provider_harness(h) {

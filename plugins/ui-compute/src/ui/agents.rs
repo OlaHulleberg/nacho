@@ -1,4 +1,6 @@
-use nacho_contracts::acp_remote::{AcpAuthState, AcpHarnessProfile, ListAcpRemoteRes};
+use nacho_contracts::acp_remote::{
+    AcpAuthState, AcpHarnessProfile, AcpHarnessVersionStatus, AcpUpdatePhase, ListAcpRemoteRes,
+};
 use nacho_contracts::agent::AgentEngineDescriptor;
 use nacho_contracts::providers::ProviderPreset;
 use nacho_contracts::runtime::ListRuntimesRes;
@@ -21,7 +23,7 @@ pub(crate) fn render(view: &ComputeView, ui_state: &ComputeUiState) -> Option<Ui
     if count == 0 {
         return None;
     }
-    let head = section_bar("Agents", &format!("{count} available"));
+    let head = agents_section_bar(view, count);
     let mut rows = vec![head];
     if let Some(engine) = &view.engine {
         rows.push(engine_row(view, ui_state, engine));
@@ -32,6 +34,40 @@ pub(crate) fn render(view: &ComputeView, ui_state: &ComputeUiState) -> Option<Ui
         }
     }
     Some(vcol(0, rows))
+}
+
+fn agents_section_bar(view: &ComputeView, count: usize) -> UiNode {
+    let mut right = vec![text(format!("{count} available"), TextSize::Xs, UiTone::Muted)];
+    let has_updatable = view
+        .acp
+        .as_ref()
+        .is_some_and(|acp| acp.harnesses.iter().any(|h| h.update.is_some()));
+    if has_updatable {
+        let host_ready = view.active_host_ready();
+        let mut btn = Btn::ui("agents-check-updates", "check_cli_updates")
+            .label("Check updates")
+            .icon("refresh-cw")
+            .variant(ButtonVariant::Ghost)
+            .disabled(!host_ready);
+        if !host_ready {
+            btn = btn.tooltip("Connect an agent host below first");
+        }
+        right.push(btn.build());
+    }
+    boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            justify: Some(Justify::Between),
+            padding_y: Some(6),
+            border: Some(BorderSide::Bottom),
+            ..NodeStyle::default()
+        },
+        vec![
+            bold("Agents", TextSize::Sm, UiTone::Default),
+            hrow(8, Justify::End, right),
+        ],
+    )
 }
 
 pub(crate) fn standalone_providers_section(
@@ -474,8 +510,12 @@ fn harness_row(
         "Signed out".to_owned()
     };
     let control = harness_auth_control(ui_state, &harness.id, signed_in, host_ready);
-    let subtitle = format!("{auth_text} · runs on {host_label}");
-    let trailing = harness_row_trailing(harness, control);
+    let version = view.version_for(&harness.id);
+    let subtitle = with_version_suffix(&format!("{auth_text} · runs on {host_label}"), version);
+    let trailing = combine_trailing(
+        harness_update_trailing(harness, version, host_ready),
+        harness_row_trailing(harness, control),
+    );
     let header = agent_row_header(AgentRowSpec {
         id: &harness.id,
         icon: harness.icon.as_deref().unwrap_or("terminal"),
@@ -498,7 +538,10 @@ fn harness_row(
     };
     vcol(
         0,
-        vec![header, harness_expanded_panel(acp, harness, &auth_view)],
+        vec![
+            header,
+            harness_expanded_panel(acp, harness, &auth_view, version, host_ready),
+        ],
     )
 }
 
@@ -513,9 +556,14 @@ fn multi_provider_harness_row(
     let host_label = view
         .active_acp_host()
         .map_or_else(|| "no host".to_owned(), |h| h.label.clone());
-    let (dot_tone, subtitle) =
+    let version = view.version_for(&harness.id);
+    let (dot_tone, base_subtitle) =
         integrations::multi_provider_subtitle(view, ui_state, harness, &host_label);
-    let trailing = integrations::multi_provider_trailing(view, ui_state, harness, host_ready);
+    let subtitle = with_version_suffix(&base_subtitle, version);
+    let trailing = combine_trailing(
+        harness_update_trailing(harness, version, host_ready),
+        integrations::multi_provider_trailing(view, ui_state, harness, host_ready),
+    );
     let header = agent_row_header(AgentRowSpec {
         id: &harness.id,
         icon: harness.icon.as_deref().unwrap_or("terminal"),
@@ -529,6 +577,9 @@ fn multi_provider_harness_row(
         return header;
     }
     let mut rows = integrations::multi_provider_section(view, ui_state, harness, &host_label);
+    if let Some(version_row) = harness_version_row(harness, version, host_ready) {
+        rows.push(version_row);
+    }
     append_harness_settings_rows(&mut rows, acp, harness);
     vcol(0, vec![header, inline_panel(rows)])
 }
@@ -627,10 +678,176 @@ fn harness_expanded_panel(
     acp: &ListAcpRemoteRes,
     harness: &AcpHarnessProfile,
     auth: &HarnessAuthView<'_>,
+    version: Option<&AcpHarnessVersionStatus>,
+    host_ready: bool,
 ) -> UiNode {
     let mut rows = vec![harness_auth_row(harness, auth)];
+    if let Some(version_row) = harness_version_row(harness, version, host_ready) {
+        rows.push(version_row);
+    }
     append_harness_settings_rows(&mut rows, acp, harness);
     inline_panel(rows)
+}
+
+fn with_version_suffix(base: &str, version: Option<&AcpHarnessVersionStatus>) -> String {
+    match version.and_then(|v| v.installed_version.as_deref()) {
+        Some(ver) => format!("v{ver} · {base}"),
+        None => base.to_owned(),
+    }
+}
+
+fn combine_trailing(first: Option<UiNode>, second: Option<UiNode>) -> Option<UiNode> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(hrow(8, Justify::End, vec![a, b])),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn harness_can_update(harness: &AcpHarnessProfile) -> bool {
+    harness
+        .update
+        .as_ref()
+        .and_then(|u| u.update_command.as_deref())
+        .is_some_and(|c| !c.trim().is_empty())
+}
+
+fn harness_update_trailing(
+    harness: &AcpHarnessProfile,
+    version: Option<&AcpHarnessVersionStatus>,
+    host_ready: bool,
+) -> Option<UiNode> {
+    let status = version?;
+    if status.phase == AcpUpdatePhase::Updating {
+        return Some(UiNode::Spinner {
+            label: Some("Updating...".to_owned()),
+            size: Some(14),
+        });
+    }
+    if !harness_can_update(harness) || !status.installed {
+        return None;
+    }
+    if status.update_available
+        || matches!(status.phase, AcpUpdatePhase::Failed | AcpUpdatePhase::Unchanged)
+    {
+        let label = if status.phase == AcpUpdatePhase::Failed {
+            "Retry"
+        } else {
+            "Update"
+        };
+        return Some(
+            Btn::ui(format!("agents-update-{}", harness.id), "update_cli_harness")
+                .label(label)
+                .icon("arrow-up-circle")
+                .variant(ButtonVariant::Primary)
+                .disabled(!host_ready)
+                .payload(json!({ "harness_id": harness.id }))
+                .build(),
+        );
+    }
+    None
+}
+
+fn harness_version_row(
+    harness: &AcpHarnessProfile,
+    version: Option<&AcpHarnessVersionStatus>,
+    host_ready: bool,
+) -> Option<UiNode> {
+    if harness.update.is_none() && version.is_none() {
+        return None;
+    }
+    let summary = version_summary_text(version);
+    let action = version_row_action(harness, version, host_ready);
+    let mut lines = vec![
+        bold("CLI version", TextSize::Xs, UiTone::Muted),
+        text(summary, TextSize::Xs, version_summary_tone(version)),
+    ];
+    if let Some(msg) = version
+        .filter(|v| v.phase != AcpUpdatePhase::Idle)
+        .and_then(|v| v.message.as_deref())
+    {
+        lines.push(text(msg, TextSize::Xs, version_summary_tone(version)));
+    }
+    Some(hrow(
+        12,
+        Justify::Between,
+        vec![vcol(2, lines), action],
+    ))
+}
+
+fn version_summary_text(version: Option<&AcpHarnessVersionStatus>) -> String {
+    let Some(st) = version else {
+        return "Not checked yet".to_owned();
+    };
+    if !st.installed {
+        return "Not installed".to_owned();
+    }
+    match (st.installed_version.as_deref(), st.latest_version.as_deref()) {
+        (Some(inst), Some(lat)) if st.update_available => format!("v{inst} → v{lat} available"),
+        (Some(inst), Some(_)) => format!("v{inst} · up to date"),
+        (Some(inst), None) => format!("v{inst}"),
+        (None, Some(lat)) => format!("Installed (latest v{lat})"),
+        (None, None) => "Installed".to_owned(),
+    }
+}
+
+fn version_summary_tone(version: Option<&AcpHarnessVersionStatus>) -> UiTone {
+    let Some(st) = version else {
+        return UiTone::Muted;
+    };
+    match st.phase {
+        AcpUpdatePhase::Failed => UiTone::Danger,
+        AcpUpdatePhase::Unchanged => UiTone::Warning,
+        AcpUpdatePhase::Succeeded => UiTone::Success,
+        AcpUpdatePhase::Updating => UiTone::Accent,
+        AcpUpdatePhase::Idle => {
+            if st.update_available {
+                UiTone::Accent
+            } else {
+                UiTone::Default
+            }
+        }
+    }
+}
+
+fn version_row_action(
+    harness: &AcpHarnessProfile,
+    version: Option<&AcpHarnessVersionStatus>,
+    host_ready: bool,
+) -> UiNode {
+    if version.is_some_and(|v| v.phase == AcpUpdatePhase::Updating) {
+        return UiNode::Spinner {
+            label: Some("Updating...".to_owned()),
+            size: Some(14),
+        };
+    }
+    let outdated_or_issue = version.is_some_and(|v| {
+        v.installed
+            && (v.update_available
+                || matches!(v.phase, AcpUpdatePhase::Failed | AcpUpdatePhase::Unchanged))
+    });
+    if outdated_or_issue && harness_can_update(harness) {
+        return Btn::ui(
+            format!("agents-panel-update-{}", harness.id),
+            "update_cli_harness",
+        )
+        .label("Update")
+        .icon("arrow-up-circle")
+        .variant(ButtonVariant::Primary)
+        .disabled(!host_ready)
+        .payload(json!({ "harness_id": harness.id }))
+        .build();
+    }
+    Btn::ui(
+        format!("agents-panel-check-{}", harness.id),
+        "check_cli_updates",
+    )
+    .label("Check updates")
+    .icon("refresh-cw")
+    .variant(ButtonVariant::Ghost)
+    .disabled(!host_ready)
+    .build()
 }
 
 fn harness_auth_row(harness: &AcpHarnessProfile, auth: &HarnessAuthView<'_>) -> UiNode {

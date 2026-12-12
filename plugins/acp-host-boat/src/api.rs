@@ -132,6 +132,7 @@ pub(crate) async fn dispatch<H: Host>(
     }
     match method {
         "ensure_endpoint" => ensure_endpoint(host, decode(input)?).await,
+        "peek_endpoint" => peek_endpoint(host).await,
         "sleep" => sleep(host).await,
         "refresh" => refresh_registration(host).await,
         "persist_auth" => persist_auth(host).await,
@@ -319,6 +320,16 @@ async fn ensure_endpoint<H: Host>(
     let _ = register_host(host, &cfg).await;
     let _ = emit_updated(host).await;
     res
+}
+
+async fn peek_endpoint<H: Host>(host: &H) -> Result<Value, HostError> {
+    let Ok(cfg) = require_config(host).await else {
+        return Ok(Value::Null);
+    };
+    let Some(endpoint) = try_cached_endpoint(host, &cfg, 60).await else {
+        return Ok(Value::Null);
+    };
+    encode(&endpoint)
 }
 
 async fn try_cached_endpoint<H: Host>(

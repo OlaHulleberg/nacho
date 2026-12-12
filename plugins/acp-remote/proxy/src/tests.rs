@@ -42,6 +42,7 @@ fn sample_req(
             enabled: true,
             launch,
             auth: None,
+            update: None,
             models: Vec::new(),
             model_labels: BTreeMap::new(),
             model_flag: None,
@@ -303,6 +304,7 @@ async fn auth_paste_code_flow_works() {
             acp_auth_method: None,
             integration_api: None,
         }),
+        update: None,
         models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
@@ -357,6 +359,7 @@ async fn auth_secret_key_flow_works() {
             api_key_env: Some("MOCK_AGENT_TEST_KEY".to_owned()),
             ..AcpHarnessAuthSpec::default()
         }),
+        update: None,
         models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
@@ -515,6 +518,7 @@ fn mock_acp_browser_harness() -> AcpHarnessProfile {
             acp_auth_method: Some("browser-auth-delegated".to_owned()),
             ..AcpHarnessAuthSpec::default()
         }),
+        update: None,
         models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
@@ -623,6 +627,7 @@ async fn loopback_callback_follows_local_success_redirect_and_signs_in() {
             ],
             ..AcpHarnessAuthSpec::default()
         }),
+        update: None,
         models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
@@ -900,6 +905,7 @@ fn mock_integration_harness(id: &str, script: &str) -> AcpHarnessProfile {
             }),
             ..AcpHarnessAuthSpec::default()
         }),
+        update: None,
         models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
@@ -969,4 +975,114 @@ while True:
         .await
         .unwrap();
     assert_eq!(repaired.integrations.len(), 1);
+}
+
+#[test]
+fn extract_semver_handles_common_cli_outputs() {
+    assert_eq!(
+        crate::version::extract_semver("codex-cli 0.118.0\n"),
+        Some("0.118.0".to_owned())
+    );
+    assert_eq!(
+        crate::version::extract_semver("2.1.104 (Claude Code)"),
+        Some("2.1.104".to_owned())
+    );
+    assert_eq!(
+        crate::version::extract_semver("v1.4.2-beta.1+abc123"),
+        Some("1.4.2-beta.1".to_owned())
+    );
+    assert_eq!(
+        crate::version::extract_semver("\x1b[32mvibe-acp/1.3.0\x1b[0m"),
+        None
+    );
+    let clean = crate::auth_parse::strip_ansi("\x1b[32mvibe-acp/1.3.0\x1b[0m");
+    assert_eq!(
+        crate::version::extract_semver(&clean),
+        Some("1.3.0".to_owned())
+    );
+    assert_eq!(crate::version::extract_semver("no version here"), None);
+}
+
+fn make_temp_update_harness(tmp: &std::path::Path) -> AcpHarnessProfile {
+    use nacho_contracts::acp_remote::AcpHarnessUpdateSpec;
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(tmp).unwrap();
+    let ver_file = tmp.join("ver.txt");
+    std::fs::write(&ver_file, "1.0.0\n").unwrap();
+    let bin = tmp.join("mock-cli");
+    let script = format!("#!/bin/sh\necho \"mock-cli $(cat '{}')\"\n", ver_file.display());
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    AcpHarnessProfile {
+        id: "mock-upd".to_owned(),
+        plugin_id: None,
+        label: "Mock CLI".to_owned(),
+        icon: None,
+        description: String::new(),
+        command: bin.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        protocol: AcpProtocol::CliJsonStream,
+        priority: 10,
+        disable_default_tools: true,
+        enabled: true,
+        launch: AcpHarnessLaunchSpec::default(),
+        auth: None,
+        update: Some(AcpHarnessUpdateSpec {
+            version_args: vec!["--version".to_owned()],
+            latest_source: None,
+            update_command: Some(format!(
+                "echo '2.0.0' > '{}' && echo 'upgraded ok'",
+                ver_file.display()
+            )),
+        }),
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn proxy_version_check_and_update_with_temp_shim_cli() {
+    use nacho_contracts::acp_remote::{AcpProxyUpdateReq, AcpProxyVersionsCheckReq};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "nacho-proxy-ver-test-{}",
+        crate::state::random_hex_secret().unwrap()
+    ));
+    let harness = make_temp_update_harness(&tmp);
+
+    let checked = crate::version::check_versions(&AcpProxyVersionsCheckReq {
+        harnesses: vec![harness.clone()],
+    })
+    .await;
+    assert_eq!(checked.versions.len(), 1);
+    assert!(checked.versions[0].installed);
+    assert_eq!(checked.versions[0].version.as_deref(), Some("1.0.0"));
+
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let updated = crate::version::update_harness(
+        &state,
+        &AcpProxyUpdateReq {
+            harness: harness.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(updated.installed);
+    assert_eq!(updated.installed_version.as_deref(), Some("2.0.0"));
+    assert!(updated.output.as_deref().is_some_and(|o| o.contains("upgraded ok")));
+
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let busy_req = sample_req(&harness.command, AcpProtocol::CliJsonStream, harness.launch.clone());
+    state.register_turn(&busy_req, tx).await;
+    let err = crate::version::update_harness(&state, &AcpProxyUpdateReq { harness })
+        .await
+        .unwrap_err();
+    assert!(err.contains("active turn"), "unexpected err: {err}");
+    state.clear_turn(&busy_req.session_id).await;
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

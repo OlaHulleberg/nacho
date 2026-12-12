@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
-    AcpImageDelivery, AcpIntegrationApiSpec, AcpMcpDelivery, AcpModelDiscovery,
-    AcpPermissionBinding, AcpProtocol,
+    AcpHarnessUpdateSpec, AcpImageDelivery, AcpIntegrationApiSpec, AcpLatestVersionSource,
+    AcpMcpDelivery, AcpModelDiscovery, AcpPermissionBinding, AcpProtocol,
 };
 use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
@@ -44,6 +44,7 @@ pub fn profile() -> AcpHarnessProfile {
         enabled: true,
         launch: launch_spec(),
         auth: Some(auth_spec()),
+        update: Some(update_spec()),
         models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
@@ -113,6 +114,20 @@ fn auth_spec() -> AcpHarnessAuthSpec {
             complete_oauth_path: "/api/integration/attempt/{attempt_id}/complete".to_owned(),
             delete_credential_path: "/api/credential/{credential_id}".to_owned(),
         }),
+    }
+}
+
+fn update_spec() -> AcpHarnessUpdateSpec {
+    AcpHarnessUpdateSpec {
+        version_args: vec!["--version".to_owned()],
+        latest_source: Some(AcpLatestVersionSource::JsonHttp {
+            url: "https://api.github.com/repos/anomalyco/opencode/releases/latest".to_owned(),
+            pointer: "/tag_name".to_owned(),
+        }),
+        update_command: Some(
+            "opencode upgrade --method curl || curl -fsSL https://opencode.ai/install | bash"
+                .to_owned(),
+        ),
     }
 }
 

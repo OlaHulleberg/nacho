@@ -113,7 +113,8 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
         children.push(dock);
         nodes::panel(children)
     } else {
-        compact_rail(&studio, dock)
+        let compact_footer = load_shell_slot(host, "sidebar_footer_compact").await;
+        compact_rail(&studio, compact_footer, dock)
     };
     if (sidebar_ui.search_open || sidebar_ui.rename.is_some())
         && let UiNode::Box { children, .. } = &mut root
@@ -147,7 +148,7 @@ async fn load_accounts<H: Host>(host: &H) -> ListAccountsRes {
         .unwrap_or_default()
 }
 
-fn compact_rail(studio: &StudioState, dock: UiNode) -> UiNode {
+fn compact_rail(studio: &StudioState, footer_ext: Vec<UiNode>, dock: UiNode) -> UiNode {
     let expand_bar = nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -194,13 +195,11 @@ fn compact_rail(studio: &StudioState, dock: UiNode) -> UiNode {
                 .build(),
         ],
     );
-    nodes::compact_panel(vec![
-        expand_bar,
-        top_actions,
-        UiNode::Spacer,
-        profile::compact_actions(studio),
-        dock,
-    ])
+    let mut children = vec![expand_bar, top_actions, UiNode::Spacer];
+    children.extend(footer_ext);
+    children.push(profile::compact_actions(studio));
+    children.push(dock);
+    nodes::compact_panel(children)
 }
 
 pub(crate) async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
