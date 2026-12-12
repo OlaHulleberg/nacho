@@ -92,3 +92,15 @@ pub struct KvComparePutReq {
     pub write: KvPutReq,
     pub expected: Option<serde_json::Value>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogCompareAppendReq {
+    pub checkpoint: KvComparePutReq,
+    pub append: LogAppendReq,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogTailReq {
+    pub stream: String,
+    pub limit: usize,
+}

@@ -50,6 +50,11 @@ pub trait Store {
         prefix: &str,
     ) -> impl Future<Output = Result<Vec<KvEntry>, Fault>> + MaybeSend;
 
+    fn log_compare_append(
+        &self,
+        request: nacho_contracts::storage::LogCompareAppendReq,
+    ) -> impl Future<Output = Result<u64, Fault>> + MaybeSend;
+
     fn log_append(
         &self,
         stream: &str,
@@ -124,6 +129,13 @@ impl Store for GuestStore {
         };
         let response: KvListRes = self.call("kv_list", &request)?;
         Ok(response.entries)
+    }
+
+    async fn log_compare_append(
+        &self,
+        request: nacho_contracts::storage::LogCompareAppendReq,
+    ) -> Result<u64, Fault> {
+        self.call("log_compare_append", &request)
     }
 
     async fn log_append(&self, stream: &str, data: Value) -> Result<u64, Fault> {

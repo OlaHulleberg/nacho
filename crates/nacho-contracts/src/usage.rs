@@ -82,3 +82,5 @@ pub struct ReadUsageLimitsReq {
     #[serde(default)]
     pub force: bool,
 }
+
+pub const REMOTE_USAGE_STREAM: &str = "usage:remote";

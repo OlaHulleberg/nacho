@@ -392,15 +392,26 @@ impl NachoSessionDo {
         req: &Request,
     ) -> Result<Response, KernelError> {
         let url = req.url().map_err(worker_failure)?;
+        let child = url.query_pairs().find(|(k, _)| k == "child").map(|(_, v)| v.into_owned());
+        let sessions = kernel.call_service(services::SESSION, "list_sessions", Payload::empty()).await?;
+        let sessions: nacho_contracts::session::ListSessionsRes = sessions.parse_json()?;
+        let children: Vec<_> = sessions.sessions.into_iter().filter(|s| s.is_subagent()).collect();
+        if child.as_ref().is_some_and(|id| !children.iter().any(|s| &s.id == id)) {
+            return json_response(&json!({"error":"unknown_child"}), 404);
+        }
         let events = GetEventsReq {
-            session_id: session_id.to_owned(),
+            session_id: child.unwrap_or_else(|| session_id.to_owned()),
             after_seq: query_u64(&url, "after_seq"),
             limit: query_usize(&url, "limit"),
         };
         let output = kernel
             .call_service(services::SESSION, "get_events", Payload::json(&events)?)
             .await?;
-        payload_response(output)
+        let mut page: Value = output.parse_json()?;
+        if events.session_id == session_id && !children.is_empty() {
+            page["children"] = json!(children);
+        }
+        json_response(&page, 200)
     }
 
     async fn sync_workspace(

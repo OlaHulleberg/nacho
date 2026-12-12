@@ -136,7 +136,7 @@ impl PluginInstance for CfStreamBridgePlugin {
         Manifest {
             id: PLUGIN_ID.to_owned(),
             version: VERSION.to_owned(),
-            provides: vec![services::KERNEL_CONTROL.to_owned()],
+            provides: Vec::new(),
             requires: Vec::new(),
         }
     }
@@ -147,31 +147,11 @@ impl PluginInstance for CfStreamBridgePlugin {
         _config: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            ctx.provide_service(services::KERNEL_CONTROL)?;
             ctx.subscribe(topics::AGENT_DELTA)?;
             ctx.subscribe(topics::SESSION_EVENT)?;
+            ctx.subscribe(topics::USAGE_RECORDED)?;
             ctx.subscribe(topics::EXEC_OUTPUT)?;
             Ok(())
-        })
-    }
-
-    fn invoke_service<'a>(
-        &'a self,
-        service: &'a str,
-        method: &'a str,
-        _input: Payload,
-    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
-        Box::pin(async move {
-            if service != services::KERNEL_CONTROL {
-                return Err(KernelError::ServiceNotFound(service.to_owned()));
-            }
-            match method {
-                "status" => Payload::json(&self.kernel.status()),
-                other => Err(KernelError::plugin(
-                    "unknown_method",
-                    format!("unsupported method kernel_control.{other}"),
-                )),
-            }
         })
     }
 
@@ -206,12 +186,15 @@ impl PluginInstance for CfStreamBridgePlugin {
                     }));
                 }
             } else if topic == topics::SESSION_EVENT {
-                let kind = value.get("kind").and_then(Value::as_str);
-                let skip_root_user = kind == Some("user_message") && self.hub.is_root_session(session_id);
-                if !skip_root_user {
-                    self.hub
-                        .broadcast_all(&json!({ "type": "event", "event": value }));
-                }
+                self.hub.broadcast_all(&json!({ "type": "event", "event": value }));
+            } else if topic == topics::USAGE_RECORDED {
+                let record: nacho_contracts::usage::UsageRecord = payload.parse_json()?;
+                let event = nacho_contracts::session::AppendEventReq {
+                    session_id: record.session_id.clone(),
+                    kind: "usage_recorded".to_owned(),
+                    payload: json!(record),
+                };
+                self.kernel.call_service(services::SESSION, "append_event", Payload::json(&event)?).await?;
             }
             Ok(())
         })

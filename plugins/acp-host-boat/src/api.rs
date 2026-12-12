@@ -94,18 +94,6 @@ struct BoatAcpVmState {
     identity: Option<provision::Identity>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct BoatAcpSyncPayload {
-    #[serde(flatten)]
-    config: BoatAcpConfig,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sandbox_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    endpoint_url: Option<String>,
-    #[serde(default)]
-    verified_at_ms: u64,
-}
-
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let cfg = load_effective_config(host).await?;
     register_host(host, &cfg).await
@@ -127,22 +115,6 @@ pub(crate) async fn dispatch<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     if cloud_selected(host).await? {
-        if matches!(method, "export_config" | "import_config") {
-            let allowed = host
-                .call(
-                    services::RUNTIMES,
-                    "pool_operation",
-                    json!({"method":"legacy_sync_allowed"}),
-                )
-                .await?;
-            if allowed == true {
-                return dispatch_local(host, service, method, input).await;
-            }
-            return Err(HostError::new(
-                "pool_managed",
-                "Configuration sync is disabled for this deployment",
-            ));
-        }
         let request = json!({"service":service,"method":method,"input":input});
         let result = host
             .call(services::RUNTIMES, "pool_operation", request)
@@ -168,8 +140,6 @@ async fn dispatch_local<H: Host>(
         "sleep" => sleep(host).await,
         "refresh" => refresh_registration(host).await,
         "persist_auth" => persist_auth(host).await,
-        "export_config" => export_config(host).await,
-        "import_config" => import_config(host, input).await,
         "ui_action" => ui_action(host, decode(input)?).await,
         "set_field" => encode(&action_set_field(host, &input).await?),
         "sleep_now" => encode(&action_sleep_now(host).await?),
@@ -290,74 +260,6 @@ async fn persist_auth<H: Host>(host: &H) -> Result<Value, HostError> {
         Some(json!({ "name": snapshot_name })),
     )
     .await;
-    Ok(Value::Null)
-}
-
-async fn export_config<H: Host>(host: &H) -> Result<Value, HostError> {
-    let mut cfg = load_effective_config(host).await?;
-    if cfg.api_key.trim().is_empty() {
-        return Ok(Value::Null);
-    }
-    cfg.connection.deployment_id = Some(cfg.deployment(host).await?);
-    let vm_state = store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key())
-        .await
-        .ok()
-        .flatten();
-    let sandbox_id = vm_state
-        .as_ref()
-        .map(|s| s.sandbox_id.clone())
-        .filter(|id| !id.trim().is_empty());
-    let endpoint_url = vm_state
-        .as_ref()
-        .and_then(|s| s.endpoint_url.clone())
-        .filter(|u| !u.trim().is_empty());
-    let verified_at_ms = vm_state.as_ref().map_or(0, |s| s.verified_at_ms);
-    encode(&BoatAcpSyncPayload {
-        config: cfg,
-        sandbox_id,
-        endpoint_url,
-        verified_at_ms,
-    })
-}
-
-async fn import_config<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
-    if input.is_null() {
-        return Ok(Value::Null);
-    }
-    let synced: BoatAcpSyncPayload = decode(input)?;
-    let existing = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY).await?;
-    if let Some(local) = &existing {
-        let current = load_effective_config(host).await?;
-        let before = Scope::new(host, &current, None).await?;
-        let after = Scope::new(host, &synced.config, None).await?;
-        if before.labels() != after.labels()
-            || synced
-                .sandbox_id
-                .as_ref()
-                .is_some_and(|id| id != &local.sandbox_id)
-        {
-            return Err(HostError::new(
-                "boat_ownership",
-                "Cannot replace a bound deployment through config sync",
-            ));
-        }
-    }
-    store::put(host, NAMESPACE, CONFIG_KEY, &synced.config).await?;
-    if existing.is_none()
-        && let Some(sandbox_id) = synced.sandbox_id.filter(|id| !id.trim().is_empty())
-    {
-        store::put(
-            host,
-            NAMESPACE,
-            STATE_KEY,
-            &BoatAcpVmState {
-                sandbox_id,
-                ..Default::default()
-            },
-        )
-        .await?;
-    }
-    register_host(host, &synced.config).await?;
     Ok(Value::Null)
 }
 

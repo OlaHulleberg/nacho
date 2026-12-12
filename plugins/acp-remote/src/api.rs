@@ -5,7 +5,7 @@ use nacho_contracts::acp_remote::{
     AcpAuthState, AcpCheckVersionsReq, AcpConfigField, AcpDiscoveredCatalog, AcpDismissUpdateReq,
     AcpHarnessAuthReq, AcpHarnessProfile, AcpHostDescriptor, AcpHostEndpoint, AcpHostKind,
     AcpHostReadiness, AcpHostStatusRes, AcpProxyDeleteReq, AcpProxyTurnReq, AcpRemoteConfig,
-    AcpRemoteSyncPayload, AcpSessionReq, AcpUpdatePhase, EnsureAcpEndpointReq, ListAcpRemoteRes,
+    AcpSessionReq, AcpUpdatePhase, EnsureAcpEndpointReq, ListAcpRemoteRes,
     RegisterAcpHarnessReq, RegisterAcpHostReq, SetAcpHostEnabledReq, UnregisterAcpHarnessReq,
     UnregisterAcpHostReq,
 };
@@ -148,22 +148,6 @@ pub(crate) async fn dispatch<H: Host>(
             | "delete_session"
     ) && cloud::selected(host).await?
     {
-        if matches!(method, "export_sync" | "import_sync") {
-            let allowed = host
-                .call(
-                    services::RUNTIMES,
-                    "pool_operation",
-                    json!({"method":"legacy_sync_allowed"}),
-                )
-                .await?;
-            if allowed == true {
-                return dispatch_local(host, service, method, input).await;
-            }
-            return Err(HostError::new(
-                "pool_managed",
-                "Configuration sync is disabled for this deployment",
-            ));
-        }
         return cloud::forward(host, service, method, input).await;
     }
     dispatch_local(host, service, method, input).await
@@ -214,8 +198,6 @@ async fn dispatch_remote<H: Host>(
         | "sync_stale_status" => dispatch_updates(host, method, input).await,
         "read_usage_limits" => usage::read_usage_limits_rpc(host, input).await,
         "prepare_endpoint" => crate::grant::prepare(host, input).await,
-        "export_sync" => export_sync(host).await,
-        "import_sync" => import_sync(host, decode(input)?).await,
         _ => Err(unknown(services::ACP_REMOTE, method)),
     }
 }
@@ -1032,43 +1014,6 @@ pub(crate) async fn resolve_active_endpoint_opt<H: Host>(
         force_refresh,
     };
     call_json(host, &desc.service, "ensure_endpoint", &req).await
-}
-
-async fn export_sync<H: Host>(host: &H) -> Result<Value, HostError> {
-    let config = load_config(host).await?;
-    let hosts = filtered_hosts(host).await?;
-    let mut host_configs = BTreeMap::new();
-    for desc in hosts.values() {
-        if let Ok(val) = host
-            .call(&desc.service, "export_config", Value::Null)
-            .await
-            && !val.is_null()
-        {
-            host_configs.insert(desc.id.clone(), val);
-        }
-    }
-    encode(&AcpRemoteSyncPayload {
-        config,
-        host_configs,
-    })
-}
-
-async fn import_sync<H: Host>(
-    host: &H,
-    payload: AcpRemoteSyncPayload,
-) -> Result<Value, HostError> {
-    store::put(host, NAMESPACE, CONFIG_KEY, &payload.config).await?;
-    let hosts = filtered_hosts(host).await?;
-    for (host_id, cfg) in &payload.host_configs {
-        if let Some(desc) = hosts.get(host_id) {
-            let _ = host
-                .call(&desc.service, "import_config", cfg.clone())
-                .await;
-        }
-    }
-    sync_provider_preset(host, &payload.config).await;
-    emit_updated(host).await?;
-    Ok(Value::Null)
 }
 
 async fn action_select_host<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

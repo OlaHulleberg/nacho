@@ -79,6 +79,13 @@ impl Store for NativeStore<'_> {
         Ok(response.entries)
     }
 
+    async fn log_compare_append(
+        &self,
+        request: nacho_contracts::storage::LogCompareAppendReq,
+    ) -> Result<u64, Fault> {
+        self.call("log_compare_append", &request).await
+    }
+
     async fn log_append(&self, stream: &str, data: Value) -> Result<u64, Fault> {
         let request = LogAppendReq {
             stream: stream.to_owned(),
@@ -163,7 +170,10 @@ impl SessionLogNativePlugin {
     }
 
     fn invalidate_from_input(&self, method: &str, body: &[u8]) {
-        if !matches!(method, "append_event" | "delete_session" | "fork_session") {
+        if !matches!(
+            method,
+            "project_remote" | "append_event" | "delete_session" | "fork_session"
+        ) {
             return;
         }
         let mut guard = self.events_cache.write().unwrap_or_else(|e| e.into_inner());

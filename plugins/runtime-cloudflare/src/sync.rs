@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 pub(crate) use upload::sync_project_workspace;
 
 use crate::api::{CloudflareConfig, auth_headers, post_json, worker_endpoint};
-use crate::host::{Host, HostError, call_json, call_void, join_all, join2};
+use crate::host::{Host, HostError, call_json, call_void, join_all};
 use crate::manifest::NAMESPACE;
 use crate::store;
 
@@ -38,15 +38,6 @@ pub(crate) struct RemoteChangesPayload {
     pub status: GitStatusRes,
     #[serde(default)]
     pub diffs: BTreeMap<String, GitDiffRes>,
-}
-
-async fn marker_matches<H: Host>(host: &H, key: &str, expected: &str) -> bool {
-    store::get::<String, _>(host, NAMESPACE, key)
-        .await
-        .ok()
-        .flatten()
-        .as_deref()
-        == Some(expected)
 }
 
 async fn read_local_file<H: Host>(host: &H, root: &str, path: &str) -> Result<String, HostError> {
@@ -198,140 +189,4 @@ where
     }
     serde_json::from_str(&response.body)
         .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))
-}
-
-const SANDBOX_POOL_OBJECT: &str = "sandbox-pool";
-
-fn payload_fingerprint(payload: &Value) -> String {
-    let bytes = serde_json::to_vec(payload).unwrap_or_default();
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{hash:016x}")
-}
-
-struct PoolSyncTarget<'a> {
-    service: &'a str,
-    prefix: &'a str,
-}
-
-async fn sync_pool_and_session<H: Host>(
-    host: &H,
-    config: &CloudflareConfig,
-    session_id: &str,
-    target: PoolSyncTarget<'_>,
-    payload: &Value,
-) {
-    let fp = payload_fingerprint(payload);
-    let pool_key = format!("{}:v4:{}", target.prefix, config.worker_url);
-    let sess_key = format!("{}:v4:{}:{session_id}", target.prefix, config.worker_url);
-    let action = format!("service/{}/import_sync", target.service);
-    let sess_url = worker_endpoint(config, session_id, &action);
-    if marker_matches(host, &pool_key, &fp).await {
-        let prev_sess = store::get::<String, _>(host, NAMESPACE, &sess_key)
-            .await
-            .ok()
-            .flatten();
-        match prev_sess.as_deref() {
-            None => {
-                let _ = store::put(host, NAMESPACE, &sess_key, &fp).await;
-            }
-            Some(prev) if prev == fp => {}
-            Some(_) => {
-                if post_json::<_, _, Value>(host, config, &sess_url, payload)
-                    .await
-                    .is_ok()
-                {
-                    let _ = store::put(host, NAMESPACE, &sess_key, &fp).await;
-                }
-            }
-        }
-        return;
-    }
-    let pool_url = worker_endpoint(config, SANDBOX_POOL_OBJECT, &action);
-    let (pool_ok, sess_ok) = join2(
-        async {
-            post_json::<_, _, Value>(host, config, &pool_url, payload)
-                .await
-                .is_ok()
-        },
-        async {
-            post_json::<_, _, Value>(host, config, &sess_url, payload)
-                .await
-                .is_ok()
-        },
-    )
-    .await;
-    if pool_ok {
-        let _ = store::put(host, NAMESPACE, &pool_key, &fp).await;
-    }
-    if sess_ok {
-        let _ = store::put(host, NAMESPACE, &sess_key, &fp).await;
-    }
-}
-
-pub(crate) async fn push_sandbox_pool<H: Host>(
-    host: &H,
-    config: &CloudflareConfig,
-    session_id: &str,
-) {
-    let Ok(payload) =
-        call_json::<_, _, Value>(host, services::SANDBOXES, "export_sync", &Value::Null).await
-    else {
-        return;
-    };
-    if payload.is_null() {
-        return;
-    }
-    let target = PoolSyncTarget {
-        service: services::SANDBOXES,
-        prefix: "pool_sync_fp",
-    };
-    sync_pool_and_session(host, config, session_id, target, &payload).await;
-}
-
-pub(crate) async fn pull_sandbox_pool<H: Host>(host: &H, config: &CloudflareConfig) {
-    let action = format!("service/{}/export_sync", services::SANDBOXES);
-    let pool_url = worker_endpoint(config, SANDBOX_POOL_OBJECT, &action);
-    let Ok(payload) = post_json::<_, _, Value>(host, config, &pool_url, &Value::Null).await else {
-        return;
-    };
-    if payload.is_null() {
-        return;
-    }
-    let _ = call_void(host, services::SANDBOXES, "import_sync", &payload).await;
-}
-
-pub(crate) async fn push_acp_remote<H: Host>(
-    host: &H,
-    config: &CloudflareConfig,
-    session_id: &str,
-) {
-    let Ok(mut payload) =
-        call_json::<_, _, Value>(host, services::ACP_REMOTE, "export_sync", &Value::Null).await
-    else {
-        return;
-    };
-    if payload.is_null() {
-        return;
-    }
-    if let Some(cfg_obj) = payload.get_mut("config").and_then(Value::as_object_mut) {
-        let missing_base = cfg_obj
-            .get("mcp_public_base_url")
-            .and_then(Value::as_str)
-            .is_none_or(|s| s.trim().is_empty());
-        if missing_base && !config.worker_url.trim().is_empty() {
-            cfg_obj.insert(
-                "mcp_public_base_url".to_owned(),
-                Value::String(config.worker_url.trim_end_matches('/').to_owned()),
-            );
-        }
-    }
-    let target = PoolSyncTarget {
-        service: services::ACP_REMOTE,
-        prefix: "acp_pool_sync_fp",
-    };
-    sync_pool_and_session(host, config, session_id, target, &payload).await;
 }

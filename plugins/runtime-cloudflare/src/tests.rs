@@ -38,6 +38,7 @@ struct FakeHost {
 impl FakeHost {
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match (service, method) {
+            (services::STORAGE, "kv_list") => Ok(json!({"entries":[]})),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
@@ -57,6 +58,7 @@ impl FakeHost {
             (services::ENV, "read_env_key") => self.read_env_key(input),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
             (services::HTTP, "request") => self.http_request(input),
+            (services::HTTP, "replay_session") => Ok(Value::Null),
             (services::HTTP, "request_stream") => self.http_stream(input),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
@@ -578,9 +580,7 @@ fn run_turn_auto_resumes_after_durable_object_reset() {
         .unwrap_or_else(|error| error.into_inner()) = vec![
         json!({ "status": 200, "headers": {}, "body": r#"{"ok":true,"worker_api":5}"# }),
         json!({ "status": 200, "headers": {}, "body": reset_sse }),
-        json!({ "status": 200, "headers": {}, "body": "{\"events\":[]}" }),
         json!({ "status": 200, "headers": {}, "body": done_sse }),
-        json!({ "status": 200, "headers": {}, "body": "{\"events\":[]}" }),
     ]
     .into();
     let value = dispatch(&host, "run_turn", run_input("s-reset")).expect("recovered turn");
@@ -596,7 +596,7 @@ fn run_turn_auto_resumes_after_durable_object_reset() {
 }
 
 #[test]
-fn run_turn_persists_user_images_in_local_session_event() {
+fn run_turn_sends_images_and_leaves_user_event_to_remote_projection() {
     let host = with_http(turn_body("s-img"));
     let input = json!({
         "session_id": "s-img",
@@ -611,17 +611,14 @@ fn run_turn_persists_user_images_in_local_session_event() {
         "model_config": { "provider": "p", "model": "m" }
     });
     let _ = dispatch(&host, "run_turn", input).expect("turn");
-    let events = host
-        .appended_events
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let user_msg = events
+    let requests = host.http_requests();
+    let turn = requests
         .iter()
-        .find(|ev| ev["kind"] == "user_message")
-        .expect("user_message event");
-    assert_eq!(user_msg["payload"]["images"][0]["id"], "img_1");
-    assert_eq!(user_msg["payload"]["images"][0]["name"], "image.png");
-    assert_eq!(user_msg["payload"]["images"][0]["data_base64"], "AAAA");
+        .find(|r| r["url"].as_str().unwrap().ends_with("/turn"))
+        .unwrap();
+    let body: Value = serde_json::from_str(turn["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["images"][0]["data_base64"], "AAAA");
+    assert!(host.appended_events.lock().unwrap().is_empty());
 }
 
 #[test]

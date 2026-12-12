@@ -58,8 +58,6 @@ pub(crate) async fn dispatch<H: Host>(
         "changes" => changes(host, decode(input)?).await,
         "probe_usage" => probe_usage(host).await,
         "probe_connect" => encode(&cli::probe_connect(host).await),
-        "export_config" => export_config(host).await,
-        "import_config" => import_config(host, input).await,
         "ui_action" => ui_action(host, decode(input)?).await,
         _ => dispatch_config(host, method, &input).await,
     }
@@ -170,31 +168,6 @@ async fn action_disconnect<H: Host>(host: &H) -> Result<UiActionRes, HostError> 
         message: Some("Disconnected Boat.dev sandbox provider".to_owned()),
         data: json!({ "connected": false }),
     })
-}
-
-async fn export_config<H: Host>(host: &H) -> Result<Value, HostError> {
-    let Some(mut cfg) = store::get::<BoatConfig, _>(host, NAMESPACE, CONFIG_KEY).await? else {
-        return Ok(Value::Null);
-    };
-    if cfg.api_key.trim().is_empty() {
-        return Ok(Value::Null);
-    }
-    cfg.connection.deployment_id = Some(cfg.deployment(host).await?);
-    encode(&cfg)
-}
-
-async fn import_config<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
-    if input.is_null() {
-        return Ok(Value::Null);
-    }
-    let cfg: BoatConfig = decode(input)?;
-    if cfg.api_key.trim().is_empty() {
-        return Ok(Value::Null);
-    }
-    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
-    register_provider(host, Some(&cfg), None).await?;
-    notify_connection_changed(host).await;
-    Ok(Value::Null)
 }
 
 async fn exec<H: Host>(host: &H, req: SandboxExecReq) -> Result<Value, HostError> {

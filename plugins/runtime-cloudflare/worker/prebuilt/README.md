@@ -207,3 +207,24 @@ The per-account and source SHA log records the claim and outcome. Only
 the first claimant runs deploy. A later matching probe can confirm an
 uncertain outcome. Rollback records identify the previous healthy build
 and its manifest digest when known. They never trigger a downgrade.
+
+## Remote session replay
+
+The stream carries typed status and sequenced session events. Each event
+belongs to the root session or one of its subagents. Read the next page
+from `GET /sessions/{root}/events?after_seq={cursor}&limit=256`. Add
+`&child={id}` for a subagent in the same Durable Object. The root page
+lists child session metadata for reconnects. The desktop advances each
+cursor in the same SQLite transaction as its transcript or usage record.
+
+To test a dropped event, duplicates, a child stream, a local-only entry
+and a desktop restart, run the following from the Worker directory after
+the desktop-only packaging commands above. This uses local Miniflare,
+an isolated SQLite database and the native host integration test.
+
+```sh
+npm ci --prefix prebuilt --ignore-scripts --no-audit --no-fund
+fixture=$(mktemp -d)
+tar -xzf /tmp/nacho-desktop/cf-build-output-isolate.tar.gz -C "$fixture"
+node prebuilt/sequence.mjs "$fixture"
+```

@@ -859,13 +859,6 @@ pub struct AcpProxyDeleteReq {
     pub harness: Option<AcpHarnessProfile>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct AcpRemoteSyncPayload {
-    pub config: AcpRemoteConfig,
-    #[serde(default)]
-    pub host_configs: BTreeMap<String, Value>,
-}
-
 fn default_host_id() -> String {
     "http".to_owned()
 }
