@@ -76,7 +76,7 @@ libc = "0.2"
 
 [dev-dependencies]
 nacho-file-store-local = { path = "../../plugins/file-store-local" }
-tokio-tungstenite = "0.30"
+tokio-tungstenite = "0.29"
 
 [lints]
 workspace = true
