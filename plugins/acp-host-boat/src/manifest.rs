@@ -1,7 +1,7 @@
 use nacho_contracts::services;
 
 pub(crate) const ID: &str = "nacho.acp-host-boat";
-pub(crate) const VERSION: &str = "0.1.0";
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const HOST_ID: &str = "boat";
 pub(crate) const SERVICE: &str = "service.acp_host.boat";
 pub(crate) const BOAT_SANDBOX_SERVICE: &str = "service.sandbox.boat";

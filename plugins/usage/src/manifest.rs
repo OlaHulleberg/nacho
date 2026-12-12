@@ -1,7 +1,7 @@
 use nacho_contracts::services;
 
 pub(crate) const ID: &str = "nacho.usage";
-pub(crate) const VERSION: &str = "0.1.0";
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const UI_SHELL_SERVICE: &str = "service.ui.shell";
 pub(crate) const PROVIDES: [&str; 1] = [services::USAGE];
 pub(crate) const REQUIRES: [&str; 3] = [services::STORAGE, services::UI, UI_SHELL_SERVICE];

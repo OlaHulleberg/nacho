@@ -63,6 +63,7 @@ pub fn merge_plugins(
         let prev = prev_by_id.get(candidate.id.as_str()).copied();
         if let Some(existing) = prev
             && existing.sha256.eq_ignore_ascii_case(&candidate.sha256)
+            && parse_semver(&candidate.version) <= parse_semver(&existing.version)
         {
             let refreshed = RepoPluginEntry {
                 name: candidate.name,

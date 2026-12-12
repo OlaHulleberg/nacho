@@ -1,7 +1,7 @@
 use nacho_contracts::services;
 
 pub(crate) const ID: &str = "nacho.acp-remote";
-pub(crate) const VERSION: &str = "0.1.0";
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const PROVIDER_ID: &str = "acp-remote";
 pub(crate) const STATIC_HOST_ID: &str = "http";
 pub(crate) const UI_SERVICE: &str = "service.ui.acp_remote";
