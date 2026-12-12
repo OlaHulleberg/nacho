@@ -2,6 +2,8 @@ mod refresh_gate;
 mod state;
 mod sync;
 
+pub use state::DropdownOpenOpts;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;

@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::api::{emit_updated, find_harness, load_config, sync_provider_preset};
 use crate::auth::{
     PROXY_INSTALL_TIMEOUT_MS, ProxyCall, notify_host_persist, post_proxy_json_with_retry,
-    save_cached_status, sync_discovered_models,
+    refresh_models_on_sign_in, save_cached_status,
 };
 use crate::host::{Host, HostError, encode};
 use crate::manifest::NAMESPACE;
@@ -227,7 +227,10 @@ async fn finalize_integrations_update<H: Host>(
     res: &mut AcpHarnessIntegrations,
 ) -> Result<AcpAuthStatus, HostError> {
     let model_note = if res.installed {
-        Some(sync_discovered_models(host, target.endpoint, target.harness).await)
+        Some(
+            refresh_models_on_sign_in(host, target.endpoint, target.harness, target.persist_host)
+                .await,
+        )
     } else {
         models::clear_cached_catalog(host, &target.endpoint.host_id, &target.harness.id).await;
         None

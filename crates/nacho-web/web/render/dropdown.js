@@ -265,12 +265,17 @@ function fallbackActionItem(action, ctx) {
 function toggleDropdown(node, ctx) {
   if (ctx.state.dropdown?.id === node.id) {
     ctx.state.dropdown = null;
-  } else {
-    const items = node.items ?? [];
-    ctx.state.contextMenu = null;
-    ctx.state.dropdown = { id: node.id, query: "", highlight: Math.max(0, items.findIndex((item) => item.active)) };
+    ctx.requestRender();
+    return;
   }
+  const items = node.items ?? [];
+  ctx.state.contextMenu = null;
+  ctx.state.dropdown = { id: node.id, query: "", highlight: Math.max(0, items.findIndex((item) => item.active)) };
   ctx.requestRender();
+  const onOpen = node.on_open_action ?? null;
+  if (onOpen && !ctx.state.pendingActions.has(onOpen.id)) {
+    void ctx.dispatch(actionRequest(onOpen), { background: true });
+  }
 }
 
 /**

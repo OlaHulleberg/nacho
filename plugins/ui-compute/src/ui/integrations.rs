@@ -251,6 +251,7 @@ fn add_provider_dropdown(
         side_panel: None,
         header_action: None,
         rail_actions: Vec::new(),
+        on_open_action: None,
     }
 }
 

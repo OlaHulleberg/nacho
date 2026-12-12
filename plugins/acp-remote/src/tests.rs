@@ -29,6 +29,8 @@ struct FakeHost {
     mcp_token_seen_in_kv: Mutex<bool>,
     ensure_refresh_flags: Mutex<Vec<bool>>,
     fail_stale_proxy_once: Mutex<bool>,
+    models_response: Mutex<Option<HttpResponse>>,
+    auth_response: Mutex<Option<HttpResponse>>,
 }
 
 impl FakeHost {
@@ -75,11 +77,19 @@ impl FakeHost {
             }
         }
         if req.url.ends_with("/v1/models") {
+            if let Some(resp) = self.models_response.lock().unwrap().clone() {
+                return encode(&resp);
+            }
             return encode(&HttpResponse {
                 status: 200,
                 headers: BTreeMap::new(),
                 body: serde_json::json!({ "models": [] }).to_string(),
             });
+        }
+        if req.url.contains("/v1/auth/")
+            && let Some(resp) = self.auth_response.lock().unwrap().clone()
+        {
+            return encode(&resp);
         }
         encode(&HttpResponse {
             status: 200,
@@ -403,4 +413,106 @@ fn proxy_json_auto_repairs_stale_endpoint_with_force_refresh() {
     assert!(res.installed);
     assert_eq!(res.host_id, "custom");
     assert_eq!(*host.ensure_refresh_flags.lock().unwrap(), vec![false, true]);
+}
+
+#[test]
+fn list_models_rpc_fetches_fresh_catalog_and_persists_to_discovered_models() {
+    use nacho_contracts::acp_remote::AcpDiscoveredCatalog;
+
+    let host = setup_configured_host();
+    *host.models_response.lock().unwrap() = Some(HttpResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body: serde_json::json!({
+            "models": [
+                { "id": "fresh-model-2", "label": "Fresh Model 2", "reasoning_levels": ["high"] }
+            ]
+        })
+        .to_string(),
+    });
+    let value = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "list_models",
+        serde_json::json!({ "provider_id": "acp_demo-cli", "protocol": "acp:demo-cli" }),
+    ))
+    .unwrap();
+    assert_eq!(value["models"], serde_json::json!(["fresh-model-2"]));
+    assert_eq!(
+        value["model_labels"]["fresh-model-2"],
+        serde_json::json!("Fresh Model 2")
+    );
+    let cached: BTreeMap<String, AcpDiscoveredCatalog> = serde_json::from_value(
+        host.kv
+            .lock()
+            .unwrap()
+            .get(&(crate::manifest::NAMESPACE.to_owned(), "discovered_models".to_owned()))
+            .cloned()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cached["http:demo-cli"].models.len(), 1);
+    assert_eq!(cached["http:demo-cli"].models[0].id, "fresh-model-2");
+}
+
+#[test]
+fn auth_transition_to_signed_in_clears_stale_cache_when_discovery_fails() {
+    use nacho_contracts::acp_remote::{
+        AcpAuthState, AcpAuthStatus, AcpDiscoveredCatalog, AcpDiscoveredModel, AcpHarnessAuthReq,
+    };
+
+    let host = setup_configured_host();
+    let stale = AcpDiscoveredCatalog {
+        models: vec![AcpDiscoveredModel {
+            id: "stale-old-model".to_owned(),
+            label: "Stale".to_owned(),
+            reasoning_levels: Vec::new(),
+        }],
+        model_config_id: None,
+        thought_config_id: None,
+        mode_config_id: None,
+        available_modes: Vec::new(),
+    };
+    block_on(crate::models::save_cached_catalog(
+        &host,
+        "http",
+        "demo-cli",
+        &stale,
+    ))
+    .unwrap();
+    *host.auth_response.lock().unwrap() = Some(HttpResponse {
+        status: 200,
+        headers: BTreeMap::new(),
+        body: serde_json::to_string(&AcpAuthStatus {
+            harness_id: "demo-cli".to_owned(),
+            host_id: "http".to_owned(),
+            state: AcpAuthState::SignedIn,
+            identity: Some("tester".to_owned()),
+            detail: None,
+            checked_at_ms: None,
+        })
+        .unwrap(),
+    });
+    *host.models_response.lock().unwrap() = Some(HttpResponse {
+        status: 500,
+        headers: BTreeMap::new(),
+        body: serde_json::json!({ "error": "temporary outage" }).to_string(),
+    });
+
+    let _ = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "auth_status",
+        encode(&AcpHarnessAuthReq {
+            harness_id: "demo-cli".to_owned(),
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    let after = block_on(crate::models::load_cached_catalog(
+        &host,
+        "http",
+        "demo-cli",
+    ));
+    assert!(after.is_none());
 }

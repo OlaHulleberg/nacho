@@ -57,8 +57,8 @@ pub(crate) async fn dispatch<H: Host>(
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
     let response = match request.action_id.as_str() {
         "set_provider" | "save_provider" | "test_provider" | "refresh_models"
-        | "clear_provider_key" | "set_model" | "set_reasoning" | "set_permission_mode"
-        | "toggle_pin_model" => provider_action(host, &request).await?,
+        | "sync_stale_models" | "clear_provider_key" | "set_model" | "set_reasoning"
+        | "set_permission_mode" | "toggle_pin_model" => provider_action(host, &request).await?,
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
         "set_project" | "add_project" => project_action(host, &request).await?,
         "set_artwork" => {
@@ -96,6 +96,7 @@ async fn provider_action<H: Host>(
         "save_provider" => save_provider(host, &request.payload).await,
         "test_provider" => test_provider(host, &request.payload).await,
         "refresh_models" => refresh_models(host, &request.payload).await,
+        "sync_stale_models" => sync_stale_models(host, &request.payload).await,
         "clear_provider_key" => clear_provider_key(host, &request.payload).await,
         "set_reasoning" => set_reasoning(host, &request.payload).await,
         "set_permission_mode" => set_permission_mode(host, &request.payload).await,
@@ -195,41 +196,92 @@ async fn toggle_pin_model<H: Host>(host: &H, payload: &Value) -> Result<UiAction
     })))
 }
 
-async fn refresh_models<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let Some(provider_id) = state::payload_string(payload, "provider_id") else {
-        return Ok(failed("missing provider_id".to_owned()));
-    };
-    match host
-        .call(
-            services::PROVIDERS,
-            "refresh_models",
-            json!({ "provider_id": provider_id }),
-        )
-        .await
+async fn sync_stale_models<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let req = match state::payload_string(payload, "provider_id")
+        .filter(|id| !id.trim().is_empty())
     {
+        Some(provider_id) => json!({ "provider_id": provider_id }),
+        None => json!({}),
+    };
+    match host.call(services::PROVIDERS, "sync_stale_models", req).await {
         Ok(value) => {
-            let (label, count) = serde_json::from_value::<
-                nacho_contracts::providers::ProviderStateRes,
-            >(value)
-            .ok()
-            .and_then(|state| {
-                state
-                    .providers
-                    .into_iter()
-                    .find(|p| p.id == provider_id)
-                    .map(|p| (p.label, p.models.len()))
-            })
-            .unwrap_or_else(|| (provider_id.clone(), 0));
-            let msg = format!("Synced {count} models for {label}.");
+            let changed = value
+                .get("changed")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if changed {
+                state::emit_updated(host).await?;
+            }
+            Ok(done(json!({ "changed": changed })))
+        }
+        Err(error) => Ok(failure(error)),
+    }
+}
+
+async fn refresh_models<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let provider_id = state::payload_string(payload, "provider_id")
+        .filter(|id| !id.trim().is_empty());
+    let req = match provider_id.as_deref() {
+        Some(id) => json!({ "provider_id": id }),
+        None => json!({}),
+    };
+    match host.call(services::PROVIDERS, "refresh_models", req).await {
+        Ok(value) => {
+            let (msg, data) = summarize_refresh_result(&value, provider_id.as_deref());
             state::emit_updated(host).await?;
             Ok(UiActionRes {
                 ok: true,
                 message: Some(msg),
-                data: json!({ "provider_id": provider_id, "count": count }),
+                data,
             })
         }
         Err(error) => Ok(failure(error)),
     }
+}
+
+fn summarize_refresh_result(value: &Value, provider_id: Option<&str>) -> (String, Value) {
+    let parsed = serde_json::from_value::<nacho_contracts::providers::ProviderStateRes>(
+        value.clone(),
+    )
+    .ok();
+    if let Some(id) = provider_id {
+        let (label, count) = parsed
+            .and_then(|state| {
+                state
+                    .providers
+                    .into_iter()
+                    .find(|p| p.id == id)
+                    .map(|p| (p.label, p.models.len()))
+            })
+            .unwrap_or_else(|| (id.to_owned(), 0));
+        return (
+            format!("Synced {count} models for {label}."),
+            json!({ "provider_id": id, "count": count }),
+        );
+    }
+    let (provider_count, model_count) = parsed
+        .map(|state| {
+            state
+                .providers
+                .into_iter()
+                .filter(|p| p.key_source != nacho_contracts::providers::KeySource::Missing)
+                .fold((0_usize, 0_usize), |(providers, models), p| {
+                    (providers + 1, models + p.models.len())
+                })
+        })
+        .unwrap_or((0, 0));
+    let noun = if provider_count == 1 {
+        "provider"
+    } else {
+        "providers"
+    };
+    (
+        format!("Synced {model_count} models across {provider_count} {noun}."),
+        json!({ "providers": provider_count, "count": model_count }),
+    )
 }
 
 fn provider_id_from_payload(payload: &Value) -> Option<String> {

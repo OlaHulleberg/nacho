@@ -28,7 +28,7 @@ import { renderComposer } from "./composer.js";
  *   version: number,
  *   inDrawer: boolean,
  *   portalDropdown: DropdownNode | null,
- *   dispatch: (req: UiActionReq) => Promise<void>,
+ *   dispatch: (req: UiActionReq, opts?: { background?: boolean }) => Promise<void>,
  *   assetUrl: (path: string) => string,
  *   requestRender: () => void,
  *   copyText: (text: string) => void,

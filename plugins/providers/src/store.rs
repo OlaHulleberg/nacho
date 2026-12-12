@@ -40,6 +40,8 @@ pub(crate) struct ProviderConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fetched_vision: BTreeMap<String, bool>,
     pub models_synced: bool,
+    #[serde(default)]
+    pub models_synced_at_ms: u64,
     pub connected: bool,
 }
 

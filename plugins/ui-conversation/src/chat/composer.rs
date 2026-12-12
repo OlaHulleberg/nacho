@@ -95,6 +95,7 @@ fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
         .placement(MenuPlacement::Top)
         .search("Search models…")
         .header_action(model_refresh_action(providers))
+        .on_open_action(model_sync_stale_action(providers))
         .rail_action(model_configure_action())
         .items(model_choice_items(providers, "composer-model"))
         .side_panel(reasoning_side_panel(providers))
@@ -388,7 +389,7 @@ fn model_item_grouping(
 }
 
 fn model_refresh_action(providers: &ProvidersView) -> Option<DropdownAction> {
-    if !providers.state.ready || providers.state.active_provider_id.is_empty() {
+    if !providers.state.ready {
         return None;
     }
     Some(DropdownAction {
@@ -400,7 +401,24 @@ fn model_refresh_action(providers: &ProvidersView) -> Option<DropdownAction> {
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "refresh_models".to_owned(),
-        payload: json!({ "provider_id": providers.state.active_provider_id }),
+        payload: json!({}),
+    })
+}
+
+fn model_sync_stale_action(providers: &ProvidersView) -> Option<DropdownAction> {
+    if !providers.state.ready {
+        return None;
+    }
+    Some(DropdownAction {
+        id: "composer-model-sync-stale".to_owned(),
+        icon: "refresh-cw".to_owned(),
+        tooltip: "Sync models".to_owned(),
+        spin_while_pending: false,
+        keep_open: true,
+        service: SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "sync_stale_models".to_owned(),
+        payload: json!({}),
     })
 }
 

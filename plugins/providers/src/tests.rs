@@ -1,5 +1,6 @@
 mod account_config_tests;
 mod account_tests;
+mod sync_tests;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -28,6 +29,8 @@ struct FakeHost {
     catalog_windows: Mutex<BTreeMap<(String, String), u32>>,
     catalog_request: Mutex<Option<Value>>,
     emitted: Mutex<Vec<String>>,
+    list_models_replies: Mutex<BTreeMap<String, Result<Value, HostError>>>,
+    list_models_calls: Mutex<Vec<String>>,
 }
 
 impl FakeHost {
@@ -40,8 +43,29 @@ impl FakeHost {
             (services::KERNEL_CONTROL, "status") => Ok(self.status()),
             (services::LLM, "complete") => self.complete(input),
             (services::MODEL_CATALOG, "lookup") => self.catalog_lookup(input),
+            (services::MODEL_CATALOG, "refresh") => Ok(json!({ "fetched": true, "provider_count": 0 })),
+            (_, "list_models") => self.list_models(input),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
+    }
+
+    fn list_models(&self, input: Value) -> Result<Value, HostError> {
+        let provider_id = input
+            .get("provider_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        self.list_models_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(provider_id.clone());
+        let reply = self
+            .list_models_replies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&provider_id)
+            .cloned();
+        reply.unwrap_or_else(|| Err(HostError::new("unknown", "no list_models reply")))
     }
 
     fn catalog_lookup(&self, input: Value) -> Result<Value, HostError> {

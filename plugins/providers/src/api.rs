@@ -1,9 +1,7 @@
 use nacho_contracts::llm::{
     ChatMessage, CompleteReq, CompleteRes, ModelConfig, PermissionMode, ReasoningEffort,
 };
-use nacho_contracts::model_catalog::{
-    CatalogProviderRef, CatalogRefreshReq, CatalogRefreshRes, ModelCapabilities,
-};
+use nacho_contracts::model_catalog::ModelCapabilities;
 use nacho_contracts::providers::{
     KeySource, ProviderErrorKind, ProviderPreset, ProviderStateRes, RegisterProviderReq,
     ResolveModelReq, ResolveModelRes, SaveProviderReq, SelectModelReq, SetPermissionModeReq,
@@ -18,11 +16,11 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::SERVICE;
-use crate::models_fetch;
 use crate::presets;
 use crate::reasoning;
 use crate::state::{self, LoadedState};
 use crate::store::{self, ActiveChoice, ProviderConfig};
+use crate::sync;
 use crate::vision;
 
 #[derive(Debug, Deserialize)]
@@ -55,8 +53,15 @@ pub(crate) async fn dispatch<H: Host>(
         "set_permission_mode" => encode(&set_permission_mode(host, decode(input)?).await?),
         "resolve_model" => encode(&resolve_model(host, input).await?),
         "test_provider" => encode(&test_provider(host, decode(input)?).await?),
-        "refresh_models" => encode(&refresh_models(host, decode(input)?, true).await?),
-        "sync_models" => encode(&refresh_models(host, decode(input)?, false).await?),
+        "refresh_models" => {
+            let (state, _) = sync::refresh_models(host, sync::decode_refresh_req(input)?, true).await?;
+            encode(&state)
+        }
+        "sync_models" | "sync_stale_models" => {
+            let (state, changed) =
+                sync::refresh_models(host, sync::decode_refresh_req(input)?, false).await?;
+            sync::encode_sync_res(&state, changed)
+        }
         "clear_key" | "clear_provider_key" => {
             encode(&clear_key(host, decode(input)?).await?)
         }
@@ -89,15 +94,12 @@ async fn sync_registered_preset_state<H: Host>(
     if preset.requires_key {
         return Ok(());
     }
+    sync::clear_backoff(&preset.id);
     if preset.key_source == KeySource::Missing {
         if let Ok(Some(mut cfg)) = store::load_config(host, &preset.id, None).await
-            && (cfg.models_synced || !cfg.fetched_models.is_empty())
+            && (cfg.models_synced || cfg.models_synced_at_ms != 0 || !cfg.fetched_models.is_empty())
         {
-            cfg.models_synced = false;
-            cfg.fetched_models.clear();
-            cfg.fetched_labels.clear();
-            cfg.fetched_reasoning.clear();
-            cfg.fetched_vision.clear();
+            sync::clear_fetched_models(&mut cfg);
             let _ = store::save_config(host, &preset.id, None, &cfg).await;
         }
         return Ok(());
@@ -105,16 +107,14 @@ async fn sync_registered_preset_state<H: Host>(
     if !preset.models.is_empty() {
         if let Ok(Some(mut cfg)) = store::load_config(host, &preset.id, None).await
             && !cfg.fetched_models.is_empty()
-            && cfg.fetched_models != preset.models
+            && (cfg.fetched_models != preset.models
+                || cfg.fetched_labels != preset.model_labels
+                || cfg.fetched_reasoning != preset.model_reasoning_levels)
         {
-            cfg.fetched_models.clear();
-            cfg.fetched_labels.clear();
-            cfg.fetched_reasoning.clear();
-            cfg.fetched_vision.clear();
-            cfg.models_synced = false;
+            sync::clear_fetched_models(&mut cfg);
             let _ = store::save_config(host, &preset.id, None, &cfg).await;
         }
-        migrate_stale_active(host, &preset.id, None, &preset.models).await?;
+        let _ = migrate_stale_active(host, &preset.id, None, &preset.models).await?;
     }
     Ok(())
 }
@@ -146,7 +146,8 @@ async fn save_provider<H: Host>(
             format!("Enter an API key to connect {}.", preset.label),
         ));
     }
-    let _ = sync_provider_models(host, preset, &mut config, true).await;
+    sync::clear_backoff(&preset.id);
+    let _ = sync::sync_provider_models(host, preset, &mut config, true).await;
     if !preset.requires_key && config.fetched_models.is_empty() && preset.models.is_empty() {
         return Err(HostError::new(
             "unreachable",
@@ -175,68 +176,17 @@ async fn save_provider<H: Host>(
     reload(host).await
 }
 
-async fn refresh_models<H: Host>(
-    host: &H,
-    request: ProviderKeyReq,
-    force: bool,
-) -> Result<ProviderStateRes, HostError> {
-    let loaded = state::load(host).await?;
-    let preset = required_registered(&loaded, &request.provider_id)?;
-    let account_id = non_default_account_id(request.account_id.as_deref());
-    let mut config = store::load_config(host, &preset.id, account_id.as_deref())
-        .await?
-        .unwrap_or_default();
-    if presets::key_source(preset, Some(&config)) == KeySource::Missing {
-        return reload(host).await;
-    }
-    if force || !config.models_synced {
-        let changed = sync_provider_models(host, preset, &mut config, force).await;
-        store::save_config(host, &preset.id, account_id.as_deref(), &config).await?;
-        refresh_catalog(host, &loaded, force).await;
-        migrate_stale_active(
-            host,
-            &preset.id,
-            account_id.as_deref(),
-            &config.fetched_models,
-        )
-        .await?;
-        if changed || force {
-            emit(host).await?;
-        }
-    }
-    reload(host).await
-}
-
-async fn refresh_catalog<H: Host>(host: &H, loaded: &LoadedState, force: bool) {
-    let providers = loaded
-        .presets
-        .iter()
-        .map(|preset| CatalogProviderRef {
-            id: preset.id.clone(),
-            base_url: base_url(preset, loaded.configs.get(&preset.id)),
-        })
-        .collect();
-    let req = CatalogRefreshReq { providers, force };
-    let _ = crate::host::call_json::<_, _, CatalogRefreshRes>(
-        host,
-        services::MODEL_CATALOG,
-        "refresh",
-        &req,
-    )
-    .await;
-}
-
-async fn migrate_stale_active<H: Host>(
+pub(crate) async fn migrate_stale_active<H: Host>(
     host: &H,
     provider_id: &str,
     account_id: Option<&str>,
     live_models: &[String],
-) -> Result<(), HostError> {
+) -> Result<bool, HostError> {
     let Some(first) = live_models.first() else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(active) = store::load_active(host).await? else {
-        return Ok(());
+        return Ok(false);
     };
     if active.provider_id == provider_id
         && active.account_id.as_deref() == account_id
@@ -253,34 +203,9 @@ async fn migrate_stale_active<H: Host>(
             },
         )
         .await?;
+        return Ok(true);
     }
-    Ok(())
-}
-
-async fn sync_provider_models<H: Host>(
-    host: &H,
-    preset: &ProviderPreset,
-    config: &mut ProviderConfig,
-    force: bool,
-) -> bool {
-    if !force && config.models_synced {
-        return false;
-    }
-    if let Some(fetched) = models_fetch::fetch_live_models(host, preset, config).await
-        && !fetched.models.is_empty()
-    {
-        let changed = config.fetched_models != fetched.models
-            || config.fetched_labels != fetched.labels
-            || config.fetched_reasoning != fetched.reasoning
-            || config.fetched_vision != fetched.vision;
-        config.fetched_models = fetched.models;
-        config.fetched_labels = fetched.labels;
-        config.fetched_reasoning = fetched.reasoning;
-        config.fetched_vision = fetched.vision;
-        config.models_synced = true;
-        return changed;
-    }
-    false
+    Ok(false)
 }
 
 async fn select_model<H: Host>(
@@ -303,7 +228,7 @@ async fn select_model<H: Host>(
     remember_model(host, preset, account_id.as_deref(), &model).await?;
     let mut cfg = account_config.unwrap_or_default();
     let final_model = if !cfg.models_synced
-        && sync_provider_models(host, registered, &mut cfg, false).await
+        && sync::sync_provider_models(host, registered, &mut cfg, false).await
     {
         store::save_config(host, &preset.id, account_id.as_deref(), &cfg).await?;
         if cfg.fetched_models.iter().any(|m| m == &model) {
@@ -600,7 +525,8 @@ async fn ui_action<H: Host>(
         "set_permission_mode" => permission_mode_action(host, request.payload).await,
         "save_provider" => save_action(host, request.payload).await,
         "test_provider" => test_action(host, request.payload).await,
-        "refresh_models" => refresh_action(host, request.payload).await,
+        "refresh_models" => refresh_action(host, request.payload, true).await,
+        "sync_stale_models" => refresh_action(host, request.payload, false).await,
         "clear_key" | "clear_provider_key" => clear_action(host, request.payload).await,
         other => Ok(failed_action(format!("unsupported action {other}"))),
     }
@@ -663,10 +589,25 @@ async fn test_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, H
     }
 }
 
-async fn refresh_action<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
-    match decode::<ProviderKeyReq>(payload) {
-        Ok(request) => match refresh_models(host, request, true).await {
-            Ok(state) => state_action("models refreshed", &state),
+async fn refresh_action<H: Host>(
+    host: &H,
+    payload: Value,
+    force: bool,
+) -> Result<UiActionRes, HostError> {
+    match sync::decode_refresh_req(payload) {
+        Ok(request) => match sync::refresh_models(host, request, force).await {
+            Ok((state, changed)) => {
+                let data = if force {
+                    encode(&state)?
+                } else {
+                    sync::encode_sync_res(&state, changed)?
+                };
+                Ok(UiActionRes {
+                    ok: true,
+                    message: force.then(|| "models refreshed".to_owned()),
+                    data,
+                })
+            }
             Err(error) => Ok(failed_action(error.message)),
         },
         Err(error) => Ok(failed_action(error.message)),
@@ -695,8 +636,8 @@ async fn clear_key<H: Host>(
         .unwrap_or_default();
     config.api_key = None;
     config.connected = false;
-    config.fetched_models.clear();
-    config.models_synced = false;
+    sync::clear_fetched_models(&mut config);
+    sync::clear_backoff(&preset.id);
     config.custom_model = None;
     store::save_config(host, &preset.id, account_id.as_deref(), &config).await?;
     if loaded.active.provider_id == preset.id && loaded.active.account_id == account_id {
@@ -806,7 +747,7 @@ fn model_config(
     }
 }
 
-fn base_url(preset: &ProviderPreset, config: Option<&ProviderConfig>) -> String {
+pub(crate) fn base_url(preset: &ProviderPreset, config: Option<&ProviderConfig>) -> String {
     config
         .and_then(|config| presets::non_empty(config.base_url.as_deref()))
         .unwrap_or_else(|| preset.default_base_url.clone())
@@ -867,7 +808,7 @@ fn required<'a>(
         .ok_or_else(|| HostError::new("unknown_provider", format!("unknown provider {provider_id}")))
 }
 
-fn required_registered<'a>(
+pub(crate) fn required_registered<'a>(
     loaded: &'a LoadedState,
     provider_id: &str,
 ) -> Result<&'a ProviderPreset, HostError> {
@@ -875,7 +816,7 @@ fn required_registered<'a>(
         .ok_or_else(|| HostError::new("unknown_provider", format!("unknown provider {provider_id}")))
 }
 
-async fn reload<H: Host>(host: &H) -> Result<ProviderStateRes, HostError> {
+pub(crate) async fn reload<H: Host>(host: &H) -> Result<ProviderStateRes, HostError> {
     let loaded = state::load(host).await?;
     Ok(state::build(&loaded))
 }
@@ -904,7 +845,7 @@ fn failed_action(message: String) -> UiActionRes {
     }
 }
 
-async fn emit<H: Host>(host: &H) -> Result<(), HostError> {
+pub(crate) async fn emit<H: Host>(host: &H) -> Result<(), HostError> {
     host.emit(topics::UI_UPDATED, json!({ "kind": "providers" }))
         .await
 }

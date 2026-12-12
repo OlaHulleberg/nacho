@@ -50,7 +50,7 @@ pub(super) fn dropdown_action_spins(action: &DropdownAction, pending: bool) -> b
     pending && action.spin_while_pending
 }
 
-pub(super) fn dropdown_action_req(action: &DropdownAction) -> UiActionReq {
+pub(crate) fn dropdown_action_req(action: &DropdownAction) -> UiActionReq {
     UiActionReq {
         surface_id: action.id.clone(),
         plugin_id: action.plugin_id.clone(),
@@ -58,6 +58,17 @@ pub(super) fn dropdown_action_req(action: &DropdownAction) -> UiActionReq {
         action_id: action.action_id.clone(),
         payload: action.payload.clone(),
     }
+}
+
+pub(crate) fn dropdown_on_open_req(
+    action: Option<&DropdownAction>,
+    pending_actions: &std::collections::HashSet<String>,
+) -> Option<UiActionReq> {
+    let action = action?;
+    if pending_actions.contains(action.id.as_str()) {
+        return None;
+    }
+    Some(dropdown_action_req(action))
 }
 
 pub(super) fn render_dropdown_main_col(

@@ -278,6 +278,7 @@ fn sample_dropdown_snapshot() -> UiSnapshot {
             side_panel: Some(sample_side_panel()),
             header_action: None,
             rail_actions: Vec::new(),
+            on_open_action: None,
         }),
         ..UiSnapshot::default()
     }
@@ -364,6 +365,32 @@ fn dropdown_header_action_keeps_open_and_rail_action_closes() {
         other => panic!("expected configure dispatch, got {other:?}"),
     }
     assert!(state.open_dropdown.is_none());
+}
+
+#[test]
+fn dropdown_on_open_action_dispatches_and_keeps_menu_open() {
+    let mut snapshot = sample_dropdown_snapshot();
+    if let Some(UiNode::Dropdown { on_open_action, .. }) = snapshot.root.as_mut() {
+        *on_open_action = Some(nacho_contracts::ui::DropdownAction {
+            id: "dd-sync".to_owned(),
+            icon: "refresh-cw".to_owned(),
+            tooltip: "Sync".to_owned(),
+            spin_while_pending: false,
+            keep_open: true,
+            service: "svc.m".to_owned(),
+            plugin_id: "p.m".to_owned(),
+            action_id: "sync_stale".to_owned(),
+            payload: json!({}),
+        });
+    }
+    let mut state = TuiState::default();
+    let _ = render_to_string(&snapshot, &mut state, 80, 20);
+    let open = handle_mouse(click(2, 0), &mut state);
+    match open {
+        EventOutcome::Dispatch(req) => assert_eq!(req.action_id, "sync_stale"),
+        other => panic!("expected sync_stale dispatch, got {other:?}"),
+    }
+    assert!(state.open_dropdown.is_some());
 }
 
 #[test]

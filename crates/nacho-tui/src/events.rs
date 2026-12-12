@@ -261,12 +261,22 @@ fn toggle_dropdown(state: &mut TuiState, spec: DropdownPopupSpec) -> EventOutcom
         .as_ref()
         .and_then(|panel| panel.items.iter().position(|item| item.active && !item.disabled))
         .unwrap_or(0);
+    let on_open = spec.on_open_action.clone();
     state.open_dropdown = Some(DropdownPopupState {
         spec,
         selected,
         side_selected,
         side_focused: false,
     });
+    if let Some(action) = on_open {
+        return EventOutcome::Dispatch(UiActionReq {
+            surface_id: action.id,
+            plugin_id: action.plugin_id,
+            service: action.service,
+            action_id: action.action_id,
+            payload: action.payload,
+        });
+    }
     EventOutcome::Redraw
 }
 

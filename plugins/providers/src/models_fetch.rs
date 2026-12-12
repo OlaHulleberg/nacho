@@ -101,6 +101,8 @@ async fn fetch_generic_models<H: Host>(
     }
 }
 
+const MODELS_FETCH_TIMEOUT_MS: u64 = 15_000;
+
 async fn http_get<H: Host>(
     host: &H,
     url: &str,
@@ -111,7 +113,7 @@ async fn http_get<H: Host>(
         url: url.to_owned(),
         headers,
         body: None,
-        timeout_ms: None,
+        timeout_ms: Some(MODELS_FETCH_TIMEOUT_MS),
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &req)
         .await

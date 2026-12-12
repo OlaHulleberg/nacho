@@ -578,6 +578,7 @@ fn render_dropdown_trigger(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, b
         side_panel,
         header_action,
         rail_actions,
+        on_open_action,
         ..
     } = node
     else {
@@ -591,6 +592,7 @@ fn render_dropdown_trigger(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, b
         side_panel: side_panel.clone(),
         header_action: header_action.clone(),
         rail_actions: rail_actions.clone(),
+        on_open_action: on_open_action.clone(),
     };
     sync_open_dropdown(ctx.state, id, &spec);
     let focused = ctx.is_focused(id);

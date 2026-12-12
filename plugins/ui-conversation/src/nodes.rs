@@ -235,6 +235,7 @@ pub(crate) struct Dropdown {
     search_placeholder: Option<String>,
     header_action: Option<DropdownAction>,
     rail_actions: Vec<DropdownAction>,
+    on_open_action: Option<DropdownAction>,
 }
 
 impl Dropdown {
@@ -250,6 +251,7 @@ impl Dropdown {
             search_placeholder: None,
             header_action: None,
             rail_actions: Vec::new(),
+            on_open_action: None,
         }
     }
 
@@ -283,6 +285,11 @@ impl Dropdown {
         self
     }
 
+    pub(crate) fn on_open_action(mut self, action: Option<DropdownAction>) -> Self {
+        self.on_open_action = action;
+        self
+    }
+
     pub(crate) fn rail_action(mut self, action: DropdownAction) -> Self {
         self.rail_actions.push(action);
         self
@@ -305,6 +312,7 @@ impl Dropdown {
             search_placeholder: self.search_placeholder,
             header_action: self.header_action,
             rail_actions: self.rail_actions,
+            on_open_action: self.on_open_action,
         }
     }
 }
