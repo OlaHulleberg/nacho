@@ -12,6 +12,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   changes:
@@ -152,7 +153,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: workspace
-          cache-on-failure: true
+          cache-all-crates: false
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Strict Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Core Architecture Guardrails & Workspace Tests
@@ -181,7 +184,9 @@ jobs:
         with:
           workspaces: ". -> target-plugins"
           shared-key: plugins-shard-${{ matrix.shard }}
-          cache-on-failure: true
+          cache-all-crates: false
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Strict Clippy & Tests (native plugins)
         env:
           PLUGINS_SCOPE: ${{ needs.changes.outputs.plugins_scope }}
@@ -238,7 +243,9 @@ jobs:
         with:
           workspaces: "crates/nacho-gpui -> target"
           shared-key: gpui
-          cache-on-failure: true
+          cache-all-crates: false
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Strict Clippy (nacho-gpui)
         run: cargo clippy --manifest-path crates/nacho-gpui/Cargo.toml --all-targets -- -D warnings
       - name: Tests (nacho-gpui)
@@ -262,7 +269,9 @@ jobs:
             plugins/plugin-repos/worker -> target
             plugins/plugin-repos/publisher -> target
           shared-key: workers
-          cache-on-failure: true
+          cache-all-crates: false
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Strict Clippy (runtime-cloudflare worker wasm32)
         run: cargo clippy --manifest-path plugins/runtime-cloudflare/worker/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
       - uses: actions/setup-node@v5

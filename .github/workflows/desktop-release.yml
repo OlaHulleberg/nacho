@@ -32,6 +32,10 @@ concurrency:
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
 jobs:
   prepare:
     runs-on: ubuntu-latest
@@ -95,15 +99,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Exclude workspace and Cargo paths from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:RUNNER_TEMP"
+          } catch {
+            Write-Warning "Failed to configure Windows Defender exclusions: $_"
+          }
+
       - name: Install Linux GUI dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libasound2-dev libfontconfig1-dev libvulkan-dev \
+            clang pkg-config libasound2-dev libfontconfig1-dev libvulkan-dev \
             libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
             libxkbcommon-x11-dev libfuse2 file desktop-file-utils
+
+      - name: Install mold linker
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold
+
+      - name: Configure lld-link on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command lld-link -ErrorAction SilentlyContinue)) {
+            $llvmBin = "C:\Program Files\LLVM\bin"
+            if (Test-Path "$llvmBin\lld-link.exe") {
+              Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+              $env:PATH = "$llvmBin;$env:PATH"
+            }
+          }
+          lld-link --version
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -112,8 +145,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "crates/nacho-gpui -> target"
-          key: ${{ matrix.platform }}
-          cache-on-failure: true
+          shared-key: desktop-${{ matrix.platform }}
+          cache-all-crates: false
+          cache-on-failure: false
 
       - name: Install cargo-packager
         uses: taiki-e/install-action@v2
@@ -123,12 +157,18 @@ jobs:
       - name: Build nacho-gpui (${{ matrix.platform }})
         shell: bash
         env:
+          TARGET: ${{ matrix.target }}
           NACHO_APP_VERSION: ${{ needs.prepare.outputs.version }}
           NACHO_UPDATER_PUBKEY: ${{ secrets.NACHO_UPDATER_PUBKEY }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: lld-link
         run: |
-          cargo build --release \
+          cargo build --release --locked \
             --manifest-path crates/nacho-gpui/Cargo.toml \
-            --target ${{ matrix.target }}
+            --target "$TARGET"
 
       - name: Package and sign (${{ matrix.platform }})
         shell: bash
@@ -233,7 +273,7 @@ jobs:
   build-flatpak:
     needs: [prepare, build]
     if: needs.prepare.outputs.should_release == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
@@ -246,14 +286,15 @@ jobs:
       - name: Install Flatpak tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils appstream
 
       - name: Build Flatpak bundle
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           chmod +x packaging/flatpak/nacho-gpui
-          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak-builder --version
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak-builder --user --force-clean --install-deps-from=flathub \
             --repo=flatpak-repo flatpak-build packaging/flatpak/dev.nachoapp.nacho.yml
           mkdir -p flatpak-out
@@ -316,6 +357,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
@@ -328,7 +370,7 @@ jobs:
             gh release upload "$TAG" dist/* latest.json --clobber
           else
             gh release create "$TAG" dist/* latest.json \
-              --target "${{ github.sha }}" \
+              --target "$COMMIT_SHA" \
               --title "Nacho Desktop v${VERSION}" \
               --generate-notes \
               $PRE_FLAG
@@ -338,6 +380,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
           CHANNEL: ${{ needs.prepare.outputs.channel }}
           VERSION: ${{ needs.prepare.outputs.version }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
@@ -350,7 +393,7 @@ jobs:
             gh release upload "$CHANNEL" latest.json --clobber
           else
             gh release create "$CHANNEL" latest.json \
-              --target "${{ github.sha }}" \
+              --target "$COMMIT_SHA" \
               --title "Nacho Desktop Updater Channel (${CHANNEL})" \
               --notes "Rolling updater manifest pointing to the latest Nacho desktop release (v${VERSION})." \
               $PRE_FLAG

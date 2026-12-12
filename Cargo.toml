@@ -96,6 +96,9 @@ thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio = { version = "1", features = ["full"] }
-wasmtime = { version = "51", features = ["component-model", "async"] }
-wasmtime-wasi = "51"
+wasmtime = { version = "51", default-features = false, features = ["std", "runtime", "cranelift", "async", "component-model", "cache", "wat", "parallel-compilation"] }
+wasmtime-wasi = { version = "51", default-features = false, features = ["p1", "p2"] }
 wit-bindgen = "0.63"
+
+[profile.release]
+strip = "symbols"
