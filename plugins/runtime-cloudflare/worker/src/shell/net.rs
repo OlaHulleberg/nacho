@@ -141,6 +141,7 @@ fn apply_short_flags(chars: &str, flags: &mut CurlFlags, method: &mut String) {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
 pub fn format_write_out(template: &str, status: u16, bytes: usize, url: &str, elapsed_ms: f64) -> String {
     let secs = format!("{:.6}", elapsed_ms / 1000.0);
     template

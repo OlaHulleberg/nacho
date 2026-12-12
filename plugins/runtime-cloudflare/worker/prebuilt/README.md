@@ -15,6 +15,25 @@ python3 -B prebuilt/package_worker.py --desktop-only /tmp/nacho-desktop
 python3 -B prebuilt/test_prebuilt.py /tmp/nacho-desktop
 ```
 
+## Lease smoke test
+
+The isolate smoke test uses Miniflare and the packaged Worker. A test-only
+module controls the clock, recreates the pool owner on its existing storage
+and delivers duplicate alarms. Local fixtures handle all outbound requests.
+Two streaming turns share one VM. Both clients disconnect, one turn is
+cancelled and the other runs for 12 simulated minutes. The test checks for
+one initial grant, 12 renewals and one stop after 60 seconds of idle time.
+A separate workspace command checks short grants, operation expiry, a new
+holder arriving during grace and a late completion from the old holder.
+
+The pool owns shared ACP leases and maintenance timers. Each session owns
+its workspace leases. The Worker requests 300 seconds per grant and renews
+after 60 seconds or half the observed remaining window, whichever comes
+first. A request with no timeout has a one-hour lease deadline. Bounded
+requests get 30 seconds of margin, up to the same cap. If a request loses
+its response, its holder expires at the deadline. A failed idle stop leaves
+the VM to archive at the provider deadline.
+
 ## Release contract
 
 The existing `manifest.json` and loose modules remain available for older
