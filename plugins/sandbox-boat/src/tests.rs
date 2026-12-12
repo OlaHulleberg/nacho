@@ -19,8 +19,13 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on, encode};
 use crate::manifest::SERVICE;
 
+#[path = "../../boat-client/tests/support/mod.rs"]
+mod support;
+
 #[derive(Default)]
 struct FakeHost {
+    logs: support::Logs,
+    labels: Mutex<Value>,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     registered: Mutex<Vec<RegisterSandboxReq>>,
     http_log: Mutex<Vec<(String, String)>>,
@@ -54,6 +59,20 @@ impl FakeHost {
             Some((machine_type.to_owned(), status, body.to_owned()));
     }
 
+    fn list_response(&self) -> Result<Value, HostError> {
+        let labels = self.labels.lock().unwrap().clone();
+        let rows = if labels.is_null() {
+            json!([])
+        } else {
+            json!([{"id":"bx_test_1","labels":labels}])
+        };
+        encode(&HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: json!({"sandboxes":rows}).to_string(),
+        })
+    }
+
     fn handle_http(&self, input: Value) -> Result<Value, HostError> {
         let req: HttpRequest = serde_json::from_value(input).unwrap();
         let parsed_body: Option<Value> = req
@@ -64,15 +83,22 @@ impl FakeHost {
             .lock()
             .unwrap()
             .push((req.method.clone(), req.url.clone()));
-        self.http_bodies
-            .lock()
-            .unwrap()
-            .push((req.method.clone(), req.url.clone(), parsed_body.clone()));
+        self.http_bodies.lock().unwrap().push((
+            req.method.clone(),
+            req.url.clone(),
+            parsed_body.clone(),
+        ));
         if let Some(key) = req.headers.get("idempotency-key") {
             self.idem_keys.lock().unwrap().push(key.clone());
         }
         if let Some(resp) = self.matched_override(&req, parsed_body.as_ref()) {
             return encode(&resp);
+        }
+        if req.url.ends_with("/sandboxes") {
+            if req.method == "GET" {
+                return self.list_response();
+            }
+            *self.labels.lock().unwrap() = parsed_body.as_ref().unwrap()["labels"].clone();
         }
         let is_sizing_call = req.method == "POST"
             && (req.url.ends_with("/sandboxes") || req.url.ends_with("/resume"));
@@ -92,10 +118,14 @@ impl FakeHost {
             .unwrap_or_else(|| "small".to_owned());
         let state = self.next_sandbox_state(&req);
         let archive_after = self.sandbox_archive_after.lock().unwrap().clone();
+        let mut body = mock_http_body(&req, &current_type, &state, archive_after.as_deref());
+        if let Some(row) = body.get_mut("sandbox") {
+            row["labels"] = self.labels.lock().unwrap().clone();
+        }
         encode(&HttpResponse {
             status: 200,
             headers: BTreeMap::new(),
-            body: mock_http_body(&req, &current_type, &state, archive_after.as_deref()).to_string(),
+            body: body.to_string(),
         })
     }
 
@@ -160,6 +190,7 @@ impl FakeHost {
 
     fn handle_storage(&self, method: &str, input: Value) -> Result<Value, HostError> {
         match method {
+            "log_read" | "log_append" => self.logs.call(method, input),
             "kv_get" => {
                 let req: KvGetReq = serde_json::from_value(input).unwrap();
                 let value = self
@@ -204,7 +235,10 @@ impl Host for FakeHost {
                 Ok(Value::Null)
             }
             (services::SANDBOXES, "unregister") => Ok(Value::Null),
-            _ => Err(HostError::new("unknown_method", format!("{service}.{method}"))),
+            _ => Err(HostError::new(
+                "unknown_method",
+                format!("{service}.{method}"),
+            )),
         };
         Box::pin(async move { out })
     }
@@ -320,7 +354,7 @@ fn maps_payment_required_to_quota_exhausted_for_failover() {
         json!({ "api_key": "boat_secret_123" }),
     ))
     .unwrap();
-    host.override_http("/sandboxes", 402, "plan limit reached");
+    host.override_method_http("POST", "/sandboxes", 402, "plan limit reached");
     let exec_req = SandboxExecReq {
         exec: ExecRequest {
             session_id: "sess-402".to_owned(),
@@ -349,7 +383,7 @@ fn maps_payment_required_to_quota_exhausted_for_failover() {
 }
 
 #[test]
-fn recreate_after_missing_sandbox_uses_fresh_idempotency_key() {
+fn transient_404_reconciles_same_workspace_without_second_post() {
     let host = FakeHost::default();
     let _ = block_on(api::dispatch(
         &host,
@@ -375,13 +409,24 @@ fn recreate_after_missing_sandbox_uses_fresh_idempotency_key() {
         synced_hashes: BTreeMap::new(),
         now_ms: None,
     };
-    let _ = block_on(api::dispatch(&host, SERVICE, "exec", encode(&exec_req).unwrap())).unwrap();
+    let _ = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "exec",
+        encode(&exec_req).unwrap(),
+    ))
+    .unwrap();
     host.override_http("/sandboxes/bx_test_1", 404, "not found");
-    let _ = block_on(api::dispatch(&host, SERVICE, "exec", encode(&exec_req).unwrap())).unwrap();
+    let _ = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "exec",
+        encode(&exec_req).unwrap(),
+    ))
+    .unwrap();
     let keys = host.idem_keys.lock().unwrap().clone();
-    assert_eq!(keys.len(), 2);
-    assert_eq!(keys[0], "nacho-sess-recreate-small-g0");
-    assert_eq!(keys[1], "nacho-sess-recreate-small-g1");
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].len(), 64);
 }
 
 fn tier_exec_req(session_id: &str, compute_tier: Option<ComputeTier>) -> SandboxExecReq {
@@ -488,7 +533,10 @@ fn mid_session_tier_escalation_resizes_in_place_and_meters_actual_rate() {
     assert_eq!(standard.result.backend_used, "boat-default");
     assert_eq!(standard.usage.billed_vm_seconds, 60);
     assert_eq!(
-        standard.compute_status.as_ref().and_then(|s| s.tier.as_deref()),
+        standard
+            .compute_status
+            .as_ref()
+            .and_then(|s| s.tier.as_deref()),
         Some("boat-default")
     );
     assert_eq!(host.count_posts("/stop"), 1);
@@ -532,15 +580,24 @@ fn cli_probe_detects_not_installed_unauthenticated_and_authenticated_states() {
     let not_signed_in = crate::cli::parse_probe_output(
         "CLI_PATH=/usr/local/bin/boat\n{\"account\":{\"signedIn\":false}}\n",
     );
-    assert_eq!(not_signed_in.cli_state, SandboxCliAuthState::NotAuthenticated);
-    assert_eq!(not_signed_in.cli_auth_action.as_deref(), Some("run_cli_auth"));
+    assert_eq!(
+        not_signed_in.cli_state,
+        SandboxCliAuthState::NotAuthenticated
+    );
+    assert_eq!(
+        not_signed_in.cli_auth_action.as_deref(),
+        Some("run_cli_auth")
+    );
 
     let signed_in = crate::cli::parse_probe_output(
         "CLI_PATH=/usr/local/bin/boat\n{\"account\":{\"signedIn\":true,\"email\":\"dev@example.com\"}}\n",
     );
     assert_eq!(signed_in.cli_state, SandboxCliAuthState::Authenticated);
     assert!(signed_in.detail.unwrap().contains("dev@example.com"));
-    assert_eq!(signed_in.use_cli_action.as_deref(), Some("detect_cli_token"));
+    assert_eq!(
+        signed_in.use_cli_action.as_deref(),
+        Some("detect_cli_token")
+    );
 
     let from_env = crate::cli::parse_probe_output("ENV_KEY=1\n");
     assert_eq!(from_env.cli_state, SandboxCliAuthState::Authenticated);
@@ -556,16 +613,19 @@ fn limits_status_omits_zero_plan_dollars_and_reads_nested_plan_fields() {
     use crate::client::{BoatConfig, BoatLimitsRes};
 
     let cfg = BoatConfig {
-        api_key: "boat_k".to_owned(),
-        api_base: "https://boat.dev/api/v1".to_owned(),
         machine_type: "small".to_owned(),
         ttl_seconds: 600,
-        org: None,
         available_machine_types: Vec::new(),
-        lease_active_ttl_secs: None,
-        lease_renew_interval_ms: None,
-        ready_poll_interval_ms: None,
-        ready_timeout_ms: None,
+        connection: nacho_boat_client::Connection {
+            api_key: "boat_k".to_owned(),
+            api_base: "https://boat.dev/api/v1".to_owned(),
+            org: None,
+            lease_active_ttl_secs: None,
+            lease_renew_interval_ms: None,
+            ready_poll_interval_ms: None,
+            ready_timeout_ms: None,
+            ..Default::default()
+        },
     };
     let zero_plan: BoatLimitsRes = serde_json::from_value(json!({
         "sandboxPlanDollars": 0,
@@ -592,16 +652,19 @@ fn exec_waits_for_readiness_sizes_active_grant_and_surfaces_patch_errors() {
 
     let host = FakeHost::default();
     let cfg = crate::client::BoatConfig {
-        api_key: "boat_secret_123".to_owned(),
-        api_base: "https://boat.dev/api/v1".to_owned(),
         machine_type: "small".to_owned(),
         ttl_seconds: 60,
-        org: None,
         available_machine_types: Vec::new(),
-        lease_active_ttl_secs: None,
-        lease_renew_interval_ms: None,
-        ready_poll_interval_ms: Some(1),
-        ready_timeout_ms: Some(1_000),
+        connection: nacho_boat_client::Connection {
+            api_key: "boat_secret_123".to_owned(),
+            api_base: "https://boat.dev/api/v1".to_owned(),
+            org: None,
+            lease_active_ttl_secs: None,
+            lease_renew_interval_ms: None,
+            ready_poll_interval_ms: Some(1),
+            ready_timeout_ms: Some(1_000),
+            ..Default::default()
+        },
     };
     let policy = LeasePolicy::from_config(&cfg);
     assert_eq!(policy.active_ttl_secs(60), 300);

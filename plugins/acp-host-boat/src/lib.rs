@@ -1,6 +1,6 @@
 mod api;
-mod host;
-mod lease;
+use nacho_boat_client::{host, lease};
+
 mod manifest;
 mod provision;
 mod store;

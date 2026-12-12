@@ -13,10 +13,15 @@ use serde_json::{Value, json};
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on, encode};
-use crate::manifest::{BOAT_SANDBOX_SERVICE, SERVICE};
+use crate::manifest::SERVICE;
+
+#[path = "../../boat-client/tests/support/mod.rs"]
+mod support;
 
 #[derive(Default)]
 struct FakeHost {
+    logs: support::Logs,
+    labels: Mutex<Value>,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     registered: Mutex<Vec<RegisterAcpHostReq>>,
     stopped: Mutex<bool>,
@@ -42,6 +47,20 @@ fn identity() -> Value {
 }
 
 impl FakeHost {
+    fn seed_owned(&self, id: &str) {
+        let cfg = nacho_boat_client::Connection {
+            api_key: "boat_shared_key".into(),
+            deployment_id: Some("test".into()),
+            ..Default::default()
+        };
+        let scope = block_on(nacho_boat_client::ownership::Scope::new(self, &cfg, None)).unwrap();
+        *self.labels.lock().unwrap() = scope.labels().clone();
+        self.listed_sandboxes
+            .lock()
+            .unwrap()
+            .push(json!({"id":id,"labels":scope.labels()}));
+    }
+
     fn handle_health_probe(&self, req: &HttpRequest) -> Result<Value, HostError> {
         *self.last_health_timeout_ms.lock().unwrap() = req.timeout_ms;
         assert!(req.headers["authorization"].starts_with("Bearer "));
@@ -51,7 +70,13 @@ impl FakeHost {
         encode(&HttpResponse {
             status: 200,
             headers: BTreeMap::new(),
-            body: self.health_override.lock().unwrap().clone().unwrap_or_else(identity).to_string(),
+            body: self
+                .health_override
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(identity)
+                .to_string(),
         })
     }
 
@@ -120,7 +145,10 @@ impl FakeHost {
                 });
             }
         }
-        let body = self.route_boat_request(&req);
+        let mut body = self.route_boat_request(&req);
+        if let Some(row) = body.get_mut("sandbox") {
+            row["labels"] = self.labels.lock().unwrap().clone();
+        }
         encode(&HttpResponse {
             status: 200,
             headers: BTreeMap::new(),
@@ -137,7 +165,11 @@ impl FakeHost {
     }
 
     fn is_resumed(&self, id: &str) -> bool {
-        self.resumed_ids.lock().unwrap().iter().any(|item| item == id)
+        self.resumed_ids
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|item| item == id)
     }
 
     fn route_sandbox_get(&self, url: &str) -> Value {
@@ -164,8 +196,8 @@ impl FakeHost {
         json!({ "ok": true, "sandbox": { "id": "bx_acp_1", "state": state } })
     }
 
-    fn route_sandbox_patch(&self) -> Value {
-        let mut sandbox = json!({ "id": "bx_acp_1", "state": "ready" });
+    fn route_sandbox_patch(&self, id: &str) -> Value {
+        let mut sandbox = json!({ "id": id, "state": "ready" });
         if let Some(ts) = self.patch_archive_after.lock().unwrap().clone()
             && let Some(obj) = sandbox.as_object_mut()
         {
@@ -179,11 +211,12 @@ impl FakeHost {
             return self.route_sandbox_get(&req.url);
         }
         if req.method == "PATCH" && req.url.contains("/sandboxes/") {
-            return self.route_sandbox_patch();
+            return self.route_sandbox_patch(req.url.rsplit('/').next().unwrap());
         }
         if req.method == "POST" && req.url.ends_with("/sandboxes") {
             let payload: Value = serde_json::from_str(req.body.as_deref().unwrap_or("{}")).unwrap();
             assert_eq!(payload["name"], json!("Nacho ACP Proxy"));
+            *self.labels.lock().unwrap() = payload["labels"].clone();
             *self.created_count.lock().unwrap() += 1;
             let state = self.next_acp_state();
             return json!({ "ok": true, "sandbox": { "id": "bx_acp_1", "state": state } });
@@ -203,7 +236,11 @@ impl FakeHost {
         }
         if req.url.ends_with("/resume") {
             *self.resumed.lock().unwrap() += 1;
-            if let Some(id) = req.url.strip_suffix("/resume").and_then(|u| u.rsplit('/').next()) {
+            if let Some(id) = req
+                .url
+                .strip_suffix("/resume")
+                .and_then(|u| u.rsplit('/').next())
+            {
                 self.resumed_ids.lock().unwrap().push(id.to_owned());
             }
             return json!({ "ok": true });
@@ -223,8 +260,14 @@ impl Host for FakeHost {
         input: Value,
     ) -> HostFuture<'a, Result<Value, HostError>> {
         let out = match (service, method) {
+            (services::STORAGE, "log_read" | "log_append") => self.logs.call(method, input),
             (services::STORAGE, "kv_get") => {
                 let req: KvGetReq = serde_json::from_value(input).unwrap();
+                if req.namespace == nacho_boat_client::CONNECTION_NAMESPACE {
+                    return Box::pin(async {
+                        Ok(json!({"value":{"api_key":"boat_shared_key","deployment_id":"test"}}))
+                    });
+                }
                 let value = self
                     .kv
                     .lock()
@@ -241,16 +284,16 @@ impl Host for FakeHost {
                     .insert((req.namespace, req.key), req.value);
                 Ok(Value::Null)
             }
-            (BOAT_SANDBOX_SERVICE, "export_config") => {
-                Ok(json!({ "api_key": "boat_shared_key" }))
-            }
             (services::ACP_REMOTE, "register_host") => {
                 let req: RegisterAcpHostReq = serde_json::from_value(input).unwrap();
                 self.registered.lock().unwrap().push(req);
                 Ok(Value::Null)
             }
             (services::HTTP, "request") => self.handle_http(input),
-            _ => Err(HostError::new("unknown_method", format!("{service}.{method}"))),
+            _ => Err(HostError::new(
+                "unknown_method",
+                format!("{service}.{method}"),
+            )),
         };
         Box::pin(async move { out })
     }
@@ -337,7 +380,13 @@ fn install_script_is_binary_only_with_verified_sha256_and_atomic_swap() {
             "install script must not contain `{forbidden}`"
         );
     }
-    for step in ["fcntl.flock", "hashlib.sha256", ".candidate", "--version", "tmp.replace(link)"] {
+    for step in [
+        "fcntl.flock",
+        "hashlib.sha256",
+        ".candidate",
+        "--version",
+        "tmp.replace(link)",
+    ] {
         assert!(script.contains(step));
     }
 }
@@ -347,11 +396,21 @@ fn hosted_route_must_match_verified_loopback_even_in_hot_cache() {
     for key in ["version", "build_id", "instance_generation", "proxy_api"] {
         let host = FakeHost::default();
         block_on(api::mount(&host)).unwrap();
-        let ensure = || block_on(api::dispatch(&host, SERVICE, "ensure_endpoint",
-            json!({"session_id":"s1","idle_timeout_secs":60,"force_refresh":false})));
+        let ensure = || {
+            block_on(api::dispatch(
+                &host,
+                SERVICE,
+                "ensure_endpoint",
+                json!({"session_id":"s1","idle_timeout_secs":60,"force_refresh":false}),
+            ))
+        };
         ensure().unwrap();
         let mut mismatch = identity();
-        mismatch[key] = if key == "proxy_api" { json!(99) } else { json!("other") };
+        mismatch[key] = if key == "proxy_api" {
+            json!(99)
+        } else {
+            json!("other")
+        };
         *host.health_override.lock().unwrap() = Some(mismatch);
         assert_eq!(ensure().unwrap_err().code, "boat_acp_route");
         *host.health_override.lock().unwrap() = Some(json!({"ok":true, "proxy_api":16}));
@@ -407,12 +466,12 @@ fn custom_url_and_digest_validation() {
 #[test]
 fn recovers_from_504_unresponsive() {
     let host = FakeHost::default();
-    let err = api::format_boat_http_error(
+    let err = nacho_boat_client::http::map_http_error(
         504,
         r#"{"ok":false,"status":504,"code":"sandbox_unresponsive","message":"Sandbox did not answer."}"#,
     );
     assert_eq!(err.code, "boat_sandbox_unresponsive");
-    assert_eq!(err.message, "Boat.dev (504): Sandbox did not answer.");
+    assert_eq!(err.message, "Boat API HTTP 504: Sandbox did not answer.");
 
     *host.fail_first_cmd_504.lock().unwrap() = true;
     block_on(api::mount(&host)).unwrap();
@@ -439,14 +498,12 @@ fn recovers_from_504_unresponsive() {
 #[test]
 fn outdated_probe_triggers_binary_upgrade_and_propagates_install_error() {
     let host = FakeHost::default();
-    *host.vm_cmd_responses.lock().unwrap() = vec![
-        json!({
-            "ok": true,
-            "exitCode": 1,
-            "stdout": "",
-            "stderr": "error: SHA-256 mismatch for nacho-acp-proxy-linux-x86_64\n"
-        }),
-    ];
+    *host.vm_cmd_responses.lock().unwrap() = vec![json!({
+        "ok": true,
+        "exitCode": 1,
+        "stdout": "",
+        "stderr": "error: SHA-256 mismatch for nacho-acp-proxy-linux-x86_64\n"
+    })];
     block_on(api::mount(&host)).unwrap();
     let err = block_on(api::dispatch(
         &host,
@@ -480,11 +537,23 @@ fn export_import_syncs_sandbox_id_and_adopts_existing_proxy_vm() {
         .unwrap(),
     ))
     .unwrap();
-    let exported = block_on(api::dispatch(&source, SERVICE, "export_config", Value::Null)).unwrap();
+    let exported = block_on(api::dispatch(
+        &source,
+        SERVICE,
+        "export_config",
+        Value::Null,
+    ))
+    .unwrap();
     assert_eq!(exported["sandbox_id"], json!("bx_acp_1"));
     assert!(exported.get("proxy_source_ref").is_none());
 
     let remote = FakeHost::default();
+    *remote.labels.lock().unwrap() = source.labels.lock().unwrap().clone();
+    remote
+        .listed_sandboxes
+        .lock()
+        .unwrap()
+        .push(json!({"id":"bx_acp_1","labels":*remote.labels.lock().unwrap()}));
     let _ = block_on(api::dispatch(&remote, SERVICE, "import_config", exported)).unwrap();
     let _ = block_on(api::dispatch(
         &remote,
@@ -499,7 +568,10 @@ fn export_import_syncs_sandbox_id_and_adopts_existing_proxy_vm() {
     ))
     .unwrap();
     assert_eq!(*remote.created_count.lock().unwrap(), 0);
+}
 
+#[test]
+fn name_only_match_is_not_owned() {
     let fresh = FakeHost::default();
     fresh.listed_sandboxes.lock().unwrap().push(json!({
         "id": "bx_existing_auth",
@@ -519,7 +591,8 @@ fn export_import_syncs_sandbox_id_and_adopts_existing_proxy_vm() {
         .unwrap(),
     ))
     .unwrap();
-    assert_eq!(*fresh.created_count.lock().unwrap(), 0);
+    assert_eq!(*fresh.created_count.lock().unwrap(), 1);
+    assert_eq!(*fresh.resumed.lock().unwrap(), 0);
 }
 
 #[test]
@@ -538,11 +611,7 @@ fn cached_url_probe_uses_4s_timeout_and_auto_resumes_when_unreachable() {
             "verified_at_ms": 1
         }),
     );
-    host.listed_sandboxes.lock().unwrap().push(json!({
-        "id": "bx_archived_1",
-        "name": "Nacho ACP Proxy",
-        "state": "archived"
-    }));
+    host.seed_owned("bx_archived_1");
     let ep: AcpHostEndpoint = serde_json::from_value(
         block_on(api::dispatch(
             &host,
@@ -600,10 +669,7 @@ fn iso_timestamp_and_shorter_grant_renewal_schedule() {
 
     assert_eq!(parse_iso_epoch_ms("1970-01-01T00:00:00Z"), Some(0));
     assert_eq!(parse_iso_epoch_ms("1970-01-01T00:01:00.25Z"), Some(60_250));
-    assert_eq!(
-        parse_iso_epoch_ms("1970-01-01T02:00:00+02:00"),
-        Some(0)
-    );
+    assert_eq!(parse_iso_epoch_ms("1970-01-01T02:00:00+02:00"), Some(0));
     assert_eq!(parse_iso_epoch_ms("not-a-timestamp"), None);
 
     let cfg = api::BoatAcpConfig::default();
@@ -709,14 +775,17 @@ fn ensure_endpoint_uses_patch_extend_only_waits_ready_and_surfaces_renewal_error
         .unwrap(),
     ))
     .unwrap_err();
-    assert_eq!(err.code, "boat_acp_http");
+    assert_eq!(err.code, "boat_http");
 }
 
 #[test]
 fn passive_peek_never_renews_or_wakes_and_returns_null_when_archived() {
     let host = FakeHost::default();
     host.kv.lock().unwrap().insert(
-        (crate::manifest::NAMESPACE.to_owned(), crate::manifest::CONFIG_KEY.to_owned()),
+        (
+            crate::manifest::NAMESPACE.to_owned(),
+            crate::manifest::CONFIG_KEY.to_owned(),
+        ),
         json!({"proxy_token":"test-token"}),
     );
     block_on(api::mount(&host)).unwrap();
@@ -732,6 +801,7 @@ fn passive_peek_never_renews_or_wakes_and_returns_null_when_archived() {
             "verified_at_ms": 1
         }),
     );
+    host.seed_owned("bx_acp_1");
     *host.acp_state_sequence.lock().unwrap() = vec!["ready".to_owned(), "archived".to_owned()];
 
     let awake = block_on(api::dispatch(&host, SERVICE, "peek_endpoint", Value::Null)).unwrap();
@@ -745,7 +815,6 @@ fn passive_peek_never_renews_or_wakes_and_returns_null_when_archived() {
     assert_eq!(*host.resumed.lock().unwrap(), 0);
     assert_eq!(*host.created_count.lock().unwrap(), 0);
 }
-
 
 #[cfg(all(feature = "native", target_os = "linux"))]
 #[test]

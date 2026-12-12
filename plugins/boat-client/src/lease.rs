@@ -2,20 +2,20 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::client::{self, BoatConfig, BoatSandboxRecord};
 use crate::host::{Host, HostError};
+use crate::{Connection, http::boat_json, ownership::get_verified};
 
-pub(crate) const DEFAULT_IDLE_TTL_SECS: u64 = 60;
-pub(crate) const DEFAULT_ACTIVE_OP_TTL_SECS: u64 = 300;
-pub(crate) const DEFAULT_RENEW_INTERVAL_MS: u64 = 60_000;
-pub(crate) const DEFAULT_MIN_RENEW_INTERVAL_MS: u64 = 1_000;
-pub(crate) const DEFAULT_READY_POLL_INTERVAL_MS: u64 = 1_000;
-pub(crate) const DEFAULT_READY_TIMEOUT_MS: u64 = 90_000;
+pub const DEFAULT_IDLE_TTL_SECS: u64 = 60;
+pub const DEFAULT_ACTIVE_OP_TTL_SECS: u64 = 300;
+pub const DEFAULT_RENEW_INTERVAL_MS: u64 = 60_000;
+pub const DEFAULT_MIN_RENEW_INTERVAL_MS: u64 = 1_000;
+pub const DEFAULT_READY_POLL_INTERVAL_MS: u64 = 1_000;
+pub const DEFAULT_READY_TIMEOUT_MS: u64 = 90_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LeasePolicy {
+pub struct LeasePolicy {
     pub active_ttl_override_secs: Option<u64>,
     pub renew_interval_ms: u64,
     pub min_renew_interval_ms: u64,
@@ -24,7 +24,7 @@ pub(crate) struct LeasePolicy {
 }
 
 impl LeasePolicy {
-    pub(crate) fn from_config(cfg: &BoatConfig) -> Self {
+    pub fn from_config(cfg: &Connection) -> Self {
         let renew_interval_ms = cfg
             .lease_renew_interval_ms
             .filter(|&v| v > 0)
@@ -51,7 +51,7 @@ impl LeasePolicy {
         }
     }
 
-    pub(crate) fn active_ttl_secs(&self, idle_secs: u64) -> u64 {
+    pub fn active_ttl_secs(&self, idle_secs: u64) -> u64 {
         match self.active_ttl_override_secs {
             Some(secs) => secs.max(1),
             None => idle_secs.max(DEFAULT_ACTIVE_OP_TTL_SECS),
@@ -59,63 +59,62 @@ impl LeasePolicy {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxRecord {
+    pub machine_type: Option<String>,
+    pub labels: Value,
+    pub id: String,
+    pub state: String,
+    pub archive_after: Option<String>,
+    pub archive_after_ms: Option<u64>,
+    pub ttl_seconds: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LeaseGrant {
+pub struct LeaseGrant {
     pub archive_after: Option<String>,
     pub archive_after_ms: Option<u64>,
     pub granted_window_ms: u64,
     pub effective_deadline_ms: u64,
 }
 
-pub(crate) struct EnsureLeaseReq<'a> {
+pub struct EnsureLeaseReq<'a> {
     pub sandbox_id: &'a str,
-    pub record: &'a BoatSandboxRecord,
+    pub record: &'a SandboxRecord,
     pub op_ttl_secs: u64,
     pub force_extend: bool,
 }
 
-pub(crate) struct LeaseRunCtx<'a> {
+pub struct LeaseRunCtx<'a> {
     pub sandbox_id: &'a str,
     pub lease: &'a mut LeaseGrant,
     pub policy: &'a LeasePolicy,
     pub op_ttl_secs: u64,
 }
 
-pub(crate) fn is_record_expired(record: &BoatSandboxRecord, now_ms: u64) -> bool {
-    record
-        .archive_after
-        .as_deref()
-        .and_then(parse_iso_epoch_ms)
-        .is_some_and(|exp| exp <= now_ms)
+pub fn is_active_state(state: &str) -> bool {
+    matches!(state, "ready" | "running" | "idle" | "provisioned")
 }
 
-pub(crate) async fn extend_lease<H: Host>(
-    host: &H,
-    cfg: &BoatConfig,
-    sandbox_id: &str,
-    ttl_secs: u64,
-) -> Result<LeaseGrant, HostError> {
-    let val = client::patch_sandbox_ttl(host, cfg, sandbox_id, ttl_secs).await?;
-    verify_lease_response(sandbox_id, &val, ttl_secs, now_epoch_ms())
+pub fn is_waking_state(state: &str) -> bool {
+    matches!(
+        state,
+        "provisioning" | "cloning" | "resuming" | "starting" | "creating" | "pending" | "booting"
+    )
 }
 
-pub(crate) fn verify_lease_response(
-    sandbox_id: &str,
-    val: &Value,
-    requested_ttl_secs: u64,
-    now_ms: u64,
-) -> Result<LeaseGrant, HostError> {
+pub fn parse_sandbox_record(val: &Value) -> SandboxRecord {
     let sandbox = val.get("sandbox").unwrap_or(val);
+    let id = sandbox
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     let state = sandbox
         .get("state")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !state.is_empty() && !client::is_active_state(state) && !client::is_waking_state(state) {
-        return Err(HostError::new(
-            "boat_lease_denied",
-            format!("Boat sandbox {sandbox_id} is `{state}` and cannot hold an active lease"),
-        ));
-    }
+        .unwrap_or_default()
+        .to_owned();
     let archive_after = sandbox
         .get("archiveAfter")
         .or_else(|| val.get("archiveAfter"))
@@ -123,8 +122,61 @@ pub(crate) fn verify_lease_response(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    if let Some(raw) = archive_after {
-        let Some(deadline_ms) = parse_iso_epoch_ms(&raw) else {
+    let archive_after_ms = archive_after.as_deref().and_then(parse_iso_epoch_ms);
+    let ttl_seconds = sandbox
+        .get("ttlSeconds")
+        .or_else(|| val.get("ttlSeconds"))
+        .and_then(Value::as_u64);
+    SandboxRecord {
+        machine_type: sandbox["type"].as_str().map(str::to_owned),
+        labels: sandbox["labels"].clone(),
+        id,
+        state,
+        archive_after,
+        archive_after_ms,
+        ttl_seconds,
+    }
+}
+
+pub async fn extend_lease<H: Host>(
+    host: &H,
+    cfg: &Connection,
+    sandbox_id: &str,
+    ttl_secs: u64,
+) -> Result<LeaseGrant, HostError> {
+    let path = format!("/sandboxes/{sandbox_id}");
+    let body = json!({
+        "ttlSeconds": ttl_secs.max(1),
+        "extendOnly": true,
+    });
+    let val = boat_json(host, cfg, "PATCH", &path, Some(body)).await?;
+    verify_lease_response(sandbox_id, &val, ttl_secs, now_epoch_ms())
+}
+
+pub fn verify_lease_response(
+    sandbox_id: &str,
+    val: &Value,
+    requested_ttl_secs: u64,
+    now_ms: u64,
+) -> Result<LeaseGrant, HostError> {
+    let rec = parse_sandbox_record(val);
+    if !rec.id.is_empty() && rec.id != sandbox_id {
+        return Err(HostError::new(
+            "boat_ownership",
+            "Lease grant for another sandbox",
+        ));
+    }
+    if !rec.state.is_empty() && !is_active_state(&rec.state) && !is_waking_state(&rec.state) {
+        return Err(HostError::new(
+            "boat_lease_denied",
+            format!(
+                "Boat sandbox {sandbox_id} is `{}` and cannot hold an active lease",
+                rec.state
+            ),
+        ));
+    }
+    if let Some(raw) = rec.archive_after {
+        let Some(deadline_ms) = rec.archive_after_ms else {
             return Err(HostError::new(
                 "boat_lease_invalid",
                 format!("Boat returned unparseable archiveAfter `{raw}` for {sandbox_id}"),
@@ -143,12 +195,7 @@ pub(crate) fn verify_lease_response(
             effective_deadline_ms: deadline_ms,
         });
     }
-    let fallback_secs = sandbox
-        .get("ttlSeconds")
-        .or_else(|| val.get("ttlSeconds"))
-        .and_then(Value::as_u64)
-        .unwrap_or(requested_ttl_secs)
-        .max(1);
+    let fallback_secs = rec.ttl_seconds.unwrap_or(requested_ttl_secs).max(1);
     let granted_window_ms = fallback_secs.saturating_mul(1_000);
     Ok(LeaseGrant {
         archive_after: None,
@@ -158,21 +205,20 @@ pub(crate) fn verify_lease_response(
     })
 }
 
-pub(crate) async fn ensure_active_lease<H: Host>(
+pub async fn ensure_active_lease<H: Host>(
     host: &H,
-    cfg: &BoatConfig,
+    cfg: &Connection,
     req: &EnsureLeaseReq<'_>,
 ) -> Result<LeaseGrant, HostError> {
     if !req.force_extend
-        && let Some(raw) = req.record.archive_after.as_deref()
-        && let Some(deadline_ms) = parse_iso_epoch_ms(raw)
+        && let Some(deadline_ms) = req.record.archive_after_ms
     {
         let now_ms = now_epoch_ms();
         let remaining_ms = deadline_ms.saturating_sub(now_ms);
         let min_desired_ms = (req.op_ttl_secs.saturating_mul(1_000).saturating_mul(3)) / 4;
         if remaining_ms > 0 && remaining_ms >= min_desired_ms {
             return Ok(LeaseGrant {
-                archive_after: Some(raw.to_owned()),
+                archive_after: req.record.archive_after.clone(),
                 archive_after_ms: Some(deadline_ms),
                 granted_window_ms: remaining_ms,
                 effective_deadline_ms: deadline_ms,
@@ -182,44 +228,27 @@ pub(crate) async fn ensure_active_lease<H: Host>(
     extend_lease(host, cfg, req.sandbox_id, req.op_ttl_secs).await
 }
 
-pub(crate) async fn wait_for_vm_ready<H: Host>(
+pub async fn wait_for_vm_ready<H: Host>(
     host: &H,
-    cfg: &BoatConfig,
-    sandbox_id: &str,
-    initial: Option<BoatSandboxRecord>,
+    cfg: &Connection,
+    expected: &SandboxRecord,
     policy: &LeasePolicy,
-) -> Result<BoatSandboxRecord, HostError> {
-    if let Some(rec) = initial {
-        if client::is_active_state(&rec.state) {
-            return Ok(rec);
-        }
-        if !rec.state.is_empty() && !client::is_waking_state(&rec.state) {
-            return Err(non_ready_error(sandbox_id, &rec.state));
-        }
-    }
-    poll_vm_ready(host, cfg, sandbox_id, policy).await
-}
-
-async fn poll_vm_ready<H: Host>(
-    host: &H,
-    cfg: &BoatConfig,
-    sandbox_id: &str,
-    policy: &LeasePolicy,
-) -> Result<BoatSandboxRecord, HostError> {
+) -> Result<SandboxRecord, HostError> {
+    let sandbox_id = &expected.id;
     let started_ms = now_epoch_ms();
     let poll_ms = policy.ready_poll_interval_ms.max(1);
     let max_attempts = (policy.ready_timeout_ms / poll_ms).clamp(2, 600);
     for attempt in 0..=max_attempts {
-        let Some(rec) = client::get_sandbox(host, cfg, sandbox_id).await? else {
+        let Some(rec) = get_verified(host, cfg, &expected.labels, sandbox_id).await? else {
             return Err(HostError::new(
                 "boat_vm_not_found",
                 format!("Boat VM {sandbox_id} disappeared while waiting for readiness"),
             ));
         };
-        if client::is_active_state(&rec.state) {
+        if is_active_state(&rec.state) {
             return Ok(rec);
         }
-        if !rec.state.is_empty() && !client::is_waking_state(&rec.state) {
+        if !rec.state.is_empty() && !is_waking_state(&rec.state) {
             return Err(non_ready_error(sandbox_id, &rec.state));
         }
         let elapsed = now_epoch_ms().saturating_sub(started_ms);
@@ -247,7 +276,7 @@ fn non_ready_error(sandbox_id: &str, state: &str) -> HostError {
     )
 }
 
-pub(crate) fn next_renewal_delay_ms(grant: &LeaseGrant, policy: &LeasePolicy, now_ms: u64) -> u64 {
+pub fn next_renewal_delay_ms(grant: &LeaseGrant, policy: &LeasePolicy, now_ms: u64) -> u64 {
     let remaining_ms = grant
         .archive_after_ms
         .map_or(grant.granted_window_ms, |deadline| {
@@ -259,9 +288,9 @@ pub(crate) fn next_renewal_delay_ms(grant: &LeaseGrant, policy: &LeasePolicy, no
     target.max(floor)
 }
 
-pub(crate) async fn run_with_lease_renewal<H, F, T>(
+pub async fn run_with_lease_renewal<H, F, T>(
     host: &H,
-    cfg: &BoatConfig,
+    cfg: &Connection,
     ctx: &mut LeaseRunCtx<'_>,
     op: F,
 ) -> Result<T, HostError>
@@ -319,7 +348,7 @@ where
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn sleep_ms(ms: u64) {
+pub async fn sleep_ms(ms: u64) {
     if ms == 0 {
         return;
     }
@@ -331,14 +360,14 @@ pub(crate) async fn sleep_ms(ms: u64) {
 }
 
 #[cfg(all(target_arch = "wasm32", not(target_os = "unknown")))]
-pub(crate) async fn sleep_ms(ms: u64) {
+pub async fn sleep_ms(ms: u64) {
     if ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub(crate) async fn sleep_ms(ms: u64) {
+pub async fn sleep_ms(ms: u64) {
     use js_sys::{Function, Promise, Reflect};
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen::{JsCast, JsValue};
@@ -388,19 +417,7 @@ pub(crate) async fn sleep_ms(ms: u64) {
     drop(guard);
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) fn now_epoch_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub(crate) fn now_epoch_ms() -> u64 {
-    js_sys::Date::now() as u64
-}
-
-pub(crate) fn parse_iso_epoch_ms(ts: &str) -> Option<u64> {
+pub fn parse_iso_epoch_ms(ts: &str) -> Option<u64> {
     let trimmed = ts.trim();
     let (date_str, time_and_tz) = trimmed.split_once('T')?;
     let (time_str, tz_offset_secs) = split_iso_tz(time_and_tz)?;
@@ -487,4 +504,20 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + (doe as i64) - 719_468
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub fn now_epoch_ms() -> u64 {
+    js_sys::Date::now() as u64
+}
+
+pub fn is_record_expired(record: &SandboxRecord, now_ms: u64) -> bool {
+    record.archive_after_ms.is_some_and(|exp| exp <= now_ms)
 }

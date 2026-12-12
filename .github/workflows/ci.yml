@@ -96,6 +96,13 @@ jobs:
                 rust_workspace=true
                 workers=true
                 ;;
+              plugins/boat-client/*)
+                rust_workspace=true
+                workers=true
+                touched_plugins[plugins/boat-client]=1
+                touched_plugins[plugins/acp-host-boat]=1
+                touched_plugins[plugins/sandbox-boat]=1
+                ;;
               plugins/*)
                 rust_workspace=true
                 pdir="plugins/$(echo "$file" | cut -d/ -f2)"

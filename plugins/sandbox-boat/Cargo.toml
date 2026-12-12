@@ -1,6 +1,6 @@
 [package]
 name = "nacho-sandbox-boat"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 license = "MIT"
 description = "Boat.dev Linux VM sandbox provider plugin for Nacho's budget-aware sandbox pool."
@@ -9,19 +9,12 @@ description = "Boat.dev Linux VM sandbox provider plugin for Nacho's budget-awar
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+nacho-boat-client = { path = "../boat-client" }
 nacho-contracts = { path = "../../crates/nacho-contracts" }
 nacho-sdk = { path = "../../crates/nacho-sdk" }
 nacho-kernel = { path = "../../crates/nacho-kernel", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { version = "1", features = ["rt", "time"] }
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-js-sys = "0.3"
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
 
 [features]
 default = []

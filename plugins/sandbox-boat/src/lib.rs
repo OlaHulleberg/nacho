@@ -1,9 +1,9 @@
 mod api;
 mod cli;
 mod client;
-mod host;
+use nacho_boat_client::{host, lease};
 mod hydrate;
-mod lease;
+
 mod manifest;
 mod sizing;
 mod store;

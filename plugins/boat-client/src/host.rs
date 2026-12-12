@@ -6,19 +6,19 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HostError {
+pub struct HostError {
     pub code: String,
     pub message: String,
 }
 
 impl HostError {
-    pub(crate) fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             message: message.into(),
@@ -26,7 +26,7 @@ impl HostError {
     }
 }
 
-pub(crate) trait Host {
+pub trait Host {
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -37,15 +37,16 @@ pub(crate) trait Host {
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>>;
 }
 
-pub(crate) fn decode<T: DeserializeOwned>(value: Value) -> Result<T, HostError> {
-    serde_json::from_value(value).map_err(|error| HostError::new("invalid_input", error.to_string()))
+pub fn decode<T: DeserializeOwned>(value: Value) -> Result<T, HostError> {
+    serde_json::from_value(value)
+        .map_err(|error| HostError::new("invalid_input", error.to_string()))
 }
 
-pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Value, HostError> {
+pub fn encode<T: Serialize>(value: &T) -> Result<Value, HostError> {
     serde_json::to_value(value).map_err(|error| HostError::new("serialize", error.to_string()))
 }
 
-pub(crate) async fn call_json<H, Req, Res>(
+pub async fn call_json<H, Req, Res>(
     host: &H,
     service: &str,
     method: &str,
@@ -60,7 +61,7 @@ where
     decode(response)
 }
 
-pub(crate) async fn call_void<H, Req>(
+pub async fn call_void<H, Req>(
     host: &H,
     service: &str,
     method: &str,
@@ -74,17 +75,10 @@ where
     Ok(())
 }
 
-#[cfg(any(not(feature = "native"), test))]
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    use std::task::{Context, Poll, Waker};
 
-    fn noop(_: *const ()) {}
-    fn clone(ptr: *const ()) -> RawWaker {
-        RawWaker::new(ptr, &VTABLE)
-    }
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
-    let mut context = Context::from_waker(&waker);
+    let mut context = Context::from_waker(Waker::noop());
     let mut future = std::pin::pin!(future);
     loop {
         if let Poll::Ready(output) = future.as_mut().poll(&mut context) {

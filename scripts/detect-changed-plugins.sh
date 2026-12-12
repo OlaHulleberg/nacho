@@ -87,6 +87,10 @@ if echo "$CHANGED_FILES" | grep -Eq '^(crates/(nacho-contracts|nacho-sdk|nacho-w
   exit 0
 fi
 
+if grep -q '^plugins/boat-client/' <<< "$CHANGED_FILES"; then
+  CHANGED_FILES+=$'\nplugins/acp-host-boat/Cargo.toml\nplugins/sandbox-boat/Cargo.toml'
+fi
+
 echo "$CHANGED_FILES" \
   | sed -n 's#^plugins/\([^/]*\)/.*#plugins/\1#p' \
   | sort -u \
