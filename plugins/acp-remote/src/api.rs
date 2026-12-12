@@ -454,18 +454,6 @@ async fn set_turn_detail<H: Host>(host: &H, session_id: &str, detail: Option<&st
     let _ = emit_updated(host).await;
 }
 
-async fn host_wake_label<H: Host>(host: &H, cfg: &AcpRemoteConfig, harness_label: &str) -> String {
-    if cfg.active_host_id == STATIC_HOST_ID {
-        return format!("Connecting to {harness_label}...");
-    }
-    let label = filtered_hosts(host)
-        .await
-        .ok()
-        .and_then(|hosts| hosts.get(&cfg.active_host_id).map(|h| h.label.clone()))
-        .unwrap_or_else(|| "agent host".to_owned());
-    format!("Waking {harness_label} on {label}...")
-}
-
 async fn load_stored_ext_session<H: Host>(
     host: &H,
     key: &str,
@@ -500,17 +488,13 @@ async fn run_external_turn<H: Host>(
     let start_label = format!("Starting {}...", harness.label);
     set_turn_detail(host, &req.session_id, Some(&start_label)).await;
     let key = ext_session_key(&req.session_id);
-    let (endpoint_res, (stored_ext_id, mcp)) = crate::host::join2(
-        resolve_active_endpoint_opt(host, &cfg, &req.session_id, false),
-        crate::host::join2(
-            load_stored_ext_session(host, &key, &harness.id, req.fresh),
-            stream::mint_mcp_binding(host, cfg.mcp_public_base_url.as_deref(), &req.session_id),
-        ),
+    let endpoint = resolve_active_endpoint_opt(host, &cfg, &req.session_id, false).await?;
+    let (stored_ext_id, mcp) = crate::host::join2(
+        load_stored_ext_session(host, &key, &harness.id, req.fresh),
+        stream::mint_mcp_binding(host, cfg.mcp_public_base_url.as_deref(), &req.session_id),
     )
     .await;
-    let endpoint = endpoint_res?;
     let harness_id = harness.id.clone();
-    let harness_label = harness.label.clone();
     let proxy_req = build_proxy_turn_req(
         req,
         harness,
@@ -522,20 +506,13 @@ async fn run_external_turn<H: Host>(
             catalog: cached_catalog,
         },
     );
-    let (used_endpoint, turn_result) = invoke_proxy_turn_with_wake(
-        host,
-        &cfg,
-        &harness_label,
-        endpoint,
-        &proxy_req,
-    )
-    .await;
+    let turn_result = invoke_proxy_turn(host, &endpoint, &proxy_req).await;
     stream::revoke_mcp_binding(host, &mcp).await;
     finalize_external_turn(
         host,
         &cfg,
         TurnFinalizeCtx {
-            endpoint: &used_endpoint,
+            endpoint: &endpoint,
             harness_id: &harness_id,
             session_key: &key,
         },
@@ -655,63 +632,6 @@ fn enrich_system_prompt(
         Some(existing) => Some(format!("{existing}\n\n{hint}")),
         None => Some(hint),
     }
-}
-
-async fn invoke_proxy_turn_with_wake<H: Host>(
-    host: &H,
-    cfg: &AcpRemoteConfig,
-    harness_label: &str,
-    endpoint: AcpHostEndpoint,
-    proxy_req: &AcpProxyTurnReq,
-) -> (AcpHostEndpoint, Result<stream::SseTurnOutcome, HostError>) {
-    let first = invoke_proxy_turn(host, &endpoint, proxy_req).await;
-    let Err(err) = first else {
-        return (endpoint, first);
-    };
-    if !endpoint.ephemeral || !is_stale_endpoint_error(&err) {
-        return (endpoint, Err(err));
-    }
-    let wake_label = host_wake_label(host, cfg, harness_label).await;
-    set_turn_detail(host, &proxy_req.session_id, Some(&wake_label)).await;
-    let fresh = match resolve_active_endpoint_opt(host, cfg, &proxy_req.session_id, true).await {
-        Ok(ep) => ep,
-        Err(wake_err) => return (endpoint, Err(wake_err)),
-    };
-    let start_label = format!("Starting {harness_label}...");
-    set_turn_detail(host, &proxy_req.session_id, Some(&start_label)).await;
-    let second = invoke_proxy_turn(host, &fresh, proxy_req).await;
-    (fresh, second)
-}
-
-pub(crate) fn is_stale_endpoint_error(err: &HostError) -> bool {
-    let lower = err.message.to_ascii_lowercase();
-    matches!(
-        err.code.as_str(),
-        "http" | "http_timeout" | "acp_stream_incomplete"
-    ) || has_transient_http_status(&lower)
-        || has_transient_network_message(&lower)
-}
-
-fn has_transient_http_status(lower: &str) -> bool {
-    const CODES: [&str; 13] = [
-        "http 401", "http 404", "http 502", "http 503", "http 504", "http 520", "http 521",
-        "http 522", "http 523", "http 524", "http 525", "http 526", "http 530",
-    ];
-    CODES.iter().any(|code| lower.contains(code))
-}
-
-fn has_transient_network_message(lower: &str) -> bool {
-    const PHRASES: [&str; 8] = [
-        "connection refused",
-        "connection reset",
-        "timed out",
-        "timeout",
-        "stalled",
-        "unexpected eof",
-        "closed before",
-        "dns",
-    ];
-    PHRASES.iter().any(|phrase| lower.contains(phrase))
 }
 
 async fn invoke_proxy_turn<H: Host>(
