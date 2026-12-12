@@ -1,0 +1,10 @@
+{
+  "name": "nacho-cf-prebuilt",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "cf": "1.1.0",
+    "miniflare": "5.20261208.1",
+    "wrangler": "4.173.1"
+  }
+}
