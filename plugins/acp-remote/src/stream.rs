@@ -182,7 +182,7 @@ async fn emit_usage_record<H: Host>(host: &H, ctx: &SseContext<'_>, value: &Valu
         .filter(|s| !s.is_empty())
         .unwrap_or(ctx.model);
     let record = UsageRecord {
-        timestamp_ms: usage::now_ms(),
+        timestamp_ms: crate::updates::now_epoch_ms(),
         session_id: ctx.session_id.to_owned(),
         turn_id: ctx.turn_id,
         host_id: ctx.host_id.to_owned(),

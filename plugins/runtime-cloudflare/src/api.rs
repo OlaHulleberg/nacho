@@ -10,7 +10,6 @@ use nacho_contracts::runtime::{
 };
 use nacho_contracts::services;
 use nacho_contracts::session::AppendEventReq;
-use nacho_contracts::storage::KvDeleteReq;
 use nacho_contracts::timer::CancelOwnerTimersReq;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSlotUpdatedEvent, UiSurface};
@@ -372,7 +371,7 @@ async fn finish_sign_in<H: Host>(
     config: CloudflareConfig,
 ) -> Result<UiActionRes, HostError> {
     store::put(host, NAMESPACE, CONFIG_KEY, &config).await?;
-    delete_config_key(host, PENDING_CONFIG_KEY).await;
+    store::delete(host, NAMESPACE, PENDING_CONFIG_KEY).await;
     update::clear_update_state(host).await;
     let inv = inventory::baseline_inventory(&config);
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
@@ -399,23 +398,15 @@ async fn retire_sync_markers<H: Host>(host: &H) -> Result<(), HostError> {
             store::put(host, "runtimes", "separate_local_acp", &true).await?;
         }
         for entry in keys.entries {
-            delete_config_key(host, &entry.key).await;
+            store::delete(host, NAMESPACE, &entry.key).await;
         }
     }
     Ok(())
 }
 
-async fn delete_config_key<H: Host>(host: &H, key: &str) {
-    let del = KvDeleteReq {
-        namespace: NAMESPACE.to_owned(),
-        key: key.to_owned(),
-    };
-    let _ = call_void(host, services::STORAGE, "kv_delete", &del).await;
-}
-
 async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     for key in [CONFIG_KEY, PENDING_CONFIG_KEY, INVENTORY_KEY, UPDATE_UI_KEY] {
-        delete_config_key(host, key).await;
+        store::delete(host, NAMESPACE, key).await;
     }
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
     set_default(host, LOCAL).await?;
@@ -520,8 +511,8 @@ async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(),
 
 pub(crate) async fn finish_turn_local<H: Host>(host: &H, session_id: &str) {
     cancel::clear_local_cancel(host, session_id).await;
-    clear_loop_stream(host, session_id).await;
-    clear_exec_stream(host, session_id).await;
+    store::delete(host, "loop_stream", session_id).await;
+    store::delete(host, "exec_stream", session_id).await;
     set_loop_status(host, session_id, false, None).await;
 }
 
@@ -574,22 +565,6 @@ pub(crate) fn is_transient_do_reset(error: &HostError) -> bool {
         || lower.contains("unexpected eof")
         || lower.contains("connection reset")
         || lower.contains("stream closed before completion")
-}
-
-async fn clear_loop_stream<H: Host>(host: &H, session_id: &str) {
-    let req = KvDeleteReq {
-        namespace: "loop_stream".to_owned(),
-        key: session_id.to_owned(),
-    };
-    let _ = call_void(host, services::STORAGE, "kv_delete", &req).await;
-}
-
-async fn clear_exec_stream<H: Host>(host: &H, session_id: &str) {
-    let req = KvDeleteReq {
-        namespace: "exec_stream".to_owned(),
-        key: session_id.to_owned(),
-    };
-    let _ = call_void(host, services::STORAGE, "kv_delete", &req).await;
 }
 
 async fn compute_status<H: Host>(

@@ -1,9 +1,8 @@
 mod api;
-use nacho_boat_client::{host, lease};
+use nacho_boat_client::{host, lease, store};
 
 mod manifest;
 mod provision;
-mod store;
 
 #[cfg(not(feature = "native"))]
 mod guest;

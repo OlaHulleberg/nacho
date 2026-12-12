@@ -140,7 +140,13 @@ impl CfHttpPlugin {
                 body,
             })
         };
-        race_timeout(work, timeout_ms, controller, &url).await
+        let result = race_timeout(work, timeout_ms, &url).await;
+        if matches!(&result, Err(KernelError::Plugin { code, .. }) if code == "http_timeout")
+            && let Some(ctrl) = controller
+        {
+            ctrl.abort();
+        }
+        result
     }
 
     async fn request_stream(
@@ -156,15 +162,19 @@ impl CfHttpPlugin {
             headers: &req.headers,
             body: req.body.as_deref(),
         };
-        let mut response =
-            match race_timeout_ref(Self::fetch_raw(&spec, Some(&signal)), header_ms, &req.url).await
-            {
-                Ok(resp) => resp,
-                Err(err) => {
-                    controller.abort();
-                    return Err(err);
-                }
-            };
+        let mut response = match race_timeout(
+            Self::fetch_raw(&spec, Some(&signal)),
+            Some(header_ms),
+            &req.url,
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                controller.abort();
+                return Err(err);
+            }
+        };
         let status = response.status_code();
         let headers = collect_headers(response.headers());
         if !(200..300).contains(&status) {
@@ -215,7 +225,6 @@ fn stream_idle_timeout_ms(protocol: &str) -> u64 {
 async fn race_timeout<F, T>(
     fut: F,
     timeout_ms: Option<u64>,
-    controller: Option<AbortController>,
     url: &str,
 ) -> Result<T, KernelError>
 where
@@ -224,27 +233,6 @@ where
     let Some(ms) = timeout_ms else {
         return fut.await;
     };
-    let delay = Delay::from(Duration::from_millis(ms));
-    pin_mut!(fut);
-    pin_mut!(delay);
-    match select(fut, delay).await {
-        Either::Left((res, _)) => res,
-        Either::Right((_, _)) => {
-            if let Some(ctrl) = controller {
-                ctrl.abort();
-            }
-            Err(KernelError::plugin(
-                "http_timeout",
-                format!("request timed out after {ms}ms: {url}"),
-            ))
-        }
-    }
-}
-
-async fn race_timeout_ref<F, T>(fut: F, ms: u64, url: &str) -> Result<T, KernelError>
-where
-    F: Future<Output = Result<T, KernelError>>,
-{
     let delay = Delay::from(Duration::from_millis(ms));
     pin_mut!(fut);
     pin_mut!(delay);

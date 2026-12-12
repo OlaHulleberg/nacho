@@ -1,6 +1,5 @@
 use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::services;
-use nacho_contracts::storage::KvDeleteReq;
 use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
@@ -37,11 +36,7 @@ pub(crate) async fn save_update_state<H: Host>(
 }
 
 pub(crate) async fn clear_update_state<H: Host>(host: &H) {
-    let del = KvDeleteReq {
-        namespace: NAMESPACE.to_owned(),
-        key: UPDATE_UI_KEY.to_owned(),
-    };
-    let _ = call_void(host, services::STORAGE, "kv_delete", &del).await;
+    store::delete(host, NAMESPACE, UPDATE_UI_KEY).await;
 }
 
 pub(crate) async fn reset_stale_updating<H: Host>(host: &H) {

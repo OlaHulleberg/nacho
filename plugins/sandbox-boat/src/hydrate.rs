@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use nacho_boat_client::ownership::digest;
 use nacho_contracts::exec::ExecRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::client::{self, BoatCommandRes, BoatConfig};
 use crate::host::{Host, HostError};
@@ -24,10 +24,6 @@ pub(crate) struct BoatSessionState {
     pub revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_hashes: Option<BTreeMap<String, u64>>,
-}
-
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn recover_legacy(

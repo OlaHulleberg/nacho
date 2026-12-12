@@ -105,7 +105,7 @@ async fn probe_harness_limits<H: Host>(
     harness: &AcpHarnessProfile,
     passive_windows: Vec<UsageLimitWindow>,
 ) -> UsageLimitSnapshot {
-    let checked_at_ms = now_ms();
+    let checked_at_ms = crate::updates::now_epoch_ms();
     match fetch_proxy_limits(host, endpoint, harness).await {
         Ok(mut res) => {
             merge_missing_windows(&mut res.windows, passive_windows);
@@ -185,19 +185,4 @@ fn merge_missing_windows(target: &mut Vec<UsageLimitWindow>, passive: Vec<UsageL
             target.push(win);
         }
     }
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) fn now_ms() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|dur| u64::try_from(dur.as_millis()).ok())
-        .unwrap_or(0)
-}
-
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub(crate) fn now_ms() -> u64 {
-    js_sys::Date::now().max(0.0) as u64
 }

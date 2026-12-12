@@ -39,7 +39,9 @@ pub(crate) async fn authorize_mcp(
     };
     if let Ok(secret) = env.secret(API_TOKEN_SECRET) {
         let expected = secret.to_string();
-        if !expected.trim().is_empty() && constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+        if !expected.trim().is_empty()
+            && crate::worker_app::constant_time_eq(token.as_bytes(), expected.as_bytes())
+        {
             return true;
         }
     }
@@ -381,15 +383,4 @@ fn bearer_token(req: &Request) -> Option<String> {
         .flatten()
         .and_then(|header| header.strip_prefix("Bearer ").map(str::trim).map(str::to_owned))
         .filter(|t| !t.is_empty())
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
 }

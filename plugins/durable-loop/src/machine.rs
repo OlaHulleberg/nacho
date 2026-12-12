@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, RunTurnReq, TurnRes};
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 use nacho_contracts::exec::CodeModeRunRes;
 use nacho_contracts::exec::{ComputeTier, ExecBackendHint};
 use nacho_contracts::llm::{ChatMessage, CompleteRes, ImageAttachment, ModelConfig, ToolCall};
@@ -175,7 +175,7 @@ pub(crate) fn accept_tool_result(
     checkpoint.phase.clone()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 pub(crate) fn accept_exec(
     checkpoint: &mut LoopCheckpoint,
     call_id: &str,

@@ -3,7 +3,6 @@ use std::sync::{LazyLock, Mutex};
 
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
-use nacho_contracts::storage::KvDeleteReq;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use serde_json::{Value, json};
 
@@ -11,7 +10,7 @@ use crate::api::{
     CloudflareConfig, auth_headers, emit_updated, finish_turn_local, load_config, post_json,
     sync_remote_events, worker_endpoint,
 };
-use crate::host::{Host, HostError, call_json, call_void, encode};
+use crate::host::{Host, HostError, call_json, encode};
 use crate::store;
 
 const STATUS_PROBE_TIMEOUT_MS: u64 = 4_000;
@@ -107,11 +106,7 @@ pub(crate) async fn is_locally_cancelled<H: Host>(host: &H, session_id: &str) ->
 }
 
 pub(crate) async fn clear_local_cancel<H: Host>(host: &H, session_id: &str) {
-    let req = KvDeleteReq {
-        namespace: "loop_cancel".to_owned(),
-        key: session_id.to_owned(),
-    };
-    let _ = call_void(host, services::STORAGE, "kv_delete", &req).await;
+    store::delete(host, "loop_cancel", session_id).await;
 }
 
 pub(crate) async fn turn_status<H: Host>(
@@ -202,7 +197,7 @@ async fn heal_local_stale<H: Host>(
 }
 
 fn should_probe_remote(session_id: &str) -> bool {
-    let now = now_epoch_ms();
+    let now = crate::release::now_ms().max(0) as u64;
     let mut guard = LAST_PROBED_MS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -214,10 +209,4 @@ fn should_probe_remote(session_id: &str) -> bool {
     }
     guard.insert(session_id.to_owned(), now);
     true
-}
-
-fn now_epoch_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }

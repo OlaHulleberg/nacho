@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use worker::Storage;
 
 use super::schedule::Grant;
-use super::{failure, now, storage_error};
+use super::{failure, now};
 use crate::http_cf::CfHttpPlugin;
 
 #[derive(Deserialize)]
@@ -21,24 +21,8 @@ fn default_base() -> String {
     "https://boat.dev/api/v1".into()
 }
 
-#[derive(Deserialize)]
-struct Row {
-    value: String,
-}
-
 pub(super) fn read(storage: &Storage, namespace: &str, key: &str) -> Result<Value, KernelError> {
-    let rows: Vec<Row> = storage
-        .sql()
-        .exec(
-            "SELECT value FROM kv WHERE namespace = ? AND key = ?",
-            vec![namespace.into(), key.into()],
-        )
-        .and_then(|cursor| cursor.to_array())
-        .map_err(storage_error)?;
-    match rows.first() {
-        Some(row) => serde_json::from_str(&row.value).map_err(|_| failure("Invalid binding")),
-        None => Ok(Value::Null),
-    }
+    Ok(crate::storage_do::read_kv(&storage.sql(), namespace, key)?.unwrap_or(Value::Null))
 }
 
 impl Connection {
