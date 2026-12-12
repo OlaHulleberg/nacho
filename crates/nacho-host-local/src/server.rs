@@ -214,6 +214,7 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_ui_sidebar::SidebarNativePlugin::new()),
         Arc::new(nacho_ui_conversation::ConversationNativePlugin::new()),
         Arc::new(nacho_ui_workbench::WorkbenchNativePlugin::new()),
+        Arc::new(nacho_plugin_usage::UsageNativePlugin::new()),
         Arc::new(nacho_app_updater::AppUpdaterNativePlugin::new()),
     ];
     for plugin in core_plugins {

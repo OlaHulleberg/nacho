@@ -9,6 +9,8 @@ mod models;
 mod persistent_cli;
 mod state;
 mod thread_rpc;
+mod usage;
+mod usage_parse;
 mod version;
 #[cfg(test)]
 mod tests;
@@ -29,7 +31,7 @@ use nacho_contracts::acp_remote::{
     AcpProxyAuthStatusReq, AcpProxyDeleteReq, AcpProxyInstallReq,
     AcpProxyIntegrationDisconnectReq, AcpProxyIntegrationKeyReq, AcpProxyIntegrationOAuthReq,
     AcpProxyIntegrationsListReq, AcpProxyModelsReq, AcpProxyTurnReq, AcpProxyUpdateReq,
-    AcpProxyVersionsCheckReq,
+    AcpProxyUsageLimitsReq, AcpProxyVersionsCheckReq,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -37,7 +39,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::state::ProxyState;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PROXY_API: u32 = 14;
+const PROXY_API: u32 = 15;
 const SSE_KEEPALIVE_SECS: u64 = 15;
 
 struct CliArgs {
@@ -145,6 +147,7 @@ pub(crate) fn router(state: ProxyState) -> Router {
         )
         .route("/v1/integrations/disconnect", post(integrations_disconnect))
         .route("/v1/models", post(discover_models))
+        .route("/v1/usage/limits", post(usage_limits))
         .route("/internal/mcp/{session_id}", post(forward_internal_mcp))
         .with_state(state)
 }
@@ -396,6 +399,21 @@ async fn discover_models(
     state.touch_global().await;
     match models::discover_models(&req.harness).await {
         Ok(catalog) => Json(catalog).into_response(),
+        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+    }
+}
+
+async fn usage_limits(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+    Json(req): Json<AcpProxyUsageLimitsReq>,
+) -> Response {
+    if !is_authorized(&state, &headers) {
+        return unauthorized();
+    }
+    state.touch_global().await;
+    match usage::probe_usage_limits(&state, &req.harness).await {
+        Ok(res) => Json(res).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
     }
 }

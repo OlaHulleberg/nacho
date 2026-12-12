@@ -4,6 +4,7 @@ use nacho_contracts::agent::{
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::{CompleteReq, CompleteRes, ImageAttachment, ToolDef};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
+use nacho_contracts::usage::UsageRecord;
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
@@ -339,6 +340,7 @@ async fn model_step<H: Host>(
     store::clear_stream(host, &checkpoint.session_id).await;
     match result {
         Ok(response) => {
+            emit_model_usage(host, checkpoint, &response).await;
             let usage = prompt_usage(&request, &response);
             let advance = machine::accept_model(checkpoint, response);
             checkpoint.prompt_usage = usage.or(checkpoint.prompt_usage);
@@ -681,6 +683,49 @@ pub(crate) async fn emit_ui<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {
     let _ = host
         .emit(topics::UI_UPDATED, step_payload(checkpoint))
         .await;
+}
+
+async fn emit_model_usage<H: Host>(
+    host: &H,
+    checkpoint: &LoopCheckpoint,
+    response: &CompleteRes,
+) {
+    let Some(usage) = response.usage.as_ref() else {
+        return;
+    };
+    let record = UsageRecord {
+        timestamp_ms: now_ms(),
+        session_id: checkpoint.session_id.clone(),
+        turn_id: checkpoint.turn_id,
+        host_id: "local".to_owned(),
+        provider_id: checkpoint.model_config.provider.clone(),
+        provider_label: None,
+        model: checkpoint.model_config.model.clone(),
+        input_tokens: u64::from(usage.prompt_tokens),
+        cached_input_tokens: u64::from(usage.cache_read),
+        cache_write_tokens: u64::from(usage.cache_write),
+        output_tokens: u64::from(usage.completion_tokens),
+        reasoning_tokens: 0,
+        reported_cost_usd: None,
+    };
+    if let Ok(payload) = serde_json::to_value(&record) {
+        let _ = host.emit(topics::USAGE_RECORDED, payload).await;
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn now_ms() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|dur| u64::try_from(dur.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn now_ms() -> u64 {
+    js_sys::Date::now().max(0.0) as u64
 }
 
 fn step_payload(checkpoint: &LoopCheckpoint) -> Value {

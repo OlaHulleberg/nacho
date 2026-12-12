@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
     AcpHarnessUpdateSpec, AcpImageDelivery, AcpIntegrationApiSpec, AcpLatestVersionSource,
-    AcpMcpDelivery, AcpModelDiscovery, AcpPermissionBinding, AcpProtocol,
+    AcpMcpDelivery, AcpModelDiscovery, AcpPermissionBinding, AcpProtocol, AcpUsageLimitsProbe,
 };
 use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
@@ -63,6 +63,9 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
         mcp_delivery: AcpMcpDelivery::AcpSessionServers,
         image_delivery: AcpImageDelivery::AcpPromptBlocks,
         model_discovery: AcpModelDiscovery::AcpSession,
+        usage_limits_probe: AcpUsageLimitsProbe::IntegrationApiGet {
+            path: "/api/experimental/usage/limits".to_owned(),
+        },
         permission_modes: opencode_permission_modes(),
         mode_config_id: Some("mode".to_owned()),
         ..AcpHarnessLaunchSpec::default()

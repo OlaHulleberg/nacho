@@ -401,6 +401,8 @@ fn handle_rpc_notification(
         }
         "item/started" => handle_item_started(params.get("item"), tx, collector),
         "item/completed" => handle_item_completed(params.get("item"), tx, collector),
+        "thread/tokenUsage/updated" => emit_rpc_token_usage(params, tx),
+        "account/rateLimits/updated" => emit_rpc_rate_limits(params, tx),
         "error" => {
             if let Some(msg) = params
                 .pointer("/error/message")
@@ -424,6 +426,44 @@ fn handle_rpc_notification(
         _ => {}
     }
     false
+}
+
+fn emit_rpc_token_usage(params: &Value, tx: &mpsc::UnboundedSender<Value>) {
+    let bucket = params
+        .pointer("/tokenUsage/last")
+        .or_else(|| params.pointer("/tokenUsage/total"))
+        .or_else(|| params.get("last"))
+        .or_else(|| params.get("usage"))
+        .unwrap_or(params);
+    let input = first_u64(bucket, &["inputTokens", "input_tokens"]);
+    let cached = first_u64(bucket, &["cachedInputTokens", "cached_input_tokens"]);
+    let output = first_u64(bucket, &["outputTokens", "output_tokens"]);
+    let reasoning = first_u64(bucket, &["reasoningOutputTokens", "reasoning_tokens"]);
+    if input == 0 && cached == 0 && output == 0 && reasoning == 0 {
+        return;
+    }
+    let _ = tx.send(json!({
+        "type": "usage",
+        "input_tokens": input,
+        "cached_input_tokens": cached,
+        "cache_write_tokens": 0,
+        "output_tokens": output,
+        "reasoning_tokens": reasoning,
+        "reported_cost_usd": Value::Null,
+    }));
+}
+
+fn emit_rpc_rate_limits(params: &Value, tx: &mpsc::UnboundedSender<Value>) {
+    let windows = crate::usage_parse::parse_jsonrpc_rate_limits_windows(params);
+    if !windows.is_empty() {
+        let _ = tx.send(json!({ "type": "rate_limits", "windows": windows }));
+    }
+}
+
+fn first_u64(obj: &Value, keys: &[&str]) -> u64 {
+    keys.iter()
+        .find_map(|key| obj.get(*key).and_then(Value::as_u64))
+        .unwrap_or(0)
 }
 
 fn handle_item_started(

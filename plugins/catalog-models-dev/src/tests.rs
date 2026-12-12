@@ -94,7 +94,8 @@ fn sample_catalog_json() -> String {
                     "attachment": false,
                     "reasoning": true,
                     "modalities": { "input": ["text"], "output": ["text"] },
-                    "limit": { "context": 262144, "output": 32768 }
+                    "limit": { "context": 262144, "output": 32768 },
+                    "cost": { "input": 1.2, "output": 4.8, "cache_read": 0.3, "cache_write": 1.5 }
                 }
             }
         }
@@ -193,6 +194,15 @@ fn lookup_reports_the_context_window_when_the_catalog_has_one() {
             .and_then(|c| c.context_window),
         Some(262_144)
     );
+    let pricing = qwen_max
+        .capabilities
+        .as_ref()
+        .and_then(|c| c.pricing.as_ref())
+        .expect("pricing");
+    assert!((pricing.input_per_m - 1.2).abs() < 0.001);
+    assert!((pricing.output_per_m - 4.8).abs() < 0.001);
+    assert_eq!(pricing.cache_read_per_m, Some(0.3));
+    assert_eq!(pricing.cache_write_per_m, Some(1.5));
     let flash = lookup_caps(&host, "alibaba-token-plan", "deepseek-v4.1-flash-1017");
     assert_eq!(
         flash.capabilities.as_ref().and_then(|c| c.context_window),
@@ -231,6 +241,15 @@ fn a_cache_from_before_context_windows_is_refetched() {
             .and_then(|c| c.context_window),
         Some(262_144)
     );
+    let pricing = qwen_max
+        .capabilities
+        .as_ref()
+        .and_then(|c| c.pricing.as_ref())
+        .expect("pricing");
+    assert!((pricing.input_per_m - 1.2).abs() < 0.001);
+    assert!((pricing.output_per_m - 4.8).abs() < 0.001);
+    assert_eq!(pricing.cache_read_per_m, Some(0.3));
+    assert_eq!(pricing.cache_write_per_m, Some(1.5));
 
     block_on(api::dispatch(
         &host,

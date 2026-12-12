@@ -784,6 +784,8 @@ struct AcpStreamAcc {
     text: String,
     saw_tool_since_text: bool,
     emitted_any: bool,
+    cost_usd: Option<f64>,
+    meta_usage: Option<Value>,
 }
 
 async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<String, AttemptErr> {
@@ -814,10 +816,43 @@ async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<Strin
             if let Some(err) = val.get("error") {
                 return Err(AttemptErr::Final(format!("ACP prompt error: {err}")));
             }
+            emit_acp_prompt_usage(val.get("result"), &acc, io.tx);
             return Ok(acc.text);
         }
         forward_notification(&val, io.tx, &mut acc);
     }
+}
+
+fn emit_acp_prompt_usage(
+    result: Option<&Value>,
+    acc: &AcpStreamAcc,
+    tx: &mpsc::UnboundedSender<Value>,
+) {
+    let usage = result
+        .and_then(|r| r.get("usage"))
+        .or(acc.meta_usage.as_ref());
+    let read = |keys: &[&str]| {
+        usage
+            .and_then(|u| keys.iter().find_map(|k| u.get(*k).and_then(Value::as_u64)))
+            .unwrap_or(0)
+    };
+    let input = read(&["inputTokens", "input_tokens"]);
+    let output = read(&["outputTokens", "output_tokens"]);
+    let cached = read(&["cachedReadTokens", "cached_read_tokens", "cachedInputTokens"]);
+    let cache_write = read(&["cachedWriteTokens", "cached_write_tokens", "cacheWriteTokens"]);
+    let reasoning = read(&["thoughtTokens", "thought_tokens", "reasoningTokens"]);
+    if input == 0 && output == 0 && cached == 0 && cache_write == 0 && reasoning == 0 && acc.cost_usd.is_none() {
+        return;
+    }
+    let _ = tx.send(json!({
+        "type": "usage",
+        "input_tokens": input,
+        "cached_input_tokens": cached,
+        "cache_write_tokens": cache_write,
+        "output_tokens": output,
+        "reasoning_tokens": reasoning,
+        "reported_cost_usd": acc.cost_usd,
+    }));
 }
 
 async fn handle_agent_request(io: &mut TurnIo<'_>, val: &Value) -> Result<bool, String> {
@@ -991,6 +1026,22 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, acc: &mu
                 "output": update.get("rawOutput").cloned().unwrap_or(Value::Null),
             }));
         }
+        "usage_update" => record_acp_usage_update(update, acc),
         _ => {}
+    }
+}
+
+fn record_acp_usage_update(update: &Value, acc: &mut AcpStreamAcc) {
+    if let Some(amount) = update.pointer("/cost/amount").and_then(Value::as_f64) {
+        let currency = update
+            .pointer("/cost/currency")
+            .and_then(Value::as_str)
+            .unwrap_or("USD");
+        if currency.eq_ignore_ascii_case("USD") {
+            acc.cost_usd = Some(amount);
+        }
+    }
+    if let Some(meta) = update.get("_meta").filter(|v| v.is_object()) {
+        acc.meta_usage = Some(meta.clone());
     }
 }

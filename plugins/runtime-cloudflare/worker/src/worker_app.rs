@@ -251,6 +251,7 @@ fn ui_plugins() -> Vec<Arc<dyn PluginInstance>> {
         Arc::new(SidebarNativePlugin::new()),
         Arc::new(ConversationNativePlugin::new()),
         Arc::new(WorkbenchNativePlugin::new()),
+        Arc::new(nacho_plugin_usage::UsageNativePlugin::new()),
     ]
 }
 

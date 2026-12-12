@@ -90,7 +90,7 @@
  * @typedef {{ type: "composer", field_id: string, placeholder?: string, service?: string, plugin_id?: string, action_id: string, supports_attachments?: boolean, attachment_hint?: string | null, bottom_left?: UiNode[], bottom_right?: UiNode[], suggest?: SuggestGroup[] }} ComposerNode
  * @typedef {{ type: "image_gallery", id: string, images?: ImageAttachment[], thumb_size?: number | null }} ImageGalleryNode
  * @typedef {{ type: "key_value", key: string, value: string }} KeyValueNode
- * @typedef {{ type: "progress", value: number, max: number, label?: string | null, tone?: UiTone, compact?: boolean }} ProgressNode
+ * @typedef {{ type: "progress", value: number, max: number, label?: string | null, tone?: UiTone, compact?: boolean, marker?: number | null, color?: string | null }} ProgressNode
  * @typedef {{ type: "window_controls" }} WindowControlsNode
  * @typedef {{ type: "divider" }} DividerNode
  *

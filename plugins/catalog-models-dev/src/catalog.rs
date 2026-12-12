@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::http::{HttpRequest, HttpResponse};
-use nacho_contracts::model_catalog::{CatalogProviderRef, ModelCapabilities};
+use nacho_contracts::model_catalog::{CatalogProviderRef, ModelCapabilities, ModelPricing};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use serde::{Deserialize, Serialize};
@@ -11,9 +11,9 @@ use crate::host::{Host, call_json, call_void, encode};
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const NAMESPACE: &str = "catalog_models_dev";
 const CATALOG_KEY: &str = "capabilities";
-pub(crate) const SCHEMA: u32 = 1;
+pub(crate) const SCHEMA: u32 = 2;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct StoredCatalog {
     pub schema: u32,
@@ -39,6 +39,20 @@ struct RawModel {
     modalities: Option<RawModalities>,
     #[serde(default)]
     limit: Option<RawLimit>,
+    #[serde(default)]
+    cost: Option<RawCost>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCost {
+    #[serde(default)]
+    input: Option<f64>,
+    #[serde(default)]
+    output: Option<f64>,
+    #[serde(default)]
+    cache_read: Option<f64>,
+    #[serde(default)]
+    cache_write: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -229,5 +243,17 @@ fn to_capabilities(info: &RawModel) -> ModelCapabilities {
             .as_ref()
             .and_then(|limit| limit.context)
             .filter(|&window| window > 0),
+        pricing: info.cost.as_ref().and_then(parse_pricing),
     }
+}
+
+fn parse_pricing(cost: &RawCost) -> Option<ModelPricing> {
+    let input = cost.input.filter(|v| v.is_finite() && *v >= 0.0)?;
+    let output = cost.output.filter(|v| v.is_finite() && *v >= 0.0)?;
+    Some(ModelPricing {
+        input_per_m: input,
+        output_per_m: output,
+        cache_read_per_m: cost.cache_read.filter(|v| v.is_finite() && *v >= 0.0),
+        cache_write_per_m: cost.cache_write.filter(|v| v.is_finite() && *v >= 0.0),
+    })
 }

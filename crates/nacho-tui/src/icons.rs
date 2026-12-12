@@ -21,6 +21,7 @@ pub fn glyph(name: &str) -> &'static str {
         "wrench" => "⚒",
         "layers" => "▤",
         "layout-grid" => "⊞",
+        "bar-chart-2" | "bar-chart" => "▥",
         "check" | "check-circle" => "✓",
         "x" | "x-circle" => "×",
         "plus" | "square-pen" | "message-square-plus" => "+",

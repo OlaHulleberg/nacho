@@ -886,6 +886,10 @@ fn stale_endpoint_detection_covers_timeouts_52x_auth_and_incomplete_streams() {
     let ctx = crate::stream::SseContext {
         session_id: "s-inc",
         turn_id: 1,
+        host_id: "static-http",
+        harness_id: "codex",
+        harness_label: "Codex",
+        model: "gpt-5.4",
         emit_deltas: false,
     };
     let res = block_on(crate::stream::parse_and_emit_sse(

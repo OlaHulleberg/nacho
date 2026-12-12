@@ -142,6 +142,8 @@ fn included_range_control(pct: u8) -> UiNode {
                 UiTone::Accent
             },
             compact: true,
+            marker: None,
+            color: None,
         }],
     );
     let bar = hrow(

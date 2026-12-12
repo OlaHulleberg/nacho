@@ -34,6 +34,7 @@ pub mod services {
     pub const TIMER: &str = "service.timer";
     pub const FILE_STORE: &str = "service.file_store";
     pub const APP_UPDATE: &str = "service.app_update";
+    pub const USAGE: &str = "service.usage";
 }
 
 pub mod topics {
@@ -57,6 +58,8 @@ pub mod topics {
     pub const ORCHESTRATION_UPDATED: &str = "orchestration.updated";
     pub const SWARM_UPDATED: &str = "swarm.updated";
     pub const GITHUB_UPDATED: &str = "github.updated";
+    pub const USAGE_RECORDED: &str = "usage.recorded";
+    pub const USAGE_UPDATED: &str = "usage.updated";
     pub const PLUGIN_DEACTIVATED: &str = "kernel.plugin.deactivated";
 }
 
@@ -85,3 +88,4 @@ pub mod swarm;
 pub mod github;
 pub mod file_store;
 pub mod app_update;
+pub mod usage;

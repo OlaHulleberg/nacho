@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
     AcpHarnessUpdateSpec, AcpImageDelivery, AcpLatestVersionSource, AcpMcpDelivery,
-    AcpPermissionBinding, AcpProtocol,
+    AcpPermissionBinding, AcpProtocol, AcpUsageLimitsProbe,
 };
 use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
@@ -45,6 +45,9 @@ pub fn profile() -> AcpHarnessProfile {
             image_delivery: AcpImageDelivery::AcpPromptBlocks,
             permission_modes: vibe_permission_modes(),
             mode_config_id: Some("mode".to_owned()),
+            usage_limits_probe: AcpUsageLimitsProbe::AcpExtMethod {
+                method: "_account/read".to_owned(),
+            },
             ..AcpHarnessLaunchSpec::default()
         },
         auth: Some(AcpHarnessAuthSpec {

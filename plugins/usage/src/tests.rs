@@ -1,0 +1,597 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use nacho_contracts::model_catalog::ModelPricing;
+use nacho_contracts::services;
+use nacho_contracts::storage::{KvGetReq, KvPutReq};
+use nacho_contracts::topics;
+use nacho_contracts::ui::{UiActionReq, UiNode, UiSurface};
+use nacho_contracts::usage::{
+    UsageLimitSnapshot, UsageLimitWindow, UsageLimitsRes, UsageRecord, UsageWindowKind,
+};
+use serde_json::{Value, json};
+
+use crate::api;
+use crate::host::{Host, HostError, HostFuture, block_on, decode, encode};
+use crate::manifest::UI_SHELL_SERVICE;
+use crate::math::{PaceStatus, aggregate_records, compute_window_metrics, format_reset_countdown};
+use crate::store::UsagePeriod;
+
+#[derive(Default)]
+struct FakeHost {
+    kv: Mutex<BTreeMap<(String, String), Value>>,
+    shell_calls: Mutex<Vec<String>>,
+    emitted: Mutex<Vec<String>>,
+    limits_res: Mutex<Option<UsageLimitsRes>>,
+    pricing: Mutex<Option<ModelPricing>>,
+    catalog_calls: Mutex<usize>,
+}
+
+impl FakeHost {
+    fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
+        match (service, method) {
+            (services::STORAGE, "kv_get") => {
+                let req: KvGetReq = decode(input)?;
+                let val = self
+                    .kv
+                    .lock()
+                    .unwrap()
+                    .get(&(req.namespace, req.key))
+                    .cloned();
+                Ok(json!({ "value": val }))
+            }
+            (services::STORAGE, "kv_put") => {
+                let req: KvPutReq = decode(input)?;
+                self.kv
+                    .lock()
+                    .unwrap()
+                    .insert((req.namespace, req.key), req.value);
+                Ok(Value::Null)
+            }
+            (UI_SHELL_SERVICE, _) => {
+                self.shell_calls.lock().unwrap().push(method.to_owned());
+                Ok(Value::Null)
+            }
+            (services::ACP_REMOTE, "read_usage_limits") => {
+                let res = self.limits_res.lock().unwrap().clone();
+                match res {
+                    Some(r) => encode(&r),
+                    None => Err(HostError::new("unavailable", "acp_remote disabled")),
+                }
+            }
+            (services::MODEL_CATALOG, "lookup") => {
+                *self.catalog_calls.lock().unwrap() += 1;
+                let p = self.pricing.lock().unwrap().clone();
+                Ok(json!({
+                    "capabilities": p.map(|pricing| json!({ "pricing": pricing }))
+                }))
+            }
+            _ => Err(HostError::new("unavailable", "service unavailable")),
+        }
+    }
+}
+
+impl Host for FakeHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        let out = self.handle(service, method, input);
+        Box::pin(async move { out })
+    }
+
+    fn emit<'a>(&'a self, topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.emitted.lock().unwrap().push(topic.to_owned());
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn find_progress_nodes<'a>(node: &'a UiNode, out: &mut Vec<&'a UiNode>) {
+    match node {
+        UiNode::Progress { .. } => out.push(node),
+        UiNode::Box { children, .. }
+        | UiNode::Clickable { children, .. }
+        | UiNode::Scroll { children, .. }
+        | UiNode::Overlay { children, .. }
+        | UiNode::Column { children, .. }
+        | UiNode::Row { children, .. }
+        | UiNode::Grid { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Collapsible { children, .. } => {
+            for child in children {
+                find_progress_nodes(child, out);
+            }
+        }
+        UiNode::SplitPane { first, second, .. } => {
+            find_progress_nodes(first, out);
+            find_progress_nodes(second, out);
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn pacing_math_matches_t3_code_semantics() {
+    let now = 1_700_000_000_000_u64;
+    let seven_days_ms = 10_080_u64 * 60_000;
+    let half_left = now + seven_days_ms / 2;
+    let win = UsageLimitWindow {
+        id: "weekly".to_owned(),
+        kind: UsageWindowKind::Weekly,
+        label: "Weekly".to_owned(),
+        used_percent: 23.0,
+        window_duration_mins: Some(10_080),
+        resets_at_ms: Some(half_left),
+    };
+    let m = compute_window_metrics(&win, now);
+    assert_eq!(m.remaining_pct, 77);
+    assert_eq!(m.time_left_pct, Some(50));
+    assert_eq!(m.pace, Some(PaceStatus::UnderPace));
+    assert_eq!(m.reset_label.as_deref(), Some("3d 12h"));
+
+    let ahead_win = UsageLimitWindow {
+        used_percent: 70.0,
+        ..win.clone()
+    };
+    assert_eq!(compute_window_metrics(&ahead_win, now).pace, Some(PaceStatus::Ahead));
+
+    let on_pace_win = UsageLimitWindow {
+        used_percent: 52.0,
+        ..win
+    };
+    assert_eq!(compute_window_metrics(&on_pace_win, now).pace, Some(PaceStatus::OnPace));
+    assert_eq!(format_reset_countdown(4 * 3_600_000 + 59 * 60_000), "4h 59m");
+}
+
+#[test]
+fn mount_registers_view_and_slot_provider_and_unmount_cleans_up() {
+    let host = FakeHost::default();
+    block_on(api::mount(&host)).unwrap();
+    assert_eq!(
+        *host.shell_calls.lock().unwrap(),
+        vec!["register_view".to_owned(), "register_slot_provider".to_owned()]
+    );
+    block_on(api::unmount(&host)).unwrap();
+    assert_eq!(
+        host.shell_calls.lock().unwrap().last().map(String::as_str),
+        Some("unregister_plugin")
+    );
+}
+
+#[test]
+fn refresh_limits_renders_progress_with_marker_and_degrades_cleanly_when_offline() {
+    let host = FakeHost::default();
+    let now = crate::host::now_ms();
+    *host.limits_res.lock().unwrap() = Some(UsageLimitsRes {
+        snapshots: vec![UsageLimitSnapshot {
+            source_id: "acp_alpha".to_owned(),
+            source_label: "Alpha CLI".to_owned(),
+            icon: None,
+            host_id: "local".to_owned(),
+            plan: Some("pro".to_owned()),
+            banked_resets: Some(2),
+            checked_at_ms: now,
+            windows: vec![UsageLimitWindow {
+                id: "seven_day".to_owned(),
+                kind: UsageWindowKind::Weekly,
+                label: "Weekly".to_owned(),
+                used_percent: 23.0,
+                window_duration_mins: Some(10_080),
+                resets_at_ms: Some(now + 3 * 86_400_000),
+            }],
+            detail: None,
+        }],
+    });
+    let refreshed = block_on(api::dispatch(&host, services::USAGE, "refresh_limits", Value::Null))
+        .unwrap();
+    let parsed: UsageLimitsRes = serde_json::from_value(refreshed).unwrap();
+    assert_eq!(parsed.snapshots.len(), 1);
+
+    let surface_val =
+        block_on(api::dispatch(&host, services::USAGE, "render_ui", Value::Null)).unwrap();
+    let surface: UiSurface = serde_json::from_value(surface_val).unwrap();
+    let mut progress_nodes = Vec::new();
+    find_progress_nodes(&surface.root, &mut progress_nodes);
+    assert_eq!(progress_nodes.len(), 1);
+    if let UiNode::Progress {
+        value,
+        max,
+        marker,
+        ..
+    } = progress_nodes[0]
+    {
+        assert_eq!(*value, 77);
+        assert_eq!(*max, 100);
+        assert!(marker.is_some());
+    } else {
+        unreachable!();
+    }
+
+    *host.limits_res.lock().unwrap() = None;
+    let fallback = block_on(api::dispatch(&host, services::USAGE, "refresh_limits", Value::Null))
+        .unwrap();
+    let fallback_parsed: UsageLimitsRes = serde_json::from_value(fallback).unwrap();
+    assert_eq!(fallback_parsed.snapshots.len(), 1);
+}
+
+#[test]
+fn usage_recorded_updates_cost_and_tokens_tabs_and_cache_savings() {
+    let host = FakeHost::default();
+    *host.pricing.lock().unwrap() = Some(ModelPricing {
+        input_per_m: 3.0,
+        output_per_m: 15.0,
+        cache_read_per_m: Some(0.3),
+        cache_write_per_m: Some(3.75),
+    });
+    let rec = UsageRecord {
+        timestamp_ms: crate::host::now_ms(),
+        session_id: "sess-1".to_owned(),
+        turn_id: 1,
+        host_id: "local".to_owned(),
+        provider_id: "direct_p".to_owned(),
+        provider_label: Some("Direct Provider".to_owned()),
+        model: "model-x".to_owned(),
+        input_tokens: 1_000_000,
+        cached_input_tokens: 500_000,
+        cache_write_tokens: 0,
+        output_tokens: 100_000,
+        reasoning_tokens: 0,
+        reported_cost_usd: None,
+    };
+    block_on(api::on_event(
+        &host,
+        topics::USAGE_RECORDED,
+        serde_json::to_value(&rec).unwrap(),
+    ))
+    .unwrap();
+
+    let summary =
+        block_on(api::dispatch(&host, services::USAGE, "get_summary", Value::Null)).unwrap();
+    assert_eq!(summary["turn_count"], 1);
+    assert_eq!(summary["session_count"], 1);
+    assert_eq!(summary["total_tokens"], 1_100_000);
+    let cost = summary["total_cost_usd"].as_f64().unwrap();
+    assert!((cost - 3.15).abs() < 0.01);
+    let saved = summary["cache_savings_usd"].as_f64().unwrap();
+    assert!((saved - 1.35).abs() < 0.01);
+
+    for tab in ["cost", "tokens", "limits"] {
+        let act = UiActionReq {
+            surface_id: "nacho.usage.view".to_owned(),
+            service: services::USAGE.to_owned(),
+            plugin_id: "nacho.usage".to_owned(),
+            action_id: "set_tab".to_owned(),
+            payload: json!({ "tab": tab }),
+        };
+        block_on(api::dispatch(
+            &host,
+            services::USAGE,
+            "ui_action",
+            serde_json::to_value(&act).unwrap(),
+        ))
+        .unwrap();
+        let rendered =
+            block_on(api::dispatch(&host, services::USAGE, "render_ui", Value::Null)).unwrap();
+        let surf: UiSurface = serde_json::from_value(rendered).unwrap();
+        assert_eq!(surf.id, "nacho.usage.view");
+    }
+
+    let empty_agg = aggregate_records(
+        &[],
+        UsagePeriod::H24,
+        1_700_000_000_000,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(empty_agg.buckets.len(), 24);
+}
+
+#[test]
+fn balances_round_trip_and_render_once_per_account() {
+    for (count, expected) in [
+        (None, None),
+        (Some(0), Some("0 banked resets")),
+        (Some(1), Some("1 banked reset")),
+        (Some(2), Some("2 banked resets")),
+    ] {
+        let host = FakeHost::default();
+        let mut snapshot: UsageLimitSnapshot = serde_json::from_value(json!({
+            "source_id": "source",
+            "source_label": "Source",
+            "windows": [
+                { "id": "a", "label": "Session", "used_percent": 35 },
+                { "id": "b", "label": "Weekly", "used_percent": 12 }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(snapshot.banked_resets, None);
+        snapshot.banked_resets = count;
+        *host.limits_res.lock().unwrap() = Some(UsageLimitsRes {
+            snapshots: vec![snapshot],
+        });
+        usage_call(&host, "refresh_limits", Value::Null);
+        let rendered = usage_call(&host, "render_ui", Value::Null);
+        let serialized = rendered.to_string();
+        assert_eq!(
+            serialized.matches("banked reset").count(),
+            usize::from(expected.is_some())
+        );
+        if let Some(label) = expected {
+            assert!(serialized.contains(label));
+        }
+        let surface: UiSurface = serde_json::from_value(rendered).unwrap();
+        let mut progress = Vec::new();
+        find_progress_nodes(&surface.root, &mut progress);
+        assert_eq!(progress.len(), 2);
+        assert!(matches!(
+            progress[0],
+            UiNode::Progress {
+                value: 65,
+                marker: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            progress[1],
+            UiNode::Progress {
+                value: 88,
+                marker: None,
+                ..
+            }
+        ));
+    }
+}
+
+fn usage_call(host: &FakeHost, method: &str, payload: Value) -> Value {
+    block_on(api::dispatch(host, services::USAGE, method, payload)).unwrap()
+}
+
+fn usage_action(host: &FakeHost, action: &str, payload: Value) -> Value {
+    usage_call(
+        host,
+        "ui_action",
+        json!({
+            "surface_id": "nacho.usage.view",
+            "service": services::USAGE,
+            "plugin_id": "nacho.usage",
+            "action_id": action,
+            "payload": payload,
+        }),
+    )
+}
+
+#[test]
+fn ranking_share_and_breakdown_follow_the_selected_metric() {
+    let host = FakeHost::default();
+    for (provider, tokens, cost) in [("Alpha", 10, 4.0), ("Beta", 90, 1.0)] {
+        usage_call(
+            &host,
+            "record_usage",
+            json!({
+                "timestamp_ms": crate::host::now_ms(),
+                "provider_id": provider,
+                "session_id": "session",
+                "model": format!("model-{provider}"),
+                "input_tokens": tokens,
+                "reported_cost_usd": cost,
+            }),
+        );
+    }
+    for (tab, first, second, share) in [
+        ("cost", "model-Alpha", "model-Beta", "80.0%"),
+        ("tokens", "model-Beta", "model-Alpha", "90.0%"),
+    ] {
+        usage_action(&host, "set_tab", json!({ "tab": tab }));
+        let ui = usage_call(&host, "render_ui", Value::Null).to_string();
+        assert!(ui.find(first).unwrap() < ui.find(second).unwrap());
+        assert!(ui.contains(share));
+        assert!(ui.contains("image/svg+xml"));
+    }
+    for (period, interval) in [
+        ("24h", "Last hour"),
+        ("7d", "Last 24h"),
+        ("30d", "Last 24h"),
+        ("90d", "Last 3 days"),
+    ] {
+        usage_action(&host, "set_period", json!({ "period": period }));
+        usage_action(&host, "set_breakdown", json!({ "breakdown": "time" }));
+        let ui = usage_call(&host, "render_ui", Value::Null).to_string();
+        assert!(ui.contains(interval));
+        assert!(ui.contains("100.0%"));
+        assert!(!ui.contains("model-Alpha"));
+    }
+    let response = usage_action(&host, "set_breakdown", json!({ "breakdown": "other" }));
+    assert_eq!(response["ok"], false);
+}
+
+#[test]
+fn trend_buckets_match_totals_and_preserve_shared_model_identity() {
+    let now = 1_700_000_000_000;
+    let records: Vec<_> = [
+        ("first", 0),
+        ("second", 86_400_001),
+        ("third", 8 * 86_400_000),
+    ]
+    .into_iter()
+    .map(|(id, age)| UsageRecord {
+        timestamp_ms: now - age,
+        provider_id: id.to_owned(),
+        model: "shared".to_owned(),
+        input_tokens: 110,
+        cached_input_tokens: 10,
+        reasoning_tokens: 5,
+        reported_cost_usd: Some(1.25),
+        ..UsageRecord::default()
+    })
+    .collect();
+    let summary = aggregate_records(
+        &records,
+        UsagePeriod::D7,
+        now,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(summary.by_model.len(), 1);
+    assert_eq!(summary.by_model[0].provider_id, None);
+    assert_eq!(summary.by_model[0].total.tokens, 230);
+    assert_eq!(summary.buckets[6].providers["first"].cost_usd, 1.25);
+    assert_eq!(summary.buckets[6].total.tokens, 115);
+    assert_eq!(summary.buckets[5].providers["second"].tokens, 115);
+    assert_eq!(summary.total_cost_usd, 2.5);
+}
+
+#[test]
+fn cached_and_cache_write_turns_account_tokens_and_cost_without_double_counting() {
+    let now = 1_700_000_000_000;
+    let pricing = ModelPricing {
+        input_per_m: 3.0,
+        output_per_m: 15.0,
+        cache_read_per_m: Some(0.3),
+        cache_write_per_m: Some(3.75),
+    };
+    let direct_anthropic = UsageRecord {
+        timestamp_ms: now,
+        session_id: "sess-direct".to_owned(),
+        turn_id: 1,
+        host_id: "local".to_owned(),
+        provider_id: "anthropic".to_owned(),
+        provider_label: Some("Anthropic".to_owned()),
+        model: "claude-sonnet-4-6".to_owned(),
+        input_tokens: 820_000,
+        cached_input_tokens: 500_000,
+        cache_write_tokens: 200_000,
+        output_tokens: 100_000,
+        reasoning_tokens: 0,
+        reported_cost_usd: None,
+    };
+    let claude_cli = UsageRecord {
+        timestamp_ms: now,
+        session_id: "sess-cli".to_owned(),
+        turn_id: 2,
+        host_id: "local".to_owned(),
+        provider_id: "acp_claude".to_owned(),
+        provider_label: Some("Claude Code".to_owned()),
+        model: "claude-sonnet-4-6".to_owned(),
+        input_tokens: 460_000,
+        cached_input_tokens: 400_000,
+        cache_write_tokens: 50_000,
+        output_tokens: 20_000,
+        reasoning_tokens: 0,
+        reported_cost_usd: None,
+    };
+    let pricing_map = BTreeMap::from([
+        (
+            ("anthropic".to_owned(), "claude-sonnet-4-6".to_owned()),
+            pricing.clone(),
+        ),
+        (
+            ("acp_claude".to_owned(), "claude-sonnet-4-6".to_owned()),
+            pricing,
+        ),
+    ]);
+
+    let direct_summary = aggregate_records(
+        &[direct_anthropic],
+        UsagePeriod::H24,
+        now,
+        &pricing_map,
+        &BTreeMap::new(),
+    );
+    assert_eq!(direct_summary.input_tokens, 120_000);
+    assert_eq!(direct_summary.cached_tokens, 500_000);
+    assert_eq!(direct_summary.cache_write_tokens, 200_000);
+    assert_eq!(direct_summary.output_tokens, 100_000);
+    assert_eq!(direct_summary.total_tokens, 920_000);
+    assert!((direct_summary.total_cost_usd - 2.76).abs() < 1e-6);
+    assert!((direct_summary.cache_savings_usd - 1.35).abs() < 1e-6);
+
+    let cli_summary = aggregate_records(
+        &[claude_cli],
+        UsagePeriod::H24,
+        now,
+        &pricing_map,
+        &BTreeMap::new(),
+    );
+    assert_eq!(cli_summary.input_tokens, 10_000);
+    assert_eq!(cli_summary.cached_tokens, 400_000);
+    assert_eq!(cli_summary.cache_write_tokens, 50_000);
+    assert_eq!(cli_summary.output_tokens, 20_000);
+    assert_eq!(cli_summary.total_tokens, 480_000);
+    assert!((cli_summary.total_cost_usd - 0.6375).abs() < 1e-6);
+    assert!((cli_summary.cache_savings_usd - 1.08).abs() < 1e-6);
+}
+
+#[test]
+fn render_ui_skips_pricing_lookup_on_limits_tab() {
+    let host = FakeHost::default();
+    usage_call(
+        &host,
+        "record_usage",
+        json!({
+            "timestamp_ms": crate::host::now_ms(),
+            "session_id": "sess-1",
+            "provider_id": "direct_p",
+            "model": "model-x",
+            "input_tokens": 100,
+            "output_tokens": 20,
+        }),
+    );
+    usage_action(&host, "set_tab", json!({ "tab": "limits" }));
+    usage_call(&host, "render_ui", Value::Null);
+    assert_eq!(*host.catalog_calls.lock().unwrap(), 0);
+
+    usage_action(&host, "set_tab", json!({ "tab": "cost" }));
+    usage_call(&host, "render_ui", Value::Null);
+    assert_eq!(*host.catalog_calls.lock().unwrap(), 1);
+}
+
+#[test]
+fn refresh_limits_with_harness_id_merges_without_overwriting_other_harnesses() {
+    let host = FakeHost::default();
+    let alpha_v1 = UsageLimitSnapshot {
+        source_id: "acp_alpha".to_owned(),
+        source_label: "Alpha".to_owned(),
+        host_id: "local".to_owned(),
+        plan: Some("pro".to_owned()),
+        ..UsageLimitSnapshot::default()
+    };
+    let beta = UsageLimitSnapshot {
+        source_id: "acp_beta".to_owned(),
+        source_label: "Beta".to_owned(),
+        host_id: "local".to_owned(),
+        plan: Some("max".to_owned()),
+        ..UsageLimitSnapshot::default()
+    };
+    *host.limits_res.lock().unwrap() = Some(UsageLimitsRes {
+        snapshots: vec![alpha_v1, beta],
+    });
+    usage_call(&host, "refresh_limits", Value::Null);
+
+    let alpha_v2 = UsageLimitSnapshot {
+        source_id: "acp_alpha".to_owned(),
+        source_label: "Alpha".to_owned(),
+        host_id: "local".to_owned(),
+        plan: Some("team".to_owned()),
+        ..UsageLimitSnapshot::default()
+    };
+    *host.limits_res.lock().unwrap() = Some(UsageLimitsRes {
+        snapshots: vec![alpha_v2],
+    });
+    usage_call(
+        &host,
+        "refresh_limits",
+        json!({ "harness_id": "alpha", "force": true }),
+    );
+
+    let stored: UsageLimitsRes =
+        serde_json::from_value(usage_call(&host, "get_limits", Value::Null)).unwrap();
+    assert_eq!(stored.snapshots.len(), 2);
+    assert_eq!(stored.snapshots[0].source_id, "acp_alpha");
+    assert_eq!(stored.snapshots[0].plan.as_deref(), Some("team"));
+    assert_eq!(stored.snapshots[1].source_id, "acp_beta");
+    assert_eq!(stored.snapshots[1].plan.as_deref(), Some("max"));
+}

@@ -1,6 +1,7 @@
 use nacho_contracts::agent::{ClearReq, CompactReq};
 use nacho_contracts::commands::{CommandDef, CommandOutcome, RegisterCommandReq, RunCommandReq};
 use nacho_contracts::services;
+#[cfg(feature = "native")]
 use serde_json::json;
 
 use crate::clear;
@@ -29,6 +30,7 @@ pub(crate) async fn register_commands<H: Host>(host: &H) {
     }
 }
 
+#[cfg(feature = "native")]
 pub(crate) async fn unregister_commands<H: Host>(host: &H) {
     let _ = host
         .call(

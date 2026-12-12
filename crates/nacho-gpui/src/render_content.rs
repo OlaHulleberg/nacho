@@ -484,22 +484,60 @@ fn progress_fill(tone: UiTone, palette: NachoPalette) -> Hsla {
     }
 }
 
-fn progress_track(ratio: f32, fill_color: Hsla, compact: bool, palette: NachoPalette) -> AnyElement {
+struct ProgressTrackSpec {
+    ratio: f32,
+    marker_ratio: Option<f32>,
+    fill_color: Hsla,
+    compact: bool,
+}
+
+fn progress_track(spec: ProgressTrackSpec, palette: NachoPalette) -> AnyElement {
+    let marked = spec.compact && spec.marker_ratio.is_some();
+    let height = match (spec.compact, marked) {
+        (_, true) => 18.,
+        (true, _) => 4.,
+        _ => 6.,
+    };
     let mut track = div()
         .w_full()
-        .rounded(px(99.))
-        .overflow_hidden()
-        .child(div().h_full().w(relative(ratio)).bg(fill_color));
-    track = if compact {
-        track.h(px(4.)).bg(palette.border)
+        .h(px(height))
+        .rounded(px(if marked { 5. } else { 99. }))
+        .overflow_hidden();
+    let mut fill = div().h_full().w(relative(spec.ratio)).bg(spec.fill_color);
+    if marked {
+        let tint = Hsla {
+            a: 0.28,
+            ..spec.fill_color
+        };
+        track = track.bg(gpui::pattern_slash(tint, 1., 5.));
+        fill = fill.rounded(px(4.));
+    } else if spec.compact {
+        track = track.bg(palette.border);
     } else {
-        track
-            .h(px(6.))
-            .bg(palette.card)
-            .border_1()
-            .border_color(palette.border)
+        track = track.bg(palette.card).border_1().border_color(palette.border);
+    }
+    let track = track.child(fill);
+    let Some(marker_ratio) = spec.marker_ratio else {
+        return track.into_any_element();
     };
-    track.into_any_element()
+    let gap = if marked { 3. } else { 2. };
+    let tick = div()
+        .absolute()
+        .top(px(-2.))
+        .left(relative(marker_ratio))
+        .ml(px(-gap))
+        .w(px(gap * 2.))
+        .h(px(height + 4.))
+        .bg(palette.card)
+        .flex()
+        .justify_center()
+        .child(div().w(px(2.)).h_full().rounded(px(1.)).bg(palette.text));
+    div()
+        .relative()
+        .w_full()
+        .child(track)
+        .child(tick)
+        .into_any_element()
 }
 
 fn render_progress(node: &UiNode, palette: NachoPalette) -> AnyElement {
@@ -509,6 +547,8 @@ fn render_progress(node: &UiNode, palette: NachoPalette) -> AnyElement {
         label,
         tone,
         compact,
+        marker,
+        color,
     } = node
     else {
         return div().into_any_element();
@@ -518,7 +558,22 @@ fn render_progress(node: &UiNode, palette: NachoPalette) -> AnyElement {
     } else {
         (f64::from(*value) / f64::from(*max)).clamp(0.0, 1.0) as f32
     };
-    let track = progress_track(ratio, progress_fill(*tone, palette), *compact, palette);
+    let marker_ratio = marker
+        .filter(|_| *max > 0)
+        .map(|m| (f64::from(m) / f64::from(*max)).clamp(0.0, 1.0) as f32);
+    let fill_color = color
+        .as_deref()
+        .and_then(crate::theme::parse_hex_color)
+        .unwrap_or_else(|| progress_fill(*tone, palette));
+    let track = progress_track(
+        ProgressTrackSpec {
+            ratio,
+            marker_ratio,
+            fill_color,
+            compact: *compact,
+        },
+        palette,
+    );
     if *compact {
         return track;
     }

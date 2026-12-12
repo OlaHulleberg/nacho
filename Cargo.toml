@@ -25,6 +25,7 @@ exclude = [
     "plugins/ui-conversation",
     "plugins/ui-compute",
     "plugins/ui-workbench",
+    "plugins/usage",
     "plugins/accounts",
     "plugins/app-updater",
     "plugins/runtime-registry",

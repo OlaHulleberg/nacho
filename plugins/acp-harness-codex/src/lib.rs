@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
     AcpHarnessUpdateSpec, AcpImageDelivery, AcpLatestVersionSource, AcpMcpDelivery,
-    AcpModelDiscovery, AcpPermissionBinding, AcpProtocol,
+    AcpModelDiscovery, AcpPermissionBinding, AcpProtocol, AcpUsageLimitsProbe,
 };
 use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
@@ -65,6 +65,9 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
         },
         delete_session_args: vec!["delete".to_owned(), "{session_id}".to_owned()],
         model_discovery: AcpModelDiscovery::JsonRpcModelList {
+            args: vec!["app-server".to_owned()],
+        },
+        usage_limits_probe: AcpUsageLimitsProbe::JsonRpcRateLimitsRead {
             args: vec!["app-server".to_owned()],
         },
         permission_modes: codex_permission_modes(),
