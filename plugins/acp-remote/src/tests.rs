@@ -595,3 +595,37 @@ fn auth_transition_to_signed_in_clears_stale_cache_when_discovery_fails() {
     ));
     assert!(after.is_none());
 }
+
+#[test]
+fn stale_endpoint_detection_covers_timeouts_52x_auth_and_incomplete_streams() {
+    for err in [
+        HostError::new("http_timeout", "request timed out after 20000ms"),
+        HostError::new("acp_proxy_http", "ACP proxy returned HTTP 524: origin timeout"),
+        HostError::new("acp_proxy_http", "ACP proxy returned HTTP 401: unauthorized"),
+        HostError::new("acp_stream_incomplete", "ACP proxy stream closed before completion"),
+        HostError::new("http", "SSE stream stalled after 90s without data"),
+    ] {
+        assert!(
+            api::is_stale_endpoint_error(&err),
+            "expected stale endpoint retry for {}: {}",
+            err.code,
+            err.message
+        );
+    }
+    let user_err = HostError::new("acp_remote_turn", "Invalid model name");
+    assert!(!api::is_stale_endpoint_error(&user_err));
+
+    let host = FakeHost::default();
+    let ctx = crate::stream::SseContext {
+        session_id: "s-inc",
+        turn_id: 1,
+        emit_deltas: false,
+    };
+    let res = block_on(crate::stream::parse_and_emit_sse(
+        &host,
+        &ctx,
+        ": keepalive\n\n",
+    ));
+    let err = res.err().expect("incomplete stream must error");
+    assert_eq!(err.code, "acp_stream_incomplete");
+}
