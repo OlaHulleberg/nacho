@@ -35,6 +35,9 @@ async fn configure(kernel: &Kernel, calls: Calls) -> Result<(), Box<dyn Error>> 
     let url = format!("http://{}", listener.local_addr()?);
     let router = Router::new()
         .route("/pool/manage", post(manage))
+        .route("/health",get(||async{
+            Json(json!({"ok":true,"worker_api":5,"capabilities":["pool_revisions_v1","boat_inventory_v1"]}))
+        }))
         .route(
             "/pool/projection",
             get(|| async { Json(json!({"revision":8})) }),
@@ -174,5 +177,40 @@ async fn settings_use_cloud_pool_even_with_working_local_credentials() -> Result
         .as_str()
         .ok_or("deployment missing")?;
     assert!(deployment.starts_with("local-"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloud_inventory_and_gc_never_fall_back_to_local_boat() -> Result<(), Box<dyn Error>> {
+    let server = claims::fast_server().await?;
+    let (kernel, _) = boot_full_kernel(None).await?;
+    kv_put(
+        &kernel,
+        "sandbox_boat",
+        "config",
+        json!({
+            "api_key":"local","api_base":format!("http://{}",server.addr)
+        }),
+    )
+    .await?;
+    let calls = Calls::default();
+    configure(&kernel, calls.clone()).await?;
+    for method in ["inventory", "lifecycle_gc"] {
+        let _: Value = call_json(
+            &kernel,
+            SANDBOX_BOAT_SERVICE,
+            method,
+            &json!({"enabled":true}),
+        )
+        .await?;
+    }
+    let seen = calls.lock().unwrap_or_else(|err| err.into_inner());
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0]["method"], "inventory");
+    assert!(seen[0]["input"].is_null());
+    assert_eq!(seen[1]["method"], "lifecycle_gc");
+    assert_eq!(seen[1]["expected_revision"], 8);
+    assert_eq!(seen[1]["input"]["enabled"], true);
+    assert!(server.lock_telemetry().list_offsets.is_empty());
     Ok(())
 }

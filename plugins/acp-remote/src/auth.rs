@@ -12,8 +12,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::api::{
-    append_url_path, emit_updated, filtered_hosts, find_harness, load_config,
-    resolve_active_endpoint, resolve_active_endpoint_opt, sync_provider_preset,
+    append_url_path, emit_updated, find_harness, load_config, resolve_active_endpoint,
+    resolve_active_endpoint_opt, sync_provider_preset,
 };
 use crate::host::{Host, HostError, call_json, encode};
 use crate::integrations;
@@ -343,7 +343,6 @@ pub(crate) async fn set_auth_key<H: Host>(
         models::clear_cached_catalog(host, &endpoint.host_id, &harness.id).await;
     }
     save_cached_status(host, &status).await?;
-    notify_host_persist(host, &cfg.active_host_id).await;
     sync_provider_preset(host, &cfg).await;
     emit_updated(host).await?;
     encode(&status)
@@ -370,7 +369,6 @@ pub(crate) async fn logout_auth<H: Host>(
     }
     save_cached_status(host, &status).await?;
     models::clear_cached_catalog(host, &endpoint.host_id, &harness.id).await;
-    notify_host_persist(host, &cfg.active_host_id).await;
     sync_provider_preset(host, &cfg).await;
     emit_updated(host).await?;
     encode(&status)
@@ -403,7 +401,6 @@ async fn persist_attempt_success<H: Host>(
         status.detail = Some(format_auth_summary(&harness.label, &status, &model_note));
     }
     let _ = save_cached_status(host, &status).await;
-    notify_host_persist(host, &cfg.active_host_id).await;
     sync_provider_preset(host, cfg).await;
     let _ = emit_updated(host).await;
 }
@@ -444,18 +441,6 @@ pub(crate) fn format_auth_summary(
         Ok(n) if *n > 0 => format!("{base} · {n} models"),
         Ok(_) => format!("{base} · no models reported"),
         Err(err) => format!("{base} · {err}"),
-    }
-}
-
-pub(crate) async fn notify_host_persist<H: Host>(host: &H, host_id: &str) {
-    if host_id == STATIC_HOST_ID {
-        return;
-    }
-    let Ok(hosts) = filtered_hosts(host).await else {
-        return;
-    };
-    if let Some(desc) = hosts.get(host_id) {
-        let _ = host.call(&desc.service, "persist_auth", Value::Null).await;
     }
 }
 

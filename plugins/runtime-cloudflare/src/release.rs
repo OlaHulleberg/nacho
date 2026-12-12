@@ -79,6 +79,12 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
+    pub fn boat_inventory(&self) -> bool {
+        self.compatible()
+            && self.capabilities.iter().any(|cap| cap == "pool_revisions_v1")
+            && self.capabilities.iter().any(|cap| cap == "boat_inventory_v1")
+    }
+
     pub fn compatible(&self) -> bool {
         self.release
             .as_ref()

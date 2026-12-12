@@ -60,6 +60,11 @@ struct MockSandbox {
 
 #[derive(Default)]
 struct MockBoatTelemetry {
+    saved: Vec<Value>,
+    snapshots: Vec<Value>,
+    deleted: Vec<String>,
+    old_saves: usize,
+    pin_on_recheck: Option<(usize, String)>,
     disk: Option<std::path::PathBuf>,
     create_keys: Vec<String>,
     org_headers: Vec<String>,
@@ -143,7 +148,9 @@ fn sandbox_json(sb: &MockSandbox) -> Value {
             "id": sb.id,
             "state": sb.state,
             "type": sb.machine_type,
-            "archiveAfter": format_iso_utc(sb.archive_after),
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "snapshotAvailable":false,
+            "archiveAfter": (sb.state!="stopped").then(||format_iso_utc(sb.archive_after)),
         }
     })
 }
@@ -166,6 +173,15 @@ async fn handle_create(
             tel.org_headers
                 .push(org.to_str().unwrap_or_default().to_owned());
         }
+    }
+    if let Some(name) = body["from"].as_str()
+        && !state
+            .lock_telemetry()
+            .saved
+            .iter()
+            .any(|s| s["name"] == name && s["status"] == "ready")
+    {
+        return (StatusCode::NOT_FOUND, Json(Value::Null));
     }
     let id = state.next_sandbox_id();
     let machine_type = body
@@ -564,9 +580,14 @@ async fn start_mock_boat_server(cfg: MockBoatConfig) -> Result<Arc<MockBoatState
         next_id: Mutex::new(0),
         telemetry: Mutex::new(MockBoatTelemetry::default()),
     });
-    let app = Router::new()
+    let app = lifecycle::routes()
         .route("/sandboxes", post(handle_create).get(handle_list))
-        .route("/sandboxes/{id}", get(handle_get).patch(handle_patch))
+        .route(
+            "/sandboxes/{id}",
+            get(handle_get)
+                .patch(handle_patch)
+                .delete(lifecycle::delete),
+        )
         .route("/sandboxes/{id}/extend", post(handle_legacy_extend))
         .route("/sandboxes/{id}/resume", post(handle_resume))
         .route("/sandboxes/{id}/stop", post(handle_stop))
@@ -951,3 +972,6 @@ mod claims;
 mod pool;
 #[path = "boat_ttl_lease_e2e/workspace.rs"]
 mod workspace;
+
+#[path = "boat_ttl_lease_e2e/lifecycle.rs"]
+mod lifecycle;

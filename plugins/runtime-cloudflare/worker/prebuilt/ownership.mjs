@@ -59,6 +59,9 @@ export async function exerciseOwnership(config, token) {
   const identity = {ok:true,version:"test",proxy_api:16,build_id:"fixture",instance_generation:"1"};
   const vm = {id:"shared", state:"stopped"};
   const streams = new Map();
+  const backups = [];
+  const workspace = {id:"workspace",state:"running",snapshotAvailable:false};
+  const deleted = [];
   let wakes = 0, repairs = 0, bearer;
   async function outbound(req) {
     const url = new URL(req.url);
@@ -77,7 +80,34 @@ export async function exerciseOwnership(config, token) {
     assert.equal(url.origin,"https://boat.dev");
     assert.equal(req.headers.get("authorization"),"Bearer " + key);
     switch (req.method + " " + url.pathname.replace("/api/v1/sandboxes","")) {
-      case "GET ": return Response.json({sandboxes:[vm]});
+      case "GET /api/v1/saved-snapshots": return Response.json({snapshots:backups});
+      case "GET /api/v1/snapshots": return Response.json({snapshots:[]});
+      case "POST /api/v1/saved-snapshots": {
+        const {name,sandboxId} = await req.json();
+        assert.equal(sandboxId,vm.id);
+        const snapshot = {name,sourceSandboxId:sandboxId,status:"ready",snapshotId:"saved",createdAt:new Date().toISOString()};
+        backups.push(snapshot);
+        return Response.json({ok:true,snapshot},{status:202});
+      }
+      case "GET ": return Response.json({sandboxes:deleted.length ? [vm] : [vm,workspace]});
+      case "GET /workspace": return Response.json(workspace);
+      case "PATCH /workspace":
+        workspace.archiveAfter = new Date(Date.now()+300000).toISOString();
+        return Response.json(workspace);
+      case "POST /workspace/commands":
+        return Response.json({exitCode:0,stdout:JSON.stringify({
+          source:"boat_vm", files:{}, bases:{}, diffs:{}, deleted_files:[],
+          status:{files:[],total_additions:0,total_deletions:0},
+        })});
+      case "POST /workspace/stop":
+        workspace.state = "stopped";
+        workspace.archiveAfter = null;
+        workspace.updatedAt = new Date().toISOString();
+        return Response.json({ok:true});
+      case "DELETE /workspace":
+        assert.equal(req.headers.get("x-ascii-confirm-delete"),workspace.id);
+        deleted.push(workspace.id);
+        return Response.json({ok:true,operation:{targetId:workspace.id}},{status:202});
       case "GET /shared": return Response.json(vm);
       case "POST /shared/resume":
         wakes++;
@@ -111,6 +141,8 @@ export async function exerciseOwnership(config, token) {
     vm.labels = {nacho_managed:"true",nacho_deployment:deployment,nacho_org:org,
       nacho_role:"acp-proxy",nacho_generation:"0",
       nacho_claim:digest(JSON.stringify([org,deployment,"acp-proxy",0,null]))};
+    workspace.labels = {...vm.labels,nacho_role:"workspace",nacho_session:digest("one"),
+      nacho_claim:digest(JSON.stringify([org,deployment,"workspace",0,"one"]))};
     assert.equal((await post("/internal/acp-grant",{})).status,404);
     assert.equal((await post("/pool/manage",{service:"service.acp_remote",method:"prepare_endpoint"})).status,403);
     const ids = ["one","two"];
@@ -157,6 +189,34 @@ export async function exerciseOwnership(config, token) {
     assert.equal(released.grants.length,3);
     assert.deepEqual(released.schedule.leases.shared.holders,{});
     assert.equal(streams.size,0);
+    const manage = async (service,method) => {
+      const response = await post("/pool/manage",{service,method,input:null});
+      assert.equal(response.status,200);
+      return response.json();
+    };
+    const saved = await manage("service.acp_host.boat","save_saved_snapshot");
+    assert.equal(backups.length,1);
+    const binding = await post("/sessions/one/service/service.storage/kv_put",{
+      namespace:"sandbox_boat_sessions",key:"one",value:{sandbox_id:workspace.id,hydrated:true},
+    });
+    assert.equal(binding.status,200);
+    const release = await post("/sessions/one/service/service.sandbox.boat/release_workspace",{session_id:"one"});
+    assert.equal(release.status,200,await release.text());
+    const report = await manage("service.sandbox.boat","inventory");
+    assert.equal(report.enabled,false);
+    assert.deepEqual(report.deletion_requested,[]);
+    assert.equal(report.resources.find(item=>item.id===saved.data.name).classification,"pinned");
+    assert.equal(report.resources.find(item=>item.id===vm.id).classification,"owned_active");
+    assert.equal((await post("/internal/workspace-proof",{})).status,404);
+    assert.equal((await post("/sessions/one/service/service.storage/kv_get",{namespace:"boat_lifecycle",key:"workspace:test"})).status,403);
+    assert.equal(report.resources.find(item=>item.id===workspace.id).classification,"owned_disposable");
+    assert.deepEqual(deleted,[]);
+    await delay(30);
+    const gc = await post("/pool/manage",{service:"service.sandbox.boat",method:"lifecycle_gc",
+      expected_revision:1,operation_id:"scan",input:{enabled:true,grace_ms:20}});
+    assert.equal(gc.status,200,await gc.text());
+    assert.deepEqual(deleted,[workspace.id]);
+    console.log("Pool GC deleted only the released session workspace, retaining the backup and active VM");
     console.log("Settings and two direct streams shared one wake and repair, with two expiring grants and no session secrets");
   } finally {
     for(const stream of streams.values()) stream.close();

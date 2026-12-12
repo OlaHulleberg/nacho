@@ -342,6 +342,26 @@ impl PluginInstance for DoSqliteStoragePlugin {
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
-        Box::pin(async move { dispatch(self, caller, method, input) })
+        Box::pin(async move {
+            if !self.pool
+                && caller.plugin_id() == Some("nacho.sandbox-boat")
+                && matches!(method, "kv_get" | "kv_compare_put")
+                && let Some(data) = input.parse_json::<serde_json::Value>()?.as_object()
+                && data["namespace"] == "boat_lifecycle"
+                && data["key"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("workspace:"))
+            {
+                let result: serde_json::Value = crate::sandbox_cf::pool_request(
+                    &self.env,
+                    "https://nacho.internal/internal/workspace-proof",
+                    &json!({"method":method,"input":data}),
+                )
+                .await
+                .map_err(|_| KernelError::plugin("pool", "Workspace evidence unavailable"))?;
+                return Payload::json(&result);
+            }
+            dispatch(self, caller, method, input)
+        })
     }
 }

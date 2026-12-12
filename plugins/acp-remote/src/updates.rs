@@ -17,8 +17,8 @@ use crate::api::{
     sync_provider_preset,
 };
 use crate::auth::{
-    PROXY_INSTALL_TIMEOUT_MS, PROXY_JSON_TIMEOUT_MS, ProxyCall, notify_host_persist,
-    post_proxy_json_with_retry, refresh_models_on_sign_in,
+    PROXY_INSTALL_TIMEOUT_MS, PROXY_JSON_TIMEOUT_MS, ProxyCall, post_proxy_json_with_retry,
+    refresh_models_on_sign_in,
 };
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::manifest::{
@@ -513,7 +513,6 @@ async fn finalize_update_success<H: Host>(
     if phase == AcpUpdatePhase::Succeeded {
         clear_dismissed(host, &endpoint.host_id, &harness.id).await;
         let _ = refresh_models_on_sign_in(host, endpoint, harness, true).await;
-        notify_host_persist(host, &cfg.active_host_id).await;
         sync_provider_preset(host, cfg).await;
         schedule_clear_notice(host).await;
     }

@@ -213,7 +213,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
     if req.method().as_ref() == "GET" && path == "/health" {
         return Response::from_json(&json!({
             "ok": true,
-            "capabilities": ["pool_revisions_v1"],
+            "capabilities": ["pool_revisions_v1","boat_inventory_v1"],
             "worker_api": WORKER_API_VERSION,
             "release": release(),
             "version": env!("CARGO_PKG_VERSION"),
@@ -617,6 +617,9 @@ impl NachoSessionDo {
 
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
+        if self.role == Role::Pool && path == "/internal/workspace-proof" {
+            return pool::workspace_proof(&self.kernel().await?, read_json(req).await?).await;
+        }
         if self.role == Role::Pool && path == "/internal/projection" {
             self.kernel().await?;
             return json_response(
@@ -646,7 +649,11 @@ impl NachoSessionDo {
         if is_ui_path(&path) {
             return self.dispatch_ui(&path, req).await;
         }
-        let Some((session_id, endpoint)) = split_session_path(&path) else {
+        self.route_session(&path, req).await
+    }
+
+    async fn route_session(&self, path: &str, req: &mut Request) -> Result<Response, KernelError> {
+        let Some((session_id, endpoint)) = split_session_path(path) else {
             return json_response(&json!({ "error": NOT_FOUND }), 404);
         };
         if matches!(

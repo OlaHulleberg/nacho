@@ -23,6 +23,7 @@ use crate::manifest::{
 };
 use crate::sizing::{self, SessionReadyReq};
 use crate::store;
+use nacho_boat_client::lifecycle::{self, Operation, Outcome};
 
 const INCLUDED_VM_SECONDS_20_PLAN: u64 = 2_000_000;
 const INCLUDED_CREDITS_CENTS_20_PLAN: u64 = 2_000;
@@ -55,12 +56,33 @@ pub(crate) async fn dispatch<H: Host>(
         "exec" => exec(host, decode(input)?).await,
         "status" => status(host, decode(input)?).await,
         "sleep" => sleep(host, decode(input)?).await,
-        "changes" => changes(host, decode(input)?).await,
+        "changes" | "release_workspace" => {
+            changes(host, decode(input)?, method == "release_workspace").await
+        }
+        "inventory" | "lifecycle_gc" => inventory(host, method, input).await,
         "probe_usage" => probe_usage(host).await,
         "probe_connect" => encode(&cli::probe_connect(host).await),
         "ui_action" => ui_action(host, decode(input)?).await,
         _ => dispatch_config(host, method, &input).await,
     }
+}
+
+async fn inventory<H: Host>(host: &H, method: &str, input: Value) -> Result<Value, HostError> {
+    let policy = if method == "inventory" {
+        Value::Null
+    } else {
+        input
+    };
+    if store::get::<String, _>(host, "runtimes", "default")
+        .await?
+        .is_some_and(|id| id != "local")
+    {
+        let request = json!({"service":SERVICE,"method":method,"input":policy});
+        return host
+            .call(services::RUNTIMES, "pool_operation", request)
+            .await;
+    }
+    lifecycle::scan(host, &require_config(host).await?.connection, policy).await
 }
 
 async fn dispatch_config<H: Host>(
@@ -171,7 +193,20 @@ async fn action_disconnect<H: Host>(host: &H) -> Result<UiActionRes, HostError> 
 }
 
 async fn exec<H: Host>(host: &H, req: SandboxExecReq) -> Result<Value, HostError> {
-    let mut cfg = require_config(host).await?;
+    let cfg = require_config(host).await?;
+    let op = Operation::start(host, &cfg, &req.exec.session_id, false).await?;
+    let mut vm = String::new();
+    let result = execute(host, req, cfg, &mut vm).await;
+    op.finish(host, &vm, Outcome::Dirty).await?;
+    result
+}
+
+async fn execute<H: Host>(
+    host: &H,
+    req: SandboxExecReq,
+    mut cfg: BoatConfig,
+    vm: &mut String,
+) -> Result<Value, HostError> {
     let policy = LeasePolicy::from_config(&cfg);
     let idle_secs = cfg.ttl_seconds.max(lease::DEFAULT_IDLE_TTL_SECS);
     let op_ttl_secs = policy.active_ttl_secs(idle_secs);
@@ -188,6 +223,7 @@ async fn exec<H: Host>(host: &H, req: SandboxExecReq) -> Result<Value, HostError
     .await?;
     let mut session = ready.state;
     let sandbox_id = session.sandbox_id.clone();
+    vm.clone_from(&sandbox_id);
     let mut lease_grant = lease::ensure_active_lease(
         host,
         &cfg,
@@ -325,7 +361,11 @@ async fn sleep<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostE
     encode(&sleeping_status(&req.session_id, machine))
 }
 
-async fn changes<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostError> {
+async fn changes<H: Host>(
+    host: &H,
+    req: SandboxSessionReq,
+    release: bool,
+) -> Result<Value, HostError> {
     let Some(session) =
         store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &req.session_id).await?
     else {
@@ -343,7 +383,40 @@ async fn changes<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, Hos
             "Resume the workspace before collecting changes",
         ));
     }
-    hydrate::collect_changes(host, &cfg, &session.sandbox_id).await
+    let op = Operation::start(host, &cfg, &req.session_id, release).await?;
+    let vm = &session.sandbox_id;
+    let result = collect(host, &cfg, &req.session_id, vm, release).await;
+    let (response, outcome) = match result {
+        Ok((changes, state)) => (Ok(changes), state),
+        Err(err) => (Err(err), Outcome::Dirty),
+    };
+    op.finish(host, vm, outcome).await?;
+    response
+}
+
+async fn collect<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    session: &str,
+    vm: &str,
+    release: bool,
+) -> Result<(Value, Outcome), HostError> {
+    let value = hydrate::collect_changes(host, cfg, vm).await?;
+    if !lifecycle::clean(&value) {
+        if release {
+            return Err(HostError::new(
+                "boat_dirty",
+                "Workspace contains uncollected changes",
+            ));
+        }
+        return Ok((value, Outcome::Dirty));
+    }
+    if !release {
+        return Ok((value, Outcome::Clean));
+    }
+    client::stop_sandbox(host, cfg, vm).await?;
+    let version = lifecycle::stopped_version(host, cfg, session, vm).await?;
+    Ok((json!({"released":vm}), Outcome::Released(version)))
 }
 
 async fn probe_usage<H: Host>(host: &H) -> Result<Value, HostError> {

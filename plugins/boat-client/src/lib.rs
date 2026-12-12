@@ -1,7 +1,9 @@
+pub mod backup;
 pub mod host;
 pub mod http;
 mod journal;
 pub mod lease;
+pub mod lifecycle;
 pub mod ownership;
 mod pagination;
 

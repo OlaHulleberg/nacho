@@ -104,6 +104,10 @@ pub(crate) async fn get_verified<H: Host>(
 }
 
 impl Scope {
+    pub(crate) fn tag_restore(&mut self, name: &str) {
+        self.labels["nacho_restored_from"] = Value::String(name.into());
+    }
+
     pub fn labels(&self) -> &Value {
         &self.labels
     }

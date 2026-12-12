@@ -148,3 +148,24 @@ impl PluginInstance for Bridge {
         })
     }
 }
+
+pub(crate) async fn workspace_proof(
+    kernel: &Kernel,
+    request: Value,
+) -> Result<Response, KernelError> {
+    let input = &request["input"];
+    let method = request["method"].as_str().unwrap_or_default();
+    if input["namespace"] != "boat_lifecycle"
+        || !input["key"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("workspace:"))
+        || !matches!(method, "kv_get" | "kv_compare_put")
+    {
+        return json_response(&json!({"error":"invalid_workspace_proof"}), 400);
+    }
+    let value: Value = kernel
+        .call_service(services::STORAGE, method, Payload::json(input)?)
+        .await?
+        .parse_json()?;
+    json_response(&value, 200)
+}

@@ -39,6 +39,15 @@ pub async fn send_raw<H: Host>(
     cfg: &Connection,
     call: BoatCall<'_>,
 ) -> Result<HttpResponse, HostError> {
+    send_with_confirmation(host, cfg, call, None).await
+}
+
+pub(crate) async fn send_with_confirmation<H: Host>(
+    host: &H,
+    cfg: &Connection,
+    call: BoatCall<'_>,
+    confirm: Option<&str>,
+) -> Result<HttpResponse, HostError> {
     let url = format!("{}{}", cfg.api_base.trim_end_matches('/'), call.path);
     let mut headers = BTreeMap::new();
     headers.insert(
@@ -51,6 +60,9 @@ pub async fn send_raw<H: Host>(
     }
     if let Some(key) = call.idem_key {
         headers.insert("idempotency-key".to_owned(), key.to_owned());
+    }
+    if let Some(id) = confirm {
+        headers.insert("x-ascii-confirm-delete".into(), id.into());
     }
     let body_str = match call.body {
         Some(value) => {

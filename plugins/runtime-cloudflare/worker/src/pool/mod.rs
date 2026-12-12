@@ -3,7 +3,7 @@ mod bridge;
 #[cfg(target_arch = "wasm32")]
 mod management;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use bridge::{Bridge, connection, grant};
+pub(crate) use bridge::{Bridge, connection, grant, workspace_proof};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use management::blocked;
 #[cfg(target_arch = "wasm32")]

@@ -11,9 +11,8 @@ use serde_json::Value;
 
 use crate::api::{emit_updated, find_harness, load_config, sync_provider_preset};
 use crate::auth::{
-    PROXY_INSTALL_TIMEOUT_MS, PROXY_JSON_TIMEOUT_MS, ProxyCall, notify_host_persist,
-    post_proxy_json_on_endpoint, post_proxy_json_with_retry, refresh_models_on_sign_in,
-    save_cached_status,
+    PROXY_INSTALL_TIMEOUT_MS, PROXY_JSON_TIMEOUT_MS, ProxyCall, post_proxy_json_on_endpoint,
+    post_proxy_json_with_retry, refresh_models_on_sign_in, save_cached_status,
 };
 use crate::host::{Host, HostError, encode};
 use crate::manifest::NAMESPACE;
@@ -99,7 +98,7 @@ struct SyncTarget<'a> {
     cfg: &'a AcpRemoteConfig,
     endpoint: &'a AcpHostEndpoint,
     harness: &'a AcpHarnessProfile,
-    persist_host: bool,
+    clear_stale: bool,
 }
 
 pub(crate) async fn install_harness<H: Host>(
@@ -123,7 +122,7 @@ pub(crate) async fn install_harness<H: Host>(
         cfg: &cfg,
         endpoint: &endpoint,
         harness: &harness,
-        persist_host: true,
+        clear_stale: true,
     };
     finalize_integrations_update(host, &target, &mut res).await?;
     updates::maybe_schedule_piggyback(host, &endpoint, Some(&harness.id)).await;
@@ -163,7 +162,7 @@ pub(crate) async fn connect_integration_key<H: Host>(
         cfg: &cfg,
         endpoint: &endpoint,
         harness: &harness,
-        persist_host: true,
+        clear_stale: true,
     };
     finalize_integrations_update(host, &target, &mut res).await?;
     updates::maybe_schedule_piggyback(host, &endpoint, Some(&harness.id)).await;
@@ -214,7 +213,7 @@ pub(crate) async fn disconnect_integration<H: Host>(
         cfg: &cfg,
         endpoint: &endpoint,
         harness: &harness,
-        persist_host: true,
+        clear_stale: true,
     };
     finalize_integrations_update(host, &target, &mut res).await?;
     updates::maybe_schedule_piggyback(host, &endpoint, Some(&harness.id)).await;
@@ -225,9 +224,9 @@ pub(crate) async fn refresh_integrations_for_status<H: Host>(
     host: &H,
     cfg: &AcpRemoteConfig,
     harness: &AcpHarnessProfile,
-    persist_host: bool,
+    clear_stale: bool,
 ) -> Result<AcpAuthStatus, HostError> {
-    let (_, status) = fetch_and_sync_integrations(host, cfg, harness, persist_host).await?;
+    let (_, status) = fetch_and_sync_integrations(host, cfg, harness, clear_stale).await?;
     Ok(status)
 }
 
@@ -235,7 +234,7 @@ async fn fetch_and_sync_integrations<H: Host>(
     host: &H,
     cfg: &AcpRemoteConfig,
     harness: &AcpHarnessProfile,
-    persist_host: bool,
+    clear_stale: bool,
 ) -> Result<(AcpHarnessIntegrations, AcpAuthStatus), HostError> {
     let body = AcpProxyIntegrationsListReq {
         harness: harness.clone(),
@@ -251,7 +250,7 @@ async fn fetch_and_sync_integrations<H: Host>(
         cfg,
         endpoint: &endpoint,
         harness,
-        persist_host,
+        clear_stale,
     };
     let status = finalize_integrations_update(host, &target, &mut res).await?;
     Ok((res, status))
@@ -264,7 +263,7 @@ async fn finalize_integrations_update<H: Host>(
 ) -> Result<AcpAuthStatus, HostError> {
     let model_note = if res.installed {
         Some(
-            refresh_models_on_sign_in(host, target.endpoint, target.harness, target.persist_host)
+            refresh_models_on_sign_in(host, target.endpoint, target.harness, target.clear_stale)
                 .await,
         )
     } else {
@@ -274,9 +273,6 @@ async fn finalize_integrations_update<H: Host>(
     let status = derive_auth_status(target.harness, res, model_note.as_ref());
     save_cached_integrations(host, res).await?;
     save_cached_status(host, &status).await?;
-    if target.persist_host {
-        notify_host_persist(host, &target.cfg.active_host_id).await;
-    }
     sync_provider_preset(host, target.cfg).await;
     emit_updated(host).await?;
     Ok(status)

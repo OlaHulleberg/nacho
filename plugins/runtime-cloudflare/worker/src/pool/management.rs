@@ -14,7 +14,8 @@ pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) ->
         services::STORAGE => matches!(
             input["namespace"].as_str(),
             Some(
-                "acp_host_boat"
+                "boat_lifecycle"
+                    | "acp_host_boat"
                     | "sandbox_boat"
                     | "acp_remote"
                     | "sandbox_registry"
@@ -26,7 +27,7 @@ pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) ->
         HOST | ACP_UI | SANDBOX_UI | services::RUNTIMES => true,
         "service.sandbox.boat" => !matches!(
             method,
-            "exec" | "sleep" | "changes" | "status" | "probe_usage"
+            "exec" | "sleep" | "changes" | "status" | "probe_usage" | "release_workspace"
         ),
         services::ACP_REMOTE => {
             method != "list" && (pool || !matches!(method, "cancel_session" | "delete_session"))
@@ -75,9 +76,17 @@ fn allowed(service: &str, method: &str) -> bool {
             "list" | "set_strategy" | "set_budget" | "reset_usage" | "probe_usage"
         ),
         ACP_UI | SANDBOX_UI => matches!(method, "render_ui" | "ui_action"),
+        "service.sandbox.boat" => matches!(method, "inventory" | "lifecycle_gc"),
         HOST => matches!(
             method,
-            "ui_action" | "sleep_now" | "sleep" | "set_field" | "refresh"
+            "ui_action"
+                | "sleep_now"
+                | "sleep"
+                | "set_field"
+                | "refresh"
+                | "inventory"
+                | "save_saved_snapshot"
+                | "restore_saved_snapshot"
         ),
         _ => false,
     }
@@ -93,6 +102,8 @@ pub(super) fn edit(input: &Value) -> bool {
                 | "set_budget"
                 | "set_mcp_base_url"
                 | "set_field"
+                | "restore_saved_snapshot"
+                | "lifecycle_gc"
                 | "ui_action"
         )
     )
