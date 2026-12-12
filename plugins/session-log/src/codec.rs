@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use nacho_contracts::session::{SessionEvent, SessionMeta};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -7,6 +9,8 @@ use crate::fault::Fault;
 
 pub const SESSIONS: &str = "sessions";
 pub const CHECKPOINTS: &str = "checkpoints";
+
+static LAST_TIMESTAMP_MS: AtomicU64 = AtomicU64::new(0);
 
 pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, Fault> {
     let value = if body.is_empty() {
@@ -42,7 +46,45 @@ pub fn event_from_record(seq: u64, session_id: &str, record: &Value) -> SessionE
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn wall_clock_ms() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn wall_clock_ms() -> u64 {
+    0
+}
+
+pub fn next_timestamp_ms() -> u64 {
+    let wall = wall_clock_ms();
+    let mut current = LAST_TIMESTAMP_MS.load(Ordering::Relaxed);
+    loop {
+        let next = wall.max(current.saturating_add(1));
+        match LAST_TIMESTAMP_MS.compare_exchange_weak(
+            current,
+            next,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 pub fn sorted(mut sessions: Vec<SessionMeta>) -> Vec<SessionMeta> {
-    sessions.sort_by(|left, right| left.id.cmp(&right.id));
+    sessions.sort_by(|left, right| {
+        right
+            .sort_timestamp_ms()
+            .cmp(&left.sort_timestamp_ms())
+            .then_with(|| right.created_at_ms.cmp(&left.created_at_ms))
+            .then_with(|| right.id.cmp(&left.id))
+    });
     sessions
 }

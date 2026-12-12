@@ -26,6 +26,10 @@ fn default_split_ratio() -> u8 {
     50
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiNode {
@@ -179,6 +183,8 @@ pub enum UiNode {
         bold: bool,
         #[serde(default)]
         mono: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        truncate: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

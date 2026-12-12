@@ -78,6 +78,7 @@ fn render_rich_text(node: &UiNode, palette: NachoPalette) -> AnyElement {
         tone,
         bold,
         mono,
+        truncate,
         color,
         size_px,
         weight,
@@ -118,6 +119,9 @@ fn render_rich_text(node: &UiNode, palette: NachoPalette) -> AnyElement {
     }
     if *mono {
         el = el.font_family("monospace");
+    }
+    if *truncate {
+        el = el.truncate();
     }
     el.child(value.clone()).into_any_element()
 }
@@ -551,7 +555,7 @@ fn render_spinner(
         .id("nacho-spinner-img")
         .size(icon_px)
         .flex_shrink_0();
-    let mut row = h_flex().items_center().gap_2().child(spinner);
+    let mut row = h_flex().items_center().gap_2().flex_shrink_0().child(spinner);
     if let Some(text) = label.filter(|l| !l.trim().is_empty()) {
         let pulse = AnimationSpec {
             kind: AnimationKind::Pulse,
@@ -561,7 +565,11 @@ fn render_spinner(
             live: true,
         };
         let label_el = apply_animation(
-            div().text_xs().text_color(palette.muted).child(text.to_owned()),
+            div()
+                .text_xs()
+                .whitespace_nowrap()
+                .text_color(palette.muted)
+                .child(text.to_owned()),
             SharedString::from(format!("spin-lbl-{text}")),
             Some(&pulse),
         );

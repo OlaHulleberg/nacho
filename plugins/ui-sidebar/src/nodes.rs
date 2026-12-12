@@ -56,6 +56,26 @@ pub(crate) fn label(value: impl Into<String>, size: TextSize, tone: UiTone, bold
         tone,
         bold,
         mono: false,
+        truncate: false,
+        color: None,
+        size_px: None,
+        weight: None,
+    }
+}
+
+pub(crate) fn truncated_label(
+    value: impl Into<String>,
+    size: TextSize,
+    tone: UiTone,
+    bold: bool,
+) -> UiNode {
+    UiNode::RichText {
+        value: value.into(),
+        size,
+        tone,
+        bold,
+        mono: false,
+        truncate: true,
         color: None,
         size_px: None,
         weight: None,

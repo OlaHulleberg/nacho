@@ -120,14 +120,60 @@ fn declares_session_capability() {
 }
 
 #[test]
-fn creates_and_lists_sessions_sorted_by_id() {
+fn creates_and_lists_sessions_newest_first() {
     let store = FakeStore::default();
-    call(&store, "create_session", &session("beta", "Beta"));
-    call(&store, "create_session", &session("alpha", "Alpha"));
+    let first: SessionMeta =
+        serde_json::from_value(call(&store, "create_session", &session("alpha", "Alpha")))
+            .expect("first");
+    let second: SessionMeta =
+        serde_json::from_value(call(&store, "create_session", &session("zzz", "Zzz")))
+            .expect("second");
+    let third: SessionMeta =
+        serde_json::from_value(call(&store, "create_session", &session("beta", "Beta")))
+            .expect("third");
+    assert!(first.created_at_ms > 0);
+    assert!(second.created_at_ms > first.created_at_ms);
+    assert!(third.created_at_ms > second.created_at_ms);
     let listed: ListSessionsRes =
         serde_json::from_value(call(&store, "list_sessions", &Value::Null)).expect("list");
     let ids: Vec<&str> = listed.sessions.iter().map(|meta| meta.id.as_str()).collect();
-    assert_eq!(ids, vec!["alpha", "beta"]);
+    assert_eq!(ids, vec!["beta", "zzz", "alpha"]);
+}
+
+#[test]
+fn append_event_bumps_session_to_top_and_equal_timestamps_break_ties_by_id_desc() {
+    let store = FakeStore::default();
+    call(&store, "create_session", &session("s-old", "Old"));
+    call(&store, "create_session", &session("s-mid", "Mid"));
+    call(&store, "create_session", &session("s-new", "New"));
+    call(
+        &store,
+        "append_event",
+        &json!({ "session_id": "s-old", "kind": "user", "payload": { "text": "bump" } }),
+    );
+    let listed: ListSessionsRes =
+        serde_json::from_value(call(&store, "list_sessions", &Value::Null)).expect("list");
+    let ids: Vec<&str> = listed.sessions.iter().map(|meta| meta.id.as_str()).collect();
+    assert_eq!(ids, vec!["s-old", "s-new", "s-mid"]);
+
+    let legacy_store = FakeStore::default();
+    for (id, title) in [("id-a", "A"), ("id-c", "C"), ("id-b", "B")] {
+        block_on(legacy_store.kv_put(
+            "sessions",
+            id,
+            json!({
+                "id": id,
+                "title": title,
+                "parent_session_id": null,
+                "forked_from_seq": null
+            }),
+        ))
+        .expect("seed legacy");
+    }
+    let legacy: ListSessionsRes =
+        serde_json::from_value(call(&legacy_store, "list_sessions", &Value::Null)).expect("list");
+    let legacy_ids: Vec<&str> = legacy.sessions.iter().map(|meta| meta.id.as_str()).collect();
+    assert_eq!(legacy_ids, vec!["id-c", "id-b", "id-a"]);
 }
 
 #[test]

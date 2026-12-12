@@ -19,6 +19,10 @@ pub struct SessionMeta {
     pub kind: SessionKind,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
 }
 
 impl SessionMeta {
@@ -27,6 +31,10 @@ impl SessionMeta {
             || (self.parent_session_id.is_some()
                 && self.forked_from_seq.is_none()
                 && self.kind == SessionKind::Thread)
+    }
+
+    pub fn sort_timestamp_ms(&self) -> u64 {
+        self.updated_at_ms.max(self.created_at_ms)
     }
 }
 

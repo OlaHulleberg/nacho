@@ -1,6 +1,7 @@
 pub(crate) mod navigation;
 mod profile;
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::accounts::ListAccountsRes;
@@ -10,8 +11,8 @@ use nacho_contracts::session::{ListSessionsRes, SessionMeta};
 use nacho_contracts::storage::{KvListReq, KvListRes};
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant,
-    DropdownItem, Justify, MenuDivider, NodeStyle, SurfaceBg, TextSize, UiNode, UiSurface,
-    UiTone, WindowRegion,
+    DropdownItem, Justify, MenuDivider, NodeStyle, OverflowMode, SurfaceBg, TextSize, UiNode,
+    UiSurface, UiTone, WindowRegion,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -202,10 +203,21 @@ fn compact_rail(studio: &StudioState, dock: UiNode) -> UiNode {
     ])
 }
 
+pub(crate) fn compare_sessions_newest_first(left: &SessionMeta, right: &SessionMeta) -> Ordering {
+    right
+        .sort_timestamp_ms()
+        .cmp(&left.sort_timestamp_ms())
+        .then_with(|| right.created_at_ms.cmp(&left.created_at_ms))
+        .then_with(|| right.id.cmp(&left.id))
+}
+
 pub(crate) async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
-    call_json::<_, _, ListSessionsRes>(host, services::SESSION, "list_sessions", &Value::Null)
-        .await
-        .map_or_else(|_| Vec::new(), |response| response.sessions)
+    let mut sessions =
+        call_json::<_, _, ListSessionsRes>(host, services::SESSION, "list_sessions", &Value::Null)
+            .await
+            .map_or_else(|_| Vec::new(), |response| response.sessions);
+    sessions.sort_by(compare_sessions_newest_first);
+    sessions
 }
 
 async fn load_provider_icon<H: Host>(host: &H) -> Option<String> {
@@ -316,7 +328,7 @@ fn expand_running_to_roots(
 fn threads(input: &ThreadListInput<'_>) -> UiNode {
     let query = input.studio.search_query.to_lowercase();
     let archiving = input.sidebar_ui.archiving_session_id.as_deref();
-    let matched: Vec<&SessionMeta> = input
+    let mut matched: Vec<&SessionMeta> = input
         .sessions
         .iter()
         .filter(|session| {
@@ -325,6 +337,7 @@ fn threads(input: &ThreadListInput<'_>) -> UiNode {
                 && matches_thread(session, input.projects.project_name_for(&session.id), &query)
         })
         .collect();
+    matched.sort_by(|left, right| compare_sessions_newest_first(left, right));
     let child_counts = count_running_subagents(input.sessions, input.running_ids);
     let effective_running = expand_running_to_roots(input.sessions, input.running_ids);
     let meta = build_thread_meta(input, &child_counts, &effective_running);
@@ -377,7 +390,7 @@ fn build_thread_meta<'a>(
 
 fn archived_dock(input: &ThreadListInput<'_>) -> Option<UiNode> {
     let query = input.studio.search_query.to_lowercase();
-    let archived: Vec<&SessionMeta> = input
+    let mut archived: Vec<&SessionMeta> = input
         .sessions
         .iter()
         .filter(|session| {
@@ -389,6 +402,7 @@ fn archived_dock(input: &ThreadListInput<'_>) -> Option<UiNode> {
     if archived.is_empty() {
         return None;
     }
+    archived.sort_by(|left, right| compare_sessions_newest_first(left, right));
     let open = input.sidebar_ui.archived_open;
     let toggle = archived_toggle_bar(archived.len(), open);
     if !open {
@@ -502,7 +516,7 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
             || meta.active_root_id == Some(session.id.as_str()));
     let group_id = format!("thread-row-{}", session.id);
 
-    let title = nodes::label(
+    let title = nodes::truncated_label(
         truncate_label(&session.title, 31),
         TextSize::Sm,
         if selected { UiTone::Accent } else { UiTone::Default },
@@ -675,11 +689,12 @@ fn thread_meta_left(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
             align: Some(Align::Center),
             gap: Some(5),
             flex_grow: Some(1),
+            overflow: Some(OverflowMode::Hidden),
             ..NodeStyle::default()
         },
         vec![
             nodes::icon(runtime::icon(&target), 12, UiTone::Muted),
-            nodes::label(summary, TextSize::Xs, UiTone::Muted, false),
+            nodes::truncated_label(summary, TextSize::Xs, UiTone::Muted, false),
         ],
     )
 }
@@ -695,13 +710,13 @@ fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta, group_id: &s
     } else if session.parent_session_id.is_some() {
         let (icon, label) = child_badge(&session.title);
         right_items.push(nodes::icon(icon, 11, UiTone::Muted));
-        right_items.push(nodes::label(label, TextSize::Xs, UiTone::Muted, false));
+        right_items.push(nodes::truncated_label(label, TextSize::Xs, UiTone::Muted, false));
     }
     right_items.push(archive_trigger(session, group_id));
     let child_count = meta.child_counts.get(&session.id).copied().unwrap_or(0);
     if child_count > 0 {
         right_items.push(nodes::icon("bot", 12, UiTone::Warning));
-        right_items.push(nodes::label(
+        right_items.push(nodes::truncated_label(
             format!("+{child_count}"),
             TextSize::Xs,
             UiTone::Warning,
@@ -711,6 +726,15 @@ fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta, group_id: &s
     if let Some(icon) = meta.provider_icon {
         right_items.push(nodes::icon(icon, 15, UiTone::Default));
     }
+    let right = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(5),
+            ..NodeStyle::default()
+        },
+        right_items,
+    );
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -718,9 +742,10 @@ fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta, group_id: &s
             align: Some(Align::Center),
             justify: Some(Justify::Between),
             gap: Some(6),
+            overflow: Some(OverflowMode::Hidden),
             ..NodeStyle::default()
         },
-        vec![left, nodes::row(5, right_items)],
+        vec![left, right],
     )
 }
 

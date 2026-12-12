@@ -123,6 +123,7 @@ fn colored(text: &str, color: &str, size: u16) -> UiNode {
         tone: UiTone::Default,
         bold: false,
         mono: false,
+        truncate: false,
         color: Some(color.into()),
         size_px: Some(size),
         weight: Some(FontWeightSpec::Medium),

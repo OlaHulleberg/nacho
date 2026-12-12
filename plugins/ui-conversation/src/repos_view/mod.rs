@@ -217,6 +217,7 @@ pub(super) fn color_pill(label: &str, bg: &str, border: &str, fg: &str) -> UiNod
             tone: UiTone::Default,
             bold: true,
             mono: false,
+            truncate: false,
             color: Some(fg.to_owned()),
             size_px: Some(10),
             weight: Some(FontWeightSpec::Semibold),

@@ -84,4 +84,33 @@ test("text-wrap: styles wrap text at word boundaries, cap narrow padding, and gr
 
   const leadingRow = allDeclarations(".n-h-between > .n-row:first-child:not(:last-child):has(> :is(.n-v, .n-column))");
   assert.match(leadingRow, /flex: 1 1 0%;/);
+
+  const truncatedRich = allDeclarations(".n-rich.n-truncate");
+  assert.match(truncatedRich, /white-space: nowrap;/);
+  assert.match(truncatedRich, /text-overflow: ellipsis;/);
+  assert.match(truncatedRich, /overflow: hidden;/);
+});
+
+test("text-wrap: rich_text with truncate adds n-truncate class for single-line ellipsis", () => {
+  const ctx = /** @type {any} */ ({
+    state: createClientState(),
+    viewport: { width: 1280, height: 800, coarse: false, mac: false },
+    layout: EMPTY_PLAN,
+    hoverGroups: new Set(),
+    overlays: [],
+    version: 0,
+    inDrawer: false,
+    portalDropdown: null,
+  });
+  const truncated = /** @type {import("../render/h.js").VElement} */ (
+    renderNode(/** @type {any} */ ({ type: "rich_text", value: "nacho · Cloud", size: "xs", tone: "muted", truncate: true }), ctx)
+  );
+  assert.ok(truncated.cls.split(" ").includes("n-rich"));
+  assert.ok(truncated.cls.split(" ").includes("n-truncate"));
+
+  const wrapped = /** @type {import("../render/h.js").VElement} */ (
+    renderNode(/** @type {any} */ ({ type: "rich_text", value: "Long paragraph", size: "sm" }), ctx)
+  );
+  assert.ok(wrapped.cls.split(" ").includes("n-rich"));
+  assert.ok(!wrapped.cls.split(" ").includes("n-truncate"));
 });
