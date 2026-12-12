@@ -668,7 +668,7 @@ fn emit_cli_result_usage(val: &Value, tx: &mpsc::UnboundedSender<Value>) {
     let _ = tx.send(json!({
         "type": "usage",
         "model": model,
-        "input_tokens": input,
+        "input_tokens": input.saturating_add(cached).saturating_add(cache_write),
         "cached_input_tokens": cached,
         "cache_write_tokens": cache_write,
         "output_tokens": output,
@@ -857,6 +857,7 @@ fn extract_completed_thread_item(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -940,5 +941,80 @@ mod tests {
         }
         assert!(events.iter().any(|e| e["type"] == "status" && e["detail"] == "Thinking..."));
         assert!(events.iter().any(|e| e["type"] == "tool_call" && e["tool"] == "read_file"));
+    }
+
+    #[test]
+    fn cli_result_usage_normalizes_input_tokens_to_total_prompt_tokens() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut collector = StreamCollector::default();
+        extract_assistant_stream(
+            &json!({
+                "type": "result",
+                "result": "ok",
+                "total_cost_usd": 0.0125,
+                "usage": {
+                    "input_tokens": 120,
+                    "cache_read_input_tokens": 4_000,
+                    "cache_creation_input_tokens": 500,
+                    "output_tokens": 80
+                },
+                "modelUsage": {
+                    "claude-sonnet-4-6": {
+                        "inputTokens": 120,
+                        "cacheReadInputTokens": 4_000,
+                        "cacheCreationInputTokens": 500,
+                        "outputTokens": 80,
+                        "costUSD": 0.0125
+                    }
+                }
+            }),
+            &tx,
+            &mut collector,
+        );
+        let usage = rx.try_recv().unwrap();
+        assert_eq!(usage["type"], "usage");
+        assert_eq!(usage["model"], "claude-sonnet-4-6");
+        assert_eq!(usage["input_tokens"], 4_620);
+        assert_eq!(usage["cached_input_tokens"], 4_000);
+        assert_eq!(usage["cache_write_tokens"], 500);
+        assert_eq!(usage["output_tokens"], 80);
+        assert_eq!(usage["reported_cost_usd"], 0.0125);
+    }
+
+    #[test]
+    fn cli_model_usage_fallback_sums_total_prompt_tokens_across_models() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut collector = StreamCollector::default();
+        extract_assistant_stream(
+            &json!({
+                "type": "result",
+                "result": "ok",
+                "modelUsage": {
+                    "model-a": {
+                        "inputTokens": 100,
+                        "cacheReadInputTokens": 2_000,
+                        "cacheCreationInputTokens": 300,
+                        "outputTokens": 50,
+                        "costUSD": 0.01
+                    },
+                    "model-b": {
+                        "inputTokens": 40,
+                        "cacheReadInputTokens": 500,
+                        "cacheCreationInputTokens": 60,
+                        "outputTokens": 20,
+                        "costUSD": 0.005
+                    }
+                }
+            }),
+            &tx,
+            &mut collector,
+        );
+        let usage = rx.try_recv().unwrap();
+        assert_eq!(usage["type"], "usage");
+        assert_eq!(usage["input_tokens"], 3_000);
+        assert_eq!(usage["cached_input_tokens"], 2_500);
+        assert_eq!(usage["cache_write_tokens"], 360);
+        assert_eq!(usage["output_tokens"], 70);
+        assert!((usage["reported_cost_usd"].as_f64().unwrap() - 0.015).abs() < 1e-9);
     }
 }

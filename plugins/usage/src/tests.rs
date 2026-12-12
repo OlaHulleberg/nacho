@@ -26,6 +26,7 @@ struct FakeHost {
     emitted: Mutex<Vec<String>>,
     limits_res: Mutex<Option<UsageLimitsRes>>,
     pricing: Mutex<Option<ModelPricing>>,
+    catalog_calls: Mutex<usize>,
 }
 
 impl FakeHost {
@@ -61,6 +62,7 @@ impl FakeHost {
                 }
             }
             (services::MODEL_CATALOG, "lookup") => {
+                *self.catalog_calls.lock().unwrap() += 1;
                 let p = self.pricing.lock().unwrap().clone();
                 Ok(json!({
                     "capabilities": p.map(|pricing| json!({ "pricing": pricing }))
@@ -440,4 +442,156 @@ fn trend_buckets_match_totals_and_preserve_shared_model_identity() {
     assert_eq!(summary.buckets[6].total.tokens, 115);
     assert_eq!(summary.buckets[5].providers["second"].tokens, 115);
     assert_eq!(summary.total_cost_usd, 2.5);
+}
+
+#[test]
+fn cached_and_cache_write_turns_account_tokens_and_cost_without_double_counting() {
+    let now = 1_700_000_000_000;
+    let pricing = ModelPricing {
+        input_per_m: 3.0,
+        output_per_m: 15.0,
+        cache_read_per_m: Some(0.3),
+        cache_write_per_m: Some(3.75),
+    };
+    let direct_anthropic = UsageRecord {
+        timestamp_ms: now,
+        session_id: "sess-direct".to_owned(),
+        turn_id: 1,
+        host_id: "local".to_owned(),
+        provider_id: "anthropic".to_owned(),
+        provider_label: Some("Anthropic".to_owned()),
+        model: "claude-sonnet-4-6".to_owned(),
+        input_tokens: 820_000,
+        cached_input_tokens: 500_000,
+        cache_write_tokens: 200_000,
+        output_tokens: 100_000,
+        reasoning_tokens: 0,
+        reported_cost_usd: None,
+    };
+    let claude_cli = UsageRecord {
+        timestamp_ms: now,
+        session_id: "sess-cli".to_owned(),
+        turn_id: 2,
+        host_id: "local".to_owned(),
+        provider_id: "acp_claude".to_owned(),
+        provider_label: Some("Claude Code".to_owned()),
+        model: "claude-sonnet-4-6".to_owned(),
+        input_tokens: 460_000,
+        cached_input_tokens: 400_000,
+        cache_write_tokens: 50_000,
+        output_tokens: 20_000,
+        reasoning_tokens: 0,
+        reported_cost_usd: None,
+    };
+    let pricing_map = BTreeMap::from([
+        (
+            ("anthropic".to_owned(), "claude-sonnet-4-6".to_owned()),
+            pricing.clone(),
+        ),
+        (
+            ("acp_claude".to_owned(), "claude-sonnet-4-6".to_owned()),
+            pricing,
+        ),
+    ]);
+
+    let direct_summary = aggregate_records(
+        &[direct_anthropic],
+        UsagePeriod::H24,
+        now,
+        &pricing_map,
+        &BTreeMap::new(),
+    );
+    assert_eq!(direct_summary.input_tokens, 120_000);
+    assert_eq!(direct_summary.cached_tokens, 500_000);
+    assert_eq!(direct_summary.cache_write_tokens, 200_000);
+    assert_eq!(direct_summary.output_tokens, 100_000);
+    assert_eq!(direct_summary.total_tokens, 920_000);
+    assert!((direct_summary.total_cost_usd - 2.76).abs() < 1e-6);
+    assert!((direct_summary.cache_savings_usd - 1.35).abs() < 1e-6);
+
+    let cli_summary = aggregate_records(
+        &[claude_cli],
+        UsagePeriod::H24,
+        now,
+        &pricing_map,
+        &BTreeMap::new(),
+    );
+    assert_eq!(cli_summary.input_tokens, 10_000);
+    assert_eq!(cli_summary.cached_tokens, 400_000);
+    assert_eq!(cli_summary.cache_write_tokens, 50_000);
+    assert_eq!(cli_summary.output_tokens, 20_000);
+    assert_eq!(cli_summary.total_tokens, 480_000);
+    assert!((cli_summary.total_cost_usd - 0.6375).abs() < 1e-6);
+    assert!((cli_summary.cache_savings_usd - 1.08).abs() < 1e-6);
+}
+
+#[test]
+fn render_ui_skips_pricing_lookup_on_limits_tab() {
+    let host = FakeHost::default();
+    usage_call(
+        &host,
+        "record_usage",
+        json!({
+            "timestamp_ms": crate::host::now_ms(),
+            "session_id": "sess-1",
+            "provider_id": "direct_p",
+            "model": "model-x",
+            "input_tokens": 100,
+            "output_tokens": 20,
+        }),
+    );
+    usage_action(&host, "set_tab", json!({ "tab": "limits" }));
+    usage_call(&host, "render_ui", Value::Null);
+    assert_eq!(*host.catalog_calls.lock().unwrap(), 0);
+
+    usage_action(&host, "set_tab", json!({ "tab": "cost" }));
+    usage_call(&host, "render_ui", Value::Null);
+    assert_eq!(*host.catalog_calls.lock().unwrap(), 1);
+}
+
+#[test]
+fn refresh_limits_with_harness_id_merges_without_overwriting_other_harnesses() {
+    let host = FakeHost::default();
+    let alpha_v1 = UsageLimitSnapshot {
+        source_id: "acp_alpha".to_owned(),
+        source_label: "Alpha".to_owned(),
+        host_id: "local".to_owned(),
+        plan: Some("pro".to_owned()),
+        ..UsageLimitSnapshot::default()
+    };
+    let beta = UsageLimitSnapshot {
+        source_id: "acp_beta".to_owned(),
+        source_label: "Beta".to_owned(),
+        host_id: "local".to_owned(),
+        plan: Some("max".to_owned()),
+        ..UsageLimitSnapshot::default()
+    };
+    *host.limits_res.lock().unwrap() = Some(UsageLimitsRes {
+        snapshots: vec![alpha_v1, beta],
+    });
+    usage_call(&host, "refresh_limits", Value::Null);
+
+    let alpha_v2 = UsageLimitSnapshot {
+        source_id: "acp_alpha".to_owned(),
+        source_label: "Alpha".to_owned(),
+        host_id: "local".to_owned(),
+        plan: Some("team".to_owned()),
+        ..UsageLimitSnapshot::default()
+    };
+    *host.limits_res.lock().unwrap() = Some(UsageLimitsRes {
+        snapshots: vec![alpha_v2],
+    });
+    usage_call(
+        &host,
+        "refresh_limits",
+        json!({ "harness_id": "alpha", "force": true }),
+    );
+
+    let stored: UsageLimitsRes =
+        serde_json::from_value(usage_call(&host, "get_limits", Value::Null)).unwrap();
+    assert_eq!(stored.snapshots.len(), 2);
+    assert_eq!(stored.snapshots[0].source_id, "acp_alpha");
+    assert_eq!(stored.snapshots[0].plan.as_deref(), Some("team"));
+    assert_eq!(stored.snapshots[1].source_id, "acp_beta");
+    assert_eq!(stored.snapshots[1].plan.as_deref(), Some("max"));
 }

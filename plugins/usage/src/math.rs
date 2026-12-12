@@ -128,6 +128,12 @@ pub(crate) struct UsageSummary {
     pub by_model: Vec<BreakdownRow>,
 }
 
+fn uncached_input_tokens(rec: &UsageRecord) -> u64 {
+    rec.input_tokens
+        .saturating_sub(rec.cached_input_tokens)
+        .saturating_sub(rec.cache_write_tokens)
+}
+
 pub(crate) fn estimate_record_cost(
     rec: &UsageRecord,
     pricing: Option<&ModelPricing>,
@@ -149,19 +155,20 @@ pub(crate) fn estimate_record_cost(
     let Some(p) = pricing else {
         return (0.0, 0.0);
     };
-    let uncached = rec.input_tokens.saturating_sub(rec.cached_input_tokens);
+    let uncached = uncached_input_tokens(rec);
     let read_rate = p.cache_read_per_m.unwrap_or(p.input_per_m);
     let write_rate = p.cache_write_per_m.unwrap_or(p.input_per_m);
     let cost = (uncached as f64 / 1_000_000.0) * p.input_per_m
         + (rec.cached_input_tokens as f64 / 1_000_000.0) * read_rate
         + (rec.cache_write_tokens as f64 / 1_000_000.0) * write_rate
-        + ((rec.output_tokens + rec.reasoning_tokens) as f64 / 1_000_000.0) * p.output_per_m;
+        + (rec.output_tokens.saturating_add(rec.reasoning_tokens) as f64 / 1_000_000.0)
+            * p.output_per_m;
     (cost.max(0.0), savings)
 }
 
 impl UsageSummary {
     fn add_record(&mut self, rec: &UsageRecord, cost: f64, savings: f64) -> u64 {
-        let input = rec.input_tokens.saturating_sub(rec.cached_input_tokens);
+        let input = uncached_input_tokens(rec);
         let tokens = input
             .saturating_add(rec.cached_input_tokens)
             .saturating_add(rec.cache_write_tokens)

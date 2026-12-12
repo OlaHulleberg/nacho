@@ -115,15 +115,19 @@ async fn render_ui<H: Host>(host: &H) -> Result<Value, HostError> {
     let provider_labels = load_provider_labels(host, &records, &cached_limits.snapshots).await;
     let env_options = collect_env_options(&records, &cached_limits.snapshots);
     let filtered_snapshots = filter_snapshots(&cached_limits.snapshots, &state);
-    let filtered_records = filter_records(&records, &state);
-    let pricing_map = load_pricing_map(host, &filtered_records).await;
-    let summary = math::aggregate_records(
-        &filtered_records,
-        state.period,
-        now,
-        &pricing_map,
-        &provider_labels,
-    );
+    let summary = if state.tab == UsageTab::Limits {
+        math::UsageSummary::default()
+    } else {
+        let filtered_records = filter_records(&records, &state);
+        let pricing_map = load_pricing_map(host, &filtered_records).await;
+        math::aggregate_records(
+            &filtered_records,
+            state.period,
+            now,
+            &pricing_map,
+            &provider_labels,
+        )
+    };
     let root = render::render_page(&UsageRenderData {
         state: &state,
         snapshots: &filtered_snapshots,
@@ -297,10 +301,16 @@ async fn perform_refresh_limits<H: Host>(
         .await
     {
         Ok(res) => {
+            let snapshots = if req.harness_id.as_deref().is_some_and(|id| !id.trim().is_empty()) {
+                let existing = store::load_limits(host).await.snapshots;
+                merge_refreshed_snapshots(existing, req.harness_id.as_deref(), &res.snapshots)
+            } else {
+                res.snapshots.clone()
+            };
             store::save_limits(
                 host,
                 &CachedLimits {
-                    snapshots: res.snapshots.clone(),
+                    snapshots,
                     checked_at_ms: checked,
                 },
             )
@@ -325,6 +335,38 @@ async fn perform_refresh_limits<H: Host>(
             })
         }
     }
+}
+
+fn matches_harness_source(source_id: &str, harness_id: &str) -> bool {
+    source_id == harness_id || source_id.strip_prefix("acp_") == Some(harness_id)
+}
+
+fn merge_refreshed_snapshots(
+    existing: Vec<UsageLimitSnapshot>,
+    harness_id: Option<&str>,
+    incoming: &[UsageLimitSnapshot],
+) -> Vec<UsageLimitSnapshot> {
+    let Some(target) = harness_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return incoming.to_vec();
+    };
+    if incoming.is_empty() {
+        return existing
+            .into_iter()
+            .filter(|snap| !matches_harness_source(&snap.source_id, target))
+            .collect();
+    }
+    let mut merged = existing;
+    for snap in incoming {
+        if let Some(pos) = merged
+            .iter()
+            .position(|s| s.source_id == snap.source_id && s.host_id == snap.host_id)
+        {
+            merged[pos] = snap.clone();
+        } else {
+            merged.push(snap.clone());
+        }
+    }
+    merged
 }
 
 async fn load_provider_labels<H: Host>(

@@ -268,7 +268,7 @@ async fn probe_acp_ext_method(
         "jsonrpc": "2.0",
         "id": 2,
         "method": "session/new",
-        "params": { "cwd": "/tmp", "mcpServers": [] },
+        "params": { "cwd": std::env::temp_dir().to_string_lossy().into_owned(), "mcpServers": [] },
     });
     write_line(&mut proc.stdin, &create).await?;
     let session_resp =
