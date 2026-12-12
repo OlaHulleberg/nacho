@@ -15,6 +15,11 @@ use serde_json::{Value, json};
 
 const PLUGIN_ID: &str = "nacho.host.http-local";
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const ACP_STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(20);
+const TURN_STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(45);
+const DEFAULT_STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
+const KEEPALIVE_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 const STREAM_NS: &str = "loop_stream";
@@ -83,10 +88,22 @@ impl LocalHttpPlugin {
 
     async fn request_stream(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: HttpStreamReq = input.parse_json()?;
-        let response = self
+        let header_timeout = stream_header_timeout(&req.protocol);
+        let send_fut = self
             .build_request(&req.method, &req.url, &req.headers, req.body)?
-            .send()
+            .send();
+        let response = tokio::time::timeout(header_timeout, send_fut)
             .await
+            .map_err(|_| {
+                KernelError::plugin(
+                    "http_timeout",
+                    format!(
+                        "request timed out after {}s waiting for response headers: {}",
+                        header_timeout.as_secs(),
+                        req.url
+                    ),
+                )
+            })?
             .map_err(|err| {
                 log_http_failure(&req.method, &req.url, &err);
                 http_err(err)
@@ -419,6 +436,62 @@ fn strip_mcp_tool_prefix(name: &str) -> &str {
     name
 }
 
+fn stream_header_timeout(protocol: &str) -> Duration {
+    match protocol {
+        "acp-proxy" => ACP_STREAM_HEADER_TIMEOUT,
+        "nacho-turn" => TURN_STREAM_HEADER_TIMEOUT,
+        _ => DEFAULT_STREAM_HEADER_TIMEOUT,
+    }
+}
+
+fn stream_idle_timeout(protocol: &str) -> Duration {
+    match protocol {
+        "acp-proxy" | "nacho-turn" => KEEPALIVE_STREAM_IDLE_TIMEOUT,
+        _ => DEFAULT_STREAM_IDLE_TIMEOUT,
+    }
+}
+
+enum StreamStep<I> {
+    Chunk(I),
+    Eof,
+    Cancelled,
+    TimedOut,
+}
+
+async fn next_stream_step<S>(
+    stream: &mut S,
+    ctx: Option<&Context>,
+    session_id: &str,
+    idle_timeout: Duration,
+    last_activity: Instant,
+) -> StreamStep<S::Item>
+where
+    S: futures_util::Stream + Unpin,
+{
+    loop {
+        let remaining = idle_timeout.saturating_sub(last_activity.elapsed());
+        if remaining.is_zero() {
+            return StreamStep::TimedOut;
+        }
+        let step_wait = if ctx.is_some() {
+            remaining.min(CANCEL_CHECK_INTERVAL)
+        } else {
+            remaining
+        };
+        match tokio::time::timeout(step_wait, stream.next()).await {
+            Ok(Some(chunk)) => return StreamStep::Chunk(chunk),
+            Ok(None) => return StreamStep::Eof,
+            Err(_) => {
+                if let Some(ctx) = ctx
+                    && is_cancelled(ctx, session_id).await
+                {
+                    return StreamStep::Cancelled;
+                }
+            }
+        }
+    }
+}
+
 async fn stream_body(
     response: reqwest::Response,
     ctx: Option<Context>,
@@ -426,13 +499,41 @@ async fn stream_body(
 ) -> Result<String, KernelError> {
     let mut stream = response.bytes_stream();
     let mut tracker = StreamTracker::new();
-    while let Some(next) = stream.next().await {
-        let bytes = next.map_err(http_err)?;
-        tracker.push_chunk(&String::from_utf8_lossy(&bytes), spec);
-        if let Some(ref ctx) = ctx
-            && tick_stream(ctx, spec.session_id, &mut tracker).await
+    let idle_timeout = stream_idle_timeout(spec.protocol);
+    let mut last_activity = Instant::now();
+    loop {
+        match next_stream_step(
+            &mut stream,
+            ctx.as_ref(),
+            spec.session_id,
+            idle_timeout,
+            last_activity,
+        )
+        .await
         {
-            break;
+            StreamStep::Chunk(next) => {
+                let bytes = next.map_err(http_err)?;
+                last_activity = Instant::now();
+                tracker.push_chunk(&String::from_utf8_lossy(&bytes), spec);
+                if let Some(ref ctx) = ctx
+                    && tick_stream(ctx, spec.session_id, &mut tracker).await
+                {
+                    break;
+                }
+            }
+            StreamStep::Eof | StreamStep::Cancelled => break,
+            StreamStep::TimedOut => {
+                if let Some(ref ctx) = ctx {
+                    flush_final(ctx, &mut tracker).await;
+                }
+                return Err(KernelError::plugin(
+                    "http_timeout",
+                    format!(
+                        "stream stalled after {}s without data",
+                        idle_timeout.as_secs()
+                    ),
+                ));
+            }
         }
     }
     if let Some(ref ctx) = ctx {

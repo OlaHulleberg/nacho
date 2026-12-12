@@ -26,6 +26,8 @@ struct FakeHost {
     fail_first_cmd_504: Mutex<bool>,
     fail_health_probe: Mutex<bool>,
     last_health_timeout_ms: Mutex<Option<u64>>,
+    last_boat_timeout_ms: Mutex<Option<u64>>,
+    vm_commands: Mutex<Vec<String>>,
     shell_branch: Mutex<Option<String>>,
 }
 
@@ -42,12 +44,25 @@ impl FakeHost {
         })
     }
 
+    fn record_vm_command(&self, req: &HttpRequest) {
+        if let Some(cmd) = req
+            .body
+            .as_deref()
+            .and_then(|b| serde_json::from_str::<Value>(b).ok())
+            .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_owned))
+        {
+            self.vm_commands.lock().unwrap().push(cmd);
+        }
+    }
+
     fn handle_http(&self, input: Value) -> Result<Value, HostError> {
         let req: HttpRequest = serde_json::from_value(input).unwrap();
         if req.url.ends_with("/health") {
             return self.handle_health_probe(&req);
         }
+        *self.last_boat_timeout_ms.lock().unwrap() = req.timeout_ms;
         if req.url.ends_with("/commands") {
+            self.record_vm_command(&req);
             let mut fail_once = self.fail_first_cmd_504.lock().unwrap();
             if *fail_once {
                 *fail_once = false;
@@ -389,4 +404,33 @@ fn cached_url_probe_uses_4s_timeout_and_auto_resumes_when_unreachable() {
     assert_eq!(*host.last_health_timeout_ms.lock().unwrap(), Some(4_000));
     assert_eq!(ep.endpoint_url, "https://bx-acp-1-7430.on.boat.dev");
     assert_eq!(*host.resumed.lock().unwrap(), 1);
+}
+
+#[test]
+fn force_refresh_restarts_proxy_and_skips_synthetic_loop_status() {
+    let host = FakeHost::default();
+    block_on(api::mount(&host)).unwrap();
+    let _ = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "ensure_endpoint",
+        encode(&EnsureAcpEndpointReq {
+            session_id: "list-models".to_owned(),
+            idle_timeout_secs: 300,
+            force_refresh: true,
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    assert!(
+        !host
+            .kv
+            .lock()
+            .unwrap()
+            .contains_key(&("loop_status".to_owned(), "list-models".to_owned()))
+    );
+    assert!(host.last_boat_timeout_ms.lock().unwrap().is_some());
+    let cmds = host.vm_commands.lock().unwrap().clone();
+    assert!(cmds.iter().any(|c| c.contains("pkill -x nacho-acp-proxy")));
+    assert!(cmds.iter().any(|c| c.contains("Authorization: Bearer $NACHO_ACP_TOKEN")));
 }

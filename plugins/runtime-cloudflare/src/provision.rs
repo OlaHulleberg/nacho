@@ -7,7 +7,7 @@ const WORKER_DIR: &str = "plugins/runtime-cloudflare/worker";
 const WORKER_NAME: &str = "nacho-host-cf";
 const R2_BUCKET: &str = "nacho-storage";
 const SHELL_TIMEOUT_MS: u64 = 600_000;
-pub(crate) const REQUIRED_WORKER_API: u32 = 4;
+pub(crate) const REQUIRED_WORKER_API: u32 = 5;
 
 pub(crate) struct ProvisionedWorker {
     pub account: String,

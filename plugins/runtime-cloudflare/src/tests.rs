@@ -819,5 +819,61 @@ fn ensure_worker_current_skips_deploy_when_remote_health_is_current() {
     assert!(host.shell_requests().is_empty());
 }
 
+#[test]
+fn turn_status_heals_stale_running_status_when_worker_reports_idle() {
+    use nacho_contracts::tools::TurnStatusRes;
+
+    let host = with_config();
+    host.store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            ("loop_status".to_owned(), "s-stale".to_owned()),
+            json!({
+                "running": true,
+                "external": true,
+                "step": 0,
+                "detail": "Starting Mistral Vibe..."
+            }),
+        );
+    *host.http.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
+        "status": 200,
+        "headers": {},
+        "body": json!({
+            "session_id": "s-stale",
+            "running": false,
+            "step": 0,
+            "detail": Value::Null
+        }).to_string()
+    }));
+    let value = dispatch(&host, "turn_status", json!({ "session_id": "s-stale" })).expect("status");
+    let res: TurnStatusRes = decode(value).expect("decode");
+    assert!(!res.running);
+    let stored = host
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&("loop_status".to_owned(), "s-stale".to_owned()))
+        .cloned()
+        .expect("stored status");
+    assert_eq!(stored["running"], json!(false));
+    let reqs = host.http_requests();
+    assert!(
+        reqs.iter()
+            .any(|r| r["url"].as_str().is_some_and(|u| u.ends_with("/sessions/s-stale/turn/status")))
+    );
+}
+
+#[test]
+fn turn_status_idle_avoids_network_probe() {
+    use nacho_contracts::tools::TurnStatusRes;
+
+    let host = with_config();
+    let value = dispatch(&host, "turn_status", json!({ "session_id": "s-idle" })).expect("status");
+    let res: TurnStatusRes = decode(value).expect("decode");
+    assert!(!res.running);
+    assert!(host.http_requests().is_empty());
+}
+
 #[path = "tests_auth.rs"]
 mod tests_auth;

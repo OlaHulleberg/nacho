@@ -4,7 +4,7 @@ use nacho_contracts::projects::{ShellRunReq, ShellRunRes};
 use nacho_contracts::services;
 use serde_json::{Value, json};
 
-use crate::api::{BoatAcpConfig, boat_json, report_status, shell_quote};
+use crate::api::{BoatAcpConfig, BoatHttpReq, boat_json_with, report_status, shell_quote};
 use crate::host::{Host, HostError, call_json};
 
 const PROXY_REPO_ARCHIVE_BASE: &str = "https://github.com/OlaHulleberg/nacho/archive/refs/heads";
@@ -30,32 +30,42 @@ pub(crate) struct ProxyInstallSpec {
     pub source_refs: Vec<String>,
 }
 
+pub(crate) struct EnsureProxyOpts<'a> {
+    pub sandbox_id: &'a str,
+    pub idle_secs: u64,
+    pub session_id: Option<&'a str>,
+    pub force_restart: bool,
+}
+
 pub(crate) async fn ensure_proxy_ready<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
-    sandbox_id: &str,
-    idle_secs: u64,
-    session_id: Option<&str>,
+    opts: &EnsureProxyOpts<'_>,
 ) -> Result<(), HostError> {
-    let state = probe_proxy(host, cfg, sandbox_id).await?;
-    if state == ProxyProbe::Ready {
+    let state = probe_proxy(host, cfg, opts.sandbox_id).await?;
+    if state == ProxyProbe::Ready && !opts.force_restart {
         return Ok(());
     }
-    if state == ProxyProbe::Stopped {
-        if start_proxy_with_status(host, cfg, sandbox_id, idle_secs, session_id).await? {
+    if matches!(state, ProxyProbe::Stopped | ProxyProbe::Ready) {
+        if start_proxy_with_status(host, cfg, opts.sandbox_id, opts.idle_secs, opts.session_id)
+            .await?
+        {
             return Ok(());
         }
-        install_or_update(host, cfg, sandbox_id, true, session_id).await?;
+        install_or_update(host, cfg, opts.sandbox_id, true, opts.session_id).await?;
     } else {
         let outdated = state == ProxyProbe::Outdated;
-        install_or_update(host, cfg, sandbox_id, outdated, session_id).await?;
+        install_or_update(host, cfg, opts.sandbox_id, outdated, opts.session_id).await?;
     }
-    if start_proxy_with_status(host, cfg, sandbox_id, idle_secs, session_id).await? {
+    if start_proxy_with_status(host, cfg, opts.sandbox_id, opts.idle_secs, opts.session_id).await?
+    {
         return Ok(());
     }
     if state == ProxyProbe::Missing {
-        install_or_update(host, cfg, sandbox_id, true, session_id).await?;
-        if start_proxy_with_status(host, cfg, sandbox_id, idle_secs, session_id).await? {
+        install_or_update(host, cfg, opts.sandbox_id, true, opts.session_id).await?;
+        if start_proxy_with_status(host, cfg, opts.sandbox_id, opts.idle_secs, opts.session_id)
+            .await?
+        {
             return Ok(());
         }
     }
@@ -84,11 +94,28 @@ async fn probe_proxy<H: Host>(
 ) -> Result<ProxyProbe, HostError> {
     let port = cfg.proxy_port;
     let bin = shell_quote(&cfg.start_command);
+    let mut env = BTreeMap::new();
+    let has_token = !cfg.proxy_token.trim().is_empty();
+    if has_token {
+        env.insert(
+            "NACHO_ACP_TOKEN".to_owned(),
+            cfg.proxy_token.trim().to_owned(),
+        );
+    }
+    let (curl_auth, auth_check) = if has_token {
+        (
+            "-H \"Authorization: Bearer $NACHO_ACP_TOKEN\"",
+            "&& printf '%s' \"$H\" | grep -q '\"version\"'",
+        )
+    } else {
+        ("", "")
+    };
     let cmd = format!(
         "export PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\"; \
-         H=$(curl -sf http://127.0.0.1:{port}/health 2>/dev/null || true); \
+         H=$(curl -sf --max-time 4 {curl_auth} http://127.0.0.1:{port}/health 2>/dev/null || true); \
          API=$(printf '%s' \"$H\" | sed -n 's/.*\"proxy_api\":[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p'); \
-         if [ -n \"$API\" ] && [ \"$API\" -ge {MIN_PROXY_API} ]; then echo READY; exit 0; fi; \
+         if [ -n \"$API\" ] && [ \"$API\" -ge {MIN_PROXY_API} ] {auth_check}; then echo READY; exit 0; fi; \
+         if [ -n \"$H\" ] && [ -n \"$API\" ] && [ \"$API\" -ge {MIN_PROXY_API} ]; then echo STOPPED; exit 0; fi; \
          if [ -n \"$H\" ]; then echo OUTDATED; exit 0; fi; \
          if command -v {bin} >/dev/null 2>&1 || [ -x {bin} ]; then echo STOPPED; exit 0; fi; \
          echo MISSING"
@@ -99,7 +126,7 @@ async fn probe_proxy<H: Host>(
         sandbox_id,
         VmCmd {
             command: &cmd,
-            env: BTreeMap::new(),
+            env,
             timeout_secs: 30,
             detached: false,
         },
@@ -558,5 +585,16 @@ async fn run_vm_cmd<H: Host>(
         obj.insert("detached".to_owned(), Value::Bool(true));
     }
     let path = format!("/sandboxes/{sandbox_id}/commands");
-    boat_json(host, cfg, "POST", &path, Some(body)).await
+    let timeout_ms = spec.timeout_secs.saturating_add(30).saturating_mul(1_000);
+    boat_json_with(
+        host,
+        cfg,
+        BoatHttpReq {
+            method: "POST",
+            path: &path,
+            body: Some(body),
+            timeout_ms,
+        },
+    )
+    .await
 }

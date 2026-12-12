@@ -209,6 +209,7 @@ fn is_syncable_kv(namespace: &str) -> bool {
             | "ui_state"
             | "loop_stream"
             | "exec_stream"
+            | "mcp_turn_tokens"
             | "repo_hydration"
             | "sandbox_meta"
             | "orchestration_meta"

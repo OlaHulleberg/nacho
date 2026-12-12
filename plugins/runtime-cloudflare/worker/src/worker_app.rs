@@ -1,11 +1,15 @@
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::{
     container_cf, exec_cf, http_cf, kernel_control_cf, mcp_cf, sandbox_cf, storage_do, stream_cf,
     workspace_cache_cf,
 };
 
+use futures_channel::oneshot;
+use futures_util::future::{Either, select};
+use futures_util::pin_mut;
 use llm::LlmNativePlugin;
 use nacho_accounts::AccountsNativePlugin;
 use nacho_codemode::CodeModeNativePlugin;
@@ -16,6 +20,8 @@ use nacho_contracts::runtime::ComputeState;
 use nacho_contracts::sandbox::SandboxSessionReq;
 use nacho_contracts::services;
 use nacho_contracts::session::GetEventsReq;
+use nacho_contracts::storage::KvPutReq;
+use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use nacho_durable_loop::DurableLoopNativePlugin;
 use nacho_github::GithubNativePlugin;
@@ -61,7 +67,8 @@ const SESSION_BINDING: &str = "NACHO_SESSION";
 const API_TOKEN_SECRET: &str = "NACHO_API_TOKEN";
 const NOT_FOUND: &str = "not_found";
 const UI_OBJECT: &str = "ui";
-const WORKER_API_VERSION: u32 = 4;
+const WORKER_API_VERSION: u32 = 5;
+const SSE_KEEPALIVE_SECS: u64 = 15;
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
@@ -330,6 +337,7 @@ impl NachoSessionDo {
     ) -> Result<Response, KernelError> {
         let mut turn: RunTurnReq = read_json(req).await?;
         turn.session_id = session_id.to_owned();
+        let _guard = self.hub.begin_turn(session_id);
         let output = kernel
             .call_service(services::LOOP, "run_turn", Payload::json(&turn)?)
             .await?;
@@ -344,21 +352,17 @@ impl NachoSessionDo {
         payload: Result<Payload, KernelError>,
     ) -> Result<Response, KernelError> {
         let (sink_id, tx, rx) = self.hub.open(session_id);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        spawn_sse_keepalive(tx.clone(), stop_rx);
         let kernel = kernel.clone();
         let hub = self.hub.clone();
+        let sid = session_id.to_owned();
         wasm_bindgen_futures::spawn_local(async move {
-            let frame = match payload {
-                Ok(input) => match kernel.call_service(services::LOOP, method, input).await {
-                    Ok(out) => match out.parse_json::<Value>() {
-                        Ok(val) => json!({ "type": "done", "turn": val }),
-                        Err(err) => json!({ "type": "error", "message": err.to_string() }),
-                    },
-                    Err(err) => json!({ "type": "error", "message": err.to_string() }),
-                },
-                Err(err) => json!({ "type": "error", "message": err.to_string() }),
-            };
+            let _guard = hub.begin_turn(&sid);
+            let frame = run_loop_frame(&kernel, method, payload).await;
             let _ = tx.unbounded_send(Ok(sse_frame(&frame)));
             hub.close(sink_id);
+            let _ = stop_tx.send(());
             drop(tx);
         });
         let mut response = Response::from_stream(rx).map_err(worker_failure)?;
@@ -405,10 +409,36 @@ impl NachoSessionDo {
     ) -> Result<Response, KernelError> {
         let mut resume: ResumeReq = read_json(req).await?;
         resume.session_id = session_id.to_owned();
+        let _guard = self.hub.begin_turn(session_id);
         let output = kernel
             .call_service(services::LOOP, "resume", Payload::json(&resume)?)
             .await?;
         payload_response(output)
+    }
+
+    async fn turn_status(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+    ) -> Result<Response, KernelError> {
+        let req = TurnStatusReq {
+            session_id: session_id.to_owned(),
+        };
+        let mut status = kernel
+            .call_service(services::LOOP, "turn_status", Payload::json(&req)?)
+            .await
+            .ok()
+            .and_then(|out| out.parse_json::<TurnStatusRes>().ok())
+            .unwrap_or_else(|| TurnStatusRes {
+                session_id: session_id.to_owned(),
+                ..TurnStatusRes::default()
+            });
+        if status.running && !self.hub.is_turn_active(session_id) {
+            clear_stale_loop_status(kernel, session_id).await;
+            status.running = false;
+            status.detail = None;
+        }
+        json_response(&status, 200)
     }
 
     async fn get_events(
@@ -695,6 +725,7 @@ impl NachoSessionDo {
     ) -> Result<Response, KernelError> {
         match endpoint {
             "status" => self.status(kernel),
+            "turn/status" => self.turn_status(kernel, session_id).await,
             "events" => self.get_events(kernel, session_id, req).await,
             "workspace" => self.get_workspace(kernel, session_id).await,
             "compute/status" => self.compute_status(kernel, session_id).await,
@@ -744,5 +775,59 @@ impl DurableObject for NachoSessionDo {
             Ok(response) => Ok(response),
             Err(error) => error_response(&error),
         }
+    }
+}
+
+async fn run_loop_frame(
+    kernel: &Kernel,
+    method: &'static str,
+    payload: Result<Payload, KernelError>,
+) -> Value {
+    match payload {
+        Ok(input) => match kernel.call_service(services::LOOP, method, input).await {
+            Ok(out) => match out.parse_json::<Value>() {
+                Ok(val) => json!({ "type": "done", "turn": val }),
+                Err(err) => json!({ "type": "error", "message": err.to_string() }),
+            },
+            Err(err) => json!({ "type": "error", "message": err.to_string() }),
+        },
+        Err(err) => json!({ "type": "error", "message": err.to_string() }),
+    }
+}
+
+fn spawn_sse_keepalive(
+    tx: futures_channel::mpsc::UnboundedSender<stream_cf::SseChunk>,
+    mut stop_rx: oneshot::Receiver<()>,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        loop {
+            let delay = worker::Delay::from(Duration::from_secs(SSE_KEEPALIVE_SECS));
+            pin_mut!(delay);
+            match select(&mut stop_rx, delay).await {
+                Either::Left(_) => break,
+                Either::Right(_) => {
+                    if tx.unbounded_send(Ok(b": keepalive\n\n".to_vec())).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn clear_stale_loop_status(kernel: &Kernel, session_id: &str) {
+    let req = KvPutReq {
+        namespace: "loop_status".to_owned(),
+        key: session_id.to_owned(),
+        value: json!({
+            "running": false,
+            "step": 0,
+            "detail": Value::Null,
+        }),
+    };
+    if let Ok(payload) = Payload::json(&req) {
+        let _ = kernel
+            .call_service(services::STORAGE, "kv_put", payload)
+            .await;
     }
 }

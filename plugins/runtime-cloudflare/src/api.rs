@@ -134,6 +134,7 @@ async fn dispatch_runtime<H: Host>(
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
         "cancel_turn" => cancel::cancel_turn(host, decode(input)?).await,
+        "turn_status" => cancel::turn_status(host, decode(input)?).await,
         "compute_status" => compute_status(host, decode(input)?).await,
         "sleep_compute" => sleep_compute(host, decode(input)?).await,
         "pull_changes" => pull_changes(host, decode(input)?).await,
@@ -400,6 +401,7 @@ struct StreamTurnOutcome {
 
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
+    let _turn_guard = cancel::begin_local_turn(&request.session_id);
     begin_turn_local(host, &request).await?;
     let config = update::ensure_worker_current(host, config, Some(&request.session_id)).await;
     let result = run_turn_synced(host, &config, &request).await;
@@ -486,7 +488,7 @@ async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(),
     emit_updated(host).await
 }
 
-async fn finish_turn_local<H: Host>(host: &H, session_id: &str) {
+pub(crate) async fn finish_turn_local<H: Host>(host: &H, session_id: &str) {
     clear_loop_stream(host, session_id).await;
     clear_exec_stream(host, session_id).await;
     set_loop_status(host, session_id, false, None).await;
@@ -536,7 +538,8 @@ async fn execute_turn_with_recovery<H: Host>(
 
 pub(crate) fn is_transient_do_reset(error: &HostError) -> bool {
     let lower = error.message.to_ascii_lowercase();
-    lower.contains("durable object reset")
+    error.code == "cloudflare_stream_incomplete"
+        || lower.contains("durable object reset")
         || lower.contains("code was updated")
         || lower.contains("durable object is overloaded")
         || lower.contains("unexpected eof")
@@ -667,10 +670,17 @@ fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
 }
 
 fn parse_stream_turn(body: &str) -> Result<StreamTurnOutcome, HostError> {
+    let mut saw_sse_line = false;
     for line in body.lines() {
-        let Some(data) = line.trim().strip_prefix("data:") else {
+        let trimmed = line.trim();
+        if trimmed.starts_with(':') {
+            saw_sse_line = true;
+            continue;
+        }
+        let Some(data) = trimmed.strip_prefix("data:") else {
             continue;
         };
+        saw_sse_line = true;
         let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
             continue;
         };
@@ -693,6 +703,12 @@ fn parse_stream_turn(body: &str) -> Result<StreamTurnOutcome, HostError> {
             }
             _ => {}
         }
+    }
+    if saw_sse_line || body.trim().is_empty() {
+        return Err(HostError::new(
+            "cloudflare_stream_incomplete",
+            "Cloud turn stream closed before completion",
+        ));
     }
     let turn = serde_json::from_str(body)
         .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))?;
@@ -723,6 +739,7 @@ async fn set_loop_status<H: Host>(
 
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
+    let _turn_guard = cancel::begin_local_turn(&request.session_id);
     set_loop_phase(host, &request.session_id, "Resuming in Cloud...").await;
     let url = worker_endpoint(&config, &request.session_id, "resume");
     let result: Result<TurnRes, HostError> = post_json(host, &config, &url, &request).await;
@@ -733,7 +750,11 @@ async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostErro
     encode(&response)
 }
 
-async fn sync_remote_events<H: Host>(host: &H, config: &CloudflareConfig, session_id: &str) {
+pub(crate) async fn sync_remote_events<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) {
     let local_req = GetEventsReq {
         session_id: session_id.to_owned(),
         after_seq: 0,
