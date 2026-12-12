@@ -12,19 +12,12 @@ pub(crate) const SURFACE_ID: &str = "nacho.ui.shell.window-root";
 
 pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let studio = state::load(host).await.unwrap_or_default();
-    let main_slot = resolve_main_slot(host, &studio.active_view).await;
-    let left_nodes = extensions::render_slot(host, "left_rail")
-        .await
-        .unwrap_or_default();
-    let main_nodes = extensions::render_slot(host, &main_slot)
-        .await
-        .unwrap_or_default();
-    let bar_nodes = extensions::render_slot(host, "status_bar")
-        .await
-        .unwrap_or_default();
-    let overlay_nodes = extensions::render_slot(host, "overlay")
-        .await
-        .unwrap_or_default();
+    let meta = extensions::load_slot_meta(host).await.unwrap_or_default();
+    let main_slot = resolve_main_slot_from_views(&meta.views, &studio.active_view);
+    let left_nodes = extensions::render_slot_with_meta(host, &meta, "left_rail").await;
+    let main_nodes = extensions::render_slot_with_meta(host, &meta, &main_slot).await;
+    let bar_nodes = extensions::render_slot_with_meta(host, &meta, "status_bar").await;
+    let overlay_nodes = extensions::render_slot_with_meta(host, &meta, "overlay").await;
     encode(&assemble_surface(
         visible_rail(&studio, left_nodes, &main_nodes),
         main_nodes,
@@ -87,11 +80,4 @@ pub(crate) fn resolve_main_slot_from_views(
         .find(|view| view.id == active_view && !view.slot.trim().is_empty())
         .map(|view| view.slot.clone())
         .unwrap_or_else(|| "center_stage".to_owned())
-}
-
-async fn resolve_main_slot<H: Host>(host: &H, active_view: &str) -> String {
-    let Ok(ext) = extensions::list_extensions(host).await else {
-        return "center_stage".to_owned();
-    };
-    resolve_main_slot_from_views(&ext.views, active_view)
 }
