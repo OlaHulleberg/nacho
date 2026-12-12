@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -13,7 +13,7 @@ use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, P
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use crate::WasmtimeLoader;
@@ -46,10 +46,43 @@ impl StoredWasmRecord {
     }
 }
 
+enum ReloadMode {
+    LoadOrReload,
+    ReloadOnly,
+}
+
+struct DeferredReload {
+    plugin_id: String,
+    instance: Arc<dyn PluginInstance>,
+    bytes: Vec<u8>,
+    mode: ReloadMode,
+    clear_disabled: bool,
+}
+
+struct PendingReloadGuard {
+    plugin_id: String,
+    pending: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl Drop for PendingReloadGuard {
+    fn drop(&mut self) {
+        let mut map = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = map.get_mut(&self.plugin_id) {
+            if *count <= 1 {
+                map.remove(&self.plugin_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 pub struct KernelControlPlugin {
     kernel: Kernel,
     loader: Option<Arc<WasmtimeLoader>>,
     persisted_cache: PersistedCache,
+    reload_tx: Mutex<Option<mpsc::UnboundedSender<DeferredReload>>>,
+    pending_reloads: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl KernelControlPlugin {
@@ -58,6 +91,8 @@ impl KernelControlPlugin {
             kernel,
             loader: None,
             persisted_cache: Arc::new(RwLock::new(None)),
+            reload_tx: Mutex::new(None),
+            pending_reloads: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -66,6 +101,8 @@ impl KernelControlPlugin {
             kernel,
             loader: Some(loader),
             persisted_cache: Arc::new(RwLock::new(None)),
+            reload_tx: Mutex::new(None),
+            pending_reloads: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -76,7 +113,8 @@ impl KernelControlPlugin {
         if records.is_empty() {
             return;
         }
-        let compiled = compile_persisted_concurrently(&self.kernel, self.loader.as_ref(), records).await;
+        let compiled =
+            compile_persisted_concurrently(&self.kernel, self.loader.as_ref(), records).await;
         for instance in order_by_dependencies(compiled) {
             let plugin_id = instance.describe().id;
             if let Err(error) = self
@@ -104,15 +142,7 @@ impl KernelControlPlugin {
     async fn load_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: PluginLoadReq = input.parse_json()?;
         let bytes = decode_wasm(&request.wasm_base64)?;
-        let instance = load_wasm_instance(&self.kernel, self.loader.as_ref(), &bytes).await?;
-        let (plugin_id, reloaded) = self
-            .kernel
-            .load_or_reload_instance(instance, Payload::empty())
-            .await?;
-        persist_wasm(&self.kernel, &self.persisted_cache, &plugin_id, &bytes).await;
-        set_disabled_flag(&self.kernel, &plugin_id, false).await;
-        emit_ui_updated(&self.kernel).await;
-        Payload::json(&json!({ "plugin_id": plugin_id, "reloaded": reloaded }))
+        self.load_or_defer_bytes(bytes).await
     }
 
     async fn load_plugin_file(&self, input: Payload) -> Result<Payload, KernelError> {
@@ -123,7 +153,28 @@ impl KernelControlPlugin {
         }
         let bytes = std::fs::read(trimmed)
             .map_err(|error| KernelError::plugin("read_failed", format!("{trimmed}: {error}")))?;
+        self.load_or_defer_bytes(bytes).await
+    }
+
+    async fn load_or_defer_bytes(&self, bytes: Vec<u8>) -> Result<Payload, KernelError> {
         let instance = load_wasm_instance(&self.kernel, self.loader.as_ref(), &bytes).await?;
+        let manifest = instance.describe();
+        let plugin_id = manifest.id.clone();
+        if self.should_defer_reload(&manifest) {
+            let reloaded = self.kernel.has_plugin(&plugin_id);
+            self.enqueue_reload(DeferredReload {
+                plugin_id: plugin_id.clone(),
+                instance,
+                bytes,
+                mode: ReloadMode::LoadOrReload,
+                clear_disabled: true,
+            });
+            return Payload::json(&json!({
+                "plugin_id": plugin_id,
+                "reloaded": reloaded,
+                "scheduled": true,
+            }));
+        }
         let (plugin_id, reloaded) = self
             .kernel
             .load_or_reload_instance(instance, Payload::empty())
@@ -138,6 +189,26 @@ impl KernelControlPlugin {
         let request: PluginReloadReq = input.parse_json()?;
         let bytes = decode_wasm(&request.wasm_base64)?;
         let instance = load_wasm_instance(&self.kernel, self.loader.as_ref(), &bytes).await?;
+        let manifest = instance.describe();
+        if manifest.id != request.plugin_id {
+            return Err(KernelError::PluginIdMismatch {
+                expected: request.plugin_id,
+                actual: manifest.id,
+            });
+        }
+        if self.should_defer_reload(&manifest) {
+            self.enqueue_reload(DeferredReload {
+                plugin_id: request.plugin_id.clone(),
+                instance,
+                bytes,
+                mode: ReloadMode::ReloadOnly,
+                clear_disabled: false,
+            });
+            return Payload::json(&json!({
+                "reloaded": request.plugin_id,
+                "scheduled": true,
+            }));
+        }
         self.kernel
             .reload_plugin(&request.plugin_id, instance, None)
             .await?;
@@ -189,29 +260,126 @@ impl KernelControlPlugin {
     async fn schedule_reload_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: PluginReloadReq = input.parse_json()?;
         let bytes = decode_wasm(&request.wasm_base64)?;
-        let plugin_id = request.plugin_id;
-        let target = plugin_id.clone();
-        let kernel = self.kernel.clone();
-        let loader = self.loader.clone();
-        let cache = Arc::clone(&self.persisted_cache);
-        std::mem::drop(tokio::spawn(async move {
-            tokio::task::yield_now().await;
-            let loaded = load_wasm_instance(&kernel, loader.as_ref(), &bytes).await;
-            let reloaded = match loaded {
-                Ok(instance) => kernel.reload_plugin(&target, instance, None).await,
-                Err(error) => Err(error),
-            };
-            match reloaded {
-                Ok(()) => {
-                    persist_wasm(&kernel, &cache, &target, &bytes).await;
-                    emit_ui_updated(&kernel).await;
-                }
-                Err(error) => {
-                    tracing::warn!(plugin = %target, error = %error, "scheduled plugin reload failed");
-                }
+        let instance = load_wasm_instance(&self.kernel, self.loader.as_ref(), &bytes).await?;
+        let manifest = instance.describe();
+        if manifest.id != request.plugin_id {
+            return Err(KernelError::PluginIdMismatch {
+                expected: request.plugin_id,
+                actual: manifest.id,
+            });
+        }
+        self.enqueue_reload(DeferredReload {
+            plugin_id: request.plugin_id.clone(),
+            instance,
+            bytes,
+            mode: ReloadMode::ReloadOnly,
+            clear_disabled: false,
+        });
+        Payload::json(&json!({ "scheduled": true, "plugin_id": request.plugin_id }))
+    }
+
+    fn should_defer_reload(&self, manifest: &Manifest) -> bool {
+        if is_active_or_pending(&manifest.id, &self.pending_reloads) {
+            return true;
+        }
+        let mut required = manifest.requires.clone();
+        for existing in self.kernel.plugin_requires(&manifest.id) {
+            if !required.contains(&existing) {
+                required.push(existing);
             }
-        }));
-        Payload::json(&json!({ "scheduled": true, "plugin_id": plugin_id }))
+        }
+        self.kernel
+            .providers_for_services(&required)
+            .iter()
+            .any(|provider| is_active_or_pending(provider, &self.pending_reloads))
+    }
+
+    fn enqueue_reload(&self, job: DeferredReload) {
+        let plugin_id = job.plugin_id.clone();
+        {
+            let mut pending = self
+                .pending_reloads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *pending.entry(plugin_id.clone()).or_insert(0) += 1;
+        }
+        let mut guard = self
+            .reload_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let needs_worker = guard.as_ref().is_none_or(mpsc::UnboundedSender::is_closed);
+        if needs_worker {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let kernel = self.kernel.clone();
+            let persisted_cache = Arc::clone(&self.persisted_cache);
+            let pending = Arc::clone(&self.pending_reloads);
+            std::mem::drop(tokio::spawn(run_deferred_reloads(
+                kernel,
+                persisted_cache,
+                pending,
+                rx,
+            )));
+            *guard = Some(tx);
+        }
+        if let Some(tx) = guard.as_ref()
+            && tx.send(job).is_err()
+        {
+            let _drop_guard = PendingReloadGuard {
+                plugin_id,
+                pending: Arc::clone(&self.pending_reloads),
+            };
+            tracing::warn!("deferred plugin reload channel closed");
+        }
+    }
+}
+
+fn is_active_or_pending(plugin_id: &str, pending: &Mutex<HashMap<String, usize>>) -> bool {
+    if nacho_kernel::dispatch::is_plugin_in_call_stack(plugin_id) {
+        return true;
+    }
+    pending
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(plugin_id)
+}
+
+async fn run_deferred_reloads(
+    kernel: Kernel,
+    persisted_cache: PersistedCache,
+    pending: Arc<Mutex<HashMap<String, usize>>>,
+    mut rx: mpsc::UnboundedReceiver<DeferredReload>,
+) {
+    while let Some(job) = rx.recv().await {
+        let _guard = PendingReloadGuard {
+            plugin_id: job.plugin_id.clone(),
+            pending: Arc::clone(&pending),
+        };
+        tokio::task::yield_now().await;
+        let result = match job.mode {
+            ReloadMode::ReloadOnly => {
+                kernel.reload_plugin(&job.plugin_id, job.instance, None).await
+            }
+            ReloadMode::LoadOrReload => kernel
+                .load_or_reload_instance(job.instance, Payload::empty())
+                .await
+                .map(|_| ()),
+        };
+        match result {
+            Ok(()) => {
+                persist_wasm(&kernel, &persisted_cache, &job.plugin_id, &job.bytes).await;
+                if job.clear_disabled {
+                    set_disabled_flag(&kernel, &job.plugin_id, false).await;
+                }
+                emit_ui_updated(&kernel).await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    plugin = %job.plugin_id,
+                    error = %error,
+                    "deferred plugin reload failed"
+                );
+            }
+        }
     }
 }
 

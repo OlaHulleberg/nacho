@@ -22,13 +22,15 @@ impl NachoPlugin for SpinService {
 
     fn invoke_service(
         &self,
-        _ctx: PluginCtx,
+        ctx: PluginCtx,
         _service: &str,
         method: &str,
         _input: Payload,
     ) -> Result<Payload, PluginError> {
         match method {
             "ping" => Payload::json(&"pong"),
+            "call_healthy" => ctx.call_service("service.healthy", "ping", Payload::empty()),
+            "ping_reentrant" => ctx.call_service("service.reentry_peer", "bounce", Payload::empty()),
             "spin" => {
                 let mut counter = 0_u64;
                 loop {

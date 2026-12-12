@@ -13,6 +13,7 @@ use nacho_contracts::protocol::RpcNotification;
 use nacho_contracts::services;
 use nacho_contracts::session::{GetEventsReq, ListSessionsRes, SessionMeta};
 use nacho_contracts::topics;
+use nacho_contracts::ui::UiActionReq;
 use nacho_contracts::workspace::{SnapshotReq, WriteFileReq};
 use nacho_kernel::{KernelError, Payload};
 use serde_json::{Value, json};
@@ -71,6 +72,9 @@ async fn ui_update(State(state): State<AppState>, uri: Uri) -> Response {
 }
 
 async fn ui_action(State(state): State<AppState>, body: Bytes) -> Response {
+    if let Ok(req) = serde_json::from_slice::<UiActionReq>(&body) {
+        return payload_or_error(crate::server::dispatch_ui_action(&state.kernel, &req).await);
+    }
     let payload = match body_payload(&body) {
         Ok(payload) => payload,
         Err((status, msg)) => return (status, Json(json!({ "error": msg }))).into_response(),

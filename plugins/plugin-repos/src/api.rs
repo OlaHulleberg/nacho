@@ -1,4 +1,4 @@
-mod updates;
+pub(crate) mod updates;
 
 use std::collections::{BTreeMap, BTreeSet};
 

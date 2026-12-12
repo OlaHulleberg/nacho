@@ -1,5 +1,7 @@
 use super::{FakeHost, SERVICE, api, block_on, dispatch_state, plugin_entry, sign_test_index};
-use crate::model::{CatalogStatus, RepoPluginEntry};
+use crate::api::updates::order_updates;
+use crate::manifest::{ID, OFFICIAL_PUBLIC_KEY, OFFICIAL_REPO_ID, OFFICIAL_REPO_URL};
+use crate::model::{CatalogPlugin, CatalogStatus, RepoMeta, RepoPluginEntry, SignedRepoIndex};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
@@ -141,4 +143,131 @@ fn legacy_install_records_stay_pinned_and_older_binaries_are_not_updates() {
     let state = dispatch_state(&host, "refresh_repos", Value::Null);
     assert_eq!(state.updates_available, 0);
     assert_eq!(state.catalog[0].repo_id, "origin-test");
+}
+
+fn seed_official_index(host: &FakeHost, plugins: Vec<RepoPluginEntry>) {
+    let index = SignedRepoIndex {
+        format_version: 1,
+        repo: RepoMeta {
+            name: "Nacho Official".to_owned(),
+            owner: "Ola Hulleberg".to_owned(),
+            description: "Official signed WASM plugin repository for Nacho.".to_owned(),
+            url: OFFICIAL_REPO_URL.to_owned(),
+            public_key: OFFICIAL_PUBLIC_KEY.to_owned(),
+            auth: None,
+        },
+        generated_at: "1795970000".to_owned(),
+        plugins,
+        signature: "00".repeat(64),
+    };
+    host.store.lock().unwrap().insert(
+        ("plugin_repos".to_owned(), format!("idx:{OFFICIAL_REPO_ID}")),
+        serde_json::to_value(&index).unwrap(),
+    );
+}
+
+fn catalog_item(id: &str, provides: &[&str], requires: &[&str]) -> CatalogPlugin {
+    CatalogPlugin {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        version: "0.2.0".to_owned(),
+        summary: String::new(),
+        category: "ui".to_owned(),
+        provides: provides.iter().map(|s| (*s).to_owned()).collect(),
+        requires: requires.iter().map(|s| (*s).to_owned()).collect(),
+        min_contracts_version: "0.1.0".to_owned(),
+        wasm_url: String::new(),
+        sha256: String::new(),
+        size_bytes: 0,
+        source_url: String::new(),
+        repo_id: OFFICIAL_REPO_ID.to_owned(),
+        repo_name: "Nacho Official".to_owned(),
+        repo_owner: "Ola Hulleberg".to_owned(),
+        installed_version: Some("0.1.0".to_owned()),
+        status: CatalogStatus::UpdateAvailable,
+        persisted_wasm: false,
+        icon: None,
+    }
+}
+
+#[test]
+fn bundled_live_plugins_update_via_update_all_from_pinned_official_repo_in_dependency_order() {
+    let host = FakeHost::default();
+    host.set_kernel_status(json!({
+        "contracts_version": "0.1.0",
+        "plugins": [
+            { "id": "nacho.alpha-consumer", "version": "0.1.0" },
+            { "id": "nacho.zeta-provider", "version": "0.1.0" },
+            { "id": ID, "version": "0.1.0" }
+        ]
+    }));
+    let mut consumer = plugin_entry("nacho.alpha-consumer", "0.2.0", "0.1.0", b"wasm-consumer");
+    consumer.requires = vec!["service.zeta".to_owned()];
+    let mut provider = plugin_entry("nacho.zeta-provider", "0.2.0", "0.1.0", b"wasm-provider");
+    provider.provides = vec!["service.zeta".to_owned()];
+    let mut self_plugin = plugin_entry(ID, "0.2.0", "0.1.0", b"wasm-self");
+    self_plugin.provides = vec!["service.plugin_repos".to_owned()];
+    host.set_http(&consumer.wasm_url, 200, STANDARD.encode(b"wasm-consumer"));
+    host.set_http(&provider.wasm_url, 200, STANDARD.encode(b"wasm-provider"));
+    host.set_http(&self_plugin.wasm_url, 200, STANDARD.encode(b"wasm-self"));
+    seed_official_index(&host, vec![consumer, self_plugin, provider]);
+
+    let state = dispatch_state(&host, "update_all", Value::Null);
+    assert_eq!(state.updates_available, 0);
+    assert_eq!(
+        *host.loaded.lock().unwrap(),
+        vec![
+            STANDARD.encode(b"wasm-provider"),
+            STANDARD.encode(b"wasm-consumer"),
+        ]
+    );
+    assert_eq!(*host.scheduled.lock().unwrap(), vec![ID.to_owned()]);
+    let installed_key = ("plugin_repos".to_owned(), "installed".to_owned());
+    let installed = host.store.lock().unwrap()[&installed_key].clone();
+    assert_eq!(installed[ID]["version"], "0.2.0");
+    assert_eq!(installed["nacho.zeta-provider"]["repo_id"], OFFICIAL_REPO_ID);
+    assert_eq!(installed["nacho.alpha-consumer"]["repo_id"], OFFICIAL_REPO_ID);
+}
+
+#[test]
+fn official_repo_with_mismatched_key_is_rejected_for_unpinned_bulk_updates() {
+    let host = FakeHost::default();
+    let _ = dispatch_state(&host, "get_state", Value::Null);
+    let sources_key = ("plugin_repos".to_owned(), "sources".to_owned());
+    host.store.lock().unwrap().get_mut(&sources_key).unwrap()[0]["public_key"] =
+        json!("ff".repeat(32));
+    let entry = plugin_entry("nacho.ui.sidebar", "0.2.0", "0.1.0", b"tampered-official");
+    host.set_http(&entry.wasm_url, 200, STANDARD.encode(b"tampered-official"));
+    seed_official_index(&host, vec![entry]);
+
+    let err = block_on(api::dispatch(&host, SERVICE, "update_all", Value::Null)).unwrap_err();
+    assert!(
+        err.message
+            .contains("nacho.ui.sidebar has no recorded origin")
+    );
+    assert!(host.loaded.lock().unwrap().is_empty());
+}
+
+#[test]
+fn order_updates_sorts_topologically_breaks_cycles_and_places_plugin_repos_last() {
+    let items = vec![
+        catalog_item(ID, &["service.plugin_repos"], &[]),
+        catalog_item("plugin.consumer", &["service.c"], &["service.provider"]),
+        catalog_item("plugin.provider", &["service.provider"], &[]),
+        catalog_item("plugin.cycle-b", &["service.cb"], &["service.ca"]),
+        catalog_item("plugin.cycle-a", &["service.ca"], &["service.cb"]),
+        catalog_item("plugin.after-self", &[], &["service.plugin_repos"]),
+    ];
+    let ids: Vec<String> = order_updates(items).into_iter().map(|i| i.id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "plugin.after-self",
+            "plugin.provider",
+            "plugin.consumer",
+            "plugin.cycle-a",
+            "plugin.cycle-b",
+            ID,
+        ]
+    );
 }

@@ -10,7 +10,7 @@ use nacho_contracts::protocol::{
 use nacho_contracts::services;
 use nacho_contracts::session::{ForkSessionReq, GetEventsReq, ListSessionsRes};
 use nacho_contracts::topics;
-use nacho_contracts::ui::UiActionReq;
+use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use nacho_contracts::workspace::SnapshotReq;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Deserialize;
@@ -222,8 +222,24 @@ impl RpcAcpPlugin {
 
     async fn ui_action(&self, params: Value) -> Result<Value, RpcError> {
         let request: UiActionReq = decode(params)?;
-        self.call(services::UI, "dispatch_action", json!(request))
-            .await
+        if request.service.is_empty() || request.service == services::UI {
+            return self
+                .call(services::UI, "dispatch_action", json!(request))
+                .await;
+        }
+        let result = self
+            .call(&request.service, "ui_action", json!(request))
+            .await?;
+        let _: UiActionRes = serde_json::from_value(result.clone()).map_err(invalid_downstream)?;
+        let context = self.mounted().map_err(downstream)?;
+        if let Ok(payload) = Payload::json(&json!({
+            "kind": "action",
+            "plugin_id": request.plugin_id,
+            "action_id": request.action_id,
+        })) {
+            let _ = context.emit(topics::UI_UPDATED, payload).await;
+        }
+        Ok(result)
     }
 
     async fn nacho_events(&self, params: Value) -> Result<Value, RpcError> {

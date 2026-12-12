@@ -11,7 +11,8 @@ use axum::{Json, Router};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use nacho_contracts::protocol::{RpcError, RpcNotification, RpcRequest, RpcResponse};
-use nacho_contracts::services;
+use nacho_contracts::ui::{UiActionReq, UiActionRes};
+use nacho_contracts::{services, topics};
 use nacho_kernel::{CallClass, DispatchPolicy, Kernel, KernelError, KernelStatus, Payload};
 use rpc_acp::RpcAcpPlugin;
 use serde_json::Value;
@@ -295,6 +296,28 @@ async fn rpc_dispatch(
     Json(request): Json<RpcRequest>,
 ) -> Json<RpcResponse> {
     Json(dispatch_via_kernel(&state.kernel, request).await)
+}
+
+pub async fn dispatch_ui_action(
+    kernel: &Kernel,
+    req: &UiActionReq,
+) -> Result<Payload, KernelError> {
+    let input = Payload::json(req)?;
+    if req.service.is_empty() || req.service == services::UI {
+        return kernel
+            .call_service(services::UI, "dispatch_action", input)
+            .await;
+    }
+    let output = kernel.call_service(&req.service, "ui_action", input).await?;
+    let _: UiActionRes = output.parse_json()?;
+    if let Ok(payload) = Payload::json(&serde_json::json!({
+        "kind": "action",
+        "plugin_id": req.plugin_id,
+        "action_id": req.action_id,
+    })) {
+        let _ = kernel.emit(topics::UI_UPDATED, payload).await;
+    }
+    Ok(output)
 }
 
 pub(crate) async fn dispatch_via_kernel(kernel: &Kernel, request: RpcRequest) -> RpcResponse {

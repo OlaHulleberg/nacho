@@ -584,8 +584,7 @@ impl Kernel {
         bytes: &[u8],
         new_config: Option<Payload>,
     ) -> Result<(), KernelError> {
-        let loader = self.inner.loader.as_ref().ok_or(KernelError::NoLoader)?;
-        let new_instance = loader.load(bytes)?;
+        let new_instance = self.load_instance_bytes(bytes)?;
         self.reload_plugin(plugin_id, new_instance, new_config).await
     }
 
@@ -666,6 +665,32 @@ impl Kernel {
 
     pub async fn emit(&self, topic: &str, data: Payload) -> Result<Payload, KernelError> {
         self.inner.emit(topic, data).await
+    }
+
+    pub fn providers_for_services(&self, services: &[String]) -> Vec<PluginId> {
+        let reg = self.inner.read_reg();
+        let mut owners = Vec::new();
+        for service in services {
+            if let Some(entry) = reg.services.get(service)
+                && !owners.iter().any(|id| id == &entry.owner)
+            {
+                owners.push(entry.owner.clone());
+            }
+        }
+        owners
+    }
+
+    pub fn plugin_requires(&self, plugin_id: &str) -> Vec<String> {
+        self.inner
+            .read_reg()
+            .plugins
+            .get(plugin_id)
+            .map(|slot| slot.manifest.requires.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn has_plugin(&self, plugin_id: &str) -> bool {
+        self.inner.read_reg().plugins.contains_key(plugin_id)
     }
 
     pub fn status(&self) -> KernelStatus {

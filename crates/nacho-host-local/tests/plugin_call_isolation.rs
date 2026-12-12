@@ -8,10 +8,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use nacho_contracts::protocol::PluginLoadReq;
 use nacho_contracts::services;
 use nacho_contracts::ui::{RegisterUiProviderReq, UiNode, UiSnapshot, UiSurface, UiTone};
 use nacho_host_local::{
-    WasmtimeLoader, boot_full_kernel_with_policy, build_router, default_host_dispatch_policy,
+    KernelControlPlugin, SqliteStoragePlugin, WasmtimeLoader, boot_full_kernel_with_policy,
+    build_router, default_host_dispatch_policy,
 };
 use nacho_kernel::{
     BoxFuture, CallClass, Context, DispatchPolicy, Kernel, KernelError, Manifest, Payload,
@@ -313,20 +317,243 @@ async fn spinning_wasm_plugin_times_out_without_starving_healthy_plugin()
     let spin_err = spin_task.await?.unwrap_err();
     assert!(matches!(spin_err, KernelError::CallTimeout { .. }));
 
-    let poisoned_err = kernel
-        .call_service("fixture.spin", "ping", Payload::empty())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(poisoned_err, KernelError::Plugin { ref code, .. } if code == "wasm_interrupted")
-    );
-
-    kernel.reload_bytes(&plugin_id, &wasm, None).await?;
-    let recovered: String = kernel
+    let auto_recovered: String = kernel
         .call_service("fixture.spin", "ping", Payload::empty())
         .await?
         .parse_json()?;
-    assert_eq!(recovered, "pong");
+    assert_eq!(auto_recovered, "pong");
+
+    let via_ctx: String = kernel
+        .call_service("fixture.spin", "call_healthy", Payload::empty())
+        .await?
+        .parse_json()?;
+    assert_eq!(via_ctx, "alive");
+
+    kernel
+        .register_plugin(
+            Arc::new(ReentryPeer {
+                ctx: std::sync::Mutex::new(None),
+            }),
+            Payload::empty(),
+        )
+        .await?;
+    let bounced: String = kernel
+        .call_service("fixture.spin", "ping_reentrant", Payload::empty())
+        .await?
+        .parse_json()?;
+    assert_eq!(bounced, "pong");
+
+    kernel.reload_bytes(&plugin_id, &wasm, None).await?;
+    let reloaded: String = kernel
+        .call_service("fixture.spin", "ping", Payload::empty())
+        .await?
+        .parse_json()?;
+    assert_eq!(reloaded, "pong");
+    Ok(())
+}
+
+struct ReentryPeer {
+    ctx: std::sync::Mutex<Option<Context>>,
+}
+
+impl PluginInstance for ReentryPeer {
+    fn describe(&self) -> Manifest {
+        Manifest {
+            id: "test.reentry-peer".to_owned(),
+            version: "0.1.0".to_owned(),
+            provides: vec!["service.reentry_peer".to_owned()],
+            requires: vec!["fixture.spin".to_owned()],
+        }
+    }
+
+    fn mount<'a>(
+        &'a self,
+        ctx: Context,
+        _config: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            ctx.provide_service("service.reentry_peer")?;
+            *self.ctx.lock().unwrap() = Some(ctx);
+            Ok(())
+        })
+    }
+
+    fn invoke_service<'a>(
+        &'a self,
+        _service: &'a str,
+        _method: &'a str,
+        _input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        Box::pin(async move {
+            let ctx = self.ctx.lock().unwrap().clone().unwrap();
+            ctx.call_service("fixture.spin", "ping", Payload::empty())
+                .await
+        })
+    }
+}
+
+struct ReentrantReloadCaller {
+    ctx: std::sync::Mutex<Option<Context>>,
+}
+
+impl PluginInstance for ReentrantReloadCaller {
+    fn describe(&self) -> Manifest {
+        Manifest {
+            id: "test.reentrant-caller".to_owned(),
+            version: "0.1.0".to_owned(),
+            provides: vec!["service.test.reentrant".to_owned()],
+            requires: vec![services::KERNEL_CONTROL.to_owned()],
+        }
+    }
+
+    fn max_concurrency(&self) -> Option<usize> {
+        Some(1)
+    }
+
+    fn mount<'a>(
+        &'a self,
+        ctx: Context,
+        _config: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            ctx.provide_service("service.test.reentrant")?;
+            *self.ctx.lock().unwrap() = Some(ctx);
+            Ok(())
+        })
+    }
+
+    fn invoke_service<'a>(
+        &'a self,
+        _service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        let method = method.to_owned();
+        Box::pin(async move {
+            if method == "trigger_load" {
+                let ctx = self.ctx.lock().unwrap().clone().unwrap();
+                return ctx
+                    .call_service(services::KERNEL_CONTROL, "load_plugin", input)
+                    .await;
+            }
+            if method == "ping" {
+                return Payload::json(&"ok");
+            }
+            Err(KernelError::plugin("unknown_method", method))
+        })
+    }
+}
+
+struct SelfReloadLoader {
+    target_requires: Vec<String>,
+    version: std::sync::atomic::AtomicU32,
+}
+
+impl nacho_kernel::PluginLoader for SelfReloadLoader {
+    fn load(&self, _bytes: &[u8]) -> Result<Arc<dyn PluginInstance>, KernelError> {
+        let v = self
+            .version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        Ok(Arc::new(DependentReloadTarget {
+            version: format!("0.{v}.0"),
+            requires: self.target_requires.clone(),
+        }))
+    }
+}
+
+struct DependentReloadTarget {
+    version: String,
+    requires: Vec<String>,
+}
+
+impl PluginInstance for DependentReloadTarget {
+    fn describe(&self) -> Manifest {
+        Manifest {
+            id: "test.dependent-target".to_owned(),
+            version: self.version.clone(),
+            provides: vec!["service.test.dependent".to_owned()],
+            requires: self.requires.clone(),
+        }
+    }
+
+    fn mount<'a>(
+        &'a self,
+        ctx: Context,
+        _config: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            ctx.provide_service("service.test.dependent")?;
+            let _ = ctx
+                .call_service("service.test.reentrant", "ping", Payload::empty())
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn invoke_service<'a>(
+        &'a self,
+        _service: &'a str,
+        _method: &'a str,
+        _input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        let version = self.version.clone();
+        Box::pin(async move { Payload::json(&version) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reentrant_load_plugin_defers_instead_of_deadlocking() -> Result<(), Box<dyn Error>> {
+    let loader = Arc::new(SelfReloadLoader {
+        target_requires: vec!["service.test.reentrant".to_owned()],
+        version: std::sync::atomic::AtomicU32::new(0),
+    });
+    let policy = DispatchPolicy::default()
+        .with_class_timeout(CallClass::Standard, Some(Duration::from_secs(2)));
+    let kernel = Kernel::with_loader_and_policy(loader, policy);
+    kernel
+        .register_plugin(Arc::new(SqliteStoragePlugin::in_memory()?), Payload::empty())
+        .await?;
+    kernel
+        .register_plugin(
+            Arc::new(KernelControlPlugin::new(kernel.clone())),
+            Payload::empty(),
+        )
+        .await?;
+    kernel
+        .register_plugin(
+            Arc::new(ReentrantReloadCaller {
+                ctx: std::sync::Mutex::new(None),
+            }),
+            Payload::empty(),
+        )
+        .await?;
+    kernel.load_bytes(b"v1", Payload::empty()).await?;
+
+    let started = Instant::now();
+    let req = PluginLoadReq {
+        wasm_base64: STANDARD.encode(b"v2"),
+    };
+    let res: serde_json::Value = kernel
+        .call_service("service.test.reentrant", "trigger_load", Payload::json(&req)?)
+        .await?
+        .parse_json()?;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(res["scheduled"], true);
+    assert_eq!(res["plugin_id"], "test.dependent-target");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let ver: String = kernel
+            .call_service("service.test.dependent", "version", Payload::empty())
+            .await?
+            .parse_json()?;
+        if ver == "0.2.0" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "deferred reload did not complete");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     Ok(())
 }
 
