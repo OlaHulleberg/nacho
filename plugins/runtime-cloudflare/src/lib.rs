@@ -6,6 +6,10 @@ mod auth;
 mod cache;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod cancel;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod cf_auth_store;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod deploy;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 mod guest;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
@@ -20,6 +24,8 @@ mod manifest;
 mod native;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod provision;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod sidebar_ui;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod store;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]

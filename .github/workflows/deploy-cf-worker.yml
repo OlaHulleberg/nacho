@@ -12,6 +12,14 @@ on:
       - "plugins/*/Cargo.toml"
       - ".github/workflows/deploy-cf-worker.yml"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "GitHub Release tag for prebuilt Cloudflare Worker bundle"
+        required: true
+        default: "cf-worker-latest"
+
+permissions:
+  contents: write
 
 concurrency:
   group: deploy-cf-worker
@@ -37,6 +45,101 @@ jobs:
         run: |
           if ! command -v worker-build >/dev/null 2>&1; then
             cargo install -q worker-build
+          fi
+
+      - name: Build Cloudflare Worker bundle
+        working-directory: plugins/runtime-cloudflare/worker
+        run: worker-build --release
+
+      - name: Package prebuilt worker release bundle
+        run: |
+          python3 - <<'PY'
+          import json, os, re, shutil
+          from pathlib import Path
+
+          worker_dir = Path("plugins/runtime-cloudflare/worker")
+          build_dir = worker_dir / "build"
+          out_dir = Path("dist/cf-worker")
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          worker_app = (worker_dir / "src/worker_app.rs").read_text(encoding="utf-8")
+          api_match = re.search(r"const\s+WORKER_API_VERSION:\s*u32\s*=\s*(\d+)", worker_app)
+          worker_api = int(api_match.group(1)) if api_match else 5
+
+          wrangler = (worker_dir / "wrangler.toml").read_text(encoding="utf-8")
+          date_match = re.search(r'compatibility_date\s*=\s*"([^"]+)"', wrangler)
+          compat_date = date_match.group(1) if date_match else "2026-11-01"
+          flags_match = re.search(r"compatibility_flags\s*=\s*\[([^\]]*)\]", wrangler)
+          compat_flags = (
+              re.findall(r'"([^"]+)"', flags_match.group(1))
+              if flags_match
+              else ["nodejs_compat"]
+          )
+
+          modules = []
+          shutil.copy2(worker_dir / "entry.mjs", out_dir / "entry.mjs")
+          modules.append({
+              "name": "entry.mjs",
+              "asset": "entry.mjs",
+              "content_type": "application/javascript+module",
+          })
+
+          content_types = {
+              ".js": "application/javascript+module",
+              ".mjs": "application/javascript+module",
+              ".cjs": "application/javascript",
+              ".wasm": "application/wasm",
+              ".txt": "text/plain",
+              ".json": "application/json",
+          }
+
+          for path in sorted(build_dir.rglob("*")):
+              if not path.is_file():
+                  continue
+              suffix = path.suffix.lower()
+              if suffix not in content_types:
+                  continue
+              rel_from_worker = path.relative_to(worker_dir).as_posix()
+              rel_from_build = path.relative_to(build_dir).as_posix()
+              asset_name = rel_from_build.replace("/", "__")
+              shutil.copy2(path, out_dir / asset_name)
+              modules.append({
+                  "name": rel_from_worker,
+                  "asset": asset_name,
+                  "content_type": content_types[suffix],
+              })
+
+          manifest = {
+              "worker_api": worker_api,
+              "main_module": "entry.mjs",
+              "compatibility_date": compat_date,
+              "compatibility_flags": compat_flags,
+              "modules": modules,
+          }
+          (out_dir / "manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - name: Publish prebuilt worker bundle to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="cf-worker-latest"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/cf-worker/* --clobber
+          else
+            gh release create "$TAG" dist/cf-worker/* \
+              --target "${{ github.sha }}" \
+              --title "Nacho Cloudflare Worker ($TAG)" \
+              --notes "Prebuilt Cloudflare Worker ES modules and WASM bundle for zero-repo deployment and 1-click updates."
           fi
 
       - name: Deploy nacho-host-cf to Cloudflare

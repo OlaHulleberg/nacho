@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on};
-use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
+use crate::manifest::{CLEAR_UPDATE_NOTICE_TOPIC, ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 
 #[derive(Clone, Copy)]
 struct WasmHost {
@@ -51,8 +51,14 @@ impl NachoPlugin for RuntimeCloudflarePlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(SERVICE)?;
+        let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)
+    }
+
+    fn unmount(&self, ctx: PluginCtx) -> Result<(), PluginError> {
+        let host = WasmHost { ctx };
+        block_on(api::unmount(&host)).map_err(plugin_error)
     }
 
     fn invoke_service(
@@ -67,6 +73,11 @@ impl NachoPlugin for RuntimeCloudflarePlugin {
         let output =
             block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
         Payload::json(&output)
+    }
+
+    fn on_event(&self, ctx: PluginCtx, topic: &str, _data: Payload) -> Result<(), PluginError> {
+        let host = WasmHost { ctx };
+        block_on(api::handle_event(&host, topic)).map_err(plugin_error)
     }
 }
 

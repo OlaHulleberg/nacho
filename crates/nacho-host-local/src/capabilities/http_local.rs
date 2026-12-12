@@ -4,7 +4,10 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures_util::StreamExt;
-use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq, SseDeltaExtractor};
+use nacho_contracts::http::{
+    HttpMultipartPart, HttpMultipartRequest, HttpRequest, HttpResponse, HttpStreamReq,
+    SseDeltaExtractor,
+};
 use nacho_contracts::session::AppendEventReq;
 use nacho_contracts::storage::{
     KvDeleteReq, KvGetReq, KvGetRes, KvPutReq, LogAppendReq, LogReadReq, LogReadRes,
@@ -83,6 +86,40 @@ impl LocalHttpPlugin {
             status,
             headers,
             body,
+        })
+    }
+
+    async fn request_multipart(&self, input: Payload) -> Result<Payload, KernelError> {
+        let request: HttpMultipartRequest = input.parse_json()?;
+        let boundary = generate_multipart_boundary()?;
+        let body = encode_multipart_body(&boundary, &request.parts)?;
+        let mut headers = request.headers;
+        headers.insert(
+            "content-type".to_owned(),
+            format!("multipart/form-data; boundary={boundary}"),
+        );
+        let mut builder = self.build_request(&request.method, &request.url, &headers, None)?;
+        builder = builder.body(body);
+        if let Some(ms) = request.timeout_ms.filter(|&v| v > 0) {
+            builder = builder.timeout(Duration::from_millis(ms));
+        }
+        let response = builder.send().await.map_err(|err| {
+            log_http_failure(&request.method, &request.url, &err);
+            http_err(err)
+        })?;
+        let status = response.status().as_u16();
+        if status >= 500 {
+            log_http_server_error(&request.method, &request.url, status);
+        }
+        let resp_headers = collect_headers(response.headers());
+        let resp_body = response.text().await.map_err(|err| {
+            log_http_failure(&request.method, &request.url, &err);
+            http_err(err)
+        })?;
+        Payload::json(&HttpResponse {
+            status,
+            headers: resp_headers,
+            body: resp_body,
         })
     }
 
@@ -212,6 +249,7 @@ impl PluginInstance for LocalHttpPlugin {
             }
             match method {
                 "request" => self.request(input).await,
+                "request_multipart" => self.request_multipart(input).await,
                 "request_stream" => self.request_stream(input).await,
                 other => Err(KernelError::plugin(
                     "unknown_method",
@@ -855,6 +893,67 @@ fn is_binary_response(headers: &BTreeMap<String, String>, url: &str) -> bool {
         .is_some_and(|ct| ct.contains("wasm") || ct.contains("octet-stream"))
 }
 
+fn generate_multipart_boundary() -> Result<String, KernelError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| KernelError::plugin("http_multipart", err.to_string()))?;
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(format!("----NachoMultipart{hex}"))
+}
+
+fn encode_multipart_body(
+    boundary: &str,
+    parts: &[HttpMultipartPart],
+) -> Result<Vec<u8>, KernelError> {
+    let mut out = Vec::new();
+    for part in parts {
+        out.extend_from_slice(b"--");
+        out.extend_from_slice(boundary.as_bytes());
+        out.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        out.extend_from_slice(escape_disposition_value(&part.name).as_bytes());
+        out.push(b'"');
+        if let Some(filename) = part.filename.as_deref() {
+            out.extend_from_slice(b"; filename=\"");
+            out.extend_from_slice(escape_disposition_value(filename).as_bytes());
+            out.push(b'"');
+        }
+        out.extend_from_slice(b"\r\n");
+        if let Some(ct) = part.content_type.as_deref() {
+            out.extend_from_slice(b"Content-Type: ");
+            out.extend_from_slice(ct.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        if let Some(b64) = part.body_base64.as_deref() {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|err| {
+                    KernelError::plugin(
+                        "http_multipart",
+                        format!("invalid base64 in multipart part `{}`: {err}", part.name),
+                    )
+                })?;
+            out.extend_from_slice(&decoded);
+        } else if let Some(text) = part.body.as_deref() {
+            out.extend_from_slice(text.as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"--");
+    out.extend_from_slice(boundary.as_bytes());
+    out.extend_from_slice(b"--\r\n");
+    Ok(out)
+}
+
+fn escape_disposition_value(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], "")
+}
+
 fn collect_headers(headers: &reqwest::header::HeaderMap) -> BTreeMap<String, String> {
     headers
         .iter()
@@ -1138,6 +1237,82 @@ mod tests {
                 || err.to_string().to_ascii_lowercase().contains("timeout"),
             "unexpected err: {err}"
         );
+        srv.abort();
+    }
+
+    fn sample_multipart_request(port: u16, wasm_bytes: &[u8]) -> HttpMultipartRequest {
+        HttpMultipartRequest {
+            method: "PUT".to_owned(),
+            url: format!("http://127.0.0.1:{port}/upload"),
+            headers: BTreeMap::new(),
+            parts: vec![
+                HttpMultipartPart {
+                    name: "metadata".to_owned(),
+                    filename: None,
+                    content_type: Some("application/json".to_owned()),
+                    body: Some("{\"main_module\":\"entry.mjs\"}".to_owned()),
+                    body_base64: None,
+                },
+                HttpMultipartPart {
+                    name: "build/index_bg.wasm".to_owned(),
+                    filename: Some("build/index_bg.wasm".to_owned()),
+                    content_type: Some("application/wasm".to_owned()),
+                    body: None,
+                    body_base64: Some(base64::engine::general_purpose::STANDARD.encode(wasm_bytes)),
+                },
+            ],
+            timeout_ms: Some(5_000),
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_multipart_request_with_text_and_binary_parts() {
+        use axum::Router;
+        use axum::body::Bytes;
+        use axum::http::HeaderMap;
+        use axum::routing::put;
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let captured: Arc<StdMutex<(String, Vec<u8>)>> =
+            Arc::new(StdMutex::new((String::new(), Vec::new())));
+        let captured_clone = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/upload",
+            put(move |headers: HeaderMap, body: Bytes| {
+                let cap = Arc::clone(&captured_clone);
+                async move {
+                    let ct = headers
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    *cap.lock().expect("lock") = (ct, body.to_vec());
+                    "{\"success\":true}"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let wasm_bytes = [0x00_u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let req = sample_multipart_request(port, &wasm_bytes);
+        let payload = LocalHttpPlugin::new()
+            .request_multipart(Payload::json(&req).expect("req"))
+            .await
+            .expect("multipart");
+        let res: HttpResponse = payload.parse_json().expect("parse");
+        assert_eq!(res.status, 200);
+        let (ct, body) = captured.lock().expect("lock").clone();
+        assert!(ct.starts_with("multipart/form-data; boundary=----NachoMultipart"));
+        assert!(body.windows(wasm_bytes.len()).any(|w| w == wasm_bytes));
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("name=\"metadata\""));
+        assert!(text.contains("filename=\"build/index_bg.wasm\""));
+        assert!(text.contains("Content-Type: application/wasm"));
         srv.abort();
     }
 }

@@ -50,8 +50,10 @@ impl FakeHost {
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "list") => Ok(self.runtimes_list()),
             (services::ACCOUNTS, "unregister") => Ok(Value::Null),
+            (services::TIMER, "schedule" | "cancel_owner") => Ok(Value::Null),
+            ("service.ui.shell", "register_slot_provider" | "unregister_plugin") => Ok(Value::Null),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
-            (services::HTTP, "request") => self.http_request(input),
+            (services::HTTP, "request" | "request_multipart") => self.http_request(input),
             (services::HTTP, "request_stream") => self.http_stream(input),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
@@ -892,3 +894,5 @@ fn active_turn_cancel_sets_flag_and_finish_turn_clears_it() {
 
 #[path = "tests_auth.rs"]
 mod tests_auth;
+#[path = "tests_updates.rs"]
+mod tests_updates;

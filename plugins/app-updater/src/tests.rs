@@ -12,7 +12,10 @@ use serde_json::{Value, json};
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
-use crate::manifest::{DEFAULT_FEED_URL, ID, SETTINGS_SLOT, STATUS_BAR_SLOT, UI_SERVICE};
+use crate::manifest::{
+    DEFAULT_FEED_URL, ID, SETTINGS_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_FOOTER_SLOT,
+    SIDEBAR_UPDATES_COMPACT_ID, SIDEBAR_UPDATES_ID, STATUS_BAR_SLOT, UI_SERVICE,
+};
 use crate::state::UpdaterState;
 
 struct MockHost {
@@ -215,20 +218,46 @@ async fn check_update_persists_renders_banner_emits_slot_ids_and_clears_after_up
         .filter_map(|ev| ev.slot_id)
         .collect();
     assert!(slots.contains(&SETTINGS_SLOT.to_owned()));
-    assert!(slots.contains(&STATUS_BAR_SLOT.to_owned()));
+    assert!(slots.contains(&SIDEBAR_FOOTER_SLOT.to_owned()));
+    assert!(slots.contains(&SIDEBAR_FOOTER_COMPACT_SLOT.to_owned()));
 
-    let banner = api::dispatch(&host, UI_SERVICE, "render_ui", json!({ "slot": STATUS_BAR_SLOT }))
+    let legacy_bar = api::dispatch(&host, UI_SERVICE, "render_ui", json!({ "slot": STATUS_BAR_SLOT }))
         .await
         .unwrap();
-    let surface: UiSurface = serde_json::from_value(banner).unwrap();
-    assert_eq!(surface.id, "nacho.app-updater.banner");
+    assert!(legacy_bar.is_null());
+
+    let strip = api::dispatch(&host, UI_SERVICE, "render_ui", json!({ "slot": SIDEBAR_FOOTER_SLOT }))
+        .await
+        .unwrap();
+    let surface: UiSurface = serde_json::from_value(strip).unwrap();
+    assert_eq!(surface.id, SIDEBAR_UPDATES_ID);
+
+    let compact = api::dispatch(
+        &host,
+        UI_SERVICE,
+        "render_ui",
+        json!({ "slot": SIDEBAR_FOOTER_COMPACT_SLOT }),
+    )
+    .await
+    .unwrap();
+    let compact_surface: UiSurface = serde_json::from_value(compact).unwrap();
+    assert_eq!(compact_surface.id, SIDEBAR_UPDATES_COMPACT_ID);
 
     let dismiss = ui_action(&host, "dismiss_banner", Value::Null).await;
     assert!(dismiss.ok);
-    let hidden = api::dispatch(&host, UI_SERVICE, "render_ui", json!({ "slot": STATUS_BAR_SLOT }))
+    let hidden = api::dispatch(&host, UI_SERVICE, "render_ui", json!({ "slot": SIDEBAR_FOOTER_SLOT }))
         .await
         .unwrap();
     assert!(hidden.is_null());
+    let hidden_compact = api::dispatch(
+        &host,
+        UI_SERVICE,
+        "render_ui",
+        json!({ "slot": SIDEBAR_FOOTER_COMPACT_SLOT }),
+    )
+    .await
+    .unwrap();
+    assert!(hidden_compact.is_null());
 
     host.set_env(appimage_env("0.2.0"));
     api::mount(&host).await.unwrap();
