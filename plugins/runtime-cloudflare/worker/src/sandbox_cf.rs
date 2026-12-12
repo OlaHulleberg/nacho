@@ -163,10 +163,7 @@ pub(crate) async fn seed_boat_secret(kernel: &Kernel, env: &Env) {
     }
 }
 
-pub(crate) async fn sync_from_pool_if_needed(kernel: &Kernel, env: &Env, object_name: &str) {
-    if object_name == SANDBOX_POOL_OBJECT {
-        return;
-    }
+pub(crate) async fn sync_from_pool(kernel: &Kernel, env: &Env) {
     let (sb_res, acp_res) = futures_util::future::join(
         pool_call::<_, SandboxPoolSyncPayload>(env, "export_sync", &Value::Null),
         pool_service_call::<_, Value>(env, services::ACP_REMOTE, "export_sync", &Value::Null),
@@ -283,7 +280,14 @@ async fn record_usage_pool_or_local(
     env: &Env,
     req: &RecordSandboxUsageReq,
 ) -> Result<(), KernelError> {
-    if pool_call::<_, Value>(env, "record_usage", req).await.is_ok() {
+    let mut record = json!(req);
+    if let Ok(id) = env
+        .durable_object(SESSION_BINDING)
+        .and_then(|ns| ns.unique_id().map(|id| id.to_string()))
+    {
+        record["operation_id"] = id.into();
+    }
+    if pool_call::<_, Value>(env, "record_usage", &record).await.is_ok() {
         return Ok(());
     }
     let _ = ctx

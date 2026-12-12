@@ -69,6 +69,8 @@ pub(crate) struct Target {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Observation {
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     pub worker_api: u32,
     pub release: Option<Release>,
     pub observed_at_ms: i64,
@@ -122,6 +124,8 @@ impl CloudflareConfig {
 
 #[derive(Deserialize)]
 struct Health {
+    #[serde(default)]
+    capabilities: Vec<String>,
     ok: bool,
     worker_api: u32,
     release: Option<Release>,
@@ -159,6 +163,7 @@ pub(crate) async fn probe<H: Host>(host: &H, config: &CloudflareConfig) -> Optio
         return None;
     }
     Some(Observation {
+        capabilities: health.capabilities,
         worker_api: health.worker_api,
         highest_sequence: health.release.as_ref().map_or(0, |r| r.sequence),
         release: health.release,

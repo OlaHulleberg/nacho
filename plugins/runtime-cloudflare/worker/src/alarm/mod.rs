@@ -11,7 +11,6 @@ use nacho_kernel::KernelError;
 use serde::{Deserialize, Serialize};
 use worker::{Env, State, Storage, send::SendWrapper};
 
-use crate::sandbox_cf::SANDBOX_POOL_OBJECT;
 use boat::Connection;
 use schedule::{Grant, MAX_OPERATION, MINUTE, Schedule, Ticket};
 pub(crate) use timer::TimerPlugin;
@@ -68,14 +67,7 @@ fn storage_error(err: worker::Error) -> KernelError {
 }
 
 impl Owner {
-    pub fn new(state: &State, env: &Env) -> Self {
-        let pool = env
-            .durable_object("NACHO_SESSION")
-            .and_then(|ns| {
-                ns.id_from_name(SANDBOX_POOL_OBJECT)
-                    .map(|id| id.to_string())
-            })
-            .is_ok_and(|id| id == state.id().to_string());
+    pub fn new(state: &State, env: &Env, pool: bool) -> Self {
         Self {
             storage: SendWrapper::new(state.storage()),
             transition: Mutex::new(()),

@@ -15,6 +15,41 @@ python3 -B prebuilt/package_worker.py --desktop-only /tmp/nacho-desktop
 python3 -B prebuilt/test_prebuilt.py /tmp/nacho-desktop
 ```
 
+## Pool revisions
+
+Authenticated `GET /health` includes `pool_revisions_v1` in `capabilities`.
+Check the latest observation for the selected deployment. Older Workers
+omit the capability. API 5, schema 1 and the existing `sandbox-pool` and
+`ui` objects stay in place. Their status and service RPCs remain available,
+while turn and workspace routes require an ordinary session ID.
+
+- `GET /pool/projection` returns the policy and revision, enabled sandbox,
+  ACP host and harness IDs, effective provider budgets, usage and eligibility,
+  and the stored VM ID and observation timestamps. It uses the same period
+  as the registry list. Supply `?now_ms=<unix milliseconds>` to inspect the
+  month used by timestamped executions. Reading the binding makes no VM call.
+- `POST /pool/apply` accepts a JSON object such as
+  `{"expected_revision":0,"patch":{"strategy":"round_robin"},"operation_id":"edit-1"}`.
+  A patch can also set `pinned_provider_id` (null clears), `budgets` (replace
+  each named provider policy or reset it with null), `active_host_id`,
+  `idle_timeout_secs`, `disabled_hosts` and `disabled_harnesses`. A stale edit
+  returns HTTP 409 with the current `revision`. Read again and submit a
+  resolved edit with a fresh ID.
+- `POST /pool/record_usage` accepts a sandbox usage request plus
+  `operation_id`. The existing pool `service.sandboxes/record_usage` RPC
+  uses the same ledger when an ID is present. Untagged calls retain legacy
+  behavior. Usage leaves the policy revision unchanged.
+
+Use one unique ID per operation across the deployment. Retry an uncertain
+result with the same request and ID. SQLite saves the receipt with the
+change and returns the original result on replay. Reusing the ID with
+different inputs returns HTTP 409. Legacy policy writers remain active and
+advance the revision when their stored settings change.
+
+The isolate smoke test seeds old SQLite rows, counts kernel mounts under
+concurrent first requests, races two clients, compares projections to
+legacy reads and retries edits and usage after restarting the pool.
+
 ## Lease smoke test
 
 The isolate smoke test uses Miniflare and the packaged Worker. A test-only
