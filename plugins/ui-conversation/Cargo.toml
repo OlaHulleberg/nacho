@@ -1,6 +1,6 @@
 [package]
 name = "nacho-ui-conversation"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 license = "MIT"
 description = "Stateless centered conversation stream and composer provider for Nacho Studio."
