@@ -102,6 +102,8 @@ struct BoatAcpVmState {
     verified_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive_after_ms: Option<u64>,
+    #[serde(default)]
+    identity: Option<provision::Identity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,6 +301,7 @@ async fn import_config<H: Host>(host: &H, input: Value) -> Result<Value, HostErr
                 endpoint_url: synced.endpoint_url,
                 verified_at_ms: synced.verified_at_ms,
                 archive_after_ms: None,
+                identity: None,
             })
         } else {
             BoatAcpVmState {
@@ -306,6 +309,7 @@ async fn import_config<H: Host>(host: &H, input: Value) -> Result<Value, HostErr
                 endpoint_url: synced.endpoint_url,
                 verified_at_ms: synced.verified_at_ms,
                 archive_after_ms: None,
+                identity: None,
             }
         };
         store::put(host, NAMESPACE, STATE_KEY, &next).await?;
@@ -319,7 +323,6 @@ struct ProvisionCtx<'a> {
     op_ttl_secs: u64,
     policy: LeasePolicy,
     session_id: Option<&'a str>,
-    force_restart: bool,
 }
 
 async fn ensure_endpoint<H: Host>(
@@ -332,6 +335,7 @@ async fn ensure_endpoint<H: Host>(
     let policy = LeasePolicy::from_config(&cfg);
     let op_ttl_secs = policy.active_ttl_secs(idle_secs);
     if !req.force_refresh
+        && provision::resolve_install_spec(&cfg)?.expected_sha256.is_none()
         && let Some(endpoint) =
             try_active_cached_endpoint(host, &cfg, &policy, op_ttl_secs).await?
     {
@@ -344,7 +348,6 @@ async fn ensure_endpoint<H: Host>(
         op_ttl_secs,
         policy,
         session_id,
-        force_restart: req.force_refresh,
     };
     let res = provision_and_expose(host, &cfg, &ctx).await;
     let _ = register_host(host, &cfg).await;
@@ -388,11 +391,8 @@ async fn peek_cached_endpoint<H: Host>(
     if record.archive_after_ms.is_some_and(|exp| exp <= now) {
         return None;
     }
-    let hot_window_ms = 20_000_u64;
-    if state.verified_at_ms > 0 && now.saturating_sub(state.verified_at_ms) < hot_window_ms {
-        return Some(build_endpoint(cfg, url.to_owned()));
-    }
-    if probe_cached_url(host, cfg, url).await {
+    let identity = state.identity.as_ref()?;
+    if probe_url(host, cfg, url).await.as_ref() == Some(identity) {
         return Some(build_endpoint(cfg, url.to_owned()));
     }
     None
@@ -424,14 +424,17 @@ async fn try_active_cached_endpoint<H: Host>(
         let rem = exp.saturating_sub(now);
         rem > policy.renew_interval_ms && rem >= op_ms / 2
     });
+    let Some(identity) = state.identity.as_ref() else {
+        return Ok(None);
+    };
+    if probe_url(host, cfg, url).await.as_ref() != Some(identity) {
+        return Ok(None);
+    }
     if state.verified_at_ms > 0
         && now.saturating_sub(state.verified_at_ms) < hot_window_ms
         && lease_fresh
     {
         return Ok(Some(build_endpoint(cfg, url.to_owned())));
-    }
-    if !probe_cached_url(host, cfg, url).await {
-        return Ok(None);
     }
     let grant = lease::extend_lease(host, cfg, &state.sandbox_id, op_ttl_secs).await?;
     let updated = BoatAcpVmState {
@@ -439,20 +442,26 @@ async fn try_active_cached_endpoint<H: Host>(
         endpoint_url: Some(url.to_owned()),
         verified_at_ms: now,
         archive_after_ms: Some(grant.effective_deadline_ms),
+        identity: state.identity,
     };
     let _ = store::put(host, NAMESPACE, STATE_KEY, &updated).await;
     Ok(Some(build_endpoint(cfg, url.to_owned())))
 }
 
-async fn probe_cached_url<H: Host>(host: &H, cfg: &BoatAcpConfig, base_url: &str) -> bool {
-    let url = format!("{}/health", base_url.trim_end_matches('/'));
-    let mut headers = BTreeMap::new();
-    if !cfg.proxy_token.trim().is_empty() {
-        headers.insert(
-            "authorization".to_owned(),
-            format!("Bearer {}", cfg.proxy_token.trim()),
-        );
+async fn probe_url<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    base_url: &str,
+) -> Option<provision::Identity> {
+    let token = cfg.proxy_token.trim();
+    let local = base_url.strip_prefix("http://127.0.0.1:")
+        .and_then(|s| s.split('/').next()?.parse::<u16>().ok())
+        .is_some();
+    if token.is_empty() || !(base_url.starts_with("https://") || local) {
+        return None;
     }
+    let url = format!("{}/health", base_url.trim_end_matches('/'));
+    let headers = BTreeMap::from([("authorization".to_owned(), format!("Bearer {token}"))]);
     let req = HttpRequest {
         method: "GET".to_owned(),
         url,
@@ -460,17 +469,11 @@ async fn probe_cached_url<H: Host>(host: &H, cfg: &BoatAcpConfig, base_url: &str
         body: None,
         timeout_ms: Some(4_000),
     };
-    let Ok(resp) = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &req).await
-    else {
-        return false;
-    };
+    let resp = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &req).await.ok()?;
     if resp.status != 200 {
-        return false;
+        return None;
     }
-    serde_json::from_str::<Value>(&resp.body)
-        .ok()
-        .and_then(|v| v.get("proxy_api").and_then(Value::as_u64))
-        .is_some_and(|api| api >= u64::from(provision::MIN_PROXY_API))
+    provision::Identity::parse(&resp.body)
 }
 
 fn build_endpoint(cfg: &BoatAcpConfig, hosted_url: String) -> AcpHostEndpoint {
@@ -500,7 +503,6 @@ async fn provision_and_expose<H: Host>(
         sandbox_id: &sandbox_id,
         idle_secs: ctx.idle_secs,
         session_id: ctx.session_id,
-        force_restart: ctx.force_restart,
     };
     let mut lease_ctx = LeaseRunCtx {
         sandbox_id: &sandbox_id,
@@ -508,10 +510,14 @@ async fn provision_and_expose<H: Host>(
         policy: &ctx.policy,
         op_ttl_secs: ctx.op_ttl_secs,
     };
-    ensure_proxy_with_recovery(host, cfg, &opts, &mut lease_ctx).await?;
+    let identity = ensure_proxy_with_recovery(host, cfg, &opts, &mut lease_ctx).await?;
     report_status(host, cfg, ctx.session_id, "Connecting to Boat.dev...").await;
     let hosted_url = expose_proxy_port(host, cfg, &sandbox_id).await?;
+    if probe_url(host, cfg, &hosted_url).await.as_ref() != Some(&identity) {
+        return Err(HostError::new("boat_acp_route", "Hosted proxy identity did not match authenticated loopback health"));
+    }
     let cached = BoatAcpVmState {
+        identity: Some(identity),
         sandbox_id,
         endpoint_url: Some(hosted_url.clone()),
         verified_at_ms: now_epoch_ms(),
@@ -526,7 +532,7 @@ async fn ensure_proxy_with_recovery<H: Host>(
     cfg: &BoatAcpConfig,
     opts: &provision::EnsureProxyOpts<'_>,
     lease_ctx: &mut LeaseRunCtx<'_>,
-) -> Result<(), HostError> {
+) -> Result<provision::Identity, HostError> {
     let first = lease::run_with_lease_renewal(
         host,
         cfg,
@@ -535,7 +541,7 @@ async fn ensure_proxy_with_recovery<H: Host>(
     )
     .await;
     match first {
-        Ok(()) => Ok(()),
+        Ok(identity) => Ok(identity),
         Err(err) if err.code == "boat_sandbox_unresponsive" => {
             report_status(
                 host,
@@ -653,6 +659,7 @@ async fn ensure_vm_running_with_lease<H: Host>(
                 endpoint_url: None,
                 verified_at_ms: 0,
                 archive_after_ms: existing_rec.archive_after_ms,
+                identity: None,
             },
         )
         .await?;
@@ -740,6 +747,7 @@ async fn create_acp_sandbox<H: Host>(
             endpoint_url: None,
             verified_at_ms: 0,
             archive_after_ms: initial.archive_after_ms,
+            identity: None,
         },
     )
     .await?;
@@ -848,6 +856,7 @@ async fn sleep<H: Host>(host: &H) -> Result<Value, HostError> {
             endpoint_url: None,
             verified_at_ms: 0,
             archive_after_ms: None,
+            identity: None,
         };
         let _ = store::put(host, NAMESPACE, STATE_KEY, &cleared).await;
     }
@@ -1145,10 +1154,6 @@ async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
         json!({ "kind": "acp_remote", "host_id": HOST_ID }),
     )
     .await
-}
-
-pub(crate) fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn generate_proxy_token() -> Result<String, HostError> {

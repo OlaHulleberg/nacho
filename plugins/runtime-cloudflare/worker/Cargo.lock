@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-host-boat"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "getrandom",
  "js-sys",

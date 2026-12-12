@@ -1385,3 +1385,22 @@ async fn auth_status_handles_malformed_json_and_cli_failures_cleanly() {
         );
     }
 }
+
+#[tokio::test]
+async fn authenticated_drain_waits_for_turn_and_excludes_new_work() {
+    let state = ProxyState::try_new(Some("test".to_owned()), 60, false).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer test"));
+    let req = sample_req("test", AcpProtocol::CliJsonStream, AcpHarnessLaunchSpec::default());
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    state.register_turn(&req, tx).await;
+    let drain = || crate::drain::begin(axum::extract::State(state.clone()), headers.clone());
+    assert_eq!(drain().await.status(), 409);
+    assert!(state.admission.try_read().is_ok());
+    state.clear_turn(&req.session_id).await;
+    let in_flight = state.admission.read().await;
+    assert_eq!(drain().await.status(), 409);
+    drop(in_flight);
+    assert_eq!(drain().await.status(), 204);
+    assert!(state.admission.try_read().is_err());
+}

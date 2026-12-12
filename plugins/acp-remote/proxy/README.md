@@ -41,3 +41,11 @@ podman run -d --name nacho-acp-proxy \
 ## On-Demand Boat.dev VM
 
 Select **Boat.dev On-Demand VM** in **Settings -> ACP Agents** — `plugins/acp-host-boat` reuses your Boat API key, wakes/resumes a shared persistent `small` VM running `nacho-acp-proxy` with private HTTPS port hosting, and auto-stops it when all sessions go idle.
+
+### Supervision and upgrades
+
+The VM needs Linux, Python 3.8 or newer, curl and permission to install a system unit (root or noninteractive sudo). The enabled `nacho-acp-proxy.service` runs as the existing CLI user on loopback. Its mode-0600 environment file and managed releases live under `~/.local/share/nacho-acp-proxy`. On systems without systemd, a bounded local supervisor restarts failed processes and is started again on the next acquire after a reboot.
+
+API 16 adds a build ID and per-process generation to authenticated health. The host checks those values, the version and API against the hosted route. A healthy compatible process is reused. A changed SHA-256 pin or incompatible API triggers staging. Unpinned downloads require the adjacent release manifest and checksum file. An explicit SHA-256 pin also supports standalone binaries. Published builds use the first 12 characters of the Git commit as their build ID.
+
+The installer runs the candidate on an ephemeral loopback port before requesting an authenticated drain. Busy proxies reject the drain and stay online. After switching `current`, the installer checks for a new generation with the expected identity. On failure it switches back to `previous`, verifies recovery and reports the failed upgrade. CLI credentials and session data stay in the existing home directory.

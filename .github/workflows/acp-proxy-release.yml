@@ -54,6 +54,7 @@ jobs:
           TARGET_TRIPLE: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          export NACHO_ACP_BUILD_ID="${GITHUB_SHA:0:12}"
           cargo build --release --locked \
             --manifest-path plugins/acp-remote/proxy/Cargo.toml \
             --target "$TARGET_TRIPLE"
@@ -61,6 +62,7 @@ jobs:
           cp "plugins/acp-remote/proxy/target/${TARGET_TRIPLE}/release/nacho-acp-proxy" "$OUT"
           strip "$OUT" || true
           chmod +x "$OUT"
+          NACHO_E2E_PROXY_BIN="$PWD/$OUT" python3 -I plugins/acp-host-boat/tests/deployment.py
 
       - uses: actions/upload-artifact@v4
         with:
@@ -68,6 +70,10 @@ jobs:
           path: nacho-acp-proxy-linux-${{ matrix.arch }}
 
   publish:
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -99,12 +105,15 @@ jobs:
             TAG="acp-proxy-latest"
             IMMUTABLE_TAG=""
           fi
+          if [ "$TAG" = acp-proxy-latest ] && [ -z "$IMMUTABLE_TAG" ]; then
+            IMMUTABLE_TAG="acp-proxy-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          fi
 
           if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
             echo "Invalid release tag: $TAG" >&2
             exit 1
           fi
-          if [ -n "$IMMUTABLE_TAG" ] && ! [[ "$IMMUTABLE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          if [ "$IMMUTABLE_TAG" = "$TAG" ] || { [ -n "$IMMUTABLE_TAG" ] && ! [[ "$IMMUTABLE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; }; then
             echo "Invalid immutable release tag: $IMMUTABLE_TAG" >&2
             exit 1
           fi
@@ -129,7 +138,7 @@ jobs:
             chmod +x "$bin"
           done
 
-          ./dist/nacho-acp-proxy-linux-x86_64 --version
+          ./dist/nacho-acp-proxy-linux-x86_64 --version | grep -F "build_id=${GIT_SHA:0:12})"
 
           (
             cd dist
@@ -181,6 +190,7 @@ jobs:
               "immutable_tag": immutable_tag,
               "version": version,
               "proxy_api": proxy_api,
+              "proxy_api_min": 15,
               "build_id": git_sha[:12],
               "git_sha": git_sha,
               "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -196,20 +206,33 @@ jobs:
           cat dist/SHA256SUMS
           cat dist/manifest.json
 
+      - name: Sign the proxy release manifest
+        id: manifest
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/manifest.json
+          create-storage-record: false
+
       - name: Publish verified binaries and manifest to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUNDLE: ${{ steps.manifest.outputs.bundle-path }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ steps.tag.outputs.name }}
           IMMUTABLE_TAG: ${{ steps.tag.outputs.immutable }}
           GIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          gh attestation verify dist/manifest.json --bundle "$BUNDLE" \
+            --repo "$GH_REPO" --source-digest "$GIT_SHA" \
+            --signer-workflow "$GH_REPO/.github/workflows/acp-proxy-release.yml"
+          cp "$BUNDLE" dist/manifest.sigstore.json
           ASSETS=(
             dist/nacho-acp-proxy-linux-x86_64
             dist/nacho-acp-proxy-linux-aarch64
             dist/SHA256SUMS
             dist/manifest.json
+            dist/manifest.sigstore.json
           )
 
           if [ -n "$IMMUTABLE_TAG" ] && [ "$IMMUTABLE_TAG" != "$RELEASE_TAG" ]; then
@@ -217,7 +240,7 @@ jobs:
               echo "Immutable release tag already exists: $IMMUTABLE_TAG" >&2
               exit 1
             fi
-            gh release create "$IMMUTABLE_TAG" "${ASSETS[@]}" \
+            gh release create "$IMMUTABLE_TAG" "${ASSETS[@]}" --latest=false \
               --target "$GIT_SHA" \
               --title "Nacho ACP Proxy ($IMMUTABLE_TAG)" \
               --notes "Immutable prebuilt static Linux binaries, SHA256SUMS, and manifest.json for nacho-acp-proxy."
