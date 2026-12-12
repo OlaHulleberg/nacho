@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,6 +21,9 @@ use crate::auth_parse::{
     is_safe_id, parse_cli_auth_status, shell_quote, strip_ansi,
 };
 use crate::state::{ProxyState, command_in_path, random_hex_secret};
+
+#[cfg(all(test, unix))]
+mod path_tests;
 
 const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 600;
 const INITIAL_WAIT_MS: u64 = 2500;
@@ -504,30 +508,62 @@ pub(crate) fn extended_path() -> String {
 pub(crate) fn extended_path_with(extra_dirs: &[String]) -> String {
     let base = std::env::var("PATH").unwrap_or_default();
     let home = std::env::var("HOME").ok();
-    let mut parts: Vec<String> = Vec::new();
-    for raw in extra_dirs {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
+    build_search_path(extra_dirs, &base, home.as_deref().map(Path::new))
+}
+
+fn build_search_path(extra_dirs: &[String], base: &str, home: Option<&Path>) -> String {
+    let home = home.filter(|dir| !dir.as_os_str().is_empty());
+    let (user, system): (Vec<_>, Vec<_>) = base
+        .split(':')
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .partition(|dir| home.is_some_and(|h| dir.starts_with(h)));
+    let mut parts: Vec<_> = extra_dirs
+        .iter()
+        .map(|dir| dir.trim())
+        .filter(|dir| !dir.is_empty())
+        .filter_map(|dir| match dir.strip_prefix("~/") {
+            Some(rest) => home.map(|h| h.join(rest.trim_start_matches('/'))),
+            None => Some(PathBuf::from(dir)),
+        })
+        .collect();
+    parts.extend(user);
+    if let Some(home) = home {
+        for bin in [".local/bin", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin"] {
+            parts.push(home.join(bin));
         }
-        if let Some(rest) = trimmed.strip_prefix("~/") {
-            if let Some(h) = home.as_deref() {
-                parts.push(format!("{h}/{rest}"));
-            }
-        } else {
-            parts.push(trimmed.to_owned());
-        }
+        parts.extend(nvm_bin_dirs(home));
     }
-    if let Some(h) = home.as_deref() {
-        parts.push(format!("{h}/.local/bin"));
-        parts.push(format!("{h}/.cargo/bin"));
-        parts.push(format!("{h}/.npm-global/bin"));
-    }
-    parts.push("/usr/local/bin".to_owned());
-    if !base.is_empty() {
-        parts.push(base);
-    }
-    parts.join(":")
+    parts.push(PathBuf::from("/usr/local/bin"));
+    parts.extend(system);
+    let mut seen = HashSet::new();
+    parts.iter()
+        .filter(|dir| seen.insert(dir.as_path()))
+        .filter_map(|dir| dir.to_str())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn nvm_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home.join(".nvm/versions/node")) else {
+        return Vec::new();
+    };
+    let mut versions = entries
+        .flatten()
+        .filter_map(|entry| {
+            let version = node_version(entry.file_name().to_str()?)?;
+            let bin = entry.path().join("bin");
+            bin.is_dir().then_some((Reverse(version), bin))
+        })
+        .collect::<Vec<_>>();
+    versions.sort_unstable();
+    versions.into_iter().map(|(_, bin)| bin).collect()
+}
+
+fn node_version(name: &str) -> Option<(u64, u64, u64)> {
+    let (major, rest) = name.strip_prefix('v')?.split_once('.')?;
+    let (minor, patch) = rest.split_once('.')?;
+    Some((major.parse().ok()?, minor.parse().ok()?, patch.parse().ok()?))
 }
 
 pub(crate) fn resolve_binary(program: &str) -> String {
@@ -540,16 +576,15 @@ pub(crate) fn resolve_binary_with(program: &str, extra_dirs: &[String]) -> Strin
     }
     let mut dirs = extra_dirs.to_vec();
     dirs.push(format!("~/.{program}/bin"));
-    for dir in extended_path_with(&dirs).split(':') {
-        if dir.is_empty() {
-            continue;
-        }
-        let candidate = std::path::Path::new(dir).join(program);
-        if candidate.is_file() {
-            return candidate.to_string_lossy().into_owned();
-        }
-    }
-    program.to_owned()
+    find_binary(program, &extended_path_with(&dirs))
+        .map_or_else(|| program.to_owned(), |path| path.to_string_lossy().into_owned())
+}
+
+fn find_binary(program: &str, path: &str) -> Option<PathBuf> {
+    path.split(':')
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| Path::new(dir).join(program))
+        .find(|candidate| candidate.is_file())
 }
 
 pub(crate) fn binary_exists(program: &str) -> bool {
@@ -558,16 +593,11 @@ pub(crate) fn binary_exists(program: &str) -> bool {
 
 pub(crate) fn binary_exists_with(program: &str, extra_dirs: &[String]) -> bool {
     if program.contains('/') {
-        return std::path::Path::new(program).is_file();
+        return Path::new(program).is_file();
     }
     let mut dirs = extra_dirs.to_vec();
     dirs.push(format!("~/.{program}/bin"));
-    for dir in extended_path_with(&dirs).split(':') {
-        if !dir.is_empty() && std::path::Path::new(dir).join(program).is_file() {
-            return true;
-        }
-    }
-    command_in_path(program)
+    find_binary(program, &extended_path_with(&dirs)).is_some() || command_in_path(program)
 }
 
 fn build_direct_command(program: &str, args: &[String]) -> Command {
