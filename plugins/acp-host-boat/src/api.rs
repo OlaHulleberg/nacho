@@ -23,6 +23,7 @@ use crate::manifest::{
     CONFIG_KEY, DEFAULT_MACHINE_TYPE, DEFAULT_PROXY_PORT, HOST_ID, ID, NAMESPACE, SERVICE,
     STATE_KEY,
 };
+mod backups;
 use crate::provision;
 use crate::store;
 
@@ -32,6 +33,8 @@ const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2
 pub(crate) struct BoatAcpConfig {
     #[serde(skip)]
     pub separate_local: bool,
+    #[serde(skip)]
+    pub restored_generation: Option<u64>,
     #[serde(flatten)]
     pub connection: nacho_boat_client::Connection,
     #[serde(default = "default_machine")]
@@ -56,6 +59,7 @@ impl Default for BoatAcpConfig {
     fn default() -> Self {
         Self {
             separate_local: false,
+            restored_generation: None,
             connection: Default::default(),
             machine_type: default_machine(),
             snapshot_name: None,
@@ -84,6 +88,8 @@ fn default_start_cmd() -> String {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct BoatAcpVmState {
     sandbox_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restored_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     endpoint_url: Option<String>,
     #[serde(default)]
@@ -139,7 +145,17 @@ async fn dispatch_local<H: Host>(
         "peek_endpoint" => peek_endpoint(host).await,
         "sleep" => sleep(host).await,
         "refresh" => refresh_registration(host).await,
-        "persist_auth" => persist_auth(host).await,
+        "persist_auth" => Ok(Value::Null),
+        "save_saved_snapshot" => encode(&backups::save(host).await?),
+        "restore_saved_snapshot" => encode(&backups::restore(host, &input).await?),
+        "inventory" => {
+            nacho_boat_client::lifecycle::scan(
+                host,
+                &require_config(host).await?.connection,
+                Value::Null,
+            )
+            .await
+        }
         "ui_action" => ui_action(host, decode(input)?).await,
         "set_field" => encode(&action_set_field(host, &input).await?),
         "sleep_now" => encode(&action_sleep_now(host).await?),
@@ -151,6 +167,8 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
     let res = match req.action_id.as_str() {
         "set_field" => action_set_field(host, &req.payload).await?,
         "sleep_now" => action_sleep_now(host).await?,
+        "save_saved_snapshot" => backups::save(host).await?,
+        "restore_saved_snapshot" => backups::restore(host, &req.payload).await?,
         other => UiActionRes {
             ok: false,
             message: Some(format!("unsupported Boat ACP host action: {other}")),
@@ -224,42 +242,6 @@ async fn refresh_registration<H: Host>(host: &H) -> Result<Value, HostError> {
     let cfg = load_effective_config(host).await?;
     register_host(host, &cfg).await?;
     emit_updated(host).await?;
-    Ok(Value::Null)
-}
-
-async fn persist_auth<H: Host>(host: &H) -> Result<Value, HostError> {
-    let Ok(cfg) = require_config(host).await else {
-        return Ok(Value::Null);
-    };
-    let Some(snapshot_name) = cfg
-        .snapshot_name
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    else {
-        return Ok(Value::Null);
-    };
-    let Ok(Some(state)) = store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key()).await
-    else {
-        return Ok(Value::Null);
-    };
-    if state.sandbox_id.is_empty() {
-        return Ok(Value::Null);
-    }
-    if get_sandbox_record(host, &cfg, &state.sandbox_id)
-        .await?
-        .is_none()
-    {
-        return Ok(Value::Null);
-    }
-    let path = format!("/sandboxes/{}/snapshots", state.sandbox_id);
-    let _ = boat_json(
-        host,
-        &cfg,
-        "POST",
-        &path,
-        Some(json!({ "name": snapshot_name })),
-    )
-    .await;
     Ok(Value::Null)
 }
 
@@ -391,6 +373,7 @@ async fn try_active_cached_endpoint<H: Host>(
     }
     let grant = lease::extend_lease(host, cfg, &state.sandbox_id, op_ttl_secs).await?;
     let updated = BoatAcpVmState {
+        restored_generation: state.restored_generation,
         sandbox_id: state.sandbox_id,
         endpoint_url: Some(url.to_owned()),
         verified_at_ms: now,
@@ -476,6 +459,7 @@ async fn provision_and_expose<H: Host>(
         ));
     }
     let cached = BoatAcpVmState {
+        restored_generation: cfg.restored_generation,
         identity: Some(identity),
         sandbox_id,
         endpoint_url: Some(hosted_url.clone()),
@@ -705,6 +689,7 @@ async fn sleep<H: Host>(host: &H) -> Result<Value, HostError> {
         }
         stop_sandbox(host, &cfg, &state.sandbox_id).await?;
         let cleared = BoatAcpVmState {
+            restored_generation: state.restored_generation,
             sandbox_id: state.sandbox_id,
             endpoint_url: None,
             verified_at_ms: 0,
@@ -782,6 +767,14 @@ async fn require_config<H: Host>(host: &H) -> Result<BoatAcpConfig, HostError> {
             "Configure BOAT_API_KEY in Settings -> Sandboxes or ACP Agents first.",
         ));
     }
+    let mut cfg = cfg;
+    if let Some(generation) = store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key())
+        .await?
+        .and_then(|state| state.restored_generation)
+    {
+        cfg.connection.generation = generation;
+        cfg.restored_generation = Some(generation);
+    }
     Ok(cfg)
 }
 
@@ -822,13 +815,16 @@ async fn register_host_with_detail<H: Host>(
             })
         }),
         config_fields: boat_config_fields(cfg),
-        actions: vec![AcpActionButton {
-            id: "sleep-boat-acp".to_owned(),
-            label: "Stop ACP VM".to_owned(),
-            action: "sleep_now".to_owned(),
-            icon: Some("moon".to_owned()),
-            payload: None,
-        }],
+        actions: vec![
+            backups::button(),
+            AcpActionButton {
+                id: "sleep-boat-acp".to_owned(),
+                label: "Stop ACP VM".to_owned(),
+                action: "sleep_now".to_owned(),
+                icon: Some("moon".to_owned()),
+                payload: None,
+            },
+        ],
     };
     let _ = call_void(
         host,

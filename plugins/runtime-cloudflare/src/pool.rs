@@ -13,6 +13,14 @@ pub(crate) async fn operation<H: Host>(host: &H, mut input: Value) -> Result<Val
     }
     let base = config.worker_url.trim_end_matches('/');
     let method = input["method"].as_str().unwrap_or_default();
+    let action = input["input"]["action_id"].as_str().unwrap_or(method);
+    if (lifecycle_method(method) || lifecycle_method(action))
+        && !crate::release::probe(host, &config)
+            .await
+            .is_some_and(|obs| obs.boat_inventory())
+    {
+        return Err(crate::release::unavailable());
+    }
     if matches!(
         method,
         "import_sync" | "export_sync" | "import_config" | "export_config"
@@ -30,6 +38,8 @@ pub(crate) async fn operation<H: Host>(host: &H, mut input: Value) -> Result<Val
             | "set_budget"
             | "set_mcp_base_url"
             | "set_field"
+            | "restore_saved_snapshot"
+            | "lifecycle_gc"
     ) || method == "ui_action"
     {
         let projection: Value =
@@ -45,4 +55,11 @@ pub(crate) async fn operation<H: Host>(host: &H, mut input: Value) -> Result<Val
                 format!("Cloud pool operation failed: {}", err.message),
             )
         })
+}
+
+fn lifecycle_method(method: &str) -> bool {
+    matches!(
+        method,
+        "inventory" | "lifecycle_gc" | "save_saved_snapshot" | "restore_saved_snapshot"
+    )
 }

@@ -127,7 +127,10 @@ pub(crate) async fn cached_inventory<H: Host>(
         .await
         .ok()
         .flatten()
-        .filter(|inv| inv.endpoint.as_ref() == Some(&config.worker_url))
+        .filter(|inv| {
+            inv.endpoint.as_ref() == Some(&config.worker_url)
+                && inv.account.as_ref() == Some(&config.account)
+        })
         .unwrap_or_else(|| inventory::baseline_inventory(config));
     inventory::sync_update_state(&mut cached, config);
     cached
@@ -293,11 +296,17 @@ async fn refresh_deployments<H: Host>(host: &H) -> Result<UiActionRes, HostError
             "Connect Cloudflare first to inspect deployments.".to_owned(),
         ));
     };
-    if crate::rollout::Record::observe(host, &mut config).await.is_ok() {
+    let verified = crate::rollout::Record::observe(host, &mut config)
+        .await
+        .is_ok();
+    if verified {
         let _ = store::put(host, NAMESPACE, CONFIG_KEY, &config).await;
         emit_sidebar_slots_updated(host).await;
     }
-    let inv = inventory::fetch_inventory(host, &config).await;
+    let mut inv = inventory::fetch_inventory(host, &config).await;
+    if verified {
+        inventory::append_boat(host, &config, &mut inv).await;
+    }
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
     register_ready_inventory(host, &config, inv.clone()).await?;
     emit_updated(host).await?;

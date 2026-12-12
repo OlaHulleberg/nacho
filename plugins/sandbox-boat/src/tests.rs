@@ -201,6 +201,17 @@ impl FakeHost {
                     .cloned();
                 encode(&KvGetRes { value })
             }
+            "kv_compare_put" => {
+                let req: nacho_contracts::storage::KvComparePutReq =
+                    serde_json::from_value(input).unwrap();
+                let key = (req.write.namespace, req.write.key);
+                let mut kv = self.kv.lock().unwrap();
+                if kv.get(&key) != req.expected.as_ref() {
+                    return Ok(json!(false));
+                }
+                kv.insert(key, req.write.value);
+                Ok(json!(true))
+            }
             "kv_put" => {
                 let req: KvPutReq = serde_json::from_value(input).unwrap();
                 self.kv

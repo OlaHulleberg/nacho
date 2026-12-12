@@ -432,3 +432,59 @@ async fn fetch_nacho_r2_bucket<H: Host>(
         tone: "success".to_owned(),
     })
 }
+
+pub(crate) async fn append_boat<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    inv: &mut RuntimeDeploymentInventory,
+) {
+    if !config
+        .observed
+        .as_ref()
+        .is_some_and(|obs| obs.boat_inventory())
+    {
+        return;
+    }
+    let url = format!("{}/pool/manage", config.worker_url.trim_end_matches('/'));
+    let req =
+        serde_json::json!({"service":"service.sandbox.boat","method":"inventory","input":null});
+    let report: Result<Value, _> = crate::api::post_json(host, config, &url, &req).await;
+    let Some(rows) = report.as_ref().ok().and_then(|r| r["resources"].as_array()) else {
+        inv.resources.push(RuntimeDeployedResource {
+            kind: "Boat".into(),
+            name: "Pool inventory".into(),
+            status: "unavailable".into(),
+            detail: None,
+            tone: "muted".into(),
+        });
+        return;
+    };
+    inv.resources.extend(rows.iter().filter_map(boat_resource));
+}
+
+fn boat_resource(row: &Value) -> Option<RuntimeDeployedResource> {
+    let kind = match row["kind"].as_str()? {
+        "vm" => "Boat VM",
+        "snapshot" => "Boat snapshot",
+        "saved_snapshot" => "Boat backup",
+        _ => return None,
+    };
+    let status = row["classification"].as_str()?;
+    let detail = ["role", "state", "source"]
+        .into_iter()
+        .filter_map(|k| row[k].as_str())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Some(RuntimeDeployedResource {
+        kind: kind.into(),
+        name: row["id"].as_str()?.into(),
+        status: status.into(),
+        detail: (!detail.is_empty()).then_some(detail),
+        tone: match status {
+            "dirty" | "ambiguous" => "warning",
+            "owned_active" | "pinned" => "success",
+            _ => "muted",
+        }
+        .into(),
+    })
+}

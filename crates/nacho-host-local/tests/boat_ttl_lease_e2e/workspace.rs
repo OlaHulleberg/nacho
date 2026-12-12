@@ -6,10 +6,10 @@ use std::process::Command;
 #[path = "workspace/upload.rs"]
 mod upload;
 
-struct Temp(PathBuf);
+pub(super) struct Temp(pub(super) PathBuf);
 
 impl Temp {
-    fn new() -> Result<Self, Box<dyn Error>> {
+    pub(super) fn new() -> Result<Self, Box<dyn Error>> {
         let root = std::env::temp_dir().join(format!("workspace-{}", getrandom::u64()?));
         fs::create_dir(&root)?;
         Ok(Self(root))

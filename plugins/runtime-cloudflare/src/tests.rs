@@ -877,3 +877,32 @@ fn multi_account_auth_requires_an_explicit_selection() {
     assert_eq!(selected.name, "second");
     assert!(host.shell_requests().iter().all(|request| request.command.contains("cf auth whoami")));
 }
+
+#[test]
+fn inventory_uses_verified_worker_even_without_cli_and_never_requests_gc() {
+    let host = with_config();
+    let health = json!({"ok":true,"worker_api":config().worker_api,"capabilities":["pool_revisions_v1","boat_inventory_v1"]});
+    let report = json!({"resources":[{"kind":"saved_snapshot","id":"saved","classification":"pinned","source":"vm"}]});
+    *host.http_responses.lock().unwrap() = [health, report]
+        .map(|body| json!({"status":200,"body":body.to_string(),"headers":{}}))
+        .into();
+    let result = ui_action(&host, "refresh_deployments");
+    assert!(result.ok);
+    let inv = host.last_registered().target.inventory.unwrap();
+    assert!(
+        inv.resources
+            .iter()
+            .any(|r| r.kind == "Boat backup" && r.name == "saved" && r.status == "pinned")
+    );
+    let requests = host.http_requests.lock().unwrap();
+    let request = requests.last().unwrap();
+    assert_eq!(
+        request["url"],
+        format!("{}/pool/manage", worker_url().trim_end_matches('/'))
+    );
+    let body: Value = serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        json!({"service":"service.sandbox.boat","method":"inventory","input":null})
+    );
+}
