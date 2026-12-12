@@ -1,6 +1,6 @@
 [package]
 name = "nacho-plugin-repos"
-version = "0.1.0"
+version = "0.1.6"
 edition = "2024"
 license = "MIT"
 description = "Decentralized F-Droid-style plugin repository client with Ed25519 signature and SHA-256 verification."

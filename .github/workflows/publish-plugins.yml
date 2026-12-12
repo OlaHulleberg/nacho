@@ -5,12 +5,8 @@ on:
     branches:
       - main
     paths:
-      - "plugins/**"
-      - "crates/nacho-contracts/**"
-      - "crates/nacho-sdk/**"
-      - "crates/nacho-wit/**"
-      - "scripts/build-wasm-plugins.sh"
-      - "scripts/detect-changed-plugins.sh"
+      - "plugins/*/Cargo.toml"
+      - "plugins/plugin-repos/worker/**"
       - ".github/workflows/publish-plugins.yml"
     tags:
       - "plugins-v*"
@@ -94,8 +90,8 @@ jobs:
             else
               BASE_SHA="${{ github.event.before }}"
             fi
-            echo "Diffing plugin changes from $BASE_SHA to ${{ github.sha }}"
-            PLUGINS="$(bash scripts/detect-changed-plugins.sh "$BASE_SHA" "${{ github.sha }}")"
+            echo "Detecting plugins whose Cargo.toml version is newer than published index..."
+            PLUGINS="$(bash scripts/detect-changed-plugins.sh --bumped target/merge/existing-index.json)"
             if git diff --name-only "$BASE_SHA" "${{ github.sha }}" | grep -q '^plugins/plugin-repos/worker/'; then
               WORKER_CHANGED=true
             else
@@ -110,7 +106,7 @@ jobs:
 
           if [ -z "$(echo "$PLUGINS" | tr -d '[:space:]')" ]; then
             echo "has_candidates=false" >> "$GITHUB_OUTPUT"
-            echo "No cdylib plugin directories changed."
+            echo "No plugin Cargo.toml versions were bumped since the published index."
           else
             echo "has_candidates=true" >> "$GITHUB_OUTPUT"
             echo "Target plugins to build:"
@@ -180,8 +176,8 @@ jobs:
         working-directory: plugins/plugin-repos/worker
         run: |
           if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
-            echo "CLOUDFLARE_API_TOKEN not configured; skipping repo worker deploy."
-            exit 0
+            echo "::error::CLOUDFLARE_API_TOKEN is not configured in the production environment."
+            exit 1
           fi
           if [ "${{ steps.sign.outputs.changed }}" != "true" ] && [ -s "../../../target/merge/existing-index.json" ]; then
             cp "../../../target/merge/existing-index.json" repo-index.json

@@ -1,6 +1,6 @@
 [package]
 name = "nacho-acp-harness-codex"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 description = "Codex CLI harness plugin for Nacho's remote ACP bridge."

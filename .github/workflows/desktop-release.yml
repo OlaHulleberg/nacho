@@ -5,12 +5,8 @@ on:
     branches:
       - main
     paths:
-      - "crates/**"
       - "Packager.toml"
-      - "packaging/**"
-      - "assets/icons/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
+      - "crates/nacho-gpui/Cargo.toml"
     tags:
       - "desktop-v*"
   workflow_dispatch:

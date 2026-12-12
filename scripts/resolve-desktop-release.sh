@@ -19,64 +19,56 @@ emit() {
   fi
 }
 
-resolve_next_version() {
-  local packager_ver
-  packager_ver=$(python3 -c '
+read_packager_version() {
+  python3 -c '
 import pathlib, re, sys
 txt = pathlib.Path(sys.argv[1]).read_text()
-m = re.search(r"^version\s*=\s*\"([0-9]+\.[0-9]+\.[0-9]+)\"", txt, re.M)
-print(m.group(1) if m else "0.1.0")
-' "$PACKAGER_FILE")
+m = re.search(r"^version\s*=\s*\"([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\"", txt, re.M)
+if not m:
+    sys.exit("No valid SemVer version found in " + sys.argv[1])
+print(m.group(1))
+' "$PACKAGER_FILE"
+}
 
+tag_exists() {
+  local tag="$1"
+  git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1
+}
+
+resolve_dispatch_version() {
+  local packager_ver="$1"
+  if ! tag_exists "desktop-v${packager_ver}"; then
+    echo "$packager_ver"
+    return 0
+  fi
   local tags
   tags=$(git tag -l 'desktop-v*')
-
   python3 -c '
 import re, sys
 packager_ver = sys.argv[1]
 tags = [t.strip() for t in sys.argv[2].splitlines() if t.strip()]
 
 def parse(v):
-    return tuple(int(x) for x in v.split("."))
+    return tuple(int(x) for x in v.split("-")[0].split("."))
 
 stable = []
 for t in tags:
     m = re.fullmatch(r"desktop-v([0-9]+\.[0-9]+\.[0-9]+)", t)
     if m:
-        stable.append((parse(m.group(1)), m.group(1), t))
+        stable.append((parse(m.group(1)), m.group(1)))
 
 if not stable:
-    print(f"{packager_ver}|")
+    print(packager_ver)
     sys.exit(0)
 
 stable.sort(key=lambda x: x[0])
-last_tuple, last_ver, last_tag = stable[-1]
+last_tuple, _ = stable[-1]
 pkg_tuple = parse(packager_ver)
-
 if pkg_tuple > last_tuple:
-    next_ver = packager_ver
+    print(packager_ver)
 else:
-    next_ver = f"{last_tuple[0]}.{last_tuple[1]}.{last_tuple[2] + 1}"
-
-print(f"{next_ver}|{last_tag}")
+    print(f"{last_tuple[0]}.{last_tuple[1]}.{last_tuple[2] + 1}")
 ' "$packager_ver" "$tags"
-}
-
-has_desktop_changes_since() {
-  local base_ref="$1"
-  if [ -z "$base_ref" ]; then
-    return 0
-  fi
-  local base_sha head_sha
-  base_sha=$(git rev-parse "${base_ref}^{commit}" 2>/dev/null || true)
-  head_sha=$(git rev-parse "HEAD^{commit}")
-  if [ -n "$base_sha" ] && [ "$base_sha" = "$head_sha" ]; then
-    return 1
-  fi
-  local changed
-  changed=$(git diff --name-only "$base_ref" HEAD -- \
-    crates/ Packager.toml packaging/ assets/icons/ Cargo.toml Cargo.lock)
-  [ -n "$changed" ]
 }
 
 if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -84,7 +76,8 @@ if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
     VERSION="${INPUT_VERSION#desktop-v}"
     VERSION="${VERSION#v}"
   else
-    IFS='|' read -r VERSION _ <<< "$(resolve_next_version)"
+    PACKAGER_VER="$(read_packager_version)"
+    VERSION="$(resolve_dispatch_version "$PACKAGER_VER")"
   fi
   emit "should_release" "true"
   emit "version" "$VERSION"
@@ -111,8 +104,11 @@ if [ "$REF_TYPE" = "tag" ]; then
   exit 0
 fi
 
-IFS='|' read -r VERSION LAST_TAG <<< "$(resolve_next_version)"
-if ! has_desktop_changes_since "$LAST_TAG"; then
+VERSION="$(read_packager_version)"
+TAG="desktop-v${VERSION}"
+
+if tag_exists "$TAG"; then
+  echo "Tag ${TAG} already exists; bump version in ${PACKAGER_FILE} to cut a new desktop release." >&2
   emit "should_release" "false"
   emit "version" ""
   emit "tag" ""
@@ -121,8 +117,16 @@ if ! has_desktop_changes_since "$LAST_TAG"; then
   exit 0
 fi
 
+if [[ "$VERSION" == *-* ]]; then
+  CHANNEL="desktop-beta"
+  PRE="true"
+else
+  CHANNEL="desktop-latest"
+  PRE="false"
+fi
+
 emit "should_release" "true"
 emit "version" "$VERSION"
-emit "tag" "desktop-v${VERSION}"
-emit "channel" "desktop-latest"
-emit "prerelease" "false"
+emit "tag" "$TAG"
+emit "channel" "$CHANNEL"
+emit "prerelease" "$PRE"

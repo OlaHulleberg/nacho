@@ -1,7 +1,7 @@
 use nacho_contracts::services;
 
 pub(crate) const ID: &str = "nacho.runtime.cloudflare";
-pub(crate) const VERSION: &str = "0.1.0";
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const SERVICE: &str = "service.runtime.cloudflare";
 pub(crate) const RUNTIME_ID: &str = "cloudflare";
 pub(crate) const PROVIDES: [&str; 1] = [SERVICE];

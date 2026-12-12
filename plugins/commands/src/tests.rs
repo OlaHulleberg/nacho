@@ -174,7 +174,7 @@ fn run(host: &FakeHost, name: &str, args: &str) -> RunCommandRes {
 fn manifest_is_stable() {
     let manifest = CommandsNativePlugin::default().describe();
     assert_eq!(manifest.id, ID);
-    assert_eq!(manifest.version, "0.1.0");
+    assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(manifest.provides, PROVIDES.to_vec());
     assert_eq!(manifest.requires, REQUIRES.to_vec());
     assert_eq!(manifest.provides, vec![services::COMMANDS.to_owned()]);

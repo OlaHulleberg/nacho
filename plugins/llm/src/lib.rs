@@ -27,7 +27,7 @@ mod request_headers_tests;
 mod tests;
 
 pub const ID: &str = "nacho.llm";
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn manifest() -> Manifest {
     Manifest {

@@ -1,6 +1,6 @@
 [package]
 name = "nacho-acp-host-boat"
-version = "0.1.0"
+version = "0.1.6"
 edition = "2024"
 license = "MIT"
 description = "Boat.dev on-demand ACP proxy host provider for Nacho."
