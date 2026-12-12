@@ -308,9 +308,7 @@ impl CfExecRouterPlugin {
     }
 
     async fn has_tier2_sandbox(&self, session_id: &str) -> bool {
-        if let Some(ctx) = self.mounted_ctx()
-            && sandbox_cf::has_any_sandbox(&ctx, &self.env).await
-        {
+        if self.mounted_ctx().is_some() && sandbox_cf::has_any_sandbox(&self.env).await {
             return true;
         }
         is_available(&self.env, session_id).await

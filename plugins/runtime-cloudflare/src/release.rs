@@ -97,6 +97,14 @@ impl Observation {
 }
 
 impl CloudflareConfig {
+    pub fn managed_pool(&self) -> bool {
+        self.observed.as_ref().is_some_and(|obs| {
+            obs.capabilities
+                .iter()
+                .any(|cap| cap == "pool_revisions_v1")
+        })
+    }
+
     pub fn outdated(&self) -> bool {
         self.observed
             .as_ref()

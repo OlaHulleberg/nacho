@@ -1,9 +1,9 @@
 use nacho_contracts::sandbox::{
-    RecordSandboxUsageReq, SandboxExecReq, SandboxExecRes, SandboxPoolSyncPayload,
-    SandboxSessionReq, SandboxUsageDelta, SelectSandboxReq, SelectSandboxRes,
+    RecordSandboxUsageReq, SandboxExecReq, SandboxExecRes, SandboxSessionReq, SandboxUsageDelta,
+    SelectSandboxReq, SelectSandboxRes,
 };
 use nacho_contracts::services;
-use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance};
+use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -18,8 +18,6 @@ const VERSION: &str = "0.1.0";
 const BACKEND_SERVICE: &str = "service.cf_container_backend";
 const SESSION_BINDING: &str = "NACHO_SESSION";
 const API_TOKEN_SECRET: &str = "NACHO_API_TOKEN";
-const BOAT_KEY_SECRET: &str = "BOAT_API_KEY";
-const BOAT_SERVICE: &str = "service.sandbox.boat";
 pub(crate) const SANDBOX_POOL_OBJECT: &str = "sandbox-pool";
 const MAX_FAILOVER_ATTEMPTS: usize = 4;
 
@@ -139,76 +137,14 @@ impl PluginInstance for CfContainerBackendPlugin {
     }
 }
 
-pub(crate) async fn seed_boat_secret(kernel: &Kernel, env: &Env) {
-    let Ok(secret) = env.secret(BOAT_KEY_SECRET) else {
-        return;
-    };
-    let key = secret.to_string();
-    if key.trim().is_empty() {
-        return;
-    }
-    let already = kernel
-        .call_service(BOAT_SERVICE, "export_config", Payload::empty())
+pub(crate) async fn has_any_sandbox(env: &Env) -> bool {
+    pool_call::<_, Value>(env, "list", &Value::Null)
         .await
         .ok()
-        .and_then(|p| p.parse_json::<Value>().ok())
-        .is_some_and(|v| !v.is_null());
-    if already {
-        return;
-    }
-    if let Ok(payload) = Payload::json(&json!({ "api_key": key.trim() })) {
-        let _ = kernel
-            .call_service(BOAT_SERVICE, "import_config", payload)
-            .await;
-    }
-}
-
-pub(crate) async fn sync_from_pool(kernel: &Kernel, env: &Env) {
-    let (sb_res, acp_res) = futures_util::future::join(
-        pool_call::<_, SandboxPoolSyncPayload>(env, "export_sync", &Value::Null),
-        pool_service_call::<_, Value>(env, services::ACP_REMOTE, "export_sync", &Value::Null),
-    )
-    .await;
-    if let Ok(sync_payload) = sb_res
-        && let Ok(payload) = Payload::json(&sync_payload)
-    {
-        let _ = kernel
-            .call_service(services::SANDBOXES, "import_sync", payload)
-            .await;
-    }
-    if let Ok(acp_payload) = acp_res
-        && !acp_payload.is_null()
-        && let Ok(payload) = Payload::json(&acp_payload)
-    {
-        let _ = kernel
-            .call_service(services::ACP_REMOTE, "import_sync", payload)
-            .await;
-    }
-}
-
-pub(crate) async fn has_any_sandbox(ctx: &Context, env: &Env) -> bool {
-    if let Ok(list) = pool_call::<_, Value>(env, "list", &Value::Null).await
-        && list
-            .get("providers")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter()
-                    .any(|v| v.get("eligible").and_then(Value::as_bool) == Some(true))
-            })
-    {
-        return true;
-    }
-    ctx.call_service(services::SANDBOXES, "list", Payload::empty())
-        .await
-        .ok()
-        .and_then(|p| p.parse_json::<Value>().ok())
         .and_then(|v| {
-            v.get("providers")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .any(|item| item.get("eligible").and_then(Value::as_bool) == Some(true))
-                })
+            v["providers"]
+                .as_array()
+                .map(|items| items.iter().any(|p| p["eligible"] == true))
         })
         .unwrap_or(false)
 }
@@ -226,7 +162,10 @@ pub(crate) async fn exec_via_pool(
             exclude_provider_ids: excluded.clone(),
             now_ms: req.now_ms,
         };
-        let picked = match select_from_pool_or_local(ctx, env, &pick_req).await {
+        let picked = match pool_call::<_, SelectSandboxRes>(env, "select", &pick_req)
+            .await
+            .map_err(pool_error)
+        {
             Ok(picked) => picked,
             Err(err) => return Err(last_err.unwrap_or(err)),
         };
@@ -246,7 +185,7 @@ pub(crate) async fn exec_via_pool(
                     now_ms: req.now_ms,
                     period: None,
                 };
-                let _ = record_usage_pool_or_local(ctx, env, &record).await;
+                record_usage(env, &record).await?;
                 return Ok(res);
             }
             Err(err) if is_failover_err(&err) => {
@@ -261,38 +200,20 @@ pub(crate) async fn exec_via_pool(
     }))
 }
 
-async fn select_from_pool_or_local(
-    ctx: &Context,
-    env: &Env,
-    req: &SelectSandboxReq,
-) -> Result<SelectSandboxRes, KernelError> {
-    if let Ok(picked) = pool_call::<_, SelectSandboxRes>(env, "select", req).await {
-        return Ok(picked);
-    }
-    let out = ctx
-        .call_service(services::SANDBOXES, "select", Payload::json(req)?)
-        .await?;
-    out.parse_json()
+fn pool_error(message: String) -> KernelError {
+    KernelError::plugin("pool_unavailable", message)
 }
 
-async fn record_usage_pool_or_local(
-    ctx: &Context,
-    env: &Env,
-    req: &RecordSandboxUsageReq,
-) -> Result<(), KernelError> {
+async fn record_usage(env: &Env, req: &RecordSandboxUsageReq) -> Result<(), KernelError> {
     let mut record = json!(req);
-    if let Ok(id) = env
+    let id = env
         .durable_object(SESSION_BINDING)
         .and_then(|ns| ns.unique_id().map(|id| id.to_string()))
-    {
-        record["operation_id"] = id.into();
-    }
-    if pool_call::<_, Value>(env, "record_usage", &record).await.is_ok() {
-        return Ok(());
-    }
-    let _ = ctx
-        .call_service(services::SANDBOXES, "record_usage", Payload::json(req)?)
-        .await;
+        .map_err(crate::worker_app::worker_failure)?;
+    record["operation_id"] = id.into();
+    pool_call::<_, Value>(env, "record_usage", &record)
+        .await
+        .map_err(pool_error)?;
     Ok(())
 }
 

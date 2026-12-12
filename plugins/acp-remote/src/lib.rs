@@ -1,5 +1,7 @@
 mod api;
 mod auth;
+mod cloud;
+mod grant;
 mod host;
 mod integrations;
 mod manifest;

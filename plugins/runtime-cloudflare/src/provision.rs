@@ -140,7 +140,7 @@ async fn verify<H: Host>(
     ))
 }
 
-fn generate_token() -> Result<String, HostError> {
+pub(crate) fn generate_token() -> Result<String, HostError> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes)
         .map_err(|_| HostError::new("cloudflare_provision", "Could not generate Worker secret."))?;

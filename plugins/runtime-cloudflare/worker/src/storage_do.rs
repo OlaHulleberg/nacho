@@ -1,7 +1,7 @@
 use nacho_contracts::{services, storage};
-use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
-use serde::de::DeserializeOwned;
+use nacho_kernel::{BoxFuture, Caller, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::json;
 use worker::{SqlStorage, SqlStorageValue};
 
@@ -19,6 +19,7 @@ pub struct DoSqliteStoragePlugin {
     sql: SqlStorage,
     hub: StreamHub,
     pool: bool,
+    env: worker::Env,
 }
 
 #[derive(Deserialize)]
@@ -94,8 +95,13 @@ pub(crate) fn write_rows(
 }
 
 impl DoSqliteStoragePlugin {
-    pub fn new(sql: SqlStorage, hub: StreamHub) -> Self {
-        Self { sql, hub, pool: false }
+    pub fn new(sql: SqlStorage, hub: StreamHub, env: worker::Env) -> Self {
+        Self {
+            sql,
+            hub,
+            pool: false,
+            env,
+        }
     }
 
     pub(crate) fn for_pool(mut self) -> Self {
@@ -135,6 +141,16 @@ impl DoSqliteStoragePlugin {
         }
         self.exec(CREATE_KV, Vec::new())?;
         self.exec(CREATE_LOGS, Vec::new())?;
+        if !self.pool {
+            self.exec(
+                "DELETE FROM kv WHERE namespace='acp_host_boat' OR (namespace='acp_remote' AND key IN ('config','hosts'))",
+                Vec::new(),
+            )?;
+            self.exec(
+                "UPDATE kv SET value=json_remove(value,'$.api_key') WHERE namespace='sandbox_boat' AND key='config' AND json_extract(value,'$.api_key') IS NOT NULL",
+                Vec::new(),
+            )?;
+        }
         if versions.is_empty() {
             self.exec(
                 "INSERT INTO nacho_schema (id, version) VALUES (1, ?)",
@@ -144,12 +160,34 @@ impl DoSqliteStoragePlugin {
         Ok(())
     }
 
-    fn kv_get(&self, req: storage::KvGetReq) -> Result<storage::KvGetRes, KernelError> {
-        let value = read_kv(&self.sql, &req.namespace, &req.key)?;
+    fn kv_get(
+        &self,
+        caller: &Caller,
+        req: storage::KvGetReq,
+    ) -> Result<storage::KvGetRes, KernelError> {
+        let mut value = read_kv(&self.sql, &req.namespace, &req.key)?;
+        match (req.namespace.as_str(), req.key.as_str()) {
+            ("runtimes", "default") => value = (!self.pool).then(|| json!("pool")),
+            ("sandbox_boat", "config")
+                if matches!(
+                    caller.plugin_id(),
+                    Some("nacho.sandbox-boat" | "nacho.acp-host-boat")
+                ) =>
+            {
+                value = crate::pool::connection(&self.env, value);
+            }
+            _ => {}
+        }
         Ok(storage::KvGetRes { value })
     }
 
-    fn kv_put(&self, req: storage::KvPutReq) -> Result<serde_json::Value, KernelError> {
+    fn kv_put(&self, mut req: storage::KvPutReq) -> Result<serde_json::Value, KernelError> {
+        if req.namespace == "sandbox_boat"
+            && req.key == "config"
+            && let Some(obj) = req.value.as_object_mut()
+        {
+            obj.remove("api_key");
+        }
         let handled = self.pool
             && crate::pool::legacy_change(&self.sql, &req.namespace, &req.key, Some(&req.value))?;
         if !handled {
@@ -265,7 +303,11 @@ impl DoSqliteStoragePlugin {
 fn is_syncable_kv(namespace: &str) -> bool {
     !matches!(
         namespace,
-        "checkpoints"
+        "acp_host_boat"
+            | "sandbox_boat"
+            | "acp_remote"
+            | "sandbox_registry"
+            | "checkpoints"
             | "ui_state"
             | "loop_stream"
             | "exec_stream"
@@ -283,11 +325,12 @@ fn is_syncable_kv(namespace: &str) -> bool {
 
 fn dispatch(
     plugin: &DoSqliteStoragePlugin,
+    caller: &Caller,
     method: &str,
     input: Payload,
 ) -> Result<Payload, KernelError> {
     match method {
-        "kv_get" => Payload::json(&plugin.kv_get(input.parse_json()?)?),
+        "kv_get" => Payload::json(&plugin.kv_get(caller, input.parse_json()?)?),
         "kv_put" => Payload::json(&plugin.kv_put(input.parse_json()?)?),
         "kv_delete" => Payload::json(&plugin.kv_delete(input.parse_json()?)?),
         "kv_list" => Payload::json(&plugin.kv_list(input.parse_json()?)?),
@@ -320,12 +363,13 @@ impl PluginInstance for DoSqliteStoragePlugin {
         })
     }
 
-    fn invoke_service<'a>(
+    fn invoke_service_with_caller<'a>(
         &'a self,
+        caller: &'a Caller,
         _service: &'a str,
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
-        Box::pin(async move { dispatch(self, method, input) })
+        Box::pin(async move { dispatch(self, caller, method, input) })
     }
 }

@@ -23,7 +23,7 @@ pub(super) fn read<T: DeserializeOwned>(
     read_kv(sql, namespace, key)
 }
 
-pub(super) fn revision(sql: &SqlStorage) -> Result<u64, KernelError> {
+pub(crate) fn revision(sql: &SqlStorage) -> Result<u64, KernelError> {
     Ok(read(sql, REVISION)?.unwrap_or_default())
 }
 

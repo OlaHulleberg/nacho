@@ -5,11 +5,9 @@ use serde_json::json;
 
 use super::boat::{self, Connection};
 use super::schedule::{MAX_OPERATION, MINUTE};
-use super::{Command, INTERNAL_PATH, Owner, Reply, failure, now};
-use crate::sandbox_cf::pool_request;
+use super::{Command, Owner, Reply, failure, now};
 
 pub(crate) struct Plan {
-    shared: bool,
     vm: String,
     scope: String,
     action: Action,
@@ -32,28 +30,27 @@ impl Owner {
         url: &str,
         timeout: Option<u64>,
     ) -> Result<Option<Plan>, KernelError> {
-        let (shared, vm, action, cfg) = match caller.plugin_id() {
-            Some("nacho.acp-remote") if method == "POST" => {
+        let (vm, action, cfg) = match caller.plugin_id() {
+            Some("nacho.acp-remote") if self.pool && method == "POST" => {
                 let state = boat::read(&self.storage, "acp_host_boat", "vm_state")?;
                 let Some((vm, path)) = proxy_request(&state, url) else {
                     return Ok(None);
                 };
                 (
-                    true,
                     vm,
                     Action::Proxy(path),
-                    Connection::load(&self.storage, true)?,
+                    Connection::load(&self.storage, &self.env, true)?,
                 )
             }
             Some(id @ ("nacho.acp-host-boat" | "nacho.sandbox-boat"))
                 if url.contains("/sandboxes/") =>
             {
                 let shared = id == "nacho.acp-host-boat";
-                let cfg = Connection::load(&self.storage, shared)?;
+                let cfg = Connection::load(&self.storage, &self.env, shared)?;
                 let Some((vm, action)) = api_request(&cfg, method, url) else {
                     return Ok(None);
                 };
-                (shared, vm, action, cfg)
+                (vm, action, cfg)
             }
             _ => return Ok(None),
         };
@@ -66,22 +63,11 @@ impl Owner {
             _ => timeout.filter(|t| *t > 0).unwrap_or(MAX_OPERATION),
         };
         Ok(Some(Plan {
-            shared,
             vm,
             scope: cfg.scope(),
             action,
             deadline: now() + window.saturating_add(30_000).min(MAX_OPERATION),
         }))
-    }
-
-    async fn route(&self, shared: bool, cmd: Command) -> Result<Reply, KernelError> {
-        if !shared || self.pool {
-            return self.apply(cmd).await;
-        }
-        let url = format!("https://nacho.internal{INTERNAL_PATH}");
-        pool_request(&self.env, &url, &cmd)
-            .await
-            .map_err(|_| failure("Pool lease unavailable"))
     }
 
     pub async fn run(
@@ -90,7 +76,6 @@ impl Owner {
         work: impl Future<Output = Result<HttpResponse, KernelError>>,
     ) -> Result<HttpResponse, KernelError> {
         let Some(Plan {
-            shared,
             vm,
             scope,
             action,
@@ -100,25 +85,21 @@ impl Owner {
             return work.await;
         };
         if matches!(action, Action::Stop) {
-            return match self.route(shared, Command::Stop { vm, scope }).await? {
+            return match self.apply(Command::Stop { vm, scope }).await? {
                 Reply::Stopped(res) => Ok(res),
                 _ => Err(failure("Invalid stop receipt")),
             };
         }
         if matches!(action, Action::Resume) {
-            self.route(shared, Command::Invalidate { vm, scope })
-                .await?;
+            self.apply(Command::Invalidate { vm, scope }).await?;
             return work.await;
         }
         let reply = self
-            .route(
-                shared,
-                Command::Acquire {
-                    vm,
-                    scope,
-                    deadline,
-                },
-            )
+            .apply(Command::Acquire {
+                vm,
+                scope,
+                deadline,
+            })
             .await?;
         let Reply::Acquired(ticket, grant) = reply else {
             return Err(failure("Missing lease receipt"));
@@ -139,7 +120,7 @@ impl Owner {
                 pending,
                 completed,
             };
-            if self.route(shared, finish).await.is_err() {
+            if self.apply(finish).await.is_err() {
                 worker::console_warn!("Lease release unconfirmed, awaiting deadline");
             }
         }

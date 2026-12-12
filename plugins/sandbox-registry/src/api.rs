@@ -62,6 +62,53 @@ pub(crate) async fn dispatch<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    if matches!(
+        method,
+        "list"
+            | "render_ui"
+            | "ui_action"
+            | "set_strategy"
+            | "set_budget"
+            | "reset_usage"
+            | "probe_usage"
+            | "import_sync"
+            | "export_sync"
+    ) && cloud_selected(host).await?
+    {
+        if matches!(method, "export_sync" | "import_sync") {
+            let allowed = host
+                .call(
+                    services::RUNTIMES,
+                    "pool_operation",
+                    json!({"method":"legacy_sync_allowed"}),
+                )
+                .await?;
+            if allowed == true {
+                return dispatch_local(host, service, method, input).await;
+            }
+            return Err(HostError::new(
+                "pool_managed",
+                "Configuration sync is disabled for this deployment",
+            ));
+        }
+        let request = json!({"service":service,"method":method,"input":input});
+        let result = host
+            .call(services::RUNTIMES, "pool_operation", request)
+            .await?;
+        if !matches!(method, "render_ui" | "list") {
+            emit_updated(host).await?;
+        }
+        return Ok(result);
+    }
+    dispatch_local(host, service, method, input).await
+}
+
+async fn dispatch_local<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
     if service == UI_SERVICE {
         return dispatch_ui(host, method, input).await;
     }
@@ -762,4 +809,10 @@ fn unknown(service: &str, method: &str) -> HostError {
         "unknown_method",
         format!("unsupported call {service}.{method}"),
     )
+}
+
+async fn cloud_selected<H: Host>(host: &H) -> Result<bool, HostError> {
+    Ok(store::get::<String, _>(host, "runtimes", "default")
+        .await?
+        .is_some_and(|id| id != "local"))
 }

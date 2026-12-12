@@ -42,7 +42,7 @@ pub(super) fn read(storage: &Storage, namespace: &str, key: &str) -> Result<Valu
 }
 
 impl Connection {
-    pub fn load(storage: &Storage, shared: bool) -> Result<Self, KernelError> {
+    pub fn load(storage: &Storage, env: &worker::Env, shared: bool) -> Result<Self, KernelError> {
         let mut cfg = if shared {
             read(storage, "acp_host_boat", "config")?
         } else {
@@ -52,7 +52,9 @@ impl Connection {
             .as_str()
             .is_none_or(|key| key.trim().is_empty())
         {
-            cfg = read(storage, "sandbox_boat", "config")?;
+            let saved = read(storage, "sandbox_boat", "config")?;
+            cfg = crate::pool::connection(env, (!saved.is_null()).then_some(saved))
+                .unwrap_or_default();
         }
         serde_json::from_value(cfg).map_err(|_| failure("Missing VM connection"))
     }

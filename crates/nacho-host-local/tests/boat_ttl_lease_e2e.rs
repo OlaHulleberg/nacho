@@ -937,3 +937,5 @@ async fn mid_flight_expired_renewal_surfaces_error_during_long_command()
 
 #[path = "boat_ttl_lease_e2e/claims.rs"]
 mod claims;
+#[path = "boat_ttl_lease_e2e/pool.rs"]
+mod pool;

@@ -11,6 +11,11 @@ export class NachoSessionDo {
     this.writes = 0;
     const sql = ctx.storage.sql;
     const exec = sql.exec.bind(sql);
+    this.rows = rows => {
+      for (const [ns,key,value] of rows)
+        exec("INSERT OR REPLACE INTO kv VALUES (?, ?, ?)", ns, key, JSON.stringify(value));
+    };
+    this.policy = () => JSON.parse(exec("SELECT value FROM kv WHERE key='pool_config'").one().value);
     this.seed = () => {
       exec("CREATE TABLE kv (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (namespace, key))");
       exec("INSERT INTO kv VALUES ('sandbox_registry', 'pool_config', ?)", JSON.stringify({strategy: "round_robin"}));
@@ -30,6 +35,11 @@ export class NachoSessionDo {
       this.seed();
       return Response.json(true);
     }
+    if (path === "/rows") {
+      this.rows(await req.json());
+      return Response.json(true);
+    }
+    if (path === "/policy") return Response.json(this.policy());
     if (path === "/writes") return Response.json(this.writes);
     if (path === "/restart") this.reset();
     if (path === "/boots" || path === "/restart") return Response.json(this.boots);
@@ -80,6 +90,7 @@ export async function exercisePool(config, token) {
         const ids = status.plugins.map(p => p.id);
         assert.ok(ids.includes("nacho.sandbox-registry"));
         assert.ok(ids.includes("nacho.acp-remote"));
+        assert.equal(ids.includes("nacho.acp-host-boat"), role === "pool");
         assert.equal(ids.includes("nacho.cf.timer"), role === "pool");
         assert.equal(ids.includes("nacho.durable-loop"), role !== "pool");
         assert.equal(ids.includes("nacho.cf.exec"), role !== "pool");
@@ -91,25 +102,35 @@ export async function exercisePool(config, token) {
     assert.equal(initial.revision, 0);
     assert.equal(initial.policy.strategy, "round_robin");
     assert.equal(initial.acp_vm.sandbox_id, "legacy-vm");
-    await legacy("sandboxes", "import_sync", {
-      pool: { strategy: "manual", pinned_provider_id: "cloudflare",
-        budgets: { cloudflare: { included_vm_seconds: 1000 }, boat: { enabled: false } } },
-      usage: { cloudflare: { period: "current", active_seconds: 17, billed_vm_seconds: 17 } },
-    });
-    await legacy("acp_remote", "import_sync", {
-      config: { active_host_id: "boat", disabled_hosts: ["http"], disabled_harnesses: ["codex"],
-        static_http: { endpoint_url: "https://private.invalid", bearer_token: token } },
-    });
+    for (const id of ["sandbox-pool", "cold"]) {
+      for (const service of ["sandboxes", "acp_remote"]) {
+        for (const method of ["export_sync","import_sync"])
+          await a(`/sessions/${id}/service/service.${service}/${method}`, {}, 403);
+      }
+      await a(`/sessions/${id}/service/service.acp_host.boat/import_config`, {}, 403);
+      await a(`/sessions/${id}/service/service.storage/kv_put`, { namespace:"acp_host_boat", key:"vm_state", value:{} }, 403);
+    }
     const binding = { sandbox_id: "shared", verified_at_ms: 321, archive_after_ms: 456 };
-    await legacy("storage", "kv_put", {
-      namespace: "acp_host_boat", key: "vm_state", value: { ...binding, endpoint_url: "https://private.invalid" },
+    await ns.get(ns.idFromName("sandbox-pool")).fetch("https://test/rows", {
+      method:"POST", body:JSON.stringify([
+        ["sandbox_registry","pool_config",{ strategy:"manual", pinned_provider_id:"cloudflare",
+          budgets:{ cloudflare:{ included_vm_seconds:1000 }, boat:{ enabled:false } } }],
+        ["sandbox_usage","current:cloudflare",{ period:"current",active_seconds:17,billed_vm_seconds:17 }],
+        ["acp_remote","config",{ active_host_id:"boat",disabled_hosts:["http"],disabled_harnesses:["codex"],
+          static_http:{ endpoint_url:"https://private.invalid",bearer_token:token } }],
+        ["acp_host_boat","vm_state",{...binding,endpoint_url:"https://private.invalid"}],
+      ]),
     });
     async function parity() {
       const state = await projection();
       const list = await legacy("sandboxes", "list");
-      const sync = await legacy("sandboxes", "export_sync");
+      const policy = await control("sandbox-pool", "policy");
       const acp = await legacy("acp_remote", "list");
-      assert.deepEqual(state.policy, sync.pool);
+      assert.equal(state.policy.strategy, policy.strategy);
+      assert.equal(state.policy.pinned_provider_id, policy.pinned_provider_id);
+      for (const [id,budget] of Object.entries(policy.budgets)) {
+        for (const [key,v] of Object.entries(budget)) assert.equal(state.policy.budgets[id][key],v);
+      }
       assert.equal(state.period, list.period);
       assert.deepEqual(state.providers, list.providers.map(({ provider, budget, usage, eligible }) =>
         ({ id: provider.id, budget, usage, eligible })));
@@ -177,7 +198,9 @@ export async function exercisePool(config, token) {
     assert.deepEqual(await b("/pool/apply", edits[winner]), results[winner]);
     assert.deepEqual(await parity(), after);
     assert.equal(await control("sandbox-pool", "boots"), 2);
-    await legacy("sandboxes", "set_strategy", { strategy: "manual" });
+    await a("/sessions/sandbox-pool/service/service.sandboxes/set_strategy",{strategy:"manual"},403);
+    await a("/pool/manage",{service:"service.sandboxes",method:"set_strategy",input:{strategy:"manual"},
+      expected_revision:after.revision,operation_id:"device-edit"});
     const stale = { ...next, expected_revision: after.revision, operation_id: "stale" };
     const conflict = await b("/pool/apply", stale, 409);
     assert.equal(conflict.data.revision, after.revision + 1);

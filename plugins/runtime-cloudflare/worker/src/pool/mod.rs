@@ -1,4 +1,12 @@
 #[cfg(target_arch = "wasm32")]
+mod bridge;
+#[cfg(target_arch = "wasm32")]
+mod management;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use bridge::{Bridge, connection, grant};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use management::blocked;
+#[cfg(target_arch = "wasm32")]
 mod ledger;
 #[cfg(target_arch = "wasm32")]
 mod projection;
@@ -6,7 +14,7 @@ mod projection;
 mod rpc;
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) use ledger::legacy_change;
+pub(crate) use ledger::{legacy_change, revision};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use rpc::{dispatch, usage_request};
 

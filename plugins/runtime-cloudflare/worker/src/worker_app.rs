@@ -20,11 +20,11 @@ use nacho_contracts::storage::KvPutReq;
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use nacho_kernel::{Kernel, KernelError, Payload};
-use serde::de::DeserializeOwned;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 use worker::{
-    durable_object, event, Context as WorkerContext, DurableObject, Env, Request, Response, State,
+    Context as WorkerContext, DurableObject, Env, Request, Response, State, durable_object, event,
 };
 
 pub use exec_cf::CfExecRouterPlugin;
@@ -165,7 +165,10 @@ fn object_name(path: &str) -> Option<&str> {
     let (id, endpoint) = split_session_path(path)?;
     match id {
         UI_OBJECT | sandbox_cf::SANDBOX_POOL_OBJECT
-            if endpoint != "status" && !endpoint.starts_with("service/") => None,
+            if endpoint != "status" && !endpoint.starts_with("service/") =>
+        {
+            None
+        }
         _ => Some(id),
     }
 }
@@ -227,6 +230,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
 #[durable_object(alarm)]
 pub struct NachoSessionDo {
     role: Role,
+    origin: Arc<std::sync::OnceLock<String>>,
     kernel: Mutex<Option<Kernel>>,
     alarms: Arc<alarm::Owner>,
     hub: StreamHub,
@@ -252,6 +256,14 @@ impl NachoSessionDo {
             return json_response(&json!({ "error": "invalid_service_path" }), 400);
         };
         let input = body_payload(req).await?;
+        if pool::blocked(
+            service,
+            method,
+            &input.parse_json()?,
+            self.role == Role::Pool,
+        ) {
+            return json_response(&json!({"error":"use_pool_management"}), 403);
+        }
         if self.role == Role::Pool && service == services::SANDBOXES && method == "record_usage" {
             let value: Value = input.parse_json()?;
             if value.get("operation_id").is_some() {
@@ -610,6 +622,25 @@ impl NachoSessionDo {
 
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
+        if self.role == Role::Pool && path == "/internal/projection" {
+            self.kernel().await?;
+            return json_response(
+                &json!({"revision":pool::revision(&self.state.storage().sql())?}),
+                200,
+            );
+        }
+        if self.role == Role::Pool
+            && path == "/internal/acp-grant"
+            && req.method().as_ref() == "POST"
+        {
+            return pool::grant(
+                &self.kernel().await?,
+                &self.state,
+                &self.alarms,
+                read_json(req).await?,
+            )
+            .await;
+        }
         if path == alarm::INTERNAL_PATH && req.method().as_ref() == "POST" {
             let cmd = read_json(req).await?;
             return json_response(&self.alarms.apply(cmd).await?, 200);
@@ -623,6 +654,17 @@ impl NachoSessionDo {
         let Some((session_id, endpoint)) = split_session_path(&path) else {
             return json_response(&json!({ "error": NOT_FOUND }), 404);
         };
+        if matches!(
+            endpoint,
+            "turn" | "turn/stream" | "resume" | "resume/stream"
+        ) {
+            let origin = req
+                .url()
+                .map_err(worker_failure)?
+                .origin()
+                .ascii_serialization();
+            let _ = self.origin.set(origin);
+        }
         let kernel = self.kernel().await?;
         self.dispatch_session(&kernel, session_id, endpoint, req)
             .await
@@ -649,8 +691,14 @@ impl NachoSessionDo {
         req: &mut Request,
     ) -> Result<Response, KernelError> {
         match req.method().as_ref() {
-            "GET" => self.dispatch_session_get(kernel, session_id, endpoint, req).await,
-            "POST" => self.dispatch_session_post(kernel, session_id, endpoint, req).await,
+            "GET" => {
+                self.dispatch_session_get(kernel, session_id, endpoint, req)
+                    .await
+            }
+            "POST" => {
+                self.dispatch_session_post(kernel, session_id, endpoint, req)
+                    .await
+            }
             _ => json_response(&json!({ "error": NOT_FOUND }), 404),
         }
     }
@@ -686,7 +734,9 @@ impl NachoSessionDo {
             "resume" => self.resume(kernel, session_id, req).await,
             "resume/stream" => self.resume_stream(kernel, session_id, req).await,
             "workspace" => self.sync_workspace(kernel, session_id, req).await,
-            "workspace/restore-cache" => self.restore_workspace_cache(kernel, session_id, req).await,
+            "workspace/restore-cache" => {
+                self.restore_workspace_cache(kernel, session_id, req).await
+            }
             "workspace/save-cache" => self.save_workspace_cache(kernel, session_id, req).await,
             "hydrate" => self.set_hydration(kernel, session_id, req).await,
             "compute/sleep" => self.compute_sleep(kernel, session_id).await,
@@ -704,6 +754,7 @@ impl DurableObject for NachoSessionDo {
         let role = Role::of(&state, &env);
         Self {
             role,
+            origin: Arc::default(),
             kernel: Mutex::new(None),
             alarms: Arc::new(alarm::Owner::new(&state, &env, role == Role::Pool)),
             hub: StreamHub::default(),
