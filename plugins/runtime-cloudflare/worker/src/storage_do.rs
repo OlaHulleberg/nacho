@@ -347,9 +347,13 @@ impl PluginInstance for DoSqliteStoragePlugin {
                 && caller.plugin_id() == Some("nacho.sandbox-boat")
                 && matches!(method, "kv_get" | "kv_compare_put")
                 && let Some(data) = input.parse_json::<serde_json::Value>()?.as_object()
-                && data["namespace"] == "boat_lifecycle"
-                && data["key"]
-                    .as_str()
+                && data
+                    .get("namespace")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("boat_lifecycle")
+                && data
+                    .get("key")
+                    .and_then(serde_json::Value::as_str)
                     .is_some_and(|s| s.starts_with("workspace:"))
             {
                 let result: serde_json::Value = crate::sandbox_cf::pool_request(

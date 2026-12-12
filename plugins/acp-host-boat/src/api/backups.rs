@@ -1,6 +1,5 @@
 use super::*;
 use nacho_boat_client::backup;
-use nacho_contracts::storage::{KvComparePutReq, KvPutReq};
 
 pub(super) fn button() -> AcpActionButton {
     AcpActionButton {
@@ -52,21 +51,7 @@ pub(super) async fn restore<H: Host>(host: &H, input: &Value) -> Result<UiAction
         restored_generation: Some(generation),
         ..Default::default()
     };
-    let write = KvPutReq {
-        namespace: NAMESPACE.into(),
-        key: cfg.state_key().into(),
-        value: encode(&restored)?,
-    };
-    let changed: bool = call_json(
-        host,
-        services::STORAGE,
-        "kv_compare_put",
-        &KvComparePutReq {
-            write,
-            expected: current,
-        },
-    )
-    .await?;
+    let changed = store::compare_put(host, NAMESPACE, cfg.state_key(), current, &restored).await?;
     if !changed {
         return Err(invalid());
     }

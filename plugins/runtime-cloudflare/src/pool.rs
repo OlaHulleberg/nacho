@@ -40,8 +40,8 @@ pub(crate) async fn operation<H: Host>(host: &H, mut input: Value) -> Result<Val
             | "set_field"
             | "restore_saved_snapshot"
             | "lifecycle_gc"
-    ) || method == "ui_action"
-    {
+            | "ui_action"
+    ) {
         let projection: Value =
             sync::get_json(host, &config, &format!("{base}/pool/projection")).await?;
         input["expected_revision"] = projection["revision"].clone();

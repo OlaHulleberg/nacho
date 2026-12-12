@@ -27,7 +27,6 @@ use nacho_boat_client::lifecycle::{self, Operation, Outcome};
 
 const INCLUDED_VM_SECONDS_20_PLAN: u64 = 2_000_000;
 const INCLUDED_CREDITS_CENTS_20_PLAN: u64 = 2_000;
-const ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10.189V14"/><path d="M12 2v3"/><path d="M19 13V7a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v6"/><path d="M19.38 20A11.6 11.6 0 0 0 21 14l-8.188-3.639a2 2 0 0 0-1.624 0L3 14a11.6 11.6 0 0 0 2.81 7.76"/><path d="M2 21c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1s1.2 1 2.5 1c2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"/></svg>"#;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let cfg = store::get::<BoatConfig, _>(host, NAMESPACE, CONFIG_KEY).await?;
@@ -499,43 +498,13 @@ fn usage_delta(machine_type: &str, cmd: &BoatCommandRes) -> SandboxUsageDelta {
 }
 
 fn command_duration_secs(cmd: &BoatCommandRes) -> u64 {
-    let Some(start) = cmd.started_at.as_deref().and_then(parse_iso_secs) else {
+    let Some(start) = cmd.started_at.as_deref().and_then(lease::parse_iso_epoch_ms) else {
         return 1;
     };
-    let Some(end) = cmd.finished_at.as_deref().and_then(parse_iso_secs) else {
+    let Some(end) = cmd.finished_at.as_deref().and_then(lease::parse_iso_epoch_ms) else {
         return 1;
     };
-    end.saturating_sub(start).max(1)
-}
-
-pub(crate) fn parse_iso_secs(ts: &str) -> Option<u64> {
-    let trimmed = ts.trim().trim_end_matches('Z');
-    let (date, time) = trimmed.split_once('T')?;
-    let mut d = date.split('-');
-    let year: i64 = d.next()?.parse().ok()?;
-    let month: u32 = d.next()?.parse().ok()?;
-    let day: u32 = d.next()?.parse().ok()?;
-    let time_main = time.split('.').next()?;
-    let mut t = time_main.split(':');
-    let hour: u64 = t.next()?.parse().ok()?;
-    let min: u64 = t.next()?.parse().ok()?;
-    let sec: u64 = t.next()?.parse().ok()?;
-    let days = days_from_civil(year, month, day);
-    if days < 0 {
-        return None;
-    }
-    Some((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec)
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = u64::from(month);
-    let d = u64::from(day);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
+    (end.saturating_sub(start) / 1_000).max(1)
 }
 
 fn resolve_cwd(cwd: &str) -> String {
@@ -608,7 +577,7 @@ async fn register_provider<H: Host>(
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
         label: "Boat.dev".to_owned(),
-        icon: ICON_SVG.to_owned(),
+        icon: nacho_boat_client::ICON_SVG.to_owned(),
         description: "Persistent VMs · runs agents".to_owned(),
         connection_id: Some("boat".to_owned()),
         priority: 100,

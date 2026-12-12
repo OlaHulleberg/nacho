@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-host-boat"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "futures-util",
  "nacho-boat-client",
@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "getrandom",
  "js-sys",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-boat-client"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "getrandom",
  "js-sys",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -806,7 +806,6 @@ dependencies = [
  "nacho-sdk",
  "serde",
  "serde_json",
- "sha2",
 ]
 
 [[package]]

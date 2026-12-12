@@ -209,7 +209,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "nacho-boat-client"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "getrandom",
  "js-sys",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -251,7 +251,6 @@ dependencies = [
  "nacho-sdk",
  "serde",
  "serde_json",
- "sha2",
 ]
 
 [[package]]

@@ -101,7 +101,7 @@ pub(crate) async fn append<H: Host>(
     call_void(host, services::SESSION, "append_event", &request).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 pub(crate) async fn start_turn<H: Host>(host: &H, session_id: &str) {
     start_turn_with(host, session_id, false).await;
 }
