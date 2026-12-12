@@ -90,22 +90,13 @@ pub(super) fn customize_button(studio: &StudioState, updates: u64) -> UiNode {
         action_id: "set_view".into(),
         payload: json!({ "view": "plugins" }),
     };
-    let card = nodes::boxed(
-        NodeStyle {
-            bg: Some(SurfaceBg::Card),
-            border: Some(BorderSide::All),
-            radius: Some(9),
-            ..Default::default()
-        },
-        vec![item],
-    );
     nodes::boxed(
         NodeStyle {
             padding_x: Some(8),
             padding_y: Some(2),
             ..Default::default()
         },
-        vec![card],
+        vec![item],
     )
 }
 
