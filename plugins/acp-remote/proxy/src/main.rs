@@ -602,8 +602,31 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
+fn maybe_handle_info_flag() -> bool {
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("nacho-acp-proxy {VERSION} (proxy_api={PROXY_API})");
+                return true;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "nacho-acp-proxy {VERSION} (proxy_api={PROXY_API})\n\
+                     Usage: nacho-acp-proxy [--bind ADDR] [--port PORT] [--token TOKEN] [--idle-timeout SECS] [--exit-on-idle] [--allow-unauthenticated] [--version] [--help]"
+                );
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if maybe_handle_info_flag() {
+        return Ok(());
+    }
     let args = parse_args();
     validate_bind_auth(args.bind, args.token.as_deref(), args.allow_unauthenticated)?;
     let state = ProxyState::try_new(args.token, args.idle_timeout_secs, args.exit_on_idle)?;

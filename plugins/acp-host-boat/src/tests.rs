@@ -28,7 +28,7 @@ struct FakeHost {
     last_health_timeout_ms: Mutex<Option<u64>>,
     last_boat_timeout_ms: Mutex<Option<u64>>,
     vm_commands: Mutex<Vec<String>>,
-    shell_branch: Mutex<Option<String>>,
+    vm_cmd_responses: Mutex<Vec<Value>>,
 }
 
 impl FakeHost {
@@ -55,6 +55,14 @@ impl FakeHost {
         }
     }
 
+    fn next_vm_cmd_response(&self) -> Value {
+        let mut queue = self.vm_cmd_responses.lock().unwrap();
+        if !queue.is_empty() {
+            return queue.remove(0);
+        }
+        json!({ "ok": true, "exitCode": 0, "stdout": "READY\n", "stderr": "" })
+    }
+
     fn handle_http(&self, input: Value) -> Result<Value, HostError> {
         let req: HttpRequest = serde_json::from_value(input).unwrap();
         if req.url.ends_with("/health") {
@@ -79,7 +87,16 @@ impl FakeHost {
                 });
             }
         }
-        let body = if req.method == "POST" && req.url.ends_with("/sandboxes") {
+        let body = self.route_boat_request(&req);
+        encode(&HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: body.to_string(),
+        })
+    }
+
+    fn route_boat_request(&self, req: &HttpRequest) -> Value {
+        if req.method == "POST" && req.url.ends_with("/sandboxes") {
             let payload: Value = serde_json::from_str(req.body.as_deref().unwrap_or("{}")).unwrap();
             assert_eq!(payload["name"], json!("Nacho ACP Proxy"));
             *self.created_count.lock().unwrap() += 1;
@@ -105,15 +122,10 @@ impl FakeHost {
             *self.resumed.lock().unwrap() += 1;
             json!({ "ok": true })
         } else if req.url.ends_with("/commands") {
-            json!({ "ok": true, "exitCode": 0, "stdout": "READY\n", "stderr": "" })
+            self.next_vm_cmd_response()
         } else {
             json!({ "ok": true })
-        };
-        encode(&HttpResponse {
-            status: 200,
-            headers: BTreeMap::new(),
-            body: body.to_string(),
-        })
+        }
     }
 }
 
@@ -152,13 +164,6 @@ impl Host for FakeHost {
                 Ok(Value::Null)
             }
             (services::HTTP, "request") => self.handle_http(input),
-            (services::SHELL_LOCAL, "run") => {
-                let branch = self.shell_branch.lock().unwrap().clone();
-                match branch {
-                    Some(b) => Ok(json!({ "exit_code": 0, "stdout": format!("{b}\n"), "stderr": "" })),
-                    None => Ok(json!({ "exit_code": 1, "stdout": "", "stderr": "" })),
-                }
-            }
             _ => Err(HostError::new("unknown_method", format!("{service}.{method}"))),
         };
         Box::pin(async move { out })
@@ -218,40 +223,39 @@ fn reuses_boat_key_provisions_and_exposes_private_https_proxy() {
 }
 
 #[test]
-fn release_install_script_uses_prebuilt_binary_and_low_memory_fallback() {
-    let host = FakeHost::default();
-    let release_cfg = api::BoatAcpConfig {
-        proxy_channel: Some("release".to_owned()),
-        ..api::BoatAcpConfig::default()
-    };
-    let release_spec = block_on(crate::provision::resolve_install_spec(
-        &host,
-        &release_cfg,
-        false,
-    ));
-    assert_eq!(release_spec.source_refs, vec!["main".to_owned()]);
-    assert!(
-        release_spec
-            .binary_urls
-            .iter()
-            .any(|u| u.contains("acp-proxy-latest"))
+fn install_script_is_binary_only_with_verified_sha256_and_atomic_swap() {
+    let cfg = api::BoatAcpConfig::default();
+    let spec = crate::provision::resolve_install_spec(&cfg).unwrap();
+    assert_eq!(
+        spec.binary_url,
+        "https://github.com/OlaHulleberg/nacho/releases/download/acp-proxy-latest/nacho-acp-proxy-linux-{arch}"
     );
-    let script = crate::provision::build_install_script(&release_spec);
-    assert!(!script.contains("pkill -f"));
-    assert!(script.contains("pkill -x"));
-    assert!(script.contains("CARGO_BUILD_JOBS=1"));
-    assert!(script.contains("CARGO_PROFILE_DEV_DEBUG=0"));
-    assert!(script.contains("flock 9"));
-    assert!(!script.contains("--release"));
+    assert_eq!(
+        spec.checksums_url.as_deref(),
+        Some("https://github.com/OlaHulleberg/nacho/releases/download/acp-proxy-latest/SHA256SUMS")
+    );
+    assert_eq!(spec.expected_sha256, None);
 
-    let src_spec = block_on(crate::provision::resolve_install_spec(
-        &host,
-        &release_cfg,
-        true,
-    ));
-    let src_only = crate::provision::build_install_script(&src_spec);
-    assert!(!src_only.contains("releases/latest"));
-    assert!(!src_only.contains("acp-proxy-latest"));
+    let script = crate::provision::build_install_script(&spec);
+    for forbidden in [
+        "cargo",
+        "rustup",
+        "apt-get",
+        "archive/refs/heads",
+        "releases/latest",
+        "nacho-install.v",
+        "pkill",
+    ] {
+        assert!(
+            !script.to_ascii_lowercase().contains(forbidden),
+            "install script must not contain `{forbidden}`"
+        );
+    }
+    assert!(script.contains("flock 9"));
+    assert!(script.contains("sha256sum"));
+    assert!(script.contains(".candidate"));
+    assert!(script.contains("--version"));
+    assert!(script.contains("mv -f \"$CANDIDATE\" \"$DEST\""));
     assert_eq!(
         crate::provision::parse_probe(""),
         crate::provision::ProxyProbe::Missing
@@ -260,25 +264,60 @@ fn release_install_script_uses_prebuilt_binary_and_low_memory_fallback() {
         crate::provision::parse_probe("READY\n"),
         crate::provision::ProxyProbe::Ready
     );
+    assert_eq!(
+        crate::provision::parse_probe("OUTDATED\n"),
+        crate::provision::ProxyProbe::Outdated
+    );
 }
 
 #[test]
-fn dev_channel_uses_local_branch_and_recovers_from_504_unresponsive() {
-    let host = FakeHost::default();
-    *host.shell_branch.lock().unwrap() = Some("feat/my-dev-branch".to_owned());
-    let dev_cfg = api::BoatAcpConfig {
-        proxy_channel: Some("dev".to_owned()),
-        proxy_binary_url: Some("https://example.test/proxy-{arch}".to_owned()),
+fn custom_url_and_digest_validation() {
+    let valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let custom_cfg = api::BoatAcpConfig {
+        proxy_binary_url: Some("http://127.0.0.1:9000/nacho-acp-proxy-linux-{arch}".to_owned()),
+        proxy_binary_sha256: Some(valid_sha.to_ascii_uppercase()),
         ..api::BoatAcpConfig::default()
     };
-    let spec = block_on(crate::provision::resolve_install_spec(&host, &dev_cfg, false));
-    assert!(!spec.use_cache_stamp);
-    assert_eq!(spec.binary_urls, vec!["https://example.test/proxy-{arch}".to_owned()]);
+    let spec = crate::provision::resolve_install_spec(&custom_cfg).unwrap();
+    assert_eq!(spec.expected_sha256.as_deref(), Some(valid_sha));
+    assert_eq!(spec.checksums_url, None);
+
+    let derived_cfg = api::BoatAcpConfig {
+        proxy_binary_url: Some("http://127.0.0.1:9000/bin/nacho-acp-proxy-linux-{arch}".to_owned()),
+        ..api::BoatAcpConfig::default()
+    };
+    let derived = crate::provision::resolve_install_spec(&derived_cfg).unwrap();
     assert_eq!(
-        spec.source_refs,
-        vec!["feat/my-dev-branch".to_owned(), "main".to_owned()]
+        derived.checksums_url.as_deref(),
+        Some("http://127.0.0.1:9000/bin/SHA256SUMS")
     );
 
+    let bad_sha_cfg = api::BoatAcpConfig {
+        proxy_binary_sha256: Some("not-a-valid-sha".to_owned()),
+        ..api::BoatAcpConfig::default()
+    };
+    assert_eq!(
+        crate::provision::resolve_install_spec(&bad_sha_cfg)
+            .unwrap_err()
+            .code,
+        "boat_acp_install_config"
+    );
+
+    let bad_url_cfg = api::BoatAcpConfig {
+        proxy_binary_url: Some("https://example.test/bin;rm -rf /".to_owned()),
+        ..api::BoatAcpConfig::default()
+    };
+    assert_eq!(
+        crate::provision::resolve_install_spec(&bad_url_cfg)
+            .unwrap_err()
+            .code,
+        "boat_acp_install_config"
+    );
+}
+
+#[test]
+fn recovers_from_504_unresponsive() {
+    let host = FakeHost::default();
     let err = api::format_boat_http_error(
         504,
         r#"{"ok":false,"status":504,"code":"sandbox_unresponsive","message":"Sandbox did not answer."}"#,
@@ -309,6 +348,35 @@ fn dev_channel_uses_local_branch_and_recovers_from_504_unresponsive() {
 }
 
 #[test]
+fn outdated_probe_triggers_binary_upgrade_and_propagates_install_error() {
+    let host = FakeHost::default();
+    *host.vm_cmd_responses.lock().unwrap() = vec![
+        json!({ "ok": true, "exitCode": 0, "stdout": "OUTDATED\n", "stderr": "" }),
+        json!({
+            "ok": true,
+            "exitCode": 1,
+            "stdout": "",
+            "stderr": "error: SHA-256 mismatch for nacho-acp-proxy-linux-x86_64\n"
+        }),
+    ];
+    block_on(api::mount(&host)).unwrap();
+    let err = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "ensure_endpoint",
+        encode(&EnsureAcpEndpointReq {
+            session_id: "s-bad-sha".to_owned(),
+            idle_timeout_secs: 300,
+            force_refresh: false,
+        })
+        .unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "boat_acp_install");
+    assert!(err.message.contains("SHA-256 mismatch"));
+}
+
+#[test]
 fn export_import_syncs_sandbox_id_and_adopts_existing_proxy_vm() {
     let source = FakeHost::default();
     block_on(api::mount(&source)).unwrap();
@@ -326,6 +394,7 @@ fn export_import_syncs_sandbox_id_and_adopts_existing_proxy_vm() {
     .unwrap();
     let exported = block_on(api::dispatch(&source, SERVICE, "export_config", Value::Null)).unwrap();
     assert_eq!(exported["sandbox_id"], json!("bx_acp_1"));
+    assert!(exported.get("proxy_source_ref").is_none());
 
     let remote = FakeHost::default();
     let _ = block_on(api::dispatch(&remote, SERVICE, "import_config", exported)).unwrap();
@@ -432,5 +501,321 @@ fn force_refresh_restarts_proxy_and_skips_synthetic_loop_status() {
     assert!(host.last_boat_timeout_ms.lock().unwrap().is_some());
     let cmds = host.vm_commands.lock().unwrap().clone();
     assert!(cmds.iter().any(|c| c.contains("pkill -x nacho-acp-proxy")));
-    assert!(cmds.iter().any(|c| c.contains("Authorization: Bearer $NACHO_ACP_TOKEN")));
+    assert!(
+        cmds.iter()
+            .any(|c| c.contains("Authorization: Bearer $NACHO_ACP_TOKEN"))
+    );
+}
+
+#[cfg(all(feature = "native", unix))]
+mod script_execution_tests {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::api::BoatAcpConfig;
+    use crate::provision::{build_install_script, resolve_install_spec};
+
+    struct LocalHttpServer {
+        base_url: String,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LocalHttpServer {
+        fn start(routes: BTreeMap<String, (u16, Vec<u8>)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => serve_once(&mut stream, &routes),
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                base_url: format!("http://{addr}"),
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for LocalHttpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn serve_once(stream: &mut std::net::TcpStream, routes: &BTreeMap<String, (u16, Vec<u8>)>) {
+        let _ = stream.set_nonblocking(false);
+        let mut buf = [0_u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req_line = String::from_utf8_lossy(&buf[..n]);
+        let path = req_line
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let (status, body) = routes
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| (404, b"not found".to_vec()));
+        let reason = if status == 200 { "OK" } else { "Not Found" };
+        let header = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(&body);
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "nacho-boat-install-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sha256_of(path: &Path) -> String {
+        let out = Command::new("sha256sum").arg(path).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn run_script(dir: &Path, dest: &Path, script: &str) -> std::process::Output {
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .current_dir(dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dir)
+            .env("NACHO_ACP_INSTALL_DEST", dest)
+            .env("NACHO_ACP_INSTALL_LOG", dir.join("install.log"))
+            .env("NACHO_ACP_INSTALL_LOCK", dir.join("install.lock"))
+            .output()
+            .unwrap()
+    }
+
+    fn host_arch() -> String {
+        let out = Command::new("uname").arg("-m").output().unwrap();
+        match String::from_utf8(out.stdout).unwrap().trim() {
+            "x86_64" | "amd64" => "x86_64".to_owned(),
+            "aarch64" | "arm64" => "aarch64".to_owned(),
+            other => other.to_owned(),
+        }
+    }
+
+    fn seed_old_binary(dir: &Path) -> (PathBuf, Vec<u8>) {
+        let dest = dir.join("bin/nacho-acp-proxy");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let old_bytes = b"#!/bin/sh\necho old-api-14\n".to_vec();
+        std::fs::write(&dest, &old_bytes).unwrap();
+        (dest, old_bytes)
+    }
+
+    fn run_against_server(dir: &Path, dest: &Path, base_url: &str) -> std::process::Output {
+        let cfg = BoatAcpConfig {
+            proxy_binary_url: Some(format!("{base_url}/nacho-acp-proxy-linux-{{arch}}")),
+            ..BoatAcpConfig::default()
+        };
+        let script = build_install_script(&resolve_install_spec(&cfg).unwrap());
+        run_script(dir, dest, &script)
+    }
+
+    #[test]
+    fn shell_installer_rejects_corrupt_and_missing_assets() {
+        let dir = temp_dir("failures");
+        let (dest, old_bytes) = seed_old_binary(&dir);
+        let asset = format!("nacho-acp-proxy-linux-{}", host_arch());
+        let expected_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sums = format!("{expected_sha}  {asset}\n").into_bytes();
+
+        let mut corrupt_routes = BTreeMap::new();
+        corrupt_routes.insert(format!("/{asset}"), (200, b"corrupted-payload".to_vec()));
+        corrupt_routes.insert("/SHA256SUMS".to_owned(), (200, sums));
+        let corrupt_srv = LocalHttpServer::start(corrupt_routes);
+        let corrupt_out = run_against_server(&dir, &dest, &corrupt_srv.base_url);
+        assert!(!corrupt_out.status.success());
+        assert_eq!(std::fs::read(&dest).unwrap(), old_bytes);
+        assert!(!dir.join("bin/nacho-acp-proxy.candidate").exists());
+
+        let missing_srv = LocalHttpServer::start(BTreeMap::new());
+        let missing_out = run_against_server(&dir, &dest, &missing_srv.base_url);
+        assert!(!missing_out.status.success());
+        assert_eq!(std::fs::read(&dest).unwrap(), old_bytes);
+        assert!(!dir.join("bin/nacho-acp-proxy.candidate").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_installer_upgrades_with_verified_sha256() {
+        let dir = temp_dir("upgrade");
+        let (dest, _) = seed_old_binary(&dir);
+        let good_bytes = b"#!/bin/sh\necho 'nacho-acp-proxy 0.1.0 (proxy_api=15)'\n".to_vec();
+        let good_src = dir.join("good-src");
+        std::fs::write(&good_src, &good_bytes).unwrap();
+        let good_sha = sha256_of(&good_src);
+        let asset = format!("nacho-acp-proxy-linux-{}", host_arch());
+
+        let mut routes = BTreeMap::new();
+        routes.insert(format!("/{asset}"), (200, good_bytes.clone()));
+        routes.insert(
+            "/SHA256SUMS".to_owned(),
+            (200, format!("{good_sha}  {asset}\n").into_bytes()),
+        );
+        let srv = LocalHttpServer::start(routes);
+        let out = run_against_server(&dir, &dest, &srv.base_url);
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), good_bytes);
+        assert!(!dir.join("bin/nacho-acp-proxy.candidate").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_installer_rejects_unrunnable_candidate_even_with_valid_sha256() {
+        let dir = temp_dir("smoke");
+        let dest = dir.join("bin/nacho-acp-proxy");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let old_bytes = b"#!/bin/sh\necho old-api-14\n".to_vec();
+        std::fs::write(&dest, &old_bytes).unwrap();
+
+        let bad_bin = b"not-a-valid-elf-or-script".to_vec();
+        let bad_src = dir.join("bad-src");
+        std::fs::write(&bad_src, &bad_bin).unwrap();
+        let bad_sha = sha256_of(&bad_src);
+
+        let arch = host_arch();
+        let asset = format!("nacho-acp-proxy-linux-{arch}");
+        let mut routes = BTreeMap::new();
+        routes.insert(format!("/{asset}"), (200, bad_bin));
+        let srv = LocalHttpServer::start(routes);
+        let cfg = BoatAcpConfig {
+            proxy_binary_url: Some(format!("{}/nacho-acp-proxy-linux-{{arch}}", srv.base_url)),
+            proxy_binary_sha256: Some(bad_sha),
+            ..BoatAcpConfig::default()
+        };
+        let out = run_script(
+            &dir,
+            &dest,
+            &build_install_script(&resolve_install_spec(&cfg).unwrap()),
+        );
+        assert!(!out.status.success());
+        assert_eq!(std::fs::read(&dest).unwrap(), old_bytes);
+        assert!(!dir.join("bin/nacho-acp-proxy.candidate").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn verify_path_has_no_rust_toolchain(dir: &Path) {
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("command -v cargo || command -v rustc || command -v rustup || true")
+            .current_dir(dir)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+            "stripped PATH unexpectedly contained Rust toolchain"
+        );
+    }
+
+    fn poll_loopback_health(port: u16, token: &str) -> serde_json::Value {
+        let url = format!("http://127.0.0.1:{port}/health");
+        for _ in 0..40 {
+            let out = Command::new("curl")
+                .args(["-sf", "-H", &format!("Authorization: Bearer {token}"), &url])
+                .output()
+                .unwrap();
+            if out.status.success()
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            {
+                return val;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("nacho-acp-proxy did not answer /health on port {port}");
+    }
+
+    #[test]
+    #[ignore]
+    fn e2e_real_compiled_proxy_upgrade_and_health() {
+        let bin_path = PathBuf::from(std::env::var("NACHO_E2E_PROXY_BIN").unwrap());
+        let compiled_bytes = std::fs::read(&bin_path).unwrap();
+        let compiled_sha = sha256_of(&bin_path);
+        let dir = temp_dir("real-e2e");
+        let workdir = dir.join("empty-workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        verify_path_has_no_rust_toolchain(&workdir);
+
+        let (dest, old_bytes) = seed_old_binary(&dir);
+        let asset = format!("nacho-acp-proxy-linux-{}", host_arch());
+        let sums = format!("{compiled_sha}  {asset}\n").into_bytes();
+
+        let mut corrupt = BTreeMap::new();
+        corrupt.insert(format!("/{asset}"), (200, b"corrupt-binary-bytes".to_vec()));
+        corrupt.insert("/SHA256SUMS".to_owned(), (200, sums.clone()));
+        let corrupt_srv = LocalHttpServer::start(corrupt);
+        assert!(!run_against_server(&dir, &dest, &corrupt_srv.base_url).status.success());
+        assert_eq!(std::fs::read(&dest).unwrap(), old_bytes);
+
+        let missing_srv = LocalHttpServer::start(BTreeMap::new());
+        assert!(!run_against_server(&dir, &dest, &missing_srv.base_url).status.success());
+        assert_eq!(std::fs::read(&dest).unwrap(), old_bytes);
+
+        let mut valid = BTreeMap::new();
+        valid.insert(format!("/{asset}"), (200, compiled_bytes));
+        valid.insert("/SHA256SUMS".to_owned(), (200, sums));
+        let valid_srv = LocalHttpServer::start(valid);
+        let up = run_against_server(&dir, &dest, &valid_srv.base_url);
+        assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stderr));
+        assert_eq!(sha256_of(&dest), compiled_sha);
+
+        let probe_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe_listener.local_addr().unwrap().port();
+        drop(probe_listener);
+        let token = "e2e-verified-token";
+        let mut child = Command::new(&dest)
+            .args(["--bind", "127.0.0.1", "--port", &port.to_string(), "--token", token])
+            .current_dir(&workdir)
+            .env("PATH", "/usr/bin:/bin")
+            .spawn()
+            .unwrap();
+        let health = poll_loopback_health(port, token);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(health["proxy_api"], serde_json::json!(15));
+        assert_eq!(health["ok"], serde_json::json!(true));
+        assert!(health["version"].as_str().is_some());
+    }
 }

@@ -1,17 +1,14 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::projects::{ShellRunReq, ShellRunRes};
-use nacho_contracts::services;
 use serde_json::{Value, json};
 
 use crate::api::{BoatAcpConfig, BoatHttpReq, boat_json_with, report_status, shell_quote};
-use crate::host::{Host, HostError, call_json};
+use crate::host::{Host, HostError};
 
-const PROXY_REPO_ARCHIVE_BASE: &str = "https://github.com/OlaHulleberg/nacho/archive/refs/heads";
-const PROXY_ROLLING_RELEASE_BASE: &str =
-    "https://github.com/OlaHulleberg/nacho/releases/download/acp-proxy-latest/nacho-acp-proxy-linux";
-const PROXY_LATEST_RELEASE_BASE: &str =
-    "https://github.com/OlaHulleberg/nacho/releases/latest/download/nacho-acp-proxy-linux";
+const PROXY_RELEASE_BASE: &str =
+    "https://github.com/OlaHulleberg/nacho/releases/download/acp-proxy-latest";
+const PROXY_BINARY_ASSET_PREFIX: &str = "nacho-acp-proxy-linux";
+const PROXY_CHECKSUMS_FILE: &str = "SHA256SUMS";
 
 pub(crate) const MIN_PROXY_API: u32 = 15;
 
@@ -25,9 +22,9 @@ pub(crate) enum ProxyProbe {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProxyInstallSpec {
-    pub use_cache_stamp: bool,
-    pub binary_urls: Vec<String>,
-    pub source_refs: Vec<String>,
+    pub binary_url: String,
+    pub checksums_url: Option<String>,
+    pub expected_sha256: Option<String>,
 }
 
 pub(crate) struct EnsureProxyOpts<'a> {
@@ -54,24 +51,18 @@ pub(crate) async fn ensure_proxy_ready<H: Host>(
         }
         install_or_update(host, cfg, opts.sandbox_id, true, opts.session_id).await?;
     } else {
-        let outdated = state == ProxyProbe::Outdated;
-        install_or_update(host, cfg, opts.sandbox_id, outdated, opts.session_id).await?;
+        let is_update = state == ProxyProbe::Outdated;
+        install_or_update(host, cfg, opts.sandbox_id, is_update, opts.session_id).await?;
     }
     if start_proxy_with_status(host, cfg, opts.sandbox_id, opts.idle_secs, opts.session_id).await?
     {
         return Ok(());
     }
-    if state == ProxyProbe::Missing {
-        install_or_update(host, cfg, opts.sandbox_id, true, opts.session_id).await?;
-        if start_proxy_with_status(host, cfg, opts.sandbox_id, opts.idle_secs, opts.session_id)
-            .await?
-        {
-            return Ok(());
-        }
-    }
     Err(HostError::new(
         "boat_acp_proxy_start",
-        "Nacho agent runtime installed on Boat.dev, but failed to start cleanly.",
+        format!(
+            "Nacho agent runtime binary installed on Boat.dev, but reported an outdated proxy_api (< {MIN_PROXY_API}) or failed to start cleanly."
+        ),
     ))
 }
 
@@ -153,16 +144,16 @@ async fn install_or_update<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
     sandbox_id: &str,
-    force_source_update: bool,
+    is_update: bool,
     session_id: Option<&str>,
 ) -> Result<(), HostError> {
-    let msg = if force_source_update {
+    let msg = if is_update {
         "Updating Nacho agent runtime on Boat.dev..."
     } else {
         "Installing Nacho agent runtime on Boat.dev..."
     };
     report_status(host, cfg, session_id, msg).await;
-    let spec = resolve_install_spec(host, cfg, force_source_update).await;
+    let spec = resolve_install_spec(cfg)?;
     let cmd = build_install_script(&spec);
     let res = run_vm_cmd(
         host,
@@ -171,7 +162,7 @@ async fn install_or_update<H: Host>(
         VmCmd {
             command: &cmd,
             env: BTreeMap::new(),
-            timeout_secs: 480,
+            timeout_secs: 180,
             detached: false,
         },
     )
@@ -183,54 +174,29 @@ async fn install_or_update<H: Host>(
     let detail = extract_cmd_error(&res);
     Err(HostError::new(
         "boat_acp_install",
-        format!("Could not install Nacho agent runtime on Boat.dev: {detail}"),
+        format!("Could not install verified Nacho agent runtime on Boat.dev: {detail}"),
     ))
 }
 
-pub(crate) async fn resolve_install_spec<H: Host>(
-    host: &H,
-    cfg: &BoatAcpConfig,
-    force_source_update: bool,
-) -> ProxyInstallSpec {
-    let channel = effective_channel(cfg);
-    let custom_url = effective_binary_url(cfg);
-    let allow_dev_branch = channel != "release";
-    let mut binary_urls = Vec::new();
-    if let Some(url) = custom_url {
-        binary_urls.push(url);
-    }
-    if !force_source_update && channel != "dev" {
-        binary_urls.push(format!("{PROXY_ROLLING_RELEASE_BASE}-{{arch}}"));
-        binary_urls.push(format!("{PROXY_LATEST_RELEASE_BASE}-{{arch}}"));
-    }
-    let mut source_refs = Vec::new();
-    if let Some(dev_ref) = effective_source_ref(host, cfg, allow_dev_branch).await
-        && dev_ref != "main"
-    {
-        source_refs.push(dev_ref);
-    }
-    source_refs.push("main".to_owned());
-    ProxyInstallSpec {
-        use_cache_stamp: !force_source_update && channel != "dev",
-        binary_urls,
-        source_refs,
-    }
-}
-
-fn effective_channel(cfg: &BoatAcpConfig) -> String {
-    let raw = cfg
-        .proxy_channel
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| native_env("NACHO_ACP_PROXY_CHANNEL"))
-        .unwrap_or_else(|| "auto".to_owned());
-    match raw.to_ascii_lowercase().as_str() {
-        "release" => "release".to_owned(),
-        "dev" => "dev".to_owned(),
-        _ => "auto".to_owned(),
-    }
+pub(crate) fn resolve_install_spec(cfg: &BoatAcpConfig) -> Result<ProxyInstallSpec, HostError> {
+    let binary_url = match effective_binary_url(cfg) {
+        Some(url) => validate_http_url(&url, "proxy_binary_url")?,
+        None => format!("{PROXY_RELEASE_BASE}/{PROXY_BINARY_ASSET_PREFIX}-{{arch}}"),
+    };
+    let expected_sha256 = match effective_binary_sha256(cfg) {
+        Some(raw) => Some(validate_sha256(&raw)?),
+        None => None,
+    };
+    let checksums_url = match effective_checksums_url(cfg) {
+        Some(url) => Some(validate_http_url(&url, "proxy_checksums_url")?),
+        None if expected_sha256.is_some() => None,
+        None => Some(derive_checksums_url(&binary_url)),
+    };
+    Ok(ProxyInstallSpec {
+        binary_url,
+        checksums_url,
+        expected_sha256,
+    })
 }
 
 fn effective_binary_url(cfg: &BoatAcpConfig) -> Option<String> {
@@ -242,120 +208,70 @@ fn effective_binary_url(cfg: &BoatAcpConfig) -> Option<String> {
         .or_else(|| native_env("NACHO_ACP_PROXY_URL"))
 }
 
-async fn effective_source_ref<H: Host>(
-    host: &H,
-    cfg: &BoatAcpConfig,
-    dev_mode: bool,
-) -> Option<String> {
-    if let Some(explicit) = cfg
-        .proxy_source_ref
+fn effective_binary_sha256(cfg: &BoatAcpConfig) -> Option<String> {
+    cfg.proxy_binary_sha256
         .as_deref()
         .map(str::trim)
-        .filter(|s| is_safe_git_ref(s))
-    {
-        return Some(explicit.to_owned());
-    }
-    if let Some(env_ref) = native_env("NACHO_ACP_PROXY_BRANCH")
-        .filter(|s| is_safe_git_ref(s))
-    {
-        return Some(env_ref);
-    }
-    if dev_mode {
-        if let Some(branch) = detect_local_nacho_branch(host).await {
-            return Some(branch);
-        }
-        return detect_native_checkout_branch();
-    }
-    None
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| native_env("NACHO_ACP_PROXY_SHA256"))
 }
 
-#[cfg(feature = "native")]
-pub(crate) fn detect_native_checkout_branch() -> Option<String> {
-    let mut starts = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        starts.push(cwd);
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        starts.push(dir.to_path_buf());
-    }
-    for start in starts {
-        if let Some(root) = find_nacho_repo_root(&start)
-            && let Some(branch) = read_git_branch(&root)
-            && is_safe_git_ref(&branch)
-        {
-            return Some(branch);
-        }
-    }
-    None
+fn effective_checksums_url(cfg: &BoatAcpConfig) -> Option<String> {
+    cfg.proxy_checksums_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| native_env("NACHO_ACP_PROXY_CHECKSUMS_URL"))
 }
 
-#[cfg(not(feature = "native"))]
-pub(crate) fn detect_native_checkout_branch() -> Option<String> {
-    None
-}
-
-#[cfg(feature = "native")]
-fn find_nacho_repo_root(start: &std::path::Path) -> Option<std::path::PathBuf> {
-    for dir in start.ancestors() {
-        if dir.join("plugins/acp-remote/proxy/Cargo.toml").is_file() {
-            return Some(dir.to_path_buf());
-        }
+fn validate_http_url(raw: &str, field: &str) -> Result<String, HostError> {
+    let trimmed = raw.trim();
+    let valid_scheme = trimmed.starts_with("https://") || trimmed.starts_with("http://");
+    let safe_chars = trimmed.chars().all(|c| {
+        !c.is_control()
+            && !c.is_whitespace()
+            && !matches!(c, '\'' | '"' | '`' | '$' | ';' | '\\' | '|')
+    });
+    if !valid_scheme || !safe_chars {
+        return Err(HostError::new(
+            "boat_acp_install_config",
+            format!("Invalid {field}: must be an http(s) URL without shell metacharacters"),
+        ));
     }
-    None
+    Ok(trimmed.to_owned())
 }
 
-#[cfg(feature = "native")]
-fn read_git_branch(repo_root: &std::path::Path) -> Option<String> {
-    let dot_git = repo_root.join(".git");
-    let head_path = if dot_git.is_dir() {
-        dot_git.join("HEAD")
-    } else if dot_git.is_file() {
-        let content = std::fs::read_to_string(&dot_git).ok()?;
-        let raw_dir = content.trim().strip_prefix("gitdir:")?.trim();
-        let resolved = std::path::Path::new(raw_dir);
-        if resolved.is_absolute() {
-            resolved.join("HEAD")
-        } else {
-            repo_root.join(resolved).join("HEAD")
-        }
+fn validate_sha256(raw: &str) -> Result<String, HostError> {
+    let lowered = raw.trim().to_ascii_lowercase();
+    if lowered.len() == 64 && lowered.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(lowered);
+    }
+    Err(HostError::new(
+        "boat_acp_install_config",
+        "Invalid proxy_binary_sha256: expected a 64-character hexadecimal SHA-256 digest",
+    ))
+}
+
+fn derive_checksums_url(binary_url: &str) -> String {
+    let without_frag = binary_url.split('#').next().unwrap_or(binary_url);
+    let base = without_frag.split('?').next().unwrap_or(without_frag);
+    let scheme_end = base.find("://").map_or(0, |idx| idx + 3);
+    if let Some(slash) = base[scheme_end..].rfind('/') {
+        let prefix = &base[..scheme_end + slash];
+        format!("{prefix}/{PROXY_CHECKSUMS_FILE}")
     } else {
-        return None;
-    };
-    let head = std::fs::read_to_string(head_path).ok()?;
-    let branch = head.trim().strip_prefix("ref: refs/heads/")?.trim();
-    (!branch.is_empty()).then(|| branch.to_owned())
+        format!("{}/{PROXY_CHECKSUMS_FILE}", base.trim_end_matches('/'))
+    }
 }
 
-async fn detect_local_nacho_branch<H: Host>(host: &H) -> Option<String> {
-    let req = ShellRunReq {
-        cwd: ".".to_owned(),
-        command: "[ -f plugins/acp-remote/proxy/Cargo.toml ] && git rev-parse --abbrev-ref HEAD"
-            .to_owned(),
-        timeout_ms: Some(2_000),
-        stdin: None,
-        session_id: None,
-    };
-    let res: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &req)
-        .await
-        .ok()?;
-    if res.exit_code != 0 {
-        return None;
-    }
-    let branch = res.stdout.trim();
-    if branch.is_empty() || branch == "HEAD" || !is_safe_git_ref(branch) {
-        return None;
-    }
-    Some(branch.to_owned())
-}
-
-fn is_safe_git_ref(value: &str) -> bool {
-    !value.is_empty()
-        && !value.contains("..")
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+fn shell_url_expr(template: &str) -> String {
+    template
+        .split("{arch}")
+        .map(shell_quote)
+        .collect::<Vec<_>>()
+        .join("\"$ARCH\"")
 }
 
 #[cfg(feature = "native")]
@@ -397,6 +313,7 @@ fn pick_error_line(text: &str) -> Option<&str> {
             let lower = line.to_ascii_lowercase();
             lower.contains("error")
                 || lower.contains("failed")
+                || lower.contains("mismatch")
                 || lower.contains("killed")
                 || lower.contains("denied")
                 || lower.contains("not found")
@@ -405,72 +322,126 @@ fn pick_error_line(text: &str) -> Option<&str> {
 }
 
 pub(crate) fn build_install_script(spec: &ProxyInstallSpec) -> String {
-    let stamp = format!("/tmp/nacho-install.v{MIN_PROXY_API}.ok");
-    let cache_guard = if spec.use_cache_stamp {
-        format!("if [ -f {stamp} ] && [ -x \"$DEST\" ]; then exit 0; fi; ")
-    } else {
-        String::new()
-    };
-    let binary_steps = build_binary_download_steps(&spec.binary_urls);
-    let source_steps = build_source_fetch_steps(&spec.source_refs);
+    let preamble = build_install_preamble();
+    let bin_url_expr = shell_url_expr(&spec.binary_url);
+    let digest_step = build_digest_resolution_step(spec);
+    let download_verify = build_download_and_verify_step();
+    let smoke_step = build_candidate_smoke_step();
     format!(
-        "LOG=/tmp/nacho-install.log; \
-         exec 9>/tmp/nacho-install.lock; \
-         if command -v flock >/dev/null 2>&1; then flock 9; fi; \
-         : > \"$LOG\"; \
-         fail() {{ tail -n 12 \"$LOG\" >&2; exit 1; }}; \
-         export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH\"; \
-         DEST=/usr/local/bin/nacho-acp-proxy; \
-         if [ ! -w /usr/local/bin ]; then mkdir -p \"$HOME/.local/bin\"; DEST=\"$HOME/.local/bin/nacho-acp-proxy\"; fi; \
-         {cache_guard}\
-         pkill -x nacho-acp-proxy >/dev/null 2>&1 || true; \
-         ARCH=$(uname -m); \
-         {binary_steps}\
-         if ! command -v cc >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then \
-           (apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config) >>\"$LOG\" 2>&1 || true; \
-         fi; \
-         if ! command -v cargo >/dev/null 2>&1; then \
-           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >>\"$LOG\" 2>&1 || fail; \
-           export PATH=\"$HOME/.cargo/bin:$PATH\"; \
-         fi; \
-         WORK=/tmp/nacho-proxy-build; rm -rf \"$WORK\"; \
-         {source_steps}\
-         if [ ! -f \"$WORK/plugins/acp-remote/proxy/src/acp_auth.rs\" ]; then echo 'proxy source missing acp_auth.rs' >>\"$LOG\"; fail; fi; \
-         CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR=/tmp/nacho-proxy-target \
-           cargo build --manifest-path \"$WORK/plugins/acp-remote/proxy/Cargo.toml\" >>\"$LOG\" 2>&1 || fail; \
-         cp /tmp/nacho-proxy-target/debug/nacho-acp-proxy \"$DEST\" && chmod +x \"$DEST\" && touch {stamp} || fail; \
-         rm -rf \"$WORK\""
+        "{preamble}\
+         BIN_URL={bin_url_expr}; \
+         TMP_URL=\"${{BIN_URL%%\\?*}}\"; \
+         TMP_URL=\"${{TMP_URL%%#*}}\"; \
+         ASSET_NAME=\"${{TMP_URL##*/}}\"; \
+         {digest_step}\
+         {download_verify}\
+         {smoke_step}\
+         mv -f \"$CANDIDATE\" \"$DEST\" || {{ echo 'error: failed to replace nacho-acp-proxy binary' >>\"$LOG\"; fail; }}; \
+         rm -f \"$SUMS_FILE\""
     )
 }
 
-fn build_binary_download_steps(urls: &[String]) -> String {
-    let stamp = format!("/tmp/nacho-install.v{MIN_PROXY_API}.ok");
-    let mut out = String::new();
-    for raw in urls {
-        let expanded = raw.replace("{arch}", "$ARCH");
-        let safe = expanded.replace('"', "");
-        out.push_str(&format!(
-            "if curl -fsSL \"{safe}\" -o /tmp/nacho-acp-proxy.dl 2>/dev/null && [ -s /tmp/nacho-acp-proxy.dl ]; then \
-               chmod +x /tmp/nacho-acp-proxy.dl && mv /tmp/nacho-acp-proxy.dl \"$DEST\" && touch {stamp} && exit 0; \
-             fi; \
-             rm -f /tmp/nacho-acp-proxy.dl; "
-        ));
-    }
-    out
+fn build_install_preamble() -> &'static str {
+    "LOG=\"${NACHO_ACP_INSTALL_LOG:-/tmp/nacho-install.log}\"; \
+     LOCK=\"${NACHO_ACP_INSTALL_LOCK:-/tmp/nacho-install.lock}\"; \
+     exec 9>\"$LOCK\"; \
+     if command -v flock >/dev/null 2>&1; then flock 9; fi; \
+     : > \"$LOG\"; \
+     export PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\"; \
+     if [ -n \"${NACHO_ACP_INSTALL_DEST:-}\" ]; then \
+       DEST=\"$NACHO_ACP_INSTALL_DEST\"; \
+       mkdir -p \"$(dirname \"$DEST\")\"; \
+     elif [ -w /usr/local/bin ]; then \
+       DEST=/usr/local/bin/nacho-acp-proxy; \
+     else \
+       mkdir -p \"$HOME/.local/bin\"; \
+       DEST=\"$HOME/.local/bin/nacho-acp-proxy\"; \
+     fi; \
+     CANDIDATE=\"${DEST}.candidate\"; \
+     SUMS_FILE=\"${DEST}.sha256sums.$$\"; \
+     cleanup() { rm -f \"$CANDIDATE\" \"$SUMS_FILE\"; }; \
+     fail() { cleanup; tail -n 12 \"$LOG\" >&2; exit 1; }; \
+     hash_file() { \
+       if command -v sha256sum >/dev/null 2>&1; then \
+         HLINE=$(sha256sum \"$1\") || return 1; \
+         set -- $HLINE; printf '%s\\n' \"$1\"; \
+       elif command -v shasum >/dev/null 2>&1; then \
+         HLINE=$(shasum -a 256 \"$1\") || return 1; \
+         set -- $HLINE; printf '%s\\n' \"$1\"; \
+       else \
+         echo 'error: sha256sum is required to verify nacho-acp-proxy' >>\"$LOG\"; \
+         return 1; \
+       fi; \
+     }; \
+     RAW_ARCH=$(uname -m); \
+     case \"$RAW_ARCH\" in \
+       x86_64|amd64) ARCH=x86_64 ;; \
+       aarch64|arm64) ARCH=aarch64 ;; \
+       *) echo \"error: unsupported architecture: $RAW_ARCH\" >>\"$LOG\"; fail ;; \
+     esac; "
 }
 
-fn build_source_fetch_steps(refs: &[String]) -> String {
-    let mut out = String::new();
-    for git_ref in refs {
-        let url = format!("{PROXY_REPO_ARCHIVE_BASE}/{git_ref}.tar.gz");
-        out.push_str(&format!(
-            "if [ ! -f \"$WORK/plugins/acp-remote/proxy/src/acp_auth.rs\" ]; then \
-               rm -rf \"$WORK\"; mkdir -p \"$WORK\"; \
-               curl -fsSL \"{url}\" | tar -xz --strip-components=1 -C \"$WORK\" >>\"$LOG\" 2>&1 || true; \
-             fi; "
-        ));
+fn build_download_and_verify_step() -> &'static str {
+    "case \"$EXPECTED_SHA\" in \
+       *[!0-9a-f]*|\"\") echo \"error: missing or invalid SHA-256 digest for $ASSET_NAME\" >>\"$LOG\"; fail ;; \
+     esac; \
+     if [ \"${#EXPECTED_SHA}\" -ne 64 ]; then \
+       echo \"error: invalid SHA-256 digest length for $ASSET_NAME\" >>\"$LOG\"; fail; \
+     fi; \
+     rm -f \"$CANDIDATE\"; \
+     if ! curl -fsSL --connect-timeout 15 --max-time 120 \"$BIN_URL\" -o \"$CANDIDATE\" 2>>\"$LOG\"; then \
+       echo \"error: failed to download nacho-acp-proxy from $BIN_URL\" >>\"$LOG\"; fail; \
+     fi; \
+     if [ ! -s \"$CANDIDATE\" ]; then \
+       echo 'error: downloaded nacho-acp-proxy binary is empty' >>\"$LOG\"; fail; \
+     fi; \
+     RAW_SHA=$(hash_file \"$CANDIDATE\") || { echo 'error: failed to hash candidate binary' >>\"$LOG\"; fail; }; \
+     ACTUAL_SHA=$(printf '%s' \"$RAW_SHA\" | tr 'A-F' 'a-f'); \
+     if [ \"$ACTUAL_SHA\" != \"$EXPECTED_SHA\" ]; then \
+       echo \"error: SHA-256 mismatch for $ASSET_NAME (expected $EXPECTED_SHA, got $ACTUAL_SHA)\" >>\"$LOG\"; fail; \
+     fi; \
+     chmod 0755 \"$CANDIDATE\" || { echo 'error: failed to chmod candidate binary' >>\"$LOG\"; fail; }; "
+}
+
+fn build_digest_resolution_step(spec: &ProxyInstallSpec) -> String {
+    if let Some(sha) = &spec.expected_sha256 {
+        let quoted = shell_quote(sha);
+        return format!("EXPECTED_SHA={quoted}; ");
     }
-    out
+    let Some(sums_url) = &spec.checksums_url else {
+        return "echo 'error: no SHA-256 digest or checksums URL configured' >>\"$LOG\"; fail; "
+            .to_owned();
+    };
+    let sums_expr = shell_url_expr(sums_url);
+    format!(
+        "SUMS_URL={sums_expr}; \
+         if ! curl -fsSL --connect-timeout 15 --max-time 60 \"$SUMS_URL\" -o \"$SUMS_FILE\" 2>>\"$LOG\"; then \
+           echo \"error: failed to download SHA-256 checksums from $SUMS_URL\" >>\"$LOG\"; fail; \
+         fi; \
+         EXPECTED_SHA=\"\"; \
+         while read -r SUM_HASH SUM_FILE || [ -n \"$SUM_HASH\" ]; do \
+           SUM_FILE=$(printf '%s' \"$SUM_FILE\" | tr -d '\\r'); \
+           SUM_FILE=\"${{SUM_FILE#\\*}}\"; \
+           SUM_FILE=\"${{SUM_FILE#./}}\"; \
+           SUM_BASE=\"${{SUM_FILE##*/}}\"; \
+           if [ \"$SUM_FILE\" = \"$ASSET_NAME\" ] || [ \"$SUM_BASE\" = \"$ASSET_NAME\" ]; then \
+             EXPECTED_SHA=$(printf '%s' \"$SUM_HASH\" | tr 'A-F' 'a-f'); \
+             break; \
+           fi; \
+         done < \"$SUMS_FILE\"; "
+    )
+}
+
+fn build_candidate_smoke_step() -> &'static str {
+    "if command -v timeout >/dev/null 2>&1; then \
+       timeout 5 \"$CANDIDATE\" --version >>\"$LOG\" 2>&1 \
+         || timeout 5 \"$CANDIDATE\" --help >>\"$LOG\" 2>&1 \
+         || { echo 'error: candidate binary failed executable smoke test' >>\"$LOG\"; fail; }; \
+     else \
+       \"$CANDIDATE\" --version >>\"$LOG\" 2>&1 \
+         || \"$CANDIDATE\" --help >>\"$LOG\" 2>&1 \
+         || { echo 'error: candidate binary failed executable smoke test' >>\"$LOG\"; fail; }; \
+     fi; "
 }
 
 async fn start_and_verify<H: Host>(
