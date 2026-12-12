@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::{
     alarm, container_cf, exec_cf, http_cf, mcp_cf, pool, sandbox_cf, storage_do, stream_cf,
-    workspace_cache_cf,
+    workspace_cache_cf, workspace_commit,
 };
 
 use futures_channel::oneshot;
@@ -533,17 +533,14 @@ impl NachoSessionDo {
         let req = SandboxSessionReq {
             session_id: session_id.to_owned(),
         };
-        if let Ok(out) = kernel
+        let out = kernel
             .call_service(services::SANDBOXES, "remote_changes", Payload::json(&req)?)
-            .await
-            && let Ok(val) = out.parse_json::<Value>()
-            && !val.is_null()
+            .await?;
+        let mut val = out.parse_json::<Value>()?;
+        if val.is_null()
+            && let Ok(Some(changes)) = container_cf::fetch_changes(&self.env, session_id).await
         {
-            return json_response(&val, 200);
-        }
-        if let Ok(Some(container_changes)) = container_cf::fetch_changes(&self.env, session_id).await
-        {
-            return json_response(&container_changes, 200);
+            val = changes;
         }
         let snapshot_req = SnapshotReq {
             session_id: session_id.to_owned(),
@@ -556,22 +553,9 @@ impl NachoSessionDo {
             )
             .await?;
         let snap: SnapshotRes = out.parse_json()?;
-        json_response(
-            &json!({
-                "source": "isolate_vfs",
-                "files": snap.files,
-                "deleted_files": [],
-                "status": {
-                    "is_repo": false,
-                    "branch": null,
-                    "files": [],
-                    "total_additions": 0,
-                    "total_deletions": 0
-                },
-                "diffs": {}
-            }),
-            200,
-        )
+        let receipt = workspace_commit::receipt(&self.state.storage().sql(), session_id)?;
+        let changes = workspace_commit::changes(receipt, snap.files, val)?;
+        json_response(&changes, 200)
     }
 
     async fn get_workspace(
@@ -714,9 +698,46 @@ impl NachoSessionDo {
             "status" => self.status(kernel),
             "turn/status" => self.turn_status(kernel, session_id).await,
             "events" => self.get_events(kernel, session_id, req).await,
+            "workspace/manifest" => {
+                let head = workspace_commit::head(&self.state.storage().sql(), session_id)?;
+                json_response(&head, 200)
+            }
             "workspace" => self.get_workspace(kernel, session_id).await,
             "compute/status" => self.compute_status(kernel, session_id).await,
             "changes" => self.remote_changes(kernel, session_id).await,
+            _ => json_response(&json!({ "error": NOT_FOUND }), 404),
+        }
+    }
+
+    async fn workspace_post(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+        endpoint: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        match endpoint {
+            "workspace/batch" => {
+                let batch = read_json(req).await?;
+                let ack = workspace_commit::stage(&self.state.storage().sql(), session_id, batch)?;
+                json_response(&ack, 200)
+            }
+            "workspace/commit" => {
+                let body = read_json(req).await?;
+                match workspace_commit::commit(&self.state, session_id, body) {
+                    Ok(ack) => json_response(&ack, 200),
+                    Err(err) => json_response(&json!({"error": err.to_string()}), 409),
+                }
+            }
+            _ if workspace_commit::receipt(&self.state.storage().sql(), session_id)?.is_some() => {
+                json_response(&json!({"error": "Use a revisioned workspace upload"}), 409)
+            }
+            "workspace" => self.sync_workspace(kernel, session_id, req).await,
+            "workspace/restore-cache" => {
+                self.restore_workspace_cache(kernel, session_id, req).await
+            }
+            "workspace/save-cache" => self.save_workspace_cache(kernel, session_id, req).await,
+            "hydrate" => self.set_hydration(kernel, session_id, req).await,
             _ => json_response(&json!({ "error": NOT_FOUND }), 404),
         }
     }
@@ -733,12 +754,10 @@ impl NachoSessionDo {
             "turn/stream" => self.run_turn_stream(kernel, session_id, req).await,
             "resume" => self.resume(kernel, session_id, req).await,
             "resume/stream" => self.resume_stream(kernel, session_id, req).await,
-            "workspace" => self.sync_workspace(kernel, session_id, req).await,
-            "workspace/restore-cache" => {
-                self.restore_workspace_cache(kernel, session_id, req).await
+            "workspace" | "hydrate" | "workspace/batch" | "workspace/commit"
+            | "workspace/restore-cache" | "workspace/save-cache" => {
+                self.workspace_post(kernel, session_id, endpoint, req).await
             }
-            "workspace/save-cache" => self.save_workspace_cache(kernel, session_id, req).await,
-            "hydrate" => self.set_hydration(kernel, session_id, req).await,
             "compute/sleep" => self.compute_sleep(kernel, session_id).await,
             "mcp" => self.handle_mcp(kernel, session_id, req).await,
             service_path if service_path.starts_with("service/") => {

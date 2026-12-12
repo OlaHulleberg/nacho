@@ -665,7 +665,7 @@ async fn remote_git_status<H: Host>(
     request: ComputeSessionReq,
 ) -> Result<Value, HostError> {
     let config = load_config(host).await?;
-    encode(&sync::remote_git_status(host, &config, &request.session_id).await)
+    encode(&sync::remote_git_status(host, &config, &request.session_id).await?)
 }
 
 async fn remote_git_diff<H: Host>(
@@ -674,7 +674,7 @@ async fn remote_git_diff<H: Host>(
 ) -> Result<Value, HostError> {
     let config = load_config(host).await?;
     encode(
-        &sync::remote_git_diff(host, &config, &request.session_id, request.path.as_deref()).await,
+        &sync::remote_git_diff(host, &config, &request.session_id, request.path.as_deref()).await?,
     )
 }
 
@@ -912,7 +912,7 @@ where
         timeout_ms: None,
     };
     let response: HttpResponse = call_json(host, services::HTTP, "request", &http_request).await?;
-    if response.status >= 400 {
+    if !(200..300).contains(&response.status) {
         return Err(http_status_error(url, response.status, &response.body));
     }
     serde_json::from_str(&response.body)

@@ -1,6 +1,6 @@
 [package]
 name = "nacho-sandbox-boat"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 license = "MIT"
 description = "Boat.dev Linux VM sandbox provider plugin for Nacho's budget-aware sandbox pool."
@@ -15,6 +15,7 @@ nacho-sdk = { path = "../../crates/nacho-sdk" }
 nacho-kernel = { path = "../../crates/nacho-kernel", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 
 [features]
 default = []

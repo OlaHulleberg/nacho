@@ -43,3 +43,5 @@ mod update;
 
 #[cfg(feature = "native")]
 pub use native::RuntimeCloudflareNativePlugin;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod workspace;

@@ -1,6 +1,5 @@
 use nacho_boat_client::ownership::Scope;
 use serde_json::json;
-use std::collections::BTreeMap;
 
 use nacho_contracts::exec::ComputeTier;
 
@@ -62,8 +61,7 @@ pub(crate) async fn ensure_session_ready<H: Host>(
             sandbox_id: record.id.clone(),
             generation: cfg.generation,
             machine_type: resolved,
-            hydrated: false,
-            synced_hashes: BTreeMap::new(),
+            ..BoatSessionState::default()
         };
         store::put(host, SESSIONS_NAMESPACE, req.session_id, &state).await?;
         state

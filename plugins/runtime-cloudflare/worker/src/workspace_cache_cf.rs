@@ -47,7 +47,14 @@ pub(crate) fn write_vfs_batch(
     session_id: &str,
     files: &BTreeMap<String, String>,
 ) -> Result<usize, KernelError> {
-    let namespace = format!("vfs:{session_id}");
+    write_batch(sql, &format!("vfs:{session_id}"), files)
+}
+
+pub(crate) fn write_batch(
+    sql: &SqlStorage,
+    namespace: &str,
+    files: &BTreeMap<String, String>,
+) -> Result<usize, KernelError> {
     let entries: Vec<(&String, &String)> = files
         .iter()
         .filter(|(path, _)| is_safe_vfs_path(path))
@@ -63,7 +70,7 @@ pub(crate) fn write_vfs_batch(
             query.push_str("(?,?,?)");
             let encoded = serde_json::to_string(content)
                 .map_err(|err| KernelError::Serialization(err.to_string()))?;
-            bindings.push(namespace.clone().into());
+            bindings.push(namespace.into());
             bindings.push((*path).clone().into());
             bindings.push(encoded.into());
         }
@@ -133,11 +140,7 @@ pub(crate) async fn save_cache(
         session_id: session_id.to_owned(),
     };
     let snap_out = kernel
-        .call_service(
-            services::WORKSPACE,
-            "snapshot",
-            Payload::json(&snap_req)?,
-        )
+        .call_service(services::WORKSPACE, "snapshot", Payload::json(&snap_req)?)
         .await?;
     let snap: SnapshotRes = snap_out.parse_json()?;
     let hyd_req = json!({ "session_id": session_id });

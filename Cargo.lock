@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -2560,6 +2560,7 @@ dependencies = [
  "nacho-sdk",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
