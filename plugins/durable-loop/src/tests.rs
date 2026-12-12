@@ -369,6 +369,15 @@ impl FakeHost {
             (services::TOOLS, "invoke") => self.invoke_tool(input),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_list") => self.kv_list(input),
+            (services::STORAGE, "kv_compare_put") => {
+                let req: nacho_contracts::storage::KvComparePutReq = decode(input)?;
+                let mut saved = self.checkpoint.lock().unwrap_or_else(|err| err.into_inner());
+                if saved.as_ref().map(encode).transpose()? != req.expected {
+                    return Ok(Value::Bool(false));
+                }
+                *saved = Some(decode(req.write.value)?);
+                Ok(Value::Bool(true))
+            }
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::COMMANDS, _) => self.record_command(method, input),

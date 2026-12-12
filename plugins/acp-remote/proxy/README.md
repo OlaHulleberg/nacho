@@ -11,6 +11,25 @@ Data-driven HTTP/SSE daemon that runs local or containerized CLI/ACP harnesses w
 - **Native image attachments:** Supports ACP `image` content blocks (`vibe-acp`), temp image flags (`codex -i`), and `stream-json` base64 stdin payloads (`claude`).
 - **Clean session & temp lifecycle:** Sweeps its own temporary MCP/image files automatically, supports `POST /v1/sessions/{id}/delete` via official ACP `session/delete` or declarative CLI delete args (e.g. `codex delete <id>`), and leaves CLI-internal transcript retention to each CLI's own settings (e.g. set `"cleanupPeriodDays": 7` in `~/.claude/settings.json` for headless boxes).
 
+## Turn recovery
+
+Authenticated health responses advertise `operations_supported`. API 16 still accepts turns without an ID. To enable recovery, send a unique `operation_id` (1–128 letters, digits, underscores or hyphens) with `POST /v1/turns/stream`. Nacho hashes the deployment, session and turn number and saves the ID before dispatch. The daemon durably claims that ID before launching a harness. A duplicate submission waits for the original terminal frame. Reusing an ID for another session, turn or harness returns HTTP 409.
+
+After a disconnect, use the same authorization headers for both reads.
+
+- `GET /v1/operations/{id}` returns the ID and phase. A terminal response includes the original `done` or `error` frame in `receipt`.
+- `GET /v1/operations/{id}/stream` waits with SSE keepalives and emits only the terminal frame. This avoids replay of tool activity.
+- Treat missing (404), evicted (410) and interrupted operations as interrupted. Never submit the prompt again to recover it.
+
+Keep `NACHO_ACP_STATE_DIR` (default `~/.nacho/acp-proxy`) private and persistent across restarts. One proxy process owns this directory. Its SQLite journal stores session identifiers and terminal answers or errors. On restart, unfinished operations become interrupted. The journal limits active operations to 64 for up to one hour each, keeps 256 recent terminal frames up to 1 MiB each and retains IDs for 24 hours, pruning on admission. Oversized frames become explicit errors. Admission returns HTTP 429 at 16,384 retained IDs. Clients must never reuse expired IDs.
+
+Run the local process reset gate from the repository root on Unix.
+
+```sh
+cargo build --locked --manifest-path plugins/acp-remote/proxy/Cargo.toml
+NACHO_TEST_PROXY="$PWD/plugins/acp-remote/proxy/target/debug/nacho-acp-proxy" cargo test --locked -p nacho-host-local --test acp_remote_e2e -- --include-ignored
+```
+
 ## Quick Start: Proxmox LXC + Cloudflare Tunnel (No Tailscale Needed)
 
 1. Create a lightweight Debian/Ubuntu LXC on Proxmox (1–2 vCPU, 2 GiB RAM comfortably handles 6–10 concurrent threads since builds run in Nacho's Boat.dev / Cloudflare sandboxes).

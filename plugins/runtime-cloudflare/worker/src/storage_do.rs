@@ -330,6 +330,15 @@ fn dispatch(
     input: Payload,
 ) -> Result<Payload, KernelError> {
     match method {
+        "kv_compare_put" => {
+            let req: storage::KvComparePutReq = input.parse_json()?;
+            let current = read_kv(&plugin.sql, &req.write.namespace, &req.write.key)?;
+            if current != req.expected {
+                return Payload::json(&false);
+            }
+            plugin.kv_put(req.write)?;
+            Payload::json(&true)
+        }
         "kv_get" => Payload::json(&plugin.kv_get(caller, input.parse_json()?)?),
         "kv_put" => Payload::json(&plugin.kv_put(input.parse_json()?)?),
         "kv_delete" => Payload::json(&plugin.kv_delete(input.parse_json()?)?),

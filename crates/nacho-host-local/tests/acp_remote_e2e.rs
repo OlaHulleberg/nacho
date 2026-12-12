@@ -568,6 +568,7 @@ async fn acp_remote_real_http_stream_drop_never_replays_post_or_marks_complete()
 
     server.reset_posts();
     server.set_mode(SseServerMode::DropChunkedAfterToolAndDelta);
+    let direct_req = ExternalTurnReq { turn_id: 2, ..direct_req };
     let chunked_res = kernel
         .call_service(
             services::ACP_REMOTE,
@@ -969,3 +970,7 @@ async fn pr4_restart_and_hot_swap_migrates_orphans_clears_updater_and_skips_rein
     cleanup_db(&db);
     Ok(())
 }
+
+#[cfg(unix)]
+#[path = "acp_remote_e2e/reattach.rs"]
+mod reattach;

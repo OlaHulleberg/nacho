@@ -7,6 +7,7 @@ mod drain;
 mod integrations;
 mod integrations_parse;
 mod models;
+mod operations;
 mod persistent_cli;
 mod state;
 mod thread_rpc;
@@ -130,6 +131,8 @@ pub(crate) fn validate_bind_auth(
 pub(crate) fn router(state: ProxyState) -> Router {
     Router::new()
         .route("/v1/turns/stream", post(run_turn_stream))
+        .route("/v1/operations/{id}", get(operations::lookup))
+        .route("/v1/operations/{id}/stream", get(operations::attach))
         .route("/v1/sessions/{session_id}/cancel", post(cancel_session))
         .route("/v1/sessions/{session_id}/stop", post(stop_session))
         .route("/v1/sessions/{session_id}/delete", post(delete_session))
@@ -177,6 +180,7 @@ async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -
         "auth_supported": true,
         "models_supported": true,
         "proxy_api": PROXY_API,
+        "operations_supported": true,
         "active_sessions": state.active_count().await,
         "detected_harnesses": state::detect_harnesses(bins),
     }))
@@ -185,27 +189,34 @@ async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -
 async fn run_turn_stream(
     State(state): State<ProxyState>,
     headers: HeaderMap,
-    Json(req): Json<AcpProxyTurnReq>,
+    Json(submission): Json<operations::Submission>,
 ) -> Response {
     if !is_authorized(&state, &headers) {
         return unauthorized();
     }
     state.touch_global().await;
+    let req = submission.request;
+    let operation = if let Some(id) = submission.operation_id {
+        match state.operations.access(id.clone(), Some(&req)).await {
+            Ok(operations::Entry::New(sender)) => Some((id, sender)),
+            Ok(entry) => return operations::replay(entry),
+            Err(code) => return code.into_response(),
+        }
+    } else {
+        None
+    };
     let (tx, rx) = mpsc::unbounded_channel::<Value>();
     let (cancel_tx, cancel_rx) = oneshot::channel();
     state.register_turn(&req, cancel_tx).await;
     let task_state = state.clone();
     tokio::spawn(async move {
-        let outcome = match req.harness.protocol {
-            AcpProtocol::AcpStdio => {
-                acp_stdio::run_acp_stdio(&task_state, &req, &tx, cancel_rx).await
-            }
-            AcpProtocol::CliJsonStream => {
-                cli_stream::run_cli_stream(&task_state, &req, &tx, cancel_rx).await
-            }
-            AcpProtocol::JsonRpcThreadStream => {
-                thread_rpc::run_thread_rpc(&task_state, &req, &tx, cancel_rx).await
-            }
+        let run = run_harness(&task_state, &req, &tx, cancel_rx);
+        let outcome = if operation.is_some() {
+            tokio::time::timeout(Duration::from_secs(3600), run)
+                .await
+                .unwrap_or_else(|_| Err("Proxy operation deadline exceeded".to_owned()))
+        } else {
+            run.await
         };
         let ext_id = task_state.external_id(&req.session_id).await;
         let final_frame = match outcome {
@@ -216,9 +227,35 @@ async fn run_turn_stream(
             }),
             Err(message) => json!({ "type": "error", "message": message }),
         };
-        let _ = tx.send(final_frame);
+        let frame = if let Some((id, sender)) = operation {
+            let frame = task_state.operations.finish(id, final_frame).await;
+            let _ = sender.send(Some(frame.clone()));
+            frame
+        } else {
+            final_frame
+        };
         task_state.clear_turn(&req.session_id).await;
+        let _ = tx.send(frame);
     });
+    sse_response(rx)
+}
+
+async fn run_harness(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    tx: &mpsc::UnboundedSender<Value>,
+    cancel: oneshot::Receiver<()>,
+) -> Result<String, String> {
+    match req.harness.protocol {
+        AcpProtocol::AcpStdio => acp_stdio::run_acp_stdio(state, req, tx, cancel).await,
+        AcpProtocol::CliJsonStream => cli_stream::run_cli_stream(state, req, tx, cancel).await,
+        AcpProtocol::JsonRpcThreadStream => {
+            thread_rpc::run_thread_rpc(state, req, tx, cancel).await
+        }
+    }
+}
+
+fn sse_response(rx: mpsc::UnboundedReceiver<Value>) -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")

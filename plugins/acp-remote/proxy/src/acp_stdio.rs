@@ -159,9 +159,10 @@ async fn run_acp_attempt(
             "detail": format!("Initializing {}...", req.harness.label),
         }));
         let init_id = io.proc.next_id();
-        send_rpc(&mut io.proc.stdin, init_id, "initialize", init_params())
-            .await
-            .map_err(AttemptErr::Retryable)?;
+        if let Err(err) = send_rpc(&mut io.proc.stdin, init_id, "initialize", init_params()).await {
+            let detail = exit_detail(&mut io.proc).await.unwrap_or(err);
+            return Err(AttemptErr::Retryable(detail));
+        }
         let _ = read_until_id(&mut io, init_id, "ACP initialize")
             .await
             .map_err(AcpReplyErr::into_attempt_err)?;
@@ -177,7 +178,7 @@ async fn run_acp_attempt(
     });
     send_rpc(&mut io.proc.stdin, prompt_id, "session/prompt", prompt_params)
         .await
-        .map_err(AttemptErr::Retryable)?;
+        .map_err(AttemptErr::Final)?;
     let answer = read_prompt_stream(&mut io, prompt_id).await?;
     io.proc.open_session_id = Some(ext_id);
     state.put_warm_acp(&req.session_id, io.proc).await;
@@ -303,9 +304,7 @@ fn finish_spawn(
         .take()
         .ok_or_else(|| "ACP child stdout unavailable".to_owned())?;
     let stderr_buf = Arc::new(Mutex::new(String::new()));
-    if let Some(stderr) = child.stderr.take() {
-        spawn_stderr_drain(stderr, stderr_buf.clone());
-    }
+    let stderr_task = child.stderr.take().map(|stderr| spawn_stderr_drain(stderr, stderr_buf.clone()));
     Ok(WarmAcpProcess {
         command,
         match_key,
@@ -313,6 +312,7 @@ fn finish_spawn(
         stdin,
         reader: BufReader::new(stdout).lines(),
         stderr_buf,
+        stderr_task,
         next_rpc_id: 1,
         open_session_id: None,
         applied_mode: None,
@@ -321,7 +321,7 @@ fn finish_spawn(
     })
 }
 
-fn spawn_stderr_drain(mut stderr: ChildStderr, buf: Arc<Mutex<String>>) {
+fn spawn_stderr_drain(mut stderr: ChildStderr, buf: Arc<Mutex<String>>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut chunk = [0_u8; 1024];
         while let Ok(n) = stderr.read(&mut chunk).await {
@@ -334,7 +334,14 @@ fn spawn_stderr_drain(mut stderr: ChildStderr, buf: Arc<Mutex<String>>) {
                 guard.push_str(&text);
             }
         }
-    });
+    })
+}
+
+async fn exit_detail(proc: &mut WarmAcpProcess) -> Option<String> {
+    if let Some(task) = proc.stderr_task.take() {
+        let _ = tokio::time::timeout(Duration::from_millis(100), task).await;
+    }
+    last_stderr_line(&proc.stderr_buf).await
 }
 
 async fn last_stderr_line(buf: &Arc<Mutex<String>>) -> Option<String> {
@@ -783,7 +790,6 @@ async fn read_until_id(
 struct AcpStreamAcc {
     text: String,
     saw_tool_since_text: bool,
-    emitted_any: bool,
     cost_usd: Option<f64>,
     meta_usage: Option<Value>,
 }
@@ -796,11 +802,7 @@ async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<Strin
             Ok(line) => line,
             Err(AcpReplyErr::Cancelled) => return Err(AttemptErr::Cancelled),
             Err(AcpReplyErr::Fatal(msg) | AcpReplyErr::Server(msg)) => {
-                return Err(if acc.emitted_any {
-                    AttemptErr::Final(msg)
-                } else {
-                    AttemptErr::Retryable(msg)
-                });
+                return Err(AttemptErr::Final(msg));
             }
         };
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
@@ -948,7 +950,7 @@ async fn next_line_or_cancel(
         step = tokio::time::timeout(timeout, io.proc.reader.next_line()) => match step {
             Ok(Ok(Some(line))) => Ok(line),
             Ok(Ok(None)) => {
-                let detail = last_stderr_line(&io.proc.stderr_buf).await;
+                let detail = exit_detail(&mut io.proc).await;
                 let msg = match detail {
                     Some(d) => format!("{phase} exited unexpectedly: {d}"),
                     None => format!("{phase} closed stdout unexpectedly"),
@@ -994,7 +996,6 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, acc: &mu
                     let _ = tx.send(json!({ "type": "delta", "text": "\n\n" }));
                 }
                 acc.saw_tool_since_text = false;
-                acc.emitted_any = true;
                 acc.text.push_str(text);
                 let _ = tx.send(json!({ "type": "delta", "text": text }));
             }
@@ -1005,13 +1006,11 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, acc: &mu
                 .and_then(|c| c.get("text"))
                 .and_then(Value::as_str)
             {
-                acc.emitted_any = true;
                 let _ = tx.send(json!({ "type": "thinking", "detail": text }));
             }
         }
         "tool_call" => {
             acc.saw_tool_since_text = true;
-            acc.emitted_any = true;
             let _ = tx.send(json!({
                 "type": "tool_call",
                 "tool": update.get("title").cloned().unwrap_or(Value::Null),

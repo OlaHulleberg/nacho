@@ -16,7 +16,7 @@ use nacho_contracts::storage::{
 use nacho_kernel::{
     BoxFuture, Caller, CallerPolicy, Context, KernelError, Manifest, Payload, PluginInstance,
 };
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use cache::MemoryCache;
 
@@ -281,6 +281,43 @@ impl SqliteStoragePlugin {
         ok_payload()
     }
 
+    fn kv_compare_put(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
+        let request: nacho_contracts::storage::KvComparePutReq = input.parse_json()?;
+        let req = request.write;
+        self.authorize_namespace(caller, &req.namespace)?;
+        let mut connection = self.connection()?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        let current = tx
+            .query_row(
+                "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                params![req.namespace, req.key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(storage_err)?;
+        let value = current.as_deref().map(serde_json::from_str).transpose().map_err(json_err)?;
+        if value != request.expected {
+            return Payload::json(&false);
+        }
+        tx.execute(
+            "INSERT INTO kv (namespace, key, value) VALUES (?1, ?2, ?3)
+             ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
+            params![req.namespace, req.key, req.value.to_string()],
+        )
+        .map_err(storage_err)?;
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        tx.commit().map_err(storage_err)?;
+        guard.bump_generation();
+        if let Some(ns) = guard.kv.get_mut(&req.namespace) {
+            ns.insert(req.key.clone(), req.value);
+        }
+        guard.kv_get_bytes.remove(&(req.namespace.clone(), req.key));
+        guard.invalidate_namespace_lists(&req.namespace);
+        Payload::json(&true)
+    }
+
     fn kv_delete(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: KvDeleteReq = input.parse_json()?;
         self.authorize_namespace(caller, &req.namespace)?;
@@ -392,6 +429,7 @@ impl SqliteStoragePlugin {
         match method {
             "kv_get" => self.kv_get(caller, input),
             "kv_put" => self.kv_put(caller, input),
+            "kv_compare_put" => self.kv_compare_put(caller, input),
             "kv_delete" => self.kv_delete(caller, input),
             "kv_list" => self.kv_list(caller, input),
             "scope_namespace" => self.scope_namespace(caller, input),

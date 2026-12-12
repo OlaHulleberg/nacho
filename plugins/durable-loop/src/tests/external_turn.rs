@@ -902,3 +902,28 @@ fn external_turn_same_service_config_changes_force_fresh() {
         }
     }
 }
+
+#[test]
+fn late_external_answer_cannot_replace_a_recovered_terminal_checkpoint() {
+    let host = ExternalHost {
+        hold_external: AtomicBool::new(true),
+        ..Default::default()
+    };
+    host.set_answer("late");
+    let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
+    block_on(store::reset_stale_running(&host));
+    let recovered = block_on(driver::resume(
+        &host,
+        ResumeReq {
+            session_id: "session".to_owned(),
+            step_budget: None,
+        },
+    ))
+    .unwrap();
+    host.release.notify_one();
+    assert_eq!(block_on(turn).unwrap_err().code, "operation_superseded");
+    assert_eq!(stored_checkpoint(&host.fake).phase, recovered.phase);
+    assert_eq!(host.fake.done_events.lock().unwrap().len(), 1);
+}

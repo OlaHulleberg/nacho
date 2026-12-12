@@ -85,3 +85,10 @@ pub struct NamespaceScopeReq {
 pub struct NamespaceUnscopeReq {
     pub namespace: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KvComparePutReq {
+    #[serde(flatten)]
+    pub write: KvPutReq,
+    pub expected: Option<serde_json::Value>,
+}

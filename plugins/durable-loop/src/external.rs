@@ -43,22 +43,73 @@ pub(crate) async fn run<H: Host>(
     let result =
         call_json::<_, _, ExternalTurnRes>(host, params.service, "run_external_turn", &ext_req)
             .await;
-    store::clear_stream(host, &checkpoint.session_id).await;
+    finish(host, checkpoint, params.service, result, 1).await
+}
+
+pub(crate) async fn resume<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    service: &str,
+) -> Result<TurnRes, HostError> {
+    let req = ExternalTurnReq {
+        session_id: checkpoint.session_id.clone(),
+        turn_id: checkpoint.turn_id,
+        prompt: String::new(),
+        images: Vec::new(),
+        system_prompt: None,
+        fresh: false,
+        model_config: checkpoint.model_config.clone(),
+    };
+    let result = call_json(host, service, "resume_external_turn", &req).await;
+    let result = result.map_err(|err| {
+        if matches!(
+            err.code.as_str(),
+            "unknown" | "unknown_method" | "service_not_found"
+        ) {
+            HostError::new(
+                "external_turn_interrupted",
+                "external turn interrupted and cannot be resumed",
+            )
+        } else {
+            err
+        }
+    });
+    finish(host, checkpoint, service, result, 0).await
+}
+
+async fn finish<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    service: &str,
+    result: Result<ExternalTurnRes, HostError>,
+    steps: u32,
+) -> Result<TurnRes, HostError> {
+    if let Err(err) = &result
+        && err.code == "operation_superseded"
+    {
+        return Err(err.clone());
+    }
     if store::is_cancelled(host, &checkpoint.session_id).await {
         cancelled(host, checkpoint).await?;
-        return Ok(machine::turn_response(checkpoint, 1));
+        return Ok(machine::turn_response(checkpoint, steps));
     }
-    checkpoint.step += 1;
+    let previous = checkpoint.clone();
+    checkpoint.step += steps;
     match result {
-        Ok(res) => complete(host, checkpoint, params.service, res.answer).await?,
-        Err(error) => fail(host, checkpoint, error.message, Some(&error.code)).await?,
+        Ok(res) => complete(host, checkpoint, &previous, service, res.answer).await?,
+        Err(error) => {
+            machine::set_failed(checkpoint, &error.message);
+            store::commit_external(host, &previous, checkpoint).await?;
+            on_failure(host, checkpoint, &error.message, Some(&error.code)).await?;
+        }
     }
-    Ok(machine::turn_response(checkpoint, 1))
+    Ok(machine::turn_response(checkpoint, steps))
 }
 
 async fn complete<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
+    previous: &LoopCheckpoint,
     service: &str,
     answer: String,
 ) -> Result<(), HostError> {
@@ -73,7 +124,7 @@ async fn complete<H: Host>(
         });
     }
     machine::set_completed(checkpoint, &answer);
-    store::save(host, checkpoint).await?;
+    store::commit_external(host, previous, checkpoint).await?;
     store::save_external_receipt(
         host,
         &checkpoint.session_id,
@@ -95,17 +146,6 @@ async fn complete<H: Host>(
     let _ = host.emit(topics::AGENT_DONE, payload).await;
     emit_ui(host, checkpoint).await;
     Ok(())
-}
-
-async fn fail<H: Host>(
-    host: &H,
-    checkpoint: &mut LoopCheckpoint,
-    error: String,
-    error_code: Option<&str>,
-) -> Result<(), HostError> {
-    machine::set_failed(checkpoint, &error);
-    store::save(host, checkpoint).await?;
-    on_failure(host, checkpoint, &error, error_code).await
 }
 
 fn system_prompt(checkpoint: &LoopCheckpoint) -> Option<String> {
