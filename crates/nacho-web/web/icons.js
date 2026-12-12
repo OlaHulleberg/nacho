@@ -12,6 +12,7 @@ const ICONS = {
   "arrow-right": "path|d=M5 12h14;path|d=m12 5 7 7-7 7",
   "arrow-up": "path|d=m5 12 7-7 7 7;path|d=M12 19V5",
   "arrow-up-right": "path|d=M7 7h10v10;path|d=M7 17 17 7",
+  "bar-chart-2": "line|x1=18|x2=18|y1=20|y2=10;line|x1=12|x2=12|y1=20|y2=4;line|x1=6|x2=6|y1=20|y2=14",
   "bot": "path|d=M12 8V4H8;rect|width=16|height=12|x=4|y=8|rx=2;path|d=M2 14h2;path|d=M20 14h2;path|d=M15 13v2;path|d=M9 13v2",
   "box": "path|d=M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z;path|d=m3.3 7 8.7 5 8.7-5;path|d=M12 22V12",
   "check": "path|d=M20 6 9 17l-5-5",

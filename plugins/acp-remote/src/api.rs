@@ -35,6 +35,7 @@ use crate::stream;
 use crate::sync;
 use crate::ui;
 use crate::updates;
+use crate::usage;
 
 const ACCESS_ID_HEADER: &str = "CF-Access-Client-Id";
 const ACCESS_SECRET_HEADER: &str = "CF-Access-Client-Secret";
@@ -143,11 +144,8 @@ pub(crate) async fn dispatch<H: Host>(
         | "unregister_harness" | "list" | "set_config" | "set_mcp_base_url" => {
             dispatch_registry(host, method, input).await
         }
-        "run_external_turn" => run_external_turn(host, decode(input)?).await,
-        "cancel_session" => cancel_session(host, decode(input)?).await,
-        "delete_session" => delete_session(host, decode(input)?).await,
-        "sleep_host" => sleep_host(host, decode(input)?).await,
-        "check_health" => encode(&run_health_check(host).await?),
+        "run_external_turn" | "cancel_session" | "delete_session" | "sleep_host"
+        | "check_health" => dispatch_session(host, method, input).await,
         "auth_status" | "start_auth" | "poll_auth" | "submit_auth" | "cancel_auth"
         | "set_auth_key" | "logout_auth" | "install_harness" | "list_integrations"
         | "connect_integration_key" | "start_integration_oauth" | "disconnect_integration" => {
@@ -157,8 +155,24 @@ pub(crate) async fn dispatch<H: Host>(
         "list_models" => models::list_models_rpc(host, input).await,
         "check_versions" | "update_harness" | "update_all_harnesses" | "dismiss_update"
         | "sync_stale_status" => dispatch_updates(host, method, input).await,
+        "read_usage_limits" => usage::read_usage_limits_rpc(host, input).await,
         "export_sync" => export_sync(host).await,
         "import_sync" => import_sync(host, decode(input)?).await,
+        _ => Err(unknown(services::ACP_REMOTE, method)),
+    }
+}
+
+async fn dispatch_session<H: Host>(
+    host: &H,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    match method {
+        "run_external_turn" => run_external_turn(host, decode(input)?).await,
+        "cancel_session" => cancel_session(host, decode(input)?).await,
+        "delete_session" => delete_session(host, decode(input)?).await,
+        "sleep_host" => sleep_host(host, decode(input)?).await,
+        "check_health" => encode(&run_health_check(host).await?),
         _ => Err(unknown(services::ACP_REMOTE, method)),
     }
 }
@@ -751,6 +765,10 @@ async fn invoke_proxy_turn<H: Host>(
     let ctx = stream::SseContext {
         session_id: &proxy_req.session_id,
         turn_id: proxy_req.turn_id,
+        host_id: &endpoint.host_id,
+        harness_id: &proxy_req.harness.id,
+        harness_label: &proxy_req.harness.label,
+        model: proxy_req.model.as_deref().unwrap_or(""),
         emit_deltas: !streamed,
     };
     stream::parse_and_emit_sse(host, &ctx, &resp.body).await

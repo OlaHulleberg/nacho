@@ -677,3 +677,28 @@ test("action_button with loading=true renders spinning disabled state and update
   win.flushFrames();
   app.destroy();
 });
+
+test("compact progress keeps its marker, accessible name and custom fill across updates", async () => {
+  const { win, doc } = installFakeDom({ width: 1280 });
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const progress = { type: "progress", value: 60, max: 100, marker: 0, color: "#879FDC", compact: true, label: "Remaining" };
+  const transport = fakeTransport({ root: progress });
+  const app = boot(/** @type {any} */ (transport), { root, window: /** @type {any} */ (win) });
+  await tick();
+  win.flushFrames();
+  const track = root.querySelector(".n-progress-track");
+  assert.equal(track.getAttribute("aria-label"), "Remaining");
+  assert.equal(track.style.getPropertyValue("--n-fill"), "#879FDC");
+  assert.equal(root.querySelector(".n-progress-fill").style.getPropertyValue("width"), "60%");
+  assert.equal(root.querySelector(".n-progress-marker").style.getPropertyValue("left"), "0%");
+  progress.max = 0;
+  transport.hooks.onEvent?.();
+  await tick();
+  win.flushFrames();
+  await tick();
+  win.flushFrames();
+  assert.equal(root.querySelector(".n-progress-marker"), null);
+  assert.equal(root.querySelector(".n-progress-fill").style.getPropertyValue("width"), "0%");
+  app.destroy();
+});

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::llm::{ImageAttachment, PermissionMode, ReasoningEffort};
+use crate::usage::UsageLimitWindow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,6 +91,27 @@ pub enum AcpModelDiscovery {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AcpUsageLimitsProbe {
+    #[default]
+    None,
+    JsonRpcRateLimitsRead {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+    },
+    ControlGetUsage {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+    },
+    IntegrationApiGet {
+        path: String,
+    },
+    AcpExtMethod {
+        method: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpPermissionBinding {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
@@ -135,6 +157,8 @@ pub struct AcpHarnessLaunchSpec {
     pub jsonl_dialect: AcpJsonlDialect,
     #[serde(default)]
     pub model_discovery: AcpModelDiscovery,
+    #[serde(default)]
+    pub usage_limits_probe: AcpUsageLimitsProbe,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_flag: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -774,6 +798,23 @@ pub struct AcpDiscoveredCatalog {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpProxyModelsReq {
     pub harness: AcpHarnessProfile,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcpProxyUsageLimitsReq {
+    pub harness: AcpHarnessProfile,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AcpProxyUsageLimitsRes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banked_resets: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<UsageLimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

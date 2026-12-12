@@ -438,6 +438,16 @@ pub(crate) async fn disconnect_credential(
     list_integrations(state, &req.harness).await
 }
 
+pub(crate) async fn get_json_path(
+    state: &ProxyState,
+    harness: &AcpHarnessProfile,
+    path: &str,
+) -> Result<(u16, String), String> {
+    let api = require_api(harness)?;
+    let call = DaemonCall::new(Method::GET, path, None);
+    call_daemon_with_repair(state, harness, api, &call).await
+}
+
 fn require_api(harness: &AcpHarnessProfile) -> Result<&AcpIntegrationApiSpec, String> {
     harness
         .auth

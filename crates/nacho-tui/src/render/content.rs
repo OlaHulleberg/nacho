@@ -300,6 +300,8 @@ fn render_progress(ctx: &RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Buf
         label,
         tone,
         compact,
+        marker,
+        color,
     } = node
     else {
         return;
@@ -309,13 +311,17 @@ fn render_progress(ctx: &RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Buf
     } else {
         (f64::from(*value) / f64::from(*max)).clamp(0.0, 1.0)
     };
-    let fg = match tone {
+    let default_fg = match tone {
         UiTone::Default | UiTone::Accent => ctx.palette.accent,
         UiTone::Muted => ctx.palette.muted,
         UiTone::Success => ctx.palette.success,
         UiTone::Warning => ctx.palette.warning,
         UiTone::Danger => ctx.palette.danger,
     };
+    let fg = color
+        .as_deref()
+        .and_then(parse_hex_color)
+        .unwrap_or(default_fg);
     let text = match (*compact, label.as_deref()) {
         (true, None) => String::new(),
         (_, Some(lbl)) => lbl.to_owned(),
@@ -326,6 +332,18 @@ fn render_progress(ctx: &RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Buf
         .label(text)
         .gauge_style(Style::default().fg(fg).bg(ctx.palette.hover))
         .render(area, buf);
+    if let Some(m) = *marker
+        && *max > 0
+        && area.width > 0
+        && area.height > 0
+    {
+        let frac = (f64::from(m) / f64::from(*max)).clamp(0.0, 1.0);
+        let col = (frac * f64::from(area.width.saturating_sub(1))).round() as u16;
+        if let Some(cell) = buf.cell_mut((area.x + col, area.y)) {
+            cell.set_symbol("│");
+            cell.set_fg(ctx.palette.text);
+        }
+    }
 }
 
 fn render_divider(ctx: &RenderCtx<'_>, area: Rect, buf: &mut Buffer) {

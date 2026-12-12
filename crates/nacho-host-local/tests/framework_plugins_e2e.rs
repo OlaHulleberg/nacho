@@ -254,13 +254,14 @@ async fn ui_shell_framework_extensions_render_and_clean_up_on_disable()
 -> Result<(), Box<dyn Error>> {
     let (kernel, _rpc) = boot_full_kernel(None).await?;
     let base_ext: Value = call_json(&kernel, UI_SHELL, "list_extensions", &Value::Null).await?;
+    let base_views = base_ext["views"].as_array().map_or(0, Vec::len);
     let base_settings = base_ext["settings_sections"].as_array().map_or(0, Vec::len);
     kernel
         .register_plugin(Arc::new(ShellExtensionPlugin), Payload::empty())
         .await?;
 
     let ext: Value = call_json(&kernel, UI_SHELL, "list_extensions", &Value::Null).await?;
-    assert_eq!(ext["views"].as_array().map(Vec::len), Some(1));
+    assert_eq!(ext["views"].as_array().map(Vec::len), Some(base_views + 1));
     assert_eq!(
         ext["settings_sections"].as_array().map(Vec::len),
         Some(base_settings + 1)
@@ -298,7 +299,7 @@ async fn ui_shell_framework_extensions_render_and_clean_up_on_disable()
     .await?;
 
     let after_ext: Value = call_json(&kernel, UI_SHELL, "list_extensions", &Value::Null).await?;
-    assert_eq!(after_ext["views"].as_array().map(Vec::len), Some(0));
+    assert_eq!(after_ext["views"].as_array().map(Vec::len), Some(base_views));
     assert_eq!(
         after_ext["settings_sections"].as_array().map(Vec::len),
         Some(base_settings)

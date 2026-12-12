@@ -11,6 +11,7 @@ mod stream;
 mod sync;
 mod ui;
 mod updates;
+mod usage;
 
 #[cfg(not(feature = "native"))]
 mod guest;

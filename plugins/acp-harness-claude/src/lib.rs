@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use nacho_contracts::acp_remote::{
     AcpAuthChallengeKind, AcpHarnessAuthSpec, AcpHarnessLaunchSpec, AcpHarnessProfile,
     AcpHarnessUpdateSpec, AcpImageDelivery, AcpJsonlDialect, AcpLatestVersionSource,
-    AcpMcpDelivery, AcpModelDiscovery, AcpPermissionBinding, AcpProtocol,
+    AcpMcpDelivery, AcpModelDiscovery, AcpPermissionBinding, AcpProtocol, AcpUsageLimitsProbe,
 };
 use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::services;
@@ -72,6 +72,15 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
         },
         jsonl_dialect: AcpJsonlDialect::AssistantContentStream,
         model_discovery: AcpModelDiscovery::ControlInitialize {
+            args: vec![
+                "--input-format".to_owned(),
+                "stream-json".to_owned(),
+                "--output-format".to_owned(),
+                "stream-json".to_owned(),
+                "--verbose".to_owned(),
+            ],
+        },
+        usage_limits_probe: AcpUsageLimitsProbe::ControlGetUsage {
             args: vec![
                 "--input-format".to_owned(),
                 "stream-json".to_owned(),

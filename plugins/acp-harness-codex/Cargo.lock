@@ -101,7 +101,6 @@ dependencies = [
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
- "serde_json",
 ]
 
 [[package]]
