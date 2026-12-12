@@ -1,0 +1,684 @@
+use std::collections::BTreeMap;
+
+use nacho_contracts::http::{HttpMultipartPart, HttpMultipartRequest, HttpRequest, HttpResponse};
+use nacho_contracts::services;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::cf_auth_store::{
+    self, CfCredentials, api_base, extract_cf_error, is_auth_rejected, refresh_credentials,
+    resolve_account,
+};
+use crate::host::{Host, HostError, call_json};
+use crate::provision::{ProvisionedWorker, R2_BUCKET, WORKER_NAME};
+
+pub(crate) const DEFAULT_BUNDLE_BASE_URL: &str =
+    "https://github.com/OlaHulleberg/nacho/releases/download/cf-worker-latest";
+const DEFAULT_COMPAT_DATE: &str = "2026-11-01";
+const UPLOAD_TIMEOUT_MS: u64 = 120_000;
+const DOWNLOAD_TIMEOUT_MS: u64 = 60_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WorkerBundleManifest {
+    #[serde(default)]
+    pub worker_api: u32,
+    #[serde(default = "default_main_module")]
+    pub main_module: String,
+    #[serde(default = "default_compat_date")]
+    pub compatibility_date: String,
+    #[serde(default = "default_compat_flags")]
+    pub compatibility_flags: Vec<String>,
+    pub modules: Vec<BundleModuleSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct BundleModuleSpec {
+    pub name: String,
+    pub asset: String,
+    pub content_type: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DownloadedModule {
+    pub name: String,
+    pub content_type: String,
+    pub is_binary: bool,
+    pub content: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DownloadedBundle {
+    pub manifest: WorkerBundleManifest,
+    pub modules: Vec<DownloadedModule>,
+}
+
+fn default_main_module() -> String {
+    "entry.mjs".to_owned()
+}
+
+fn default_compat_date() -> String {
+    DEFAULT_COMPAT_DATE.to_owned()
+}
+
+fn default_compat_flags() -> Vec<String> {
+    vec!["nodejs_compat".to_owned()]
+}
+
+pub(crate) fn bundle_base_url() -> String {
+    env_var("NACHO_CF_WORKER_BUNDLE_URL")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_BUNDLE_BASE_URL.to_owned())
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+pub(crate) async fn download_prebuilt_bundle<H: Host>(
+    host: &H,
+) -> Result<DownloadedBundle, HostError> {
+    let base = bundle_base_url();
+    let manifest_url = format!("{base}/manifest.json");
+    let resp = http_get(host, &manifest_url, DOWNLOAD_TIMEOUT_MS).await?;
+    if resp.status >= 400 {
+        return Err(HostError::new(
+            "cloudflare_bundle",
+            format!("Prebuilt worker bundle unavailable (HTTP {} from {manifest_url}).", resp.status),
+        ));
+    }
+    let manifest: WorkerBundleManifest = serde_json::from_str(&resp.body).map_err(|err| {
+        HostError::new(
+            "cloudflare_bundle",
+            format!("Invalid prebuilt worker manifest.json: {err}"),
+        )
+    })?;
+    if manifest.modules.is_empty() {
+        return Err(HostError::new(
+            "cloudflare_bundle",
+            "Prebuilt worker manifest contains no modules.",
+        ));
+    }
+    let mut modules = Vec::with_capacity(manifest.modules.len());
+    for spec in &manifest.modules {
+        let asset_url = format!("{base}/{}", spec.asset.trim_start_matches('/'));
+        let asset_resp = http_get(host, &asset_url, DOWNLOAD_TIMEOUT_MS).await?;
+        if asset_resp.status >= 400 {
+            return Err(HostError::new(
+                "cloudflare_bundle",
+                format!(
+                    "Failed to download worker asset `{}` (HTTP {}).",
+                    spec.asset, asset_resp.status
+                ),
+            ));
+        }
+        let is_binary = is_binary_module(&spec.content_type, &spec.name);
+        modules.push(DownloadedModule {
+            name: spec.name.clone(),
+            content_type: spec.content_type.clone(),
+            is_binary,
+            content: asset_resp.body,
+        });
+    }
+    Ok(DownloadedBundle { manifest, modules })
+}
+
+pub(crate) async fn update_via_api<H: Host>(
+    host: &H,
+    bundle: &DownloadedBundle,
+    existing_url: &str,
+) -> Result<String, HostError> {
+    let creds = load_creds_or_err()?;
+    update_via_api_with_creds(host, creds, bundle, existing_url).await
+}
+
+pub(crate) async fn update_via_api_with_creds<H: Host>(
+    host: &H,
+    mut creds: CfCredentials,
+    bundle: &DownloadedBundle,
+    existing_url: &str,
+) -> Result<String, HostError> {
+    let account = resolve_account(host, &mut creds).await?;
+    let existing_bindings = fetch_existing_bindings(host, &mut creds, &account.id).await;
+    let metadata = build_update_metadata(&bundle.manifest, existing_bindings);
+    upload_script_with_retry(host, &mut creds, &account.id, &metadata, &bundle.modules).await?;
+    let url = resolve_workers_dev_url(host, &mut creds, &account.id)
+        .await
+        .unwrap_or_else(|| existing_url.to_owned());
+    Ok(url)
+}
+
+pub(crate) async fn provision_via_api<H: Host>(
+    host: &H,
+    bundle: &DownloadedBundle,
+    fallback_account: String,
+    api_token: String,
+) -> Result<ProvisionedWorker, HostError> {
+    let creds = load_creds_or_err()?;
+    provision_via_api_with_creds(host, creds, bundle, fallback_account, api_token).await
+}
+
+pub(crate) async fn provision_via_api_with_creds<H: Host>(
+    host: &H,
+    mut creds: CfCredentials,
+    bundle: &DownloadedBundle,
+    fallback_account: String,
+    api_token: String,
+) -> Result<ProvisionedWorker, HostError> {
+    let account = resolve_account(host, &mut creds).await?;
+    let r2_ready = ensure_r2_bucket_api(host, &mut creds, &account.id).await;
+    let metadata = build_provision_metadata(&bundle.manifest, r2_ready);
+    let first = upload_script_with_retry(host, &mut creds, &account.id, &metadata, &bundle.modules).await;
+    if let Err(err) = first {
+        if r2_ready && should_retry_without_r2(&err.message) {
+            let iso_meta = build_provision_metadata(&bundle.manifest, false);
+            upload_script_with_retry(host, &mut creds, &account.id, &iso_meta, &bundle.modules)
+                .await?;
+        } else {
+            return Err(err);
+        }
+    }
+    enable_workers_subdomain(host, &mut creds, &account.id).await;
+    let worker_url = resolve_workers_dev_url(host, &mut creds, &account.id)
+        .await
+        .ok_or_else(|| {
+            HostError::new(
+                "cloudflare_provision",
+                "Worker deployed, but could not determine its workers.dev URL.",
+            )
+        })?;
+    put_secret_api(host, &mut creds, &account.id, "NACHO_API_TOKEN", &api_token).await?;
+    let account_label = if account.name.trim().is_empty() {
+        fallback_account
+    } else {
+        account.name
+    };
+    Ok(ProvisionedWorker {
+        account: account_label,
+        worker_url,
+        api_token,
+    })
+}
+
+pub(crate) fn has_api_credentials() -> bool {
+    cf_auth_store::load_credentials().is_some()
+}
+
+pub(crate) fn build_update_metadata(
+    manifest: &WorkerBundleManifest,
+    existing_bindings: Option<Vec<Value>>,
+) -> Value {
+    let bindings = merge_bindings(existing_bindings.unwrap_or_default());
+    json!({
+        "main_module": manifest.main_module,
+        "compatibility_date": manifest.compatibility_date,
+        "compatibility_flags": manifest.compatibility_flags,
+        "observability": { "enabled": true },
+        "bindings": bindings,
+        "keep_bindings": ["secret_text"],
+    })
+}
+
+pub(crate) fn build_provision_metadata(manifest: &WorkerBundleManifest, include_r2: bool) -> Value {
+    let mut bindings = core_nacho_bindings();
+    if include_r2 {
+        bindings.push(json!({
+            "type": "r2_bucket",
+            "name": "NACHO_STORAGE",
+            "bucket_name": R2_BUCKET
+        }));
+    }
+    json!({
+        "main_module": manifest.main_module,
+        "compatibility_date": manifest.compatibility_date,
+        "compatibility_flags": manifest.compatibility_flags,
+        "observability": { "enabled": true },
+        "bindings": bindings,
+        "migrations": {
+            "new_tag": "v2",
+            "new_sqlite_classes": ["NachoSessionDo", "SandboxContainer"]
+        }
+    })
+}
+
+fn core_nacho_bindings() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "durable_object_namespace",
+            "name": "NACHO_SESSION",
+            "class_name": "NachoSessionDo"
+        }),
+        json!({
+            "type": "durable_object_namespace",
+            "name": "SANDBOX_CONTAINER",
+            "class_name": "SandboxContainer"
+        }),
+        json!({
+            "type": "plain_text",
+            "name": "NACHO_CONTAINER_SIZE",
+            "text": "2 vCPU / 8 GiB / 20 GB"
+        }),
+        json!({
+            "type": "worker_loader",
+            "name": "LOADER"
+        }),
+    ]
+}
+
+fn merge_bindings(existing: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = existing
+        .into_iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) != Some("secret_text"))
+        .collect();
+    for required in core_nacho_bindings() {
+        let Some(req_name) = required.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let present = out
+            .iter()
+            .any(|b| b.get("name").and_then(Value::as_str) == Some(req_name));
+        if !present {
+            out.push(required);
+        }
+    }
+    out
+}
+
+async fn fetch_existing_bindings<H: Host>(
+    host: &H,
+    creds: &mut CfCredentials,
+    account_id: &str,
+) -> Option<Vec<Value>> {
+    let url = format!(
+        "{}/accounts/{account_id}/workers/scripts/{WORKER_NAME}/settings",
+        api_base()
+    );
+    let resp = cf_json_request(host, creds, "GET", &url, None).await.ok()?;
+    if resp.status >= 400 {
+        return None;
+    }
+    let val: Value = serde_json::from_str(&resp.body).ok()?;
+    val.pointer("/result/bindings")
+        .and_then(Value::as_array)
+        .cloned()
+}
+
+async fn upload_script_with_retry<H: Host>(
+    host: &H,
+    creds: &mut CfCredentials,
+    account_id: &str,
+    metadata: &Value,
+    modules: &[DownloadedModule],
+) -> Result<(), HostError> {
+    let resp = send_script_upload(host, &creds.token, account_id, metadata, modules).await?;
+    if is_auth_rejected(&resp)
+        && let Some(refreshed) = refresh_credentials(host, creds).await
+    {
+        *creds = refreshed;
+        let retry = send_script_upload(host, &creds.token, account_id, metadata, modules).await?;
+        return check_cf_success(&retry, "Cloudflare Worker upload failed");
+    }
+    check_cf_success(&resp, "Cloudflare Worker upload failed")
+}
+
+async fn send_script_upload<H: Host>(
+    host: &H,
+    token: &str,
+    account_id: &str,
+    metadata: &Value,
+    modules: &[DownloadedModule],
+) -> Result<HttpResponse, HostError> {
+    let mut parts = Vec::with_capacity(modules.len() + 1);
+    parts.push(HttpMultipartPart {
+        name: "metadata".to_owned(),
+        filename: None,
+        content_type: Some("application/json".to_owned()),
+        body: Some(metadata.to_string()),
+        body_base64: None,
+    });
+    for module in modules {
+        let (body, body_base64) = if module.is_binary {
+            (None, Some(module.content.clone()))
+        } else {
+            (Some(module.content.clone()), None)
+        };
+        parts.push(HttpMultipartPart {
+            name: module.name.clone(),
+            filename: Some(module.name.clone()),
+            content_type: Some(module.content_type.clone()),
+            body,
+            body_base64,
+        });
+    }
+    let mut headers = BTreeMap::new();
+    headers.insert("authorization".to_owned(), format!("Bearer {token}"));
+    let req = HttpMultipartRequest {
+        method: "PUT".to_owned(),
+        url: format!(
+            "{}/accounts/{account_id}/workers/scripts/{WORKER_NAME}",
+            api_base()
+        ),
+        headers,
+        parts,
+        timeout_ms: Some(UPLOAD_TIMEOUT_MS),
+    };
+    call_json(host, services::HTTP, "request_multipart", &req).await
+}
+
+async fn ensure_r2_bucket_api<H: Host>(
+    host: &H,
+    creds: &mut CfCredentials,
+    account_id: &str,
+) -> bool {
+    let url = format!("{}/accounts/{account_id}/r2/buckets", api_base());
+    let body = json!({ "name": R2_BUCKET }).to_string();
+    match cf_json_request(host, creds, "POST", &url, Some(body)).await {
+        Ok(resp) => resp.status < 300 || resp.status == 409,
+        Err(_) => false,
+    }
+}
+
+async fn enable_workers_subdomain<H: Host>(
+    host: &H,
+    creds: &mut CfCredentials,
+    account_id: &str,
+) {
+    let url = format!(
+        "{}/accounts/{account_id}/workers/scripts/{WORKER_NAME}/subdomain",
+        api_base()
+    );
+    let body = json!({ "enabled": true }).to_string();
+    let _ = cf_json_request(host, creds, "POST", &url, Some(body)).await;
+}
+
+async fn resolve_workers_dev_url<H: Host>(
+    host: &H,
+    creds: &mut CfCredentials,
+    account_id: &str,
+) -> Option<String> {
+    let url = format!("{}/accounts/{account_id}/workers/subdomain", api_base());
+    let resp = cf_json_request(host, creds, "GET", &url, None).await.ok()?;
+    if resp.status >= 400 {
+        return None;
+    }
+    let val: Value = serde_json::from_str(&resp.body).ok()?;
+    let sub = val
+        .pointer("/result/subdomain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(format!("https://{WORKER_NAME}.{sub}.workers.dev"))
+}
+
+async fn put_secret_api<H: Host>(
+    host: &H,
+    creds: &mut CfCredentials,
+    account_id: &str,
+    name: &str,
+    value: &str,
+) -> Result<(), HostError> {
+    let url = format!(
+        "{}/accounts/{account_id}/workers/scripts/{WORKER_NAME}/secrets",
+        api_base()
+    );
+    let body = json!({
+        "name": name,
+        "text": value,
+        "type": "secret_text"
+    })
+    .to_string();
+    let resp = cf_json_request(host, creds, "PUT", &url, Some(body)).await?;
+    check_cf_success(&resp, "Worker deployed, but setting NACHO_API_TOKEN failed")
+}
+
+async fn cf_json_request<H: Host>(
+    host: &H,
+    creds: &mut CfCredentials,
+    method: &str,
+    url: &str,
+    body: Option<String>,
+) -> Result<HttpResponse, HostError> {
+    let resp = send_cf_json(host, &creds.token, method, url, body.clone()).await?;
+    if is_auth_rejected(&resp)
+        && let Some(refreshed) = refresh_credentials(host, creds).await
+    {
+        *creds = refreshed;
+        return send_cf_json(host, &creds.token, method, url, body).await;
+    }
+    Ok(resp)
+}
+
+async fn send_cf_json<H: Host>(
+    host: &H,
+    token: &str,
+    method: &str,
+    url: &str,
+    body: Option<String>,
+) -> Result<HttpResponse, HostError> {
+    let mut headers = BTreeMap::new();
+    headers.insert("authorization".to_owned(), format!("Bearer {token}"));
+    if body.is_some() {
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+    }
+    let req = HttpRequest {
+        method: method.to_owned(),
+        url: url.to_owned(),
+        headers,
+        body,
+        timeout_ms: Some(30_000),
+    };
+    call_json(host, services::HTTP, "request", &req).await
+}
+
+async fn http_get<H: Host>(
+    host: &H,
+    url: &str,
+    timeout_ms: u64,
+) -> Result<HttpResponse, HostError> {
+    let req = HttpRequest {
+        method: "GET".to_owned(),
+        url: url.to_owned(),
+        headers: BTreeMap::new(),
+        body: None,
+        timeout_ms: Some(timeout_ms),
+    };
+    call_json(host, services::HTTP, "request", &req).await
+}
+
+fn check_cf_success(resp: &HttpResponse, context: &str) -> Result<(), HostError> {
+    if resp.status >= 400 {
+        let detail = extract_cf_error(&resp.body)
+            .unwrap_or_else(|| format!("{context} (HTTP {}).", resp.status));
+        return Err(HostError::new("cloudflare_provision", detail));
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(&resp.body)
+        && val.get("success").and_then(Value::as_bool) == Some(false)
+    {
+        let detail = extract_cf_error(&resp.body).unwrap_or_else(|| format!("{context}."));
+        return Err(HostError::new("cloudflare_provision", detail));
+    }
+    Ok(())
+}
+
+fn load_creds_or_err() -> Result<CfCredentials, HostError> {
+    cf_auth_store::load_credentials().ok_or_else(|| {
+        HostError::new(
+            "cloudflare_auth",
+            "Cloudflare API token not found. Sign in to Cloudflare again or set CLOUDFLARE_API_TOKEN.",
+        )
+    })
+}
+
+fn is_binary_module(content_type: &str, name: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    ct.contains("wasm") || ct.contains("octet-stream") || name.ends_with(".wasm")
+}
+
+fn should_retry_without_r2(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("r2") || lower.contains("paid") || lower.contains("bucket")
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn stage_prebuilt_bundle_dir(
+    bundle: &DownloadedBundle,
+) -> Result<std::path::PathBuf, HostError> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "nacho-cf-worker-bundle-{}-{stamp}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).map_err(|err| {
+        HostError::new(
+            "cloudflare_bundle",
+            format!("Failed to create temporary bundle directory: {err}"),
+        )
+    })?;
+    for module in &bundle.modules {
+        validate_module_path(&module.name)?;
+        let target = dir.join(&module.name);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                HostError::new(
+                    "cloudflare_bundle",
+                    format!("Failed to create directory for `{}`: {err}", module.name),
+                )
+            })?;
+        }
+        if module.is_binary {
+            let bytes = decode_base64(&module.content)?;
+            std::fs::write(&target, bytes)
+        } else {
+            std::fs::write(&target, module.content.as_bytes())
+        }
+        .map_err(|err| {
+            HostError::new(
+                "cloudflare_bundle",
+                format!("Failed to write prebuilt worker module `{}`: {err}", module.name),
+            )
+        })?;
+    }
+    write_prebuilt_wrangler_configs(&dir, &bundle.manifest)?;
+    Ok(dir)
+}
+
+#[cfg(feature = "native")]
+fn write_prebuilt_wrangler_configs(
+    dir: &std::path::Path,
+    manifest: &WorkerBundleManifest,
+) -> Result<(), HostError> {
+    let flags: Vec<String> = manifest
+        .compatibility_flags
+        .iter()
+        .map(|f| format!("\"{f}\""))
+        .collect();
+    let header = format!(
+        "name = \"{WORKER_NAME}\"\n\
+         main = \"{}\"\n\
+         compatibility_date = \"{}\"\n\
+         compatibility_flags = [{}]\n\n\
+         [observability]\n\
+         enabled = true\n\n\
+         [vars]\n\
+         NACHO_CONTAINER_SIZE = \"2 vCPU / 8 GiB / 20 GB\"\n\n\
+         [durable_objects]\n\
+         bindings = [\n\
+           {{ name = \"NACHO_SESSION\", class_name = \"NachoSessionDo\" }},\n\
+           {{ name = \"SANDBOX_CONTAINER\", class_name = \"SandboxContainer\" }},\n\
+         ]\n\n\
+         [[migrations]]\n\
+         tag = \"v1\"\n\
+         new_sqlite_classes = [\"NachoSessionDo\"]\n\n\
+         [[migrations]]\n\
+         tag = \"v2\"\n\
+         new_sqlite_classes = [\"SandboxContainer\"]\n\n\
+         [[worker_loaders]]\n\
+         binding = \"LOADER\"\n",
+        manifest.main_module,
+        manifest.compatibility_date,
+        flags.join(", ")
+    );
+    let with_r2 = format!(
+        "{header}\n[[r2_buckets]]\nbinding = \"NACHO_STORAGE\"\nbucket_name = \"{R2_BUCKET}\"\n"
+    );
+    std::fs::write(dir.join("wrangler.toml"), with_r2).map_err(|err| {
+        HostError::new("cloudflare_bundle", format!("Failed to write wrangler.toml: {err}"))
+    })?;
+    std::fs::write(dir.join("wrangler.isolate.toml"), header).map_err(|err| {
+        HostError::new(
+            "cloudflare_bundle",
+            format!("Failed to write wrangler.isolate.toml: {err}"),
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+fn validate_module_path(name: &str) -> Result<(), HostError> {
+    let path = std::path::Path::new(name);
+    if name.trim().is_empty()
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+    {
+        return Err(HostError::new(
+            "cloudflare_bundle",
+            format!("Invalid module path in worker manifest: `{name}`"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn decode_base64(raw: &str) -> Result<Vec<u8>, HostError> {
+    let cleaned: Vec<u8> = raw
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if !cleaned.len().is_multiple_of(4) {
+        return Err(HostError::new(
+            "cloudflare_bundle",
+            "Invalid base64 length in downloaded binary asset.",
+        ));
+    }
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.as_chunks::<4>().0 {
+        let a = b64_val(chunk[0])?;
+        let b = b64_val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = b64_val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = b64_val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "native")]
+fn b64_val(byte: u8) -> Result<u8, HostError> {
+    match byte {
+        b'A'..=b'Z' => Ok(byte - b'A'),
+        b'a'..=b'z' => Ok(byte - b'a' + 26),
+        b'0'..=b'9' => Ok(byte - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(HostError::new(
+            "cloudflare_bundle",
+            "Invalid base64 character in downloaded binary asset.",
+        )),
+    }
+}
+
+#[cfg(feature = "native")]
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_owned())
+}
+
+#[cfg(not(feature = "native"))]
+fn env_var(_name: &str) -> Option<String> {
+    None
+}

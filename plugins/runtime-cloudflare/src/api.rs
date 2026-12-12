@@ -11,8 +11,9 @@ use nacho_contracts::runtime::{
 use nacho_contracts::services;
 use nacho_contracts::session::{AppendEventReq, GetEventsReq, GetEventsRes};
 use nacho_contracts::storage::KvDeleteReq;
+use nacho_contracts::timer::CancelOwnerTimersReq;
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiActionReq, UiActionRes};
+use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSlotUpdatedEvent, UiSurface};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -21,8 +22,13 @@ use crate::auth;
 use crate::cancel;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode, join2};
 use crate::inventory;
-use crate::manifest::{CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, RUNTIME_ID, SERVICE};
+use crate::manifest::{
+    CLEAR_UPDATE_NOTICE_TOPIC, CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, RUNTIME_ID,
+    SERVICE, SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_FOOTER_SLOT, SIDEBAR_UPDATES_COMPACT_ID,
+    SIDEBAR_UPDATES_ID, UI_SHELL_SERVICE, UPDATE_UI_KEY,
+};
 use crate::provision;
+use crate::sidebar_ui;
 use crate::store;
 use crate::sync;
 use crate::update;
@@ -39,6 +45,15 @@ pub(crate) struct CloudflareConfig {
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     unregister_account(host).await;
+    register_sidebar_slot(host, SIDEBAR_UPDATES_ID, SIDEBAR_FOOTER_SLOT, 15).await;
+    register_sidebar_slot(
+        host,
+        SIDEBAR_UPDATES_COMPACT_ID,
+        SIDEBAR_FOOTER_COMPACT_SLOT,
+        15,
+    )
+    .await;
+    update::reset_stale_updating(host).await;
     match store::get::<CloudflareConfig, _>(host, NAMESPACE, CONFIG_KEY).await? {
         Some(config) => mount_connected(host, config).await,
         None => register_target(host, RuntimeReadiness::NeedsAuth, None).await,
@@ -46,11 +61,46 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
 }
 
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    let _ = call_void(
+        host,
+        services::TIMER,
+        "cancel_owner",
+        &CancelOwnerTimersReq {
+            owner_plugin_id: ID.to_owned(),
+        },
+    )
+    .await;
+    let _ = call_void(
+        host,
+        UI_SHELL_SERVICE,
+        "unregister_plugin",
+        &json!({ "plugin_id": ID }),
+    )
+    .await;
     unregister_account(host).await;
     let request = UnregisterRuntimeReq {
         id: RUNTIME_ID.to_owned(),
     };
     let _ = call_void(host, services::RUNTIMES, "unregister", &request).await;
+    Ok(())
+}
+
+async fn register_sidebar_slot<H: Host>(host: &H, id: &str, slot: &str, priority: i32) {
+    let req = json!({
+        "id": id,
+        "plugin_id": ID,
+        "service": SERVICE,
+        "slot": slot,
+        "priority": priority,
+        "scoped_invalidation": true
+    });
+    let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &req).await;
+}
+
+pub(crate) async fn handle_event<H: Host>(host: &H, topic: &str) -> Result<(), HostError> {
+    if topic == CLEAR_UPDATE_NOTICE_TOPIC {
+        update::handle_clear_notice(host).await?;
+    }
     Ok(())
 }
 
@@ -93,6 +143,9 @@ pub(crate) async fn dispatch<H: Host>(
     if service != SERVICE {
         return Err(unknown(service, method));
     }
+    if method == "render_ui" {
+        return render_ui(host, &input).await;
+    }
     if method == "ui_action" {
         return ui_action(host, decode(input)?).await;
     }
@@ -115,6 +168,7 @@ async fn dispatch_lifecycle<H: Host>(
         "cancel_auth" => cancel_auth(host).await?,
         "refresh_deployments" => refresh_deployments(host).await?,
         "update_worker" => update::run_update_worker(host).await?,
+        "dismiss_worker_update" => update::dismiss_worker_update(host).await?,
         "sleep_all" => sleep_all(host).await?,
         "sign_in" => sign_in(host).await?,
         "sign_out" => sign_out(host).await?,
@@ -152,6 +206,46 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
     encode(&response)
 }
 
+async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError> {
+    let slot = input
+        .get("slot")
+        .and_then(Value::as_str)
+        .unwrap_or(SIDEBAR_FOOTER_SLOT);
+    let Ok(config) = load_config(host).await else {
+        return Ok(Value::Null);
+    };
+    let state = update::load_update_state(host).await;
+    if slot == SIDEBAR_FOOTER_COMPACT_SLOT {
+        let Some(root) =
+            sidebar_ui::render_compact_strip(&config, &state, provision::REQUIRED_WORKER_API)
+        else {
+            return Ok(Value::Null);
+        };
+        return encode(&UiSurface {
+            id: SIDEBAR_UPDATES_COMPACT_ID.to_owned(),
+            plugin_id: ID.to_owned(),
+            service: SERVICE.to_owned(),
+            priority: 15,
+            root,
+        });
+    }
+    if slot == SIDEBAR_FOOTER_SLOT {
+        let Some(root) =
+            sidebar_ui::render_sidebar_strip(&config, &state, provision::REQUIRED_WORKER_API)
+        else {
+            return Ok(Value::Null);
+        };
+        return encode(&UiSurface {
+            id: SIDEBAR_UPDATES_ID.to_owned(),
+            plugin_id: ID.to_owned(),
+            service: SERVICE.to_owned(),
+            priority: 15,
+            root,
+        });
+    }
+    Ok(Value::Null)
+}
+
 async fn preview_deploy<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     register_target_full(
         host,
@@ -186,6 +280,7 @@ async fn refresh_deployments<H: Host>(host: &H) -> Result<UiActionRes, HostError
     {
         config.worker_api = remote_api;
         let _ = store::put(host, NAMESPACE, CONFIG_KEY, &config).await;
+        emit_sidebar_slots_updated(host).await;
     }
     let inv = inventory::fetch_inventory(host, &config).await;
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
@@ -335,6 +430,7 @@ async fn finish_sign_in<H: Host>(
     config: CloudflareConfig,
 ) -> Result<UiActionRes, HostError> {
     store::put(host, NAMESPACE, CONFIG_KEY, &config).await?;
+    update::clear_update_state(host).await;
     let inv = inventory::baseline_inventory(&config);
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
     register_target_full(
@@ -345,6 +441,7 @@ async fn finish_sign_in<H: Host>(
         Some(inv),
     )
     .await?;
+    emit_sidebar_slots_updated(host).await;
     emit_updated(host).await?;
     Ok(UiActionRes {
         ok: true,
@@ -354,7 +451,7 @@ async fn finish_sign_in<H: Host>(
 }
 
 async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    for key in [CONFIG_KEY, INVENTORY_KEY] {
+    for key in [CONFIG_KEY, INVENTORY_KEY, UPDATE_UI_KEY] {
         let del = KvDeleteReq {
             namespace: NAMESPACE.to_owned(),
             key: key.to_owned(),
@@ -363,6 +460,7 @@ async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     }
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
     set_default(host, LOCAL).await?;
+    emit_sidebar_slots_updated(host).await;
     emit_updated(host).await?;
     Ok(done(json!({ "signed_out": true })))
 }
@@ -930,6 +1028,21 @@ async fn set_default<H: Host>(host: &H, runtime_id: &str) -> Result<(), HostErro
 pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
     let data = json!({ "kind": "runtime", "id": RUNTIME_ID });
     host.emit(topics::UI_UPDATED, data).await
+}
+
+pub(crate) async fn emit_sidebar_slots_updated<H: Host>(host: &H) {
+    for slot in [SIDEBAR_FOOTER_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT] {
+        let event = UiSlotUpdatedEvent {
+            plugin_id: Some(ID.to_owned()),
+            surface_id: None,
+            slot_id: Some(slot.to_owned()),
+            session_id: None,
+            kind: None,
+        };
+        if let Ok(payload) = encode(&event) {
+            let _ = host.emit(topics::UI_SLOT_UPDATED, payload).await;
+        }
+    }
 }
 
 fn target(state: TargetState) -> RuntimeTarget {

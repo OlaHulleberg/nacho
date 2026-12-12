@@ -1,11 +1,12 @@
 use nacho_contracts::projects::{ShellRunReq, ShellRunRes};
 use nacho_contracts::services;
 
+use crate::deploy::{self, DownloadedBundle};
 use crate::host::{Host, HostError, call_json};
 
 const WORKER_DIR: &str = "plugins/runtime-cloudflare/worker";
-const WORKER_NAME: &str = "nacho-host-cf";
-const R2_BUCKET: &str = "nacho-storage";
+pub(crate) const WORKER_NAME: &str = "nacho-host-cf";
+pub(crate) const R2_BUCKET: &str = "nacho-storage";
 const SHELL_TIMEOUT_MS: u64 = 600_000;
 pub(crate) const REQUIRED_WORKER_API: u32 = 5;
 
@@ -36,15 +37,55 @@ pub(crate) async fn provision<H: Host>(
     host: &H,
     fallback_account: String,
 ) -> Result<ProvisionedWorker, HostError> {
-    let dir = resolve_worker_dir(host).await?;
-    let worker_url = deploy_worker(host, &dir).await?.ok_or_else(|| {
+    if let Some(dev_dir) = explicit_dev_worker_dir() {
+        return provision_from_dir(host, &dev_dir, fallback_account).await;
+    }
+    match deploy::download_prebuilt_bundle(host).await {
+        Ok(bundle) => provision_from_bundle(host, &bundle, fallback_account).await,
+        Err(bundle_err) => {
+            if let Ok(dir) = resolve_worker_dir(host).await {
+                return provision_from_dir(host, &dir, fallback_account).await;
+            }
+            Err(bundle_err)
+        }
+    }
+}
+
+async fn provision_from_bundle<H: Host>(
+    host: &H,
+    bundle: &DownloadedBundle,
+    fallback_account: String,
+) -> Result<ProvisionedWorker, HostError> {
+    if deploy::has_api_credentials() {
+        let token = generate_api_token(host).await?;
+        match deploy::provision_via_api(host, bundle, fallback_account.clone(), token).await {
+            Ok(worker) => return Ok(worker),
+            Err(api_err) => {
+                if let Ok(worker) =
+                    provision_from_staged_bundle(host, bundle, fallback_account).await
+                {
+                    return Ok(worker);
+                }
+                return Err(api_err);
+            }
+        }
+    }
+    provision_from_staged_bundle(host, bundle, fallback_account).await
+}
+
+async fn provision_from_dir<H: Host>(
+    host: &H,
+    dir: &str,
+    fallback_account: String,
+) -> Result<ProvisionedWorker, HostError> {
+    let worker_url = deploy_worker(host, dir).await?.ok_or_else(|| {
         HostError::new(
             "cloudflare_provision",
             "Worker deployed, but no workers.dev URL was returned.",
         )
     })?;
     let api_token = generate_token(host).await?;
-    put_worker_secret(host, &dir, "NACHO_API_TOKEN", &api_token).await?;
+    put_worker_secret(host, dir, "NACHO_API_TOKEN", &api_token).await?;
     let account = whoami(host)
         .await
         .ok()
@@ -84,9 +125,133 @@ pub(crate) async fn redeploy<H: Host>(
     host: &H,
     existing_url: &str,
 ) -> Result<String, HostError> {
-    let dir = resolve_worker_dir(host).await?;
-    let deployed_url = deploy_worker(host, &dir).await?;
-    Ok(deployed_url.unwrap_or_else(|| existing_url.to_owned()))
+    if let Some(dev_dir) = explicit_dev_worker_dir() {
+        let deployed_url = deploy_worker(host, &dev_dir).await?;
+        return Ok(deployed_url.unwrap_or_else(|| existing_url.to_owned()));
+    }
+    match deploy::download_prebuilt_bundle(host).await {
+        Ok(bundle) => redeploy_from_bundle(host, &bundle, existing_url).await,
+        Err(bundle_err) => {
+            if let Ok(dir) = resolve_worker_dir(host).await {
+                let deployed_url = deploy_worker(host, &dir).await?;
+                return Ok(deployed_url.unwrap_or_else(|| existing_url.to_owned()));
+            }
+            Err(bundle_err)
+        }
+    }
+}
+
+async fn redeploy_from_bundle<H: Host>(
+    host: &H,
+    bundle: &DownloadedBundle,
+    existing_url: &str,
+) -> Result<String, HostError> {
+    if deploy::has_api_credentials() {
+        match deploy::update_via_api(host, bundle, existing_url).await {
+            Ok(url) => return Ok(url),
+            Err(api_err) => {
+                if let Ok(url) = redeploy_from_staged_bundle(host, bundle, existing_url).await {
+                    return Ok(url);
+                }
+                return Err(api_err);
+            }
+        }
+    }
+    redeploy_from_staged_bundle(host, bundle, existing_url).await
+}
+
+#[cfg(feature = "native")]
+async fn redeploy_from_staged_bundle<H: Host>(
+    host: &H,
+    bundle: &DownloadedBundle,
+    existing_url: &str,
+) -> Result<String, HostError> {
+    let dir = deploy::stage_prebuilt_bundle_dir(bundle)?;
+    let dir_str = dir.to_string_lossy().into_owned();
+    let res = deploy_worker(host, &dir_str).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(res?.unwrap_or_else(|| existing_url.to_owned()))
+}
+
+#[cfg(not(feature = "native"))]
+async fn redeploy_from_staged_bundle<H: Host>(
+    _host: &H,
+    _bundle: &DownloadedBundle,
+    _existing_url: &str,
+) -> Result<String, HostError> {
+    Err(HostError::new(
+        "cloudflare_auth",
+        "Cloudflare API token not found. Sign in to Cloudflare again or set CLOUDFLARE_API_TOKEN.",
+    ))
+}
+
+#[cfg(feature = "native")]
+async fn provision_from_staged_bundle<H: Host>(
+    host: &H,
+    bundle: &DownloadedBundle,
+    fallback_account: String,
+) -> Result<ProvisionedWorker, HostError> {
+    let dir = deploy::stage_prebuilt_bundle_dir(bundle)?;
+    let dir_str = dir.to_string_lossy().into_owned();
+    let res = provision_from_dir(host, &dir_str, fallback_account).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+#[cfg(not(feature = "native"))]
+async fn provision_from_staged_bundle<H: Host>(
+    _host: &H,
+    _bundle: &DownloadedBundle,
+    _fallback_account: String,
+) -> Result<ProvisionedWorker, HostError> {
+    Err(HostError::new(
+        "cloudflare_auth",
+        "Cloudflare API token not found. Sign in to Cloudflare again or set CLOUDFLARE_API_TOKEN.",
+    ))
+}
+
+#[cfg(feature = "native")]
+fn explicit_dev_worker_dir() -> Option<String> {
+    let env_dir = std::env::var("NACHO_CLOUDFLARE_WORKER_DIR").ok()?;
+    let trimmed = env_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = std::path::PathBuf::from(trimmed);
+    candidate
+        .join("wrangler.toml")
+        .is_file()
+        .then(|| candidate.to_string_lossy().into_owned())
+}
+
+#[cfg(not(feature = "native"))]
+fn explicit_dev_worker_dir() -> Option<String> {
+    None
+}
+
+async fn generate_api_token<H: Host>(host: &H) -> Result<String, HostError> {
+    if let Some(tok) = generate_native_token() {
+        return Ok(tok);
+    }
+    generate_token(host).await
+}
+
+#[cfg(feature = "native")]
+fn generate_native_token() -> Option<String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open("/dev/urandom").ok()?;
+    let mut buf = [0_u8; 32];
+    file.read_exact(&mut buf).ok()?;
+    let mut hex = String::with_capacity(64);
+    for b in buf {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Some(hex)
+}
+
+#[cfg(not(feature = "native"))]
+fn generate_native_token() -> Option<String> {
+    None
 }
 
 async fn deploy_worker<H: Host>(host: &H, dir: &str) -> Result<Option<String>, HostError> {

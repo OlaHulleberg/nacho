@@ -10,7 +10,7 @@ use crate::api;
 use crate::cache::RemoteCache;
 use crate::host::{Host, HostError, HostFuture};
 use crate::login_proc::LoginManager;
-use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
+use crate::manifest::{CLEAR_UPDATE_NOTICE_TOPIC, ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::provision::REQUIRED_WORKER_API;
 use crate::update;
 
@@ -105,10 +105,11 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(SERVICE)?;
+            let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;
             let host = ContextHost { ctx: ctx.clone() };
+            *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
             api::mount(&host).await.map_err(kernel_error)?;
-            self.spawn_startup_update_if_needed(ctx.clone()).await;
-            *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
+            self.spawn_startup_update_if_needed(ctx).await;
             Ok(())
         })
     }
@@ -163,6 +164,21 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
                 self.cache.invalidate(&sid);
             }
             Payload::json(&output)
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        topic: &'a str,
+        _data: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        let topic = topic.to_owned();
+        Box::pin(async move {
+            let ctx = self.context()?;
+            let host = ContextHost { ctx };
+            api::handle_event(&host, &topic)
+                .await
+                .map_err(kernel_error)
         })
     }
 }
@@ -226,6 +242,7 @@ impl RuntimeCloudflareNativePlugin {
             });
         }
         let host = ContextHost::new(ctx.clone());
+        update::mark_updating(&host).await;
         if let Err(err) = api::set_setup_phase(&host, "Updating Cloudflare Worker...").await {
             self.updating.store(false, Ordering::Release);
             return Err(err);

@@ -8,59 +8,157 @@ use serde_json::Value;
 use crate::manifest::{ID, UI_SERVICE};
 use crate::state::UpdaterState;
 
-pub(crate) fn render_status_banner(update: &AvailableUpdate, has_pubkey: bool) -> UiNode {
-    let mut actions = Vec::new();
+pub(crate) fn render_sidebar_strip(update: &AvailableUpdate, has_pubkey: bool) -> UiNode {
+    let top_row = sidebar_top_row();
+    let bottom_row = sidebar_bottom_row(update, has_pubkey);
+    boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            padding_x: Some(8),
+            padding_y: Some(6),
+            ..NodeStyle::default()
+        },
+        vec![boxed(
+            NodeStyle {
+                axis: Axis::Vertical,
+                gap: Some(6),
+                padding_x: Some(10),
+                padding_y: Some(8),
+                bg: Some(SurfaceBg::Card),
+                border: Some(BorderSide::All),
+                radius: Some(8),
+                ..NodeStyle::default()
+            },
+            vec![top_row, bottom_row],
+        )],
+    )
+}
+
+fn sidebar_top_row() -> UiNode {
+    let dismiss = UiNode::ActionButton {
+        id: "app-updater-sidebar-dismiss".to_owned(),
+        label: None,
+        icon: Some("x".to_owned()),
+        tooltip: Some("Dismiss".to_owned()),
+        variant: ButtonVariant::Ghost,
+        service: UI_SERVICE.to_owned(),
+        plugin_id: ID.to_owned(),
+        action_id: "dismiss_banner".to_owned(),
+        payload: Value::Null,
+        field_ids: Vec::new(),
+        disabled: false,
+    };
+    let top_left = boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            gap: Some(6),
+            align: Some(Align::Center),
+            flex_grow: Some(1),
+            ..NodeStyle::default()
+        },
+        vec![
+            UiNode::StatusDot {
+                tone: UiTone::Accent,
+                size: Some(6),
+            },
+            rich_text("Nacho update", TextSize::Xs, UiTone::Default, true),
+        ],
+    );
+    boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            gap: Some(4),
+            align: Some(Align::Center),
+            justify: Some(Justify::Between),
+            ..NodeStyle::default()
+        },
+        vec![top_left, dismiss],
+    )
+}
+
+fn sidebar_bottom_row(update: &AvailableUpdate, has_pubkey: bool) -> UiNode {
+    let subtitle = format!("v{} → v{}", update.current_version, update.version);
+    let mut bottom_children = vec![boxed(
+        NodeStyle {
+            flex_grow: Some(1),
+            ..NodeStyle::default()
+        },
+        vec![rich_text(&subtitle, TextSize::Xs, UiTone::Muted, false)],
+    )];
     if has_pubkey {
-        actions.push(btn(
-            "app-updater-banner-install",
-            "Update & Restart",
+        bottom_children.push(btn(
+            "app-updater-sidebar-install",
+            "Update",
             "download",
             ButtonVariant::Primary,
             "install_update",
         ));
     }
-    actions.push(btn(
-        "app-updater-banner-dismiss",
-        "Dismiss",
-        "x",
-        ButtonVariant::Ghost,
-        "dismiss_banner",
-    ));
-    UiNode::Box {
-        style: NodeStyle {
+    boxed(
+        NodeStyle {
             axis: Axis::Horizontal,
-            justify: Some(Justify::Between),
+            gap: Some(8),
             align: Some(Align::Center),
-            gap: Some(10),
-            padding_x: Some(14),
-            padding_y: Some(6),
-            bg: Some(SurfaceBg::Panel),
-            border: Some(BorderSide::Top),
+            justify: Some(Justify::Between),
             ..NodeStyle::default()
         },
-        children: vec![
-            UiNode::Row {
-                gap: 8,
-                children: vec![
-                    UiNode::Badge {
-                        label: format!("v{}", update.version),
-                        tone: UiTone::Accent,
-                    },
-                    UiNode::Text {
-                        value: format!(
-                            "Nacho v{} is available (current: v{}).",
-                            update.version, update.current_version
-                        ),
-                        tone: UiTone::Default,
-                        bold: false,
-                    },
-                ],
-            },
-            UiNode::Row {
-                gap: 6,
-                children: actions,
-            },
-        ],
+        bottom_children,
+    )
+}
+
+pub(crate) fn render_compact_strip(update: &AvailableUpdate, has_pubkey: bool) -> UiNode {
+    let tooltip = format!(
+        "Update Nacho (v{} → v{})",
+        update.current_version, update.version
+    );
+    let inner = if has_pubkey {
+        UiNode::ActionButton {
+            id: "app-updater-rail-install".to_owned(),
+            label: None,
+            icon: Some("download".to_owned()),
+            tooltip: Some(tooltip),
+            variant: ButtonVariant::Icon,
+            service: UI_SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "install_update".to_owned(),
+            payload: Value::Null,
+            field_ids: Vec::new(),
+            disabled: false,
+        }
+    } else {
+        UiNode::Icon {
+            name: "download".to_owned(),
+            size: Some(15),
+            tone: UiTone::Accent,
+            color: None,
+        }
+    };
+    boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            padding_y: Some(4),
+            align: Some(Align::Center),
+            ..NodeStyle::default()
+        },
+        vec![inner],
+    )
+}
+
+fn boxed(style: NodeStyle, children: Vec<UiNode>) -> UiNode {
+    UiNode::Box { style, children }
+}
+
+fn rich_text(value: &str, size: TextSize, tone: UiTone, bold: bool) -> UiNode {
+    UiNode::RichText {
+        value: value.to_owned(),
+        size,
+        tone,
+        bold,
+        mono: false,
+        truncate: false,
+        color: None,
+        size_px: None,
+        weight: None,
     }
 }
 

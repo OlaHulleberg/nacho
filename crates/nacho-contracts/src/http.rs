@@ -103,3 +103,28 @@ pub struct HttpStreamReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_extractor: Option<SseDeltaExtractor>,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HttpMultipartPart {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HttpMultipartRequest {
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub parts: Vec<HttpMultipartPart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
