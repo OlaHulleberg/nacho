@@ -78,11 +78,21 @@ impl UsagePeriod {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Breakdown {
+    #[default]
+    Model,
+    Provider,
+    Time,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct UsageViewState {
     pub tab: UsageTab,
     pub period: UsagePeriod,
+    pub breakdown: Breakdown,
     pub env_filter: Option<String>,
     pub provider_filter: Option<String>,
     pub status_message: Option<String>,

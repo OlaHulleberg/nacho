@@ -167,6 +167,10 @@ pub(crate) fn parse_jsonrpc_rate_limits(result: &Value) -> AcpProxyUsageLimitsRe
         }
     }
     AcpProxyUsageLimitsRes {
+        banked_resets: result
+            .pointer("/rateLimitResetCredits/availableCount")
+            .and_then(Value::as_u64)
+            .and_then(|count| u32::try_from(count).ok()),
         plan,
         windows,
         detail: None,
@@ -231,6 +235,7 @@ pub(crate) fn parse_control_get_usage(resp: &Value) -> AcpProxyUsageLimitsRes {
     let plan = extract_non_empty_str(inner.get("subscription_type"));
     let Some(limits) = inner.get("rate_limits").filter(|v| v.is_object()) else {
         return AcpProxyUsageLimitsRes {
+            banked_resets: None,
             plan,
             windows: Vec::new(),
             detail: Some("Rate limits unavailable".to_owned()),
@@ -245,6 +250,7 @@ pub(crate) fn parse_control_get_usage(resp: &Value) -> AcpProxyUsageLimitsRes {
     }
     collect_control_model_scoped(limits, &mut windows);
     AcpProxyUsageLimitsRes {
+        banked_resets: None,
         plan,
         windows,
         detail: None,
@@ -340,6 +346,7 @@ pub(crate) fn parse_integration_usage_limits(body: &str) -> Result<AcpProxyUsage
     let data = match parsed.get("data") {
         Some(Value::Null) => {
             return Ok(AcpProxyUsageLimitsRes {
+                banked_resets: None,
                 plan: None,
                 windows: Vec::new(),
                 detail: Some("No active usage limits reported".to_owned()),
@@ -359,6 +366,7 @@ pub(crate) fn parse_integration_usage_limits(body: &str) -> Result<AcpProxyUsage
         .is_empty()
         .then(|| "No active usage limits reported".to_owned());
     Ok(AcpProxyUsageLimitsRes {
+        banked_resets: None,
         plan: extract_non_empty_str(data.get("plan")),
         windows,
         detail,
@@ -473,6 +481,7 @@ pub(crate) fn parse_acp_ext_account_read(result: &Value) -> AcpProxyUsageLimitsR
         None
     };
     AcpProxyUsageLimitsRes {
+        banked_resets: None,
         plan,
         windows,
         detail,
@@ -531,6 +540,20 @@ mod tests {
         assert_eq!(parsed.windows[0].resets_at_ms, Some(1_797_493_621_000));
         assert_eq!(parsed.windows[1].kind, UsageWindowKind::Session);
         assert_eq!(parsed.windows[2].label, "Fast · Session");
+    }
+
+    #[test]
+    fn reads_account_reset_balance_independently_of_credit_details() {
+        for count in [0, 1, 3] {
+            let result = json!({
+                "rateLimitResetCredits": { "availableCount": count, "credits": null }
+            });
+            assert_eq!(parse_jsonrpc_rate_limits(&result).banked_resets, Some(count));
+        }
+        for balance in [json!(null), json!({}), json!({"availableCount": -1})] {
+            let result = json!({ "rateLimitResetCredits": balance });
+            assert_eq!(parse_jsonrpc_rate_limits(&result).banked_resets, None);
+        }
     }
 
     #[test]

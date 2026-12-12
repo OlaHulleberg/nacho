@@ -1,6 +1,9 @@
-pub(crate) mod limits;
-pub(crate) mod metrics;
-pub(crate) mod primitives;
+mod breakdown;
+mod chart;
+mod limits;
+mod metrics;
+mod mix;
+mod primitives;
 
 use std::collections::BTreeMap;
 
@@ -14,10 +17,10 @@ use serde_json::json;
 use crate::manifest::UI_SHELL_SERVICE;
 use crate::math::UsageSummary;
 use crate::render::primitives::{
-    SegItem, bold_nowrap, boxed, dropdown_item, filter_dropdown, hrow, icon_btn, segmented, text,
-    vcol,
+    SegItem, bold, boxed, dropdown_item, filter_dropdown, hrow, segmented, text,
 };
 use crate::store::{UsagePeriod, UsageTab, UsageViewState};
+use metrics::Metric;
 
 pub(crate) struct UsageRenderData<'a> {
     pub state: &'a UsageViewState,
@@ -30,28 +33,18 @@ pub(crate) struct UsageRenderData<'a> {
 
 pub(crate) fn render_page(data: &UsageRenderData<'_>) -> UiNode {
     let header = render_header(data);
-    let mut body_children = Vec::new();
-    if let Some(msg) = data.state.status_message.as_deref() {
-        body_children.push(status_banner(msg, data.state.status_is_error));
-    }
     let content = match data.state.tab {
-        UsageTab::Limits => limits::render_limits_tab(
-            data.snapshots,
-            data.now_ms,
-            data.state.refreshed_at_ms.is_some(),
-        ),
-        UsageTab::Cost => metrics::render_metrics_tab(data.summary, true),
-        UsageTab::Tokens => metrics::render_metrics_tab(data.summary, false),
+        UsageTab::Limits => limits::render_limits_tab(data),
+        UsageTab::Cost => metrics::render_metrics_tab(data, Metric::Cost),
+        UsageTab::Tokens => metrics::render_metrics_tab(data, Metric::Tokens),
     };
-    body_children.push(content);
-
     let scroll = UiNode::Scroll {
-        id: "usage-scroll".to_owned(),
+        id: format!("usage-scroll-{:?}", data.state.tab),
         style: NodeStyle {
             axis: Axis::Vertical,
             flex_grow: Some(1),
-            padding_x: Some(24),
-            padding_y: Some(20),
+            padding_x: Some(32),
+            padding_y: Some(28),
             ..NodeStyle::default()
         },
         mode: ScrollMode::Standard,
@@ -65,7 +58,7 @@ pub(crate) fn render_page(data: &UsageRenderData<'_>) -> UiNode {
                 gap: Some(16),
                 ..NodeStyle::default()
             },
-            body_children,
+            vec![content],
         )],
     };
 
@@ -82,6 +75,38 @@ pub(crate) fn render_page(data: &UsageRenderData<'_>) -> UiNode {
 }
 
 fn render_header(data: &UsageRenderData<'_>) -> UiNode {
+    let title = page_title();
+    let filters = filters(data);
+    boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            justify: Some(Justify::Center),
+            gap: Some(4),
+            padding_x: Some(20),
+            padding_y: Some(12),
+            bg: Some(SurfaceBg::Panel),
+            border: Some(BorderSide::Bottom),
+            window_region: WindowRegion::Drag,
+            ..NodeStyle::default()
+        },
+        vec![
+            title,
+            filters,
+            UiNode::Spacer,
+            boxed(
+                NodeStyle {
+                    width: Some(216),
+                    align: Some(Align::End),
+                    ..NodeStyle::default()
+                },
+                vec![metric_tabs(data.state.tab)],
+            ),
+        ],
+    )
+}
+
+fn page_title() -> UiNode {
     let back = UiNode::ActionButton {
         id: "usage-back".to_owned(),
         label: None,
@@ -94,45 +119,33 @@ fn render_header(data: &UsageRenderData<'_>) -> UiNode {
         payload: json!({}),
         field_ids: Vec::new(),
         disabled: false,
+        loading: false,
     };
-    let left = hrow(
-        10,
-        Justify::Start,
-        vec![
-            back,
-            bold_nowrap("Usage", TextSize::Lg, UiTone::Default),
-            env_dropdown(data.state.env_filter.as_deref(), data.env_options),
-            provider_dropdown(data.state.provider_filter.as_deref(), data.provider_options),
-        ],
-    );
-    let mut right_items = Vec::new();
-    if data.state.tab != UsageTab::Limits {
-        right_items.push(period_selector(data.state.period));
-    }
-    right_items.push(metric_tabs(data.state.tab));
-    right_items.push(icon_btn(
-        "usage-refresh",
-        "refresh-cw",
-        "Refresh usage limits",
-        "refresh",
-        json!({ "force": true }),
-    ));
-    let right = hrow(10, Justify::End, right_items);
-
     boxed(
         NodeStyle {
             axis: Axis::Horizontal,
+            width: Some(96),
+            gap: Some(10),
             align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            gap: Some(12),
-            padding_x: Some(20),
-            padding_y: Some(12),
-            bg: Some(SurfaceBg::Panel),
-            border: Some(BorderSide::Bottom),
-            window_region: WindowRegion::Drag,
             ..NodeStyle::default()
         },
-        vec![left, right],
+        vec![
+            back,
+            bold("Usage", TextSize::Base, UiTone::Default),
+            text("/", TextSize::Sm, UiTone::Muted),
+        ],
+    )
+}
+
+fn filters(data: &UsageRenderData<'_>) -> UiNode {
+    hrow(
+        4,
+        Justify::Start,
+        vec![
+            env_dropdown(data.state.env_filter.as_deref(), data.env_options),
+            text("/", TextSize::Sm, UiTone::Muted),
+            provider_dropdown(data.state.provider_filter.as_deref(), data.provider_options),
+        ],
     )
 }
 
@@ -222,24 +235,14 @@ fn metric_tabs(active: UsageTab) -> UiNode {
     segmented(items)
 }
 
-fn status_banner(message: &str, is_error: bool) -> UiNode {
-    let tone = if is_error {
-        UiTone::Danger
-    } else {
-        UiTone::Muted
-    };
-    boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            gap: Some(8),
-            padding_x: Some(12),
-            padding_y: Some(8),
-            bg: Some(SurfaceBg::Card),
-            border: Some(BorderSide::All),
-            radius: Some(8),
-            ..NodeStyle::default()
-        },
-        vec![vcol(2, vec![text(message, TextSize::Xs, tone)])],
-    )
+fn provider_color(data: &UsageRenderData<'_>, id: &str) -> &'static str {
+    const COLORS: [&str; 6] = [
+        "#D78964", "#59B4A5", "#899CDA", "#D8A454", "#B18AC6", "#97B379",
+    ];
+    let index = data
+        .provider_options
+        .keys()
+        .position(|key| key == id)
+        .unwrap_or(0);
+    COLORS[index % COLORS.len()]
 }

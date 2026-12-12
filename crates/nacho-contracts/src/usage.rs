@@ -33,6 +33,8 @@ pub struct UsageLimitSnapshot {
     pub host_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banked_resets: Option<u32>,
     #[serde(default)]
     pub checked_at_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -173,6 +173,7 @@ async fn get_summary_rpc<H: Host>(host: &H) -> Result<Value, HostError> {
 async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostError> {
     let res = match req.action_id.as_str() {
         "set_tab" => action_set_tab(host, &req.payload).await?,
+        "set_breakdown" => action_set_breakdown(host, &req.payload).await?,
         "set_period" => action_set_period(host, &req.payload).await?,
         "set_env" => action_set_env(host, &req.payload).await?,
         "set_provider" => action_set_provider(host, &req.payload).await?,
@@ -184,6 +185,17 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
         },
     };
     encode(&res)
+}
+
+async fn action_set_breakdown<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let Ok(breakdown) = serde_json::from_value(payload["breakdown"].clone()) else {
+        return Ok(err_res("invalid breakdown"));
+    };
+    let mut state = store::load_state(host).await;
+    state.breakdown = breakdown;
+    store::save_state(host, &state).await?;
+    emit_slot_updated(host).await;
+    Ok(ok_res(json!({ "breakdown": breakdown })))
 }
 
 async fn action_set_tab<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {

@@ -171,6 +171,7 @@ fn refresh_limits_renders_progress_with_marker_and_degrades_cleanly_when_offline
             icon: None,
             host_id: "local".to_owned(),
             plan: Some("pro".to_owned()),
+            banked_resets: Some(2),
             checked_at_ms: now,
             windows: vec![UsageLimitWindow {
                 id: "seven_day".to_owned(),
@@ -285,4 +286,158 @@ fn usage_recorded_updates_cost_and_tokens_tabs_and_cache_savings() {
         &BTreeMap::new(),
     );
     assert_eq!(empty_agg.buckets.len(), 24);
+}
+
+#[test]
+fn balances_round_trip_and_render_once_per_account() {
+    for (count, expected) in [
+        (None, None),
+        (Some(0), Some("0 banked resets")),
+        (Some(1), Some("1 banked reset")),
+        (Some(2), Some("2 banked resets")),
+    ] {
+        let host = FakeHost::default();
+        let mut snapshot: UsageLimitSnapshot = serde_json::from_value(json!({
+            "source_id": "source",
+            "source_label": "Source",
+            "windows": [
+                { "id": "a", "label": "Session", "used_percent": 35 },
+                { "id": "b", "label": "Weekly", "used_percent": 12 }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(snapshot.banked_resets, None);
+        snapshot.banked_resets = count;
+        *host.limits_res.lock().unwrap() = Some(UsageLimitsRes {
+            snapshots: vec![snapshot],
+        });
+        usage_call(&host, "refresh_limits", Value::Null);
+        let rendered = usage_call(&host, "render_ui", Value::Null);
+        let serialized = rendered.to_string();
+        assert_eq!(
+            serialized.matches("banked reset").count(),
+            usize::from(expected.is_some())
+        );
+        if let Some(label) = expected {
+            assert!(serialized.contains(label));
+        }
+        let surface: UiSurface = serde_json::from_value(rendered).unwrap();
+        let mut progress = Vec::new();
+        find_progress_nodes(&surface.root, &mut progress);
+        assert_eq!(progress.len(), 2);
+        assert!(matches!(
+            progress[0],
+            UiNode::Progress {
+                value: 65,
+                marker: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            progress[1],
+            UiNode::Progress {
+                value: 88,
+                marker: None,
+                ..
+            }
+        ));
+    }
+}
+
+fn usage_call(host: &FakeHost, method: &str, payload: Value) -> Value {
+    block_on(api::dispatch(host, services::USAGE, method, payload)).unwrap()
+}
+
+fn usage_action(host: &FakeHost, action: &str, payload: Value) -> Value {
+    usage_call(
+        host,
+        "ui_action",
+        json!({
+            "surface_id": "nacho.usage.view",
+            "service": services::USAGE,
+            "plugin_id": "nacho.usage",
+            "action_id": action,
+            "payload": payload,
+        }),
+    )
+}
+
+#[test]
+fn ranking_share_and_breakdown_follow_the_selected_metric() {
+    let host = FakeHost::default();
+    for (provider, tokens, cost) in [("Alpha", 10, 4.0), ("Beta", 90, 1.0)] {
+        usage_call(
+            &host,
+            "record_usage",
+            json!({
+                "timestamp_ms": crate::host::now_ms(),
+                "provider_id": provider,
+                "session_id": "session",
+                "model": format!("model-{provider}"),
+                "input_tokens": tokens,
+                "reported_cost_usd": cost,
+            }),
+        );
+    }
+    for (tab, first, second, share) in [
+        ("cost", "model-Alpha", "model-Beta", "80.0%"),
+        ("tokens", "model-Beta", "model-Alpha", "90.0%"),
+    ] {
+        usage_action(&host, "set_tab", json!({ "tab": tab }));
+        let ui = usage_call(&host, "render_ui", Value::Null).to_string();
+        assert!(ui.find(first).unwrap() < ui.find(second).unwrap());
+        assert!(ui.contains(share));
+        assert!(ui.contains("image/svg+xml"));
+    }
+    for (period, interval) in [
+        ("24h", "Last hour"),
+        ("7d", "Last 24h"),
+        ("30d", "Last 24h"),
+        ("90d", "Last 3 days"),
+    ] {
+        usage_action(&host, "set_period", json!({ "period": period }));
+        usage_action(&host, "set_breakdown", json!({ "breakdown": "time" }));
+        let ui = usage_call(&host, "render_ui", Value::Null).to_string();
+        assert!(ui.contains(interval));
+        assert!(ui.contains("100.0%"));
+        assert!(!ui.contains("model-Alpha"));
+    }
+    let response = usage_action(&host, "set_breakdown", json!({ "breakdown": "other" }));
+    assert_eq!(response["ok"], false);
+}
+
+#[test]
+fn trend_buckets_match_totals_and_preserve_shared_model_identity() {
+    let now = 1_700_000_000_000;
+    let records: Vec<_> = [
+        ("first", 0),
+        ("second", 86_400_001),
+        ("third", 8 * 86_400_000),
+    ]
+    .into_iter()
+    .map(|(id, age)| UsageRecord {
+        timestamp_ms: now - age,
+        provider_id: id.to_owned(),
+        model: "shared".to_owned(),
+        input_tokens: 110,
+        cached_input_tokens: 10,
+        reasoning_tokens: 5,
+        reported_cost_usd: Some(1.25),
+        ..UsageRecord::default()
+    })
+    .collect();
+    let summary = aggregate_records(
+        &records,
+        UsagePeriod::D7,
+        now,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(summary.by_model.len(), 1);
+    assert_eq!(summary.by_model[0].provider_id, None);
+    assert_eq!(summary.by_model[0].total.tokens, 230);
+    assert_eq!(summary.buckets[6].providers["first"].cost_usd, 1.25);
+    assert_eq!(summary.buckets[6].total.tokens, 115);
+    assert_eq!(summary.buckets[5].providers["second"].tokens, 115);
+    assert_eq!(summary.total_cost_usd, 2.5);
 }

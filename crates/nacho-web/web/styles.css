@@ -1177,9 +1177,23 @@ button {
   background: var(--nacho-border);
 }
 
+.n-progress-bar > .n-progress-track.is-compact {
+  height: 18px;
+  border-radius: 5px;
+  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--n-fill) 28%, transparent) 0 1px, transparent 1px 6px);
+}
+
+.n-progress-bar > .is-compact > .n-progress-fill {
+  border-radius: 4px;
+}
+
+.n-progress-bar > .is-compact + .n-progress-marker {
+  width: 6px;
+}
+
 .n-progress-fill {
   height: 100%;
-  background: var(--nacho-accent);
+  background: var(--n-fill);
   transition: width 0.3s var(--n-ease);
 }
 

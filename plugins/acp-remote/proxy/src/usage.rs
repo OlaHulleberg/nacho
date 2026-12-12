@@ -29,6 +29,7 @@ pub(crate) async fn probe_usage_limits(
     ) && !auth::binary_exists_with(&harness.command, &harness.launch.extra_path_dirs)
     {
         return Ok(AcpProxyUsageLimitsRes {
+            banked_resets: None,
             plan: None,
             windows: Vec::new(),
             detail: Some("Not installed".to_owned()),
@@ -36,6 +37,7 @@ pub(crate) async fn probe_usage_limits(
     }
     match &harness.launch.usage_limits_probe {
         AcpUsageLimitsProbe::None => Ok(AcpProxyUsageLimitsRes {
+            banked_resets: None,
             plan: None,
             windows: Vec::new(),
             detail: Some("Usage limits probe not configured".to_owned()),

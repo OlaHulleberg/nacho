@@ -1,7 +1,7 @@
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, DropdownItem, DropdownTriggerStyle, FontWeightSpec,
-    Justify, MenuPlacement, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Align, Axis, BorderSide, ButtonVariant, DropdownItem, DropdownTriggerStyle, FontFamily,
+    FontWeightSpec, Justify, MenuPlacement, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde_json::Value;
 
@@ -63,17 +63,32 @@ pub(crate) fn bold(value: impl Into<String>, size: TextSize, tone: UiTone) -> Ui
     }
 }
 
-pub(crate) fn bold_nowrap(value: impl Into<String>, size: TextSize, tone: UiTone) -> UiNode {
-    UiNode::RichText {
-        value: value.into(),
-        size,
+pub(crate) fn heading(label: &str, size_px: u16) -> UiNode {
+    boxed(
+        NodeStyle {
+            font_family: Some(FontFamily::Serif),
+            ..NodeStyle::default()
+        },
+        vec![UiNode::RichText {
+            value: label.to_owned(),
+            size: TextSize::Lg,
+            tone: UiTone::Default,
+            bold: false,
+            mono: false,
+            truncate: false,
+            color: None,
+            size_px: Some(size_px),
+            weight: Some(FontWeightSpec::Medium),
+        }],
+    )
+}
+
+pub(crate) fn icon(name: &str, size: u16, tone: UiTone) -> UiNode {
+    UiNode::Icon {
+        name: name.to_owned(),
+        size: Some(size),
         tone,
-        bold: true,
-        mono: false,
-        truncate: true,
         color: None,
-        size_px: None,
-        weight: None,
     }
 }
 
@@ -131,6 +146,7 @@ pub(crate) fn icon_btn(
         payload,
         field_ids: Vec::new(),
         disabled: false,
+        loading: false,
     }
 }
 
@@ -161,6 +177,7 @@ pub(crate) fn segmented(items: Vec<SegItem>) -> UiNode {
             payload: item.payload,
             field_ids: Vec::new(),
             disabled: false,
+            loading: false,
         })
         .collect();
     boxed(
@@ -211,7 +228,7 @@ pub(crate) fn dropdown_item(
 pub(crate) fn filter_dropdown(id: &str, label: &str, items: Vec<DropdownItem>) -> UiNode {
     boxed(
         NodeStyle {
-            width: Some(168),
+            max_width: Some(180),
             ..NodeStyle::default()
         },
         vec![UiNode::Dropdown {
@@ -222,7 +239,7 @@ pub(crate) fn filter_dropdown(id: &str, label: &str, items: Vec<DropdownItem>) -
             icon: None,
             avatar: None,
             status_tone: None,
-            variant: ButtonVariant::Secondary,
+            variant: ButtonVariant::Ghost,
             trigger_style: DropdownTriggerStyle::Default,
             placement: MenuPlacement::Bottom,
             menu_animation: None,
@@ -239,12 +256,12 @@ pub(crate) fn card(children: Vec<UiNode>) -> UiNode {
     boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(10),
-            padding_x: Some(16),
-            padding_y: Some(14),
+            gap: Some(14),
+            padding_x: Some(20),
+            padding_y: Some(18),
             bg: Some(SurfaceBg::Card),
             border: Some(BorderSide::All),
-            radius: Some(10),
+            radius: Some(12),
             ..NodeStyle::default()
         },
         children,

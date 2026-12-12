@@ -492,31 +492,42 @@ struct ProgressTrackSpec {
 }
 
 fn progress_track(spec: ProgressTrackSpec, palette: NachoPalette) -> AnyElement {
+    let marked = spec.compact && spec.marker_ratio.is_some();
+    let height = match (spec.compact, marked) {
+        (_, true) => 18.,
+        (true, _) => 4.,
+        _ => 6.,
+    };
     let mut track = div()
         .w_full()
-        .rounded(px(99.))
-        .overflow_hidden()
-        .child(div().h_full().w(relative(spec.ratio)).bg(spec.fill_color));
-    track = if spec.compact {
-        track.h(px(4.)).bg(palette.border)
+        .h(px(height))
+        .rounded(px(if marked { 5. } else { 99. }))
+        .overflow_hidden();
+    let mut fill = div().h_full().w(relative(spec.ratio)).bg(spec.fill_color);
+    if marked {
+        let tint = Hsla {
+            a: 0.28,
+            ..spec.fill_color
+        };
+        track = track.bg(gpui::pattern_slash(tint, 1., 5.));
+        fill = fill.rounded(px(4.));
+    } else if spec.compact {
+        track = track.bg(palette.border);
     } else {
-        track
-            .h(px(6.))
-            .bg(palette.card)
-            .border_1()
-            .border_color(palette.border)
-    };
+        track = track.bg(palette.card).border_1().border_color(palette.border);
+    }
+    let track = track.child(fill);
     let Some(marker_ratio) = spec.marker_ratio else {
         return track.into_any_element();
     };
-    let tick_height = if spec.compact { px(8.) } else { px(10.) };
+    let gap = if marked { 3. } else { 2. };
     let tick = div()
         .absolute()
         .top(px(-2.))
         .left(relative(marker_ratio))
-        .ml(px(-2.))
-        .w(px(4.))
-        .h(tick_height)
+        .ml(px(-gap))
+        .w(px(gap * 2.))
+        .h(px(height + 4.))
         .bg(palette.card)
         .flex()
         .justify_center()

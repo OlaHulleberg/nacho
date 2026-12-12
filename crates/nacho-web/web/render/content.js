@@ -241,12 +241,14 @@ export function renderContentNode(node, ctx) {
         "div",
         {
           class: cx("n-progress-track", node.compact && "is-compact"),
+          style: { "--n-fill": fillColor },
           role: "progressbar",
+          "aria-label": node.label ?? "Progress",
           "aria-valuemin": "0",
           "aria-valuemax": String(node.max),
           "aria-valuenow": String(node.value),
         },
-        h("div", { class: "n-progress-fill", style: { width: `${ratio * 100}%`, background: fillColor } }),
+        h("div", { class: "n-progress-fill", style: { width: `${ratio * 100}%` } }),
       );
       const marker = node.marker;
       const bar =
