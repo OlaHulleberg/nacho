@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use serde_json::{Value, json};
 
-use crate::api::{BoatAcpConfig, BoatHttpReq, boat_json_with, report_status};
+use crate::api::{BoatAcpConfig, report_status};
 use crate::host::{Host, HostError};
+use nacho_boat_client::http::{BoatCall, request_json};
 
 const PROXY_RELEASE_BASE: &str =
     "https://github.com/OlaHulleberg/nacho/releases/download/acp-proxy-latest";
@@ -87,14 +88,15 @@ pub(crate) async fn ensure_proxy_ready<H: Host>(
         },
         "timeoutSeconds": 270,
     });
-    let res = boat_json_with(
+    let res: Value = request_json(
         host,
         cfg,
-        BoatHttpReq {
+        BoatCall {
+            idem_key: None,
             method: "POST",
             path: &format!("/sandboxes/{}/commands", opts.sandbox_id),
             body: Some(body),
-            timeout_ms: 300_000,
+            timeout_ms: Some(300_000),
         },
     )
     .await?;

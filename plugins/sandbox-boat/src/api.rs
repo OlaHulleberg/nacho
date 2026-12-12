@@ -18,8 +18,8 @@ use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::hydrate::{self, BoatSessionState};
 use crate::lease::{self, EnsureLeaseReq, LeasePolicy, LeaseRunCtx};
 use crate::manifest::{
-    CONFIG_KEY, DEFAULT_API_BASE, DEFAULT_MACHINE_TYPE, DEFAULT_TTL_SECONDS, ID, NAMESPACE,
-    PROVIDER_ID, SERVICE, SESSIONS_NAMESPACE, WORKSPACE_ROOT,
+    CONFIG_KEY, DEFAULT_MACHINE_TYPE, DEFAULT_TTL_SECONDS, ID, NAMESPACE, PROVIDER_ID, SERVICE,
+    SESSIONS_NAMESPACE, WORKSPACE_ROOT,
 };
 use crate::sizing::{self, SessionReadyReq};
 use crate::store;
@@ -95,17 +95,19 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
 
 async fn action_set_api_key<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let Some(key) = extract_field_value(payload, "api_key") else {
-        return Ok(failed("Enter a valid BOAT_API_KEY (starts with boat_).".to_owned()));
+        return Ok(failed(
+            "Enter a valid BOAT_API_KEY (starts with boat_).".to_owned(),
+        ));
     };
     let mut cfg = load_or_default_config(host).await?;
-    cfg.api_key = key;
+    cfg.connection.api_key = key;
     match client::get_limits(host, &cfg).await {
         Ok(limits) => {
             sizing::update_available_types(&mut cfg, &limits);
             store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
             let detail = limits_status_detail(&limits, &cfg);
             register_provider(host, Some(&cfg), Some(detail.clone())).await?;
-            notify_acp_host_refresh(host).await;
+            notify_connection_changed(host).await;
             emit_updated(host).await?;
             Ok(UiActionRes {
                 ok: true,
@@ -113,7 +115,10 @@ async fn action_set_api_key<H: Host>(host: &H, payload: &Value) -> Result<UiActi
                 data: json!({ "connected": true }),
             })
         }
-        Err(err) => Ok(failed(format!("Boat.dev authentication failed: {}", err.message))),
+        Err(err) => Ok(failed(format!(
+            "Boat.dev authentication failed: {}",
+            err.message
+        ))),
     }
 }
 
@@ -158,7 +163,7 @@ async fn action_run_cli_auth<H: Host>(host: &H) -> Result<UiActionRes, HostError
 async fn action_disconnect<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     store::delete(host, NAMESPACE, CONFIG_KEY).await?;
     register_provider(host, None, None).await?;
-    notify_acp_host_refresh(host).await;
+    notify_connection_changed(host).await;
     emit_updated(host).await?;
     Ok(UiActionRes {
         ok: true,
@@ -168,12 +173,13 @@ async fn action_disconnect<H: Host>(host: &H) -> Result<UiActionRes, HostError> 
 }
 
 async fn export_config<H: Host>(host: &H) -> Result<Value, HostError> {
-    let Some(cfg) = store::get::<BoatConfig, _>(host, NAMESPACE, CONFIG_KEY).await? else {
+    let Some(mut cfg) = store::get::<BoatConfig, _>(host, NAMESPACE, CONFIG_KEY).await? else {
         return Ok(Value::Null);
     };
     if cfg.api_key.trim().is_empty() {
         return Ok(Value::Null);
     }
+    cfg.connection.deployment_id = Some(cfg.deployment(host).await?);
     encode(&cfg)
 }
 
@@ -187,6 +193,7 @@ async fn import_config<H: Host>(host: &H, input: Value) -> Result<Value, HostErr
     }
     store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
     register_provider(host, Some(&cfg), None).await?;
+    notify_connection_changed(host).await;
     Ok(Value::Null)
 }
 
@@ -258,7 +265,9 @@ fn build_exec_response(
         } else {
             cmd_res.stderr
         },
-        exit_code: cmd_res.exit_code.unwrap_or(if cmd_res.timed_out { 124 } else { 0 }),
+        exit_code: cmd_res
+            .exit_code
+            .unwrap_or(if cmd_res.timed_out { 124 } else { 0 }),
         file_changes: BTreeMap::new(),
         deleted_files: Vec::new(),
         backend_used: format!("boat-{machine}"),
@@ -272,6 +281,24 @@ fn build_exec_response(
     })
 }
 
+async fn inspect_session<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    id: &str,
+    session: &BoatSessionState,
+) -> Result<Option<client::BoatSandboxRecord>, HostError> {
+    if session.generation != cfg.generation {
+        return Err(HostError::new(
+            "boat_ownership",
+            "Workspace generation mismatch",
+        ));
+    }
+    nacho_boat_client::ownership::Scope::new(host, cfg, Some(id))
+        .await?
+        .inspect(host, cfg, &session.sandbox_id)
+        .await
+}
+
 async fn status<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostError> {
     let Ok(cfg) = require_config(host).await else {
         return encode(&ComputeStatus::default());
@@ -281,7 +308,7 @@ async fn status<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, Host
     else {
         return encode(&sleeping_status(&req.session_id, &cfg.machine_type));
     };
-    let Ok(Some(record)) = client::get_sandbox(host, &cfg, &session.sandbox_id).await else {
+    let Ok(Some(record)) = inspect_session(host, &cfg, &req.session_id, &session).await else {
         return encode(&sleeping_status(
             &req.session_id,
             sizing::active_machine_type(&session, &cfg),
@@ -312,14 +339,16 @@ async fn sleep<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostE
     let cfg = require_config(host).await?;
     let session =
         store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &req.session_id).await?;
-    if let Some(session) = &session {
-        let _ = client::stop_sandbox(host, &cfg, &session.sandbox_id).await;
+    if let Some(session) = &session
+        && inspect_session(host, &cfg, &req.session_id, session)
+            .await?
+            .is_some()
+    {
+        client::stop_sandbox(host, &cfg, &session.sandbox_id).await?;
     }
-    let machine = session
-        .as_ref()
-        .map_or(cfg.machine_type.as_str(), |s| {
-            sizing::active_machine_type(s, &cfg)
-        });
+    let machine = session.as_ref().map_or(cfg.machine_type.as_str(), |s| {
+        sizing::active_machine_type(s, &cfg)
+    });
     encode(&sleeping_status(&req.session_id, machine))
 }
 
@@ -330,7 +359,7 @@ async fn changes<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, Hos
     else {
         return Ok(Value::Null);
     };
-    let Ok(Some(record)) = client::get_sandbox(host, &cfg, &session.sandbox_id).await else {
+    let Ok(Some(record)) = inspect_session(host, &cfg, &req.session_id, &session).await else {
         return Ok(Value::Null);
     };
     if !client::is_active_state(&record.state)
@@ -636,8 +665,10 @@ fn provider_actions(connected: bool, active_machine: &str) -> Vec<SandboxActionB
     actions
 }
 
-async fn notify_acp_host_refresh<H: Host>(host: &H) {
-    let _ = host.call("service.acp_host.boat", "refresh", Value::Null).await;
+async fn notify_connection_changed<H: Host>(host: &H) {
+    let _ = host
+        .emit(nacho_boat_client::CONNECTION_CHANGED, Value::Null)
+        .await;
 }
 
 pub(crate) fn machine_spec(machine_type: &str) -> (&'static str, SandboxRateCard) {
@@ -682,16 +713,10 @@ async fn load_or_default_config<H: Host>(host: &H) -> Result<BoatConfig, HostErr
     Ok(store::get::<BoatConfig, _>(host, NAMESPACE, CONFIG_KEY)
         .await?
         .unwrap_or_else(|| BoatConfig {
-            api_key: String::new(),
-            api_base: DEFAULT_API_BASE.to_owned(),
+            connection: Default::default(),
             machine_type: DEFAULT_MACHINE_TYPE.to_owned(),
             ttl_seconds: DEFAULT_TTL_SECONDS,
-            org: None,
             available_machine_types: Vec::new(),
-            lease_active_ttl_secs: None,
-            lease_renew_interval_ms: None,
-            ready_poll_interval_ms: None,
-            ready_timeout_ms: None,
         }))
 }
 
