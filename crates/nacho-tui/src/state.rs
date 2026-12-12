@@ -82,6 +82,7 @@ pub struct DropdownPopupSpec {
     pub side_panel: Option<DropdownSidePanel>,
     pub header_action: Option<DropdownAction>,
     pub rail_actions: Vec<DropdownAction>,
+    pub on_open_action: Option<DropdownAction>,
 }
 
 #[derive(Debug, Clone)]

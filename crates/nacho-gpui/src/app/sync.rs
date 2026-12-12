@@ -225,6 +225,50 @@ impl NachoApp {
         .detach();
     }
 
+    pub fn dispatch_background_ui_action(&mut self, req: UiActionReq, cx: &mut Context<Self>) {
+        let Some(transport) = self.transport.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let surface_id = req.surface_id.clone();
+        if !surface_id.is_empty() {
+            self.pending_actions.insert(surface_id.clone());
+        }
+        let runtime = Arc::clone(&self.runtime);
+        let snapshot_gen = Arc::clone(&self.snapshot_gen);
+        cx.spawn(async move |this, cx| {
+            let outcome = run_on_tokio(&runtime, async move {
+                let res = transport.dispatch_ui_action(&req).await;
+                let toast = extract_action_toast(&res);
+                let unchanged = res.as_ref().is_ok_and(|out| {
+                    out.data.get("changed").and_then(Value::as_bool) == Some(false)
+                });
+                if unchanged {
+                    return Ok((None, toast));
+                }
+                let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let snap = match res {
+                    Ok(_) => transport.get_ui_snapshot().await,
+                    Err(err) => Err(err),
+                };
+                Ok((Some((seq, snap)), toast))
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.pending_actions.remove(&surface_id);
+                if let Ok((maybe_snap, toast)) = outcome {
+                    if let Some((msg, is_danger)) = toast {
+                        this.push_toast(msg, is_danger, cx);
+                    }
+                    if let Some((seq, result)) = maybe_snap {
+                        let _ = this.apply_snapshot_if_newer(seq, result, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn mark_action_pending(
         &mut self,
         surface_id: &str,

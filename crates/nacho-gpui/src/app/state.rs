@@ -10,7 +10,7 @@ use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::text::TextViewState;
 use nacho_contracts::file_store::{AttachmentRef, MAX_FILE_BYTES};
 use nacho_contracts::llm::ImageAttachment;
-use nacho_contracts::ui::{DropdownItem, UiActionReq};
+use nacho_contracts::ui::{DropdownAction, DropdownItem, UiActionReq};
 use serde_json::{Map, Value, json};
 
 use crate::client::FileUpload;
@@ -22,6 +22,12 @@ use super::{
     CachedTextView, ComposerSpec, ContextMenuState, NachoApp, TextInputSpec,
     format_text_view_content, take_char_prefix,
 };
+
+#[derive(Clone, Default)]
+pub struct DropdownOpenOpts {
+    pub search: Option<String>,
+    pub on_open_action: Option<DropdownAction>,
+}
 
 impl NachoApp {
     pub fn collect_field_values(&self, field_ids: &[String], cx: &App) -> Map<String, Value> {
@@ -737,7 +743,7 @@ impl NachoApp {
     pub fn toggle_dropdown(
         &mut self,
         id: String,
-        search: Option<String>,
+        opts: DropdownOpenOpts,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -746,7 +752,7 @@ impl NachoApp {
             return;
         }
         self.open_dropdown = Some(id.clone());
-        if let Some(placeholder) = search {
+        if let Some(placeholder) = opts.search {
             let state = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             cx.subscribe_in(&state, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -760,6 +766,12 @@ impl NachoApp {
             self.dropdown_search = Some((id, state));
         } else {
             self.dropdown_search = None;
+        }
+        if let Some(req) = crate::render_controls::dropdown_on_open_req(
+            opts.on_open_action.as_ref(),
+            &self.pending_actions,
+        ) {
+            self.dispatch_background_ui_action(req, cx);
         }
         cx.notify();
     }

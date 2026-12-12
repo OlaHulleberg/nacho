@@ -1,17 +1,18 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
-    AcpDiscoveredCatalog, AcpHarnessAuthReq, AcpHarnessProfile, AcpHostEndpoint, AcpProxyModelsReq,
+    AcpDiscoveredCatalog, AcpHarnessAuthReq, AcpHarnessProfile, AcpHostEndpoint,
+    AcpProxyModelsReq, AcpRemoteConfig,
 };
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
 use serde_json::{Value, json};
 
 use crate::api::{
-    append_url_path, emit_updated, find_harness, harness_provider_id, load_config,
-    resolve_active_endpoint, sync_provider_preset,
+    append_url_path, emit_updated, find_harness, load_config, sync_provider_preset,
 };
-use crate::host::{Host, HostError, call_json, call_void, encode};
+use crate::auth::{PROXY_JSON_TIMEOUT_MS, ProxyCall, post_proxy_json_with_retry};
+use crate::host::{Host, HostError, call_json, encode};
 use crate::manifest::NAMESPACE;
 use crate::store;
 
@@ -80,16 +81,8 @@ pub(crate) async fn refresh_models_rpc<H: Host>(
 ) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
     let harness = find_harness(host, &cfg, &req.harness_id).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "models").await?;
-    let catalog = fetch_and_cache(host, &endpoint, &harness).await?;
+    let catalog = fetch_and_cache_with_retry(host, &cfg, &harness).await?;
     sync_provider_preset(host, &cfg).await;
-    let _ = call_void(
-        host,
-        services::PROVIDERS,
-        "refresh_models",
-        &json!({ "provider_id": harness_provider_id(&harness.id) }),
-    )
-    .await;
     emit_updated(host).await?;
     encode(&catalog)
 }
@@ -103,9 +96,28 @@ pub(crate) async fn list_models_rpc<H: Host>(
     })?;
     let cfg = load_config(host).await?;
     let harness = find_harness(host, &cfg, &harness_id).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "list-models").await?;
-    let catalog = fetch_and_cache(host, &endpoint, &harness).await?;
+    let catalog = fetch_and_cache_with_retry(host, &cfg, &harness).await?;
     Ok(catalog_to_list_models_value(&catalog))
+}
+
+async fn fetch_and_cache_with_retry<H: Host>(
+    host: &H,
+    cfg: &AcpRemoteConfig,
+    harness: &AcpHarnessProfile,
+) -> Result<AcpDiscoveredCatalog, HostError> {
+    let body = AcpProxyModelsReq {
+        harness: harness.clone(),
+    };
+    let (endpoint, catalog): (AcpHostEndpoint, AcpDiscoveredCatalog) = post_proxy_json_with_retry(
+        host,
+        cfg,
+        ProxyCall::new("list-models", "/v1/models", &body),
+    )
+    .await?;
+    if !catalog.models.is_empty() {
+        let _ = save_cached_catalog(host, &endpoint.host_id, &harness.id, &catalog).await;
+    }
+    Ok(catalog)
 }
 
 fn harness_id_from_list_req(input: &Value) -> Option<String> {
@@ -161,7 +173,7 @@ pub(crate) async fn fetch_and_cache<H: Host>(
         url: append_url_path(&endpoint.endpoint_url, "/v1/models"),
         headers,
         body: Some(serialized),
-        timeout_ms: None,
+        timeout_ms: Some(PROXY_JSON_TIMEOUT_MS),
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req).await?;
     if resp.status >= 400 {

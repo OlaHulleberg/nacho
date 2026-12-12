@@ -5,7 +5,7 @@ use serde_json::json;
 
 use super::dropdown_list::{
     DropdownActionClick, dropdown_action_click, dropdown_action_req, dropdown_action_spins,
-    dropdown_menu_width,
+    dropdown_menu_width, dropdown_on_open_req,
 };
 
 fn sample_action(keep_open: bool, spin_while_pending: bool) -> DropdownAction {
@@ -104,4 +104,18 @@ fn non_keep_open_rail_action_closes_menu_and_never_spins() {
         DropdownActionClick::Dispatch { close_menu: true }
     );
     assert!(!dropdown_action_spins(&configure, true));
+}
+
+#[test]
+fn on_open_action_dispatches_once_and_skips_while_pending() {
+    let sync = sample_action(true, false);
+    let mut pending = HashSet::new();
+
+    let req = dropdown_on_open_req(Some(&sync), &pending).expect("dispatch on open");
+    assert_eq!(req.surface_id, "dd-refresh");
+    assert_eq!(req.action_id, "refresh");
+
+    pending.insert(req.surface_id);
+    assert!(dropdown_on_open_req(Some(&sync), &pending).is_none());
+    assert!(dropdown_on_open_req(None, &pending).is_none());
 }

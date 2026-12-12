@@ -143,6 +143,8 @@ pub enum UiNode {
         header_action: Option<DropdownAction>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rail_actions: Vec<DropdownAction>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_open_action: Option<DropdownAction>,
     },
     Card {
         #[serde(default)]

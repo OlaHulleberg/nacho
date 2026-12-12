@@ -387,3 +387,81 @@ test("dropdown falls back to footer rows for rail_actions when no rail is presen
   assert.equal(transport.actions.at(-1)?.action_id, "open_settings");
   app.destroy();
 });
+
+test("dropdown on_open_action dispatches once on closed-to-open without closing menu", async () => {
+  const { win, doc } = installFakeDom({ width: 1280 });
+  /** @type {(() => void) | null} */
+  let finishSync = null;
+  const snapshot = {
+    root: {
+      type: "dropdown",
+      id: "auto-dd",
+      label: "Alpha",
+      on_open_action: {
+        id: "auto-sync",
+        icon: "refresh-cw",
+        tooltip: "Sync items",
+        spin_while_pending: false,
+        keep_open: true,
+        service: "fixture.ui",
+        plugin_id: "fixture.plugin",
+        action_id: "sync_stale",
+        payload: {},
+      },
+      items: [{ id: "i1", label: "Alpha", active: true, service: "fixture.ui", action_id: "select" }],
+    },
+  };
+  const base = fakeTransport(snapshot);
+  let snapshotFetches = 0;
+  const transport = {
+    ...base,
+    fetchSnapshot: async () => {
+      snapshotFetches += 1;
+      return base.fetchSnapshot();
+    },
+    /** @param {any} req */
+    dispatchAction: (req) => {
+      base.actions.push(req);
+      if (req.action_id === "sync_stale") {
+        return new Promise((resolve) => {
+          finishSync = () => resolve({ ok: true, message: null, data: { changed: false } });
+        });
+      }
+      return Promise.resolve({ ok: true, message: null, data: null });
+    },
+  };
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(/** @type {any} */ (transport), { root, window: /** @type {any} */ (win) });
+  await tick();
+  win.flushFrames();
+  const fetchesBeforeOpen = snapshotFetches;
+
+  const trigger = root.querySelector('[data-dd-trigger="auto-dd"]');
+  assert.ok(trigger);
+  trigger.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  win.flushFrames();
+  assert.equal(app.state.dropdown?.id, "auto-dd");
+  assert.equal(base.actions.length, 1);
+  assert.equal(base.actions[0].action_id, "sync_stale");
+
+  trigger.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  win.flushFrames();
+  assert.equal(app.state.dropdown, null);
+  assert.equal(base.actions.length, 1);
+
+  trigger.dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  win.flushFrames();
+  assert.equal(app.state.dropdown?.id, "auto-dd");
+  assert.equal(base.actions.length, 1);
+
+  assert.ok(finishSync);
+  finishSync();
+  await tick();
+  await tick();
+  win.flushFrames();
+  assert.equal(app.state.dropdown?.id, "auto-dd");
+  assert.equal(app.state.pendingActions.has("auto-sync"), false);
+  assert.equal(snapshotFetches, fetchesBeforeOpen);
+  app.destroy();
+});

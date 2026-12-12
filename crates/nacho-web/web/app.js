@@ -21,7 +21,7 @@ import { icon } from "./icons.js";
  * @typedef {import("./render/h.js").VChild} VChild
  *
  * @typedef {{ root?: HTMLElement | null, window?: Window }} BootOptions
- * @typedef {{ state: import("./state.js").ClientState, dispatch: (req: UiActionReq) => Promise<void>, refresh: () => Promise<void>, render: () => void, destroy: () => void }} App
+ * @typedef {{ state: import("./state.js").ClientState, dispatch: (req: UiActionReq, opts?: { background?: boolean }) => Promise<void>, refresh: () => Promise<void>, render: () => void, destroy: () => void }} App
  */
 
 const TOAST_MS = 2600;
@@ -113,7 +113,7 @@ export function boot(transport, options = {}) {
     version: 0,
     inDrawer: false,
     portalDropdown: null,
-    dispatch: (req) => dispatch(req),
+    dispatch: (req, opts) => dispatch(req, opts),
     assetUrl: (path) => transport.assetUrl(path),
     requestRender: () => schedule(true),
     copyText: (text) => {
@@ -240,9 +240,10 @@ export function boot(transport, options = {}) {
 
   /**
    * @param {UiActionReq} req
+   * @param {{ background?: boolean }} [opts]
    * @returns {Promise<void>}
    */
-  async function dispatch(req) {
+  async function dispatch(req, opts) {
     if (req.service === "client.input" && req.action_id === "insert") {
       const payload = /** @type {{ field_id?: string, text?: string } | null} */ (req.payload);
       if (!payload?.field_id || typeof payload.text !== "string") return;
@@ -259,36 +260,44 @@ export function boot(transport, options = {}) {
       if (payload && typeof payload.text === "string") ctx.copyText(payload.text);
       return;
     }
+    const background = Boolean(opts?.background);
     const isLiveAction = LIVE_PROGRESS_ACTIONS.has(req.action_id);
+    const skipsGate = background || isLiveAction;
     const actionKey = typeof req.surface_id === "string" && req.surface_id.length > 0 ? req.surface_id : null;
     if (actionKey) {
       state.pendingActions.add(actionKey);
       if (isLiveAction) livePendingActions.add(actionKey);
-      schedule(true);
+      if (!background) schedule(true);
     }
-    if (!isLiveAction) gate.beginAction();
+    if (!skipsGate) gate.beginAction();
     let sent = false;
     let snapshotStartedAt = Number.NEGATIVE_INFINITY;
     try {
       const outcome = await transport.dispatchAction(req).then(
         (res) => ({ ok: /** @type {const} */ (true), res }),
         (error) => {
-          handleFailure(error);
+          if (!background) handleFailure(error);
           return { ok: /** @type {const} */ (false), res: null };
         },
       );
       sent = outcome.ok;
       snapshotStartedAt = performance.now();
-      if (sent) await fetchAndApply(true);
+      const unchanged =
+        background &&
+        outcome.res &&
+        typeof outcome.res.data === "object" &&
+        outcome.res.data !== null &&
+        /** @type {{ changed?: unknown }} */ (outcome.res.data).changed === false;
+      if (sent && !unchanged) await fetchAndApply(true);
       const msg = outcome.res && typeof outcome.res.message === "string" ? outcome.res.message.trim() : "";
       if (msg) toast(msg, outcome.res?.ok === false ? "danger" : "default");
     } finally {
       if (actionKey) {
         state.pendingActions.delete(actionKey);
         livePendingActions.delete(actionKey);
-        schedule(true);
+        if (!background) schedule(true);
       }
-      if (!isLiveAction) gate.endAction(sent ? snapshotStartedAt : Number.NEGATIVE_INFINITY);
+      if (!skipsGate) gate.endAction(sent ? snapshotStartedAt : Number.NEGATIVE_INFINITY);
     }
   }
 

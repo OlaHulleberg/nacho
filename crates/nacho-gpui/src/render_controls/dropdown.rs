@@ -12,7 +12,7 @@ use nacho_contracts::ui::{
     DropdownSidePanel, DropdownTriggerStyle, MenuPlacement, UiActionReq, UiNode, UiTone,
 };
 
-use crate::app::NachoApp;
+use crate::app::{DropdownOpenOpts, NachoApp};
 use crate::render_anim::apply_animation;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, tone_dot_color};
@@ -123,6 +123,7 @@ fn render_dropdown_trigger(
         status_tone,
         variant,
         trigger_style,
+        on_open_action,
         ..
     } = node
     else {
@@ -140,16 +141,20 @@ fn render_dropdown_trigger(
                 status_tone: *status_tone,
                 is_open,
                 searchable,
+                on_open_action: on_open_action.as_ref(),
             },
         );
     }
-    let search = searchable.then(|| search_placeholder.clone().unwrap_or_else(|| "Search…".into()));
+    let opts = DropdownOpenOpts {
+        search: searchable.then(|| search_placeholder.clone().unwrap_or_else(|| "Search…".into())),
+        on_open_action: on_open_action.clone(),
+    };
     render_standard_trigger(
         rctx,
         (id, path, label),
         (*variant, icon.as_deref()),
         is_open,
-        search,
+        opts,
     )
 }
 
@@ -158,7 +163,7 @@ fn render_standard_trigger(
     (id, path, label): (&str, &str, &str),
     (variant, icon): (ButtonVariant, Option<&str>),
     is_open: bool,
-    search: Option<String>,
+    opts: DropdownOpenOpts,
 ) -> AnyElement {
     let palette = rctx.palette;
     let is_secondary = matches!(variant, ButtonVariant::Secondary);
@@ -187,7 +192,7 @@ fn render_standard_trigger(
             window.prevent_default();
         })
         .on_click(rctx.cx.listener(move |this, _, window, cx| {
-            this.toggle_dropdown(dropdown_id.clone(), search.clone(), window, cx);
+            this.toggle_dropdown(dropdown_id.clone(), opts.clone(), window, cx);
         }))
         .into_any_element()
 }
@@ -201,6 +206,7 @@ struct ProfileTriggerData<'a> {
     status_tone: Option<UiTone>,
     is_open: bool,
     searchable: bool,
+    on_open_action: Option<&'a DropdownAction>,
 }
 
 fn profile_trigger_shell(
@@ -243,7 +249,10 @@ fn profile_trigger_shell(
 fn render_profile_trigger(rctx: &mut RenderCtx<'_, '_>, data: ProfileTriggerData<'_>) -> AnyElement {
     let palette = rctx.palette;
     let dropdown_id = data.id.to_owned();
-    let searchable = data.searchable;
+    let open_opts = DropdownOpenOpts {
+        search: data.searchable.then(|| "Search…".into()),
+        on_open_action: data.on_open_action.cloned(),
+    };
     let avatar = render_profile_avatar(rctx, data.avatar.is_some(), data.status_tone);
     let elem_id = SharedString::from(format!("dd-profile-{}-{}", data.id, data.path));
     if data.label.trim().is_empty() {
@@ -263,12 +272,7 @@ fn render_profile_trigger(rctx: &mut RenderCtx<'_, '_>, data: ProfileTriggerData
             .active(move |s| s.bg(palette.pressed))
             .child(avatar)
             .on_click(rctx.cx.listener(move |this, _, window, cx| {
-                this.toggle_dropdown(
-                    dropdown_id.clone(),
-                    searchable.then(|| "Search…".into()),
-                    window,
-                    cx,
-                );
+                this.toggle_dropdown(dropdown_id.clone(), open_opts.clone(), window, cx);
             }))
             .into_any_element();
     }
@@ -281,12 +285,7 @@ fn render_profile_trigger(rctx: &mut RenderCtx<'_, '_>, data: ProfileTriggerData
         .child(text)
         .child(chevrons)
         .on_click(rctx.cx.listener(move |this, _, window, cx| {
-            this.toggle_dropdown(
-                dropdown_id.clone(),
-                searchable.then(|| "Search…".into()),
-                window,
-                cx,
-            );
+            this.toggle_dropdown(dropdown_id.clone(), open_opts.clone(), window, cx);
         }))
         .into_any_element()
 }

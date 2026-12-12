@@ -66,7 +66,7 @@
  * @typedef {{ type: "row", gap?: number, children?: UiNode[] }} RowNode
  * @typedef {{ type: "grid", columns: number, gap?: number, children?: UiNode[] }} GridNode
  * @typedef {{ type: "spinner", label?: string | null, size?: number | null }} SpinnerNode
- * @typedef {{ type: "dropdown", id: string, label: string, search_placeholder?: string | null, subtitle?: string | null, icon?: string | null, avatar?: string | null, status_tone?: UiTone | null, variant?: ButtonVariant, trigger_style?: DropdownTriggerStyle, placement?: MenuPlacement, menu_animation?: AnimationSpec | null, items?: DropdownItem[], side_panel?: DropdownSidePanel | null, header_action?: DropdownAction | null, rail_actions?: DropdownAction[] }} DropdownNode
+ * @typedef {{ type: "dropdown", id: string, label: string, search_placeholder?: string | null, subtitle?: string | null, icon?: string | null, avatar?: string | null, status_tone?: UiTone | null, variant?: ButtonVariant, trigger_style?: DropdownTriggerStyle, placement?: MenuPlacement, menu_animation?: AnimationSpec | null, items?: DropdownItem[], side_panel?: DropdownSidePanel | null, header_action?: DropdownAction | null, rail_actions?: DropdownAction[], on_open_action?: DropdownAction | null }} DropdownNode
  * @typedef {{ type: "card", title?: string | null, tone?: UiTone, children?: UiNode[] }} CardNode
  * @typedef {{ type: "text", value: string, tone?: UiTone, bold?: boolean }} TextNode
  * @typedef {{ type: "selectable_text", id: string, value: string, size?: TextSize, tone?: UiTone }} SelectableTextNode

@@ -83,6 +83,19 @@ pub(crate) async fn load_cached_statuses<H: Host>(
         .collect()
 }
 
+pub(crate) async fn load_cached_status<H: Host>(
+    host: &H,
+    host_id: &str,
+    harness_id: &str,
+) -> Option<AcpAuthStatus> {
+    let map: AuthCacheMap = store::get(host, NAMESPACE, AUTH_CACHE_KEY)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    map.get(&cache_key(host_id, harness_id)).cloned()
+}
+
 pub(crate) async fn save_cached_status<H: Host>(
     host: &H,
     status: &AcpAuthStatus,
@@ -119,8 +132,12 @@ pub(crate) async fn auth_status<H: Host>(
     )
     .await?;
     status.host_id = endpoint.host_id.clone();
+    let was_signed_in = load_cached_status(host, &endpoint.host_id, &harness.id)
+        .await
+        .is_some_and(|prev| prev.state == AcpAuthState::SignedIn);
     if status.state == AcpAuthState::SignedIn {
-        let model_note = sync_discovered_models(host, &endpoint, &harness).await;
+        let model_note =
+            refresh_models_on_sign_in(host, &endpoint, &harness, !was_signed_in).await;
         status.detail = Some(format_auth_summary(&harness.label, &status, &model_note));
     } else if status.state == AcpAuthState::SignedOut {
         models::clear_cached_catalog(host, &endpoint.host_id, &harness.id).await;
@@ -216,8 +233,10 @@ pub(crate) async fn set_auth_key<H: Host>(
     .await?;
     status.host_id = endpoint.host_id.clone();
     if status.state == AcpAuthState::SignedIn {
-        let model_note = sync_discovered_models(host, &endpoint, &harness).await;
+        let model_note = refresh_models_on_sign_in(host, &endpoint, &harness, true).await;
         status.detail = Some(format_auth_summary(&harness.label, &status, &model_note));
+    } else if status.state == AcpAuthState::SignedOut {
+        models::clear_cached_catalog(host, &endpoint.host_id, &harness.id).await;
     }
     save_cached_status(host, &status).await?;
     notify_host_persist(host, &cfg.active_host_id).await;
@@ -273,13 +292,25 @@ async fn persist_attempt_success<H: Host>(
             let _ = integrations::refresh_integrations_for_status(host, cfg, &harness, true).await;
             return;
         }
-        let model_note = sync_discovered_models(host, endpoint, &harness).await;
+        let model_note = refresh_models_on_sign_in(host, endpoint, &harness, true).await;
         status.detail = Some(format_auth_summary(&harness.label, &status, &model_note));
     }
     let _ = save_cached_status(host, &status).await;
     notify_host_persist(host, &cfg.active_host_id).await;
     sync_provider_preset(host, cfg).await;
     let _ = emit_updated(host).await;
+}
+
+pub(crate) async fn refresh_models_on_sign_in<H: Host>(
+    host: &H,
+    endpoint: &AcpHostEndpoint,
+    harness: &nacho_contracts::acp_remote::AcpHarnessProfile,
+    clear_stale: bool,
+) -> Result<usize, String> {
+    if clear_stale {
+        models::clear_cached_catalog(host, &endpoint.host_id, &harness.id).await;
+    }
+    sync_discovered_models(host, endpoint, harness).await
 }
 
 pub(crate) async fn sync_discovered_models<H: Host>(

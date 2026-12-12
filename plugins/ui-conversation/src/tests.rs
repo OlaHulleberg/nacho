@@ -64,10 +64,7 @@ impl FakeHost {
             (services::KERNEL_CONTROL, "load_plugin_file") => {
                 Ok(json!({ "plugin_id": "custom.tool", "reloaded": false }))
             }
-            (services::PROVIDERS, "get_state") => Ok(self.providers()),
-            (services::PROVIDERS, "resolve_model") => Ok(self.resolve_model()),
-            (services::PROVIDERS, "test_provider") => Ok(json!({"ok": true, "message": "reachable"})),
-            (services::PROVIDERS, _) => Ok(Value::Null),
+            (services::PROVIDERS, method) => self.handle_providers(method, input),
             (services::PROJECTS, "list") => Ok(self.projects()),
             (services::PROJECTS, "git_status") => Ok(json!({
                 "is_repo": true,
@@ -104,6 +101,26 @@ impl FakeHost {
                 .ok_or_else(|| HostError::new("service_not_found", "devtools missing")),
             (services::BROWSER_AUTH, "open_url") => Ok(json!({ "opened": true })),
             _ => Err(HostError::new("unknown", format!("unknown call {service}.{method}"))),
+        }
+    }
+
+    fn handle_providers(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "get_state" | "refresh_models" => Ok(self.providers()),
+            "sync_stale_models" => {
+                let mut state = self.providers();
+                let changed = input
+                    .get("simulate_changed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if let Some(obj) = state.as_object_mut() {
+                    obj.insert("changed".to_owned(), json!(changed));
+                }
+                Ok(state)
+            }
+            "resolve_model" => Ok(self.resolve_model()),
+            "test_provider" => Ok(json!({"ok": true, "message": "reachable"})),
+            _ => Ok(Value::Null),
         }
     }
 
@@ -1617,6 +1634,7 @@ fn composer_model_dropdown_places_refresh_in_header_and_configure_in_rail() {
         items,
         header_action,
         rail_actions,
+        on_open_action,
         ..
     }) = find_dropdown(&surface.root, "composer-model-dd")
     else {
@@ -1636,12 +1654,34 @@ fn composer_model_dropdown_places_refresh_in_header_and_configure_in_rail() {
             service: SERVICE.to_owned(),
             plugin_id: crate::manifest::ID.to_owned(),
             action_id: "refresh_models".to_owned(),
-            payload: json!({ "provider_id": "anthropic" }),
+            payload: json!({}),
+        })
+    );
+    assert_model_sync_and_configure_actions(on_open_action.as_ref(), rail_actions);
+}
+
+fn assert_model_sync_and_configure_actions(
+    on_open_action: Option<&nacho_contracts::ui::DropdownAction>,
+    rail_actions: &[nacho_contracts::ui::DropdownAction],
+) {
+    use nacho_contracts::ui::DropdownAction;
+    assert_eq!(
+        on_open_action,
+        Some(&DropdownAction {
+            id: "composer-model-sync-stale".to_owned(),
+            icon: "refresh-cw".to_owned(),
+            tooltip: "Sync models".to_owned(),
+            spin_while_pending: false,
+            keep_open: true,
+            service: SERVICE.to_owned(),
+            plugin_id: crate::manifest::ID.to_owned(),
+            action_id: "sync_stale_models".to_owned(),
+            payload: json!({}),
         })
     );
     assert_eq!(
         rail_actions,
-        &vec![DropdownAction {
+        &[DropdownAction {
             id: "composer-model-configure".to_owned(),
             icon: "sliders-horizontal".to_owned(),
             tooltip: "Configure agents...".to_owned(),
@@ -1671,12 +1711,14 @@ fn composer_model_dropdown_hides_refresh_when_unready_but_keeps_configure_in_rai
     let Some(UiNode::Dropdown {
         header_action,
         rail_actions,
+        on_open_action,
         ..
     }) = find_dropdown(&unready_surface.root, "composer-model-dd")
     else {
         panic!("missing unready composer-model-dd");
     };
     assert!(header_action.is_none());
+    assert!(on_open_action.is_none());
     assert_eq!(rail_actions.len(), 1);
     assert_eq!(rail_actions[0].id, "composer-model-configure");
 }
@@ -1692,5 +1734,25 @@ fn refresh_models_action_emits_update_without_setting_status_banner() {
     let res = action(&host, "refresh_models", json!({ "provider_id": "anthropic" }));
     assert!(res.ok);
     assert!(res.message.as_deref().is_some_and(|msg| msg.contains("Synced")));
+    assert!(host.studio()["status_banner"].is_null());
+
+    let all = action(&host, "refresh_models", json!({}));
+    assert!(all.ok);
+    assert!(all.message.as_deref().is_some_and(|msg| msg.contains("across")));
+    assert!(host.studio()["status_banner"].is_null());
+}
+
+#[test]
+fn sync_stale_models_action_runs_silently_without_status_banner() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    let res = action(&host, "sync_stale_models", json!({}));
+    assert!(res.ok);
+    assert!(res.message.is_none());
+    assert_eq!(res.data["changed"], json!(true));
     assert!(host.studio()["status_banner"].is_null());
 }
