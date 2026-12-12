@@ -1250,3 +1250,138 @@ async fn jsonrpc_model_list_paginates_all_cursors_and_deduplicates() {
     assert_eq!(ids, vec!["gpt-6.3-astra", "gpt-6.2-sol"]);
     assert_eq!(catalog.models[0].label, "GPT-6.3-Astra");
 }
+
+fn cli_status_harness(id: &str, shell_cmd: &str) -> AcpHarnessProfile {
+    use nacho_contracts::acp_remote::AcpHarnessAuthSpec;
+
+    AcpHarnessProfile {
+        id: id.to_owned(),
+        plugin_id: None,
+        label: id.to_owned(),
+        icon: None,
+        description: String::new(),
+        command: "sh".to_owned(),
+        args: Vec::new(),
+        protocol: AcpProtocol::CliJsonStream,
+        priority: 100,
+        disable_default_tools: true,
+        enabled: true,
+        launch: AcpHarnessLaunchSpec::default(),
+        auth: Some(AcpHarnessAuthSpec {
+            status_args: vec!["-c".to_owned(), shell_cmd.to_owned()],
+            ..AcpHarnessAuthSpec::default()
+        }),
+        update: None,
+        models: Vec::new(),
+        model_labels: BTreeMap::new(),
+        model_flag: None,
+        model_reasoning_levels: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn auth_status_parses_pretty_and_compact_json_without_raw_fragment_leakage() {
+    use nacho_contracts::acp_remote::{AcpAuthState, AcpProxyAuthStatusReq};
+
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let cases = [
+        (
+            "pretty-out-0",
+            r#"printf '{\n  "loggedIn": false,\n  "authMethod": "none",\n  "apiProvider": "firstParty"\n}\n'"#,
+            AcpAuthState::SignedOut,
+            None,
+            "Signed out",
+        ),
+        (
+            "pretty-out-1",
+            r#"printf '{\n  "loggedIn": false,\n  "authMethod": "none"\n}\n'; exit 1"#,
+            AcpAuthState::SignedOut,
+            None,
+            "Signed out",
+        ),
+        (
+            "compact-out",
+            r#"printf '{"loggedIn":false,"authMethod":"none"}\n'"#,
+            AcpAuthState::SignedOut,
+            None,
+            "Signed out",
+        ),
+        (
+            "pretty-in",
+            r#"printf '{\n  "loggedIn": true,\n  "authMethod": "oauth",\n  "email": "dev@example.com"\n}\n'"#,
+            AcpAuthState::SignedIn,
+            Some("dev@example.com"),
+            "Signed in as dev@example.com",
+        ),
+        (
+            "compact-in-method",
+            r#"printf '{"authenticated":true,"authMethod":"oauth"}\n'"#,
+            AcpAuthState::SignedIn,
+            None,
+            "Signed in (oauth)",
+        ),
+    ];
+    for (id, cmd, expected_state, expected_identity, expected_detail) in cases {
+        let res = crate::auth::check_status(
+            &state,
+            &AcpProxyAuthStatusReq {
+                harness: cli_status_harness(id, cmd),
+            },
+        )
+        .await;
+        assert_eq!(res.state, expected_state, "case {id}");
+        assert_eq!(res.identity.as_deref(), expected_identity, "case {id}");
+        assert_eq!(res.detail.as_deref(), Some(expected_detail), "case {id}");
+        assert!(
+            !res.detail.as_deref().unwrap_or_default().contains("loggedIn"),
+            "raw JSON leaked in case {id}: {:?}",
+            res.detail
+        );
+    }
+}
+
+#[tokio::test]
+async fn auth_status_handles_malformed_json_and_cli_failures_cleanly() {
+    use nacho_contracts::acp_remote::{AcpAuthState, AcpProxyAuthStatusReq};
+
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let cases = [
+        (
+            "truncated-json",
+            r#"printf '{\n  "loggedIn": false,\n'"#,
+            AcpAuthState::Error,
+        ),
+        (
+            "partial-fragment",
+            r#"printf '  "loggedIn": false,\n'"#,
+            AcpAuthState::Error,
+        ),
+        (
+            "stderr-failure",
+            r#"echo 'fatal: broken config' >&2; exit 2"#,
+            AcpAuthState::Error,
+        ),
+        (
+            "unknown-json",
+            r#"printf '{"ok":true}\n'"#,
+            AcpAuthState::Unknown,
+        ),
+    ];
+    for (id, cmd, expected_state) in cases {
+        let res = crate::auth::check_status(
+            &state,
+            &AcpProxyAuthStatusReq {
+                harness: cli_status_harness(id, cmd),
+            },
+        )
+        .await;
+        assert_eq!(res.state, expected_state, "case {id}");
+        assert_eq!(res.identity, None, "case {id}");
+        assert_eq!(res.detail.as_deref(), Some("Status unavailable"), "case {id}");
+        assert!(
+            !res.detail.as_deref().unwrap_or_default().contains("loggedIn"),
+            "raw JSON leaked in case {id}: {:?}",
+            res.detail
+        );
+    }
+}

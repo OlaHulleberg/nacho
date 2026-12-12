@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use nacho_contracts::agent::{LoopCheckpoint, PreModelMessage, SteerReq};
 use nacho_contracts::services;
 use nacho_contracts::session::{
-    AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
+    AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq, GetSessionReq,
+    GetSessionRes,
 };
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
 use nacho_contracts::tools::TurnStatusRes;
@@ -16,10 +17,34 @@ use serde_json::Value;
 use crate::host::{Host, HostError, call_json, call_void};
 
 const STATUS_NS: &str = "loop_status";
+const STATUS_QUARANTINE_NS: &str = "loop_status_quarantine";
 const CANCEL_NS: &str = "loop_cancel";
 const STREAM_NS: &str = "loop_stream";
 const INBOX_NS: &str = "loop_inbox";
 const EXTERNAL_CONV_NS: &str = "loop_external_conv";
+const CLAIMS_NS: &str = "loop_claims";
+const RUNTIME_THREADS_NS: &str = "runtime_threads";
+const SESSIONS_NS: &str = "sessions";
+const CHECKPOINTS_NS: &str = "checkpoints";
+const LEGACY_SYNTHETIC_STATUS_KEYS: &[&str] = &[
+    "auth-start",
+    "auth-status",
+    "auth-poll",
+    "auth-respond",
+    "auth-cancel",
+    "auth-key",
+    "auth-logout",
+    "harness-install",
+    "harness-update",
+    "integrations-list",
+    "integrations-key",
+    "integrations-oauth",
+    "integrations-disconnect",
+    "list-models",
+    "version-check",
+    "health",
+    "usage-limits",
+];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct LoopStatus {
@@ -277,9 +302,17 @@ pub(crate) async fn reset_stale_running<H: Host>(host: &H) {
         return;
     };
     for entry in response.entries {
+        if is_legacy_synthetic_key(&entry.key)
+            && !has_backing_record(host, &entry.key, &entry.value).await
+        {
+            quarantine_legacy_status(host, &entry.key, &entry.value).await;
+            continue;
+        }
+        let has_inline_claim = status_has_inline_claim(&entry.value);
         if let Ok(mut status) = serde_json::from_value::<LoopStatus>(entry.value)
             && status.running
-            && (status.owner.as_deref() == Some("loop") || status.detail.is_none())
+            && (status.owner.as_deref() == Some("loop")
+                || (status.detail.is_none() && !has_inline_claim))
         {
             status.running = false;
             status.external = false;
@@ -287,6 +320,99 @@ pub(crate) async fn reset_stale_running<H: Host>(host: &H) {
             let _ = put_status(host, &entry.key, &status).await;
         }
     }
+}
+
+fn is_legacy_synthetic_key(key: &str) -> bool {
+    LEGACY_SYNTHETIC_STATUS_KEYS.contains(&key)
+}
+
+fn has_non_empty_field(value: &Value, field: &str) -> bool {
+    match value.get(field) {
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(Value::Bool(flag)) => *flag,
+        _ => false,
+    }
+}
+
+fn status_has_inline_claim(value: &Value) -> bool {
+    has_non_empty_field(value, "claim")
+        || has_non_empty_field(value, "claim_id")
+        || has_non_empty_field(value, "operation_id")
+}
+
+async fn kv_exists_or_unknown<H: Host>(host: &H, namespace: &str, key: &str) -> bool {
+    let request = KvGetReq {
+        namespace: namespace.to_owned(),
+        key: key.to_owned(),
+    };
+    match call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &request).await {
+        Ok(response) => response.value.is_some(),
+        Err(_) => true,
+    }
+}
+
+async fn has_real_session<H: Host>(host: &H, session_id: &str) -> bool {
+    let request = GetSessionReq {
+        id: session_id.to_owned(),
+    };
+    match call_json::<_, _, GetSessionRes>(host, services::SESSION, "get_session", &request).await {
+        Ok(response) => response.session.is_some(),
+        Err(_) => kv_exists_or_unknown(host, SESSIONS_NS, session_id).await,
+    }
+}
+
+async fn has_real_checkpoint<H: Host>(host: &H, session_id: &str) -> bool {
+    let request = CheckpointGetReq {
+        session_id: session_id.to_owned(),
+    };
+    match call_json::<_, _, CheckpointGetRes>(host, services::SESSION, "get_checkpoint", &request)
+        .await
+    {
+        Ok(response) => response.checkpoint.is_some_and(|cp| {
+            cp.get("session_id")
+                .and_then(Value::as_str)
+                .is_none_or(|sid| sid == session_id)
+        }),
+        Err(_) => kv_exists_or_unknown(host, CHECKPOINTS_NS, session_id).await,
+    }
+}
+
+async fn has_real_claim<H: Host>(host: &H, session_id: &str, value: &Value) -> bool {
+    status_has_inline_claim(value)
+        || kv_exists_or_unknown(host, CLAIMS_NS, session_id).await
+        || kv_exists_or_unknown(host, EXTERNAL_CONV_NS, session_id).await
+        || kv_exists_or_unknown(host, RUNTIME_THREADS_NS, session_id).await
+}
+
+async fn has_backing_record<H: Host>(host: &H, session_id: &str, value: &Value) -> bool {
+    has_real_claim(host, session_id, value).await
+        || has_real_session(host, session_id).await
+        || has_real_checkpoint(host, session_id).await
+}
+
+async fn quarantine_legacy_status<H: Host>(host: &H, key: &str, value: &Value) {
+    let record = serde_json::json!({
+        "key": key,
+        "reason": "legacy_orphan_synthetic_status",
+        "original": value,
+    });
+    let put_req = KvPutReq {
+        namespace: STATUS_QUARANTINE_NS.to_owned(),
+        key: key.to_owned(),
+        value: record,
+    };
+    if call_void(host, services::STORAGE, "kv_put", &put_req)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let del_req = KvDeleteReq {
+        namespace: STATUS_NS.to_owned(),
+        key: key.to_owned(),
+    };
+    let _ = call_void(host, services::STORAGE, "kv_delete", &del_req).await;
 }
 
 #[cfg(not(target_arch = "wasm32"))]

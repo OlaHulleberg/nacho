@@ -127,7 +127,7 @@ async fn fetch_and_cache_with_retry<H: Host>(
     let (endpoint, catalog): (AcpHostEndpoint, AcpDiscoveredCatalog) = post_proxy_json_with_retry(
         host,
         cfg,
-        ProxyCall::new("list-models", "/v1/models", &body),
+        ProxyCall::new("/v1/models", &body),
     )
     .await?;
     if !catalog.models.is_empty() {

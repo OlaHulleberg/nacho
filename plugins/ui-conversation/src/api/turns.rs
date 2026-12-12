@@ -7,7 +7,6 @@ use nacho_contracts::session::{
     AppendEventReq, CreateSessionReq, ForkSessionReq, GetEventsReq, GetEventsRes, ListSessionsRes,
     SessionMeta,
 };
-use nacho_contracts::storage::KvPutReq;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
@@ -102,7 +101,6 @@ async fn run_prompt<H: Host>(
     };
     studio.status_banner = None;
     state::save(host, &studio).await?;
-    set_turn_status(host, &session_id, true, Some("Starting thread...")).await;
     state::emit_updated(host).await?;
     let request = RunTurnReq {
         session_id,
@@ -138,7 +136,6 @@ async fn finish_turn_dispatch<H: Host>(
 ) -> Result<UiActionRes, HostError> {
     let mut response = dispatch_turn(host, request).await?;
     if !response.ok {
-        set_turn_status(host, &request.session_id, false, None).await;
         if let Some(msg) = response.message.take() {
             ensure_inline_error(host, &request.session_id, &msg).await;
         }
@@ -147,24 +144,6 @@ async fn finish_turn_dispatch<H: Host>(
     }
     state::emit_updated(host).await?;
     Ok(response)
-}
-
-async fn set_turn_status<H: Host>(
-    host: &H,
-    session_id: &str,
-    running: bool,
-    detail: Option<&str>,
-) {
-    let req = KvPutReq {
-        namespace: "loop_status".to_owned(),
-        key: session_id.to_owned(),
-        value: json!({
-            "running": running,
-            "step": 0,
-            "detail": detail,
-        }),
-    };
-    let _ = call_json::<_, _, Value>(host, services::STORAGE, "kv_put", &req).await;
 }
 
 async fn ensure_inline_error<H: Host>(host: &H, session_id: &str, message: &str) {
@@ -291,18 +270,16 @@ pub(super) async fn resume<H: Host>(host: &H) -> Result<UiActionRes, HostError> 
     let Some(session_id) = studio.selected_session_id.clone() else {
         return Ok(failed("no session selected".to_owned()));
     };
-    set_turn_status(host, &session_id, true, Some("Resuming thread...")).await;
     state::emit_updated(host).await?;
     let request = ResumeReq {
         session_id: session_id.clone(),
         step_budget: None,
     };
     let mut response = dispatch_resume(host, &request).await?;
-    if !response.ok {
-        set_turn_status(host, &session_id, false, None).await;
-        if let Some(msg) = response.message.take() {
-            ensure_inline_error(host, &session_id, &msg).await;
-        }
+    if !response.ok
+        && let Some(msg) = response.message.take()
+    {
+        ensure_inline_error(host, &session_id, &msg).await;
     }
     state::emit_updated(host).await?;
     Ok(response)

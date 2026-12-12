@@ -597,7 +597,7 @@ async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(),
         payload: Value::Object(payload),
     };
     let _ = call_void(host, services::SESSION, "append_event", &user_event).await;
-    set_loop_status(host, &request.session_id, true, Some("Starting thread...")).await;
+    set_loop_status(host, &request.session_id, true, Some("Starting in Cloud...")).await;
     emit_updated(host).await
 }
 

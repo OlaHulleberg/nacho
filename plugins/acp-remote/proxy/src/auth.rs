@@ -17,7 +17,7 @@ use crate::integrations::{self, RemoteOAuthAttempt};
 
 use crate::auth_parse::{
     contains_http_scheme, extract_device_code, extract_identity, extract_url, is_safe_env_name,
-    is_safe_id, shell_quote, strip_ansi,
+    is_safe_id, parse_cli_auth_status, shell_quote, strip_ansi,
 };
 use crate::state::{ProxyState, command_in_path, random_hex_secret};
 
@@ -127,34 +127,7 @@ fn interpret_status_output(
     out: std::process::Output,
     checked_at_ms: Option<u64>,
 ) -> AcpAuthStatus {
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let clean = strip_ansi(&combined);
-    let lower = clean.to_ascii_lowercase();
-    let looks_logged_out = lower.contains("not logged in")
-        || lower.contains("logged out")
-        || lower.contains("unauthenticated")
-        || lower.contains("no authenticated")
-        || lower.contains("\"loggedin\":false")
-        || lower.contains("\"logged_in\":false");
-    let signed_in = out.status.success() && !looks_logged_out;
-    let identity = signed_in.then(|| extract_identity(&clean)).flatten();
-    let detail = first_meaningful_line(&clean);
-    AcpAuthStatus {
-        harness_id: harness_id.to_owned(),
-        host_id: String::new(),
-        state: if signed_in {
-            AcpAuthState::SignedIn
-        } else {
-            AcpAuthState::SignedOut
-        },
-        identity,
-        detail,
-        checked_at_ms,
-    }
+    parse_cli_auth_status(harness_id, &out, checked_at_ms)
 }
 
 pub(crate) async fn start_auth(
@@ -829,13 +802,6 @@ fn has_configured_env_secret(harness_id: &str, env_var: &str) -> bool {
     load_saved_env(harness_id)
         .get(env_var)
         .is_some_and(|v| !v.trim().is_empty())
-}
-
-fn first_meaningful_line(text: &str) -> Option<String> {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('{'))
-        .map(|line| line.chars().take(120).collect())
 }
 
 fn first_error_line(text: &str) -> Option<String> {

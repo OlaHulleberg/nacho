@@ -475,26 +475,21 @@ pub(crate) async fn report_status<H: Host>(
 ) {
     let _ = register_host_with_detail(host, cfg, Some(detail.to_owned())).await;
     if let Some(sid) = session_id.filter(|s| !s.trim().is_empty())
-        && is_session_running(host, sid).await
+        && let Some(mut status) = running_session_status(host, sid).await
     {
-        let status = json!({
-            "running": true,
-            "external": true,
-            "step": 0,
-            "detail": detail,
-        });
+        status["external"] = json!(true);
+        status["detail"] = json!(detail);
         let _ = store::put(host, "loop_status", sid, &status).await;
     }
     let _ = emit_updated(host).await;
 }
 
-async fn is_session_running<H: Host>(host: &H, session_id: &str) -> bool {
-    store::get::<Value, _>(host, "loop_status", session_id)
+async fn running_session_status<H: Host>(host: &H, session_id: &str) -> Option<Value> {
+    let value = store::get::<Value, _>(host, "loop_status", session_id)
         .await
         .ok()
-        .flatten()
-        .and_then(|v| v.get("running").and_then(Value::as_bool))
-        == Some(true)
+        .flatten()?;
+    (value.get("running").and_then(Value::as_bool) == Some(true)).then_some(value)
 }
 
 async fn ensure_proxy_token<H: Host>(

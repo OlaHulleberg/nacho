@@ -444,12 +444,17 @@ fn ext_session_key(session_id: &str) -> String {
 }
 
 async fn set_turn_detail<H: Host>(host: &H, session_id: &str, detail: Option<&str>) {
-    let status = json!({
-        "running": true,
-        "external": true,
-        "step": 0,
-        "detail": detail,
-    });
+    if session_id.trim().is_empty() {
+        return;
+    }
+    let Ok(Some(mut status)) = store::get::<Value, _>(host, "loop_status", session_id).await else {
+        return;
+    };
+    if status.get("running").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    status["external"] = json!(true);
+    status["detail"] = json!(detail);
     let _ = store::put(host, "loop_status", session_id, &status).await;
     let _ = emit_updated(host).await;
 }
@@ -488,7 +493,7 @@ async fn run_external_turn<H: Host>(
     let start_label = format!("Starting {}...", harness.label);
     set_turn_detail(host, &req.session_id, Some(&start_label)).await;
     let key = ext_session_key(&req.session_id);
-    let endpoint = resolve_active_endpoint_opt(host, &cfg, &req.session_id, false).await?;
+    let endpoint = resolve_active_endpoint_opt(host, &cfg, Some(&req.session_id), false).await?;
     let (stored_ext_id, mcp) = crate::host::join2(
         load_stored_ext_session(host, &key, &harness.id, req.fresh),
         stream::mint_mcp_binding(host, cfg.mcp_public_base_url.as_deref(), &req.session_id),
@@ -706,7 +711,7 @@ fn acp_delta_extractor() -> SseDeltaExtractor {
 
 async fn cancel_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, &req.session_id).await?;
+    let endpoint = resolve_active_endpoint(host, &cfg, Some(&req.session_id)).await?;
     let url = append_url_path(
         &endpoint.endpoint_url,
         &format!("/v1/sessions/{}/cancel", req.session_id),
@@ -728,7 +733,7 @@ async fn delete_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, 
     let stored: Option<StoredExternalSession> =
         store::get(host, NAMESPACE, &key).await.ok().flatten();
     let _ = store::delete(host, NAMESPACE, &key).await;
-    let Ok(endpoint) = resolve_active_endpoint(host, &cfg, &req.session_id).await else {
+    let Ok(endpoint) = resolve_active_endpoint(host, &cfg, Some(&req.session_id)).await else {
         return Ok(Value::Null);
     };
     let harness = match stored.as_ref() {
@@ -770,7 +775,7 @@ async fn sleep_host<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, Host
 
 async fn run_health_check<H: Host>(host: &H) -> Result<AcpHostStatusRes, HostError> {
     let cfg = load_config(host).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, "health").await?;
+    let endpoint = resolve_active_endpoint(host, &cfg, None).await?;
     let harnesses = effective_harnesses(host, &cfg).await?;
     let bins: Vec<&str> = harnesses.iter().map(|h| h.command.as_str()).collect();
     let suffix = if bins.is_empty() {
@@ -821,7 +826,7 @@ async fn run_health_check<H: Host>(host: &H) -> Result<AcpHostStatusRes, HostErr
 pub(crate) async fn resolve_active_endpoint<H: Host>(
     host: &H,
     cfg: &AcpRemoteConfig,
-    session_id: &str,
+    session_id: Option<&str>,
 ) -> Result<AcpHostEndpoint, HostError> {
     resolve_active_endpoint_opt(host, cfg, session_id, false).await
 }
@@ -829,7 +834,7 @@ pub(crate) async fn resolve_active_endpoint<H: Host>(
 pub(crate) async fn resolve_active_endpoint_opt<H: Host>(
     host: &H,
     cfg: &AcpRemoteConfig,
-    session_id: &str,
+    session_id: Option<&str>,
     force_refresh: bool,
 ) -> Result<AcpHostEndpoint, HostError> {
     if cfg.disabled_hosts.contains(&cfg.active_host_id) {
@@ -868,7 +873,7 @@ pub(crate) async fn resolve_active_endpoint_opt<H: Host>(
         )
     })?;
     let req = EnsureAcpEndpointReq {
-        session_id: session_id.to_owned(),
+        session_id: session_id.unwrap_or_default().to_owned(),
         idle_timeout_secs: cfg.idle_timeout_secs,
         force_refresh,
     };
