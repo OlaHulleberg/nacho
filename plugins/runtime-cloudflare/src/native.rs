@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use crate::api;
 use crate::cache::RemoteCache;
 use crate::host::{Host, HostError, HostFuture};
-use crate::login_proc::LoginManager;
 use crate::manifest::{CLEAR_UPDATE_NOTICE_TOPIC, ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::provision::REQUIRED_WORKER_API;
 use crate::update;
@@ -17,7 +16,6 @@ use crate::update;
 pub struct RuntimeCloudflareNativePlugin {
     ctx: Mutex<Option<Context>>,
     cache: RemoteCache,
-    login: LoginManager,
     update_lock: Arc<tokio::sync::Mutex<()>>,
     updating: Arc<AtomicBool>,
 }
@@ -27,7 +25,6 @@ impl RuntimeCloudflareNativePlugin {
         Self {
             ctx: Mutex::new(None),
             cache: RemoteCache::default(),
-            login: LoginManager::default(),
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
             updating: Arc::new(AtomicBool::new(false)),
         }
@@ -116,7 +113,6 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
 
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            self.login.shutdown();
             let ctx = self
                 .ctx
                 .lock()
@@ -145,9 +141,9 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
                 return Ok(cached);
             }
             if service == SERVICE
-                && let Some(login_out) = self.try_login_action(ctx.clone(), method, &value).await?
+                && let Some(update_out) = self.try_update_action(ctx.clone(), method, &value).await?
             {
-                return Ok(login_out);
+                return Ok(update_out);
             }
             if service == SERVICE && method == "run_turn" {
                 self.wait_for_active_update(&ctx, &value).await;
@@ -184,31 +180,23 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
 }
 
 impl RuntimeCloudflareNativePlugin {
-    async fn try_login_action(
+    async fn try_update_action(
         &self,
         ctx: Context,
         method: &str,
         value: &Value,
     ) -> Result<Option<Payload>, KernelError> {
-        let (action, payload) = if method == "ui_action" {
+        let action = if method == "ui_action" {
             let req: UiActionReq = serde_json::from_value(value.clone())
                 .map_err(|e| KernelError::Serialization(e.to_string()))?;
-            (req.action_id, req.payload)
+            req.action_id
         } else {
-            (method.to_owned(), value.clone())
+            method.to_owned()
         };
-        if action == "sign_out" {
-            self.login.shutdown_and_wait().await;
+        if action != "update_worker" {
             return Ok(None);
         }
-        let res = match action.as_str() {
-            "sign_in" | "confirm_deploy" => self.login.start(ctx).await,
-            "submit_auth_callback" => self.login.submit_callback(ctx, payload).await,
-            "cancel_auth" => self.login.cancel(ctx).await,
-            "update_worker" => self.start_background_update(ctx).await,
-            _ => return Ok(None),
-        };
-        let out = res.map_err(kernel_error)?;
+        let out = self.start_background_update(ctx).await.map_err(kernel_error)?;
         Ok(Some(Payload::json(&out)?))
     }
 

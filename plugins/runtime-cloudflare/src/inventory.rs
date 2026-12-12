@@ -1,17 +1,16 @@
-use nacho_contracts::projects::{ShellRunReq, ShellRunRes};
+use crate::cli::{self, Command};
 use nacho_contracts::runtime::{
     RuntimeDeployPlan, RuntimeDeployResource, RuntimeDeployedResource, RuntimeDeploymentInventory,
 };
-use nacho_contracts::services;
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::api::CloudflareConfig;
-use crate::host::{Host, call_json};
+use crate::host::Host;
 use crate::manifest::RUNTIME_ID;
 
 const NACHO_PREFIX: &str = "nacho-host-cf";
 const R2_BUCKET: &str = "nacho-storage";
-const WRANGLER_TIMEOUT_MS: u64 = 30_000;
 const MAX_SANDBOX_ROWS: usize = 8;
 
 #[derive(Debug, Default, Deserialize)]
@@ -60,25 +59,29 @@ struct ContainerInstancesJson {
     starting: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ContainerAppRow {
+#[derive(Debug, Deserialize)]
+struct ContainerAppRow {
     pub id: String,
     pub name: String,
+    #[serde(default)]
     pub state: String,
-    pub live_instances: u32,
+    #[serde(flatten)]
+    info: ContainerInfoJson,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SandboxInstanceRow {
+#[derive(Debug, Clone, Deserialize)]
+struct SandboxInstanceRow {
     pub name: String,
+    #[serde(default)]
     pub state: String,
+    #[serde(default)]
     pub location: String,
 }
 
 pub(crate) fn deploy_plan() -> RuntimeDeployPlan {
     RuntimeDeployPlan {
         title: "Deploy Nacho to your Cloudflare account".to_owned(),
-        summary: "Deploys a private Worker and optional on-demand Linux containers into your own Cloudflare account, gated by a locally generated 256-bit Bearer token. Nothing is shared with other users.".to_owned(),
+        summary: "Deploys a private isolate Worker into your own Cloudflare account, gated by a locally generated 256-bit Bearer token. Nothing is shared with other users.".to_owned(),
         resources: vec![
             RuntimeDeployResource {
                 kind: "Worker".to_owned(),
@@ -95,13 +98,13 @@ pub(crate) fn deploy_plan() -> RuntimeDeployPlan {
             RuntimeDeployResource {
                 kind: "Container App".to_owned(),
                 name: "nacho-host-cf-sandboxcontainer".to_owned(),
-                spec: "Linux microVM (2 vCPU, 8 GiB RAM, 20 GB local disk) · auto-sleeps after 10m idle".to_owned(),
+                spec: "Optional Linux microVM, deployed separately by CI".to_owned(),
                 cost_estimate: "~$0.0001/sec active (~$0.36/hr) · $0 sleeping".to_owned(),
             },
             RuntimeDeployResource {
                 kind: "R2 Bucket".to_owned(),
                 name: R2_BUCKET.to_owned(),
-                spec: "Expiring /persist snapshots (7d TTL) & shared Cargo cache (14d TTL)".to_owned(),
+                spec: "Optional /persist snapshots and shared Cargo cache".to_owned(),
                 cost_estimate: "$0 up to 10 GB/mo ($0.015/GB-mo after, $0 egress)".to_owned(),
             },
             RuntimeDeployResource {
@@ -113,7 +116,7 @@ pub(crate) fn deploy_plan() -> RuntimeDeployPlan {
         ],
         cost_notes: vec![
             "Routine file & shell commands stay in Tier 1 isolates at $0 container cost; Linux containers only wake for native builds/tests (cargo, npm, pytest, git).".to_owned(),
-            "No Docker or Workers Paid plan? Nacho automatically falls back to Tier 1 isolate-only mode with zero container billing.".to_owned(),
+            "Desktop deployment requires cf 1.1.0 and GitHub CLI with attestation support.".to_owned(),
             "You can inspect all Nacho-deployed resources and put active sandboxes to sleep anytime here.".to_owned(),
         ],
         confirm_label: "Sign in & deploy to my Cloudflare".to_owned(),
@@ -122,16 +125,18 @@ pub(crate) fn deploy_plan() -> RuntimeDeployPlan {
     }
 }
 
-pub(crate) fn sync_update_state(
-    inv: &mut RuntimeDeploymentInventory,
-    config: &CloudflareConfig,
-) {
+pub(crate) fn sync_update_state(inv: &mut RuntimeDeploymentInventory, config: &CloudflareConfig) {
     let outdated = worker_outdated(config);
     inv.update_action = Some("update_worker".to_owned());
     inv.update_label = Some(update_button_label(outdated).to_owned());
     inv.update_available = outdated;
     if let Some(worker) = inv.resources.iter_mut().find(|r| r.kind == "Worker") {
-        worker.status = if outdated { "update available" } else { "deployed" }.to_owned();
+        worker.status = if outdated {
+            "update available"
+        } else {
+            "deployed"
+        }
+        .to_owned();
         worker.tone = if outdated { "warning" } else { "success" }.to_owned();
         worker.detail = Some(if outdated {
             format!("{} · newer Nacho runtime available", config.worker_url)
@@ -170,19 +175,24 @@ pub(crate) async fn fetch_inventory<H: Host>(
     let mut active_total = 0_u32;
     let mut standby_total = 0_u32;
     let mut total_instances = 0_u32;
-    let apps = list_nacho_containers(host).await;
+    let Ok(account) = crate::identity::resolve(host, Some(config), false).await else {
+        let mut inventory = baseline_inventory(config);
+        inventory.note =
+            Some("Sign in to the connected Cloudflare account to refresh inventory.".into());
+        return inventory;
+    };
+    let apps = list_nacho_containers(host, &account.id).await;
     for app in &apps {
-        let info = container_info(host, &app.id).await;
-        let instances = list_container_instances(host, &app.id).await;
-        let active = active_count(info.as_ref(), &instances, app.live_instances);
-        let standby = info.as_ref().map_or(0, |i| i.health.instances.healthy);
+        let instances = list_container_instances(host, &account.id, &app.id).await;
+        let active = active_count(&app.info.health.instances, &instances);
+        let standby = app.info.health.instances.healthy;
         active_total = active_total.saturating_add(active);
         standby_total = standby_total.saturating_add(standby);
         total_instances = total_instances.saturating_add(instances.len() as u32);
-        resources.push(container_app_resource(app, info.as_ref(), active, standby));
+        resources.push(container_app_resource(app, active, standby));
         append_sandbox_rows(&mut resources, &instances);
     }
-    if let Some(bucket) = fetch_nacho_r2_bucket(host).await {
+    if let Some(bucket) = fetch_nacho_r2_bucket(host, &account.id).await {
         resources.push(bucket);
     }
     let outdated = worker_outdated(config);
@@ -217,58 +227,6 @@ pub(crate) fn is_nacho_resource(name: &str) -> bool {
     trimmed == NACHO_PREFIX || trimmed.starts_with(&format!("{NACHO_PREFIX}-"))
 }
 
-pub(crate) fn parse_containers_list(output: &str) -> Vec<ContainerAppRow> {
-    let mut rows = Vec::new();
-    for cells in parse_table_rows(output) {
-        if cells.len() < 4 || cells[0].eq_ignore_ascii_case("ID") {
-            continue;
-        }
-        let name = cells[1].trim();
-        if !is_nacho_resource(name) {
-            continue;
-        }
-        let live_instances = cells[3].trim().parse::<u32>().unwrap_or(0);
-        rows.push(ContainerAppRow {
-            id: cells[0].trim().to_owned(),
-            name: name.to_owned(),
-            state: cells[2].trim().to_owned(),
-            live_instances,
-        });
-    }
-    rows
-}
-
-pub(crate) fn parse_container_instances(output: &str) -> Vec<SandboxInstanceRow> {
-    let mut rows = Vec::new();
-    for cells in parse_table_rows(output) {
-        if cells.len() < 4 || cells[0].eq_ignore_ascii_case("INSTANCE") {
-            continue;
-        }
-        let name = cells[1].trim();
-        if name.is_empty() || name == "-" {
-            continue;
-        }
-        rows.push(SandboxInstanceRow {
-            name: name.to_owned(),
-            state: cells[2].trim().to_owned(),
-            location: cells[3].trim().to_owned(),
-        });
-    }
-    rows
-}
-
-fn parse_table_rows(output: &str) -> Vec<Vec<&str>> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            let inner = trimmed.strip_prefix('│')?.strip_suffix('│')?;
-            let cells: Vec<&str> = inner.split('│').map(str::trim).collect();
-            (!cells.is_empty() && !cells[0].starts_with('─')).then_some(cells)
-        })
-        .collect()
-}
-
 fn worker_outdated(config: &CloudflareConfig) -> bool {
     config.worker_api < crate::provision::REQUIRED_WORKER_API
 }
@@ -291,7 +249,12 @@ fn core_resources(config: &CloudflareConfig) -> Vec<RuntimeDeployedResource> {
         RuntimeDeployedResource {
             kind: "Worker".to_owned(),
             name: NACHO_PREFIX.to_owned(),
-            status: if outdated { "update available" } else { "deployed" }.to_owned(),
+            status: if outdated {
+                "update available"
+            } else {
+                "deployed"
+            }
+            .to_owned(),
             detail: Some(if outdated {
                 format!("{} · newer Nacho runtime available", config.worker_url)
             } else {
@@ -318,20 +281,21 @@ fn core_resources(config: &CloudflareConfig) -> Vec<RuntimeDeployedResource> {
 
 fn container_app_resource(
     app: &ContainerAppRow,
-    info: Option<&ContainerInfoJson>,
     active: u32,
     standby: u32,
 ) -> RuntimeDeployedResource {
-    let detail = match info {
-        Some(meta) if meta.configuration.vcpu > 0 => Some(format!(
+    let meta = &app.info;
+    let detail = if meta.configuration.vcpu > 0 {
+        Some(format!(
             "{} vCPU · {} · {} disk · v{} · max {}",
             meta.configuration.vcpu,
             meta.configuration.memory,
             meta.configuration.disk.size,
             meta.version,
             meta.max_instances
-        )),
-        _ => Some(format!("state: {}", app.state)),
+        ))
+    } else {
+        Some(format!("state: {}", app.state))
     };
     RuntimeDeployedResource {
         kind: "Container App".to_owned(),
@@ -342,10 +306,7 @@ fn container_app_resource(
     }
 }
 
-fn append_sandbox_rows(
-    out: &mut Vec<RuntimeDeployedResource>,
-    instances: &[SandboxInstanceRow],
-) {
+fn append_sandbox_rows(out: &mut Vec<RuntimeDeployedResource>, instances: &[SandboxInstanceRow]) {
     let mut sorted = instances.to_vec();
     sorted.sort_by(|a, b| {
         let a_active = is_active_state(&a.state);
@@ -362,30 +323,26 @@ fn append_sandbox_rows(
         out.push(RuntimeDeployedResource {
             kind: "Sandbox".to_owned(),
             name: row.name,
-            status: if active { row.state } else { "sleeping".to_owned() },
+            status: if active {
+                row.state
+            } else {
+                "sleeping".to_owned()
+            },
             detail: loc,
             tone: if active { "success" } else { "muted" }.to_owned(),
         });
     }
 }
 
-fn active_count(
-    info: Option<&ContainerInfoJson>,
-    instances: &[SandboxInstanceRow],
-    fallback: u32,
-) -> u32 {
+fn active_count(counts: &ContainerInstancesJson, instances: &[SandboxInstanceRow]) -> u32 {
     let from_instances = instances
         .iter()
         .filter(|row| is_active_state(&row.state))
         .count() as u32;
-    let from_info = info.map_or(0, |meta| {
-        meta.health
-            .instances
-            .active
-            .max(meta.health.instances.assigned)
-            .max(meta.health.instances.starting)
-    });
-    from_instances.max(from_info).max(fallback)
+    from_instances
+        .max(counts.active)
+        .max(counts.assigned)
+        .max(counts.starting)
 }
 
 fn is_active_state(state: &str) -> bool {
@@ -405,88 +362,64 @@ fn inventory_note(app_count: usize, sandbox_count: u32) -> String {
     }
 }
 
-async fn list_nacho_containers<H: Host>(host: &H) -> Vec<ContainerAppRow> {
-    let Some(output) = run_wrangler(host, "containers list").await else {
-        return Vec::new();
-    };
-    parse_containers_list(&output)
+async fn query<H: Host>(host: &H, account: &str, command: Command<'_>) -> Option<Value> {
+    let output = cli::run(host, account, command).await.ok()?;
+    let mut value: Value = serde_json::from_str(&output).ok()?;
+    Some(value.get_mut("result").map(Value::take).unwrap_or(value))
 }
 
-async fn fetch_nacho_r2_bucket<H: Host>(host: &H) -> Option<RuntimeDeployedResource> {
-    let cmd = crate::provision::cf_or_wrangler_command("r2 buckets list", "r2 bucket list");
-    let output = run_shell_stdout(host, cmd).await?;
-    let present = parse_r2_bucket_present(&output, R2_BUCKET);
+fn rows<T: serde::de::DeserializeOwned>(value: Value, key: &str) -> Vec<T> {
+    value
+        .get(key)
+        .unwrap_or(&value)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| serde_json::from_value(item.clone()).ok())
+        .collect()
+}
+
+async fn list_nacho_containers<H: Host>(host: &H, account: &str) -> Vec<ContainerAppRow> {
+    let apps = query(host, account, Command::Containers)
+        .await
+        .unwrap_or_default();
+    rows::<ContainerAppRow>(apps, "applications")
+        .into_iter()
+        .filter(|app| {
+            is_nacho_resource(&app.name)
+                && !app.id.is_empty()
+                && app
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        .collect()
+}
+
+async fn list_container_instances<H: Host>(
+    host: &H,
+    account: &str,
+    id: &str,
+) -> Vec<SandboxInstanceRow> {
+    let result = query(host, account, Command::Instances(id))
+        .await
+        .unwrap_or_default();
+    rows(result, "instances")
+}
+
+async fn fetch_nacho_r2_bucket<H: Host>(
+    host: &H,
+    account: &str,
+) -> Option<RuntimeDeployedResource> {
+    let value = query(host, account, Command::Buckets).await?;
+    let present = rows::<Value>(value, "buckets")
+        .iter()
+        .any(|bucket| bucket["name"] == R2_BUCKET);
     present.then(|| RuntimeDeployedResource {
         kind: "R2 Bucket".to_owned(),
         name: R2_BUCKET.to_owned(),
-        status: "active · 7d/14d TTL".to_owned(),
-        detail: Some("/persist (7d expiry) & shared Cargo cache (14d expiry)".to_owned()),
+        status: "active".to_owned(),
+        detail: Some("/persist snapshots and shared Cargo cache".to_owned()),
         tone: "success".to_owned(),
     })
-}
-
-fn parse_r2_bucket_present(output: &str, name: &str) -> bool {
-    if let Some(raw) = extract_json_object(output)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
-        && let Some(arr) = val.get("buckets").and_then(serde_json::Value::as_array)
-    {
-        return arr
-            .iter()
-            .any(|b| b.get("name").and_then(serde_json::Value::as_str) == Some(name));
-    }
-    output.lines().any(|line| {
-        line.trim()
-            .strip_prefix("name:")
-            .is_some_and(|val| val.trim() == name)
-    })
-}
-
-async fn container_info<H: Host>(host: &H, id: &str) -> Option<ContainerInfoJson> {
-    if !is_safe_id(id) {
-        return None;
-    }
-    let output = run_wrangler(host, &format!("containers info {id}")).await?;
-    extract_json_object(&output).and_then(|raw| serde_json::from_str(raw).ok())
-}
-
-async fn list_container_instances<H: Host>(host: &H, id: &str) -> Vec<SandboxInstanceRow> {
-    if !is_safe_id(id) {
-        return Vec::new();
-    }
-    let Some(output) = run_wrangler(host, &format!("containers instances {id}")).await else {
-        return Vec::new();
-    };
-    parse_container_instances(&output)
-}
-
-fn extract_json_object(raw: &str) -> Option<&str> {
-    let start = raw.find('{')?;
-    let end = raw.rfind('}')?;
-    (end > start).then(|| &raw[start..=end])
-}
-
-fn is_safe_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-}
-
-async fn run_shell_stdout<H: Host>(host: &H, command: String) -> Option<String> {
-    let req = ShellRunReq {
-        cwd: ".".to_owned(),
-        command,
-        timeout_ms: Some(WRANGLER_TIMEOUT_MS),
-        session_id: None,
-        stdin: None,
-    };
-    let res: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &req)
-        .await
-        .ok()?;
-    (res.exit_code == 0).then_some(res.stdout)
-}
-
-async fn run_wrangler<H: Host>(host: &H, subcommand: &str) -> Option<String> {
-    let cmd = crate::provision::wrangler_shell_command(subcommand, false);
-    run_shell_stdout(host, cmd).await
 }

@@ -4,7 +4,7 @@ use nacho_contracts::accounts::UnregisterAccountReq;
 use nacho_contracts::agent::{LoopPhase, ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::runtime::{
-    ComputeSessionReq, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeAuthPrompt, RuntimeDeployPlan,
+    ComputeSessionReq, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeDeployPlan,
     RuntimeDeploymentInventory, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq,
     UnregisterRuntimeReq,
 };
@@ -18,7 +18,6 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::auth;
 use crate::cancel;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode, join2};
 use crate::inventory;
@@ -36,6 +35,10 @@ use crate::update;
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub(crate) struct CloudflareConfig {
     pub account: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub r2: Option<bool>,
     pub worker_url: String,
     #[serde(default)]
     pub api_token: Option<String>,
@@ -149,7 +152,7 @@ pub(crate) async fn dispatch<H: Host>(
     if method == "ui_action" {
         return ui_action(host, decode(input)?).await;
     }
-    if let Some(res) = dispatch_lifecycle(host, method, &input).await? {
+    if let Some(res) = dispatch_lifecycle(host, method).await? {
         return encode(&res);
     }
     dispatch_runtime(host, method, input).await
@@ -158,14 +161,11 @@ pub(crate) async fn dispatch<H: Host>(
 async fn dispatch_lifecycle<H: Host>(
     host: &H,
     method: &str,
-    payload: &Value,
 ) -> Result<Option<UiActionRes>, HostError> {
     let res = match method {
         "preview_deploy" => preview_deploy(host).await?,
         "confirm_deploy" => confirm_deploy(host).await?,
         "cancel_deploy" => cancel_deploy(host).await?,
-        "submit_auth_callback" => submit_auth_callback_with_url(host, payload, None).await?,
-        "cancel_auth" => cancel_auth(host).await?,
         "refresh_deployments" => refresh_deployments(host).await?,
         "update_worker" => update::run_update_worker(host).await?,
         "dismiss_worker_update" => update::dismiss_worker_update(host).await?,
@@ -199,7 +199,7 @@ async fn dispatch_runtime<H: Host>(
 }
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
-    let response = match dispatch_lifecycle(host, &request.action_id, &request.payload).await? {
+    let response = match dispatch_lifecycle(host, &request.action_id).await? {
         Some(res) => res,
         None => failed(format!("unsupported action {}", request.action_id)),
     };
@@ -331,99 +331,13 @@ pub(crate) async fn set_setup_phase<H: Host>(host: &H, detail: &str) -> Result<(
     emit_updated(host).await
 }
 
-pub(crate) async fn mark_signing_in<H: Host>(host: &H) -> Result<(), HostError> {
-    set_setup_phase(host, "Opening Cloudflare login...").await
-}
-
-pub(crate) async fn register_auth_prompt<H: Host>(
-    host: &H,
-    auth_url: String,
-    error: Option<String>,
-) -> Result<(), HostError> {
-    register_target_state(
-        host,
-        TargetState {
-            readiness: RuntimeReadiness::SettingUp,
-            status_detail: Some("Complete sign-in in your browser".to_owned()),
-            deploy_plan: None,
-            auth_prompt: Some(auth::auth_prompt(auth_url, error)),
-            inventory: None,
-        },
-    )
-    .await?;
-    emit_updated(host).await
-}
-
-pub(crate) async fn submit_auth_callback_with_url<H: Host>(
-    host: &H,
-    payload: &Value,
-    active_url: Option<String>,
-) -> Result<UiActionRes, HostError> {
-    let Some(raw) = auth::extract_callback_input(payload) else {
-        let msg = "Paste the localhost redirect URL from your browser.".to_owned();
-        if let Some(url) = active_url {
-            register_auth_prompt(host, url, Some(msg.clone())).await?;
-        }
-        return Ok(failed(msg));
-    };
-    if let Err(err) = auth::forward_callback(host, &raw).await {
-        if let Some(url) = active_url {
-            register_auth_prompt(host, url, Some(err.message.clone())).await?;
-        }
-        return Ok(failed(err.message));
-    }
-    set_setup_phase(host, "Completing Cloudflare sign-in...").await?;
-    Ok(UiActionRes {
-        ok: true,
-        message: Some("Completing Cloudflare sign-in and deployment...".to_owned()),
-        data: json!({ "callback_forwarded": true }),
-    })
-}
-
-pub(crate) async fn cancel_auth<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
-    emit_updated(host).await?;
-    Ok(done(json!({ "cancelled": true })))
-}
-
-pub(crate) async fn provision_and_finish<H: Host>(
-    host: &H,
-    account: String,
-) -> Result<UiActionRes, HostError> {
-    set_setup_phase(host, "Deploying Cloudflare Worker...").await?;
-    let provisioned = match provision::provision(host, account).await {
-        Ok(provisioned) => provisioned,
-        Err(error) => return fail(host, error.message).await,
-    };
-    finish_sign_in(
-        host,
-        CloudflareConfig {
-            account: provisioned.account,
-            worker_url: provisioned.worker_url,
-            api_token: Some(provisioned.api_token),
-            worker_api: provision::REQUIRED_WORKER_API,
-        },
-    )
-    .await
-}
-
-#[cfg(feature = "native")]
-pub(crate) async fn complete_after_login<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    let account = match provision::whoami(host).await {
-        Ok(Some(account)) => account,
-        Ok(None) => return fail(host, "Cloudflare sign-in was not completed.".to_owned()).await,
-        Err(error) => return fail(host, error.message).await,
-    };
-    provision_and_finish(host, account).await
-}
-
 async fn sign_in<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    mark_signing_in(host).await?;
-    let account = match provision::login(host).await {
-        Ok(account) => account,
-        Err(error) => return fail(host, error.message).await,
-    };
-    provision_and_finish(host, account).await
+    let existing = store::get(host, NAMESPACE, CONFIG_KEY).await?;
+    set_setup_phase(host, "Checking Cloudflare sign-in...").await?;
+    match provision::deploy_worker(host, existing, true).await {
+        Ok(config) => finish_sign_in(host, config).await,
+        Err(error) => fail(host, error.message).await,
+    }
 }
 
 async fn finish_sign_in<H: Host>(
@@ -971,7 +885,6 @@ struct TargetState {
     readiness: RuntimeReadiness,
     status_detail: Option<String>,
     deploy_plan: Option<RuntimeDeployPlan>,
-    auth_prompt: Option<RuntimeAuthPrompt>,
     inventory: Option<RuntimeDeploymentInventory>,
 }
 
@@ -986,7 +899,6 @@ async fn register_target<H: Host>(
             readiness,
             status_detail,
             deploy_plan: None,
-            auth_prompt: None,
             inventory: None,
         },
     )
@@ -1006,7 +918,6 @@ pub(crate) async fn register_target_full<H: Host>(
             readiness,
             status_detail,
             deploy_plan,
-            auth_prompt: None,
             inventory,
         },
     )
@@ -1063,7 +974,7 @@ fn target(state: TargetState) -> RuntimeTarget {
         connect_label: Some("Review & deploy".to_owned()),
         disconnect_action: Some("sign_out".to_owned()),
         deploy_plan: state.deploy_plan,
-        auth_prompt: state.auth_prompt,
+        auth_prompt: None,
         inventory: state.inventory,
     }
 }

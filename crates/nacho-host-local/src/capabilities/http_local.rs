@@ -883,7 +883,7 @@ fn extract_nacho_sync(line: &str) -> Option<SyncOp> {
 
 fn is_binary_response(headers: &BTreeMap<String, String>, url: &str) -> bool {
     let url_path = url.split('?').next().unwrap_or(url);
-    if url_path.ends_with(".wasm") {
+    if url_path.ends_with(".wasm") || url_path.ends_with(".tar.gz") {
         return true;
     }
     headers

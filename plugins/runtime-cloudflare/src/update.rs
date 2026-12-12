@@ -167,7 +167,7 @@ pub(crate) async fn run_update_worker<H: Host>(host: &H) -> Result<UiActionRes, 
     };
     mark_updating(host).await;
     set_setup_phase(host, "Updating Cloudflare Worker...").await?;
-    match deploy_and_persist(host, config.clone()).await {
+    match deploy_and_persist(host, config.clone(), true).await {
         Ok(updated) => Ok(UiActionRes {
             ok: true,
             message: Some("Cloudflare Worker updated".to_owned()),
@@ -210,7 +210,7 @@ pub(crate) async fn ensure_worker_current<H: Host>(
     }
     mark_updating(host).await;
     let _ = set_setup_phase(host, "Updating Cloudflare Worker...").await;
-    match deploy_and_persist(host, config.clone()).await {
+    match deploy_and_persist(host, config.clone(), false).await {
         Ok(updated) => updated,
         Err(err) => {
             restore_after_failed_update(host, &config, &err.message).await;
@@ -221,11 +221,10 @@ pub(crate) async fn ensure_worker_current<H: Host>(
 
 async fn deploy_and_persist<H: Host>(
     host: &H,
-    mut config: CloudflareConfig,
+    config: CloudflareConfig,
+    interactive: bool,
 ) -> Result<CloudflareConfig, HostError> {
-    let worker_url = provision::redeploy(host, &config.worker_url).await?;
-    config.worker_url = worker_url;
-    config.worker_api = REQUIRED_WORKER_API;
+    let config = provision::deploy_worker(host, Some(config), interactive).await?;
     persist_ready(host, &config, None).await?;
     mark_succeeded(host).await;
     Ok(config)
