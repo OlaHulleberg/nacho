@@ -77,12 +77,11 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
         join2(state::load(host), join2(runtime::load(host), load_accounts(host))).await;
     let studio = studio?;
     let (views, sidebar_ui) = join2(load_shell_views(host), state::load_sidebar_ui(host)).await;
-    let updates = navigation::updates(host).await;
-    let dock = profile::dock(&studio, &runtimes, &accounts, &views, updates);
+    let dock = profile::dock(&studio, &runtimes, &accounts, &views);
     let mut root = if studio.sidebar_open {
-        let ((mut sessions, projects), provider_icon) = join2(
+        let ((mut sessions, projects), (provider_icon, updates)) = join2(
             join2(load_sessions(host), projects::load(host)),
-            load_provider_icon(host),
+            join2(load_provider_icon(host), navigation::updates(host)),
         )
         .await;
         navigation::apply_titles(&studio, &mut sessions);
