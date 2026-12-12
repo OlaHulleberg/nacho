@@ -40,6 +40,8 @@ pub struct RepoPluginEntry {
     pub size_bytes: u64,
     #[serde(default)]
     pub source_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +227,7 @@ mod tests {
                 sha256: sha256_hex(b"wasm"),
                 size_bytes: 4,
                 source_url: String::new(),
+                icon: None,
             }],
         };
         let signed_authed = sign_payload(authed, &key).expect("sign authed");

@@ -51,6 +51,11 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
         .with_method_class(services::RUNTIMES, "resume", CallClass::Stream)
         .with_method_class(services::SANDBOXES, "exec", CallClass::Stream)
         .with_method_class(services::ACP_REMOTE, "run_external_turn", CallClass::Stream)
+        .with_method_class(services::PROVIDERS, "refresh_models", CallClass::LongRunning)
+        .with_method_class(services::PROVIDERS, "sync_stale_models", CallClass::LongRunning)
+        .with_method_class(services::PROVIDERS, "sync_models", CallClass::LongRunning)
+        .with_method_class(services::PROVIDERS, "save_provider", CallClass::LongRunning)
+        .with_method_class(services::PROVIDERS, "test_provider", CallClass::LongRunning)
         .with_method_class(services::RPC, "handle", CallClass::Stream);
 
     for service in [services::LLM, services::ORCHESTRATION, services::SWARM] {
@@ -110,8 +115,8 @@ pub async fn boot_full_kernel_with_policy(
     policy: DispatchPolicy,
 ) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
     let loader = Arc::new(WasmtimeLoader::new(tokio::runtime::Handle::current())?);
-    let kernel = Kernel::with_loader_and_policy(loader, policy);
-    mount_host_capabilities(&kernel, db_path).await?;
+    let kernel = Kernel::with_loader_and_policy(Arc::clone(&loader) as Arc<dyn nacho_kernel::PluginLoader>, policy);
+    let kernel_control = mount_host_capabilities(&kernel, db_path, loader).await?;
     mount_standard_plugins(&kernel).await?;
     let rpc = Arc::new(RpcAcpPlugin::new());
     kernel
@@ -121,13 +126,17 @@ pub async fn boot_full_kernel_with_policy(
         )
         .await?;
     if !safe_mode {
-        crate::capabilities::kernel_control::apply_persisted_wasm(&kernel).await;
+        kernel_control.apply_persisted_wasm().await;
         crate::capabilities::kernel_control::apply_persisted_disabled(&kernel).await;
     }
     Ok((kernel, rpc))
 }
 
-async fn mount_host_capabilities(kernel: &Kernel, db_path: Option<&Path>) -> Result<(), KernelError> {
+async fn mount_host_capabilities(
+    kernel: &Kernel,
+    db_path: Option<&Path>,
+    loader: Arc<WasmtimeLoader>,
+) -> Result<Arc<KernelControlPlugin>, KernelError> {
     let storage = match db_path {
         Some(path) => SqliteStoragePlugin::open(path)?,
         None => SqliteStoragePlugin::in_memory()?,
@@ -150,10 +159,14 @@ async fn mount_host_capabilities(kernel: &Kernel, db_path: Option<&Path>) -> Res
     kernel
         .register_plugin(Arc::new(LocalAppUpdatePlugin::new()), Payload::empty())
         .await?;
+    let kernel_control = Arc::new(KernelControlPlugin::with_loader(kernel.clone(), loader));
     kernel
-        .register_plugin(Arc::new(KernelControlPlugin::new(kernel.clone())), Payload::empty())
+        .register_plugin(
+            Arc::clone(&kernel_control) as Arc<dyn nacho_kernel::PluginInstance>,
+            Payload::empty(),
+        )
         .await?;
-    Ok(())
+    Ok(kernel_control)
 }
 
 async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {

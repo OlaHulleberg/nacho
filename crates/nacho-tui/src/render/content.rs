@@ -19,6 +19,7 @@ pub fn render(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Buff
                     value,
                     tone: *tone,
                     bold: *bold,
+                    truncate: false,
                     color: None,
                 },
                 area,
@@ -32,6 +33,7 @@ pub fn render(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Buff
                     value,
                     tone: *tone,
                     bold: false,
+                    truncate: false,
                     color: None,
                 },
                 area,
@@ -67,6 +69,7 @@ fn render_rich_text(ctx: &RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Bu
         size,
         tone,
         bold,
+        truncate,
         color,
         weight,
         ..
@@ -83,6 +86,7 @@ fn render_rich_text(ctx: &RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut Bu
             value,
             tone: *tone,
             bold: is_bold,
+            truncate: *truncate,
             color: color.as_deref(),
         },
         area,
@@ -130,6 +134,7 @@ struct TextStyle<'a> {
     value: &'a str,
     tone: UiTone,
     bold: bool,
+    truncate: bool,
     color: Option<&'a str>,
 }
 
@@ -145,7 +150,7 @@ fn render_text(ctx: &RenderCtx<'_>, spec: TextStyle<'_>, area: Rect, buf: &mut B
     if spec.bold {
         style = style.add_modifier(Modifier::BOLD);
     }
-    if area.height <= 1 {
+    if area.height <= 1 || spec.truncate {
         let single =
             markdown::truncate(spec.value.lines().next().unwrap_or(""), usize::from(area.width));
         Paragraph::new(single).style(style).render(area, buf);

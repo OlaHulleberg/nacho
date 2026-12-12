@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -12,12 +13,20 @@ use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, P
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::WasmtimeLoader;
 
 const PLUGIN_ID: &str = "nacho.host.kernel-control";
 const VERSION: &str = "0.1.0";
 const STORAGE_NAMESPACE: &str = "kernel";
 const WASM_NAMESPACE: &str = "kernel_wasm";
+const WASM_META_NAMESPACE: &str = "kernel_wasm_meta";
 const DISABLED_KEY: &str = "disabled_plugins";
+
+type PersistedCache = Arc<RwLock<Option<BTreeMap<String, PersistedPluginEntry>>>>;
+type CompileOutcome = (String, Result<Arc<dyn PluginInstance>, KernelError>);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredWasmRecord {
@@ -27,13 +36,57 @@ struct StoredWasmRecord {
     size_bytes: u64,
 }
 
+impl StoredWasmRecord {
+    fn meta(&self) -> PersistedPluginEntry {
+        PersistedPluginEntry {
+            plugin_id: self.plugin_id.clone(),
+            sha256: self.sha256.clone(),
+            size_bytes: self.size_bytes,
+        }
+    }
+}
+
 pub struct KernelControlPlugin {
     kernel: Kernel,
+    loader: Option<Arc<WasmtimeLoader>>,
+    persisted_cache: PersistedCache,
 }
 
 impl KernelControlPlugin {
     pub fn new(kernel: Kernel) -> Self {
-        Self { kernel }
+        Self {
+            kernel,
+            loader: None,
+            persisted_cache: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub(crate) fn with_loader(kernel: Kernel, loader: Arc<WasmtimeLoader>) -> Self {
+        Self {
+            kernel,
+            loader: Some(loader),
+            persisted_cache: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub(crate) async fn apply_persisted_wasm(&self) {
+        let records = load_persisted_records(&self.kernel).await;
+        let meta_entries = sync_persisted_meta_on_boot(&self.kernel, &records).await;
+        set_persisted_cache(&self.persisted_cache, meta_entries);
+        if records.is_empty() {
+            return;
+        }
+        let compiled = compile_persisted_concurrently(&self.kernel, self.loader.as_ref(), records).await;
+        for instance in order_by_dependencies(compiled) {
+            let plugin_id = instance.describe().id;
+            if let Err(error) = self
+                .kernel
+                .load_or_reload_instance(instance, Payload::empty())
+                .await
+            {
+                tracing::warn!(plugin = %plugin_id, error = %error, "failed to restore persisted wasm plugin");
+            }
+        }
     }
 
     async fn status(&self) -> Result<Payload, KernelError> {
@@ -51,8 +104,12 @@ impl KernelControlPlugin {
     async fn load_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: PluginLoadReq = input.parse_json()?;
         let bytes = decode_wasm(&request.wasm_base64)?;
-        let (plugin_id, reloaded) = load_or_reload_bytes(&self.kernel, &bytes).await?;
-        persist_wasm(&self.kernel, &plugin_id, &bytes).await;
+        let instance = load_wasm_instance(&self.kernel, self.loader.as_ref(), &bytes).await?;
+        let (plugin_id, reloaded) = self
+            .kernel
+            .load_or_reload_instance(instance, Payload::empty())
+            .await?;
+        persist_wasm(&self.kernel, &self.persisted_cache, &plugin_id, &bytes).await;
         set_disabled_flag(&self.kernel, &plugin_id, false).await;
         emit_ui_updated(&self.kernel).await;
         Payload::json(&json!({ "plugin_id": plugin_id, "reloaded": reloaded }))
@@ -66,8 +123,12 @@ impl KernelControlPlugin {
         }
         let bytes = std::fs::read(trimmed)
             .map_err(|error| KernelError::plugin("read_failed", format!("{trimmed}: {error}")))?;
-        let (plugin_id, reloaded) = load_or_reload_bytes(&self.kernel, &bytes).await?;
-        persist_wasm(&self.kernel, &plugin_id, &bytes).await;
+        let instance = load_wasm_instance(&self.kernel, self.loader.as_ref(), &bytes).await?;
+        let (plugin_id, reloaded) = self
+            .kernel
+            .load_or_reload_instance(instance, Payload::empty())
+            .await?;
+        persist_wasm(&self.kernel, &self.persisted_cache, &plugin_id, &bytes).await;
         set_disabled_flag(&self.kernel, &plugin_id, false).await;
         emit_ui_updated(&self.kernel).await;
         Payload::json(&json!({ "plugin_id": plugin_id, "reloaded": reloaded }))
@@ -76,10 +137,11 @@ impl KernelControlPlugin {
     async fn reload_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: PluginReloadReq = input.parse_json()?;
         let bytes = decode_wasm(&request.wasm_base64)?;
+        let instance = load_wasm_instance(&self.kernel, self.loader.as_ref(), &bytes).await?;
         self.kernel
-            .reload_bytes(&request.plugin_id, &bytes, None)
+            .reload_plugin(&request.plugin_id, instance, None)
             .await?;
-        persist_wasm(&self.kernel, &request.plugin_id, &bytes).await;
+        persist_wasm(&self.kernel, &self.persisted_cache, &request.plugin_id, &bytes).await;
         emit_ui_updated(&self.kernel).await;
         Payload::json(&json!({ "reloaded": request.plugin_id }))
     }
@@ -103,7 +165,7 @@ impl KernelControlPlugin {
     async fn unload_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: PluginUnloadReq = input.parse_json()?;
         set_disabled_flag(&self.kernel, &request.plugin_id, false).await;
-        delete_persisted_wasm(&self.kernel, &request.plugin_id).await;
+        delete_persisted_wasm(&self.kernel, &self.persisted_cache, &request.plugin_id).await;
         self.kernel.unload(&request.plugin_id).await?;
         emit_ui_updated(&self.kernel).await;
         Payload::json(&json!({ "unloaded": request.plugin_id }))
@@ -111,21 +173,13 @@ impl KernelControlPlugin {
 
     async fn revert_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: PluginRevertReq = input.parse_json()?;
-        delete_persisted_wasm(&self.kernel, &request.plugin_id).await;
+        delete_persisted_wasm(&self.kernel, &self.persisted_cache, &request.plugin_id).await;
         emit_ui_updated(&self.kernel).await;
         Payload::json(&json!({ "reverted": request.plugin_id }))
     }
 
     async fn list_persisted(&self) -> Result<Payload, KernelError> {
-        let records = load_persisted_records(&self.kernel).await;
-        let plugins = records
-            .into_iter()
-            .map(|rec| PersistedPluginEntry {
-                plugin_id: rec.plugin_id,
-                sha256: rec.sha256,
-                size_bytes: rec.size_bytes,
-            })
-            .collect();
+        let plugins = read_persisted_entries(&self.kernel, &self.persisted_cache).await;
         Payload::json(&PersistedPluginsRes {
             contracts_version: CONTRACTS_VERSION.to_owned(),
             plugins,
@@ -138,11 +192,18 @@ impl KernelControlPlugin {
         let plugin_id = request.plugin_id;
         let target = plugin_id.clone();
         let kernel = self.kernel.clone();
+        let loader = self.loader.clone();
+        let cache = Arc::clone(&self.persisted_cache);
         std::mem::drop(tokio::spawn(async move {
             tokio::task::yield_now().await;
-            match kernel.reload_bytes(&target, &bytes, None).await {
+            let loaded = load_wasm_instance(&kernel, loader.as_ref(), &bytes).await;
+            let reloaded = match loaded {
+                Ok(instance) => kernel.reload_plugin(&target, instance, None).await,
+                Err(error) => Err(error),
+            };
+            match reloaded {
                 Ok(()) => {
-                    persist_wasm(&kernel, &target, &bytes).await;
+                    persist_wasm(&kernel, &cache, &target, &bytes).await;
                     emit_ui_updated(&kernel).await;
                 }
                 Err(error) => {
@@ -208,8 +269,33 @@ impl PluginInstance for KernelControlPlugin {
     }
 }
 
-pub(crate) async fn apply_persisted_wasm(kernel: &Kernel) {
-    let records = load_persisted_records(kernel).await;
+async fn load_wasm_instance(
+    kernel: &Kernel,
+    loader: Option<&Arc<WasmtimeLoader>>,
+    bytes: &[u8],
+) -> Result<Arc<dyn PluginInstance>, KernelError> {
+    if let Some(wasm_loader) = loader {
+        let instance = wasm_loader.load_async(bytes).await?;
+        return Ok(instance);
+    }
+    let kernel_clone = kernel.clone();
+    let owned = bytes.to_vec();
+    tokio::task::spawn_blocking(move || kernel_clone.load_instance_bytes(&owned))
+        .await
+        .map_err(|error| KernelError::Loader(format!("wasm compile task failed: {error}")))?
+}
+
+async fn compile_persisted_concurrently(
+    kernel: &Kernel,
+    loader: Option<&Arc<WasmtimeLoader>>,
+    records: Vec<StoredWasmRecord>,
+) -> Vec<Arc<dyn PluginInstance>> {
+    let parallelism = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 16))
+        .unwrap_or(4);
+    let permits = Arc::new(Semaphore::new(parallelism));
+    let mut tasks: JoinSet<CompileOutcome> = JoinSet::new();
+
     for rec in records {
         let Ok(bytes) = decode_wasm(&rec.wasm_base64) else {
             tracing::warn!(plugin = %rec.plugin_id, "invalid persisted wasm base64");
@@ -219,39 +305,212 @@ pub(crate) async fn apply_persisted_wasm(kernel: &Kernel) {
             tracing::warn!(plugin = %rec.plugin_id, "persisted wasm checksum mismatch");
             continue;
         }
-        if let Err(error) = load_or_reload_bytes(kernel, &bytes).await {
-            tracing::warn!(plugin = %rec.plugin_id, error = %error, "failed to restore persisted wasm plugin");
+        let permit_pool = Arc::clone(&permits);
+        let kernel_clone = kernel.clone();
+        let loader_clone = loader.cloned();
+        let plugin_id = rec.plugin_id;
+        tasks.spawn(async move {
+            let Ok(_permit) = permit_pool.acquire_owned().await else {
+                return (
+                    plugin_id,
+                    Err(KernelError::Loader("wasm compile semaphore closed".to_owned())),
+                );
+            };
+            let result = load_wasm_instance(&kernel_clone, loader_clone.as_ref(), &bytes).await;
+            (plugin_id, result)
+        });
+    }
+
+    let mut instances = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok((_, Ok(instance))) => instances.push(instance),
+            Ok((plugin_id, Err(error))) => {
+                tracing::warn!(plugin = %plugin_id, error = %error, "failed to compile persisted wasm plugin");
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "persisted wasm compile task panicked");
+            }
         }
+    }
+    instances
+}
+
+fn build_dependency_graph(manifests: &[Manifest]) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let count = manifests.len();
+    let mut provider_idx: HashMap<&str, usize> = HashMap::new();
+    for (idx, manifest) in manifests.iter().enumerate() {
+        for service in &manifest.provides {
+            provider_idx.insert(service.as_str(), idx);
+        }
+    }
+    let mut indegree = vec![0_usize; count];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (idx, manifest) in manifests.iter().enumerate() {
+        let mut seen = BTreeSet::new();
+        for req in &manifest.requires {
+            if let Some(&dep) = provider_idx.get(req.as_str())
+                && dep != idx
+                && seen.insert(dep)
+            {
+                dependents[dep].push(idx);
+                indegree[idx] += 1;
+            }
+        }
+    }
+    (indegree, dependents)
+}
+
+fn order_by_dependencies(instances: Vec<Arc<dyn PluginInstance>>) -> Vec<Arc<dyn PluginInstance>> {
+    let mut items: Vec<(Manifest, Arc<dyn PluginInstance>)> = instances
+        .into_iter()
+        .map(|inst| (inst.describe(), inst))
+        .collect();
+    items.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+
+    let manifests: Vec<Manifest> = items.iter().map(|(m, _)| m.clone()).collect();
+    let (mut indegree, dependents) = build_dependency_graph(&manifests);
+    let mut queue: VecDeque<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &deg)| (deg == 0).then_some(idx))
+        .collect();
+    let mut order = Vec::with_capacity(items.len());
+    let mut placed = vec![false; items.len()];
+    while let Some(idx) = queue.pop_front() {
+        placed[idx] = true;
+        order.push(idx);
+        for &next in &dependents[idx] {
+            indegree[next] -= 1;
+            if indegree[next] == 0 {
+                queue.push_back(next);
+            }
+        }
+    }
+    for (idx, was_placed) in placed.into_iter().enumerate() {
+        if !was_placed {
+            order.push(idx);
+        }
+    }
+
+    let mut slots: Vec<Option<Arc<dyn PluginInstance>>> =
+        items.into_iter().map(|(_, inst)| Some(inst)).collect();
+    order
+        .into_iter()
+        .filter_map(|idx| slots[idx].take())
+        .collect()
+}
+
+fn set_persisted_cache(cache: &PersistedCache, entries: BTreeMap<String, PersistedPluginEntry>) {
+    *cache.write().unwrap_or_else(PoisonError::into_inner) = Some(entries);
+}
+
+fn upsert_persisted_cache(cache: &PersistedCache, entry: PersistedPluginEntry) {
+    let mut guard = cache.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some(map) = guard.as_mut() {
+        map.insert(entry.plugin_id.clone(), entry);
     }
 }
 
-async fn load_or_reload_bytes(
+fn remove_persisted_cache(cache: &PersistedCache, plugin_id: &str) {
+    let mut guard = cache.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some(map) = guard.as_mut() {
+        map.remove(plugin_id);
+    }
+}
+
+async fn read_persisted_entries(
     kernel: &Kernel,
-    bytes: &[u8],
-) -> Result<(String, bool), KernelError> {
-    match kernel.load_bytes(bytes, Payload::empty()).await {
-        Ok(id) => Ok((id, false)),
-        Err(KernelError::AlreadyRegistered(id)) => {
-            kernel.reload_bytes(&id, bytes, None).await?;
-            Ok((id, true))
+    cache: &PersistedCache,
+) -> Vec<PersistedPluginEntry> {
+    {
+        let guard = cache.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(map) = guard.as_ref() {
+            return map.values().cloned().collect();
         }
-        Err(error) => Err(error),
     }
+    let meta = load_persisted_meta(kernel).await;
+    let map = if meta.is_empty() {
+        backfill_persisted_meta(kernel).await
+    } else {
+        meta
+    };
+    let entries: Vec<PersistedPluginEntry> = map.values().cloned().collect();
+    set_persisted_cache(cache, map);
+    entries
 }
 
-async fn persist_wasm(kernel: &Kernel, plugin_id: &str, bytes: &[u8]) {
+async fn sync_persisted_meta_on_boot(
+    kernel: &Kernel,
+    records: &[StoredWasmRecord],
+) -> BTreeMap<String, PersistedPluginEntry> {
+    let existing = load_persisted_meta(kernel).await;
+    let mut desired = BTreeMap::new();
+    for rec in records {
+        let meta = rec.meta();
+        if existing.get(&meta.plugin_id) != Some(&meta) {
+            put_persisted_meta(kernel, &meta).await;
+        }
+        desired.insert(meta.plugin_id.clone(), meta);
+    }
+    for stale_id in existing.keys() {
+        if !desired.contains_key(stale_id) {
+            delete_persisted_meta(kernel, stale_id).await;
+        }
+    }
+    desired
+}
+
+async fn backfill_persisted_meta(kernel: &Kernel) -> BTreeMap<String, PersistedPluginEntry> {
+    let records = load_persisted_records(kernel).await;
+    let mut entries = BTreeMap::new();
+    for rec in records {
+        let meta = rec.meta();
+        put_persisted_meta(kernel, &meta).await;
+        entries.insert(meta.plugin_id.clone(), meta);
+    }
+    entries
+}
+
+async fn persist_wasm(kernel: &Kernel, cache: &PersistedCache, plugin_id: &str, bytes: &[u8]) {
     let record = StoredWasmRecord {
         plugin_id: plugin_id.to_owned(),
         wasm_base64: STANDARD.encode(bytes),
         sha256: sha256_hex(bytes),
         size_bytes: bytes.len() as u64,
     };
-    let Ok(value) = serde_json::to_value(&record) else {
+    let meta = record.meta();
+    if let Ok(value) = serde_json::to_value(&record)
+        && let Ok(input) = Payload::json(&KvPutReq {
+            namespace: WASM_NAMESPACE.to_owned(),
+            key: plugin_id.to_owned(),
+            value,
+        })
+    {
+        let _ = kernel.call_service(services::STORAGE, "kv_put", input).await;
+    }
+    put_persisted_meta(kernel, &meta).await;
+    upsert_persisted_cache(cache, meta);
+}
+
+async fn delete_persisted_wasm(kernel: &Kernel, cache: &PersistedCache, plugin_id: &str) {
+    if let Ok(input) = Payload::json(&KvDeleteReq {
+        namespace: WASM_NAMESPACE.to_owned(),
+        key: plugin_id.to_owned(),
+    }) {
+        let _ = kernel.call_service(services::STORAGE, "kv_delete", input).await;
+    }
+    delete_persisted_meta(kernel, plugin_id).await;
+    remove_persisted_cache(cache, plugin_id);
+}
+
+async fn put_persisted_meta(kernel: &Kernel, meta: &PersistedPluginEntry) {
+    let Ok(value) = serde_json::to_value(meta) else {
         return;
     };
     let Ok(input) = Payload::json(&KvPutReq {
-        namespace: WASM_NAMESPACE.to_owned(),
-        key: plugin_id.to_owned(),
+        namespace: WASM_META_NAMESPACE.to_owned(),
+        key: meta.plugin_id.clone(),
         value,
     }) else {
         return;
@@ -259,14 +518,34 @@ async fn persist_wasm(kernel: &Kernel, plugin_id: &str, bytes: &[u8]) {
     let _ = kernel.call_service(services::STORAGE, "kv_put", input).await;
 }
 
-async fn delete_persisted_wasm(kernel: &Kernel, plugin_id: &str) {
+async fn delete_persisted_meta(kernel: &Kernel, plugin_id: &str) {
     let Ok(input) = Payload::json(&KvDeleteReq {
-        namespace: WASM_NAMESPACE.to_owned(),
+        namespace: WASM_META_NAMESPACE.to_owned(),
         key: plugin_id.to_owned(),
     }) else {
         return;
     };
     let _ = kernel.call_service(services::STORAGE, "kv_delete", input).await;
+}
+
+async fn load_persisted_meta(kernel: &Kernel) -> BTreeMap<String, PersistedPluginEntry> {
+    let Ok(input) = Payload::json(&KvListReq {
+        namespace: WASM_META_NAMESPACE.to_owned(),
+        prefix: String::new(),
+    }) else {
+        return BTreeMap::new();
+    };
+    let Ok(output) = kernel.call_service(services::STORAGE, "kv_list", input).await else {
+        return BTreeMap::new();
+    };
+    let Ok(res) = output.parse_json::<KvListRes>() else {
+        return BTreeMap::new();
+    };
+    res.entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value::<PersistedPluginEntry>(entry.value).ok())
+        .map(|entry| (entry.plugin_id.clone(), entry))
+        .collect()
 }
 
 async fn load_persisted_records(kernel: &Kernel) -> Vec<StoredWasmRecord> {

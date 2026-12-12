@@ -45,6 +45,108 @@ pub(crate) fn tab_bar(
     )
 }
 
+pub(crate) fn breadcrumb(view: &PluginsViewState, detail_name: Option<&str>) -> Option<UiNode> {
+    let has_collection = view.collection.is_some();
+    let has_category = view.tab == "all" && view.category != "all";
+    if detail_name.is_none() && !has_collection && !has_category {
+        return None;
+    }
+    let root_tab = if has_collection {
+        "collections"
+    } else {
+        view.tab.as_str()
+    };
+    let mut parts = vec![crumb_link(
+        "plugins-crumb-root",
+        tab_label(root_tab),
+        Some("arrow-left"),
+        "set_plugin_tab",
+        json!({ "tab": root_tab }),
+    )];
+    append_scope_crumb(view, detail_name.is_some(), &mut parts);
+    if let Some(name) = detail_name {
+        parts.push(crumb_sep());
+        parts.push(nodes::bold(name, TextSize::Sm, UiTone::Default));
+    }
+    Some(nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            padding_x: Some(20),
+            padding_y: Some(6),
+            border: Some(BorderSide::Bottom),
+            align: Some(Align::Center),
+            ..Default::default()
+        },
+        vec![nodes::row(4, parts)],
+    ))
+}
+
+fn append_scope_crumb(view: &PluginsViewState, has_detail: bool, parts: &mut Vec<UiNode>) {
+    if let Some(scene) = view.collection {
+        let name = collections::guide_name(scene);
+        parts.push(crumb_sep());
+        parts.push(if has_detail {
+            crumb_link(
+                "plugins-crumb-collection",
+                &name,
+                None,
+                "browse_plugins",
+                json!({ "collection": scene }),
+            )
+        } else {
+            nodes::bold(name, TextSize::Sm, UiTone::Default)
+        });
+    } else if view.tab == "all" && view.category != "all" {
+        let cat_label = catalog::title(&view.category);
+        parts.push(crumb_sep());
+        parts.push(if has_detail {
+            crumb_link(
+                "plugins-crumb-category",
+                &cat_label,
+                None,
+                "set_plugin_category",
+                json!({ "category": &view.category }),
+            )
+        } else {
+            nodes::bold(cat_label, TextSize::Sm, UiTone::Default)
+        });
+    }
+}
+
+fn crumb_link(
+    id: &str,
+    label: &str,
+    icon: Option<&str>,
+    action: &str,
+    payload: Value,
+) -> UiNode {
+    let mut builder = Action::new(id, SERVICE, action)
+        .label(label)
+        .variant(ButtonVariant::Ghost)
+        .payload(payload);
+    if let Some(name) = icon {
+        builder = builder.icon(name);
+    }
+    builder.build()
+}
+
+fn crumb_sep() -> UiNode {
+    nodes::text("/", TextSize::Sm, UiTone::Muted)
+}
+
+fn tab_label(tab: &str) -> &'static str {
+    match tab {
+        "discover" => "Discover",
+        "collections" => "Collections",
+        "all" => "All plugins",
+        "installed" => "Installed",
+        "updates" => "Updates",
+        "repos" => "Repositories",
+        "local" => "Load local WASM",
+        _ => "Customize",
+    }
+}
+
 fn tab_button(
     tab: &str,
     label: &str,

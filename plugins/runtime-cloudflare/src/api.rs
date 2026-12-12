@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::accounts::UnregisterAccountReq;
-use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
+use nacho_contracts::agent::{LoopPhase, ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::runtime::{
     ComputeSessionReq, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeAuthPrompt, RuntimeDeployPlan,
@@ -405,6 +405,7 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     begin_turn_local(host, &request).await?;
     let config = update::ensure_worker_current(host, config, Some(&request.session_id)).await;
     let result = run_turn_synced(host, &config, &request).await;
+    let was_cancelled = cancel::is_locally_cancelled(host, &request.session_id).await;
     finish_turn_local(host, &request.session_id).await;
     let (needs_events, pull_pool) = match &result {
         Ok(out) => (out.needs_event_sync, out.turn.step > 1),
@@ -415,6 +416,18 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
         Ok(outcome) => {
             emit_updated(host).await?;
             encode(&outcome.turn)
+        }
+        Err(_) if was_cancelled => {
+            emit_updated(host).await?;
+            encode(&TurnRes {
+                session_id: request.session_id,
+                turn_id: 0,
+                step: 0,
+                phase: LoopPhase::Completed {
+                    answer: "Stopped.".to_owned(),
+                },
+                steps_executed: 0,
+            })
         }
         Err(error) => {
             record_turn_error(host, &request.session_id, &error).await?;
@@ -462,6 +475,7 @@ async fn run_turn_synced<H: Host>(
 }
 
 async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(), HostError> {
+    cancel::clear_local_cancel(host, &request.session_id).await;
     let mut payload = serde_json::Map::new();
     payload.insert("role".to_owned(), json!("user"));
     payload.insert("content".to_owned(), json!(request.prompt));
@@ -489,6 +503,7 @@ async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(),
 }
 
 pub(crate) async fn finish_turn_local<H: Host>(host: &H, session_id: &str) {
+    cancel::clear_local_cancel(host, session_id).await;
     clear_loop_stream(host, session_id).await;
     clear_exec_stream(host, session_id).await;
     set_loop_status(host, session_id, false, None).await;
@@ -520,7 +535,10 @@ async fn execute_turn_with_recovery<H: Host>(
     };
     let mut attempt = 0;
     while let Err(ref error) = result {
-        if attempt >= MAX_DO_RESET_RETRIES || !is_transient_do_reset(error) {
+        if attempt >= MAX_DO_RESET_RETRIES
+            || !is_transient_do_reset(error)
+            || cancel::is_locally_cancelled(host, &request.session_id).await
+        {
             break;
         }
         attempt += 1;

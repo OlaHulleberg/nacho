@@ -4,6 +4,8 @@ use std::sync::Arc;
 use nacho_contracts::storage::LogEntry;
 use serde_json::Value;
 
+const MAX_CACHED_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Default)]
 pub(super) struct MemoryCache {
     pub(super) generation: u64,
@@ -29,7 +31,7 @@ impl MemoryCache {
         observed_gen: u64,
         bytes: &[u8],
     ) {
-        if self.generation == observed_gen {
+        if self.generation == observed_gen && bytes.len() <= MAX_CACHED_BYTES {
             self.kv_get_bytes.insert(key, Arc::from(bytes));
         }
     }
@@ -40,7 +42,7 @@ impl MemoryCache {
         observed_gen: u64,
         bytes: &[u8],
     ) {
-        if self.generation == observed_gen {
+        if self.generation == observed_gen && bytes.len() <= MAX_CACHED_BYTES {
             self.kv_list_bytes.insert(key, Arc::from(bytes));
         }
     }

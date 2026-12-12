@@ -32,6 +32,7 @@ struct FakeHost {
     projects: Mutex<ListProjectsRes>,
     runtimes: Mutex<Option<ListRuntimesRes>>,
     accounts: Mutex<Option<Value>>,
+    shell_views: Mutex<Vec<Value>>,
     updates: u64,
     assignments: Mutex<BTreeMap<String, String>>,
     project_assignments: Mutex<BTreeMap<String, String>>,
@@ -77,7 +78,14 @@ impl FakeHost {
                 .unwrap_or_else(|| json!({ "accounts": [], "primary_id": null }))),
             ("service.ui.shell", "register_slot_provider") => Ok(Value::Null),
             ("service.ui.shell", "render_slot") => Ok(json!({ "nodes": [] })),
-            ("service.ui.shell", "list_extensions") => Ok(json!({ "views": [] })),
+            ("service.ui.shell", "list_extensions") => {
+                let views = self
+                    .shell_views
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone();
+                Ok(json!({ "views": views }))
+            }
             (services::PLUGIN_REPOS, "get_state") => Ok(json!({"updates_available": self.updates})),
             (services::UI, "register_keybindings") => Ok(Value::Null),
             _ => Err(HostError::new("unknown", "unknown call")),
@@ -164,6 +172,16 @@ impl FakeHost {
 
     fn create_session(&self, input: Value) -> Result<Value, HostError> {
         let request: CreateSessionReq = decode(input)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let ts = sessions
+            .iter()
+            .map(SessionMeta::sort_timestamp_ms)
+            .max()
+            .unwrap_or(0)
+            + 1;
         let meta = SessionMeta {
             id: request.id,
             title: request.title,
@@ -171,11 +189,10 @@ impl FakeHost {
             forked_from_seq: None,
             kind: SessionKind::Thread,
             archived: false,
+            created_at_ms: ts,
+            updated_at_ms: ts,
         };
-        self.sessions
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(meta.clone());
+        sessions.push(meta.clone());
         Ok(json!(meta))
     }
 
@@ -277,6 +294,46 @@ impl FakeHost {
                     SessionKind::Thread
                 },
                 archived: false,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            });
+    }
+
+    fn seed_session_at(&self, id: &str, title: &str, created_at_ms: u64, updated_at_ms: u64) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(SessionMeta {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                parent_session_id: None,
+                forked_from_seq: None,
+                kind: SessionKind::Thread,
+                archived: false,
+                created_at_ms,
+                updated_at_ms,
+            });
+    }
+
+    fn seed_archived_session_at(
+        &self,
+        id: &str,
+        title: &str,
+        created_at_ms: u64,
+        updated_at_ms: u64,
+    ) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(SessionMeta {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                parent_session_id: None,
+                forked_from_seq: None,
+                kind: SessionKind::Thread,
+                archived: true,
+                created_at_ms,
+                updated_at_ms,
             });
     }
 
@@ -291,6 +348,8 @@ impl FakeHost {
                 forked_from_seq: None,
                 kind: SessionKind::Subagent,
                 archived: false,
+                created_at_ms: 0,
+                updated_at_ms: 0,
             });
     }
 
@@ -352,6 +411,25 @@ impl FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(session_id.to_owned(), runtime_id.to_owned());
+    }
+
+    fn seed_shell_view(&self, id: &str, title: &str, icon: &str, subtitle: Option<&str>) {
+        self.shell_views
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(json!({
+                "id": id,
+                "title": title,
+                "icon": icon,
+                "subtitle": subtitle,
+            }));
+    }
+
+    fn seed_accounts(&self, value: Value) {
+        *self
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(value);
     }
 
     fn emitted(&self) -> Vec<String> {
@@ -448,7 +526,6 @@ fn render_draws_compact_action_bar_and_flat_thread_list() {
     for needle in [
         "Refactor kernel",
         "git-branch",
-        "Plugins",
         "Settings",
         "sliders-horizontal",
         "sidebar_inline_search",
@@ -457,14 +534,27 @@ fn render_draws_compact_action_bar_and_flat_thread_list() {
         "\"tooltip\":\"New thread (Ctrl+N)\"",
         "rail-customize",
         "\"title\":\"Customize\"",
-        "sun",
         "This machine",
         "nav-settings",
         "slide_right",
     ] {
         assert!(tree.contains(needle), "missing {needle}");
     }
-    for absent in ["Without a workspace", "rail-folder-"] {
+    for absent in [
+        "Without a workspace",
+        "rail-folder-",
+        "Plugins",
+        "Agents & compute",
+        "Execution runtime",
+        "Day mode",
+        "Night mode",
+        "Preferences",
+        "nav-plugins",
+        "nav-agents",
+        "nav-runtime",
+        "nav-account",
+        "rail-theme",
+    ] {
         assert!(!tree.contains(absent), "unexpected {absent}");
     }
 }
@@ -738,7 +828,7 @@ fn collapsed_sidebar_renders_compact_icon_rail() {
     for icon in ["compact-cpu", "compact-puzzle", "compact-sliders-horizontal", "sidebar-theme"] {
         assert!(tree.contains(icon));
     }
-    assert!(tree.contains("nav-plugins"));
+    assert!(!tree.contains("nav-plugins"));
     assert!(tree.contains("nav-settings"));
 }
 
@@ -774,11 +864,11 @@ fn account_sign_out_is_last_and_styled_danger() {
     }));
     let tree = render(&host);
     let settings_idx = tree.find("nav-settings").expect("settings item");
-    let theme_idx = tree.find("rail-theme").expect("theme item");
     let signout_idx = tree.find("account-signout-cloudflare").expect("signout item");
-    assert!(settings_idx < theme_idx);
-    assert!(theme_idx < signout_idx);
+    assert!(settings_idx < signout_idx);
+    assert!(!tree.contains("rail-theme"));
     assert!(tree.contains("\"tone\":\"danger\""));
+    assert!(tree.contains("\"divider\":\"before\""));
 }
 
 #[test]
@@ -849,4 +939,154 @@ fn modal_rename_and_search_keep_the_selected_session() {
     assert_eq!(host.studio()["selected_session_id"], "s");
     assert!(!render(&host).contains("thread-dialog"));
     assert!(render(&host).contains("New title"));
+}
+
+fn scroll_child_ids(surface: &UiSurface, scroll_id: &str) -> Vec<String> {
+    fn visit(node: &nacho_contracts::ui::UiNode, scroll_id: &str) -> Option<Vec<String>> {
+        match node {
+            nacho_contracts::ui::UiNode::Scroll { id, children, .. } if id == scroll_id => {
+                Some(
+                    children
+                        .iter()
+                        .filter_map(|child| match child {
+                            nacho_contracts::ui::UiNode::Clickable { id, .. } => Some(id.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                )
+            }
+            nacho_contracts::ui::UiNode::Box { children, .. }
+            | nacho_contracts::ui::UiNode::Scroll { children, .. }
+            | nacho_contracts::ui::UiNode::Clickable { children, .. }
+            | nacho_contracts::ui::UiNode::Row { children, .. }
+            | nacho_contracts::ui::UiNode::Column { children, .. } => {
+                children.iter().find_map(|child| visit(child, scroll_id))
+            }
+            _ => None,
+        }
+    }
+    visit(&surface.root, scroll_id).unwrap_or_default()
+}
+
+fn find_clickable<'a>(
+    node: &'a nacho_contracts::ui::UiNode,
+    target_id: &str,
+) -> Option<&'a nacho_contracts::ui::UiNode> {
+    match node {
+        nacho_contracts::ui::UiNode::Clickable { id, .. } if id == target_id => Some(node),
+        nacho_contracts::ui::UiNode::Box { children, .. }
+        | nacho_contracts::ui::UiNode::Scroll { children, .. }
+        | nacho_contracts::ui::UiNode::Clickable { children, .. }
+        | nacho_contracts::ui::UiNode::Row { children, .. }
+        | nacho_contracts::ui::UiNode::Column { children, .. } => {
+            children.iter().find_map(|child| find_clickable(child, target_id))
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn thread_list_sorts_newest_first_across_workspaces_and_running_states() {
+    let host = FakeHost::default();
+    *host
+        .projects
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = ListProjectsRes {
+        projects: vec![
+            ProjectInfo {
+                id: "proj-a".to_owned(),
+                name: "alpha".to_owned(),
+                root_path: "/workspace/alpha".to_owned(),
+                git_branch: Some("main".to_owned()),
+                changed_count: 0,
+            },
+            ProjectInfo {
+                id: "proj-b".to_owned(),
+                name: "beta".to_owned(),
+                root_path: "/workspace/beta".to_owned(),
+                git_branch: Some("main".to_owned()),
+                changed_count: 0,
+            },
+        ],
+        active_project_id: Some("proj-a".to_owned()),
+    };
+    host.seed_session_at("thread-9a", "Oldest idle", 100, 100);
+    host.seed_session_at("thread-1b", "Newest no-workspace", 500, 500);
+    host.seed_session_at("thread-7c", "Middle running", 300, 300);
+    host.seed_session_at("thread-2d", "Updated old thread", 50, 400);
+    host.seed_session_at("thread-0e", "Tie older id", 200, 200);
+    host.seed_session_at("thread-ff", "Tie newer id", 200, 200);
+    host.seed_project_assignment("thread-9a", "proj-a");
+    host.seed_project_assignment("thread-7c", "proj-b");
+    host.seed_project_assignment("thread-2d", "proj-a");
+    host.mark_running("thread-7c");
+
+    let surface = block_on(crate::render::surface(&host)).expect("surface");
+    let order = scroll_child_ids(&surface, "sidebar-threads");
+    assert_eq!(
+        order,
+        vec![
+            "thread-thread-1b",
+            "thread-thread-2d",
+            "thread-thread-7c",
+            "thread-thread-ff",
+            "thread-thread-0e",
+            "thread-thread-9a",
+        ]
+    );
+}
+
+#[test]
+fn archived_list_sorts_newest_first_with_id_descending_tie_break() {
+    let host = FakeHost::default();
+    host.seed_archived_session_at("arch-a", "Old archived", 100, 100);
+    host.seed_archived_session_at("arch-c", "Newest archived", 300, 300);
+    host.seed_archived_session_at("arch-b", "Tie low", 200, 200);
+    host.seed_archived_session_at("arch-z", "Tie high", 200, 200);
+    assert!(action(&host, "toggle_archived", json!({})).ok);
+
+    let surface = block_on(crate::render::surface(&host)).expect("surface");
+    let order = scroll_child_ids(&surface, "sidebar-archived-list");
+    assert_eq!(
+        order,
+        vec![
+            "thread-arch-c",
+            "thread-arch-z",
+            "thread-arch-b",
+            "thread-arch-a",
+        ]
+    );
+}
+
+#[test]
+fn thread_row_subtitle_truncates_on_single_line_next_to_working_badge() {
+    let host = FakeHost::default();
+    host.seed_project("main");
+    host.seed_runtimes(ListRuntimesRes {
+        runtimes: vec![target("cloud", "Cloud", "cloud", RuntimeReadiness::Ready)],
+        default_runtime_id: "cloud".to_owned(),
+    });
+    host.seed_session_at("sess-work", "yooo waddup", 100, 100);
+    host.seed_project_assignment("sess-work", "nacho");
+    host.seed_assignment("sess-work", "cloud");
+    host.mark_running("sess-work");
+
+    let surface = block_on(crate::render::surface(&host)).expect("surface");
+    let card = find_clickable(&surface.root, "thread-sess-work").expect("thread card");
+    let card_json = serde_json::to_value(card).expect("card json");
+    let title = &card_json["children"][0];
+    assert_eq!(title["truncate"], json!(true));
+    let bottom = &card_json["children"][1];
+    assert_eq!(bottom["style"]["overflow"], json!("hidden"));
+    let left = &bottom["children"][0];
+    assert_eq!(left["style"]["flex_grow"], json!(1));
+    assert_eq!(left["style"]["overflow"], json!("hidden"));
+    let subtitle = &left["children"][1];
+    assert_eq!(subtitle["value"], json!("nacho · Cloud"));
+    assert_eq!(subtitle["truncate"], json!(true));
+    let right = &bottom["children"][1];
+    assert_eq!(right["type"], json!("box"));
+    assert_eq!(right["style"]["axis"], json!("horizontal"));
+    assert_eq!(right["children"][0]["type"], json!("spinner"));
+    assert_eq!(right["children"][0]["label"], json!("Working"));
 }

@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -10,10 +11,11 @@ use nacho_kernel::{
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 use wasmtime::component::{Component, Linker, ResourceTable};
-use wasmtime::{Config, Engine, Store};
+use wasmtime::{Cache, CacheConfig, Config, Engine, Store};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 const EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_REENTRANT_POOL: usize = 4;
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -248,7 +250,12 @@ impl Drop for GuestCallGuard<'_> {
 
 pub struct WasmPluginInstance {
     manifest: Manifest,
+    engine: Engine,
+    linker: Arc<Linker<HostState>>,
+    component: Component,
     runtime: Mutex<WasmRuntime>,
+    mounted_ctx: std::sync::Mutex<Option<Context>>,
+    reentrant_pool: std::sync::Mutex<Vec<WasmRuntime>>,
     reentrant_events: std::sync::Mutex<VecDeque<(String, Payload)>>,
     poisoned: AtomicBool,
     _epoch_ticker: Arc<EpochTicker>,
@@ -270,6 +277,11 @@ impl WasmPluginInstance {
             || nacho_kernel::dispatch::is_plugin_in_call_stack(&self.manifest.id)
     }
 
+    fn is_reentrant_service_call(&self) -> bool {
+        self.held_by_current_task()
+            || nacho_kernel::dispatch::plugin_call_depth(&self.manifest.id) >= 2
+    }
+
     fn hold<F: Future>(&self, call: F) -> impl Future<Output = F::Output> {
         let mut held = HELD_BY_TASK.try_with(Clone::clone).unwrap_or_default();
         held.push(self.key());
@@ -280,6 +292,80 @@ impl WasmPluginInstance {
         self.reentrant_events
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_mounted_ctx(&self, ctx: Option<Context>) {
+        *self
+            .mounted_ctx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ctx;
+    }
+
+    fn clone_mounted_ctx(&self) -> Option<Context> {
+        self.mounted_ctx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn clear_reentrant_pool(&self) {
+        self.reentrant_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    async fn acquire_reentrant_runtime(&self) -> Result<WasmRuntime, KernelError> {
+        let pooled = self
+            .reentrant_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        if let Some(rt) = pooled {
+            return Ok(rt);
+        }
+        create_runtime(&self.engine, &self.linker, &self.component).await
+    }
+
+    fn release_reentrant_runtime(&self, rt: WasmRuntime) {
+        let mut pool = self
+            .reentrant_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < MAX_REENTRANT_POOL {
+            pool.push(rt);
+        }
+    }
+
+    async fn invoke_reentrant(
+        &self,
+        caller: &Caller,
+        service: &str,
+        method: &str,
+        input: Payload,
+    ) -> Result<Payload, KernelError> {
+        let guard = GuestCallGuard::enter(&self.poisoned)?;
+        let mut rt = self.acquire_reentrant_runtime().await?;
+        rt.store.data_mut().ctx = self.clone_mounted_ctx();
+        rt.store.data_mut().current_caller = Some(caller.clone());
+        let res = self
+            .hold(async {
+                let WasmRuntime { store, instance } = &mut rt;
+                instance
+                    .nacho_kernel_lifecycle()
+                    .call_invoke_service(&mut *store, service, method, &payload_to_wit(input))
+                    .await
+            })
+            .await;
+        rt.store.data_mut().current_caller = None;
+        rt.store.data_mut().ctx = None;
+        guard.complete();
+        let output = res
+            .map_err(trap_to_kernel_err)?
+            .map(wit_to_payload)
+            .map_err(wit_to_kernel_err);
+        self.release_reentrant_runtime(rt);
+        output
     }
 
     async fn deliver_reentrant_events(&self, rt: &mut WasmRuntime) {
@@ -312,6 +398,7 @@ impl PluginInstance for WasmPluginInstance {
         Box::pin(async move {
             let mut rt = self.runtime.lock().await;
             let guard = GuestCallGuard::enter(&self.poisoned)?;
+            self.set_mounted_ctx(Some(ctx.clone()));
             rt.store.data_mut().ctx = Some(ctx);
             rt.store.data_mut().current_caller = None;
             let res = self
@@ -331,6 +418,7 @@ impl PluginInstance for WasmPluginInstance {
             self.deliver_reentrant_events(&mut rt).await;
             if let Err(err) = res? {
                 rt.store.data_mut().ctx = None;
+                self.set_mounted_ctx(None);
                 return Err(wit_to_kernel_err(err));
             }
             Ok(())
@@ -341,6 +429,8 @@ impl PluginInstance for WasmPluginInstance {
         Box::pin(async move {
             let mut rt = self.runtime.lock().await;
             rt.store.data_mut().current_caller = None;
+            self.set_mounted_ctx(None);
+            self.clear_reentrant_pool();
             if self.poisoned.load(Ordering::Acquire) {
                 rt.store.data_mut().ctx = None;
                 return Ok(());
@@ -380,6 +470,9 @@ impl PluginInstance for WasmPluginInstance {
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
+            if self.is_reentrant_service_call() {
+                return self.invoke_reentrant(caller, service, method, input).await;
+            }
             let mut rt = self.runtime.lock().await;
             let guard = GuestCallGuard::enter(&self.poisoned)?;
             rt.store.data_mut().current_caller = Some(caller.clone());
@@ -450,6 +543,45 @@ impl PluginInstance for WasmPluginInstance {
     }
 }
 
+pub fn default_wasm_cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("nacho").join("wasmtime");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home)
+            .join(".cache")
+            .join("nacho")
+            .join("wasmtime");
+    }
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(dir).join("nacho").join("wasmtime-cache");
+    }
+    std::env::temp_dir().join("nacho-wasmtime-cache")
+}
+
+fn configure_disk_cache(config: &mut Config, cache_dir: Option<PathBuf>) {
+    let Some(dir) = cache_dir else {
+        return;
+    };
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        warn!(path = %dir.display(), error = %error, "failed to create wasmtime cache dir");
+        return;
+    }
+    let mut cache_config = CacheConfig::new();
+    cache_config.with_directory(&dir);
+    match Cache::new(cache_config) {
+        Ok(cache) => {
+            config.cache(Some(cache));
+        }
+        Err(error) => {
+            warn!(path = %dir.display(), error = %error, "failed to initialize wasmtime cache");
+        }
+    }
+}
+
 pub struct WasmtimeLoader {
     engine: Engine,
     linker: Arc<Linker<HostState>>,
@@ -459,9 +591,17 @@ pub struct WasmtimeLoader {
 
 impl WasmtimeLoader {
     pub fn new(handle: tokio::runtime::Handle) -> Result<Self, KernelError> {
+        Self::with_cache_dir(handle, Some(default_wasm_cache_dir()))
+    }
+
+    pub fn with_cache_dir(
+        handle: tokio::runtime::Handle,
+        cache_dir: Option<PathBuf>,
+    ) -> Result<Self, KernelError> {
         let mut config = Config::new();
         config.wasm_component_model(true);
         config.epoch_interruption(true);
+        configure_disk_cache(&mut config, cache_dir);
 
         let engine = Engine::new(&config).map_err(|e| KernelError::Loader(e.to_string()))?;
         let mut linker = Linker::new(&engine);
@@ -480,10 +620,16 @@ impl WasmtimeLoader {
     }
 
     pub async fn load_async(&self, bytes: &[u8]) -> Result<Arc<WasmPluginInstance>, KernelError> {
-        instantiate_wasm(
+        let engine = self.engine.clone();
+        let owned = bytes.to_vec();
+        let component = tokio::task::spawn_blocking(move || Component::from_binary(&engine, &owned))
+            .await
+            .map_err(|e| KernelError::Loader(format!("wasm compile task failed: {e}")))?
+            .map_err(|e| KernelError::Loader(format!("invalid wasm component: {e}")))?;
+        instantiate_component(
             &self.engine,
             &self.linker,
-            bytes,
+            component,
             Arc::clone(&self.epoch_ticker),
         )
         .await
@@ -492,7 +638,8 @@ impl WasmtimeLoader {
 
 impl PluginLoader for WasmtimeLoader {
     fn load(&self, bytes: &[u8]) -> Result<Arc<dyn PluginInstance>, KernelError> {
-        let bytes = bytes.to_vec();
+        let component = Component::from_binary(&self.engine, bytes)
+            .map_err(|e| KernelError::Loader(format!("invalid wasm component: {e}")))?;
         let engine = self.engine.clone();
         let linker = Arc::clone(&self.linker);
         let handle = self.handle.clone();
@@ -500,7 +647,7 @@ impl PluginLoader for WasmtimeLoader {
 
         let instance = tokio::task::block_in_place(|| {
             handle.block_on(async move {
-                let loaded = instantiate_wasm(&engine, &linker, &bytes, epoch_ticker).await?;
+                let loaded = instantiate_component(&engine, &linker, component, epoch_ticker).await?;
                 Ok::<Arc<dyn PluginInstance>, KernelError>(loaded)
             })
         })?;
@@ -509,15 +656,11 @@ impl PluginLoader for WasmtimeLoader {
     }
 }
 
-async fn instantiate_wasm(
+async fn create_runtime(
     engine: &Engine,
     linker: &Linker<HostState>,
-    bytes: &[u8],
-    epoch_ticker: Arc<EpochTicker>,
-) -> Result<Arc<WasmPluginInstance>, KernelError> {
-    let component = Component::from_binary(engine, bytes)
-        .map_err(|e| KernelError::Loader(format!("invalid wasm component: {e}")))?;
-
+    component: &Component,
+) -> Result<WasmRuntime, KernelError> {
     let wasi = WasiCtxBuilder::new().inherit_stdio().build();
     let mut store = Store::new(
         engine,
@@ -531,13 +674,25 @@ async fn instantiate_wasm(
     store.set_epoch_deadline(1);
     store.epoch_deadline_async_yield_and_update(1);
 
-    let instance = bindings::Plugin::instantiate_async(&mut store, &component, linker)
+    let instance = bindings::Plugin::instantiate_async(&mut store, component, linker)
         .await
         .map_err(|e| KernelError::Loader(format!("wasm instantiation failed: {e}")))?;
 
-    let wit_manifest = instance
+    Ok(WasmRuntime { store, instance })
+}
+
+async fn instantiate_component(
+    engine: &Engine,
+    linker: &Arc<Linker<HostState>>,
+    component: Component,
+    epoch_ticker: Arc<EpochTicker>,
+) -> Result<Arc<WasmPluginInstance>, KernelError> {
+    let mut rt = create_runtime(engine, linker, &component).await?;
+
+    let wit_manifest = rt
+        .instance
         .nacho_kernel_lifecycle()
-        .call_describe(&mut store)
+        .call_describe(&mut rt.store)
         .await
         .map_err(trap_to_kernel_err)?;
 
@@ -550,7 +705,12 @@ async fn instantiate_wasm(
 
     Ok(Arc::new(WasmPluginInstance {
         manifest,
-        runtime: Mutex::new(WasmRuntime { store, instance }),
+        engine: engine.clone(),
+        linker: Arc::clone(linker),
+        component,
+        runtime: Mutex::new(rt),
+        mounted_ctx: std::sync::Mutex::new(None),
+        reentrant_pool: std::sync::Mutex::new(Vec::new()),
         reentrant_events: std::sync::Mutex::default(),
         poisoned: AtomicBool::new(false),
         _epoch_ticker: epoch_ticker,

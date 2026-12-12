@@ -124,19 +124,79 @@ fn display_name(entry: &PluginEntryView) -> &str {
 
 fn identity(entry: &PluginEntryView, group: &str) -> (String, String) {
     let art = artwork_id(&entry.id);
-    if let Some((_, desc)) = copy(art) {
+    let summary = match copy(art) {
+        Some((_, desc)) => escape_html(desc),
+        None => escape_html(match entry.summary.trim() {
+            "" => entry.id.as_str(),
+            text => text,
+        }),
+    };
+    if let Some(svg) = entry.icon.as_deref().and_then(safe_inline_svg) {
+        let tile = format!(r#"<span class="tile brand" aria-hidden="true">{svg}</span>"#);
+        return (summary, tile);
+    }
+    if copy(art).is_some() {
         let tile = format!(
             r##"<span class="tile" aria-hidden="true"><svg><use href="#tile-{art}"/></svg></span>"##
         );
-        return (escape_html(desc), tile);
+        return (summary, tile);
     }
-    let summary = match entry.summary.trim() {
-        "" => entry.id.as_str(),
-        summary => summary,
-    };
     let symbol = icon(presentation(group).1, 30);
     let tile = format!(r#"<span class="tile fallback" aria-hidden="true">{symbol}</span>"#);
-    (escape_html(summary), tile)
+    (summary, tile)
+}
+
+fn safe_inline_svg(raw: &str) -> Option<&str> {
+    const CLOSE: &str = "</svg>";
+    const BLOCKED: &[&str] = &[
+        "<script",
+        "<foreignobject",
+        "<iframe",
+        "<object",
+        "<embed",
+        "<animate",
+        "<set",
+        "<use",
+        "javascript:",
+        "data:",
+        "&#",
+    ];
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("<svg") || !trimmed.ends_with(CLOSE) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.find(CLOSE) != Some(lower.len().saturating_sub(CLOSE.len())) {
+        return None;
+    }
+    if BLOCKED.iter().any(|token| lower.contains(token)) || has_event_handler(&lower) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn has_event_handler(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for (idx, window) in bytes.windows(3).enumerate() {
+        let is_sep = window[0].is_ascii_whitespace() || matches!(window[0], b'/' | b'"' | b'\'');
+        if !is_sep || &window[1..3] != b"on" {
+            continue;
+        }
+        let mut pos = idx + 3;
+        while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+            pos += 1;
+        }
+        if pos == idx + 3 {
+            continue;
+        }
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b'=' {
+            return true;
+        }
+    }
+    false
 }
 
 fn encode(value: &str) -> String {

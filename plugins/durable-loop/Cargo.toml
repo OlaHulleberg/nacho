@@ -2,7 +2,7 @@
 name = "nacho-durable-loop"
 version = "0.1.0"
 edition = "2024"
-description = "Coordinate model calls and tool use, and resume interrupted agent turns."
+description = "Built-in Nacho agent execution harness with streaming, tool loops, and checkpoints."
 
 [lib]
 crate-type = ["cdylib", "rlib"]

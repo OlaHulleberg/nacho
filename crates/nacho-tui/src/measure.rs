@@ -235,6 +235,7 @@ fn is_single_row_leaf(node: &UiNode) -> bool {
             | UiNode::ToggleSwitch { .. }
             | UiNode::KeyValue { .. }
             | UiNode::Progress { .. }
+            | UiNode::RichText { truncate: true, .. }
             | UiNode::Image { .. }
             | UiNode::ImageGallery { .. }
     )

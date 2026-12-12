@@ -875,5 +875,20 @@ fn turn_status_idle_avoids_network_probe() {
     assert!(host.http_requests().is_empty());
 }
 
+#[test]
+fn active_turn_cancel_sets_flag_and_finish_turn_clears_it() {
+    let host = with_config();
+    *host.http.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
+        "status": 200,
+        "headers": {},
+        "body": "null"
+    }));
+    let _guard = crate::cancel::begin_local_turn("s-cancel");
+    let _ = dispatch(&host, "cancel_turn", json!({ "session_id": "s-cancel" })).expect("cancel");
+    assert!(block_on(crate::cancel::is_locally_cancelled(&host, "s-cancel")));
+    block_on(crate::api::finish_turn_local(&host, "s-cancel"));
+    assert!(!block_on(crate::cancel::is_locally_cancelled(&host, "s-cancel")));
+}
+
 #[path = "tests_auth.rs"]
 mod tests_auth;

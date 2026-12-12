@@ -72,13 +72,13 @@ pub(crate) async fn cancel_turn<H: Host>(
     let _ = store::put(host, "loop_cancel", &request.session_id, &true).await;
     let action = format!("service/{}/cancel_turn", services::LOOP);
     let url = worker_endpoint(&config, &request.session_id, &action);
-    post_json::<_, _, Value>(host, &config, &url, &request).await?;
+    let remote = post_json::<_, _, Value>(host, &config, &url, &request).await;
     cancel_remote_acp(host, &config, &request.session_id).await;
     if !is_local_turn_active(&request.session_id) {
-        clear_local_cancel(host, &request.session_id).await;
         finish_turn_local(host, &request.session_id).await;
         let _ = emit_updated(host).await;
     }
+    remote?;
     Ok(Value::Null)
 }
 
@@ -98,7 +98,15 @@ async fn cancel_remote_acp<H: Host>(host: &H, config: &CloudflareConfig, session
     let _ = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &req).await;
 }
 
-async fn clear_local_cancel<H: Host>(host: &H, session_id: &str) {
+pub(crate) async fn is_locally_cancelled<H: Host>(host: &H, session_id: &str) -> bool {
+    store::get::<bool, _>(host, "loop_cancel", session_id)
+        .await
+        .ok()
+        .flatten()
+        == Some(true)
+}
+
+pub(crate) async fn clear_local_cancel<H: Host>(host: &H, session_id: &str) {
     let req = KvDeleteReq {
         namespace: "loop_cancel".to_owned(),
         key: session_id.to_owned(),

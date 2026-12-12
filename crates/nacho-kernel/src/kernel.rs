@@ -455,14 +455,36 @@ impl Kernel {
         &self.inner.policy
     }
 
+    pub fn load_instance_bytes(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Arc<dyn PluginInstance>, KernelError> {
+        let loader = self.inner.loader.as_ref().ok_or(KernelError::NoLoader)?;
+        loader.load(bytes)
+    }
+
     pub async fn load_bytes(
         &self,
         bytes: &[u8],
         config: Payload,
     ) -> Result<PluginId, KernelError> {
-        let loader = self.inner.loader.as_ref().ok_or(KernelError::NoLoader)?;
-        let instance = loader.load(bytes)?;
+        let instance = self.load_instance_bytes(bytes)?;
         self.register_plugin(instance, config).await
+    }
+
+    pub async fn load_or_reload_instance(
+        &self,
+        instance: Arc<dyn PluginInstance>,
+        config: Payload,
+    ) -> Result<(PluginId, bool), KernelError> {
+        match self.register_plugin(Arc::clone(&instance), config).await {
+            Ok(id) => Ok((id, false)),
+            Err(KernelError::AlreadyRegistered(id)) => {
+                self.reload_plugin(&id, instance, None).await?;
+                Ok((id, true))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn register_plugin(

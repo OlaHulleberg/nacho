@@ -333,6 +333,7 @@ fn plugin_entry(id: &str, version: &str, min_contracts: &str, wasm_bytes: &[u8])
         sha256: crypto::sha256_hex(wasm_bytes),
         size_bytes: wasm_bytes.len() as u64,
         source_url: "https://github.com/example/repo".to_owned(),
+        icon: None,
     }
 }
 

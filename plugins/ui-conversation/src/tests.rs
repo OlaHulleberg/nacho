@@ -243,6 +243,8 @@ impl FakeHost {
             forked_from_seq: None,
             kind: SessionKind::Thread,
             archived: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
         };
         self.sessions
             .lock()
@@ -260,6 +262,8 @@ impl FakeHost {
             forked_from_seq: Some(1),
             kind: SessionKind::Fork,
             archived: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
         };
         Ok(json!(meta))
     }
@@ -622,7 +626,7 @@ fn plugins_page_exposes_all_plugins_uniformly_with_controls() {
     );
     let detail = render(&host);
     assert!(detail.contains("unload_plugin"));
-    assert!(detail.contains("plugin-details-back"));
+    assert!(detail.contains("plugins-crumb-root"));
     assert!(detail.contains("UI Shell"));
     assert!(!tree.contains("Protected core runtime"));
     assert!(!tree.contains("Providers & Runtimes"));

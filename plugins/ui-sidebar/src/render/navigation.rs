@@ -143,7 +143,16 @@ pub(super) fn thread_heading(title: UiNode, selected: bool) -> UiNode {
         },
         vec![],
     );
-    nodes::row(6, vec![indicator, title])
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(6),
+            overflow: Some(OverflowMode::Hidden),
+            ..Default::default()
+        },
+        vec![indicator, title],
+    )
 }
 
 pub(super) async fn modal<H: Host>(host: &H, studio: &StudioState, ui: &SidebarUiState) -> UiNode {

@@ -422,6 +422,8 @@ mod tests {
             forked_from_seq: forked,
             kind,
             archived: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
         }
     }
 

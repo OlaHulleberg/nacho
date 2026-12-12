@@ -223,7 +223,6 @@ pub(crate) async fn list_extensions<H: Host>(host: &H) -> Result<ListExtensionsR
     })
 }
 
-#[cfg(feature = "native")]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CachedSlotMeta {
     pub views: Vec<ViewExtension>,
@@ -231,7 +230,6 @@ pub(crate) struct CachedSlotMeta {
     pub surfaces: Vec<SlotSurface>,
 }
 
-#[cfg(feature = "native")]
 pub(crate) async fn load_slot_meta<H: Host>(host: &H) -> Result<CachedSlotMeta, HostError> {
     let active = active_plugins(host).await;
     let mut views: Vec<ViewExtension> = list_records(host, NS_VIEWS).await?;
@@ -252,7 +250,6 @@ pub(crate) async fn load_slot_meta<H: Host>(host: &H) -> Result<CachedSlotMeta, 
     })
 }
 
-#[cfg(feature = "native")]
 pub(crate) async fn render_slot_with_meta<H: Host>(
     host: &H,
     meta: &CachedSlotMeta,

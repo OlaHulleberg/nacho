@@ -16,12 +16,19 @@ pub(super) fn dock(
     runtimes: &RuntimeView,
     accounts: &ListAccountsRes,
     views: &[ShellViewExt],
-    updates: u64,
 ) -> UiNode {
     let expanded = studio.sidebar_open;
     let (title, subtitle, tone) = profile_summary(runtimes, accounts);
-    let mut items = menu_items(studio, views, updates);
-    items.extend(accounts.accounts.iter().filter_map(account_menu_item));
+    let mut items = menu_items(studio, views);
+    let has_menu_items = !items.is_empty();
+    let mut account_items = accounts.accounts.iter().filter_map(account_menu_item);
+    if let Some(mut first) = account_items.next() {
+        if has_menu_items {
+            first.divider = MenuDivider::Before;
+        }
+        items.push(first);
+        items.extend(account_items);
+    }
     let trigger = UiNode::Dropdown {
         id: "sidebar-profile-menu".to_owned(),
         label: if expanded { title } else { String::new() },
@@ -121,7 +128,7 @@ fn account_menu_item(provider: &AccountProvider) -> Option<DropdownItem> {
                 subtitle: Some(sub.to_owned()),
                 icon: Some("log-out".to_owned()),
                 badge: None,
-                group: Some("Profile".to_owned()),
+                group: None,
                 group_icon: None,
                 subgroup: None,
                 subgroup_icon: None,
@@ -166,7 +173,7 @@ fn account_sign_in_item(provider: &AccountProvider) -> Option<DropdownItem> {
             .to_owned(),
         ),
         badge: None,
-        group: Some("Profile".to_owned()),
+        group: None,
         group_icon: None,
         subgroup: None,
         subgroup_icon: None,
@@ -216,12 +223,9 @@ impl Destination {
         }
     }
 
-    fn item(&self, studio: &StudioState, group: &str) -> DropdownItem {
-        let active = match self.tab {
-            Some(tab) => studio.active_view == "settings" && studio.settings_tab == tab,
-            None => studio.active_view == self.id,
-        };
-        let mut item = menu_item(self.id, self.label, self.icon, group);
+    fn item(&self, studio: &StudioState) -> DropdownItem {
+        let active = studio.active_view == self.id;
+        let mut item = menu_item(self.id, self.label, self.icon);
         item.active = active;
         item.payload = self.payload();
         item
@@ -273,58 +277,28 @@ pub(super) fn compact_actions(studio: &StudioState) -> UiNode {
     )
 }
 
-fn menu_items(studio: &StudioState, views: &[ShellViewExt], updates: u64) -> Vec<DropdownItem> {
-    let mut plugins = PLUGINS.item(studio, "Workspace");
-    plugins.badge = (updates > 0).then(|| updates.to_string());
-    let mut items = vec![
-        SETTINGS.item(studio, "Workspace"),
-        AGENTS.item(studio, "Workspace"),
-        plugins,
-    ];
+fn menu_items(studio: &StudioState, views: &[ShellViewExt]) -> Vec<DropdownItem> {
+    let mut items = vec![SETTINGS.item(studio)];
     for view in views {
         if matches!(view.id.as_str(), "chat" | "settings" | "plugins") {
             continue;
         }
-        let mut item = menu_item(&view.id, &view.title, &view.icon, "Workspace");
+        let mut item = menu_item(&view.id, &view.title, &view.icon);
         item.subtitle.clone_from(&view.subtitle);
         item.active = studio.active_view == view.id;
         items.push(item);
     }
-    let (mode, icon) = theme_choice(studio);
-    let mut theme = menu_item("theme", &format!("{mode} mode"), icon, "Preferences");
-    theme.id = "rail-theme".to_owned();
-    theme.service = "service.ui.theme".to_owned();
-    theme.action_id = "toggle_mode".to_owned();
-    theme.payload = Value::Null;
-    theme.divider = MenuDivider::Before;
-    items.push(theme);
-    let runtime = Destination {
-        id: "runtime",
-        label: "Execution runtime",
-        icon: "laptop",
-        tab: Some("runtimes"),
-    };
-    items.push(runtime.item(studio, "Preferences"));
-    let account = Destination {
-        id: "account",
-        label: "Account",
-        icon: "user",
-        tab: Some("accounts"),
-    };
-    let mut item = account.item(studio, "Profile");
-    item.divider = MenuDivider::Before;
-    items.push(item);
     items
 }
 
-fn menu_item(id: &str, label: &str, icon: &str, group: &str) -> DropdownItem {
+fn menu_item(id: &str, label: &str, icon: &str) -> DropdownItem {
     DropdownItem {
         id: format!("nav-{id}"),
         label: label.to_owned(),
         subtitle: None,
         icon: Some(icon.to_owned()),
         badge: None,
-        group: Some(group.to_owned()),
+        group: None,
         group_icon: None,
         subgroup: None,
         subgroup_icon: None,
