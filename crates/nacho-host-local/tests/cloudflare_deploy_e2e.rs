@@ -97,7 +97,9 @@ async fn prebuilt_deploy_from_empty_checkout() -> Result<()> {
     if let Some(root) = std::env::var_os(FIXTURE) {
         return exercise(Path::new(&root)).await;
     }
-    for mode in ["login", "headless", "invalid", "missing", "tamper", "wasm"] {
+    for mode in [
+        "login", "headless", "invalid", "missing", "tamper", "wasm", "legacy",
+    ] {
         let Fixture(ref root) = fixture()?;
         if mode == "wasm" {
             let component = common::build_wasm_plugin(
@@ -126,7 +128,10 @@ async fn prebuilt_deploy_from_empty_checkout() -> Result<()> {
                 "CLOUDFLARE_ACCOUNT_ID",
                 if mode == "login" { "a" } else { "b" }.repeat(32),
             );
-        if matches!(mode, "headless" | "invalid" | "wasm") {
+        if mode == "legacy" {
+            child.env_remove("CLOUDFLARE_ACCOUNT_ID");
+        }
+        if matches!(mode, "headless" | "invalid" | "wasm" | "legacy") {
             child.env("CLOUDFLARE_API_TOKEN", "fixture-token");
         }
         assert!(child.status().await?.success(), "{mode}");
@@ -217,6 +222,9 @@ async fn exercise(root: &Path) -> Result<()> {
         return verify_failure_paths(&kernel, root).await;
     }
     release(root, variant, "success")?;
+    if mode == "legacy" {
+        return verify_legacy_account(&kernel, root).await;
+    }
     let original = provision(&kernel, root).await?;
     if mode == "login" {
         rotate_login(root)?;
@@ -228,6 +236,42 @@ async fn exercise(root: &Path) -> Result<()> {
     if mode == "login" {
         verify_revocation(&kernel, root).await?;
     }
+    check_cleanup(root)
+}
+
+async fn verify_legacy_account(kernel: &Kernel, root: &Path) -> Result<()> {
+    assert_eq!(action(kernel, "confirm_deploy").await?["ok"], true);
+    let mut legacy = stored(kernel, "config").await?;
+    legacy
+        .as_object_mut()
+        .ok_or("missing config")?
+        .remove("account_id");
+    kernel
+        .call_service(
+            services::STORAGE,
+            "kv_put",
+            Payload::json(&json!({
+                "namespace":"runtime_cf","key":"config","value":legacy
+            }))?,
+        )
+        .await?;
+    fs::write(root.join("scenario"), "ambiguous")?;
+    let result = action(kernel, "check_worker").await?;
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(
+        result["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("Set CLOUDFLARE_ACCOUNT_ID"))
+    );
+    assert!(stored(kernel, "config").await?["account_id"].is_null());
+    fs::write(root.join("scenario"), "single")?;
+    let result = action(kernel, "check_worker").await?;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(
+        stored(kernel, "config").await?["account_id"],
+        "b".repeat(32)
+    );
+    assert_eq!(deploys(root)?, 1);
     check_cleanup(root)
 }
 

@@ -7,42 +7,87 @@ use crate::api::{emit_updated, preset_for_harness};
 use crate::host::{Host, HostError, call_void, decode};
 use crate::store;
 
-pub(crate) async fn selected<H: Host>(host: &H) -> Result<bool, HostError> {
+#[derive(serde::Deserialize, serde::Serialize, PartialEq)]
+pub(crate) struct Projection {
+    #[serde(flatten)]
+    pub snapshot: ListAcpRemoteRes,
+    #[serde(default)]
+    pub dismissed: std::collections::BTreeMap<String, String>,
+}
+
+pub(crate) async fn runtime<H: Host>(host: &H) -> Result<Option<String>, HostError> {
     Ok(store::get::<String, _>(host, "runtimes", "default")
         .await?
-        .is_some_and(|id| id != "local"))
+        .filter(|id| id != "local"))
+}
+
+pub(crate) async fn selected<H: Host>(host: &H) -> Result<bool, HostError> {
+    Ok(runtime(host).await?.is_some())
+}
+
+pub(crate) async fn cached<H: Host>(
+    host: &H,
+    runtime: &str,
+) -> Result<Option<Projection>, HostError> {
+    store::get(
+        host,
+        crate::manifest::NAMESPACE,
+        &format!("projection:{runtime}"),
+    )
+    .await
 }
 
 pub(crate) async fn forward<H: Host>(
     host: &H,
+    runtime: &str,
     service: &str,
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
-    let snapshot = service == services::ACP_REMOTE && method == "list";
-    let input = if snapshot {
+    let list = service == services::ACP_REMOTE && method == "list";
+    let refresh = !matches!(method, "list" | "read_usage_limits" | "list_models");
+    let input = if list {
         json!({"include_catalogs":true})
     } else {
         input
     };
-    let request = json!({"service":service,"method":method,"input":input});
-    let result = host
+    let request = json!({
+        "service":service,"method":method,"input":input,"include_acp_projection":refresh
+    });
+    let mut result = host
         .call(services::RUNTIMES, "pool_operation", request)
         .await?;
-    if snapshot {
-        project_presets(host, &result).await?;
-    }
-    if !matches!(
-        method,
-        "render_ui" | "list" | "sync_stale_status" | "read_usage_limits" | "list_models"
-    ) {
-        emit_updated(host).await?;
+    if list {
+        project(host, runtime, &result).await?;
+    } else if refresh {
+        if let Some(snapshot) = result.get("acp_projection") {
+            project(host, runtime, snapshot).await?;
+            return Ok(result["result"].take());
+        }
+        let request = json!({"service":services::ACP_REMOTE,"method":"list","input":{"include_catalogs":true}});
+        if let Ok(snapshot) = host
+            .call(services::RUNTIMES, "pool_operation", request)
+            .await
+        {
+            project(host, runtime, &snapshot).await?;
+        }
     }
     Ok(result)
 }
 
-async fn project_presets<H: Host>(host: &H, result: &Value) -> Result<(), HostError> {
-    let snapshot: ListAcpRemoteRes = decode(result.clone())?;
+async fn project<H: Host>(host: &H, runtime: &str, result: &Value) -> Result<(), HostError> {
+    let projection: Projection = decode(result.clone())?;
+    if cached(host, runtime).await?.as_ref() != Some(&projection) {
+        store::put(
+            host,
+            crate::manifest::NAMESPACE,
+            &format!("projection:{runtime}"),
+            &projection,
+        )
+        .await?;
+        emit_updated(host).await?;
+    }
+    let snapshot = projection.snapshot;
     let ready = snapshot.hosts.iter().any(|desc| {
         desc.id == snapshot.active_host_id
             && desc.enabled

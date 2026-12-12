@@ -5,7 +5,7 @@ use std::task::{Context, Poll};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError};
-use crate::{Connection, http::boat_json, ownership::get_verified};
+use crate::{Connection, http::boat_json, ownership::get_bound};
 
 pub const DEFAULT_IDLE_TTL_SECS: u64 = 60;
 pub const DEFAULT_ACTIVE_OP_TTL_SECS: u64 = 300;
@@ -239,7 +239,7 @@ pub async fn wait_for_vm_ready<H: Host>(
     let poll_ms = policy.ready_poll_interval_ms.max(1);
     let max_attempts = (policy.ready_timeout_ms / poll_ms).clamp(2, 600);
     for attempt in 0..=max_attempts {
-        let Some(rec) = get_verified(host, cfg, &expected.labels, sandbox_id).await? else {
+        let Some((rec, _)) = get_bound(host, cfg, &expected.labels, sandbox_id).await? else {
             return Err(HostError::new(
                 "boat_vm_not_found",
                 format!("Boat VM {sandbox_id} disappeared while waiting for readiness"),

@@ -3,8 +3,9 @@ use super::{
     CloudflareConfig, Host, HostError, NAMESPACE, active_project, get_json, is_syncable_path,
     join_all, post_json, read_local_file, run_git, store, worker_endpoint,
 };
-use crate::workspace::{Ack, Batch, Commit, Files, Receipt, stamps, valid_path};
+use crate::workspace::{Ack, Batch, Commit, Files, Receipt, Stamp, stamps, valid_path};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_TOTAL_FILES: usize = 1_500;
 const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
@@ -53,8 +54,12 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     let key = key(config, session);
     let local: Option<Receipt> = store::get(host, NAMESPACE, &key).await?;
     let (remote, pending) = head(host, config, session).await?;
-    let files = snapshot(host, &project.root_path).await?;
-    let metadata = stamps(&files);
+    let (files, skipped) = snapshot(host, &project.root_path).await?;
+    let metadata = snapshot_stamps(
+        &files,
+        skipped,
+        remote.as_ref().filter(|r| r.project == project.id),
+    );
     if let Some(current) = &remote
         && current.project == project.id
         && current.files == metadata
@@ -68,10 +73,10 @@ pub(crate) async fn sync_project_workspace<H: Host>(
         ));
     }
     let old = local.unwrap_or_default();
-    let deleted_files: std::collections::BTreeSet<String> = old
+    let deleted_files: BTreeSet<String> = old
         .files
         .keys()
-        .filter(|p| !files.contains_key(*p))
+        .filter(|p| !metadata.contains_key(*p))
         .cloned()
         .collect();
     for path in &deleted_files {
@@ -103,9 +108,25 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     publish(host, config, session, batches, commit).await
 }
 
+fn snapshot_stamps(
+    files: &Files,
+    skipped: BTreeSet<String>,
+    remote: Option<&Receipt>,
+) -> BTreeMap<String, Stamp> {
+    let mut metadata = stamps(files);
+    if let Some(old) = remote {
+        for path in skipped {
+            if let Some(stamp) = old.files.get(&path) {
+                metadata.insert(path, stamp.clone());
+            }
+        }
+    }
+    metadata
+}
+
 fn missing<'a>(
     files: Files,
-    old: &'a std::collections::BTreeMap<String, crate::workspace::Stamp>,
+    old: &'a BTreeMap<String, Stamp>,
     pending: Option<Ack>,
     next: &'a Receipt,
 ) -> impl Iterator<Item = (String, String)> + 'a {
@@ -169,7 +190,12 @@ fn batches(files: impl Iterator<Item = (String, String)>, revision: &str) -> Vec
     result
 }
 
-async fn snapshot<H: Host>(host: &H, root: &str) -> Result<Files, HostError> {
+fn invalid_utf8(error: &HostError) -> bool {
+    let text = error.message.to_ascii_lowercase();
+    text.contains("did not contain valid utf-8") || text.contains("invalid utf-8")
+}
+
+async fn snapshot<H: Host>(host: &H, root: &str) -> Result<(Files, BTreeSet<String>), HostError> {
     let command = r#"if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 git ls-files -z --cached --others --exclude-standard && printf '\0' && git ls-files -z --deleted
 else
@@ -184,10 +210,13 @@ fi"#;
         .by_ref()
         .take_while(|p| !p.is_empty())
         .map(|p| p.strip_prefix("./").unwrap_or(p))
-        .filter(|p| is_syncable_path(p))
-        .collect::<std::collections::BTreeSet<_>>();
-    let missing = names.collect::<std::collections::BTreeSet<_>>();
-    let paths = paths.difference(&missing).copied().collect::<Vec<_>>();
+        .collect::<BTreeSet<_>>();
+    let missing = names.collect::<BTreeSet<_>>();
+    let (paths, skipped): (Vec<_>, Vec<_>) = paths
+        .difference(&missing)
+        .copied()
+        .partition(|p| is_syncable_path(p));
+    let mut skipped: BTreeSet<String> = skipped.into_iter().map(str::to_owned).collect();
     if paths.len() > MAX_TOTAL_FILES || paths.iter().any(|p| !valid_path(p)) {
         return Err(failure(
             "Workspace inventory exceeds file limit or contains invalid paths",
@@ -201,7 +230,13 @@ fi"#;
             .map(|path| read_local_file(host, root, path))
             .collect();
         for (path, result) in chunk.iter().zip(join_all(reads).await) {
-            let text = result?;
+            let text = match result {
+                Err(err) if invalid_utf8(&err) => {
+                    skipped.insert((*path).to_owned());
+                    continue;
+                }
+                other => other?,
+            };
             bytes += text.len();
             if text.len() > MAX_SINGLE_FILE_BYTES || bytes > MAX_TOTAL_BYTES {
                 return Err(failure(format!("Workspace upload limit reached at {path}")));
@@ -209,5 +244,34 @@ fi"#;
             files.insert((*path).to_owned(), text);
         }
     }
-    Ok(files)
+    Ok((files, skipped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_binary_extensions_and_decode_failures_only() {
+        for path in [
+            "image.WeBP",
+            "icon.AVIF",
+            "font.WoFf2",
+            "app.AppImage",
+            "lib.a",
+            "pic.svgz",
+        ] {
+            assert!(!is_syncable_path(path));
+        }
+        for path in ["image.webp.txt", "file", "src/main.rs", "icon.svg"] {
+            assert!(is_syncable_path(path));
+        }
+        for message in [
+            "stream did not contain valid UTF-8",
+            "invalid utf-8 sequence",
+        ] {
+            assert!(invalid_utf8(&HostError::new("read", message)));
+        }
+        assert!(!invalid_utf8(&HostError::new("read", "permission denied")));
+    }
 }

@@ -23,6 +23,8 @@ use crate::manifest::{MCP_TOKENS_NAMESPACE, PROVIDER_ID};
 
 #[derive(Default)]
 struct FakeHost {
+    remote_calls: Mutex<Vec<String>>,
+    pool_projection: Mutex<Value>,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     emitted: Mutex<Vec<String>>,
     last_proxy_req: Mutex<Option<AcpProxyTurnReq>>,
@@ -266,7 +268,20 @@ impl Host for FakeHost {
         method: &'a str,
         input: Value,
     ) -> HostFuture<'a, Result<Value, HostError>> {
+        if service == services::HTTP || method == "pool_operation" {
+            self.remote_calls.lock().unwrap().push(method.to_owned());
+        }
         let out = match (service, method) {
+            (services::RUNTIMES, "pool_operation") => {
+                let snapshot = self.pool_projection.lock().unwrap().clone();
+                if input["method"] == "list" {
+                    assert_eq!(input["input"]["include_catalogs"], true);
+                    Ok(snapshot)
+                } else {
+                    assert_eq!(input["include_acp_projection"], true);
+                    Ok(serde_json::json!({"result":{"ok":true},"acp_projection":snapshot}))
+                }
+            }
             (services::STORAGE, _) => self.handle_storage(method, input),
             (services::HTTP, "request_stream") => self.handle_stream(input),
             (services::HTTP, "request") => self.handle_http_request(input),
@@ -1722,4 +1737,49 @@ fn stale_operation_cannot_replace_a_new_owner() {
     let stale = block_on(old.finish(&host, &req.session_id, true)).unwrap_err();
     assert_eq!(stale.code, "operation_superseded");
     block_on(current.finish(&host, &req.session_id, true)).unwrap();
+}
+
+#[test]
+fn cloud_renders_only_local_projection_and_reflects_pool_updates() {
+    use crate::manifest::UI_SERVICE;
+    use serde_json::json;
+
+    let host = FakeHost::default();
+    block_on(crate::store::put(&host, "runtimes", "default", &"cloud")).unwrap();
+    assert!(render_slot(&host, "sidebar_footer").is_null());
+    assert!(host.remote_calls.lock().unwrap().is_empty());
+    let mut projection = json!({
+        "active_host_id":"remote","idle_timeout_secs":120,
+        "hosts":[{"id":"remote","label":"Remote host","service":"fixture","plugin_id":"test",
+            "icon":"","description":"","readiness":"ready"}],
+        "harnesses":[updatable_harness("demo-cli","Demo CLI")],
+        "version_statuses":[{"host_id":"remote","harness_id":"demo-cli","installed":true,
+            "installed_version":"1.0.0","latest_version":"2.0.0","update_available":true}]
+    });
+    let refresh = |method: &str, state: &Value| {
+        *host.pool_projection.lock().unwrap() = state.clone();
+        let service = if method == "ui_action" { UI_SERVICE } else { services::ACP_REMOTE };
+        let result = block_on(api::dispatch(&host, service, method, Value::Null)).unwrap();
+        if method != "list" {
+            assert_eq!(result, json!({"ok":true}));
+        }
+        assert_eq!(host.remote_calls.lock().unwrap().drain(..).collect::<Vec<_>>(), ["pool_operation"]);
+    };
+    refresh("list", &projection);
+    assert!(render_slot(&host, "settings:acp-agents").to_string().contains("Remote host"));
+    assert!(render_slot(&host, "sidebar_footer").to_string().contains("v1.0.0 → v2.0.0"));
+    assert!(!render_slot(&host, "sidebar_footer_compact").is_null());
+    projection["dismissed"] = json!({"demo-cli":"2.0.0"});
+    refresh("ui_action", &projection);
+    assert!(render_slot(&host, "sidebar_footer").is_null());
+    projection["version_statuses"][0]["latest_version"] = json!("3.0.0");
+    refresh("check_versions", &projection);
+    assert!(render_slot(&host, "sidebar_footer").to_string().contains("v3.0.0"));
+    projection["version_statuses"][0]["update_available"] = json!(false);
+    refresh("update_harness", &projection);
+    assert!(render_slot(&host, "sidebar_footer_compact").is_null());
+    projection["hosts"][0]["label"] = json!("Updated host");
+    refresh("sync_stale_status", &projection);
+    assert!(render_slot(&host, "settings:acp-agents").to_string().contains("Updated host"));
+    assert!(host.remote_calls.lock().unwrap().is_empty());
 }

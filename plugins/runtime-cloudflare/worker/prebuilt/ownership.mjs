@@ -62,7 +62,7 @@ export async function exerciseOwnership(config, token) {
   const backups = [];
   const workspace = {id:"workspace",state:"running",snapshotAvailable:false};
   const deleted = [];
-  let wakes = 0, repairs = 0, bearer;
+  let wakes = 0, repairs = 0, bearer, quotaFailure = false;
   async function outbound(req) {
     const url = new URL(req.url);
     if (url.origin === proxy) {
@@ -108,7 +108,9 @@ export async function exerciseOwnership(config, token) {
         assert.equal(req.headers.get("x-ascii-confirm-delete"),workspace.id);
         deleted.push(workspace.id);
         return Response.json({ok:true,operation:{targetId:workspace.id}},{status:202});
-      case "GET /shared": return Response.json(vm);
+      case "GET /shared":
+        if (quotaFailure) return Response.json({message:"Quota exhausted " + key + " Bearer " + token},{status:402});
+        return Response.json(vm);
       case "POST /shared/resume":
         wakes++;
         await delay(80);
@@ -189,6 +191,23 @@ export async function exerciseOwnership(config, token) {
     assert.equal(released.grants.length,3);
     assert.deepEqual(released.schedule.leases.shared.holders,{});
     assert.equal(streams.size,0);
+    quotaFailure = true;
+    const denied = await post("/sessions/quota/turn/stream", {
+      session_id:"quota", prompt:"test", model_config:{provider:"acp:codex",model:"codex"},
+    });
+    const failure = await denied.text();
+    assert.match(failure, /sandbox_quota_exhausted/);
+    assert.match(failure, /Quota exhausted/);
+    assert.ok(!failure.includes(key) && !failure.includes(token));
+    quotaFailure = false;
+    const projection = await post("/pool/manage", {
+      service:"service.acp_remote",method:"check_health",input:null,include_acp_projection:true,
+    });
+    const projected = await projection.json();
+    assert.equal(projected.result.state,"healthy");
+    assert.equal(projected.acp_projection.active_host_id,"boat");
+    assert.deepEqual(projected.acp_projection.dismissed,{});
+    console.log("Pool grants preserve redacted quota failures and management returns the ACP projection");
     const manage = async (service,method) => {
       const response = await post("/pool/manage",{service,method,input:null});
       assert.equal(response.status,200);

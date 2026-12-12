@@ -37,21 +37,26 @@ pub(crate) fn matches_scope(row: &Value, cfg: &Connection, labels: &Value) -> bo
         return false;
     };
     let actual = &row["labels"];
-    let org = cfg.org.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let actual_org = row
+    org_matches(row, cfg)
+        && !expected.is_empty()
+        && expected
+            .iter()
+            .all(|(key, val)| actual.get(key) == Some(val))
+}
+
+fn org_matches(row: &Value, cfg: &Connection) -> bool {
+    let Some(pin) = cfg.org.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let reported = row
         .get("orgId")
         .or_else(|| row.get("organizationId"))
         .or_else(|| row.get("org"))
         .or_else(|| row.get("organization"));
-    if let (Some(pin), Some(reported)) = (org, actual_org)
-        && reported.as_str().or_else(|| reported["id"].as_str()) != Some(pin)
-    {
-        return false;
+    match reported {
+        Some(org) => org.as_str().or_else(|| org["id"].as_str()) == Some(pin),
+        None => row["labels"]["nacho_org"] == pin,
     }
-    !expected.is_empty()
-        && expected
-            .iter()
-            .all(|(key, val)| actual.get(key) == Some(val))
 }
 
 fn verified(
@@ -61,7 +66,15 @@ fn verified(
     id: &str,
 ) -> Result<SandboxRecord, HostError> {
     let row = val.get("sandbox").unwrap_or(val);
-    if !valid_id(id) || row["id"] != id || !matches_scope(row, cfg, labels) || val["ok"] == false {
+    if !matches_scope(row, cfg, labels) {
+        return Err(mismatch());
+    }
+    checked_record(val, labels, id)
+}
+
+fn checked_record(val: &Value, labels: &Value, id: &str) -> Result<SandboxRecord, HostError> {
+    let row = val.get("sandbox").unwrap_or(val);
+    if !valid_id(id) || row["id"] != id || val["ok"] == false {
         return Err(mismatch());
     }
     let mut record = parse_sandbox_record(val);
@@ -72,12 +85,11 @@ fn verified(
     Ok(record)
 }
 
-pub(crate) async fn get_verified<H: Host>(
+async fn read_sandbox<H: Host>(
     host: &H,
     cfg: &Connection,
-    labels: &Value,
     id: &str,
-) -> Result<Option<SandboxRecord>, HostError> {
+) -> Result<Option<Value>, HostError> {
     if !valid_id(id) {
         return Err(mismatch());
     }
@@ -99,8 +111,62 @@ pub(crate) async fn get_verified<H: Host>(
     if !(200..300).contains(&resp.status) {
         return Err(map_http_error(resp.status, &resp.body));
     }
-    let val = serde_json::from_str(&resp.body).map_err(|_| mismatch())?;
-    verified(&val, cfg, labels, id).map(Some)
+    serde_json::from_str(&resp.body)
+        .map(Some)
+        .map_err(|_| mismatch())
+}
+
+async fn get_verified<H: Host>(
+    host: &H,
+    cfg: &Connection,
+    labels: &Value,
+    id: &str,
+) -> Result<Option<SandboxRecord>, HostError> {
+    read_sandbox(host, cfg, id)
+        .await?
+        .map(|val| verified(&val, cfg, labels, id))
+        .transpose()
+}
+
+fn legacy_labels(row: &Value, cfg: &Connection, labels: &Value) -> Result<Value, HostError> {
+    let actual = &row["labels"];
+    if labels["nacho_role"] != "acp-proxy"
+        || actual["nacho_managed"] != "true"
+        || actual["nacho_acp_proxy"] != "true"
+        || actual.get("nacho_session").is_some()
+        || actual.get("nacho_restored_from").is_some()
+        || labels.get("nacho_restored_from").is_some()
+        || !org_matches(row, cfg)
+    {
+        return Err(mismatch());
+    }
+    let mut merged = actual.clone();
+    for (key, value) in labels.as_object().ok_or_else(mismatch)? {
+        if actual.get(key).is_some_and(|old| old != value) {
+            return Err(mismatch());
+        }
+        merged[key] = value.clone();
+    }
+    Ok(merged)
+}
+
+pub(crate) async fn get_bound<H: Host>(
+    host: &H,
+    cfg: &Connection,
+    labels: &Value,
+    id: &str,
+) -> Result<Option<(SandboxRecord, Option<Value>)>, HostError> {
+    let Some(val) = read_sandbox(host, cfg, id).await? else {
+        return Ok(None);
+    };
+    let row = val.get("sandbox").unwrap_or(&val);
+    let record = checked_record(&val, labels, id)?;
+    let patch = if matches_scope(row, cfg, labels) {
+        None
+    } else {
+        Some(legacy_labels(row, cfg, labels)?)
+    };
+    Ok(Some((record, patch)))
 }
 
 impl Scope {
@@ -161,14 +227,54 @@ impl Scope {
     ) -> Result<Option<SandboxRecord>, HostError> {
         let mut journal = Journal::default();
         journal.refresh(host, &self.stream).await?;
-        let bound = match journal.state {
-            State::Bound(bound) => Some(bound),
-            _ => pagination::find(host, cfg, &self.labels).await?,
+        if matches!(journal.state, State::Bound(_)) {
+            return self.verify_binding(host, cfg, &mut journal, id).await;
+        }
+        match pagination::find(host, cfg, &self.labels).await? {
+            Some(found) if found == id => get_verified(host, cfg, &self.labels, id).await,
+            None => self.verify_binding(host, cfg, &mut journal, id).await,
+            _ => Err(mismatch()),
+        }
+    }
+
+    async fn verify_binding<H: Host>(
+        &self,
+        host: &H,
+        cfg: &Connection,
+        journal: &mut Journal,
+        id: &str,
+    ) -> Result<Option<SandboxRecord>, HostError> {
+        match &journal.state {
+            State::Bound(bound) if bound == id => {}
+            State::Vacant if self.labels["nacho_role"] == "acp-proxy" => {}
+            _ => return Err(mismatch()),
+        }
+        let Some((record, patch)) = get_bound(host, cfg, &self.labels, id).await? else {
+            return Ok(None);
         };
-        if bound.as_deref() != Some(id) {
+        if matches!(journal.state, State::Vacant)
+            && !journal
+                .compare_exchange(host, &self.stream, State::Bound(id.into()))
+                .await?
+            && !matches!(&journal.state, State::Bound(bound) if bound == id)
+        {
             return Err(mismatch());
         }
-        get_verified(host, cfg, &self.labels, id).await
+        if let Some(merged) = patch {
+            let _ = send_raw(
+                host,
+                cfg,
+                BoatCall {
+                    method: "PATCH",
+                    path: &format!("/sandboxes/{id}"),
+                    body: Some(json!({"labels":merged})),
+                    idem_key: None,
+                    timeout_ms: Some(3_000),
+                },
+            )
+            .await;
+        }
+        Ok(Some(record))
     }
 
     fn create_claim(&self, body: &Value) -> State {
@@ -199,32 +305,29 @@ impl Scope {
                 sleep_ms(100).await;
                 continue;
             }
-            if let State::Bound(id) = &journal.state
-                && cached == Some(id)
-                && let Some(rec) = get_verified(host, cfg, &self.labels, id).await?
+            if let Some(id) = cached
+                && matches!(journal.state, State::Bound(_))
+                && let Some(rec) = self.verify_binding(host, cfg, &mut journal, id).await?
             {
                 return Ok(rec);
             }
             let found = pagination::find(host, cfg, &self.labels).await?;
             if let Some(id) = found {
-                if cached.is_some_and(|old| old != id)
-                    || matches!(&journal.state, State::Bound(old) if old != &id)
-                {
+                if cached.is_some_and(|old| old != id) {
                     return Err(mismatch());
                 }
-                let record = get_verified(host, cfg, &self.labels, &id)
-                    .await?
-                    .ok_or_else(mismatch)?;
-                if matches!(journal.state, State::Bound(_))
-                    || journal
-                        .compare_exchange(host, &self.stream, State::Bound(id))
-                        .await?
-                {
+                if let Some(record) = self.reconcile(host, cfg, &mut journal, id).await? {
                     return Ok(record);
                 }
                 continue;
             }
-            if cached.is_some() || !matches!(journal.state, State::Vacant) {
+            if let Some(id) = cached {
+                return self
+                    .verify_binding(host, cfg, &mut journal, id)
+                    .await?
+                    .ok_or_else(mismatch);
+            }
+            if !matches!(journal.state, State::Vacant) {
                 return Err(HostError::new(
                     "boat_unresolved",
                     "Cannot verify previous Boat VM or create outcome",
@@ -238,6 +341,29 @@ impl Scope {
                 return self.create(host, cfg, &mut journal, body).await;
             }
         }
+    }
+
+    async fn reconcile<H: Host>(
+        &self,
+        host: &H,
+        cfg: &Connection,
+        journal: &mut Journal,
+        id: String,
+    ) -> Result<Option<SandboxRecord>, HostError> {
+        if matches!(&journal.state, State::Bound(old) if old != &id) {
+            return Err(mismatch());
+        }
+        let record = get_verified(host, cfg, &self.labels, &id)
+            .await?
+            .ok_or_else(mismatch)?;
+        if matches!(journal.state, State::Bound(_))
+            || journal
+                .compare_exchange(host, &self.stream, State::Bound(id))
+                .await?
+        {
+            return Ok(Some(record));
+        }
+        Ok(None)
     }
 
     async fn created_record<H: Host>(
@@ -335,6 +461,38 @@ mod tests {
         }
         row["orgId"] = json!("beta");
         assert!(verified(&row, &cfg, scope.labels(), "vm1").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_compatible_legacy_acp_labels_can_be_merged() -> Result<(), HostError> {
+        let cfg = config();
+        let acp = block_on(Scope::new(&Fake, &cfg, None))?;
+        let workspace = block_on(Scope::new(&Fake, &cfg, Some("session")))?;
+        let row = json!({"orgId":"alpha","labels":{
+            "nacho_managed":"true","nacho_acp_proxy":"true","extra":"keep"
+        }});
+        assert!(!matches_scope(&row, &cfg, acp.labels()));
+        let mut wrong_org = row.clone();
+        wrong_org["orgId"] = json!("other");
+        assert!(legacy_labels(&wrong_org, &cfg, acp.labels()).is_err());
+        let merged = legacy_labels(&row, &cfg, acp.labels())?;
+        assert_eq!(merged["extra"], "keep");
+        assert!(matches_scope(&json!({"labels":merged}), &cfg, acp.labels()));
+        assert!(legacy_labels(&row, &cfg, workspace.labels()).is_err());
+        for key in [
+            "nacho_managed",
+            "nacho_acp_proxy",
+            "nacho_deployment",
+            "nacho_claim",
+            "nacho_role",
+            "nacho_session",
+        ] {
+            let mut foreign = row.clone();
+            foreign["labels"][key] = json!("other");
+            assert!(legacy_labels(&foreign, &cfg, acp.labels()).is_err());
+        }
+        assert!(legacy_labels(&json!({"labels":row["labels"]}), &cfg, acp.labels()).is_err());
         Ok(())
     }
 
