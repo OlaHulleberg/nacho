@@ -277,8 +277,9 @@ fn update_via_api_refreshes_expired_oauth_and_uploads_multipart_without_shell() 
     let creds = cf_auth_store::CfCredentials {
         token: "expired-tok".to_owned(),
         refresh_token: Some("rt-abc".to_owned()),
+        expiration_time: None,
         account_id: None,
-        config_path: None,
+        config_location: None,
     };
     *host.http_responses.lock().unwrap_or_else(|e| e.into_inner()) = vec![
         json!({ "status": 401, "headers": {}, "body": "{\"success\":false,\"errors\":[{\"code\":10000,\"message\":\"Authentication error\"}]}" }),
@@ -317,8 +318,9 @@ fn provision_via_api_deploys_enables_subdomain_and_sets_secret_without_shell() {
     let creds = cf_auth_store::CfCredentials {
         token: "tok-live".to_owned(),
         refresh_token: None,
+        expiration_time: None,
         account_id: Some("acct-9".to_owned()),
-        config_path: None,
+        config_location: None,
     };
     *host.http_responses.lock().unwrap_or_else(|e| e.into_inner()) = vec![
         json!({ "status": 200, "headers": {}, "body": "{\"success\":true,\"result\":[{\"id\":\"acct-9\",\"name\":\"Founder\"}]}" }),
@@ -418,8 +420,9 @@ fn update_via_api_falls_back_to_core_bindings_on_settings_404() {
     let creds = cf_auth_store::CfCredentials {
         token: "tok-live".to_owned(),
         refresh_token: None,
+        expiration_time: None,
         account_id: Some("acct-1".to_owned()),
-        config_path: None,
+        config_location: None,
     };
     *host.http_responses.lock().unwrap_or_else(|e| e.into_inner()) = vec![
         json!({ "status": 200, "headers": {}, "body": "{\"success\":true,\"result\":[{\"id\":\"acct-1\",\"name\":\"Ola\"}]}" }),
@@ -452,8 +455,9 @@ fn update_via_api_aborts_without_put_on_settings_500() {
     let creds = cf_auth_store::CfCredentials {
         token: "tok-live".to_owned(),
         refresh_token: None,
+        expiration_time: None,
         account_id: Some("acct-1".to_owned()),
-        config_path: None,
+        config_location: None,
     };
     *host.http_responses.lock().unwrap_or_else(|e| e.into_inner()) = vec![
         json!({ "status": 200, "headers": {}, "body": "{\"success\":true,\"result\":[{\"id\":\"acct-1\",\"name\":\"Ola\"}]}" }),

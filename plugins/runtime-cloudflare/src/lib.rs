@@ -32,6 +32,8 @@ mod store;
 mod sync;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod update;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod wrangler_config;
 #[cfg(all(test, feature = "native"))]
 mod tests;
 
