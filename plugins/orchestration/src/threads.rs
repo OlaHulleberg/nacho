@@ -1,3 +1,4 @@
+use nacho_contracts::llm::{PermissionMode, ReasoningEffort};
 use nacho_contracts::orchestration::{
     LaunchThreadReq, LaunchThreadRes, ReadThreadReq, ReadThreadRes, SendThreadReq, SendThreadRes,
     TaskMode, ThreadSendMode, WaitThreadReq, WaitThreadRes,
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json};
-use crate::runtime;
+use crate::runtime::{self, TargetSpec};
 use crate::store;
 use crate::tasks;
 
@@ -28,6 +29,10 @@ pub(crate) struct ExecuteThreadTurnReq {
     pub provider_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -101,6 +106,8 @@ pub(crate) async fn launch_thread<H: Host>(
         caller_session_id: request.caller_session_id,
         provider_id: request.provider_id,
         model: request.model,
+        reasoning_effort: request.reasoning_effort,
+        permission_mode: request.permission_mode,
     };
     let summary = dispatch_thread_message(host, turn_req, request.mode == TaskMode::Wait).await?;
     Ok(LaunchThreadRes {
@@ -211,6 +218,8 @@ pub(crate) async fn send_to_thread<H: Host>(
         caller_session_id,
         provider_id: None,
         model: None,
+        reasoning_effort: None,
+        permission_mode: None,
     };
     let summary = dispatch_thread_message(host, turn_req, request.wait).await?;
     Ok(SendThreadRes {
@@ -291,7 +300,9 @@ async fn dispatch_thread_message<H: Host>(
                 "message": turn.message,
                 "caller_session_id": turn.caller_session_id,
                 "provider_id": turn.provider_id,
-                "model": turn.model
+                "model": turn.model,
+                "reasoning_effort": turn.reasoning_effort,
+                "permission_mode": turn.permission_mode
             }),
         );
         if spawned {
@@ -305,21 +316,16 @@ async fn resolve_thread_model<H: Host>(
     host: &H,
     turn: &ExecuteThreadTurnReq,
 ) -> Result<nacho_contracts::llm::ModelConfig, HostError> {
-    if let Ok(cfg) = runtime::resolve_model_for_session(
-        host,
-        &turn.thread_id,
-        turn.provider_id.as_deref(),
-        turn.model.as_deref(),
-    )
-    .await
-    {
-        return Ok(cfg);
+    let spec = TargetSpec {
+        provider_id: turn.provider_id.as_deref(),
+        model: turn.model.as_deref(),
+        reasoning_effort: turn.reasoning_effort,
+        permission_mode: turn.permission_mode,
+    };
+    if let Ok(resolved) = runtime::resolve_target_for_session(host, &turn.thread_id, spec).await {
+        return Ok(resolved.config);
     }
-    runtime::resolve_model(
-        host,
-        turn.caller_session_id.as_deref(),
-        turn.provider_id.as_deref(),
-        turn.model.as_deref(),
-    )
-    .await
+    runtime::resolve_target(host, turn.caller_session_id.as_deref(), spec)
+        .await
+        .map(|resolved| resolved.config)
 }

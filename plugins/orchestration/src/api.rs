@@ -1,8 +1,9 @@
-use nacho_contracts::orchestration::{ListTasksReq, TaskCancelReq};
+use nacho_contracts::orchestration::{ListTasksReq, OrchestratorCapabilitiesReq, TaskCancelReq};
 use nacho_contracts::services;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
 
+use crate::capabilities;
 use crate::host::{Host, HostError, decode, encode};
 use crate::tasks;
 use crate::threads;
@@ -28,6 +29,35 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
+        "orchestrator_capabilities"
+        | "delegate_task"
+        | "_execute_task"
+        | "task_status"
+        | "task_cancel"
+        | "list_tasks" => dispatch_tasks(host, method, input).await,
+        "launch_thread"
+        | "_execute_thread_turn"
+        | "list_threads"
+        | "read_thread"
+        | "send_to_thread"
+        | "wait_thread" => dispatch_threads(host, method, input).await,
+        "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
+        "ui_action" => encode(&ui_action(host, decode(input)?).await?),
+        _ => Err(unknown(service, method)),
+    }
+}
+
+async fn dispatch_tasks<H: Host>(
+    host: &H,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    match method {
+        "orchestrator_capabilities" => {
+            let req: OrchestratorCapabilitiesReq =
+                serde_json::from_value(input).unwrap_or_default();
+            encode(&capabilities::orchestrator_capabilities(host, req).await?)
+        }
         "delegate_task" => encode(&tasks::delegate_task(host, decode(input)?).await?),
         "_execute_task" => {
             let req: tasks::ExecuteTaskReq = decode(input)?;
@@ -39,6 +69,16 @@ pub(crate) async fn dispatch<H: Host>(
             let req: ListTasksReq = serde_json::from_value(input).unwrap_or_default();
             encode(&tasks::list_tasks(host, req).await?)
         }
+        _ => Err(unknown(services::ORCHESTRATION, method)),
+    }
+}
+
+async fn dispatch_threads<H: Host>(
+    host: &H,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    match method {
         "launch_thread" => encode(&threads::launch_thread(host, decode(input)?).await?),
         "_execute_thread_turn" => {
             let summary = threads::execute_thread_turn(host, decode(input)?).await?;
@@ -51,9 +91,7 @@ pub(crate) async fn dispatch<H: Host>(
         "read_thread" => encode(&threads::read_thread(host, decode(input)?).await?),
         "send_to_thread" => encode(&threads::send_to_thread(host, decode(input)?, None).await?),
         "wait_thread" => encode(&threads::wait_thread(host, decode(input)?).await?),
-        "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
-        "ui_action" => encode(&ui_action(host, decode(input)?).await?),
-        _ => Err(unknown(service, method)),
+        _ => Err(unknown(services::ORCHESTRATION, method)),
     }
 }
 

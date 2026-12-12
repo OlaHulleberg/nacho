@@ -280,6 +280,8 @@ fn tool_status_label(name: &str, args: &Value) -> String {
                 |cmd| format!("Running {}...", truncate_label(cmd, 36)),
             ),
         "code_exec" => "Running code...".to_owned(),
+        "orchestrator_capabilities" => "Inspecting providers...".to_owned(),
+        "delegate_task" => "Delegating subagent...".to_owned(),
         other => format!("Running {other}..."),
     }
 }
@@ -293,6 +295,9 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
 }
 
 async fn set_tool_status(kernel: &Kernel, session_id: &str, detail: &str) {
+    if !is_turn_running(kernel, session_id).await {
+        return;
+    }
     let req = KvPutReq {
         namespace: LOOP_STATUS_NAMESPACE.to_owned(),
         key: session_id.to_owned(),
@@ -306,6 +311,27 @@ async fn set_tool_status(kernel: &Kernel, session_id: &str, detail: &str) {
     if let Ok(payload) = Payload::json(&req) {
         let _ = kernel.call_service(services::STORAGE, "kv_put", payload).await;
     }
+}
+
+async fn is_turn_running(kernel: &Kernel, session_id: &str) -> bool {
+    let req = KvGetReq {
+        namespace: LOOP_STATUS_NAMESPACE.to_owned(),
+        key: session_id.to_owned(),
+    };
+    let Ok(payload) = Payload::json(&req) else {
+        return false;
+    };
+    let Ok(out) = kernel.call_service(services::STORAGE, "kv_get", payload).await else {
+        return false;
+    };
+    let Ok(res) = out.parse_json::<KvGetRes>() else {
+        return false;
+    };
+    res.value
+        .as_ref()
+        .and_then(|v| v.get("running"))
+        .and_then(Value::as_bool)
+        == Some(true)
 }
 
 async fn append_session_event(kernel: &Kernel, session_id: &str, kind: &str, payload: Value) {

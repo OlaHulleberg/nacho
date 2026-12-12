@@ -491,16 +491,24 @@ fn enrich_system_prompt(
     disable_default_tools: bool,
     fresh: bool,
 ) -> Option<String> {
-    if !fresh || !disable_default_tools {
+    if !fresh {
         return base;
     }
     let Some(binding) = mcp else {
         return base;
     };
-    let hint = format!(
-        "Workspace files and commands live in the `{}` MCP server (tools like read_file, list_files, edit_file, write_file, search_files, run_command). Always call those `{}` MCP tools directly instead of built-in local shell or filesystem tools.",
-        binding.server_name, binding.server_name
-    );
+    let mut hints = Vec::new();
+    if disable_default_tools {
+        hints.push(format!(
+            "Workspace files and commands live in the `{}` MCP server (tools like read_file, list_files, edit_file, write_file, search_files, run_command). Always call those `{}` MCP tools directly instead of built-in local shell or filesystem tools.",
+            binding.server_name, binding.server_name
+        ));
+    }
+    hints.push(format!(
+        "Cross-harness subagent tools live in the `{}` MCP server: call `orchestrator_capabilities` once to inspect connected harnesses, models, reasoning levels, and runtimes, then use `delegate_task` (with optional `provider_id`, `model`, `reasoning_effort`, and `isolation: \"shared\" | \"worktree\"`), `task_status`, and `task_cancel`. After spawning async subagents, end your turn and Nacho will wake you automatically as each child finishes.",
+        binding.server_name
+    ));
+    let hint = hints.join("\n\n");
     match base.filter(|s| !s.trim().is_empty()) {
         Some(existing) => Some(format!("{existing}\n\n{hint}")),
         None => Some(hint),
