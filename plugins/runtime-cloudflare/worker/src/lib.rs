@@ -1,4 +1,6 @@
 #[cfg(target_arch = "wasm32")]
+mod alarm;
+#[cfg(target_arch = "wasm32")]
 mod container_cf;
 #[cfg(target_arch = "wasm32")]
 mod exec_cf;

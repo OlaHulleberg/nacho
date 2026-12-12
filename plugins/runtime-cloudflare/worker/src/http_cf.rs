@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use crate::alarm::Owner;
 
 use futures_util::future::{Either, select};
 use futures_util::{StreamExt, pin_mut};
 use nacho_contracts::storage::KvPutReq;
 use nacho_contracts::{http, services, topics};
-use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use nacho_kernel::{BoxFuture, Caller, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::{Value, json};
 use worker::{AbortController, Delay, Fetch, Headers, Method, Request, RequestInit};
 
@@ -19,8 +21,8 @@ const GENERIC_STREAM_HEADER_TIMEOUT_MS: u64 = 45_000;
 const ACP_STREAM_IDLE_TIMEOUT_MS: u64 = 90_000;
 const GENERIC_STREAM_IDLE_TIMEOUT_MS: u64 = 180_000;
 
-#[derive(Default)]
 pub struct CfHttpPlugin {
+    owner: Arc<Owner>,
     ctx: Mutex<Option<Context>>,
 }
 
@@ -82,6 +84,10 @@ fn collect_headers(headers: &Headers) -> BTreeMap<String, String> {
 }
 
 impl CfHttpPlugin {
+    pub(crate) fn new(owner: Arc<Owner>) -> Self {
+        Self { owner, ctx: Mutex::default() }
+    }
+
     fn context(&self) -> Option<Context> {
         self.ctx
             .lock()
@@ -90,7 +96,6 @@ impl CfHttpPlugin {
     }
 
     async fn fetch_raw(
-        &self,
         req: &RawFetchSpec<'_>,
         signal: Option<&worker::AbortSignal>,
     ) -> Result<worker::Response, KernelError> {
@@ -108,7 +113,7 @@ impl CfHttpPlugin {
         }
     }
 
-    async fn request(&self, req: http::HttpRequest) -> Result<http::HttpResponse, KernelError> {
+    pub(crate) async fn request(req: http::HttpRequest) -> Result<http::HttpResponse, KernelError> {
         let timeout_ms = req.timeout_ms.filter(|&ms| ms > 0);
         let controller = timeout_ms.map(|_| AbortController::default());
         let signal = controller.as_ref().map(AbortController::signal);
@@ -120,7 +125,7 @@ impl CfHttpPlugin {
             body: req.body.as_deref(),
         };
         let work = async {
-            let mut response = self.fetch_raw(&spec, signal.as_ref()).await?;
+            let mut response = Self::fetch_raw(&spec, signal.as_ref()).await?;
             let status = response.status_code();
             let headers = collect_headers(response.headers());
             let body = if is_binary_content_type(&headers) {
@@ -152,7 +157,7 @@ impl CfHttpPlugin {
             body: req.body.as_deref(),
         };
         let mut response =
-            match race_timeout_ref(self.fetch_raw(&spec, Some(&signal)), header_ms, &req.url).await
+            match race_timeout_ref(Self::fetch_raw(&spec, Some(&signal)), header_ms, &req.url).await
             {
                 Ok(resp) => resp,
                 Err(err) => {
@@ -423,12 +428,21 @@ fn strip_mcp_tool_prefix(name: &str) -> &str {
 
 async fn dispatch(
     plugin: &CfHttpPlugin,
+    caller: &Caller,
     method: &str,
     input: Payload,
 ) -> Result<Payload, KernelError> {
     match method {
-        "request" => Payload::json(&plugin.request(input.parse_json()?).await?),
-        "request_stream" => Payload::json(&plugin.request_stream(input.parse_json()?).await?),
+        "request" => {
+            let req: http::HttpRequest = input.parse_json()?;
+            let plan = plugin.owner.plan(caller, &req.method, &req.url, req.timeout_ms)?;
+            Payload::json(&plugin.owner.run(plan, CfHttpPlugin::request(req)).await?)
+        }
+        "request_stream" => {
+            let req: http::HttpStreamReq = input.parse_json()?;
+            let plan = plugin.owner.plan(caller, &req.method, &req.url, None)?;
+            Payload::json(&plugin.owner.run(plan, plugin.request_stream(req)).await?)
+        }
         other => Err(KernelError::plugin("unknown_method", other)),
     }
 }
@@ -468,12 +482,13 @@ impl PluginInstance for CfHttpPlugin {
         })
     }
 
-    fn invoke_service<'a>(
+    fn invoke_service_with_caller<'a>(
         &'a self,
+        caller: &'a Caller,
         _service: &'a str,
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
-        Box::pin(dispatch(self, method, input))
+        Box::pin(dispatch(self, caller, method, input))
     }
 }

@@ -36,3 +36,8 @@ try {
 } finally {
   await mf.dispose();
 }
+
+if (!config.env.NACHO_STORAGE) {
+  const { exerciseLeases } = await import("./leases.mjs");
+  await exerciseLeases(config, token);
+}

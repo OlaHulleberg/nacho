@@ -1,14 +1,14 @@
-use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{
-    container_cf, exec_cf, http_cf, kernel_control_cf, mcp_cf, sandbox_cf, storage_do, stream_cf,
+    alarm, container_cf, exec_cf, http_cf, kernel_control_cf, mcp_cf, sandbox_cf, storage_do, stream_cf,
     workspace_cache_cf,
 };
 
 use futures_channel::oneshot;
 use futures_util::future::{Either, select};
+use futures_util::lock::Mutex;
 use futures_util::pin_mut;
 use llm::LlmNativePlugin;
 use nacho_accounts::AccountsNativePlugin;
@@ -225,9 +225,10 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
     stub.fetch_with_request(req).await
 }
 
-#[durable_object]
+#[durable_object(alarm)]
 pub struct NachoSessionDo {
-    kernel: RefCell<Option<Kernel>>,
+    kernel: Mutex<Option<Kernel>>,
+    alarms: Arc<alarm::Owner>,
     hub: StreamHub,
     state: State,
     env: Env,
@@ -256,13 +257,13 @@ fn ui_plugins() -> Vec<Arc<dyn PluginInstance>> {
 }
 
 impl NachoSessionDo {
-    async fn boot_kernel(&self, object_name: &str) -> Result<Kernel, KernelError> {
+    async fn boot_kernel(&self, object_name: &str, restoring: bool) -> Result<Kernel, KernelError> {
         let kernel = Kernel::new();
         let storage = DoSqliteStoragePlugin::new(self.state.storage().sql(), self.hub.clone());
         let bridge = CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone());
         let mut plugins: Vec<Arc<dyn PluginInstance>> = vec![
             Arc::new(storage),
-            Arc::new(CfHttpPlugin::default()),
+            Arc::new(CfHttpPlugin::new(self.alarms.clone())),
             Arc::new(sandbox_cf::CfContainerBackendPlugin::new(
                 self.env.clone(),
                 self.hub.clone(),
@@ -291,6 +292,14 @@ impl NachoSessionDo {
             Arc::new(nacho_acp_harness_opencode::AcpHarnessOpencodePlugin::new()),
             Arc::new(nacho_acp_harness_vibe::AcpHarnessVibePlugin::new()),
         ];
+        if object_name == sandbox_cf::SANDBOX_POOL_OBJECT {
+            let timer = Arc::new(alarm::TimerPlugin(self.alarms.clone()));
+            if restoring {
+                plugins.push(timer);
+            } else {
+                plugins.insert(0, timer);
+            }
+        }
         if object_name == UI_OBJECT {
             plugins.extend(ui_plugins());
         }
@@ -305,11 +314,16 @@ impl NachoSessionDo {
     }
 
     async fn kernel(&self, object_name: &str) -> Result<Kernel, KernelError> {
-        if let Some(kernel) = self.kernel.borrow().clone() {
-            return Ok(kernel);
+        self.load_kernel(object_name, false).await
+    }
+
+    async fn load_kernel(&self, object_name: &str, restoring: bool) -> Result<Kernel, KernelError> {
+        let mut slot = self.kernel.lock().await;
+        if let Some(kernel) = slot.as_ref() {
+            return Ok(kernel.clone());
         }
-        let kernel = self.boot_kernel(object_name).await?;
-        *self.kernel.borrow_mut() = Some(kernel.clone());
+        let kernel = self.boot_kernel(object_name, restoring).await?;
+        *slot = Some(kernel.clone());
         Ok(kernel)
     }
 
@@ -358,7 +372,7 @@ impl NachoSessionDo {
         let kernel = kernel.clone();
         let hub = self.hub.clone();
         let sid = session_id.to_owned();
-        wasm_bindgen_futures::spawn_local(async move {
+        self.state.wait_until(async move {
             let _guard = hub.begin_turn(&sid);
             let frame = run_loop_frame(&kernel, method, payload).await;
             let _ = tx.unbounded_send(Ok(sse_frame(&frame)));
@@ -679,6 +693,10 @@ impl NachoSessionDo {
 
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
+        if path == alarm::INTERNAL_PATH && req.method().as_ref() == "POST" {
+            let cmd = read_json(req).await?;
+            return json_response(&self.alarms.apply(cmd).await?, 200);
+        }
         if is_ui_path(&path) {
             return self.dispatch_ui(&path, req).await;
         }
@@ -764,11 +782,31 @@ impl NachoSessionDo {
 impl DurableObject for NachoSessionDo {
     fn new(state: State, env: Env) -> Self {
         Self {
-            kernel: RefCell::new(None),
+            kernel: Mutex::new(None),
+            alarms: Arc::new(alarm::Owner::new(&state, &env)),
             hub: StreamHub::default(),
             state,
             env,
         }
+    }
+
+    async fn alarm(&self) -> worker::Result<Response> {
+        let timers = self.alarms.fire().await.map_err(|e| worker::Error::RustError(e.to_string()))?;
+        if !timers.is_empty() {
+            let kernel = self.load_kernel(sandbox_cf::SANDBOX_POOL_OBJECT, true).await
+                .map_err(|e| worker::Error::RustError(e.to_string()))?;
+            self.state.wait_until(async move {
+                for timer in timers {
+                    let active = kernel.status().plugins.into_iter().any(|plugin| {
+                        plugin.id == timer.owner_plugin_id && plugin.state == nacho_kernel::PluginState::Active
+                    });
+                    if active && let Ok(data) = Payload::json(&timer.payload) {
+                        let _ = kernel.emit(&timer.topic, data).await;
+                    }
+                }
+            });
+        }
+        Response::empty()
     }
 
     async fn fetch(&self, mut req: Request) -> worker::Result<Response> {

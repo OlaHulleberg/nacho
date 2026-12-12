@@ -329,6 +329,17 @@ where
     Req: Serialize,
     Res: DeserializeOwned,
 {
+    let url = format!(
+        "https://nacho.internal/sessions/{SANDBOX_POOL_OBJECT}/service/{service}/{method}"
+    );
+    pool_request(env, &url, input).await
+}
+
+pub(crate) async fn pool_request<Req: Serialize, Res: DeserializeOwned>(
+    env: &Env,
+    url: &str,
+    input: &Req,
+) -> Result<Res, String> {
     let ns = env
         .durable_object(SESSION_BINDING)
         .map_err(|e| e.to_string())?;
@@ -337,9 +348,6 @@ where
         .map_err(|e| e.to_string())?
         .get_stub()
         .map_err(|e| e.to_string())?;
-    let url = format!(
-        "https://nacho.internal/sessions/{SANDBOX_POOL_OBJECT}/service/{service}/{method}"
-    );
     let body = serde_json::to_string(input).map_err(|e| e.to_string())?;
     let headers = Headers::new();
     let _ = headers.set("content-type", "application/json");
@@ -353,7 +361,7 @@ where
     init.with_method(Method::Post);
     init.with_headers(headers);
     init.with_body(Some(JsValue::from_str(&body)));
-    let req = Request::new_with_init(&url, &init).map_err(|e| e.to_string())?;
+    let req = Request::new_with_init(url, &init).map_err(|e| e.to_string())?;
     let mut resp = stub
         .fetch_with_request(req)
         .await
