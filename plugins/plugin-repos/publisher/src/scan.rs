@@ -97,8 +97,8 @@ fn inspect_plugin_dir(
         fs::read(&wasm_path).map_err(|err| format!("read {}: {err}", wasm_path.display()))?;
     let manifest_src = read_manifest_sources(dir);
     let id = extract_const_str(&manifest_src, "ID").unwrap_or_else(|| crate_name.clone());
-    let version = extract_const_str(&manifest_src, "VERSION")
-        .or_else(|| toml_string(&cargo_toml, "version"))
+    let version = toml_string(&cargo_toml, "version")
+        .or_else(|| extract_const_str(&manifest_src, "VERSION"))
         .unwrap_or_else(|| "0.1.0".to_owned());
     let summary = toml_string(&cargo_toml, "description").unwrap_or_default();
     let provides = declarations(&manifest_src, "provides");

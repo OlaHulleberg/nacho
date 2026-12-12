@@ -1,6 +1,6 @@
 [package]
 name = "nacho-ui-registry"
-version = "0.1.0"
+version = "0.1.7"
 edition = "2024"
 license = "MIT"
 description = "Stateless declarative UI, theme, and layout registry for the Nacho kernel."

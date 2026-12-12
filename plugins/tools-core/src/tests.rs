@@ -470,7 +470,7 @@ fn manifest_is_stable() {
     let plugin = ToolsCoreNativePlugin::default();
     let manifest = plugin.describe();
     assert_eq!(manifest.id, ID);
-    assert_eq!(manifest.version, "0.1.0");
+    assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(manifest.provides, PROVIDES.to_vec());
     assert_eq!(manifest.requires, REQUIRES.to_vec());
 }

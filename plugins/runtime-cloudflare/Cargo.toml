@@ -1,6 +1,6 @@
 [package]
 name = "nacho-runtime-cloudflare"
-version = "0.1.0"
+version = "0.1.7"
 edition = "2024"
 license = "MIT"
 description = "Stateless Cloudflare Workers runtime provider for Nacho's per-thread runtime selection."

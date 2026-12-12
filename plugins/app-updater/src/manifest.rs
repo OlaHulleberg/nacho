@@ -1,7 +1,7 @@
 use nacho_contracts::services;
 
 pub(crate) const ID: &str = "nacho.app-updater";
-pub(crate) const VERSION: &str = "0.1.0";
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const UI_SERVICE: &str = "service.ui.app_updater";
 pub(crate) const UI_SHELL_SERVICE: &str = "service.ui.shell";
 pub(crate) const SETTINGS_SECTION_ID: &str = "updates";

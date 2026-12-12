@@ -114,7 +114,7 @@ fn session(id: &str, title: &str) -> Value {
 fn declares_session_capability() {
     let manifest = crate::manifest();
     assert_eq!(manifest.id, "nacho.session-log");
-    assert_eq!(manifest.version, "0.1.0");
+    assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
     assert!(manifest.provides.iter().any(|key| key == "service.session"));
     assert!(manifest.requires.iter().any(|key| key == "service.storage"));
 }

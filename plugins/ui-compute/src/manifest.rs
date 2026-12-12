@@ -1,7 +1,7 @@
 use nacho_contracts::services;
 
 pub(crate) const ID: &str = "nacho.ui-compute";
-pub(crate) const VERSION: &str = "0.1.0";
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const UI_SERVICE: &str = "service.ui.compute";
 pub(crate) const OVERLAY_SERVICE: &str = "service.ui.compute.overlay";
 pub(crate) const PROVIDES: [&str; 2] = [UI_SERVICE, OVERLAY_SERVICE];

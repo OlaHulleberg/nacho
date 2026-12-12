@@ -1,6 +1,6 @@
 [package]
 name = "nacho-durable-loop"
-version = "0.1.0"
+version = "0.1.6"
 edition = "2024"
 description = "Built-in Nacho agent execution harness with streaming, tool loops, and checkpoints."
 

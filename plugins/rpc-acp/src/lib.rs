@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 pub const ID: &str = "nacho.rpc-acp";
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const NOTIFICATION_METHOD: &str = "session/update";
 const CHANNEL_CAPACITY: usize = 512;

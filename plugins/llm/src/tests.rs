@@ -181,7 +181,7 @@ fn code_exec_tool() -> Value {
 fn declares_llm_capability() {
     let manifest = crate::manifest();
     assert_eq!(manifest.id, "nacho.llm");
-    assert_eq!(manifest.version, "0.1.0");
+    assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
     assert!(manifest.provides.iter().any(|key| key == "service.llm"));
     assert!(manifest.requires.iter().any(|key| key == "service.http"));
 }
