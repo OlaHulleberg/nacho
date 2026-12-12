@@ -4,7 +4,7 @@ use nacho_contracts::runtime::ComputeStatus;
 use nacho_contracts::sandbox::{
     ListSandboxesRes, LoadBalanceStrategy, ProbeSandboxUsageReq, ProbeSandboxUsageRes,
     RecordSandboxUsageReq, RegisterSandboxReq, ResetSandboxUsageReq, SandboxBudgetPolicy,
-    SandboxExecReq, SandboxExecRes, SandboxPoolConfig, SandboxPoolSyncPayload, SandboxProbeRes,
+    SandboxExecReq, SandboxExecRes, SandboxPoolConfig, SandboxProbeRes,
     SandboxProvider, SandboxProviderView, SandboxSessionReq, SandboxUsageSnapshot,
     SelectSandboxReq, SelectSandboxRes, SetSandboxBudgetReq, SetSandboxStrategyReq,
     UnregisterSandboxReq,
@@ -71,26 +71,8 @@ pub(crate) async fn dispatch<H: Host>(
             | "set_budget"
             | "reset_usage"
             | "probe_usage"
-            | "import_sync"
-            | "export_sync"
     ) && cloud_selected(host).await?
     {
-        if matches!(method, "export_sync" | "import_sync") {
-            let allowed = host
-                .call(
-                    services::RUNTIMES,
-                    "pool_operation",
-                    json!({"method":"legacy_sync_allowed"}),
-                )
-                .await?;
-            if allowed == true {
-                return dispatch_local(host, service, method, input).await;
-            }
-            return Err(HostError::new(
-                "pool_managed",
-                "Configuration sync is disabled for this deployment",
-            ));
-        }
         let request = json!({"service":service,"method":method,"input":input});
         let result = host
             .call(services::RUNTIMES, "pool_operation", request)
@@ -140,8 +122,6 @@ async fn dispatch_execution<H: Host>(
         "sleep_compute" => sleep_compute(host, decode(input)?).await,
         "remote_changes" => remote_changes(host, decode(input)?).await,
         "probe_usage" => probe_usage(host, decode(input)?).await,
-        "export_sync" => export_sync(host).await,
-        "import_sync" => import_sync(host, decode(input)?).await,
         _ => Err(unknown(services::SANDBOXES, method)),
     }
 }
@@ -536,59 +516,6 @@ async fn run_probe_usage<H: Host>(
         .collect();
     emit_updated(host).await?;
     Ok(ProbeSandboxUsageRes { checked, errors })
-}
-
-async fn export_sync<H: Host>(host: &H) -> Result<Value, HostError> {
-    let now_ms = clock::current_now_ms(None);
-    let period = clock::period_for_ms(now_ms);
-    let pool = load_pool_config(host).await?;
-    let providers = filtered_providers(host).await?;
-    let mut usage = BTreeMap::new();
-    let mut provider_configs = BTreeMap::new();
-    for provider in providers.values() {
-        let snap = load_usage(host, &period, &provider.id).await?;
-        usage.insert(provider.id.clone(), snap);
-        if let Ok(cfg) = host
-            .call(&provider.service, "export_config", Value::Null)
-            .await
-            && !cfg.is_null()
-        {
-            provider_configs.insert(provider.id.clone(), cfg);
-        }
-    }
-    encode(&SandboxPoolSyncPayload {
-        pool,
-        usage,
-        provider_configs,
-    })
-}
-
-async fn import_sync<H: Host>(
-    host: &H,
-    payload: SandboxPoolSyncPayload,
-) -> Result<Value, HostError> {
-    store::put(host, NAMESPACE, POOL_CONFIG_KEY, &payload.pool).await?;
-    let providers = filtered_providers(host).await?;
-    for (provider_id, snap) in &payload.usage {
-        if !snap.period.is_empty() {
-            let key = usage_key(&snap.period, provider_id);
-            let existing = load_usage(host, &snap.period, provider_id).await?;
-            if snap.active_seconds >= existing.active_seconds
-                || snap.reconciled_remaining_vm_seconds.is_some()
-            {
-                let _ = store::put(host, USAGE_NAMESPACE, &key, snap).await;
-            }
-        }
-    }
-    for (provider_id, cfg) in &payload.provider_configs {
-        if let Some(provider) = providers.get(provider_id) {
-            let _ = host
-                .call(&provider.service, "import_config", cfg.clone())
-                .await;
-        }
-    }
-    emit_updated(host).await?;
-    Ok(Value::Null)
 }
 
 async fn build_snapshot<H: Host>(

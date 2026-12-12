@@ -188,8 +188,10 @@ async fn heal_local_stale<H: Host>(
     session_id: &str,
     step: u32,
 ) -> TurnStatusRes {
+    if sync_remote_events(host, config, session_id).await.is_err() {
+        return read_local_status(host, session_id).await;
+    }
     finish_turn_local(host, session_id).await;
-    sync_remote_events(host, config, session_id).await;
     let _ = emit_updated(host).await;
     TurnStatusRes {
         session_id: session_id.to_owned(),

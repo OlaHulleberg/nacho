@@ -4,6 +4,7 @@ use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
 pub mod api;
 pub mod codec;
 pub mod fault;
+mod remote;
 pub mod rt;
 pub mod store;
 

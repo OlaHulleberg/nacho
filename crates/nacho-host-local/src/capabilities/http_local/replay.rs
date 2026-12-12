@@ -1,0 +1,176 @@
+use super::*;
+use nacho_contracts::http::SessionReplayReq;
+use nacho_contracts::session::{
+    CreateChildSessionReq, GetSessionReq, GetSessionRes, RemoteEventPage, RemoteEventReq,
+    SessionMeta,
+};
+
+const PAGE_SIZE: usize = 256;
+
+pub(super) struct Replay<'a> {
+    pub http: &'a LocalHttpPlugin,
+    pub request: SessionReplayReq,
+}
+
+impl<'a> Replay<'a> {
+    pub fn for_stream(http: &'a LocalHttpPlugin, req: &HttpStreamReq) -> Option<Self> {
+        if req.protocol != "nacho-turn" {
+            return None;
+        }
+        let (base, _) = req.url.strip_suffix("/stream")?.rsplit_once('/')?;
+        Some(Self {
+            http,
+            request: SessionReplayReq {
+                session_id: req.session_id.clone(),
+                url: format!("{base}/events"),
+                headers: req.headers.clone(),
+            },
+        })
+    }
+
+    pub async fn catch_up(&self, ctx: &Context) -> Result<(), KernelError> {
+        let root = &self.request.session_id;
+        let children = self.read_until(ctx, root, None).await?;
+        for child in children {
+            if child.id == *root || !child.is_subagent() {
+                return Err(invalid("Unexpected child session"));
+            }
+            ensure_child(ctx, &child).await?;
+            self.read_until(ctx, &child.id, None).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn live(&self, ctx: &Context, event: SessionEvent) -> Result<bool, KernelError> {
+        let sid = &event.session_id;
+        let cursor = self.project(ctx, sid, None).await?;
+        if cursor >= event.seq {
+            return Ok(false);
+        }
+        if event.seq > cursor + 1 {
+            self.read_until(ctx, sid, Some(event.seq - 1)).await?;
+        }
+        if self.project(ctx, sid, Some(&event)).await? < event.seq {
+            return Err(invalid("Incomplete remote event gap"));
+        }
+        Ok(true)
+    }
+
+    async fn project(
+        &self,
+        ctx: &Context,
+        sid: &str,
+        event: Option<&SessionEvent>,
+    ) -> Result<u64, KernelError> {
+        let request = RemoteEventReq {
+            source: self.request.url.clone(),
+            session_id: sid.to_owned(),
+            event: event.cloned(),
+        };
+        ctx.call_service(
+            services::SESSION,
+            "project_remote",
+            Payload::json(&request)?,
+        )
+        .await?
+        .parse_json()
+    }
+
+    async fn read_until(
+        &self,
+        ctx: &Context,
+        sid: &str,
+        through: Option<u64>,
+    ) -> Result<Vec<SessionMeta>, KernelError> {
+        let mut cursor = self.project(ctx, sid, None).await?;
+        loop {
+            let remaining = through.map_or(u64::MAX, |end| end.saturating_sub(cursor));
+            let limit = remaining.min(PAGE_SIZE as u64) as usize;
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let page = self.page(sid, cursor, limit).await?;
+            let count = page.events.len();
+            let start = cursor;
+            for event in page.events {
+                if event.session_id != sid {
+                    return Err(invalid("Mismatched event stream"));
+                }
+                if event.seq <= cursor {
+                    continue;
+                }
+                if event.seq != cursor + 1 {
+                    return Err(invalid("Gap in ordered remote log"));
+                }
+                cursor = self.project(ctx, sid, Some(&event)).await?;
+                if cursor < event.seq {
+                    return Err(invalid("Remote event was not committed"));
+                }
+            }
+            if through.is_none() && count < limit {
+                return Ok(page.children);
+            }
+            if start == cursor {
+                return Err(invalid("Remote log did not fill the sequence gap"));
+            }
+        }
+    }
+
+    async fn page(
+        &self,
+        sid: &str,
+        cursor: u64,
+        limit: usize,
+    ) -> Result<RemoteEventPage, KernelError> {
+        let req = &self.request;
+        let mut url = reqwest::Url::parse(&req.url).map_err(|_| invalid("Invalid events URL"))?;
+        url.query_pairs_mut()
+            .append_pair("after_seq", &cursor.to_string())
+            .append_pair("limit", &limit.to_string());
+        if sid != req.session_id {
+            url.query_pairs_mut().append_pair("child", sid);
+        }
+        let response = self
+            .http
+            .build_request("GET", url.as_str(), &req.headers, None)?
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(http_err)?
+            .error_for_status()
+            .map_err(http_err)?;
+        let bytes = response.bytes().await.map_err(http_err)?;
+        serde_json::from_slice(&bytes).map_err(|err| KernelError::Serialization(err.to_string()))
+    }
+}
+
+fn invalid(message: &str) -> KernelError {
+    KernelError::plugin("session_replay", message)
+}
+
+async fn ensure_child(ctx: &Context, child: &SessionMeta) -> Result<(), KernelError> {
+    let req = GetSessionReq {
+        id: child.id.clone(),
+    };
+    let res: GetSessionRes = ctx
+        .call_service(services::SESSION, "get_session", Payload::json(&req)?)
+        .await?
+        .parse_json()?;
+    if res.session.is_none() {
+        let create = CreateChildSessionReq {
+            id: child.id.clone(),
+            title: child.title.clone(),
+            parent_session_id: child
+                .parent_session_id
+                .clone()
+                .ok_or_else(|| invalid("Missing parent"))?,
+        };
+        ctx.call_service(
+            services::SESSION,
+            "create_child_session",
+            Payload::json(&create)?,
+        )
+        .await?;
+    }
+    Ok(())
+}

@@ -465,12 +465,3 @@ pub struct SandboxConnectProbeRes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_hint: Option<String>,
 }
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct SandboxPoolSyncPayload {
-    pub pool: SandboxPoolConfig,
-    #[serde(default)]
-    pub usage: BTreeMap<String, SandboxUsageSnapshot>,
-    #[serde(default)]
-    pub provider_configs: BTreeMap<String, Value>,
-}

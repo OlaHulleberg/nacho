@@ -131,3 +131,17 @@ pub struct CheckpointSaveReq {
     pub session_id: String,
     pub checkpoint: serde_json::Value,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteEventReq {
+    pub source: String,
+    pub session_id: String,
+    pub event: Option<SessionEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteEventPage {
+    pub events: Vec<SessionEvent>,
+    #[serde(default)]
+    pub children: Vec<SessionMeta>,
+}

@@ -9,7 +9,7 @@ use nacho_contracts::runtime::{
     UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
-use nacho_contracts::session::{AppendEventReq, GetEventsReq, GetEventsRes};
+use nacho_contracts::session::AppendEventReq;
 use nacho_contracts::storage::KvDeleteReq;
 use nacho_contracts::timer::CancelOwnerTimersReq;
 use nacho_contracts::topics;
@@ -19,7 +19,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::cancel;
-use crate::host::{Host, HostError, call_json, call_void, decode, encode, join2};
+use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::inventory;
 use crate::manifest::{
     CLEAR_UPDATE_NOTICE_TOPIC, CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, PENDING_CONFIG_KEY,
@@ -53,6 +53,7 @@ pub(crate) struct CloudflareConfig {
 }
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    retire_sync_markers(host).await?;
     unregister_account(host).await;
     register_sidebar_slot(host, SIDEBAR_UPDATES_ID, SIDEBAR_FOOTER_SLOT, 15).await;
     register_sidebar_slot(
@@ -137,7 +138,6 @@ pub(crate) async fn register_ready_inventory<H: Host>(
     config: &CloudflareConfig,
     inv: RuntimeDeploymentInventory,
 ) -> Result<(), HostError> {
-    crate::pool::isolate_legacy_binding(host, config).await?;
     let detail = if inv.update_available {
         format!("Connected ({}) · Update available", config.account)
     } else {
@@ -377,6 +377,25 @@ async fn finish_sign_in<H: Host>(
     })
 }
 
+async fn retire_sync_markers<H: Host>(host: &H) -> Result<(), HostError> {
+    use nacho_contracts::storage::{KvListReq, KvListRes};
+
+    for prefix in ["acp_pool_sync_fp:", "pool_sync_fp:", "sync_fp:", "synced:"] {
+        let request = KvListReq {
+            namespace: NAMESPACE.to_owned(),
+            prefix: prefix.to_owned(),
+        };
+        let keys: KvListRes = call_json(host, services::STORAGE, "kv_list", &request).await?;
+        if prefix == "acp_pool_sync_fp:" && !keys.entries.is_empty() {
+            store::put(host, "runtimes", "separate_local_acp", &true).await?;
+        }
+        for entry in keys.entries {
+            delete_config_key(host, &entry.key).await;
+        }
+    }
+    Ok(())
+}
+
 async fn delete_config_key<H: Host>(host: &H, key: &str) {
     let del = KvDeleteReq {
         namespace: NAMESPACE.to_owned(),
@@ -423,11 +442,6 @@ async fn reset_onboarding<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 
 const MAX_DO_RESET_RETRIES: usize = 2;
 
-struct StreamTurnOutcome {
-    turn: TurnRes,
-    needs_event_sync: bool,
-}
-
 async fn require_compatible_worker<H: Host>(
     host: &H,
     config: &CloudflareConfig,
@@ -454,15 +468,12 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     let result = run_turn_synced(host, &config, &request).await;
     let was_cancelled = cancel::is_locally_cancelled(host, &request.session_id).await;
     finish_turn_local(host, &request.session_id).await;
-    let (needs_events, pull_pool) = match &result {
-        Ok(out) => (out.needs_event_sync, out.turn.step > 1),
-        Err(_) => (true, false),
-    };
-    post_turn_sync(host, &config, &request.session_id, needs_events, pull_pool).await;
+    let replay = sync_remote_events(host, &config, &request.session_id).await;
     match result {
-        Ok(outcome) => {
+        Ok(turn) => {
+            replay?;
             emit_updated(host).await?;
-            encode(&outcome.turn)
+            encode(&turn)
         }
         Err(_) if was_cancelled => {
             emit_updated(host).await?;
@@ -483,72 +494,17 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     }
 }
 
-async fn post_turn_sync<H: Host>(
-    host: &H,
-    config: &CloudflareConfig,
-    session_id: &str,
-    needs_events: bool,
-    pull_pool: bool,
-) {
-    match (pull_pool && !config.managed_pool(), needs_events) {
-        (true, true) => {
-            join2(
-                sync::pull_sandbox_pool(host, config),
-                sync_remote_events(host, config, session_id),
-            )
-            .await;
-        }
-        (true, false) => sync::pull_sandbox_pool(host, config).await,
-        (false, true) => sync_remote_events(host, config, session_id).await,
-        (false, false) => {}
-    }
-}
-
 async fn run_turn_synced<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     request: &RunTurnReq,
-) -> Result<StreamTurnOutcome, HostError> {
-    if config.managed_pool() {
-        sync::sync_project_workspace(host, config, &request.session_id).await?;
-        return execute_turn_with_recovery(host, config, request).await;
-    }
-    let (ws_res, _) = join2(
-        sync::sync_project_workspace(host, config, &request.session_id),
-        join2(
-            sync::push_sandbox_pool(host, config, &request.session_id),
-            sync::push_acp_remote(host, config, &request.session_id),
-        ),
-    )
-    .await;
-    ws_res?;
+) -> Result<TurnRes, HostError> {
+    sync::sync_project_workspace(host, config, &request.session_id).await?;
     execute_turn_with_recovery(host, config, request).await
 }
 
 async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(), HostError> {
     cancel::clear_local_cancel(host, &request.session_id).await;
-    let mut payload = serde_json::Map::new();
-    payload.insert("role".to_owned(), json!("user"));
-    payload.insert("content".to_owned(), json!(request.prompt));
-    if !request.images.is_empty() {
-        payload.insert("images".to_owned(), json!(request.images));
-    }
-    if !request.model_config.model.trim().is_empty() {
-        payload.insert(
-            "model".to_owned(),
-            json!({
-                "provider": request.model_config.provider,
-                "model": request.model_config.model,
-                "reasoning_effort": request.model_config.reasoning_effort,
-            }),
-        );
-    }
-    let user_event = AppendEventReq {
-        session_id: request.session_id.clone(),
-        kind: "user_message".to_owned(),
-        payload: Value::Object(payload),
-    };
-    let _ = call_void(host, services::SESSION, "append_event", &user_event).await;
     set_loop_status(host, &request.session_id, true, Some("Starting in Cloud...")).await;
     emit_updated(host).await
 }
@@ -578,7 +534,7 @@ async fn execute_turn_with_recovery<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     request: &RunTurnReq,
-) -> Result<StreamTurnOutcome, HostError> {
+) -> Result<TurnRes, HostError> {
     let mut result = post_stream(host, config, &request.session_id, "turn", request).await;
     let resume_req = ResumeReq {
         session_id: request.session_id.clone(),
@@ -594,15 +550,10 @@ async fn execute_turn_with_recovery<H: Host>(
         }
         attempt += 1;
         set_loop_phase(host, &request.session_id, "Reconnecting to Cloud...").await;
-        sync_remote_events(host, config, &request.session_id).await;
+        sync_remote_events(host, config, &request.session_id).await?;
         result = post_stream(host, config, &request.session_id, "resume", &resume_req).await;
     }
-    result.map(|mut outcome| {
-        if attempt > 0 {
-            outcome.needs_event_sync = true;
-        }
-        outcome
-    })
+    result
 }
 
 pub(crate) fn is_transient_do_reset(error: &HostError) -> bool {
@@ -684,7 +635,7 @@ async fn post_stream<H, Req>(
     session_id: &str,
     action: &str,
     request: &Req,
-) -> Result<StreamTurnOutcome, HostError>
+) -> Result<TurnRes, HostError>
 where
     H: Host,
     Req: Serialize,
@@ -707,15 +658,11 @@ where
     match call_json::<_, _, HttpResponse>(host, services::HTTP, "request_stream", &stream_req).await
     {
         Ok(resp) if resp.status < 400 => parse_stream_turn(&resp.body),
-        Ok(resp) if resp.status == 404 => Ok(StreamTurnOutcome {
-            turn: post_json(host, config, &fallback_url, request).await?,
-            needs_event_sync: true,
-        }),
+        Ok(resp) if resp.status == 404 => post_json(host, config, &fallback_url, request).await,
         Ok(resp) => Err(http_status_error(&stream_url, resp.status, &resp.body)),
-        Err(err) if err.code == "unknown_method" || err.code == "unknown" => Ok(StreamTurnOutcome {
-            turn: post_json(host, config, &fallback_url, request).await?,
-            needs_event_sync: true,
-        }),
+        Err(err) if err.code == "unknown_method" || err.code == "unknown" => {
+            post_json(host, config, &fallback_url, request).await
+        }
         Err(err) => Err(err),
     }
 }
@@ -738,7 +685,7 @@ fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
     HostError::new("cloudflare_http", msg)
 }
 
-fn parse_stream_turn(body: &str) -> Result<StreamTurnOutcome, HostError> {
+fn parse_stream_turn(body: &str) -> Result<TurnRes, HostError> {
     let mut saw_sse_line = false;
     for line in body.lines() {
         let trimmed = line.trim();
@@ -756,12 +703,8 @@ fn parse_stream_turn(body: &str) -> Result<StreamTurnOutcome, HostError> {
         match value.get("type").and_then(Value::as_str) {
             Some("done") => {
                 let turn = value.get("turn").cloned().unwrap_or(Value::Null);
-                let parsed = serde_json::from_value(turn)
-                    .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))?;
-                return Ok(StreamTurnOutcome {
-                    turn: parsed,
-                    needs_event_sync: false,
-                });
+                return serde_json::from_value(turn)
+                    .map_err(|error| HostError::new("cloudflare_decode", error.to_string()));
             }
             Some("error") => {
                 let msg = value
@@ -779,12 +722,8 @@ fn parse_stream_turn(body: &str) -> Result<StreamTurnOutcome, HostError> {
             "Cloud turn stream closed before completion",
         ));
     }
-    let turn = serde_json::from_str(body)
-        .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))?;
-    Ok(StreamTurnOutcome {
-        turn,
-        needs_event_sync: true,
-    })
+    serde_json::from_str(body)
+        .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))
 }
 
 pub(crate) async fn set_loop_phase<H: Host>(host: &H, session_id: &str, detail: &str) {
@@ -813,8 +752,9 @@ async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostErro
     let url = worker_endpoint(&config, &request.session_id, "resume");
     let result: Result<TurnRes, HostError> = post_json(host, &config, &url, &request).await;
     finish_turn_local(host, &request.session_id).await;
-    sync_remote_events(host, &config, &request.session_id).await;
+    let replay = sync_remote_events(host, &config, &request.session_id).await;
     let response = result?;
+    replay?;
     emit_updated(host).await?;
     encode(&response)
 }
@@ -823,46 +763,13 @@ pub(crate) async fn sync_remote_events<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     session_id: &str,
-) {
-    let local_req = GetEventsReq {
+) -> Result<(), HostError> {
+    let req = nacho_contracts::http::SessionReplayReq {
         session_id: session_id.to_owned(),
-        after_seq: 0,
-        limit: None,
-    };
-    let existing = call_json::<_, _, GetEventsRes>(host, services::SESSION, "get_events", &local_req)
-        .await
-        .ok()
-        .and_then(|res| res.events.last().map(|ev| ev.seq))
-        .unwrap_or(0);
-    let url = format!(
-        "{}?after_seq={existing}",
-        worker_endpoint(config, session_id, "events")
-    );
-    let http_req = HttpRequest {
-        method: "GET".to_owned(),
-        url,
+        url: worker_endpoint(config, session_id, "events"),
         headers: auth_headers(config),
-        body: None,
-        timeout_ms: None,
     };
-    let Ok(resp) = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &http_req).await
-    else {
-        return;
-    };
-    if resp.status >= 400 {
-        return;
-    }
-    let Ok(remote) = serde_json::from_str::<GetEventsRes>(&resp.body) else {
-        return;
-    };
-    for event in remote.events {
-        let append = AppendEventReq {
-            session_id: session_id.to_owned(),
-            kind: event.kind,
-            payload: event.payload,
-        };
-        let _ = call_void(host, services::SESSION, "append_event", &append).await;
-    }
+    call_void(host, services::HTTP, "replay_session", &req).await
 }
 
 pub(crate) async fn load_config<H: Host>(host: &H) -> Result<CloudflareConfig, HostError> {

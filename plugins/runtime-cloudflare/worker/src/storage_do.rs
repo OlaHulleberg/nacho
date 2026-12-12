@@ -197,13 +197,14 @@ impl DoSqliteStoragePlugin {
                 vec![req.namespace.clone().into(), req.key.clone().into(), value.into()],
             )?;
         }
-        if is_syncable_kv(&req.namespace) {
-            self.hub.broadcast_all(&json!({
-                "type": "kv_put",
-                "namespace": req.namespace,
-                "key": req.key,
-                "value": req.value
-            }));
+        if req.namespace == "loop_status" && self.hub.is_root_session(&req.key) {
+            let status = nacho_contracts::tools::TurnStatusRes {
+                session_id: req.key,
+                running: req.value["running"].as_bool().unwrap_or_default(),
+                step: req.value["step"].as_u64().unwrap_or_default() as u32,
+                detail: req.value["detail"].as_str().map(str::to_owned),
+            };
+            self.hub.broadcast(&status.session_id, &json!({"type":"status","status":status}));
         }
         Ok(serde_json::json!({ "ok": true }))
     }
@@ -216,13 +217,6 @@ impl DoSqliteStoragePlugin {
             "DELETE FROM kv WHERE namespace = ? AND key = ?",
             vec![req.namespace.clone().into(), req.key.clone().into()],
         )?;
-        if is_syncable_kv(&req.namespace) {
-            self.hub.broadcast_all(&json!({
-                "type": "kv_delete",
-                "namespace": req.namespace,
-                "key": req.key
-            }));
-        }
         Ok(serde_json::json!({ "ok": true }))
     }
 
@@ -266,14 +260,6 @@ impl DoSqliteStoragePlugin {
             vec![stream.clone().into()],
         )?;
         let seq = rows.first().map_or(0, |row| row.seq) as u64;
-        if !stream.starts_with("session:") {
-            self.hub.broadcast_all(&json!({
-                "type": "log_append",
-                "stream": stream,
-                "seq": seq,
-                "data": req.data
-            }));
-        }
         Ok(storage::LogAppendRes { seq })
     }
 
@@ -298,29 +284,6 @@ impl DoSqliteStoragePlugin {
             .collect::<Result<Vec<_>, KernelError>>()?;
         Ok(storage::LogReadRes { entries })
     }
-}
-
-fn is_syncable_kv(namespace: &str) -> bool {
-    !matches!(
-        namespace,
-        "acp_host_boat"
-            | "sandbox_boat"
-            | "acp_remote"
-            | "sandbox_registry"
-            | "checkpoints"
-            | "ui_state"
-            | "loop_stream"
-            | "exec_stream"
-            | "mcp_turn_tokens"
-            | "repo_hydration"
-            | "sandbox_meta"
-            | "orchestration_meta"
-            | "swarm_meta"
-    ) && !namespace.starts_with("providers_")
-        && !namespace.starts_with("cloud_")
-        && !namespace.starts_with("runtime_")
-        && !namespace.starts_with("projects_")
-        && !namespace.starts_with("vfs:")
 }
 
 fn dispatch(

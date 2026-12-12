@@ -281,8 +281,12 @@ impl SqliteStoragePlugin {
         ok_payload()
     }
 
-    fn kv_compare_put(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
-        let request: nacho_contracts::storage::KvComparePutReq = input.parse_json()?;
+    fn compare_write(
+        &self,
+        caller: &Caller,
+        request: nacho_contracts::storage::KvComparePutReq,
+        append: Option<LogAppendReq>,
+    ) -> Result<Payload, KernelError> {
         let req = request.write;
         self.authorize_namespace(caller, &req.namespace)?;
         let mut connection = self.connection()?;
@@ -299,8 +303,16 @@ impl SqliteStoragePlugin {
             .map_err(storage_err)?;
         let value = current.as_deref().map(serde_json::from_str).transpose().map_err(json_err)?;
         if value != request.expected {
-            return Payload::json(&false);
+            return if append.is_some() {
+                Payload::json(&0_u64)
+            } else {
+                Payload::json(&false)
+            };
         }
+        let seq = append
+            .as_ref()
+            .map(|entry| insert_log(&tx, &entry.stream, &entry.data.to_string()))
+            .transpose()?;
         tx.execute(
             "INSERT INTO kv (namespace, key, value) VALUES (?1, ?2, ?3)
              ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
@@ -315,6 +327,16 @@ impl SqliteStoragePlugin {
         }
         guard.kv_get_bytes.remove(&(req.namespace.clone(), req.key));
         guard.invalidate_namespace_lists(&req.namespace);
+        if let (Some(entry), Some(seq)) = (append, seq) {
+            if let Some(entries) = guard.logs.get_mut(&entry.stream) {
+                entries.push(LogEntry {
+                    seq,
+                    data: entry.data,
+                });
+            }
+            guard.log_full_bytes.remove(&entry.stream);
+            return Payload::json(&seq);
+        }
         Payload::json(&true)
     }
 
@@ -390,6 +412,29 @@ impl SqliteStoragePlugin {
         Payload::json(&LogAppendRes { seq })
     }
 
+    fn log_tail(&self, input: Payload) -> Result<Payload, KernelError> {
+        let req: nacho_contracts::storage::LogTailReq = input.parse_json()?;
+        let connection = self.connection()?;
+        let mut stmt = connection
+            .prepare_cached(
+                "SELECT seq, data FROM logs WHERE stream = ?1 ORDER BY seq DESC LIMIT ?2",
+            )
+            .map_err(storage_err)?;
+        let mut rows = stmt
+            .query(params![req.stream, req.limit as i64])
+            .map_err(storage_err)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(storage_err)? {
+            entries.push(LogEntry {
+                seq: row.get::<_, i64>(0).map_err(storage_err)? as u64,
+                data: serde_json::from_str(&row.get::<_, String>(1).map_err(storage_err)?)
+                    .map_err(json_err)?,
+            });
+        }
+        entries.reverse();
+        Payload::json(&LogReadRes { entries })
+    }
+
     fn log_read(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: LogReadReq = input.parse_json()?;
         let cacheable = req.after_seq == 0 && req.limit.is_none();
@@ -429,7 +474,12 @@ impl SqliteStoragePlugin {
         match method {
             "kv_get" => self.kv_get(caller, input),
             "kv_put" => self.kv_put(caller, input),
-            "kv_compare_put" => self.kv_compare_put(caller, input),
+            "kv_compare_put" => self.compare_write(caller, input.parse_json()?, None),
+            "log_compare_append" => {
+                let req: nacho_contracts::storage::LogCompareAppendReq = input.parse_json()?;
+                self.compare_write(caller, req.checkpoint, Some(req.append))
+            }
+            "log_tail" => self.log_tail(input),
             "kv_delete" => self.kv_delete(caller, input),
             "kv_list" => self.kv_list(caller, input),
             "scope_namespace" => self.scope_namespace(caller, input),
@@ -506,6 +556,16 @@ fn append_log_tx(
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_err)?;
+    let next_seq = insert_log(&tx, stream, data_text)?;
+    tx.commit().map_err(storage_err)?;
+    Ok(next_seq)
+}
+
+fn insert_log(
+    tx: &rusqlite::Transaction<'_>,
+    stream: &str,
+    data_text: &str,
+) -> Result<u64, KernelError> {
     let current_seq: u64 = {
         let mut max_stmt = tx
             .prepare_cached("SELECT COALESCE(MAX(seq), 0) FROM logs WHERE stream = ?1")
@@ -524,7 +584,6 @@ fn append_log_tx(
             .execute(params![stream, next_seq as i64, data_text])
             .map_err(storage_err)?;
     }
-    tx.commit().map_err(storage_err)?;
     Ok(next_seq)
 }
 

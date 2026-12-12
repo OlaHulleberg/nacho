@@ -128,3 +128,10 @@ pub struct HttpMultipartRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionReplayReq {
+    pub session_id: String,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+}

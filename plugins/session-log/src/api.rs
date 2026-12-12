@@ -22,6 +22,7 @@ pub async fn handle<S: Store + Sync>(
         "get_session" => get_session(store, codec::decode(body)?).await,
         "delete_session" => delete_session(store, codec::decode(body)?).await,
         "set_archived" => set_archived(store, codec::decode(body)?).await,
+        "project_remote" => crate::remote::project(store, codec::decode(body)?).await,
         "append_event" => append_event(store, codec::decode(body)?).await,
         "get_events" => get_events(store, codec::decode(body)?).await,
         "fork_session" => fork_session(store, codec::decode(body)?).await,
@@ -188,7 +189,7 @@ async fn save_meta<S: Store + Sync>(store: &S, meta: &SessionMeta) -> Result<(),
     store.kv_put(SESSIONS, &meta.id, codec::encode(meta)?).await
 }
 
-async fn touch_session<S: Store + Sync>(store: &S, session_id: &str) -> Result<(), Fault> {
+pub(crate) async fn touch_session<S: Store + Sync>(store: &S, session_id: &str) -> Result<(), Fault> {
     let Some(raw) = store.kv_get(SESSIONS, session_id).await? else {
         return Ok(());
     };

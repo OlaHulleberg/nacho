@@ -136,6 +136,31 @@ pub(crate) async fn save_limits<H: Host>(
 }
 
 pub(crate) async fn load_records<H: Host>(host: &H) -> Vec<UsageRecord> {
+    let mut records = local_records(host).await;
+    let req = nacho_contracts::storage::LogTailReq {
+        stream: nacho_contracts::usage::REMOTE_USAGE_STREAM.to_owned(),
+        limit: MAX_RECORDS,
+    };
+    if let Ok(tail) = call_json::<_, _, nacho_contracts::storage::LogReadRes>(
+        host,
+        services::STORAGE,
+        "log_tail",
+        &req,
+    )
+    .await
+    {
+        records.extend(
+            tail.entries
+                .into_iter()
+                .filter_map(|e| serde_json::from_value::<UsageRecord>(e.data).ok()),
+        );
+        records.sort_by_key(|r| r.timestamp_ms);
+        prune_records(&mut records, now_ms());
+    }
+    records
+}
+
+async fn local_records<H: Host>(host: &H) -> Vec<UsageRecord> {
     kv_get::<_, StoredRecords>(host, RECORDS_KEY)
         .await
         .map(|s| s.records)
@@ -150,7 +175,7 @@ pub(crate) async fn append_record<H: Host>(
     if record.timestamp_ms == 0 {
         record.timestamp_ms = current;
     }
-    let mut records = load_records(host).await;
+    let mut records = local_records(host).await;
     records.push(record);
     prune_records(&mut records, current);
     kv_put(host, RECORDS_KEY, &StoredRecords { records }).await

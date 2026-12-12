@@ -78,8 +78,6 @@ pub(crate) async fn dispatch<H: Host>(
         "sleep" => sleep(host, decode(input)?).await,
         "changes" => changes(host, decode(input)?).await,
         "probe_usage" => probe_usage(host).await,
-        "export_config" => export_config(host).await,
-        "import_config" => import_config(host, input).await,
         "ui_action" => ui_action(host, decode(input)?).await,
         "set_preset" => encode(&action_set_preset(host, &input).await?),
         _ => Err(unknown(SERVICE, method)),
@@ -121,21 +119,6 @@ async fn action_set_preset<H: Host>(host: &H, payload: &Value) -> Result<UiActio
         message: Some(format!("Cloudflare container preset set to {preset}")),
         data: json!({ "preset": preset }),
     })
-}
-
-async fn export_config<H: Host>(host: &H) -> Result<Value, HostError> {
-    let cfg = load_config(host).await?;
-    encode(&cfg)
-}
-
-async fn import_config<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
-    if input.is_null() {
-        return Ok(Value::Null);
-    }
-    let cfg: CfSandboxConfig = decode(input)?;
-    store::put(host, NAMESPACE, CONFIG_KEY, &cfg).await?;
-    register_provider(host, &cfg).await?;
-    Ok(Value::Null)
 }
 
 async fn exec<H: Host>(host: &H, req: SandboxExecReq) -> Result<Value, HostError> {

@@ -5,9 +5,6 @@ use serde_json::{Value, json};
 
 pub(crate) async fn operation<H: Host>(host: &H, mut input: Value) -> Result<Value, HostError> {
     let config = load_config(host).await?;
-    if input["method"] == "legacy_sync_allowed" {
-        return Ok(json!(!config.managed_pool() && config.observed.is_some()));
-    }
     if !config.managed_pool() {
         return Err(HostError::new(
             "pool_unavailable",
@@ -16,6 +13,15 @@ pub(crate) async fn operation<H: Host>(host: &H, mut input: Value) -> Result<Val
     }
     let base = config.worker_url.trim_end_matches('/');
     let method = input["method"].as_str().unwrap_or_default();
+    if matches!(
+        method,
+        "import_sync" | "export_sync" | "import_config" | "export_config"
+    ) {
+        return Err(HostError::new(
+            "unknown_method",
+            "Unsupported pool operation",
+        ));
+    }
     if matches!(
         method,
         "set_host_enabled"
@@ -39,19 +45,4 @@ pub(crate) async fn operation<H: Host>(host: &H, mut input: Value) -> Result<Val
                 format!("Cloud pool operation failed: {}", err.message),
             )
         })
-}
-
-pub(crate) async fn isolate_legacy_binding<H: Host>(
-    host: &H,
-    config: &crate::api::CloudflareConfig,
-) -> Result<(), HostError> {
-    let fingerprint = format!("acp_pool_sync_fp:v4:{}", config.worker_url);
-    if config.managed_pool()
-        && crate::store::get::<String, _>(host, crate::manifest::NAMESPACE, &fingerprint)
-            .await?
-            .is_some()
-    {
-        crate::store::put(host, "runtimes", "separate_local_acp", &true).await?;
-    }
-    Ok(())
 }

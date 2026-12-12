@@ -43,13 +43,15 @@ async fn configure(kernel: &Kernel, calls: Calls) -> Result<(), Box<dyn Error>> 
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    kv_put(
-        kernel,
-        "runtime_cf",
-        &format!("acp_pool_sync_fp:v4:{url}"),
-        json!("legacy"),
-    )
-    .await?;
+    for prefix in ["acp_pool_sync_fp:", "pool_sync_fp:", "sync_fp:", "synced:"] {
+        kv_put(
+            kernel,
+            "runtime_cf",
+            &format!("{prefix}v4:{url}"),
+            json!("legacy"),
+        )
+        .await?;
+    }
     kv_put(kernel,"runtime_cf","config",json!({
         "account":"fixture","worker_url":url,"api_token":"worker-test","worker_api":5,
         "observed":{"capabilities":["pool_revisions_v1"],"observed_at_ms":1,"highest_sequence":0,"worker_api":5}
@@ -63,6 +65,14 @@ async fn configure(kernel: &Kernel, calls: Calls) -> Result<(), Box<dyn Error>> 
         )
         .await?;
     }
+    let keys: Value = call_json(
+        kernel,
+        services::STORAGE,
+        "kv_list",
+        &json!({"namespace":"runtime_cf"}),
+    )
+    .await?;
+    assert!(!keys.to_string().contains("legacy"));
     kv_put(kernel, "runtimes", "default", json!("cloudflare")).await
 }
 

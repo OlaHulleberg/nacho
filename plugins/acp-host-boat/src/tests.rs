@@ -522,55 +522,6 @@ fn outdated_probe_triggers_binary_upgrade_and_propagates_install_error() {
 }
 
 #[test]
-fn export_import_syncs_sandbox_id_and_adopts_existing_proxy_vm() {
-    let source = FakeHost::default();
-    block_on(api::mount(&source)).unwrap();
-    let _ = block_on(api::dispatch(
-        &source,
-        SERVICE,
-        "ensure_endpoint",
-        encode(&EnsureAcpEndpointReq {
-            session_id: "s1".to_owned(),
-            idle_timeout_secs: 300,
-            force_refresh: false,
-        })
-        .unwrap(),
-    ))
-    .unwrap();
-    let exported = block_on(api::dispatch(
-        &source,
-        SERVICE,
-        "export_config",
-        Value::Null,
-    ))
-    .unwrap();
-    assert_eq!(exported["sandbox_id"], json!("bx_acp_1"));
-    assert!(exported.get("proxy_source_ref").is_none());
-
-    let remote = FakeHost::default();
-    *remote.labels.lock().unwrap() = source.labels.lock().unwrap().clone();
-    remote
-        .listed_sandboxes
-        .lock()
-        .unwrap()
-        .push(json!({"id":"bx_acp_1","labels":*remote.labels.lock().unwrap()}));
-    let _ = block_on(api::dispatch(&remote, SERVICE, "import_config", exported)).unwrap();
-    let _ = block_on(api::dispatch(
-        &remote,
-        SERVICE,
-        "ensure_endpoint",
-        encode(&EnsureAcpEndpointReq {
-            session_id: "s2".to_owned(),
-            idle_timeout_secs: 300,
-            force_refresh: false,
-        })
-        .unwrap(),
-    ))
-    .unwrap();
-    assert_eq!(*remote.created_count.lock().unwrap(), 0);
-}
-
-#[test]
 fn name_only_match_is_not_owned() {
     let fresh = FakeHost::default();
     fresh.listed_sandboxes.lock().unwrap().push(json!({

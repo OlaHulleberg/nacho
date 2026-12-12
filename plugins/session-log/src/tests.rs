@@ -68,6 +68,23 @@ impl Store for FakeStore {
         Ok(entries)
     }
 
+    async fn log_compare_append(
+        &self,
+        request: nacho_contracts::storage::LogCompareAppendReq,
+    ) -> Result<u64, Fault> {
+        self.with(|state| {
+            let kv = request.checkpoint.write;
+            let key = (kv.namespace, kv.key);
+            if state.entries.get(&key) != request.checkpoint.expected.as_ref() {
+                return Ok(0);
+            }
+            state.entries.insert(key, kv.value);
+            let log = state.logs.entry(request.append.stream).or_default();
+            log.push(request.append.data);
+            Ok(log.len() as u64)
+        })
+    }
+
     async fn log_append(&self, stream: &str, data: Value) -> Result<u64, Fault> {
         Ok(self.with(|state| {
             let log = state.logs.entry(stream.to_owned()).or_default();
