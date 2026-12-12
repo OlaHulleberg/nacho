@@ -62,7 +62,13 @@ pub(crate) async fn acquire<H: Host>(
     if let Some(id) = id {
         let _ = find_harness(host, &AcpRemoteConfig::default(), id).await?;
     }
-    let result = host.call(services::RUNTIMES, "acp_grant", input).await?;
+    let result = host
+        .call(services::RUNTIMES, "acp_grant", input)
+        .await
+        .map_err(|mut error| {
+            error.message = format!("[{}] {}", error.code, error.message);
+            error
+        })?;
     let ticket = result.get("ticket").cloned();
     let valid = result["expires_at_ms"]
         .as_u64()

@@ -4,6 +4,7 @@ type Calls = Arc<Mutex<Vec<Value>>>;
 
 async fn manage(State(calls): State<Calls>, Json(input): Json<Value>) -> (StatusCode, Json<Value>) {
     let fail = input["method"] == "check_health";
+    let refresh = input["include_acp_projection"] == true;
     let list = input["method"] == "list" && input["input"]["include_catalogs"] == true;
     calls
         .lock()
@@ -14,6 +15,11 @@ async fn manage(State(calls): State<Calls>, Json(input): Json<Value>) -> (Status
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":"pool offline"})),
         )
+    } else if refresh {
+        (StatusCode::OK, Json(json!({
+            "result":{"ok":true,"data":null},
+            "acp_projection":{"active_host_id":"boat","idle_timeout_secs":120}
+        })))
     } else if list {
         (
             StatusCode::OK,
@@ -123,6 +129,12 @@ async fn check_management(kernel: &Kernel, calls: &Calls) -> Result<(), Box<dyn 
         .await?;
     }
     check_pool_catalog(kernel).await?;
+    for slot in ["settings:acp-agents", "sidebar_footer", "sidebar_footer_compact"] {
+        let surface: Value = call_json(kernel, "service.ui.acp_remote", "render_ui", &json!({"slot":slot})).await?;
+        if slot == "settings:acp-agents" {
+            assert!(surface.to_string().contains("Codex"));
+        }
+    }
     let error = kernel
         .call_service(services::ACP_REMOTE, "check_health", Payload::empty())
         .await

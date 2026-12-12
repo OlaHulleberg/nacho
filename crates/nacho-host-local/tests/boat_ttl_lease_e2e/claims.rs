@@ -267,3 +267,96 @@ async fn clients_remain_usable_when_the_other_plugin_is_disabled() -> Result<(),
     }
     Ok(())
 }
+
+async fn legacy_fixture(labels: Value) -> Result<(Kernel, Arc<MockBoatState>), Box<dyn Error>> {
+    let server = fast_server().await?;
+    let (kernel, _) = boot_full_kernel(None).await?;
+    let id = "sbx-legacy-1";
+    server.seed_ready_sandbox(id, "small", 60000);
+    server
+        .lock_sandboxes()
+        .get_mut(id)
+        .ok_or("missing VM")?
+        .labels = labels;
+    kv_put(
+        &kernel,
+        "acp_host_boat",
+        "config",
+        json!({
+            "api_key":"fixture-key","api_base":format!("http://{}",server.addr),
+            "deployment_id":"deploy-a","ready_poll_interval_ms":10
+        }),
+    )
+    .await?;
+    kv_put(
+        &kernel,
+        "acp_host_boat",
+        "vm_state",
+        json!({"sandbox_id":id}),
+    )
+    .await?;
+    Ok((kernel, server))
+}
+
+#[tokio::test]
+async fn bound_legacy_acp_survives_supported_and_rejected_label_patches()
+-> Result<(), Box<dyn Error>> {
+    for supported in [true, false] {
+        let legacy = json!({"nacho_managed":"true","nacho_acp_proxy":"true","extra":"keep"});
+        let (kernel, server) = legacy_fixture(legacy.clone()).await?;
+        server.lock_telemetry().label_patch_status =
+            (!supported).then_some(StatusCode::BAD_REQUEST);
+        let endpoint = ensure(&kernel, "first").await?;
+        assert!(endpoint.endpoint_url.ends_with("/sbx-legacy-1"));
+        assert_eq!(
+            ensure(&kernel, "second").await?.endpoint_url,
+            endpoint.endpoint_url
+        );
+        let _: Value = call_json(&kernel, ACP_BOAT_SERVICE, "sleep", &Value::Null).await?;
+        ensure(&kernel, "wake").await?;
+        let labels = server.lock_sandboxes()["sbx-legacy-1"].labels.clone();
+        let tel = server.lock_telemetry();
+        let patch = tel
+            .patch_bodies
+            .iter()
+            .find(|(_, body)| body["labels"].is_object())
+            .ok_or("missing label patch")?;
+        assert_eq!(patch.0, "sbx-legacy-1");
+        assert_eq!(patch.1["labels"]["extra"], "keep");
+        assert_eq!(patch.1["labels"]["nacho_deployment"], "deploy-a");
+        assert_eq!(patch.1["labels"]["nacho_role"], "acp-proxy");
+        assert!(patch.1["labels"]["nacho_claim"].is_string());
+        assert_eq!(
+            labels,
+            if supported {
+                patch.1["labels"].clone()
+            } else {
+                legacy
+            }
+        );
+        assert!(tel.create_bodies.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_binding_refuses_unmanaged_and_foreign_vms_without_mutating_them()
+-> Result<(), Box<dyn Error>> {
+    for labels in [
+        json!({"nacho_managed":"true","nacho_acp_proxy":"true","nacho_deployment":"other"}),
+        json!({"nacho_acp_proxy":"true"}),
+        json!({"nacho_managed":"true"}),
+    ] {
+        let (kernel, server) = legacy_fixture(labels).await?;
+        let err = ensure(&kernel, "session")
+            .await
+            .err()
+            .ok_or("unexpected adoption")?;
+        assert!(err.to_string().contains("boat_ownership"), "{err}");
+        let tel = server.lock_telemetry();
+        assert!(tel.patch_bodies.is_empty());
+        assert!(tel.create_bodies.is_empty());
+        assert!(tel.commands_seen.is_empty());
+    }
+    Ok(())
+}

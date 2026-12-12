@@ -124,6 +124,7 @@ async fn schedule_clear_notice<H: Host>(host: &H) {
 async fn check_release<H: Host>(host: &H, config: &mut CloudflareConfig) -> Result<(), HostError> {
     crate::rollout::Record::observe(host, config).await?;
     let account = crate::identity::resolve(host, Some(config), false).await?;
+    config.account_id = Some(account.id.clone());
     let bundle = crate::deploy::verified_release(host, &account.id).await?;
     config.available = crate::rollout::Record::negotiate(host, config, &account.id, bundle.target)
         .await?
@@ -190,16 +191,15 @@ pub(crate) async fn run_update_worker<H: Host>(host: &H) -> Result<UiActionRes, 
     }
 }
 
+fn same_deployment(previous: &CloudflareConfig, next: &CloudflareConfig) -> bool {
+    previous.worker_url == next.worker_url
+        && previous.api_token == next.api_token
+        && previous.channel == next.channel
+        && previous.account_id.as_ref().is_none_or(|id| Some(id) == next.account_id.as_ref())
+}
+
 async fn still_selected<H: Host>(host: &H, config: &CloudflareConfig) -> bool {
-    load_config(host).await.is_ok_and(|saved| {
-        saved.worker_url == config.worker_url
-            && saved.api_token == config.api_token
-            && saved.channel == config.channel
-            && saved
-                .account_id
-                .as_ref()
-                .is_none_or(|id| Some(id) == config.account_id.as_ref())
-    })
+    load_config(host).await.is_ok_and(|saved| same_deployment(&saved, config))
 }
 
 pub(crate) async fn ensure_worker_current<H: Host>(
@@ -287,10 +287,13 @@ async fn persist_ready<H: Host>(host: &H, config: &CloudflareConfig) -> Result<(
 }
 
 async fn restore_after_failed_update<H: Host>(host: &H, config: &CloudflareConfig, error: &str) {
-    if !still_selected(host, config).await {
+    let Ok(saved) = load_config(host).await else {
+        return;
+    };
+    if !same_deployment(config, &saved) {
         return;
     }
-    let mut config = config.clone();
+    let mut config = saved;
     if config.available.take().is_some() {
         let _ = store::put(host, NAMESPACE, CONFIG_KEY, &config).await;
     }

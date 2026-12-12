@@ -41,6 +41,13 @@ impl FakeHost {
             (services::STORAGE, "kv_list") => Ok(json!({"entries":[]})),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
+            (services::STORAGE, "kv_compare_put") => {
+                if self.kv_get(input.clone())?["value"] != input["expected"] {
+                    return Ok(json!(false));
+                }
+                self.kv_put(input)?;
+                Ok(json!(true))
+            }
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::SESSION, "append_event") => {
                 self.appended_events
@@ -853,17 +860,52 @@ fn auto_update_never_prompts_or_deploys_with_invalid_auth() {
 }
 
 #[test]
-fn legacy_deployment_needs_explicit_account_and_conflicts_fail_closed() {
-    let host = with_shell(vec![identity_response(),identity_response()]);
+fn legacy_deployment_pins_one_account_and_rejects_conflicting_selection() {
+    let host = with_shell(vec![identity_response(), identity_response()]);
     let legacy = CloudflareConfig { account_id: None, ..config() };
-    assert!(block_on(crate::identity::resolve(&host, Some(&legacy), false)).is_err());
+    block_on(crate::store::put(&host, "runtime_cf", "config", &legacy)).unwrap();
+    let account = block_on(crate::identity::resolve(&host, Some(&legacy), false)).unwrap();
+    assert_eq!(account.id, "a".repeat(32));
+    assert_eq!(host.config().unwrap().account_id, Some(account.id));
+    assert_eq!(host.shell_requests()[0].stdin.as_deref(), Some("\n"));
     host.set_env("CLOUDFLARE_ACCOUNT_ID", &"b".repeat(32));
     assert!(block_on(crate::identity::resolve(&host, Some(&config()), false)).is_err());
-    assert!(host.shell_requests().is_empty());
+    assert_eq!(host.shell_requests().len(), 1);
     host.set_env("CLOUDFLARE_ACCOUNT_ID", &"a".repeat(32));
-    assert!(block_on(crate::identity::resolve(&host, Some(&legacy), false)).is_ok());
     let other = CloudflareConfig { account: "different".into(), ..legacy };
     assert!(block_on(crate::identity::resolve(&host, Some(&other), false)).is_err());
+}
+
+#[test]
+fn legacy_multi_account_requires_unique_worker_owner() {
+    let mut payload: Value = serde_json::from_str(identity_response()["stdout"].as_str().unwrap()).unwrap();
+    payload["accounts"].as_array_mut().unwrap().push(json!({"name":"second", "id":"b".repeat(32)}));
+    let legacy = CloudflareConfig { account_id: None, ..config() };
+    let worker = shell_ok(r#"[{"name":"nacho-host-cf"}]"#);
+    for (first, unique) in [(worker.clone(), false), (shell_ok("[]"), true), (shell_err("denied"), false)] {
+        let host = with_shell(vec![shell_ok(&payload.to_string()), first, worker.clone()]);
+        let selected = block_on(crate::identity::resolve(&host, Some(&legacy), false));
+        if unique {
+            assert_eq!(selected.unwrap().id, "b".repeat(32));
+        } else {
+            assert!(selected.err().unwrap().message.contains("Set CLOUDFLARE_ACCOUNT_ID"));
+        }
+    }
+}
+
+#[test]
+fn legacy_login_uses_account_email_only_when_unique() {
+    let label = "owner@example.test";
+    let legacy = CloudflareConfig { account_id: None, account: label.into(), ..config() };
+    let signed_out = shell_ok(r#"{"authenticated":false,"profile":{"name":"default"}}"#);
+    let profile = json!({
+        "authenticated":true, "tokenValid":true, "profile":{"name":"default"}, "email":label,
+        "accounts":[{"name":"first","id":"a".repeat(32)},{"name":"second","email":label,"id":"b".repeat(32)}]
+    });
+    let host = with_shell(vec![signed_out, shell_ok(""), shell_ok(&profile.to_string())]);
+    let account = block_on(crate::identity::resolve(&host, Some(&legacy), true)).unwrap();
+    assert_eq!(account.id, "b".repeat(32));
+    assert!(host.shell_requests()[1].command.contains("cf auth login"));
 }
 
 #[test]

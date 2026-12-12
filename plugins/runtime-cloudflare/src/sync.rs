@@ -95,10 +95,15 @@ pub(crate) fn is_syncable_path(path: &str) -> bool {
         return false;
     }
     let skip_exts = [
-        ".wasm", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".sqlite", ".db", ".pdf", ".zip", ".tar",
-        ".gz", ".rlib", ".so", ".dylib", ".dll", ".exe",
+        "wasm", "png", "jpg", "jpeg", "gif", "ico", "sqlite", "db", "pdf", "zip", "tar", "gz",
+        "rlib", "so", "dylib", "dll", "exe", "webp", "avif", "woff", "woff2", "ttf", "otf", "icns",
+        "mp4", "mov", "mp3", "bin", "o", "a", "pyc", "svgz", "dmg", "appimage", "deb", "flatpak",
+        "rpm", "msi", "bmp", "tiff", "webm", "wav", "ogg", "flac", "mkv", "avi", "jar", "class",
+        "xz", "bz2", "zst", "7z", "rar",
     ];
-    !skip_exts.iter().any(|ext| path.ends_with(ext))
+    !path
+        .rsplit_once('.')
+        .is_some_and(|(_, suffix)| skip_exts.iter().any(|ext| suffix.eq_ignore_ascii_case(ext)))
 }
 
 pub(crate) async fn compute_status<H: Host>(

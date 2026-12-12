@@ -137,6 +137,9 @@ pub(crate) async fn dispatch<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    if method == "render_ui" && service != UI_SERVICE {
+        return Err(unknown(service, method));
+    }
     if !matches!(
         method,
         "register_host"
@@ -146,9 +149,15 @@ pub(crate) async fn dispatch<H: Host>(
             | "run_external_turn"
             | "resume_external_turn"
             | "delete_session"
-    ) && cloud::selected(host).await?
+    ) && let Some(runtime) = cloud::runtime(host).await?
     {
-        return cloud::forward(host, service, method, input).await;
+        if method == "render_ui" {
+            let Some(projection) = cloud::cached(host, &runtime).await? else {
+                return Ok(Value::Null);
+            };
+            return render_ui(&input, &projection.snapshot, &projection.dismissed);
+        }
+        return cloud::forward(host, &runtime, service, method, input).await;
     }
     dispatch_local(host, service, method, input).await
 }
@@ -280,6 +289,8 @@ async fn dispatch_registry<H: Host>(
             let snapshot = build_snapshot(host).await?;
             let mut result = encode(&snapshot)?;
             if input["include_catalogs"] == true {
+                result["dismissed"] =
+                    encode(&updates::load_dismissed_for_host(host, &snapshot.active_host_id).await)?;
                 result["catalogs"] =
                     encode(&models::load_cached_for_host(host, &snapshot.active_host_id).await)?;
             }
@@ -297,21 +308,27 @@ async fn dispatch_ui<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     match method {
-        "render_ui" => render_ui(host, &input).await,
+        "render_ui" => {
+            let snapshot = build_snapshot(host).await?;
+            let dismissed = updates::load_dismissed_for_host(host, &snapshot.active_host_id).await;
+            render_ui(&input, &snapshot, &dismissed)
+        }
         "ui_action" => ui_action(host, decode(input)?).await,
         _ => Err(unknown(UI_SERVICE, method)),
     }
 }
 
-async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError> {
+fn render_ui(
+    input: &Value,
+    snapshot: &ListAcpRemoteRes,
+    dismissed: &BTreeMap<String, String>,
+) -> Result<Value, HostError> {
     let slot = input
         .get("slot")
         .and_then(Value::as_str)
         .unwrap_or(SETTINGS_SLOT);
-    let snapshot = build_snapshot(host).await?;
     if slot == SIDEBAR_FOOTER_SLOT {
-        let dismissed = updates::load_dismissed_for_host(host, &snapshot.active_host_id).await;
-        let Some(root) = sidebar_ui::render_sidebar_strip(&snapshot, &dismissed) else {
+        let Some(root) = sidebar_ui::render_sidebar_strip(snapshot, dismissed) else {
             return Ok(Value::Null);
         };
         return encode(&UiSurface {
@@ -323,8 +340,7 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
         });
     }
     if slot == SIDEBAR_FOOTER_COMPACT_SLOT {
-        let dismissed = updates::load_dismissed_for_host(host, &snapshot.active_host_id).await;
-        let Some(root) = sidebar_ui::render_compact_strip(&snapshot, &dismissed) else {
+        let Some(root) = sidebar_ui::render_compact_strip(snapshot, dismissed) else {
             return Ok(Value::Null);
         };
         return encode(&UiSurface {
@@ -340,7 +356,7 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
         plugin_id: ID.to_owned(),
         service: UI_SERVICE.to_owned(),
         priority: 100,
-        root: ui::render_settings_page(&snapshot),
+        root: ui::render_settings_page(snapshot),
     };
     encode(&surface)
 }

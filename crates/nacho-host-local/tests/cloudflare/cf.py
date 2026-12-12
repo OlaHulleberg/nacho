@@ -12,7 +12,7 @@ home = Path.home()
 stage = Path.cwd()
 assert stage.stat().st_mode & 0o777 == 0o700
 assert os.environ["CLOUDFLARE_AUTH_PROFILE"] == "default"
-account = os.environ["CLOUDFLARE_ACCOUNT_ID"]
+account = os.getenv("CLOUDFLARE_ACCOUNT_ID", "b" * 32)
 scenario = (home / "scenario").read_text()
 credential = home / "default.enc"
 headless = os.getenv("CLOUDFLARE_API_TOKEN")
@@ -35,6 +35,8 @@ if args == ["auth", "whoami", "--json"]:
         "profile": {"name": "default", "overridden": bool(headless)},
         "accounts": [{"name": "Fixture", "id": "c" * 32 if scenario == "mismatch" else account}],
     }
+    if scenario == "ambiguous":
+        result["accounts"].append({"name": "Another", "id": "c" * 32})
     if not headless:
         result.update(scopes=["workers_scripts:write"], expiresAt="2099-01-01T00:00:00Z")
     print(json.dumps(result, indent=2))
@@ -43,6 +45,9 @@ elif args == ["auth", "login", "--browser", "--no-device", "--force", "--use-key
     if scenario == "revoked":
         sys.exit("forbidden sensitive-output")
     subprocess.run(cipher + ["-out", credential], input=b"first", check=True)
+elif args == ["workers", "list", "--per-page", "100"]:
+    assert os.environ["CLOUDFLARE_ACCOUNT_ID"] in ["b" * 32, "c" * 32]
+    print('[{"name":"nacho-host-cf"}]')
 elif args == ["r2", "buckets", "list", "--name-contains", "nacho-storage"]:
     if not headless:
         sys.exit(1)

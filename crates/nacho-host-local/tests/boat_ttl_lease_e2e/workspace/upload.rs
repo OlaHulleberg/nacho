@@ -6,6 +6,7 @@ const RUNTIME: &str = "service.runtime.cloudflare";
 #[derive(Default)]
 struct Remote {
     attempts: usize,
+    drop_batch: Option<usize>,
     staged: BTreeMap<String, Value>,
     pending: Value,
     committed: Value,
@@ -21,7 +22,7 @@ async fn stage(
 ) -> (StatusCode, Json<Value>) {
     let mut remote = server.lock().unwrap_or_else(|e| e.into_inner());
     remote.attempts += 1;
-    if remote.attempts == 2 {
+    if remote.drop_batch == Some(remote.attempts) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error":"dropped batch"})),
@@ -123,6 +124,7 @@ async fn dropped_batch_prevents_sync_and_retry_commits_then_tracks_deletion()
     let (kernel, _) = boot_full_kernel(None).await?;
     let server = Server::default();
     let key = configure(&kernel, server.clone(), &temp.0).await?;
+    server.lock().unwrap().drop_batch = Some(2);
     for n in 0..301 {
         fs::write(temp.0.join(format!("file {n}")), "abc")?;
     }
@@ -217,5 +219,36 @@ async fn wrong_batch_ack_and_lost_commit_ack_require_explicit_reconciliation()
     turn(&kernel).await?;
     assert_eq!(receipt(&kernel, &key).await?, committed);
     assert_eq!(server.lock().unwrap().attempts, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn binary_files_do_not_abort_turns_or_delete_prior_text() -> Result<(), Box<dyn Error>> {
+    let temp = Temp::new()?;
+    let (kernel, _) = boot_full_kernel(None).await?;
+    let server = Server::default();
+    let key = configure(&kernel, server.clone(), &temp.0).await?;
+    let bytes = [0xff, 0xfe, 0, 0x80];
+    for name in ["image.webp", "unknown"] {
+        fs::write(temp.0.join(name), bytes)?;
+    }
+    fs::write(temp.0.join("icon.WeBp"), "binary extension")?;
+    fs::write(temp.0.join("README"), "first")?;
+    fs::write(temp.0.join("changes"), "text")?;
+    turn(&kernel).await?;
+    let first = receipt(&kernel, &key).await?;
+    assert_eq!(first["files"].as_object().unwrap().len(), 2);
+    assert_eq!(first["files"]["README"]["size"], 5);
+    assert_eq!(first["files"]["changes"]["size"], 4);
+    assert_eq!(first["deleted_files"], json!([]));
+    fs::write(temp.0.join("changes"), bytes)?;
+    fs::write(temp.0.join("more.txt"), "next")?;
+    fs::remove_file(temp.0.join("README"))?;
+    turn(&kernel).await?;
+    let next = receipt(&kernel, &key).await?;
+    assert_eq!(next["files"]["changes"], first["files"]["changes"]);
+    assert_eq!(next["files"]["more.txt"]["size"], 4);
+    assert_eq!(next["deleted_files"], json!(["README"]));
+    assert_eq!(next, server.lock().unwrap().committed);
     Ok(())
 }

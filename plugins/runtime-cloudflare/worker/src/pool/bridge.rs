@@ -66,7 +66,7 @@ impl Bridge {
     async fn request(&self, path: &str, input: &Value) -> Result<Value, KernelError> {
         pool_request(&self.0, &format!("https://nacho.internal{path}"), input)
             .await
-            .map_err(|_| KernelError::plugin("pool_unavailable", "Cloud pool operation failed"))
+            .map_err(|body| super::error::parse(&body, |s| super::error::sanitize(&self.0, s)))
     }
 
     async fn management(&self, mut input: Value) -> Result<Payload, KernelError> {

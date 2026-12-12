@@ -196,7 +196,7 @@ pub(super) async fn manage(
             if response.status_code() != 200 {
                 return Ok(response);
             }
-            return json_response(&json!({"ok":true,"data":null}), 200);
+            return respond(kernel, &request, json!({"ok":true,"data":null})).await;
         }
         if expected_revision != ledger::revision(sql)? {
             return json_response(&json!({"error":"revision_conflict"}), 409);
@@ -225,5 +225,22 @@ pub(super) async fn manage(
     if method == "check_health" {
         value["endpoint_url"] = Value::Null;
     }
-    json_response(&value, 200)
+    respond(kernel, &request, value).await
+}
+
+async fn respond(kernel: &Kernel, request: &Value, result: Value) -> Result<Response, KernelError> {
+    if request["include_acp_projection"] == true
+        && matches!(
+            request["service"].as_str(),
+            Some(services::ACP_REMOTE | ACP_UI)
+        )
+    {
+        let input = Payload::json(&json!({"include_catalogs":true}))?;
+        let projection: Value = kernel
+            .call_service(services::ACP_REMOTE, "list", input)
+            .await?
+            .parse_json()?;
+        return json_response(&json!({"result":result,"acp_projection":projection}), 200);
+    }
+    json_response(&result, 200)
 }

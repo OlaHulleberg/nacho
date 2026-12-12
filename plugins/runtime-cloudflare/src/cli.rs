@@ -54,6 +54,7 @@ pub(crate) enum Command<'a> {
     Whoami,
     Login,
     Containers,
+    Workers,
     Instances(&'a str),
     Buckets,
     Verify(&'a [u8], &'a [u8]),
@@ -68,6 +69,7 @@ impl Command<'_> {
 cf auth login --browser --no-device --force --use-keyring"#
                 .into(),
             Self::Containers => "cf containers applications list".into(),
+            Self::Workers => "cf workers list --per-page 100".into(),
             Self::Instances(id) => {
                 input.push_str(id);
                 input.push('\n');

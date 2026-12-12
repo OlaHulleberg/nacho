@@ -111,13 +111,16 @@ pub(crate) fn json_response<T: Serialize>(value: &T, status: u16) -> Result<Resp
         .map_err(worker_failure)
 }
 
-fn error_response(error: &KernelError) -> worker::Result<Response> {
+fn error_response(error: &KernelError, pool_env: Option<&Env>) -> worker::Result<Response> {
     let status = match error {
         KernelError::ServiceNotFound(_) | KernelError::PluginNotFound(_) => 404,
         _ => 500,
     };
-    Response::from_json(&json!({ "error": error.to_string() }))
-        .map(|response| response.with_status(status))
+    let body = match pool_env {
+        Some(env) => pool::error::response(error, |s| pool::error::sanitize(env, s)),
+        None => json!({"error":error.to_string()}),
+    };
+    Response::from_json(&body).map(|response| response.with_status(status))
 }
 
 fn payload_response(payload: Payload) -> Result<Response, KernelError> {
@@ -822,7 +825,7 @@ impl DurableObject for NachoSessionDo {
     async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
         match self.dispatch(&mut req).await {
             Ok(response) => Ok(response),
-            Err(error) => error_response(&error),
+            Err(error) => error_response(&error, (self.role == Role::Pool).then_some(&self.env)),
         }
     }
 }
