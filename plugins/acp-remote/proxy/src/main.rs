@@ -3,6 +3,7 @@ mod acp_stdio;
 mod auth;
 mod auth_parse;
 mod cli_stream;
+mod drain;
 mod integrations;
 mod integrations_parse;
 mod models;
@@ -39,7 +40,11 @@ use tokio::sync::{mpsc, oneshot};
 use crate::state::ProxyState;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PROXY_API: u32 = 15;
+const PROXY_API: u32 = 16;
+const BUILD_ID: &str = match option_env!("NACHO_ACP_BUILD_ID") {
+    Some(value) => value,
+    None => concat!("local-", env!("CARGO_PKG_VERSION")),
+};
 const SSE_KEEPALIVE_SECS: u64 = 15;
 
 struct CliArgs {
@@ -124,7 +129,6 @@ pub(crate) fn validate_bind_auth(
 
 pub(crate) fn router(state: ProxyState) -> Router {
     Router::new()
-        .route("/health", get(health))
         .route("/v1/turns/stream", post(run_turn_stream))
         .route("/v1/sessions/{session_id}/cancel", post(cancel_session))
         .route("/v1/sessions/{session_id}/stop", post(stop_session))
@@ -149,6 +153,9 @@ pub(crate) fn router(state: ProxyState) -> Router {
         .route("/v1/models", post(discover_models))
         .route("/v1/usage/limits", post(usage_limits))
         .route("/internal/mcp/{session_id}", post(forward_internal_mcp))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), drain::admit))
+        .route("/health", get(health))
+        .route("/v1/drain", post(drain::begin))
         .with_state(state)
 }
 
@@ -165,6 +172,8 @@ async fn health(State(state): State<ProxyState>, headers: HeaderMap, uri: Uri) -
     Json(json!({
         "ok": true,
         "version": VERSION,
+        "build_id": BUILD_ID,
+        "instance_generation": state.instance_generation,
         "auth_supported": true,
         "models_supported": true,
         "proxy_api": PROXY_API,
@@ -606,12 +615,12 @@ fn maybe_handle_info_flag() -> bool {
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--version" | "-V" => {
-                println!("nacho-acp-proxy {VERSION} (proxy_api={PROXY_API})");
+                println!("nacho-acp-proxy {VERSION} (proxy_api={PROXY_API}, build_id={BUILD_ID})");
                 return true;
             }
             "--help" | "-h" => {
                 println!(
-                    "nacho-acp-proxy {VERSION} (proxy_api={PROXY_API})\n\
+                    "nacho-acp-proxy {VERSION} (proxy_api={PROXY_API}, build_id={BUILD_ID})\n\
                      Usage: nacho-acp-proxy [--bind ADDR] [--port PORT] [--token TOKEN] [--idle-timeout SECS] [--exit-on-idle] [--allow-unauthenticated] [--version] [--help]"
                 );
                 return true;
@@ -646,11 +655,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = SocketAddr::new(args.bind, args.port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     state.set_listen_port(listener.local_addr()?.port()).await;
-    println!("nacho-acp-proxy listening on {addr}");
+    println!("nacho-acp-proxy listening on {}", listener.local_addr()?);
     axum::serve(listener, router(state))
-        .with_graceful_shutdown(async {
-            let _ = shutdown_rx.await;
-        })
+        .with_graceful_shutdown(drain::shutdown(shutdown_rx))
         .await?;
     Ok(())
 }

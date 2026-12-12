@@ -169,6 +169,8 @@ pub(crate) struct ProxyState {
     pub exit_on_idle: bool,
     pub listen_port: Arc<Mutex<u16>>,
     pub internal_secret: String,
+    pub instance_generation: String,
+    pub admission: Arc<tokio::sync::RwLock<()>>,
     pub http_client: reqwest::Client,
     pub sessions: Arc<Mutex<HashMap<String, SessionRecord>>>,
     pub auth_attempts: Arc<Mutex<HashMap<String, Arc<Mutex<AuthAttemptRecord>>>>>,
@@ -196,6 +198,8 @@ impl ProxyState {
             exit_on_idle,
             listen_port: Arc::new(Mutex::new(7430)),
             internal_secret: random_hex_secret()?,
+            instance_generation: random_hex_secret()?,
+            admission: Arc::default(),
             http_client,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             auth_attempts: Arc::new(Mutex::new(HashMap::new())),
@@ -461,6 +465,11 @@ impl ProxyState {
             return now.duration_since(last) >= self.idle_timeout;
         }
         false
+    }
+
+    pub(crate) async fn busy(&self) -> bool {
+        self.sessions.lock().await.values().any(|rec| rec.active_turn.is_some())
+            || self.reap_expired_auth_attempts(Instant::now()).await
     }
 
     async fn reap_expired_auth_attempts(&self, now: Instant) -> bool {

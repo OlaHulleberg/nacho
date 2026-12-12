@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use nacho_contracts::acp_remote::{AcpHostEndpoint, EnsureAcpEndpointReq};
@@ -54,7 +54,6 @@ struct MockSandbox {
     machine_type: String,
     archive_after: SystemTime,
     ready_polls_left: usize,
-    proxy_installed: bool,
     proxy_started: bool,
 }
 
@@ -66,6 +65,7 @@ struct MockBoatTelemetry {
     legacy_extend_calls: usize,
     get_polls: usize,
     commands_seen: Vec<String>,
+    route_generation: Option<String>,
     not_ready_rejections: usize,
     archived_mid_command: bool,
 }
@@ -114,7 +114,6 @@ impl MockBoatState {
                 machine_type: machine_type.to_owned(),
                 archive_after: deadline,
                 ready_polls_left: 0,
-                proxy_installed: true,
                 proxy_started: true,
             },
         );
@@ -163,7 +162,6 @@ async fn handle_create(
         machine_type,
         archive_after: state.grant_deadline(ttl_secs),
         ready_polls_left: cfg.ready_polls,
-        proxy_installed: !cfg.initial_probe_outdated,
         proxy_started: !cfg.initial_probe_outdated,
     };
     let out = sandbox_json(&sb);
@@ -359,10 +357,19 @@ async fn handle_host(
     )
 }
 
+fn proxy_identity() -> Value {
+    json!({"ok": true, "proxy_api": 16, "version": "0.1.1",
+        "build_id": "test", "instance_generation": "boot1"})
+}
+
 async fn handle_proxy_health(
     State(state): State<Arc<MockBoatState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
+    if !headers.get("authorization").is_some_and(|v| v.as_bytes().starts_with(b"Bearer nacp_")) {
+        return (StatusCode::OK, Json(json!({"ok": true, "proxy_api": 16})));
+    }
     let mut map = state.lock_sandboxes();
     let Some(sb) = map.get_mut(&id) else {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false })));
@@ -371,10 +378,11 @@ async fn handle_proxy_health(
     if sb.state != "ready" || !sb.proxy_started {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false })));
     }
-    (
-        StatusCode::OK,
-        Json(json!({ "ok": true, "proxy_api": 15, "version": "0.1.0" })),
-    )
+    let mut identity = proxy_identity();
+    if let Some(generation) = &state.lock_telemetry().route_generation {
+        identity["instance_generation"] = json!(generation);
+    }
+    (StatusCode::OK, Json(identity))
 }
 
 async fn handle_command(
@@ -387,11 +395,14 @@ async fn handle_command(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    if let Some(spec) = body["env"]["NACHO_ACP_DEPLOY"].as_str() {
+        state.lock_telemetry().commands_seen.push(spec.to_owned());
+    }
     state.lock_telemetry().commands_seen.push(cmd.clone());
     if let Some(err) = check_ready_for_command(&state, &id) {
         return err;
     }
-    let is_long = cmd.contains("sha256sum") || cmd.contains("LONG_WORK");
+    let is_long = cmd.contains("NACHO_ACP_DEPLOY") || cmd.contains("LONG_WORK");
     if is_long
         && let Some(err) = run_long_command_with_archive_check(&state, &id).await
     {
@@ -467,25 +478,9 @@ fn evaluate_command_stdout(state: &MockBoatState, id: &str, cmd: &str) -> String
     let Some(sb) = map.get_mut(id) else {
         return String::new();
     };
-    if cmd.contains("echo OUTDATED") {
-        return if sb.proxy_started {
-            "READY\n".to_owned()
-        } else if sb.proxy_installed {
-            "STOPPED\n".to_owned()
-        } else {
-            "OUTDATED\n".to_owned()
-        };
-    }
-    if cmd.contains("sha256sum") {
-        sb.proxy_installed = true;
-        return "installed\n".to_owned();
-    }
-    if cmd.contains("--idle-timeout") {
+    if cmd.contains("NACHO_ACP_DEPLOY") {
         sb.proxy_started = true;
-        return String::new();
-    }
-    if cmd.contains("echo STARTED") {
-        return "STARTED\n".to_owned();
+        return proxy_identity().to_string();
     }
     "workspace-ok\n".to_owned()
 }
@@ -595,7 +590,7 @@ async fn seed_idle_boat_plugins(kernel: &Kernel, addr: SocketAddr) -> Result<(),
         kernel,
         "acp_host_boat",
         "config",
-        json!({ "api_key": "boat_e2e_key", "api_base": format!("http://{addr}") }),
+        json!({ "api_key": "boat_e2e_key", "api_base": format!("http://{addr}"), "proxy_token": "nacp_test" }),
     )
     .await?;
     kv_put(
@@ -604,6 +599,7 @@ async fn seed_idle_boat_plugins(kernel: &Kernel, addr: SocketAddr) -> Result<(),
         "vm_state",
         json!({
             "sandbox_id": "bx_idle_acp",
+            "identity": proxy_identity(),
             "endpoint_url": format!("http://{addr}/proxy/bx_idle_acp"),
             "verified_at_ms": 1
         }),
@@ -695,8 +691,44 @@ fn assert_long_op_telemetry(server: &MockBoatState, expect_idle_flag: bool) {
         b.get("extendOnly") == Some(&json!(true)) && b.get("ttlSeconds") == Some(&json!(2))
     }));
     if expect_idle_flag {
-        assert!(tel.commands_seen.iter().any(|c| c.contains("--idle-timeout 60")));
+        assert!(tel.commands_seen.iter().any(|c| c.contains(r#""idle":60"#)));
     }
+}
+
+#[tokio::test]
+async fn acp_host_rejects_misdirected_route_and_rechecks_cached_generation()
+-> Result<(), Box<dyn Error>> {
+    let server = start_mock_boat_server(MockBoatConfig {
+        ready_polls: 0,
+        max_grant_ms: None,
+        long_cmd_delay_ms: 0,
+        ..MockBoatConfig::default()
+    })
+    .await?;
+    let (kernel, _) = boot_full_kernel(None).await?;
+    kv_put(
+        &kernel,
+        "acp_host_boat",
+        "config",
+        json!({"api_key": "boat_e2e_key", "api_base": format!("http://{}", server.addr)}),
+    )
+    .await?;
+    let request = EnsureAcpEndpointReq {
+        session_id: "route-test".to_owned(),
+        idle_timeout_secs: 60,
+        force_refresh: false,
+    };
+    let ensure = || call_json::<_, AcpHostEndpoint>(&kernel, ACP_BOAT_SERVICE, "ensure_endpoint", &request);
+    server.lock_telemetry().route_generation = Some("different-process".to_owned());
+    assert!(ensure().await.is_err());
+    server.lock_telemetry().route_generation = None;
+    let endpoint = ensure().await?;
+    let commands = server.lock_telemetry().commands_seen.len();
+    assert_eq!(endpoint.endpoint_url, ensure().await?.endpoint_url);
+    assert_eq!(commands, server.lock_telemetry().commands_seen.len());
+    server.lock_telemetry().route_generation = Some("different-process".to_owned());
+    assert!(ensure().await.is_err());
+    Ok(())
 }
 
 #[tokio::test]
