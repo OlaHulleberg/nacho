@@ -124,19 +124,38 @@ fn display_name(entry: &PluginEntryView) -> &str {
 
 fn identity(entry: &PluginEntryView, group: &str) -> (String, String) {
     let art = artwork_id(&entry.id);
-    if let Some((_, desc)) = copy(art) {
+    let summary = match copy(art) {
+        Some((_, desc)) => escape_html(desc),
+        None => escape_html(match entry.summary.trim() {
+            "" => entry.id.as_str(),
+            text => text,
+        }),
+    };
+    if let Some(svg) = entry.icon.as_deref().and_then(safe_inline_svg) {
+        let tile = format!(r#"<span class="tile brand" aria-hidden="true">{svg}</span>"#);
+        return (summary, tile);
+    }
+    if copy(art).is_some() {
         let tile = format!(
             r##"<span class="tile" aria-hidden="true"><svg><use href="#tile-{art}"/></svg></span>"##
         );
-        return (escape_html(desc), tile);
+        return (summary, tile);
     }
-    let summary = match entry.summary.trim() {
-        "" => entry.id.as_str(),
-        summary => summary,
-    };
     let symbol = icon(presentation(group).1, 30);
     let tile = format!(r#"<span class="tile fallback" aria-hidden="true">{symbol}</span>"#);
-    (escape_html(summary), tile)
+    (summary, tile)
+}
+
+fn safe_inline_svg(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("<svg") || !trimmed.ends_with("</svg>") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("<script") || lower.contains("javascript:") || lower.contains(" on") {
+        return None;
+    }
+    Some(trimmed)
 }
 
 fn encode(value: &str) -> String {

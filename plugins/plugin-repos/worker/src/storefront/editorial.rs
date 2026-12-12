@@ -168,8 +168,8 @@ const PLUGINS: &[(&str, &str, &str)] = &[
     ),
     (
         "nacho.durable-loop",
-        "Durable Loop",
-        "Coordinate model calls and tool use through an agent session.",
+        "Nacho Harness",
+        "Built-in Nacho agent execution harness with streaming, tool loops, and checkpoints.",
     ),
     (
         "session-log",

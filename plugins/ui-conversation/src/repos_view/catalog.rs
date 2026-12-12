@@ -211,6 +211,9 @@ fn grid(items: Vec<&CatalogItemView>, prefix: &str) -> UiNode {
 }
 
 pub(crate) fn tile(item: &CatalogItemView) -> UiNode {
+    if let Some(icon) = item.icon.as_deref().map(str::trim).filter(|s| s.starts_with("<svg")) {
+        return brand_icon_tile(icon, 48);
+    }
     let colors = ["#563D87", "#22545A", "#A44730", "#28446B", "#834920", "#362F45"];
     let key = item
         .id
@@ -226,6 +229,28 @@ pub(crate) fn tile(item: &CatalogItemView) -> UiNode {
         bg,
         "#FFF7E9",
         48,
+    )
+}
+
+fn brand_icon_tile(svg: &str, size: u16) -> UiNode {
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            width: Some(size),
+            height: Some(size),
+            radius: Some(size * 27 / 100),
+            bg: Some(SurfaceBg::Hover),
+            border: Some(BorderSide::All),
+            align: Some(Align::Center),
+            justify: Some(Justify::Center),
+            ..NodeStyle::default()
+        },
+        vec![UiNode::Icon {
+            name: svg.to_owned(),
+            size: Some(size * 58 / 100),
+            tone: UiTone::Default,
+            color: None,
+        }],
     )
 }
 
@@ -269,15 +294,14 @@ fn card(item: &CatalogItemView, prefix: &str) -> UiNode {
             ),
         ],
     );
-    let summary = if item.summary.trim().is_empty() {
-        item.provides.join(", ")
-    } else {
-        item.summary.clone()
-    };
+    let summary = card_summary(item);
     UiNode::Clickable {
         id: format!("{prefix}-{}", item.id),
         active: false,
         style: NodeStyle {
+            height: Some(204),
+            full_height: true,
+            overflow: Some(nacho_contracts::ui::OverflowMode::Hidden),
             gap: Some(10),
             padding_x: Some(17),
             padding_y: Some(17),
@@ -303,6 +327,26 @@ fn card(item: &CatalogItemView, prefix: &str) -> UiNode {
             ),
         ],
     }
+}
+
+fn card_summary(item: &CatalogItemView) -> String {
+    let raw = if !item.summary.trim().is_empty() {
+        item.summary.trim().to_owned()
+    } else if !item.provides.is_empty() {
+        item.provides.join(", ")
+    } else {
+        format!("{} plugin for Nacho.", title(&item.category))
+    };
+    truncate_summary(&raw, 88)
+}
+
+fn truncate_summary(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let clipped: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    let trimmed = clipped.trim_end();
+    format!("{trimmed}…")
 }
 
 pub(crate) fn updates(state: &ReposState) -> Vec<UiNode> {

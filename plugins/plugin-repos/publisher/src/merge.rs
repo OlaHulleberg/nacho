@@ -70,6 +70,7 @@ pub fn merge_plugins(
                 category: candidate.category,
                 provides: candidate.provides,
                 requires: candidate.requires,
+                icon: candidate.icon.or_else(|| existing.icon.clone()),
                 ..existing.clone()
             };
             final_by_id.insert(refreshed.id.clone(), refreshed);
@@ -175,6 +176,7 @@ mod tests {
             sha256: sha256.to_owned(),
             size_bytes: 10,
             source_url: String::new(),
+            icon: None,
         }
     }
 
