@@ -3,56 +3,141 @@ use crate::cli::{self, Command};
 use crate::deploy;
 use crate::host::{Host, HostError};
 use crate::identity;
+use crate::manifest::{NAMESPACE, PENDING_CONFIG_KEY};
+use crate::release;
+use crate::rollout::{Outcome, Record};
 
 pub(crate) const REQUIRED_WORKER_API: u32 = 5;
+
+pub(crate) struct Deployment {
+    pub config: CloudflareConfig,
+    pub changed: bool,
+}
 
 pub(crate) async fn deploy_worker<H: Host>(
     host: &H,
     existing: Option<CloudflareConfig>,
     interactive: bool,
-) -> Result<CloudflareConfig, HostError> {
+) -> Result<Deployment, HostError> {
     let account = identity::resolve(host, existing.as_ref(), interactive).await?;
     crate::api::set_setup_phase(host, "Verifying Cloudflare Worker release...").await?;
-    let r2 = match existing.as_ref().and_then(|config| config.r2) {
+    let bundle = deploy::verified_release(host, &account.id).await?;
+    let initial = existing.is_none();
+    let mut config = existing.unwrap_or_else(|| CloudflareConfig {
+        worker_url: String::new(),
+        api_token: None,
+        account: account.name,
+        account_id: None,
+        r2: None,
+        worker_api: 0,
+        observed: None,
+        available: None,
+        channel: release::default_channel(),
+    });
+    config.account_id = Some(account.id.clone());
+    config.available = None;
+    if !initial {
+        Record::observe(host, &mut config).await?;
+    }
+    let Some(record) =
+        Record::negotiate(host, &mut config, &account.id, bundle.target.clone()).await?
+    else {
+        return Ok(Deployment {
+            config,
+            changed: false,
+        });
+    };
+    deploy(host, config, &account.id, bundle, record).await
+}
+
+async fn deploy<H: Host>(
+    host: &H,
+    mut config: CloudflareConfig,
+    account: &str,
+    mut bundle: deploy::VerifiedRelease,
+    mut record: Record,
+) -> Result<Deployment, HostError> {
+    let r2 = match config.r2 {
         Some(enabled) => enabled,
-        None => cli::run(host, &account.id, Command::Buckets).await.is_ok(),
+        None => cli::run(host, account, Command::Buckets).await.is_ok(),
     };
-    let variant = if r2 { "r2" } else { "isolate" };
-    let files = deploy::verified_files(host, &account.id, variant).await?;
-    let initial = existing.is_none().then(generate_token).transpose()?;
-    crate::api::set_setup_phase(host, "Deploying Cloudflare Worker...").await?;
-    let output = cli::run(
-        host,
-        &account.id,
-        Command::Deploy(&files, initial.as_deref()),
-    )
-    .await?;
-    let url = workers_url(&output);
-    let mut config = match existing {
-        Some(mut config) => {
-            if let Some(url) = url {
-                config.worker_url = url;
-            }
-            config
-        }
-        None => CloudflareConfig {
-            worker_url: url.ok_or_else(|| {
-                HostError::new(
-                    "cloudflare_provision",
-                    "cf deploy returned no nacho-host-cf workers.dev URL.",
-                )
-            })?,
-            api_token: initial,
-            account: account.name,
-            account_id: None,
-            r2: None,
-            worker_api: REQUIRED_WORKER_API,
-        },
-    };
-    config.account_id = Some(account.id);
     config.r2 = Some(r2);
-    config.worker_api = REQUIRED_WORKER_API;
-    Ok(config)
+    let files = bundle
+        .files(host, if r2 { "r2" } else { "isolate" })
+        .await?;
+    let initial = config.worker_url.is_empty();
+    if initial {
+        config.api_token = Some(generate_token()?);
+    } else {
+        let live = release::probe(host, &config)
+            .await
+            .ok_or_else(release::unavailable)?;
+        if config
+            .observed
+            .as_ref()
+            .is_none_or(|old| old.worker_api != live.worker_api || old.release != live.release)
+        {
+            return Err(HostError::new(
+                "cloudflare_release",
+                "Worker changed while staging. Check for updates again.",
+            ));
+        }
+    }
+    crate::api::set_setup_phase(host, "Deploying Cloudflare Worker...").await?;
+    record.claim(host).await?;
+    let token = if initial {
+        config.api_token.as_deref()
+    } else {
+        None
+    };
+    let output = cli::run(host, account, Command::Deploy(&files, token)).await;
+    verify(host, &mut config, &mut record, output).await?;
+    Ok(Deployment {
+        config,
+        changed: true,
+    })
+}
+
+async fn verify<H: Host>(
+    host: &H,
+    config: &mut CloudflareConfig,
+    record: &mut Record,
+    output: Result<String, HostError>,
+) -> Result<(), HostError> {
+    if config.worker_url.is_empty() {
+        if let Some(url) = output.as_deref().ok().and_then(workers_url) {
+            config.worker_url = url;
+            crate::store::put(host, NAMESPACE, PENDING_CONFIG_KEY, config).await?;
+        } else {
+            record.finish(host, Outcome::DeployFailed, None).await?;
+            output?;
+            return Err(HostError::new(
+                "cloudflare_provision",
+                "cf deploy returned no nacho-host-cf workers.dev URL.",
+            ));
+        }
+    }
+    let observed = release::probe(host, config).await;
+    if let Some(mut current) = observed.clone()
+        && current.release.as_ref() == Some(&record.target.release)
+    {
+        current.manifest_digest = Some(record.target.manifest_digest.clone());
+        config.observe(current);
+        return record
+            .finish(host, Outcome::Verified, config.observed.clone())
+            .await;
+    }
+    let outcome = if output.is_err() {
+        Outcome::DeployFailed
+    } else {
+        Outcome::HealthMismatch
+    };
+    record.finish(host, outcome, observed).await?;
+    output?;
+    Err(HostError::new(
+        "cloudflare_health",
+        "Worker health did not confirm the signed release. Check deployment status before retrying.",
+    ))
 }
 
 fn generate_token() -> Result<String, HostError> {

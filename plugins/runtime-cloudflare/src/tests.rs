@@ -321,6 +321,9 @@ fn config() -> CloudflareConfig {
         r2: Some(false),
         worker_url: worker_url(),
         api_token: Some("tok-secret".to_owned()),
+        observed: None,
+        available: None,
+        channel: crate::release::default_channel(),
         worker_api: crate::provision::REQUIRED_WORKER_API,
     }
 }
@@ -510,8 +513,7 @@ fn run_turn_posts_to_worker_and_parses_turn() {
     let response: TurnRes = decode(value).expect("turn");
     assert_eq!(response.session_id, "s9");
     let requests = host.http_requests();
-    let request = &requests[0];
-    assert_eq!(request["method"], "POST");
+    let request = requests.iter().find(|r| r["method"] == "POST").unwrap();
     let expected = format!("{}/sessions/s9/turn", worker_url());
     assert_eq!(request["url"].as_str(), Some(expected.as_str()));
     assert_eq!(request["headers"]["content-type"], "application/json");
@@ -574,6 +576,7 @@ fn run_turn_auto_resumes_after_durable_object_reset() {
         .http_responses
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = vec![
+        json!({ "status": 200, "headers": {}, "body": r#"{"ok":true,"worker_api":5}"# }),
         json!({ "status": 200, "headers": {}, "body": reset_sse }),
         json!({ "status": 200, "headers": {}, "body": "{\"events\":[]}" }),
         json!({ "status": 200, "headers": {}, "body": done_sse }),
@@ -639,7 +642,7 @@ fn native_manifest_matches_cloudflare_contract() {
 }
 
 #[test]
-fn mount_marks_legacy_config_as_update_available() {
+fn mount_waits_for_verified_release_before_offering_legacy_upgrade() {
     let host = FakeHost::default();
     let legacy = CloudflareConfig {
         account: "acct".to_owned(),
@@ -647,6 +650,9 @@ fn mount_marks_legacy_config_as_update_available() {
         r2: Some(false),
         worker_url: worker_url(),
         api_token: Some("tok-secret".to_owned()),
+        observed: None,
+        available: None,
+        channel: crate::release::default_channel(),
         worker_api: 0,
     };
     host.store
@@ -658,8 +664,8 @@ fn mount_marks_legacy_config_as_update_available() {
         );
     block_on(api::mount(&host)).expect("mount");
     let inv = host.last_registered().target.inventory.expect("inventory");
-    assert!(inv.update_available);
-    assert_eq!(inv.update_action.as_deref(), Some("update_worker"));
+    assert!(!inv.update_available);
+    assert_eq!(inv.update_action.as_deref(), Some("check_worker"));
 }
 
 #[test]
@@ -679,6 +685,9 @@ fn ensure_worker_current_skips_deploy_when_remote_health_is_current() {
         r2: Some(false),
         worker_url: worker_url(),
         api_token: Some("tok-keep".to_owned()),
+        observed: None,
+        available: None,
+        channel: crate::release::default_channel(),
         worker_api: 0,
     };
     let updated = block_on(crate::update::ensure_worker_current(&host, legacy, None));
@@ -836,10 +845,11 @@ fn auto_update_never_prompts_or_deploys_with_invalid_auth() {
         let mut payload: Value = serde_json::from_str(identity_response()["stdout"].as_str().unwrap()).unwrap();
         payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         let host = with_shell(vec![shell_ok(&payload.to_string())]);
-        *host.http.lock().unwrap() = Some(json!({"status":404, "body":""}));
+        *host.http.lock().unwrap() = Some(json!({"status":200, "body":r#"{"ok":true,"worker_api":4}"#}));
         let outdated = CloudflareConfig { worker_api: 0, ..config() };
+        block_on(crate::store::put(&host, "runtime_cf", "config", &outdated)).unwrap();
         let unchanged = block_on(crate::update::ensure_worker_current(&host, outdated, None));
-        assert_eq!(unchanged.worker_api, 0);
+        assert_eq!(unchanged.worker_api, 4);
         assert_eq!(unchanged.api_token, config().api_token);
         assert_eq!(host.shell_requests().len(), 1);
     }

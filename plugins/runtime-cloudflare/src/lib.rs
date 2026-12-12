@@ -25,6 +25,10 @@ mod native;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod provision;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod release;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod rollout;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod sidebar_ui;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod store;

@@ -35,12 +35,12 @@ pub(crate) fn render_sidebar_strip(
     let card = match state.phase {
         WorkerUpdatePhase::Updating => render_updating_card(),
         WorkerUpdatePhase::Failed => render_failed_card(state.message.as_deref()),
-        WorkerUpdatePhase::Succeeded => render_succeeded_card(required_api),
+        WorkerUpdatePhase::Succeeded => render_succeeded_card(config.worker_api),
         WorkerUpdatePhase::Idle => {
             if !can_show_outdated(config, state, required_api) {
                 return None;
             }
-            render_outdated_card(config.worker_api, required_api)
+            render_outdated_card(config)
         }
     };
     Some(boxed(
@@ -75,7 +75,7 @@ pub(crate) fn render_compact_strip(
             if !can_show_outdated(config, state, required_api) {
                 return None;
             }
-            compact_outdated_button(config.worker_api, required_api)
+            compact_outdated_button(config)
         }
     };
     Some(boxed(
@@ -94,7 +94,7 @@ fn can_show_outdated(
     state: &WorkerUpdateState,
     required_api: u32,
 ) -> bool {
-    config.worker_api < required_api && state.dismissed_required_api != Some(required_api)
+    config.available.is_some() && state.dismissed_required_api != Some(required_api)
 }
 
 fn render_updating_card() -> UiNode {
@@ -104,8 +104,8 @@ fn render_updating_card() -> UiNode {
     }])
 }
 
-fn render_outdated_card(current_api: u32, required_api: u32) -> UiNode {
-    let subtitle = version_subtitle(current_api, required_api);
+fn render_outdated_card(config: &CloudflareConfig) -> UiNode {
+    let subtitle = version_subtitle(config);
     let update_btn = strip_action_btn(StripBtn {
         id: "cf-sidebar-worker-update".to_owned(),
         label: "Update",
@@ -158,10 +158,10 @@ fn render_succeeded_card(required_api: u32) -> UiNode {
     )])
 }
 
-fn compact_outdated_button(current_api: u32, required_api: u32) -> UiNode {
+fn compact_outdated_button(config: &CloudflareConfig) -> UiNode {
     let tooltip = format!(
         "Update Cloud worker ({})",
-        version_subtitle(current_api, required_api)
+        version_subtitle(config)
     );
     UiNode::ActionButton {
         id: "cf-rail-worker-update".to_owned(),
@@ -200,9 +200,12 @@ fn compact_failed_button(message: Option<&str>) -> UiNode {
     }
 }
 
-fn version_subtitle(current_api: u32, required_api: u32) -> String {
-    if current_api > 0 {
-        format!("v{current_api} → v{required_api}")
+fn version_subtitle(config: &CloudflareConfig) -> String {
+    if let Some(target) = &config.available && config.worker_api > 0 {
+        if config.worker_api == target.worker_api {
+            return format!("API {} · build {}", target.worker_api, target.sequence);
+        }
+        format!("v{} → v{}", config.worker_api, target.worker_api)
     } else {
         "Newer Nacho runtime available".to_owned()
     }

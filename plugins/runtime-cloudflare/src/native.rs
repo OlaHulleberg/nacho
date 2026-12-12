@@ -10,7 +10,6 @@ use crate::api;
 use crate::cache::RemoteCache;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{CLEAR_UPDATE_NOTICE_TOPIC, ID, PROVIDES, REQUIRES, SERVICE, VERSION};
-use crate::provision::REQUIRED_WORKER_API;
 use crate::update;
 
 pub struct RuntimeCloudflareNativePlugin {
@@ -205,9 +204,6 @@ impl RuntimeCloudflareNativePlugin {
         let Ok(config) = api::load_config(&host).await else {
             return;
         };
-        if config.worker_api >= REQUIRED_WORKER_API {
-            return;
-        }
         if self.updating.swap(true, Ordering::AcqRel) {
             return;
         }

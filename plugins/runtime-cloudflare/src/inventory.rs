@@ -126,8 +126,8 @@ pub(crate) fn deploy_plan() -> RuntimeDeployPlan {
 }
 
 pub(crate) fn sync_update_state(inv: &mut RuntimeDeploymentInventory, config: &CloudflareConfig) {
-    let outdated = worker_outdated(config);
-    inv.update_action = Some("update_worker".to_owned());
+    let outdated = config.available.is_some();
+    inv.update_action = Some(update_action(outdated).to_owned());
     inv.update_label = Some(update_button_label(outdated).to_owned());
     inv.update_available = outdated;
     if let Some(worker) = inv.resources.iter_mut().find(|r| r.kind == "Worker") {
@@ -141,13 +141,13 @@ pub(crate) fn sync_update_state(inv: &mut RuntimeDeploymentInventory, config: &C
         worker.detail = Some(if outdated {
             format!("{} · newer Nacho runtime available", config.worker_url)
         } else {
-            config.worker_url.clone()
+            worker_detail(config)
         });
     }
 }
 
 pub(crate) fn baseline_inventory(config: &CloudflareConfig) -> RuntimeDeploymentInventory {
-    let outdated = worker_outdated(config);
+    let outdated = config.available.is_some();
     RuntimeDeploymentInventory {
         runtime_id: RUNTIME_ID.to_owned(),
         account: Some(config.account.clone()),
@@ -158,7 +158,7 @@ pub(crate) fn baseline_inventory(config: &CloudflareConfig) -> RuntimeDeployment
         resources: core_resources(config),
         refresh_action: Some("refresh_deployments".to_owned()),
         sleep_all_action: Some("sleep_all".to_owned()),
-        update_action: Some("update_worker".to_owned()),
+        update_action: Some(update_action(outdated).to_owned()),
         update_label: Some(update_button_label(outdated).to_owned()),
         update_available: outdated,
         note: Some(
@@ -195,7 +195,7 @@ pub(crate) async fn fetch_inventory<H: Host>(
     if let Some(bucket) = fetch_nacho_r2_bucket(host, &account.id).await {
         resources.push(bucket);
     }
-    let outdated = worker_outdated(config);
+    let outdated = config.available.is_some();
     RuntimeDeploymentInventory {
         runtime_id: RUNTIME_ID.to_owned(),
         account: Some(config.account.clone()),
@@ -206,7 +206,7 @@ pub(crate) async fn fetch_inventory<H: Host>(
         resources,
         refresh_action: Some("refresh_deployments".to_owned()),
         sleep_all_action: Some("sleep_all".to_owned()),
-        update_action: Some("update_worker".to_owned()),
+        update_action: Some(update_action(outdated).to_owned()),
         update_label: Some(update_button_label(outdated).to_owned()),
         update_available: outdated,
         note: Some(inventory_note(apps.len(), total_instances)),
@@ -227,15 +227,24 @@ pub(crate) fn is_nacho_resource(name: &str) -> bool {
     trimmed == NACHO_PREFIX || trimmed.starts_with(&format!("{NACHO_PREFIX}-"))
 }
 
-fn worker_outdated(config: &CloudflareConfig) -> bool {
-    config.worker_api < crate::provision::REQUIRED_WORKER_API
+fn worker_detail(config: &CloudflareConfig) -> String {
+    if let Some(current) = &config.observed
+        && let Some(release) = &current.release
+    {
+        return format!("{} · API {} · {}", config.worker_url, release.worker_api, release.build_id);
+    }
+    config.worker_url.clone()
+}
+
+fn update_action(available: bool) -> &'static str {
+    if available { "update_worker" } else { "check_worker" }
 }
 
 fn update_button_label(outdated: bool) -> &'static str {
     if outdated {
         "Update worker"
     } else {
-        "Redeploy"
+        "Check for updates"
     }
 }
 
@@ -244,7 +253,7 @@ fn core_resources(config: &CloudflareConfig) -> Vec<RuntimeDeployedResource> {
         .api_token
         .as_deref()
         .is_some_and(|tok| !tok.trim().is_empty());
-    let outdated = worker_outdated(config);
+    let outdated = config.available.is_some();
     vec![
         RuntimeDeployedResource {
             kind: "Worker".to_owned(),
@@ -258,7 +267,7 @@ fn core_resources(config: &CloudflareConfig) -> Vec<RuntimeDeployedResource> {
             detail: Some(if outdated {
                 format!("{} · newer Nacho runtime available", config.worker_url)
             } else {
-                config.worker_url.clone()
+                worker_detail(config)
             }),
             tone: if outdated { "warning" } else { "success" }.to_owned(),
         },

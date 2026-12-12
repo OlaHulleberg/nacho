@@ -9,7 +9,8 @@ use crate::archive;
 use crate::cli::{self, Command};
 use crate::host::{Host, HostError, call_json};
 use crate::identity;
-use crate::provision::REQUIRED_WORKER_API;
+use crate::release::{Release, Target};
+use sha2::{Digest, Sha256};
 
 const DEFAULT_RELEASE: &str =
     "https://github.com/OlaHulleberg/nacho/releases/download/cf-worker-latest";
@@ -18,6 +19,7 @@ const INDEX: &str = "cf-build-output.json";
 #[derive(Deserialize)]
 struct Index {
     worker_api: u32,
+    release: Release,
     root: String,
     tools: BTreeMap<String, String>,
     variants: BTreeMap<String, Variant>,
@@ -75,11 +77,17 @@ fn check_asset(sums: &str, name: &str, bytes: &[u8]) -> Result<(), HostError> {
     archive::verify(bytes, hash)
 }
 
-pub(crate) async fn verified_files<H: Host>(
+pub(crate) struct VerifiedRelease {
+    pub target: Target,
+    base: String,
+    sums: String,
+    variants: BTreeMap<String, Variant>,
+}
+
+pub(crate) async fn verified_release<H: Host>(
     host: &H,
     account: &str,
-    variant: &str,
-) -> Result<String, HostError> {
+) -> Result<VerifiedRelease, HostError> {
     let url = identity::env(host, "NACHO_CF_WORKER_BUNDLE_URL").await?;
     let base = url
         .as_deref()
@@ -91,18 +99,32 @@ pub(crate) async fn verified_files<H: Host>(
     let sums = std::str::from_utf8(&sums).map_err(|_| invalid())?;
     let bytes = download(host, base, INDEX).await?;
     check_asset(sums, INDEX, &bytes)?;
-    let mut index: Index = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-    if index.worker_api < REQUIRED_WORKER_API
+    let index: Index = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if index.worker_api != index.release.worker_api
         || index.root != ".cloudflare/output/v1"
         || index.tools.get("cf").map(String::as_str) != Some("1.1.0")
     {
         return Err(invalid());
     }
-    let record = index.variants.remove(variant).ok_or_else(invalid)?;
-    if record.asset != format!("cf-build-output-{variant}.tar.gz") {
-        return Err(invalid());
+    Ok(VerifiedRelease {
+        target: Target {
+            release: index.release,
+            manifest_digest: format!("{:x}", Sha256::digest(bytes)),
+        },
+        base: base.to_owned(),
+        sums: sums.to_owned(),
+        variants: index.variants,
+    })
+}
+
+impl VerifiedRelease {
+    pub async fn files<H: Host>(&mut self, host: &H, variant: &str) -> Result<String, HostError> {
+        let record = self.variants.remove(variant).ok_or_else(invalid)?;
+        if record.asset != format!("cf-build-output-{variant}.tar.gz") {
+            return Err(invalid());
+        }
+        let archive = download(host, &self.base, &record.asset).await?;
+        check_asset(&self.sums, &record.asset, &archive)?;
+        archive::files(&archive, record.files)
     }
-    let archive = download(host, base, &record.asset).await?;
-    check_asset(sums, &record.asset, &archive)?;
-    archive::files(&archive, record.files)
 }

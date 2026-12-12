@@ -1,33 +1,25 @@
-use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::services;
 use nacho_contracts::storage::KvDeleteReq;
 use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::ui::UiActionRes;
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api::{
-    self, CloudflareConfig, auth_headers, emit_sidebar_slots_updated, emit_updated, load_config,
+    self, CloudflareConfig, emit_sidebar_slots_updated, emit_updated, load_config,
     register_ready_inventory, set_loop_phase, set_setup_phase,
 };
-use crate::host::{Host, HostError, call_json, call_void};
-use crate::inventory;
+use crate::host::{Host, HostError, call_void};
 use crate::manifest::{
     CLEAR_UPDATE_NOTICE_TOPIC, CONFIG_KEY, ID, INVENTORY_KEY, NAMESPACE, UPDATE_UI_KEY,
 };
 use crate::provision::{self, REQUIRED_WORKER_API};
+use crate::release;
 use crate::sidebar_ui::{WorkerUpdatePhase, WorkerUpdateState};
 use crate::store;
 
 const CLEAR_NOTICE_DELAY_MS: u64 = 6_000;
 const MAX_SIDEBAR_ERROR_CHARS: usize = 96;
-
-#[derive(Debug, Deserialize)]
-struct HealthRes {
-    #[serde(default)]
-    worker_api: u32,
-}
 
 pub(crate) async fn load_update_state<H: Host>(host: &H) -> WorkerUpdateState {
     store::get(host, NAMESPACE, UPDATE_UI_KEY)
@@ -97,7 +89,7 @@ pub(crate) async fn dismiss_worker_update<H: Host>(host: &H) -> Result<UiActionR
     state.phase = WorkerUpdatePhase::Idle;
     state.message = None;
     if let Ok(config) = load_config(host).await
-        && config.worker_api < REQUIRED_WORKER_API
+        && config.available.is_some()
     {
         state.dismissed_required_api = Some(REQUIRED_WORKER_API);
     }
@@ -134,27 +126,35 @@ async fn schedule_clear_notice<H: Host>(host: &H) {
     let _ = call_void(host, services::TIMER, "schedule", &req).await;
 }
 
-pub(crate) async fn probe_worker_api<H: Host>(
-    host: &H,
-    config: &CloudflareConfig,
-) -> Option<u32> {
-    let base = config.worker_url.trim_end_matches('/');
-    let req = HttpRequest {
-        method: "GET".to_owned(),
-        url: format!("{base}/health"),
-        headers: auth_headers(config),
-        body: None,
-        timeout_ms: Some(10_000),
+async fn check_release<H: Host>(host: &H, config: &mut CloudflareConfig) -> Result<(), HostError> {
+    crate::rollout::Record::observe(host, config).await?;
+    let account = crate::identity::resolve(host, Some(config), false).await?;
+    let bundle = crate::deploy::verified_release(host, &account.id).await?;
+    config.available = crate::rollout::Record::negotiate(host, config, &account.id, bundle.target)
+        .await?
+        .map(|record| record.target.release);
+    Ok(())
+}
+
+pub(crate) async fn check_worker<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let mut config = load_config(host).await?;
+    config.available = None;
+    let result = check_release(host, &mut config).await;
+    persist_ready(host, &config).await?;
+    clear_update_state(host).await;
+    emit_sidebar_slots_updated(host).await;
+    let message = match &result {
+        Err(error) => error.message.clone(),
+        Ok(()) if config.available.is_some() => {
+            "A compatible Worker update is available.".to_owned()
+        }
+        Ok(()) => "Cloudflare Worker already current.".to_owned(),
     };
-    let resp: HttpResponse = call_json(host, services::HTTP, "request", &req).await.ok()?;
-    if resp.status == 404 {
-        return Some(0);
-    }
-    if resp.status >= 400 {
-        return None;
-    }
-    let parsed: HealthRes = serde_json::from_str(&resp.body).ok()?;
-    Some(parsed.worker_api)
+    Ok(UiActionRes {
+        ok: result.is_ok(),
+        message: Some(message),
+        data: json!({ "available": config.available }),
+    })
 }
 
 pub(crate) async fn run_update_worker<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
@@ -170,10 +170,18 @@ pub(crate) async fn run_update_worker<H: Host>(host: &H) -> Result<UiActionRes, 
     match deploy_and_persist(host, config.clone(), true).await {
         Ok(updated) => Ok(UiActionRes {
             ok: true,
-            message: Some("Cloudflare Worker updated".to_owned()),
+            message: Some(
+                if updated.changed {
+                    "Cloudflare Worker updated"
+                } else {
+                    "Cloudflare Worker already current"
+                }
+                .to_owned(),
+            ),
             data: json!({
-                "worker_url": updated.worker_url,
-                "worker_api": updated.worker_api,
+                "worker_url": updated.config.worker_url,
+                "changed": updated.changed,
+                "worker_api": updated.config.worker_api,
             }),
         }),
         Err(err) => {
@@ -187,31 +195,65 @@ pub(crate) async fn run_update_worker<H: Host>(host: &H) -> Result<UiActionRes, 
     }
 }
 
+async fn still_selected<H: Host>(host: &H, config: &CloudflareConfig) -> bool {
+    load_config(host).await.is_ok_and(|saved| {
+        saved.worker_url == config.worker_url
+            && saved.api_token == config.api_token
+            && saved.channel == config.channel
+            && saved
+                .account_id
+                .as_ref()
+                .is_none_or(|id| Some(id) == config.account_id.as_ref())
+    })
+}
+
 pub(crate) async fn ensure_worker_current<H: Host>(
     host: &H,
     mut config: CloudflareConfig,
     session_id: Option<&str>,
 ) -> CloudflareConfig {
-    if config.worker_api >= REQUIRED_WORKER_API {
+    if session_id.is_some()
+        && config
+            .observed
+            .as_ref()
+            .is_some_and(|obs| (0..300_000).contains(&(release::now_ms() - obs.observed_at_ms)))
+    {
         return config;
     }
-    let Some(remote_api) = probe_worker_api(host, &config).await else {
+    let outdated = config.outdated();
+    if crate::rollout::Record::observe(host, &mut config)
+        .await
+        .is_err()
+    {
         return config;
-    };
-    if remote_api >= REQUIRED_WORKER_API {
-        config.worker_api = remote_api;
-        clear_update_state(host).await;
-        let _ = persist_ready(host, &config, None).await;
+    }
+    if !still_selected(host, &config).await {
+        return config;
+    }
+    if !config.outdated() {
+        if outdated {
+            clear_update_state(host).await;
+        }
+        let _ = persist_ready(host, &config).await;
         emit_sidebar_slots_updated(host).await;
         return config;
     }
+    auto_update(host, config, session_id).await
+}
+
+async fn auto_update<H: Host>(
+    host: &H,
+    config: CloudflareConfig,
+    session_id: Option<&str>,
+) -> CloudflareConfig {
+    let _ = store::put(host, NAMESPACE, CONFIG_KEY, &config).await;
     if let Some(sid) = session_id {
         set_loop_phase(host, sid, "Updating Cloud worker...").await;
     }
     mark_updating(host).await;
     let _ = set_setup_phase(host, "Updating Cloudflare Worker...").await;
     match deploy_and_persist(host, config.clone(), false).await {
-        Ok(updated) => updated,
+        Ok(updated) => updated.config,
         Err(err) => {
             restore_after_failed_update(host, &config, &err.message).await;
             config
@@ -223,40 +265,47 @@ async fn deploy_and_persist<H: Host>(
     host: &H,
     config: CloudflareConfig,
     interactive: bool,
-) -> Result<CloudflareConfig, HostError> {
-    let config = provision::deploy_worker(host, Some(config), interactive).await?;
-    persist_ready(host, &config, None).await?;
-    mark_succeeded(host).await;
-    Ok(config)
+) -> Result<provision::Deployment, HostError> {
+    let deployment = provision::deploy_worker(host, Some(config), interactive).await?;
+    persist_ready(host, &deployment.config).await?;
+    if deployment.changed {
+        mark_succeeded(host).await;
+    } else {
+        clear_update_state(host).await;
+        emit_sidebar_slots_updated(host).await;
+    }
+    Ok(deployment)
 }
 
-async fn persist_ready<H: Host>(
-    host: &H,
-    config: &CloudflareConfig,
-    note_override: Option<String>,
-) -> Result<(), HostError> {
-    store::put(host, NAMESPACE, CONFIG_KEY, config).await?;
-    let mut inv = inventory::baseline_inventory(config);
-    if let Some(note) = note_override {
-        inv.note = Some(note);
+async fn persist_ready<H: Host>(host: &H, config: &CloudflareConfig) -> Result<(), HostError> {
+    if !still_selected(host, config).await {
+        return Err(HostError::new(
+            "cloudflare_config",
+            "The selected Worker changed.",
+        ));
     }
+    store::put(host, NAMESPACE, CONFIG_KEY, config).await?;
+    let inv = api::cached_inventory(host, config).await;
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
     register_ready_inventory(host, config, inv).await?;
     emit_updated(host).await
 }
 
-async fn restore_after_failed_update<H: Host>(
-    host: &H,
-    config: &CloudflareConfig,
-    error: &str,
-) {
-    let mut inv = inventory::baseline_inventory(config);
-    inv.note = Some(format!("Automatic worker update failed: {error}"));
+async fn restore_after_failed_update<H: Host>(host: &H, config: &CloudflareConfig, error: &str) {
+    if !still_selected(host, config).await {
+        return;
+    }
+    let mut config = config.clone();
+    if config.available.take().is_some() {
+        let _ = store::put(host, NAMESPACE, CONFIG_KEY, &config).await;
+    }
+    let mut inv = api::cached_inventory(host, &config).await;
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
+    inv.note = Some(format!("Worker update failed: {error}"));
     let _ = api::register_target_full(
         host,
         RuntimeReadiness::Ready,
-        Some(format!("Connected ({}) · Update available", config.account)),
+        Some(format!("Connected ({}) · Update failed", config.account)),
         None,
         Some(inv),
     )
