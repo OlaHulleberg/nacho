@@ -4597,18 +4597,14 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-host-boat"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
- "getrandom 0.3.4",
- "js-sys",
+ "nacho-boat-client",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
  "serde",
  "serde_json",
- "tokio",
- "wasm-bindgen",
- "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -4634,6 +4630,21 @@ dependencies = [
  "nacho-sdk",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "nacho-boat-client"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "js-sys",
+ "nacho-contracts",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -5008,17 +5019,14 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
- "js-sys",
+ "nacho-boat-client",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
  "serde",
  "serde_json",
- "tokio",
- "wasm-bindgen",
- "wasm-bindgen-futures",
 ]
 
 [[package]]

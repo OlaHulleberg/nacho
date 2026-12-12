@@ -32,6 +32,7 @@ exclude = [
     "plugins/runtime-local",
     "plugins/runtime-cloudflare",
     "plugins/sandbox-registry",
+    "plugins/boat-client",
     "plugins/sandbox-boat",
     "plugins/sandbox-cloudflare",
     "plugins/acp-remote",

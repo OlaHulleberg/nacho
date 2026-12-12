@@ -51,8 +51,16 @@ impl NachoPlugin for AcpHostBoatPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(SERVICE)?;
+        let _ = ctx.subscribe(nacho_boat_client::CONNECTION_CHANGED)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)
+    }
+
+    fn on_event(&self, ctx: PluginCtx, topic: &str, _data: Payload) -> Result<(), PluginError> {
+        if topic == nacho_boat_client::CONNECTION_CHANGED {
+            block_on(api::mount(&WasmHost { ctx })).map_err(plugin_error)?;
+        }
+        Ok(())
     }
 
     fn invoke_service(

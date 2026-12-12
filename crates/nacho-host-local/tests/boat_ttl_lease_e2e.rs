@@ -49,6 +49,7 @@ impl Default for MockBoatConfig {
 
 #[derive(Clone)]
 struct MockSandbox {
+    labels: Value,
     id: String,
     state: String,
     machine_type: String,
@@ -59,6 +60,12 @@ struct MockSandbox {
 
 #[derive(Default)]
 struct MockBoatTelemetry {
+    create_keys: Vec<String>,
+    org_headers: Vec<String>,
+    list_offsets: Vec<usize>,
+    fail_list_at: Option<usize>,
+    lose_create: bool,
+    next_get_status: Option<StatusCode>,
     create_bodies: Vec<Value>,
     patch_bodies: Vec<(String, Value)>,
     resume_calls: usize,
@@ -109,6 +116,7 @@ impl MockBoatState {
         self.lock_sandboxes().insert(
             id.to_owned(),
             MockSandbox {
+                labels: Value::Null,
                 id: id.to_owned(),
                 state: "ready".to_owned(),
                 machine_type: machine_type.to_owned(),
@@ -130,6 +138,7 @@ fn sandbox_json(sb: &MockSandbox) -> Value {
     json!({
         "ok": true,
         "sandbox": {
+            "labels": sb.labels,
             "id": sb.id,
             "state": sb.state,
             "type": sb.machine_type,
@@ -140,9 +149,23 @@ fn sandbox_json(sb: &MockSandbox) -> Value {
 
 async fn handle_create(
     State(state): State<Arc<MockBoatState>>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
-    state.lock_telemetry().create_bodies.push(body.clone());
+    {
+        let mut tel = state.lock_telemetry();
+        tel.create_bodies.push(body.clone());
+        tel.create_keys.push(
+            headers["idempotency-key"]
+                .to_str()
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        if let Some(org) = headers.get("x-boat-org") {
+            tel.org_headers
+                .push(org.to_str().unwrap_or_default().to_owned());
+        }
+    }
     let id = state.next_sandbox_id();
     let machine_type = body
         .get("type")
@@ -157,6 +180,7 @@ async fn handle_create(
         "ready"
     };
     let sb = MockSandbox {
+        labels: body["labels"].clone(),
         id: id.clone(),
         state: initial_state.to_owned(),
         machine_type,
@@ -166,28 +190,56 @@ async fn handle_create(
     };
     let out = sandbox_json(&sb);
     state.lock_sandboxes().insert(id, sb);
+    if std::mem::take(&mut state.lock_telemetry().lose_create) {
+        return (StatusCode::BAD_GATEWAY, Json(json!({"ok":false})));
+    }
     (StatusCode::OK, Json(out))
 }
 
-async fn handle_list(State(state): State<Arc<MockBoatState>>) -> (StatusCode, Json<Value>) {
+async fn handle_list(
+    State(state): State<Arc<MockBoatState>>,
+    uri: axum::http::Uri,
+) -> (StatusCode, Json<Value>) {
+    let offset = match uri.query() {
+        None => 0,
+        Some(cursor) => {
+            let Some(index) = cursor
+                .strip_prefix("cursor=next%20%2B%26%3D")
+                .and_then(|n| n.parse().ok())
+            else {
+                return (StatusCode::BAD_REQUEST, Json(Value::Null));
+            };
+            index
+        }
+    };
+    {
+        let mut tel = state.lock_telemetry();
+        tel.list_offsets.push(offset);
+        if tel.fail_list_at == Some(offset) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok":false})));
+        }
+    }
     let mut map = state.lock_sandboxes();
     let mut list = Vec::new();
-    for sb in map.values_mut() {
+    if let Some(sb) = map.values_mut().nth(offset) {
         refresh_archive_state(sb);
-        list.push(json!({
-            "id": sb.id,
-            "state": sb.state,
-            "type": sb.machine_type,
-            "archiveAfter": format_iso_utc(sb.archive_after),
-        }));
+        list.push(sandbox_json(sb)["sandbox"].clone());
     }
-    (StatusCode::OK, Json(json!({ "ok": true, "sandboxes": list })))
+    let next = (offset + 1 < map.len()).then(|| format!("next +&={}", offset + 1));
+    (
+        StatusCode::OK,
+        Json(json!({"ok":true,"sandboxes":list,
+        "pageInfo":{"hasMore":next.is_some(),"nextCursor":next}})),
+    )
 }
 
 async fn handle_get(
     State(state): State<Arc<MockBoatState>>,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<Value>) {
+    if let Some(status) = state.lock_telemetry().next_get_status.take() {
+        return (status, Json(Value::Null));
+    }
     state.lock_telemetry().get_polls += 1;
     let mut map = state.lock_sandboxes();
     let Some(sb) = map.get_mut(&id) else {
@@ -227,7 +279,10 @@ async fn handle_patch(
         );
     }
     let cfg = state.lock_cfg().clone();
-    if cfg.fail_patch_after.is_some_and(|limit| patch_count > limit) {
+    if cfg
+        .fail_patch_after
+        .is_some_and(|limit| patch_count > limit)
+    {
         if cfg.fail_patch_expired {
             return (
                 StatusCode::OK,
@@ -367,16 +422,25 @@ async fn handle_proxy_health(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
-    if !headers.get("authorization").is_some_and(|v| v.as_bytes().starts_with(b"Bearer nacp_")) {
+    if !headers
+        .get("authorization")
+        .is_some_and(|v| v.as_bytes().starts_with(b"Bearer nacp_"))
+    {
         return (StatusCode::OK, Json(json!({"ok": true, "proxy_api": 16})));
     }
     let mut map = state.lock_sandboxes();
     let Some(sb) = map.get_mut(&id) else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false })));
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false })),
+        );
     };
     refresh_archive_state(sb);
     if sb.state != "ready" || !sb.proxy_started {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false })));
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false })),
+        );
     }
     let mut identity = proxy_identity();
     if let Some(generation) = &state.lock_telemetry().route_generation {
@@ -403,9 +467,7 @@ async fn handle_command(
         return err;
     }
     let is_long = cmd.contains("NACHO_ACP_DEPLOY") || cmd.contains("LONG_WORK");
-    if is_long
-        && let Some(err) = run_long_command_with_archive_check(&state, &id).await
-    {
+    if is_long && let Some(err) = run_long_command_with_archive_check(&state, &id).await {
         return err;
     }
     let stdout = evaluate_command_stdout(&state, &id, &cmd);
@@ -424,10 +486,7 @@ async fn handle_command(
     )
 }
 
-fn check_ready_for_command(
-    state: &MockBoatState,
-    id: &str,
-) -> Option<(StatusCode, Json<Value>)> {
+fn check_ready_for_command(state: &MockBoatState, id: &str) -> Option<(StatusCode, Json<Value>)> {
     let mut map = state.lock_sandboxes();
     let Some(sb) = map.get_mut(id) else {
         return Some((
@@ -524,7 +583,12 @@ async fn call_json<Req: Serialize, Res: DeserializeOwned>(
     Ok(out.parse_json()?)
 }
 
-async fn kv_put(kernel: &Kernel, namespace: &str, key: &str, value: Value) -> Result<(), Box<dyn Error>> {
+async fn kv_put(
+    kernel: &Kernel,
+    namespace: &str,
+    key: &str,
+    value: Value,
+) -> Result<(), Box<dyn Error>> {
     let _: Value = call_json(
         kernel,
         services::STORAGE,
@@ -585,51 +649,27 @@ fn build_long_exec_req(session_id: &str) -> SandboxExecReq {
     }
 }
 
-async fn seed_idle_boat_plugins(kernel: &Kernel, addr: SocketAddr) -> Result<(), Box<dyn Error>> {
-    kv_put(
+async fn seed_idle_boat_plugins(
+    kernel: &Kernel,
+    server: &MockBoatState,
+    ttl_ms: u64,
+) -> Result<(), Box<dyn Error>> {
+    let config = json!({"api_key":"boat_e2e_key","api_base":format!("http://{}",server.addr)});
+    kv_put(kernel, "acp_host_boat", "config", config.clone()).await?;
+    kv_put(kernel, "sandbox_boat", "config", config).await?;
+    let _ = claims::ensure(kernel, "idle").await?;
+    let _: SandboxExecRes = call_json(
         kernel,
-        "acp_host_boat",
-        "config",
-        json!({ "api_key": "boat_e2e_key", "api_base": format!("http://{addr}"), "proxy_token": "nacp_test" }),
+        SANDBOX_BOAT_SERVICE,
+        "exec",
+        &build_long_exec_req("e2e-idle-sess"),
     )
     .await?;
-    kv_put(
-        kernel,
-        "acp_host_boat",
-        "vm_state",
-        json!({
-            "sandbox_id": "bx_idle_acp",
-            "identity": proxy_identity(),
-            "endpoint_url": format!("http://{addr}/proxy/bx_idle_acp"),
-            "verified_at_ms": 1
-        }),
-    )
-    .await?;
-    kv_put(
-        kernel,
-        "sandbox_boat",
-        "config",
-        json!({
-            "api_key": "boat_e2e_key",
-            "api_base": format!("http://{addr}"),
-            "machine_type": "small",
-            "ttl_seconds": 60
-        }),
-    )
-    .await?;
-    kv_put(
-        kernel,
-        "sandbox_boat_sessions",
-        "e2e-idle-sess",
-        json!({
-            "sandbox_id": "bx_idle_ws",
-            "generation": 0,
-            "machine_type": "small",
-            "hydrated": true,
-            "synced_hashes": {}
-        }),
-    )
-    .await
+    for sb in server.lock_sandboxes().values_mut() {
+        sb.archive_after = SystemTime::now() + Duration::from_millis(ttl_ms);
+    }
+    *server.lock_telemetry() = MockBoatTelemetry::default();
+    Ok(())
 }
 
 #[tokio::test]
@@ -718,7 +758,8 @@ async fn acp_host_rejects_misdirected_route_and_rechecks_cached_generation()
         idle_timeout_secs: 60,
         force_refresh: false,
     };
-    let ensure = || call_json::<_, AcpHostEndpoint>(&kernel, ACP_BOAT_SERVICE, "ensure_endpoint", &request);
+    let ensure =
+        || call_json::<_, AcpHostEndpoint>(&kernel, ACP_BOAT_SERVICE, "ensure_endpoint", &request);
     server.lock_telemetry().route_generation = Some("different-process".to_owned());
     assert!(ensure().await.is_err());
     server.lock_telemetry().route_generation = None;
@@ -818,13 +859,12 @@ async fn sandbox_boat_real_http_long_command_waits_ready_renews_lease_and_surfac
 #[tokio::test]
 async fn passive_peek_and_status_polling_allow_both_boat_vms_to_sleep_naturally()
 -> Result<(), Box<dyn Error>> {
-    let server = start_mock_boat_server(MockBoatConfig::default()).await?;
+    let server = claims::fast_server().await?;
     let (kernel, _) = boot_full_kernel(None).await?;
-    seed_idle_boat_plugins(&kernel, server.addr).await?;
     let ttl_ms = 600;
-    server.seed_ready_sandbox("bx_idle_acp", "small", ttl_ms);
-    server.seed_ready_sandbox("bx_idle_ws", "small", ttl_ms);
-    let first_peek: Value = call_json(&kernel, ACP_BOAT_SERVICE, "peek_endpoint", &Value::Null).await?;
+    seed_idle_boat_plugins(&kernel, &server, ttl_ms).await?;
+    let first_peek: Value =
+        call_json(&kernel, ACP_BOAT_SERVICE, "peek_endpoint", &Value::Null).await?;
     assert!(!first_peek.is_null());
     let sess_req = SandboxSessionReq {
         session_id: "e2e-idle-sess".to_owned(),
@@ -836,7 +876,8 @@ async fn passive_peek_and_status_polling_allow_both_boat_vms_to_sleep_naturally(
     let poll_interval_ms = 50;
     for _ in 0..(2 * ttl_ms / poll_interval_ms) {
         tokio::time::sleep(Duration::from_millis(poll_interval_ms)).await;
-        let peek: Value = call_json(&kernel, ACP_BOAT_SERVICE, "peek_endpoint", &Value::Null).await?;
+        let peek: Value =
+            call_json(&kernel, ACP_BOAT_SERVICE, "peek_endpoint", &Value::Null).await?;
         let st: ComputeStatus =
             call_json(&kernel, SANDBOX_BOAT_SERVICE, "status", &sess_req).await?;
         saw_acp_sleep |= peek.is_null();
@@ -893,3 +934,6 @@ async fn mid_flight_expired_renewal_surfaces_error_during_long_command()
     assert!(server.lock_telemetry().patch_bodies.len() >= 2);
     Ok(())
 }
+
+#[path = "boat_ttl_lease_e2e/claims.rs"]
+mod claims;
