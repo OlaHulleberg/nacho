@@ -13,6 +13,10 @@ on:
         description: "GitHub Release tag for nacho-acp-proxy binaries"
         required: true
         default: "acp-proxy-latest"
+      immutable_tag:
+        description: "Optional immutable release tag to also publish (e.g. acp-proxy-v0.1.0-abc1234)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -45,12 +49,16 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build static nacho-acp-proxy (${{ matrix.arch }})
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          TARGET_TRIPLE: ${{ matrix.target }}
         run: |
-          cargo build --release \
+          set -euo pipefail
+          cargo build --release --locked \
             --manifest-path plugins/acp-remote/proxy/Cargo.toml \
-            --target ${{ matrix.target }}
-          OUT="nacho-acp-proxy-linux-${{ matrix.arch }}"
-          cp "plugins/acp-remote/proxy/target/${{ matrix.target }}/release/nacho-acp-proxy" "$OUT"
+            --target "$TARGET_TRIPLE"
+          OUT="nacho-acp-proxy-linux-${TARGET_ARCH}"
+          cp "plugins/acp-remote/proxy/target/${TARGET_TRIPLE}/release/nacho-acp-proxy" "$OUT"
           strip "$OUT" || true
           chmod +x "$OUT"
 
@@ -63,35 +71,163 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           pattern: nacho-acp-proxy-linux-*
           merge-multiple: true
           path: dist
 
-      - name: Determine release tag
+      - name: Determine release tags
         id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_IMMUTABLE_TAG: ${{ inputs.immutable_tag }}
+          REF_FULL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            echo "name=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+            IMMUTABLE_TAG="$INPUT_IMMUTABLE_TAG"
+          elif [[ "$REF_FULL" == refs/tags/* ]]; then
+            TAG="$REF_NAME"
+            IMMUTABLE_TAG=""
           else
-            echo "name=acp-proxy-latest" >> "$GITHUB_OUTPUT"
+            TAG="acp-proxy-latest"
+            IMMUTABLE_TAG=""
           fi
 
-      - name: Publish binaries to GitHub Release
+          if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          if [ -n "$IMMUTABLE_TAG" ] && ! [[ "$IMMUTABLE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid immutable release tag: $IMMUTABLE_TAG" >&2
+            exit 1
+          fi
+
+          echo "name=$TAG" >> "$GITHUB_OUTPUT"
+          echo "immutable=$IMMUTABLE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SHA256SUMS and release manifest
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.name }}
+          IMMUTABLE_TAG: ${{ steps.tag.outputs.immutable }}
+          GH_REPO: ${{ github.repository }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for arch in x86_64 aarch64; do
+            bin="dist/nacho-acp-proxy-linux-${arch}"
+            if [ ! -s "$bin" ]; then
+              echo "Missing or empty binary asset: $bin" >&2
+              exit 1
+            fi
+            chmod +x "$bin"
+          done
+
+          ./dist/nacho-acp-proxy-linux-x86_64 --version
+
+          (
+            cd dist
+            sha256sum nacho-acp-proxy-linux-aarch64 nacho-acp-proxy-linux-x86_64 > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import sys
+
+          cargo_toml = pathlib.Path("plugins/acp-remote/proxy/Cargo.toml").read_text(encoding="utf-8")
+          main_rs = pathlib.Path("plugins/acp-remote/proxy/src/main.rs").read_text(encoding="utf-8")
+
+          version_match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml)
+          api_match = re.search(r'(?m)^const\s+PROXY_API:\s*u32\s*=\s*([0-9]+);', main_rs)
+          if not version_match or not api_match:
+              print("Failed to parse proxy version or PROXY_API from source", file=sys.stderr)
+              sys.exit(1)
+
+          version = version_match.group(1)
+          proxy_api = int(api_match.group(1))
+          release_tag = os.environ["RELEASE_TAG"]
+          immutable_tag = os.environ.get("IMMUTABLE_TAG") or None
+          gh_repo = os.environ["GH_REPO"]
+          git_sha = os.environ["GIT_SHA"]
+          asset_tag = immutable_tag or release_tag
+
+          artifacts = {}
+          for arch in ("x86_64", "aarch64"):
+              filename = f"nacho-acp-proxy-linux-{arch}"
+              path = pathlib.Path("dist") / filename
+              data = path.read_bytes()
+              artifacts[arch] = {
+                  "filename": filename,
+                  "url": f"https://github.com/{gh_repo}/releases/download/{asset_tag}/{filename}",
+                  "size": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              }
+
+          manifest = {
+              "schema_version": 1,
+              "tag": release_tag,
+              "immutable_tag": immutable_tag,
+              "version": version,
+              "proxy_api": proxy_api,
+              "build_id": git_sha[:12],
+              "git_sha": git_sha,
+              "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "artifacts": artifacts,
+          }
+
+          pathlib.Path("dist/manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+          cat dist/SHA256SUMS
+          cat dist/manifest.json
+
+      - name: Publish verified binaries and manifest to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.tag.outputs.name }}
+          IMMUTABLE_TAG: ${{ steps.tag.outputs.immutable }}
+          GIT_SHA: ${{ github.sha }}
         run: |
-          TAG="${{ steps.tag.outputs.name }}"
-          chmod +x dist/nacho-acp-proxy-linux-*
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/nacho-acp-proxy-linux-* --clobber
+          set -euo pipefail
+          ASSETS=(
+            dist/nacho-acp-proxy-linux-x86_64
+            dist/nacho-acp-proxy-linux-aarch64
+            dist/SHA256SUMS
+            dist/manifest.json
+          )
+
+          if [ -n "$IMMUTABLE_TAG" ] && [ "$IMMUTABLE_TAG" != "$RELEASE_TAG" ]; then
+            if gh release view "$IMMUTABLE_TAG" >/dev/null 2>&1; then
+              echo "Immutable release tag already exists: $IMMUTABLE_TAG" >&2
+              exit 1
+            fi
+            gh release create "$IMMUTABLE_TAG" "${ASSETS[@]}" \
+              --target "$GIT_SHA" \
+              --title "Nacho ACP Proxy ($IMMUTABLE_TAG)" \
+              --notes "Immutable prebuilt static Linux binaries, SHA256SUMS, and manifest.json for nacho-acp-proxy."
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
           else
-            gh release create "$TAG" dist/nacho-acp-proxy-linux-* \
-              --target "${{ github.sha }}" \
-              --title "Nacho ACP Proxy ($TAG)" \
-              --notes "Prebuilt static Linux binaries for nacho-acp-proxy."
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
+              --target "$GIT_SHA" \
+              --title "Nacho ACP Proxy ($RELEASE_TAG)" \
+              --notes "Prebuilt static Linux binaries, SHA256SUMS, and manifest.json for nacho-acp-proxy."
           fi

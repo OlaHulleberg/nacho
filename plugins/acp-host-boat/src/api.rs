@@ -38,11 +38,11 @@ pub(crate) struct BoatAcpConfig {
     #[serde(default)]
     pub proxy_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proxy_channel: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_binary_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proxy_source_ref: Option<String>,
+    pub proxy_binary_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_checksums_url: Option<String>,
 }
 
 impl Default for BoatAcpConfig {
@@ -55,9 +55,9 @@ impl Default for BoatAcpConfig {
             proxy_port: default_port(),
             start_command: default_start_cmd(),
             proxy_token: String::new(),
-            proxy_channel: None,
             proxy_binary_url: None,
-            proxy_source_ref: None,
+            proxy_binary_sha256: None,
+            proxy_checksums_url: None,
         }
     }
 }
@@ -173,14 +173,14 @@ async fn action_set_field<H: Host>(host: &H, payload: &Value) -> Result<UiAction
             cfg.snapshot_name = (!val.is_empty()).then_some(val);
         }
         "proxy_token" => cfg.proxy_token = val,
-        "proxy_channel" => {
-            cfg.proxy_channel = (!val.is_empty()).then_some(val);
-        }
         "proxy_binary_url" => {
             cfg.proxy_binary_url = (!val.is_empty()).then_some(val);
         }
-        "proxy_source_ref" => {
-            cfg.proxy_source_ref = (!val.is_empty()).then_some(val);
+        "proxy_binary_sha256" => {
+            cfg.proxy_binary_sha256 = (!val.is_empty()).then_some(val);
+        }
+        "proxy_checksums_url" => {
+            cfg.proxy_checksums_url = (!val.is_empty()).then_some(val);
         }
         "api_key" => cfg.api_key = val,
         other => {
@@ -237,16 +237,9 @@ async fn persist_auth<H: Host>(host: &H) -> Result<Value, HostError> {
 }
 
 async fn export_config<H: Host>(host: &H) -> Result<Value, HostError> {
-    let mut cfg = load_effective_config(host).await?;
+    let cfg = load_effective_config(host).await?;
     if cfg.api_key.trim().is_empty() {
         return Ok(Value::Null);
-    }
-    if cfg.proxy_source_ref.is_none()
-        && cfg.proxy_channel.as_deref() != Some("release")
-        && let Some(branch) = provision::detect_native_checkout_branch()
-        && branch != "main"
-    {
-        cfg.proxy_source_ref = Some(branch);
     }
     let vm_state = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY)
         .await
@@ -941,20 +934,20 @@ fn boat_config_fields(cfg: &BoatAcpConfig) -> Vec<AcpConfigField> {
             current_value: cfg.snapshot_name.clone(),
         },
         AcpConfigField {
-            key: "proxy_channel".to_owned(),
-            label: "Runtime Channel".to_owned(),
-            placeholder: "auto, release, or dev".to_owned(),
-            action: "set_field".to_owned(),
-            secret: false,
-            current_value: cfg.proxy_channel.clone(),
-        },
-        AcpConfigField {
             key: "proxy_binary_url".to_owned(),
             label: "Custom Runtime URL (optional)".to_owned(),
             placeholder: "Optional binary URL (supports {arch})".to_owned(),
             action: "set_field".to_owned(),
             secret: false,
             current_value: cfg.proxy_binary_url.clone(),
+        },
+        AcpConfigField {
+            key: "proxy_binary_sha256".to_owned(),
+            label: "Custom Runtime SHA-256 (optional)".to_owned(),
+            placeholder: "Optional 64-hex SHA-256 digest override".to_owned(),
+            action: "set_field".to_owned(),
+            secret: false,
+            current_value: cfg.proxy_binary_sha256.clone(),
         },
         AcpConfigField {
             key: "proxy_token".to_owned(),
