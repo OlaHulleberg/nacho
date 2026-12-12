@@ -25,6 +25,7 @@ use crate::manifest::{MCP_TOKENS_NAMESPACE, PROVIDER_ID};
 struct FakeHost {
     remote_calls: Mutex<Vec<String>>,
     pool_projection: Mutex<Value>,
+    pool_error: Mutex<Option<HostError>>,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     emitted: Mutex<Vec<String>>,
     last_proxy_req: Mutex<Option<AcpProxyTurnReq>>,
@@ -276,7 +277,7 @@ impl Host for FakeHost {
                 let snapshot = self.pool_projection.lock().unwrap().clone();
                 if input["method"] == "list" {
                     assert_eq!(input["input"]["include_catalogs"], true);
-                    Ok(snapshot)
+                    self.pool_error.lock().unwrap().clone().map_or(Ok(snapshot), Err)
                 } else {
                     assert_eq!(input["include_acp_projection"], true);
                     Ok(serde_json::json!({"result":{"ok":true},"acp_projection":snapshot}))
@@ -1782,4 +1783,51 @@ fn cloud_renders_only_local_projection_and_reflects_pool_updates() {
     refresh("sync_stale_status", &projection);
     assert!(render_slot(&host, "settings:acp-agents").to_string().contains("Updated host"));
     assert!(host.remote_calls.lock().unwrap().is_empty());
+    let result = block_on(api::dispatch(&host, services::ACP_REMOTE, "list", Value::Null)).unwrap();
+    assert_eq!(result, projection);
+    assert!(host.remote_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn cloud_list_retains_harnesses_on_timeout_and_refreshes_after_mutation() {
+    use serde_json::json;
+
+    let host = FakeHost::default();
+    block_on(crate::store::put(&host, "runtimes", "default", &"cloud")).unwrap();
+    let list = |input| block_on(api::dispatch(&host, services::ACP_REMOTE, "list", input));
+    let mut snapshot = json!({
+        "active_host_id":"remote", "idle_timeout_secs":120, "hosts":[],
+        "harnesses":[updatable_harness("one", "First"), updatable_harness("two", "Second")],
+        "catalogs":{"one":{"models":[]}}, "dismissed":{"two":"2.0.0"}
+    });
+    *host.pool_projection.lock().unwrap() = snapshot.clone();
+    assert_eq!(list(Value::Null).unwrap(), snapshot);
+    *host.pool_error.lock().unwrap() = Some(HostError::new("kernel", "pool_operation timed out"));
+    assert_eq!(list(Value::Null).unwrap(), snapshot);
+    assert_eq!(host.remote_calls.lock().unwrap().len(), 1);
+    assert_eq!(list(json!({"refresh":true})).unwrap(), snapshot);
+    assert_eq!(host.remote_calls.lock().unwrap().len(), 2);
+    {
+        let mut kv = host.kv.lock().unwrap();
+        let (_, entry) = kv.iter_mut().find(|((_, key), _)| key.starts_with("cloud_list:")).unwrap();
+        entry["fetched_ms"] = json!(1);
+    }
+    assert_eq!(list(Value::Null).unwrap(), snapshot);
+    assert_eq!(host.remote_calls.lock().unwrap().len(), 3);
+
+    snapshot["harnesses"][0]["label"] = json!("Updated");
+    *host.pool_projection.lock().unwrap() = snapshot.clone();
+    block_on(api::dispatch(&host, services::ACP_REMOTE, "check_versions", json!({"force":true})))
+        .unwrap();
+    assert_eq!(list(Value::Null).unwrap(), snapshot);
+    assert_eq!(host.remote_calls.lock().unwrap().len(), 4);
+
+    *host.pool_projection.lock().unwrap() = json!({"active_host_id":"remote","idle_timeout_secs":120});
+    block_on(api::dispatch(&host, services::ACP_REMOTE, "start_auth", Value::Null)).unwrap();
+    assert_eq!(list(Value::Null).unwrap(), snapshot);
+    assert_eq!(host.remote_calls.lock().unwrap().len(), 6);
+    let targets = json!({"cloud":{"inventory":{"endpoint":"different"}}});
+    block_on(crate::store::put(&host, "runtimes", "targets", &targets)).unwrap();
+    assert_eq!(list(Value::Null).unwrap_err().code, "kernel");
+    assert!(block_on(crate::cloud::cached(&host, "cloud")).unwrap().is_none());
 }

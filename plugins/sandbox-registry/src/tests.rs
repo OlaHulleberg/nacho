@@ -12,13 +12,14 @@ use nacho_contracts::sandbox::{
 };
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on, encode};
 
 #[derive(Default)]
 struct FakeHost {
+    pool_results: Mutex<std::collections::VecDeque<Result<Value, HostError>>>,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     exec_errors: Mutex<BTreeMap<String, HostError>>,
     probes: Mutex<BTreeMap<String, SandboxProbeRes>>,
@@ -139,6 +140,13 @@ impl Host for FakeHost {
     ) -> HostFuture<'a, Result<Value, HostError>> {
         let out = match service {
             services::STORAGE => self.storage_call(method, input),
+            services::RUNTIMES if method == "pool_operation" => {
+                if input["method"] == "list" {
+                    self.pool_results.lock().unwrap().pop_front().unwrap()
+                } else {
+                    Ok(Value::Null)
+                }
+            }
             "service.ui.shell" => Ok(Value::Null),
             services::KERNEL_CONTROL => Err(HostError::new("service_not_found", service)),
             other => self.provider_call(other, method, input),
@@ -436,4 +444,58 @@ fn preview_usage_is_read_only_and_matches_record_usage() {
     assert!(host.kv.lock().unwrap().is_empty());
     assert!(host.emitted.lock().unwrap().is_empty());
     assert_eq!(call(&host, "record_usage", req), preview);
+}
+
+#[test]
+fn cloud_list_retains_providers_on_timeout_and_reloads_after_mutation() {
+    let host = FakeHost::default();
+    let provider = provider("alpha", "service.alpha", 100, SandboxBudgetPolicy::default());
+    call(&host, "register", encode(&RegisterSandboxReq { provider }).unwrap());
+    let snapshot = call(&host, "list", Value::Null);
+    assert_eq!(snapshot["providers"][0]["provider"]["id"], "alpha");
+    let mut updated = snapshot.clone();
+    updated["providers"][0]["provider"]["label"] = json!("Updated");
+    block_on(crate::store::put(&host, "runtimes", "default", &"cloud")).unwrap();
+    let timeout = HostError::new("call_timeout", "pool_operation timed out");
+    host.pool_results.lock().unwrap().extend([
+        Ok(snapshot.clone()),
+        Err(timeout.clone()),
+        Ok(updated.clone()),
+        Err(HostError::new("pool_management", "error sending request")),
+        Err(timeout.clone()),
+    ]);
+
+    assert_eq!(call(&host, "list", Value::Null), snapshot);
+    assert_eq!(call(&host, "list", Value::Null), snapshot);
+    assert_eq!(host.pool_results.lock().unwrap().len(), 4);
+    call(&host, "probe_usage", Value::Null);
+    assert_eq!(call(&host, "list", Value::Null), snapshot);
+    assert_eq!(host.pool_results.lock().unwrap().len(), 3);
+    assert_eq!(call(&host, "list", Value::Null), updated);
+    call(&host, "set_budget", json!({"provider_id":"alpha"}));
+    assert_eq!(call(&host, "list", Value::Null), updated);
+    assert_eq!(host.pool_results.lock().unwrap().len(), 1);
+    let targets = json!({"cloud":{"inventory":{"account":"different"}}});
+    block_on(crate::store::put(&host, "runtimes", "targets", &targets)).unwrap();
+    assert_eq!(call_err(&host, "list", Value::Null), timeout);
+}
+
+#[test]
+fn cloud_refresh_propagates_denials_and_keeps_the_last_valid_list() {
+    let host = FakeHost::default();
+    block_on(crate::store::put(&host, "runtimes", "default", &"cloud")).unwrap();
+    let snapshot = json!({"providers":[], "period":"2035-01"});
+    let denied = HostError::new("access_denied", "network access denied");
+    host.pool_results.lock().unwrap().extend([
+        Ok(snapshot.clone()),
+        Err(denied.clone()),
+        Ok(json!({"error":"bad_response"})),
+        Err(HostError::new("kernel", "pool_operation timed out")),
+    ]);
+    let refresh = json!({"force":true});
+    assert_eq!(call(&host, "list", Value::Null), snapshot);
+    assert_eq!(call_err(&host, "list", refresh.clone()), denied);
+    assert_eq!(call_err(&host, "list", refresh.clone()).code, "invalid_response");
+    assert_eq!(call(&host, "list", refresh), snapshot);
+    assert!(host.pool_results.lock().unwrap().is_empty());
 }

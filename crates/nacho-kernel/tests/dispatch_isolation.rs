@@ -101,6 +101,7 @@ impl PluginInstance for ControlledPlugin {
 }
 
 struct CallerPlugin {
+    name: String,
     target_service: String,
     ctx: std::sync::Mutex<Option<Context>>,
 }
@@ -108,6 +109,7 @@ struct CallerPlugin {
 impl CallerPlugin {
     fn new(target_service: &str) -> Self {
         Self {
+            name: "caller".to_owned(),
             target_service: target_service.to_owned(),
             ctx: std::sync::Mutex::new(None),
         }
@@ -117,9 +119,9 @@ impl CallerPlugin {
 impl PluginInstance for CallerPlugin {
     fn describe(&self) -> Manifest {
         Manifest {
-            id: "test.caller".to_owned(),
+            id: format!("test.{}", self.name),
             version: "0.1.0".to_owned(),
-            provides: vec!["service.caller".to_owned()],
+            provides: vec![format!("service.{}", self.name)],
             requires: vec![self.target_service.clone()],
         }
     }
@@ -130,7 +132,7 @@ impl PluginInstance for CallerPlugin {
         _config: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            ctx.provide_service("service.caller")?;
+            ctx.provide_service(format!("service.{}", self.name))?;
             *self.ctx.lock().unwrap() = Some(ctx);
             Ok(())
         })
@@ -265,6 +267,56 @@ async fn plugin_to_plugin_timeout_degrades_cleanly() {
         .parse_json()
         .unwrap();
     assert_eq!(res, "degraded_timeout");
+}
+
+async fn interactive_chain_timeout(root: Duration, leaf: Option<Duration>) -> Duration {
+    let policy = DispatchPolicy::default()
+        .with_service_class("service.hop0", CallClass::Interactive)
+        .with_class_timeout(CallClass::Interactive, Some(root))
+        .with_service_timeout("service.hop8", leaf);
+    let kernel = Kernel::with_policy(policy);
+    let slow = Arc::new(ControlledPlugin::new("test.slow", "service.hop8", None));
+    kernel
+        .register_plugin(slow.clone(), Payload::empty())
+        .await
+        .unwrap();
+    for hop in (0..8).rev() {
+        let caller = CallerPlugin {
+            name: format!("hop{hop}"),
+            ..CallerPlugin::new(&format!("service.hop{}", hop + 1))
+        };
+        kernel
+            .register_plugin(Arc::new(caller), Payload::empty())
+            .await
+            .unwrap();
+    }
+
+    let start = tokio::time::Instant::now();
+    let result: String = kernel
+        .call_service("service.hop0", "hang", Payload::empty())
+        .await
+        .unwrap()
+        .parse_json()
+        .unwrap();
+    assert_eq!(result, "degraded_timeout");
+    assert_eq!(slow.entered.load(Ordering::SeqCst), 1);
+    start.elapsed()
+}
+
+#[tokio::test(start_paused = true)]
+async fn eight_interactive_hops_preserve_budget_and_time_out_before_parent() {
+    for root in [Duration::from_secs(5), Duration::from_secs(10)] {
+        let elapsed = interactive_chain_timeout(root, None).await;
+        assert!(elapsed > root - Duration::from_secs(1));
+        assert!(elapsed < root - Duration::from_millis(700));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn interactive_chain_respects_tighter_leaf_timeout() {
+    let limit = Duration::from_millis(50);
+    let elapsed = interactive_chain_timeout(Duration::from_secs(5), Some(limit)).await;
+    assert!(elapsed >= limit && elapsed < Duration::from_millis(60));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
