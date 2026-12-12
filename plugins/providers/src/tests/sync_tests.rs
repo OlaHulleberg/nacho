@@ -165,6 +165,11 @@ fn sync_stale_models_skips_in_flight_providers() {
     let res = dispatch(&host, "sync_stale_models", json!({}));
     assert_eq!(res["changed"], json!(false));
     assert!(list_models_calls(&host).is_empty());
+
+    let forced: ProviderStateRes =
+        serde_json::from_value(dispatch(&host, "refresh_models", json!({}))).unwrap();
+    assert_eq!(find(&forced, "busy-provider").models, vec!["fresh-model"]);
+    assert_eq!(list_models_calls(&host), vec!["busy-provider"]);
 }
 
 #[test]

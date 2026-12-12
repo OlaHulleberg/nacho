@@ -465,3 +465,48 @@ test("dropdown on_open_action dispatches once on closed-to-open without closing 
   assert.equal(snapshotFetches, fetchesBeforeOpen);
   app.destroy();
 });
+
+test("dropdown defaults to All rail tab and pins items to top in All and per-group tabs", async () => {
+  const { win, doc } = installFakeDom({ width: 1280 });
+  const transport = fakeTransport({
+    root: {
+      type: "dropdown",
+      id: "picker-dd",
+      label: "Alpha One",
+      search_placeholder: "Search items…",
+      items: [
+        { id: "a1", label: "Alpha One", group: "GroupA", group_icon: "terminal", active: true, service: "fixture.ui", action_id: "select", pin: { pinned: false, action_id: "pin" } },
+        { id: "a2", label: "Alpha Two", group: "GroupA", group_icon: "terminal", service: "fixture.ui", action_id: "select", pin: { pinned: true, action_id: "pin" } },
+        { id: "b1", label: "Beta One", group: "GroupB", group_icon: "sparkles", service: "fixture.ui", action_id: "select", pin: { pinned: false, action_id: "pin" } },
+        { id: "b2", label: "Beta Two", group: "GroupB", group_icon: "sparkles", service: "fixture.ui", action_id: "select", pin: { pinned: true, action_id: "pin" } },
+      ],
+    },
+  });
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(/** @type {any} */ (transport), { root, window: /** @type {any} */ (win) });
+  await tick();
+  win.flushFrames();
+
+  root.querySelector('[data-dd-trigger="picker-dd"]').dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  win.flushFrames();
+
+  const railTabs = root.querySelectorAll(".n-rail .n-rail-tab");
+  assert.deepEqual(railTabs.map((el) => el.getAttribute("title")), ["All", "GroupA", "GroupB"]);
+  assert.equal(railTabs[0].classList.contains("is-active"), true);
+
+  const allGroups = root.querySelectorAll(".n-menu-list .n-menu-group").map((el) => el.textContent);
+  assert.deepEqual(allGroups, ["Pinned", "GroupA", "GroupB"]);
+  const allLabels = root.querySelectorAll(".n-menu-list .n-menu-item .n-menu-label").map((el) => el.textContent);
+  assert.deepEqual(allLabels, ["Alpha Two", "Beta Two", "Alpha One", "Beta One"]);
+  assert.equal(root.querySelector(".n-menu-count").textContent, "4");
+
+  railTabs[1].dispatchEvent(new FakeEvent("click", { bubbles: true }));
+  win.flushFrames();
+  const groupAGroups = root.querySelectorAll(".n-menu-list .n-menu-group").map((el) => el.textContent);
+  assert.deepEqual(groupAGroups, ["Pinned", "GroupA"]);
+  const groupALabels = root.querySelectorAll(".n-menu-list .n-menu-item .n-menu-label").map((el) => el.textContent);
+  assert.deepEqual(groupALabels, ["Alpha Two", "Alpha One"]);
+  assert.equal(root.querySelector(".n-menu-count").textContent, "2");
+  app.destroy();
+});

@@ -80,32 +80,51 @@ function matchesTokens(item, tokens) {
 }
 
 /**
- * @param {DropdownItem[]} items
- * @param {string} query
- * @param {string | null} selectedGroup
- * @param {boolean} hasPinnable
- * @returns {DropdownItem[]}
+ * @param {DropdownItem} item
+ * @returns {boolean}
  */
-export function filterItems(items, query, selectedGroup, hasPinnable) {
-  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  return items.filter((item) => {
-    if (selectedGroup !== null && item.group !== selectedGroup) return false;
-    if (tokens.length === 0) return selectedGroup === null && hasPinnable ? item.pin?.pinned === true : true;
-    return matchesTokens(item, tokens);
-  });
+export function isItemPinned(item) {
+  return item.pin?.pinned === true;
 }
 
 /**
- * @param {DropdownGroup[]} groups
- * @param {DropdownItem[]} body
- * @param {boolean} hasPinnable
+ * @param {DropdownItem} item
+ * @returns {{ group: string | null, icon: string | null }}
+ */
+export function rowSection(item) {
+  if (isItemPinned(item)) return { group: "Pinned", icon: "star" };
+  const sub = item.subgroup?.trim() ? item.subgroup : null;
+  const group = sub ?? (item.group?.trim() ? item.group : null);
+  const headerIcon = sub ? (item.subgroup_icon ?? item.group_icon) : item.group_icon;
+  return { group, icon: headerIcon ?? null };
+}
+
+/**
+ * @param {DropdownItem[]} items
+ * @param {string} query
+ * @param {string | null} selectedGroup
+ * @returns {DropdownItem[]}
+ */
+export function filterItems(items, query, selectedGroup) {
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  /** @type {DropdownItem[]} */
+  const pinned = [];
+  /** @type {DropdownItem[]} */
+  const unpinned = [];
+  for (const item of items) {
+    if (selectedGroup !== null && item.group !== selectedGroup) continue;
+    if (tokens.length > 0 && !matchesTokens(item, tokens)) continue;
+    if (isItemPinned(item)) pinned.push(item);
+    else unpinned.push(item);
+  }
+  return [...pinned, ...unpinned];
+}
+
+/**
  * @returns {string | null}
  */
-export function defaultGroup(groups, body, hasPinnable) {
-  if (!hasPinnable || body.some((item) => item.pin?.pinned === true)) return null;
-  const active = body.find((item) => item.active)?.group;
-  if (active && groups.some((group) => group.name === active)) return active;
-  return groups[0]?.name ?? null;
+export function defaultGroup() {
+  return null;
 }
 
 /**
@@ -120,7 +139,7 @@ export function dropdownModel(node, state) {
   const groups = collectGroups(items);
   const hasRail = searchable && groups.length > 0;
   const { body, footer } = splitFooterItems(items, hasRail);
-  let selectedGroup = defaultGroup(groups, body, hasPinnable);
+  let selectedGroup = defaultGroup();
   if (state.dropdownGroups.has(node.id)) {
     const choice = state.dropdownGroups.get(node.id) ?? null;
     selectedGroup = choice === null || groups.some((group) => group.name === choice) ? choice : selectedGroup;
@@ -132,7 +151,7 @@ export function dropdownModel(node, state) {
       : null;
   const headerAction = node.header_action ?? null;
   const railActions = node.rail_actions ?? [];
-  return { searchable, placeholder: node.search_placeholder ?? "Search…", groups, hasRail, hasPinnable, selectedGroup, filtered: filterItems(body, query, selectedGroup, hasPinnable), footer, query, sidePanel, headerAction, railActions };
+  return { searchable, placeholder: node.search_placeholder ?? "Search…", groups, hasRail, hasPinnable, selectedGroup, filtered: filterItems(body, query, selectedGroup), footer, query, sidePanel, headerAction, railActions };
 }
 
 /**
@@ -268,9 +287,10 @@ function toggleDropdown(node, ctx) {
     ctx.requestRender();
     return;
   }
-  const items = node.items ?? [];
   ctx.state.contextMenu = null;
-  ctx.state.dropdown = { id: node.id, query: "", highlight: Math.max(0, items.findIndex((item) => item.active)) };
+  ctx.state.dropdown = { id: node.id, query: "", highlight: 0 };
+  const initial = dropdownModel(node, ctx.state);
+  ctx.state.dropdown.highlight = Math.max(0, initial.filtered.findIndex((item) => item.active));
   ctx.requestRender();
   const onOpen = node.on_open_action ?? null;
   if (onOpen && !ctx.state.pendingActions.has(onOpen.id)) {
@@ -407,11 +427,9 @@ function menuRows(model, ctx) {
   model.filtered.slice(0, VISIBLE_LIMIT).forEach((item, index) => {
     const divider = item.divider === "before";
     if (divider && rows.length > 0) rows.push(h("div", { class: "n-menu-divider", role: "separator" }));
-    const sub = item.subgroup?.trim() ? item.subgroup : null;
-    const group = sub ?? (item.group?.trim() ? item.group : null);
-    const headerIcon = sub ? (item.subgroup_icon ?? item.group_icon) : item.group_icon;
+    const { group, icon: headerIcon } = rowSection(item);
     if (group !== currentGroup) {
-      if (group && rows.length > 0 && !divider) rows.push(h("div", { class: "n-menu-divider", role: "separator" }));
+      if ((group || currentGroup) && rows.length > 0 && !divider) rows.push(h("div", { class: "n-menu-divider", role: "separator" }));
       if (group) rows.push(h("div", { class: "n-menu-group" }, [headerIcon ? icon(headerIcon, 12) : null, h("span", { class: "n-truncate" }, group)]));
       currentGroup = group;
     }
@@ -429,7 +447,7 @@ function menuRows(model, ctx) {
  * @returns {VElement}
  */
 function mainColumn(model, ctx) {
-  const empty = model.query === "" && model.hasPinnable && model.selectedGroup === null ? "Star an item to pin it here." : "No matches";
+  const empty = "No matches";
   const list =
     model.filtered.length === 0
       ? h("div", { class: "n-menu-empty" }, empty)
@@ -525,7 +543,7 @@ function groupRail(node, model, ctx) {
       icon(iconName, 15),
     );
   return h("div", { class: "n-rail" }, [
-    tab(null, "star", model.hasPinnable ? "Favorites" : "All"),
+    tab(null, "layout-grid", "All"),
     ...model.groups.map((group) => tab(group.name, group.icon ?? "sparkles", group.name)),
     model.railActions.length > 0 ? h("div", { class: "n-rail-spacer", "aria-hidden": "true" }) : null,
     model.railActions.length > 0

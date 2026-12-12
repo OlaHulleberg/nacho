@@ -203,6 +203,9 @@ async fn discover_control_initialize(
     Ok(parse_control_initialize_catalog(&resp))
 }
 
+const MODEL_LIST_PAGE_LIMIT: u64 = 100;
+const MAX_MODEL_LIST_PAGES: usize = 10;
+
 async fn discover_jsonrpc_model_list(
     harness: &AcpHarnessProfile,
     args: &[String],
@@ -218,14 +221,71 @@ async fn discover_jsonrpc_model_list(
     let _ = wait_matching(&mut proc, |v| v.get("id").and_then(Value::as_u64) == Some(1)).await?;
     let notif = json!({ "jsonrpc": "2.0", "method": "initialized" });
     write_line(&mut proc.stdin, &notif).await?;
-    let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "model/list", "params": {} });
-    write_line(&mut proc.stdin, &list).await?;
-    let resp = wait_matching(&mut proc, |v| v.get("id").and_then(Value::as_u64) == Some(2)).await?;
-    if let Some(err) = resp.get("error") {
+    fetch_all_jsonrpc_model_pages(&mut proc).await
+}
+
+async fn fetch_all_jsonrpc_model_pages(
+    proc: &mut ProbeChild,
+) -> Result<AcpDiscoveredCatalog, String> {
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_cursors = BTreeSet::new();
+    let mut models = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut next_id: u64 = 2;
+    for page in 0..MAX_MODEL_LIST_PAGES {
+        let params = build_model_list_params(cursor.as_deref());
+        let resp = send_model_list_request(proc, &mut next_id, params, page == 0).await?;
+        let result = resp.get("result").cloned().unwrap_or(Value::Null);
+        let next_cursor = append_jsonrpc_model_list_page(&result, &mut seen_ids, &mut models);
+        let Some(cur) = next_cursor.filter(|c| seen_cursors.insert(c.clone())) else {
+            break;
+        };
+        cursor = Some(cur);
+    }
+    Ok(AcpDiscoveredCatalog {
+        models,
+        ..AcpDiscoveredCatalog::default()
+    })
+}
+
+fn build_model_list_params(cursor: Option<&str>) -> Value {
+    match cursor {
+        Some(cur) => json!({ "limit": MODEL_LIST_PAGE_LIMIT, "cursor": cur }),
+        None => json!({ "limit": MODEL_LIST_PAGE_LIMIT }),
+    }
+}
+
+async fn send_model_list_request(
+    proc: &mut ProbeChild,
+    next_id: &mut u64,
+    params: Value,
+    allow_empty_fallback: bool,
+) -> Result<Value, String> {
+    let req_id = *next_id;
+    *next_id += 1;
+    let req = json!({ "jsonrpc": "2.0", "id": req_id, "method": "model/list", "params": params });
+    write_line(&mut proc.stdin, &req).await?;
+    let resp =
+        wait_matching(proc, |v| v.get("id").and_then(Value::as_u64) == Some(req_id)).await?;
+    let Some(err) = resp.get("error") else {
+        return Ok(resp);
+    };
+    if !allow_empty_fallback {
         return Err(format!("model/list failed: {err}"));
     }
-    let result = resp.get("result").cloned().unwrap_or(Value::Null);
-    Ok(parse_jsonrpc_model_list_catalog(&result))
+    let fallback_id = *next_id;
+    *next_id += 1;
+    let fallback =
+        json!({ "jsonrpc": "2.0", "id": fallback_id, "method": "model/list", "params": {} });
+    write_line(&mut proc.stdin, &fallback).await?;
+    let fallback_resp = wait_matching(proc, |v| {
+        v.get("id").and_then(Value::as_u64) == Some(fallback_id)
+    })
+    .await?;
+    if let Some(fallback_err) = fallback_resp.get("error") {
+        return Err(format!("model/list failed: {fallback_err}"));
+    }
+    Ok(fallback_resp)
 }
 
 pub(crate) fn parse_acp_session_catalog(result: &Value) -> AcpDiscoveredCatalog {
@@ -468,65 +528,86 @@ pub(crate) fn parse_control_initialize_catalog(resp: &Value) -> AcpDiscoveredCat
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_jsonrpc_model_list_catalog(result: &Value) -> AcpDiscoveredCatalog {
-    let Some(items) = result
-        .get("data")
-        .or_else(|| result.get("models"))
-        .and_then(Value::as_array)
-    else {
-        return AcpDiscoveredCatalog::default();
-    };
     let mut seen = BTreeSet::new();
     let mut models = Vec::new();
-    for item in items {
-        if item.get("hidden").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        let Some(id) = item
-            .get("model")
-            .or_else(|| item.get("id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        if !seen.insert(id.to_owned()) {
-            continue;
-        }
-        let label = item
-            .get("displayName")
-            .or_else(|| item.get("name"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_owned();
-        let raw_levels: Vec<String> = item
-            .get("supportedReasoningEfforts")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|entry| {
-                        entry
-                            .get("reasoningEffort")
-                            .and_then(Value::as_str)
-                            .or_else(|| entry.as_str())
-                            .map(str::to_owned)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        models.push(AcpDiscoveredModel {
-            id: id.to_owned(),
-            label,
-            reasoning_levels: parse_effort_list(&raw_levels),
-        });
-    }
+    let _ = append_jsonrpc_model_list_page(result, &mut seen, &mut models);
     AcpDiscoveredCatalog {
         models,
         ..AcpDiscoveredCatalog::default()
     }
+}
+
+pub(crate) fn append_jsonrpc_model_list_page(
+    result: &Value,
+    seen: &mut BTreeSet<String>,
+    models: &mut Vec<AcpDiscoveredModel>,
+) -> Option<String> {
+    if let Some(items) = result
+        .get("data")
+        .or_else(|| result.get("models"))
+        .and_then(Value::as_array)
+    {
+        for item in items {
+            if let Some(model) = parse_jsonrpc_model_item(item, seen) {
+                models.push(model);
+            }
+        }
+    }
+    result
+        .get("nextCursor")
+        .or_else(|| result.get("next_cursor"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cursor| !cursor.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_jsonrpc_model_item(
+    item: &Value,
+    seen: &mut BTreeSet<String>,
+) -> Option<AcpDiscoveredModel> {
+    if item.get("hidden").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let id = item
+        .get("model")
+        .or_else(|| item.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if !seen.insert(id.to_owned()) {
+        return None;
+    }
+    let label = item
+        .get("displayName")
+        .or_else(|| item.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_owned();
+    let raw_levels: Vec<String> = item
+        .get("supportedReasoningEfforts")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    entry
+                        .get("reasoningEffort")
+                        .and_then(Value::as_str)
+                        .or_else(|| entry.as_str())
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(AcpDiscoveredModel {
+        id: id.to_owned(),
+        label,
+        reasoning_levels: parse_effort_list(&raw_levels),
+    })
 }
 
 pub(crate) fn parse_effort_list(raw: &[String]) -> Vec<ReasoningEffort> {

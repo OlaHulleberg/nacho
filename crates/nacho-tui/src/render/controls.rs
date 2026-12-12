@@ -1,4 +1,4 @@
-use nacho_contracts::ui::{ButtonVariant, UiNode};
+use nacho_contracts::ui::{ButtonVariant, DropdownItem, UiNode};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -588,7 +588,7 @@ fn render_dropdown_trigger(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, b
         id: id.clone(),
         anchor: area,
         placement: *placement,
-        items: items.clone(),
+        items: order_pinned_items(items),
         side_panel: side_panel.clone(),
         header_action: header_action.clone(),
         rail_actions: rail_actions.clone(),
@@ -626,6 +626,26 @@ fn render_dropdown_trigger(ctx: &mut RenderCtx<'_>, node: &UiNode, area: Rect, b
         action: HitAction::OpenDropdown(Box::new(spec)),
         focusable: true,
     });
+}
+
+fn order_pinned_items(items: &[DropdownItem]) -> Vec<DropdownItem> {
+    if !items
+        .iter()
+        .any(|item| item.pin.as_ref().is_some_and(|pin| pin.pinned))
+    {
+        return items.to_vec();
+    }
+    let mut pinned = Vec::new();
+    let mut unpinned = Vec::new();
+    for item in items {
+        if item.pin.as_ref().is_some_and(|pin| pin.pinned) {
+            pinned.push(item.clone());
+        } else {
+            unpinned.push(item.clone());
+        }
+    }
+    pinned.extend(unpinned);
+    pinned
 }
 
 fn sync_open_dropdown(state: &mut crate::state::TuiState, id: &str, spec: &DropdownPopupSpec) {
