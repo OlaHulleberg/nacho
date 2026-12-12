@@ -30,7 +30,10 @@ struct FakeHost {
     last_extractor: Mutex<Option<SseDeltaExtractor>>,
     mcp_token_seen_in_kv: Mutex<bool>,
     ensure_refresh_flags: Mutex<Vec<bool>>,
+    ensure_endpoint_error: Mutex<Option<HostError>>,
     fail_stale_proxy_once: Mutex<bool>,
+    stream_calls: Mutex<usize>,
+    stream_error: Mutex<Option<HostError>>,
     models_response: Mutex<Option<HttpResponse>>,
     auth_response: Mutex<Option<HttpResponse>>,
     stream_response: Mutex<Option<HttpResponse>>,
@@ -143,6 +146,7 @@ impl FakeHost {
     }
 
     fn handle_stream(&self, input: Value) -> Result<Value, HostError> {
+        *self.stream_calls.lock().unwrap() += 1;
         let req: HttpStreamReq = serde_json::from_value(input).unwrap();
         *self.last_headers.lock().unwrap() = req.headers;
         *self.last_extractor.lock().unwrap() = req.delta_extractor;
@@ -157,6 +161,9 @@ impl FakeHost {
             *self.mcp_token_seen_in_kv.lock().unwrap() = exists;
         }
         *self.last_proxy_req.lock().unwrap() = Some(parsed);
+        if let Some(err) = self.stream_error.lock().unwrap().clone() {
+            return Err(err);
+        }
         if let Some(resp) = self.stream_response.lock().unwrap().clone() {
             return encode(&resp);
         }
@@ -199,20 +206,24 @@ impl Host for FakeHost {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 self.ensure_refresh_flags.lock().unwrap().push(force);
-                let url = if force {
-                    "https://fresh.example.com"
+                if let Some(err) = self.ensure_endpoint_error.lock().unwrap().clone() {
+                    Err(err)
                 } else {
-                    "https://stale.example.com"
-                };
-                encode(&AcpHostEndpoint {
-                    host_id: "custom".to_owned(),
-                    endpoint_url: url.to_owned(),
-                    headers: BTreeMap::from([(
-                        "authorization".to_owned(),
-                        "Bearer custom".to_owned(),
-                    )]),
-                    ephemeral: true,
-                })
+                    let url = if force {
+                        "https://fresh.example.com"
+                    } else {
+                        "https://stale.example.com"
+                    };
+                    encode(&AcpHostEndpoint {
+                        host_id: "custom".to_owned(),
+                        endpoint_url: url.to_owned(),
+                        headers: BTreeMap::from([(
+                            "authorization".to_owned(),
+                            "Bearer custom".to_owned(),
+                        )]),
+                        ephemeral: true,
+                    })
+                }
             }
             ("service.ui.shell" | services::PROVIDERS, _) => Ok(Value::Null),
             _ => Err(HostError::new("service_not_found", service)),
@@ -863,42 +874,213 @@ fn passive_startup_check_does_not_wake_sleeping_on_demand_host() {
     assert!(host.ensure_refresh_flags.lock().unwrap().is_empty());
 }
 
-#[test]
-fn stale_endpoint_detection_covers_timeouts_52x_auth_and_incomplete_streams() {
-    for err in [
-        HostError::new("http_timeout", "request timed out after 20000ms"),
-        HostError::new("acp_proxy_http", "ACP proxy returned HTTP 524: origin timeout"),
-        HostError::new("acp_proxy_http", "ACP proxy returned HTTP 401: unauthorized"),
-        HostError::new("acp_stream_incomplete", "ACP proxy stream closed before completion"),
-        HostError::new("http", "SSE stream stalled after 90s without data"),
-    ] {
-        assert!(
-            api::is_stale_endpoint_error(&err),
-            "expected stale endpoint retry for {}: {}",
-            err.code,
-            err.message
-        );
-    }
-    let user_err = HostError::new("acp_remote_turn", "Invalid model name");
-    assert!(!api::is_stale_endpoint_error(&user_err));
+fn setup_ephemeral_host() -> FakeHost {
+    use nacho_contracts::acp_remote::{
+        AcpHostDescriptor, AcpHostKind, AcpHostReadiness, RegisterAcpHostReq,
+    };
 
-    let host = FakeHost::default();
+    let host = setup_configured_host();
+    block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "register_host",
+        encode(&RegisterAcpHostReq {
+            host: AcpHostDescriptor {
+                id: "custom".to_owned(),
+                plugin_id: "plugin.custom".to_owned(),
+                service: "service.acp_host.custom".to_owned(),
+                label: "Custom Ephemeral".to_owned(),
+                icon: "cloud".to_owned(),
+                description: "On-demand test host".to_owned(),
+                connection_id: None,
+                kind: AcpHostKind::OnDemand,
+                priority: 50,
+                enabled: true,
+                readiness: AcpHostReadiness::Ready,
+                status_detail: None,
+                config_fields: Vec::new(),
+                actions: Vec::new(),
+            },
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    let mut cfg = sample_http_config();
+    cfg.active_host_id = "custom".to_owned();
+    block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "set_config",
+        encode(&cfg).unwrap(),
+    ))
+    .unwrap();
+    host.emitted.lock().unwrap().clear();
+    host
+}
+
+fn mcp_token_count(host: &FakeHost) -> usize {
+    host.kv
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|(ns, _)| ns == MCP_TOKENS_NAMESPACE)
+        .count()
+}
+
+#[test]
+fn stream_drop_after_tool_side_effect_errors_without_replaying_post() {
+    let host = setup_ephemeral_host();
+    let sse = concat!(
+        "data: {\"type\":\"tool_call\",\"tool\":\"run_command\",\"arguments\":{\"cmd\":\"echo hi\"}}\n\n",
+        "data: {\"type\":\"tool_result\",\"tool\":\"run_command\",\"output\":\"hi\"}\n\n",
+    );
+    set_json_resp(&host.stream_response, sse.to_owned());
+
+    let res = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn()).unwrap(),
+    ));
+    let err = res.expect_err("stream drop after tool must error");
+    assert_eq!(err.code, "acp_stream_incomplete");
+    assert_eq!(*host.stream_calls.lock().unwrap(), 1);
+    assert_eq!(*host.ensure_refresh_flags.lock().unwrap(), vec![false]);
+    assert!(*host.mcp_token_seen_in_kv.lock().unwrap());
+    assert_eq!(mcp_token_count(&host), 0);
+    let emitted = host.emitted.lock().unwrap();
+    assert!(emitted.iter().any(|t| t == topics::AGENT_TOOL_CALL));
+    assert!(emitted.iter().any(|t| t == topics::AGENT_TOOL_RESULT));
+}
+
+#[test]
+fn stream_drop_after_first_text_delta_without_done_errors_without_replaying_post() {
+    let host = setup_ephemeral_host();
+    let sse = concat!(
+        "data: {\"type\":\"tool_call\",\"tool\":\"write_file\",\"arguments\":{\"path\":\"a.txt\"}}\n\n",
+        "data: {\"type\":\"delta\",\"text\":\"Partial text before disconnect\"}\n\n",
+    );
+    set_json_resp(&host.stream_response, sse.to_owned());
+
+    let res = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn()).unwrap(),
+    ));
+    let err = res.expect_err("partial text without done must error");
+    assert_eq!(err.code, "acp_stream_incomplete");
+    assert_eq!(*host.stream_calls.lock().unwrap(), 1);
+    assert_eq!(*host.ensure_refresh_flags.lock().unwrap(), vec![false]);
+    assert_eq!(mcp_token_count(&host), 0);
+
+    let parse_host = FakeHost::default();
     let ctx = crate::stream::SseContext {
         session_id: "s-inc",
         turn_id: 1,
-        host_id: "static-http",
-        harness_id: "codex",
-        harness_label: "Codex",
-        model: "gpt-5.4",
-        emit_deltas: false,
+        host_id: "custom",
+        harness_id: "demo-cli",
+        harness_label: "Demo CLI",
+        model: "demo-model",
+        emit_deltas: true,
     };
-    let res = block_on(crate::stream::parse_and_emit_sse(
-        &host,
+    let partial_err = block_on(crate::stream::parse_and_emit_sse(&parse_host, &ctx, sse))
+        .err()
+        .expect("partial SSE stream must error without done");
+    assert_eq!(partial_err.code, "acp_stream_incomplete");
+    let emitted = parse_host.emitted.lock().unwrap();
+    assert!(emitted.iter().any(|t| t == topics::AGENT_TOOL_CALL));
+    assert!(emitted.iter().any(|t| t == topics::AGENT_DELTA));
+
+    let keepalive_err = block_on(crate::stream::parse_and_emit_sse(
+        &parse_host,
         &ctx,
         ": keepalive\n\n",
+    ))
+    .err()
+    .expect("keepalive-only stream must error");
+    assert_eq!(keepalive_err.code, "acp_stream_incomplete");
+}
+
+#[test]
+fn transport_timeout_and_http_5xx_on_ephemeral_turn_do_not_replay_post() {
+    let timeout_host = setup_ephemeral_host();
+    *timeout_host.stream_error.lock().unwrap() = Some(HostError::new(
+        "http_timeout",
+        "stream stalled after 90s without data",
     ));
-    let err = res.err().expect("incomplete stream must error");
-    assert_eq!(err.code, "acp_stream_incomplete");
+    let timeout_err = block_on(api::dispatch(
+        &timeout_host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn()).unwrap(),
+    ))
+    .expect_err("timeout must fail");
+    assert_eq!(timeout_err.code, "http_timeout");
+    assert_eq!(*timeout_host.stream_calls.lock().unwrap(), 1);
+    assert_eq!(*timeout_host.ensure_refresh_flags.lock().unwrap(), vec![false]);
+    assert_eq!(mcp_token_count(&timeout_host), 0);
+
+    let http_host = setup_ephemeral_host();
+    *http_host.stream_response.lock().unwrap() = Some(HttpResponse {
+        status: 503,
+        headers: BTreeMap::new(),
+        body: "upstream unavailable".to_owned(),
+    });
+    let http_err = block_on(api::dispatch(
+        &http_host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn()).unwrap(),
+    ))
+    .expect_err("HTTP 503 must fail");
+    assert_eq!(http_err.code, "acp_proxy_http");
+    assert_eq!(*http_host.stream_calls.lock().unwrap(), 1);
+    assert_eq!(*http_host.ensure_refresh_flags.lock().unwrap(), vec![false]);
+    assert_eq!(mcp_token_count(&http_host), 0);
+}
+
+#[test]
+fn failed_endpoint_acquisition_does_not_mint_or_leak_mcp_token() {
+    let host = setup_ephemeral_host();
+    *host.ensure_endpoint_error.lock().unwrap() =
+        Some(HostError::new("acp_host_unavailable", "endpoint wake failed"));
+
+    let err = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn()).unwrap(),
+    ))
+    .expect_err("endpoint failure must error");
+    assert_eq!(err.code, "acp_host_unavailable");
+    assert_eq!(*host.stream_calls.lock().unwrap(), 0);
+    assert_eq!(mcp_token_count(&host), 0);
+}
+
+#[test]
+fn clean_sse_stream_with_done_without_answer_field_returns_accumulated_deltas() {
+    let host = setup_ephemeral_host();
+    let sse = concat!(
+        "data: {\"type\":\"delta\",\"text\":\"Hello \"}\n\n",
+        "data: {\"type\":\"delta\",\"text\":\"complete\"}\n\n",
+        "data: {\"type\":\"done\",\"external_session_id\":\"ext-clean\"}\n\n",
+    );
+    set_json_resp(&host.stream_response, sse.to_owned());
+
+    let res: ExternalTurnRes = serde_json::from_value(
+        block_on(api::dispatch(
+            &host,
+            services::ACP_REMOTE,
+            "run_external_turn",
+            encode(&sample_turn()).unwrap(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res.answer, "Hello complete");
+    assert_eq!(*host.stream_calls.lock().unwrap(), 1);
+    assert_eq!(mcp_token_count(&host), 0);
 }
 
 #[test]

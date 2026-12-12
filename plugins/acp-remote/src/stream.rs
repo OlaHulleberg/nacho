@@ -75,7 +75,7 @@ pub(crate) async fn parse_and_emit_sse<H: Host>(
             }
         }
     }
-    if !saw_done && accumulated.trim().is_empty() {
+    if !saw_done {
         return Err(HostError::new(
             "acp_stream_incomplete",
             "ACP proxy stream closed before completion",
