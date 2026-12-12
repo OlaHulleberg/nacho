@@ -243,6 +243,8 @@ impl FakeHost {
             forked_from_seq: None,
             kind: SessionKind::Thread,
             archived: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
         };
         self.sessions
             .lock()
@@ -260,6 +262,8 @@ impl FakeHost {
             forked_from_seq: Some(1),
             kind: SessionKind::Fork,
             archived: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
         };
         Ok(json!(meta))
     }

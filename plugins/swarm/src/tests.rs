@@ -110,6 +110,8 @@ impl FakeHost {
                     forked_from_seq: None,
                     kind: SessionKind::Subagent,
                     archived: false,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
                 };
                 self.sessions.lock().unwrap().insert(req.id, meta.clone());
                 Ok(serde_json::to_value(meta).unwrap())

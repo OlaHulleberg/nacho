@@ -736,6 +736,13 @@ button {
   overflow-wrap: break-word;
 }
 
+.n-rich.n-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
 .n-rich.is-mono {
   font-family: var(--n-mono);
 }

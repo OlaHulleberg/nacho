@@ -39,6 +39,7 @@ async fn create_session<S: Store + Sync>(
     store: &S,
     request: CreateSessionReq,
 ) -> Result<Value, Fault> {
+    let now = codec::next_timestamp_ms();
     let meta = SessionMeta {
         id: request.id,
         title: request.title,
@@ -46,6 +47,8 @@ async fn create_session<S: Store + Sync>(
         forked_from_seq: None,
         kind: SessionKind::Thread,
         archived: false,
+        created_at_ms: now,
+        updated_at_ms: now,
     };
     save_meta(store, &meta).await?;
     codec::encode(&meta)
@@ -55,6 +58,7 @@ async fn create_child_session<S: Store + Sync>(
     store: &S,
     request: CreateChildSessionReq,
 ) -> Result<Value, Fault> {
+    let now = codec::next_timestamp_ms();
     let meta = SessionMeta {
         id: request.id,
         title: request.title,
@@ -62,6 +66,8 @@ async fn create_child_session<S: Store + Sync>(
         forked_from_seq: None,
         kind: SessionKind::Subagent,
         archived: false,
+        created_at_ms: now,
+        updated_at_ms: now,
     };
     save_meta(store, &meta).await?;
     codec::encode(&meta)
@@ -109,6 +115,7 @@ async fn append_event<S: Store + Sync>(
     request: AppendEventReq,
 ) -> Result<Value, Fault> {
     let event = push_event(store, &request).await?;
+    touch_session(store, &request.session_id).await?;
     store.emit(topics::SESSION_EVENT, codec::encode(&event)?).await?;
     codec::encode(&event)
 }
@@ -132,6 +139,7 @@ async fn fork_session<S: Store + Sync>(
     request: ForkSessionReq,
 ) -> Result<Value, Fault> {
     let entries = read_up_to(store, &request.source_session_id, request.up_to_seq).await?;
+    let now = codec::next_timestamp_ms();
     let meta = SessionMeta {
         id: request.new_session_id.clone(),
         title: request.title,
@@ -139,6 +147,8 @@ async fn fork_session<S: Store + Sync>(
         forked_from_seq: entries.iter().map(|entry| entry.seq).max(),
         kind: SessionKind::Fork,
         archived: false,
+        created_at_ms: now,
+        updated_at_ms: now,
     };
     save_meta(store, &meta).await?;
     copy_events(store, &request.new_session_id, entries).await?;
@@ -176,6 +186,16 @@ async fn save_checkpoint<S: Store + Sync>(
 
 async fn save_meta<S: Store + Sync>(store: &S, meta: &SessionMeta) -> Result<(), Fault> {
     store.kv_put(SESSIONS, &meta.id, codec::encode(meta)?).await
+}
+
+async fn touch_session<S: Store + Sync>(store: &S, session_id: &str) -> Result<(), Fault> {
+    let Some(raw) = store.kv_get(SESSIONS, session_id).await? else {
+        return Ok(());
+    };
+    let mut meta: SessionMeta = serde_json::from_value(raw)?;
+    let now = codec::next_timestamp_ms();
+    meta.updated_at_ms = meta.updated_at_ms.max(now);
+    save_meta(store, &meta).await
 }
 
 async fn push_event<S: Store + Sync>(store: &S, request: &AppendEventReq) -> Result<SessionEvent, Fault> {

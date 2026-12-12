@@ -225,6 +225,7 @@ fn build_feed_item() -> UiNode {
                 tone: UiTone::Default,
                 bold: false,
                 mono: false,
+                truncate: false,
                 color: Some("#1d9bf0".to_owned()),
                 size_px: Some(15),
                 weight: Some(FontWeightSpec::Bold),

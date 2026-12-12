@@ -70,7 +70,7 @@
  * @typedef {{ type: "card", title?: string | null, tone?: UiTone, children?: UiNode[] }} CardNode
  * @typedef {{ type: "text", value: string, tone?: UiTone, bold?: boolean }} TextNode
  * @typedef {{ type: "selectable_text", id: string, value: string, size?: TextSize, tone?: UiTone }} SelectableTextNode
- * @typedef {{ type: "rich_text", value: string, size?: TextSize, tone?: UiTone, bold?: boolean, mono?: boolean, color?: string | null, size_px?: number | null, weight?: FontWeightSpec | null }} RichTextNode
+ * @typedef {{ type: "rich_text", value: string, size?: TextSize, tone?: UiTone, bold?: boolean, mono?: boolean, truncate?: boolean, color?: string | null, size_px?: number | null, weight?: FontWeightSpec | null }} RichTextNode
  * @typedef {{ type: "markdown", id: string, content: string, stream_smooth?: boolean }} MarkdownNode
  * @typedef {{ type: "icon", name: string, size?: number | null, tone?: UiTone, color?: string | null }} IconNode
  * @typedef {{ type: "image", id: string, source: ImageSourceSpec, width?: number | null, height?: number | null, radius?: number | null, fit?: ImageFit, alt?: string | null, lightbox?: boolean }} ImageNode

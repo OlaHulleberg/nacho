@@ -197,7 +197,7 @@ export function renderContentNode(node, ctx) {
       return h(
         "div",
         {
-          class: cx("n-rich", node.mono && "is-mono"),
+          class: cx("n-rich", node.mono && "is-mono", node.truncate && "n-truncate"),
           style: { color: parseHexColor(node.color) ?? toneFg(node.tone), "font-size": px(size), "line-height": px(line), "font-weight": weight },
         },
         node.value,
