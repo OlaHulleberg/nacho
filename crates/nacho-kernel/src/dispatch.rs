@@ -236,14 +236,20 @@ mod native_lane {
     use super::{DispatchCall, PluginQueuePolicy};
     use crate::types::{Caller, KernelError, Payload, PluginId};
 
+    const MAX_REENTRY_DEPTH: usize = 8;
+
     tokio::task_local! {
         static ACTIVE_PLUGINS: Vec<PluginId>;
     }
 
     pub(crate) fn is_plugin_in_call_stack(plugin_id: &str) -> bool {
+        plugin_call_depth(plugin_id) > 0
+    }
+
+    pub(crate) fn plugin_call_depth(plugin_id: &str) -> usize {
         ACTIVE_PLUGINS
-            .try_with(|stack| stack.iter().any(|id| id == plugin_id))
-            .unwrap_or(false)
+            .try_with(|stack| stack.iter().filter(|id| id.as_str() == plugin_id).count())
+            .unwrap_or(0)
     }
 
     fn next_call_stack(caller: &Caller, target_plugin: &str) -> Vec<PluginId> {
@@ -253,9 +259,7 @@ mod native_lane {
         {
             stack.push(caller_id.clone());
         }
-        if !stack.iter().any(|id| id == target_plugin) {
-            stack.push(target_plugin.to_owned());
-        }
+        stack.push(target_plugin.to_owned());
         stack
     }
 
@@ -327,11 +331,20 @@ mod native_lane {
         }
 
         pub(crate) async fn dispatch(&self, call: DispatchCall<'_>) -> Result<Payload, KernelError> {
-            let admission = self.try_admit(call.service, call.method)?;
-            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-                return self.dispatch_inline(admission, call).await;
+            let depth = plugin_call_depth(&self.plugin_id);
+            if depth >= MAX_REENTRY_DEPTH {
+                return Err(self.overloaded(call.service, call.method));
+            }
+            let admission = if depth == 0 {
+                Some(self.try_admit(call.service, call.method)?)
+            } else {
+                None
             };
-            self.dispatch_isolated(runtime, admission, call).await
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return self.dispatch_inline(admission, depth > 0, call).await;
+            };
+            self.dispatch_isolated(runtime, admission, depth > 0, call)
+                .await
         }
 
         fn try_admit(
@@ -350,13 +363,20 @@ mod native_lane {
 
         async fn dispatch_inline(
             &self,
-            _admission: OwnedSemaphorePermit,
+            _admission: Option<OwnedSemaphorePermit>,
+            reentrant: bool,
             call: DispatchCall<'_>,
         ) -> Result<Payload, KernelError> {
-            let _exec = Arc::clone(&self.exec_slots)
-                .acquire_owned()
-                .await
-                .map_err(|_| self.overloaded(call.service, call.method))?;
+            let _exec = if reentrant {
+                None
+            } else {
+                Some(
+                    Arc::clone(&self.exec_slots)
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| self.overloaded(call.service, call.method))?,
+                )
+            };
             let stack = next_call_stack(&call.caller, &self.plugin_id);
             ACTIVE_PLUGINS
                 .scope(
@@ -374,11 +394,16 @@ mod native_lane {
         async fn dispatch_isolated(
             &self,
             runtime: tokio::runtime::Handle,
-            admission: OwnedSemaphorePermit,
+            admission: Option<OwnedSemaphorePermit>,
+            reentrant: bool,
             call: DispatchCall<'_>,
         ) -> Result<Payload, KernelError> {
             let spec = CallSpec::new(call.service, call.method, call.timeout);
-            let exec = self.acquire_exec(&spec).await?;
+            let exec = if reentrant {
+                None
+            } else {
+                Some(self.acquire_exec(&spec).await?)
+            };
             let (tx, rx) = oneshot::channel();
             let service_owned = call.service.to_owned();
             let method_owned = call.method.to_owned();
@@ -529,4 +554,14 @@ pub fn is_plugin_in_call_stack(plugin_id: &str) -> bool {
 #[cfg(target_arch = "wasm32")]
 pub fn is_plugin_in_call_stack(_plugin_id: &str) -> bool {
     false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn plugin_call_depth(plugin_id: &str) -> usize {
+    native_lane::plugin_call_depth(plugin_id)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn plugin_call_depth(_plugin_id: &str) -> usize {
+    0
 }

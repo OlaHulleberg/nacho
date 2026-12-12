@@ -25,6 +25,10 @@ use crate::transport::{LaunchMode, RefreshSignal, UiTransport, boot_in_process};
 use super::refresh_gate::RefreshGate;
 use super::{ConnectionStatus, NachoApp, ToastItem, WsTarget, resolve_theme_mode};
 
+const INITIAL_SNAPSHOT_RETRY_DELAYS_MS: [u64; 3] = [400, 800, 1600];
+const EMPTY_ROOT_ERROR: &str =
+    "UI root surface failed to render. Check diagnostics logs or click Retry.";
+
 impl NachoApp {
     pub(super) fn begin_initial_sync(&mut self, launch_mode: LaunchMode, cx: &mut Context<Self>) {
         match launch_mode {
@@ -49,7 +53,7 @@ impl NachoApp {
         cx.spawn(async move |this, cx| {
             let result = run_on_tokio(&runtime, async move {
                 let transport = Arc::new(boot_in_process(db_path, safe_mode, notify_tx).await?);
-                let snapshot = transport.get_ui_snapshot().await;
+                let snapshot = fetch_initial_snapshot_with_backoff(&transport).await;
                 Ok((transport, snapshot))
             })
             .await;
@@ -111,15 +115,22 @@ impl NachoApp {
         };
         let runtime = Arc::clone(&self.runtime);
         let seq = self.snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let is_initial = self.ui_root.is_none();
 
-        if self.ui_root.is_none() {
+        if is_initial {
             self.connection = ConnectionStatus::Connecting;
             cx.notify();
         }
 
         cx.spawn(async move |this, cx| {
-            let result =
-                run_on_tokio(&runtime, async move { transport.get_ui_snapshot().await }).await;
+            let result = run_on_tokio(&runtime, async move {
+                if is_initial {
+                    fetch_initial_snapshot_with_backoff(&transport).await
+                } else {
+                    transport.get_ui_snapshot().await
+                }
+            })
+            .await;
             let _ = this.update(cx, |this, cx| {
                 if this.apply_snapshot_if_newer(seq, result, cx) {
                     cx.notify();
@@ -430,6 +441,9 @@ impl NachoApp {
         match result {
             Ok(mut snapshot) => {
                 let mut next_root = snapshot.root.take();
+                if next_root.is_none() && self.ui_root.is_none() {
+                    return self.set_connection_error(EMPTY_ROOT_ERROR.to_owned());
+                }
                 let next_scrolls = next_root
                     .as_mut()
                     .map(take_virtual_scrolls)
@@ -467,15 +481,17 @@ impl NachoApp {
                 }
                 true
             }
-            Err(err) => {
-                let next = ConnectionStatus::Error(err.to_string());
-                if self.connection == next {
-                    return false;
-                }
-                self.connection = next;
-                true
-            }
+            Err(err) => self.set_connection_error(err.to_string()),
         }
+    }
+
+    fn set_connection_error(&mut self, message: String) -> bool {
+        let next = ConnectionStatus::Error(message);
+        if self.connection == next {
+            return false;
+        }
+        self.connection = next;
+        true
     }
 
     fn any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
@@ -703,6 +719,31 @@ fn extract_action_toast(res: &Result<UiActionRes, ClientError>) -> Option<(Strin
     }
 }
 
+async fn fetch_initial_snapshot_with_backoff(
+    transport: &UiTransport,
+) -> Result<UiSnapshot, ClientError> {
+    fetch_initial_snapshot_with_delays(transport, &INITIAL_SNAPSHOT_RETRY_DELAYS_MS).await
+}
+
+async fn fetch_initial_snapshot_with_delays(
+    transport: &UiTransport,
+    delays_ms: &[u64],
+) -> Result<UiSnapshot, ClientError> {
+    let mut attempt = 0;
+    loop {
+        let last_err = match transport.get_ui_snapshot().await {
+            Ok(snapshot) if snapshot.root.is_some() => return Ok(snapshot),
+            Ok(_) => ClientError::Kernel(EMPTY_ROOT_ERROR.to_owned()),
+            Err(err) => err,
+        };
+        let Some(&delay_ms) = delays_ms.get(attempt) else {
+            return Err(last_err);
+        };
+        attempt += 1;
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+}
+
 async fn run_on_tokio<T: Send + 'static>(
     runtime: &tokio::runtime::Runtime,
     fut: impl Future<Output = Result<T, ClientError>> + Send + 'static,
@@ -713,4 +754,59 @@ async fn run_on_tokio<T: Send + 'static>(
     });
     rx.await
         .unwrap_or_else(|_| Err(ClientError::Network("background task dropped".to_owned())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nacho_contracts::services;
+    use nacho_kernel::{BoxFuture, Context as KernelContext, KernelError, Manifest, Payload, PluginInstance};
+
+    struct EmptyUiService;
+
+    impl PluginInstance for EmptyUiService {
+        fn describe(&self) -> Manifest {
+            Manifest {
+                id: "test.empty-ui".to_owned(),
+                version: "0.1.0".to_owned(),
+                provides: vec![services::UI.to_owned()],
+                requires: Vec::new(),
+            }
+        }
+
+        fn mount<'a>(
+            &'a self,
+            ctx: KernelContext,
+            _config: Payload,
+        ) -> BoxFuture<'a, Result<(), KernelError>> {
+            Box::pin(async move {
+                ctx.provide_service(services::UI)?;
+                Ok(())
+            })
+        }
+
+        fn invoke_service<'a>(
+            &'a self,
+            _service: &'a str,
+            _method: &'a str,
+            _input: Payload,
+        ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+            Box::pin(async move { Payload::json(&UiSnapshot::default()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_snapshot_fails_instead_of_hanging_when_ui_root_is_empty() {
+        let kernel = nacho_kernel::Kernel::new();
+        kernel
+            .register_plugin(Arc::new(EmptyUiService), Payload::empty())
+            .await
+            .unwrap();
+        let transport = UiTransport::InProcess { kernel };
+        let res = fetch_initial_snapshot_with_delays(&transport, &[1, 1]).await;
+        match res {
+            Err(ClientError::Kernel(msg)) => assert_eq!(msg, EMPTY_ROOT_ERROR),
+            other => panic!("expected empty root error, got {other:?}"),
+        }
+    }
 }
