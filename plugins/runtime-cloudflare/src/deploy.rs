@@ -84,7 +84,8 @@ pub(crate) async fn download_prebuilt_bundle<H: Host>(
             format!("Prebuilt worker bundle unavailable (HTTP {} from {manifest_url}).", resp.status),
         ));
     }
-    let manifest: WorkerBundleManifest = serde_json::from_str(&resp.body).map_err(|err| {
+    let manifest_body = decode_text_response(&resp, "manifest.json")?;
+    let manifest: WorkerBundleManifest = serde_json::from_str(&manifest_body).map_err(|err| {
         HostError::new(
             "cloudflare_bundle",
             format!("Invalid prebuilt worker manifest.json: {err}"),
@@ -98,26 +99,39 @@ pub(crate) async fn download_prebuilt_bundle<H: Host>(
     }
     let mut modules = Vec::with_capacity(manifest.modules.len());
     for spec in &manifest.modules {
-        let asset_url = format!("{base}/{}", spec.asset.trim_start_matches('/'));
-        let asset_resp = http_get(host, &asset_url, DOWNLOAD_TIMEOUT_MS).await?;
-        if asset_resp.status >= 400 {
-            return Err(HostError::new(
-                "cloudflare_bundle",
-                format!(
-                    "Failed to download worker asset `{}` (HTTP {}).",
-                    spec.asset, asset_resp.status
-                ),
-            ));
-        }
-        let is_binary = is_binary_module(&spec.content_type, &spec.name);
-        modules.push(DownloadedModule {
-            name: spec.name.clone(),
-            content_type: spec.content_type.clone(),
-            is_binary,
-            content: asset_resp.body,
-        });
+        modules.push(download_bundle_module(host, &base, spec).await?);
     }
     Ok(DownloadedBundle { manifest, modules })
+}
+
+async fn download_bundle_module<H: Host>(
+    host: &H,
+    base: &str,
+    spec: &BundleModuleSpec,
+) -> Result<DownloadedModule, HostError> {
+    let asset_url = format!("{base}/{}", spec.asset.trim_start_matches('/'));
+    let asset_resp = http_get(host, &asset_url, DOWNLOAD_TIMEOUT_MS).await?;
+    if asset_resp.status >= 400 {
+        return Err(HostError::new(
+            "cloudflare_bundle",
+            format!(
+                "Failed to download worker asset `{}` (HTTP {}).",
+                spec.asset, asset_resp.status
+            ),
+        ));
+    }
+    let is_binary = is_binary_module(&spec.content_type, &spec.name);
+    let content = if is_binary {
+        asset_resp.body
+    } else {
+        decode_text_response(&asset_resp, &spec.asset)?
+    };
+    Ok(DownloadedModule {
+        name: spec.name.clone(),
+        content_type: spec.content_type.clone(),
+        is_binary,
+        content,
+    })
 }
 
 pub(crate) async fn update_via_api<H: Host>(
@@ -136,7 +150,7 @@ pub(crate) async fn update_via_api_with_creds<H: Host>(
     existing_url: &str,
 ) -> Result<String, HostError> {
     let account = resolve_account(host, &mut creds).await?;
-    let existing_bindings = fetch_existing_bindings(host, &mut creds, &account.id).await;
+    let existing_bindings = fetch_existing_bindings(host, &mut creds, &account.id).await?;
     let metadata = build_update_metadata(&bundle.manifest, existing_bindings);
     upload_script_with_retry(host, &mut creds, &account.id, &metadata, &bundle.modules).await?;
     let url = resolve_workers_dev_url(host, &mut creds, &account.id)
@@ -285,19 +299,33 @@ async fn fetch_existing_bindings<H: Host>(
     host: &H,
     creds: &mut CfCredentials,
     account_id: &str,
-) -> Option<Vec<Value>> {
+) -> Result<Option<Vec<Value>>, HostError> {
     let url = format!(
         "{}/accounts/{account_id}/workers/scripts/{WORKER_NAME}/settings",
         api_base()
     );
-    let resp = cf_json_request(host, creds, "GET", &url, None).await.ok()?;
-    if resp.status >= 400 {
-        return None;
+    let resp = cf_json_request(host, creds, "GET", &url, None).await?;
+    if resp.status == 404 {
+        return Ok(None);
     }
-    let val: Value = serde_json::from_str(&resp.body).ok()?;
-    val.pointer("/result/bindings")
+    check_cf_success(&resp, "Failed to read existing Cloudflare Worker settings")?;
+    let val: Value = serde_json::from_str(&resp.body).map_err(|err| {
+        HostError::new(
+            "cloudflare_provision",
+            format!("Invalid Cloudflare Worker settings response: {err}"),
+        )
+    })?;
+    let bindings = val
+        .pointer("/result/bindings")
         .and_then(Value::as_array)
         .cloned()
+        .ok_or_else(|| {
+            HostError::new(
+                "cloudflare_provision",
+                "Cloudflare Worker settings response is missing bindings.",
+            )
+        })?;
+    Ok(Some(bindings))
 }
 
 async fn upload_script_with_retry<H: Host>(
@@ -511,6 +539,27 @@ fn is_binary_module(content_type: &str, name: &str) -> bool {
     ct.contains("wasm") || ct.contains("octet-stream") || name.ends_with(".wasm")
 }
 
+fn response_is_base64(headers: &BTreeMap<String, String>) -> bool {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.to_ascii_lowercase())
+        .is_some_and(|ct| ct.contains("octet-stream") || ct.contains("wasm"))
+}
+
+fn decode_text_response(resp: &HttpResponse, label: &str) -> Result<String, HostError> {
+    if !response_is_base64(&resp.headers) {
+        return Ok(resp.body.clone());
+    }
+    let bytes = decode_base64(&resp.body)?;
+    String::from_utf8(bytes).map_err(|err| {
+        HostError::new(
+            "cloudflare_bundle",
+            format!("Invalid UTF-8 in downloaded `{label}`: {err}"),
+        )
+    })
+}
+
 fn should_retry_without_r2(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("r2") || lower.contains("paid") || lower.contains("bucket")
@@ -629,7 +678,6 @@ fn validate_module_path(name: &str) -> Result<(), HostError> {
     Ok(())
 }
 
-#[cfg(feature = "native")]
 pub(crate) fn decode_base64(raw: &str) -> Result<Vec<u8>, HostError> {
     let cleaned: Vec<u8> = raw
         .bytes()
@@ -658,7 +706,6 @@ pub(crate) fn decode_base64(raw: &str) -> Result<Vec<u8>, HostError> {
     Ok(out)
 }
 
-#[cfg(feature = "native")]
 fn b64_val(byte: u8) -> Result<u8, HostError> {
     match byte {
         b'A'..=b'Z' => Ok(byte - b'A'),

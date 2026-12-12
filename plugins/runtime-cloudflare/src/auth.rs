@@ -11,6 +11,7 @@ pub(crate) const CALLBACK_FIELD_ID: &str = "runtime-auth-callback-cloudflare";
 pub(crate) const CALLBACK_HOST: &str = "127.0.0.1:8976";
 pub(crate) const CALLBACK_PATH: &str = "/oauth/callback";
 
+#[cfg(feature = "native")]
 pub(crate) fn extract_cloudflare_auth_url(text: &str) -> Option<String> {
     for token in text.split_whitespace() {
         let cleaned = token.trim_matches(|ch: char| "<>\"'(),;.[ ]".contains(ch));
@@ -21,6 +22,7 @@ pub(crate) fn extract_cloudflare_auth_url(text: &str) -> Option<String> {
     None
 }
 
+#[cfg(feature = "native")]
 fn is_valid_cloudflare_auth_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;

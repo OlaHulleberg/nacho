@@ -407,6 +407,7 @@ pub(crate) async fn provision_and_finish<H: Host>(
     .await
 }
 
+#[cfg(feature = "native")]
 pub(crate) async fn complete_after_login<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let account = match provision::whoami(host).await {
         Ok(Some(account)) => account,

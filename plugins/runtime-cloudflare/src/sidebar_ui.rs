@@ -175,6 +175,7 @@ fn compact_outdated_button(current_api: u32, required_api: u32) -> UiNode {
         payload: json!({}),
         field_ids: Vec::new(),
         disabled: false,
+        loading: false,
     }
 }
 
@@ -195,6 +196,7 @@ fn compact_failed_button(message: Option<&str>) -> UiNode {
         payload: json!({}),
         field_ids: Vec::new(),
         disabled: false,
+        loading: false,
     }
 }
 
@@ -294,6 +296,7 @@ fn strip_action_btn(spec: StripBtn<'_>) -> UiNode {
         payload: Value::Null,
         field_ids: Vec::new(),
         disabled: false,
+        loading: false,
     }
 }
 
@@ -310,6 +313,7 @@ fn dismiss_button(id: String) -> UiNode {
         payload: Value::Null,
         field_ids: Vec::new(),
         disabled: false,
+        loading: false,
     }
 }
 

@@ -47,6 +47,7 @@ fn sidebar_top_row() -> UiNode {
         payload: Value::Null,
         field_ids: Vec::new(),
         disabled: false,
+        loading: false,
     };
     let top_left = boxed(
         NodeStyle {
@@ -124,6 +125,7 @@ pub(crate) fn render_compact_strip(update: &AvailableUpdate, has_pubkey: bool) -
             payload: Value::Null,
             field_ids: Vec::new(),
             disabled: false,
+            loading: false,
         }
     } else {
         UiNode::Icon {

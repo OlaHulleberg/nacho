@@ -345,3 +345,124 @@ fn provision_via_api_deploys_enables_subdomain_and_sets_secret_without_shell() {
     assert!(reqs.iter().any(|r| r["url"].as_str().is_some_and(|u| u.ends_with("/r2/buckets"))));
     assert!(reqs.iter().any(|r| r["url"].as_str().is_some_and(|u| u.ends_with("/workers/scripts/nacho-host-cf/secrets"))));
 }
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[test]
+fn download_prebuilt_bundle_decodes_octet_stream_text_and_keeps_wasm_base64() {
+    let host = FakeHost::default();
+    let manifest = json!({
+        "worker_api": 5,
+        "main_module": "entry.mjs",
+        "compatibility_date": "2026-11-01",
+        "compatibility_flags": ["nodejs_compat"],
+        "modules": [
+            { "name": "entry.mjs", "asset": "entry.mjs", "content_type": "application/javascript+module" },
+            { "name": "build/index.js", "asset": "index.js", "content_type": "application/javascript+module" },
+            { "name": "build/index_bg.wasm", "asset": "index_bg.wasm", "content_type": "application/wasm" }
+        ]
+    });
+    let entry_js = "export default { fetch() { return new Response('ok'); } };";
+    let index_js = "export const version = 5;";
+    let wasm_bytes = [0x00_u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    let wasm_b64 = encode_base64(&wasm_bytes);
+    *host.http_responses.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+        json!({ "status": 200, "headers": { "Content-Type": "application/octet-stream" }, "body": encode_base64(manifest.to_string().as_bytes()) }),
+        json!({ "status": 200, "headers": { "content-type": "application/octet-stream" }, "body": encode_base64(entry_js.as_bytes()) }),
+        json!({ "status": 200, "headers": { "content-type": "application/octet-stream; charset=binary" }, "body": encode_base64(index_js.as_bytes()) }),
+        json!({ "status": 200, "headers": { "content-type": "application/octet-stream" }, "body": wasm_b64 }),
+    ]
+    .into();
+    let bundle = block_on(deploy::download_prebuilt_bundle(&host)).expect("download octet-stream");
+    assert_eq!(bundle.manifest.worker_api, 5);
+    assert_eq!(bundle.modules.len(), 3);
+    assert!(!bundle.modules[0].is_binary);
+    assert_eq!(bundle.modules[0].content, entry_js);
+    assert!(!bundle.modules[1].is_binary);
+    assert_eq!(bundle.modules[1].content, index_js);
+    assert!(bundle.modules[2].is_binary);
+    assert_eq!(bundle.modules[2].content, wasm_b64);
+
+    let staged = deploy::stage_prebuilt_bundle_dir(&bundle).expect("stage octet-stream");
+    assert_eq!(std::fs::read_to_string(staged.join("entry.mjs")).expect("entry"), entry_js);
+    assert_eq!(std::fs::read_to_string(staged.join("build").join("index.js")).expect("index"), index_js);
+    assert_eq!(std::fs::read(staged.join("build").join("index_bg.wasm")).expect("wasm"), wasm_bytes);
+    let _ = std::fs::remove_dir_all(&staged);
+}
+
+#[test]
+fn update_via_api_falls_back_to_core_bindings_on_settings_404() {
+    let host = FakeHost::default();
+    let bundle = sample_bundle();
+    let creds = cf_auth_store::CfCredentials {
+        token: "tok-live".to_owned(),
+        refresh_token: None,
+        account_id: Some("acct-1".to_owned()),
+        config_path: None,
+    };
+    *host.http_responses.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+        json!({ "status": 200, "headers": {}, "body": "{\"success\":true,\"result\":[{\"id\":\"acct-1\",\"name\":\"Ola\"}]}" }),
+        json!({ "status": 404, "headers": {}, "body": "{\"success\":false,\"errors\":[{\"code\":10007,\"message\":\"workers.api.error.script_not_found\"}]}" }),
+        json!({ "status": 200, "headers": {}, "body": "{\"success\":true,\"result\":{\"id\":\"nacho-host-cf\"}}" }),
+        json!({ "status": 200, "headers": {}, "body": "{\"success\":true,\"result\":{\"subdomain\":\"demo\"}}" }),
+    ]
+    .into();
+    let url = block_on(deploy::update_via_api_with_creds(&host, creds, &bundle, &worker_url()))
+        .expect("update on 404 fallback");
+    assert_eq!(url, "https://nacho-host-cf.demo.workers.dev");
+    let reqs = host.http_requests();
+    let upload = reqs
+        .iter()
+        .find(|r| r["method"] == "PUT" && r.get("parts").is_some())
+        .expect("multipart PUT upload");
+    let meta_str = upload["parts"][0]["body"].as_str().expect("metadata body");
+    let meta: Value = serde_json::from_str(meta_str).expect("metadata json");
+    let bindings = meta["bindings"].as_array().expect("bindings");
+    assert!(bindings.iter().any(|b| b["name"] == "NACHO_SESSION"));
+    assert!(bindings.iter().any(|b| b["name"] == "SANDBOX_CONTAINER"));
+    assert!(bindings.iter().any(|b| b["name"] == "NACHO_CONTAINER_SIZE"));
+    assert!(bindings.iter().any(|b| b["name"] == "LOADER"));
+}
+
+#[test]
+fn update_via_api_aborts_without_put_on_settings_500() {
+    let host = FakeHost::default();
+    let bundle = sample_bundle();
+    let creds = cf_auth_store::CfCredentials {
+        token: "tok-live".to_owned(),
+        refresh_token: None,
+        account_id: Some("acct-1".to_owned()),
+        config_path: None,
+    };
+    *host.http_responses.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+        json!({ "status": 200, "headers": {}, "body": "{\"success\":true,\"result\":[{\"id\":\"acct-1\",\"name\":\"Ola\"}]}" }),
+        json!({ "status": 500, "headers": {}, "body": "{\"success\":false,\"errors\":[{\"code\":500,\"message\":\"Internal Server Error\"}]}" }),
+    ]
+    .into();
+    let err = block_on(deploy::update_via_api_with_creds(&host, creds, &bundle, &worker_url()))
+        .expect_err("must abort on settings 500");
+    assert!(err.message.contains("Internal Server Error"));
+    let reqs = host.http_requests();
+    assert!(!reqs.iter().any(|r| r["method"] == "PUT"));
+}

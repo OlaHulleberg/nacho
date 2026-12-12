@@ -56,6 +56,11 @@ impl NachoPlugin for RuntimeCloudflarePlugin {
         block_on(api::mount(&host)).map_err(plugin_error)
     }
 
+    fn unmount(&self, ctx: PluginCtx) -> Result<(), PluginError> {
+        let host = WasmHost { ctx };
+        block_on(api::unmount(&host)).map_err(plugin_error)
+    }
+
     fn invoke_service(
         &self,
         ctx: PluginCtx,
