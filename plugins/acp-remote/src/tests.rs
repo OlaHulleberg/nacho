@@ -33,6 +33,7 @@ struct FakeHost {
     fail_stale_proxy_once: Mutex<bool>,
     models_response: Mutex<Option<HttpResponse>>,
     auth_response: Mutex<Option<HttpResponse>>,
+    stream_response: Mutex<Option<HttpResponse>>,
     versions_response: Mutex<Option<HttpResponse>>,
     update_response: Mutex<Option<HttpResponse>>,
     upstream_response: Mutex<Option<HttpResponse>>,
@@ -156,6 +157,9 @@ impl FakeHost {
             *self.mcp_token_seen_in_kv.lock().unwrap() = exists;
         }
         *self.last_proxy_req.lock().unwrap() = Some(parsed);
+        if let Some(resp) = self.stream_response.lock().unwrap().clone() {
+            return encode(&resp);
+        }
         let sse = concat!(
             ": keepalive\n\n",
             "data: {\"type\":\"thinking\",\"detail\":\"planning\"}\n\n",
@@ -891,4 +895,305 @@ fn stale_endpoint_detection_covers_timeouts_52x_auth_and_incomplete_streams() {
     ));
     let err = res.err().expect("incomplete stream must error");
     assert_eq!(err.code, "acp_stream_incomplete");
+}
+
+#[test]
+fn looks_like_auth_error_detects_generic_phrases_and_bounds_answer_length() {
+    for sample in [
+        "Failed to authenticate: OAuth session expired and could not be refreshed",
+        "OAuth token has expired",
+        "Authentication failed for user",
+        "You are Not Logged In",
+        "Session expired, please retry",
+        "Please run /login to continue",
+        "oauth error: invalid_grant",
+        "HTTP 401 Unauthorized",
+        "Refresh token expired",
+    ] {
+        assert!(crate::auth::looks_like_auth_error(sample), "missed: {sample}");
+    }
+    assert!(!crate::auth::looks_like_auth_error("Build passed with 0 warnings"));
+
+    for answer in [
+        "Failed to authenticate: OAuth session expired and could not be refreshed",
+        "OAuth session expired",
+        "OAuth token has expired. Please sign in again.",
+        "Authentication failed for user",
+        "Please run /login to continue",
+        "Not logged in · run /login",
+        "  Not logged in",
+    ] {
+        assert!(
+            crate::auth::looks_like_turn_answer_auth_error(answer),
+            "missed CLI auth answer: {answer}"
+        );
+    }
+
+    for benign in [
+        "HTTP 401 Unauthorized means the access token expired — check your refresh middleware.",
+        "HTTP 401 Unauthorized",
+        "Refresh token expired",
+        "Session expired, please retry",
+        "oauth error: invalid_grant",
+        "The user is not logged in because the session cookie is missing.",
+        "Build passed with 0 warnings",
+    ] {
+        assert!(
+            !crate::auth::looks_like_turn_answer_auth_error(benign),
+            "false positive on benign answer: {benign}"
+        );
+    }
+
+    let long_doc = format!(
+        "{} failed to authenticate {}",
+        "explanation ".repeat(60),
+        "details"
+    );
+    assert!(!crate::auth::looks_like_turn_answer_auth_error(&long_doc));
+}
+
+fn seed_signed_in_updatable_host() -> FakeHost {
+    use nacho_contracts::acp_remote::{AcpAuthState, AcpAuthStatus};
+
+    let host = setup_updatable_host();
+    let mut harness = updatable_harness("demo-cli", "Demo CLI");
+    harness.auth = Some(nacho_contracts::acp_remote::AcpHarnessAuthSpec::default());
+    let _ = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "register_harness",
+        encode(&RegisterAcpHarnessReq { harness }).unwrap(),
+    ))
+    .unwrap();
+    let status = AcpAuthStatus {
+        harness_id: "demo-cli".to_owned(),
+        host_id: "http".to_owned(),
+        state: AcpAuthState::SignedIn,
+        identity: Some("user@example.com".to_owned()),
+        detail: Some("Signed in".to_owned()),
+        checked_at_ms: Some(crate::updates::now_epoch_ms()),
+    };
+    block_on(crate::auth::save_cached_status(&host, &status)).unwrap();
+    host.emitted.lock().unwrap().clear();
+    host.scheduled_timers.lock().unwrap().clear();
+    host
+}
+
+fn sample_turn_req(session_id: &str) -> ExternalTurnReq {
+    ExternalTurnReq {
+        session_id: session_id.to_owned(),
+        turn_id: 1,
+        prompt: "yo".to_owned(),
+        images: Vec::new(),
+        system_prompt: None,
+        fresh: true,
+        model_config: ModelConfig {
+            provider: "acp:demo-cli".to_owned(),
+            model: "demo-cli".to_owned(),
+            api_key: None,
+            base_url: None,
+            account_id: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            permission_mode: None,
+        },
+    }
+}
+
+#[test]
+fn failed_turn_auth_error_invalidates_auth_and_piggybacks_version_check() {
+    use nacho_contracts::acp_remote::{AcpAuthState, ListAcpRemoteRes};
+
+    let host = seed_signed_in_updatable_host();
+    let sse = "data: {\"type\":\"error\",\"message\":\"Failed to authenticate: OAuth session expired and could not be refreshed\"}\n\n";
+    set_json_resp(&host.stream_response, sse.to_owned());
+
+    let res = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn_req("s-auth-err")).unwrap(),
+    ));
+    assert!(res.is_err());
+
+    let snap: ListAcpRemoteRes = serde_json::from_value(
+        block_on(api::dispatch(&host, services::ACP_REMOTE, "list", Value::Null)).unwrap(),
+    )
+    .unwrap();
+    let st = snap
+        .auth_statuses
+        .iter()
+        .find(|s| s.harness_id == "demo-cli")
+        .unwrap();
+    assert_eq!(st.state, AcpAuthState::SignedOut);
+    assert_eq!(st.detail.as_deref(), Some("Session expired — sign in again"));
+    assert!(st.checked_at_ms.is_some());
+    assert!(host.emitted.lock().unwrap().iter().any(|t| t == topics::UI_UPDATED));
+    assert!(
+        host.scheduled_timers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t == crate::manifest::AUTO_VERSION_CHECK_TOPIC)
+    );
+}
+
+#[test]
+fn turn_text_answer_auth_error_invalidates_auth_immediately() {
+    use nacho_contracts::acp_remote::{AcpAuthState, ListAcpRemoteRes};
+
+    let host = seed_signed_in_updatable_host();
+    block_on(crate::models::save_cached_catalog(
+        &host,
+        "http",
+        "demo-cli",
+        &single_model_catalog("demo-model", "Demo Model"),
+    ))
+    .unwrap();
+    let sse = "data: {\"type\":\"done\",\"answer\":\"Failed to authenticate: OAuth session expired and could not be refreshed\"}\n\n";
+    set_json_resp(&host.stream_response, sse.to_owned());
+
+    let res = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn_req("s-auth-txt")).unwrap(),
+    ));
+    assert!(res.is_ok());
+
+    let snap: ListAcpRemoteRes = serde_json::from_value(
+        block_on(api::dispatch(&host, services::ACP_REMOTE, "list", Value::Null)).unwrap(),
+    )
+    .unwrap();
+    let st = snap
+        .auth_statuses
+        .iter()
+        .find(|s| s.harness_id == "demo-cli")
+        .unwrap();
+    assert_eq!(st.state, AcpAuthState::SignedOut);
+    assert_eq!(st.detail.as_deref(), Some("Session expired — sign in again"));
+    assert!(
+        block_on(crate::models::load_cached_catalog(&host, "http", "demo-cli")).is_none()
+    );
+}
+
+#[test]
+fn normal_short_turn_answer_mentioning_auth_terms_preserves_auth_and_models() {
+    use nacho_contracts::acp_remote::{AcpAuthState, ListAcpRemoteRes};
+
+    let host = seed_signed_in_updatable_host();
+    block_on(crate::models::save_cached_catalog(
+        &host,
+        "http",
+        "demo-cli",
+        &single_model_catalog("demo-model", "Demo Model"),
+    ))
+    .unwrap();
+    let sse = "data: {\"type\":\"done\",\"answer\":\"HTTP 401 Unauthorized means the access token expired — check your refresh middleware.\"}\n\n";
+    set_json_resp(&host.stream_response, sse.to_owned());
+
+    let res = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn_req("s-benign-auth")).unwrap(),
+    ));
+    assert!(res.is_ok());
+
+    let snap: ListAcpRemoteRes = serde_json::from_value(
+        block_on(api::dispatch(&host, services::ACP_REMOTE, "list", Value::Null)).unwrap(),
+    )
+    .unwrap();
+    let st = snap
+        .auth_statuses
+        .iter()
+        .find(|s| s.harness_id == "demo-cli")
+        .unwrap();
+    assert_eq!(st.state, AcpAuthState::SignedIn);
+    assert_eq!(st.identity.as_deref(), Some("user@example.com"));
+    assert_eq!(st.detail.as_deref(), Some("Signed in"));
+    let cat = block_on(crate::models::load_cached_catalog(&host, "http", "demo-cli"))
+        .expect("discovered models must remain cached");
+    assert_eq!(cat.models.len(), 1);
+    assert_eq!(cat.models[0].id, "demo-model");
+}
+
+fn configure_stale_sync_responses(host: &FakeHost) {
+    use nacho_contracts::acp_remote::{
+        AcpAuthState, AcpAuthStatus, AcpProxyInstalledVersion, AcpProxyVersionsCheckRes,
+    };
+
+    set_json_resp(
+        &host.auth_response,
+        serde_json::to_string(&AcpAuthStatus {
+            harness_id: "demo-cli".to_owned(),
+            host_id: "http".to_owned(),
+            state: AcpAuthState::SignedOut,
+            identity: None,
+            detail: Some("Session expired".to_owned()),
+            checked_at_ms: Some(crate::updates::now_epoch_ms()),
+        })
+        .unwrap(),
+    );
+    set_json_resp(&host.upstream_response, r#"{"version":"2.1.346"}"#.to_owned());
+    set_json_resp(
+        &host.versions_response,
+        serde_json::to_string(&AcpProxyVersionsCheckRes {
+            versions: vec![AcpProxyInstalledVersion {
+                harness_id: "demo-cli".to_owned(),
+                installed: true,
+                version: Some("2.1.341".to_owned()),
+                detail: None,
+            }],
+        })
+        .unwrap(),
+    );
+}
+
+#[test]
+fn sync_stale_status_deduplicates_and_refreshes_warm_auth_and_versions() {
+    use nacho_contracts::acp_remote::{AcpAuthState, AcpAuthStatus, ListAcpRemoteRes};
+
+    let host = seed_signed_in_updatable_host();
+    let stale_ts = crate::updates::now_epoch_ms().saturating_sub(crate::sync::AUTH_STALE_MS + 5_000);
+    let stale_auth = AcpAuthStatus {
+        harness_id: "demo-cli".to_owned(),
+        host_id: "http".to_owned(),
+        state: AcpAuthState::SignedIn,
+        identity: Some("old@example.com".to_owned()),
+        detail: Some("Signed in".to_owned()),
+        checked_at_ms: Some(stale_ts),
+    };
+    block_on(crate::auth::save_cached_status(&host, &stale_auth)).unwrap();
+
+    let first = block_on(api::dispatch(&host, services::ACP_REMOTE, "sync_stale_status", Value::Null))
+        .unwrap();
+    let second = block_on(api::dispatch(&host, services::ACP_REMOTE, "sync_stale_status", Value::Null))
+        .unwrap();
+    assert_eq!(first["scheduled"], true);
+    assert_eq!(second["scheduled"], false);
+    assert_eq!(second["deduped"], true);
+    assert_eq!(host.scheduled_timers.lock().unwrap().len(), 1);
+
+    configure_stale_sync_responses(&host);
+    block_on(api::handle_event(
+        &host,
+        crate::manifest::AUTO_VERSION_CHECK_TOPIC,
+        serde_json::json!({ "mode": "stale_status" }),
+    ))
+    .unwrap();
+
+    let snap: ListAcpRemoteRes = serde_json::from_value(
+        block_on(api::dispatch(&host, services::ACP_REMOTE, "list", Value::Null)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snap.auth_statuses[0].state, AcpAuthState::SignedOut);
+    assert!(snap.version_statuses[0].update_available);
+    assert_eq!(snap.version_statuses[0].installed_version.as_deref(), Some("2.1.341"));
+    assert_eq!(snap.version_statuses[0].latest_version.as_deref(), Some("2.1.346"));
+
+    let third = block_on(api::dispatch(&host, services::ACP_REMOTE, "sync_stale_status", Value::Null))
+        .unwrap();
+    assert_eq!(third["scheduled"], false);
+    assert_eq!(third["stale"], false);
 }

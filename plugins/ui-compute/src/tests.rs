@@ -90,7 +90,8 @@ impl MockHost {
             }
             (services::SANDBOXES, "set_budget")
             | (services::RUNTIMES, "set_enabled")
-            | (services::ACP_REMOTE, "set_host_enabled") => {
+            | (services::ACP_REMOTE, "set_host_enabled")
+            | (services::ACP_REMOTE, "sync_stale_status") => {
                 self.compute_calls
                     .lock()
                     .unwrap()
@@ -787,4 +788,111 @@ fn stale_in_flight_flags_heal_on_mount_and_on_ttl_expiry() {
     assert!(expired.expire_stale_in_flight(1_000 + 300_000));
     assert_eq!(expired.installing_harness, None);
     assert_eq!(expired.loading_integrations, None);
+}
+
+#[test]
+fn render_ui_triggers_deduplicated_stale_sync_and_skips_when_fresh() {
+    let host = MockHost::full();
+    let _ = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
+    let _ = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
+    let sync_calls = host
+        .compute_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(s, m, _)| s == services::ACP_REMOTE && m == "sync_stale_status")
+        .count();
+    assert_eq!(sync_calls, 1);
+
+    let mut fresh_acp = sample_acp();
+    fresh_acp.auth_statuses[0].checked_at_ms = Some(crate::state::now_epoch_ms());
+    let mut fresh_host = MockHost::new(Some(sample_sandboxes()), Some(fresh_acp));
+    fresh_host.engine = Some(sample_engine());
+    let _ = block_on(api::dispatch(&fresh_host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
+    let fresh_calls = fresh_host
+        .compute_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(s, m, _)| s == services::ACP_REMOTE && m == "sync_stale_status")
+        .count();
+    assert_eq!(fresh_calls, 0);
+}
+
+fn find_nodes<'a>(node: &'a UiNode, pred: &impl Fn(&UiNode) -> bool, out: &mut Vec<&'a UiNode>) {
+    if pred(node) {
+        out.push(node);
+    }
+    match node {
+        UiNode::Box { children, .. }
+        | UiNode::Clickable { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Collapsible { children, .. }
+        | UiNode::Scroll { children, .. } => {
+            for child in children {
+                find_nodes(child, pred, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn host_row_truncates_label_and_update_button_centers_without_broken_icon() {
+    use nacho_contracts::acp_remote::{
+        AcpHarnessUpdateSpec, AcpHarnessVersionStatus, AcpUpdatePhase,
+    };
+    use nacho_contracts::ui::ButtonVariant;
+
+    let mut host = MockHost::full();
+    if let Some(acp) = host.acp.as_mut() {
+        acp.harnesses[0].update = Some(AcpHarnessUpdateSpec {
+            version_args: vec!["--version".to_owned()],
+            latest_source: None,
+            update_command: Some("upgrade-cli".to_owned()),
+        });
+        acp.version_statuses.push(AcpHarnessVersionStatus {
+            harness_id: "alpha".to_owned(),
+            host_id: "vm-host".to_owned(),
+            installed: true,
+            installed_version: Some("2.1.341".to_owned()),
+            latest_version: Some("2.1.346".to_owned()),
+            update_available: true,
+            phase: AcpUpdatePhase::Idle,
+            message: None,
+            checked_at_ms: Some(crate::state::now_epoch_ms()),
+            updated_at_ms: None,
+        });
+    }
+    let page_val = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
+    let surface: UiSurface = serde_json::from_value(page_val).unwrap();
+
+    let mut host_labels = Vec::new();
+    find_nodes(
+        &surface.root,
+        &|n| matches!(n, UiNode::RichText { value, .. } if value == "Cloud Host"),
+        &mut host_labels,
+    );
+    assert!(!host_labels.is_empty());
+    assert!(matches!(
+        host_labels[0],
+        UiNode::RichText { truncate: true, .. }
+    ));
+
+    let mut update_btns = Vec::new();
+    find_nodes(
+        &surface.root,
+        &|n| matches!(n, UiNode::ActionButton { id, .. } if id == "agents-update-alpha"),
+        &mut update_btns,
+    );
+    assert_eq!(update_btns.len(), 1);
+    assert!(matches!(
+        update_btns[0],
+        UiNode::ActionButton {
+            label: Some(lbl),
+            icon: None,
+            variant: ButtonVariant::Primary,
+            ..
+        } if lbl == "Update"
+    ));
 }

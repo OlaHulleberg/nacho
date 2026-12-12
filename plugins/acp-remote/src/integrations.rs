@@ -11,8 +11,9 @@ use serde_json::Value;
 
 use crate::api::{emit_updated, find_harness, load_config, sync_provider_preset};
 use crate::auth::{
-    PROXY_INSTALL_TIMEOUT_MS, ProxyCall, notify_host_persist, post_proxy_json_with_retry,
-    refresh_models_on_sign_in, save_cached_status,
+    PROXY_INSTALL_TIMEOUT_MS, PROXY_JSON_TIMEOUT_MS, ProxyCall, notify_host_persist,
+    post_proxy_json_on_endpoint, post_proxy_json_with_retry, refresh_models_on_sign_in,
+    save_cached_status,
 };
 use crate::host::{Host, HostError, encode};
 use crate::manifest::NAMESPACE;
@@ -53,6 +54,45 @@ async fn save_cached_integrations<H: Host>(
         .unwrap_or_default();
     map.insert(cache_key(&item.host_id, &item.harness_id), item.clone());
     store::put(host, NAMESPACE, INTEGRATIONS_CACHE_KEY, &map).await
+}
+
+pub(crate) async fn save_cached_integrations_batch<H: Host>(
+    host: &H,
+    items: &[AcpHarnessIntegrations],
+) -> Result<(), HostError> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut map: IntegrationsCacheMap = store::get(host, NAMESPACE, INTEGRATIONS_CACHE_KEY)
+        .await?
+        .unwrap_or_default();
+    for item in items {
+        map.insert(cache_key(&item.host_id, &item.harness_id), item.clone());
+    }
+    store::put(host, NAMESPACE, INTEGRATIONS_CACHE_KEY, &map).await
+}
+
+pub(crate) async fn probe_integrations_on_endpoint<H: Host>(
+    host: &H,
+    endpoint: &AcpHostEndpoint,
+    harness: &AcpHarnessProfile,
+) -> Result<AcpHarnessIntegrations, HostError> {
+    let body = AcpProxyIntegrationsListReq {
+        harness: harness.clone(),
+    };
+    let mut res: AcpHarnessIntegrations = post_proxy_json_on_endpoint(
+        host,
+        endpoint,
+        "/v1/integrations/list",
+        &body,
+        Some(PROXY_JSON_TIMEOUT_MS),
+    )
+    .await?;
+    res.host_id = endpoint.host_id.clone();
+    if res.checked_at_ms.is_none() {
+        res.checked_at_ms = Some(updates::now_epoch_ms());
+    }
+    Ok(res)
 }
 
 struct SyncTarget<'a> {
@@ -250,7 +290,7 @@ async fn finalize_integrations_update<H: Host>(
     Ok(status)
 }
 
-fn derive_auth_status(
+pub(crate) fn derive_auth_status(
     harness: &AcpHarnessProfile,
     res: &AcpHarnessIntegrations,
     model_note: Option<&Result<usize, String>>,
@@ -297,7 +337,7 @@ fn make_status(
         state,
         identity,
         detail: Some(detail.to_owned()),
-        checked_at_ms: res.checked_at_ms,
+        checked_at_ms: res.checked_at_ms.or_else(|| Some(updates::now_epoch_ms())),
     }
 }
 

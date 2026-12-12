@@ -122,6 +122,56 @@ pub(crate) async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Ou
     .await
 }
 
+enum JoinSlot<F: Future> {
+    Pending(Pin<Box<F>>),
+    Done(Option<F::Output>),
+}
+
+struct JoinAll<F: Future> {
+    slots: Vec<JoinSlot<F>>,
+}
+
+impl<F: Future> Unpin for JoinAll<F> {}
+
+impl<F: Future> Future for JoinAll<F> {
+    type Output = Vec<F::Output>;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut all_done = true;
+        for slot in &mut self.slots {
+            if let JoinSlot::Pending(fut) = slot {
+                match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(val) => *slot = JoinSlot::Done(Some(val)),
+                    std::task::Poll::Pending => all_done = false,
+                }
+            }
+        }
+        if !all_done {
+            return std::task::Poll::Pending;
+        }
+        let mut results = Vec::with_capacity(self.slots.len());
+        for slot in &mut self.slots {
+            if let JoinSlot::Done(val) = slot
+                && let Some(item) = val.take()
+            {
+                results.push(item);
+            }
+        }
+        std::task::Poll::Ready(results)
+    }
+}
+
+pub(crate) async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let slots = futures
+        .into_iter()
+        .map(|f| JoinSlot::Pending(Box::pin(f)))
+        .collect();
+    JoinAll { slots }.await
+}
+
 #[cfg(any(not(feature = "native"), test))]
 pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};

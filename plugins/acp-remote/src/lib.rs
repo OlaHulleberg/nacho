@@ -8,6 +8,7 @@ mod semver;
 mod sidebar_ui;
 mod store;
 mod stream;
+mod sync;
 mod ui;
 mod updates;
 

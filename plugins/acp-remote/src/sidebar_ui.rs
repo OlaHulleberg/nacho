@@ -163,7 +163,7 @@ fn render_outdated_card(items: &[UpdateItem<'_>]) -> UiNode {
         let update_btn = strip_action_btn(StripBtn {
             id: format!("acp-sidebar-upd-{}", item.status.harness_id),
             label: "Update",
-            icon: "arrow-up-circle",
+            icon: "arrow-up",
             variant: ButtonVariant::Primary,
             action_id: "update_harness",
             payload: json!({ "harness_id": item.status.harness_id }),
@@ -186,7 +186,7 @@ fn render_outdated_card(items: &[UpdateItem<'_>]) -> UiNode {
     let update_all = strip_action_btn(StripBtn {
         id: "acp-sidebar-upd-all".to_owned(),
         label: "Update all",
-        icon: "arrow-up-circle",
+        icon: "arrow-up",
         variant: ButtonVariant::Primary,
         action_id: "update_all_harnesses",
         payload: json!({}),
@@ -287,7 +287,7 @@ fn compact_outdated_button(items: &[UpdateItem<'_>]) -> UiNode {
     UiNode::ActionButton {
         id,
         label: None,
-        icon: Some("arrow-up-circle".to_owned()),
+        icon: Some("arrow-up".to_owned()),
         tooltip: Some(tooltip),
         variant: ButtonVariant::Icon,
         service: UI_SERVICE.to_owned(),

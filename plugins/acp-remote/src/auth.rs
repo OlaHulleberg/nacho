@@ -23,8 +23,66 @@ use crate::store;
 use crate::updates;
 
 const AUTH_CACHE_KEY: &str = "auth_statuses";
+const SESSION_EXPIRED_DETAIL: &str = "Session expired — sign in again";
+const MAX_TURN_ANSWER_AUTH_LEN: usize = 512;
 pub(crate) const PROXY_JSON_TIMEOUT_MS: u64 = 45_000;
 pub(crate) const PROXY_INSTALL_TIMEOUT_MS: u64 = 240_000;
+
+pub(crate) fn looks_like_auth_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const PHRASES: [&str; 10] = [
+        "failed to authenticate",
+        "oauth session expired",
+        "oauth token has expired",
+        "authentication failed",
+        "not logged in",
+        "session expired",
+        "please run /login",
+        "invalid_grant",
+        "unauthorized",
+        "token expired",
+    ];
+    PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
+pub(crate) fn looks_like_turn_answer_auth_error(answer: &str) -> bool {
+    let trimmed = answer.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TURN_ANSWER_AUTH_LEN {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const TURN_ANSWER_PHRASES: [&str; 5] = [
+        "failed to authenticate",
+        "oauth session expired",
+        "oauth token has expired",
+        "authentication failed",
+        "please run /login",
+    ];
+    lower.starts_with("not logged in")
+        || TURN_ANSWER_PHRASES
+            .iter()
+            .any(|phrase| lower.contains(phrase))
+}
+
+pub(crate) async fn mark_session_expired<H: Host>(
+    host: &H,
+    cfg: &AcpRemoteConfig,
+    host_id: &str,
+    harness_id: &str,
+) {
+    let status = AcpAuthStatus {
+        harness_id: harness_id.to_owned(),
+        host_id: host_id.to_owned(),
+        state: AcpAuthState::SignedOut,
+        identity: None,
+        detail: Some(SESSION_EXPIRED_DETAIL.to_owned()),
+        checked_at_ms: Some(updates::now_epoch_ms()),
+    };
+    let _ = save_cached_status(host, &status).await;
+    models::clear_cached_catalog(host, host_id, harness_id).await;
+    sync_provider_preset(host, cfg).await;
+    let _ = emit_updated(host).await;
+}
 
 type AuthCacheMap = BTreeMap<String, AcpAuthStatus>;
 
@@ -108,6 +166,46 @@ pub(crate) async fn save_cached_status<H: Host>(
     store::put(host, NAMESPACE, AUTH_CACHE_KEY, &map).await
 }
 
+pub(crate) async fn save_cached_statuses_batch<H: Host>(
+    host: &H,
+    statuses: &[AcpAuthStatus],
+) -> Result<(), HostError> {
+    if statuses.is_empty() {
+        return Ok(());
+    }
+    let mut map: AuthCacheMap = store::get(host, NAMESPACE, AUTH_CACHE_KEY)
+        .await?
+        .unwrap_or_default();
+    for status in statuses {
+        map.insert(cache_key(&status.host_id, &status.harness_id), status.clone());
+    }
+    store::put(host, NAMESPACE, AUTH_CACHE_KEY, &map).await
+}
+
+pub(crate) async fn probe_status_on_endpoint<H: Host>(
+    host: &H,
+    endpoint: &AcpHostEndpoint,
+    harness: &nacho_contracts::acp_remote::AcpHarnessProfile,
+) -> Result<AcpAuthStatus, HostError> {
+    let body = AcpProxyAuthStatusReq {
+        harness: harness.clone(),
+    };
+    let mut status: AcpAuthStatus = post_proxy_json_attempt(
+        host,
+        endpoint,
+        "/v1/auth/status",
+        &body,
+        Some(PROXY_JSON_TIMEOUT_MS),
+    )
+    .await
+    .map_err(ProxyPostError::into_host_error)?;
+    status.host_id = endpoint.host_id.clone();
+    if status.checked_at_ms.is_none() {
+        status.checked_at_ms = Some(updates::now_epoch_ms());
+    }
+    Ok(status)
+}
+
 pub(crate) async fn auth_status<H: Host>(
     host: &H,
     req: AcpHarnessAuthReq,
@@ -133,6 +231,9 @@ pub(crate) async fn auth_status<H: Host>(
     )
     .await?;
     status.host_id = endpoint.host_id.clone();
+    if status.checked_at_ms.is_none() {
+        status.checked_at_ms = Some(updates::now_epoch_ms());
+    }
     let was_signed_in = load_cached_status(host, &endpoint.host_id, &harness.id)
         .await
         .is_some_and(|prev| prev.state == AcpAuthState::SignedIn);
@@ -234,6 +335,9 @@ pub(crate) async fn set_auth_key<H: Host>(
     )
     .await?;
     status.host_id = endpoint.host_id.clone();
+    if status.checked_at_ms.is_none() {
+        status.checked_at_ms = Some(updates::now_epoch_ms());
+    }
     if status.state == AcpAuthState::SignedIn {
         let model_note = refresh_models_on_sign_in(host, &endpoint, &harness, true).await;
         status.detail = Some(format_auth_summary(&harness.label, &status, &model_note));
@@ -263,6 +367,9 @@ pub(crate) async fn logout_auth<H: Host>(
     )
     .await?;
     status.host_id = endpoint.host_id.clone();
+    if status.checked_at_ms.is_none() {
+        status.checked_at_ms = Some(updates::now_epoch_ms());
+    }
     save_cached_status(host, &status).await?;
     models::clear_cached_catalog(host, &endpoint.host_id, &harness.id).await;
     notify_host_persist(host, &cfg.active_host_id).await;
@@ -283,7 +390,7 @@ async fn persist_attempt_success<H: Host>(
         state: AcpAuthState::SignedIn,
         identity: attempt.identity.clone(),
         detail: attempt.detail.clone(),
-        checked_at_ms: None,
+        checked_at_ms: Some(updates::now_epoch_ms()),
     };
     if let Ok(harness) = find_harness(host, cfg, &attempt.harness_id).await {
         if harness
@@ -326,7 +433,7 @@ pub(crate) async fn sync_discovered_models<H: Host>(
     }
 }
 
-fn format_auth_summary(
+pub(crate) fn format_auth_summary(
     label: &str,
     status: &AcpAuthStatus,
     model_note: &Result<usize, String>,
@@ -377,6 +484,23 @@ where
         }
         Err(err) => Err(err.into_host_error()),
     }
+}
+
+pub(crate) async fn post_proxy_json_on_endpoint<H, Req, Res>(
+    host: &H,
+    endpoint: &AcpHostEndpoint,
+    path: &str,
+    body: &Req,
+    timeout_ms: Option<u64>,
+) -> Result<Res, HostError>
+where
+    H: Host,
+    Req: Serialize,
+    Res: DeserializeOwned,
+{
+    post_proxy_json_attempt(host, endpoint, path, body, timeout_ms)
+        .await
+        .map_err(ProxyPostError::into_host_error)
 }
 
 async fn post_proxy_json_attempt<H, Req, Res>(

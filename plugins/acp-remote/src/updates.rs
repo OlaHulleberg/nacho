@@ -26,13 +26,14 @@ use crate::manifest::{
 };
 use crate::semver::{extract_semver, is_newer};
 use crate::store;
+use crate::sync;
 
 const VERSION_STATUSES_KEY: &str = "version_statuses";
 const LATEST_VERSIONS_KEY: &str = "latest_versions";
 const DISMISSED_UPDATES_KEY: &str = "dismissed_updates";
 const LATEST_HIT_TTL_MS: u64 = 3_600_000;
 const LATEST_MISS_TTL_MS: u64 = 300_000;
-const HOST_CHECK_STALE_MS: u64 = 21_600_000;
+const HOST_CHECK_STALE_MS: u64 = 3_600_000;
 const STARTUP_CHECK_DELAY_MS: u64 = 6_000;
 const CLEAR_NOTICE_DELAY_MS: u64 = 6_000;
 const PIGGYBACK_DELAY_MS: u64 = 100;
@@ -133,19 +134,25 @@ async fn is_check_stale<H: Host>(
 ) -> bool {
     let now = now_epoch_ms();
     let map = load_status_map(host).await;
-    if let Some(id) = harness_id {
-        return entry_is_stale(map.get(&cache_key(host_id, id)), now);
+    if let Some(id) = harness_id
+        && version_entry_is_stale(map.get(&cache_key(host_id, id)), now)
+    {
+        return true;
     }
     let Ok(harnesses) = effective_harnesses(host, cfg).await else {
         return false;
     };
-    harnesses
+    if harnesses
         .iter()
         .filter(|h| h.enabled && h.update.is_some())
-        .any(|h| entry_is_stale(map.get(&cache_key(host_id, &h.id)), now))
+        .any(|h| version_entry_is_stale(map.get(&cache_key(host_id, &h.id)), now))
+    {
+        return true;
+    }
+    sync::has_stale_auth(host, host_id, &harnesses, now).await
 }
 
-fn entry_is_stale(entry: Option<&AcpHarnessVersionStatus>, now_ms: u64) -> bool {
+pub(crate) fn version_entry_is_stale(entry: Option<&AcpHarnessVersionStatus>, now_ms: u64) -> bool {
     let Some(st) = entry else {
         return true;
     };
@@ -162,15 +169,7 @@ pub(crate) async fn handle_event<H: Host>(
 ) -> Result<(), HostError> {
     match topic {
         AUTO_VERSION_CHECK_TOPIC => {
-            if payload.get("opportunistic").and_then(Value::as_bool) == Some(true) {
-                let harness_id = payload
-                    .get("harness_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let _ = run_opportunistic_check(host, harness_id.as_deref()).await;
-            } else {
-                let _ = run_passive_startup_check(host).await;
-            }
+            let _ = sync::handle_auto_check_event(host, payload).await;
         }
         CLEAR_UPDATE_NOTICE_TOPIC => {
             let _ = clear_succeeded_notices(host).await;
@@ -180,47 +179,41 @@ pub(crate) async fn handle_event<H: Host>(
     Ok(())
 }
 
-async fn run_passive_startup_check<H: Host>(host: &H) -> Result<(), HostError> {
-    let cfg = load_config(host).await?;
-    let harnesses = effective_harnesses(host, &cfg).await?;
+pub(crate) async fn refresh_upstream_latest_for_config<H: Host>(
+    host: &H,
+    cfg: &AcpRemoteConfig,
+    harnesses: &[AcpHarnessProfile],
+) -> Result<(), HostError> {
     let checkable: Vec<AcpHarnessProfile> = harnesses
-        .into_iter()
+        .iter()
         .filter(|h| h.enabled && h.update.is_some())
+        .cloned()
         .collect();
     if checkable.is_empty() {
         return Ok(());
     }
     let latest = fetch_all_latest(host, &checkable, false).await;
-    if let Some(endpoint) = resolve_warm_endpoint_no_wake(host, &cfg).await
-        && let Ok(probed) = probe_proxy_versions(host, &endpoint, &checkable).await
-    {
-        merge_probed_statuses(host, &endpoint.host_id, &probed.versions, &latest).await?;
-        let _ = emit_updated(host).await;
-        return Ok(());
-    }
     refresh_cached_latest_only(host, &cfg.active_host_id, &checkable, &latest).await?;
     let _ = emit_updated(host).await;
     Ok(())
 }
 
-async fn run_opportunistic_check<H: Host>(
+pub(crate) async fn refresh_warm_versions_for_harnesses<H: Host>(
     host: &H,
-    harness_id: Option<&str>,
-) -> Result<(), HostError> {
-    let cfg = load_config(host).await?;
-    let Some(endpoint) = resolve_warm_endpoint_no_wake(host, &cfg).await else {
-        return Ok(());
-    };
-    let targets = select_check_targets(host, &cfg, harness_id).await?;
+    endpoint: &AcpHostEndpoint,
+    targets: &[AcpHarnessProfile],
+    force: bool,
+) -> bool {
     if targets.is_empty() {
-        return Ok(());
+        return false;
     }
-    let latest = fetch_all_latest(host, &targets, false).await;
-    if let Ok(probed) = probe_proxy_versions(host, &endpoint, &targets).await {
-        merge_probed_statuses(host, &endpoint.host_id, &probed.versions, &latest).await?;
-        let _ = emit_updated(host).await;
-    }
-    Ok(())
+    let latest = fetch_all_latest(host, targets, force).await;
+    let Ok(probed) = probe_proxy_versions(host, endpoint, targets).await else {
+        return false;
+    };
+    merge_probed_statuses(host, &endpoint.host_id, &probed.versions, &latest)
+        .await
+        .is_ok()
 }
 
 pub(crate) async fn check_versions_rpc<H: Host>(
@@ -536,7 +529,7 @@ async fn select_check_targets<H: Host>(
         .collect())
 }
 
-async fn resolve_warm_endpoint_no_wake<H: Host>(
+pub(crate) async fn resolve_warm_endpoint_no_wake<H: Host>(
     host: &H,
     cfg: &AcpRemoteConfig,
 ) -> Option<AcpHostEndpoint> {
