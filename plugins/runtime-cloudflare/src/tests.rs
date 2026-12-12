@@ -5,7 +5,8 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use nacho_contracts::agent::TurnRes;
-use nacho_contracts::projects::ShellRunReq;
+use nacho_contracts::projects::{LocalFsReadReq, LocalFsWriteReq, ShellRunReq};
+use nacho_contracts::providers::ReadEnvKeyReq;
 use nacho_contracts::runtime::{RegisterRuntimeReq, RuntimeReadiness, SetDefaultRuntimeReq};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvPutReq};
@@ -22,6 +23,9 @@ use crate::provision;
 #[derive(Default)]
 struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
+    env: Mutex<BTreeMap<String, String>>,
+    fs_files: Mutex<BTreeMap<(String, String), String>>,
+    fs_writes_on_shell: Mutex<VecDeque<((String, String), String)>>,
     calls: Mutex<Vec<String>>,
     emitted: Mutex<Vec<String>>,
     registered: Mutex<Vec<Value>>,
@@ -52,6 +56,9 @@ impl FakeHost {
             (services::ACCOUNTS, "unregister") => Ok(Value::Null),
             (services::TIMER, "schedule" | "cancel_owner") => Ok(Value::Null),
             ("service.ui.shell", "register_slot_provider" | "unregister_plugin") => Ok(Value::Null),
+            (services::ENV, "read_env_key") => self.read_env_key(input),
+            (services::FS_LOCAL, "read") => self.fs_read(input),
+            (services::FS_LOCAL, "write") => self.fs_write(input),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
             (services::HTTP, "request" | "request_multipart") => self.http_request(input),
             (services::HTTP, "request_stream") => self.http_stream(input),
@@ -98,17 +105,84 @@ impl FakeHost {
         Ok(Value::Null)
     }
 
+    fn read_env_key(&self, input: Value) -> Result<Value, HostError> {
+        let request: ReadEnvKeyReq = decode(input)?;
+        let value = self
+            .env
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&request.env_var)
+            .cloned();
+        Ok(json!({ "value": value }))
+    }
+
+    fn fs_read(&self, input: Value) -> Result<Value, HostError> {
+        let request: LocalFsReadReq = decode(input)?;
+        let content = self
+            .fs_files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(request.root, request.path))
+            .cloned()
+            .ok_or_else(|| HostError::new("fs", "file not found"))?;
+        let total_lines = content.lines().count() as u32;
+        Ok(json!({ "content": content, "total_lines": total_lines }))
+    }
+
+    fn fs_write(&self, input: Value) -> Result<Value, HostError> {
+        let request: LocalFsWriteReq = decode(input)?;
+        self.fs_files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert((request.root, request.path.clone()), request.content);
+        Ok(json!({ "ok": true, "path": request.path }))
+    }
+
+    fn set_env(&self, key: &str, value: &str) {
+        self.env
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key.to_owned(), value.to_owned());
+    }
+
+    fn set_fs_file(&self, root: &str, path: &str, content: &str) {
+        self.fs_files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert((root.to_owned(), path.to_owned()), content.to_owned());
+    }
+
+    fn read_fs_file(&self, root: &str, path: &str) -> Option<String> {
+        self.fs_files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(root.to_owned(), path.to_owned()))
+            .cloned()
+    }
+
     fn shell_run(&self, input: Value) -> Result<Value, HostError> {
         let request: ShellRunReq = decode(input)?;
+        let is_whoami = request.command.contains("whoami");
         self.shell_requests
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(request);
-        self.shell_responses
+        let resp = self
+            .shell_responses
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .pop_front()
-            .ok_or_else(|| HostError::new("missing", "missing shell response"))
+            .ok_or_else(|| HostError::new("missing", "missing shell response"))?;
+        if is_whoami
+            && let Some(((root, path), content)) = self
+                .fs_writes_on_shell
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pop_front()
+        {
+            self.set_fs_file(&root, &path, &content);
+        }
+        Ok(resp)
     }
 
     fn http_request(&self, input: Value) -> Result<Value, HostError> {
@@ -894,5 +968,7 @@ fn active_turn_cancel_sets_flag_and_finish_turn_clears_it() {
 
 #[path = "tests_auth.rs"]
 mod tests_auth;
+#[path = "tests_credentials.rs"]
+mod tests_credentials;
 #[path = "tests_updates.rs"]
 mod tests_updates;

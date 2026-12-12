@@ -1,8 +1,12 @@
-use nacho_contracts::projects::{ShellRunReq, ShellRunRes};
+use nacho_contracts::projects::{LocalFsReadReq, LocalFsReadRes, ShellRunReq, ShellRunRes};
 use nacho_contracts::services;
 
+use crate::cf_auth_store;
 use crate::deploy::{self, DownloadedBundle};
 use crate::host::{Host, HostError, call_json};
+
+const MISSING_TOKEN_MSG: &str =
+    "Cloudflare API token not found. Sign in to Cloudflare again or set CLOUDFLARE_API_TOKEN.";
 
 const WORKER_DIR: &str = "plugins/runtime-cloudflare/worker";
 pub(crate) const WORKER_NAME: &str = "nacho-host-cf";
@@ -37,7 +41,7 @@ pub(crate) async fn provision<H: Host>(
     host: &H,
     fallback_account: String,
 ) -> Result<ProvisionedWorker, HostError> {
-    if let Some(dev_dir) = explicit_dev_worker_dir() {
+    if let Some(dev_dir) = explicit_dev_worker_dir(host).await {
         return provision_from_dir(host, &dev_dir, fallback_account).await;
     }
     match deploy::download_prebuilt_bundle(host).await {
@@ -56,9 +60,17 @@ async fn provision_from_bundle<H: Host>(
     bundle: &DownloadedBundle,
     fallback_account: String,
 ) -> Result<ProvisionedWorker, HostError> {
-    if deploy::has_api_credentials() {
+    if let Some(creds) = cf_auth_store::load_credentials(host).await {
         let token = generate_api_token(host).await?;
-        match deploy::provision_via_api(host, bundle, fallback_account.clone(), token).await {
+        match deploy::provision_via_api_with_creds(
+            host,
+            creds,
+            bundle,
+            fallback_account.clone(),
+            token,
+        )
+        .await
+        {
             Ok(worker) => return Ok(worker),
             Err(api_err) => {
                 if let Ok(worker) =
@@ -70,7 +82,9 @@ async fn provision_from_bundle<H: Host>(
             }
         }
     }
-    provision_from_staged_bundle(host, bundle, fallback_account).await
+    provision_from_staged_bundle(host, bundle, fallback_account)
+        .await
+        .map_err(map_missing_creds_fallback_error)
 }
 
 async fn provision_from_dir<H: Host>(
@@ -125,7 +139,7 @@ pub(crate) async fn redeploy<H: Host>(
     host: &H,
     existing_url: &str,
 ) -> Result<String, HostError> {
-    if let Some(dev_dir) = explicit_dev_worker_dir() {
+    if let Some(dev_dir) = explicit_dev_worker_dir(host).await {
         let deployed_url = deploy_worker(host, &dev_dir).await?;
         return Ok(deployed_url.unwrap_or_else(|| existing_url.to_owned()));
     }
@@ -146,8 +160,8 @@ async fn redeploy_from_bundle<H: Host>(
     bundle: &DownloadedBundle,
     existing_url: &str,
 ) -> Result<String, HostError> {
-    if deploy::has_api_credentials() {
-        match deploy::update_via_api(host, bundle, existing_url).await {
+    if let Some(creds) = cf_auth_store::load_credentials(host).await {
+        match deploy::update_via_api_with_creds(host, creds, bundle, existing_url).await {
             Ok(url) => return Ok(url),
             Err(api_err) => {
                 if let Ok(url) = redeploy_from_staged_bundle(host, bundle, existing_url).await {
@@ -157,7 +171,23 @@ async fn redeploy_from_bundle<H: Host>(
             }
         }
     }
-    redeploy_from_staged_bundle(host, bundle, existing_url).await
+    redeploy_from_staged_bundle(host, bundle, existing_url)
+        .await
+        .map_err(map_missing_creds_fallback_error)
+}
+
+fn map_missing_creds_fallback_error(err: HostError) -> HostError {
+    let lower = err.message.to_ascii_lowercase();
+    if lower.contains("not authenticated")
+        || lower.contains("not logged in")
+        || lower.contains("authentication error")
+        || lower.contains("wrangler cli not found")
+        || err.code == "unknown"
+        || err.code == "missing"
+    {
+        return HostError::new("cloudflare_auth", MISSING_TOKEN_MSG);
+    }
+    err
 }
 
 #[cfg(feature = "native")]
@@ -175,14 +205,14 @@ async fn redeploy_from_staged_bundle<H: Host>(
 
 #[cfg(not(feature = "native"))]
 async fn redeploy_from_staged_bundle<H: Host>(
-    _host: &H,
-    _bundle: &DownloadedBundle,
-    _existing_url: &str,
+    host: &H,
+    bundle: &DownloadedBundle,
+    existing_url: &str,
 ) -> Result<String, HostError> {
-    Err(HostError::new(
-        "cloudflare_auth",
-        "Cloudflare API token not found. Sign in to Cloudflare again or set CLOUDFLARE_API_TOKEN.",
-    ))
+    let dir = deploy::stage_prebuilt_bundle_via_host(host, bundle).await?;
+    let res = deploy_worker(host, &dir).await;
+    deploy::cleanup_staged_bundle_via_host(host, &dir).await;
+    Ok(res?.unwrap_or_else(|| existing_url.to_owned()))
 }
 
 #[cfg(feature = "native")]
@@ -200,33 +230,29 @@ async fn provision_from_staged_bundle<H: Host>(
 
 #[cfg(not(feature = "native"))]
 async fn provision_from_staged_bundle<H: Host>(
-    _host: &H,
-    _bundle: &DownloadedBundle,
-    _fallback_account: String,
+    host: &H,
+    bundle: &DownloadedBundle,
+    fallback_account: String,
 ) -> Result<ProvisionedWorker, HostError> {
-    Err(HostError::new(
-        "cloudflare_auth",
-        "Cloudflare API token not found. Sign in to Cloudflare again or set CLOUDFLARE_API_TOKEN.",
-    ))
+    let dir = deploy::stage_prebuilt_bundle_via_host(host, bundle).await?;
+    let res = provision_from_dir(host, &dir, fallback_account).await;
+    deploy::cleanup_staged_bundle_via_host(host, &dir).await;
+    res
 }
 
-#[cfg(feature = "native")]
-fn explicit_dev_worker_dir() -> Option<String> {
-    let env_dir = std::env::var("NACHO_CLOUDFLARE_WORKER_DIR").ok()?;
-    let trimmed = env_dir.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let candidate = std::path::PathBuf::from(trimmed);
-    candidate
-        .join("wrangler.toml")
-        .is_file()
-        .then(|| candidate.to_string_lossy().into_owned())
-}
-
-#[cfg(not(feature = "native"))]
-fn explicit_dev_worker_dir() -> Option<String> {
-    None
+async fn explicit_dev_worker_dir<H: Host>(host: &H) -> Option<String> {
+    let dir = cf_auth_store::read_env_var(host, "NACHO_CLOUDFLARE_WORKER_DIR").await?;
+    let req = LocalFsReadReq {
+        root: dir.clone(),
+        path: "wrangler.toml".to_owned(),
+        start_line: Some(1),
+        end_line: Some(1),
+        full: false,
+    };
+    call_json::<_, _, LocalFsReadRes>(host, services::FS_LOCAL, "read", &req)
+        .await
+        .ok()?;
+    Some(dir)
 }
 
 async fn generate_api_token<H: Host>(host: &H) -> Result<String, HostError> {

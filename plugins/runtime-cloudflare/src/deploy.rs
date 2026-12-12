@@ -1,15 +1,19 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::http::{HttpMultipartPart, HttpMultipartRequest, HttpRequest, HttpResponse};
+#[cfg(any(not(feature = "native"), test))]
+use nacho_contracts::projects::{LocalFsWriteReq, ShellRunReq, ShellRunRes};
 use nacho_contracts::services;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cf_auth_store::{
-    self, CfCredentials, api_base, extract_cf_error, is_auth_rejected, refresh_credentials,
+    CfCredentials, api_base, extract_cf_error, is_auth_rejected, read_env_var, refresh_credentials,
     resolve_account,
 };
 use crate::host::{Host, HostError, call_json};
+#[cfg(any(not(feature = "native"), test))]
+use crate::host::call_void;
 use crate::provision::{ProvisionedWorker, R2_BUCKET, WORKER_NAME};
 
 pub(crate) const DEFAULT_BUNDLE_BASE_URL: &str =
@@ -64,9 +68,9 @@ fn default_compat_flags() -> Vec<String> {
     vec!["nodejs_compat".to_owned()]
 }
 
-pub(crate) fn bundle_base_url() -> String {
-    env_var("NACHO_CF_WORKER_BUNDLE_URL")
-        .filter(|v| !v.is_empty())
+pub(crate) async fn bundle_base_url<H: Host>(host: &H) -> String {
+    read_env_var(host, "NACHO_CF_WORKER_BUNDLE_URL")
+        .await
         .unwrap_or_else(|| DEFAULT_BUNDLE_BASE_URL.to_owned())
         .trim_end_matches('/')
         .to_owned()
@@ -75,7 +79,7 @@ pub(crate) fn bundle_base_url() -> String {
 pub(crate) async fn download_prebuilt_bundle<H: Host>(
     host: &H,
 ) -> Result<DownloadedBundle, HostError> {
-    let base = bundle_base_url();
+    let base = bundle_base_url(host).await;
     let manifest_url = format!("{base}/manifest.json");
     let resp = http_get(host, &manifest_url, DOWNLOAD_TIMEOUT_MS).await?;
     if resp.status >= 400 {
@@ -134,15 +138,6 @@ async fn download_bundle_module<H: Host>(
     })
 }
 
-pub(crate) async fn update_via_api<H: Host>(
-    host: &H,
-    bundle: &DownloadedBundle,
-    existing_url: &str,
-) -> Result<String, HostError> {
-    let creds = load_creds_or_err()?;
-    update_via_api_with_creds(host, creds, bundle, existing_url).await
-}
-
 pub(crate) async fn update_via_api_with_creds<H: Host>(
     host: &H,
     mut creds: CfCredentials,
@@ -157,16 +152,6 @@ pub(crate) async fn update_via_api_with_creds<H: Host>(
         .await
         .unwrap_or_else(|| existing_url.to_owned());
     Ok(url)
-}
-
-pub(crate) async fn provision_via_api<H: Host>(
-    host: &H,
-    bundle: &DownloadedBundle,
-    fallback_account: String,
-    api_token: String,
-) -> Result<ProvisionedWorker, HostError> {
-    let creds = load_creds_or_err()?;
-    provision_via_api_with_creds(host, creds, bundle, fallback_account, api_token).await
 }
 
 pub(crate) async fn provision_via_api_with_creds<H: Host>(
@@ -209,10 +194,6 @@ pub(crate) async fn provision_via_api_with_creds<H: Host>(
         worker_url,
         api_token,
     })
-}
-
-pub(crate) fn has_api_credentials() -> bool {
-    cf_auth_store::load_credentials().is_some()
 }
 
 pub(crate) fn build_update_metadata(
@@ -302,7 +283,7 @@ async fn fetch_existing_bindings<H: Host>(
 ) -> Result<Option<Vec<Value>>, HostError> {
     let url = format!(
         "{}/accounts/{account_id}/workers/scripts/{WORKER_NAME}/settings",
-        api_base()
+        api_base(host).await
     );
     let resp = cf_json_request(host, creds, "GET", &url, None).await?;
     if resp.status == 404 {
@@ -381,7 +362,7 @@ async fn send_script_upload<H: Host>(
         method: "PUT".to_owned(),
         url: format!(
             "{}/accounts/{account_id}/workers/scripts/{WORKER_NAME}",
-            api_base()
+            api_base(host).await
         ),
         headers,
         parts,
@@ -395,7 +376,7 @@ async fn ensure_r2_bucket_api<H: Host>(
     creds: &mut CfCredentials,
     account_id: &str,
 ) -> bool {
-    let url = format!("{}/accounts/{account_id}/r2/buckets", api_base());
+    let url = format!("{}/accounts/{account_id}/r2/buckets", api_base(host).await);
     let body = json!({ "name": R2_BUCKET }).to_string();
     match cf_json_request(host, creds, "POST", &url, Some(body)).await {
         Ok(resp) => resp.status < 300 || resp.status == 409,
@@ -410,7 +391,7 @@ async fn enable_workers_subdomain<H: Host>(
 ) {
     let url = format!(
         "{}/accounts/{account_id}/workers/scripts/{WORKER_NAME}/subdomain",
-        api_base()
+        api_base(host).await
     );
     let body = json!({ "enabled": true }).to_string();
     let _ = cf_json_request(host, creds, "POST", &url, Some(body)).await;
@@ -421,7 +402,10 @@ async fn resolve_workers_dev_url<H: Host>(
     creds: &mut CfCredentials,
     account_id: &str,
 ) -> Option<String> {
-    let url = format!("{}/accounts/{account_id}/workers/subdomain", api_base());
+    let url = format!(
+        "{}/accounts/{account_id}/workers/subdomain",
+        api_base(host).await
+    );
     let resp = cf_json_request(host, creds, "GET", &url, None).await.ok()?;
     if resp.status >= 400 {
         return None;
@@ -444,7 +428,7 @@ async fn put_secret_api<H: Host>(
 ) -> Result<(), HostError> {
     let url = format!(
         "{}/accounts/{account_id}/workers/scripts/{WORKER_NAME}/secrets",
-        api_base()
+        api_base(host).await
     );
     let body = json!({
         "name": name,
@@ -523,15 +507,6 @@ fn check_cf_success(resp: &HttpResponse, context: &str) -> Result<(), HostError>
         return Err(HostError::new("cloudflare_provision", detail));
     }
     Ok(())
-}
-
-fn load_creds_or_err() -> Result<CfCredentials, HostError> {
-    cf_auth_store::load_credentials().ok_or_else(|| {
-        HostError::new(
-            "cloudflare_auth",
-            "Cloudflare API token not found. Sign in to Cloudflare again or set CLOUDFLARE_API_TOKEN.",
-        )
-    })
 }
 
 fn is_binary_module(content_type: &str, name: &str) -> bool {
@@ -615,6 +590,20 @@ fn write_prebuilt_wrangler_configs(
     dir: &std::path::Path,
     manifest: &WorkerBundleManifest,
 ) -> Result<(), HostError> {
+    let (with_r2, isolate) = build_wrangler_configs(manifest);
+    std::fs::write(dir.join("wrangler.toml"), with_r2).map_err(|err| {
+        HostError::new("cloudflare_bundle", format!("Failed to write wrangler.toml: {err}"))
+    })?;
+    std::fs::write(dir.join("wrangler.isolate.toml"), isolate).map_err(|err| {
+        HostError::new(
+            "cloudflare_bundle",
+            format!("Failed to write wrangler.isolate.toml: {err}"),
+        )
+    })?;
+    Ok(())
+}
+
+fn build_wrangler_configs(manifest: &WorkerBundleManifest) -> (String, String) {
     let flags: Vec<String> = manifest
         .compatibility_flags
         .iter()
@@ -649,27 +638,129 @@ fn write_prebuilt_wrangler_configs(
     let with_r2 = format!(
         "{header}\n[[r2_buckets]]\nbinding = \"NACHO_STORAGE\"\nbucket_name = \"{R2_BUCKET}\"\n"
     );
-    std::fs::write(dir.join("wrangler.toml"), with_r2).map_err(|err| {
-        HostError::new("cloudflare_bundle", format!("Failed to write wrangler.toml: {err}"))
-    })?;
-    std::fs::write(dir.join("wrangler.isolate.toml"), header).map_err(|err| {
-        HostError::new(
+    (with_r2, header)
+}
+
+#[cfg(any(not(feature = "native"), test))]
+pub(crate) async fn stage_prebuilt_bundle_via_host<H: Host>(
+    host: &H,
+    bundle: &DownloadedBundle,
+) -> Result<String, HostError> {
+    let mktemp = ShellRunReq {
+        cwd: ".".to_owned(),
+        command: "mktemp -d \"${TMPDIR:-/tmp}/nacho-cf-worker-bundle.XXXXXX\"".to_owned(),
+        timeout_ms: Some(10_000),
+        session_id: None,
+        stdin: None,
+    };
+    let mk_res: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &mktemp).await?;
+    let dir = mk_res.stdout.trim().to_owned();
+    if mk_res.exit_code != 0 || dir.is_empty() {
+        return Err(HostError::new(
             "cloudflare_bundle",
-            format!("Failed to write wrangler.isolate.toml: {err}"),
-        )
-    })?;
+            "Failed to create temporary bundle directory.",
+        ));
+    }
+    if let Err(err) = write_bundle_via_host(host, &dir, bundle).await {
+        cleanup_staged_bundle_via_host(host, &dir).await;
+        return Err(err);
+    }
+    Ok(dir)
+}
+
+#[cfg(any(not(feature = "native"), test))]
+async fn write_bundle_via_host<H: Host>(
+    host: &H,
+    dir: &str,
+    bundle: &DownloadedBundle,
+) -> Result<(), HostError> {
+    for module in &bundle.modules {
+        validate_module_path(&module.name)?;
+        if module.is_binary {
+            decode_base64(&module.content)?;
+            write_binary_module_via_shell(host, dir, &module.name, &module.content).await?;
+        } else {
+            write_text_file_via_fs(host, dir, &module.name, &module.content).await?;
+        }
+    }
+    let (with_r2, isolate) = build_wrangler_configs(&bundle.manifest);
+    write_text_file_via_fs(host, dir, "wrangler.toml", &with_r2).await?;
+    write_text_file_via_fs(host, dir, "wrangler.isolate.toml", &isolate).await?;
     Ok(())
 }
 
-#[cfg(feature = "native")]
+#[cfg(any(not(feature = "native"), test))]
+async fn write_text_file_via_fs<H: Host>(
+    host: &H,
+    dir: &str,
+    rel_path: &str,
+    content: &str,
+) -> Result<(), HostError> {
+    let req = LocalFsWriteReq {
+        root: dir.to_owned(),
+        path: rel_path.to_owned(),
+        content: content.to_owned(),
+    };
+    call_void(host, services::FS_LOCAL, "write", &req).await
+}
+
+#[cfg(any(not(feature = "native"), test))]
+async fn write_binary_module_via_shell<H: Host>(
+    host: &H,
+    dir: &str,
+    rel_path: &str,
+    b64_content: &str,
+) -> Result<(), HostError> {
+    let quoted = shell_single_quote(rel_path);
+    let cmd = format!(
+        "mkdir -p \"$(dirname -- '{quoted}')\" && \
+         if printf '' | base64 -d >/dev/null 2>&1; then base64 -d > '{quoted}'; \
+         else base64 -D > '{quoted}'; fi"
+    );
+    let req = ShellRunReq {
+        cwd: dir.to_owned(),
+        command: cmd,
+        timeout_ms: Some(15_000),
+        session_id: None,
+        stdin: Some(b64_content.to_owned()),
+    };
+    let res: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &req).await?;
+    if res.exit_code != 0 {
+        return Err(HostError::new(
+            "cloudflare_bundle",
+            format!("Failed to write prebuilt worker module `{rel_path}`."),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(not(feature = "native"), test))]
+pub(crate) async fn cleanup_staged_bundle_via_host<H: Host>(host: &H, dir: &str) {
+    let quoted = shell_single_quote(dir);
+    let req = ShellRunReq {
+        cwd: ".".to_owned(),
+        command: format!("rm -rf -- '{quoted}'"),
+        timeout_ms: Some(10_000),
+        session_id: None,
+        stdin: None,
+    };
+    let _ = call_json::<_, _, ShellRunRes>(host, services::SHELL_LOCAL, "run", &req).await;
+}
+
+#[cfg(any(not(feature = "native"), test))]
+fn shell_single_quote(raw: &str) -> String {
+    raw.replace('\'', "'\\''")
+}
+
 fn validate_module_path(name: &str) -> Result<(), HostError> {
-    let path = std::path::Path::new(name);
-    if name.trim().is_empty()
-        || path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
-    {
+    let trimmed = name.trim();
+    let invalid_chars = !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
+    let has_traversal = trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..");
+    if trimmed.is_empty() || invalid_chars || has_traversal {
         return Err(HostError::new(
             "cloudflare_bundle",
             format!("Invalid module path in worker manifest: `{name}`"),
@@ -718,14 +809,4 @@ fn b64_val(byte: u8) -> Result<u8, HostError> {
             "Invalid base64 character in downloaded binary asset.",
         )),
     }
-}
-
-#[cfg(feature = "native")]
-fn env_var(name: &str) -> Option<String> {
-    std::env::var(name).ok().map(|v| v.trim().to_owned())
-}
-
-#[cfg(not(feature = "native"))]
-fn env_var(_name: &str) -> Option<String> {
-    None
 }
