@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::lease::{
+    self, EnsureLeaseReq, LeaseGrant, LeasePolicy, LeaseRunCtx, SandboxRecord,
+};
 use crate::manifest::{
     BOAT_SANDBOX_SERVICE, CONFIG_KEY, DEFAULT_API_BASE, DEFAULT_MACHINE_TYPE, DEFAULT_PROXY_PORT,
     HOST_ID, ID, NAMESPACE, SERVICE, STATE_KEY,
@@ -43,6 +46,14 @@ pub(crate) struct BoatAcpConfig {
     pub proxy_binary_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_checksums_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_active_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_renew_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_poll_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_timeout_ms: Option<u64>,
 }
 
 impl Default for BoatAcpConfig {
@@ -58,6 +69,10 @@ impl Default for BoatAcpConfig {
             proxy_binary_url: None,
             proxy_binary_sha256: None,
             proxy_checksums_url: None,
+            lease_active_ttl_secs: None,
+            lease_renew_interval_ms: None,
+            ready_poll_interval_ms: None,
+            ready_timeout_ms: None,
         }
     }
 }
@@ -85,6 +100,8 @@ struct BoatAcpVmState {
     endpoint_url: Option<String>,
     #[serde(default)]
     verified_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_after_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,12 +298,14 @@ async fn import_config<H: Host>(host: &H, input: Value) -> Result<Value, HostErr
                 sandbox_id,
                 endpoint_url: synced.endpoint_url,
                 verified_at_ms: synced.verified_at_ms,
+                archive_after_ms: None,
             })
         } else {
             BoatAcpVmState {
                 sandbox_id,
                 endpoint_url: synced.endpoint_url,
                 verified_at_ms: synced.verified_at_ms,
+                archive_after_ms: None,
             }
         };
         store::put(host, NAMESPACE, STATE_KEY, &next).await?;
@@ -295,21 +314,39 @@ async fn import_config<H: Host>(host: &H, input: Value) -> Result<Value, HostErr
     Ok(Value::Null)
 }
 
+struct ProvisionCtx<'a> {
+    idle_secs: u64,
+    op_ttl_secs: u64,
+    policy: LeasePolicy,
+    session_id: Option<&'a str>,
+    force_restart: bool,
+}
+
 async fn ensure_endpoint<H: Host>(
     host: &H,
     req: EnsureAcpEndpointReq,
 ) -> Result<Value, HostError> {
     let mut cfg = require_config(host).await?;
     ensure_proxy_token(host, &mut cfg).await?;
-    let ttl = req.idle_timeout_secs.max(60);
+    let idle_secs = req.idle_timeout_secs.max(lease::DEFAULT_IDLE_TTL_SECS);
+    let policy = LeasePolicy::from_config(&cfg);
+    let op_ttl_secs = policy.active_ttl_secs(idle_secs);
     if !req.force_refresh
-        && let Some(endpoint) = try_cached_endpoint(host, &cfg, ttl).await
+        && let Some(endpoint) =
+            try_active_cached_endpoint(host, &cfg, &policy, op_ttl_secs).await?
     {
         return encode(&endpoint);
     }
     let session_id = (!req.session_id.trim().is_empty()).then_some(req.session_id.as_str());
     report_status(host, &cfg, session_id, "Waking Boat.dev VM...").await;
-    let res = provision_and_expose(host, &cfg, ttl, session_id, req.force_refresh).await;
+    let ctx = ProvisionCtx {
+        idle_secs,
+        op_ttl_secs,
+        policy,
+        session_id,
+        force_restart: req.force_refresh,
+    };
+    let res = provision_and_expose(host, &cfg, &ctx).await;
     let _ = register_host(host, &cfg).await;
     let _ = emit_updated(host).await;
     res
@@ -319,16 +356,15 @@ async fn peek_endpoint<H: Host>(host: &H) -> Result<Value, HostError> {
     let Ok(cfg) = require_config(host).await else {
         return Ok(Value::Null);
     };
-    let Some(endpoint) = try_cached_endpoint(host, &cfg, 60).await else {
+    let Some(endpoint) = peek_cached_endpoint(host, &cfg).await else {
         return Ok(Value::Null);
     };
     encode(&endpoint)
 }
 
-async fn try_cached_endpoint<H: Host>(
+async fn peek_cached_endpoint<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
-    ttl: u64,
 ) -> Option<AcpHostEndpoint> {
     let state = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY)
         .await
@@ -341,23 +377,71 @@ async fn try_cached_endpoint<H: Host>(
     if url.is_empty() {
         return None;
     }
+    let record = get_sandbox_record(host, cfg, &state.sandbox_id)
+        .await
+        .ok()
+        .flatten()?;
+    if !lease::is_active_state(&record.state) {
+        return None;
+    }
     let now = now_epoch_ms();
-    let hot_window_ms = ((ttl * 1000) / 2).clamp(20_000, 45_000);
+    if record.archive_after_ms.is_some_and(|exp| exp <= now) {
+        return None;
+    }
+    let hot_window_ms = 20_000_u64;
     if state.verified_at_ms > 0 && now.saturating_sub(state.verified_at_ms) < hot_window_ms {
         return Some(build_endpoint(cfg, url.to_owned()));
     }
     if probe_cached_url(host, cfg, url).await {
-        let extend_path = format!("/sandboxes/{}/extend", state.sandbox_id);
-        let _ = boat_json(host, cfg, "POST", &extend_path, Some(json!({ "ttlSeconds": ttl }))).await;
-        let updated = BoatAcpVmState {
-            sandbox_id: state.sandbox_id,
-            endpoint_url: Some(url.to_owned()),
-            verified_at_ms: now,
-        };
-        let _ = store::put(host, NAMESPACE, STATE_KEY, &updated).await;
         return Some(build_endpoint(cfg, url.to_owned()));
     }
     None
+}
+
+async fn try_active_cached_endpoint<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    policy: &LeasePolicy,
+    op_ttl_secs: u64,
+) -> Result<Option<AcpHostEndpoint>, HostError> {
+    let Some(state) = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    if state.sandbox_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let Some(url) = state.endpoint_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+        return Ok(None);
+    };
+    let now = now_epoch_ms();
+    let op_ms = op_ttl_secs.saturating_mul(1_000);
+    let hot_window_ms = (op_ms / 2).clamp(20_000, 45_000).min(policy.renew_interval_ms);
+    let lease_fresh = state.archive_after_ms.is_some_and(|exp| {
+        let rem = exp.saturating_sub(now);
+        rem > policy.renew_interval_ms && rem >= op_ms / 2
+    });
+    if state.verified_at_ms > 0
+        && now.saturating_sub(state.verified_at_ms) < hot_window_ms
+        && lease_fresh
+    {
+        return Ok(Some(build_endpoint(cfg, url.to_owned())));
+    }
+    if !probe_cached_url(host, cfg, url).await {
+        return Ok(None);
+    }
+    let grant = lease::extend_lease(host, cfg, &state.sandbox_id, op_ttl_secs).await?;
+    let updated = BoatAcpVmState {
+        sandbox_id: state.sandbox_id,
+        endpoint_url: Some(url.to_owned()),
+        verified_at_ms: now,
+        archive_after_ms: Some(grant.effective_deadline_ms),
+    };
+    let _ = store::put(host, NAMESPACE, STATE_KEY, &updated).await;
+    Ok(Some(build_endpoint(cfg, url.to_owned())))
 }
 
 async fn probe_cached_url<H: Host>(host: &H, cfg: &BoatAcpConfig, base_url: &str) -> bool {
@@ -408,24 +492,30 @@ fn build_endpoint(cfg: &BoatAcpConfig, hosted_url: String) -> AcpHostEndpoint {
 async fn provision_and_expose<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
-    ttl: u64,
-    session_id: Option<&str>,
-    force_restart: bool,
+    ctx: &ProvisionCtx<'_>,
 ) -> Result<Value, HostError> {
-    let sandbox_id = ensure_vm_running(host, cfg, ttl).await?;
+    let (sandbox_id, mut lease_grant) =
+        ensure_vm_running_with_lease(host, cfg, &ctx.policy, ctx.op_ttl_secs).await?;
     let opts = provision::EnsureProxyOpts {
         sandbox_id: &sandbox_id,
-        idle_secs: ttl,
-        session_id,
-        force_restart,
+        idle_secs: ctx.idle_secs,
+        session_id: ctx.session_id,
+        force_restart: ctx.force_restart,
     };
-    ensure_proxy_with_recovery(host, cfg, &opts).await?;
-    report_status(host, cfg, session_id, "Connecting to Boat.dev...").await;
+    let mut lease_ctx = LeaseRunCtx {
+        sandbox_id: &sandbox_id,
+        lease: &mut lease_grant,
+        policy: &ctx.policy,
+        op_ttl_secs: ctx.op_ttl_secs,
+    };
+    ensure_proxy_with_recovery(host, cfg, &opts, &mut lease_ctx).await?;
+    report_status(host, cfg, ctx.session_id, "Connecting to Boat.dev...").await;
     let hosted_url = expose_proxy_port(host, cfg, &sandbox_id).await?;
     let cached = BoatAcpVmState {
         sandbox_id,
         endpoint_url: Some(hosted_url.clone()),
         verified_at_ms: now_epoch_ms(),
+        archive_after_ms: Some(lease_grant.effective_deadline_ms),
     };
     let _ = store::put(host, NAMESPACE, STATE_KEY, &cached).await;
     encode(&build_endpoint(cfg, hosted_url))
@@ -435,8 +525,16 @@ async fn ensure_proxy_with_recovery<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
     opts: &provision::EnsureProxyOpts<'_>,
+    lease_ctx: &mut LeaseRunCtx<'_>,
 ) -> Result<(), HostError> {
-    match provision::ensure_proxy_ready(host, cfg, opts).await {
+    let first = lease::run_with_lease_renewal(
+        host,
+        cfg,
+        lease_ctx,
+        provision::ensure_proxy_ready(host, cfg, opts),
+    )
+    .await;
+    match first {
         Ok(()) => Ok(()),
         Err(err) if err.code == "boat_sandbox_unresponsive" => {
             report_status(
@@ -446,8 +544,27 @@ async fn ensure_proxy_with_recovery<H: Host>(
                 "Restarting unresponsive Boat.dev VM...",
             )
             .await;
-            restart_sandbox(host, cfg, opts.sandbox_id, opts.idle_secs).await?;
-            provision::ensure_proxy_ready(host, cfg, opts).await
+            let ready =
+                restart_sandbox(host, cfg, opts.sandbox_id, lease_ctx.op_ttl_secs, lease_ctx.policy)
+                    .await?;
+            *lease_ctx.lease = lease::ensure_active_lease(
+                host,
+                cfg,
+                &EnsureLeaseReq {
+                    sandbox_id: opts.sandbox_id,
+                    record: &ready,
+                    op_ttl_secs: lease_ctx.op_ttl_secs,
+                    force_extend: false,
+                },
+            )
+            .await?;
+            lease::run_with_lease_renewal(
+                host,
+                cfg,
+                lease_ctx,
+                provision::ensure_proxy_ready(host, cfg, opts),
+            )
+            .await
         }
         Err(err) => Err(err),
     }
@@ -458,13 +575,15 @@ async fn restart_sandbox<H: Host>(
     cfg: &BoatAcpConfig,
     sandbox_id: &str,
     ttl_seconds: u64,
-) -> Result<(), HostError> {
+    policy: &LeasePolicy,
+) -> Result<SandboxRecord, HostError> {
     let stop_path = format!("/sandboxes/{sandbox_id}/stop");
     let _ = boat_json(host, cfg, "POST", &stop_path, Some(json!({}))).await;
     let resume_path = format!("/sandboxes/{sandbox_id}/resume");
     let body = json!({ "type": cfg.machine_type, "ttlSeconds": ttl_seconds });
-    let _ = boat_json(host, cfg, "POST", &resume_path, Some(body)).await?;
-    Ok(())
+    let resumed = boat_json(host, cfg, "POST", &resume_path, Some(body)).await?;
+    let initial = lease::parse_sandbox_record(&resumed);
+    lease::wait_for_vm_ready(host, cfg, sandbox_id, Some(initial), policy).await
 }
 
 pub(crate) async fn report_status<H: Host>(
@@ -509,19 +628,22 @@ async fn ensure_proxy_token<H: Host>(
     Ok(())
 }
 
-async fn ensure_vm_running<H: Host>(
+async fn ensure_vm_running_with_lease<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
-    ttl_seconds: u64,
-) -> Result<String, HostError> {
+    policy: &LeasePolicy,
+    op_ttl_secs: u64,
+) -> Result<(String, LeaseGrant), HostError> {
     if let Some(state) = store::get::<BoatAcpVmState, _>(host, NAMESPACE, STATE_KEY).await?
         && !state.sandbox_id.is_empty()
-        && let Some(sand) = get_sandbox(host, cfg, &state.sandbox_id).await?
+        && let Some(record) = get_sandbox_record(host, cfg, &state.sandbox_id).await?
     {
-        wake_or_extend(host, cfg, &state.sandbox_id, &sand, ttl_seconds).await?;
-        return Ok(state.sandbox_id);
+        let grant =
+            wake_and_lease_existing(host, cfg, &state.sandbox_id, &record, (policy, op_ttl_secs))
+                .await?;
+        return Ok((state.sandbox_id, grant));
     }
-    if let Some((existing_id, existing_state)) = find_existing_acp_sandbox(host, cfg).await {
+    if let Some((existing_id, existing_rec)) = find_existing_acp_sandbox(host, cfg).await {
         store::put(
             host,
             NAMESPACE,
@@ -530,31 +652,55 @@ async fn ensure_vm_running<H: Host>(
                 sandbox_id: existing_id.clone(),
                 endpoint_url: None,
                 verified_at_ms: 0,
+                archive_after_ms: existing_rec.archive_after_ms,
             },
         )
         .await?;
-        wake_or_extend(host, cfg, &existing_id, &existing_state, ttl_seconds).await?;
-        return Ok(existing_id);
+        let grant = wake_and_lease_existing(
+            host,
+            cfg,
+            &existing_id,
+            &existing_rec,
+            (policy, op_ttl_secs),
+        )
+        .await?;
+        return Ok((existing_id, grant));
     }
-    create_acp_sandbox(host, cfg, ttl_seconds).await
+    create_acp_sandbox(host, cfg, policy, op_ttl_secs).await
 }
 
-async fn wake_or_extend<H: Host>(
+async fn wake_and_lease_existing<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
     sandbox_id: &str,
-    state: &str,
-    ttl_seconds: u64,
-) -> Result<(), HostError> {
-    if matches!(state, "stopped" | "archived") {
-        let body = json!({ "type": cfg.machine_type, "ttlSeconds": ttl_seconds });
+    record: &SandboxRecord,
+    lease_cfg: (&LeasePolicy, u64),
+) -> Result<LeaseGrant, HostError> {
+    let (policy, op_ttl_secs) = lease_cfg;
+    let (ready_rec, force_extend) = if matches!(record.state.as_str(), "stopped" | "archived") {
+        let body = json!({ "type": cfg.machine_type, "ttlSeconds": op_ttl_secs });
         let path = format!("/sandboxes/{sandbox_id}/resume");
-        let _ = boat_json(host, cfg, "POST", &path, Some(body)).await?;
+        let resumed = boat_json(host, cfg, "POST", &path, Some(body)).await?;
+        let initial = lease::parse_sandbox_record(&resumed);
+        let ready = lease::wait_for_vm_ready(host, cfg, sandbox_id, Some(initial), policy).await?;
+        (ready, false)
+    } else if lease::is_waking_state(&record.state) {
+        let ready = lease::wait_for_vm_ready(host, cfg, sandbox_id, None, policy).await?;
+        (ready, true)
     } else {
-        let path = format!("/sandboxes/{sandbox_id}/extend");
-        let _ = boat_json(host, cfg, "POST", &path, Some(json!({ "ttlSeconds": ttl_seconds }))).await;
-    }
-    Ok(())
+        (record.clone(), true)
+    };
+    lease::ensure_active_lease(
+        host,
+        cfg,
+        &EnsureLeaseReq {
+            sandbox_id,
+            record: &ready_rec,
+            op_ttl_secs,
+            force_extend,
+        },
+    )
+    .await
 }
 
 const ACP_SANDBOX_NAME: &str = "Nacho ACP Proxy";
@@ -562,12 +708,13 @@ const ACP_SANDBOX_NAME: &str = "Nacho ACP Proxy";
 async fn create_acp_sandbox<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
-    ttl_seconds: u64,
-) -> Result<String, HostError> {
+    policy: &LeasePolicy,
+    op_ttl_secs: u64,
+) -> Result<(String, LeaseGrant), HostError> {
     let mut body = json!({
         "name": ACP_SANDBOX_NAME,
         "type": cfg.machine_type,
-        "ttlSeconds": ttl_seconds,
+        "ttlSeconds": op_ttl_secs,
         "labels": { "nacho_managed": "true", "nacho_acp_proxy": "true" }
     });
     if let Some(snap) = cfg.snapshot_name.as_deref().filter(|s| !s.trim().is_empty())
@@ -576,13 +723,14 @@ async fn create_acp_sandbox<H: Host>(
         obj.insert("from".to_owned(), Value::String(snap.trim().to_owned()));
     }
     let created = boat_json(host, cfg, "POST", "/sandboxes", Some(body)).await?;
-    let id = created
-        .get("sandbox")
-        .and_then(|s| s.get("id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| HostError::new("boat_acp", "Boat create did not return sandbox.id"))?
-        .to_owned();
+    let initial = lease::parse_sandbox_record(&created);
+    if initial.id.is_empty() {
+        return Err(HostError::new(
+            "boat_acp",
+            "Boat create did not return sandbox.id",
+        ));
+    }
+    let id = initial.id.clone();
     store::put(
         host,
         NAMESPACE,
@@ -591,16 +739,29 @@ async fn create_acp_sandbox<H: Host>(
             sandbox_id: id.clone(),
             endpoint_url: None,
             verified_at_ms: 0,
+            archive_after_ms: initial.archive_after_ms,
         },
     )
     .await?;
-    Ok(id)
+    let ready = lease::wait_for_vm_ready(host, cfg, &id, Some(initial), policy).await?;
+    let grant = lease::ensure_active_lease(
+        host,
+        cfg,
+        &EnsureLeaseReq {
+            sandbox_id: &id,
+            record: &ready,
+            op_ttl_secs,
+            force_extend: false,
+        },
+    )
+    .await?;
+    Ok((id, grant))
 }
 
 async fn find_existing_acp_sandbox<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
-) -> Option<(String, String)> {
+) -> Option<(String, SandboxRecord)> {
     let resp = send_boat(host, cfg, "GET", "/sandboxes", None).await.ok()?;
     if resp.status >= 400 {
         return None;
@@ -625,27 +786,29 @@ fn is_acp_proxy_sandbox(item: &Value) -> bool {
     by_label || by_name
 }
 
-fn pick_acp_sandbox(sandboxes: &[Value]) -> Option<(String, String)> {
-    let mut fallback: Option<(String, String)> = None;
+fn pick_acp_sandbox(sandboxes: &[Value]) -> Option<(String, SandboxRecord)> {
+    let mut fallback: Option<(String, SandboxRecord)> = None;
     for item in sandboxes {
         if !is_acp_proxy_sandbox(item) {
             continue;
         }
-        let Some(id) = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let rec = lease::parse_sandbox_record(item);
+        if rec.id.is_empty() {
             continue;
+        }
+        let state = if rec.state.is_empty() {
+            "stopped"
+        } else {
+            rec.state.as_str()
         };
-        let state = item
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("stopped");
         if matches!(state, "deleted" | "destroyed" | "deleting" | "error") {
             continue;
         }
-        if matches!(state, "ready" | "running" | "starting") {
-            return Some((id.to_owned(), state.to_owned()));
+        if lease::is_active_state(state) || lease::is_waking_state(state) {
+            return Some((rec.id.clone(), rec));
         }
         if fallback.is_none() {
-            fallback = Some((id.to_owned(), state.to_owned()));
+            fallback = Some((rec.id.clone(), rec));
         }
     }
     fallback
@@ -684,17 +847,18 @@ async fn sleep<H: Host>(host: &H) -> Result<Value, HostError> {
             sandbox_id: state.sandbox_id,
             endpoint_url: None,
             verified_at_ms: 0,
+            archive_after_ms: None,
         };
         let _ = store::put(host, NAMESPACE, STATE_KEY, &cleared).await;
     }
     Ok(Value::Null)
 }
 
-async fn get_sandbox<H: Host>(
+pub(crate) async fn get_sandbox_record<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
     sandbox_id: &str,
-) -> Result<Option<String>, HostError> {
+) -> Result<Option<SandboxRecord>, HostError> {
     let path = format!("/sandboxes/{sandbox_id}");
     let resp = send_boat(host, cfg, "GET", &path, None).await?;
     if resp.status == 404 {
@@ -705,11 +869,11 @@ async fn get_sandbox<H: Host>(
     }
     let val: Value = serde_json::from_str(&resp.body)
         .map_err(|err| HostError::new("boat_decode", err.to_string()))?;
-    Ok(val
-        .get("sandbox")
-        .and_then(|s| s.get("state"))
-        .and_then(Value::as_str)
-        .map(str::to_owned))
+    let record = lease::parse_sandbox_record(&val);
+    if record.state.is_empty() && record.id.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(record))
 }
 
 const DEFAULT_BOAT_API_TIMEOUT_MS: u64 = 30_000;
@@ -1024,14 +1188,14 @@ fn random_bytes_32() -> Option<[u8; 32]> {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     js_sys::Date::now() as u64
 }
 

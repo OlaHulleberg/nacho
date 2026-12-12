@@ -29,6 +29,11 @@ struct FakeHost {
     last_boat_timeout_ms: Mutex<Option<u64>>,
     vm_commands: Mutex<Vec<String>>,
     vm_cmd_responses: Mutex<Vec<Value>>,
+    resumed_ids: Mutex<Vec<String>>,
+    http_log: Mutex<Vec<(String, String, Option<Value>)>>,
+    acp_state_sequence: Mutex<Vec<String>>,
+    fail_patch_status: Mutex<Option<u16>>,
+    patch_archive_after: Mutex<Option<String>>,
 }
 
 impl FakeHost {
@@ -69,6 +74,28 @@ impl FakeHost {
             return self.handle_health_probe(&req);
         }
         *self.last_boat_timeout_ms.lock().unwrap() = req.timeout_ms;
+        let parsed_body = req
+            .body
+            .as_deref()
+            .and_then(|b| serde_json::from_str::<Value>(b).ok());
+        self.http_log
+            .lock()
+            .unwrap()
+            .push((req.method.clone(), req.url.clone(), parsed_body));
+        if req.method == "PATCH"
+            && let Some(status) = *self.fail_patch_status.lock().unwrap()
+        {
+            return encode(&HttpResponse {
+                status,
+                headers: BTreeMap::new(),
+                body: json!({
+                    "ok": false,
+                    "status": status,
+                    "message": "lease renewal rejected"
+                })
+                .to_string(),
+            });
+        }
         if req.url.ends_with("/commands") {
             self.record_vm_command(&req);
             let mut fail_once = self.fail_first_cmd_504.lock().unwrap();
@@ -95,37 +122,90 @@ impl FakeHost {
         })
     }
 
+    fn next_acp_state(&self) -> String {
+        let mut seq = self.acp_state_sequence.lock().unwrap();
+        if !seq.is_empty() {
+            return seq.remove(0);
+        }
+        "ready".to_owned()
+    }
+
+    fn is_resumed(&self, id: &str) -> bool {
+        self.resumed_ids.lock().unwrap().iter().any(|item| item == id)
+    }
+
+    fn route_sandbox_get(&self, url: &str) -> Value {
+        if url.ends_with("/sandboxes") {
+            return json!({ "ok": true, "sandboxes": self.listed_sandboxes.lock().unwrap().clone() });
+        }
+        if url.contains("/sandboxes/bx_archived_1") {
+            let state = if self.is_resumed("bx_archived_1") {
+                "ready"
+            } else {
+                "archived"
+            };
+            return json!({ "ok": true, "sandbox": { "id": "bx_archived_1", "state": state } });
+        }
+        if url.contains("/sandboxes/bx_existing_auth") {
+            let state = if self.is_resumed("bx_existing_auth") {
+                "ready"
+            } else {
+                "stopped"
+            };
+            return json!({ "ok": true, "sandbox": { "id": "bx_existing_auth", "state": state } });
+        }
+        let state = self.next_acp_state();
+        json!({ "ok": true, "sandbox": { "id": "bx_acp_1", "state": state } })
+    }
+
+    fn route_sandbox_patch(&self) -> Value {
+        let mut sandbox = json!({ "id": "bx_acp_1", "state": "ready" });
+        if let Some(ts) = self.patch_archive_after.lock().unwrap().clone()
+            && let Some(obj) = sandbox.as_object_mut()
+        {
+            obj.insert("archiveAfter".to_owned(), Value::String(ts));
+        }
+        json!({ "ok": true, "sandbox": sandbox })
+    }
+
     fn route_boat_request(&self, req: &HttpRequest) -> Value {
+        if req.method == "GET" {
+            return self.route_sandbox_get(&req.url);
+        }
+        if req.method == "PATCH" && req.url.contains("/sandboxes/") {
+            return self.route_sandbox_patch();
+        }
         if req.method == "POST" && req.url.ends_with("/sandboxes") {
             let payload: Value = serde_json::from_str(req.body.as_deref().unwrap_or("{}")).unwrap();
             assert_eq!(payload["name"], json!("Nacho ACP Proxy"));
             *self.created_count.lock().unwrap() += 1;
-            json!({ "ok": true, "sandbox": { "id": "bx_acp_1", "state": "ready" } })
-        } else if req.method == "GET" && req.url.ends_with("/sandboxes") {
-            json!({ "ok": true, "sandboxes": self.listed_sandboxes.lock().unwrap().clone() })
-        } else if req.method == "GET" && req.url.contains("/sandboxes/bx_acp_1") {
-            json!({ "ok": true, "sandbox": { "id": "bx_acp_1", "state": "ready" } })
-        } else if req.method == "GET" && req.url.contains("/sandboxes/bx_archived_1") {
-            json!({ "ok": true, "sandbox": { "id": "bx_archived_1", "state": "archived" } })
-        } else if req.url.ends_with("/host") {
+            let state = self.next_acp_state();
+            return json!({ "ok": true, "sandbox": { "id": "bx_acp_1", "state": state } });
+        }
+        if req.url.ends_with("/host") {
             let payload: Value = serde_json::from_str(req.body.as_deref().unwrap_or("{}")).unwrap();
             assert_eq!(payload["public"], json!(true));
-            json!({
+            return json!({
                 "ok": true,
                 "url": "https://bx-acp-1-7430.on.boat.dev",
                 "isProtected": false
-            })
-        } else if req.url.ends_with("/stop") {
-            *self.stopped.lock().unwrap() = true;
-            json!({ "ok": true })
-        } else if req.url.ends_with("/resume") {
-            *self.resumed.lock().unwrap() += 1;
-            json!({ "ok": true })
-        } else if req.url.ends_with("/commands") {
-            self.next_vm_cmd_response()
-        } else {
-            json!({ "ok": true })
+            });
         }
+        if req.url.ends_with("/stop") {
+            *self.stopped.lock().unwrap() = true;
+            return json!({ "ok": true });
+        }
+        if req.url.ends_with("/resume") {
+            *self.resumed.lock().unwrap() += 1;
+            if let Some(id) = req.url.strip_suffix("/resume").and_then(|u| u.rsplit('/').next()) {
+                self.resumed_ids.lock().unwrap().push(id.to_owned());
+            }
+            return json!({ "ok": true });
+        }
+        if req.url.ends_with("/commands") {
+            return self.next_vm_cmd_response();
+        }
+        json!({ "ok": true })
     }
 }
 
@@ -505,6 +585,155 @@ fn force_refresh_restarts_proxy_and_skips_synthetic_loop_status() {
         cmds.iter()
             .any(|c| c.contains("Authorization: Bearer $NACHO_ACP_TOKEN"))
     );
+}
+
+#[test]
+fn iso_timestamp_and_shorter_grant_renewal_schedule() {
+    use crate::lease::{
+        LeaseGrant, LeasePolicy, next_renewal_delay_ms, parse_iso_epoch_ms, verify_lease_response,
+    };
+
+    assert_eq!(parse_iso_epoch_ms("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(parse_iso_epoch_ms("1970-01-01T00:01:00.25Z"), Some(60_250));
+    assert_eq!(
+        parse_iso_epoch_ms("1970-01-01T02:00:00+02:00"),
+        Some(0)
+    );
+    assert_eq!(parse_iso_epoch_ms("not-a-timestamp"), None);
+
+    let cfg = api::BoatAcpConfig::default();
+    let policy = LeasePolicy::from_config(&cfg);
+    assert_eq!(policy.active_ttl_secs(60), 300);
+    assert_eq!(policy.renew_interval_ms, 60_000);
+    assert_eq!(policy.ready_poll_interval_ms, 1_000);
+    assert_eq!(policy.ready_timeout_ms, 90_000);
+
+    let now_ms = 1_700_000_000_000_u64;
+    let short_grant = LeaseGrant {
+        archive_after: None,
+        archive_after_ms: Some(now_ms + 90_000),
+        granted_window_ms: 90_000,
+        effective_deadline_ms: now_ms + 90_000,
+    };
+    assert_eq!(next_renewal_delay_ms(&short_grant, &policy, now_ms), 45_000);
+
+    let full_grant = LeaseGrant {
+        archive_after: None,
+        archive_after_ms: Some(now_ms + 300_000),
+        granted_window_ms: 300_000,
+        effective_deadline_ms: now_ms + 300_000,
+    };
+    assert_eq!(next_renewal_delay_ms(&full_grant, &policy, now_ms), 60_000);
+
+    let expired = verify_lease_response(
+        "bx_1",
+        &json!({ "sandbox": { "id": "bx_1", "state": "ready", "archiveAfter": "2020-01-01T00:00:00Z" } }),
+        300,
+        now_ms,
+    )
+    .unwrap_err();
+    assert_eq!(expired.code, "boat_lease_expired");
+
+    let denied = verify_lease_response(
+        "bx_1",
+        &json!({ "sandbox": { "id": "bx_1", "state": "archived" } }),
+        300,
+        now_ms,
+    )
+    .unwrap_err();
+    assert_eq!(denied.code, "boat_lease_denied");
+}
+
+#[test]
+fn ensure_endpoint_uses_patch_extend_only_waits_ready_and_surfaces_renewal_error() {
+    let host = FakeHost::default();
+    *host.acp_state_sequence.lock().unwrap() = vec![
+        "provisioning".to_owned(),
+        "starting".to_owned(),
+        "ready".to_owned(),
+    ];
+    host.kv.lock().unwrap().insert(
+        (
+            crate::manifest::NAMESPACE.to_owned(),
+            crate::manifest::CONFIG_KEY.to_owned(),
+        ),
+        json!({
+            "api_key": "boat_test_key",
+            "ready_poll_interval_ms": 1,
+            "ready_timeout_ms": 1000
+        }),
+    );
+    let _ = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "ensure_endpoint",
+        encode(&EnsureAcpEndpointReq {
+            session_id: "s-ready".to_owned(),
+            idle_timeout_secs: 60,
+            force_refresh: false,
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    let log = host.http_log.lock().unwrap().clone();
+    assert!(log.iter().all(|(_, u, _)| !u.ends_with("/extend")));
+    let create_body = log
+        .iter()
+        .find(|(m, u, _)| m == "POST" && u.ends_with("/sandboxes"))
+        .and_then(|(_, _, b)| b.as_ref())
+        .unwrap();
+    assert_eq!(create_body["ttlSeconds"], json!(300));
+    let patch_body = log
+        .iter()
+        .find(|(m, u, _)| m == "PATCH" && u.ends_with("/sandboxes/bx_acp_1"))
+        .and_then(|(_, _, b)| b.as_ref())
+        .unwrap();
+    assert_eq!(patch_body["ttlSeconds"], json!(300));
+    assert_eq!(patch_body["extendOnly"], json!(true));
+
+    *host.fail_patch_status.lock().unwrap() = Some(500);
+    let err = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "ensure_endpoint",
+        encode(&EnsureAcpEndpointReq {
+            session_id: "s-fail".to_owned(),
+            idle_timeout_secs: 60,
+            force_refresh: true,
+        })
+        .unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "boat_acp_http");
+}
+
+#[test]
+fn passive_peek_never_renews_or_wakes_and_returns_null_when_archived() {
+    let host = FakeHost::default();
+    block_on(api::mount(&host)).unwrap();
+    host.kv.lock().unwrap().insert(
+        (
+            crate::manifest::NAMESPACE.to_owned(),
+            crate::manifest::STATE_KEY.to_owned(),
+        ),
+        json!({
+            "sandbox_id": "bx_acp_1",
+            "endpoint_url": "https://bx-acp-1-7430.on.boat.dev",
+            "verified_at_ms": 1
+        }),
+    );
+    *host.acp_state_sequence.lock().unwrap() = vec!["ready".to_owned(), "archived".to_owned()];
+
+    let awake = block_on(api::dispatch(&host, SERVICE, "peek_endpoint", Value::Null)).unwrap();
+    assert!(!awake.is_null());
+
+    let asleep = block_on(api::dispatch(&host, SERVICE, "peek_endpoint", Value::Null)).unwrap();
+    assert!(asleep.is_null());
+
+    let log = host.http_log.lock().unwrap().clone();
+    assert!(log.iter().all(|(m, _, _)| m == "GET"));
+    assert_eq!(*host.resumed.lock().unwrap(), 0);
+    assert_eq!(*host.created_count.lock().unwrap(), 0);
 }
 
 #[cfg(all(feature = "native", unix))]

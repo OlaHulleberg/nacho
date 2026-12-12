@@ -2,11 +2,25 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::exec::ComputeTier;
 
-use crate::client::{self, BoatConfig, BoatLimitsRes, BoatSandboxRecord};
+use crate::client::{self, BoatConfig, BoatLimitsRes, BoatSandboxRecord, CreateSandboxSpec};
 use crate::host::{Host, HostError};
 use crate::hydrate::BoatSessionState;
+use crate::lease::{self, LeasePolicy};
 use crate::manifest::{CONFIG_KEY, NAMESPACE, SESSIONS_NAMESPACE};
 use crate::store;
+
+pub(crate) struct SessionReadyReq<'a> {
+    pub session_id: &'a str,
+    pub compute_tier: Option<ComputeTier>,
+    pub policy: &'a LeasePolicy,
+    pub op_ttl_secs: u64,
+}
+
+pub(crate) struct ReadySession {
+    pub state: BoatSessionState,
+    pub record: BoatSandboxRecord,
+    pub reused: bool,
+}
 
 struct TierIntent {
     requested: Option<ComputeTier>,
@@ -16,22 +30,22 @@ struct TierIntent {
 pub(crate) async fn ensure_session_ready<H: Host>(
     host: &H,
     cfg: &mut BoatConfig,
-    session_id: &str,
-    compute_tier: Option<ComputeTier>,
-) -> Result<BoatSessionState, HostError> {
-    let existing = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, session_id).await?;
+    req: &SessionReadyReq<'_>,
+) -> Result<ReadySession, HostError> {
+    let existing =
+        store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, req.session_id).await?;
     let next_generation = existing
         .as_ref()
         .map_or(0, |s| s.generation.saturating_add(1));
-    let desired = tier_to_machine(compute_tier, &cfg.machine_type);
+    let desired = tier_to_machine(req.compute_tier, &cfg.machine_type);
     let intent = TierIntent {
-        requested: compute_tier,
+        requested: req.compute_tier,
         candidates: candidate_machines(desired, &cfg.available_machine_types),
     };
     if let Some(existing) = existing
         && let Some(record) = client::get_sandbox(host, cfg, &existing.sandbox_id).await?
         && let Some(reused) =
-            reuse_or_resize_session(host, cfg, session_id, existing, (&record, &intent)).await?
+            reuse_or_resize_session(host, cfg, existing, req, (&record, &intent)).await?
     {
         return Ok(reused);
     }
@@ -41,8 +55,10 @@ pub(crate) async fn ensure_session_ready<H: Host>(
         .map_or("small", String::as_str)
         .to_owned();
     let (created, resolved) =
-        create_with_fallback(host, cfg, session_id, next_generation, &intent.candidates).await?;
+        create_with_fallback(host, cfg, req, next_generation, &intent.candidates).await?;
     record_fallback_cap(host, cfg, &target, &resolved).await;
+    let ready_record =
+        lease::wait_for_vm_ready(host, cfg, &created.id, Some(created.clone()), req.policy).await?;
     let state = BoatSessionState {
         sandbox_id: created.id,
         generation: next_generation,
@@ -50,62 +66,104 @@ pub(crate) async fn ensure_session_ready<H: Host>(
         hydrated: false,
         synced_hashes: BTreeMap::new(),
     };
-    store::put(host, SESSIONS_NAMESPACE, session_id, &state).await?;
-    Ok(state)
+    store::put(host, SESSIONS_NAMESPACE, req.session_id, &state).await?;
+    Ok(ReadySession {
+        state,
+        record: ready_record,
+        reused: false,
+    })
 }
 
 async fn reuse_or_resize_session<H: Host>(
     host: &H,
     cfg: &mut BoatConfig,
-    session_id: &str,
     mut existing: BoatSessionState,
+    req: &SessionReadyReq<'_>,
     ctx: (&BoatSandboxRecord, &TierIntent),
-) -> Result<Option<BoatSessionState>, HostError> {
+) -> Result<Option<ReadySession>, HostError> {
     let (record, intent) = ctx;
     let current = effective_session_machine(&existing, record, cfg).to_owned();
     let target = intent.candidates.first().map_or("small", String::as_str);
     if client::is_active_state(&record.state) || client::is_waking_state(&record.state) {
         if intent.requested.is_some() && machine_rank(target) > machine_rank(&current) {
             client::stop_sandbox(host, cfg, &existing.sandbox_id).await?;
-            let resolved =
-                resume_with_fallback(host, cfg, &existing.sandbox_id, &intent.candidates).await?;
-            record_fallback_cap(host, cfg, target, &resolved).await;
-            existing.machine_type = resolved;
-            store::put(host, SESSIONS_NAMESPACE, session_id, &existing).await?;
-            return Ok(Some(existing));
+            return resume_and_save_session(host, cfg, existing, req, (&intent.candidates, target))
+                .await
+                .map(Some);
         }
+        let ready = if client::is_waking_state(&record.state) {
+            lease::wait_for_vm_ready(
+                host,
+                cfg,
+                &existing.sandbox_id,
+                Some(record.clone()),
+                req.policy,
+            )
+            .await?
+        } else {
+            record.clone()
+        };
         if existing.machine_type != current {
             existing.machine_type = current;
-            store::put(host, SESSIONS_NAMESPACE, session_id, &existing).await?;
+            store::put(host, SESSIONS_NAMESPACE, req.session_id, &existing).await?;
         }
-        return Ok(Some(existing));
+        return Ok(Some(ReadySession {
+            state: existing,
+            record: ready,
+            reused: true,
+        }));
     }
     if matches!(record.state.as_str(), "stopped" | "archived") {
         let mut resume_candidates = intent.candidates.clone();
         if !resume_candidates.contains(&current) {
             resume_candidates.push(current);
         }
-        let resolved =
-            resume_with_fallback(host, cfg, &existing.sandbox_id, &resume_candidates).await?;
-        record_fallback_cap(host, cfg, target, &resolved).await;
-        existing.machine_type = resolved;
-        store::put(host, SESSIONS_NAMESPACE, session_id, &existing).await?;
-        return Ok(Some(existing));
+        return resume_and_save_session(host, cfg, existing, req, (&resume_candidates, target))
+            .await
+            .map(Some);
     }
     Ok(None)
+}
+
+async fn resume_and_save_session<H: Host>(
+    host: &H,
+    cfg: &mut BoatConfig,
+    mut existing: BoatSessionState,
+    req: &SessionReadyReq<'_>,
+    plan: (&[String], &str),
+) -> Result<ReadySession, HostError> {
+    let (candidates, target) = plan;
+    let (resumed, resolved) =
+        resume_with_fallback(host, cfg, &existing.sandbox_id, candidates, req.op_ttl_secs).await?;
+    let ready =
+        lease::wait_for_vm_ready(host, cfg, &existing.sandbox_id, resumed, req.policy).await?;
+    record_fallback_cap(host, cfg, target, &resolved).await;
+    existing.machine_type = resolved;
+    store::put(host, SESSIONS_NAMESPACE, req.session_id, &existing).await?;
+    Ok(ReadySession {
+        state: existing,
+        record: ready,
+        reused: false,
+    })
 }
 
 async fn create_with_fallback<H: Host>(
     host: &H,
     cfg: &BoatConfig,
-    session_id: &str,
+    req: &SessionReadyReq<'_>,
     generation: u64,
     candidates: &[String],
 ) -> Result<(BoatSandboxRecord, String), HostError> {
     let mut last_err = None;
     for (idx, machine) in candidates.iter().enumerate() {
-        let idem_key = format!("nacho-{session_id}-{machine}-g{generation}");
-        match client::create_sandbox(host, cfg, session_id, machine, &idem_key).await {
+        let idem_key = format!("nacho-{}-{machine}-g{generation}", req.session_id);
+        let spec = CreateSandboxSpec {
+            session_id: req.session_id,
+            machine_type: machine,
+            ttl_seconds: req.op_ttl_secs,
+            idem_key: &idem_key,
+        };
+        match client::create_sandbox(host, cfg, &spec).await {
             Ok(rec) => return Ok((rec, machine.clone())),
             Err(err) if idx + 1 < candidates.len() && is_tier_fallback_error(&err) => {
                 last_err = Some(err);
@@ -121,11 +179,12 @@ async fn resume_with_fallback<H: Host>(
     cfg: &BoatConfig,
     sandbox_id: &str,
     candidates: &[String],
-) -> Result<String, HostError> {
+    ttl_seconds: u64,
+) -> Result<(Option<BoatSandboxRecord>, String), HostError> {
     let mut last_err = None;
     for (idx, machine) in candidates.iter().enumerate() {
-        match client::resume_sandbox(host, cfg, sandbox_id, machine).await {
-            Ok(()) => return Ok(machine.clone()),
+        match client::resume_sandbox(host, cfg, sandbox_id, machine, ttl_seconds).await {
+            Ok(rec) => return Ok((rec, machine.clone())),
             Err(err) if idx + 1 < candidates.len() && is_tier_fallback_error(&err) => {
                 last_err = Some(err);
             }

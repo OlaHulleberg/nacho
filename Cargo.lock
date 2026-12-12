@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-host-boat"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -2142,7 +2142,9 @@ dependencies = [
  "nacho-sdk",
  "serde",
  "serde_json",
+ "tokio",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -2531,13 +2533,17 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
+ "js-sys",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
  "serde",
  "serde_json",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
