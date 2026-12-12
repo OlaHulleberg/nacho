@@ -187,3 +187,35 @@ fn find_scroll(node: &Value) -> Option<&Value> {
     }
     node["children"].as_array()?.iter().find_map(find_scroll)
 }
+
+fn find_by_id<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
+    if node["id"] == id {
+        return Some(node);
+    }
+    node["children"]
+        .as_array()?
+        .iter()
+        .find_map(|child| find_by_id(child, id))
+}
+
+#[test]
+fn updates_page_marks_updating_rows_and_update_all_button_as_loading() {
+    let host = catalog_host();
+    host.plugin_repos.lock().unwrap()["updating_plugins"] =
+        json!(["nacho.runtime.registry", "nacho.ui.registry"]);
+    assert!(action(&host, "set_plugin_tab", json!({"tab":"updates"})).ok);
+    let tree: Value = serde_json::from_str(&render(&host)).unwrap();
+    let root = &tree["root"];
+    assert_eq!(
+        find_by_id(root, "repos-update-all").unwrap()["loading"],
+        true
+    );
+    assert_eq!(
+        find_by_id(root, "repo-update-nacho.runtime.registry").unwrap()["loading"],
+        true
+    );
+    assert_eq!(
+        find_by_id(root, "repo-update-nacho.ui.registry").unwrap()["loading"],
+        true
+    );
+}

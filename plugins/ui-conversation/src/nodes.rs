@@ -150,6 +150,7 @@ pub(crate) struct Action {
     field_ids: Vec<String>,
     plugin_id: String,
     disabled: bool,
+    loading: bool,
 }
 
 impl Action {
@@ -166,6 +167,7 @@ impl Action {
             field_ids: Vec::new(),
             plugin_id: ID.to_owned(),
             disabled: false,
+            loading: false,
         }
     }
 
@@ -209,6 +211,11 @@ impl Action {
         self
     }
 
+    pub(crate) fn loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
+        self
+    }
+
     pub(crate) fn build(self) -> UiNode {
         UiNode::ActionButton {
             id: self.id,
@@ -222,6 +229,7 @@ impl Action {
             payload: self.payload,
             field_ids: self.field_ids,
             disabled: self.disabled,
+            loading: self.loading,
         }
     }
 }

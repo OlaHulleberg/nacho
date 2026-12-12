@@ -20,6 +20,7 @@ const AUTH_NAMESPACE: &str = "plugin_repos_auth";
 const SOURCES_KEY: &str = "sources";
 const SETTINGS_KEY: &str = "settings";
 const INSTALLED_KEY: &str = "installed";
+const UPDATING_KEY: &str = "updating_plugins";
 
 pub(crate) async fn load_sources<H: Host>(host: &H) -> Result<Vec<RepoSource>, HostError> {
     match kv_get(host, SOURCES_KEY).await? {
@@ -116,6 +117,28 @@ pub(crate) async fn save_installed<H: Host>(
     installed: &BTreeMap<String, InstalledRecord>,
 ) -> Result<(), HostError> {
     kv_put(host, INSTALLED_KEY, encode(installed)?).await
+}
+
+pub(crate) async fn load_updating<H: Host>(host: &H) -> Result<Vec<String>, HostError> {
+    match kv_get(host, UPDATING_KEY).await? {
+        Some(value) => decode(value),
+        None => Ok(Vec::new()),
+    }
+}
+
+pub(crate) async fn save_updating<H: Host>(
+    host: &H,
+    updating: &[String],
+) -> Result<(), HostError> {
+    if updating.is_empty() {
+        let _ = kv_delete_ns(host, NAMESPACE, UPDATING_KEY).await;
+        return Ok(());
+    }
+    kv_put(host, UPDATING_KEY, encode(&updating)?).await
+}
+
+pub(crate) async fn clear_updating<H: Host>(host: &H) {
+    let _ = kv_delete_ns(host, NAMESPACE, UPDATING_KEY).await;
 }
 
 pub(crate) async fn load_token<H: Host>(

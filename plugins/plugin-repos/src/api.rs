@@ -592,12 +592,14 @@ async fn build_state<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError
         .iter()
         .filter(|item| item.status == CatalogStatus::UpdateAvailable)
         .count();
+    let updating_plugins = store::load_updating(host).await.unwrap_or_default();
     Ok(PluginReposStateRes {
         sources,
         catalog,
         auto_update: settings.auto_update,
         contracts_version: host_version,
         updates_available,
+        updating_plugins,
     })
 }
 

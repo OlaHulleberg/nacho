@@ -82,6 +82,7 @@ impl<'a> Btn<'a> {
             payload: self.payload,
             field_ids: self.field_ids,
             disabled: false,
+            loading: false,
         }
     }
 }

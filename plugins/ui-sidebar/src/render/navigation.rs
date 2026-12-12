@@ -304,6 +304,7 @@ fn rename(sessions: &[SessionMeta], id: &str) -> Vec<UiNode> {
             payload: json!({}),
             field_ids: vec![field],
             disabled: false,
+            loading: false,
         },
     ]
 }

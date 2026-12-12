@@ -276,6 +276,8 @@ pub(crate) struct PluginReposStateRes {
     pub auto_update: bool,
     pub contracts_version: String,
     pub updates_available: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updating_plugins: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

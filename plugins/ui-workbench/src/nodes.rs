@@ -181,6 +181,7 @@ impl Action {
             payload: self.payload,
             field_ids: Vec::new(),
             disabled: false,
+            loading: false,
         }
     }
 }

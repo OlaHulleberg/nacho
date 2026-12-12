@@ -268,7 +268,7 @@ fn has_spinner(node: Option<&UiNode>) -> bool {
         return false;
     };
     match node {
-        UiNode::Spinner { .. } => true,
+        UiNode::Spinner { .. } | UiNode::ActionButton { loading: true, .. } => true,
         UiNode::Box { children, .. }
         | UiNode::Clickable { children, .. }
         | UiNode::Scroll { children, .. }

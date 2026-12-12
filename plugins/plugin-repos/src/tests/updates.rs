@@ -271,3 +271,59 @@ fn order_updates_sorts_topologically_breaks_cycles_and_places_plugin_repos_last(
         ]
     );
 }
+
+#[test]
+fn update_all_emits_updating_plugins_upfront_then_shrinks_one_by_one() {
+    let host = FakeHost::default();
+    install(&host, &["alpha", "beta", "gamma"]);
+    let plugins: Vec<_> = ["alpha", "beta", "gamma"]
+        .map(|id| {
+            let entry = plugin_entry(id, "2.0.0", "0.1.0", b"v2");
+            host.set_http(&entry.wasm_url, 200, STANDARD.encode(b"v2"));
+            entry
+        })
+        .into();
+    publish(&host, ORIGIN, 1, plugins);
+    dispatch_state(&host, "refresh_repos", Value::Null);
+    host.emitted_updating.lock().unwrap().clear();
+
+    let state = dispatch_state(&host, "update_all", Value::Null);
+    assert!(state.updating_plugins.is_empty());
+    assert_eq!(state.updates_available, 0);
+    assert_eq!(
+        *host.emitted_updating.lock().unwrap(),
+        vec![
+            vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()],
+            vec!["beta".to_owned(), "gamma".to_owned()],
+            vec!["gamma".to_owned()],
+            Vec::<String>::new(),
+        ]
+    );
+}
+
+#[test]
+fn update_all_clears_updating_plugins_even_when_updates_fail() {
+    let host = FakeHost::default();
+    install(&host, &["broken", "good"]);
+    let plugins: Vec<_> = ["broken", "good"]
+        .map(|id| plugin_entry(id, "2.0.0", "0.1.0", b"good"))
+        .into();
+    host.set_http(&plugins[0].wasm_url, 200, STANDARD.encode(b"bad"));
+    host.set_http(&plugins[1].wasm_url, 200, STANDARD.encode(b"good"));
+    publish(&host, ORIGIN, 1, plugins);
+    dispatch_state(&host, "refresh_repos", Value::Null);
+    host.emitted_updating.lock().unwrap().clear();
+
+    let err = block_on(api::dispatch(&host, SERVICE, "update_all", Value::Null)).unwrap_err();
+    assert_eq!(err.code, "update_failed");
+    let state = dispatch_state(&host, "get_state", Value::Null);
+    assert!(state.updating_plugins.is_empty());
+    assert_eq!(
+        *host.emitted_updating.lock().unwrap(),
+        vec![
+            vec!["broken".to_owned(), "good".to_owned()],
+            vec!["good".to_owned()],
+            Vec::<String>::new(),
+        ]
+    );
+}

@@ -544,12 +544,18 @@ async fn reentrant_load_plugin_defers_instead_of_deadlocking() -> Result<(), Box
 
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let ver: String = kernel
+        match kernel
             .call_service("service.test.dependent", "version", Payload::empty())
-            .await?
-            .parse_json()?;
-        if ver == "0.2.0" {
-            break;
+            .await
+        {
+            Ok(payload) => {
+                let ver: String = payload.parse_json()?;
+                if ver == "0.2.0" {
+                    break;
+                }
+            }
+            Err(KernelError::ServiceNotFound(_)) => {}
+            Err(err) => return Err(err.into()),
         }
         assert!(Instant::now() < deadline, "deferred reload did not complete");
         tokio::time::sleep(Duration::from_millis(10)).await;

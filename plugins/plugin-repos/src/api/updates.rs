@@ -21,8 +21,12 @@ pub(super) async fn install_plugin<H: Host>(
     let pin = installed
         .get(&req.plugin_id)
         .filter(|_| method == "update_plugin" || req.repo_id.is_none());
-    install(host, &req, pin).await?;
-    emit_updated(host).await?;
+    let _ = store::save_updating(host, std::slice::from_ref(&req.plugin_id)).await;
+    let _ = emit_updated(host).await;
+    let outcome = install(host, &req, pin).await;
+    store::clear_updating(host).await;
+    let _ = emit_updated(host).await;
+    outcome?;
     build_state(host).await
 }
 
@@ -98,6 +102,12 @@ pub(super) async fn update_all<H: Host>(host: &H) -> Result<PluginReposStateRes,
     build_state(host).await
 }
 
+enum UpdateStep {
+    Updated,
+    Skipped,
+    Failed(String),
+}
+
 pub(super) async fn apply_available_updates<H: Host>(
     host: &H,
     automatic: bool,
@@ -110,41 +120,69 @@ pub(super) async fn apply_available_updates<H: Host>(
         .filter(|item| item.status == CatalogStatus::UpdateAvailable)
         .collect();
     let ordered = order_updates(pending);
+    if ordered.is_empty() {
+        store::clear_updating(host).await;
+        return Ok(());
+    }
+    let mut remaining_ids: Vec<String> = ordered.iter().map(|item| item.id.clone()).collect();
+    let _ = store::save_updating(host, &remaining_ids).await;
+    let _ = emit_updated(host).await;
+
     let mut updated = 0;
     let mut failures = Vec::new();
     for item in ordered {
-        let (repo_id, pin) = match resolve_update_target(&item, &state.sources, &installed) {
-            Ok(target) => target,
-            Err(message) => {
-                if !automatic {
-                    failures.push(message);
-                }
-                continue;
-            }
-        };
-        let req = InstallPluginReq {
-            plugin_id: item.id,
-            repo_id: Some(repo_id.clone()),
-        };
-        match install(host, &req, pin).await {
-            Ok(()) => updated += 1,
-            Err(err) => failures.push(format!("{} ({}): {}", req.plugin_id, repo_id, err.message)),
+        let plugin_id = item.id.clone();
+        match apply_single_update(host, item, &state.sources, &installed, automatic).await {
+            UpdateStep::Updated => updated += 1,
+            UpdateStep::Skipped => {}
+            UpdateStep::Failed(message) => failures.push(message),
         }
+        remaining_ids.retain(|id| id != &plugin_id);
+        let _ = store::save_updating(host, &remaining_ids).await;
+        let _ = emit_updated(host).await;
     }
-    if updated > 0 {
-        emit_updated(host).await?;
+    store::clear_updating(host).await;
+    finish_update_batch(updated, failures)
+}
+
+async fn apply_single_update<H: Host>(
+    host: &H,
+    item: CatalogPlugin,
+    sources: &[RepoSource],
+    installed: &BTreeMap<String, InstalledRecord>,
+    automatic: bool,
+) -> UpdateStep {
+    let (repo_id, pin) = match resolve_update_target(&item, sources, installed) {
+        Ok(target) => target,
+        Err(message) => {
+            return if automatic {
+                UpdateStep::Skipped
+            } else {
+                UpdateStep::Failed(message)
+            };
+        }
+    };
+    let req = InstallPluginReq {
+        plugin_id: item.id,
+        repo_id: Some(repo_id.clone()),
+    };
+    match install(host, &req, pin).await {
+        Ok(()) => UpdateStep::Updated,
+        Err(err) => UpdateStep::Failed(format!("{} ({}): {}", req.plugin_id, repo_id, err.message)),
     }
+}
+
+fn finish_update_batch(updated: usize, failures: Vec<String>) -> Result<(), HostError> {
     if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(HostError::new(
-            "update_failed",
-            format!(
-                "{updated} updated. Failed updates:\n{}",
-                failures.join("\n")
-            ),
-        ))
+        return Ok(());
     }
+    Err(HostError::new(
+        "update_failed",
+        format!(
+            "{updated} updated. Failed updates:\n{}",
+            failures.join("\n")
+        ),
+    ))
 }
 
 fn resolve_update_target<'a>(

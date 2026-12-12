@@ -318,6 +318,7 @@ fn btn(id: &str, label: &str, icon: &str, variant: ButtonVariant, action_id: &st
         payload: Value::Null,
         field_ids: Vec::new(),
         disabled: false,
+        loading: false,
     }
 }
 
@@ -340,5 +341,6 @@ fn btn_fields(
         payload: Value::Null,
         field_ids,
         disabled: false,
+        loading: false,
     }
 }
