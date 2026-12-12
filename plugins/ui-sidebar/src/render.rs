@@ -515,13 +515,6 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
         && (meta.studio.selected_session_id.as_deref() == Some(session.id.as_str())
             || meta.active_root_id == Some(session.id.as_str()));
     let group_id = format!("thread-row-{}", session.id);
-
-    let title = nodes::truncated_label(
-        truncate_label(&session.title, 31),
-        TextSize::Sm,
-        if selected { UiTone::Accent } else { UiTone::Default },
-        selected,
-    );
     let archiving = meta.sidebar_ui.archiving_session_id.as_deref() == Some(session.id.as_str());
     let animation = archiving.then_some(AnimationSpec {
         kind: AnimationKind::CollapseOut,
@@ -530,7 +523,8 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
         repeat: false,
         live: true,
     });
-    let bottom_row = thread_card_bottom(meta, session, &group_id);
+    let top_row = thread_card_top(session, &group_id, selected);
+    let bottom_row = thread_card_bottom(meta, session);
     UiNode::Clickable {
         id: format!("thread-{}", session.id),
         style: NodeStyle {
@@ -549,9 +543,32 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
         plugin_id: ID.to_owned(),
         action_id: "select_session".to_owned(),
         payload: json!({ "session_id": &session.id }),
-        children: vec![navigation::thread_heading(title, selected), bottom_row],
+        children: vec![top_row, bottom_row],
         context_menu: thread_context_menu(session),
     }
+}
+
+fn thread_card_top(session: &SessionMeta, group_id: &str, selected: bool) -> UiNode {
+    let max_chars = if selected { 25 } else { 26 };
+    let title = nodes::truncated_label(
+        truncate_label(&session.title, max_chars),
+        TextSize::Sm,
+        if selected { UiTone::Accent } else { UiTone::Default },
+        selected,
+    );
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            justify: Some(Justify::Between),
+            gap: Some(6),
+            ..NodeStyle::default()
+        },
+        vec![
+            navigation::thread_heading(title, selected),
+            archive_trigger(session, group_id),
+        ],
+    )
 }
 
 fn thread_context_menu(session: &SessionMeta) -> Vec<DropdownItem> {
@@ -666,7 +683,12 @@ fn archive_trigger(session: &SessionMeta, group_id: &str) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
+            width: Some(22),
+            height: Some(22),
+            align: Some(Align::Center),
+            justify: Some(Justify::Center),
             reveal_on_hover_group: Some(group_id.to_owned()),
+            overflow: Some(OverflowMode::Visible),
             ..NodeStyle::default()
         },
         vec![button],
@@ -699,7 +721,7 @@ fn thread_meta_left(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
     )
 }
 
-fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta, group_id: &str) -> UiNode {
+fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
     let left = thread_meta_left(meta, session);
     let mut right_items = Vec::new();
     if meta.running_ids.contains(&session.id) {
@@ -712,7 +734,6 @@ fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta, group_id: &s
         right_items.push(nodes::icon(icon, 11, UiTone::Muted));
         right_items.push(nodes::truncated_label(label, TextSize::Xs, UiTone::Muted, false));
     }
-    right_items.push(archive_trigger(session, group_id));
     let child_count = meta.child_counts.get(&session.id).copied().unwrap_or(0);
     if child_count > 0 {
         right_items.push(nodes::icon("bot", 12, UiTone::Warning));
@@ -726,15 +747,18 @@ fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta, group_id: &s
     if let Some(icon) = meta.provider_icon {
         right_items.push(nodes::icon(icon, 15, UiTone::Default));
     }
-    let right = nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            gap: Some(5),
-            ..NodeStyle::default()
-        },
-        right_items,
-    );
+    let mut children = vec![left];
+    if !right_items.is_empty() {
+        children.push(nodes::boxed(
+            NodeStyle {
+                axis: Axis::Horizontal,
+                align: Some(Align::Center),
+                gap: Some(5),
+                ..NodeStyle::default()
+            },
+            right_items,
+        ));
+    }
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -745,7 +769,7 @@ fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta, group_id: &s
             overflow: Some(OverflowMode::Hidden),
             ..NodeStyle::default()
         },
-        vec![left, right],
+        children,
     )
 }
 

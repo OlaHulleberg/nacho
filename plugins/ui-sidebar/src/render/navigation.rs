@@ -130,28 +130,30 @@ fn search_field_id(ui: &SidebarUiState) -> String {
 }
 
 pub(super) fn thread_heading(title: UiNode, selected: bool) -> UiNode {
-    if !selected {
-        return title;
+    let mut children = Vec::new();
+    if selected {
+        children.push(nodes::boxed(
+            NodeStyle {
+                width: Some(3),
+                height: Some(16),
+                radius: Some(2),
+                bg: Some(SurfaceBg::Accent),
+                ..Default::default()
+            },
+            vec![],
+        ));
     }
-    let indicator = nodes::boxed(
-        NodeStyle {
-            width: Some(3),
-            height: Some(16),
-            radius: Some(2),
-            bg: Some(SurfaceBg::Accent),
-            ..Default::default()
-        },
-        vec![],
-    );
+    children.push(title);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
             align: Some(Align::Center),
             gap: Some(6),
+            flex_grow: Some(1),
             overflow: Some(OverflowMode::Hidden),
             ..Default::default()
         },
-        vec![indicator, title],
+        children,
     )
 }
 
