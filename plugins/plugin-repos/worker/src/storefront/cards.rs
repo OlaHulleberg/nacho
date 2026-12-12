@@ -147,15 +147,56 @@ fn identity(entry: &PluginEntryView, group: &str) -> (String, String) {
 }
 
 fn safe_inline_svg(raw: &str) -> Option<&str> {
+    const CLOSE: &str = "</svg>";
+    const BLOCKED: &[&str] = &[
+        "<script",
+        "<foreignobject",
+        "<iframe",
+        "<object",
+        "<embed",
+        "<animate",
+        "<set",
+        "<use",
+        "javascript:",
+        "data:",
+        "&#",
+    ];
     let trimmed = raw.trim();
-    if !trimmed.starts_with("<svg") || !trimmed.ends_with("</svg>") {
+    if !trimmed.starts_with("<svg") || !trimmed.ends_with(CLOSE) {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("<script") || lower.contains("javascript:") || lower.contains(" on") {
+    if lower.find(CLOSE) != Some(lower.len().saturating_sub(CLOSE.len())) {
+        return None;
+    }
+    if BLOCKED.iter().any(|token| lower.contains(token)) || has_event_handler(&lower) {
         return None;
     }
     Some(trimmed)
+}
+
+fn has_event_handler(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for (idx, window) in bytes.windows(3).enumerate() {
+        let is_sep = window[0].is_ascii_whitespace() || matches!(window[0], b'/' | b'"' | b'\'');
+        if !is_sep || &window[1..3] != b"on" {
+            continue;
+        }
+        let mut pos = idx + 3;
+        while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+            pos += 1;
+        }
+        if pos == idx + 3 {
+            continue;
+        }
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b'=' {
+            return true;
+        }
+    }
+    false
 }
 
 fn encode(value: &str) -> String {

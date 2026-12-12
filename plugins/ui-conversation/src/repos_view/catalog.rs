@@ -300,7 +300,6 @@ fn card(item: &CatalogItemView, prefix: &str) -> UiNode {
         active: false,
         style: NodeStyle {
             height: Some(204),
-            full_height: true,
             overflow: Some(nacho_contracts::ui::OverflowMode::Hidden),
             gap: Some(10),
             padding_x: Some(17),
