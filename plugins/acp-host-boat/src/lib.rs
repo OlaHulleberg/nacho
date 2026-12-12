@@ -1,5 +1,6 @@
 mod api;
 mod host;
+mod lease;
 mod manifest;
 mod provision;
 mod store;

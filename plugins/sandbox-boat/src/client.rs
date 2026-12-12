@@ -22,6 +22,14 @@ pub(crate) struct BoatConfig {
     pub org: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_machine_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_active_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_renew_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_poll_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_timeout_ms: Option<u64>,
 }
 
 fn default_api_base() -> String {
@@ -135,6 +143,8 @@ pub(crate) struct BoatSandboxRecord {
     pub state: String,
     #[serde(default, rename = "type")]
     pub machine_type: Option<String>,
+    #[serde(default)]
+    pub archive_after: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -161,11 +171,21 @@ pub(crate) struct BoatCommandRes {
     pub finished_at: Option<String>,
 }
 
+const DEFAULT_BOAT_TIMEOUT_MS: u64 = 30_000;
+
 struct BoatCall<'a> {
     method: &'a str,
     path: &'a str,
     body: Option<Value>,
     idem_key: Option<&'a str>,
+    timeout_ms: Option<u64>,
+}
+
+pub(crate) struct CreateSandboxSpec<'a> {
+    pub session_id: &'a str,
+    pub machine_type: &'a str,
+    pub ttl_seconds: u64,
+    pub idem_key: &'a str,
 }
 
 pub(crate) async fn get_limits<H: Host>(
@@ -180,6 +200,7 @@ pub(crate) async fn get_limits<H: Host>(
             path: "/limits",
             body: None,
             idem_key: None,
+            timeout_ms: Some(DEFAULT_BOAT_TIMEOUT_MS),
         },
     )
     .await
@@ -188,16 +209,14 @@ pub(crate) async fn get_limits<H: Host>(
 pub(crate) async fn create_sandbox<H: Host>(
     host: &H,
     cfg: &BoatConfig,
-    session_id: &str,
-    machine_type: &str,
-    idem_key: &str,
+    spec: &CreateSandboxSpec<'_>,
 ) -> Result<BoatSandboxRecord, HostError> {
     let body = json!({
-        "type": machine_type,
-        "ttlSeconds": cfg.ttl_seconds.max(60),
+        "type": spec.machine_type,
+        "ttlSeconds": spec.ttl_seconds.max(1),
         "labels": {
             "nacho_managed": "true",
-            "nacho_session": sanitize_label(session_id),
+            "nacho_session": sanitize_label(spec.session_id),
         }
     });
     let env: BoatSandboxEnvelope = request_json(
@@ -207,7 +226,8 @@ pub(crate) async fn create_sandbox<H: Host>(
             method: "POST",
             path: "/sandboxes",
             body: Some(body),
-            idem_key: Some(idem_key),
+            idem_key: Some(spec.idem_key),
+            timeout_ms: Some(DEFAULT_BOAT_TIMEOUT_MS),
         },
     )
     .await?;
@@ -228,6 +248,7 @@ pub(crate) async fn get_sandbox<H: Host>(
             path: &path,
             body: None,
             idem_key: None,
+            timeout_ms: Some(DEFAULT_BOAT_TIMEOUT_MS),
         },
     )
     .await?;
@@ -247,13 +268,14 @@ pub(crate) async fn resume_sandbox<H: Host>(
     cfg: &BoatConfig,
     sandbox_id: &str,
     machine_type: &str,
-) -> Result<(), HostError> {
+    ttl_seconds: u64,
+) -> Result<Option<BoatSandboxRecord>, HostError> {
     let path = format!("/sandboxes/{sandbox_id}/resume");
     let body = json!({
         "type": machine_type,
-        "ttlSeconds": cfg.ttl_seconds.max(60),
+        "ttlSeconds": ttl_seconds.max(1),
     });
-    let _: Value = request_json(
+    let val: Value = request_json(
         host,
         cfg,
         BoatCall {
@@ -261,10 +283,41 @@ pub(crate) async fn resume_sandbox<H: Host>(
             path: &path,
             body: Some(body),
             idem_key: None,
+            timeout_ms: Some(DEFAULT_BOAT_TIMEOUT_MS),
         },
     )
     .await?;
-    Ok(())
+    let record = val
+        .get("sandbox")
+        .cloned()
+        .and_then(|s| serde_json::from_value::<BoatSandboxRecord>(s).ok())
+        .filter(|r| !r.state.is_empty() || !r.id.is_empty());
+    Ok(record)
+}
+
+pub(crate) async fn patch_sandbox_ttl<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    sandbox_id: &str,
+    ttl_seconds: u64,
+) -> Result<Value, HostError> {
+    let path = format!("/sandboxes/{sandbox_id}");
+    let body = json!({
+        "ttlSeconds": ttl_seconds.max(1),
+        "extendOnly": true,
+    });
+    request_json(
+        host,
+        cfg,
+        BoatCall {
+            method: "PATCH",
+            path: &path,
+            body: Some(body),
+            idem_key: None,
+            timeout_ms: Some(DEFAULT_BOAT_TIMEOUT_MS),
+        },
+    )
+    .await
 }
 
 pub(crate) async fn stop_sandbox<H: Host>(
@@ -281,6 +334,7 @@ pub(crate) async fn stop_sandbox<H: Host>(
             path: &path,
             body: Some(json!({})),
             idem_key: None,
+            timeout_ms: Some(DEFAULT_BOAT_TIMEOUT_MS),
         },
     )
     .await?;
@@ -308,6 +362,7 @@ pub(crate) async fn write_file<H: Host>(
             path: &endpoint,
             body: Some(body),
             idem_key: None,
+            timeout_ms: Some(60_000),
         },
     )
     .await?;
@@ -330,6 +385,7 @@ pub(crate) async fn delete_file<H: Host>(
             path: &endpoint,
             body: None,
             idem_key: None,
+            timeout_ms: Some(DEFAULT_BOAT_TIMEOUT_MS),
         },
     )
     .await?;
@@ -346,6 +402,11 @@ pub(crate) async fn run_command<H: Host>(
     body: Value,
 ) -> Result<BoatCommandRes, HostError> {
     let path = format!("/sandboxes/{sandbox_id}/commands");
+    let cmd_timeout_secs = body
+        .get("timeoutSeconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(60);
+    let timeout_ms = cmd_timeout_secs.saturating_add(30).saturating_mul(1_000);
     request_json(
         host,
         cfg,
@@ -354,6 +415,7 @@ pub(crate) async fn run_command<H: Host>(
             path: &path,
             body: Some(body),
             idem_key: None,
+            timeout_ms: Some(timeout_ms),
         },
     )
     .await
@@ -409,7 +471,7 @@ async fn send_raw<H: Host>(
         url,
         headers,
         body: body_str,
-        timeout_ms: None,
+        timeout_ms: call.timeout_ms,
     };
     call_json(host, services::HTTP, "request", &req).await
 }
@@ -436,7 +498,10 @@ pub(crate) fn is_active_state(state: &str) -> bool {
 }
 
 pub(crate) fn is_waking_state(state: &str) -> bool {
-    matches!(state, "provisioning" | "cloning" | "resuming")
+    matches!(
+        state,
+        "provisioning" | "cloning" | "resuming" | "starting" | "creating" | "pending" | "booting"
+    )
 }
 
 fn sanitize_label(raw: &str) -> String {

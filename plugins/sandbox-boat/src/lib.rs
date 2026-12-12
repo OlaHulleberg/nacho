@@ -3,6 +3,7 @@ mod cli;
 mod client;
 mod host;
 mod hydrate;
+mod lease;
 mod manifest;
 mod sizing;
 mod store;

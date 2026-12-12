@@ -16,11 +16,12 @@ use crate::cli;
 use crate::client::{self, BoatCommandRes, BoatConfig, BoatLimitsRes};
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::hydrate::{self, BoatSessionState};
+use crate::lease::{self, EnsureLeaseReq, LeasePolicy, LeaseRunCtx};
 use crate::manifest::{
     CONFIG_KEY, DEFAULT_API_BASE, DEFAULT_MACHINE_TYPE, DEFAULT_TTL_SECONDS, ID, NAMESPACE,
     PROVIDER_ID, SERVICE, SESSIONS_NAMESPACE, WORKSPACE_ROOT,
 };
-use crate::sizing;
+use crate::sizing::{self, SessionReadyReq};
 use crate::store;
 
 const INCLUDED_VM_SECONDS_20_PLAN: u64 = 2_000_000;
@@ -191,11 +192,39 @@ async fn import_config<H: Host>(host: &H, input: Value) -> Result<Value, HostErr
 
 async fn exec<H: Host>(host: &H, req: SandboxExecReq) -> Result<Value, HostError> {
     let mut cfg = require_config(host).await?;
-    let mut session =
-        sizing::ensure_session_ready(host, &mut cfg, &req.exec.session_id, req.exec.compute_tier)
-            .await?;
-    hydrate::ensure_workspace_synced(host, &cfg, &mut session, &req.exec, &req.pending_deletes)
-        .await?;
+    let policy = LeasePolicy::from_config(&cfg);
+    let idle_secs = cfg.ttl_seconds.max(lease::DEFAULT_IDLE_TTL_SECS);
+    let op_ttl_secs = policy.active_ttl_secs(idle_secs);
+    let ready = sizing::ensure_session_ready(
+        host,
+        &mut cfg,
+        &SessionReadyReq {
+            session_id: &req.exec.session_id,
+            compute_tier: req.exec.compute_tier,
+            policy: &policy,
+            op_ttl_secs,
+        },
+    )
+    .await?;
+    let mut session = ready.state;
+    let sandbox_id = session.sandbox_id.clone();
+    let mut lease_grant = lease::ensure_active_lease(
+        host,
+        &cfg,
+        &EnsureLeaseReq {
+            sandbox_id: &sandbox_id,
+            record: &ready.record,
+            op_ttl_secs,
+            force_extend: ready.reused,
+        },
+    )
+    .await?;
+    let mut lease_ctx = LeaseRunCtx {
+        sandbox_id: &sandbox_id,
+        lease: &mut lease_grant,
+        policy: &policy,
+        op_ttl_secs,
+    };
     let cwd = resolve_cwd(&req.cwd);
     let timeout_secs = (req.exec.timeout_ms / 1000).clamp(1, 600);
     let cmd_body = json!({
@@ -204,9 +233,23 @@ async fn exec<H: Host>(host: &H, req: SandboxExecReq) -> Result<Value, HostError
         "env": req.env_vars,
         "timeoutSeconds": timeout_secs,
     });
-    let cmd_res = client::run_command(host, &cfg, &session.sandbox_id, cmd_body).await?;
+    let cmd_res = lease::run_with_lease_renewal(host, &cfg, &mut lease_ctx, async {
+        hydrate::ensure_workspace_synced(host, &cfg, &mut session, &req.exec, &req.pending_deletes)
+            .await?;
+        client::run_command(host, &cfg, &sandbox_id, cmd_body).await
+    })
+    .await?;
     store::put(host, SESSIONS_NAMESPACE, &req.exec.session_id, &session).await?;
-    let machine = sizing::active_machine_type(&session, &cfg);
+    build_exec_response(&req.exec.session_id, &cfg, &session, cmd_res)
+}
+
+fn build_exec_response(
+    session_id: &str,
+    cfg: &BoatConfig,
+    session: &BoatSessionState,
+    cmd_res: BoatCommandRes,
+) -> Result<Value, HostError> {
+    let machine = sizing::active_machine_type(session, cfg);
     let usage = usage_delta(machine, &cmd_res);
     let result = ExecResult {
         stdout: cmd_res.stdout,
@@ -220,12 +263,7 @@ async fn exec<H: Host>(host: &H, req: SandboxExecReq) -> Result<Value, HostError
         deleted_files: Vec::new(),
         backend_used: format!("boat-{machine}"),
     };
-    let status = Some(awake_status(
-        &req.exec.session_id,
-        &cfg,
-        &session.sandbox_id,
-        machine,
-    ));
+    let status = Some(awake_status(session_id, cfg, &session.sandbox_id, machine));
     encode(&SandboxExecRes {
         result,
         provider_id: PROVIDER_ID.to_owned(),
@@ -250,7 +288,8 @@ async fn status<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, Host
         ));
     };
     let machine = sizing::effective_session_machine(&session, &record, &cfg);
-    let compute = if client::is_active_state(&record.state) {
+    let expired = lease::is_record_expired(&record, lease::now_epoch_ms());
+    let compute = if client::is_active_state(&record.state) && !expired {
         awake_status(&req.session_id, &cfg, &session.sandbox_id, machine)
     } else if client::is_waking_state(&record.state) {
         ComputeStatus {
@@ -294,7 +333,9 @@ async fn changes<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, Hos
     let Ok(Some(record)) = client::get_sandbox(host, &cfg, &session.sandbox_id).await else {
         return Ok(Value::Null);
     };
-    if !client::is_active_state(&record.state) {
+    if !client::is_active_state(&record.state)
+        || lease::is_record_expired(&record, lease::now_epoch_ms())
+    {
         return Ok(Value::Null);
     }
     hydrate::collect_changes(host, &cfg, &session.sandbox_id).await
@@ -647,6 +688,10 @@ async fn load_or_default_config<H: Host>(host: &H) -> Result<BoatConfig, HostErr
             ttl_seconds: DEFAULT_TTL_SECONDS,
             org: None,
             available_machine_types: Vec::new(),
+            lease_active_ttl_secs: None,
+            lease_renew_interval_ms: None,
+            ready_poll_interval_ms: None,
+            ready_timeout_ms: None,
         }))
 }
 

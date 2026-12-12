@@ -24,16 +24,29 @@ struct FakeHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
     registered: Mutex<Vec<RegisterSandboxReq>>,
     http_log: Mutex<Vec<(String, String)>>,
+    http_bodies: Mutex<Vec<(String, String, Option<Value>)>>,
     idem_keys: Mutex<Vec<String>>,
     http_status_override: Mutex<Option<(String, u16, String)>>,
+    method_status_override: Mutex<Option<(String, String, u16, String)>>,
     reject_machine_type: Mutex<Option<(String, u16, String)>>,
     sandbox_type: Mutex<Option<String>>,
+    sandbox_state_sequence: Mutex<Vec<String>>,
+    sandbox_archive_after: Mutex<Option<String>>,
 }
 
 impl FakeHost {
     fn override_http(&self, path_suffix: &str, status: u16, body: &str) {
         *self.http_status_override.lock().unwrap() =
             Some((path_suffix.to_owned(), status, body.to_owned()));
+    }
+
+    fn override_method_http(&self, method: &str, path_suffix: &str, status: u16, body: &str) {
+        *self.method_status_override.lock().unwrap() = Some((
+            method.to_owned(),
+            path_suffix.to_owned(),
+            status,
+            body.to_owned(),
+        ));
     }
 
     fn reject_type(&self, machine_type: &str, status: u16, body: &str) {
@@ -51,6 +64,10 @@ impl FakeHost {
             .lock()
             .unwrap()
             .push((req.method.clone(), req.url.clone()));
+        self.http_bodies
+            .lock()
+            .unwrap()
+            .push((req.method.clone(), req.url.clone(), parsed_body.clone()));
         if let Some(key) = req.headers.get("idempotency-key") {
             self.idem_keys.lock().unwrap().push(key.clone());
         }
@@ -73,17 +90,46 @@ impl FakeHost {
             .unwrap()
             .clone()
             .unwrap_or_else(|| "small".to_owned());
+        let state = self.next_sandbox_state(&req);
+        let archive_after = self.sandbox_archive_after.lock().unwrap().clone();
         encode(&HttpResponse {
             status: 200,
             headers: BTreeMap::new(),
-            body: mock_http_body(&req, &current_type).to_string(),
+            body: mock_http_body(&req, &current_type, &state, archive_after.as_deref()).to_string(),
         })
     }
 
+    fn next_sandbox_state(&self, req: &HttpRequest) -> String {
+        let is_state_call = (req.method == "POST" && req.url.ends_with("/sandboxes"))
+            || (req.method == "GET" && req.url.contains("/sandboxes/bx_test_1"));
+        if is_state_call {
+            let mut seq = self.sandbox_state_sequence.lock().unwrap();
+            if !seq.is_empty() {
+                return seq.remove(0);
+            }
+        }
+        "ready".to_owned()
+    }
+
     fn matched_override(&self, req: &HttpRequest, body: Option<&Value>) -> Option<HttpResponse> {
-        if let Some((suffix, status, resp_body)) = self.http_status_override.lock().unwrap().clone()
+        let method_ov = self.method_status_override.lock().unwrap().clone();
+        if let Some((method, suffix, status, resp_body)) = method_ov
+            && req.method == method
             && req.url.ends_with(&suffix)
         {
+            return Some(HttpResponse {
+                status,
+                headers: BTreeMap::new(),
+                body: resp_body,
+            });
+        }
+        let status_ov = self.http_status_override.lock().unwrap().clone();
+        if let Some((suffix, status, resp_body)) = status_ov
+            && req.url.ends_with(&suffix)
+        {
+            if req.method == "GET" && status == 404 {
+                *self.http_status_override.lock().unwrap() = None;
+            }
             return Some(HttpResponse {
                 status,
                 headers: BTreeMap::new(),
@@ -358,7 +404,12 @@ fn tier_exec_req(session_id: &str, compute_tier: Option<ComputeTier>) -> Sandbox
     }
 }
 
-fn mock_http_body(req: &HttpRequest, current_type: &str) -> Value {
+fn mock_http_body(
+    req: &HttpRequest,
+    current_type: &str,
+    state: &str,
+    archive_after: Option<&str>,
+) -> Value {
     if req.url.ends_with("/limits") {
         json!({
             "ok": true,
@@ -378,11 +429,19 @@ fn mock_http_body(req: &HttpRequest, current_type: &str) -> Value {
         })
     } else if (req.method == "POST" && req.url.ends_with("/sandboxes"))
         || (req.method == "GET" && req.url.contains("/sandboxes/bx_test_1"))
+        || (req.method == "PATCH" && req.url.contains("/sandboxes/bx_test_1"))
     {
-        json!({
-            "ok": true,
-            "sandbox": { "id": "bx_test_1", "state": "ready", "type": current_type }
-        })
+        let mut sandbox = json!({
+            "id": "bx_test_1",
+            "state": state,
+            "type": current_type
+        });
+        if let Some(ts) = archive_after
+            && let Some(obj) = sandbox.as_object_mut()
+        {
+            obj.insert("archiveAfter".to_owned(), Value::String(ts.to_owned()));
+        }
+        json!({ "ok": true, "sandbox": sandbox })
     } else if req.url.ends_with("/commands") {
         json!({
             "ok": true,
@@ -503,6 +562,10 @@ fn limits_status_omits_zero_plan_dollars_and_reads_nested_plan_fields() {
         ttl_seconds: 600,
         org: None,
         available_machine_types: Vec::new(),
+        lease_active_ttl_secs: None,
+        lease_renew_interval_ms: None,
+        ready_poll_interval_ms: None,
+        ready_timeout_ms: None,
     };
     let zero_plan: BoatLimitsRes = serde_json::from_value(json!({
         "sandboxPlanDollars": 0,
@@ -521,4 +584,129 @@ fn limits_status_omits_zero_plan_dollars_and_reads_nested_plan_fields() {
     }))
     .unwrap();
     assert!(api::limits_status_detail(&nested_plan, &cfg).starts_with("$20/mo plan"));
+}
+
+#[test]
+fn exec_waits_for_readiness_sizes_active_grant_and_surfaces_patch_errors() {
+    use crate::lease::LeasePolicy;
+
+    let host = FakeHost::default();
+    let cfg = crate::client::BoatConfig {
+        api_key: "boat_secret_123".to_owned(),
+        api_base: "https://boat.dev/api/v1".to_owned(),
+        machine_type: "small".to_owned(),
+        ttl_seconds: 60,
+        org: None,
+        available_machine_types: Vec::new(),
+        lease_active_ttl_secs: None,
+        lease_renew_interval_ms: None,
+        ready_poll_interval_ms: Some(1),
+        ready_timeout_ms: Some(1_000),
+    };
+    let policy = LeasePolicy::from_config(&cfg);
+    assert_eq!(policy.active_ttl_secs(60), 300);
+    assert_eq!(policy.renew_interval_ms, 60_000);
+    host.kv.lock().unwrap().insert(
+        (
+            crate::manifest::NAMESPACE.to_owned(),
+            crate::manifest::CONFIG_KEY.to_owned(),
+        ),
+        serde_json::to_value(&cfg).unwrap(),
+    );
+    *host.sandbox_state_sequence.lock().unwrap() = vec![
+        "provisioning".to_owned(),
+        "starting".to_owned(),
+        "ready".to_owned(),
+    ];
+
+    let _ = run_tier_exec(&host, "sess-ready", None);
+    let bodies = host.http_bodies.lock().unwrap().clone();
+    let create_body = bodies
+        .iter()
+        .find(|(m, u, _)| m == "POST" && u.ends_with("/sandboxes"))
+        .and_then(|(_, _, b)| b.as_ref())
+        .unwrap();
+    assert_eq!(create_body["ttlSeconds"], json!(300));
+    let patch_body = bodies
+        .iter()
+        .find(|(m, u, _)| m == "PATCH" && u.ends_with("/sandboxes/bx_test_1"))
+        .and_then(|(_, _, b)| b.as_ref())
+        .unwrap();
+    assert_eq!(patch_body["ttlSeconds"], json!(300));
+    assert_eq!(patch_body["extendOnly"], json!(true));
+    assert!(bodies.iter().all(|(_, u, _)| !u.ends_with("/extend")));
+
+    host.override_method_http("PATCH", "/sandboxes/bx_test_1", 500, "patch failed");
+    let err = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "exec",
+        encode(&tier_exec_req("sess-ready", None)).unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "boat_http");
+}
+
+#[test]
+fn status_and_changes_are_strictly_passive_and_report_expired_or_archived_as_sleeping() {
+    let host = FakeHost::default();
+    let _ = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "set_api_key",
+        json!({ "api_key": "boat_secret_123" }),
+    ))
+    .unwrap();
+    let _ = run_tier_exec(&host, "sess-passive", None);
+    host.http_log.lock().unwrap().clear();
+
+    *host.sandbox_state_sequence.lock().unwrap() = vec!["ready".to_owned(), "archived".to_owned()];
+    let awake: ComputeStatus = serde_json::from_value(
+        block_on(api::dispatch(
+            &host,
+            SERVICE,
+            "status",
+            encode(&SandboxSessionReq {
+                session_id: "sess-passive".to_owned(),
+            })
+            .unwrap(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(awake.state, ComputeState::Awake);
+
+    let archived: ComputeStatus = serde_json::from_value(
+        block_on(api::dispatch(
+            &host,
+            SERVICE,
+            "status",
+            encode(&SandboxSessionReq {
+                session_id: "sess-passive".to_owned(),
+            })
+            .unwrap(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(archived.state, ComputeState::Sleeping);
+
+    *host.sandbox_archive_after.lock().unwrap() = Some("2020-01-01T00:00:00Z".to_owned());
+    let expired: ComputeStatus = serde_json::from_value(
+        block_on(api::dispatch(
+            &host,
+            SERVICE,
+            "status",
+            encode(&SandboxSessionReq {
+                session_id: "sess-passive".to_owned(),
+            })
+            .unwrap(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(expired.state, ComputeState::Sleeping);
+
+    let log = host.http_log.lock().unwrap().clone();
+    assert!(log.iter().all(|(m, _)| m == "GET"));
 }
