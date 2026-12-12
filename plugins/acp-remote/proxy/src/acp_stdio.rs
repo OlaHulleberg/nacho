@@ -1,32 +1,65 @@
 use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
 
 use nacho_contracts::acp_remote::{AcpDiscoveredCatalog, AcpHarnessProfile, AcpProxyTurnReq};
 use nacho_contracts::llm::PermissionMode;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStderr, ChildStdin, Command};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::state::{ProxyState, WarmAcpProcess, render_template};
+
+const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 45;
+const DEFAULT_PROMPT_IDLE_TIMEOUT_SECS: u64 = 300;
 
 struct TurnIo<'a> {
     proc: WarmAcpProcess,
     tx: &'a mpsc::UnboundedSender<Value>,
-    cancel_rx: oneshot::Receiver<()>,
+    cancel_rx: &'a mut oneshot::Receiver<()>,
     permission_mode: PermissionMode,
+    handshake_timeout: Duration,
+    prompt_idle_timeout: Duration,
 }
 
 enum AcpReplyErr {
     Server(String),
     Fatal(String),
+    Cancelled,
 }
 
 impl AcpReplyErr {
-    fn into_message(self) -> String {
+    fn into_attempt_err(self) -> AttemptErr {
         match self {
-            Self::Server(msg) | Self::Fatal(msg) => msg,
+            Self::Server(msg) | Self::Fatal(msg) => AttemptErr::Retryable(msg),
+            Self::Cancelled => AttemptErr::Cancelled,
         }
     }
+}
+
+enum AttemptErr {
+    Retryable(String),
+    Final(String),
+    Cancelled,
+}
+
+impl AttemptErr {
+    fn into_message(self) -> String {
+        match self {
+            Self::Retryable(msg) | Self::Final(msg) => msg,
+            Self::Cancelled => "turn cancelled".to_owned(),
+        }
+    }
+}
+
+fn env_timeout(name: &str, default_secs: u64) -> Duration {
+    let secs = std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(default_secs);
+    Duration::from_secs(secs)
 }
 
 pub(crate) fn acp_match_key(req: &AcpProxyTurnReq, args: &[String]) -> String {
@@ -40,30 +73,85 @@ pub(crate) fn acp_match_key(req: &AcpProxyTurnReq, args: &[String]) -> String {
     )
 }
 
+pub(crate) struct AcpTimeouts {
+    pub handshake: Duration,
+    pub prompt_idle: Duration,
+}
+
 pub(crate) async fn run_acp_stdio(
     state: &ProxyState,
     req: &AcpProxyTurnReq,
     tx: &mpsc::UnboundedSender<Value>,
     cancel_rx: oneshot::Receiver<()>,
 ) -> Result<String, String> {
+    let timeouts = AcpTimeouts {
+        handshake: env_timeout("NACHO_ACP_HANDSHAKE_TIMEOUT_SECS", DEFAULT_HANDSHAKE_TIMEOUT_SECS),
+        prompt_idle: env_timeout(
+            "NACHO_ACP_PROMPT_IDLE_TIMEOUT_SECS",
+            DEFAULT_PROMPT_IDLE_TIMEOUT_SECS,
+        ),
+    };
+    run_acp_stdio_with_timeouts(state, req, tx, cancel_rx, timeouts).await
+}
+
+pub(crate) async fn run_acp_stdio_with_timeouts(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    tx: &mpsc::UnboundedSender<Value>,
+    mut cancel_rx: oneshot::Receiver<()>,
+    timeouts: AcpTimeouts,
+) -> Result<String, String> {
+    let handshake = timeouts.handshake;
+    let prompt_idle = timeouts.prompt_idle;
+    match run_acp_attempt(state, req, tx, &mut cancel_rx, AcpAttemptCfg {
+        allow_warm: true,
+        handshake,
+        prompt_idle,
+    })
+    .await
+    {
+        Ok(answer) => Ok(answer),
+        Err(AttemptErr::Retryable(_)) => {
+            state.clear_external_id(&req.session_id).await;
+            let _ = tx.send(json!({
+                "type": "status",
+                "detail": format!("Restarting {}...", req.harness.label),
+            }));
+            run_acp_attempt(state, req, tx, &mut cancel_rx, AcpAttemptCfg {
+                allow_warm: false,
+                handshake,
+                prompt_idle,
+            })
+            .await
+            .map_err(AttemptErr::into_message)
+        }
+        Err(err) => Err(err.into_message()),
+    }
+}
+
+struct AcpAttemptCfg {
+    allow_warm: bool,
+    handshake: Duration,
+    prompt_idle: Duration,
+}
+
+async fn run_acp_attempt(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    tx: &mpsc::UnboundedSender<Value>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    cfg: AcpAttemptCfg,
+) -> Result<String, AttemptErr> {
     let desired_args = full_args(&req.harness);
     let match_key = acp_match_key(req, &desired_args);
-    let mut warm = state.take_warm_acp(&req.session_id).await;
-    let reusable = warm
-        .as_mut()
-        .is_some_and(|p| p.matches(&req.harness.command, &match_key) && p.is_alive());
-    let proc = if reusable && let Some(p) = warm {
-        p
-    } else {
-        drop(warm);
-        spawn_acp_process(req, desired_args, match_key).await?
-    };
-
+    let proc = acquire_acp_process(state, req, desired_args, match_key, cfg.allow_warm).await?;
     let mut io = TurnIo {
         proc,
         tx,
         cancel_rx,
         permission_mode: req.permission_mode,
+        handshake_timeout: cfg.handshake,
+        prompt_idle_timeout: cfg.prompt_idle,
     };
     if io.proc.next_rpc_id == 1 {
         let _ = tx.send(json!({
@@ -71,10 +159,12 @@ pub(crate) async fn run_acp_stdio(
             "detail": format!("Initializing {}...", req.harness.label),
         }));
         let init_id = io.proc.next_id();
-        send_rpc(&mut io.proc.stdin, init_id, "initialize", init_params()).await?;
-        let _ = read_until_id(&mut io, init_id)
+        send_rpc(&mut io.proc.stdin, init_id, "initialize", init_params())
             .await
-            .map_err(AcpReplyErr::into_message)?;
+            .map_err(AttemptErr::Retryable)?;
+        let _ = read_until_id(&mut io, init_id, "ACP initialize")
+            .await
+            .map_err(AcpReplyErr::into_attempt_err)?;
     }
 
     let (ext_id, live_modes) = ensure_acp_session(state, req, &mut io).await?;
@@ -85,11 +175,34 @@ pub(crate) async fn run_acp_stdio(
         "sessionId": ext_id,
         "prompt": build_prompt_blocks(req),
     });
-    send_rpc(&mut io.proc.stdin, prompt_id, "session/prompt", prompt_params).await?;
+    send_rpc(&mut io.proc.stdin, prompt_id, "session/prompt", prompt_params)
+        .await
+        .map_err(AttemptErr::Retryable)?;
     let answer = read_prompt_stream(&mut io, prompt_id).await?;
     io.proc.open_session_id = Some(ext_id);
     state.put_warm_acp(&req.session_id, io.proc).await;
     Ok(answer)
+}
+
+async fn acquire_acp_process(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    desired_args: Vec<String>,
+    match_key: String,
+    allow_warm: bool,
+) -> Result<WarmAcpProcess, AttemptErr> {
+    let mut warm = state.take_warm_acp(&req.session_id).await;
+    let reusable = allow_warm
+        && warm
+            .as_mut()
+            .is_some_and(|p| p.matches(&req.harness.command, &match_key) && p.is_alive());
+    if reusable && let Some(p) = warm {
+        return Ok(p);
+    }
+    drop(warm);
+    spawn_acp_process(req, desired_args, match_key)
+        .await
+        .map_err(AttemptErr::Final)
 }
 
 pub(crate) async fn delete_acp_session(
@@ -150,7 +263,7 @@ async fn spawn_acp_process(
         .env("PATH", crate::auth::extended_path_with(extra))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     crate::auth::apply_saved_env(&mut cmd, &req.harness.id);
     for (k, v) in acp_child_env(req) {
@@ -167,7 +280,7 @@ async fn spawn_bare_acp(harness: &AcpHarnessProfile) -> Result<WarmAcpProcess, S
         .env("PATH", crate::auth::extended_path_with(extra))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     crate::auth::apply_saved_env(&mut cmd, &harness.id);
     finish_spawn(cmd, harness.command.clone(), String::new())
@@ -189,12 +302,17 @@ fn finish_spawn(
         .stdout
         .take()
         .ok_or_else(|| "ACP child stdout unavailable".to_owned())?;
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        spawn_stderr_drain(stderr, stderr_buf.clone());
+    }
     Ok(WarmAcpProcess {
         command,
         match_key,
         child,
         stdin,
         reader: BufReader::new(stdout).lines(),
+        stderr_buf,
         next_rpc_id: 1,
         open_session_id: None,
         applied_mode: None,
@@ -203,11 +321,37 @@ fn finish_spawn(
     })
 }
 
+fn spawn_stderr_drain(mut stderr: ChildStderr, buf: Arc<Mutex<String>>) {
+    tokio::spawn(async move {
+        let mut chunk = [0_u8; 1024];
+        while let Ok(n) = stderr.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&chunk[..n]);
+            let mut guard = buf.lock().await;
+            if guard.len() < 8192 {
+                guard.push_str(&text);
+            }
+        }
+    });
+}
+
+async fn last_stderr_line(buf: &Arc<Mutex<String>>) -> Option<String> {
+    let guard = buf.lock().await;
+    guard
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(180).collect())
+}
+
 async fn ensure_acp_session(
     state: &ProxyState,
     req: &AcpProxyTurnReq,
     io: &mut TurnIo<'_>,
-) -> Result<(String, AcpDiscoveredCatalog), String> {
+) -> Result<(String, AcpDiscoveredCatalog), AttemptErr> {
     let resume_id = resolve_resume_id(state, req).await;
     if let Some(existing) = &resume_id
         && io.proc.open_session_id.as_deref() == Some(existing.as_str())
@@ -222,10 +366,12 @@ async fn ensure_acp_session(
         return Ok((existing, live));
     }
     let new_id = io.proc.next_id();
-    send_rpc(&mut io.proc.stdin, new_id, "session/new", mcp_params).await?;
-    let created = read_until_id(io, new_id)
+    send_rpc(&mut io.proc.stdin, new_id, "session/new", mcp_params)
         .await
-        .map_err(AcpReplyErr::into_message)?;
+        .map_err(AttemptErr::Retryable)?;
+    let created = read_until_id(io, new_id, "ACP session/new")
+        .await
+        .map_err(AcpReplyErr::into_attempt_err)?;
     let id = created
         .get("sessionId")
         .and_then(Value::as_str)
@@ -268,13 +414,16 @@ async fn try_rpc_call(
     io: &mut TurnIo<'_>,
     method: &str,
     params: Value,
-) -> Result<bool, String> {
+) -> Result<bool, AttemptErr> {
     let id = io.proc.next_id();
-    send_rpc(&mut io.proc.stdin, id, method, params).await?;
-    match read_until_id(io, id).await {
+    send_rpc(&mut io.proc.stdin, id, method, params)
+        .await
+        .map_err(AttemptErr::Retryable)?;
+    match read_until_id(io, id, method).await {
         Ok(_) => Ok(true),
         Err(AcpReplyErr::Server(_)) => Ok(false),
-        Err(AcpReplyErr::Fatal(err)) => Err(err),
+        Err(AcpReplyErr::Fatal(err)) => Err(AttemptErr::Retryable(err)),
+        Err(AcpReplyErr::Cancelled) => Err(AttemptErr::Cancelled),
     }
 }
 
@@ -283,7 +432,7 @@ async fn apply_acp_session_options(
     ext_id: &str,
     live: &AcpDiscoveredCatalog,
     io: &mut TurnIo<'_>,
-) -> Result<(), String> {
+) -> Result<(), AttemptErr> {
     apply_acp_permission_mode(req, ext_id, live, io).await?;
     apply_acp_model(req, ext_id, io).await?;
     apply_acp_effort(req, ext_id, io).await
@@ -293,7 +442,7 @@ async fn apply_acp_model(
     req: &AcpProxyTurnReq,
     ext_id: &str,
     io: &mut TurnIo<'_>,
-) -> Result<(), String> {
+) -> Result<(), AttemptErr> {
     let Some(model) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
@@ -327,7 +476,7 @@ async fn apply_acp_effort(
     req: &AcpProxyTurnReq,
     ext_id: &str,
     io: &mut TurnIo<'_>,
-) -> Result<(), String> {
+) -> Result<(), AttemptErr> {
     let Some(effort) = req.reasoning_effort else {
         return Ok(());
     };
@@ -392,7 +541,7 @@ async fn apply_acp_permission_mode(
     ext_id: &str,
     live: &AcpDiscoveredCatalog,
     io: &mut TurnIo<'_>,
-) -> Result<(), String> {
+) -> Result<(), AttemptErr> {
     let Some(mode_id) = resolve_acp_mode_id(req, live) else {
         return Ok(());
     };
@@ -448,7 +597,7 @@ async fn resolve_resume_id(state: &ProxyState, req: &AcpProxyTurnReq) -> Option<
     }
 }
 
-async fn close_open_session(io: &mut TurnIo<'_>) -> Result<(), String> {
+async fn close_open_session(io: &mut TurnIo<'_>) -> Result<(), AttemptErr> {
     if let Some(open_id) = io.proc.open_session_id.take() {
         let _ = try_rpc_call(io, "session/close", json!({ "sessionId": open_id })).await?;
     }
@@ -461,21 +610,24 @@ async fn try_load_session(
     existing: &str,
     mcp_params: &Value,
     io: &mut TurnIo<'_>,
-) -> Result<Option<AcpDiscoveredCatalog>, String> {
+) -> Result<Option<AcpDiscoveredCatalog>, AttemptErr> {
     let mut params = mcp_params.clone();
     if let Some(obj) = params.as_object_mut() {
         obj.insert("sessionId".to_owned(), Value::String(existing.to_owned()));
     }
     let load_id = io.proc.next_id();
-    send_rpc(&mut io.proc.stdin, load_id, "session/load", params).await?;
-    match read_until_id(io, load_id).await {
+    send_rpc(&mut io.proc.stdin, load_id, "session/load", params)
+        .await
+        .map_err(AttemptErr::Retryable)?;
+    match read_until_id(io, load_id, "ACP session/load").await {
         Ok(loaded) => {
             let live = record_live_session_state(&mut io.proc, &loaded);
             state.set_external_id(session_id, existing.to_owned()).await;
             Ok(Some(live))
         }
         Err(AcpReplyErr::Server(_)) => Ok(None),
-        Err(AcpReplyErr::Fatal(err)) => Err(err),
+        Err(AcpReplyErr::Fatal(err)) => Err(AttemptErr::Retryable(err)),
+        Err(AcpReplyErr::Cancelled) => Err(AttemptErr::Cancelled),
     }
 }
 
@@ -601,9 +753,14 @@ async fn wait_simple_reply(proc: &mut WarmAcpProcess, target_id: u64) -> Result<
     }
 }
 
-async fn read_until_id(io: &mut TurnIo<'_>, target_id: u64) -> Result<Value, AcpReplyErr> {
+async fn read_until_id(
+    io: &mut TurnIo<'_>,
+    target_id: u64,
+    phase: &str,
+) -> Result<Value, AcpReplyErr> {
+    let timeout = io.handshake_timeout;
     loop {
-        let line = next_line_or_cancel(io).await.map_err(AcpReplyErr::Fatal)?;
+        let line = next_line_or_cancel(io, timeout, phase).await?;
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -626,21 +783,36 @@ async fn read_until_id(io: &mut TurnIo<'_>, target_id: u64) -> Result<Value, Acp
 struct AcpStreamAcc {
     text: String,
     saw_tool_since_text: bool,
+    emitted_any: bool,
 }
 
-async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<String, String> {
+async fn read_prompt_stream(io: &mut TurnIo<'_>, target_id: u64) -> Result<String, AttemptErr> {
     let mut acc = AcpStreamAcc::default();
+    let timeout = io.prompt_idle_timeout;
     loop {
-        let line = next_line_or_cancel(io).await?;
+        let line = match next_line_or_cancel(io, timeout, "ACP session/prompt").await {
+            Ok(line) => line,
+            Err(AcpReplyErr::Cancelled) => return Err(AttemptErr::Cancelled),
+            Err(AcpReplyErr::Fatal(msg) | AcpReplyErr::Server(msg)) => {
+                return Err(if acc.emitted_any {
+                    AttemptErr::Final(msg)
+                } else {
+                    AttemptErr::Retryable(msg)
+                });
+            }
+        };
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if handle_agent_request(io, &val).await? {
+        if handle_agent_request(io, &val)
+            .await
+            .map_err(AttemptErr::Final)?
+        {
             continue;
         }
         if val.get("id").and_then(Value::as_u64) == Some(target_id) {
             if let Some(err) = val.get("error") {
-                return Err(format!("ACP prompt error: {err}"));
+                return Err(AttemptErr::Final(format!("ACP prompt error: {err}")));
             }
             return Ok(acc.text);
         }
@@ -731,13 +903,33 @@ fn select_permission_option(params: Option<&Value>, allow: bool) -> Option<Strin
     }
 }
 
-async fn next_line_or_cancel(io: &mut TurnIo<'_>) -> Result<String, String> {
+async fn next_line_or_cancel(
+    io: &mut TurnIo<'_>,
+    timeout: Duration,
+    phase: &str,
+) -> Result<String, AcpReplyErr> {
     tokio::select! {
-        _ = &mut io.cancel_rx => Err("turn cancelled".to_owned()),
-        res = io.proc.reader.next_line() => match res {
-            Ok(Some(line)) => Ok(line),
-            Ok(None) => Err("ACP process closed stdout unexpectedly".to_owned()),
-            Err(e) => Err(format!("ACP stdout read failed: {e}")),
+        _ = &mut io.cancel_rx => Err(AcpReplyErr::Cancelled),
+        step = tokio::time::timeout(timeout, io.proc.reader.next_line()) => match step {
+            Ok(Ok(Some(line))) => Ok(line),
+            Ok(Ok(None)) => {
+                let detail = last_stderr_line(&io.proc.stderr_buf).await;
+                let msg = match detail {
+                    Some(d) => format!("{phase} exited unexpectedly: {d}"),
+                    None => format!("{phase} closed stdout unexpectedly"),
+                };
+                Err(AcpReplyErr::Fatal(msg))
+            }
+            Ok(Err(e)) => Err(AcpReplyErr::Fatal(format!("{phase} stdout read failed: {e}"))),
+            Err(_) => {
+                let detail = last_stderr_line(&io.proc.stderr_buf).await;
+                let secs = timeout.as_secs();
+                let msg = match detail {
+                    Some(d) => format!("{phase} timed out after {secs}s: {d}"),
+                    None => format!("{phase} timed out after {secs}s"),
+                };
+                Err(AcpReplyErr::Fatal(msg))
+            }
         }
     }
 }
@@ -767,6 +959,7 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, acc: &mu
                     let _ = tx.send(json!({ "type": "delta", "text": "\n\n" }));
                 }
                 acc.saw_tool_since_text = false;
+                acc.emitted_any = true;
                 acc.text.push_str(text);
                 let _ = tx.send(json!({ "type": "delta", "text": text }));
             }
@@ -777,11 +970,13 @@ fn forward_notification(val: &Value, tx: &mpsc::UnboundedSender<Value>, acc: &mu
                 .and_then(|c| c.get("text"))
                 .and_then(Value::as_str)
             {
+                acc.emitted_any = true;
                 let _ = tx.send(json!({ "type": "thinking", "detail": text }));
             }
         }
         "tool_call" => {
             acc.saw_tool_since_text = true;
+            acc.emitted_any = true;
             let _ = tx.send(json!({
                 "type": "tool_call",
                 "tool": update.get("title").cloned().unwrap_or(Value::Null),

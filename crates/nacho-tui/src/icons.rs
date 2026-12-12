@@ -20,6 +20,7 @@ pub fn glyph(name: &str) -> &'static str {
         "palette" => "◈",
         "wrench" => "⚒",
         "layers" => "▤",
+        "layout-grid" => "⊞",
         "check" | "check-circle" => "✓",
         "x" | "x-circle" => "×",
         "plus" | "square-pen" | "message-square-plus" => "+",

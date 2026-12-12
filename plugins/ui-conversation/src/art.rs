@@ -79,6 +79,7 @@ pub(crate) fn display(value: &str, size: u16, italic: bool, color: Option<&str>)
             tone: UiTone::Default,
             bold: false,
             mono: false,
+            truncate: false,
             size_px: Some(size),
             weight: Some(FontWeightSpec::Normal),
             color: color.map(str::to_owned),

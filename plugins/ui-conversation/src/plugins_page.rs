@@ -1,6 +1,7 @@
 mod detail;
 use std::collections::BTreeMap;
 
+use nacho_contracts::agent::AgentEngineDescriptor;
 use nacho_contracts::providers::{ProviderPreset, ProviderStateRes};
 use nacho_contracts::runtime::{ListRuntimesRes, RuntimeTarget};
 use nacho_contracts::services;
@@ -41,6 +42,7 @@ struct PluginContext {
     providers: BTreeMap<String, ProviderPreset>,
     runtimes: BTreeMap<String, RuntimeTarget>,
     catalog: BTreeMap<String, CatalogItemView>,
+    engine: Option<AgentEngineDescriptor>,
 }
 
 enum ConfigureLink {
@@ -86,14 +88,12 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
         .detail
         .as_deref()
         .map(|id| detail_title(id, &status, &ctx));
-    let mut stage_children = vec![top_bar(
-        &view,
-        detail_name.as_deref(),
-        repos.is_some(),
-        studio.sidebar_open,
-    )];
-    if view.detail.is_none() {
-        stage_children.push(repos_view::tab_bar(&view, repos.as_ref(), status.plugins.len()));
+    let mut stage_children = vec![
+        top_bar(&view, repos.is_some(), studio.sidebar_open),
+        repos_view::tab_bar(&view, repos.as_ref(), status.plugins.len()),
+    ];
+    if let Some(crumb) = repos_view::breadcrumb(&view, detail_name.as_deref()) {
+        stage_children.push(crumb);
     }
     stage_children.push(scroll);
     nodes::stage(stage_children)
@@ -105,11 +105,25 @@ fn prepare_view(view: &mut PluginsViewState, repos: Option<&mut ReposState>, ctx
             view.tab = "installed".into();
         }
         for item in &mut state.catalog {
-            if let Some(provider) = ctx.providers.get(&item.id) {
-                item.icon.clone_from(&provider.icon);
-            }
-            if let Some(runtime) = ctx.runtimes.get(&item.id) {
-                item.icon = Some(runtime.icon.clone());
+            let has_svg = item
+                .icon
+                .as_deref()
+                .is_some_and(|s| s.trim().starts_with("<svg"));
+            if !has_svg {
+                if let Some(provider) = ctx.providers.get(&item.id)
+                    && provider.icon.as_deref().is_some_and(|s| !s.trim().is_empty())
+                {
+                    item.icon.clone_from(&provider.icon);
+                } else if let Some(runtime) = ctx.runtimes.get(&item.id)
+                    && !runtime.icon.trim().is_empty()
+                {
+                    item.icon = Some(runtime.icon.clone());
+                } else if item.provides.iter().any(|s| s == services::LOOP)
+                    && let Some(engine) = &ctx.engine
+                    && !engine.icon.trim().is_empty()
+                {
+                    item.icon = Some(engine.icon.clone());
+                }
             }
         }
         if !state.catalog.iter().any(|item| item.category == view.category) {
@@ -237,10 +251,16 @@ async fn load_context<H: Host>(host: &H, repos: Option<&ReposState>) -> PluginCo
                 .collect()
         })
         .unwrap_or_default();
+    let engine = host
+        .call(services::LOOP, "describe", Value::Null)
+        .await
+        .ok()
+        .and_then(|value| serde_json::from_value::<AgentEngineDescriptor>(value).ok());
     PluginContext {
         providers,
         runtimes,
         catalog,
+        engine,
     }
 }
 
@@ -268,36 +288,12 @@ fn matches_filter(row: &PluginRow, view: &PluginsViewState) -> bool {
             .any(|svc| svc.to_ascii_lowercase().contains(&query))
 }
 
-fn top_bar(
-    view: &PluginsViewState,
-    detail_name: Option<&str>,
-    connected: bool,
-    sidebar_open: bool,
-) -> UiNode {
+fn top_bar(view: &PluginsViewState, connected: bool, sidebar_open: bool) -> UiNode {
     let mut left = Vec::new();
     if !sidebar_open {
         left.push(UiNode::WindowControls);
     }
-    if let Some(name) = detail_name {
-        left.push(
-            Action::new("plugin-details-back", SERVICE, "browse_plugins")
-                .icon("arrow-left")
-                .label("Back")
-                .tooltip("Back to Customize")
-                .variant(ButtonVariant::Ghost)
-                .build(),
-        );
-        left.push(nodes::row(
-            6,
-            vec![
-                nodes::text("Customize", TextSize::Sm, UiTone::Muted),
-                nodes::text("/", TextSize::Sm, UiTone::Muted),
-                nodes::bold(name, TextSize::Sm, UiTone::Default),
-            ],
-        ));
-    } else {
-        left.push(nodes::bold("Customize", TextSize::Sm, UiTone::Default));
-    }
+    left.push(nodes::bold("Customize", TextSize::Sm, UiTone::Default));
     let mut controls = vec![nodes::row(8, left)];
     if view.detail.is_none() && !matches!(view.tab.as_str(), "repos" | "updates" | "local") {
         controls.push(repos_view::search(view));
@@ -627,6 +623,20 @@ fn resolve_meta(
         };
         return (icon, Some(runtime.label.clone()), Some(ConfigureLink::Runtime));
     }
+    if let Some(cat_icon) = ctx
+        .catalog
+        .get(&row.id)
+        .and_then(|c| c.icon.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return (cat_icon.to_owned(), None, None);
+    }
+    if row.provides.iter().any(|s| s == services::LOOP)
+        && let Some(engine) = &ctx.engine
+        && !engine.icon.trim().is_empty()
+    {
+        return (engine.icon.clone(), None, None);
+    }
     (fallback_icon(row).to_owned(), None, None)
 }
 
@@ -716,6 +726,7 @@ fn row_style(padding_x: u16, padding_y: u16) -> NodeStyle {
 }
 
 fn icon_tile(name: &str) -> UiNode {
+    let is_svg = name.trim().starts_with("<svg");
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -728,7 +739,11 @@ fn icon_tile(name: &str) -> UiNode {
             justify: Some(Justify::Center),
             ..NodeStyle::default()
         },
-        vec![nodes::icon(name, 14, UiTone::Muted)],
+        vec![nodes::icon(
+            name,
+            if is_svg { 18 } else { 14 },
+            if is_svg { UiTone::Default } else { UiTone::Muted },
+        )],
     )
 }
 

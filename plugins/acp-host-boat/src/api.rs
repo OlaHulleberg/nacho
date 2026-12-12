@@ -316,7 +316,7 @@ async fn ensure_endpoint<H: Host>(
     }
     let session_id = (!req.session_id.trim().is_empty()).then_some(req.session_id.as_str());
     report_status(host, &cfg, session_id, "Waking Boat.dev VM...").await;
-    let res = provision_and_expose(host, &cfg, ttl, session_id).await;
+    let res = provision_and_expose(host, &cfg, ttl, session_id, req.force_refresh).await;
     let _ = register_host(host, &cfg).await;
     let _ = emit_updated(host).await;
     res
@@ -417,9 +417,16 @@ async fn provision_and_expose<H: Host>(
     cfg: &BoatAcpConfig,
     ttl: u64,
     session_id: Option<&str>,
+    force_restart: bool,
 ) -> Result<Value, HostError> {
     let sandbox_id = ensure_vm_running(host, cfg, ttl).await?;
-    ensure_proxy_with_recovery(host, cfg, &sandbox_id, ttl, session_id).await?;
+    let opts = provision::EnsureProxyOpts {
+        sandbox_id: &sandbox_id,
+        idle_secs: ttl,
+        session_id,
+        force_restart,
+    };
+    ensure_proxy_with_recovery(host, cfg, &opts).await?;
     report_status(host, cfg, session_id, "Connecting to Boat.dev...").await;
     let hosted_url = expose_proxy_port(host, cfg, &sandbox_id).await?;
     let cached = BoatAcpVmState {
@@ -434,22 +441,20 @@ async fn provision_and_expose<H: Host>(
 async fn ensure_proxy_with_recovery<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
-    sandbox_id: &str,
-    ttl: u64,
-    session_id: Option<&str>,
+    opts: &provision::EnsureProxyOpts<'_>,
 ) -> Result<(), HostError> {
-    match provision::ensure_proxy_ready(host, cfg, sandbox_id, ttl, session_id).await {
+    match provision::ensure_proxy_ready(host, cfg, opts).await {
         Ok(()) => Ok(()),
         Err(err) if err.code == "boat_sandbox_unresponsive" => {
             report_status(
                 host,
                 cfg,
-                session_id,
+                opts.session_id,
                 "Restarting unresponsive Boat.dev VM...",
             )
             .await;
-            restart_sandbox(host, cfg, sandbox_id, ttl).await?;
-            provision::ensure_proxy_ready(host, cfg, sandbox_id, ttl, session_id).await
+            restart_sandbox(host, cfg, opts.sandbox_id, opts.idle_secs).await?;
+            provision::ensure_proxy_ready(host, cfg, opts).await
         }
         Err(err) => Err(err),
     }
@@ -476,7 +481,9 @@ pub(crate) async fn report_status<H: Host>(
     detail: &str,
 ) {
     let _ = register_host_with_detail(host, cfg, Some(detail.to_owned())).await;
-    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty())
+        && is_session_running(host, sid).await
+    {
         let status = json!({
             "running": true,
             "external": true,
@@ -486,6 +493,15 @@ pub(crate) async fn report_status<H: Host>(
         let _ = store::put(host, "loop_status", sid, &status).await;
     }
     let _ = emit_updated(host).await;
+}
+
+async fn is_session_running<H: Host>(host: &H, session_id: &str) -> bool {
+    store::get::<Value, _>(host, "loop_status", session_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.get("running").and_then(Value::as_bool))
+        == Some(true)
 }
 
 async fn ensure_proxy_token<H: Host>(
@@ -708,6 +724,15 @@ async fn get_sandbox<H: Host>(
         .map(str::to_owned))
 }
 
+const DEFAULT_BOAT_API_TIMEOUT_MS: u64 = 30_000;
+
+pub(crate) struct BoatHttpReq<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub body: Option<Value>,
+    pub timeout_ms: u64,
+}
+
 pub(crate) async fn boat_json<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
@@ -715,7 +740,25 @@ pub(crate) async fn boat_json<H: Host>(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value, HostError> {
-    let resp = send_boat(host, cfg, method, path, body).await?;
+    boat_json_with(
+        host,
+        cfg,
+        BoatHttpReq {
+            method,
+            path,
+            body,
+            timeout_ms: DEFAULT_BOAT_API_TIMEOUT_MS,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn boat_json_with<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    spec: BoatHttpReq<'_>,
+) -> Result<Value, HostError> {
+    let resp = send_boat_with(host, cfg, spec).await?;
     if resp.status >= 400 {
         return Err(format_boat_http_error(resp.status, &resp.body));
     }
@@ -760,14 +803,32 @@ async fn send_boat<H: Host>(
     path: &str,
     body: Option<Value>,
 ) -> Result<HttpResponse, HostError> {
-    let url = format!("{}{path}", cfg.api_base.trim_end_matches('/'));
+    send_boat_with(
+        host,
+        cfg,
+        BoatHttpReq {
+            method,
+            path,
+            body,
+            timeout_ms: DEFAULT_BOAT_API_TIMEOUT_MS,
+        },
+    )
+    .await
+}
+
+async fn send_boat_with<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    spec: BoatHttpReq<'_>,
+) -> Result<HttpResponse, HostError> {
+    let url = format!("{}{}", cfg.api_base.trim_end_matches('/'), spec.path);
     let mut headers = BTreeMap::new();
     headers.insert(
         "authorization".to_owned(),
         format!("Bearer {}", cfg.api_key.trim()),
     );
     headers.insert("accept".to_owned(), "application/json".to_owned());
-    let body_str = match body {
+    let body_str = match spec.body {
         Some(v) => {
             headers.insert("content-type".to_owned(), "application/json".to_owned());
             Some(
@@ -778,11 +839,11 @@ async fn send_boat<H: Host>(
         None => None,
     };
     let req = HttpRequest {
-        method: method.to_owned(),
+        method: spec.method.to_owned(),
         url,
         headers,
         body: body_str,
-        timeout_ms: None,
+        timeout_ms: Some(spec.timeout_ms),
     };
     call_json(host, services::HTTP, "request", &req).await
 }

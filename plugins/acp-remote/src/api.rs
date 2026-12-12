@@ -627,17 +627,35 @@ async fn invoke_proxy_turn_with_wake<H: Host>(
     invoke_proxy_turn(host, &fresh, proxy_req).await
 }
 
-fn is_stale_endpoint_error(err: &HostError) -> bool {
+pub(crate) fn is_stale_endpoint_error(err: &HostError) -> bool {
     let lower = err.message.to_ascii_lowercase();
-    err.code == "http"
-        || lower.contains("http 404")
-        || lower.contains("http 502")
-        || lower.contains("http 503")
-        || lower.contains("http 504")
-        || lower.contains("connection refused")
-        || lower.contains("connection reset")
-        || lower.contains("timed out")
-        || lower.contains("dns")
+    matches!(
+        err.code.as_str(),
+        "http" | "http_timeout" | "acp_stream_incomplete"
+    ) || has_transient_http_status(&lower)
+        || has_transient_network_message(&lower)
+}
+
+fn has_transient_http_status(lower: &str) -> bool {
+    const CODES: [&str; 13] = [
+        "http 401", "http 404", "http 502", "http 503", "http 504", "http 520", "http 521",
+        "http 522", "http 523", "http 524", "http 525", "http 526", "http 530",
+    ];
+    CODES.iter().any(|code| lower.contains(code))
+}
+
+fn has_transient_network_message(lower: &str) -> bool {
+    const PHRASES: [&str; 8] = [
+        "connection refused",
+        "connection reset",
+        "timed out",
+        "timeout",
+        "stalled",
+        "unexpected eof",
+        "closed before",
+        "dns",
+    ];
+    PHRASES.iter().any(|phrase| lower.contains(phrase))
 }
 
 async fn invoke_proxy_turn<H: Host>(
@@ -718,7 +736,7 @@ async fn cancel_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, 
         url,
         headers: endpoint.headers,
         body: Some("{}".to_owned()),
-        timeout_ms: None,
+        timeout_ms: Some(15_000),
     };
     let _ = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &http_req).await;
     Ok(Value::Null)
@@ -752,7 +770,7 @@ async fn delete_session<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, 
         url,
         headers,
         body: serde_json::to_string(&delete_req).ok(),
-        timeout_ms: None,
+        timeout_ms: Some(15_000),
     };
     let _ = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &http_req).await;
     Ok(Value::Null)
@@ -787,7 +805,7 @@ async fn run_health_check<H: Host>(host: &H) -> Result<AcpHostStatusRes, HostErr
         url,
         headers: endpoint.headers,
         body: None,
-        timeout_ms: None,
+        timeout_ms: Some(15_000),
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req).await?;
     if resp.status >= 400 {

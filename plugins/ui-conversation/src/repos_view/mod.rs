@@ -3,7 +3,7 @@ mod collections;
 mod navigation;
 mod sources;
 pub(crate) use catalog::{browse, name, tile, title, updates};
-pub(crate) use navigation::{search, tab_bar};
+pub(crate) use navigation::{breadcrumb, search, tab_bar};
 
 use nacho_contracts::services;
 use nacho_contracts::ui::{
@@ -217,6 +217,7 @@ pub(super) fn color_pill(label: &str, bg: &str, border: &str, fg: &str) -> UiNod
             tone: UiTone::Default,
             bold: true,
             mono: false,
+            truncate: false,
             color: Some(fg.to_owned()),
             size_px: Some(10),
             weight: Some(FontWeightSpec::Semibold),

@@ -393,6 +393,59 @@ fn dropdown_on_open_action_dispatches_and_keeps_menu_open() {
     assert!(state.open_dropdown.is_some());
 }
 
+fn sample_pinned_dropdown_item(
+    id: &str,
+    label: &str,
+    active: bool,
+    pinned: bool,
+) -> nacho_contracts::ui::DropdownItem {
+    use nacho_contracts::ui::{DropdownItem, DropdownPin, MenuDivider};
+    DropdownItem {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        subtitle: None,
+        icon: None,
+        badge: None,
+        group: Some("GroupA".to_owned()),
+        group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
+        divider: MenuDivider::None,
+        active,
+        disabled: false,
+        tone: UiTone::Default,
+        service: "svc.m".to_owned(),
+        plugin_id: "p.m".to_owned(),
+        action_id: "pick".to_owned(),
+        payload: json!({ "id": id }),
+        pin: Some(DropdownPin {
+            pinned,
+            action_id: "pin".to_owned(),
+            payload: json!({}),
+        }),
+    }
+}
+
+#[test]
+fn dropdown_orders_pinned_items_first_under_pinned_section() {
+    let mut snapshot = sample_dropdown_snapshot();
+    if let Some(UiNode::Dropdown { items, .. }) = snapshot.root.as_mut() {
+        *items = vec![
+            sample_pinned_dropdown_item("m1", "Item Alpha", false, false),
+            sample_pinned_dropdown_item("m2", "Item Beta", true, true),
+        ];
+    }
+    let mut state = TuiState::default();
+    let _ = render_to_string(&snapshot, &mut state, 80, 20);
+    let _ = handle_mouse(click(2, 0), &mut state);
+    let rendered = render_to_string(&snapshot, &mut state, 80, 20);
+    let pinned_pos = rendered.find("Pinned").expect("Pinned header");
+    let beta_pos = rendered.find("Item Beta").expect("pinned item");
+    let group_pos = rendered.find("GroupA").expect("GroupA header");
+    let alpha_pos = rendered.find("Item Alpha").expect("unpinned item");
+    assert!(pinned_pos < beta_pos && beta_pos < group_pos && group_pos < alpha_pos);
+}
+
 #[test]
 fn virtualized_scroll_pins_tail_scrolls_and_translates_hits() {
     let children: Vec<UiNode> = (0..30)

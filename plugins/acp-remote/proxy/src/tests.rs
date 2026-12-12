@@ -1086,3 +1086,167 @@ async fn proxy_version_check_and_update_with_temp_shim_cli() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+fn mock_acp_turn_req(
+    session_id: &str,
+    label: &str,
+    command: &str,
+    args: Vec<String>,
+) -> AcpProxyTurnReq {
+    AcpProxyTurnReq {
+        session_id: session_id.to_owned(),
+        turn_id: 1,
+        prompt: "hi".to_owned(),
+        images: Vec::new(),
+        system_prompt: None,
+        fresh: true,
+        external_session_id: None,
+        harness: AcpHarnessProfile {
+            id: label.to_ascii_lowercase().replace(' ', "-"),
+            plugin_id: None,
+            label: label.to_owned(),
+            icon: None,
+            description: String::new(),
+            command: command.to_owned(),
+            args,
+            protocol: AcpProtocol::AcpStdio,
+            priority: 100,
+            disable_default_tools: false,
+            enabled: true,
+            launch: AcpHarnessLaunchSpec::default(),
+            auth: None,
+            update: None,
+            models: Vec::new(),
+            model_labels: BTreeMap::new(),
+            model_flag: None,
+            model_reasoning_levels: BTreeMap::new(),
+        },
+        mcp: None,
+        idle_timeout_secs: 300,
+        model: None,
+        reasoning_effort: None,
+        model_config_id: None,
+        thought_config_id: None,
+        permission_mode: nacho_contracts::llm::PermissionMode::FullAccess,
+        mode_config_id: None,
+        available_modes: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn acp_stdio_auto_retries_after_hung_initialize_and_reports_stderr() {
+    use tokio::sync::{mpsc, oneshot};
+
+    let marker = std::env::temp_dir().join(format!(
+        "nacho-acp-retry-{}.flag",
+        crate::state::random_hex_secret().unwrap()
+    ));
+    let script = format!(
+        r#"
+import json, os, sys, time
+flag = {:?}
+if not os.path.exists(flag):
+    open(flag, "w").write("1")
+    sys.stderr.write("first boot stalled\n")
+    sys.stderr.flush()
+    time.sleep(30)
+for line in sys.stdin:
+    msg = json.loads(line)
+    m, i = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": i, "result": {{}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({{"jsonrpc": "2.0", "id": i, "result": {{"sessionId": "ext-recovered"}}}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"update": {{"sessionUpdate": "agent_message_chunk", "content": {{"text": "recovered"}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": i, "result": {{"stopReason": "end_turn"}}}}), flush=True)
+"#,
+        marker.to_string_lossy()
+    );
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let req = mock_acp_turn_req(
+        "sess-retry-1",
+        "Mock ACP",
+        "python3",
+        vec!["-u".to_owned(), "-c".to_owned(), script],
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+    let timeouts = crate::acp_stdio::AcpTimeouts {
+        handshake: std::time::Duration::from_secs(1),
+        prompt_idle: std::time::Duration::from_secs(5),
+    };
+    let answer =
+        crate::acp_stdio::run_acp_stdio_with_timeouts(&state, &req, &tx, cancel_rx, timeouts)
+            .await
+            .unwrap();
+    let _ = std::fs::remove_file(&marker);
+    assert_eq!(answer, "recovered");
+    let mut saw_restart = false;
+    while let Ok(val) = rx.try_recv() {
+        if val.get("detail").and_then(serde_json::Value::as_str) == Some("Restarting Mock ACP...") {
+            saw_restart = true;
+        }
+    }
+    assert!(saw_restart);
+}
+
+#[tokio::test]
+async fn acp_stdio_surfaces_stderr_when_both_attempts_fail() {
+    use tokio::sync::{mpsc, oneshot};
+
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let req = mock_acp_turn_req(
+        "sess-fail-1",
+        "Mock Fail",
+        "sh",
+        vec![
+            "-c".to_owned(),
+            "echo 'auth token expired' >&2; exit 1".to_owned(),
+        ],
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+    let timeouts = crate::acp_stdio::AcpTimeouts {
+        handshake: std::time::Duration::from_secs(2),
+        prompt_idle: std::time::Duration::from_secs(5),
+    };
+    let err = crate::acp_stdio::run_acp_stdio_with_timeouts(&state, &req, &tx, cancel_rx, timeouts)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("auth token expired"),
+        "expected stderr detail in error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn jsonrpc_model_list_paginates_all_cursors_and_deduplicates() {
+    use nacho_contracts::acp_remote::AcpModelDiscovery;
+
+    let script = concat!(
+        "import json, sys\n",
+        "for line in sys.stdin:\n",
+        "    msg = json.loads(line)\n",
+        "    m = msg.get('method')\n",
+        "    if m == 'initialize':\n",
+        "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{}}), flush=True)\n",
+        "    elif m == 'model/list':\n",
+        "        cur = (msg.get('params') or {}).get('cursor')\n",
+        "        res = {'data':[{'model':'gpt-6.3-astra','displayName':'GPT-6.3-Astra','hidden':False,'supportedReasoningEfforts':[{'reasoningEffort':'high'}]},{'model':'gpt-hidden','hidden':True}],'nextCursor':'p2'} if cur is None else {'data':[{'model':'gpt-6.3-astra','displayName':'GPT-6.3-Astra'},{'model':'gpt-6.2-sol','displayName':'GPT-6.2-Sol'}],'nextCursor':None}\n",
+        "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':res}), flush=True)\n",
+    );
+    let mut harness = mock_integration_harness("mock-codex", "");
+    harness.auth = None;
+    harness.protocol = AcpProtocol::JsonRpcThreadStream;
+    harness.launch = AcpHarnessLaunchSpec {
+        model_discovery: AcpModelDiscovery::JsonRpcModelList {
+            args: vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()],
+        },
+        ..AcpHarnessLaunchSpec::default()
+    };
+    let catalog = crate::models::discover_models(&harness).await.unwrap();
+    let ids: Vec<&str> = catalog.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["gpt-6.3-astra", "gpt-6.2-sol"]);
+    assert_eq!(catalog.models[0].label, "GPT-6.3-Astra");
+}

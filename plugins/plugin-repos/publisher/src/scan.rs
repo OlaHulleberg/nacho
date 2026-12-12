@@ -107,9 +107,11 @@ fn inspect_plugin_dir(
     let source_base = cfg.source_base_url.trim_end_matches('/');
     let auth_wasm_url = cfg.auth_asset_urls.get(&artifact_name).cloned();
     let auth_accept = auth_wasm_url.as_ref().and_then(|_| cfg.auth_accept.clone());
+    let name = extract_const_str(&manifest_src, "NAME").unwrap_or_else(|| human_name(dir_name));
+    let icon = extract_plugin_svg(dir);
     let entry = RepoPluginEntry {
         id,
-        name: human_name(dir_name),
+        name,
         version,
         summary,
         category: infer_category(&provides, &requires).to_owned(),
@@ -122,6 +124,7 @@ fn inspect_plugin_dir(
         sha256: sha256_hex(&bytes),
         size_bytes: bytes.len() as u64,
         source_url: format!("{source_base}/{dir_name}"),
+        icon,
     };
     Ok(Some((entry, artifact_name)))
 }
@@ -156,6 +159,30 @@ fn extract_const_str(src: &str, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_plugin_svg(dir: &Path) -> Option<String> {
+    for rel in ["src/manifest.rs", "src/preset.rs", "src/lib.rs", "src/api.rs"] {
+        let Ok(src) = fs::read_to_string(dir.join(rel)) else {
+            continue;
+        };
+        if let Some(svg) = find_inline_svg(&src) {
+            return Some(svg);
+        }
+    }
+    None
+}
+
+fn find_inline_svg(src: &str) -> Option<String> {
+    let start = src.find("<svg")?;
+    let tail = &src[start..];
+    let end = tail.find("</svg>")?;
+    let svg = tail[..end + "</svg>".len()].trim();
+    let lower = svg.to_ascii_lowercase();
+    if lower.contains("<script") || lower.contains("javascript:") {
+        return None;
+    }
+    Some(svg.to_owned())
 }
 
 fn human_name(dir_name: &str) -> String {

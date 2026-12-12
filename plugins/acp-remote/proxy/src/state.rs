@@ -17,6 +17,7 @@ pub(crate) struct WarmAcpProcess {
     pub child: Child,
     pub stdin: ChildStdin,
     pub reader: Lines<BufReader<ChildStdout>>,
+    pub stderr_buf: Arc<Mutex<String>>,
     pub next_rpc_id: u64,
     pub open_session_id: Option<String>,
     pub applied_mode: Option<String>,
@@ -184,6 +185,8 @@ impl ProxyState {
     ) -> Result<Self, String> {
         let token = token.filter(|t| !t.trim().is_empty());
         let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(120))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -255,6 +258,14 @@ impl ProxyState {
             .or_insert_with(|| new_record(self.idle_timeout));
         entry.external_session_id = Some(ext_id);
         entry.last_activity = Instant::now();
+    }
+
+    pub(crate) async fn clear_external_id(&self, session_id: &str) {
+        let mut guard = self.sessions.lock().await;
+        if let Some(entry) = guard.get_mut(session_id) {
+            entry.external_session_id = None;
+            entry.last_activity = Instant::now();
+        }
     }
 
     pub(crate) async fn take_warm_acp(&self, session_id: &str) -> Option<WarmAcpProcess> {

@@ -118,7 +118,6 @@ pub(crate) async fn maybe_schedule_piggyback<H: Host>(
         topic: AUTO_VERSION_CHECK_TOPIC.to_owned(),
         payload: json!({
             "opportunistic": true,
-            "endpoint": endpoint,
             "harness_id": harness_id,
         }),
         owner_plugin_id: ID.to_owned(),
@@ -164,15 +163,11 @@ pub(crate) async fn handle_event<H: Host>(
     match topic {
         AUTO_VERSION_CHECK_TOPIC => {
             if payload.get("opportunistic").and_then(Value::as_bool) == Some(true) {
-                let endpoint = payload
-                    .get("endpoint")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value::<AcpHostEndpoint>(v).ok());
                 let harness_id = payload
                     .get("harness_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                let _ = run_opportunistic_check(host, endpoint, harness_id.as_deref()).await;
+                let _ = run_opportunistic_check(host, harness_id.as_deref()).await;
             } else {
                 let _ = run_passive_startup_check(host).await;
             }
@@ -210,16 +205,11 @@ async fn run_passive_startup_check<H: Host>(host: &H) -> Result<(), HostError> {
 
 async fn run_opportunistic_check<H: Host>(
     host: &H,
-    endpoint: Option<AcpHostEndpoint>,
     harness_id: Option<&str>,
 ) -> Result<(), HostError> {
     let cfg = load_config(host).await?;
-    let endpoint = match endpoint {
-        Some(ep) => ep,
-        None => match resolve_warm_endpoint_no_wake(host, &cfg).await {
-            Some(ep) => ep,
-            None => return Ok(()),
-        },
+    let Some(endpoint) = resolve_warm_endpoint_no_wake(host, &cfg).await else {
+        return Ok(());
     };
     let targets = select_check_targets(host, &cfg, harness_id).await?;
     if targets.is_empty() {
@@ -319,8 +309,17 @@ pub(crate) async fn update_all_harnesses_rpc<H: Host>(
     mark_batch_updating(host, &cfg.active_host_id, &harnesses, &outdated_ids).await?;
     let mut results = Vec::with_capacity(outdated_ids.len());
     for id in outdated_ids {
-        if let Ok(st) = update_harness_rpc(host, &id).await {
-            results.push(st);
+        match update_harness_rpc(host, &id).await {
+            Ok(st) => results.push(st),
+            Err(err) => {
+                if let Some(harness) = harnesses.iter().find(|h| h.id == id)
+                    && let Ok(st) =
+                        finalize_update_failure(host, &cfg.active_host_id, harness, err.message)
+                            .await
+                {
+                    results.push(st);
+                }
+            }
         }
     }
     Ok(results)

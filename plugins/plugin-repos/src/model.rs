@@ -150,6 +150,8 @@ pub(crate) struct RepoPluginEntry {
     pub size_bytes: u64,
     #[serde(default)]
     pub source_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +265,8 @@ pub(crate) struct CatalogPlugin {
     pub installed_version: Option<String>,
     pub status: CatalogStatus,
     pub persisted_wasm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

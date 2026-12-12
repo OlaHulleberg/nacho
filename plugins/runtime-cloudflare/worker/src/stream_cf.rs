@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -15,9 +16,50 @@ type SinkEntry = (u64, String, UnboundedSender<SseChunk>);
 pub struct StreamHub {
     next_id: Arc<Mutex<u64>>,
     sinks: Arc<Mutex<Vec<SinkEntry>>>,
+    active_turns: Arc<Mutex<BTreeMap<String, usize>>>,
+}
+
+pub struct ActiveTurnGuard {
+    active_turns: Arc<Mutex<BTreeMap<String, usize>>>,
+    session_id: String,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = guard.get_mut(&self.session_id) {
+            if *count <= 1 {
+                guard.remove(&self.session_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 impl StreamHub {
+    pub fn begin_turn(&self, session_id: &str) -> ActiveTurnGuard {
+        let mut guard = self
+            .active_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard.entry(session_id.to_owned()).or_insert(0) += 1;
+        ActiveTurnGuard {
+            active_turns: self.active_turns.clone(),
+            session_id: session_id.to_owned(),
+        }
+    }
+
+    pub fn is_turn_active(&self, session_id: &str) -> bool {
+        self.active_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .is_some_and(|&count| count > 0)
+    }
     pub fn open(&self, session_id: &str) -> (u64, UnboundedSender<SseChunk>, UnboundedReceiver<SseChunk>) {
         let (tx, rx) = mpsc::unbounded();
         let id = {

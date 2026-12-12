@@ -22,6 +22,15 @@ const GUIDES: [(&str, &str, &str, &str); 3] = [
     ),
 ];
 
+pub(super) fn guide_name(scene: usize) -> String {
+    let (lead, emphasis, end, _) = GUIDES[scene % GUIDES.len()];
+    if end.is_empty() {
+        format!("{lead} {emphasis}")
+    } else {
+        format!("{lead} {emphasis} {end}")
+    }
+}
+
 pub(super) fn includes(scene: usize, item: &CatalogItemView) -> bool {
     let keywords: &[&str] = match scene {
         1 => &[
@@ -114,6 +123,7 @@ fn colored(text: &str, color: &str, size: u16) -> UiNode {
         tone: UiTone::Default,
         bold: false,
         mono: false,
+        truncate: false,
         color: Some(color.into()),
         size_px: Some(size),
         weight: Some(FontWeightSpec::Medium),
@@ -151,7 +161,11 @@ pub(super) fn gallery(state: &ReposState, night: bool) -> Vec<UiNode> {
                 action_id: "browse_plugins".into(),
                 payload: json!({"collection":i}),
                 context_menu: vec![],
-                style: group_style(),
+                style: NodeStyle {
+                    full_height: true,
+                    overflow: Some(nacho_contracts::ui::OverflowMode::Hidden),
+                    ..group_style()
+                },
                 children: vec![
                     Scene::Cover(i).image(&format!("guide-art-{i}"), night, 160),
                     caption,

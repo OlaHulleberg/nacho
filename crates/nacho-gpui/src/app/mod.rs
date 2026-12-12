@@ -413,6 +413,42 @@ fn setup_mode_transport(
     (Some(transport), Some(input), Some(ws_target_tx))
 }
 
+fn render_startup_error_banner(err: &str, palette: NachoPalette) -> impl IntoElement {
+    v_flex()
+        .w_full()
+        .p_3()
+        .gap_2()
+        .rounded(px(10.))
+        .bg(palette.card)
+        .border_1()
+        .border_color(palette.failed_fg)
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Icon::empty()
+                        .path(resolve_icon_path("circle-alert"))
+                        .size(px(14.))
+                        .text_color(palette.failed_fg)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.failed_fg)
+                        .child("Startup failed"),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.text)
+                .child(err.to_owned()),
+        )
+}
+
 fn render_in_process_splash(
     app: &NachoApp,
     palette: NachoPalette,
@@ -433,7 +469,7 @@ fn render_in_process_splash(
 
     if let ConnectionStatus::Error(err) = &app.connection {
         card = card
-            .child(div().text_xs().text_color(palette.failed_fg).child(err.clone()))
+            .child(render_startup_error_banner(err, palette))
             .child(
                 Button::new("in-process-retry")
                     .primary()

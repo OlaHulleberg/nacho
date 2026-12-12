@@ -11,7 +11,9 @@ use nacho_contracts::agent::{ExternalTurnReq, ExternalTurnRes, PreTurnPayload};
 use nacho_contracts::http::{HttpResponse, HttpStreamReq, SseDeltaExtractor};
 use nacho_contracts::llm::ModelConfig;
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{
+    KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
+};
 use nacho_contracts::topics;
 use serde_json::Value;
 
@@ -62,6 +64,21 @@ impl FakeHost {
                 let req: KvDeleteReq = serde_json::from_value(input).unwrap();
                 self.kv.lock().unwrap().remove(&(req.namespace, req.key));
                 Ok(Value::Null)
+            }
+            "kv_list" => {
+                let req: KvListReq = serde_json::from_value(input).unwrap();
+                let entries = self
+                    .kv
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|((ns, k), _)| ns == &req.namespace && k.starts_with(&req.prefix))
+                    .map(|((_, k), v)| KvEntry {
+                        key: k.clone(),
+                        value: v.clone(),
+                    })
+                    .collect();
+                encode(&KvListRes { entries })
             }
             other => Err(HostError::new("unknown_method", other)),
         }
@@ -469,17 +486,79 @@ fn list_models_rpc_fetches_fresh_catalog_and_persists_to_discovered_models() {
         value["model_labels"]["fresh-model-2"],
         serde_json::json!("Fresh Model 2")
     );
-    let cached: BTreeMap<String, AcpDiscoveredCatalog> = serde_json::from_value(
+    let cached: AcpDiscoveredCatalog = serde_json::from_value(
         host.kv
             .lock()
             .unwrap()
-            .get(&(crate::manifest::NAMESPACE.to_owned(), "discovered_models".to_owned()))
+            .get(&(
+                crate::manifest::NAMESPACE.to_owned(),
+                "discovered_models:http:demo-cli".to_owned(),
+            ))
             .cloned()
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(cached["http:demo-cli"].models.len(), 1);
-    assert_eq!(cached["http:demo-cli"].models[0].id, "fresh-model-2");
+    assert_eq!(cached.models.len(), 1);
+    assert_eq!(cached.models[0].id, "fresh-model-2");
+
+    let for_host = block_on(crate::models::load_cached_for_host(&host, "http"));
+    assert_eq!(for_host["demo-cli"].models[0].id, "fresh-model-2");
+}
+
+fn single_model_catalog(
+    id: &str,
+    label: &str,
+) -> nacho_contracts::acp_remote::AcpDiscoveredCatalog {
+    use nacho_contracts::acp_remote::{AcpDiscoveredCatalog, AcpDiscoveredModel};
+    AcpDiscoveredCatalog {
+        models: vec![AcpDiscoveredModel {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            reasoning_levels: Vec::new(),
+        }],
+        ..AcpDiscoveredCatalog::default()
+    }
+}
+
+#[test]
+fn per_harness_model_cache_isolates_writes_and_overrides_legacy_map() {
+    let host = setup_configured_host();
+    let legacy = BTreeMap::from([
+        ("http:codex".to_owned(), single_model_catalog("gpt-6.2-sol", "GPT-6.2-Sol")),
+        ("http:claude".to_owned(), single_model_catalog("claude-old", "Claude Old")),
+    ]);
+    block_on(crate::store::put(
+        &host,
+        crate::manifest::NAMESPACE,
+        "discovered_models",
+        &legacy,
+    ))
+    .unwrap();
+    block_on(crate::models::save_cached_catalog(
+        &host,
+        "http",
+        "codex",
+        &single_model_catalog("gpt-6.3-astra", "GPT-6.3-Astra"),
+    ))
+    .unwrap();
+
+    let loaded = block_on(crate::models::load_cached_for_host(&host, "http"));
+    assert_eq!(loaded["codex"].models[0].id, "gpt-6.3-astra");
+    assert_eq!(loaded["claude"].models[0].id, "claude-old");
+    assert_eq!(
+        block_on(crate::models::load_cached_catalog(&host, "http", "codex"))
+            .unwrap()
+            .models[0]
+            .id,
+        "gpt-6.3-astra"
+    );
+    assert_eq!(
+        block_on(crate::models::load_cached_catalog(&host, "http", "claude"))
+            .unwrap()
+            .models[0]
+            .id,
+        "claude-old"
+    );
 }
 
 #[test]
@@ -778,4 +857,38 @@ fn passive_startup_check_does_not_wake_sleeping_on_demand_host() {
     ))
     .unwrap();
     assert!(host.ensure_refresh_flags.lock().unwrap().is_empty());
+}
+
+#[test]
+fn stale_endpoint_detection_covers_timeouts_52x_auth_and_incomplete_streams() {
+    for err in [
+        HostError::new("http_timeout", "request timed out after 20000ms"),
+        HostError::new("acp_proxy_http", "ACP proxy returned HTTP 524: origin timeout"),
+        HostError::new("acp_proxy_http", "ACP proxy returned HTTP 401: unauthorized"),
+        HostError::new("acp_stream_incomplete", "ACP proxy stream closed before completion"),
+        HostError::new("http", "SSE stream stalled after 90s without data"),
+    ] {
+        assert!(
+            api::is_stale_endpoint_error(&err),
+            "expected stale endpoint retry for {}: {}",
+            err.code,
+            err.message
+        );
+    }
+    let user_err = HostError::new("acp_remote_turn", "Invalid model name");
+    assert!(!api::is_stale_endpoint_error(&user_err));
+
+    let host = FakeHost::default();
+    let ctx = crate::stream::SseContext {
+        session_id: "s-inc",
+        turn_id: 1,
+        emit_deltas: false,
+    };
+    let res = block_on(crate::stream::parse_and_emit_sse(
+        &host,
+        &ctx,
+        ": keepalive\n\n",
+    ));
+    let err = res.err().expect("incomplete stream must error");
+    assert_eq!(err.code, "acp_stream_incomplete");
 }

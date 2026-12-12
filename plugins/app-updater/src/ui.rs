@@ -101,6 +101,7 @@ fn render_header() -> UiNode {
                 tone: UiTone::Default,
                 bold: true,
                 mono: false,
+                truncate: false,
                 color: None,
                 size_px: None,
                 weight: Some(FontWeightSpec::Semibold),

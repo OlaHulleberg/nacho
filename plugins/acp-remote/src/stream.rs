@@ -51,6 +51,7 @@ pub(crate) async fn parse_and_emit_sse<H: Host>(
     let mut accumulated = String::new();
     let mut final_answer: Option<String> = None;
     let mut external_session_id: Option<String> = None;
+    let mut saw_done = false;
     for line in body.lines() {
         let Some(data) = line.trim().strip_prefix("data:") else {
             continue;
@@ -61,11 +62,18 @@ pub(crate) async fn parse_and_emit_sse<H: Host>(
         if let Some((answer, ext_id)) =
             handle_sse_value(host, ctx, &value, &mut accumulated).await?
         {
+            saw_done = true;
             final_answer = answer;
             if ext_id.is_some() {
                 external_session_id = ext_id;
             }
         }
+    }
+    if !saw_done && accumulated.trim().is_empty() {
+        return Err(HostError::new(
+            "acp_stream_incomplete",
+            "ACP proxy stream closed before completion",
+        ));
     }
     Ok(SseTurnOutcome {
         answer: final_answer.unwrap_or(accumulated),
