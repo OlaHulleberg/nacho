@@ -30,9 +30,10 @@ pub(crate) const PROXY_INSTALL_TIMEOUT_MS: u64 = 240_000;
 
 pub(crate) fn looks_like_auth_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    const PHRASES: [&str; 9] = [
+    const PHRASES: [&str; 10] = [
         "failed to authenticate",
         "oauth session expired",
+        "oauth token has expired",
         "authentication failed",
         "not logged in",
         "session expired",
@@ -46,9 +47,21 @@ pub(crate) fn looks_like_auth_error(text: &str) -> bool {
 
 pub(crate) fn looks_like_turn_answer_auth_error(answer: &str) -> bool {
     let trimmed = answer.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= MAX_TURN_ANSWER_AUTH_LEN
-        && looks_like_auth_error(trimmed)
+    if trimmed.is_empty() || trimmed.len() > MAX_TURN_ANSWER_AUTH_LEN {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const TURN_ANSWER_PHRASES: [&str; 5] = [
+        "failed to authenticate",
+        "oauth session expired",
+        "oauth token has expired",
+        "authentication failed",
+        "please run /login",
+    ];
+    lower.starts_with("not logged in")
+        || TURN_ANSWER_PHRASES
+            .iter()
+            .any(|phrase| lower.contains(phrase))
 }
 
 pub(crate) async fn mark_session_expired<H: Host>(

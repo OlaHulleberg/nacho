@@ -901,6 +901,7 @@ fn stale_endpoint_detection_covers_timeouts_52x_auth_and_incomplete_streams() {
 fn looks_like_auth_error_detects_generic_phrases_and_bounds_answer_length() {
     for sample in [
         "Failed to authenticate: OAuth session expired and could not be refreshed",
+        "OAuth token has expired",
         "Authentication failed for user",
         "You are Not Logged In",
         "Session expired, please retry",
@@ -910,10 +911,44 @@ fn looks_like_auth_error_detects_generic_phrases_and_bounds_answer_length() {
         "Refresh token expired",
     ] {
         assert!(crate::auth::looks_like_auth_error(sample), "missed: {sample}");
-        assert!(crate::auth::looks_like_turn_answer_auth_error(sample));
     }
     assert!(!crate::auth::looks_like_auth_error("Build passed with 0 warnings"));
-    let long_doc = format!("{} unauthorized {}", "explanation ".repeat(60), "details");
+
+    for answer in [
+        "Failed to authenticate: OAuth session expired and could not be refreshed",
+        "OAuth session expired",
+        "OAuth token has expired. Please sign in again.",
+        "Authentication failed for user",
+        "Please run /login to continue",
+        "Not logged in · run /login",
+        "  Not logged in",
+    ] {
+        assert!(
+            crate::auth::looks_like_turn_answer_auth_error(answer),
+            "missed CLI auth answer: {answer}"
+        );
+    }
+
+    for benign in [
+        "HTTP 401 Unauthorized means the access token expired — check your refresh middleware.",
+        "HTTP 401 Unauthorized",
+        "Refresh token expired",
+        "Session expired, please retry",
+        "oauth error: invalid_grant",
+        "The user is not logged in because the session cookie is missing.",
+        "Build passed with 0 warnings",
+    ] {
+        assert!(
+            !crate::auth::looks_like_turn_answer_auth_error(benign),
+            "false positive on benign answer: {benign}"
+        );
+    }
+
+    let long_doc = format!(
+        "{} failed to authenticate {}",
+        "explanation ".repeat(60),
+        "details"
+    );
     assert!(!crate::auth::looks_like_turn_answer_auth_error(&long_doc));
 }
 
@@ -1008,6 +1043,13 @@ fn turn_text_answer_auth_error_invalidates_auth_immediately() {
     use nacho_contracts::acp_remote::{AcpAuthState, ListAcpRemoteRes};
 
     let host = seed_signed_in_updatable_host();
+    block_on(crate::models::save_cached_catalog(
+        &host,
+        "http",
+        "demo-cli",
+        &single_model_catalog("demo-model", "Demo Model"),
+    ))
+    .unwrap();
     let sse = "data: {\"type\":\"done\",\"answer\":\"Failed to authenticate: OAuth session expired and could not be refreshed\"}\n\n";
     set_json_resp(&host.stream_response, sse.to_owned());
 
@@ -1030,6 +1072,50 @@ fn turn_text_answer_auth_error_invalidates_auth_immediately() {
         .unwrap();
     assert_eq!(st.state, AcpAuthState::SignedOut);
     assert_eq!(st.detail.as_deref(), Some("Session expired — sign in again"));
+    assert!(
+        block_on(crate::models::load_cached_catalog(&host, "http", "demo-cli")).is_none()
+    );
+}
+
+#[test]
+fn normal_short_turn_answer_mentioning_auth_terms_preserves_auth_and_models() {
+    use nacho_contracts::acp_remote::{AcpAuthState, ListAcpRemoteRes};
+
+    let host = seed_signed_in_updatable_host();
+    block_on(crate::models::save_cached_catalog(
+        &host,
+        "http",
+        "demo-cli",
+        &single_model_catalog("demo-model", "Demo Model"),
+    ))
+    .unwrap();
+    let sse = "data: {\"type\":\"done\",\"answer\":\"HTTP 401 Unauthorized means the access token expired — check your refresh middleware.\"}\n\n";
+    set_json_resp(&host.stream_response, sse.to_owned());
+
+    let res = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn_req("s-benign-auth")).unwrap(),
+    ));
+    assert!(res.is_ok());
+
+    let snap: ListAcpRemoteRes = serde_json::from_value(
+        block_on(api::dispatch(&host, services::ACP_REMOTE, "list", Value::Null)).unwrap(),
+    )
+    .unwrap();
+    let st = snap
+        .auth_statuses
+        .iter()
+        .find(|s| s.harness_id == "demo-cli")
+        .unwrap();
+    assert_eq!(st.state, AcpAuthState::SignedIn);
+    assert_eq!(st.identity.as_deref(), Some("user@example.com"));
+    assert_eq!(st.detail.as_deref(), Some("Signed in"));
+    let cat = block_on(crate::models::load_cached_catalog(&host, "http", "demo-cli"))
+        .expect("discovered models must remain cached");
+    assert_eq!(cat.models.len(), 1);
+    assert_eq!(cat.models[0].id, "demo-model");
 }
 
 fn configure_stale_sync_responses(host: &FakeHost) {
