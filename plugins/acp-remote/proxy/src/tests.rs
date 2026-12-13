@@ -27,6 +27,7 @@ fn sample_req(
         images: Vec::new(),
         system_prompt: Some("use MCP tools only".to_owned()),
         fresh: true,
+        ephemeral: false,
         external_session_id: None,
         harness: AcpHarnessProfile {
             id: command.to_owned(),
@@ -44,6 +45,7 @@ fn sample_req(
             auth: None,
             update: None,
             models: Vec::new(),
+            fast_models: Vec::new(),
             model_labels: BTreeMap::new(),
             model_flag: None,
             model_reasoning_levels: BTreeMap::new(),
@@ -268,15 +270,10 @@ fn auth_parse_extracts_url_code_and_identity() {
     );
 }
 
-#[tokio::test]
-async fn auth_paste_code_flow_works() {
-    use nacho_contracts::acp_remote::{
-        AcpAuthChallengeKind, AcpAuthState, AcpHarnessAuthSpec, AcpProxyAuthStartReq,
-        AcpProxyAuthStatusReq,
-    };
+fn paste_code_harness() -> AcpHarnessProfile {
+    use nacho_contracts::acp_remote::{AcpAuthChallengeKind, AcpHarnessAuthSpec};
 
-    let state = ProxyState::try_new(Some("tok".to_owned()), 300, false).unwrap();
-    let harness = AcpHarnessProfile {
+    AcpHarnessProfile {
         id: "mock-paste".to_owned(),
         plugin_id: None,
         label: "Mock Paste".to_owned(),
@@ -306,10 +303,19 @@ async fn auth_paste_code_flow_works() {
         }),
         update: None,
         models: Vec::new(),
+        fast_models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
         model_reasoning_levels: BTreeMap::new(),
-    };
+    }
+}
+
+#[tokio::test]
+async fn auth_paste_code_flow_works() {
+    use nacho_contracts::acp_remote::{AcpAuthState, AcpProxyAuthStartReq, AcpProxyAuthStatusReq};
+
+    let state = ProxyState::try_new(Some("tok".to_owned()), 300, false).unwrap();
+    let harness = paste_code_harness();
     let started = crate::auth::start_auth(
         &state,
         AcpProxyAuthStartReq {
@@ -361,6 +367,7 @@ async fn auth_secret_key_flow_works() {
         }),
         update: None,
         models: Vec::new(),
+        fast_models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
         model_reasoning_levels: BTreeMap::new(),
@@ -646,6 +653,7 @@ fn mock_acp_browser_harness() -> AcpHarnessProfile {
         }),
         update: None,
         models: Vec::new(),
+        fast_models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
         model_reasoning_levels: BTreeMap::new(),
@@ -755,6 +763,7 @@ async fn loopback_callback_follows_local_success_redirect_and_signs_in() {
         }),
         update: None,
         models: Vec::new(),
+        fast_models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
         model_reasoning_levels: BTreeMap::new(),
@@ -1033,6 +1042,7 @@ fn mock_integration_harness(id: &str, script: &str) -> AcpHarnessProfile {
         }),
         update: None,
         models: Vec::new(),
+        fast_models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
         model_reasoning_levels: BTreeMap::new(),
@@ -1168,6 +1178,7 @@ fn make_temp_update_harness(tmp: &std::path::Path) -> AcpHarnessProfile {
             )),
         }),
         models: Vec::new(),
+        fast_models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
         model_reasoning_levels: BTreeMap::new(),
@@ -1230,6 +1241,7 @@ fn mock_acp_turn_req(
         images: Vec::new(),
         system_prompt: None,
         fresh: true,
+        ephemeral: false,
         external_session_id: None,
         harness: AcpHarnessProfile {
             id: label.to_ascii_lowercase().replace(' ', "-"),
@@ -1247,6 +1259,7 @@ fn mock_acp_turn_req(
             auth: None,
             update: None,
             models: Vec::new(),
+            fast_models: Vec::new(),
             model_labels: BTreeMap::new(),
             model_flag: None,
             model_reasoning_levels: BTreeMap::new(),
@@ -1403,6 +1416,7 @@ fn cli_status_harness(id: &str, shell_cmd: &str) -> AcpHarnessProfile {
         }),
         update: None,
         models: Vec::new(),
+        fast_models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
         model_reasoning_levels: BTreeMap::new(),
@@ -1623,3 +1637,5 @@ async fn integration_oauth_uses_form_answer_and_pasted_callback() {
         .unwrap();
     assert_eq!(done.state, AcpAuthState::SignedIn);
 }
+
+mod complete;

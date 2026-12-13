@@ -376,6 +376,8 @@ fn acme_state() -> ProviderStateRes {
             requires_key: true,
             env_var: None,
             models: vec!["acme-1".to_owned()],
+            fast_models: Vec::new(),
+            fast_text_ready: false,
             model_labels: std::collections::BTreeMap::new(),
             key_source: KeySource::Stored,
             base_url_override: None,
@@ -712,4 +714,33 @@ fn encodes_multimodal_images_across_protocols() {
     assert_eq!(gem_parts[0]["inlineData"]["data"], json!("AAAA"));
     assert_eq!(gem_parts[1]["text"], json!("Before "));
     assert_eq!(gem_parts[2]["inlineData"]["data"], json!("BBBB"));
+}
+
+#[test]
+fn registered_non_http_provider_routes_by_id_or_resolved_protocol() {
+    for provider in ["acme", "agent:alpha"] {
+        let mut state = acme_state();
+        state.providers[0].protocol = "agent:alpha".into();
+        state.providers[0].default_base_url.clear();
+        let transport = FakeTransport::new(200, "").with_providers(state);
+        let request = json!({
+            "config": {"provider": provider, "model": "m", "max_tokens": 24},
+            "messages": [{"role":"user", "content":"hello"}]
+        });
+        let result = call(&transport, &request);
+        assert_eq!(result["content"], "direct");
+        assert_eq!(result["finish_reason"], "stop");
+        assert!(transport.sent().is_empty());
+        assert_eq!(
+            transport.calls(),
+            [
+                (services::PROVIDERS.into(), "get_state".into()),
+                ("service.provider.acme".into(), "complete".into())
+            ]
+        );
+        let direct = transport.direct();
+        assert_eq!(direct[0].config.provider, "agent:alpha");
+        assert_eq!(direct[0].config.max_tokens, Some(24));
+        assert_eq!(direct[0].messages[0].content, "hello");
+    }
 }

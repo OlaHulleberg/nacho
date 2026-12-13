@@ -186,3 +186,14 @@ fn list_models_returns_live_ollama_models() {
     assert_eq!(models[0], json!("custom-coder:7b"));
     assert_eq!(models[1], json!("llama3.3"));
 }
+
+#[test]
+fn declares_fast_models_in_priority_order() {
+    let preset = crate::preset::preset();
+    let candidates: Vec<_> = preset
+        .fast_models
+        .iter()
+        .map(|candidate| (candidate.model.as_str(), candidate.priority))
+        .collect();
+    assert_eq!(candidates, [("qwen3:0.6b", 450), ("llama3.2:1b", 400),]);
+}

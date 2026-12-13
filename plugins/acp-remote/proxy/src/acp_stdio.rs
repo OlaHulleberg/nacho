@@ -19,6 +19,7 @@ struct TurnIo<'a> {
     tx: &'a mpsc::UnboundedSender<Value>,
     cancel_rx: &'a mut oneshot::Receiver<()>,
     permission_mode: PermissionMode,
+    ephemeral: bool,
     handshake_timeout: Duration,
     prompt_idle_timeout: Duration,
 }
@@ -104,14 +105,14 @@ pub(crate) async fn run_acp_stdio_with_timeouts(
     let handshake = timeouts.handshake;
     let prompt_idle = timeouts.prompt_idle;
     match run_acp_attempt(state, req, tx, &mut cancel_rx, AcpAttemptCfg {
-        allow_warm: true,
+        allow_warm: !req.ephemeral,
         handshake,
         prompt_idle,
     })
     .await
     {
         Ok(answer) => Ok(answer),
-        Err(AttemptErr::Retryable(_)) => {
+        Err(AttemptErr::Retryable(_)) if !req.ephemeral => {
             state.clear_external_id(&req.session_id).await;
             let _ = tx.send(json!({
                 "type": "status",
@@ -150,6 +151,7 @@ async fn run_acp_attempt(
         tx,
         cancel_rx,
         permission_mode: req.permission_mode,
+        ephemeral: req.ephemeral,
         handshake_timeout: cfg.handshake,
         prompt_idle_timeout: cfg.prompt_idle,
     };
@@ -169,8 +171,26 @@ async fn run_acp_attempt(
     }
 
     let (ext_id, live_modes) = ensure_acp_session(state, req, &mut io).await?;
-    apply_acp_session_options(req, &ext_id, &live_modes, &mut io).await?;
-    let _ = tx.send(json!({ "type": "status", "detail": "Thinking..." }));
+    let result = prompt_session(req, &ext_id, &live_modes, &mut io).await;
+    if req.ephemeral && !matches!(result, Err(AttemptErr::Cancelled)) {
+        let cleanup = try_rpc_call(&mut io, "session/delete", json!({"sessionId": ext_id}));
+        let _ = tokio::time::timeout(Duration::from_millis(500), cleanup).await;
+        let _ = io.proc.child.kill().await;
+    } else if result.is_ok() {
+        io.proc.open_session_id = Some(ext_id);
+        state.put_warm_acp(&req.session_id, io.proc).await;
+    }
+    result
+}
+
+async fn prompt_session(
+    req: &AcpProxyTurnReq,
+    ext_id: &str,
+    live_modes: &AcpDiscoveredCatalog,
+    io: &mut TurnIo<'_>,
+) -> Result<String, AttemptErr> {
+    apply_acp_session_options(req, ext_id, live_modes, io).await?;
+    let _ = io.tx.send(json!({ "type": "status", "detail": "Thinking..." }));
     let prompt_id = io.proc.next_id();
     let prompt_params = json!({
         "sessionId": ext_id,
@@ -179,10 +199,7 @@ async fn run_acp_attempt(
     send_rpc(&mut io.proc.stdin, prompt_id, "session/prompt", prompt_params)
         .await
         .map_err(AttemptErr::Final)?;
-    let answer = read_prompt_stream(&mut io, prompt_id).await?;
-    io.proc.open_session_id = Some(ext_id);
-    state.put_warm_acp(&req.session_id, io.proc).await;
-    Ok(answer)
+    read_prompt_stream(io, prompt_id).await
 }
 
 async fn acquire_acp_process(
@@ -192,15 +209,13 @@ async fn acquire_acp_process(
     match_key: String,
     allow_warm: bool,
 ) -> Result<WarmAcpProcess, AttemptErr> {
-    let mut warm = state.take_warm_acp(&req.session_id).await;
-    let reusable = allow_warm
-        && warm
-            .as_mut()
-            .is_some_and(|p| p.matches(&req.harness.command, &match_key) && p.is_alive());
-    if reusable && let Some(p) = warm {
-        return Ok(p);
+    if allow_warm
+        && let Some(mut proc) = state.take_warm_acp(&req.session_id).await
+        && proc.matches(&req.harness.command, &match_key)
+        && proc.is_alive()
+    {
+        return Ok(proc);
     }
-    drop(warm);
     spawn_acp_process(req, desired_args, match_key)
         .await
         .map_err(AttemptErr::Final)
@@ -270,6 +285,7 @@ async fn spawn_acp_process(
     for (k, v) in acp_child_env(req) {
         cmd.env(k, v);
     }
+    crate::complete::apply_env(&mut cmd, req);
     finish_spawn(cmd, req.harness.command.clone(), match_key)
 }
 
@@ -379,13 +395,15 @@ async fn ensure_acp_session(
     let created = read_until_id(io, new_id, "ACP session/new")
         .await
         .map_err(AcpReplyErr::into_attempt_err)?;
-    let id = created
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or(&req.session_id)
-        .to_owned();
+    let id = created.get("sessionId").and_then(Value::as_str);
+    if req.ephemeral && id.is_none_or(str::is_empty) {
+        return Err(AttemptErr::Final("Missing temporary ACP session ID".into()));
+    }
+    let id = id.unwrap_or(&req.session_id).to_owned();
     let live = record_live_session_state(&mut io.proc, &created);
-    state.set_external_id(&req.session_id, id.clone()).await;
+    if !req.ephemeral {
+        state.set_external_id(&req.session_id, id.clone()).await;
+    }
     Ok((id, live))
 }
 
@@ -475,6 +493,8 @@ async fn apply_acp_model(
     .await?
     {
         io.proc.applied_model = Some(model.to_owned());
+    } else if req.ephemeral {
+        return Err(AttemptErr::Final("Requested model unavailable".to_owned()));
     }
     Ok(())
 }
@@ -595,7 +615,7 @@ fn effort_wire_str(effort: nacho_contracts::llm::ReasoningEffort) -> &'static st
 }
 
 async fn resolve_resume_id(state: &ProxyState, req: &AcpProxyTurnReq) -> Option<String> {
-    if req.fresh {
+    if req.fresh || req.ephemeral {
         return None;
     }
     match state.external_id(&req.session_id).await {
@@ -864,7 +884,11 @@ async fn handle_agent_request(io: &mut TurnIo<'_>, val: &Value) -> Result<bool, 
     let Some(req_id) = val.get("id") else {
         return Ok(false);
     };
-    let reply = build_agent_request_reply(req_id, method, val.get("params"), io.permission_mode);
+    let reply = if io.ephemeral && method == "session/request_permission" {
+        json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"cancelled"}}})
+    } else {
+        build_agent_request_reply(req_id, method, val.get("params"), io.permission_mode)
+    };
     send_json_line(&mut io.proc.stdin, &reply).await?;
     Ok(true)
 }

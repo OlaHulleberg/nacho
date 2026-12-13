@@ -11,6 +11,7 @@ use nacho_contracts::acp_remote::{
     AcpPermissionBinding, AcpProtocol, AcpUsageLimitsProbe,
 };
 use nacho_contracts::llm::PermissionMode;
+use nacho_contracts::providers::FastModelCandidate;
 use nacho_contracts::services;
 
 #[cfg(feature = "native")]
@@ -37,6 +38,13 @@ pub fn profile() -> AcpHarnessProfile {
         disable_default_tools: true,
         enabled: true,
         launch: AcpHarnessLaunchSpec {
+            ephemeral_env: BTreeMap::from([
+                ("VIBE_SESSION_LOGGING__ENABLED".into(), "false".into()),
+                ("VIBE_SESSION_LOGGING__GENERATE_TITLES".into(), "false".into()),
+                ("VIBE_DISABLED_TOOLS".into(), r#"["*"]"#.into()),
+                ("VIBE_ENABLE_MCP".into(), "false".into()),
+                ("VIBE_ENABLE_CONNECTORS".into(), "false".into()),
+            ]),
             disable_tools_env: BTreeMap::from([(
                 "VIBE_ENABLED_TOOLS".to_owned(),
                 "[\"{mcp_server}_*\",\"mcp_{mcp_server}.*\"]".to_owned(),
@@ -66,6 +74,7 @@ pub fn profile() -> AcpHarnessProfile {
         }),
         update: Some(update_spec()),
         models: Vec::new(),
+        fast_models: fast_models(),
         model_labels: BTreeMap::new(),
         model_flag: None,
         model_reasoning_levels: BTreeMap::new(),
@@ -98,4 +107,43 @@ fn update_spec() -> AcpHarnessUpdateSpec {
         }),
         update_command: Some("curl -LsSf https://mistral.ai/vibe/install.sh | bash".to_owned()),
     }
+}
+
+fn fast_models() -> Vec<FastModelCandidate> {
+    [
+        ("deepseek-v4.1-flash-1017", 720),
+        ("deepseek-v4.1-flash", 700),
+        ("glm-5.3-flash", 550),
+        ("mistral-small", 500),
+    ]
+    .into_iter()
+    .map(|(model, priority)| FastModelCandidate {
+        model: model.to_owned(),
+        priority,
+    })
+    .collect()
+}
+
+#[test]
+fn declares_fast_models_in_priority_order() {
+    let preset = crate::profile();
+    assert_eq!(
+        preset.launch.ephemeral_env["VIBE_SESSION_LOGGING__ENABLED"],
+        "false"
+    );
+    assert_eq!(preset.launch.ephemeral_env["VIBE_ENABLE_MCP"], "false");
+    let candidates: Vec<_> = preset
+        .fast_models
+        .iter()
+        .map(|candidate| (candidate.model.as_str(), candidate.priority))
+        .collect();
+    assert_eq!(
+        candidates,
+        [
+            ("deepseek-v4.1-flash-1017", 720),
+            ("deepseek-v4.1-flash", 700),
+            ("glm-5.3-flash", 550),
+            ("mistral-small", 500),
+        ]
+    );
 }

@@ -11,6 +11,7 @@ use nacho_contracts::acp_remote::{
     AcpMcpDelivery, AcpModelDiscovery, AcpPermissionBinding, AcpProtocol, AcpUsageLimitsProbe,
 };
 use nacho_contracts::llm::PermissionMode;
+use nacho_contracts::providers::FastModelCandidate;
 use nacho_contracts::services;
 
 #[cfg(feature = "native")]
@@ -41,6 +42,7 @@ pub fn profile() -> AcpHarnessProfile {
         auth: Some(auth_spec()),
         update: Some(update_spec()),
         models: Vec::new(),
+        fast_models: fast_models(),
         model_labels: BTreeMap::new(),
         model_flag: Some("--model".to_owned()),
         model_reasoning_levels: BTreeMap::new(),
@@ -49,6 +51,12 @@ pub fn profile() -> AcpHarnessProfile {
 
 fn launch_spec() -> AcpHarnessLaunchSpec {
     AcpHarnessLaunchSpec {
+        ephemeral_args: vec![
+            "--no-session-persistence".to_owned(),
+            "--disable-slash-commands".to_owned(),
+            "--setting-sources".to_owned(),
+            String::new(),
+        ],
         base_args: vec![
             "--output-format".to_owned(),
             "stream-json".to_owned(),
@@ -138,4 +146,31 @@ fn update_spec() -> AcpHarnessUpdateSpec {
             "claude update || curl -fsSL https://claude.ai/install.sh | bash".to_owned(),
         ),
     }
+}
+
+fn fast_models() -> Vec<FastModelCandidate> {
+    vec![FastModelCandidate {
+        model: "claude-haiku-5-5".to_owned(),
+        priority: 800,
+    }]
+}
+
+#[test]
+fn declares_fast_models_in_priority_order() {
+    let preset = crate::profile();
+    let candidates: Vec<_> = preset
+        .fast_models
+        .iter()
+        .map(|candidate| (candidate.model.as_str(), candidate.priority))
+        .collect();
+    assert_eq!(candidates, [("claude-haiku-5-5", 800),]);
+    assert_eq!(
+        preset.launch.ephemeral_args,
+        [
+            "--no-session-persistence",
+            "--disable-slash-commands",
+            "--setting-sources",
+            ""
+        ]
+    );
 }

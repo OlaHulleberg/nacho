@@ -43,10 +43,23 @@ pub(crate) async fn prepare<H: Host>(host: &H, input: Value) -> Result<Value, Ho
                 "The selected harness is disabled",
             ));
         }
+        if input["ephemeral"] == true && harness.auth.is_some()
+            && !crate::auth::load_cached_status(host, &cfg.active_host_id, id)
+                .await
+                .is_some_and(|s| s.state == nacho_contracts::acp_remote::AcpAuthState::SignedIn)
+        {
+            return Err(unavailable());
+        }
         result["catalog"] = json!(models::load_cached_catalog(host, &cfg.active_host_id, id).await);
         result["harness"] = json!(harness);
     }
-    result["endpoint"] = json!(resolve_active_endpoint(host, &cfg, sid).await?);
+    result["endpoint"] = if input["ephemeral"] == true {
+        json!(updates::resolve_warm_endpoint_no_wake(host, &cfg)
+            .await
+            .ok_or_else(unavailable)?)
+    } else {
+        json!(resolve_active_endpoint(host, &cfg, sid).await?)
+    };
     Ok(result)
 }
 
@@ -56,8 +69,29 @@ pub(crate) async fn acquire<H: Host>(
     id: Option<&str>,
 ) -> Result<Grant, HostError> {
     let input = json!({"session_id":sid,"harness_id":id});
-    if !crate::cloud::selected(host).await? {
+    acquire_input(host, id, input).await
+}
+
+fn unavailable() -> HostError {
+    HostError::new("acp_unavailable", "No active endpoint for text completion")
+}
+
+pub(crate) async fn acquire_warm<H: Host>(host: &H, id: &str) -> Result<Grant, HostError> {
+    acquire_input(host, Some(id), json!({"ephemeral":true,"harness_id":id})).await
+}
+
+async fn acquire_input<H: Host>(
+    host: &H,
+    id: Option<&str>,
+    input: Value,
+) -> Result<Grant, HostError> {
+    let Some(runtime) = crate::cloud::runtime(host).await? else {
         return decode(prepare(host, input).await?);
+    };
+    if input["ephemeral"] == true
+        && !crate::cloud::cached(host, &runtime).await?.is_some_and(|p| p.fast_text_ready)
+    {
+        return Err(unavailable());
     }
     if let Some(id) = id {
         let _ = find_harness(host, &AcpRemoteConfig::default(), id).await?;

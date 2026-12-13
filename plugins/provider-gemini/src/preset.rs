@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::llm::ReasoningEffort;
-use nacho_contracts::providers::{KeySource, ProviderPreset};
+use nacho_contracts::providers::{FastModelCandidate, KeySource, ProviderPreset};
 
 use crate::manifest::{ID, SERVICE};
 
@@ -50,6 +50,8 @@ pub(crate) fn preset() -> ProviderPreset {
         requires_key: true,
         env_var: None,
         models,
+        fast_models: fast_models(),
+        fast_text_ready: false,
         model_labels: BTreeMap::new(),
         key_source: KeySource::Missing,
         base_url_override: None,
@@ -75,4 +77,11 @@ pub(crate) fn reasoning_levels_for(model: &str) -> Vec<ReasoningEffort> {
         return STANDARD.to_vec();
     }
     Vec::new()
+}
+
+fn fast_models() -> Vec<FastModelCandidate> {
+    vec![FastModelCandidate {
+        model: "gemini-2.5-flash-lite".to_owned(),
+        priority: 650,
+    }]
 }

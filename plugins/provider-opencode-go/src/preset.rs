@@ -1,4 +1,4 @@
-use nacho_contracts::providers::{KeySource, ProviderPreset};
+use nacho_contracts::providers::{FastModelCandidate, KeySource, ProviderPreset};
 
 use crate::manifest::{ID, SERVICE};
 
@@ -45,6 +45,8 @@ pub(crate) fn preset() -> ProviderPreset {
             "step-5-preview".to_owned(),
             "longcat-2.5".to_owned(),
         ],
+        fast_models: fast_models(),
+        fast_text_ready: false,
         model_labels: std::collections::BTreeMap::new(),
         key_source: KeySource::Missing,
         base_url_override: None,
@@ -53,4 +55,22 @@ pub(crate) fn preset() -> ProviderPreset {
         model_vision: Default::default(),
         supported_permission_modes: Vec::new(),
     }
+}
+
+fn fast_models() -> Vec<FastModelCandidate> {
+    [
+        ("gpt-6-luna", 900),
+        ("claude-haiku-5-5", 800),
+        ("deepseek-v4.1-flash-1017", 720),
+        ("deepseek-v4.1-flash", 700),
+        ("qwen3.8-flash", 600),
+        ("glm-5.3-flash", 550),
+        ("big-pickle", 400),
+    ]
+    .into_iter()
+    .map(|(model, priority)| FastModelCandidate {
+        model: model.to_owned(),
+        priority,
+    })
+    .collect()
 }

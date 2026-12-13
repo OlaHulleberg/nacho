@@ -14,6 +14,8 @@ pub(crate) struct Projection {
     #[serde(flatten)]
     pub snapshot: ListAcpRemoteRes,
     #[serde(default)]
+    pub fast_text_ready: bool,
+    #[serde(default)]
     pub dismissed: std::collections::BTreeMap<String, String>,
 }
 
@@ -207,6 +209,7 @@ async fn sync_providers<H: Host>(
             &harness,
             catalog.as_ref(),
             ready && harness.enabled && signed_in,
+            result["fast_text_ready"] == true,
         );
         if store::get::<ProviderPreset, _>(host, "providers_reg", &preset.id)
             .await?

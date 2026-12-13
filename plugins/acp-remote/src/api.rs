@@ -1,3 +1,4 @@
+mod complete;
 mod managed;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -150,6 +151,7 @@ pub(crate) async fn dispatch<H: Host>(
             | "unregister_host"
             | "register_harness"
             | "unregister_harness"
+            | "complete"
             | "run_external_turn"
             | "resume_external_turn"
             | "delete_session"
@@ -187,6 +189,7 @@ async fn dispatch_remote<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     match method {
+        "complete" => complete::complete(host, decode(input)?).await,
         "register_host" | "unregister_host" | "set_host_enabled" | "register_harness"
         | "unregister_harness" | "list" | "set_config" | "set_mcp_base_url" => {
             dispatch_registry(host, method, input).await
@@ -293,6 +296,9 @@ async fn dispatch_registry<H: Host>(
             let snapshot = build_snapshot(host).await?;
             let mut result = encode(&snapshot)?;
             if input["include_catalogs"] == true {
+                let cfg = load_config(host).await?;
+                result["fast_text_ready"] =
+                    json!(updates::resolve_warm_endpoint_no_wake(host, &cfg).await.is_some());
                 result["dismissed"] =
                     encode(&updates::load_dismissed_for_host(host, &snapshot.active_host_id).await)?;
                 result["catalogs"] =
@@ -406,6 +412,8 @@ async fn unregister_host<H: Host>(host: &H, req: UnregisterAcpHostReq) -> Result
     let mut hosts = load_hosts(host).await?;
     hosts.remove(&req.id);
     store::put(host, NAMESPACE, HOSTS_KEY, &hosts).await?;
+    let cfg = load_config(host).await?;
+    sync_provider_preset(host, &cfg).await;
     emit_updated(host).await?;
     Ok(Value::Null)
 }
@@ -708,6 +716,7 @@ fn build_proxy_turn_req(
         images: req.images,
         system_prompt,
         fresh: req.fresh,
+        ephemeral: false,
         external_session_id,
         harness,
         mcp: meta.mcp,
@@ -925,6 +934,7 @@ async fn sleep_host<H: Host>(host: &H, req: AcpSessionReq) -> Result<Value, Host
     let hosts = filtered_hosts(host).await?;
     if let Some(desc) = hosts.get(&cfg.active_host_id) {
         host.call(&desc.service, "sleep", encode(&req)?).await?;
+        sync_provider_preset(host, &cfg).await;
     }
     Ok(Value::Null)
 }
@@ -1382,12 +1392,15 @@ pub(crate) async fn sync_provider_preset<H: Host>(host: &H, cfg: &AcpRemoteConfi
             .into_iter()
             .map(|s| (s.harness_id, s.state))
             .collect();
+    let ready = |harness: &AcpHarnessProfile| {
+        host_ready && harness.enabled && (harness.auth.is_none()
+            || auth_by_harness.get(&harness.id) == Some(&AcpAuthState::SignedIn))
+    };
+    let warm = harnesses.iter().any(ready)
+        && updates::resolve_warm_endpoint_no_wake(host, cfg).await.is_some();
     let catalogs = models::load_cached_for_host(host, &cfg.active_host_id).await;
     for harness in &harnesses {
-        let connected = harness.auth.is_none()
-            || auth_by_harness.get(&harness.id) == Some(&AcpAuthState::SignedIn);
-        let ready = host_ready && harness.enabled && connected;
-        let preset = preset_for_harness(harness, catalogs.get(&harness.id), ready);
+        let preset = preset_for_harness(harness, catalogs.get(&harness.id), ready(harness), warm);
         let req = RegisterProviderReq { preset };
         let _ = call_void(host, services::PROVIDERS, "register_provider", &req).await;
     }
@@ -1397,6 +1410,7 @@ pub(crate) fn preset_for_harness(
     harness: &AcpHarnessProfile,
     catalog: Option<&AcpDiscoveredCatalog>,
     ready: bool,
+    warm: bool,
 ) -> ProviderPreset {
     let (models, model_labels, model_reasoning_levels) = resolve_harness_models(harness, catalog);
     let model_vision = models.iter().map(|m| (m.clone(), true)).collect();
@@ -1411,6 +1425,8 @@ pub(crate) fn preset_for_harness(
         requires_key: false,
         env_var: None,
         models,
+        fast_models: harness.fast_models.clone(),
+        fast_text_ready: ready && warm,
         model_labels,
         key_source: if ready {
             KeySource::NotRequired
@@ -1505,7 +1521,7 @@ async fn is_host_configured<H: Host>(host: &H, cfg: &AcpRemoteConfig) -> bool {
         .await
         .ok()
         .and_then(|map| map.get(&cfg.active_host_id).cloned())
-        .is_some_and(|desc| desc.readiness == AcpHostReadiness::Ready)
+        .is_some_and(|desc| desc.enabled && desc.readiness == AcpHostReadiness::Ready)
 }
 
 pub(crate) async fn find_harness<H: Host>(

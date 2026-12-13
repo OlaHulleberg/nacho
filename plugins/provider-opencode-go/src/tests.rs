@@ -182,3 +182,25 @@ fn unmount_unregisters_the_provider() {
     assert_eq!(call.0, services::PROVIDERS);
     assert_eq!(call.2["id"], json!("opencode-go"));
 }
+
+#[test]
+fn declares_fast_models_in_priority_order() {
+    let preset = crate::preset::preset();
+    let candidates: Vec<_> = preset
+        .fast_models
+        .iter()
+        .map(|candidate| (candidate.model.as_str(), candidate.priority))
+        .collect();
+    assert_eq!(
+        candidates,
+        [
+            ("gpt-6-luna", 900),
+            ("claude-haiku-5-5", 800),
+            ("deepseek-v4.1-flash-1017", 720),
+            ("deepseek-v4.1-flash", 700),
+            ("qwen3.8-flash", 600),
+            ("glm-5.3-flash", 550),
+            ("big-pickle", 400),
+        ]
+    );
+}

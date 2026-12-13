@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::llm::ReasoningEffort;
-use nacho_contracts::providers::{KeySource, ProviderPreset};
+use nacho_contracts::providers::{FastModelCandidate, KeySource, ProviderPreset};
 
 use crate::manifest::{ID, SERVICE};
 
@@ -49,6 +49,8 @@ pub(crate) fn preset() -> ProviderPreset {
             "deepseek/deepseek-chat-v3-0324".to_owned(),
             "anthropic/claude-haiku-4.5".to_owned(),
         ],
+        fast_models: fast_models(),
+        fast_text_ready: false,
         model_labels: std::collections::BTreeMap::new(),
         key_source: KeySource::Missing,
         base_url_override: None,
@@ -57,4 +59,23 @@ pub(crate) fn preset() -> ProviderPreset {
         model_vision,
         supported_permission_modes: Vec::new(),
     }
+}
+
+fn fast_models() -> Vec<FastModelCandidate> {
+    [
+        ("openai/gpt-6-luna", 900),
+        ("anthropic/claude-haiku-5.5", 800),
+        ("deepseek/deepseek-v4.1-flash-1017", 720),
+        ("deepseek/deepseek-v4.1-flash", 700),
+        ("google/gemini-2.5-flash-lite", 650),
+        ("qwen/qwen3.8-flash", 600),
+        ("z-ai/glm-5.3-flash", 550),
+        ("mistralai/mistral-small", 500),
+    ]
+    .into_iter()
+    .map(|(model, priority)| FastModelCandidate {
+        model: model.to_owned(),
+        priority,
+    })
+    .collect()
 }

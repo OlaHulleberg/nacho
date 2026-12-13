@@ -602,11 +602,16 @@ pub(crate) async fn resolve_warm_endpoint_no_wake<H: Host>(
     }
     let hosts = filtered_hosts(host).await.ok()?;
     let desc = hosts.get(&cfg.active_host_id)?;
+    if !desc.enabled || desc.readiness != nacho_contracts::acp_remote::AcpHostReadiness::Ready {
+        return None;
+    }
     let val = host.call(&desc.service, "peek_endpoint", Value::Null).await.ok()?;
     if val.is_null() {
         return None;
     }
-    serde_json::from_value(val).ok()
+    serde_json::from_value::<AcpHostEndpoint>(val)
+        .ok()
+        .filter(|ep| ep.host_id == desc.id && !ep.endpoint_url.trim().is_empty())
 }
 
 async fn probe_proxy_versions<H: Host>(

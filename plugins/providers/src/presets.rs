@@ -21,6 +21,8 @@ pub(crate) fn respond(
     }
     preset.key_source = key_source(registered, config);
     preset.base_url_override = config.and_then(|config| non_empty(config.base_url.as_deref()));
+    preset.fast_text_ready = preset.key_source != KeySource::Missing
+        && (registered.fast_text_ready || !registered.default_base_url.trim().is_empty());
     preset.masked_key = masked(registered, config);
     preset
 }

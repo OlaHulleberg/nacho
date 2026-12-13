@@ -36,9 +36,13 @@ pub(crate) async fn run_thread_rpc(
         tx,
         cancel_rx,
         permission_mode: req.permission_mode,
-        disable_default_tools: req.harness.disable_default_tools && req.mcp.is_some(),
+        disable_default_tools: req.ephemeral || (req.harness.disable_default_tools && req.mcp.is_some()),
     };
     let turn_res = execute_rpc_turn(state, req, &mut io).await;
+    if req.ephemeral {
+        let _ = io.proc.child.kill().await;
+        return turn_res;
+    }
     match turn_res {
         Ok(answer) => {
             if io.proc.is_alive() {
@@ -117,6 +121,9 @@ async fn take_or_spawn_rpc(
     loopback: Option<&AcpMcpBinding>,
     match_key: &str,
 ) -> Result<WarmRpcProcess, String> {
+    if req.ephemeral {
+        return spawn_rpc_process(req, None, match_key);
+    }
     let mut warm = state.take_warm_rpc(&req.session_id).await;
     let reusable = warm
         .as_mut()
@@ -156,6 +163,7 @@ fn spawn_rpc_process(
     for (k, v) in env {
         cmd.env(k, v);
     }
+    crate::complete::apply_env(&mut cmd, req);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn `{}`: {e}", req.harness.command))?;
@@ -184,7 +192,7 @@ async fn ensure_thread(
     req: &AcpProxyTurnReq,
     io: &mut RpcTurnIo<'_>,
 ) -> Result<String, String> {
-    let existing = if req.fresh {
+    let existing = if req.ephemeral || req.fresh {
         None
     } else {
         match state.external_id(&req.session_id).await {
@@ -221,10 +229,10 @@ async fn ensure_thread(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| "thread/start did not return thread.id".to_owned())?;
-    state
-        .set_external_id(&req.session_id, thread_id.clone())
-        .await;
-    io.proc.open_thread_id = Some(thread_id.clone());
+    if !req.ephemeral {
+        state.set_external_id(&req.session_id, thread_id.clone()).await;
+        io.proc.open_thread_id = Some(thread_id.clone());
+    }
     Ok(thread_id)
 }
 
@@ -259,6 +267,9 @@ fn build_thread_start_params(req: &AcpProxyTurnReq) -> Value {
         );
     }
     apply_permission_params(req, &mut obj);
+    if req.ephemeral {
+        obj.extend(req.harness.launch.ephemeral_thread_params.clone());
+    }
     Value::Object(obj)
 }
 
