@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nacho_contracts::runtime::{ComputeSessionReq, RemoteGitDiffReq};
@@ -16,7 +15,6 @@ pub struct RuntimeCloudflareNativePlugin {
     ctx: Mutex<Option<Context>>,
     cache: RemoteCache,
     update_lock: Arc<tokio::sync::Mutex<()>>,
-    updating: Arc<AtomicBool>,
 }
 
 impl RuntimeCloudflareNativePlugin {
@@ -25,7 +23,6 @@ impl RuntimeCloudflareNativePlugin {
             ctx: Mutex::new(None),
             cache: RemoteCache::default(),
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
-            updating: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -107,6 +104,7 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
             let _ = ctx.provide_service(SERVICE)?;
             let _ = ctx.provide_service(crate::manifest::UPDATE_SERVICE)?;
             let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;
+            let _ = ctx.subscribe(crate::pool::updates::REFRESH)?;
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
             api::mount(&host).await.map_err(kernel_error)?;
@@ -139,10 +137,13 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
         Box::pin(async move {
             let ctx = self.context()?;
             let value = request_json(&input)?;
-            if service == crate::manifest::UPDATE_SERVICE && method == "apply" {
-                crate::managed::validate(value).map_err(kernel_error)?;
-                return Payload::json(&self.start_background_update(ctx).await.map_err(kernel_error)?);
-            }
+            let _update = if service == crate::manifest::UPDATE_SERVICE
+                && matches!(method, "check" | "apply")
+            {
+                Some(self.update_lock.lock().await)
+            } else {
+                None
+            };
             if service == SERVICE
                 && let Some(cached) = self.try_cached(ctx.clone(), method, &value).await?
             {
@@ -174,12 +175,17 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
     fn on_event<'a>(
         &'a self,
         topic: &'a str,
-        _data: Payload,
+        data: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         let topic = topic.to_owned();
         Box::pin(async move {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
+            if topic == crate::pool::updates::REFRESH {
+                return crate::pool::updates::refresh(&host, data.parse_json()?)
+                    .await
+                    .map_err(kernel_error);
+            }
             api::handle_event(&host, &topic)
                 .await
                 .map_err(kernel_error)
@@ -213,40 +219,31 @@ impl RuntimeCloudflareNativePlugin {
         let Ok(config) = api::load_config(&host).await else {
             return;
         };
-        if self.updating.swap(true, Ordering::AcqRel) {
+        let Ok(guard) = self.update_lock.clone().try_lock_owned() else {
             return;
-        }
-        let lock = Arc::clone(&self.update_lock);
-        let flag = Arc::clone(&self.updating);
+        };
         tokio::spawn(async move {
-            let _guard = lock.lock().await;
+            let _guard = guard;
             let bg_host = ContextHost::new(ctx);
             let _ = update::ensure_worker_current(&bg_host, config, None).await;
-            flag.store(false, Ordering::Release);
         });
     }
 
     async fn start_background_update(&self, ctx: Context) -> Result<UiActionRes, HostError> {
-        if self.updating.swap(true, Ordering::AcqRel) {
+        let Ok(guard) = self.update_lock.clone().try_lock_owned() else {
             return Ok(UiActionRes {
                 ok: true,
                 message: Some("Cloudflare Worker update already in progress.".to_owned()),
                 data: json!({ "updating": true }),
             });
-        }
+        };
         let host = ContextHost::new(ctx.clone());
         update::mark_updating(&host).await;
-        if let Err(err) = api::set_setup_phase(&host, "Updating Cloudflare Worker...").await {
-            self.updating.store(false, Ordering::Release);
-            return Err(err);
-        }
-        let lock = Arc::clone(&self.update_lock);
-        let flag = Arc::clone(&self.updating);
+        api::set_setup_phase(&host, "Updating Cloudflare Worker...").await?;
         tokio::spawn(async move {
-            let _guard = lock.lock().await;
+            let _guard = guard;
             let bg_host = ContextHost::new(ctx);
-            let _ = update::run_update_worker(&bg_host).await;
-            flag.store(false, Ordering::Release);
+            let _ = update::run_update_worker(&bg_host, true).await;
         });
         Ok(UiActionRes {
             ok: true,
@@ -256,7 +253,7 @@ impl RuntimeCloudflareNativePlugin {
     }
 
     async fn wait_for_active_update(&self, ctx: &Context, value: &Value) {
-        if !self.updating.load(Ordering::Acquire) {
+        if self.update_lock.try_lock().is_ok() {
             return;
         }
         if let Some(sid) = value.get("session_id").and_then(Value::as_str) {

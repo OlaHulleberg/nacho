@@ -146,7 +146,7 @@ fn item(
         current_build_id: current.map(|v| v.build_id.clone()),
         latest_version: next.map(|v| v.version.clone()),
         latest_build_id: next.map(|v| v.build_id.clone()),
-        auto_update: managed && status != UpdateStatus::Unavailable,
+        auto_update: managed && current.is_some() && status != UpdateStatus::Unavailable,
         can_apply: status == UpdateStatus::Available,
         status,
         message: match status {

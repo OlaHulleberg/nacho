@@ -22,6 +22,13 @@ pub(super) async fn install_plugin<H: Host>(
     method: &str,
 ) -> Result<PluginReposStateRes, HostError> {
     let installed = store::load_installed(host).await?;
+    let updating = method == "update_plugin"
+        || installed.contains_key(&req.plugin_id)
+        || super::read_kernel_status(host)
+            .await
+            .plugins
+            .iter()
+            .any(|p| p.id == req.plugin_id);
     let pin = installed
         .get(&req.plugin_id)
         .filter(|_| method == "update_plugin" || req.repo_id.is_none());
@@ -31,10 +38,7 @@ pub(super) async fn install_plugin<H: Host>(
         Ok(plugin) => commit(host, vec![plugin]).await,
         Err(error) => Err(error),
     };
-    store::clear_updating(host).await;
-    let _ = emit_updated(host).await;
-    outcome?;
-    build_state(host).await
+    complete(host, outcome, Some(&req.plugin_id), usize::from(updating)).await
 }
 
 async fn prepare<H: Host>(
@@ -118,8 +122,26 @@ async fn commit<H: Host>(host: &H, prepared: Vec<Prepared>) -> Result<(), HostEr
 }
 
 pub(super) async fn update_all<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError> {
-    apply_available_updates(host, false).await?;
-    build_state(host).await
+    apply_available_updates(host, false).await
+}
+
+async fn complete<H: Host>(
+    host: &H,
+    outcome: Result<(), HostError>,
+    owner: Option<&str>,
+    count: usize,
+) -> Result<PluginReposStateRes, HostError> {
+    store::clear_updating(host).await;
+    let _ = emit_updated(host).await;
+    outcome?;
+    let summary = if count > 0 {
+        Some(super::managed::reconcile(host, owner, count).await)
+    } else {
+        None
+    };
+    let mut state = build_state(host).await?;
+    state.update_summary = summary;
+    Ok(state)
 }
 
 enum UpdateStep {
@@ -131,8 +153,11 @@ enum UpdateStep {
 pub(super) async fn apply_available_updates<H: Host>(
     host: &H,
     automatic: bool,
-) -> Result<(), HostError> {
+) -> Result<PluginReposStateRes, HostError> {
     let state = build_state(host).await?;
+    if state.updates_available == 0 {
+        return Ok(state);
+    }
     let installed = store::load_installed(host).await?;
     let pending: Vec<CatalogPlugin> = state
         .catalog
@@ -140,10 +165,6 @@ pub(super) async fn apply_available_updates<H: Host>(
         .filter(|item| item.status == CatalogStatus::UpdateAvailable)
         .collect();
     let ordered = order_updates(pending);
-    if ordered.is_empty() {
-        store::clear_updating(host).await;
-        return Ok(());
-    }
     let mut remaining_ids: Vec<String> = ordered.iter().map(|item| item.id.clone()).collect();
     let _ = store::save_updating(host, &remaining_ids).await;
     let _ = emit_updated(host).await;
@@ -163,10 +184,9 @@ pub(super) async fn apply_available_updates<H: Host>(
             let _ = emit_updated(host).await;
         }
     }
+    let count = prepared.len();
     let outcome = finish(host, prepared, failures).await;
-    store::clear_updating(host).await;
-    let _ = emit_updated(host).await;
-    outcome
+    complete(host, outcome, None, count).await
 }
 
 async fn finish<H: Host>(

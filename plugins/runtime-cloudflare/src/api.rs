@@ -189,7 +189,7 @@ async fn dispatch_lifecycle<H: Host>(
         "cancel_deploy" => cancel_deploy(host).await?,
         "refresh_deployments" => refresh_deployments(host).await?,
         "check_worker" => update::check_worker(host).await?,
-        "update_worker" => update::run_update_worker(host).await?,
+        "update_worker" => update::run_update_worker(host, true).await?,
         "dismiss_worker_update" => update::dismiss_worker_update(host).await?,
         "sleep_all" => sleep_all(host).await?,
         "sign_in" => sign_in(host).await?,

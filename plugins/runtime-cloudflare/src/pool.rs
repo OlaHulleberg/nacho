@@ -1,3 +1,5 @@
+pub(crate) mod updates;
+
 use crate::api::{load_config, post_json};
 use crate::host::{Host, HostError};
 use crate::{provision, sync};
@@ -13,6 +15,9 @@ pub(crate) async fn operation<H: Host>(host: &H, mut input: Value) -> Result<Val
     }
     let base = config.worker_url.trim_end_matches('/');
     let method = input["method"].as_str().unwrap_or_default();
+    if let Some(items) = updates::route(host, &config, &input).await? {
+        return Ok(items);
+    }
     let action = input["input"]["action_id"].as_str().unwrap_or(method);
     if (lifecycle_method(method) || lifecycle_method(action))
         && !crate::release::probe(host, &config)

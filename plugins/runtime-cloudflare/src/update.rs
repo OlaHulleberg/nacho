@@ -153,7 +153,10 @@ pub(crate) async fn check_worker<H: Host>(host: &H) -> Result<UiActionRes, HostE
     })
 }
 
-pub(crate) async fn run_update_worker<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+pub(crate) async fn run_update_worker<H: Host>(
+    host: &H,
+    interactive: bool,
+) -> Result<UiActionRes, HostError> {
     let Ok(config) = load_config(host).await else {
         return Ok(UiActionRes {
             ok: false,
@@ -163,7 +166,7 @@ pub(crate) async fn run_update_worker<H: Host>(host: &H) -> Result<UiActionRes, 
     };
     mark_updating(host).await;
     set_setup_phase(host, "Updating Cloudflare Worker...").await?;
-    match deploy_and_persist(host, config.clone(), true).await {
+    match deploy_and_persist(host, config.clone(), interactive).await {
         Ok(updated) => Ok(UiActionRes {
             ok: true,
             message: Some(

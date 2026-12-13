@@ -301,3 +301,62 @@ fn migrated_turn_never_exports_or_merges_session_configuration() {
             .all(|req| !req["url"].as_str().unwrap().contains("_sync"))
     );
 }
+
+#[test]
+fn configured_worker_opts_into_same_api_build_updates() {
+    let host = FakeHost::default();
+    let list = || block_on(crate::managed::dispatch(&host, "list", json!({}))).unwrap();
+    assert_eq!(list(), json!([]));
+    set_config(&host, config());
+    assert_eq!(list()[0]["auto_update"], true);
+    assert_eq!(list()[0]["can_apply"], false);
+    set_config(
+        &host,
+        CloudflareConfig {
+            available: Some(release(2)),
+            ..config()
+        },
+    );
+    let item = &list()[0];
+    assert_eq!(item["auto_update"], true);
+    assert_eq!(item["current_version"], item["latest_version"]);
+    assert_eq!(item["status"], "available");
+    assert_eq!(item["can_apply"], true);
+}
+
+#[test]
+fn managed_settings_read_cache_while_reconciliation_bypasses_it() {
+    let service = "service.update_provider.test";
+    let item = json!({"id":"demo","label":"Demo","target":"remote","category":"Daemon","status":"current"});
+    let host = with_http(json!([item]));
+    let mut cfg = config();
+    cfg.observe(crate::release::Observation {
+        capabilities: vec!["pool_revisions_v1".into()],
+        worker_api: 5,
+        release: Some(release(1)),
+        observed_at_ms: crate::release::now_ms(),
+        highest_sequence: 1,
+        manifest_digest: None,
+    });
+    let event = json!({"service":service,"scope":[cfg.worker_url,cfg.account_id,cfg.channel]});
+    set_config(&host, cfg);
+    let list = |cached| {
+        dispatch(
+            &host,
+            "pool_operation",
+            json!({
+                "service":service,"method":"list","input":{"cached_only":cached}
+            }),
+        )
+        .unwrap()
+    };
+    assert_eq!(list(true), json!([]));
+    assert!(host.http_requests().is_empty());
+    assert!(host.calls().contains(&"service.timer.schedule".into()));
+    block_on(crate::pool::updates::refresh(&host, event)).unwrap();
+    assert_eq!(list(true)[0]["label"], "Demo");
+    assert_eq!(host.http_requests().len(), 1);
+    *host.http.lock().unwrap() = Some(json!({"status":200,"headers":{},"body":"[]"}));
+    assert_eq!(list(false), json!([]));
+    assert_eq!(host.http_requests().len(), 2);
+}

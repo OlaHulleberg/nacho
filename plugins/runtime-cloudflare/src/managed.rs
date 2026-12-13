@@ -6,7 +6,7 @@ use crate::host::{Host, HostError, decode, encode};
 use crate::sidebar_ui::{WorkerUpdatePhase, WorkerUpdateState};
 use crate::update;
 
-pub(crate) fn validate(input: Value) -> Result<(), HostError> {
+fn validate(input: Value) -> Result<(), HostError> {
     let req: ManagedUpdateReq = decode(input)?;
     if req.id != "worker" {
         return Err(HostError::new("unknown_item", "Unknown Worker update"));
@@ -31,7 +31,7 @@ pub(crate) async fn dispatch<H: Host>(
     validate(input)?;
     match method {
         "check" => encode(&update::check_worker(host).await?),
-        "apply" => encode(&update::run_update_worker(host).await?),
+        "apply" => encode(&update::run_update_worker(host, false).await?),
         "dismiss" => encode(&update::dismiss_worker_update(host).await?),
         _ => Err(HostError::new("unknown_method", "Unknown Worker action")),
     }
@@ -66,7 +66,11 @@ fn item(cfg: &CloudflareConfig, state: WorkerUpdateState) -> ManagedUpdate {
         latest_version: latest.map(|r| format!("API {}", r.worker_api)),
         latest_build_id: latest.map(|r| r.build_id.clone()),
         status,
-        auto_update: cfg.outdated(),
+        auto_update: !cfg.worker_url.trim().is_empty()
+            && cfg
+                .api_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty()),
         can_apply: matches!(status, UpdateStatus::Available | UpdateStatus::Failed),
         message: state.message,
     }

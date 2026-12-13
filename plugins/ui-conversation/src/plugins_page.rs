@@ -53,7 +53,12 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
         &ctx,
         studio.theme_mode != "light",
     );
-    if let Some(message) = &studio.status_banner {
+    let progress = repos
+        .as_ref()
+        .and_then(|state| state.update_progress.clone());
+    if progress.is_none()
+        && let Some(message) = &studio.status_banner
+    {
         children.insert(0, chat::banner(message));
     }
     let scroll = UiNode::Scroll {
@@ -84,6 +89,12 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     ];
     if let Some(crumb) = repos_view::breadcrumb(&view, detail_name.as_deref()) {
         stage_children.push(crumb);
+    }
+    if let Some(label) = progress {
+        stage_children.push(UiNode::Spinner {
+            label: Some(label),
+            size: Some(16),
+        });
     }
     stage_children.push(scroll);
     nodes::stage(stage_children)

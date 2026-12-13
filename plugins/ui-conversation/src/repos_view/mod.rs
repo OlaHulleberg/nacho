@@ -34,6 +34,7 @@ pub(crate) struct ReposState {
     pub updates_available: usize,
     #[serde(default)]
     pub updating_plugins: Vec<String>,
+    pub update_progress: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

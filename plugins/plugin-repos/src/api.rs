@@ -1,3 +1,4 @@
+mod managed;
 pub(crate) mod updates;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,12 +31,18 @@ struct KernelStatusSlim {
     contracts_version: String,
     #[serde(default)]
     plugins: Vec<KernelPluginSlim>,
+    #[serde(default)]
+    active_services: Option<BTreeSet<String>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct KernelPluginSlim {
     id: String,
     version: String,
+    #[serde(default)]
+    provides: Vec<String>,
+    #[serde(default)]
+    state: Value,
 }
 
 pub(crate) async fn dispatch<H: Host>(
@@ -51,6 +58,8 @@ pub(crate) async fn dispatch<H: Host>(
         ));
     }
     match method {
+        "get_update_notice" => encode(&store::notice(host).await),
+        "dismiss_update_notice" => managed::dismiss(host).await,
         "get_state" => encode(&build_state(host).await?),
         "add_repo" => encode(&add_repo(host, decode(input)?).await?),
         "remove_repo" => encode(&remove_repo(host, decode(input)?).await?),
@@ -139,11 +148,19 @@ fn run_action<T: serde::Serialize>(
     ok_message: &str,
 ) -> Result<UiActionRes, HostError> {
     match result {
-        Ok(value) => Ok(UiActionRes {
-            ok: true,
-            message: Some(ok_message.to_owned()),
-            data: encode(&value)?,
-        }),
+        Ok(value) => {
+            let data = encode(&value)?;
+            Ok(UiActionRes {
+                ok: true,
+                message: Some(
+                    data["update_summary"]
+                        .as_str()
+                        .unwrap_or(ok_message)
+                        .to_owned(),
+                ),
+                data,
+            })
+        }
         Err(err) => Ok(UiActionRes {
             ok: false,
             message: Some(err.message),
@@ -361,7 +378,7 @@ async fn refresh_repos<H: Host>(
     let settings = store::load_settings(host).await?;
     emit_updated(host).await?;
     if settings.auto_update {
-        apply_available_updates(host, true).await?;
+        return apply_available_updates(host, true).await;
     }
     build_state(host).await
 }
@@ -572,6 +589,11 @@ async fn build_state<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError
         contracts_version: host_version,
         updates_available,
         updating_plugins,
+        update_summary: None,
+        update_progress: store::notice(host)
+            .await
+            .filter(|n| n.running)
+            .map(|n| n.message),
     })
 }
 

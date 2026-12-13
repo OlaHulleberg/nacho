@@ -38,6 +38,8 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
         .with_default_method_class("render_ui", CallClass::Interactive)
         .with_default_method_class("ui_action", CallClass::Stream)
         .with_default_method_class("ensure_endpoint", CallClass::LongRunning)
+        .with_default_method_class("check", CallClass::LongRunning)
+        .with_default_method_class("apply", CallClass::LongRunning)
         .with_default_method_class("run_turn", CallClass::Stream)
         .with_default_method_class("resume", CallClass::Stream)
         .with_default_method_class("run_external_turn", CallClass::Stream)

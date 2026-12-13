@@ -204,7 +204,9 @@ fn updates_page_marks_updating_rows_and_update_all_button_as_loading() {
     host.plugin_repos.lock().unwrap()["updating_plugins"] =
         json!(["nacho.runtime.registry", "nacho.ui.registry"]);
     assert!(action(&host, "set_plugin_tab", json!({"tab":"updates"})).ok);
+    host.plugin_repos.lock().unwrap()["update_progress"] = json!("Checking runtime…");
     let tree: Value = serde_json::from_str(&render(&host)).unwrap();
+    assert!(tree.to_string().contains("Checking runtime…"));
     let root = &tree["root"];
     assert_eq!(
         find_by_id(root, "repos-update-all").unwrap()["loading"],
@@ -218,4 +220,15 @@ fn updates_page_marks_updating_rows_and_update_all_button_as_loading() {
         find_by_id(root, "repo-update-nacho.ui.registry").unwrap()["loading"],
         true
     );
+}
+
+#[test]
+fn plugin_update_banner_keeps_partial_success_details() {
+    let host = catalog_host();
+    let message = "Updated 1 plugin · Failed: runtime busy. Retry in Settings → Updates.";
+    host.plugin_repos.lock().unwrap()["update_summary"] = json!(message);
+    let result = action(&host, "update_all_plugins", Value::Null);
+    assert!(result.ok);
+    assert_eq!(result.message.as_deref(), Some(message));
+    assert!(render(&host).contains(message));
 }

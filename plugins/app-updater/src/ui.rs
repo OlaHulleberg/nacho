@@ -165,8 +165,15 @@ fn rich_text(value: &str, size: TextSize, tone: UiTone, bold: bool) -> UiNode {
     }
 }
 
-pub(crate) fn render_settings_page(st: &UpdaterState, entries: &[crate::managed::Entry]) -> UiNode {
+pub(crate) fn render_settings_page(
+    st: &UpdaterState,
+    entries: &[crate::managed::Entry],
+    notice: Option<&nacho_contracts::managed_updates::ManagedUpdateNotice>,
+) -> UiNode {
     let mut children = vec![render_header(), render_status_card(st)];
+    if let Some(notice) = notice {
+        children.push(managed::notice(notice, false));
+    }
     if !entries.is_empty() {
         children.push(managed::section(entries));
     }

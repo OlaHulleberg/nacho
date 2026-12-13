@@ -278,6 +278,10 @@ pub(crate) struct PluginReposStateRes {
     pub updates_available: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub updating_plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_progress: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_summary: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

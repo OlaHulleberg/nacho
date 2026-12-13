@@ -145,9 +145,14 @@ async fn call_plugin_repos<H: Host>(
 ) -> Result<UiActionRes, HostError> {
     match host.call(services::PLUGIN_REPOS, method, input).await {
         Ok(data) => {
-            let msg = ok_banner.to_owned();
+            let summary = data["update_summary"].as_str().map(str::to_owned);
+            let msg = summary.clone().unwrap_or_else(|| ok_banner.to_owned());
             let _ = update(host, |studio| studio.status_banner = Some(msg)).await;
-            Ok(done(data))
+            Ok(UiActionRes {
+                ok: true,
+                message: summary,
+                data,
+            })
         }
         Err(error) => {
             let res = failure(error);

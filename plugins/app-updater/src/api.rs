@@ -1,10 +1,11 @@
 use nacho_contracts::app_update::{CheckUpdateReq, CheckUpdateRes, InstallUpdateReq, InstallUpdateRes};
+use nacho_contracts::managed_updates::ManagedUpdateNotice;
 use nacho_contracts::services;
 #[cfg(feature = "native")]
 use nacho_contracts::timer::CancelOwnerTimersReq;
 use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSlotUpdatedEvent, UiSurface};
+use nacho_contracts::ui::{UiActionReq, UiActionRes, UiNode, UiSlotUpdatedEvent, UiSurface};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
@@ -133,18 +134,17 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
     if slot == STATUS_BAR_SLOT {
         return Ok(Value::Null);
     }
+    let notice: Option<ManagedUpdateNotice> = call_json(
+        host,
+        services::PLUGIN_REPOS,
+        "get_update_notice",
+        &Value::Null,
+    )
+    .await
+    .unwrap_or_default();
     if matches!(slot, SIDEBAR_FOOTER_SLOT | SIDEBAR_FOOTER_COMPACT_SLOT) {
         let compact = slot == SIDEBAR_FOOTER_COMPACT_SLOT;
-        let root = if let Some(update) = st.visible_banner_update() {
-            let can_install = !st.effective_pubkey().is_empty();
-            if compact {
-                ui::render_compact_strip(update, can_install)
-            } else {
-                ui::render_sidebar_strip(update, can_install)
-            }
-        } else if let Some(node) = ui::managed::sidebar(&managed::list(host, true).await, compact) {
-            node
-        } else {
+        let Some(root) = sidebar(host, &st, notice.as_ref(), compact).await else {
             return Ok(Value::Null);
         };
         return encode(&UiSurface {
@@ -158,18 +158,65 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
     if st.last_env.is_none() {
         st.last_env = state::fetch_env(host).await;
     }
+    let entries = if notice.as_ref().is_some_and(|n| n.running) {
+        Vec::new()
+    } else {
+        managed::list(host, false).await
+    };
     let surface = UiSurface {
         id: "nacho.app-updater.settings".to_owned(),
         plugin_id: ID.to_owned(),
         service: UI_SERVICE.to_owned(),
         priority: 100,
-        root: ui::render_settings_page(&st, &managed::list(host, false).await),
+        root: ui::render_settings_page(&st, &entries, notice.as_ref()),
     };
     encode(&surface)
 }
 
+async fn sidebar<H: Host>(
+    host: &H,
+    state: &UpdaterState,
+    notice: Option<&ManagedUpdateNotice>,
+    compact: bool,
+) -> Option<UiNode> {
+    if let Some(progress) = notice.filter(|n| n.running) {
+        return Some(ui::managed::notice(progress, compact));
+    }
+    let strip = if let Some(update) = state.visible_banner_update() {
+        let can_install = !state.effective_pubkey().is_empty();
+        Some(if compact {
+            ui::render_compact_strip(update, can_install)
+        } else {
+            ui::render_sidebar_strip(update, can_install)
+        })
+    } else {
+        ui::managed::sidebar(&managed::list(host, true).await, compact)
+    };
+    let Some(notice) = notice else {
+        return strip;
+    };
+    let result = ui::managed::notice(notice, compact);
+    Some(match strip {
+        Some(node) => UiNode::Column {
+            gap: 6,
+            children: vec![result, node],
+        },
+        None => result,
+    })
+}
+
 async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostError> {
     let res = match req.action_id.as_str() {
+        "dismiss_update_notice" => {
+            call_void(
+                host,
+                services::PLUGIN_REPOS,
+                "dismiss_update_notice",
+                &Value::Null,
+            )
+            .await?;
+            ok_res(None)
+        }
         "managed_check" => managed::action(host, "check", &req.payload).await,
         "managed_apply" => managed::action(host, "apply", &req.payload).await,
         "check_updates" => action_check(host).await?,

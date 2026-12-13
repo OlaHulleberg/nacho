@@ -53,6 +53,7 @@ impl NachoPlugin for RuntimeCloudflarePlugin {
         let _ = ctx.provide_service(SERVICE)?;
         let _ = ctx.provide_service(crate::manifest::UPDATE_SERVICE)?;
         let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;
+        let _ = ctx.subscribe(crate::pool::updates::REFRESH)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)
     }
@@ -76,8 +77,12 @@ impl NachoPlugin for RuntimeCloudflarePlugin {
         Payload::json(&output)
     }
 
-    fn on_event(&self, ctx: PluginCtx, topic: &str, _data: Payload) -> Result<(), PluginError> {
+    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
         let host = WasmHost { ctx };
+        if topic == crate::pool::updates::REFRESH {
+            return block_on(crate::pool::updates::refresh(&host, data.parse_json()?))
+                .map_err(plugin_error);
+        }
         block_on(api::handle_event(&host, topic)).map_err(plugin_error)
     }
 }
