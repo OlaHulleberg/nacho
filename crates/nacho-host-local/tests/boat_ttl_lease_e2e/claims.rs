@@ -12,7 +12,7 @@ pub(super) async fn fast_server() -> Result<Arc<MockBoatState>, Box<dyn Error>> 
 
 async fn fixture() -> Result<(Kernel, Arc<MockBoatState>), Box<dyn Error>> {
     let server = fast_server().await?;
-    let (kernel, _) = boot_full_kernel(None).await?;
+    let kernel = release::boot(&server, None).await?;
     kv_put(
         &kernel,
         "acp_host_boat",
@@ -169,7 +169,7 @@ async fn uncertain_create_survives_restart_and_empty_list() -> Result<(), Box<dy
     std::fs::create_dir(&dir)?;
     let db = dir.join("state.sqlite");
     {
-        let (kernel, _) = boot_full_kernel(Some(&db)).await?;
+        let kernel = release::boot(&server, Some(&db)).await?;
         kv_put(
             &kernel,
             "acp_host_boat",
@@ -187,7 +187,7 @@ async fn uncertain_create_survives_restart_and_empty_list() -> Result<(), Box<dy
         .remove("bx_e2e_1")
         .ok_or("missing VM")?;
     {
-        let (kernel, _) = boot_full_kernel(Some(&db)).await?;
+        let kernel = release::boot(&server, Some(&db)).await?;
         assert!(ensure(&kernel, "s2").await.is_err());
         server.lock_sandboxes().insert(hidden.id.clone(), hidden);
         let recovered = ensure(&kernel, "s3").await?;
@@ -235,7 +235,7 @@ async fn workspace_recovers_lost_create_and_rejects_foreign_binding() -> Result<
 async fn clients_remain_usable_when_the_other_plugin_is_disabled() -> Result<(), Box<dyn Error>> {
     for disabled in ["nacho.sandbox-boat", "nacho.acp-host-boat"] {
         let server = fast_server().await?;
-        let (kernel, _) = boot_full_kernel(None).await?;
+        let kernel = release::boot(&server, None).await?;
         kv_put(
             &kernel,
             "sandbox_boat",
@@ -270,7 +270,7 @@ async fn clients_remain_usable_when_the_other_plugin_is_disabled() -> Result<(),
 
 async fn legacy_fixture(labels: Value) -> Result<(Kernel, Arc<MockBoatState>), Box<dyn Error>> {
     let server = fast_server().await?;
-    let (kernel, _) = boot_full_kernel(None).await?;
+    let kernel = release::boot(&server, None).await?;
     let id = "sbx-legacy-1";
     server.seed_ready_sandbox(id, "small", 60000);
     server

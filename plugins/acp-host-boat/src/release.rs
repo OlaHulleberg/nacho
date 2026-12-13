@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nacho_boat_client::lease::now_epoch_ms;
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
@@ -13,6 +14,8 @@ use crate::store;
 
 const CACHE: &str = "proxy_release_v1";
 const TTL_MS: u64 = 900_000;
+const MAX_RESPONSE_BYTES: usize = 131_072;
+const MAX_MANIFEST_BYTES: usize = 65_536;
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Artifact {
@@ -104,6 +107,7 @@ pub(crate) async fn latest<H: Host>(host: &H, force: bool) -> Option<Release> {
     let cache = cached(host).await;
     let now = now_epoch_ms();
     if !force
+        && cache.release.is_some()
         && cache.checked_ms != 0
         && now
             .checked_sub(cache.checked_ms)
@@ -113,7 +117,7 @@ pub(crate) async fn latest<H: Host>(host: &H, force: bool) -> Option<Release> {
     }
     let next = Cache {
         checked_ms: now,
-        release: fetch(host).await,
+        release: Some(fetch(host).await?),
     };
     let _ = store::put(host, NAMESPACE, CACHE, &next).await;
     next.release
@@ -130,10 +134,26 @@ async fn fetch<H: Host>(host: &H) -> Option<Release> {
     let response: HttpResponse = call_json(host, services::HTTP, "request", &req)
         .await
         .ok()?;
-    if response.status != 200 || response.body.len() > 65536 {
+    parse_manifest(response)
+}
+
+pub(crate) fn parse_manifest(response: HttpResponse) -> Option<Release> {
+    if response.status != 200 || response.body.len() > MAX_RESPONSE_BYTES {
         return None;
     }
-    serde_json::from_str(&response.body)
-        .ok()
-        .filter(Release::valid)
+    let binary = response
+        .headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.to_ascii_lowercase())
+        .is_some_and(|ct| ct.contains("wasm") || ct.contains("octet-stream"));
+    let body = if binary {
+        String::from_utf8(STANDARD.decode(response.body).ok()?).ok()?
+    } else {
+        response.body
+    };
+    if body.len() > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    serde_json::from_str(&body).ok().filter(Release::valid)
 }

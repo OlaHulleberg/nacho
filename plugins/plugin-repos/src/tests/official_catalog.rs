@@ -85,3 +85,25 @@ fn rejects_changed_content_and_a_different_signing_key() {
 fn does_not_discover_authentication_on_an_http_challenge() {
     assert_eq!(read(401, String::new()).unwrap_err().code, "http_status");
 }
+
+#[test]
+fn verifies_signed_index_after_binary_transport_decoding() {
+    use super::{STANDARD, http_resp};
+    use crate::manifest::OFFICIAL_PUBLIC_KEY;
+    use base64::Engine as _;
+    let verify = |body| {
+        let response = http_resp(200, &[("Content-Type", "Application/Octet-Stream")], body);
+        crate::catalog::verify_response("index.json", response, Some(OFFICIAL_PUBLIC_KEY), None)
+    };
+    let (index, _, _) = verify(STANDARD.encode(SIGNED_INDEX)).unwrap();
+    assert!(!index.plugins.is_empty());
+    let mut tampered: Value = serde_json::from_str(SIGNED_INDEX).unwrap();
+    tampered["generated_at"] = json!("tampered");
+    assert_eq!(
+        verify(STANDARD.encode(tampered.to_string()))
+            .unwrap_err()
+            .code,
+        "bad_signature"
+    );
+    assert_eq!(verify("!!".into()).unwrap_err().code, "invalid_index");
+}

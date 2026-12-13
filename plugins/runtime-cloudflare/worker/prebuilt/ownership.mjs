@@ -56,7 +56,7 @@ const digest = value => createHash("sha256").update(value).digest("hex");
 export async function exerciseOwnership(config, token) {
   const key = randomUUID();
   const proxy = "https://private-proxy.test";
-  const identity = {ok:true,version:"test",proxy_api:16,build_id:"fixture",instance_generation:"1"};
+  const identity = {ok:true,version:"0.1.3",proxy_api:16,build_id:"abcd12345678",instance_generation:"1"};
   const vm = {id:"shared", state:"stopped"};
   const streams = new Map();
   const backups = [];
@@ -65,6 +65,20 @@ export async function exerciseOwnership(config, token) {
   let wakes = 0, repairs = 0, bearer, quotaFailure = false;
   async function outbound(req) {
     const url = new URL(req.url);
+    if (url.pathname.endsWith("/acp-proxy-latest/manifest.json")) {
+      assert.equal(req.headers.has("authorization"), false);
+      const { version, build_id, proxy_api } = identity;
+      const tag = "acp-proxy-" + build_id + "-1-1";
+      const filename = "nacho-acp-proxy-linux-x86_64";
+      const manifest = {
+        schema_version: 1, tag: "acp-proxy-latest", immutable_tag: tag,
+        version, build_id, proxy_api, proxy_api_min: 15, git_sha: build_id.padEnd(40, "0"),
+        artifacts: { x86_64: {
+          filename, url: new URL(`../${tag}/${filename}`, url).href, size: 256, sha256: "a".repeat(64),
+        } },
+      };
+      return new Response(JSON.stringify(manifest), { headers: { "content-type": "application/octet-stream" } });
+    }
     if (url.origin === proxy) {
       assert.equal(req.headers.get("authorization"), "Bearer " + bearer);
       if (url.pathname === "/health") return Response.json(identity);
@@ -213,6 +227,11 @@ export async function exerciseOwnership(config, token) {
       assert.equal(response.status,200);
       return response.json();
     };
+    const [update] = await manage("service.update_provider.acp_proxy", "list");
+    assert.equal(update.latest_build_id, identity.build_id);
+    assert.equal(update.latest_version, identity.version);
+    assert.equal(update.status, "current");
+    console.log("Pool decoded and cached the binary ACP release manifest");
     const saved = await manage("service.acp_host.boat","save_saved_snapshot");
     assert.equal(backups.length,1);
     const binding = await post("/sessions/one/service/service.storage/kv_put",{
