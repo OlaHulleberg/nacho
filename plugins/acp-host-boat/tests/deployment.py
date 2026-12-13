@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from urllib.request import urlopen
 
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
@@ -96,6 +97,57 @@ class Deployment(unittest.TestCase):
 
 
 class ReleaseTests(Deployment):
+    def publish(self, version, build, bad=False):
+        source = (DEPLOY.parent / "tests/simulated_proxy.py").read_text()
+        source = source.replace("0.1.2", version).replace("old-1", build)
+        if bad:
+            source = source.replace("FAIL_LIVE = False", "FAIL_LIVE = True")
+        self.asset.write_text(source)
+        digest = hashlib.sha256(self.asset.read_bytes()).hexdigest()
+        item = dict(filename=ASSET, url=self.spec["binary_url"], sha256=digest,
+                    size=self.asset.stat().st_size)
+        data = dict(schema_version=1, proxy_api=16, proxy_api_min=15, version=version,
+                    build_id=build, artifacts={ARCH: item})
+        (self.dist / "manifest.json").write_text(json.dumps(data))
+        (self.dist / "SHA256SUMS").write_text(f"{digest}  {ASSET}\n")
+        with urlopen(self.spec["binary_url"].rsplit("/", 1)[0] + "/manifest.json", timeout=2) as res:
+            self.spec["release"] = json.load(res)
+        return digest
+
+    def test_same_api_roll_forward_busy_noop_and_rollback(self):
+        self.publish("0.1.2", "old-1")
+        old = self.deploy()
+        self.assertEqual(old["build_id"], "old-1")
+        self.assertEqual(old["proxy_api"], 16)
+        digest = self.publish("0.1.3", "new-2")
+        busy = self.home / "busy"
+        busy.touch()
+        self.assertEqual(self.deploy(), old)
+        busy.unlink()
+        self.spec["release"]["artifacts"][ARCH]["sha256"] = "0" * 64
+        self.assertEqual(self.deploy(), old)
+        self.spec["release"]["artifacts"][ARCH]["sha256"] = digest
+        current = self.deploy()
+        self.assertEqual((current["version"], current["build_id"], current["proxy_api"]),
+                         ("0.1.3", "new-2", 16))
+        metadata = self.root / "current/identity"
+        self.assertEqual(json.loads(metadata.read_text())["sha256"], digest)
+        requests = len(self.requests)
+        self.assertEqual(self.deploy(), current)
+        self.assertEqual(len(self.requests), requests)
+        self.publish("0.1.3", "new-3", bad=True)
+        self.deploy("upgrade rolled back; previous healthy")
+        self.assertEqual(json.loads(metadata.read_text())["build_id"], "new-2")
+        self.assertEqual(self.http_identity()["build_id"], "new-2")
+
+    def http_identity(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+        try:
+            conn.request("GET", "/health", headers={"Authorization": "Bearer " + TOKEN})
+            return json.load(conn.getresponse())
+        finally:
+            conn.close()
+
     def test_reject_bad_assets_before_replacing_legacy(self):
         legacy = self.home / ".local/bin/nacho-acp-proxy"
         legacy.parent.mkdir(parents=True)

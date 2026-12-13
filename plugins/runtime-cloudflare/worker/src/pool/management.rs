@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use worker::{Response, SqlStorage};
 
 pub(super) const HOST: &str = "service.acp_host.boat";
+const PROXY_UPDATES: &str = "service.update_provider.acp_proxy";
+const HARNESS_UPDATES: &str = "service.update_provider.harnesses";
 const ACP_UI: &str = "service.ui.acp_remote";
 const SANDBOX_UI: &str = "service.ui.sandboxes";
 
@@ -24,7 +26,7 @@ pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) ->
                     | "runtimes"
             )
         ),
-        HOST | ACP_UI | SANDBOX_UI | services::RUNTIMES => true,
+        HOST | ACP_UI | SANDBOX_UI | services::RUNTIMES | PROXY_UPDATES | HARNESS_UPDATES => true,
         "service.sandbox.boat" => !matches!(
             method,
             "exec" | "sleep" | "changes" | "status" | "probe_usage" | "release_workspace"
@@ -75,6 +77,8 @@ fn allowed(service: &str, method: &str) -> bool {
             method,
             "list" | "set_strategy" | "set_budget" | "reset_usage" | "probe_usage"
         ),
+        PROXY_UPDATES => matches!(method, "list" | "check" | "apply"),
+        HARNESS_UPDATES => matches!(method, "list" | "check" | "apply" | "dismiss"),
         ACP_UI | SANDBOX_UI => matches!(method, "render_ui" | "ui_action"),
         "service.sandbox.boat" => matches!(method, "inventory" | "lifecycle_gc"),
         HOST => matches!(
@@ -232,7 +236,7 @@ async fn respond(kernel: &Kernel, request: &Value, result: Value) -> Result<Resp
     if request["include_acp_projection"] == true
         && matches!(
             request["service"].as_str(),
-            Some(services::ACP_REMOTE | ACP_UI)
+            Some(services::ACP_REMOTE | ACP_UI | HARNESS_UPDATES)
         )
     {
         let input = Payload::json(&json!({"include_catalogs":true}))?;

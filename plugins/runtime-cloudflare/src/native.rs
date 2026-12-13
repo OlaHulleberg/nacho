@@ -101,6 +101,7 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(SERVICE)?;
+            let _ = ctx.provide_service(crate::manifest::UPDATE_SERVICE)?;
             let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
@@ -134,6 +135,10 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
         Box::pin(async move {
             let ctx = self.context()?;
             let value = request_json(&input)?;
+            if service == crate::manifest::UPDATE_SERVICE && method == "apply" {
+                crate::managed::validate(value).map_err(kernel_error)?;
+                return Payload::json(&self.start_background_update(ctx).await.map_err(kernel_error)?);
+            }
             if service == SERVICE
                 && let Some(cached) = self.try_cached(ctx.clone(), method, &value).await?
             {

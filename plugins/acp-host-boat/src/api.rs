@@ -24,6 +24,7 @@ use crate::manifest::{
     STATE_KEY,
 };
 mod backups;
+mod managed;
 use crate::provision;
 use crate::store;
 
@@ -118,6 +119,9 @@ pub(crate) async fn dispatch<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    if service == crate::manifest::UPDATE_SERVICE {
+        return managed::dispatch(host, method, input).await;
+    }
     if cloud_selected(host).await? {
         let request = json!({"service":service,"method":method,"input":input});
         let result = host
@@ -244,6 +248,7 @@ async fn refresh_registration<H: Host>(host: &H) -> Result<Value, HostError> {
 }
 
 struct ProvisionCtx<'a> {
+    release: Option<crate::release::Release>,
     idle_secs: u64,
     op_ttl_secs: u64,
     policy: LeasePolicy,
@@ -256,17 +261,23 @@ async fn ensure_endpoint<H: Host>(host: &H, req: EnsureAcpEndpointReq) -> Result
     let idle_secs = req.idle_timeout_secs.max(lease::DEFAULT_IDLE_TTL_SECS);
     let policy = LeasePolicy::from_config(&cfg);
     let op_ttl_secs = policy.active_ttl_secs(idle_secs);
+    let release = if provision::managed(&cfg) {
+        crate::release::latest(host, false).await
+    } else {
+        None
+    };
     if !req.force_refresh
         && provision::resolve_install_spec(&cfg)?
             .expected_sha256
             .is_none()
-        && let Some(endpoint) = try_active_cached_endpoint(host, &cfg, &policy, op_ttl_secs).await?
+        && let Some(endpoint) = try_active_cached_endpoint(host, &cfg, &policy, op_ttl_secs, release.as_ref()).await?
     {
         return encode(&endpoint);
     }
     let session_id = (!req.session_id.trim().is_empty()).then_some(req.session_id.as_str());
     report_status(host, &cfg, session_id, "Waking Boat.dev VM...").await;
     let ctx = ProvisionCtx {
+        release,
         idle_secs,
         op_ttl_secs,
         policy,
@@ -323,6 +334,7 @@ async fn try_active_cached_endpoint<H: Host>(
     cfg: &BoatAcpConfig,
     policy: &LeasePolicy,
     op_ttl_secs: u64,
+    release: Option<&crate::release::Release>,
 ) -> Result<Option<AcpHostEndpoint>, HostError> {
     let Some(state) = store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key())
         .await
@@ -360,7 +372,7 @@ async fn try_active_cached_endpoint<H: Host>(
     let Some(identity) = state.identity.as_ref() else {
         return Ok(None);
     };
-    if probe_url(host, cfg, url).await.as_ref() != Some(identity) {
+    if release.is_some_and(|next| next.advances(identity)) || probe_url(host, cfg, url).await.as_ref() != Some(identity) {
         return Ok(None);
     }
     if state.verified_at_ms > 0
@@ -437,6 +449,7 @@ async fn provision_and_expose<H: Host>(
     let (sandbox_id, mut lease_grant) =
         ensure_vm_running_with_lease(host, cfg, &ctx.policy, ctx.op_ttl_secs).await?;
     let opts = provision::EnsureProxyOpts {
+        release: ctx.release.as_ref(),
         sandbox_id: &sandbox_id,
         idle_secs: ctx.idle_secs,
         session_id: ctx.session_id,
@@ -892,6 +905,7 @@ fn extract_field(payload: &Value, field_id: &str, key: &str) -> Option<String> {
 }
 
 async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
+    let _ = host.emit(topics::UPDATES_CHANGED, Value::Null).await;
     host.emit(
         topics::UI_UPDATED,
         json!({ "kind": "acp_remote", "host_id": HOST_ID }),

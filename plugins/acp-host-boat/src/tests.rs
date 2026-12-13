@@ -17,10 +17,12 @@ use crate::manifest::SERVICE;
 
 #[path = "../../boat-client/tests/support/mod.rs"]
 mod support;
+mod updates;
 
 #[derive(Default)]
 struct FakeHost {
     logs: support::Logs,
+    release: Mutex<Option<Value>>,
     labels: Mutex<Value>,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     registered: Mutex<Vec<RegisterAcpHostReq>>,
@@ -207,6 +209,10 @@ impl FakeHost {
     }
 
     fn route_boat_request(&self, req: &HttpRequest) -> Value {
+        if req.url.ends_with("/manifest.json") {
+            assert!(!req.headers.contains_key("authorization"));
+            return self.release.lock().unwrap().clone().unwrap_or(Value::Null);
+        }
         if req.method == "GET" {
             return self.route_sandbox_get(&req.url);
         }

@@ -83,6 +83,7 @@ impl PluginInstance for AppUpdaterNativePlugin {
         Box::pin(async move {
             let _ = ctx.provide_service(UI_SERVICE)?;
             let _ = ctx.subscribe(AUTO_CHECK_TOPIC)?;
+            let _ = ctx.subscribe(nacho_contracts::topics::UPDATES_CHANGED)?;
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
             api::mount(&host).await.map_err(kernel_error)?;

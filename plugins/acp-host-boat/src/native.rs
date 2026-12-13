@@ -88,6 +88,7 @@ impl PluginInstance for AcpHostBoatNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(SERVICE)?;
+            let _ = ctx.provide_service(crate::manifest::UPDATE_SERVICE)?;
             let _ = ctx.subscribe(nacho_boat_client::CONNECTION_CHANGED)?;
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);

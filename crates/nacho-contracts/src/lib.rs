@@ -34,6 +34,7 @@ pub mod services {
     pub const TIMER: &str = "service.timer";
     pub const FILE_STORE: &str = "service.file_store";
     pub const APP_UPDATE: &str = "service.app_update";
+    pub const UPDATE_PROVIDER_PREFIX: &str = "service.update_provider.";
     pub const USAGE: &str = "service.usage";
 }
 
@@ -53,6 +54,7 @@ pub mod topics {
     pub const AGENT_CANCEL_REQUESTED: &str = "agent.cancel_requested";
     pub const AGENT_CANCELLED: &str = "agent.cancelled";
     pub const UI_UPDATED: &str = "ui.updated";
+    pub const UPDATES_CHANGED: &str = "updates.changed";
     pub const UI_SLOT_UPDATED: &str = "ui.slot_updated";
     pub const UI_PATCH: &str = "ui.patch";
     pub const ORCHESTRATION_UPDATED: &str = "orchestration.updated";
@@ -89,3 +91,4 @@ pub mod github;
 pub mod file_store;
 pub mod app_update;
 pub mod usage;
+pub mod managed_updates;

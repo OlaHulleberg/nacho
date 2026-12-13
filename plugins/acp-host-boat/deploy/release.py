@@ -52,12 +52,46 @@ def download(url, file, timeout):
     require(result.returncode == 0, "failed to download release asset")
 
 
-def release(stage):
+def version_numbers(version):
+    if re.fullmatch(r"\d+\.\d+\.\d+", version):
+        return tuple(map(int, version.split(".")))
+    return ()
+
+
+def select_release(known):
+    manifest = spec.get("release")
+    if not manifest:
+        return False
+    if known and known["proxy_api"] >= minimum:
+        current = version_numbers(known["version"])
+        target = version_numbers(manifest["version"])
+        if (known["proxy_api"] > manifest["proxy_api"] or current and target and current > target
+                or all(known[k] == manifest[k] for k in ("version", "build_id", "proxy_api"))):
+            return False
+    asset = manifest["artifacts"].get(architecture())
+    if not asset:
+        return False
+    spec.update(binary_url=asset["url"], expected_sha256=asset["sha256"],
+                checksums_url=asset["url"].rsplit("/", 1)[0] + "/SHA256SUMS",
+                metadata=dict(size=asset["size"], version=manifest["version"],
+                              build_id=manifest["build_id"], proxy_api=manifest["proxy_api"]))
+    return True
+
+
+def architecture():
     arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine(), platform.machine())
     require(arch in ("x86_64", "aarch64"), "unsupported architecture")
+    return arch
+
+
+def release(stage):
+    arch = architecture()
     url = spec["binary_url"].replace("{arch}", arch)
     if spec["expected_sha256"]:
-        return url, {"sha256": spec["expected_sha256"]}
+        metadata = spec.get("metadata", {})
+        if metadata:
+            verify_sums(stage, spec["checksums_url"], spec["expected_sha256"], url.rsplit("/", 1)[1])
+        return url, dict(metadata, sha256=spec["expected_sha256"])
     base, name = urlsplit(url)._replace(query="", fragment="").geturl().rsplit("/", 1)
     download(base + "/manifest.json", stage / "manifest", 15)
     manifest = json.loads((stage / "manifest").read_text())
@@ -79,13 +113,17 @@ def release(stage):
         require(artifact["url"] == url, "manifest URL mismatch")
         if sums == base + "/SHA256SUMS":
             sums = pinned + "/SHA256SUMS"
-    download(sums, stage / "sums", 15)
     digest = artifact["sha256"]
+    verify_sums(stage, sums, digest, name)
+    return url, dict(sha256=digest, size=artifact["size"], version=manifest["version"],
+                     build_id=build, proxy_api=manifest["proxy_api"])
+
+
+def verify_sums(stage, sums, digest, name):
+    download(sums, stage / "sums", 15)
     require(re.fullmatch("[0-9a-f]{64}", digest)
             and any(line.split() in ([digest, name], [digest, "*" + name])
                     for line in (stage / "sums").read_text().splitlines()), "SHA-256 manifest mismatch")
-    return url, dict(sha256=digest, size=artifact["size"], version=manifest["version"],
-                     build_id=build, proxy_api=manifest["proxy_api"])
 
 
 def sha256(path):

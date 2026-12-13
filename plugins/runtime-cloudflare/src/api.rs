@@ -161,6 +161,9 @@ pub(crate) async fn dispatch<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    if service == crate::manifest::UPDATE_SERVICE {
+        return crate::managed::dispatch(host, method, input).await;
+    }
     if service != SERVICE {
         return Err(unknown(service, method));
     }
@@ -872,6 +875,7 @@ pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
 }
 
 pub(crate) async fn emit_sidebar_slots_updated<H: Host>(host: &H) {
+    let _ = host.emit(topics::UPDATES_CHANGED, Value::Null).await;
     for slot in [SIDEBAR_FOOTER_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT] {
         let event = UiSlotUpdatedEvent {
             plugin_id: Some(ID.to_owned()),

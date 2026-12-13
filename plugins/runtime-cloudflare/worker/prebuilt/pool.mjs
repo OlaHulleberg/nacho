@@ -97,6 +97,13 @@ export async function exercisePool(config, token) {
         assert.equal(ids.includes("nacho.ui-registry"), role === "ui");
       }
     }
+    for (const name of ["acp_proxy", "harnesses"]) {
+      const service = "service.update_provider." + name;
+      const { data } = await a("/pool/manage", { service, method: "list", input: {} });
+      assert.ok(Array.isArray(data));
+      if (name === "acp_proxy") assert.equal(data[0].id, "proxy");
+      await a(`/sessions/sandbox-pool/service/${service}/apply`, {}, 403);
+    }
     const projection = () => get("/pool/projection");
     const initial = await projection();
     assert.equal(initial.revision, 0);
