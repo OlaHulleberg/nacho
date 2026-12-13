@@ -43,6 +43,7 @@ mod healing;
 mod interrupted;
 mod midstream_stop;
 mod pairing;
+mod pre_model_continuation;
 mod prompt_hook;
 mod resume;
 mod stop_before_dispatch;
@@ -350,6 +351,7 @@ struct FakeHost {
     command_calls: Mutex<Vec<(String, Value)>>,
     commands_fail: bool,
     cancel_in_complete: Mutex<bool>,
+    steer_in_complete: Mutex<Option<nacho_contracts::agent::SteerReq>>,
     prompt_fails: Mutex<bool>,
     prompt_garbage: Mutex<bool>,
     file_store_resolved: Mutex<std::collections::HashMap<String, ResolveForSessionRes>>,
@@ -489,6 +491,14 @@ impl FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(request);
+        if let Some(steer) = self
+            .steer_in_complete
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            block_on(store::enqueue_steer(self, &steer))?;
+        }
         if *self
             .cancel_in_complete
             .lock()
@@ -1312,6 +1322,7 @@ fn steer_queues_and_drains_into_pre_model_and_pre_done_continues_turn() {
             attachments: Vec::new(),
             visible: false,
             expire_on_compact: false,
+            continuation: Default::default(),
         }]);
     host.pre_model_inject
         .lock()
@@ -1322,6 +1333,7 @@ fn steer_queues_and_drains_into_pre_model_and_pre_done_continues_turn() {
             attachments: Vec::new(),
             visible: true,
             expire_on_compact: false,
+            continuation: Default::default(),
         }]);
     host.completions
         .lock()
