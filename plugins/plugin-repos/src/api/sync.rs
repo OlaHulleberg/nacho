@@ -26,18 +26,14 @@ pub(super) async fn refresh_repos<H: Host>(
         .filter(|s| s.enabled && req.repo_id.as_ref().is_none_or(|id| id == &s.id))
         .map(|s| s.id)
         .collect();
-    if ids.is_empty() || !store::syncing(host).await?.is_empty() {
+    if ids.is_empty() || !host.live().syncing.ids().is_empty() {
         return build_state(host).await;
     }
-    store::set_syncing(host, &ids).await?;
+    let guard = host.live().syncing.start(&ids)?;
     let result = sync_sources(host, &ids).await;
-    store::set_syncing(host, &[]).await?;
+    drop(guard);
     emit_updated(host).await?;
     result?;
-    let settings = store::load_settings(host).await?;
-    if settings.auto_update {
-        return apply_available_updates(host, true).await;
-    }
     build_state(host).await
 }
 

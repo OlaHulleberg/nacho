@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+use crate::host::Live;
 
 mod updates;
 
@@ -21,6 +22,7 @@ use crate::manifest::{
 use crate::state::UpdaterState;
 
 struct MockHost {
+    live: Live,
     kv: Mutex<HashMap<(String, String), Value>>,
     env: Mutex<AppEnvironment>,
     next_update: Mutex<Option<AvailableUpdate>>,
@@ -31,6 +33,7 @@ struct MockHost {
 impl MockHost {
     fn new(env: AppEnvironment) -> Self {
         Self {
+            live: Live::default(),
             kv: Mutex::new(HashMap::new()),
             env: Mutex::new(env),
             next_update: Mutex::new(None),
@@ -60,6 +63,10 @@ impl MockHost {
 }
 
 impl Host for MockHost {
+    fn live(&self) -> &Live {
+        &self.live
+    }
+
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -110,7 +117,10 @@ impl Host for MockHost {
                 .get(&(service.into(), method.into()))
                 .cloned()
                 .ok_or_else(|| {
-                    HostError::new("unknown_method", format!("unexpected call {service}.{method}"))
+                    HostError::new(
+                        "unknown_method",
+                        format!("unexpected call {service}.{method}"),
+                    )
                 }),
         };
         Box::pin(async move {
@@ -157,9 +167,14 @@ async fn ui_action(host: &MockHost, action_id: &str, payload: Value) -> UiAction
         action_id: action_id.to_owned(),
         payload,
     };
-    let val = api::dispatch(host, UI_SERVICE, "ui_action", serde_json::to_value(req).unwrap())
-        .await
-        .unwrap();
+    let val = api::dispatch(
+        host,
+        UI_SERVICE,
+        "ui_action",
+        serde_json::to_value(req).unwrap(),
+    )
+    .await
+    .unwrap();
     serde_json::from_value(val).unwrap()
 }
 
@@ -188,9 +203,12 @@ async fn persists_config_from_fields_and_text_input_submit() {
     .await;
     assert!(res.ok);
 
-    let st: UpdaterState =
-        serde_json::from_value(api::dispatch(&host, UI_SERVICE, "get_state", Value::Null).await.unwrap())
-            .unwrap();
+    let st: UpdaterState = serde_json::from_value(
+        api::dispatch(&host, UI_SERVICE, "get_state", Value::Null)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(st.feed_url, "https://updates.example.com/latest.json");
     assert_eq!(st.pubkey, "dGVzdC1wdWJrZXk=");
 
@@ -205,17 +223,23 @@ async fn persists_config_from_fields_and_text_input_submit() {
     .await;
     assert!(enter_res.ok);
 
-    let st: UpdaterState =
-        serde_json::from_value(api::dispatch(&host, UI_SERVICE, "get_state", Value::Null).await.unwrap())
-            .unwrap();
+    let st: UpdaterState = serde_json::from_value(
+        api::dispatch(&host, UI_SERVICE, "get_state", Value::Null)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(st.feed_url, "https://beta.example.com/latest.json");
     assert_eq!(st.pubkey, "dGVzdC1wdWJrZXk=");
 
     let reset = ui_action(&host, "reset_feed", Value::Null).await;
     assert!(reset.ok);
-    let st: UpdaterState =
-        serde_json::from_value(api::dispatch(&host, UI_SERVICE, "get_state", Value::Null).await.unwrap())
-            .unwrap();
+    let st: UpdaterState = serde_json::from_value(
+        api::dispatch(&host, UI_SERVICE, "get_state", Value::Null)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(st.feed_url, DEFAULT_FEED_URL);
 }
 
@@ -240,49 +264,26 @@ async fn check_update_persists_renders_banner_emits_slot_ids_and_clears_after_up
     assert!(slots.contains(&SIDEBAR_FOOTER_SLOT.to_owned()));
     assert!(slots.contains(&SIDEBAR_FOOTER_COMPACT_SLOT.to_owned()));
 
-    let legacy_bar = api::dispatch(&host, UI_SERVICE, "render_ui", json!({ "slot": STATUS_BAR_SLOT }))
-        .await
-        .unwrap();
-    assert!(legacy_bar.is_null());
-
-    let strip = api::dispatch(&host, UI_SERVICE, "render_ui", json!({ "slot": SIDEBAR_FOOTER_SLOT }))
-        .await
-        .unwrap();
-    let surface: UiSurface = serde_json::from_value(strip).unwrap();
-    assert_eq!(surface.id, SIDEBAR_UPDATES_ID);
-
-    let compact = api::dispatch(
-        &host,
-        UI_SERVICE,
-        "render_ui",
-        json!({ "slot": SIDEBAR_FOOTER_COMPACT_SLOT }),
-    )
-    .await
-    .unwrap();
-    let compact_surface: UiSurface = serde_json::from_value(compact).unwrap();
-    assert_eq!(compact_surface.id, SIDEBAR_UPDATES_COMPACT_ID);
-
-    let dismiss = ui_action(&host, "dismiss_banner", Value::Null).await;
-    assert!(dismiss.ok);
-    let hidden = api::dispatch(&host, UI_SERVICE, "render_ui", json!({ "slot": SIDEBAR_FOOTER_SLOT }))
-        .await
-        .unwrap();
-    assert!(hidden.is_null());
-    let hidden_compact = api::dispatch(
-        &host,
-        UI_SERVICE,
-        "render_ui",
-        json!({ "slot": SIDEBAR_FOOTER_COMPACT_SLOT }),
-    )
-    .await
-    .unwrap();
-    assert!(hidden_compact.is_null());
-
+    assert!(slot(&host, STATUS_BAR_SLOT).await.is_null());
+    for (name, id) in [
+        (SIDEBAR_FOOTER_SLOT, SIDEBAR_UPDATES_ID),
+        (SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_UPDATES_COMPACT_ID),
+    ] {
+        let surface: UiSurface = serde_json::from_value(slot(&host, name).await).unwrap();
+        assert_eq!(surface.id, id);
+    }
+    assert!(ui_action(&host, "dismiss_banner", Value::Null).await.ok);
+    for name in [SIDEBAR_FOOTER_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT] {
+        assert!(slot(&host, name).await.is_null());
+    }
     host.set_env(appimage_env("0.2.0"));
     api::mount(&host).await.unwrap();
-    let st: UpdaterState =
-        serde_json::from_value(api::dispatch(&host, UI_SERVICE, "get_state", Value::Null).await.unwrap())
-            .unwrap();
+    let st: UpdaterState = serde_json::from_value(
+        api::dispatch(&host, UI_SERVICE, "get_state", Value::Null)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert!(st.available.is_none());
 }
 
@@ -304,48 +305,32 @@ async fn managed_progress_keeps_cached_siblings_visible_in_settings() {
             {"id":"b","label":"Sibling component","category":"Tool","target":"B","status":"current"}
         ]),
     );
-    for running in [true, false] {
-        let message = if running {
-            "Updating runtime…"
-        } else {
-            "Failed: runtime busy"
-        };
-        host.respond(
-            services::PLUGIN_REPOS,
-            "get_update_notice",
-            json!({
-                "message":message, "running":running, "warning":!running,
-            }),
-        );
-        for slot in [
-            SETTINGS_SLOT,
-            SIDEBAR_FOOTER_SLOT,
-            SIDEBAR_FOOTER_COMPACT_SLOT,
-        ] {
-            let view = api::dispatch(&host, UI_SERVICE, "render_ui", json!({"slot":slot}))
-                .await
-                .unwrap();
-            let rendered = view.to_string();
-            assert!(rendered.contains(if running {
-                "spinner"
-            } else {
-                "dismiss_update_notice"
-            }));
-            if slot != SIDEBAR_FOOTER_COMPACT_SLOT {
-                assert!(rendered.contains(message));
-            }
-            if slot == SETTINGS_SLOT {
-                assert!(rendered.contains("First component"));
-                assert!(rendered.contains("Sibling component"));
-            }
-        }
-    }
-    let calls = host.calls.lock().unwrap();
-    let lists: Vec<_> = calls.iter().filter(|(s, _, _)| s == provider).collect();
-    assert_eq!(lists.len(), 2);
+    host.live().view().progress = Some("Updating runtime…".into());
+    let settings = api::dispatch(
+        &host,
+        UI_SERVICE,
+        "render_ui",
+        json!({"slot":SETTINGS_SLOT}),
+    )
+    .await
+    .unwrap()
+    .to_string();
     assert!(
-        lists
-            .iter()
-            .all(|(_, method, req)| method == "list" && req["cached_only"] == true)
+        settings.contains("First component")
+            && settings.contains("Sibling component")
+            && settings.contains("Updating runtime…")
     );
+    let calls = host.calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|(s, m, req)| s == provider && m == "list" && req["cached_only"] == true)
+    );
+}
+mod coordinator;
+
+async fn slot(host: &MockHost, name: &str) -> Value {
+    api::dispatch(host, UI_SERVICE, "render_ui", json!({"slot":name}))
+        .await
+        .unwrap()
 }

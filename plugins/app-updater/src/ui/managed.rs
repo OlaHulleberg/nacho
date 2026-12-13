@@ -1,131 +1,185 @@
-use nacho_contracts::managed_updates::{ManagedUpdate, ManagedUpdateNotice, UpdateStatus};
-use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, NodeStyle, TextSize, UiNode, UiTone,
-};
+use super::*;
+use crate::managed::Entry;
+use nacho_contracts::managed_updates::{ManagedUpdate, UpdateStatus};
 use serde_json::json;
 
-use super::{boxed, card, rich_text, settings_link, strip};
-use crate::managed::Entry;
-use crate::manifest::{ID, UI_SERVICE};
-
-pub(super) fn section(
-    entries: &[Entry],
-    setup: Option<&str>,
-    result: Option<&ManagedUpdateNotice>,
-) -> UiNode {
-    let mut children = vec![rich_text(
-        "Managed components",
-        TextSize::Lg,
-        UiTone::Default,
-        true,
-    )];
-    let last = entries.len().saturating_sub(1);
-    let mut rows = Vec::new();
-    if let Some(result) = result {
-        rows.push(notice(result));
+fn section_card(title: &str, rows: Vec<UiNode>) -> UiNode {
+    UiNode::Column {
+        gap: 8,
+        children: vec![
+            rich_text(title, TextSize::Base, UiTone::Default, true),
+            card(rows),
+        ],
     }
-    rows.extend(
-        entries
-            .iter()
-            .enumerate()
-            .map(|(i, entry)| row(entry, i != last, setup)),
-    );
-    children.push(card(rows));
-    UiNode::Column { gap: 10, children }
 }
 
-fn row(entry: &Entry, divider: bool, setup: Option<&str>) -> UiNode {
-    let item = &entry.item;
-    let mut children = vec![details(item)];
-    match item.status {
-        UpdateStatus::Updating => children.push(UiNode::Spinner {
-            label: None,
-            size: Some(16),
-        }),
-        UpdateStatus::Unavailable => {
-            if let Some(tab) = setup {
-                children.push(settings_link(
-                    format!("managed-setup-{}-{}", entry.service, item.id),
-                    tab,
-                    "Set up host",
-                    "arrow-right",
-                    &format!("Set up host for {}", item.label),
-                ));
+pub(super) fn section(page: &Page) -> UiNode {
+    let rows = page
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let key = entry.key();
+            let item = &entry.item;
+            let status = page.live.status(&key, item.status);
+            let mut children = vec![details(page, &key, &item.label, &description(item), status)];
+            match status {
+                UpdateStatus::Updating => children.push(UiNode::Spinner {
+                    label: None,
+                    size: Some(16),
+                }),
+                UpdateStatus::Unavailable => {
+                    if let Some(tab) = page.setup {
+                        children.push(settings_link(
+                            format!("managed-setup-{key}"),
+                            tab,
+                            "Set up host",
+                            "arrow-right",
+                            &format!("Set up host for {}", item.label),
+                        ));
+                    }
+                }
+                UpdateStatus::Pinned => {}
+                _ if item.can_apply => {
+                    children.push(button(
+                        entry,
+                        "apply",
+                        Some("Update".into()),
+                        ButtonVariant::Secondary,
+                    ));
+                }
+                _ => children.push(button(entry, "check", None, ButtonVariant::Icon)),
             }
-        }
-        UpdateStatus::Pinned => {}
-        _ => {
-            children.push(button(
-                entry,
-                "check",
-                Some("Check".into()),
-                ButtonVariant::Ghost,
-            ));
-            if item.can_apply {
-                children.push(button(
-                    entry,
-                    "apply",
-                    Some("Update".into()),
-                    ButtonVariant::Primary,
-                ));
+            if item.auto_update {
+                children.push(switch(Some(&key), !page.st.held.contains(&key)));
             }
-        }
-    }
-    boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            gap: Some(6),
-            align: Some(Align::Center),
-            border: divider.then_some(BorderSide::Bottom),
-            padding_y: Some(8),
-            ..Default::default()
-        },
-        children,
-    )
+            let divider = i + 1 < page.entries.len();
+            if let Some(note) = &item.message {
+                UiNode::Column {
+                    gap: 2,
+                    children: vec![
+                        line(children, false),
+                        line(
+                            vec![rich_text(note, TextSize::Xs, UiTone::Muted, false)],
+                            divider,
+                        ),
+                    ],
+                }
+            } else {
+                line(children, divider)
+            }
+        })
+        .collect();
+    section_card("Managed components", rows)
 }
 
-fn details(item: &ManagedUpdate) -> UiNode {
-    let (label, tone) = match item.status {
-        UpdateStatus::Unchecked => ("Not checked", UiTone::Muted),
-        UpdateStatus::Current => ("Current", UiTone::Success),
-        UpdateStatus::Available => ("Update available", UiTone::Accent),
+fn description(item: &ManagedUpdate) -> String {
+    let mut detail = format!("{}  ·  {}", item.category, item.target);
+    if let Some(v) = versions(item) {
+        detail.push_str(&format!("  ·  {v}"));
+    }
+    detail
+}
+
+fn details(page: &Page, key: &str, name: &str, detail: &str, status: UpdateStatus) -> UiNode {
+    let (label, tone) = match status {
         UpdateStatus::Updating => ("Updating…", UiTone::Accent),
-        UpdateStatus::Failed => ("Update failed", UiTone::Danger),
+        _ if page.live.deferred.contains(key) => ("Deferred while busy", UiTone::Warning),
+        UpdateStatus::Unchecked => ("Not checked", UiTone::Muted),
+        UpdateStatus::Current => ("Up to date", UiTone::Success),
+        UpdateStatus::Available => ("Update available", UiTone::Accent),
+        UpdateStatus::Failed => ("Failed", UiTone::Danger),
         UpdateStatus::Pinned => ("Pinned", UiTone::Muted),
         UpdateStatus::Unavailable => ("Unavailable", UiTone::Muted),
     };
-    let title = UiNode::Row {
-        gap: 8,
-        children: vec![
-            rich_text(&item.label, TextSize::Base, UiTone::Default, true),
-            rich_text(label, TextSize::Xs, tone, false),
-        ],
-    };
-    let policy = if item.auto_update {
-        "  ·  Automatic"
-    } else {
-        ""
-    };
-    let target = format!("{}  ·  {}{policy}", item.category, item.target);
-    let mut lines = vec![
-        title,
-        rich_text(&target, TextSize::Xs, UiTone::Muted, false),
-    ];
-    if let Some(text) = versions(item) {
-        lines.push(rich_text(&text, TextSize::Sm, UiTone::Default, false));
-    }
-    if let Some(note) = &item.message {
-        lines.push(rich_text(note, TextSize::Xs, UiTone::Muted, false));
-    }
     boxed(
         NodeStyle {
             axis: Axis::Vertical,
             flex_grow: Some(1),
-            gap: Some(4),
+            gap: Some(3),
             ..Default::default()
         },
-        lines,
+        vec![
+            rich_text(name, TextSize::Sm, UiTone::Default, true),
+            UiNode::Row {
+                gap: 8,
+                children: vec![
+                    rich_text(label, TextSize::Xs, tone, false),
+                    rich_text(detail, TextSize::Xs, UiTone::Muted, false),
+                ],
+            },
+        ],
     )
+}
+
+pub(super) fn plugins(page: &Page) -> UiNode {
+    let catalog = page.catalog;
+    let rows: Vec<_> = catalog
+        .catalog
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let key = p.key();
+            let base = if catalog.updating_plugins.contains(&p.id) {
+                UpdateStatus::Updating
+            } else {
+                match p.status.as_str() {
+                    "update_available" => UpdateStatus::Available,
+                    "installed" => UpdateStatus::Current,
+                    _ => UpdateStatus::Unavailable,
+                }
+            };
+            let status = page.live.status(&key, base);
+            let mut detail = format!("v{}", p.installed_version.as_deref().unwrap_or_default());
+            if p.status == "update_available" {
+                detail.push_str(&format!("  →  v{}", p.version));
+            }
+            let mut children = vec![details(page, &key, p.label(), &detail, status)];
+            if p.status == "update_available" && status != UpdateStatus::Updating {
+                children.push(UiNode::ActionButton {
+                    id: format!("app-updater-install-{}", p.id),
+                    label: Some("Update".into()),
+                    icon: Some("download".into()),
+                    tooltip: Some(format!("Update {}", p.label())),
+                    variant: ButtonVariant::Secondary,
+                    service: UI_SERVICE.into(),
+                    plugin_id: ID.into(),
+                    action_id: "update_plugin".into(),
+                    payload: json!({"id":p.id}),
+                    field_ids: vec![],
+                    disabled: false,
+                    loading: false,
+                });
+            }
+            children.push(switch(Some(&key), !page.st.held.contains(&key)));
+            line(children, i + 1 < catalog.catalog.len())
+        })
+        .collect();
+    plugin_section(catalog, rows)
+}
+
+fn plugin_section(catalog: &crate::inventory::Catalog, mut rows: Vec<UiNode>) -> UiNode {
+    let visible = catalog
+        .catalog
+        .iter()
+        .take_while(|p| p.status == "update_available")
+        .count()
+        .max(4);
+    if rows.len() > visible + 2 {
+        let rest = rows.split_off(visible);
+        rows.push(UiNode::Collapsible {
+            id: "app-updater-more-plugins".into(),
+            title: format!("{} more plugins", rest.len()),
+            subtitle: None,
+            trailing: None,
+            icon: None,
+            tone: UiTone::Default,
+            default_open: false,
+            live: false,
+            children: rest,
+        });
+    }
+    section_card("Plugins", rows)
 }
 
 fn revision(version: Option<&str>, build: Option<&str>) -> Option<String> {
@@ -168,75 +222,6 @@ fn button(entry: &Entry, method: &str, label: Option<String>, variant: ButtonVar
         action_id: format!("managed_{method}"),
         payload: json!({"provider":entry.service,"id":item.id}),
         field_ids: vec![],
-        disabled: false,
-        loading: false,
-    }
-}
-
-pub(crate) fn sidebar(entries: &[Entry], compact: bool) -> Option<UiNode> {
-    let entry = entries
-        .iter()
-        .find(|row| row.item.status == UpdateStatus::Available && row.item.can_apply)?;
-    let (label, variant) = if compact {
-        (None, ButtonVariant::Icon)
-    } else {
-        (
-            Some(format!("Update {}", entry.item.label)),
-            ButtonVariant::Secondary,
-        )
-    };
-    Some(strip::dock(
-        compact,
-        vec![button(entry, "apply", label, variant)],
-    ))
-}
-
-fn notice(notice: &ManagedUpdateNotice) -> UiNode {
-    let tone = match (notice.running, notice.warning) {
-        (true, _) => UiTone::Default,
-        (_, true) => UiTone::Warning,
-        _ => UiTone::Success,
-    };
-    let message = boxed(
-        NodeStyle {
-            flex_grow: Some(1),
-            ..Default::default()
-        },
-        vec![rich_text(&notice.message, TextSize::Sm, tone, false)],
-    );
-    let children = if notice.running {
-        vec![
-            UiNode::Spinner {
-                label: None,
-                size: Some(16),
-            },
-            message,
-        ]
-    } else {
-        vec![message, dismiss(notice, false)]
-    };
-    UiNode::Row { gap: 6, children }
-}
-
-pub(super) fn dismiss(notice: &ManagedUpdateNotice, compact: bool) -> UiNode {
-    UiNode::ActionButton {
-        id: "dismiss-managed-notice".into(),
-        label: None,
-        icon: Some(
-            match (compact, notice.warning) {
-                (true, true) => "circle-alert",
-                (true, false) => "check",
-                _ => "x",
-            }
-            .into(),
-        ),
-        tooltip: Some(format!("Dismiss · {}", notice.message)),
-        variant: ButtonVariant::Icon,
-        service: UI_SERVICE.into(),
-        plugin_id: ID.into(),
-        action_id: "dismiss_update_notice".into(),
-        payload: serde_json::Value::Null,
-        field_ids: Vec::new(),
         disabled: false,
         loading: false,
     }

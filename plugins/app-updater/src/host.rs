@@ -27,6 +27,8 @@ impl HostError {
 }
 
 pub(crate) trait Host {
+    fn live(&self) -> &Live;
+
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -94,3 +96,5 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
         }
     }
 }
+
+pub(crate) use crate::live::Live;

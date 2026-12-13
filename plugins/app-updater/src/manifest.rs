@@ -27,3 +27,5 @@ pub(crate) fn default_pubkey() -> &'static str {
         .filter(|value| !value.trim().is_empty())
         .unwrap_or(DEFAULT_PUBKEY)
 }
+pub(crate) const PERIODIC_TOPIC: &str = "app_updater.periodic";
+pub(crate) const RETRY_TOPIC: &str = "app_updater.retry";

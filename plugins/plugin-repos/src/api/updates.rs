@@ -32,13 +32,21 @@ pub(super) async fn install_plugin<H: Host>(
     let pin = installed
         .get(&req.plugin_id)
         .filter(|_| method == "update_plugin" || req.repo_id.is_none());
-    let _ = store::save_updating(host, std::slice::from_ref(&req.plugin_id)).await;
+    let guard = host
+        .live()
+        .updating
+        .start(std::slice::from_ref(&req.plugin_id))?;
     let _ = emit_updated(host).await;
     let outcome = match prepare(host, &req, pin).await {
-        Ok(plugin) => commit(host, vec![plugin]).await,
+        Ok(plugin) => commit(host, vec![plugin], None).await,
         Err(error) => Err(error),
     };
-    complete(host, outcome, Some(&req.plugin_id), usize::from(updating)).await
+    drop(guard);
+    let mut state = complete(host, outcome, updating).await?;
+    if updating {
+        report_update(host, &mut state, Some(&req.plugin_id)).await;
+    }
+    Ok(state)
 }
 
 async fn prepare<H: Host>(
@@ -85,13 +93,29 @@ async fn prepare<H: Host>(
     Ok((artifact, record))
 }
 
-async fn commit<H: Host>(host: &H, prepared: Vec<Prepared>) -> Result<(), HostError> {
+#[derive(Default)]
+struct Batch {
+    updated: BTreeMap<String, String>,
+    deferred: bool,
+}
+
+async fn commit<H: Host>(
+    host: &H,
+    prepared: Vec<Prepared>,
+    original: Option<&BTreeMap<String, InstalledRecord>>,
+) -> Result<Batch, HostError> {
     if prepared.is_empty() {
-        return Ok(());
+        return Ok(Batch::default());
     }
     let mut installed = store::load_installed(host).await?;
+    if original.is_some_and(|before| *before != installed) {
+        return Ok(Batch::default());
+    }
+    let background = original.is_some();
+    let mut updated = BTreeMap::new();
     let mut plugins = Vec::new();
     for (artifact, record) in prepared {
+        updated.insert(artifact.plugin_id.clone(), record.version.clone());
         installed.insert(artifact.plugin_id.clone(), record);
         plugins.push(artifact);
     }
@@ -99,7 +123,7 @@ async fn commit<H: Host>(host: &H, prepared: Vec<Prepared>) -> Result<(), HostEr
     let request = PluginBatchReq {
         plugins,
         receipt,
-        defer_if_busy: false,
+        defer_if_busy: background,
     };
     let result = host
         .call(services::KERNEL_CONTROL, "install_batch", encode(&request)?)
@@ -116,35 +140,69 @@ async fn commit<H: Host>(host: &H, prepared: Vec<Prepared>) -> Result<(), HostEr
                 format!("No plugins changed. {detail} {hint}"),
             )
         })?;
+    if background && result["deferred"] == true {
+        return Ok(Batch {
+            deferred: true,
+            ..Default::default()
+        });
+    }
     if result["committed"] != true {
         return Err(HostError::new(
             "update_failed",
             "Host did not confirm plugin activation.",
         ));
     }
-    Ok(())
+    Ok(Batch {
+        updated,
+        deferred: false,
+    })
 }
 
 pub(super) async fn update_all<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError> {
-    apply_available_updates(host, false).await
+    apply_available_updates(host, None).await
+}
+
+pub(super) async fn update_everything<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError> {
+    let mut state = update_all(host).await?;
+    report_update(host, &mut state, None).await;
+    Ok(state)
+}
+
+async fn report_update<H: Host>(host: &H, state: &mut PluginReposStateRes, owner: Option<&str>) {
+    if !state.updated.is_empty()
+        && let Ok(serde_json::Value::String(summary)) = host
+            .call(
+                super::UPDATER,
+                "update_components",
+                serde_json::json!({"count":state.updated.len(),"owner":owner}),
+            )
+            .await
+    {
+        state.update_summary = Some(summary);
+    }
 }
 
 async fn complete<H: Host>(
     host: &H,
-    outcome: Result<(), HostError>,
-    owner: Option<&str>,
-    count: usize,
+    outcome: Result<Batch, HostError>,
+    manual: bool,
 ) -> Result<PluginReposStateRes, HostError> {
-    store::clear_updating(host).await;
     let _ = emit_updated(host).await;
-    outcome?;
-    let summary = if count > 0 {
-        Some(super::managed::reconcile(host, owner, count).await)
-    } else {
-        None
-    };
+    let batch = outcome?;
     let mut state = build_state(host).await?;
-    state.update_summary = summary;
+    state.deferred = batch.deferred;
+    state.updated = batch.updated;
+    if manual && !state.updated.is_empty() {
+        let count = state.updated.len();
+        state.update_summary = Some(format!(
+            "Updated {count} plugin{}",
+            if count == 1 { "" } else { "s" }
+        ));
+        let event = serde_json::json!({"manual_plugins":state.updated});
+        let _ = host
+            .emit(nacho_contracts::topics::UPDATES_CHANGED, event)
+            .await;
+    }
     Ok(state)
 }
 
@@ -156,21 +214,30 @@ enum UpdateStep {
 
 pub(super) async fn apply_available_updates<H: Host>(
     host: &H,
-    automatic: bool,
+    ids: Option<BTreeSet<String>>,
 ) -> Result<PluginReposStateRes, HostError> {
     let state = build_state(host).await?;
     if state.updates_available == 0 {
         return Ok(state);
     }
     let installed = store::load_installed(host).await?;
+    let automatic = ids.is_some();
     let pending: Vec<CatalogPlugin> = state
         .catalog
         .into_iter()
         .filter(|item| item.status == CatalogStatus::UpdateAvailable)
+        .filter(|item| {
+            ids.as_ref().is_none_or(|ids| {
+                ids.contains(&item.id)
+                    && state.sources.iter().any(|source| {
+                        source.id == item.repo_id && source.enabled && source.last_error.is_none()
+                    })
+            })
+        })
         .collect();
     let ordered = order_updates(pending);
     let mut remaining_ids: Vec<String> = ordered.iter().map(|item| item.id.clone()).collect();
-    let _ = store::save_updating(host, &remaining_ids).await;
+    let guard = host.live().updating.start(&remaining_ids)?;
     let _ = emit_updated(host).await;
 
     let mut prepared = Vec::new();
@@ -184,22 +251,23 @@ pub(super) async fn apply_available_updates<H: Host>(
         }
         remaining_ids.retain(|id| id != &plugin_id);
         if !remaining_ids.is_empty() {
-            let _ = store::save_updating(host, &remaining_ids).await;
+            guard.remaining(&remaining_ids);
             let _ = emit_updated(host).await;
         }
     }
-    let count = prepared.len();
-    let outcome = finish(host, prepared, failures).await;
-    complete(host, outcome, None, count).await
+    let outcome = finish(host, prepared, failures, automatic.then_some(&installed)).await;
+    drop(guard);
+    complete(host, outcome, !automatic).await
 }
 
 async fn finish<H: Host>(
     host: &H,
     prepared: Vec<Prepared>,
     failures: Vec<String>,
-) -> Result<(), HostError> {
+    original: Option<&BTreeMap<String, InstalledRecord>>,
+) -> Result<Batch, HostError> {
     if failures.is_empty() {
-        commit(host, prepared).await
+        commit(host, prepared, original).await
     } else {
         Err(HostError::new(
             "update_failed",

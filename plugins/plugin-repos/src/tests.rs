@@ -1,3 +1,4 @@
+use crate::host::Progress;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Mutex;
@@ -29,6 +30,8 @@ type SeenAuth = (String, Option<String>, Option<String>);
 
 #[derive(Default)]
 struct FakeHost {
+    live: Progress,
+    busy: Mutex<bool>,
     store: Mutex<BTreeMap<(String, String), Value>>,
     http: Mutex<BTreeMap<String, (u16, String)>>,
     http_handler: Mutex<Option<HttpHandler>>,
@@ -226,6 +229,9 @@ impl FakeHost {
             "install_batch" => {
                 let req: nacho_contracts::protocol::PluginBatchReq =
                     serde_json::from_value(input).unwrap();
+                if req.defer_if_busy && *self.busy.lock().unwrap() {
+                    return Ok(json!({"deferred":true}));
+                }
                 for plugin in req.plugins {
                     self.loaded.lock().unwrap().push(plugin.wasm_base64);
                     self.persisted.lock().unwrap().push(
@@ -241,7 +247,10 @@ impl FakeHost {
             }
             "revert_plugin" => {
                 let id = input["plugin_id"].as_str().unwrap_or_default().to_owned();
-                self.reverted.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+                self.reverted
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(id);
                 Ok(json!({ "reverted": true }))
             }
             _ => Err(HostError::new("unknown", format!("kernel.{method}"))),
@@ -250,6 +259,10 @@ impl FakeHost {
 }
 
 impl Host for FakeHost {
+    fn live(&self) -> &Progress {
+        &self.live
+    }
+
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -261,14 +274,10 @@ impl Host for FakeHost {
     }
 
     fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
-        let current = self
-            .store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&("plugin_repos".to_owned(), "updating_plugins".to_owned()))
-            .cloned()
-            .and_then(|val| serde_json::from_value::<Vec<String>>(val).ok())
-            .unwrap_or_default();
+        if _topic != nacho_contracts::topics::UI_UPDATED {
+            return Box::pin(async { Ok(()) });
+        }
+        let current = self.live.updating.ids();
         self.emitted_updating
             .lock()
             .unwrap_or_else(|e| e.into_inner())

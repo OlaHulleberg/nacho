@@ -4579,13 +4579,14 @@ dependencies = [
 
 [[package]]
 name = "nacho-app-updater"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -4798,7 +4799,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-repos"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5068,7 +5069,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5101,7 +5102,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

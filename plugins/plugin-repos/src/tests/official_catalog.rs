@@ -17,6 +17,9 @@ struct HttpOnly {
 }
 
 impl Host for HttpOnly {
+    fn live(&self) -> &crate::host::Progress {
+        unreachable!()
+    }
     fn call<'a>(
         &'a self,
         service: &'a str,

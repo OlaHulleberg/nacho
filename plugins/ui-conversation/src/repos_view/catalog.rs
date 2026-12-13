@@ -451,7 +451,9 @@ pub(crate) fn updates(state: &ReposState) -> Vec<UiNode> {
     }
     rows.insert(0, sync::status(state));
     rows.insert(0, nodes::justify_row(8, Justify::Between, heading));
-    rows.push(auto_update_card(state));
+    if state.updates_settings {
+        rows.insert(1, updates_link());
+    }
     rows
 }
 

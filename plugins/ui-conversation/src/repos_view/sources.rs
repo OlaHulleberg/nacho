@@ -10,7 +10,7 @@ use super::{
     RepoAuthStateView, RepoAuthView, RepoSourceView, ReposState, empty_box, group_style, sync,
 };
 
-pub(super) fn auto_update_card(repos: &ReposState) -> UiNode {
+pub(super) fn updates_link() -> UiNode {
     let copy = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -19,23 +19,20 @@ pub(super) fn auto_update_card(repos: &ReposState) -> UiNode {
             ..NodeStyle::default()
         },
         vec![
-            nodes::bold("Auto-update plugins on sync", TextSize::Sm, UiTone::Default),
+            nodes::bold("Automatic updates", TextSize::Sm, UiTone::Default),
             nodes::text(
-                "Verify Ed25519 signatures and SHA-256 hashes, then hot-swap compatible updates without restarting.",
+                "Choose which plugins and managed components update automatically.",
                 TextSize::Xs,
                 UiTone::Muted,
             ),
         ],
     );
-    let toggle = UiNode::ToggleSwitch {
-        id: "repos-auto-update-toggle".to_owned(),
-        label: None,
-        checked: repos.auto_update,
-        service: SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "set_plugin_auto_update".to_owned(),
-        payload: json!({}),
-    };
+    let link = Action::new("repos-update-settings", "service.ui.shell", "set_view")
+        .plugin_id("nacho.ui.shell")
+        .icon("settings")
+        .label("Settings → Updates")
+        .payload(json!({"view":"settings","tab":"updates"}))
+        .build();
     nodes::boxed(
         group_style(),
         vec![nodes::boxed(
@@ -48,7 +45,7 @@ pub(super) fn auto_update_card(repos: &ReposState) -> UiNode {
                 gap: Some(12),
                 ..NodeStyle::default()
             },
-            vec![copy, toggle],
+            vec![copy, link],
         )],
     )
 }

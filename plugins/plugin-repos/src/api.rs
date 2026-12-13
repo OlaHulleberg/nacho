@@ -1,4 +1,4 @@
-mod managed;
+const UPDATER: &str = "service.ui.app_updater";
 mod sync;
 pub(crate) mod updates;
 
@@ -19,9 +19,9 @@ use crate::crypto;
 use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::SERVICE;
 use crate::model::{
-    AddRepoReq, AutoUpdateReq, CatalogPlugin, CatalogStatus, InstalledRecord,
-    PluginIdReq, PluginReposStateRes, RefreshReposReq, RepoAuthState, RepoIdReq, RepoPluginEntry,
-    RepoSource, SignedRepoIndex, StartAuthReq, ToggleRepoReq,
+    AddRepoReq, CatalogPlugin, CatalogStatus, InstalledRecord, PluginIdReq, PluginReposStateRes,
+    RefreshReposReq, RepoAuthState, RepoIdReq, RepoPluginEntry, RepoSource, SignedRepoIndex,
+    StartAuthReq, ToggleRepoReq,
 };
 use crate::store;
 use sync::{refresh_repos, sync_single_source};
@@ -33,18 +33,12 @@ struct KernelStatusSlim {
     contracts_version: String,
     #[serde(default)]
     plugins: Vec<KernelPluginSlim>,
-    #[serde(default)]
-    active_services: Option<BTreeSet<String>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct KernelPluginSlim {
     id: String,
     version: String,
-    #[serde(default)]
-    provides: Vec<String>,
-    #[serde(default)]
-    state: Value,
 }
 
 pub(crate) async fn dispatch<H: Host>(
@@ -60,31 +54,53 @@ pub(crate) async fn dispatch<H: Host>(
         ));
     }
     match method {
-        "get_update_notice" => encode(&store::notice(host).await),
-        "dismiss_update_notice" => managed::dismiss(host).await,
-        "get_state" => encode(&build_state(host).await?),
-        "add_repo" => encode(&add_repo(host, decode(input)?).await?),
-        "remove_repo" => encode(&remove_repo(host, decode(input)?).await?),
-        "toggle_repo" => encode(&toggle_repo(host, decode(input)?).await?),
-        "set_auto_update" => encode(&set_auto_update(host, decode(input)?).await?),
-        "refresh_repos" => encode(&refresh_repos(host, decode_or_default(input)).await?),
+        "get_update_notice" | "dismiss_update_notice" => Ok(Value::Null),
+        "get_state" => {
+            let mut state = build_state(host).await?;
+            state.update_progress = host
+                .call(UPDATER, "progress", Value::Null)
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned));
+            encode(&state)
+        }
+        "apply_updates" => {
+            encode(&apply_available_updates(host, Some(decode(input["ids"].clone())?)).await?)
+        }
+        "operations" => operations(host).await,
+        "update_inventory" => encode(&build_state(host).await?),
+        "refresh_inventory" | "refresh_repos" => {
+            encode(&refresh_repos(host, decode_or_default(input)).await?)
+        }
         "install_plugin" | "update_plugin" => {
             encode(&install_plugin(host, decode(input)?, method).await?)
         }
         "update_all" => encode(&update_all(host).await?),
         "revert_plugin" => encode(&revert_plugin(host, decode(input)?).await?),
         "ui_action" => encode(&ui_action(host, decode(input)?).await?),
-        _ => dispatch_auth(host, service, method, input).await,
+        _ => dispatch_sources(host, service, method, input).await,
     }
 }
 
-async fn dispatch_auth<H: Host>(
+async fn operations<H: Host>(host: &H) -> Result<Value, HostError> {
+    let receipt = encode(&store::load_installed(host).await?)?;
+    Ok(json!({
+        "updating":host.live().updating.ids(),
+        "syncing":host.live().syncing.ids(),
+        "revision":crypto::sha256_hex(receipt.to_string().as_bytes())
+    }))
+}
+
+async fn dispatch_sources<H: Host>(
     host: &H,
     service: &str,
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
     match method {
+        "add_repo" => encode(&add_repo(host, decode(input)?).await?),
+        "remove_repo" => encode(&remove_repo(host, decode(input)?).await?),
+        "toggle_repo" => encode(&toggle_repo(host, decode(input)?).await?),
         "start_auth" => encode(&start_auth(host, decode(input)?).await?),
         "poll_auth" => encode(&poll_auth(host, decode(input)?).await?),
         "cancel_auth" => encode(&cancel_auth(host, decode(input)?).await?),
@@ -99,26 +115,31 @@ async fn dispatch_auth<H: Host>(
 async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<UiActionRes, HostError> {
     match req.action_id.as_str() {
         "submit_repository" => sync::submit(host, req.payload).await,
-        "add_repo" => run_action(add_repo(host, decode(req.payload)?).await, "Repository added."),
-        "remove_repo" => {
-            run_action(remove_repo(host, decode(req.payload)?).await, "Repository removed.")
-        }
-        "toggle_repo" => {
-            run_action(toggle_repo(host, decode(req.payload)?).await, "Repository updated.")
-        }
-        "set_auto_update" => run_action(
-            set_auto_update(host, decode(req.payload)?).await,
-            "Auto-update setting saved.",
+        "add_repo" => run_action(
+            add_repo(host, decode(req.payload)?).await,
+            "Repository added.",
+        ),
+        "remove_repo" => run_action(
+            remove_repo(host, decode(req.payload)?).await,
+            "Repository removed.",
+        ),
+        "toggle_repo" => run_action(
+            toggle_repo(host, decode(req.payload)?).await,
+            "Repository updated.",
         ),
         "refresh_repos" => sync::sync_catalog(host, req.payload).await,
         "install_plugin" | "update_plugin" => run_action(
             install_plugin(host, decode(req.payload)?, &req.action_id).await,
             "Plugin installed live.",
         ),
-        "update_all" => run_action(update_all(host).await, "Plugins updated live."),
-        "revert_plugin" => {
-            run_action(revert_plugin(host, decode(req.payload)?).await, "Plugin override cleared.")
-        }
+        "update_all" => run_action(
+            updates::update_everything(host).await,
+            "Plugins updated live.",
+        ),
+        "revert_plugin" => run_action(
+            revert_plugin(host, decode(req.payload)?).await,
+            "Plugin override cleared.",
+        ),
         "start_auth" => run_action(
             start_auth(host, decode(req.payload)?).await,
             "Authentication started.",
@@ -179,7 +200,11 @@ async fn add_repo<H: Host>(host: &H, req: AddRepoReq) -> Result<PluginReposState
         ));
     }
     let repo_id = derive_repo_id(&url, &sources);
-    let expected_fp = req.fingerprint.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let expected_fp = req
+        .fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let custom_name = req
         .name
         .as_deref()
@@ -295,17 +320,6 @@ async fn toggle_repo<H: Host>(
     build_state(host).await
 }
 
-async fn set_auto_update<H: Host>(
-    host: &H,
-    req: AutoUpdateReq,
-) -> Result<PluginReposStateRes, HostError> {
-    let mut settings = store::load_settings(host).await?;
-    settings.auto_update = req.enabled;
-    store::save_settings(host, &settings).await?;
-    emit_updated(host).await?;
-    build_state(host).await
-}
-
 async fn start_auth<H: Host>(
     host: &H,
     req: StartAuthReq,
@@ -315,7 +329,12 @@ async fn start_auth<H: Host>(
         .iter()
         .find(|src| src.id == req.repo_id)
         .cloned()
-        .ok_or_else(|| HostError::new("unknown_repo", format!("Unknown repository {}", req.repo_id)))?;
+        .ok_or_else(|| {
+            HostError::new(
+                "unknown_repo",
+                format!("Unknown repository {}", req.repo_id),
+            )
+        })?;
     let state = auth::start_auth(host, &source, req.method_index).await?;
     if matches!(state, RepoAuthState::SignedIn { .. }) {
         let _ = sync_single_source(host, &req.repo_id).await;
@@ -386,7 +405,10 @@ async fn download_verified_wasm<H: Host>(
         None => (entry.wasm_url.trim(), None),
     };
     if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err(HostError::new("invalid_url", format!("invalid wasm url: {url}")));
+        return Err(HostError::new(
+            "invalid_url",
+            format!("invalid wasm url: {url}"),
+        ));
     }
     let resp = http_get_with_auth(host, Some(&source.id), url, accept).await?;
     if !(200..300).contains(&resp.status) {
@@ -499,7 +521,7 @@ async fn build_state<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError
     for source in &mut sources {
         source.auth_state = auth::compute_auth_state(host, source).await;
     }
-    let settings = store::load_settings(host).await?;
+
     let installed_records = store::load_installed(host).await?;
     let status = read_kernel_status(host).await;
     let persisted = read_persisted_ids(host).await;
@@ -523,22 +545,20 @@ async fn build_state<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError
         .iter()
         .filter(|item| item.status == CatalogStatus::UpdateAvailable)
         .count();
-    let updating_plugins = store::load_updating(host).await.unwrap_or_default();
+    let updating_plugins = host.live().updating.ids();
     Ok(PluginReposStateRes {
         action_plugin: crate::manifest::ID.to_owned(),
-        syncing: store::syncing(host).await?,
+        syncing: host.live().syncing.ids(),
         add_error: store::add_error(host).await?,
         sources,
         catalog,
-        auto_update: settings.auto_update,
+        deferred: false,
+        updated: BTreeMap::new(),
         contracts_version: host_version,
         updates_available,
         updating_plugins,
         update_summary: None,
-        update_progress: store::notice(host)
-            .await
-            .filter(|n| n.running)
-            .map(|n| n.message),
+        update_progress: None,
     })
 }
 
@@ -680,7 +700,13 @@ fn derive_repo_id(url: &str, existing: &[RepoSource]) -> String {
         .unwrap_or("repo");
     let base: String = host_part
         .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_lowercase() } else { '-' })
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
     let clean = base.trim_matches('-').to_owned();
     let base_id = if clean.is_empty() {

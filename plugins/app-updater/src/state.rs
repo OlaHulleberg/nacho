@@ -2,7 +2,8 @@ use nacho_contracts::app_update::{AppEnvironment, AvailableUpdate};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::manifest::{DEFAULT_FEED_URL, NAMESPACE, STATE_KEY, default_pubkey};
@@ -13,18 +14,58 @@ pub(crate) struct UpdaterState {
     pub feed_url: String,
     #[serde(default = "default_pubkey_owned")]
     pub pubkey: String,
-    #[serde(default = "default_true")]
-    pub auto_check: bool,
+    #[serde(default = "default_true", alias = "auto_check")]
+    pub auto_update: bool,
+    #[serde(default)]
+    pub held: BTreeSet<String>,
+    #[serde(default)]
+    pub last_checked: Option<u64>,
+    #[serde(default)]
+    pub history: Vec<History>,
+    #[serde(default)]
+    pub installed: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismissed_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_env: Option<AppEnvironment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available: Option<AvailableUpdate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status_message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct History {
+    pub label: String,
+    pub version: String,
+    pub at: u64,
+    pub background: bool,
+}
+
+pub(crate) fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+impl UpdaterState {
+    pub fn record(&mut self, label: String, version: String, background: bool) {
+        self.history.insert(
+            0,
+            History {
+                label,
+                version,
+                at: now(),
+                background,
+            },
+        );
+        self.history.truncate(20);
+        if background {
+            self.installed = self.installed.saturating_add(1);
+        }
+    }
+    pub fn allows(&self, key: &str) -> bool {
+        self.auto_update && !self.held.contains(key)
+    }
 }
 
 fn default_feed_url() -> String {
@@ -44,12 +85,14 @@ impl Default for UpdaterState {
         Self {
             feed_url: default_feed_url(),
             pubkey: default_pubkey_owned(),
-            auto_check: true,
+            auto_update: true,
+            held: BTreeSet::new(),
+            last_checked: None,
+            history: Vec::new(),
+            installed: 0,
             dismissed_version: None,
             last_env: None,
             available: None,
-            status_message: None,
-            last_error: None,
         }
     }
 }
@@ -89,18 +132,45 @@ impl UpdaterState {
     }
 }
 
-pub(crate) async fn load<H: Host>(host: &H) -> UpdaterState {
+async fn get<H: Host>(host: &H, namespace: &str, key: &str) -> Result<Value, HostError> {
     let req = KvGetReq {
-        namespace: NAMESPACE.to_owned(),
-        key: STATE_KEY.to_owned(),
+        namespace: namespace.into(),
+        key: key.into(),
     };
-    let Ok(res) = call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &req).await else {
-        return UpdaterState::default();
-    };
-    let Some(val) = res.value else {
-        return UpdaterState::default();
-    };
-    decode(val).unwrap_or_default()
+    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
+    Ok(res.value.unwrap_or_default())
+}
+
+pub(crate) async fn load<H: Host>(host: &H) -> Result<UpdaterState, HostError> {
+    let mut value = get(host, NAMESPACE, STATE_KEY).await?;
+    if value.is_null() {
+        value = json!({});
+    }
+    if !value.is_object() {
+        return Err(HostError::new(
+            "invalid_state",
+            "Cannot read update preferences.",
+        ));
+    }
+    if value.get("auto_update").is_none() {
+        let old = get(host, "plugin_repos", "settings").await?;
+        value["auto_update"] = json!(value["auto_check"] != false && old["auto_update"] != false);
+    }
+    if let Some(map) = value.as_object_mut() {
+        map.remove("auto_check");
+    }
+    decode(value)
+}
+
+pub(crate) async fn change<H: Host>(
+    host: &H,
+    edit: impl FnOnce(&mut UpdaterState),
+) -> Result<UpdaterState, HostError> {
+    let _lock = host.live().writes.lock().await;
+    let mut state = load(host).await?;
+    edit(&mut state);
+    save(host, &state).await?;
+    Ok(state)
 }
 
 pub(crate) async fn save<H: Host>(host: &H, state: &UpdaterState) -> Result<(), HostError> {

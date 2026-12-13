@@ -97,8 +97,15 @@ fn scoped_form_and_single_preference_owner() {
     for tab in ["discover", "collections", "all", "updates"] {
         let page = render(&state, tab, "");
         assert!(!page.contains("invalid source"));
-        assert_eq!(page.contains("set_plugin_auto_update"), tab == "updates");
+        assert!(
+            !page.contains("set_plugin_auto_update") && !page.contains("repos-update-settings")
+        );
     }
+    let state = ReposState {
+        updates_settings: true,
+        ..state
+    };
+    assert!(render(&state, "updates", "").contains("Settings → Updates"));
     assert!(render(&state, "all", "not present").contains("No matching plugins"));
 }
 
