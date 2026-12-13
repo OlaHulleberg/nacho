@@ -19,6 +19,8 @@ use crate::manifest::UI_SHELL_SERVICE;
 use crate::math::{PaceStatus, aggregate_records, compute_window_metrics, format_reset_countdown};
 use crate::store::UsagePeriod;
 
+mod view;
+
 #[derive(Default)]
 struct FakeHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
@@ -27,6 +29,8 @@ struct FakeHost {
     limits_res: Mutex<Option<UsageLimitsRes>>,
     pricing: Mutex<Option<ModelPricing>>,
     catalog_calls: Mutex<usize>,
+    active_view: Mutex<String>,
+    bindings: Mutex<Value>,
 }
 
 impl FakeHost {
@@ -48,6 +52,17 @@ impl FakeHost {
                     .lock()
                     .unwrap()
                     .insert((req.namespace, req.key), req.value);
+                Ok(Value::Null)
+            }
+            (UI_SHELL_SERVICE, "get_state") => {
+                Ok(json!({ "active_view": *self.active_view.lock().unwrap() }))
+            }
+            (services::UI, "register_keybindings") => {
+                *self.bindings.lock().unwrap() = input;
+                Ok(Value::Null)
+            }
+            (services::UI, "unregister_plugin") => {
+                *self.bindings.lock().unwrap() = Value::Null;
                 Ok(Value::Null)
             }
             (UI_SHELL_SERVICE, _) => {
@@ -155,7 +170,9 @@ fn mount_registers_view_and_slot_provider_and_unmount_cleans_up() {
         *host.shell_calls.lock().unwrap(),
         vec!["register_view".to_owned(), "register_slot_provider".to_owned()]
     );
+    assert_eq!(host.bindings.lock().unwrap()["plugin_id"], "nacho.usage");
     block_on(api::unmount(&host)).unwrap();
+    assert!(host.bindings.lock().unwrap().is_null());
     assert_eq!(
         host.shell_calls.lock().unwrap().last().map(String::as_str),
         Some("unregister_plugin")
@@ -389,7 +406,8 @@ fn ranking_share_and_breakdown_follow_the_selected_metric() {
         let ui = usage_call(&host, "render_ui", Value::Null).to_string();
         assert!(ui.find(first).unwrap() < ui.find(second).unwrap());
         assert!(ui.contains(share));
-        assert!(ui.contains("image/svg+xml"));
+        assert!(!ui.contains("image/svg+xml"));
+        assert!(ui.contains("Last call"));
     }
     for (period, interval) in [
         ("24h", "Last hour"),
@@ -441,7 +459,7 @@ fn trend_buckets_match_totals_and_preserve_shared_model_identity() {
     assert_eq!(summary.buckets[6].providers["first"].cost_usd, 1.25);
     assert_eq!(summary.buckets[6].total.tokens, 115);
     assert_eq!(summary.buckets[5].providers["second"].tokens, 115);
-    assert_eq!(summary.total_cost_usd, 2.5);
+    assert_eq!(summary.total.cost_usd, 2.5);
 }
 
 #[test]
@@ -505,8 +523,8 @@ fn cached_and_cache_write_turns_account_tokens_and_cost_without_double_counting(
     assert_eq!(direct_summary.cached_tokens, 500_000);
     assert_eq!(direct_summary.cache_write_tokens, 200_000);
     assert_eq!(direct_summary.output_tokens, 100_000);
-    assert_eq!(direct_summary.total_tokens, 920_000);
-    assert!((direct_summary.total_cost_usd - 2.76).abs() < 1e-6);
+    assert_eq!(direct_summary.total.tokens, 920_000);
+    assert!((direct_summary.total.cost_usd - 2.76).abs() < 1e-6);
     assert!((direct_summary.cache_savings_usd - 1.35).abs() < 1e-6);
 
     let cli_summary = aggregate_records(
@@ -520,8 +538,8 @@ fn cached_and_cache_write_turns_account_tokens_and_cost_without_double_counting(
     assert_eq!(cli_summary.cached_tokens, 400_000);
     assert_eq!(cli_summary.cache_write_tokens, 50_000);
     assert_eq!(cli_summary.output_tokens, 20_000);
-    assert_eq!(cli_summary.total_tokens, 480_000);
-    assert!((cli_summary.total_cost_usd - 0.6375).abs() < 1e-6);
+    assert_eq!(cli_summary.total.tokens, 480_000);
+    assert!((cli_summary.total.cost_usd - 0.6375).abs() < 1e-6);
     assert!((cli_summary.cache_savings_usd - 1.08).abs() < 1e-6);
 }
 

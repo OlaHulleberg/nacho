@@ -1,8 +1,10 @@
 use nacho_contracts::ui::{Align, Justify, NodeColors, NodeStyle, TextSize, UiNode, UiTone};
 
-use super::primitives::{boxed, card, heading, hero_num, hrow, icon, mono, text, vcol};
-use super::{UsageRenderData, breakdown, chart, mix, period_selector, provider_color};
-use crate::math::{Amount, BreakdownRow, UsageSummary, format_tokens, format_usd};
+use super::primitives::{
+    boxed, card, heading, hero_num, hrow, icon, mono, section_header, text, vcol,
+};
+use super::{UsageRenderData, breakdown, chart, filters, mix, period_selector, provider_color};
+use crate::math::{Amount, BreakdownRow, UsageSummary, format_tokens};
 
 pub(super) const PROVIDER_LIMIT: usize = 4;
 
@@ -20,17 +22,10 @@ impl Metric {
         }
     }
 
-    pub(super) fn total(self, summary: &UsageSummary) -> f64 {
+    pub(super) fn display(self, amount: &Amount) -> String {
         match self {
-            Self::Cost => summary.total_cost_usd,
-            Self::Tokens => summary.total_tokens as f64,
-        }
-    }
-
-    pub(super) fn format(self, value: f64) -> String {
-        match self {
-            Self::Cost => format_usd(value),
-            Self::Tokens => format_tokens(value as u64),
+            Self::Cost => amount.cost_label(),
+            Self::Tokens => format_tokens(amount.tokens),
         }
     }
 
@@ -45,8 +40,8 @@ impl Metric {
     }
 
     pub(super) fn share(self, summary: &UsageSummary, amount: &Amount) -> String {
-        let total = self.total(summary);
-        if total <= 0.0 {
+        let total = self.value(&summary.total);
+        if total <= 0.0 || matches!(self, Self::Cost) && amount.priced_calls == 0 {
             return "—".to_owned();
         }
         let pct = self.value(amount) * 100.0 / total;
@@ -60,24 +55,25 @@ impl Metric {
 
 pub(super) fn render_metrics_tab(data: &UsageRenderData<'_>, metric: Metric) -> UiNode {
     let summary = data.summary;
+    let total = &summary.total;
+    let partial = total.priced_calls > 0 && total.priced_calls < total.calls;
     let title = match metric {
+        Metric::Cost if partial => "Known cost",
+        Metric::Cost if total.priced_calls == 0 => "Cost",
         Metric::Cost => "Total cost",
         Metric::Tokens => "Total tokens",
     };
-    let header = hrow(
-        8,
-        Justify::Between,
-        vec![heading(title, 32), period_selector(data.state.period)],
-    );
-    if summary.turn_count == 0 {
+    let header = section_header(filters(data), period_selector(data.state.period));
+    if total.calls == 0 {
         return vcol(
             22,
             vec![
                 header,
+                heading(title, 28),
                 card(vec![
                     heading("No activity in this period", 22),
                     text(
-                        "Try a different period or filter. New turns appear here as they finish.",
+                        "Try another period or filter. Model calls appear here as they finish.",
                         TextSize::Sm,
                         UiTone::Muted,
                     ),
@@ -86,7 +82,7 @@ pub(super) fn render_metrics_tab(data: &UsageRenderData<'_>, metric: Metric) -> 
         );
     }
     let providers = metric.rank(&summary.by_provider);
-    let mut left = vec![totals(summary, metric)];
+    let mut left = vec![heading(title, 28), totals(summary, metric)];
     left.extend(
         providers
             .iter()
@@ -95,35 +91,47 @@ pub(super) fn render_metrics_tab(data: &UsageRenderData<'_>, metric: Metric) -> 
     );
     let overview = UiNode::Grid {
         columns: 2,
-        gap: 36,
+        gap: 24,
         children: vec![vcol(12, left), chart::activity(data, &providers, metric)],
     };
-    vcol(
-        24,
-        vec![
-            vcol(10, vec![header, overview]),
-            mix::render(summary),
-            breakdown::table(data, &providers, metric),
-        ],
-    )
+    let mut sections = vec![vcol(12, vec![header, overview])];
+    if partial {
+        sections.push(text(
+            format!(
+                "* Cost and cost share include only {} of {} model calls with pricing.",
+                total.priced_calls, total.calls
+            ),
+            TextSize::Sm,
+            UiTone::Muted,
+        ));
+    }
+    sections.push(mix::render(summary));
+    sections.push(breakdown::table(data, &providers, metric));
+    vcol(24, sections)
 }
 
 fn totals(summary: &UsageSummary, metric: Metric) -> UiNode {
-    let sessions = counted(summary.session_count, "session");
-    let turns = counted(summary.turn_count, "turn");
-    let secondary = match metric {
-        Metric::Cost => format!("{} tokens", format_tokens(summary.total_tokens)),
-        Metric::Tokens => format!("{} total cost", format_usd(summary.total_cost_usd)),
+    let total = &summary.total;
+    let mut details = vec![match metric {
+        Metric::Cost => format!("{} tokens", format_tokens(total.tokens)),
+        Metric::Tokens if total.priced_calls == 0 => "Unpriced".to_owned(),
+        Metric::Tokens => format!("{} cost", total.cost_label()),
+    }];
+    details.push(counted(total.calls, "model call"));
+    if summary.session_count > 0 {
+        details.push(counted(summary.session_count, "session"));
+    }
+    let value = metric.display(total);
+    let size = match value.len() {
+        0..=5 => 36,
+        6..=7 => 28,
+        _ => 24,
     };
     vcol(
-        1,
+        4,
         vec![
-            hero_num(metric.format(metric.total(summary)), 38),
-            text(
-                format!("{secondary}  ·  {sessions}  ·  {turns}"),
-                TextSize::Sm,
-                UiTone::Muted,
-            ),
+            hero_num(value, size),
+            text(details.join("  ·  "), TextSize::Sm, UiTone::Muted),
         ],
     )
 }
@@ -138,27 +146,21 @@ fn provider(data: &UsageRenderData<'_>, row: &BreakdownRow, metric: Metric) -> U
     let mut label = vec![dot(provider_color(data, id))];
     label.extend(source_icon(data, id));
     label.push(text(&row.label, TextSize::Base, UiTone::Default));
-    let turns = counted(row.total.turns, "turn");
-    let value = metric.format(metric.value(&row.total));
+    let calls = counted(row.total.calls, "call");
+    let value = metric.display(&row.total);
     let share = metric.share(data.summary, &row.total);
-    let detail = match metric {
-        Metric::Cost => format!(
-            "{share}  ·  {} tokens  ·  {turns}",
-            format_tokens(row.total.tokens)
-        ),
-        Metric::Tokens => format!("{share}  ·  {}  ·  {turns}", format_usd(row.total.cost_usd)),
+    let secondary = match metric {
+        Metric::Cost => format!("{} tokens", format_tokens(row.total.tokens)),
+        Metric::Tokens => row.total.cost_label(),
     };
-    let title = hrow(
-        8,
-        Justify::Between,
-        vec![
-            hrow(8, Justify::Start, label),
-            hrow(
-                0,
-                Justify::End,
-                vec![mono(value, TextSize::Base, UiTone::Default)],
-            ),
-        ],
+    let detail = [share, secondary, calls]
+        .into_iter()
+        .filter(|v| v != "—")
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+    let title = section_header(
+        hrow(8, Justify::Start, label),
+        mono(value, TextSize::Base, UiTone::Default),
     );
     vcol(3, vec![title, text(detail, TextSize::Xs, UiTone::Muted)])
 }

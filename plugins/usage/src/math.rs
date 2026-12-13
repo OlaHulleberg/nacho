@@ -85,6 +85,7 @@ pub(crate) fn format_reset_countdown(rem_ms: u64) -> String {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TimeBucket {
     pub label: String,
+    pub latest_ms: u64,
     pub total: Amount,
     pub providers: BTreeMap<String, Amount>,
 }
@@ -100,27 +101,39 @@ pub(crate) struct BreakdownRow {
 pub(crate) struct Amount {
     pub cost_usd: f64,
     pub tokens: u64,
-    pub turns: usize,
+    pub calls: usize,
+    pub priced_calls: usize,
 }
 
 impl Amount {
-    fn add(&mut self, cost: f64, tokens: u64) {
-        self.cost_usd += cost;
+    pub(crate) fn cost_label(&self) -> String {
+        match self.priced_calls {
+            _ if self.calls == 0 => "—".to_owned(),
+            0 => "Unpriced".to_owned(),
+            n if n < self.calls => format!("{}*", format_usd(self.cost_usd)),
+            _ => format_usd(self.cost_usd),
+        }
+    }
+
+    fn add(&mut self, cost: Option<f64>, tokens: u64) {
+        if let Some(value) = cost {
+            self.cost_usd += value;
+            self.priced_calls += 1;
+        }
         self.tokens = self.tokens.saturating_add(tokens);
-        self.turns += 1;
+        self.calls += 1;
     }
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UsageSummary {
-    pub total_cost_usd: f64,
+    pub total: Amount,
     pub cache_savings_usd: f64,
     pub input_tokens: u64,
     pub cached_tokens: u64,
     pub cache_write_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
-    pub total_tokens: u64,
     pub session_count: usize,
     pub turn_count: usize,
     pub buckets: Vec<TimeBucket>,
@@ -137,7 +150,7 @@ fn uncached_input_tokens(rec: &UsageRecord) -> u64 {
 pub(crate) fn estimate_record_cost(
     rec: &UsageRecord,
     pricing: Option<&ModelPricing>,
-) -> (f64, f64) {
+) -> (Option<f64>, f64) {
     let savings = match pricing {
         Some(p) if rec.cached_input_tokens > 0 => {
             let read_rate = p.cache_read_per_m.unwrap_or(p.input_per_m);
@@ -150,10 +163,10 @@ pub(crate) fn estimate_record_cost(
         && reported.is_finite()
         && reported >= 0.0
     {
-        return (reported, savings);
+        return (Some(reported), savings);
     }
     let Some(p) = pricing else {
-        return (0.0, 0.0);
+        return (None, 0.0);
     };
     let uncached = uncached_input_tokens(rec);
     let read_rate = p.cache_read_per_m.unwrap_or(p.input_per_m);
@@ -163,26 +176,26 @@ pub(crate) fn estimate_record_cost(
         + (rec.cache_write_tokens as f64 / 1_000_000.0) * write_rate
         + (rec.output_tokens.saturating_add(rec.reasoning_tokens) as f64 / 1_000_000.0)
             * p.output_per_m;
-    (cost.max(0.0), savings)
+    ((cost.is_finite() && cost >= 0.0).then_some(cost), savings)
 }
 
 impl UsageSummary {
-    fn add_record(&mut self, rec: &UsageRecord, cost: f64, savings: f64) -> u64 {
+    fn add_record(&mut self, rec: &UsageRecord, cost: Option<f64>, savings: f64) -> u64 {
         let input = uncached_input_tokens(rec);
         let tokens = input
             .saturating_add(rec.cached_input_tokens)
             .saturating_add(rec.cache_write_tokens)
             .saturating_add(rec.output_tokens)
             .saturating_add(rec.reasoning_tokens);
-        self.total_cost_usd += cost;
+        self.total.add(cost, tokens);
         self.cache_savings_usd += savings;
-        self.input_tokens += input;
-        self.cached_tokens += rec.cached_input_tokens;
-        self.cache_write_tokens += rec.cache_write_tokens;
-        self.output_tokens += rec.output_tokens;
-        self.reasoning_tokens += rec.reasoning_tokens;
-        self.total_tokens = self.total_tokens.saturating_add(tokens);
-        self.turn_count += 1;
+        self.input_tokens = self.input_tokens.saturating_add(input);
+        self.cached_tokens = self.cached_tokens.saturating_add(rec.cached_input_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(rec.cache_write_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(rec.output_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(rec.reasoning_tokens);
         tokens
     }
 }
@@ -200,8 +213,8 @@ impl BreakdownRow {
         }
     }
 
-    fn add_model(&mut self, id: &str, cost: f64, tokens: u64) {
-        if self.total.turns == 0 {
+    fn add_model(&mut self, id: &str, cost: Option<f64>, tokens: u64) {
+        if self.total.calls == 0 {
             self.provider_id = Some(id.to_owned());
         } else if self.provider_id.as_deref() != Some(id) {
             self.provider_id = None;
@@ -223,23 +236,30 @@ pub(crate) fn aggregate_records(
     let bucket_span = (window_ms / (bucket_count as u64)).max(1);
     let mut buckets = init_buckets(period, bucket_count);
     let mut sessions = BTreeSet::new();
+    let mut turns = BTreeSet::new();
     let mut providers = BTreeMap::new();
     let mut models = BTreeMap::new();
     let mut summary = UsageSummary::default();
 
     for rec in records {
-        if now_ms > 0 && rec.timestamp_ms > 0 && rec.timestamp_ms < start_ms {
+        if now_ms > 0 && !(start_ms..=now_ms).contains(&rec.timestamp_ms) {
             continue;
         }
         let pricing = pricing_map.get(&(rec.provider_id.clone(), rec.model.clone()));
         let (cost, savings) = estimate_record_cost(rec, pricing);
         let tokens = summary.add_record(rec, cost, savings);
         if !rec.session_id.is_empty() {
-            sessions.insert(rec.session_id.clone());
+            let session = (&rec.host_id, &rec.session_id);
+            sessions.insert(session);
+            if rec.turn_id > 0 {
+                turns.insert((session, rec.turn_id));
+            }
         }
         let idx = bucket_index(rec.timestamp_ms, start_ms, bucket_span, bucket_count);
-        buckets[idx].total.add(cost, tokens);
-        buckets[idx]
+        let bucket = &mut buckets[idx];
+        bucket.latest_ms = bucket.latest_ms.max(rec.timestamp_ms);
+        bucket.total.add(cost, tokens);
+        bucket
             .providers
             .entry(rec.provider_id.clone())
             .or_default()
@@ -264,6 +284,7 @@ pub(crate) fn aggregate_records(
     }
 
     summary.session_count = sessions.len();
+    summary.turn_count = turns.len();
     summary.buckets = buckets;
     summary.by_provider = providers.into_values().collect();
     summary.by_model = models.into_values().collect();
@@ -305,15 +326,17 @@ pub(crate) fn format_tokens(count: u64) -> String {
     } else if count >= 1_000_000 {
         format!("{:.1}M", count as f64 / 1_000_000.0)
     } else if count >= 1_000 {
-        format!("{:.1}K", count as f64 / 1_000.0)
+        format!("{},{:03}", count / 1_000, count % 1_000)
     } else {
         count.to_string()
     }
 }
 
 pub(crate) fn format_usd(amount: f64) -> String {
-    if !amount.is_finite() || amount <= 0.0 {
+    if amount == 0.0 {
         "$0.00".to_owned()
+    } else if amount < 0.0001 {
+        "<$0.0001".to_owned()
     } else if amount < 0.01 {
         format!("${amount:.4}")
     } else {

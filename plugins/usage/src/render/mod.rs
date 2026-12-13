@@ -8,17 +8,15 @@ mod primitives;
 use std::collections::BTreeMap;
 
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, ScrollMode, SurfaceBg, TextSize,
-    UiNode, UiTone, WindowRegion,
+    Align, Axis, BorderSide, ButtonVariant, NodeStyle, ScrollMode, SurfaceBg, TextSize, UiNode,
+    UiTone, WindowRegion,
 };
 use nacho_contracts::usage::UsageLimitSnapshot;
 use serde_json::json;
 
 use crate::manifest::UI_SHELL_SERVICE;
 use crate::math::UsageSummary;
-use crate::render::primitives::{
-    SegItem, bold, boxed, dropdown_item, filter_dropdown, hrow, segmented, text,
-};
+use crate::render::primitives::{SegItem, bold, boxed, dropdown_item, filter_dropdown, segmented};
 use crate::store::{UsagePeriod, UsageTab, UsageViewState};
 use metrics::Metric;
 
@@ -43,8 +41,8 @@ pub(crate) fn render_page(data: &UsageRenderData<'_>) -> UiNode {
         style: NodeStyle {
             axis: Axis::Vertical,
             flex_grow: Some(1),
-            padding_x: Some(32),
-            padding_y: Some(28),
+            padding_x: Some(24),
+            padding_y: Some(24),
             ..NodeStyle::default()
         },
         mode: ScrollMode::Standard,
@@ -75,34 +73,18 @@ pub(crate) fn render_page(data: &UsageRenderData<'_>) -> UiNode {
 }
 
 fn render_header(data: &UsageRenderData<'_>) -> UiNode {
-    let title = page_title();
-    let filters = filters(data);
     boxed(
         NodeStyle {
             axis: Axis::Horizontal,
             align: Some(Align::Center),
-            justify: Some(Justify::Center),
-            gap: Some(4),
-            padding_x: Some(20),
-            padding_y: Some(12),
+            height: Some(46),
+            padding_x: Some(16),
             bg: Some(SurfaceBg::Panel),
             border: Some(BorderSide::Bottom),
             window_region: WindowRegion::Drag,
             ..NodeStyle::default()
         },
-        vec![
-            title,
-            filters,
-            UiNode::Spacer,
-            boxed(
-                NodeStyle {
-                    width: Some(216),
-                    align: Some(Align::End),
-                    ..NodeStyle::default()
-                },
-                vec![metric_tabs(data.state.tab)],
-            ),
-        ],
+        vec![page_title(), UiNode::Spacer, metric_tabs(data.state.tab)],
     )
 }
 
@@ -124,29 +106,23 @@ fn page_title() -> UiNode {
     boxed(
         NodeStyle {
             axis: Axis::Horizontal,
-            width: Some(96),
-            gap: Some(10),
+            width: Some(108),
+            gap: Some(8),
             align: Some(Align::Center),
             ..NodeStyle::default()
         },
-        vec![
-            back,
-            bold("Usage", TextSize::Base, UiTone::Default),
-            text("/", TextSize::Sm, UiTone::Muted),
-        ],
+        vec![back, bold("Usage", TextSize::Base, UiTone::Default)],
     )
 }
 
 fn filters(data: &UsageRenderData<'_>) -> UiNode {
-    hrow(
-        4,
-        Justify::Start,
-        vec![
+    UiNode::Row {
+        gap: 4,
+        children: vec![
             env_dropdown(data.state.env_filter.as_deref(), data.env_options),
-            text("/", TextSize::Sm, UiTone::Muted),
             provider_dropdown(data.state.provider_filter.as_deref(), data.provider_options),
         ],
-    )
+    }
 }
 
 fn env_dropdown(selected: Option<&str>, options: &[String]) -> UiNode {

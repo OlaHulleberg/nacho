@@ -63,6 +63,13 @@ pub(crate) fn bold(value: impl Into<String>, size: TextSize, tone: UiTone) -> Ui
     }
 }
 
+pub(super) fn section_header(title: UiNode, control: UiNode) -> UiNode {
+    UiNode::Row {
+        gap: 8,
+        children: vec![title, UiNode::Spacer, control],
+    }
+}
+
 pub(crate) fn heading(label: &str, size_px: u16) -> UiNode {
     boxed(
         NodeStyle {
@@ -163,9 +170,9 @@ pub(crate) fn segmented(items: Vec<SegItem>) -> UiNode {
         .into_iter()
         .map(|item| UiNode::ActionButton {
             id: item.id,
+            tooltip: crate::shortcuts::tooltip(&item.action_id, &item.label, item.active),
             label: Some(item.label),
             icon: None,
-            tooltip: None,
             variant: if item.active {
                 ButtonVariant::Secondary
             } else {
@@ -229,7 +236,7 @@ pub(crate) fn dropdown_item(
 pub(crate) fn filter_dropdown(id: &str, label: &str, items: Vec<DropdownItem>) -> UiNode {
     boxed(
         NodeStyle {
-            max_width: Some(180),
+            max_width: Some(164),
             ..NodeStyle::default()
         },
         vec![UiNode::Dropdown {
@@ -257,9 +264,9 @@ pub(crate) fn card(children: Vec<UiNode>) -> UiNode {
     boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(14),
-            padding_x: Some(20),
-            padding_y: Some(18),
+            gap: Some(12),
+            padding_x: Some(16),
+            padding_y: Some(16),
             bg: Some(SurfaceBg::Card),
             border: Some(BorderSide::All),
             radius: Some(12),

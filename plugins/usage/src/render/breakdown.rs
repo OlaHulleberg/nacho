@@ -1,10 +1,12 @@
-use nacho_contracts::ui::{Align, Axis, BorderSide, Justify, NodeStyle, TextSize, UiNode, UiTone};
+use nacho_contracts::ui::{Align, BorderSide, Justify, NodeStyle, TextSize, UiNode, UiTone};
 use serde_json::json;
 
 use super::UsageRenderData;
 use super::metrics::{Metric, source_icon};
-use super::primitives::{SegItem, boxed, heading, hrow, mono, segmented, text, vcol};
-use crate::math::{Amount, BreakdownRow, format_tokens, format_usd};
+use super::primitives::{
+    SegItem, boxed, heading, hrow, mono, section_header, segmented, text, vcol,
+};
+use crate::math::{Amount, BreakdownRow, format_tokens};
 use crate::store::{Breakdown, UsagePeriod, UsageViewState};
 
 pub(super) fn table(
@@ -13,11 +15,7 @@ pub(super) fn table(
     metric: Metric,
 ) -> UiNode {
     let state = data.state;
-    let title = hrow(
-        8,
-        Justify::Between,
-        vec![heading("Breakdown", 24), selector(state)],
-    );
+    let title = section_header(heading("Breakdown", 24), selector(state));
     let mut rows = vec![
         title,
         columns(
@@ -27,8 +25,8 @@ pub(super) fn table(
                 UiTone::Muted,
             ),
             match metric {
-                Metric::Cost => ["Turns", "Tokens", "Share", "Cost"],
-                Metric::Tokens => ["Turns", "Cost", "Share", "Tokens"],
+                Metric::Cost => ["Calls", "Tokens", "Share", "Cost"],
+                Metric::Tokens => ["Calls", "Cost", "Share", "Tokens"],
             },
             UiTone::Muted,
         ),
@@ -95,7 +93,7 @@ fn selector(state: &UsageViewState) -> UiNode {
 }
 
 fn entry(data: &UsageRenderData<'_>, metric: Metric, name: UiNode, amount: &Amount) -> UiNode {
-    let cost = format_usd(amount.cost_usd);
+    let cost = amount.cost_label();
     let tokens = format_tokens(amount.tokens);
     let (primary, secondary) = match metric {
         Metric::Cost => (cost, tokens),
@@ -104,7 +102,7 @@ fn entry(data: &UsageRenderData<'_>, metric: Metric, name: UiNode, amount: &Amou
     columns(
         name,
         [
-            &amount.turns.to_string(),
+            &amount.calls.to_string(),
             &secondary,
             &metric.share(data.summary, amount),
             &primary,
@@ -114,14 +112,7 @@ fn entry(data: &UsageRenderData<'_>, metric: Metric, name: UiNode, amount: &Amou
 }
 
 fn columns(name: UiNode, values: [&str; 4], tone: UiTone) -> UiNode {
-    let mut line = vec![boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            flex_grow: Some(2),
-            ..NodeStyle::default()
-        },
-        vec![name],
-    )];
+    let mut numbers = Vec::new();
     for (index, value) in values.into_iter().enumerate() {
         let cell = if tone == UiTone::Muted {
             text(value, TextSize::Xs, tone)
@@ -133,12 +124,10 @@ fn columns(name: UiNode, values: [&str; 4], tone: UiTone) -> UiNode {
             };
             mono(value, TextSize::Sm, emphasis)
         };
-        line.push(boxed(
+        numbers.push(boxed(
             NodeStyle {
-                axis: Axis::Vertical,
+                width: Some([44, 80, 60, 80][index]),
                 align: Some(Align::End),
-                flex_grow: Some(1),
-                max_width: Some(110),
                 ..NodeStyle::default()
             },
             vec![cell],
@@ -146,13 +135,19 @@ fn columns(name: UiNode, values: [&str; 4], tone: UiTone) -> UiNode {
     }
     boxed(
         NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            gap: Some(6),
-            padding_y: Some(9),
+            padding_y: Some(8),
             border: (tone == UiTone::Default).then_some(BorderSide::Top),
             ..NodeStyle::default()
         },
-        line,
+        vec![section_header(
+            boxed(
+                NodeStyle {
+                    width: Some(252),
+                    ..NodeStyle::default()
+                },
+                vec![name],
+            ),
+            hrow(8, Justify::End, numbers),
+        )],
     )
 }

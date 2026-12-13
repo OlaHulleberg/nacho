@@ -1,165 +1,222 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use nacho_contracts::ui::{
-    ImageFit, ImageSourceSpec, Justify, NodeStyle, TextSize, UiNode, UiTone,
-};
+use nacho_contracts::ui::{ImageFit, ImageSourceSpec, Justify, TextSize, UiNode, UiTone};
 
-use super::metrics::{Metric, PROVIDER_LIMIT};
-use super::primitives::{bold, hrow, text, vcol};
+use super::metrics::{Metric, PROVIDER_LIMIT, dot};
+use super::primitives::{bold, card, hrow, mono, section_header, text, vcol};
 use super::{UsageRenderData, provider_color};
-use crate::math::BreakdownRow;
+use crate::math::{BreakdownRow, TimeBucket};
 use crate::store::UsagePeriod;
-
-const HEIGHT: u16 = 184;
-const WIDTH: f64 = 400.0;
-
-struct Series {
-    color: &'static str,
-    values: Vec<f64>,
-}
 
 pub(super) fn activity(
     data: &UsageRenderData<'_>,
     providers: &[&BreakdownRow],
     metric: Metric,
 ) -> UiNode {
-    let series = provider_series(data, providers, metric);
-    let peak = series
-        .iter()
-        .flat_map(|s| s.values.iter())
-        .copied()
-        .fold(0.0, f64::max);
-    let scale = upper_bound(peak, metric);
+    let total = &data.summary.total;
+    if matches!(metric, Metric::Cost) && total.priced_calls == 0 {
+        return message(
+            "Pricing unavailable",
+            "These calls have no reported cost or model price. Token counts are still available.",
+        );
+    }
+    if metric.value(total) == 0.0 {
+        return match metric {
+            Metric::Cost => message(
+                "Zero cost reported",
+                "The priced calls in this period total $0.00.",
+            ),
+            Metric::Tokens => message("No tokens reported", "These calls recorded zero tokens."),
+        };
+    }
     let period = data.state.period;
+    let title = title(period, metric);
+    let mut active = data
+        .summary
+        .buckets
+        .iter()
+        .filter(|b| metric.value(&b.total) > 0.0);
+    let Some(peak) = active
+        .clone()
+        .max_by(|a, b| metric.value(&a.total).total_cmp(&metric.value(&b.total)))
+    else {
+        return message(&title, "No activity in this period.");
+    };
+    if active.nth(1).is_none() {
+        return single_point(&title, peak, metric);
+    }
+    let scope = if providers.len() > PROVIDER_LIMIT {
+        "Gray includes other providers"
+    } else {
+        "By provider"
+    };
+    let header = section_header(
+        bold(&title, TextSize::Base, UiTone::Default),
+        text(scope, TextSize::Xs, UiTone::Muted),
+    );
+    let alt = description(&title, &data.summary.buckets, providers, metric);
+    let svg = plot(data, providers, metric, metric.value(&peak.total));
+    let top = metric.display(&peak.total);
+    vcol(
+        8,
+        vec![
+            header,
+            mono(
+                format!("Peak {top} · {}", peak.label),
+                TextSize::Xs,
+                UiTone::Muted,
+            ),
+            image(svg, alt),
+            time_axis(period),
+        ],
+    )
+}
+
+fn title(period: UsagePeriod, metric: Metric) -> String {
     let unit = match metric {
         Metric::Cost => "cost",
         Metric::Tokens => "tokens",
     };
-    let title = match period {
+    match period {
         UsagePeriod::H24 => format!("Hourly {unit}"),
         UsagePeriod::D7 | UsagePeriod::D30 => format!("Daily {unit}"),
         UsagePeriod::D90 => format!("Three-day {unit}"),
-    };
-    let scope = if providers.len() > PROVIDER_LIMIT {
-        format!("Top {PROVIDER_LIMIT} providers")
-    } else {
-        "By provider".to_owned()
-    };
-    let header = hrow(
-        8,
-        Justify::Between,
-        vec![
-            bold(&title, TextSize::Base, UiTone::Default),
-            text(scope, TextSize::Xs, UiTone::Muted),
-        ],
-    );
-    let alt = trend_summary(data, metric);
-    let chart = plot(&series, scale, metric, alt);
-    vcol(10, vec![header, chart, time_axis(period)])
+    }
 }
 
-fn trend_summary(data: &UsageRenderData<'_>, metric: Metric) -> String {
-    let buckets = &data.summary.buckets;
-    let peak = buckets
-        .iter()
-        .map(|b| metric.value(&b.total))
-        .fold(0.0, f64::max);
-    let trend: String = buckets
-        .iter()
-        .map(|b| {
-            let relative = if peak > 0.0 {
-                metric.value(&b.total) / peak
-            } else {
-                0.0
-            };
-            ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][(relative * 7.).round() as usize]
-        })
-        .collect();
-    format!("Combined {trend} · peak {}", metric.format(peak))
+fn message(title: &str, detail: &str) -> UiNode {
+    card(vec![
+        bold(title, TextSize::Base, UiTone::Default),
+        text(detail, TextSize::Sm, UiTone::Muted),
+    ])
 }
 
-fn provider_series(
-    data: &UsageRenderData<'_>,
+fn single_point(title: &str, bucket: &TimeBucket, metric: Metric) -> UiNode {
+    let value = match metric {
+        Metric::Tokens => format!("{} tokens", bucket.total.tokens),
+        Metric::Cost => bucket.total.cost_label(),
+    };
+    card(vec![
+        section_header(
+            bold(title, TextSize::Base, UiTone::Default),
+            text(&bucket.label, TextSize::Xs, UiTone::Muted),
+        ),
+        hrow(
+            8,
+            Justify::Start,
+            vec![dot("#D78964"), mono(value, TextSize::Lg, UiTone::Default)],
+        ),
+        text(
+            format!("Last call  ·  {}", utc_date(bucket.latest_ms)),
+            TextSize::Sm,
+            UiTone::Muted,
+        ),
+    ])
+}
+
+fn utc_date(timestamp_ms: u64) -> String {
+    let days = timestamp_ms / 86_400_000 + 719_468;
+    let era = days / 146_097;
+    let day = days % 146_097;
+    let year = (day - day / 1460 + day / 36524 - day / 146_096) / 365;
+    let day_of_year = day - (365 * year + year / 4 - year / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let date = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = (march_month + 2) % 12 + 1;
+    let year = year + era * 400 + u64::from(month <= 2);
+    let minutes = timestamp_ms / 60_000;
+    format!(
+        "{year:04}-{month:02}-{date:02} {:02}:{:02} UTC",
+        minutes / 60 % 24,
+        minutes % 60
+    )
+}
+
+fn description(
+    title: &str,
+    buckets: &[TimeBucket],
     providers: &[&BreakdownRow],
     metric: Metric,
-) -> Vec<Series> {
-    providers
-        .iter()
-        .take(PROVIDER_LIMIT)
-        .map(|row| {
+) -> String {
+    let mut description = format!("{title} by provider.");
+    for bucket in buckets.iter().filter(|b| b.total.calls > 0) {
+        description.push_str(&format!(
+            " {}: {}.",
+            bucket.label,
+            metric.display(&bucket.total)
+        ));
+        for row in providers {
             let id = row.provider_id.as_deref().unwrap_or_default();
-            let values = data
-                .summary
-                .buckets
-                .iter()
-                .map(|b| {
-                    b.providers
-                        .get(id)
-                        .map(|a| metric.value(a))
-                        .unwrap_or_default()
-                })
-                .collect();
-            Series {
-                color: provider_color(data, id),
-                values,
+            if let Some(amount) = bucket.providers.get(id) {
+                description.push_str(&format!(" {} {}.", row.label, metric.display(amount)));
             }
-        })
-        .collect()
-}
-
-fn upper_bound(peak: f64, metric: Metric) -> f64 {
-    let minimum: f64 = match metric {
-        Metric::Cost => 0.0001,
-        Metric::Tokens => 1.0,
-    };
-    let step = 10.0_f64.powf((peak / 4.0).log10().floor()) / 2.0;
-    let interval = step.max(minimum);
-    (peak / (4.0 * interval)).ceil().max(1.) * 4.0 * interval
+        }
+    }
+    description
 }
 
 fn time_axis(period: UsagePeriod) -> UiNode {
     let labels = match period {
-        UsagePeriod::H24 => ["23h ago", "12h ago", "Now"],
-        UsagePeriod::D7 => ["6d ago", "3d ago", "Now"],
-        UsagePeriod::D30 => ["29d ago", "15d ago", "Now"],
-        UsagePeriod::D90 => ["87d ago", "45d ago", "Now"],
+        UsagePeriod::H24 => ["24h ago", "12h ago", "Now"],
+        UsagePeriod::D7 => ["7d ago", "3.5d ago", "Now"],
+        UsagePeriod::D30 => ["30d ago", "15d ago", "Now"],
+        UsagePeriod::D90 => ["90d ago", "45d ago", "Now"],
     };
-    let mut ticks = vec![UiNode::Box {
-        style: NodeStyle {
-            width: Some(34),
-            ..NodeStyle::default()
-        },
-        children: Vec::new(),
-    }];
-    for (index, label) in labels.into_iter().enumerate() {
-        if index > 0 {
-            ticks.push(UiNode::Spacer);
-        }
-        ticks.push(text(label, TextSize::Xs, UiTone::Muted));
-    }
-    hrow(4, Justify::Start, ticks)
+    hrow(
+        4,
+        Justify::Between,
+        labels
+            .into_iter()
+            .map(|s| text(s, TextSize::Xs, UiTone::Muted))
+            .collect(),
+    )
 }
 
-fn plot(series: &[Series], scale: f64, metric: Metric, description: String) -> UiNode {
+fn plot(
+    data: &UsageRenderData<'_>,
+    providers: &[&BreakdownRow],
+    metric: Metric,
+    peak: f64,
+) -> String {
+    let buckets = &data.summary.buckets;
+    let step = 400.0 / buckets.len() as f64;
+    let width = (step * 0.7).min(28.0);
     let mut svg = String::from(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1368" height="600" viewBox="-56 -8 456 200" preserveAspectRatio="none">"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 400 120" preserveAspectRatio="none">"#,
     );
-    for i in 0..=4 {
-        let y = i * HEIGHT / 4;
-        let tick = metric
-            .format(scale * f64::from(4 - i) / 4.)
-            .replace(".0K", "K")
-            .replace(".0M", "M")
-            .replace(".0B", "B");
-        svg.push_str(&format!(
-            r##"<text x="-9" y="{}" fill="#898992" font-family="system-ui,sans-serif" font-size="12" text-anchor="end">{tick}</text><path d="M0 {y}H{WIDTH}" stroke="#888894" stroke-opacity=".23"/>"##, y + 4
-        ));
-    }
-    for (index, line) in series.iter().enumerate().rev() {
-        if line.values.iter().any(|v| *v > 0.0) {
-            svg.push_str(&curve(line, scale, index));
+    svg.push_str(
+        r##"<path d="M0 0H400M0 60H400M0 120H400" stroke="#888894" stroke-opacity=".4"/>"##,
+    );
+    for (index, bucket) in buckets.iter().enumerate() {
+        let x = step * (index as f64 + 0.5) - width / 2.0;
+        let mut sum = 0.0;
+        for row in providers.iter().take(PROVIDER_LIMIT) {
+            let id = row.provider_id.as_deref().unwrap_or_default();
+            if let Some(amount) = bucket.providers.get(id) {
+                let height = metric.value(amount) / peak * 120.0;
+                sum += height;
+                svg.push_str(&bar(x, width, sum, height, provider_color(data, id)));
+            }
+        }
+        if providers.len() > PROVIDER_LIMIT {
+            let total = metric.value(&bucket.total) / peak * 120.0;
+            svg.push_str(&bar(x, width, total, total - sum, "#898992"));
         }
     }
     svg.push_str("</svg>");
+    svg
+}
+
+fn bar(x: f64, width: f64, top: f64, height: f64, color: &str) -> String {
+    if height <= 0.0 {
+        return String::new();
+    }
+    let y = 120.0 - top;
+    format!(
+        r#"<rect x="{x:.2}" y="{y:.2}" width="{width:.2}" height="{height:.2}" fill="{color}"/>"#
+    )
+}
+
+fn image(svg: String, description: String) -> UiNode {
     UiNode::Image {
         id: "usage-trend".to_owned(),
         source: ImageSourceSpec::Base64 {
@@ -167,7 +224,7 @@ fn plot(series: &[Series], scale: f64, metric: Metric, description: String) -> U
             data_base64: STANDARD.encode(svg),
         },
         width: None,
-        height: Some(HEIGHT + 16),
+        height: Some(120),
         radius: None,
         fit: ImageFit::Fill,
         alt: Some(description),
@@ -175,32 +232,14 @@ fn plot(series: &[Series], scale: f64, metric: Metric, description: String) -> U
     }
 }
 
-fn curve(series: &Series, scale: f64, index: usize) -> String {
-    let color = series.color;
-    let step = (WIDTH - 6.0) / series.values.len().saturating_sub(1).max(1) as f64;
-    let mut path = String::new();
-    let mut dots = String::new();
-    let mut previous = 0.0;
-    for (i, value) in series.values.iter().enumerate() {
-        let x = 3.0 + i as f64 * step;
-        let y = (1.0 - value / scale) * f64::from(HEIGHT);
-        if i == 0 {
-            path.push_str(&format!("M{x:.2} {y:.2}"));
-        } else {
-            let left = x - step * 0.63;
-            let right = x - step * 0.37;
-            path.push_str(&format!(
-                "C{left:.2} {previous:.2} {right:.2} {y:.2} {x:.2} {y:.2}"
-            ));
-        }
-        if series.values.len() == 7 && *value > 0.0 {
-            dots.push_str(&format!(
-                r#"<circle cx="{x:.2}" cy="{y:.2}" r="2.5" fill="{color}"/>"#
-            ));
-        }
-        previous = y;
+#[cfg(test)]
+mod tests {
+    use super::utc_date;
+
+    #[test]
+    fn point_dates_use_utc_and_include_leap_days() {
+        assert_eq!(utc_date(0), "1970-01-01 00:00 UTC");
+        assert_eq!(utc_date(1_709_251_199_999), "2024-02-29 23:59 UTC");
+        assert_eq!(utc_date(1_709_251_200_000), "2024-03-01 00:00 UTC");
     }
-    format!(
-        r##"<defs><linearGradient id="s{index}" x2="0" y2="1"><stop stop-color="{color}" stop-opacity=".22"/><stop offset="1" stop-color="{color}" stop-opacity=".015"/></linearGradient></defs><path d="{path}V{HEIGHT}H3Z" fill="url(#s{index})"/><path d="{path}" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round"/>{dots}"##
-    )
 }

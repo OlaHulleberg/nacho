@@ -3,6 +3,7 @@ mod host;
 mod manifest;
 mod math;
 mod render;
+mod shortcuts;
 mod store;
 
 #[cfg(not(feature = "native"))]
