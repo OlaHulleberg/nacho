@@ -169,7 +169,9 @@ async fn exercise(
     tx: mpsc::Sender<Value>,
 ) -> Result<()> {
     let mut version = 0;
-    assert!(update(kernel, &mut version).await?.contains("conv-send"));
+    let initial = update(kernel, &mut version).await?;
+    assert!(initial.contains("conv-send"));
+    assert!(initial.contains("\"submit_preview\"") && initial.contains("\"layout_transition\""));
     let start = Instant::now();
     let turn = tokio::spawn(send(kernel.clone(), PROMPT));
     verify_pending(kernel, rx, &mut version, start).await?;
@@ -201,6 +203,7 @@ async fn verify_pending(
     let rendered = start.elapsed();
     eprintln!("Pending user notification in {notified:?}, snapshot in {rendered:?}");
     assert_eq!(draft.matches("\"id\":\"user-pending\"").count(), 1);
+    assert!(draft.contains("\"key\":\"user-turn-0\""));
     assert!(draft.contains(PROMPT) && draft.contains("Starting..."));
     assert_eq!(read(kernel, "loop_pending_user").await?["prompt"], PROMPT);
     let transcript = call(
@@ -223,6 +226,7 @@ async fn verify_user(
     tx.send(event(1, "user_message", PROMPT)).await?;
     notification(rx, topics::UI_UPDATED, "stream_event").await?;
     let recorded = update(kernel, version).await?;
+    assert!(recorded.contains("\"key\":\"user-turn-0\""));
     assert_eq!(recorded.matches("\"id\":\"user-").count(), 1);
     assert!(recorded.contains("\"id\":\"user-1\"") && recorded.contains(PROMPT));
     assert!(read(kernel, "loop_pending_user").await?.is_null());
@@ -241,6 +245,7 @@ async fn verify_stream(
         notification(rx, topics::UI_UPDATED, "stream").await?;
         let live = update(kernel, version).await?;
         assert!(live.contains("assistant-live-stream"));
+        assert!(live.contains("\"key\":\"reply-0\""));
         assert!(live.contains(&format!("\"content\":\"{text}\"")));
     }
     tx.send(json!({"type":"exec_output","chunk":"line one"}))
@@ -253,6 +258,7 @@ async fn verify_stream(
 
 async fn verify_finish(kernel: &Kernel, version: &mut u64) -> Result<()> {
     let final_view = update(kernel, version).await?;
+    assert!(final_view.contains("\"key\":\"reply-0\""));
     assert_eq!(final_view.matches("\"id\":\"user-").count(), 1);
     assert!(final_view.contains("\"id\":\"assistant-2\"") && final_view.contains("gold sky"));
     assert!(

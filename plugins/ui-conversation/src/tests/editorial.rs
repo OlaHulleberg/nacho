@@ -232,3 +232,39 @@ fn plugin_update_banner_keeps_partial_success_details() {
     assert_eq!(result.message.as_deref(), Some(message));
     assert!(render(&host).contains(message));
 }
+
+#[test]
+fn preview_pending_and_recorded_messages_share_geometry_and_identity() {
+    let host = FakeHost::default();
+    let hero: Value = serde_json::from_str(&render(&host)).unwrap();
+    let main = &hero["root"]["children"][1]["children"][0]["children"][0];
+    let preview = &main["children"][0]["style"]["submit_preview"];
+    assert_eq!(preview["field_id"], "prompt");
+    assert_eq!(preview["action_id"], "send_prompt");
+    assert_eq!(preview["replacement"]["style"]["animation"]["kind"], "fade_in");
+    let first = &preview["replacement"]["children"][0]["children"][0];
+    assert_eq!(first["style"]["animation"]["kind"], "slide_up");
+    assert_eq!(first["children"][1]["style"]["height"], 22);
+    let dock = &main["children"][1]["style"];
+    assert_eq!(dock["layout_transition"]["on_action"], preview["action_id"]);
+    block_on(crate::pending::save(&host, "", "repeat", &[], &[])).unwrap();
+    let pending: Value = serde_json::from_str(&render(&host)).unwrap();
+    let draft = &find_scroll(&pending["root"]).unwrap()["children"][0]["children"][0];
+    assert_eq!(first["style"], draft["style"]);
+    assert_eq!(first["children"][1], draft["children"][1]);
+    host.seed_studio(json!({"selected_session_id":"sess-tools"}));
+    host.events.lock().unwrap().insert(
+        "sess-tools".into(),
+        vec![tool_event(8, "user_message", json!({"content":"repeat"}))],
+    );
+    let saved: Value = serde_json::from_str(&render(&host)).unwrap();
+    let list = find_scroll(&saved["root"]).unwrap();
+    assert_eq!(list["style"]["key"], "sess-tools");
+    let row = &list["children"][0]["children"][0];
+    assert_eq!(row["style"]["key"], draft["style"]["key"]);
+    assert_eq!(row["style"]["gap"], draft["style"]["gap"]);
+    assert_eq!(row["children"][1]["style"]["height"], 22);
+    assert!(find_by_id(row, "msg-link-8").is_some());
+    let body = &saved["root"]["children"][1]["children"][0]["children"][0];
+    assert_eq!(body["children"][1]["style"], *dock);
+}

@@ -162,6 +162,7 @@ fn flush_tool_run(
         NodeStyle {
             axis: Axis::Vertical,
             gap: Some(6),
+            key: Some(format!("tool-run-{first_seq}")),
             hover_group: Some(format!("tool-run-{first_seq}")),
             animation: Some(nodes::slide_up()),
             ..NodeStyle::default()
@@ -358,22 +359,8 @@ fn mention_display_name(token: &str) -> Option<&str> {
 }
 
 fn user_message(event: &SessionEvent) -> UiNode {
-    let group_id = format!("msg-{}", event.seq);
-    let raw_text = content(&event.payload);
-    let display_text = format_user_display_text(&raw_text);
-    let images = user_images(&event.payload);
-    let row = user_bubble(&event.seq.to_string(), &display_text, images);
-    let actions = user_hover_actions(event, &display_text, &group_id);
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(6),
-            hover_group: Some(group_id),
-            animation: Some(nodes::slide_up()),
-            ..NodeStyle::default()
-        },
-        vec![row, actions],
-    )
+    let text = format_user_display_text(&content(&event.payload));
+    user_row(&text, user_images(&event.payload), Some(event))
 }
 
 pub(crate) fn pending_message(draft: crate::pending::PendingUser) -> UiNode {
@@ -384,7 +371,29 @@ pub(crate) fn pending_message(draft: crate::pending::PendingUser) -> UiNode {
         }
         text.push_str(&format!("[{name}]"));
     }
-    user_bubble("pending", &text, Vec::new())
+    user_row(&text, Vec::new(), None)
+}
+
+pub(crate) fn preview_message() -> UiNode {
+    user_row("", Vec::new(), None)
+}
+
+fn user_row(text: &str, images: Vec<ImageAttachment>, event: Option<&SessionEvent>) -> UiNode {
+    let id = event.map_or_else(|| "pending".to_owned(), |e| e.seq.to_string());
+    let group = format!("msg-{id}");
+    let row = user_bubble(&id, text, images);
+    let actions = user_hover_actions(event, text, &group);
+    nodes::boxed(
+        NodeStyle {
+            key: Some("user-turn".to_owned()),
+            axis: Axis::Vertical,
+            gap: Some(6),
+            hover_group: Some(group),
+            animation: Some(nodes::slide_up()),
+            ..NodeStyle::default()
+        },
+        vec![row, actions],
+    )
 }
 
 fn user_bubble(id: &str, display_text: &str, images: Vec<ImageAttachment>) -> UiNode {
@@ -396,7 +405,7 @@ fn user_bubble(id: &str, display_text: &str, images: Vec<ImageAttachment>) -> Ui
             thumb_size: Some(72),
         });
     }
-    if !display_text.trim().is_empty() {
+    if bubble_children.is_empty() || !display_text.trim().is_empty() {
         bubble_children.push(UiNode::SelectableText {
             id: format!("user-{id}"),
             value: display_text.to_owned(),
@@ -460,6 +469,7 @@ fn assistant_message(event: &SessionEvent, show_actions: bool) -> UiNode {
         NodeStyle {
             axis: Axis::Vertical,
             gap: Some(6),
+            key: Some("reply".to_owned()),
             hover_group: Some(group_id),
             animation: Some(nodes::slide_up()),
             ..NodeStyle::default()
@@ -468,23 +478,28 @@ fn assistant_message(event: &SessionEvent, show_actions: bool) -> UiNode {
     )
 }
 
-fn user_hover_actions(event: &SessionEvent, text: &str, group_id: &str) -> UiNode {
-    let copy = Action::new(&format!("msg-copy-{}", event.seq), "client.clipboard", "copy")
-        .icon("copy")
-        .tooltip("Copy message")
-        .variant(ButtonVariant::CompactIcon)
-        .payload(json!({ "text": text }))
-        .build();
-    let reference = format!("nacho://session/{}#seq-{}", event.session_id, event.seq);
-    let link = Action::new(&format!("msg-link-{}", event.seq), "client.clipboard", "copy")
-        .icon("link")
-        .tooltip("Copy message link")
-        .variant(ButtonVariant::CompactIcon)
-        .payload(json!({ "text": reference }))
-        .build();
+fn user_hover_actions(event: Option<&SessionEvent>, text: &str, group_id: &str) -> UiNode {
+    let mut actions = Vec::new();
+    if let Some(event) = event {
+        let copy = Action::new(&format!("msg-copy-{}", event.seq), "client.clipboard", "copy")
+            .icon("copy")
+            .tooltip("Copy message")
+            .variant(ButtonVariant::CompactIcon)
+            .payload(json!({ "text": text }))
+            .build();
+        let reference = format!("nacho://session/{}#seq-{}", event.session_id, event.seq);
+        let link = Action::new(&format!("msg-link-{}", event.seq), "client.clipboard", "copy")
+            .icon("link")
+            .tooltip("Copy message link")
+            .variant(ButtonVariant::CompactIcon)
+            .payload(json!({ "text": reference }))
+            .build();
+        actions.extend([copy, link]);
+    }
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
+            height: Some(22),
             justify: Some(Justify::End),
             align: Some(Align::Center),
             padding_x: Some(4),
@@ -492,7 +507,7 @@ fn user_hover_actions(event: &SessionEvent, text: &str, group_id: &str) -> UiNod
             reveal_on_hover_group: Some(group_id.to_owned()),
             ..NodeStyle::default()
         },
-        vec![copy, link],
+        actions,
     )
 }
 

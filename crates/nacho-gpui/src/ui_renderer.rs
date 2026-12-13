@@ -12,7 +12,7 @@ pub struct RenderCtx<'a, 'b> {
     pub window: &'a mut Window,
     pub cx: &'a mut Context<'b, NachoApp>,
     pub palette: NachoPalette,
-    pub suppress_animations: bool,
+    pub virtual_row: Option<(gpui::ListState, usize)>,
     pub overlays: Option<Vec<AnyElement>>,
 }
 
@@ -28,7 +28,7 @@ pub fn render_ui_root(
         window,
         cx,
         palette,
-        suppress_animations: false,
+        virtual_row: None,
         overlays: Some(Vec::new()),
     };
     let content = div()

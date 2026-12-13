@@ -1,3 +1,4 @@
+import { capturePositions } from "./render/motion.js";
 import { h } from "./render/h.js";
 import { applyPatchOps } from "./patch.js";
 import { deepEqual, patchChildren, renderNode } from "./render/index.js";
@@ -77,6 +78,8 @@ export function boot(transport, options = {}) {
   let snapshotGen = 0;
   let appliedGen = 0;
   let renderQueued = false;
+  /** @type {string | undefined} */
+  let frameAction;
   let hadRightDrawer = false;
   let lastFromAction = false;
   applyTheme(doc, DARK);
@@ -159,6 +162,7 @@ export function boot(transport, options = {}) {
       return;
     }
     if (!snapshot || !deepEqual(snapshot.theme, next.theme)) applyTheme(doc, applyThemePatch(next.theme));
+    if (ctx.submission && !deepEqual(snapshot?.root, next.root)) ctx.submission = null;
     snapshot = next;
     mode = "ready";
     authEl.hidden = true;
@@ -275,6 +279,11 @@ export function boot(transport, options = {}) {
       return;
     }
     const background = Boolean(opts?.background);
+    if (!background) {
+      frameAction = req.action_id;
+      const payload = /** @type {{ fields?: unknown, text?: unknown } | null} */ (req.payload);
+      if (payload?.fields || payload?.text) ctx.submission = req;
+    }
     const isLiveAction = LIVE_PROGRESS_ACTIONS.has(req.action_id);
     const skipsGate = background || isLiveAction;
     const actionKey = typeof req.surface_id === "string" && req.surface_id.length > 0 ? req.surface_id : null;
@@ -306,6 +315,7 @@ export function boot(transport, options = {}) {
       const msg = outcome.res && typeof outcome.res.message === "string" ? outcome.res.message.trim() : "";
       if (msg) toast(msg, outcome.res?.ok === false ? "danger" : "default");
     } finally {
+      if (ctx.submission === req) ctx.submission = null;
       if (actionKey) {
         state.pendingActions.delete(actionKey);
         livePendingActions.delete(actionKey);
@@ -363,7 +373,10 @@ export function boot(transport, options = {}) {
     ctx.portalDropdown = null;
     ctx.inDrawer = false;
     appEl.hidden = mode === "auth";
+    const animate = capturePositions(appEl, frameAction, win);
+    frameAction = undefined;
     patchChildren(appEl, [root ? renderNode(root, ctx) : statusView()]);
+    animate?.();
     if (state.dropdown && ctx.portalDropdown === null) state.dropdown = null;
     patchChildren(overlayEl, renderOverlayLayer(ctx, mode === "ready" ? status : null));
     const css = Array.from(collectHoverGroups(root), (name) => {

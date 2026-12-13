@@ -460,6 +460,7 @@ fn render_circle_action(
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(bg).opacity(0.88))
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(rctx.cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 dispatch_circle_action(this, base_req.clone(), &field_ids, window, cx);

@@ -142,3 +142,87 @@ fn identical_rows_are_unchanged() {
         VirtualSyncOutcome::Unchanged
     );
 }
+
+fn animated(key: &str, label: &str) -> UiNode {
+    use nacho_contracts::ui::{AnimationEasing, AnimationKind, AnimationSpec};
+    UiNode::Box {
+        style: NodeStyle {
+            key: Some(key.to_owned()),
+            animation: Some(AnimationSpec {
+                kind: AnimationKind::SlideUp,
+                duration_ms: 1000,
+                easing: AnimationEasing::EaseOut,
+                repeat: false,
+                live: false,
+            }),
+            ..Default::default()
+        },
+        children: vec![message(label, label)],
+    }
+}
+
+fn scoped(key: &str, rows: Vec<UiNode>) -> VirtualListData {
+    let mut data = list_of(ScrollMode::VirtualizedTail, rows);
+    data.key = Some(key.to_owned());
+    data
+}
+
+#[test]
+fn a_preview_acquires_a_list_key_and_keeps_its_entrance_on_acknowledgement() {
+    let preview = list_of(
+        ScrollMode::VirtualizedTail,
+        vec![animated("first", "draft")],
+    );
+    let entry = VirtualScrollEntry::new(preview, true);
+    let start = entry.arrivals[&0];
+    let mounted = entry.mounted;
+    let mut entries = HashMap::from([("list".to_owned(), entry)]);
+    let next = scoped(
+        "a",
+        vec![animated("first", "confirmed"), animated("second", "new")],
+    );
+    let outcome = sync_virtual_scrolls(&mut entries, HashMap::from([("list".to_owned(), next)]));
+    let entry = &entries["list"];
+    assert_eq!(outcome, VirtualSyncOutcome::Updated);
+    assert!(mounted.is_some());
+    assert_eq!(entry.mounted, mounted);
+    assert_eq!(entry.arrivals[&0], start);
+    assert_eq!(entry.arrivals.len(), 2);
+    assert_eq!(entry.state.item_count(), 2);
+    assert!(entry.state.is_following_tail());
+}
+
+#[test]
+fn appends_animate_but_history_paging_edits_and_scope_changes_do_not_replay() {
+    let initial = scoped("a", vec![animated("1", "one")]);
+    let mut entries = HashMap::new();
+    let replace = |entries: &mut _, data| {
+        sync_virtual_scrolls(entries, HashMap::from([("list".to_owned(), data)]))
+    };
+    replace(&mut entries, initial);
+    assert!(entries["list"].arrivals.is_empty());
+    let rows = vec![animated("1", "one"), animated("2", "two")];
+    replace(&mut entries, scoped("a", rows));
+    let start = entries["list"].arrivals[&1];
+    let next = vec![
+        animated("0", "zero"),
+        animated("1", "one"),
+        animated("2", "more"),
+    ];
+    replace(&mut entries, scoped("a", next.clone()));
+    assert_eq!(*entries["list"].arrivals, HashMap::from([(2, start)]));
+    assert_eq!(
+        replace(&mut entries, scoped("b", next)),
+        VirtualSyncOutcome::Reset
+    );
+    let entry = &entries["list"];
+    assert!(entry.arrivals.is_empty() && entry.mounted.is_none());
+}
+
+#[test]
+fn an_expired_entrance_is_not_renewed_when_its_content_changes() {
+    let old = scoped("a", vec![animated("item", "old")]);
+    let next = scoped("a", vec![animated("item", "new")]);
+    let start = Instant::now() - std::time::Duration::from_secs(2);
+    assert!(arrivals(&old.rows, &next.rows, &HashMap::from([(0, start)])).is_empty());
+}

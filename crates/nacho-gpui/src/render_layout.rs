@@ -108,7 +108,7 @@ fn render_box(
     let has_dnd = style.drag.is_some() || style.drop.is_some();
     let out = if style.window_region == WindowRegion::Drag {
         let drag_el = wrap_drag_region(rctx, el, path, rendered);
-        maybe_animate_box(drag_el, style, path, rctx.suppress_animations)
+        maybe_animate_box(drag_el, style, path, rctx.virtual_row.is_some())
     } else if has_scroll || has_dnd {
         let mut stateful = el.id(SharedString::from(format!("box-state-{path}")));
         if style.overflow == Some(OverflowMode::ScrollX) {
@@ -123,17 +123,17 @@ fn render_box(
             stateful.children(rendered),
             style,
             path,
-            rctx.suppress_animations,
+            rctx.virtual_row.is_some(),
         )
     } else {
         maybe_animate_box(
             el.children(rendered),
             style,
             path,
-            rctx.suppress_animations,
+            rctx.virtual_row.is_some(),
         )
     };
-    wrap_z_index(out, style.z_index)
+    wrap_z_index(crate::render_anim::transition(out, style, rctx), style.z_index)
 }
 
 fn wrap_z_index(el: AnyElement, z_index: Option<u16>) -> AnyElement {
@@ -245,10 +245,7 @@ fn maybe_animate_box<E: gpui::Styled + IntoElement + 'static>(
     path: &str,
     suppress_animations: bool,
 ) -> AnyElement {
-    if suppress_animations {
-        return el.into_any_element();
-    }
-    let Some(anim) = style.animation.as_ref() else {
+    let Some(anim) = style.animation.as_ref().filter(|a| !suppress_animations || a.repeat) else {
         return el.into_any_element();
     };
     let anim_key = style.hover_group.as_deref().unwrap_or(path);
@@ -391,9 +388,7 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
     ));
     let el = bind_context_menu(rctx, el, id, context_menu);
     let el = crate::render_dnd::attach_drag_and_drop(rctx, el, style, id).children(rendered);
-    let anim = (!rctx.suppress_animations)
-        .then_some(style.animation.as_ref())
-        .flatten();
+    let anim = style.animation.as_ref().filter(|a| rctx.virtual_row.is_none() || a.repeat);
     let out = apply_animation(el, SharedString::from(format!("anim-click-{id}-{path}")), anim);
     wrap_z_index(out, style.z_index)
 }
@@ -665,7 +660,7 @@ fn render_card(
         );
     }
     let card = card.children(rendered);
-    if rctx.suppress_animations {
+    if rctx.virtual_row.is_some() {
         return card.into_any_element();
     }
     let fade = AnimationSpec {

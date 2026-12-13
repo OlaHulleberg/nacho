@@ -20,7 +20,7 @@ use crate::media::{
 
 use super::{
     CachedTextView, ComposerSpec, ContextMenuState, NachoApp, TextInputSpec,
-    format_text_view_content, take_char_prefix,
+    format_text_view_content,
 };
 
 #[derive(Clone, Default)]
@@ -675,70 +675,6 @@ impl NachoApp {
         }
         self.remeasure_visible_chat();
         cx.notify();
-    }
-
-    pub fn smooth_stream_text(&mut self, incoming: &str, cx: &mut Context<Self>) -> String {
-        if incoming != self.stream_target {
-            if incoming.starts_with(&self.stream_target) {
-                let added = incoming[self.stream_target.len()..].chars().count();
-                self.stream_total_chars += added;
-            } else {
-                self.stream_shown_chars = 0;
-                self.stream_total_chars = incoming.chars().count();
-            }
-            self.stream_target = incoming.to_owned();
-        }
-        let total = self.stream_total_chars;
-        if self.stream_shown_chars >= total {
-            self.stream_shown_chars = total;
-            return self.stream_target.clone();
-        }
-        if !self.stream_anim_active {
-            self.stream_anim_active = true;
-            self.spawn_stream_ticker(cx);
-        }
-        take_char_prefix(&self.stream_target, self.stream_shown_chars)
-    }
-
-    fn spawn_stream_ticker(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let keep_going = this.update(cx, |this, cx| {
-                    let total = this.stream_total_chars;
-                    if this.stream_shown_chars >= total {
-                        this.stream_anim_active = false;
-                        return false;
-                    }
-                    let remaining = total - this.stream_shown_chars;
-                    let step = (remaining / 4).clamp(2, 24).min(remaining);
-                    this.stream_shown_chars += step;
-                    for entry in this.virtual_scrolls.values() {
-                        if entry.data.metrics.mode == nacho_contracts::ui::ScrollMode::VirtualizedTail
-                        {
-                            let count = entry.data.rows.len();
-                            if count > 0 {
-                                entry
-                                    .state
-                                    .remeasure_items(count.saturating_sub(2)..count);
-                            }
-                        }
-                    }
-                    cx.notify();
-                    if this.stream_shown_chars >= total {
-                        this.stream_anim_active = false;
-                        return false;
-                    }
-                    true
-                });
-                if !keep_going.unwrap_or(false) {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     pub fn toggle_dropdown(

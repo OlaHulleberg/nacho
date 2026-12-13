@@ -644,3 +644,24 @@ fn dropdown_wraps_highlighted_details_without_selecting() {
     assert_eq!(state.open_dropdown.as_ref().expect("open").selected, 0);
     assert!(!render_to_string(&snapshot, &mut state, 80, 20).contains("In stock"));
 }
+
+#[test]
+fn motion_metadata_is_inert_in_terminal_layout() {
+    let snapshot: UiSnapshot = serde_json::from_value(json!({
+        "root": {
+            "type": "box",
+            "style": {
+                "key": "same",
+                "layout_transition": {"duration_ms":300},
+                "submit_preview": {
+                    "service":"form","action_id":"save","field_id":"name","text_id":"draft",
+                    "replacement":{"type":"selectable_text","id":"draft","value":"Pending"}
+                }
+            },
+            "children":[{"type":"text","value":"Ready","tone":"default","bold":false}]
+        }
+    })).unwrap();
+    let mut state = TuiState::default();
+    let frame = render_to_string(&snapshot, &mut state, 32, 6);
+    assert!(frame.contains("Ready") && !frame.contains("Pending"));
+}

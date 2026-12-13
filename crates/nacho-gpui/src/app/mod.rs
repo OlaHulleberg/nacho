@@ -1,3 +1,4 @@
+mod preview;
 mod refresh_gate;
 mod state;
 mod sync;
@@ -131,6 +132,8 @@ pub struct NachoApp {
     pub connection: ConnectionStatus,
     pub ui: UiSnapshot,
     pub ui_root: Option<Arc<UiNode>>,
+    preview: Option<preview::Preview>,
+    pub frame_action: Option<String>,
     pub palette: NachoPalette,
     pub markdown_style: TextViewStyle,
     text_view_states: HashMap<String, CachedTextView>,
@@ -159,10 +162,6 @@ pub struct NachoApp {
     pub dropdown: DropdownState,
     pub dropdown_group: HashMap<String, Option<String>>,
     pub open_context_menu: Option<ContextMenuState>,
-    stream_target: String,
-    stream_total_chars: usize,
-    stream_shown_chars: usize,
-    stream_anim_active: bool,
     last_system_titlebar: Option<bool>,
     pub window_drag: DragState,
     pub focus_handle: FocusHandle,
@@ -212,6 +211,8 @@ impl NachoApp {
             connection: ConnectionStatus::Connecting,
             ui: UiSnapshot::default(),
             ui_root: None,
+            preview: None,
+            frame_action: None,
             palette,
             markdown_style: build_markdown_style(palette),
             text_view_states: HashMap::new(),
@@ -240,10 +241,6 @@ impl NachoApp {
             dropdown: DropdownState::default(),
             dropdown_group: HashMap::new(),
             open_context_menu: None,
-            stream_target: String::new(),
-            stream_total_chars: 0,
-            stream_shown_chars: 0,
-            stream_anim_active: false,
             last_system_titlebar: None,
             window_drag: DragState::Idle,
             focus_handle,
@@ -288,13 +285,6 @@ fn format_text_view_content(raw_text: &str, is_markdown: bool) -> std::borrow::C
     }
 }
 
-fn take_char_prefix(text: &str, count: usize) -> String {
-    match text.char_indices().nth(count) {
-        Some((byte_idx, _)) => text[..byte_idx].to_owned(),
-        None => text.to_owned(),
-    }
-}
-
 impl Render for NachoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let want_server = self.ui.layout.use_system_titlebar.unwrap_or(false);
@@ -320,6 +310,7 @@ impl Render for NachoApp {
             };
             (fallback, Vec::new())
         };
+        self.frame_action = None;
         let mut root = div()
             .relative()
             .size_full()

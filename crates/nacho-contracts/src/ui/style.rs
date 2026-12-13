@@ -244,8 +244,32 @@ pub struct DropSpec {
     pub payload: serde_json::Value,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutTransition {
+    pub duration_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_action: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubmitPreview {
+    pub service: String,
+    pub action_id: String,
+    pub field_id: String,
+    pub text_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_prefix: Option<String>,
+    pub replacement: super::UiNode,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct NodeStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_transition: Option<Box<LayoutTransition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_preview: Option<Box<SubmitPreview>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_family: Option<FontFamily>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
