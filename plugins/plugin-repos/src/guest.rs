@@ -5,7 +5,6 @@ use serde_json::Value;
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
-use crate::store;
 
 #[derive(Clone, Copy)]
 struct WasmHost {
@@ -53,7 +52,6 @@ impl NachoPlugin for PluginReposPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(services::PLUGIN_REPOS)?;
-        block_on(store::reset_updates(&WasmHost { ctx }));
         Ok(())
     }
 

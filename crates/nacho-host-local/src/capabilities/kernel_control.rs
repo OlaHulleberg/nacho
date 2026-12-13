@@ -601,3 +601,6 @@ fn decode_wasm(encoded: &str) -> Result<Vec<u8>, KernelError> {
         .decode(encoded)
         .map_err(|error| KernelError::plugin("invalid_base64", error.to_string()))
 }
+
+#[cfg(test)]
+mod turn_safety;

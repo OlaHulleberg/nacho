@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -61,6 +61,8 @@ pub struct DispatchPolicy {
     pub long_running_timeout: Option<Duration>,
     pub stream_timeout: Option<Duration>,
     pub default_queue: PluginQueuePolicy,
+    blocking_methods: HashSet<String>,
+    blocking_service_methods: HashMap<String, HashSet<String>>,
     service_classes: HashMap<String, CallClass>,
     method_classes: HashMap<String, HashMap<String, CallClass>>,
     default_method_classes: HashMap<String, CallClass>,
@@ -77,6 +79,8 @@ impl Default for DispatchPolicy {
             long_running_timeout: Some(DEFAULT_LONG_RUNNING_TIMEOUT),
             stream_timeout: None,
             default_queue: PluginQueuePolicy::default(),
+            blocking_methods: HashSet::new(),
+            blocking_service_methods: HashMap::new(),
             service_classes: HashMap::new(),
             method_classes: HashMap::new(),
             default_method_classes: HashMap::new(),
@@ -88,6 +92,31 @@ impl Default for DispatchPolicy {
 }
 
 impl DispatchPolicy {
+    pub fn with_blocking_method(mut self, method: impl Into<String>) -> Self {
+        self.blocking_methods.insert(method.into());
+        self
+    }
+
+    pub fn with_blocking_service_method(
+        mut self,
+        service: impl Into<String>,
+        method: impl Into<String>,
+    ) -> Self {
+        self.blocking_service_methods
+            .entry(service.into())
+            .or_default()
+            .insert(method.into());
+        self
+    }
+
+    pub fn blocks_hot_swap(&self, service: &str, method: &str) -> bool {
+        self.blocking_methods.contains(method)
+            || self
+                .blocking_service_methods
+                .get(service)
+                .is_some_and(|methods| methods.contains(method))
+    }
+
     pub fn with_class_timeout(mut self, class: CallClass, timeout: Option<Duration>) -> Self {
         match class {
             CallClass::Interactive => self.interactive_timeout = timeout,
@@ -216,6 +245,7 @@ impl DispatchPolicy {
 }
 
 pub(crate) struct DispatchCall<'a> {
+    pub(crate) work: Option<crate::work::ActiveWork>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) interactive: bool,
     pub(crate) caller: Caller,
@@ -448,11 +478,13 @@ mod native_lane {
             let input = call.input;
             let stage = STAGE.try_with(Clone::clone).ok().flatten();
             let task = ACTIVE_PLUGINS.scope(stack, async move {
+                let work = call.work;
                 let _admission = admission;
                 let _exec = exec;
                 let result = instance
                     .invoke_service_with_caller(&caller, &service_owned, &method_owned, input)
                     .await;
+                drop(work);
                 let _ = tx.send(result);
             });
             let deadline = spec.deadline.filter(|_| call.interactive);
@@ -543,6 +575,7 @@ mod wasm_lane {
         }
 
         pub(crate) async fn dispatch(&self, call: DispatchCall<'_>) -> Result<Payload, KernelError> {
+            let _work = call.work;
             let _ = call.timeout;
             let _guard = self.try_admit(call.service, call.method)?;
             call.instance

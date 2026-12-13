@@ -79,6 +79,8 @@ struct SlotSpec {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod staging;
+#[cfg(not(target_arch = "wasm32"))]
+pub use staging::BatchOptions;
 
 #[derive(Clone, Default)]
 struct Routes {
@@ -144,6 +146,7 @@ pub(crate) struct KernelInner {
     reg: OrderedRwLock<Registry>,
     loader: Option<Arc<dyn PluginLoader>>,
     policy: DispatchPolicy,
+    work: crate::work::WorkGate,
 }
 
 impl KernelInner {
@@ -333,6 +336,11 @@ impl KernelInner {
         if crate::dispatch::RETIRING.try_with(|_| ()).is_ok() {
             return Err(KernelError::plugin("retired", "plugin has been replaced"));
         }
+        let work = if self.policy.blocks_hot_swap(call.service, call.method) {
+            Some(self.work.enter().await)
+        } else {
+            None
+        };
         let (instance, policy, lane) = {
             let reg = self.read_reg();
             let entry = reg
@@ -358,6 +366,7 @@ impl KernelInner {
         }
         let result = lane
             .dispatch(DispatchCall {
+                work,
                 #[cfg(not(target_arch = "wasm32"))]
                 interactive: self.policy.resolve_class(call.service, call.method)
                     == crate::CallClass::Interactive,
@@ -452,6 +461,10 @@ pub struct PluginSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelStatus {
+    #[serde(default)]
+    pub active_work_count: usize,
+    #[serde(default)]
+    pub is_idle: bool,
     pub plugins: Vec<PluginSnapshot>,
     pub active_services: Vec<String>,
     pub active_subscriptions: usize,
@@ -480,6 +493,7 @@ impl Kernel {
         Self {
             inner: Arc::new(KernelInner {
                 reg: OrderedRwLock::new(Registry::new(), LockRank::Registry),
+                work: Default::default(),
                 loader: None,
                 policy,
             }),
@@ -494,10 +508,24 @@ impl Kernel {
         Self {
             inner: Arc::new(KernelInner {
                 reg: OrderedRwLock::new(Registry::new(), LockRank::Registry),
+                work: Default::default(),
                 loader: Some(loader),
                 policy,
             }),
         }
+    }
+
+    pub fn active_work_count(&self) -> usize {
+        self.inner.work.count()
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.active_work_count() == 0
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn try_hot_swap(&self) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        self.inner.work.try_exclusive()
     }
 
     pub fn dispatch_policy(&self) -> &DispatchPolicy {
@@ -771,7 +799,10 @@ impl Kernel {
         let mut active_services: Vec<String> = reg.services.keys().cloned().collect();
         active_services.sort();
 
+        let active_work_count = self.active_work_count();
         KernelStatus {
+            active_work_count,
+            is_idle: active_work_count == 0,
             plugins,
             active_services,
             active_subscriptions: reg.subscriptions.values().map(Vec::len).sum(),

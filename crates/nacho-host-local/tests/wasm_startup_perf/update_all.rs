@@ -123,3 +123,53 @@ async fn wasm_updater_commits_itself_and_shell_only_after_validation() -> Result
     cleanup_db(&db);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reloading_native_and_wasm_repositories_preserves_active_operations()
+-> Result<(), Box<dyn Error>> {
+    let db = temp_db_path("reload-operations");
+    let (kernel, _) = boot_full_kernel_with_options(Some(&db), true).await?;
+    let active = [
+        ("updating_plugins", json!([REPOS])),
+        ("syncing", json!(["repo"])),
+        ("add_error", json!("retry")),
+        (
+            "update_notice",
+            json!({"message":"pending","running":true,"warning":false}),
+        ),
+    ];
+    for (key, value) in &active {
+        store(&kernel, key, value.clone()).await?;
+    }
+    kernel.disable(REPOS).await?;
+    kernel.enable(REPOS).await?;
+    let native = std::sync::Arc::new(nacho_plugin_repos::PluginReposNativePlugin::new());
+    let bytes =
+        common::build_wasm_plugin("plugins/plugin-repos", "nacho_plugin_repos", "plugin-repos")?;
+    let wasm = kernel.load_instance_bytes(&bytes)?;
+    for candidate in [
+        native as std::sync::Arc<dyn nacho_kernel::PluginInstance>,
+        wasm,
+    ] {
+        kernel.reload_plugin(REPOS, candidate, None).await?;
+        for (key, value) in &active {
+            let input = Payload::json(&KvGetReq {
+                namespace: "plugin_repos".into(),
+                key: (*key).into(),
+            })?;
+            let res: KvGetRes = kernel
+                .call_service(services::STORAGE, "kv_get", input)
+                .await?
+                .parse_json()?;
+            assert_eq!(res.value.as_ref(), Some(value), "{key}");
+        }
+    }
+    let (restarted, _) = boot_full_kernel_with_options(Some(&db), true).await?;
+    let notice: Value = restarted
+        .call_service(services::PLUGIN_REPOS, "get_update_notice", Payload::empty())
+        .await?
+        .parse_json()?;
+    assert!(notice.is_null());
+    cleanup_db(&db);
+    Ok(())
+}
