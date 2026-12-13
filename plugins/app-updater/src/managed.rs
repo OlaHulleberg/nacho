@@ -31,7 +31,10 @@ async fn providers<H: Host>(host: &H) -> Vec<String> {
 
 pub(crate) async fn list<H: Host>(host: &H, sidebar_only: bool) -> Vec<Entry> {
     let mut entries = Vec::new();
-    let request = ListManagedUpdatesReq { sidebar_only };
+    let request = ListManagedUpdatesReq {
+        sidebar_only,
+        cached_only: true,
+    };
     for service in providers(host).await {
         if let Ok(items) =
             call_json::<_, _, ListManagedUpdatesRes>(host, &service, "list", &request).await

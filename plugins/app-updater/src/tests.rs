@@ -62,6 +62,13 @@ impl Host for MockHost {
             .unwrap()
             .push((service.to_owned(), method.to_owned(), input.clone()));
         let res = match (service, method) {
+            (services::PLUGIN_REPOS, "get_update_notice") => Ok(self
+                .kv
+                .lock()
+                .unwrap()
+                .get(&("repos".into(), "notice".into()))
+                .cloned()
+                .unwrap_or_default()),
             (services::STORAGE, "kv_get") => {
                 let req: KvGetReq = serde_json::from_value(input).unwrap();
                 let value = self
@@ -265,4 +272,52 @@ async fn check_update_persists_renders_banner_emits_slot_ids_and_clears_after_up
         serde_json::from_value(api::dispatch(&host, UI_SERVICE, "get_state", Value::Null).await.unwrap())
             .unwrap();
     assert!(st.available.is_none());
+}
+
+#[tokio::test]
+async fn active_managed_progress_renders_without_discovery_or_provider_calls() {
+    let host = MockHost::new(appimage_env("0.1.0"));
+    api::mount(&host).await.unwrap();
+    let key = ("repos".into(), "notice".into());
+    for running in [true, false] {
+        let message = if running {
+            "Updating runtime…"
+        } else {
+            "Failed: runtime busy"
+        };
+        host.kv.lock().unwrap().insert(
+            key.clone(),
+            json!({
+                "message":message, "running":running, "warning":!running,
+            }),
+        );
+        for slot in [
+            SETTINGS_SLOT,
+            SIDEBAR_FOOTER_SLOT,
+            SIDEBAR_FOOTER_COMPACT_SLOT,
+        ] {
+            let view = api::dispatch(&host, UI_SERVICE, "render_ui", json!({"slot":slot}))
+                .await
+                .unwrap();
+            let rendered = view.to_string();
+            assert!(rendered.contains(if running {
+                "spinner"
+            } else {
+                "dismiss_update_notice"
+            }));
+            if slot != SIDEBAR_FOOTER_COMPACT_SLOT {
+                assert!(rendered.contains(message));
+            }
+        }
+        if running {
+            assert!(
+                host.calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|(s, _, _)| s != services::KERNEL_CONTROL
+                        && !s.starts_with(services::UPDATE_PROVIDER_PREFIX))
+            );
+        }
+    }
 }

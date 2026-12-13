@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use nacho_contracts::managed_updates::ManagedUpdateNotice;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
 use serde_json::Value;
@@ -20,6 +21,7 @@ const AUTH_NAMESPACE: &str = "plugin_repos_auth";
 const SOURCES_KEY: &str = "sources";
 const SETTINGS_KEY: &str = "settings";
 const INSTALLED_KEY: &str = "installed";
+const NOTICE_KEY: &str = "update_notice";
 const UPDATING_KEY: &str = "updating_plugins";
 
 pub(crate) async fn load_sources<H: Host>(host: &H) -> Result<Vec<RepoSource>, HostError> {
@@ -127,6 +129,23 @@ pub(crate) async fn save_installed<H: Host>(
     installed: &BTreeMap<String, InstalledRecord>,
 ) -> Result<(), HostError> {
     kv_put(host, INSTALLED_KEY, encode(installed)?).await
+}
+
+pub(crate) async fn notice<H: Host>(host: &H) -> Option<ManagedUpdateNotice> {
+    decode(kv_get(host, NOTICE_KEY).await.ok()??).ok()
+}
+
+pub(crate) async fn save_notice<H: Host>(host: &H, notice: Option<&ManagedUpdateNotice>) {
+    if let Some(value) = notice {
+        let _ = kv_put(host, NOTICE_KEY, serde_json::json!(value)).await;
+    } else {
+        let _ = kv_delete_ns(host, NAMESPACE, NOTICE_KEY).await;
+    }
+}
+
+pub(crate) async fn reset_updates<H: Host>(host: &H) {
+    clear_updating(host).await;
+    save_notice(host, None).await;
 }
 
 pub(crate) async fn load_updating<H: Host>(host: &H) -> Result<Vec<String>, HostError> {

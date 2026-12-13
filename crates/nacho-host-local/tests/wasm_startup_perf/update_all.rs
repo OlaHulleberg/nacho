@@ -1,3 +1,6 @@
+#[path = "managed.rs"]
+mod managed;
+
 use super::*;
 use axum::Router;
 use axum::routing::get;
@@ -95,14 +98,21 @@ async fn wasm_updater_commits_itself_and_shell_only_after_validation() -> Result
         .route(&format!("/{SHELL}"), get(move || async move { shell }));
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let (kernel, _) = boot_full_kernel_with_options(Some(&db), false).await?;
+    let probe = std::sync::Arc::new(managed::Probe::default());
+    kernel
+        .register_plugin(probe.clone(), Payload::empty())
+        .await?;
     let original = receipt(&kernel).await?;
     let mut wrong = index.clone();
     wrong["plugins"][1]["version"] = json!("99.0.0");
     let failed = update(&kernel, wrong).await?;
     assert!(!failed.ok, "{failed:?}");
     assert_eq!(receipt(&kernel).await?, original);
+    assert!(probe.calls.lock().unwrap().is_empty());
     let response = update(&kernel, index.clone()).await?;
     assert!(response.ok, "{response:?}");
+    probe.verify(response.message.as_deref().unwrap());
+    assert_eq!(response.data["update_summary"], response.message.unwrap());
     server.abort();
     let (restored, _) = boot_full_kernel_with_options(Some(&db), false).await?;
     assert!(get_snapshot(&restored).await?.root.is_some());

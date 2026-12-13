@@ -3,6 +3,8 @@
 mod common;
 #[path = "cloudflare/http.rs"]
 mod http;
+#[path = "cloudflare/plugin_update.rs"]
+mod plugin_update;
 
 use std::error::Error;
 use std::fs;
@@ -98,10 +100,10 @@ async fn prebuilt_deploy_from_empty_checkout() -> Result<()> {
         return exercise(Path::new(&root)).await;
     }
     for mode in [
-        "login", "headless", "invalid", "missing", "tamper", "wasm", "legacy",
+        "login", "headless", "invalid", "missing", "tamper", "wasm", "legacy", "plugin",
     ] {
         let Fixture(ref root) = fixture()?;
-        if mode == "wasm" {
+        if matches!(mode, "wasm" | "plugin") {
             let component = common::build_wasm_plugin(
                 "plugins/runtime-cloudflare",
                 "nacho_runtime_cloudflare",
@@ -131,7 +133,7 @@ async fn prebuilt_deploy_from_empty_checkout() -> Result<()> {
         if mode == "legacy" {
             child.env_remove("CLOUDFLARE_ACCOUNT_ID");
         }
-        if matches!(mode, "headless" | "invalid" | "wasm" | "legacy") {
+        if matches!(mode, "headless" | "invalid" | "wasm" | "legacy" | "plugin") {
             child.env("CLOUDFLARE_API_TOKEN", "fixture-token");
         }
         assert!(child.status().await?.success(), "{mode}");
@@ -212,6 +214,9 @@ fn check_cleanup(root: &Path) -> Result<()> {
 
 async fn exercise(root: &Path) -> Result<()> {
     let mode = std::env::var("MODE")?;
+    if mode == "plugin" {
+        return plugin_update::exercise(root).await;
+    }
     let kernel = mount(root).await?;
     fs::write(root.join("scenario"), &mode)?;
     if matches!(mode.as_str(), "invalid" | "missing") {
@@ -288,9 +293,11 @@ async fn apply_managed_release(kernel: &Kernel, root: &Path) -> Result<()> {
     assert_eq!(offer["data"]["available"]["sequence"], 2, "{offer}");
     assert_eq!(deploys(root)?, 1);
     let items = managed(kernel, "list").await?;
+    assert_eq!(items[0]["auto_update"], true);
     assert_eq!(items[0]["can_apply"], true);
     assert_eq!(items[0]["latest_build_id"], offer["data"]["available"]["build_id"]);
     assert_eq!(managed(kernel, "apply").await?["ok"], true);
+    assert_eq!(deploys(root)?, 2);
     wait_for_update(kernel, "succeeded").await?;
     assert_eq!(managed(kernel, "list").await?[0]["status"], "current");
     Ok(())

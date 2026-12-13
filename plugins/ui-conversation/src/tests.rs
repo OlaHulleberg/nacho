@@ -95,7 +95,7 @@ impl FakeHost {
             (services::COMMANDS, "list") => Ok(self.command_list()),
             (services::LOOP, m) => self.handle_loop(m, input),
             ("service.ui.shell", m) => self.handle_shell(m, input),
-            (services::PLUGIN_REPOS, "get_state") => {
+            (services::PLUGIN_REPOS, "get_state" | "update_all") => {
                 Ok(self.plugin_repos.lock().unwrap_or_else(|e| e.into_inner()).clone())
             }
             (services::PLUGIN_REPOS, _) => Ok(Value::Null),

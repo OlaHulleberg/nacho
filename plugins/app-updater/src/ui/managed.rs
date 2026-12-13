@@ -1,4 +1,4 @@
-use nacho_contracts::managed_updates::{ManagedUpdate, UpdateStatus};
+use nacho_contracts::managed_updates::{ManagedUpdate, ManagedUpdateNotice, UpdateStatus};
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, NodeStyle, TextSize, UiNode, UiTone,
 };
@@ -166,4 +166,50 @@ pub(crate) fn sidebar(entries: &[Entry], compact: bool) -> Option<UiNode> {
         )
     };
     Some(button(entry, "apply", label, variant))
+}
+
+pub(crate) fn notice(notice: &ManagedUpdateNotice, compact: bool) -> UiNode {
+    if notice.running {
+        return UiNode::Spinner {
+            label: (!compact).then(|| notice.message.clone()),
+            size: Some(16),
+        };
+    }
+    let mut children = Vec::new();
+    if !compact {
+        let tone = if notice.warning {
+            UiTone::Warning
+        } else {
+            UiTone::Success
+        };
+        children.push(boxed(
+            NodeStyle {
+                flex_grow: Some(1),
+                ..Default::default()
+            },
+            vec![rich_text(&notice.message, TextSize::Sm, tone, false)],
+        ));
+    }
+    children.push(UiNode::ActionButton {
+        id: "dismiss-managed-notice".into(),
+        label: None,
+        icon: Some(
+            match (compact, notice.warning) {
+                (true, true) => "circle-alert",
+                (true, false) => "check",
+                _ => "x",
+            }
+            .into(),
+        ),
+        tooltip: Some(format!("Dismiss · {}", notice.message)),
+        variant: ButtonVariant::Icon,
+        service: UI_SERVICE.into(),
+        plugin_id: ID.into(),
+        action_id: "dismiss_update_notice".into(),
+        payload: serde_json::Value::Null,
+        field_ids: Vec::new(),
+        disabled: false,
+        loading: false,
+    });
+    UiNode::Row { gap: 6, children }
 }

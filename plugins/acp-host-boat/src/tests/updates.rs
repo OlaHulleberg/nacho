@@ -60,6 +60,10 @@ fn complete(host: &FakeHost, build: &str, version: &str) {
 #[test]
 fn cached_endpoint_rechecks_rebuilds_and_skips_current_release() {
     let host = FakeHost::default();
+    let uninstalled = action(&host, "list").unwrap();
+    assert_eq!(uninstalled[0]["auto_update"], false);
+    assert_eq!(uninstalled[0]["can_apply"], false);
+    assert_eq!(fetch_count(&host), 0);
     ensure(&host);
     ensure(&host);
     assert_eq!(fetch_count(&host), 2);
@@ -133,6 +137,7 @@ fn ignores_invalid_release_and_respects_explicit_overrides() {
             .insert((NAMESPACE.into(), CONFIG_KEY.into()), cfg);
         let item = &action(&host, "list").unwrap()[0];
         assert_eq!(item["status"], "pinned");
+        assert_eq!(item["auto_update"], false);
         assert_eq!(item["can_apply"], false);
         assert!(action(&host, "check").is_err());
         assert!(action(&host, "apply").is_err());

@@ -28,7 +28,12 @@ impl PluginInstance for FixtureHttp {
             if req.url == "https://nacho-host-cf.fixture.workers.dev/health" {
                 req.url = format!("{}/health", self.1);
             }
-            assert!(req.url.starts_with(&format!("{}/", self.1)));
+            if !req.url.starts_with(&format!("{}/", self.1)) {
+                return Err(KernelError::plugin(
+                    "offline",
+                    "Only fixture HTTP is available",
+                ));
+            }
             self.0
                 .invoke_service(service, method, Payload::json(&req)?)
                 .await

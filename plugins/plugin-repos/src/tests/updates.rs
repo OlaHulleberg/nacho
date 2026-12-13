@@ -327,3 +327,85 @@ fn update_all_clears_updating_plugins_even_when_updates_fail() {
         ]
     );
 }
+
+const PROVIDER: &str = "service.update_provider.first";
+const OTHER_PROVIDER: &str = "service.update_provider.second";
+
+pub(super) fn managed(
+    host: &FakeHost,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, crate::host::HostError> {
+    let id = input["id"].as_str().unwrap_or_default();
+    let mut calls = host.managed_calls.lock().unwrap();
+    calls.push(format!("{service} {method} {id}"));
+    if method == "list" {
+        let item = |id: &str| {
+            let fresh = calls.contains(&format!("{service} check {id}"));
+            json!({
+                "id":id, "label":id, "target":"local", "category":"Daemon",
+                "auto_update":!(fresh && id == "manual"),
+                "status":if fresh && id == "current" {"current"} else {"available"},
+                "can_apply":!(fresh && id == "blocked")
+            })
+        };
+        return Ok(json!([
+            item("manual"),
+            item("blocked"),
+            item("current"),
+            item("failed"),
+            item("ready")
+        ]));
+    }
+    if id == "failed" {
+        return Err(crate::host::HostError::new("offline", "Connection lost"));
+    }
+    Ok(json!({"ok":true}))
+}
+
+#[test]
+fn individual_updates_use_active_ownership_and_revalidate_each_offer() {
+    let host = FakeHost::default();
+    install(&host, &["tool"]);
+    host.set_kernel_status(json!({
+        "active_services":[PROVIDER, OTHER_PROVIDER],
+        "plugins":[
+            {"id":"tool","version":"1.0.0","state":"Active","provides":[PROVIDER,"service.update_provider.inactive"]},
+            {"id":"other","version":"1.0.0","state":"Active","provides":[OTHER_PROVIDER]}
+        ]
+    }));
+    for method in ["install_plugin", "update_plugin"] {
+        let result = dispatch_state(&host, method, json!({"plugin_id":"tool"}));
+        let summary = result.update_summary.unwrap();
+        assert!(summary.contains("Updated 1 plugin · Updated ready"));
+        assert!(summary.contains("failed: Connection lost"));
+        let calls = std::mem::take(&mut *host.managed_calls.lock().unwrap());
+        assert!(calls.iter().all(|call| call.starts_with(PROVIDER)));
+        assert_eq!(calls.iter().filter(|c| c.contains(" check ")).count(), 5);
+        assert_eq!(
+            calls
+                .into_iter()
+                .filter(|c| c.contains(" apply "))
+                .collect::<Vec<_>>(),
+            [format!("{PROVIDER} apply ready")]
+        );
+        assert!(result.update_progress.is_none());
+    }
+}
+
+#[test]
+fn automatic_refresh_only_reconciles_after_committing_plugins() {
+    let host = FakeHost::default();
+    install(&host, &["tool"]);
+    host.set_kernel_status(json!({"active_services":[PROVIDER]}));
+    dispatch_state(&host, "set_auto_update", json!({"enabled": true}));
+    dispatch_state(&host, "refresh_repos", Value::Null);
+    assert!(host.managed_calls.lock().unwrap().is_empty());
+    let entry = plugin_entry("tool", "2.0.0", "0.1.0", b"next");
+    host.set_http(&entry.wasm_url, 200, STANDARD.encode(b"next"));
+    publish(&host, ORIGIN, 1, vec![entry]);
+    let result = dispatch_state(&host, "refresh_repos", Value::Null);
+    assert_eq!(result.updates_available, 0);
+    assert!(result.update_summary.unwrap().contains("Updated ready"));
+}

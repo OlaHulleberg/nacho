@@ -41,6 +41,7 @@ struct FakeHost {
     github_token: Mutex<Option<String>>,
     seen_auth_headers: Mutex<Vec<SeenAuth>>,
     emitted_updating: Mutex<Vec<Vec<String>>>,
+    managed_calls: Mutex<Vec<String>>,
 }
 
 impl FakeHost {
@@ -64,6 +65,9 @@ impl FakeHost {
 
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match service {
+            service if service.starts_with(services::UPDATE_PROVIDER_PREFIX) => {
+                updates::managed(self, service, method, input)
+            }
             services::STORAGE => self.handle_storage(method, input),
             services::HTTP => self.handle_http(input),
             services::KERNEL_CONTROL => self.handle_kernel(method, input),

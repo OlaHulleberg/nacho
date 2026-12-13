@@ -35,6 +35,8 @@ pub struct ManagedUpdate {
 pub struct ListManagedUpdatesReq {
     #[serde(default)]
     pub sidebar_only: bool,
+    #[serde(default)]
+    pub cached_only: bool,
 }
 
 pub type ListManagedUpdatesRes = Vec<ManagedUpdate>;
@@ -48,4 +50,11 @@ pub struct ManagedUpdateReq {
 pub struct ManagedUpdateRes {
     pub ok: bool,
     pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedUpdateNotice {
+    pub message: String,
+    pub running: bool,
+    pub warning: bool,
 }

@@ -53,7 +53,7 @@ impl NachoPlugin for PluginReposPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(services::PLUGIN_REPOS)?;
-        block_on(store::clear_updating(&WasmHost { ctx }));
+        block_on(store::reset_updates(&WasmHost { ctx }));
         Ok(())
     }
 
