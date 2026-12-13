@@ -17,7 +17,9 @@ pub(crate) const DEPLOY_COMMAND: &str = concat!(
     "exec python3 -I - <<'NACHO_DEPLOY'\n",
     include_str!("../deploy/release.py"),
     include_str!("../deploy/supervisor.py"),
+    include_str!("drain.py"),
     include_str!("../deploy/activate.py"),
+    "atexit.unregister(abort_drain)\n",
     "NACHO_DEPLOY\n"
 );
 
@@ -53,6 +55,7 @@ pub(crate) struct EnsureProxyOpts<'a> {
     pub sandbox_id: &'a str,
     pub release: Option<&'a crate::release::Release>,
     pub idle_secs: u64,
+    pub defer_if_busy: bool,
     pub session_id: Option<&'a str>,
 }
 
@@ -69,6 +72,7 @@ pub(crate) fn deployment_config(
         "minimum": MIN_PROXY_API,
         "port": cfg.proxy_port,
         "idle": opts.idle_secs,
+        "defer_if_busy": opts.defer_if_busy,
         "release": opts.release,
     }))
 }
@@ -105,6 +109,12 @@ pub(crate) async fn ensure_proxy_ready<H: Host>(
         },
     )
     .await?;
+    if res["exitCode"] == 75 && opts.defer_if_busy {
+        return Err(HostError::new(
+            "boat_acp_busy",
+            "Proxy is busy. Retry when idle.",
+        ));
+    }
     if res["exitCode"] != 0 || res["timedOut"] == true {
         let detail = extract_cmd_error(&res);
         let code = if detail.contains("upgrade rolled back") {

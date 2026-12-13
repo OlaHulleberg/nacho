@@ -1,3 +1,4 @@
+use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
 use nacho_contracts::storage::{LogAppendReq, LogAppendRes};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,49 @@ pub(crate) struct Record {
     observed: Option<Observation>,
     outcome: Outcome,
     timestamp_ms: i64,
+}
+
+pub(crate) const BUSY: &str = "cloudflare_busy";
+
+pub(crate) async fn locally_busy<H: Host>(host: &H) -> bool {
+    let status = host
+        .call(services::KERNEL_CONTROL, "status", serde_json::Value::Null)
+        .await;
+    if let Ok(value) = status {
+        let count = value["active_work_count"].as_u64();
+        let idle = value["is_idle"].as_bool();
+        if count.is_some() || idle.is_some() {
+            return idle == Some(false) || count.is_some_and(|n| n > 0);
+        }
+    }
+    crate::cancel::has_active_turns()
+}
+
+async fn pool_busy<H: Host>(host: &H, config: &CloudflareConfig) -> bool {
+    if !config
+        .observed
+        .as_ref()
+        .is_some_and(|obs| obs.capabilities.iter().any(|cap| cap == "pool_busy_v1"))
+    {
+        return false;
+    }
+    let req = HttpRequest {
+        method: "GET".into(),
+        url: format!("{}/pool/busy", config.worker_url.trim_end_matches('/')),
+        headers: crate::api::auth_headers(config),
+        body: None,
+        timeout_ms: Some(4_000),
+    };
+    let Ok(response): Result<HttpResponse, _> =
+        call_json(host, services::HTTP, "request", &req).await
+    else {
+        return true;
+    };
+    match response.status {
+        200 => !serde_json::from_str::<serde_json::Value>(&response.body)
+            .is_ok_and(|value| value["busy"] == false),
+        _ => true,
+    }
 }
 
 fn blocked() -> HostError {
@@ -147,7 +191,20 @@ impl Record {
         Ok(claim.seq)
     }
 
-    pub async fn claim<H: Host>(&self, host: &H) -> Result<(), HostError> {
+    pub async fn claim_if_idle<H: Host>(
+        &self,
+        host: &H,
+        config: &CloudflareConfig,
+    ) -> Result<(), HostError> {
+        if (!config.worker_url.is_empty() && pool_busy(host, config).await)
+            || locally_busy(host).await
+        {
+            return Err(HostError::new(BUSY, "Worker update deferred until idle."));
+        }
+        self.claim(host).await
+    }
+
+    async fn claim<H: Host>(&self, host: &H) -> Result<(), HostError> {
         if self.append(host).await? != 1 {
             return Err(blocked());
         }

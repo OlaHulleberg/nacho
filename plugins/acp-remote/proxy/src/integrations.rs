@@ -94,7 +94,7 @@ pub(crate) struct RemoteOAuthAttempt {
 pub(crate) async fn install_harness(
     state: &ProxyState,
     req: &AcpProxyInstallReq,
-) -> Result<AcpHarnessIntegrations, String> {
+) -> Result<AcpHarnessIntegrations, crate::version::UpdateError> {
     let spec = req
         .harness
         .auth
@@ -105,6 +105,10 @@ pub(crate) async fn install_harness(
     {
         crate::version::run_install_or_update(state, &req.harness, command).await?;
     } else {
+        let _guard = state
+            .command_lock(&req.harness.command)
+            .try_write_owned()
+            .map_err(|_| crate::version::UpdateError::Busy)?;
         ensure_cli_installed_with(&req.harness.command, &req.harness.launch.extra_path_dirs, spec)
             .await?;
     }
@@ -112,10 +116,12 @@ pub(crate) async fn install_harness(
         return Err(format!(
             "`{}` was not found after running installer",
             req.harness.command
-        ));
+        )
+        .into());
     }
     if spec.integration_api.is_some() {
-        return list_integrations(state, &req.harness).await;
+        let _guard = state.command_lock(&req.harness.command).read_owned().await;
+        return Ok(list_integrations(state, &req.harness).await?);
     }
     Ok(AcpHarnessIntegrations {
         harness_id: req.harness.id.clone(),
@@ -228,6 +234,7 @@ pub(crate) async fn start_oauth(
     state: &ProxyState,
     req: &AcpProxyIntegrationOAuthReq,
 ) -> Result<AcpAuthAttempt, String> {
+    let command_guard = state.command_lock(&req.harness.command).read_owned().await;
     let api = require_api(&req.harness)?;
     if !is_safe_segment(&req.integration_id) || !is_safe_segment(&req.method_id) {
         return Err("Invalid integration or method identifier".to_owned());
@@ -245,7 +252,7 @@ pub(crate) async fn start_oauth(
     if status >= 400 {
         return Err(extract_api_error(&body, status));
     }
-    build_oauth_attempt(state, req, integration_name, &body).await
+    build_oauth_attempt(state, req, integration_name, &body, command_guard).await
 }
 
 async fn build_oauth_attempt(
@@ -253,6 +260,7 @@ async fn build_oauth_attempt(
     req: &AcpProxyIntegrationOAuthReq,
     integration_name: String,
     body: &str,
+    command_guard: tokio::sync::OwnedRwLockReadGuard<()>,
 ) -> Result<AcpAuthAttempt, String> {
     let parsed: Value =
         serde_json::from_str(body).map_err(|err| format!("Invalid OAuth response: {err}"))?;
@@ -271,6 +279,7 @@ async fn build_oauth_attempt(
         .unwrap_or(DEFAULT_OAUTH_TIMEOUT_SECS)
         .clamp(30, 900);
     let record = Arc::new(Mutex::new(AuthAttemptRecord {
+        command_guard: Some(Arc::new(command_guard)),
         snapshot: snapshot.clone(),
         output: String::new(),
         stdin: None,

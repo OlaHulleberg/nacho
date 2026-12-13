@@ -1,5 +1,7 @@
 #[cfg(target_arch = "wasm32")]
 mod alarm;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod busy;
 #[cfg(target_arch = "wasm32")]
 mod container_cf;
 #[cfg(target_arch = "wasm32")]

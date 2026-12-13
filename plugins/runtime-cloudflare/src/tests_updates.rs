@@ -160,22 +160,17 @@ fn mount_registers_sidebar_slots_and_resets_stale_updating_and_unmount_cleans_up
 }
 
 #[test]
-fn observes_compatible_range_without_cli_or_repeat_probe_on_turn() {
+fn observes_compatible_range_without_cli() {
     let mut live = release(40);
     live.worker_api = 6;
     live.max_api = 6;
     let host = with_http(json!({"ok":true, "worker_api":6, "release":live}));
-    let current = block_on(crate::update::ensure_worker_current(&host, config(), None));
+    let mut current = config();
+    block_on(crate::rollout::Record::observe(&host, &mut current)).unwrap();
     let observed = current.observed.as_ref().unwrap();
     assert!(observed.observed_at_ms > 0);
     assert_eq!(observed.release.as_ref(), Some(&live));
     assert!(!current.outdated());
-    assert!(host.config().unwrap().observed.is_some());
-    block_on(crate::update::ensure_worker_current(
-        &host,
-        current,
-        Some("session"),
-    ));
     assert_eq!(host.http_requests().len(), 1);
     assert!(host.shell_requests().is_empty());
 }
@@ -198,7 +193,8 @@ fn invalid_health_cannot_authorize_replacement() {
             worker_api: 0,
             ..config()
         };
-        let current = block_on(crate::update::ensure_worker_current(&host, before, None));
+        let mut current = before;
+        assert!(block_on(crate::rollout::Record::observe(&host, &mut current)).is_err());
         assert!(current.observed.is_none());
         assert!(host.shell_requests().is_empty());
     }
@@ -235,7 +231,8 @@ fn signed_release_must_advance_identity_and_preserve_api_and_schema() {
 #[test]
 fn stale_health_cannot_reauthorize_a_previously_seen_build() {
     let host = with_http(json!({"ok":true, "worker_api":5, "release":release(8)}));
-    let mut cfg = block_on(crate::update::ensure_worker_current(&host, config(), None));
+    let mut cfg = config();
+    block_on(crate::rollout::Record::observe(&host, &mut cfg)).unwrap();
     let stale = with_http(json!({"ok":true, "worker_api":5, "release":release(5)}));
     block_on(crate::rollout::Record::observe(&stale, &mut cfg)).unwrap();
     for sequence in [6, 8] {
@@ -253,10 +250,33 @@ fn stale_health_cannot_reauthorize_a_previously_seen_build() {
 }
 
 #[test]
-fn late_startup_probe_does_not_restore_a_disconnected_worker() {
-    let host = with_http(json!({"ok":true, "worker_api":5, "release":release(8)}));
+fn mount_and_turn_do_not_deploy_releases() {
+    let host = with_http(turn_body("active"));
+    set_config(
+        &host,
+        CloudflareConfig {
+            worker_api: 4,
+            ..config()
+        },
+    );
+    block_on(api::mount(&host)).unwrap();
+    assert!(host.http_requests().is_empty());
+    dispatch(&host, "run_turn", run_input("active")).unwrap();
+    assert!(
+        host.http_requests()
+            .iter()
+            .all(|r| !r["url"].as_str().unwrap().ends_with("/health"))
+    );
+    assert!(host.shell_requests().is_empty());
+}
+
+#[test]
+fn legacy_observation_cannot_deploy_or_restore_a_disconnected_worker() {
+    let host = with_http(json!({"ok":true,"worker_api":4}));
+    block_on(crate::update::observe_legacy(&host, config()));
+    assert_eq!(host.config().unwrap().worker_api, 4);
     assert!(ui_action(&host, "sign_out").ok);
-    block_on(crate::update::ensure_worker_current(&host, config(), None));
+    block_on(crate::update::observe_legacy(&host, config()));
     assert!(host.config().is_none());
     assert!(host.shell_requests().is_empty());
 }
@@ -436,7 +456,11 @@ fn automatic_update_failure_keeps_worker_ready_but_initial_setup_reports_progres
     set_config(&host, config());
     block_on(api::mount(&host)).unwrap();
     *host.http.lock().unwrap() = Some(json!({"status":200,"body":r#"{"ok":true,"worker_api":4}"#}));
-    block_on(crate::update::ensure_worker_current(&host, config(), None));
+    assert!(
+        !block_on(crate::update::run_update_worker(&host, false))
+            .unwrap()
+            .ok
+    );
     let state = block_on(crate::update::load_update_state(&host));
     assert_eq!(state.phase, WorkerUpdatePhase::Failed);
     assert_stayed_ready(&host);
@@ -465,3 +489,6 @@ fn background_request_defers_an_active_update_without_changing_state() {
         WorkerUpdatePhase::Updating
     );
 }
+
+#[path = "tests_busy.rs"]
+mod busy;

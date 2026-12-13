@@ -11,6 +11,7 @@ use super::{
     probe_url,
 };
 use crate::host::{Host, HostError, decode, encode};
+use crate::lease::{self, EnsureLeaseReq, LeasePolicy, LeaseRunCtx, SandboxRecord};
 use crate::manifest::{NAMESPACE, UPDATE_SERVICE};
 use crate::{provision, release, store};
 
@@ -61,21 +62,40 @@ async fn local<H: Host>(host: &H, method: &str, input: Value) -> Result<Value, H
     if method == "apply" && state.identity.is_none() {
         return response(Outcome::Skipped, "No installed proxy to update.");
     }
+    let active = if req.background {
+        let Some((_, record)) = super::active_proxy(host, &cfg, &state).await else {
+            return response(Outcome::Skipped, "No active proxy to update.");
+        };
+        Some(record)
+    } else {
+        None
+    };
     let Some(next) = release::latest(host, method == "check").await else {
         return Err(HostError::new(
             "proxy_release",
             "Proxy release unavailable. The installed proxy was left unchanged.",
         ));
     };
-    if method == "apply" {
-        if state.identity.as_ref().is_some_and(|id| !next.advances(id)) {
-            return response(Outcome::UpToDate, "Proxy is up to date.");
-        }
-        if req.background && super::peek_cached_endpoint(host, &cfg).await.is_none() {
-            return response(Outcome::Skipped, "No active proxy to update.");
-        }
+    if method == "apply" && state.identity.as_ref().is_some_and(|id| !next.advances(id)) {
+        return response(Outcome::UpToDate, "Proxy is up to date.");
     }
-    let current = match checked_identity(host, &cfg, state, method).await {
+    let result = match active {
+        Some(record) if method == "apply" => apply_active(host, &cfg, state, record, &next).await,
+        Some(_) => Ok(state.identity),
+        None => checked_identity(host, &cfg, state, method).await,
+    };
+    update_result(method, &next, result)
+}
+
+fn update_result(
+    method: &str,
+    next: &release::Release,
+    result: Result<Option<provision::Identity>, HostError>,
+) -> Result<Value, HostError> {
+    let current = match result {
+        Err(error) if error.code == "boat_acp_busy" => {
+            return response(Outcome::DeferredBusy, &error.message);
+        }
         Ok(current) => current,
         Err(error) => return response(Outcome::Failed, &error.message),
     };
@@ -95,6 +115,62 @@ async fn local<H: Host>(host: &H, method: &str, input: Value) -> Result<Value, H
             "Proxy update deferred. Retry when idle or check the release assets.",
         ),
     }
+}
+
+async fn apply_active<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    mut state: BoatAcpVmState,
+    record: SandboxRecord,
+    next: &release::Release,
+) -> Result<Option<provision::Identity>, HostError> {
+    let sandbox_id = &state.sandbox_id;
+    let policy = LeasePolicy::from_config(cfg);
+    let idle_secs = lease::DEFAULT_IDLE_TTL_SECS;
+    let op_ttl_secs = policy.active_ttl_secs(idle_secs);
+    let mut grant = lease::ensure_active_lease(
+        host,
+        cfg,
+        &EnsureLeaseReq {
+            sandbox_id,
+            record: &record,
+            op_ttl_secs,
+            force_extend: false,
+        },
+    )
+    .await?;
+    let opts = provision::EnsureProxyOpts {
+        defer_if_busy: true,
+        sandbox_id,
+        release: Some(next),
+        idle_secs,
+        session_id: None,
+    };
+    let mut ctx = LeaseRunCtx {
+        sandbox_id,
+        lease: &mut grant,
+        policy: &policy,
+        op_ttl_secs,
+    };
+    let identity = lease::run_with_lease_renewal(
+        host,
+        cfg,
+        &mut ctx,
+        provision::ensure_proxy_ready(host, cfg, &opts),
+    )
+    .await?;
+    let url = state.endpoint_url.as_deref().unwrap_or_default();
+    if probe_url(host, cfg, url).await.as_ref() != Some(&identity) {
+        return Err(HostError::new(
+            "boat_acp_route",
+            "Could not verify the updated proxy.",
+        ));
+    }
+    state.identity = Some(identity);
+    state.verified_at_ms = lease::now_epoch_ms();
+    state.archive_after_ms = Some(grant.effective_deadline_ms);
+    store::put(host, NAMESPACE, cfg.state_key(), &state).await?;
+    Ok(state.identity)
 }
 
 fn response(outcome: Outcome, message: &str) -> Result<Value, HostError> {
@@ -128,7 +204,7 @@ async fn checked_identity<H: Host>(
             force_refresh: true,
             idle_timeout_secs: 0,
         };
-        ensure_endpoint(host, req).await?;
+        ensure_endpoint(host, req, true).await?;
         Ok(
             store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key())
                 .await?

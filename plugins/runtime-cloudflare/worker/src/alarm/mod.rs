@@ -92,6 +92,12 @@ impl Owner {
         Ok(schedule)
     }
 
+    pub(crate) async fn busy(&self) -> Result<bool, KernelError> {
+        let schedule = self.load().await?;
+        let now = now();
+        Ok(schedule.leases.values().any(|lease| lease.busy(now)))
+    }
+
     async fn save(&self, schedule: &mut Schedule) -> Result<(), KernelError> {
         if self.load().await?.revision != schedule.revision {
             return Err(failure("Superseded alarm transition"));

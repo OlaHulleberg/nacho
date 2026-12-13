@@ -266,13 +266,18 @@ pub(crate) async fn update_harness_rpc<H: Host>(
     if let Some(status) = try_complete_already_at_target(host, &cfg, &harness).await? {
         return Ok(status);
     }
-    mark_phase_updating(host, &cfg.active_host_id, &harness).await?;
+    let previous = mark_phase_updating(host, &cfg.active_host_id, &harness).await?;
     let body = AcpProxyUpdateReq {
         harness: harness.clone(),
     };
     let call = ProxyCall::new("/v1/update", &body).with_timeout(PROXY_INSTALL_TIMEOUT_MS);
     match post_proxy_json_with_retry::<_, _, AcpProxyUpdateRes>(host, &cfg, call).await {
         Ok((endpoint, res)) => finalize_update_success(host, &cfg, &endpoint, &harness, res).await,
+        Err(err) if err.code == "acp_update_busy" => {
+            save_single_status(host, &previous).await?;
+            let _ = emit_updated(host).await;
+            Err(err)
+        }
         Err(err) => finalize_update_failure(host, &cfg.active_host_id, &harness, err.message).await,
     }
 }
@@ -455,7 +460,7 @@ async fn mark_phase_updating<H: Host>(
     host: &H,
     host_id: &str,
     harness: &AcpHarnessProfile,
-) -> Result<(), HostError> {
+) -> Result<AcpHarnessVersionStatus, HostError> {
     let mut map = load_status_map(host).await;
     let key = cache_key(host_id, &harness.id);
     let entry = map.entry(key).or_insert_with(|| AcpHarnessVersionStatus {
@@ -464,10 +469,12 @@ async fn mark_phase_updating<H: Host>(
         installed: true,
         ..AcpHarnessVersionStatus::default()
     });
+    let previous = entry.clone();
     entry.phase = AcpUpdatePhase::Updating;
     entry.message = Some(format!("Updating {}...", harness.label));
     store::put(host, NAMESPACE, VERSION_STATUSES_KEY, &map).await?;
-    emit_updated(host).await
+    emit_updated(host).await?;
+    Ok(previous)
 }
 
 async fn finalize_update_success<H: Host>(

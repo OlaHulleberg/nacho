@@ -288,6 +288,55 @@ pub(crate) async fn attach(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn turn_holds_command_through_receipt_and_final_frame()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::tests::{safety::update, sample_req};
+        use nacho_contracts::acp_remote::AcpProtocol;
+
+        let dir = std::env::temp_dir().join(crate::state::random_hex_secret()?);
+        let state = ProxyState::try_new(None, 300, false)?;
+        *state.operations.0.lock().map_err(|_| "journal")? = Some(Journal::open_dir(&dir)?);
+        let request = sample_req(
+            "missing-test-cli",
+            AcpProtocol::CliJsonStream,
+            Default::default(),
+        );
+        let id = "turn".to_owned();
+        let submission = Submission {
+            operation_id: Some(id.clone()),
+            request,
+        };
+        let response =
+            crate::run_turn_stream(State(state.clone()), HeaderMap::new(), Json(submission)).await;
+        assert_eq!(response.status(), 200);
+        let sessions = state.sessions.lock().await;
+        let (release, wait) = std::sync::mpsc::channel();
+        let (ready, entered) = tokio::sync::oneshot::channel();
+        let operations = state.operations.clone();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _journal = operations.0.lock();
+            let _ = ready.send(());
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
+        });
+        entered.await?;
+        drop(sessions);
+        tokio::task::yield_now().await;
+        assert_eq!(update(&state, "missing-test-cli").await, 409);
+        assert_eq!(update(&state, "true").await, 200);
+        release.send(())?;
+        blocker.await?;
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await?;
+        let Ok(Entry::Terminal(frame)) = state.operations.access(id, None).await else {
+            return Err("missing terminal receipt".into());
+        };
+        assert!(std::str::from_utf8(&bytes)?.contains(&frame.to_string()));
+        assert_eq!(update(&state, "missing-test-cli").await, 200);
+        drop(state);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     fn submit(journal: &mut Journal, key: &str) -> Result<Entry, StatusCode> {
         journal.access(key.to_owned(), Some("session".into()))
     }

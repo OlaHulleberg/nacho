@@ -22,6 +22,8 @@ use crate::provision;
 
 #[derive(Default)]
 struct FakeHost {
+    active_work: Mutex<usize>,
+    deployment_log: Mutex<Vec<Value>>,
     store: Mutex<BTreeMap<(String, String), Value>>,
     env: Mutex<BTreeMap<String, String>>,
     calls: Mutex<Vec<String>>,
@@ -38,6 +40,15 @@ struct FakeHost {
 impl FakeHost {
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match (service, method) {
+            (services::KERNEL_CONTROL, "status") => {
+                let count = *self.active_work.lock().unwrap();
+                Ok(json!({"active_work_count":count, "is_idle":count == 0}))
+            }
+            (services::STORAGE, "log_append") => {
+                let mut log = self.deployment_log.lock().unwrap();
+                log.push(input);
+                Ok(json!({"seq": log.len()}))
+            }
             (services::STORAGE, "kv_list") => Ok(json!({"entries":[]})),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
@@ -585,7 +596,6 @@ fn run_turn_auto_resumes_after_durable_object_reset() {
         .http_responses
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = vec![
-        json!({ "status": 200, "headers": {}, "body": r#"{"ok":true,"worker_api":5}"# }),
         json!({ "status": 200, "headers": {}, "body": reset_sse }),
         json!({ "status": 200, "headers": {}, "body": done_sse }),
     ]
@@ -673,7 +683,7 @@ fn mount_waits_for_verified_release_before_offering_legacy_upgrade() {
 }
 
 #[test]
-fn ensure_worker_current_skips_deploy_when_remote_health_is_current() {
+fn observing_current_worker_does_not_deploy() {
     let host = FakeHost::default();
     *host.http.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
         "status": 200,
@@ -694,7 +704,8 @@ fn ensure_worker_current_skips_deploy_when_remote_health_is_current() {
         channel: crate::release::default_channel(),
         worker_api: 0,
     };
-    let updated = block_on(crate::update::ensure_worker_current(&host, legacy, None));
+    let mut updated = legacy;
+    block_on(crate::rollout::Record::observe(&host, &mut updated)).unwrap();
     assert_eq!(updated.worker_api, crate::provision::REQUIRED_WORKER_API);
     assert!(host.shell_requests().is_empty());
 }
@@ -852,8 +863,10 @@ fn auto_update_never_prompts_or_deploys_with_invalid_auth() {
         *host.http.lock().unwrap() = Some(json!({"status":200, "body":r#"{"ok":true,"worker_api":4}"#}));
         let outdated = CloudflareConfig { worker_api: 0, ..config() };
         block_on(crate::store::put(&host, "runtime_cf", "config", &outdated)).unwrap();
-        let unchanged = block_on(crate::update::ensure_worker_current(&host, outdated, None));
-        assert_eq!(unchanged.worker_api, 4);
+        let result = block_on(crate::update::run_update_worker(&host, false)).unwrap();
+        assert!(!result.ok);
+        let unchanged = host.config().unwrap();
+        assert_eq!(unchanged.worker_api, 0);
         assert_eq!(unchanged.api_token, config().api_token);
         assert_eq!(host.shell_requests().len(), 1);
     }

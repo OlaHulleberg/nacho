@@ -466,7 +466,6 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     let config = load_config(host).await?;
     let _turn_guard = cancel::begin_local_turn(&request.session_id);
     begin_turn_local(host, &request).await?;
-    let config = update::ensure_worker_current(host, config, Some(&request.session_id)).await;
     require_compatible_worker(host, &config, &request.session_id).await?;
     let result = run_turn_synced(host, &config, &request).await;
     let was_cancelled = cancel::is_locally_cancelled(host, &request.session_id).await;

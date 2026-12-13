@@ -143,7 +143,7 @@ async fn dispatch_local<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
-        "ensure_endpoint" => ensure_endpoint(host, decode(input)?).await,
+        "ensure_endpoint" => ensure_endpoint(host, decode(input)?, false).await,
         "peek_endpoint" => peek_endpoint(host).await,
         "sleep" => sleep(host).await,
         "refresh" => refresh_registration(host).await,
@@ -248,6 +248,7 @@ async fn refresh_registration<H: Host>(host: &H) -> Result<Value, HostError> {
 }
 
 struct ProvisionCtx<'a> {
+    defer_if_busy: bool,
     release: Option<crate::release::Release>,
     idle_secs: u64,
     op_ttl_secs: u64,
@@ -255,7 +256,11 @@ struct ProvisionCtx<'a> {
     session_id: Option<&'a str>,
 }
 
-async fn ensure_endpoint<H: Host>(host: &H, req: EnsureAcpEndpointReq) -> Result<Value, HostError> {
+async fn ensure_endpoint<H: Host>(
+    host: &H,
+    req: EnsureAcpEndpointReq,
+    defer_if_busy: bool,
+) -> Result<Value, HostError> {
     let mut cfg = require_config(host).await?;
     ensure_proxy_token(host, &mut cfg).await?;
     let idle_secs = req.idle_timeout_secs.max(lease::DEFAULT_IDLE_TTL_SECS);
@@ -277,6 +282,7 @@ async fn ensure_endpoint<H: Host>(host: &H, req: EnsureAcpEndpointReq) -> Result
     let session_id = (!req.session_id.trim().is_empty()).then_some(req.session_id.as_str());
     report_status(host, &cfg, session_id, "Waking Boat.dev VM...").await;
     let ctx = ProvisionCtx {
+        defer_if_busy,
         release,
         idle_secs,
         op_ttl_secs,
@@ -304,6 +310,15 @@ async fn peek_cached_endpoint<H: Host>(host: &H, cfg: &BoatAcpConfig) -> Option<
         .await
         .ok()
         .flatten()?;
+    let (url, _) = active_proxy(host, cfg, &state).await?;
+    Some(build_endpoint(cfg, url.to_owned()))
+}
+
+async fn active_proxy<'a, H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    state: &'a BoatAcpVmState,
+) -> Option<(&'a str, SandboxRecord)> {
     if state.sandbox_id.trim().is_empty() {
         return None;
     }
@@ -324,7 +339,7 @@ async fn peek_cached_endpoint<H: Host>(host: &H, cfg: &BoatAcpConfig) -> Option<
     }
     let identity = state.identity.as_ref()?;
     if probe_url(host, cfg, url).await.as_ref() == Some(identity) {
-        return Some(build_endpoint(cfg, url.to_owned()));
+        return Some((url, record));
     }
     None
 }
@@ -449,6 +464,7 @@ async fn provision_and_expose<H: Host>(
     let (sandbox_id, mut lease_grant) =
         ensure_vm_running_with_lease(host, cfg, &ctx.policy, ctx.op_ttl_secs).await?;
     let opts = provision::EnsureProxyOpts {
+        defer_if_busy: ctx.defer_if_busy,
         release: ctx.release.as_ref(),
         sandbox_id: &sandbox_id,
         idle_secs: ctx.idle_secs,

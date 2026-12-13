@@ -38,6 +38,13 @@ pub(crate) async fn dispatch<H: Host>(
             message: Some("Worker update already in progress.".into()),
         });
     }
+    if method == "apply" && crate::rollout::locally_busy(host).await {
+        return encode(&ManagedUpdateRes {
+            ok: true,
+            outcome: Outcome::DeferredBusy,
+            message: Some("Worker update deferred until idle.".into()),
+        });
+    }
     let result = match method {
         "check" => update::check_worker(host).await,
         "apply" => update::run_update_worker(host, false).await,
@@ -67,6 +74,7 @@ fn response(method: &str, result: Result<UiActionRes, HostError>) -> Result<Valu
     };
     let outcome = match method {
         _ if !action.ok => Outcome::Failed,
+        _ if action.data["deferred_busy"] == true => Outcome::DeferredBusy,
         "check" if action.data["available"].is_null() => Outcome::UpToDate,
         "apply" if action.data["changed"] == false => Outcome::UpToDate,
         "dismiss" => Outcome::Skipped,
