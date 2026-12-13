@@ -10,7 +10,7 @@ use nacho_contracts::projects::{
     GitChangedFile, GitDiffReq, GitDiffRes, GitStatusReq, GitStatusRes, GitWorktreeAddReq,
     GitWorktreeAddRes, GitWorktreeRemoveReq, LocalFileEntry, LocalFsEditReq, LocalFsListReq,
     LocalFsListRes, LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes,
-    LocalFsWriteReq, SearchHit, ShellCancelReq, ShellRunReq, ShellRunRes,
+    LocalFsWriteReq, SearchHit, ShellCancelReq, ShellRunReq, ShellRunRes, ShellRunWithLimitsReq,
 };
 use nacho_contracts::tools::CancelTurnReq;
 use nacho_contracts::ui::{DiffLine, DiffLineKind};
@@ -287,12 +287,15 @@ impl LocalWorkspacePlugin {
     async fn dispatch_shell(&self, method: &str, input: Payload) -> Result<Payload, KernelError> {
         match method {
             "run" => {
-                let req: ShellRunReq = input.parse_json()?;
+                let ShellRunWithLimitsReq {
+                    run: req,
+                    max_stdout_bytes,
+                } = input.parse_json()?;
                 let cwd = req.cwd.clone();
                 let read_only = is_read_only_shell(&req.command);
                 let session = req.session_id.clone();
                 let (shell_id, rx) = self.register_shell(session.as_deref());
-                let res = shell_run(req, rx).await;
+                let res = shell_run(req, rx, max_stdout_bytes).await;
                 self.unregister_shell(session.as_deref(), shell_id);
                 if !read_only {
                     self.invalidate_git_cache(&cwd);
@@ -394,19 +397,26 @@ fn resolve_scoped(root: &str, rel: &str) -> Result<PathBuf, KernelError> {
     Ok(base.join(rel_path))
 }
 
-const MAX_FULL_READ_BYTES: usize = 512 * 1024;
+const MAX_FULL_READ_BYTES: usize = 1_536 * 1024;
 
 fn fs_read(req: LocalFsReadReq) -> Result<Payload, KernelError> {
     let target = resolve_scoped(&req.root, &req.path)?;
+    let full = req.full && req.start_line.is_none() && req.end_line.is_none();
+    let too_large = || {
+        KernelError::plugin(
+            "file_too_large",
+            format!("{} exceeds {MAX_FULL_READ_BYTES} bytes", req.path),
+        )
+    };
+    if full && fs::metadata(&target).map_err(io_err)?.len() > MAX_FULL_READ_BYTES as u64 {
+        return Err(too_large());
+    }
     let raw = fs::read_to_string(&target).map_err(io_err)?;
+    if full && raw.len() > MAX_FULL_READ_BYTES {
+        return Err(too_large());
+    }
     let total_lines = raw.lines().count() as u32;
-    if req.full && req.start_line.is_none() && req.end_line.is_none() {
-        if raw.len() > MAX_FULL_READ_BYTES {
-            return Err(KernelError::plugin(
-                "file_too_large",
-                format!("{} exceeds {MAX_FULL_READ_BYTES} bytes", req.path),
-            ));
-        }
+    if full {
         return Payload::json(&LocalFsReadRes {
             content: raw,
             total_lines,
@@ -424,7 +434,7 @@ fn fs_read(req: LocalFsReadReq) -> Result<Payload, KernelError> {
         all_lines[start..end].join("\n")
     };
     Payload::json(&LocalFsReadRes {
-        content: truncate_text(&content),
+        content: truncate_text(&content, MAX_OUTPUT_BYTES),
         total_lines,
     })
 }
@@ -576,6 +586,7 @@ fn spawn_shell_child(req: &ShellRunReq) -> Result<tokio::process::Child, KernelE
 async fn shell_run(
     req: ShellRunReq,
     mut cancel_rx: watch::Receiver<bool>,
+    max_stdout_bytes: Option<usize>,
 ) -> Result<Payload, KernelError> {
     let timeout_ms = req
         .timeout_ms
@@ -583,8 +594,11 @@ async fn shell_run(
         .clamp(500, MAX_TIMEOUT_MS);
     let mut child = spawn_shell_child(&req)?;
     let pid = child.id();
-    let out_task = spawn_pipe_reader(child.stdout.take());
-    let err_task = spawn_pipe_reader(child.stderr.take());
+    let stdout_limit = max_stdout_bytes
+        .unwrap_or(MAX_OUTPUT_BYTES)
+        .min(2 * 1024 * 1024);
+    let out_task = spawn_pipe_reader(child.stdout.take(), stdout_limit);
+    let err_task = spawn_pipe_reader(child.stderr.take(), MAX_OUTPUT_BYTES);
     let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms));
     tokio::pin!(sleep);
     tokio::select! {
@@ -616,7 +630,7 @@ async fn shell_run(
     }
 }
 
-fn spawn_pipe_reader<R>(pipe: Option<R>) -> tokio::task::JoinHandle<String>
+fn spawn_pipe_reader<R>(pipe: Option<R>, limit: usize) -> tokio::task::JoinHandle<String>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
@@ -627,7 +641,7 @@ where
         };
         let mut buf = Vec::new();
         let _ = reader.read_to_end(&mut buf).await;
-        truncate_text(&String::from_utf8_lossy(&buf))
+        truncate_text(&String::from_utf8_lossy(&buf), limit)
     })
 }
 
@@ -912,11 +926,11 @@ fn parse_hunk_start(hunk: &str) -> u32 {
         .unwrap_or(0)
 }
 
-fn truncate_text(raw: &str) -> String {
-    if raw.len() <= MAX_OUTPUT_BYTES {
+fn truncate_text(raw: &str, limit: usize) -> String {
+    if raw.len() <= limit {
         return raw.to_owned();
     }
-    let mut end = MAX_OUTPUT_BYTES;
+    let mut end = limit;
     while !raw.is_char_boundary(end) && end > 0 {
         end -= 1;
     }

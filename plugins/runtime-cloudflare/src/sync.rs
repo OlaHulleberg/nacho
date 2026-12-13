@@ -8,6 +8,7 @@ use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{
     GetSessionProjectReq, GitDiffRes, GitStatusRes, ListProjectsRes, LocalFsReadReq,
     LocalFsReadRes, LocalFsWriteReq, ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
+    ShellRunWithLimitsReq,
 };
 use nacho_contracts::runtime::{ComputeState, ComputeStatus, PullChangesRes};
 use nacho_contracts::services;
@@ -54,12 +55,25 @@ async fn read_local_file<H: Host>(host: &H, root: &str, path: &str) -> Result<St
 }
 
 async fn run_git<H: Host>(host: &H, root: &str, command: &str) -> Result<String, HostError> {
-    let req = ShellRunReq {
+    run_git_with_limit(host, root, command, None).await
+}
+
+async fn run_git_with_limit<H: Host>(
+    host: &H,
+    root: &str,
+    command: &str,
+    max_stdout_bytes: Option<usize>,
+) -> Result<String, HostError> {
+    let run = ShellRunReq {
         cwd: root.to_owned(),
         command: command.to_owned(),
         timeout_ms: Some(GIT_TIMEOUT_MS),
         session_id: None,
         stdin: None,
+    };
+    let req = ShellRunWithLimitsReq {
+        run,
+        max_stdout_bytes,
     };
     let res: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &req).await?;
     if res.exit_code == 0 {
