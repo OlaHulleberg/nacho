@@ -1,24 +1,29 @@
 mod accounts;
+mod appearance;
+mod permissions;
 mod runtimes;
+#[cfg(test)]
+mod tests;
+mod workspaces;
 
-use nacho_contracts::projects::ProjectInfo;
 use nacho_contracts::runtime::ListRuntimesRes;
 use nacho_contracts::services;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode,
-    UiTone, WindowRegion,
+    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiActionReq,
+    UiActionRes, UiNode, UiTone, WindowRegion,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use self::runtimes::runtimes_section;
 use crate::chat;
-use crate::host::{Host, call_json};
+use crate::host::{Host, HostError, call_json};
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
 use crate::projects::{self, ProjectsView};
-use self::runtimes::runtimes_section;
 use crate::runtime;
 use crate::state::StudioState;
+
 const SECTIONS: [(&str, &str, &str, i32); 5] = [
     ("runtimes", "Runtimes", "cpu", 20),
     ("accounts", "Accounts", "user", 30),
@@ -26,26 +31,6 @@ const SECTIONS: [(&str, &str, &str, i32); 5] = [
     ("appearance", "Appearance", "monitor", 50),
     ("permissions", "Permissions", "shield", 60),
 ];
-
-#[derive(Debug, Clone, Deserialize)]
-struct PermissionScopeItem {
-    id: String,
-    label: String,
-    description: String,
-    enabled: bool,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct PermissionsView {
-    #[serde(default)]
-    scopes: Vec<PermissionScopeItem>,
-}
-
-async fn load_permissions<H: Host>(host: &H) -> Option<PermissionsView> {
-    call_json::<_, _, PermissionsView>(host, services::DEVTOOLS, "get_permissions", &Value::Null)
-        .await
-        .ok()
-}
 
 #[derive(Debug, Clone, Deserialize)]
 struct ExtraSection {
@@ -102,7 +87,6 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let label = tab_label(&tab, &extras);
     let runtimes = runtime::list(host).await;
     let projects = projects::load(host, None).await;
-    let perms = load_permissions(host).await;
     let view = NavView {
         current: &tab,
         studio,
@@ -110,33 +94,22 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
         projects: &projects,
         extras: &extras,
     };
-    let nav = settings_nav(view);
-    let pane_children = pane_content(
-        host,
-        &NavView {
-            current: &tab,
-            studio,
-            runtimes: &runtimes,
-            projects: &projects,
-            extras: &extras,
-        },
-        perms.as_ref(),
-    )
-    .await;
+    let nav = settings_nav(&view);
+    let pane_children = pane_content(host, &view).await;
     let pane = UiNode::Scroll {
-        id: "settings-scroll".to_owned(),
+        id: format!("settings-scroll-{tab}"),
         style: NodeStyle {
             axis: Axis::Vertical,
             flex_grow: Some(1),
-            padding_x: Some(32),
-            padding_y: Some(28),
+            padding_x: Some(24),
+            padding_y: Some(24),
             animation: Some(nodes::fade_in()),
             ..NodeStyle::default()
         },
         mode: nacho_contracts::ui::ScrollMode::Standard,
         on_near_start: None,
         on_near_end: None,
-        children: vec![nodes::centered(660, 18, pane_children)],
+        children: vec![nodes::centered(660, 16, pane_children)],
     };
     let split = nodes::boxed(
         NodeStyle {
@@ -149,32 +122,42 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     nodes::stage(vec![top_bar(&label, studio.sidebar_open), split])
 }
 
-async fn pane_content<H: Host>(
-    host: &H,
-    view: &NavView<'_>,
-    perms: Option<&PermissionsView>,
-) -> Vec<UiNode> {
-    let mut children = Vec::new();
-    if let Some(message) = &view.studio.status_banner {
-        children.push(chat::banner(message));
-    }
-    if let Some(extra) = view.extras.iter().find(|s| s.id == view.current) {
-        let extra_nodes = chat::shell_slot(host, &extra.slot).await;
-        if extra_nodes.is_empty() {
-            children.push(section_title(&extra.label, "No content rendered."));
-        } else {
-            children.extend(extra_nodes);
+async fn pane_content<H: Host>(host: &H, view: &NavView<'_>) -> Vec<UiNode> {
+    let mut children = if let Some(extra) = view.extras.iter().find(|s| s.id == view.current) {
+        let mut slot = chat::shell_slot(host, &extra.slot).await;
+        if slot.is_empty() {
+            slot.push(section_title(
+                &extra.label,
+                "This section is unavailable. Choose another Settings tab.",
+            ));
         }
-        return children;
+        slot
+    } else {
+        vec![match view.current {
+            "accounts" => accounts::section(host).await,
+            "workspaces" => workspaces::section(view.projects, view.studio),
+            "appearance" => appearance::section(view.studio),
+            "permissions" => permissions::section(host, view.studio).await,
+            _ => runtimes_section(view.runtimes),
+        }]
+    };
+    if view.studio.settings_tab == "agents"
+        && let Some(message) = view.studio.status_banner.as_deref()
+    {
+        children.insert(0, chat::banner(message));
     }
-    children.push(match view.current {
-        "accounts" => accounts::section(host).await,
-        "workspaces" => projects_section(view.projects),
-        "appearance" => appearance_section(view.studio),
-        "permissions" => permissions_section(perms),
-        _ => runtimes_section(view.runtimes),
-    });
     children
+}
+
+pub(crate) async fn action<H: Host>(
+    host: &H,
+    request: UiActionReq,
+) -> Result<UiActionRes, HostError> {
+    match request.action_id.as_str() {
+        "submit_workspace_folder" => workspaces::add(host, &request.payload).await,
+        "toggle_scope" | "reset_overrides" => permissions::apply(host, request).await,
+        _ => Ok(crate::api::failed("Unknown settings action".into())),
+    }
 }
 
 fn default_tab(extras: &[ExtraSection]) -> String {
@@ -182,9 +165,7 @@ fn default_tab(extras: &[ExtraSection]) -> String {
         .iter()
         .filter(|(id, _, _, _)| !is_replaced(id, extras))
         .map(|(id, _, _, order)| (*order, *id));
-    let extra_min = extras
-        .iter()
-        .map(|extra| (extra.order, extra.id.as_str()));
+    let extra_min = extras.iter().map(|extra| (extra.order, extra.id.as_str()));
     builtin_min
         .chain(extra_min)
         .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
@@ -266,7 +247,7 @@ struct NavView<'a> {
     extras: &'a [ExtraSection],
 }
 
-fn settings_nav(view: NavView<'_>) -> UiNode {
+fn settings_nav(view: &NavView<'_>) -> UiNode {
     let mut entries: Vec<(i32, String, String, String, Option<String>)> = Vec::new();
     for (id, label, icon, order) in SECTIONS {
         if is_replaced(id, view.extras) {
@@ -277,7 +258,7 @@ fn settings_nav(view: NavView<'_>) -> UiNode {
             id.to_owned(),
             label.to_owned(),
             icon.to_owned(),
-            builtin_nav_badge(id, &view),
+            builtin_nav_badge(id, view),
         ));
     }
     for extra in view.extras {
@@ -310,7 +291,8 @@ fn settings_nav(view: NavView<'_>) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            width: Some(212),
+            width: Some(200),
+            overflow: Some(nacho_contracts::ui::OverflowMode::ScrollY),
             full_height: true,
             padding_x: Some(10),
             padding_y: Some(12),
@@ -351,10 +333,10 @@ fn settings_nav_item(
         trailing: None,
         badge,
         active,
-        service: SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "set_settings_tab".to_owned(),
-        payload: json!({ "tab": id }),
+        service: "service.ui.shell".to_owned(),
+        plugin_id: String::new(),
+        action_id: "set_view".to_owned(),
+        payload: json!({ "view": "settings", "tab": id }),
     }
 }
 
@@ -366,122 +348,16 @@ pub(super) fn section_title(title: &str, subtitle: &str) -> UiNode {
             ..NodeStyle::default()
         },
         vec![
-            crate::art::display(title, 32, false, None),
+            crate::art::display(title, 28, false, None),
             nodes::text(subtitle, TextSize::Xs, UiTone::Muted),
         ],
-    )
-}
-
-
-fn projects_section(projects: &ProjectsView) -> UiNode {
-    let active_id = projects.active.as_ref().map(|p| p.id.as_str());
-    let mut rows = Vec::new();
-    if projects.projects.is_empty() {
-        rows.push(group_row(vec![nodes::text(
-            "No workspaces yet — add a folder path below.",
-            TextSize::Xs,
-            UiTone::Muted,
-        )]));
-    } else {
-        for (idx, project) in projects.projects.iter().enumerate() {
-            if idx > 0 {
-                rows.push(UiNode::Divider);
-            }
-            rows.push(project_row(project, active_id == Some(project.id.as_str())));
-        }
-    }
-    rows.push(UiNode::Divider);
-    rows.push(group_row(vec![add_project_row()]));
-    let group = nodes::boxed(settings_group_style(), rows);
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(16),
-            ..NodeStyle::default()
-        },
-        vec![
-            section_title(
-                "Local Workspaces",
-                "Project folders available to local threads for file edits, search, shell commands, and Git diffs.",
-            ),
-            group,
-        ],
-    )
-}
-
-fn project_row(project: &ProjectInfo, active: bool) -> UiNode {
-    let subtitle = match &project.git_branch {
-        Some(branch) => format!("{} · {branch}", project.root_path),
-        None => project.root_path.clone(),
-    };
-    let badge = if active {
-        Some("Active".to_owned())
-    } else {
-        project.git_branch.clone()
-    };
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            padding_x: Some(8),
-            padding_y: Some(6),
-            ..NodeStyle::default()
-        },
-        vec![UiNode::ListItem {
-            id: format!("settings-project-{}", project.id),
-            icon: Some("folder".to_owned()),
-            title: project.name.clone(),
-            subtitle: Some(subtitle),
-            trailing: None,
-            badge,
-            active,
-            service: SERVICE.to_owned(),
-            plugin_id: ID.to_owned(),
-            action_id: "set_project".to_owned(),
-            payload: json!({ "project_id": &project.id }),
-        }],
-    )
-}
-
-fn add_project_row() -> UiNode {
-    let input_wrap = nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            flex_grow: Some(1),
-            ..NodeStyle::default()
-        },
-        vec![UiNode::TextInput {
-            field_id: "workspace_path".to_owned(),
-            placeholder: "/path/to/project".to_owned(),
-            value: String::new(),
-            icon: Some("folder-plus".to_owned()),
-            shortcut_hint: None,
-            masked: false,
-            service: SERVICE.to_owned(),
-            plugin_id: ID.to_owned(),
-            submit_action: Some("add_project".to_owned()),
-        }],
-    );
-    let button = Action::new("project-add", SERVICE, "add_project")
-        .icon("plus")
-        .label("Add")
-        .variant(ButtonVariant::Secondary)
-        .fields(&["workspace_path"])
-        .build();
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            gap: Some(8),
-            align: Some(Align::Center),
-            ..NodeStyle::default()
-        },
-        vec![input_wrap, button],
     )
 }
 
 pub(super) fn settings_group_style() -> NodeStyle {
     NodeStyle {
         axis: Axis::Vertical,
-        radius: Some(12),
+        radius: Some(10),
         bg: Some(SurfaceBg::Card),
         border: Some(BorderSide::All),
         ..NodeStyle::default()
@@ -492,86 +368,13 @@ pub(super) fn group_row(children: Vec<UiNode>) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(14),
+            gap: Some(8),
             padding_x: Some(16),
-            padding_y: Some(14),
+            padding_y: Some(12),
             ..NodeStyle::default()
         },
         children,
     )
-}
-
-fn appearance_section(studio: &StudioState) -> UiNode {
-    let heading = section_title("Appearance", "Choose a reading theme and window style.");
-    let themes = UiNode::Grid {
-        columns: 2,
-        gap: 14,
-        children: vec![
-            theme_choice(studio, "light", "Day"),
-            theme_choice(studio, "dark", "Night"),
-        ],
-    };
-    let titlebar_row = toggle_setting_row(ToggleRowSpec {
-        id: "settings-system-titlebar",
-        title: "System titlebar",
-        subtitle: "Show native OS window decorations instead of integrated Mac-style controls.",
-        checked: studio.use_system_titlebar,
-        service: "service.ui.shell",
-        action_id: "set_system_titlebar",
-    });
-    let artwork = toggle_setting_row(ToggleRowSpec {
-        id: "settings-artwork",
-        title: "Landscape artwork",
-        subtitle: "Show a landscape above the composer in new threads.",
-        checked: crate::art::enabled(studio),
-        service: SERVICE,
-        action_id: "set_artwork",
-    });
-    let card = nodes::boxed(
-        settings_group_style(),
-        vec![
-            group_row(vec![titlebar_row]),
-            UiNode::Divider,
-            group_row(vec![artwork]),
-        ],
-    );
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(16),
-            ..NodeStyle::default()
-        },
-        vec![heading, themes, card],
-    )
-}
-
-fn theme_choice(studio: &StudioState, mode: &str, label: &str) -> UiNode {
-    let active = studio.theme_mode == mode;
-    let mut copy = vec![nodes::bold(label, TextSize::Base, UiTone::Default)];
-    if active {
-        copy.push(nodes::icon("check", 16, UiTone::Accent));
-    }
-    UiNode::Clickable {
-        id: format!("theme-{mode}"),
-        active,
-        style: NodeStyle {
-            bg: Some(if active {
-                SurfaceBg::AccentSoft
-            } else {
-                SurfaceBg::Card
-            }),
-            ..settings_group_style()
-        },
-        service: "service.ui.theme".into(),
-        plugin_id: String::new(),
-        action_id: "set_mode".into(),
-        payload: json!({"mode":mode}),
-        context_menu: vec![],
-        children: vec![
-            crate::art::Scene::Cover(0).image(&format!("theme-preview-{mode}"), mode == "dark", 130),
-            group_row(vec![nodes::justify_row(8, Justify::Between, copy)]),
-        ],
-    }
 }
 
 struct ToggleRowSpec<'a> {
@@ -580,6 +383,7 @@ struct ToggleRowSpec<'a> {
     subtitle: &'a str,
     checked: bool,
     service: &'a str,
+    payload: Value,
     action_id: &'a str,
 }
 
@@ -603,7 +407,7 @@ fn toggle_setting_row(spec: ToggleRowSpec<'_>) -> UiNode {
         service: spec.service.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: spec.action_id.to_owned(),
-        payload: json!({}),
+        payload: spec.payload,
     };
     nodes::boxed(
         NodeStyle {
@@ -617,126 +421,44 @@ fn toggle_setting_row(spec: ToggleRowSpec<'_>) -> UiNode {
     )
 }
 
-fn permissions_section(perms: Option<&PermissionsView>) -> UiNode {
-    let heading = nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(4),
-            ..NodeStyle::default()
-        },
-        vec![
-            nodes::bold("Agent Self-Editing Permissions", TextSize::Lg, UiTone::Default),
-            nodes::text(
-                "Control which live UI and plugin-management capabilities Nacho can use. All scopes are enabled by default.",
-                TextSize::Xs,
-                UiTone::Muted,
-            ),
-        ],
-    );
-    let Some(view) = perms else {
-        let empty = nodes::boxed(
-            settings_group_style(),
-            vec![group_row(vec![nodes::text(
-                "No devtools permission provider is active. Enable the plugin-devtools plugin to grant live UI and plugin-management tools.",
-                TextSize::Sm,
-                UiTone::Muted,
-            )])],
-        );
-        return nodes::boxed(
-            NodeStyle {
-                axis: Axis::Vertical,
-                gap: Some(16),
-                ..NodeStyle::default()
-            },
-            vec![heading, empty],
-        );
-    };
-    let mut rows = Vec::new();
-    for (idx, scope) in view.scopes.iter().enumerate() {
-        if idx > 0 {
-            rows.push(UiNode::Divider);
-        }
-        rows.push(group_row(vec![permission_scope_row(scope)]));
-    }
-    let scopes_card = nodes::boxed(settings_group_style(), rows);
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(16),
-            ..NodeStyle::default()
-        },
-        vec![heading, scopes_card, permissions_recovery_card()],
-    )
-}
-
-fn permissions_recovery_card() -> UiNode {
-    let reset = Action::new(
-        "devtools-reset-overrides",
-        services::DEVTOOLS,
-        "reset_overrides",
-    )
-    .icon("rotate-ccw")
-    .label("Reset live UI overrides")
-    .variant(ButtonVariant::Secondary)
-    .build();
-    nodes::boxed(
-        settings_group_style(),
-        vec![group_row(vec![nodes::justify_row(
-            12,
-            Justify::Between,
-            vec![
-                nodes::boxed(
-                    NodeStyle {
-                        axis: Axis::Vertical,
-                        gap: Some(2),
-                        flex_grow: Some(1),
-                        ..NodeStyle::default()
-                    },
-                    vec![
-                        nodes::bold("Live UI Recovery", TextSize::Sm, UiTone::Default),
-                        nodes::text(
-                            "Clear theme patches, layout patches, and live surfaces applied by Nacho.",
-                            TextSize::Xs,
-                            UiTone::Muted,
-                        ),
-                    ],
-                ),
-                reset,
-            ],
-        )])],
-    )
-}
-
-fn permission_scope_row(scope: &PermissionScopeItem) -> UiNode {
+fn identity_row(icon: &str, title: &str, detail: &str, trailing: Option<UiNode>) -> UiNode {
     let copy = nodes::boxed(
         NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(2),
             flex_grow: Some(1),
-            ..NodeStyle::default()
+            gap: Some(4),
+            ..Default::default()
         },
         vec![
-            nodes::bold(&scope.label, TextSize::Sm, UiTone::Default),
-            nodes::text(&scope.description, TextSize::Xs, UiTone::Muted),
+            nodes::bold(title, TextSize::Sm, UiTone::Default),
+            nodes::text(detail, TextSize::Xs, UiTone::Muted),
         ],
     );
-    let toggle = UiNode::ToggleSwitch {
-        id: format!("devtools-scope-{}", scope.id),
-        label: None,
-        checked: scope.enabled,
-        service: services::DEVTOOLS.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "toggle_scope".to_owned(),
-        payload: json!({ "scope": scope.id }),
-    };
+    let mut children = vec![nodes::icon(icon, 16, UiTone::Muted), copy];
+    children.extend(trailing);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
             align: Some(Align::Center),
-            justify: Some(Justify::Between),
             gap: Some(12),
-            ..NodeStyle::default()
+            padding_x: Some(16),
+            padding_y: Some(12),
+            ..Default::default()
         },
-        vec![copy, toggle],
+        children,
+    )
+}
+
+fn feedback(message: &str, tone: UiTone) -> UiNode {
+    let icon = match tone {
+        UiTone::Success => "circle-check",
+        UiTone::Danger => "circle-alert",
+        _ => "clock",
+    };
+    nodes::row(
+        8,
+        vec![
+            nodes::icon(icon, 14, tone),
+            nodes::text(message, TextSize::Xs, tone),
+        ],
     )
 }

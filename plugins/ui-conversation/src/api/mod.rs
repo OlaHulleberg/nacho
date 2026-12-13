@@ -61,6 +61,9 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         | "set_permission_mode" | "toggle_pin_model" => provider_action(host, &request).await?,
         "set_runtime" | "set_default_runtime" => runtime_action(host, &request).await?,
         "set_project" | "add_project" => project_action(host, &request).await?,
+        "submit_workspace_folder" | "toggle_scope" | "reset_overrides" => {
+            settings_page::action(host, request).await?
+        }
         "set_artwork" => {
             let enabled = request.payload["checked"].as_bool().unwrap_or(true);
             update(host, |studio| {
