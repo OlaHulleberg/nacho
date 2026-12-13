@@ -1,150 +1,29 @@
 pub(crate) mod managed;
-use nacho_contracts::app_update::AvailableUpdate;
+pub(crate) mod strip;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, FontWeightSpec, Justify, NodeStyle, SurfaceBg,
-    TextSize, UiNode, UiTone,
+    Align, Axis, BorderSide, ButtonVariant, FontWeightSpec, NodeStyle, SurfaceBg, TextSize, UiNode,
+    UiTone,
 };
 use serde_json::Value;
 
-use crate::manifest::{ID, UI_SERVICE};
+use crate::manifest::{DEFAULT_FEED_URL, ID, UI_SERVICE, UI_SHELL_SERVICE};
 use crate::state::UpdaterState;
 
-pub(crate) fn render_sidebar_strip(update: &AvailableUpdate, has_pubkey: bool) -> UiNode {
-    let top_row = sidebar_top_row();
-    let bottom_row = sidebar_bottom_row(update, has_pubkey);
-    boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            padding_x: Some(8),
-            padding_y: Some(6),
-            ..NodeStyle::default()
-        },
-        vec![boxed(
-            NodeStyle {
-                axis: Axis::Vertical,
-                gap: Some(6),
-                padding_x: Some(10),
-                padding_y: Some(8),
-                bg: Some(SurfaceBg::Card),
-                border: Some(BorderSide::All),
-                radius: Some(8),
-                ..NodeStyle::default()
-            },
-            vec![top_row, bottom_row],
-        )],
-    )
-}
-
-fn sidebar_top_row() -> UiNode {
-    let dismiss = UiNode::ActionButton {
-        id: "app-updater-sidebar-dismiss".to_owned(),
-        label: None,
-        icon: Some("x".to_owned()),
-        tooltip: Some("Dismiss".to_owned()),
-        variant: ButtonVariant::Ghost,
-        service: UI_SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "dismiss_banner".to_owned(),
-        payload: Value::Null,
-        field_ids: Vec::new(),
+fn settings_link(id: String, tab: &str, label: &str, icon: &str, tooltip: &str) -> UiNode {
+    UiNode::ActionButton {
+        id,
+        label: Some(label.into()),
+        icon: Some(icon.into()),
+        tooltip: Some(tooltip.into()),
+        variant: ButtonVariant::Secondary,
+        service: UI_SHELL_SERVICE.into(),
+        plugin_id: "nacho.ui.shell".into(),
+        action_id: "set_view".into(),
+        payload: serde_json::json!({"view":"settings","tab":tab}),
+        field_ids: vec![],
         disabled: false,
         loading: false,
-    };
-    let top_left = boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            gap: Some(6),
-            align: Some(Align::Center),
-            flex_grow: Some(1),
-            ..NodeStyle::default()
-        },
-        vec![
-            UiNode::StatusDot {
-                tone: UiTone::Accent,
-                size: Some(6),
-            },
-            rich_text("Nacho update", TextSize::Xs, UiTone::Default, true),
-        ],
-    );
-    boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            gap: Some(4),
-            align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            ..NodeStyle::default()
-        },
-        vec![top_left, dismiss],
-    )
-}
-
-fn sidebar_bottom_row(update: &AvailableUpdate, has_pubkey: bool) -> UiNode {
-    let subtitle = format!("v{} → v{}", update.current_version, update.version);
-    let mut bottom_children = vec![boxed(
-        NodeStyle {
-            flex_grow: Some(1),
-            ..NodeStyle::default()
-        },
-        vec![rich_text(&subtitle, TextSize::Xs, UiTone::Muted, false)],
-    )];
-    if has_pubkey {
-        bottom_children.push(btn(
-            "app-updater-sidebar-install",
-            "Update",
-            "download",
-            ButtonVariant::Primary,
-            "install_update",
-        ));
     }
-    boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            gap: Some(8),
-            align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            ..NodeStyle::default()
-        },
-        bottom_children,
-    )
-}
-
-pub(crate) fn render_compact_strip(update: &AvailableUpdate, has_pubkey: bool) -> UiNode {
-    let tooltip = format!(
-        "Update Nacho (v{} → v{})",
-        update.current_version, update.version
-    );
-    let inner = if has_pubkey {
-        UiNode::ActionButton {
-            id: "app-updater-rail-install".to_owned(),
-            label: None,
-            icon: Some("download".to_owned()),
-            tooltip: Some(tooltip),
-            variant: ButtonVariant::Icon,
-            service: UI_SERVICE.to_owned(),
-            plugin_id: ID.to_owned(),
-            action_id: "install_update".to_owned(),
-            payload: Value::Null,
-            field_ids: Vec::new(),
-            disabled: false,
-            loading: false,
-        }
-    } else {
-        UiNode::Icon {
-            name: "download".to_owned(),
-            size: Some(15),
-            tone: UiTone::Accent,
-            color: None,
-        }
-    };
-    boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            padding_y: Some(4),
-            align: Some(Align::Center),
-            ..NodeStyle::default()
-        },
-        vec![inner],
-    )
 }
 
 fn boxed(style: NodeStyle, children: Vec<UiNode>) -> UiNode {
@@ -168,14 +47,12 @@ fn rich_text(value: &str, size: TextSize, tone: UiTone, bold: bool) -> UiNode {
 pub(crate) fn render_settings_page(
     st: &UpdaterState,
     entries: &[crate::managed::Entry],
+    setup: Option<&str>,
     notice: Option<&nacho_contracts::managed_updates::ManagedUpdateNotice>,
 ) -> UiNode {
     let mut children = vec![render_header(), render_status_card(st)];
-    if let Some(notice) = notice {
-        children.push(managed::notice(notice, false));
-    }
-    if !entries.is_empty() {
-        children.push(managed::section(entries));
+    if !entries.is_empty() || notice.is_some() {
+        children.push(managed::section(entries, setup, notice));
     }
     children.push(render_config_card(st));
     if let Some(upd) = &st.available
@@ -191,8 +68,6 @@ pub(crate) fn render_settings_page(
         style: NodeStyle {
             axis: Axis::Vertical,
             gap: Some(16),
-            padding_x: Some(24),
-            padding_y: Some(20),
             ..NodeStyle::default()
         },
         children,
@@ -215,8 +90,7 @@ fn render_header() -> UiNode {
                 weight: Some(FontWeightSpec::Semibold),
             },
             UiNode::Text {
-                value: "Check for signed Nacho desktop releases and install updates in-app."
-                    .to_owned(),
+                value: "Check for signed releases of the Nacho desktop app.".to_owned(),
                 tone: UiTone::Muted,
                 bold: false,
             },
@@ -224,56 +98,77 @@ fn render_header() -> UiNode {
     }
 }
 
-fn status_env_summary(st: &UpdaterState) -> (String, String, bool, Option<String>) {
-    match &st.last_env {
-        Some(env) => {
-            let target = env.target.as_deref().unwrap_or("unknown");
-            (
-                format!("v{} ({target})", env.current_version),
-                env.install_kind.label().to_owned(),
-                env.self_update_supported,
-                env.managed_hint.clone(),
-            )
-        }
-        None => (
-            "Remote / Web runtime".to_owned(),
-            "Not applicable".to_owned(),
-            false,
-            Some(
-                "Desktop app updates are only available when running the local desktop app."
-                    .to_owned(),
-            ),
-        ),
-    }
-}
-
 fn render_status_card(st: &UpdaterState) -> UiNode {
-    let (version_label, install_label, can_install, managed_hint) = status_env_summary(st);
-    let mut rows = vec![UiNode::Row {
-        gap: 8,
-        children: vec![
-            UiNode::Text {
-                value: format!("Current version: {version_label}"),
-                tone: UiTone::Default,
-                bold: true,
-            },
-            UiNode::Badge {
-                label: install_label,
-                tone: UiTone::Muted,
-            },
-        ],
-    }];
-    if let Some(hint) = managed_hint {
-        rows.push(text_line(hint, UiTone::Muted));
-    }
-    if let Some(msg) = &st.status_message {
-        rows.push(text_line(msg.clone(), UiTone::Success));
+    let Some(env) = &st.last_env else {
+        return card(vec![text_line(
+            "Check for updates in the local desktop app.".into(),
+            UiTone::Muted,
+        )]);
+    };
+    let mut rows = vec![version_row(env)];
+    if let Some(hint) = &env.managed_hint {
+        rows.push(text_line(hint.clone(), UiTone::Muted));
     }
     if let Some(err) = &st.last_error {
         rows.push(text_line(err.clone(), UiTone::Danger));
+    } else if let Some(msg) = &st.status_message {
+        rows.push(text_line(msg.clone(), UiTone::Success));
     }
-    rows.push(render_status_actions(st, can_install));
+    if let Some(update) = st.installable_update() {
+        rows.push(UiNode::Row {
+            gap: 0,
+            children: vec![strip::install(update, "app-updater-install", false)],
+        });
+    }
+    if env.self_update_supported {
+        rows.push(UiNode::ToggleSwitch {
+            id: "app-updater-toggle-auto".to_owned(),
+            label: Some("Auto-check on launch".to_owned()),
+            checked: st.auto_check,
+            service: UI_SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "toggle_auto_check".to_owned(),
+            payload: Value::Null,
+        });
+    }
     card(rows)
+}
+
+fn version_row(env: &nacho_contracts::app_update::AppEnvironment) -> UiNode {
+    let mut platform = env.install_kind.label().to_owned();
+    if let Some(target) = &env.target {
+        platform.push_str(&format!(" · {target}"));
+    }
+    let version = format!("Nacho v{}", env.current_version);
+    let details = boxed(
+        NodeStyle {
+            flex_grow: Some(1),
+            gap: Some(4),
+            ..Default::default()
+        },
+        vec![
+            rich_text(&version, TextSize::Base, UiTone::Default, true),
+            rich_text(&platform, TextSize::Xs, UiTone::Muted, false),
+        ],
+    );
+    boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            gap: Some(8),
+            align: Some(Align::Center),
+            ..Default::default()
+        },
+        vec![
+            details,
+            btn(
+                "app-updater-check",
+                "Check for updates",
+                "refresh-cw",
+                ButtonVariant::Secondary,
+                "check_updates",
+            ),
+        ],
+    )
 }
 
 fn text_line(value: String, tone: UiTone) -> UiNode {
@@ -284,88 +179,66 @@ fn text_line(value: String, tone: UiTone) -> UiNode {
     }
 }
 
-fn render_status_actions(st: &UpdaterState, can_install: bool) -> UiNode {
-    let mut buttons = vec![btn(
-        "app-updater-check",
-        "Check for updates",
-        "refresh-cw",
-        ButtonVariant::Secondary,
-        "check_updates",
-    )];
-    if let Some(upd) = &st.available
-        && can_install
-        && !st.effective_pubkey().is_empty()
-    {
-        let label = format!("Install v{} & Restart", upd.version);
-        buttons.push(btn(
-            "app-updater-install",
-            &label,
-            "download",
-            ButtonVariant::Primary,
-            "install_update",
-        ));
-    }
-    buttons.push(UiNode::ToggleSwitch {
-        id: "app-updater-toggle-auto".to_owned(),
-        label: Some("Auto-check on launch".to_owned()),
-        checked: st.auto_check,
-        service: UI_SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "toggle_auto_check".to_owned(),
-        payload: Value::Null,
-    });
-    UiNode::Row {
-        gap: 8,
-        children: buttons,
-    }
-}
-
 fn render_config_card(st: &UpdaterState) -> UiNode {
     let fields = vec![
         "app_updater_feed_url".to_owned(),
         "app_updater_pubkey".to_owned(),
     ];
-    card(vec![
-        UiNode::Text {
-            value: "Release Feed".to_owned(),
-            tone: UiTone::Default,
-            bold: true,
-        },
-        text_line("Manifest URL (latest.json)".to_owned(), UiTone::Muted),
-        input_field(
-            "app_updater_feed_url",
-            "https://github.com/OlaHulleberg/nacho/releases/download/desktop-latest/latest.json",
-            st.effective_feed_url(),
+    let overrides = st.effective_feed_url() != DEFAULT_FEED_URL
+        || st.effective_pubkey() != crate::manifest::default_pubkey().trim();
+    UiNode::Collapsible {
+        id: "app-updater-advanced".into(),
+        title: "Advanced".into(),
+        subtitle: Some(
+            if overrides {
+                "Custom release settings"
+            } else {
+                "Release feed and signing key"
+            }
+            .into(),
         ),
-        text_line(
-            "Minisign Public Key (optional override)".to_owned(),
-            UiTone::Muted,
-        ),
-        input_field(
-            "app_updater_pubkey",
-            "Uses bundled release public key when empty",
-            st.pubkey.clone(),
-        ),
-        UiNode::Row {
-            gap: 8,
-            children: vec![
-                btn_fields(
-                    "app-updater-save-config",
-                    "Save feed",
-                    "check",
-                    "save_config",
-                    fields,
-                ),
-                btn(
-                    "app-updater-reset-feed",
-                    "Reset default",
-                    "rotate-ccw",
-                    ButtonVariant::Ghost,
-                    "reset_feed",
-                ),
-            ],
-        },
-    ])
+        trailing: None,
+        icon: None,
+        tone: UiTone::Default,
+        default_open: false,
+        live: false,
+        children: vec![
+            text_line("Release feed URL (latest.json)".to_owned(), UiTone::Muted),
+            input_field(
+                "app_updater_feed_url",
+                DEFAULT_FEED_URL,
+                st.effective_feed_url(),
+            ),
+            text_line(
+                "Minisign Public Key (optional override)".to_owned(),
+                UiTone::Muted,
+            ),
+            input_field(
+                "app_updater_pubkey",
+                "Uses bundled release public key when empty",
+                st.pubkey.clone(),
+            ),
+            UiNode::Row {
+                gap: 8,
+                children: vec![
+                    btn_fields(
+                        "app-updater-save-config",
+                        "Save feed",
+                        "check",
+                        "save_config",
+                        fields,
+                    ),
+                    btn(
+                        "app-updater-reset-feed",
+                        "Reset feed URL",
+                        "rotate-ccw",
+                        ButtonVariant::Ghost,
+                        "reset_feed",
+                    ),
+                ],
+            },
+        ],
+    }
 }
 
 fn input_field(field_id: &str, placeholder: &str, value: String) -> UiNode {

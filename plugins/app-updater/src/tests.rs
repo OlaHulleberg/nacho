@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod updates;
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -37,6 +39,13 @@ impl MockHost {
         }
     }
 
+    fn respond(&self, service: &str, method: &str, value: Value) {
+        self.kv
+            .lock()
+            .unwrap()
+            .insert((service.into(), method.into()), value);
+    }
+
     fn set_update(&self, update: Option<AvailableUpdate>) {
         *self.next_update.lock().unwrap() = update;
     }
@@ -62,13 +71,6 @@ impl Host for MockHost {
             .unwrap()
             .push((service.to_owned(), method.to_owned(), input.clone()));
         let res = match (service, method) {
-            (services::PLUGIN_REPOS, "get_update_notice") => Ok(self
-                .kv
-                .lock()
-                .unwrap()
-                .get(&("repos".into(), "notice".into()))
-                .cloned()
-                .unwrap_or_default()),
             (services::STORAGE, "kv_get") => {
                 let req: KvGetReq = serde_json::from_value(input).unwrap();
                 let value = self
@@ -101,12 +103,22 @@ impl Host for MockHost {
             ("service.ui.shell", "register_settings_section" | "register_slot_provider") => {
                 Ok(Value::Null)
             }
-            _ => Err(HostError::new(
-                "unknown_method",
-                format!("unexpected call {service}.{method}"),
-            )),
+            _ => self
+                .kv
+                .lock()
+                .unwrap()
+                .get(&(service.into(), method.into()))
+                .cloned()
+                .ok_or_else(|| {
+                    HostError::new("unknown_method", format!("unexpected call {service}.{method}"))
+                }),
         };
-        Box::pin(async move { res })
+        Box::pin(async move {
+            if method == "check_update" {
+                tokio::task::yield_now().await;
+            }
+            res
+        })
     }
 
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
@@ -278,15 +290,15 @@ async fn check_update_persists_renders_banner_emits_slot_ids_and_clears_after_up
 async fn active_managed_progress_renders_without_discovery_or_provider_calls() {
     let host = MockHost::new(appimage_env("0.1.0"));
     api::mount(&host).await.unwrap();
-    let key = ("repos".into(), "notice".into());
     for running in [true, false] {
         let message = if running {
             "Updating runtime…"
         } else {
             "Failed: runtime busy"
         };
-        host.kv.lock().unwrap().insert(
-            key.clone(),
+        host.respond(
+            services::PLUGIN_REPOS,
+            "get_update_notice",
             json!({
                 "message":message, "running":running, "warning":!running,
             }),

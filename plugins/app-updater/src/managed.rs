@@ -1,5 +1,6 @@
 use nacho_contracts::managed_updates::{
-    ListManagedUpdatesReq, ListManagedUpdatesRes, ManagedUpdate, ManagedUpdateReq, ManagedUpdateRes,
+    ListManagedUpdatesReq, ListManagedUpdatesRes, ManagedUpdate, ManagedUpdateReq,
+    ManagedUpdateRes, UpdateStatus,
 };
 use nacho_contracts::services;
 use nacho_contracts::ui::UiActionRes;
@@ -52,6 +53,36 @@ pub(crate) async fn list<H: Host>(host: &H, sidebar_only: bool) -> Vec<Entry> {
             .then(a.item.label.cmp(&b.item.label))
     });
     entries
+}
+
+pub(crate) async fn setup_tab<H: Host>(host: &H, entries: &[Entry]) -> Option<String> {
+    if !entries
+        .iter()
+        .any(|entry| entry.item.status == UpdateStatus::Unavailable)
+    {
+        return None;
+    }
+    let extensions = host
+        .call(
+            crate::manifest::UI_SHELL_SERVICE,
+            "list_extensions",
+            Value::Null,
+        )
+        .await
+        .ok()?;
+    let sections = extensions["settings_sections"].as_array()?;
+    ["hosts", "agents", "acp-agents", "compute"]
+        .into_iter()
+        .find_map(|tab| {
+            sections.iter().find(|section| {
+                section["id"] == tab
+                    || section["replaces"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|id| id == tab))
+            })?["id"]
+                .as_str()
+                .map(str::to_owned)
+        })
 }
 
 pub(crate) async fn action<H: Host>(host: &H, method: &str, payload: &Value) -> UiActionRes {

@@ -73,19 +73,19 @@ impl UpdaterState {
         }
     }
 
-    pub(crate) fn visible_banner_update(&self) -> Option<&AvailableUpdate> {
+    pub(crate) fn installable_update(&self) -> Option<&AvailableUpdate> {
+        let env = self.last_env.as_ref()?;
         let update = self.available.as_ref()?;
-        if self.dismissed_version.as_deref() == Some(update.version.as_str()) {
-            return None;
-        }
-        if self
-            .last_env
-            .as_ref()
-            .is_some_and(|env| !env.self_update_supported)
-        {
-            return None;
-        }
-        Some(update)
+        (env.self_update_supported
+            && update.current_version == env.current_version
+            && update.version != env.current_version
+            && !self.effective_pubkey().is_empty())
+        .then_some(update)
+    }
+
+    pub(crate) fn visible_banner_update(&self) -> Option<&AvailableUpdate> {
+        self.installable_update()
+            .filter(|update| self.dismissed_version.as_deref() != Some(&update.version))
     }
 }
 
@@ -157,12 +157,18 @@ mod tests {
             self_update_supported: true,
             managed_hint: None,
         });
-        assert_eq!(st.visible_banner_update().map(|u| u.version.as_str()), Some("0.2.0"));
+        assert_eq!(
+            st.visible_banner_update().map(|u| u.version.as_str()),
+            Some("0.2.0")
+        );
 
         st.dismissed_version = Some("0.2.0".to_owned());
         assert!(st.visible_banner_update().is_none());
 
         st.available = Some(sample_update("0.3.0"));
-        assert_eq!(st.visible_banner_update().map(|u| u.version.as_str()), Some("0.3.0"));
+        assert_eq!(
+            st.visible_banner_update().map(|u| u.version.as_str()),
+            Some("0.3.0")
+        );
     }
 }
