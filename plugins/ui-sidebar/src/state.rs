@@ -17,8 +17,26 @@ pub(crate) struct SidebarUiState {
     pub archived_open: bool,
     pub search_open: bool,
     pub rename: Option<String>,
-    pub archiving_session_id: Option<String>,
+    pub undo: Option<ArchiveUndo>,
+    pub archive_revision: u64,
+    pub search_cursor: usize,
     pub search_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ArchiveUndo {
+    pub session_id: String,
+    pub reopen: bool,
+}
+
+impl SidebarUiState {
+    pub(crate) fn title_field(&self, id: &str) -> String {
+        if self.search_epoch == 0 {
+            format!("title-{id}")
+        } else {
+            format!("title-{id}-{}", self.search_epoch)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,12 +71,6 @@ impl Default for StudioState {
             preferences: Default::default(),
             status_banner: None,
         }
-    }
-}
-
-impl StudioState {
-    pub(crate) fn is_dark(&self) -> bool {
-        self.theme_mode != "light"
     }
 }
 

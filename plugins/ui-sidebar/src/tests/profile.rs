@@ -30,21 +30,21 @@ fn profile_items(host: &FakeHost) -> Option<Vec<DropdownItem>> {
     Some(items)
 }
 
-fn github_account(status: &str) -> Value {
+fn account_fixture(status: &str) -> Value {
     json!({
         "accounts": [{
-            "id": "github",
-            "plugin_id": "nacho.account.github",
-            "service": "service.account.github",
-            "label": "GitHub",
-            "icon": "github",
+            "id": "directory",
+            "plugin_id": "nacho.account.directory",
+            "service": "service.account.directory",
+            "label": "Directory",
+            "icon": "user",
             "status": status,
-            "identity": (status == "signed_in").then_some("octocat"),
+            "identity": (status == "signed_in").then_some("Workspace member"),
             "detail": null,
             "sign_in_action": "sign_in",
             "sign_out_action": "sign_out"
         }],
-        "primary_id": "github"
+        "primary_id": "directory"
     })
 }
 
@@ -65,10 +65,7 @@ fn assert_no_clutter(items: &[DropdownItem]) {
             item.label
         );
         if let Some(group) = item.group.as_deref() {
-            assert!(
-                !removed_groups.contains(&group),
-                "unexpected group {group}"
-            );
+            assert!(!removed_groups.contains(&group), "unexpected group {group}");
         }
     }
 }
@@ -78,15 +75,18 @@ fn expanded_sidebar_profile_menu_has_settings_dynamic_views_and_sign_out() {
     let host = FakeHost::default();
     host.seed_shell_view("usage", "Usage", "bar-chart-2", Some("Token usage"));
     host.seed_shell_view("plugins", "Plugins", "puzzle", None);
-    host.seed_accounts(github_account("signed_in"));
+    host.seed_accounts(account_fixture("signed_in"));
     let items = profile_items(&host).expect("profile drop-up");
     assert_no_clutter(&items);
     let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
-    assert_eq!(labels, ["Settings", "Usage", "Sign out of GitHub"]);
+    assert_eq!(labels, ["Settings", "Usage", "Sign out of Directory"]);
 
     assert_eq!(items[0].service, "service.ui.shell");
     assert_eq!(items[0].action_id, "set_view");
-    assert_eq!(items[0].payload, json!({"view": "settings", "tab": "appearance"}));
+    assert_eq!(
+        items[0].payload,
+        json!({"view": "settings", "tab": "appearance"})
+    );
     assert_eq!(items[0].divider, MenuDivider::None);
 
     assert_eq!(items[1].id, "nav-usage");
@@ -94,7 +94,7 @@ fn expanded_sidebar_profile_menu_has_settings_dynamic_views_and_sign_out() {
     assert_eq!(items[1].payload, json!({"view": "usage"}));
     assert_eq!(items[1].divider, MenuDivider::None);
 
-    assert_eq!(items[2].id, "account-signout-github");
+    assert_eq!(items[2].id, "account-signout-directory");
     assert_eq!(items[2].divider, MenuDivider::Before);
     assert_eq!(items[2].tone, UiTone::Danger);
     assert!(items[2].group.is_none());
@@ -103,7 +103,7 @@ fn expanded_sidebar_profile_menu_has_settings_dynamic_views_and_sign_out() {
 #[test]
 fn profile_menu_supports_sign_in_active_views_and_clean_degradation() {
     let host = FakeHost::default();
-    host.seed_accounts(github_account("signed_out"));
+    host.seed_accounts(account_fixture("signed_out"));
     host.store.lock().expect("store").insert(
         ("ui_state".into(), "studio".into()),
         json!({"theme_mode": "light", "active_view": "settings", "settings_tab": "agents"}),
@@ -111,7 +111,7 @@ fn profile_menu_supports_sign_in_active_views_and_clean_degradation() {
     let items = profile_items(&host).expect("profile drop-up");
     assert_no_clutter(&items);
     let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
-    assert_eq!(labels, ["Settings", "Sign in to GitHub"]);
+    assert_eq!(labels, ["Settings", "Sign in to Directory"]);
     assert!(items[0].active);
     assert_eq!(items[1].divider, MenuDivider::Before);
     assert!(items[1].group.is_none());

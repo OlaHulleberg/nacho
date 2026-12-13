@@ -1,5 +1,8 @@
+mod icons;
 pub(crate) mod navigation;
 mod profile;
+pub(crate) mod search;
+use icons::ThreadIcons;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,10 +32,10 @@ pub(crate) const SURFACE_ID: &str = "nacho.ui.sidebar.left-rail";
 
 struct ThreadMeta<'a> {
     studio: &'a StudioState,
-    sidebar_ui: &'a SidebarUiState,
+    now: u64,
     runtimes: &'a RuntimeView,
     projects: &'a ProjectView,
-    provider_icon: Option<&'a str>,
+    icons: &'a ThreadIcons,
     child_counts: &'a BTreeMap<String, usize>,
     running_ids: &'a BTreeSet<String>,
     active_root_id: Option<&'a str>,
@@ -44,7 +47,7 @@ struct ThreadListInput<'a> {
     sessions: &'a [SessionMeta],
     runtimes: &'a RuntimeView,
     projects: &'a ProjectView,
-    provider_icon: Option<&'a str>,
+    icons: &'a ThreadIcons,
     running_ids: &'a BTreeSet<String>,
 }
 
@@ -74,52 +77,53 @@ struct RenderSlotRes {
 }
 
 pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
-    let (studio, (runtimes, accounts)) =
-        join2(state::load(host), join2(runtime::load(host), load_accounts(host))).await;
+    let (studio, (runtimes, accounts)) = join2(
+        state::load(host),
+        join2(runtime::load(host), load_accounts(host)),
+    )
+    .await;
     let studio = studio?;
     let (views, sidebar_ui) = join2(load_shell_views(host), state::load_sidebar_ui(host)).await;
     let dock = profile::dock(&studio, &runtimes, &accounts, &views);
+    let needs_data = studio.sidebar_open || sidebar_ui.search_open || sidebar_ui.rename.is_some();
+    let (mut sessions, projects) = if needs_data {
+        join2(load_sessions(host), projects::load(host)).await
+    } else {
+        Default::default()
+    };
+    navigation::apply_titles(&studio, &mut sessions);
     let mut root = if studio.sidebar_open {
-        let ((mut sessions, projects), (provider_icon, updates)) = join2(
-            join2(load_sessions(host), projects::load(host)),
-            join2(load_provider_icon(host), navigation::updates(host)),
+        let (icons, (updates, running_ids)) = join2(
+            ThreadIcons::load(host),
+            join2(
+                navigation::updates(host),
+                load_running_sessions(host, &sessions),
+            ),
         )
         .await;
-        navigation::apply_titles(&studio, &mut sessions);
-        let running_ids = load_running_sessions(host, &sessions).await;
         let list_input = ThreadListInput {
             studio: &studio,
             sidebar_ui: &sidebar_ui,
             sessions: &sessions,
             runtimes: &runtimes,
             projects: &projects,
-            provider_icon: provider_icon.as_deref(),
+            icons: &icons,
             running_ids: &running_ids,
         };
-        let (top_ext, footer_ext) = join2(
-            load_shell_slot(host, "sidebar_top"),
-            load_shell_slot(host, "sidebar_footer"),
-        )
-        .await;
-        let mut children = vec![top_bar()];
-        children.extend(top_ext);
-        children.push(navigation::action_bar(&studio, &sidebar_ui));
-        children.push(navigation::customize_button(&studio, updates));
-        children.push(threads(&list_input));
-        if let Some(archived) = archived_dock(&list_input) {
-            children.push(archived);
-        }
-        children.extend(footer_ext);
-        children.push(dock);
-        nodes::panel(children)
+        expanded_rail(host, &list_input, updates, dock).await
     } else {
         let compact_footer = load_shell_slot(host, "sidebar_footer_compact").await;
-        compact_rail(&studio, compact_footer, dock)
+        compact_rail(compact_footer, dock)
     };
     if (sidebar_ui.search_open || sidebar_ui.rename.is_some())
         && let UiNode::Box { children, .. } = &mut root
     {
-        children.push(navigation::modal(host, &studio, &sidebar_ui).await);
+        children.push(navigation::modal(
+            &studio,
+            &sidebar_ui,
+            &sessions,
+            &projects,
+        ));
     }
     Ok(UiSurface {
         id: SURFACE_ID.to_owned(),
@@ -130,10 +134,39 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
     })
 }
 
+async fn expanded_rail<H: Host>(
+    host: &H,
+    input: &ThreadListInput<'_>,
+    updates: u64,
+    dock: UiNode,
+) -> UiNode {
+    let (top_ext, footer_ext) = join2(
+        load_shell_slot(host, "sidebar_top"),
+        load_shell_slot(host, "sidebar_footer"),
+    )
+    .await;
+    let mut children = vec![top_bar()];
+    children.extend(top_ext);
+    children.push(navigation::action_bar(input.studio, input.sidebar_ui));
+    children.push(navigation::customize_button(input.studio, updates));
+    children.push(threads(input));
+    if let Some(archived) = archived_dock(input) {
+        children.push(archived);
+    }
+    children.extend(footer_ext);
+    children.push(dock);
+    nodes::panel(children)
+}
+
 async fn load_shell_slot<H: Host>(host: &H, slot: &str) -> Vec<UiNode> {
-    call_json::<_, _, RenderSlotRes>(host, "service.ui.shell", "render_slot", &json!({ "slot": slot }))
-        .await
-        .map_or_else(|_| Vec::new(), |res| res.nodes)
+    call_json::<_, _, RenderSlotRes>(
+        host,
+        "service.ui.shell",
+        "render_slot",
+        &json!({ "slot": slot }),
+    )
+    .await
+    .map_or_else(|_| Vec::new(), |res| res.nodes)
 }
 
 async fn load_shell_views<H: Host>(host: &H) -> Vec<ShellViewExt> {
@@ -148,7 +181,7 @@ async fn load_accounts<H: Host>(host: &H) -> ListAccountsRes {
         .unwrap_or_default()
 }
 
-fn compact_rail(studio: &StudioState, footer_ext: Vec<UiNode>, dock: UiNode) -> UiNode {
+fn compact_rail(footer_ext: Vec<UiNode>, dock: UiNode) -> UiNode {
     let expand_bar = nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -176,28 +209,19 @@ fn compact_rail(studio: &StudioState, footer_ext: Vec<UiNode>, dock: UiNode) -> 
             ..NodeStyle::default()
         },
         vec![
-            Action::new("rail-new-thread", SERVICE, "new_thread")
-                .icon("square-pen")
-                .tooltip("New thread (Ctrl+N)")
+            navigation::search_button(),
+            navigation::workspaces_button(),
+            navigation::new_thread_button(),
+            Action::new("rail-customize", "service.ui.shell", "set_view")
+                .icon("puzzle")
+                .tooltip("Customize")
                 .variant(ButtonVariant::Icon)
-                .payload(json!({}))
-                .build(),
-            Action::new("rail-project-switch", "service.ui.shell", "set_view")
-                .icon("folder")
-                .tooltip("Projects")
-                .variant(ButtonVariant::Icon)
-                .payload(json!({ "view": "settings", "tab": "workspaces" }))
-                .build(),
-            Action::new("rail-search", SERVICE, "open_search")
-                .icon("search")
-                .tooltip("Search (Ctrl+K)")
-                .variant(ButtonVariant::Icon)
+                .payload(json!({"view":"plugins"}))
                 .build(),
         ],
     );
     let mut children = vec![expand_bar, top_actions, UiNode::Spacer];
     children.extend(footer_ext);
-    children.push(profile::compact_actions(studio));
     children.push(dock);
     nodes::compact_panel(children)
 }
@@ -219,24 +243,14 @@ pub(crate) async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
     sessions
 }
 
-async fn load_provider_icon<H: Host>(host: &H) -> Option<String> {
-    let state: ProviderStateRes =
-        call_json(host, services::PROVIDERS, "get_state", &Value::Null)
-            .await
-            .ok()?;
-    state
-        .providers
-        .iter()
-        .find(|preset| preset.id == state.active_provider_id)
-        .and_then(|preset| preset.icon.clone())
-}
-
 async fn load_running_sessions<H: Host>(host: &H, sessions: &[SessionMeta]) -> BTreeSet<String> {
     let list_req = KvListReq {
         namespace: "loop_status".to_owned(),
         prefix: String::new(),
     };
-    if let Ok(res) = call_json::<_, _, KvListRes>(host, services::STORAGE, "kv_list", &list_req).await {
+    if let Ok(res) =
+        call_json::<_, _, KvListRes>(host, services::STORAGE, "kv_list", &list_req).await
+    {
         return res
             .entries
             .into_iter()
@@ -324,19 +338,31 @@ fn expand_running_to_roots(
     active
 }
 
+impl ThreadListInput<'_> {
+    fn query(&self) -> String {
+        if self.sidebar_ui.search_open {
+            String::new()
+        } else {
+            self.studio.search_query.trim().to_lowercase()
+        }
+    }
+}
+
 fn threads(input: &ThreadListInput<'_>) -> UiNode {
-    let query = input.studio.search_query.to_lowercase();
-    let archiving = input.sidebar_ui.archiving_session_id.as_deref();
-    let mut matched: Vec<&SessionMeta> = input
+    let query = input.query();
+    let matched: Vec<&SessionMeta> = input
         .sessions
         .iter()
         .filter(|session| {
             !session.is_subagent()
-                && (!session.archived || archiving == Some(session.id.as_str()))
-                && matches_thread(session, input.projects.project_name_for(&session.id), &query)
+                && !session.archived
+                && matches_thread(
+                    session,
+                    input.projects.project_name_for(&session.id),
+                    &query,
+                )
         })
         .collect();
-    matched.sort_by(|left, right| compare_sessions_newest_first(left, right));
     let child_counts = count_running_subagents(input.sessions, input.running_ids);
     let effective_running = expand_running_to_roots(input.sessions, input.running_ids);
     let meta = build_thread_meta(input, &child_counts, &effective_running);
@@ -377,10 +403,10 @@ fn build_thread_meta<'a>(
         .map(|id| root_ancestor(id, input.sessions));
     ThreadMeta {
         studio: input.studio,
-        sidebar_ui: input.sidebar_ui,
+        now: search::now_ms(),
         runtimes: input.runtimes,
         projects: input.projects,
-        provider_icon: input.provider_icon,
+        icons: input.icons,
         child_counts,
         running_ids: effective_running,
         active_root_id: active_root,
@@ -388,22 +414,52 @@ fn build_thread_meta<'a>(
 }
 
 fn archived_dock(input: &ThreadListInput<'_>) -> Option<UiNode> {
-    let query = input.studio.search_query.to_lowercase();
-    let mut archived: Vec<&SessionMeta> = input
+    let query = input.query();
+    let archived: Vec<&SessionMeta> = input
         .sessions
         .iter()
         .filter(|session| {
             !session.is_subagent()
                 && session.archived
-                && matches_thread(session, input.projects.project_name_for(&session.id), &query)
+                && matches_thread(
+                    session,
+                    input.projects.project_name_for(&session.id),
+                    &query,
+                )
         })
         .collect();
     if archived.is_empty() {
         return None;
     }
-    archived.sort_by(|left, right| compare_sessions_newest_first(left, right));
     let open = input.sidebar_ui.archived_open;
-    let toggle = archived_toggle_bar(archived.len(), open);
+    let undo = input
+        .sidebar_ui
+        .undo
+        .as_ref()
+        .map(|undo| &undo.session_id)
+        .filter(|id| archived.iter().any(|s| &s.id == *id));
+    let mut bar = vec![archived_toggle_bar(archived.len(), open)];
+    if let Some(id) = undo {
+        bar.push(
+            Action::new("undo-archive", SERVICE, "undo_archive")
+                .label("Undo")
+                .tooltip("Undo archive")
+                .payload(json!({"session_id":id,"revision":input.sidebar_ui.archive_revision}))
+                .build(),
+        );
+    }
+    let toggle = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            height: Some(44),
+            align: Some(Align::Center),
+            border: Some(BorderSide::Top),
+            padding_x: Some(8),
+            gap: Some(8),
+            ..Default::default()
+        },
+        bar,
+    );
     if !open {
         return Some(toggle);
     }
@@ -418,7 +474,11 @@ fn archived_dock(input: &ThreadListInput<'_>) -> Option<UiNode> {
 }
 
 fn archived_toggle_bar(count: usize, open: bool) -> UiNode {
-    let chevron = if open { "chevron-down" } else { "chevron-right" };
+    let chevron = if open {
+        "chevron-down"
+    } else {
+        "chevron-right"
+    };
     let right = nodes::row(
         6,
         vec![
@@ -432,9 +492,9 @@ fn archived_toggle_bar(count: usize, open: bool) -> UiNode {
             axis: Axis::Horizontal,
             align: Some(Align::Center),
             justify: Some(Justify::Between),
-            padding_x: Some(14),
-            padding_y: Some(10),
-            border: Some(BorderSide::Top),
+            padding_x: Some(6),
+            padding_y: Some(8),
+            flex_grow: Some(1),
             ..NodeStyle::default()
         },
         active: false,
@@ -454,6 +514,11 @@ fn archived_thread_list(input: &ThreadListInput<'_>, archived: Vec<&SessionMeta>
     let child_counts = count_running_subagents(input.sessions, input.running_ids);
     let effective_running = expand_running_to_roots(input.sessions, input.running_ids);
     let meta = build_thread_meta(input, &child_counts, &effective_running);
+    let height = match archived.len() {
+        1 => 80,
+        2 => 140,
+        _ => 172,
+    };
     let items: Vec<UiNode> = archived
         .into_iter()
         .map(|session| thread_card(&meta, session))
@@ -462,13 +527,13 @@ fn archived_thread_list(input: &ThreadListInput<'_>, archived: Vec<&SessionMeta>
         id: "sidebar-archived-list".to_owned(),
         style: NodeStyle {
             axis: Axis::Vertical,
-            max_height_pct: Some(38),
+            height: Some(height),
             padding_x: Some(8),
             padding_y: Some(4),
             gap: Some(4),
             animation: Some(AnimationSpec {
                 kind: AnimationKind::SlideDown,
-                duration_ms: 175,
+                duration_ms: 160,
                 easing: AnimationEasing::EaseOut,
                 repeat: false,
                 live: false,
@@ -514,37 +579,44 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
         && (meta.studio.selected_session_id.as_deref() == Some(session.id.as_str())
             || meta.active_root_id == Some(session.id.as_str()));
     let group_id = format!("thread-row-{}", session.id);
-    let archiving = meta.sidebar_ui.archiving_session_id.as_deref() == Some(session.id.as_str());
-    let animation = archiving.then_some(AnimationSpec {
-        kind: AnimationKind::CollapseOut,
-        duration_ms: 210,
-        easing: AnimationEasing::EaseOut,
-        repeat: false,
-        live: true,
-    });
     let top_row = thread_card_top(session, &group_id, selected);
     let bottom_row = thread_card_bottom(meta, session);
-    UiNode::Clickable {
-        id: format!("thread-{}", session.id),
-        style: NodeStyle {
-            axis: Axis::Vertical,
-            padding_x: Some(10),
-            padding_y: Some(6),
-            gap: Some(2),
-            bg: selected.then_some(SurfaceBg::AccentSoft),
-            radius: Some(9),
-            hover_group: Some(group_id),
-            animation,
-            ..NodeStyle::default()
-        },
-        active: selected,
-        service: "service.ui.shell".to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "select_session".to_owned(),
-        payload: json!({ "session_id": &session.id }),
-        children: vec![top_row, bottom_row],
-        context_menu: thread_context_menu(session),
-    }
+    let section = if session.archived {
+        "archived"
+    } else {
+        "active"
+    };
+    let style = NodeStyle {
+        key: Some(format!("sidebar-{section}-{}", session.id)),
+        layout_transition: Some(Box::new(nacho_contracts::ui::LayoutTransition {
+            duration_ms: 210,
+            on_action: None,
+        })),
+        hover_group: Some(group_id),
+        ..Default::default()
+    };
+    nodes::boxed(
+        style,
+        vec![UiNode::Clickable {
+            id: format!("thread-{}", session.id),
+            style: NodeStyle {
+                axis: Axis::Vertical,
+                padding_x: Some(10),
+                padding_y: Some(6),
+                gap: Some(2),
+                bg: selected.then_some(SurfaceBg::AccentSoft),
+                radius: Some(9),
+                ..NodeStyle::default()
+            },
+            active: selected,
+            service: "service.ui.shell".to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "select_session".to_owned(),
+            payload: json!({ "session_id": &session.id }),
+            children: vec![top_row, bottom_row],
+            context_menu: thread_context_menu(session),
+        }],
+    )
 }
 
 fn thread_card_top(session: &SessionMeta, group_id: &str, selected: bool) -> UiNode {
@@ -552,7 +624,11 @@ fn thread_card_top(session: &SessionMeta, group_id: &str, selected: bool) -> UiN
     let title = nodes::truncated_label(
         truncate_label(&session.title, max_chars),
         TextSize::Sm,
-        if selected { UiTone::Accent } else { UiTone::Default },
+        if selected {
+            UiTone::Accent
+        } else {
+            UiTone::Default
+        },
         selected,
     );
     nodes::boxed(
@@ -697,13 +773,20 @@ fn archive_trigger(session: &SessionMeta, group_id: &str) -> UiNode {
 
 fn thread_meta_left(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
     let target = meta.runtimes.target_for(&session.id);
-    let summary = match meta.projects.project_name_for(&session.id) {
-        Some(project) => format!(
+    let workspace = meta.projects.project_name_for(&session.id);
+    let elapsed =
+        search::age(meta.now, session).filter(|_| !meta.running_ids.contains(&session.id));
+    let summary = match (workspace, elapsed) {
+        (name, Some(time)) => format!(
+            "{} · {time}",
+            truncate_label(name.unwrap_or(&target.label), 13)
+        ),
+        (Some(name), None) => format!(
             "{} · {}",
-            truncate_label(project, 12),
+            truncate_label(name, 12),
             truncate_label(&target.label, 12)
         ),
-        None => truncate_label(&target.label, 16),
+        (None, None) => truncate_label(&target.label, 16),
     };
     nodes::boxed(
         NodeStyle {
@@ -732,7 +815,12 @@ fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
     } else if session.parent_session_id.is_some() {
         let (icon, label) = child_badge(&session.title);
         right_items.push(nodes::icon(icon, 11, UiTone::Muted));
-        right_items.push(nodes::truncated_label(label, TextSize::Xs, UiTone::Muted, false));
+        right_items.push(nodes::truncated_label(
+            label,
+            TextSize::Xs,
+            UiTone::Muted,
+            false,
+        ));
     }
     let child_count = meta.child_counts.get(&session.id).copied().unwrap_or(0);
     if child_count > 0 {
@@ -744,7 +832,7 @@ fn thread_card_bottom(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
             true,
         ));
     }
-    if let Some(icon) = meta.provider_icon {
+    if let Some(icon) = meta.icons.for_thread(&session.id) {
         right_items.push(nodes::icon(icon, 15, UiTone::Default));
     }
     let mut children = vec![left];
