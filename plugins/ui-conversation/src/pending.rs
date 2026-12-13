@@ -38,7 +38,7 @@ pub(crate) async fn save<H: Host>(
     prompt: &str,
     images: &[ImageAttachment],
     files: &[AttachmentRef],
-) -> Result<(), HostError> {
+) -> Result<u64, HostError> {
     let pending = PendingUser {
         after_seq: last_sequence(host, session_id).await,
         prompt: prompt.to_owned(),
@@ -54,10 +54,11 @@ pub(crate) async fn save<H: Host>(
         key: session_id.to_owned(),
         value: encode(&pending)?,
     };
-    call_void(host, services::STORAGE, "kv_put", &request).await
+    call_void(host, services::STORAGE, "kv_put", &request).await?;
+    Ok(pending.after_seq)
 }
 
-async fn last_sequence<H: Host>(host: &H, session_id: &str) -> u64 {
+pub(crate) async fn last_sequence<H: Host>(host: &H, session_id: &str) -> u64 {
     if session_id == NEW_THREAD {
         return 0;
     }

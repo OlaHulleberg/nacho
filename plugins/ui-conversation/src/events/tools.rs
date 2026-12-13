@@ -9,6 +9,18 @@ use crate::nodes::{self, Action};
 use super::ToolResult;
 
 pub(super) fn tool_call(event: &SessionEvent, results: &BTreeMap<String, ToolResult>) -> UiNode {
+    disclosure(event, results, false)
+}
+
+pub(super) fn grouped_file(event: &SessionEvent, results: &BTreeMap<String, ToolResult>) -> UiNode {
+    disclosure(event, results, true)
+}
+
+fn disclosure(
+    event: &SessionEvent,
+    results: &BTreeMap<String, ToolResult>,
+    grouped: bool,
+) -> UiNode {
     let call_id = event
         .payload
         .get("call_id")
@@ -22,19 +34,22 @@ pub(super) fn tool_call(event: &SessionEvent, results: &BTreeMap<String, ToolRes
     } else {
         UiTone::Danger
     };
-    let mut children = call_input(event);
-    if let Some(item) = result {
-        children.extend(output(item));
-    }
+    let children = tool_body(event, &name, result);
     let collapsible = UiNode::Collapsible {
         id: format!("tool-{call_id}"),
-        title: tool_title(event, &name, result),
+        title: if grouped {
+            arg_str(event, "path")
+                .map(str::to_owned)
+                .unwrap_or_else(|| tool_title(event, &name, result))
+        } else {
+            tool_title(event, &name, result)
+        },
         subtitle: tool_subtitle(event, &name, result),
         trailing: Some(tool_trailing(&name, result)),
         icon: Some(tool_icon(&name, result).to_owned()),
         tone,
-        default_open: false,
-        live: false,
+        default_open: !succeeded,
+        live: result.is_none(),
         children,
     };
     let links = spawned_thread_links(&name, result, call_id);
@@ -60,6 +75,25 @@ pub(super) fn tool_call(event: &SessionEvent, results: &BTreeMap<String, ToolRes
             ),
         ],
     )
+}
+
+fn tool_body(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> Vec<UiNode> {
+    let mut children = result.map(output).unwrap_or_default();
+    let details = call_input(event);
+    if !details.is_empty() {
+        children.push(UiNode::Collapsible {
+            id: format!("tool-details-{}", event.seq),
+            title: "Details".into(),
+            subtitle: Some(name.to_owned()),
+            trailing: None,
+            icon: None,
+            tone: UiTone::Muted,
+            default_open: false,
+            live: false,
+            children: details,
+        });
+    }
+    children
 }
 
 fn spawned_thread_links(name: &str, result: Option<&ToolResult>, call_id: &str) -> Vec<UiNode> {
@@ -121,12 +155,11 @@ pub(super) fn is_ok(result: &ToolResult) -> bool {
 }
 
 fn call_input(event: &SessionEvent) -> Vec<UiNode> {
-    let code = event
-        .payload
-        .get("code")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !code.trim().is_empty() {
+    if let Some(code) = event.payload["code"]
+        .as_str()
+        .filter(|code| !code.trim().is_empty())
+        && event.payload["arguments"].is_null()
+    {
         let language = event
             .payload
             .get("language")
@@ -179,23 +212,30 @@ fn compact_snippet(text: &str, max_chars: usize) -> String {
 
 fn tool_title(event: &SessionEvent, name: &str, result: Option<&ToolResult>) -> String {
     match name {
-        "read_file" | "write_file" | "edit_file" => arg_str(event, "path")
-            .or_else(|| result.and_then(|item| item.file_path.as_deref()))
-            .unwrap_or(name)
-            .to_owned(),
+        "read_file" | "write_file" | "edit_file" => {
+            let action = match name {
+                "read_file" => "Read",
+                "write_file" => "Write",
+                _ => "Edit",
+            };
+            let path = arg_str(event, "path")
+                .or_else(|| result.and_then(|item| item.file_path.as_deref()))
+                .unwrap_or("file");
+            format!("{action} {path}")
+        }
         "run_command" | "code_exec" => {
             if let Some(desc) = arg_str(event, "description") {
                 return desc.to_owned();
             }
             if let Some(cmd) = arg_str(event, "command") {
-                return compact_snippet(cmd, 56);
+                return format!("Run {}", compact_snippet(cmd, 56));
             }
             if let Some(code) = arg_str(event, "code")
                 .or_else(|| event.payload.get("code").and_then(Value::as_str))
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                return compact_snippet(code, 56);
+                return format!("Run {}", compact_snippet(code, 56));
             }
             if name == "run_command" {
                 "Run command".to_owned()
@@ -304,19 +344,19 @@ fn tool_trailing(name: &str, result: Option<&ToolResult>) -> String {
     let Some(item) = result else {
         return "running".to_owned();
     };
-    if item.additions + item.deletions > 0 {
+    if item.stopped {
+        return "stopped".into();
+    }
+    if !is_ok(item) {
+        return "failed".into();
+    }
+    if item.additions > 0 || item.deletions > 0 {
         return format!("+{} -{}", item.additions, item.deletions);
     }
     if matches!(name, "write_file" | "edit_file") && is_ok(item) {
         return "+0 -0".to_owned();
     }
-    if item.ok.is_some() {
-        return if is_ok(item) { "ok" } else { "failed" }.to_owned();
-    }
-    match item.exit_code {
-        Some(0) | None => "ok".to_owned(),
-        Some(code) => format!("exit {code}"),
-    }
+    "ok".to_owned()
 }
 
 fn tool_icon(name: &str, result: Option<&ToolResult>) -> &'static str {
@@ -353,6 +393,9 @@ pub(super) fn tool_name(event: &SessionEvent) -> String {
 
 fn output(result: &ToolResult) -> Vec<UiNode> {
     let mut children = Vec::new();
+    if !is_ok(result) && !result.summary.is_empty() && result.summary != result.output {
+        children.push(nodes::text(&result.summary, TextSize::Sm, UiTone::Danger));
+    }
     if !result.output.is_empty() {
         children.push(UiNode::Code {
             value: result.output.clone(),

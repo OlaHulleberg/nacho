@@ -20,6 +20,8 @@ use self::tools::{arg_str, is_ok, tool_call, tool_name};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(super) struct ToolResult {
+    #[serde(skip)]
+    stopped: bool,
     #[serde(default)]
     pub(super) ok: Option<bool>,
     #[serde(default)]
@@ -90,7 +92,9 @@ pub(crate) fn build(
             }
             "cancelled" => turn_items.push(cancelled_note()),
             "empty_response" => turn_items.push(empty_response_note(event)),
-            "error" => turn_items.push(error_note(event)),
+            "error" => {
+                turn_items.push(error_note(event, retry_source(events, event.seq).is_some()))
+            }
             _ => {}
         }
     }
@@ -174,11 +178,28 @@ fn flush_tool_run(
     ));
 }
 
+pub(crate) fn has_active_tool(nodes: &[UiNode]) -> bool {
+    nodes.iter().rev().any(|node| match node {
+        UiNode::Collapsible { live, .. } => *live,
+        UiNode::Box { children, .. } => has_active_tool(children),
+        _ => false,
+    })
+}
+
 fn is_file_rw(event: &SessionEvent) -> bool {
     matches!(
         tool_name(event).as_str(),
         "read_file" | "write_file" | "edit_file"
     )
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum GroupStatus {
+    #[default]
+    Complete,
+    Running,
+    Stopped,
+    Failed,
 }
 
 #[derive(Default)]
@@ -187,8 +208,7 @@ struct RwGroupStats {
     writes: usize,
     adds: u32,
     dels: u32,
-    running: bool,
-    failed: bool,
+    status: GroupStatus,
     names: Vec<String>,
 }
 
@@ -209,10 +229,13 @@ impl RwGroupStats {
         }
         let result = results.get(event_call_id(event));
         match result {
-            None => self.running = true,
+            None if self.status == GroupStatus::Complete => self.status = GroupStatus::Running,
+            None => {}
             Some(item) => {
                 if !is_ok(item) {
-                    self.failed = true;
+                    self.status = GroupStatus::Failed;
+                } else if item.stopped && self.status != GroupStatus::Failed {
+                    self.status = GroupStatus::Stopped;
                 }
                 self.adds = self.adds.saturating_add(item.additions);
                 self.dels = self.dels.saturating_add(item.deletions);
@@ -232,14 +255,17 @@ impl RwGroupStats {
 fn file_rw_group(group: &[&SessionEvent], results: &BTreeMap<String, ToolResult>) -> UiNode {
     let stats = RwGroupStats::collect(group, results);
     let first_id = group.first().map_or("group", |e| event_call_id(e));
-    let children = group.iter().map(|e| tool_call(e, results)).collect();
+    let children = group
+        .iter()
+        .map(|e| tools::grouped_file(e, results))
+        .collect();
     let icon = if stats.writes > 0 {
         "file-pen-line"
     } else {
         "eye"
     };
     let subtitle = (!stats.names.is_empty()).then(|| summarize_names(&stats.names));
-    let tone = if stats.failed {
+    let tone = if stats.status == GroupStatus::Failed {
         UiTone::Danger
     } else {
         UiTone::Default
@@ -252,7 +278,7 @@ fn file_rw_group(group: &[&SessionEvent], results: &BTreeMap<String, ToolResult>
         icon: Some(icon.to_owned()),
         tone,
         default_open: false,
-        live: false,
+        live: stats.status == GroupStatus::Running,
         children,
     }
 }
@@ -286,29 +312,49 @@ fn summarize_names(names: &[String]) -> String {
 }
 
 fn file_rw_group_trailing(stats: &RwGroupStats) -> String {
-    if stats.running {
-        return "running".to_owned();
+    match stats.status {
+        GroupStatus::Stopped => "stopped".into(),
+        GroupStatus::Running => "running".into(),
+        GroupStatus::Failed => "failed".into(),
+        GroupStatus::Complete if stats.writes > 0 && (stats.adds > 0 || stats.dels > 0) => {
+            format!("+{} -{}", stats.adds, stats.dels)
+        }
+        GroupStatus::Complete => "ok".into(),
     }
-    if stats.failed {
-        return "failed".to_owned();
-    }
-    if stats.writes > 0 && stats.adds + stats.dels > 0 {
-        return format!("+{} -{}", stats.adds, stats.dels);
-    }
-    "ok".to_owned()
 }
 
 fn collect_results(events: &[SessionEvent]) -> BTreeMap<String, ToolResult> {
-    events
-        .iter()
-        .filter(|event| event.kind == "tool_result")
-        .filter_map(|event| {
-            let call_id = event.payload.get("call_id").and_then(Value::as_str)?;
-            let result = event.payload.get("result")?;
-            let parsed = ToolResult::deserialize(result).ok()?;
-            Some((call_id.to_owned(), parsed))
-        })
-        .collect()
+    let mut results = BTreeMap::new();
+    let mut pending = std::collections::BTreeSet::new();
+    for event in events {
+        let id = event_call_id(event);
+        match event.kind.as_str() {
+            "tool_call" => {
+                pending.insert(id);
+            }
+            "tool_result" => {
+                if let Ok(mut result) = ToolResult::deserialize(&event.payload["result"]) {
+                    result.ok = result.ok.or_else(|| event.payload["ok"].as_bool());
+                    results.insert(id.to_owned(), result);
+                    pending.remove(id);
+                }
+            }
+            "cancelled" | "error" | "user_message" => {
+                for id in std::mem::take(&mut pending) {
+                    results.insert(
+                        id.to_owned(),
+                        ToolResult {
+                            stopped: event.kind == "cancelled",
+                            ok: (event.kind != "cancelled").then_some(false),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    results
 }
 
 fn content(payload: &Value) -> String {
@@ -326,7 +372,18 @@ fn user_images(payload: &Value) -> Vec<ImageAttachment> {
         .unwrap_or_default()
 }
 
+pub(crate) fn display_title(text: &str) -> String {
+    format_mentions(text, false)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn format_user_display_text(text: &str) -> String {
+    format_mentions(text, true)
+}
+
+fn format_mentions(text: &str, show_names: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     while cursor < text.len() {
@@ -342,12 +399,14 @@ fn format_user_display_text(text: &str) -> String {
         let end = start + rel_end + 1;
         out.push_str(&text[cursor..start]);
         let token = &text[start..end];
-        if let Some(name) = mention_display_name(token) {
-            out.push('[');
-            out.push_str(name);
-            out.push(']');
-        } else {
-            out.push_str(token);
+        match mention_display_name(token) {
+            Some(name) if show_names => {
+                out.push('[');
+                out.push_str(name);
+                out.push(']');
+            }
+            Some(_) => out.push(' '),
+            None => out.push_str(token),
         }
         cursor = end;
     }
@@ -386,13 +445,15 @@ fn user_row(text: &str, images: Vec<ImageAttachment>, event: Option<&SessionEven
     let group = format!("msg-{id}");
     let row = user_bubble(&id, text, images);
     let actions = user_hover_actions(event, text, &group);
+    let mut arrival = nodes::slide_up();
+    arrival.duration_ms = 80;
     nodes::boxed(
         NodeStyle {
             key: Some("user-turn".to_owned()),
             axis: Axis::Vertical,
             gap: Some(6),
             hover_group: Some(group),
-            animation: Some(nodes::slide_up()),
+            animation: Some(arrival),
             ..NodeStyle::default()
         },
         vec![row, actions],
@@ -554,10 +615,44 @@ fn empty_response_note(event: &SessionEvent) -> UiNode {
     nodes::text(text, TextSize::Xs, UiTone::Muted)
 }
 
-fn error_note(event: &SessionEvent) -> UiNode {
+pub(crate) fn retry_source(events: &[SessionEvent], seq: u64) -> Option<&SessionEvent> {
+    let [.., prompt, failure] = events else {
+        return None;
+    };
+    (failure.kind == "error"
+        && failure.seq == seq
+        && prompt.kind == "user_message"
+        && prompt.session_id == failure.session_id)
+        .then_some(prompt)
+}
+
+fn error_note(event: &SessionEvent, retryable: bool) -> UiNode {
     let raw = content(&event.payload);
     let message = crate::api::clean_error_message(&raw);
-    let mut children = vec![nodes::text(&message, TextSize::Sm, UiTone::Danger)];
+    let mut children = vec![UiNode::Collapsible {
+        id: format!("request-diagnostics-{}", event.seq),
+        title: "Diagnostics".into(),
+        subtitle: None,
+        trailing: None,
+        icon: None,
+        tone: UiTone::Muted,
+        default_open: false,
+        live: false,
+        children: vec![nodes::text(&message, TextSize::Sm, UiTone::Danger)],
+    }];
+    if retryable {
+        children.push(
+            Action::new(
+                &format!("retry-{}", event.seq),
+                SERVICE,
+                "send_quick_prompt",
+            )
+            .label("Retry")
+            .variant(ButtonVariant::Secondary)
+            .payload(json!({"session_id": event.session_id, "retry_seq": event.seq}))
+            .build(),
+        );
+    }
     if is_model_config_error(&message) {
         children.push(
             Action::new("error-model-settings", SERVICE, "set_settings_tab")
@@ -580,12 +675,10 @@ fn is_model_config_error(message: &str) -> bool {
     lower.contains("api key")
         || lower.contains("unauthorized")
         || lower.contains("authorization")
-        || lower.contains("provider")
-        || lower.contains("model")
-        || lower.contains("token")
+        || lower.contains("missing provider")
+        || lower.contains("model not found")
         || lower.contains("401")
         || lower.contains("403")
-        || lower.contains("429")
 }
 
 fn changed_files(files: &BTreeMap<String, usize>) -> UiNode {
@@ -623,4 +716,74 @@ fn file_row(path: &str, len: usize) -> UiNode {
             view,
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(seq: u64, kind: &str, payload: Value) -> SessionEvent {
+        SessionEvent {
+            seq,
+            kind: kind.into(),
+            session_id: "thread".into(),
+            payload,
+        }
+    }
+
+    #[test]
+    fn image_tokens_leave_titles_but_plain_brackets_stay() {
+        let text = "Compare [Image: one.png; ref=img_1] and [Image: two.png; ref=img_2] [draft]";
+        assert_eq!(display_title(text), "Compare and [draft]");
+        assert_eq!(display_title("[Image: text]"), "[Image: text]");
+        assert_eq!(display_title("[Image: one.png; ref=img_1]"), "");
+    }
+
+    #[test]
+    fn active_command_has_one_status_and_collapsed_parameters() {
+        let call = event(
+            1,
+            "tool_call",
+            json!({
+                "call_id":"command", "name":"run_command", "code":"echo sample",
+                "arguments":{"command":"echo sample"}
+            }),
+        );
+        let running = tool_call(&call, &BTreeMap::new());
+        assert!(has_active_tool(std::slice::from_ref(&running)));
+        let value = json!(running);
+        assert_eq!(value["title"], "Run echo sample");
+        assert_eq!(value["trailing"], "running");
+        let details = &value["children"][0];
+        assert_eq!(details["title"], "Details");
+        assert_eq!(details["default_open"], false);
+        assert_eq!(details["children"][0]["language"], "json");
+        let stopped = collect_results(&[call.clone(), event(2, "cancelled", Value::Null)]);
+        assert_eq!(json!(tool_call(&call, &stopped))["trailing"], "stopped");
+        let failure = event(
+            2,
+            "tool_result",
+            json!({
+                "call_id":"command","ok":false,"result":{"summary":"Could not start"}
+            }),
+        );
+        let failed = collect_results(&[call.clone(), failure]);
+        let row = json!(tool_call(&call, &failed));
+        assert_eq!(row["trailing"], "failed");
+        assert_eq!(row["tone"], "danger");
+        assert_eq!(row["default_open"], true);
+    }
+
+    #[test]
+    fn retry_requires_the_latest_failed_request_and_never_replays_tools() {
+        let prompt = event(1, "user_message", json!({"content":"hello"}));
+        let failure = event(2, "error", json!({"content":"model error: EOF"}));
+        let mut history = vec![prompt, failure];
+        assert!(retry_source(&history, 2).is_some());
+        assert!(retry_source(&history, 1).is_none());
+        history.push(event(3, "tool_call", Value::Null));
+        history.push(event(4, "error", Value::Null));
+        assert!(retry_source(&history, 2).is_none());
+        assert!(retry_source(&history, 4).is_none());
+    }
 }

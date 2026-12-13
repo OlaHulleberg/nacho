@@ -104,3 +104,75 @@ fn a_cancel_during_a_tool_calling_reply_stops_before_the_tool_runs() {
     assert_eq!(events_of(&host, "cancelled").len(), 1);
     assert_eq!(count(&host, topics::AGENT_DONE), 1);
 }
+
+fn transport_failure(cancel: bool) -> (FakeHost, TurnRes) {
+    let host = FakeHost::default();
+    *host.cancel_in_complete.lock().unwrap() = cancel;
+    host.complete_errors
+        .lock()
+        .unwrap()
+        .push_back(crate::host::HostError::new(
+            "transport",
+            "EOF while parsing a value",
+        ));
+    let turn = block_on(driver::run_turn(&host, request(4, None))).unwrap();
+    (host, turn)
+}
+
+#[test]
+fn stop_before_first_chunk_wins_over_a_late_transport_failure() {
+    let (host, turn) = transport_failure(true);
+    assert_eq!(
+        turn.phase,
+        LoopPhase::Completed {
+            answer: "Stopped.".into()
+        }
+    );
+    assert_eq!(events_of(&host, "cancelled").len(), 1);
+    assert!(events_of(&host, "error").is_empty());
+    assert!(events_of(&host, "assistant_message").is_empty());
+    assert_eq!(count(&host, topics::AGENT_DONE), 1);
+    assert_eq!(count(&host, topics::AGENT_CANCELLED), 1);
+    assert!(!block_on(crate::store::is_cancelled(&host, "session")));
+}
+
+#[test]
+fn the_same_transport_failure_without_stop_remains_a_failure() {
+    let (host, turn) = transport_failure(false);
+    assert!(matches!(turn.phase, LoopPhase::Failed { .. }));
+    assert!(events_of(&host, "cancelled").is_empty());
+    assert_eq!(events_of(&host, "error").len(), 1);
+    assert_eq!(count(&host, topics::AGENT_CANCELLED), 0);
+    assert_eq!(count(&host, topics::AGENT_DONE), 1);
+}
+
+#[test]
+fn running_loop_offers_a_session_bound_stop_that_expires_when_idle() {
+    use crate::{api, store};
+    use nacho_contracts::services;
+    let host = FakeHost::default();
+    block_on(store::start_turn(&host, "session"));
+    let status = block_on(api::dispatch(
+        &host,
+        services::LOOP,
+        "turn_status",
+        json!({"session_id": "session"}),
+    ))
+    .unwrap();
+    let action = status["cancel_action"].clone();
+    assert_eq!(action["payload"]["session_id"], "session");
+    let click = || {
+        block_on(api::dispatch(
+            &host,
+            services::LOOP,
+            "ui_action",
+            action.clone(),
+        ))
+        .unwrap()
+    };
+    assert_eq!(click()["ok"], true);
+    assert!(block_on(store::is_cancelled(&host, "session")));
+    block_on(store::finish_turn(&host, "session"));
+    click();
+    assert!(!block_on(store::is_cancelled(&host, "session")));
+}

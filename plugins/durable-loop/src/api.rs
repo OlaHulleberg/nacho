@@ -4,6 +4,7 @@ use nacho_contracts::agent::{
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use nacho_contracts::topics;
+use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
 
 use crate::clear;
@@ -42,6 +43,7 @@ pub(crate) async fn dispatch<H: Host>(
         "run_command" => encode(&commands::run_command(host, decode(input)?).await?),
         "cancel_turn" => cancel_turn(host, decode(input)?).await,
         "turn_status" => turn_status(host, decode(input)?).await,
+        "ui_action" => stop_action(host, decode(input)?).await,
         "describe" => describe(),
         _ => Err(unknown(service, method)),
     }
@@ -115,7 +117,32 @@ async fn turn_status<H: Host>(host: &H, request: TurnStatusReq) -> Result<Value,
             session_id: request.session_id.clone(),
             ..TurnStatusRes::default()
         });
-    encode(&status)
+    let mut response = encode(&status)?;
+    if status.running && cfg!(not(target_arch = "wasm32")) {
+        response["cancel_action"] = encode(&UiActionReq {
+            service: services::LOOP.into(),
+            plugin_id: crate::manifest::ID.into(),
+            surface_id: String::new(),
+            action_id: "stop_turn".into(),
+            payload: encode(&request)?,
+        })?;
+    }
+    Ok(response)
+}
+
+async fn stop_action<H: Host>(host: &H, action: UiActionReq) -> Result<Value, HostError> {
+    if action.action_id != "stop_turn" {
+        return Err(unknown(services::LOOP, &action.action_id));
+    }
+    let request: CancelTurnReq = decode(action.payload)?;
+    if store::status(host, &request.session_id).await?.running {
+        cancel_turn(host, request).await?;
+    }
+    encode(&UiActionRes {
+        ok: true,
+        message: None,
+        data: Value::Null,
+    })
 }
 
 fn unknown(service: &str, method: &str) -> HostError {
