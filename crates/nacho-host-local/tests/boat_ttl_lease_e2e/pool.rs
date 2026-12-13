@@ -158,7 +158,7 @@ async fn check_management(kernel: &Kernel, calls: &Calls) -> Result<(), Box<dyn 
 async fn settings_use_cloud_pool_even_with_working_local_credentials() -> Result<(), Box<dyn Error>>
 {
     let server = claims::fast_server().await?;
-    let (kernel, _) = boot_full_kernel(None).await?;
+    let kernel = release::boot(&server, None).await?;
     kv_put(&kernel,"acp_host_boat","config",json!({
         "api_key":"boat_e2e_key","api_base":format!("http://{}",server.addr),"ready_poll_interval_ms":10
     })).await?;

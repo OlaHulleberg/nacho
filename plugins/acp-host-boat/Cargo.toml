@@ -1,6 +1,6 @@
 [package]
 name = "nacho-acp-host-boat"
-version = "0.1.18"
+version = "0.1.19"
 edition = "2024"
 license = "MIT"
 description = "Boat.dev on-demand ACP proxy host provider for Nacho."
@@ -9,6 +9,7 @@ description = "Boat.dev on-demand ACP proxy host provider for Nacho."
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+base64 = "0.22"
 nacho-boat-client = { path = "../boat-client" }
 nacho-contracts = { path = "../../crates/nacho-contracts" }
 nacho-sdk = { path = "../../crates/nacho-sdk" }

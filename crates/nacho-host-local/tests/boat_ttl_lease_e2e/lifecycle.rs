@@ -71,7 +71,7 @@ pub(super) async fn delete(
 
 async fn fixture(db: Option<&std::path::Path>) -> ResultBox<(Kernel, Server, Value)> {
     let server = claims::fast_server().await?;
-    let (kernel, _) = boot_full_kernel(db).await?;
+    let kernel = release::boot(&server, db).await?;
     let cfg = json!({"api_key":"fixture","api_base":format!("http://{}",server.addr),"deployment_id":"deploy","org":"a","ready_poll_interval_ms":10});
     kv_put(&kernel, "sandbox_boat", "config", cfg).await?;
     claims::ensure(&kernel, "auth").await?;
@@ -190,7 +190,7 @@ async fn explicit_backup_two_scans_and_restore() -> ResultBox<()> {
     assert!(server.lock_telemetry().deleted.is_empty());
     drop(kernel);
     tokio::time::sleep(Duration::from_millis(510)).await;
-    let (kernel, _) = boot_full_kernel(Some(&db)).await?;
+    let kernel = release::boot(&server, Some(&db)).await?;
     assert_eq!(
         scan(&kernel, true).await?["deletion_requested"],
         json!(["bx_e2e_2"])

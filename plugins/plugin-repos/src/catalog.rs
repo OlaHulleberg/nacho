@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
 
@@ -35,7 +36,20 @@ pub(crate) fn verify_response(
             format!("HTTP {} fetching {index_url}", resp.status),
         ));
     }
-    let index: SignedRepoIndex = serde_json::from_str(&resp.body)
+    let binary = resp
+        .headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.to_ascii_lowercase())
+        .is_some_and(|ct| ct.contains("wasm") || ct.contains("octet-stream"));
+    let body = if binary {
+        STANDARD
+            .decode(resp.body)
+            .map_err(|_| HostError::new("invalid_index", "invalid base64 index.json"))?
+    } else {
+        resp.body.into_bytes()
+    };
+    let index: SignedRepoIndex = serde_json::from_slice(&body)
         .map_err(|err| HostError::new("invalid_index", format!("invalid index.json: {err}")))?;
     let (pub_hex, fp) = crypto::verify_index(&index, pinned_key, expected_fp)?;
     Ok((index, pub_hex, fp))

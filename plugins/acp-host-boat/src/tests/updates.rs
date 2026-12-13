@@ -1,6 +1,8 @@
 use super::*;
 use crate::manifest::{CONFIG_KEY, NAMESPACE, UPDATE_SERVICE};
 use crate::provision::PROXY_RELEASE_BASE;
+use crate::release::{latest, parse_manifest};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 fn manifest(build: &str, version: &str) -> Value {
     let name = "nacho-acp-proxy-linux-aarch64";
@@ -60,7 +62,7 @@ fn cached_endpoint_rechecks_rebuilds_and_skips_current_release() {
     let host = FakeHost::default();
     ensure(&host);
     ensure(&host);
-    assert_eq!(fetch_count(&host), 1);
+    assert_eq!(fetch_count(&host), 2);
     let release = manifest("abcd12345678", "0.1.1");
     *host.release.lock().unwrap() = Some(release.clone());
     action(&host, "check").unwrap();
@@ -73,7 +75,7 @@ fn cached_endpoint_rechecks_rebuilds_and_skips_current_release() {
     complete(&host, "abcd12345678", "0.1.1");
     ensure(&host);
     ensure(&host);
-    assert_eq!(fetch_count(&host), 2);
+    assert_eq!(fetch_count(&host), 3);
     assert_eq!(host.vm_commands.lock().unwrap().len(), 2);
     assert_eq!(action(&host, "list").unwrap()[0]["status"], "current");
     let log = host.http_log.lock().unwrap();
@@ -136,4 +138,66 @@ fn ignores_invalid_release_and_respects_explicit_overrides() {
         assert!(action(&host, "apply").is_err());
     }
     assert_eq!(fetch_count(&host), 2);
+}
+
+fn response(content_type: &str, body: String) -> HttpResponse {
+    HttpResponse {
+        status: 200,
+        headers: BTreeMap::from([("CoNtEnT-TyPe".into(), content_type.into())]),
+        body,
+    }
+}
+
+#[test]
+fn parses_binary_and_plain_release_manifests() {
+    let release = manifest("abcdef123456", "0.1.3");
+    let raw = release.to_string();
+    for ct in [
+        "Application/Octet-Stream; charset=utf-8",
+        "application/wasm",
+    ] {
+        let parsed = parse_manifest(response(ct, STANDARD.encode(&raw))).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), release);
+    }
+    for ct in ["application/json", "text/plain"] {
+        let parsed = parse_manifest(response(ct, raw.clone())).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), release);
+    }
+}
+
+#[test]
+fn limits_encoded_and_decoded_manifest_bytes_and_rejects_invalid_encoding() {
+    let binary = |body| response("application/octet-stream", body);
+    let mut raw = manifest("abcdef123456", "0.1.3").to_string();
+    raw.extend(std::iter::repeat_n(' ', 65_536 - raw.len()));
+    let encoded = STANDARD.encode(&raw);
+    assert!(encoded.len() > 65_536 && encoded.len() <= 131_072);
+    assert!(parse_manifest(binary(encoded)).is_some());
+    assert!(parse_manifest(binary(STANDARD.encode(format!("{raw} ")))).is_none());
+    assert!(parse_manifest(response("text/plain", format!("{raw} "))).is_none());
+    assert!(parse_manifest(binary("A".repeat(131_076))).is_none());
+    assert!(parse_manifest(binary("%%invalid%%".into())).is_none());
+    assert!(parse_manifest(binary(STANDARD.encode([0xff]))).is_none());
+}
+
+#[test]
+fn failed_refresh_retries_immediately_and_preserves_the_last_success() {
+    let host = FakeHost::default();
+    let key = (NAMESPACE.to_owned(), "proxy_release_v1".to_owned());
+    assert!(block_on(latest(&host, false)).is_none());
+    assert!(!host.kv.lock().unwrap().contains_key(&key));
+    let legacy = json!({"checked_ms":crate::lease::now_epoch_ms(), "release":null});
+    host.kv.lock().unwrap().insert(key.clone(), legacy);
+    *host.release.lock().unwrap() = Some(manifest("abcdef123456", "0.1.3"));
+    let next = block_on(latest(&host, false)).unwrap();
+    assert_eq!(next.build_id, "abcdef123456");
+    let cached = host.kv.lock().unwrap()[&key].clone();
+    *host.release.lock().unwrap() = None;
+    assert!(block_on(latest(&host, true)).is_none());
+    assert_eq!(host.kv.lock().unwrap()[&key], cached);
+    assert_eq!(
+        block_on(latest(&host, false)).unwrap().build_id,
+        next.build_id
+    );
+    assert_eq!(fetch_count(&host), 3);
 }

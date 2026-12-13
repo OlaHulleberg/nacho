@@ -453,7 +453,7 @@ async fn handle_host(
 
 fn proxy_identity() -> Value {
     json!({"ok": true, "proxy_api": 16, "version": "0.1.1",
-        "build_id": "test", "instance_generation": "boot1"})
+        "build_id": release::BUILD_ID, "instance_generation": "boot1"})
 }
 
 async fn handle_proxy_health(
@@ -597,6 +597,7 @@ async fn start_mock_boat_server(cfg: MockBoatConfig) -> Result<Arc<MockBoatState
         telemetry: Mutex::new(MockBoatTelemetry::default()),
     });
     let app = lifecycle::routes()
+        .route("/manifest.json", get(release::manifest))
         .route("/sandboxes", post(handle_create).get(handle_list))
         .route(
             "/sandboxes/{id}",
@@ -723,7 +724,7 @@ async fn seed_idle_boat_plugins(
 async fn acp_host_boat_real_http_long_install_renews_shorter_grants_and_surfaces_errors()
 -> Result<(), Box<dyn Error>> {
     let server = start_mock_boat_server(MockBoatConfig::default()).await?;
-    let (kernel, _) = boot_full_kernel(None).await?;
+    let kernel = release::boot(&server, None).await?;
     kv_put(
         &kernel,
         "acp_host_boat",
@@ -792,7 +793,7 @@ async fn acp_host_rejects_misdirected_route_and_rechecks_cached_generation()
         ..MockBoatConfig::default()
     })
     .await?;
-    let (kernel, _) = boot_full_kernel(None).await?;
+    let kernel = release::boot(&server, None).await?;
     kv_put(
         &kernel,
         "acp_host_boat",
@@ -831,7 +832,7 @@ async fn acp_host_boat_real_http_default_policy_grants_300s_with_60s_idle_settin
         initial_probe_outdated: false,
     })
     .await?;
-    let (kernel, _) = boot_full_kernel(None).await?;
+    let kernel = release::boot(&server, None).await?;
     kv_put(
         &kernel,
         "acp_host_boat",
@@ -907,7 +908,7 @@ async fn sandbox_boat_real_http_long_command_waits_ready_renews_lease_and_surfac
 async fn passive_peek_and_status_polling_allow_both_boat_vms_to_sleep_naturally()
 -> Result<(), Box<dyn Error>> {
     let server = claims::fast_server().await?;
-    let (kernel, _) = boot_full_kernel(None).await?;
+    let kernel = release::boot(&server, None).await?;
     let ttl_ms = 600;
     seed_idle_boat_plugins(&kernel, &server, ttl_ms).await?;
     let first_peek: Value =
@@ -991,3 +992,6 @@ mod workspace;
 
 #[path = "boat_ttl_lease_e2e/lifecycle.rs"]
 mod lifecycle;
+
+#[path = "boat_ttl_lease_e2e/release.rs"]
+mod release;
