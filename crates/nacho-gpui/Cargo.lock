@@ -4738,6 +4738,7 @@ dependencies = [
  "nacho-sandbox-cloudflare",
  "nacho-sandbox-registry",
  "nacho-swarm",
+ "nacho-thread-titles",
  "nacho-tools-core",
  "nacho-ui-compute",
  "nacho-ui-conversation",
@@ -5030,6 +5031,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-thread-titles"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "nacho-tools-core"
 version = "0.1.4"
 dependencies = [
@@ -5054,7 +5068,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

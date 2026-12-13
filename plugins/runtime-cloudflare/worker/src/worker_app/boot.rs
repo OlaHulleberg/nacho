@@ -158,6 +158,9 @@ impl NachoSessionDo {
             Role::Ui => plugins.extend(ui_plugins()),
             Role::Session => {}
         }
+        if self.role != Role::Pool {
+            plugins.push(Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()));
+        }
         plugins
     }
 

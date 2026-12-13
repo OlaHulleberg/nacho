@@ -51,6 +51,7 @@ nacho-tools-core = { path = "../../plugins/tools-core", features = ["native"] }
 nacho-commands = { path = "../../plugins/commands", features = ["native"] }
 nacho-ui-compute = { path = "../../plugins/ui-compute", features = ["native"] }
 nacho-ui-conversation = { path = "../../plugins/ui-conversation", features = ["native"] }
+nacho-thread-titles = { path = "../../plugins/thread-titles", features = ["native"] }
 nacho-ui-registry = { path = "../../plugins/ui-registry", features = ["native"] }
 nacho-ui-shell = { path = "../../plugins/ui-shell", features = ["native"] }
 nacho-ui-sidebar = { path = "../../plugins/ui-sidebar", features = ["native"] }

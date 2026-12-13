@@ -1,0 +1,342 @@
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use nacho_contracts::{providers::ProviderStateRes, services};
+use serde_json::{Value, json};
+
+use crate::host::{Host, HostError, HostFuture};
+use crate::manifest::{ID, SHELL, UI_SERVICE};
+use crate::settings::{FIELD, Settings};
+use crate::{api, models, sanitize};
+
+#[cfg(feature = "native")]
+mod lifecycle;
+
+fn preset(id: &str, warm: bool, priority: u16) -> Value {
+    json!({
+        "id":id,"label":format!("Group {id}"),"protocol":id,"default_base_url":"",
+        "models":[format!("{id}-first")],"key_source":"not_required","fast_text_ready":warm,
+        "fast_models":[{"model":format!("{id}-fast"),"priority":priority}]
+    })
+}
+
+fn state() -> ProviderStateRes {
+    serde_json::from_value(json!({
+        "providers":[preset("a",false,100), preset("b",true,10),
+            preset("c",true,20),preset("d",false,40)],
+        "active_provider_id":"a","active_model":"selected","ready":true
+    }))
+    .unwrap()
+}
+
+#[test]
+fn auto_orders_by_warmth_then_best_priority_and_caps_distinct_providers() {
+    let mut state = state();
+    state.providers[1].fast_models.push(
+        serde_json::from_value(json!({
+            "model":"better","priority":30
+        }))
+        .unwrap(),
+    );
+    let ranked = models::ranked(&state, &Settings::default());
+    assert_eq!(
+        ranked.iter().map(|c| c.model.as_str()).collect::<Vec<_>>(),
+        ["better", "c-fast", "a-fast"]
+    );
+    state.providers[1].key_source = nacho_contracts::providers::KeySource::Missing;
+    state.ready = false;
+    let ranked = models::ranked(&state, &Settings::default());
+    assert_eq!(ranked.len(), 2);
+    assert_eq!(ranked[0].provider_id, "c");
+}
+
+#[test]
+fn generic_models_use_active_then_first() {
+    let mut state = state();
+    for p in &mut state.providers {
+        p.fast_models.clear();
+        p.fast_text_ready = true;
+    }
+    let ranked = models::ranked(&state, &Settings::default());
+    assert_eq!(ranked[0].model, "selected");
+    assert_eq!(ranked[1].model, "b-first");
+}
+
+#[test]
+fn strips_reasoning_wrappers_markdown_and_prose() {
+    for raw in [
+        "<think>\nnot a title\n</think>\n## **Title: “Fix stale labels!”**\nWhy",
+        "<analysis>private</analysis>\n- Thread: Fix stale labels.",
+        "Sure, here's a title: 'Fix stale labels'",
+        "Here is a concise title: Fix stale labels",
+        "\n\n1. `Fix stale labels`",
+        "```json\n{\"title\":\"Fix stale labels.\"}\n```",
+        "{\"title\":\"<reasoning>plan</reasoning>Fix stale labels\"}",
+    ] {
+        assert_eq!(
+            sanitize::clean(raw).as_deref(),
+            Some("Fix stale labels"),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
+fn bounds_output_and_rejects_invalid_responses() {
+    for raw in [
+        "",
+        "  ",
+        "#...!",
+        "{\"title\":null}",
+        "{}",
+        "Title:",
+        "Thread Title:",
+        "123456",
+        "Here is a title:",
+        "null",
+        "<think>unfinished",
+        "<think>only</think>",
+        "abcdefghijklmnopqrstuvwxyz0123456789xxxx",
+    ] {
+        assert!(sanitize::clean(raw).is_none(), "{raw}");
+    }
+    assert_eq!(
+        sanitize::clean("A B C D E F G H I").unwrap(),
+        "A B C D E F G H"
+    );
+    let clean = sanitize::clean("Réparer les libellés de conversation obsolètes").unwrap();
+    assert_eq!(clean, "Réparer les libellés de conversation");
+    assert!(clean.chars().count() < 40);
+}
+
+struct Fixture {
+    settings: Value,
+    session: Value,
+    providers: Value,
+    errors: VecDeque<&'static str>,
+    calls: Vec<Value>,
+    writes: Vec<Value>,
+    section: Value,
+}
+
+impl Default for Fixture {
+    fn default() -> Self {
+        Self {
+            settings: Value::Null,
+            session: json!({"id":"s","title":"Original"}),
+            providers: json!(state()),
+            errors: VecDeque::new(),
+            calls: vec![],
+            writes: vec![],
+            section: Value::Null,
+        }
+    }
+}
+
+fn event(seq: u64) -> Value {
+    json!({"session_id":"s","kind":"user_message","seq":seq,"payload":{"content":format!("Message {seq}")}})
+}
+
+impl Fixture {
+    fn handle(&mut self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
+        match (service, method) {
+            (services::STORAGE, "kv_get") => return Ok(json!({"value":self.settings})),
+            (services::STORAGE, "kv_put") => self.settings = input["value"].clone(),
+            (services::SESSION, "get_session") => return Ok(json!({"session":self.session})),
+            (services::SESSION, "get_events") => {
+                return Ok(json!({"events":[
+                    {"session_id":"s","kind":"context_message","seq":1,"payload":{}},event(2),event(3)
+                ]}));
+            }
+            (services::SESSION, "set_title") => {
+                let updated = !input["only_if_not_manual"].as_bool().unwrap()
+                    || (self.session["title_source"] != "manual"
+                        && input["expected_title"] == self.session["title"]);
+                self.writes.push(input.clone());
+                if updated {
+                    self.session["title"] = input["title"].clone();
+                    self.session["title_source"] = input["source"].clone();
+                }
+                return Ok(json!({"updated":updated,"session":self.session}));
+            }
+            (services::PROVIDERS, "get_state") => return Ok(self.providers.clone()),
+            (services::PROVIDERS, "resolve_model") => {
+                return Ok(json!({
+                    "config":{"provider":input["provider_id"],"model":input["model"]},
+                    "provider_label":"Test","ready":true
+                }));
+            }
+            (services::LLM, "complete") => {
+                self.calls.push(input);
+                if let Some(code) = self.errors.pop_front() {
+                    return Err(HostError::new(code, ""));
+                }
+                return Ok(json!({"content":"Title: Fresh thread name."}));
+            }
+            (SHELL, "register_slot_provider") => {
+                assert_eq!(input["service"], UI_SERVICE);
+                assert_eq!(input["scoped_invalidation"], true);
+            }
+            (SHELL, "register_settings_section") => self.section = input,
+            (SHELL, "unregister_plugin") => self.section = Value::Null,
+            _ => panic!("unexpected {service}.{method}"),
+        }
+        Ok(Value::Null)
+    }
+}
+
+type Mock = Mutex<Fixture>;
+
+impl Host for Mock {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move { self.lock().unwrap().handle(service, method, input) })
+    }
+
+    fn emit<'a>(&'a self, _: &'a str, _: Value) -> HostFuture<'a, Result<(), HostError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn auto(host: &Mock, seq: u64) -> Result<Value, HostError> {
+    let trigger = api::trigger(event(seq).to_string().as_bytes()).unwrap();
+    api::automatic(host, trigger).await
+}
+
+#[tokio::test]
+async fn only_first_user_message_in_seed_thread_changes_title() {
+    let host = Mock::default();
+    assert!(api::trigger(br#"{"kind":"assistant_message","session_id":"s","seq":1}"#).is_none());
+    auto(&host, 3).await.unwrap();
+    host.lock().unwrap().session["kind"] = json!("subagent");
+    assert!(auto(&host, 2).await.is_err());
+    host.lock().unwrap().session["kind"] = json!("thread");
+    for source in ["manual", "auto", "seed"] {
+        host.lock().unwrap().session["title_source"] = json!(source);
+        auto(&host, 2).await.unwrap();
+    }
+    auto(&host, 2).await.unwrap();
+    let f = host.lock().unwrap();
+    assert_eq!(f.calls.len(), 1);
+    assert_eq!(
+        f.writes,
+        [json!({
+            "id":"s","title":"Fresh thread name","source":"auto",
+            "only_if_not_manual":true,"expected_title":"Original"
+        })]
+    );
+}
+
+#[tokio::test]
+async fn retries_transient_errors_twice_skips_quota_then_falls_back() {
+    let host = Mock::default();
+    host.lock().unwrap().errors = VecDeque::from(["timeout", "http_503", "network", "quota"]);
+    auto(&host, 2).await.unwrap();
+    let f = host.lock().unwrap();
+    let attempts: Vec<_> = f
+        .calls
+        .iter()
+        .map(|req| req["config"]["provider"].as_str().unwrap())
+        .collect();
+    assert_eq!(attempts, ["c", "c", "c", "b", "a"]);
+}
+
+#[tokio::test]
+async fn permanent_errors_skip_retries_and_stop_at_three() {
+    let host = Mock::default();
+    host.lock().unwrap().errors = VecDeque::from(["http_401", "quota_429", "permission_denied"]);
+    assert!(auto(&host, 2).await.is_err());
+    let f = host.lock().unwrap();
+    assert_eq!(f.calls.len(), 3);
+    assert!(f.writes.is_empty());
+}
+
+async fn action(host: &Mock, action: &str, payload: Value) {
+    let input = json!({"surface_id":"test","plugin_id":ID,"service":UI_SERVICE,"action_id":action,"payload":payload});
+    api::dispatch(host, UI_SERVICE, "ui_action", input)
+        .await
+        .unwrap();
+}
+
+async fn render(host: &Mock) -> String {
+    let page = api::dispatch(host, UI_SERVICE, "render_ui", Value::Null)
+        .await
+        .unwrap();
+    serde_json::from_value::<nacho_contracts::ui::UiSurface>(page.clone()).unwrap();
+    page.to_string()
+}
+
+#[tokio::test]
+async fn settings_use_connected_choices_and_persist_instructions() {
+    let host = Mock::default();
+    let page = render(&host).await;
+    assert!(page.contains("Auto (fastest connected)") && page.contains("Using Group c · c-fast"));
+    action(&host, "set_mode", json!("specific")).await;
+    assert!(render(&host).await.contains("Choose a model"));
+    assert!(auto(&host, 2).await.is_err());
+    action(
+        &host,
+        "set_model",
+        json!({"provider_id":"b","model":"b-first"}),
+    )
+    .await;
+    action(
+        &host,
+        "save_instructions",
+        json!({"fields":{FIELD:"  Use verbs  "}}),
+    )
+    .await;
+    let page = render(&host).await;
+    assert!(page.contains("Group b · b-first") && page.contains("Use verbs"));
+    host.lock().unwrap().errors.push_back("http_403");
+    assert!(auto(&host, 2).await.is_err());
+    let f = host.lock().unwrap();
+    assert_eq!(f.calls.len(), 1);
+    assert_eq!(f.calls[0]["config"]["model"], "b-first");
+    assert!(
+        f.calls[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("\n\nUse verbs")
+    );
+}
+
+#[tokio::test]
+async fn off_stops_automatic_calls_but_explicit_regeneration_uses_first_message() {
+    let host = Mock::default();
+    action(&host, "set_mode", json!("off")).await;
+    assert!(render(&host).await.contains("You can still regenerate"));
+    auto(&host, 2).await.unwrap();
+    host.lock().unwrap().session["title_source"] = json!("manual");
+    api::dispatch(
+        &host,
+        services::THREAD_TITLES,
+        "regenerate",
+        json!({"session_id":"s"}),
+    )
+    .await
+    .unwrap();
+    let f = host.lock().unwrap();
+    assert_eq!(f.calls.len(), 1);
+    assert_eq!(f.calls[0]["messages"][1]["content"], "Message 2");
+    assert_eq!(f.writes[0]["only_if_not_manual"], false);
+    assert!(f.writes[0]["expected_title"].is_null());
+    assert_eq!(f.session["title_source"], "auto");
+}
+
+#[tokio::test]
+async fn no_connected_provider_is_quiet() {
+    let host = Mock::default();
+    host.lock().unwrap().providers = Value::Null;
+    assert!(
+        render(&host)
+            .await
+            .contains("Waiting for a connected model")
+    );
+    assert!(auto(&host, 2).await.is_err());
+    assert!(host.lock().unwrap().calls.is_empty());
+}
