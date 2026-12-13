@@ -112,6 +112,9 @@ pub(crate) fn concurrent_wasm_methods(
     manifest: &nacho_kernel::Manifest,
     service: &str,
 ) -> &'static [&'static str] {
+    if service.starts_with(services::UPDATE_PROVIDER_PREFIX) {
+        return &["list", "check", "apply"];
+    }
     if service == services::PROVIDERS {
         return &[
             "get_state",

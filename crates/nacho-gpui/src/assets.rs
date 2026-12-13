@@ -102,6 +102,18 @@ impl AssetSource for NachoAssets {
         }
         let path = match path {
             "icons/bar-chart-2.svg" => "icons/chart-column.svg",
+            "icons/alert-triangle.svg" => "icons/triangle-alert.svg",
+            "icons/alert-circle.svg" => "icons/circle-alert.svg",
+            "icons/check-circle.svg" => "icons/circle-check.svg",
+            "icons/x-circle.svg" => "icons/circle-x.svg",
+            "icons/more-horizontal.svg" => "icons/ellipsis.svg",
+            "icons/trash-2.svg" => "icons/trash.svg",
+            "icons/edit.svg" => "icons/square-pen.svg",
+            "icons/loader.svg" => "icons/loader-circle.svg",
+            "icons/history.svg" => "icons/clock.svg",
+            "icons/sidebar.svg" => "icons/panel-left.svg",
+            "icons/bolt.svg" => "icons/zap.svg",
+            "icons/home.svg" => "icons/house.svg",
             other => other,
         };
         gpui_kit_assets::AllAssets.load(path)
@@ -120,6 +132,18 @@ mod tests {
     fn named_view_icons_resolve() {
         for icon in [
             "bar-chart-2",
+            "check-circle",
+            "alert-triangle",
+            "alert-circle",
+            "x-circle",
+            "more-horizontal",
+            "trash-2",
+            "edit",
+            "loader",
+            "history",
+            "sidebar",
+            "bolt",
+            "home",
             "sparkles",
             "settings",
             "puzzle",

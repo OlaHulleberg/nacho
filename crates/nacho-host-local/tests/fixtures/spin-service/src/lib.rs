@@ -50,6 +50,7 @@ impl NachoPlugin for SpinService {
             }),
             "pool_operation" => ctx.call_service("fixture.host", "ping", input),
             "ui_action" if input.body.is_empty() => Payload::json(&"ok"),
+            "check" | "apply" if input.body == br#"{"fast":true}"# => Payload::json(&method),
             "ui_action" | "check" | "apply" => ctx.call_service("fixture.host", "wait", input),
             "trap" => core::arch::wasm32::unreachable(),
             "render_ui" | "ping" => Payload::json(&"pong"),
