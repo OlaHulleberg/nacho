@@ -45,17 +45,35 @@ fn connected(state: &ProviderStateRes) -> impl Iterator<Item = &ProviderPreset> 
     })
 }
 
+fn listed_models(p: &ProviderPreset) -> impl Iterator<Item = &str> {
+    p.models.iter().map(|m| m.trim()).filter(|m| !m.is_empty())
+}
+
+fn best_fast_model(p: &ProviderPreset) -> Option<(&str, u16)> {
+    let unlisted = listed_models(p).next().is_none();
+    p.fast_models
+        .iter()
+        .map(|f| (f.model.trim(), f.priority))
+        .filter(|(model, _)| !model.is_empty())
+        .filter(|(model, _)| unlisted || listed_models(p).any(|m| m == *model))
+        .max_by_key(|(_, priority)| *priority)
+}
+
 fn available<'a>(
     state: &'a ProviderStateRes,
     p: &'a ProviderPreset,
 ) -> impl Iterator<Item = &'a str> {
-    let active = (p.id == state.active_provider_id).then_some(&state.active_model);
+    let active = (p.id == state.active_provider_id).then_some(state.active_model.trim());
+    let fallback = if listed_models(p).next().is_none() {
+        p.fast_models.as_slice()
+    } else {
+        &[]
+    };
     active
         .into_iter()
-        .chain(&p.models)
-        .chain(p.fast_models.iter().map(|f| &f.model))
-        .map(String::as_str)
-        .filter(|model| !model.trim().is_empty())
+        .chain(listed_models(p))
+        .chain(fallback.iter().map(|f| f.model.trim()))
+        .filter(|model| !model.is_empty())
 }
 
 pub(crate) fn choices(state: &ProviderStateRes) -> Vec<Choice> {
@@ -84,20 +102,16 @@ pub(crate) fn ranked(state: &ProviderStateRes, prefs: &Settings) -> Vec<Choice> 
     }
     let mut ranked = Vec::new();
     for p in connected(state) {
-        let fast = p
-            .fast_models
-            .iter()
-            .filter(|f| !f.model.trim().is_empty())
-            .max_by_key(|f| f.priority);
+        let fast = best_fast_model(p);
         let Some(model) = fast
-            .map(|f| f.model.as_str())
+            .map(|(model, _)| model)
             .or_else(|| available(state, p).next())
         else {
             continue;
         };
         let rank = (
             p.fast_text_ready,
-            fast.map(|f| f.priority),
+            fast.map(|(_, priority)| priority),
             p.id == state.active_provider_id,
         );
         ranked.push((Reverse(rank), Choice::new(p, model)));

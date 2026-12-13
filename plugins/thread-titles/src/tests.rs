@@ -6,24 +6,24 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, SHELL, UI_SERVICE};
-use crate::settings::{FIELD, Settings};
+use crate::settings::{FIELD, Mode, Settings};
 use crate::{api, models, sanitize};
 
 #[cfg(feature = "native")]
 mod lifecycle;
 
-fn preset(id: &str, warm: bool, priority: u16) -> Value {
+fn preset(id: &str, warm: bool, model: &str, priority: u16) -> Value {
     json!({
         "id":id,"label":format!("Group {id}"),"protocol":id,"default_base_url":"",
-        "models":[format!("{id}-first")],"key_source":"not_required","fast_text_ready":warm,
-        "fast_models":[{"model":format!("{id}-fast"),"priority":priority}]
+        "models":[format!("{id}-first"), model],"key_source":"not_required","fast_text_ready":warm,
+        "fast_models":[{"model":model,"priority":priority}]
     })
 }
 
 fn state() -> ProviderStateRes {
     serde_json::from_value(json!({
-        "providers":[preset("a",false,100), preset("b",true,10),
-            preset("c",true,20),preset("d",false,40)],
+        "providers":[preset("a",false,"a-fast",100), preset("b",true,"b-fast",10),
+            preset("c",true,"c-fast",20),preset("d",false,"d-fast",40)],
         "active_provider_id":"a","active_model":"selected","ready":true
     }))
     .unwrap()
@@ -32,6 +32,7 @@ fn state() -> ProviderStateRes {
 #[test]
 fn auto_orders_by_warmth_then_best_priority_and_caps_distinct_providers() {
     let mut state = state();
+    state.providers[1].models.push("better".into());
     state.providers[1].fast_models.push(
         serde_json::from_value(json!({
             "model":"better","priority":30
@@ -48,6 +49,77 @@ fn auto_orders_by_warmth_then_best_priority_and_caps_distinct_providers() {
     let ranked = models::ranked(&state, &Settings::default());
     assert_eq!(ranked.len(), 2);
     assert_eq!(ranked[0].provider_id, "c");
+}
+
+#[test]
+fn auto_prefers_codex_then_claude_even_when_opencode_is_active() {
+    let deepseek = "opencode-go/deepseek-v4.1-flash-1017";
+    let state = serde_json::from_value(json!({
+        "providers":[
+            preset("opencode", true, deepseek, 720),
+            preset("claude", true, "claude-haiku-5-5", 800),
+            preset("codex", true, "gpt-6-luna", 900)
+        ],
+        "active_provider_id":"opencode","active_model":"opencode-first","ready":true
+    }))
+    .unwrap();
+    let ranked = models::ranked(&state, &Settings::default());
+    assert_eq!(
+        ranked.iter().map(|c| c.model.as_str()).collect::<Vec<_>>(),
+        ["gpt-6-luna", "claude-haiku-5-5", deepseek]
+    );
+}
+
+#[test]
+fn auto_and_specific_skip_unlisted_fast_models() {
+    let mut state = state();
+    state.providers.retain(|p| p.id == "b");
+    let provider = &mut state.providers[0];
+    provider.models = vec!["general".into(), " group/fast ".into(), "group/slow".into()];
+    provider.fast_models = serde_json::from_value(json!([
+        {"model":"other/fast","priority":900},
+        {"model":"group/fast  ","priority":700},
+        {"model":"group/slow","priority":600}
+    ]))
+    .unwrap();
+    assert_eq!(
+        models::ranked(&state, &Settings::default())[0].model,
+        "group/fast"
+    );
+    let choices = models::choices(&state);
+    assert_eq!(
+        choices.iter().map(|c| c.model.as_str()).collect::<Vec<_>>(),
+        ["general", "group/fast", "group/slow"]
+    );
+    state.providers[0].models.truncate(1);
+    assert_eq!(
+        models::ranked(&state, &Settings::default())[0].model,
+        "general"
+    );
+    let prefs = Settings {
+        mode: Mode::Specific,
+        selection: Some(choices[1].clone()),
+        ..Settings::default()
+    };
+    assert!(models::ranked(&state, &prefs).is_empty());
+}
+
+#[test]
+fn empty_or_blank_model_lists_fall_back_to_nonempty_fast_models() {
+    let mut state = state();
+    state.providers.retain(|p| p.id == "b");
+    state.providers[0].fast_models = serde_json::from_value(json!([
+        {"model":"   ","priority":900},
+        {"model":" fallback ","priority":700}
+    ]))
+    .unwrap();
+    for models in [vec![], vec!["  ".into()]] {
+        state.providers[0].models = models;
+        let choices = models::choices(&state);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].model, "fallback");
+        assert_eq!(models::ranked(&state, &Settings::default()), choices);
+    }
 }
 
 #[test]

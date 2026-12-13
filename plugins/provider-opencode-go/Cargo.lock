@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-opencode-go"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "js-sys",
  "nacho-contracts",

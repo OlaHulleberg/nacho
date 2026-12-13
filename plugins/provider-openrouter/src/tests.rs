@@ -179,14 +179,14 @@ fn declares_fast_models_in_priority_order() {
     assert_eq!(
         candidates,
         [
-            ("openai/gpt-6-luna", 900),
-            ("anthropic/claude-haiku-5.5", 800),
-            ("deepseek/deepseek-v4.1-flash-1017", 720),
-            ("deepseek/deepseek-v4.1-flash", 700),
-            ("google/gemini-2.5-flash-lite", 650),
-            ("qwen/qwen3.8-flash", 600),
-            ("z-ai/glm-5.3-flash", 550),
-            ("mistralai/mistral-small", 500),
+            ("openai/gpt-6-luna", 850),
+            ("anthropic/claude-haiku-5.5", 760),
+            ("deepseek/deepseek-v4.1-flash-1017", 710),
+            ("deepseek/deepseek-v4.1-flash", 690),
+            ("google/gemini-2.5-flash-lite", 640),
+            ("qwen/qwen3.8-flash", 590),
+            ("z-ai/glm-5.3-flash", 540),
+            ("mistralai/mistral-small", 490),
         ]
     );
 }

@@ -142,8 +142,6 @@ fn update_spec() -> AcpHarnessUpdateSpec {
 
 fn fast_models() -> Vec<FastModelCandidate> {
     [
-        ("opencode-go/gpt-6-luna", 900),
-        ("opencode-go/claude-haiku-5-5", 800),
         ("opencode-go/deepseek-v4.1-flash-1017", 720),
         ("opencode-go/deepseek-v4.1-flash", 700),
         ("opencode-go/qwen3.8-flash", 600),

@@ -194,8 +194,6 @@ fn declares_fast_models_in_priority_order() {
     assert_eq!(
         candidates,
         [
-            ("gpt-6-luna", 900),
-            ("claude-haiku-5-5", 800),
             ("deepseek-v4.1-flash-1017", 720),
             ("deepseek-v4.1-flash", 700),
             ("qwen3.8-flash", 600),
