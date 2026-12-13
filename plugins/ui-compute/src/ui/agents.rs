@@ -23,8 +23,7 @@ pub(crate) fn render(view: &ComputeView, ui_state: &ComputeUiState) -> Option<Ui
     if count == 0 {
         return None;
     }
-    let head = agents_section_bar(view, count);
-    let mut rows = vec![head];
+    let mut rows = Vec::new();
     if let Some(engine) = &view.engine {
         rows.push(engine_row(view, ui_state, engine));
     }
@@ -34,40 +33,6 @@ pub(crate) fn render(view: &ComputeView, ui_state: &ComputeUiState) -> Option<Ui
         }
     }
     Some(vcol(0, rows))
-}
-
-fn agents_section_bar(view: &ComputeView, count: usize) -> UiNode {
-    let mut right = vec![text(format!("{count} available"), TextSize::Xs, UiTone::Muted)];
-    let has_updatable = view
-        .acp
-        .as_ref()
-        .is_some_and(|acp| acp.harnesses.iter().any(|h| h.update.is_some()));
-    if has_updatable {
-        let host_ready = view.active_host_ready();
-        let mut btn = Btn::ui("agents-check-updates", "check_cli_updates")
-            .label("Check updates")
-            .icon("refresh-cw")
-            .variant(ButtonVariant::Ghost)
-            .disabled(!host_ready);
-        if !host_ready {
-            btn = btn.tooltip("Connect an agent host below first");
-        }
-        right.push(btn.build());
-    }
-    boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            justify: Some(Justify::Between),
-            padding_y: Some(6),
-            border: Some(BorderSide::Bottom),
-            ..NodeStyle::default()
-        },
-        vec![
-            bold("Agents", TextSize::Sm, UiTone::Default),
-            hrow(8, Justify::End, right),
-        ],
-    )
 }
 
 pub(crate) fn standalone_providers_section(
@@ -81,7 +46,7 @@ pub(crate) fn standalone_providers_section(
     let ready_count = apis.iter().filter(|p| provider_ready(p)).count();
     let head = section_bar(
         "Model providers",
-        &format!("{ready_count} of {} connected", apis.len()),
+        &format!("{ready_count} of {} configured", apis.len()),
     );
     let mut nodes = vec![head];
     nodes.extend(api_provider_blocks(view, ui_state));
@@ -117,12 +82,30 @@ fn engine_row(
         .default_runtime()
         .map_or_else(|| "This machine".to_owned(), |r| r.label.clone());
     let prov_text = match ready_count {
-        0 => "no model provider".to_owned(),
+        0 => "Needs a model".to_owned(),
         1 => "1 model provider".to_owned(),
         n => format!("{n} model providers"),
     };
-    let subtitle = format!("{} · {prov_text} · runs on {runtime_label}", engine.description);
-    let dot_tone = if ready { UiTone::Success } else { UiTone::Muted };
+    let has_providers = !view.api_providers().is_empty();
+    let subtitle = if !has_providers {
+        "Needs a model · Enable a model provider in Plugins".to_owned()
+    } else if ready {
+        format!("{prov_text} · Runs on {runtime_label}")
+    } else {
+        prov_text
+    };
+    let connect = (!ready && has_providers && !expanded).then(|| {
+        Btn::ui("agents-connect-model", "toggle_expand_agent")
+            .label("Connect")
+            .variant(ButtonVariant::Primary)
+            .payload(json!({"id":"engine"}))
+            .build()
+    });
+    let dot_tone = if ready {
+        UiTone::Success
+    } else {
+        UiTone::Muted
+    };
     let header = agent_row_header(AgentRowSpec {
         id: "engine",
         icon: &engine.icon,
@@ -130,7 +113,7 @@ fn engine_row(
         subtitle: &subtitle,
         dot_tone,
         expanded,
-        trailing: None,
+        trailing: connect,
     });
     if !expanded {
         return header;
@@ -145,13 +128,12 @@ fn engine_expanded_panel(view: &ComputeView, ui_state: &ComputeUiState) -> UiNod
     {
         children.push(engine_runs_on_row(runtimes));
     }
-    if view.providers.is_some() {
+    if !view.api_providers().is_empty() {
         children.push(bold("Model providers", TextSize::Xs, UiTone::Muted));
         children.extend(api_provider_blocks(view, ui_state));
-    }
-    if children.is_empty() {
+    } else {
         children.push(text(
-            "No model provider or runtime plugins are active.",
+            "Enable a model provider in Plugins to connect a model.",
             TextSize::Xs,
             UiTone::Muted,
         ));
@@ -314,6 +296,9 @@ fn api_provider_row_left(provider: &ProviderPreset, connected: bool, subtitle: &
 
 fn api_provider_subtitle(provider: &ProviderPreset, connected: bool) -> String {
     if !connected {
+        if provider.key_source != nacho_contracts::providers::KeySource::Missing {
+            return "Configured · No models".to_owned();
+        }
         return if provider.requires_key {
             "API key required".to_owned()
         } else {
@@ -335,7 +320,7 @@ fn api_provider_editor(provider: &ProviderPreset, connected: bool) -> UiNode {
     } else {
         api_endpoint_input_row(provider, &url_field, connected)
     }];
-    if connected {
+    if connected || provider.key_source != nacho_contracts::providers::KeySource::Missing {
         nodes.push(api_provider_connected_actions(provider, &url_field));
     }
     boxed(
@@ -480,6 +465,26 @@ fn custom_endpoint_disclosure(provider: &ProviderPreset, url_field: &str) -> UiN
     }
 }
 
+fn account_label(view: &ComputeView, harness: &AcpHarnessProfile, host_label: &str) -> String {
+    let auth = view.auth_for(&harness.id);
+    let signed_in = auth.is_some_and(|st| st.state == AcpAuthState::SignedIn);
+    if !view.active_host_ready() {
+        host_requirement(view, host_label)
+    } else if signed_in {
+        auth.and_then(|st| st.identity.clone())
+            .unwrap_or_else(|| "Signed in".to_owned())
+    } else {
+        match auth.map(|a| a.state) {
+            Some(AcpAuthState::Error) => "Sign-in failed",
+            Some(AcpAuthState::Pending) => "Sign-in pending",
+            Some(AcpAuthState::SignedOut) => "Signed out",
+            _ if harness.auth.is_none() => "Managed on host",
+            _ => "Sign in to get started",
+        }
+        .to_owned()
+    }
+}
+
 fn harness_row(
     view: &ComputeView,
     ui_state: &ComputeUiState,
@@ -493,7 +498,7 @@ fn harness_row(
     let signed_in = auth.is_some_and(|st| st.state == AcpAuthState::SignedIn);
     let host_ready = view.active_host_ready();
     let expanded = ui_state.expanded_agent.as_deref() == Some(harness.id.as_str());
-    let dot_tone = if signed_in {
+    let dot_tone = if view.agent_ready(harness) {
         UiTone::Success
     } else if auth.is_some_and(|st| st.state == AcpAuthState::Error) {
         UiTone::Danger
@@ -503,15 +508,14 @@ fn harness_row(
     let host_label = view
         .active_acp_host()
         .map_or_else(|| "no host".to_owned(), |h| h.label.clone());
-    let auth_text = if signed_in {
-        auth.and_then(|st| st.identity.clone().or_else(|| st.detail.clone()))
-            .unwrap_or_else(|| "Signed in".to_owned())
-    } else {
-        "Signed out".to_owned()
-    };
+    let auth_text = account_label(view, harness, &host_label);
     let control = harness_auth_control(ui_state, &harness.id, signed_in, host_ready);
     let version = view.version_for(&harness.id);
-    let subtitle = with_version_suffix(&format!("{auth_text} · runs on {host_label}"), version);
+    let subtitle = if host_ready {
+        with_version_suffix(&format!("{auth_text} · {host_label}"), version)
+    } else {
+        auth_text.clone()
+    };
     let trailing = combine_trailing(
         harness_update_trailing(harness, version, host_ready),
         harness_row_trailing(harness, control),
@@ -528,12 +532,10 @@ fn harness_row(
     if !expanded {
         return header;
     }
-    let checked_note = auth
-        .and_then(|s| s.checked_at_ms)
-        .map(format_checked_time);
+    let checked_note = auth.and_then(|s| s.checked_at_ms).map(format_checked_time);
     let auth_view = HarnessAuthView {
         control,
-        auth_text: harness_panel_auth_text(signed_in, auth, &auth_text),
+        auth_text: &auth_text,
         checked_note: checked_note.as_deref(),
     };
     vcol(
@@ -545,17 +547,12 @@ fn harness_row(
     )
 }
 
-fn harness_panel_auth_text<'a>(
-    signed_in: bool,
-    auth: Option<&'a nacho_contracts::acp_remote::AcpAuthStatus>,
-    fallback: &'a str,
-) -> &'a str {
-    if signed_in {
-        return fallback;
+pub(crate) fn host_requirement(view: &ComputeView, label: &str) -> String {
+    match view.active_acp_host() {
+        Some(host) if !host.enabled => format!("Enable {label} below"),
+        Some(_) => format!("Connect {label} below"),
+        None => "Select an agent host first".to_owned(),
     }
-    auth.and_then(|s| s.detail.as_deref())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(fallback)
 }
 
 fn multi_provider_harness_row(
@@ -572,7 +569,11 @@ fn multi_provider_harness_row(
     let version = view.version_for(&harness.id);
     let (dot_tone, base_subtitle) =
         integrations::multi_provider_subtitle(view, ui_state, harness, &host_label);
-    let subtitle = with_version_suffix(&base_subtitle, version);
+    let subtitle = if host_ready {
+        with_version_suffix(&base_subtitle, version)
+    } else {
+        host_requirement(view, &host_label)
+    };
     let trailing = combine_trailing(
         harness_update_trailing(harness, version, host_ready),
         integrations::multi_provider_trailing(view, ui_state, harness, host_ready),
@@ -985,8 +986,8 @@ struct AgentRowSpec<'a> {
     trailing: Option<UiNode>,
 }
 
-fn agent_row_header(spec: AgentRowSpec<'_>) -> UiNode {
-    let left_click = UiNode::Clickable {
+fn agent_identity(spec: &AgentRowSpec<'_>) -> UiNode {
+    UiNode::Clickable {
         id: format!("agents-row-{}", spec.id),
         style: NodeStyle {
             axis: Axis::Horizontal,
@@ -1021,8 +1022,16 @@ fn agent_row_header(spec: AgentRowSpec<'_>) -> UiNode {
             ),
         ],
         context_menu: Vec::new(),
+    }
+}
+
+fn agent_row_header(spec: AgentRowSpec<'_>) -> UiNode {
+    let left_click = agent_identity(&spec);
+    let chevron = if spec.expanded {
+        "chevron-down"
+    } else {
+        "chevron-right"
     };
-    let chevron = if spec.expanded { "chevron-down" } else { "chevron-right" };
     let mut right = Vec::new();
     if let Some(btn) = spec.trailing {
         right.push(btn);
@@ -1040,7 +1049,7 @@ fn agent_row_header(spec: AgentRowSpec<'_>) -> UiNode {
             align: Some(Align::Center),
             justify: Some(Justify::Between),
             gap: Some(12),
-            padding_y: Some(11),
+            padding_y: Some(8),
             border: Some(BorderSide::Bottom),
             ..NodeStyle::default()
         },

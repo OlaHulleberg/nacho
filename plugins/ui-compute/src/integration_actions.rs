@@ -37,16 +37,14 @@ pub(crate) async fn install_harness<H: Host>(
     let mut ui_state = state::load(host).await;
     ui_state.set_installing(None);
     let res = match outcome {
-        Ok(info) => {
+        Ok(_) => {
             ui_state.expanded_agent = Some(harness_id.to_owned());
-            let msg = info
-                .detail
-                .unwrap_or_else(|| format!("{} ready", harness_id));
+            let msg = "Installation request completed".to_owned();
             ui_state.banner = Some(msg.clone());
             ok_res(Some(msg))
         }
-        Err(err) => {
-            let msg = clean_error(&err.message);
+        Err(_) => {
+            let msg = "Could not update providers. Check the active host and try again.".to_owned();
             ui_state.banner = Some(msg.clone());
             failed(msg)
         }
@@ -79,13 +77,13 @@ pub(crate) async fn refresh_integrations<H: Host>(
     let mut ui_state = state::load(host).await;
     ui_state.set_loading_integrations(None);
     let res = match outcome {
-        Ok(info) => {
-            let msg = info.detail.unwrap_or_else(|| "Providers refreshed".to_owned());
+        Ok(_) => {
+            let msg = "Providers refreshed".to_owned();
             ui_state.banner = Some(msg.clone());
             ok_res(Some(msg))
         }
-        Err(err) => {
-            let msg = clean_error(&err.message);
+        Err(_) => {
+            let msg = "Could not update providers. Check the active host and try again.".to_owned();
             ui_state.banner = Some(msg.clone());
             failed(msg)
         }
@@ -107,12 +105,13 @@ pub(crate) async fn open_integration_connect<H: Host>(
     };
     let mut ui_state = state::load(host).await;
     auth_actions::cancel_pending_if_any(host, &ui_state).await;
-    ui_state.active_sheet = Some(ActiveSheet::IntegrationConnect {
+    ui_state.replace_sheet(Some(ActiveSheet::IntegrationConnect {
         harness_id: harness_id.to_owned(),
         integration_id: integration_id.to_owned(),
+        starting: false,
         attempt: None,
         error: None,
-    });
+    }));
     state::save(host, &ui_state).await?;
     emit_updated(host).await?;
     Ok(ok_res(None))
@@ -133,7 +132,19 @@ pub(crate) async fn start_integration_oauth<H: Host>(
     };
     let answers = collect_form_answers(payload, harness_id, integration_id, method_id);
     let mut ui_state = state::load(host).await;
-    auth_actions::cancel_pending_if_any(host, &ui_state).await;
+    if resolve_sheet_ids(payload, &ui_state).is_none() {
+        return Ok(ok_res(None));
+    }
+    if let Some(ActiveSheet::IntegrationConnect {
+        starting, error, ..
+    }) = &mut ui_state.active_sheet
+    {
+        *starting = true;
+        *error = None;
+    }
+    ui_state.sheet_revision = ui_state.sheet_revision.wrapping_add(1);
+    state::save(host, &ui_state).await?;
+    emit_updated(host).await?;
     let outcome = call_json::<_, _, AcpAuthAttempt>(
         host,
         services::ACP_REMOTE,
@@ -146,29 +157,14 @@ pub(crate) async fn start_integration_oauth<H: Host>(
         },
     )
     .await;
-    let (attempt, error) = match outcome {
-        Ok(att) => (Some(att), None),
-        Err(err) => (None, Some(clean_error(&err.message))),
-    };
-    ui_state.active_sheet = Some(ActiveSheet::IntegrationConnect {
-        harness_id: harness_id.to_owned(),
-        integration_id: integration_id.to_owned(),
-        attempt,
-        error: error.clone(),
-    });
-    state::save(host, &ui_state).await?;
-    emit_updated(host).await?;
-    match error {
-        Some(err) => Ok(failed(err)),
-        None => Ok(ok_res(None)),
-    }
+    auth_actions::finish_attempt(host, &ui_state, outcome).await
 }
 
 pub(crate) async fn connect_integration_key<H: Host>(
     host: &H,
     payload: &Value,
 ) -> Result<UiActionRes, HostError> {
-    let mut ui_state = state::load(host).await;
+    let ui_state = state::load(host).await;
     let (harness_id, integration_id) = match resolve_sheet_ids(payload, &ui_state) {
         Some(pair) => pair,
         None => return Ok(failed("Missing integration context".to_owned())),
@@ -190,28 +186,12 @@ pub(crate) async fn connect_integration_key<H: Host>(
         },
     )
     .await;
-    match outcome {
-        Ok(info) => {
-            ui_state.active_sheet = None;
-            let msg = info
-                .detail
-                .unwrap_or_else(|| format!("Connected {integration_id}"));
-            ui_state.banner = Some(msg.clone());
-            state::save(host, &ui_state).await?;
-            emit_updated(host).await?;
-            Ok(ok_res(Some(msg)))
-        }
-        Err(err) => {
-            let msg = clean_error(&err.message);
-            if let Some(ActiveSheet::IntegrationConnect { error, .. }) = &mut ui_state.active_sheet
-            {
-                *error = Some(msg.clone());
-            }
-            state::save(host, &ui_state).await?;
-            emit_updated(host).await?;
-            Ok(failed(msg))
-        }
-    }
+    let connected = outcome.map(|info| {
+        info.integrations
+            .iter()
+            .any(|p| p.id == integration_id && !p.connections.is_empty())
+    });
+    auth_actions::finish_key(host, &ui_state, connected).await
 }
 
 pub(crate) async fn disconnect_integration<H: Host>(
@@ -235,53 +215,67 @@ pub(crate) async fn disconnect_integration<H: Host>(
     )
     .await;
     match outcome {
-        Ok(info) => {
+        Ok(_) => {
             let mut ui_state = state::load(host).await;
-            let msg = info
-                .detail
-                .unwrap_or_else(|| "Disconnected provider".to_owned());
+            let msg = "Provider settings updated".to_owned();
             ui_state.banner = Some(msg.clone());
             state::save(host, &ui_state).await?;
             emit_updated(host).await?;
             Ok(ok_res(Some(msg)))
         }
-        Err(err) => Ok(failed(clean_error(&err.message))),
+        Err(_) => Ok(failed(
+            "Could not disconnect provider. Check the active host.".to_owned(),
+        )),
     }
 }
 
 pub(crate) async fn reset_integration_attempt<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut ui_state = state::load(host).await;
-    auth_actions::cancel_pending_if_any(host, &ui_state).await;
-    if let Some(ActiveSheet::IntegrationConnect { attempt, error, .. }) = &mut ui_state.active_sheet
+    let old = ui_state.clone();
+    ui_state.sheet_revision = ui_state.sheet_revision.wrapping_add(1);
+    if let Some(ActiveSheet::IntegrationConnect {
+        attempt,
+        error,
+        starting,
+        ..
+    }) = &mut ui_state.active_sheet
     {
+        *starting = false;
         *attempt = None;
         *error = None;
     }
     state::save(host, &ui_state).await?;
     emit_updated(host).await?;
+    auth_actions::cancel_pending_if_any(host, &old).await;
     Ok(ok_res(None))
 }
 
-fn resolve_sheet_ids(payload: &Value, ui_state: &state::ComputeUiState) -> Option<(String, String)> {
-    let hid = payload
+fn resolve_sheet_ids(
+    payload: &Value,
+    ui_state: &state::ComputeUiState,
+) -> Option<(String, String)> {
+    let Some(ActiveSheet::IntegrationConnect {
+        harness_id,
+        integration_id,
+        starting: false,
+        attempt: None,
+        ..
+    }) = &ui_state.active_sheet
+    else {
+        return None;
+    };
+    if payload
         .get("harness_id")
         .and_then(Value::as_str)
-        .map(str::to_owned);
-    let iid = payload
-        .get("integration_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    if let (Some(h), Some(i)) = (hid, iid) {
-        return Some((h, i));
+        .is_some_and(|id| id != harness_id)
+        || payload
+            .get("integration_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id != integration_id)
+    {
+        return None;
     }
-    match &ui_state.active_sheet {
-        Some(ActiveSheet::IntegrationConnect {
-            harness_id,
-            integration_id,
-            ..
-        }) => Some((harness_id.clone(), integration_id.clone())),
-        _ => None,
-    }
+    Some((harness_id.clone(), integration_id.clone()))
 }
 
 fn extract_field(payload: &Value, field_id: &str) -> Option<String> {
@@ -335,13 +329,4 @@ fn collect_form_answers(
         }
     }
     answers
-}
-
-fn clean_error(msg: &str) -> String {
-    if let Some(rest) = msg.strip_prefix("plugin error [")
-        && let Some((_, tail)) = rest.split_once("]: ")
-    {
-        return tail.trim().to_owned();
-    }
-    msg.trim().to_owned()
 }

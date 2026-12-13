@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::acp_remote::{
     AcpAuthStatus, AcpHarnessIntegrations, AcpHarnessProfile, AcpHarnessVersionStatus,
-    AcpHostDescriptor, AcpHostReadiness, ListAcpRemoteRes,
+    AcpHostDescriptor, AcpHostKind, AcpHostReadiness, ListAcpRemoteRes,
 };
 use nacho_contracts::agent::AgentEngineDescriptor;
 use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes};
@@ -96,12 +96,17 @@ impl ComputeView {
             .is_some_and(|h| h.readiness == AcpHostReadiness::Ready && h.enabled)
     }
 
+    fn on_active_host(&self, id: &str) -> bool {
+        self.active_acp_host()
+            .is_some_and(|host| id.is_empty() || host.id == id)
+    }
+
     pub(crate) fn auth_for(&self, harness_id: &str) -> Option<&AcpAuthStatus> {
         self.acp
             .as_ref()?
             .auth_statuses
             .iter()
-            .find(|st| st.harness_id == harness_id)
+            .find(|st| st.harness_id == harness_id && self.on_active_host(&st.host_id))
     }
 
     pub(crate) fn integrations_for(&self, harness_id: &str) -> Option<&AcpHarnessIntegrations> {
@@ -109,7 +114,7 @@ impl ComputeView {
             .as_ref()?
             .harness_integrations
             .iter()
-            .find(|entry| entry.harness_id == harness_id)
+            .find(|entry| entry.harness_id == harness_id && self.on_active_host(&entry.host_id))
     }
 
     pub(crate) fn version_for(&self, harness_id: &str) -> Option<&AcpHarnessVersionStatus> {
@@ -117,7 +122,7 @@ impl ComputeView {
             .as_ref()?
             .version_statuses
             .iter()
-            .find(|st| st.harness_id == harness_id)
+            .find(|st| st.harness_id == harness_id && self.on_active_host(&st.host_id))
     }
 
     pub(crate) fn api_providers(&self) -> Vec<&ProviderPreset> {
@@ -156,6 +161,7 @@ impl ComputeView {
 
 pub(crate) fn provider_ready(provider: &ProviderPreset) -> bool {
     provider.key_source != KeySource::Missing
+        && provider.models.iter().any(|m| !m.trim().is_empty())
 }
 
 pub(crate) fn is_multi_provider_harness(harness: &AcpHarnessProfile) -> bool {
@@ -166,47 +172,28 @@ pub(crate) fn is_multi_provider_harness(harness: &AcpHarnessProfile) -> bool {
 }
 
 pub(crate) async fn load<H: Host>(host: &H) -> ComputeView {
-    let engine = call_json::<_, _, AgentEngineDescriptor>(
-        host,
-        services::LOOP,
-        "describe",
-        &Value::Null,
-    )
-    .await
-    .ok();
-    let providers = call_json::<_, _, ProviderStateRes>(
-        host,
-        services::PROVIDERS,
-        "get_state",
-        &Value::Null,
-    )
-    .await
-    .ok();
-    let runtimes = call_json::<_, _, ListRuntimesRes>(
-        host,
-        services::RUNTIMES,
-        "list",
-        &Value::Null,
-    )
-    .await
-    .ok();
-    let sandboxes = call_json::<_, _, ListSandboxesRes>(
-        host,
-        services::SANDBOXES,
-        "list",
-        &Value::Null,
-    )
-    .await
-    .ok();
-    let acp = call_json::<_, _, ListAcpRemoteRes>(
-        host,
-        services::ACP_REMOTE,
-        "list",
-        &Value::Null,
-    )
-    .await
-    .ok();
-    build_view(engine, providers, runtimes, sandboxes, acp)
+    let engine =
+        call_json::<_, _, AgentEngineDescriptor>(host, services::LOOP, "describe", &Value::Null)
+            .await
+            .ok();
+    let providers =
+        call_json::<_, _, ProviderStateRes>(host, services::PROVIDERS, "get_state", &Value::Null)
+            .await
+            .ok();
+    let runtimes =
+        call_json::<_, _, ListRuntimesRes>(host, services::RUNTIMES, "list", &Value::Null)
+            .await
+            .ok();
+    let sandboxes =
+        call_json::<_, _, ListSandboxesRes>(host, services::SANDBOXES, "list", &Value::Null)
+            .await
+            .ok();
+    let acp = call_json::<_, _, ListAcpRemoteRes>(host, services::ACP_REMOTE, "list", &Value::Null)
+        .await
+        .ok();
+    let mut view = build_view(engine, providers, runtimes, sandboxes, acp);
+    view.apply_host_check(crate::state::load(host).await.host_check.as_ref());
+    view
 }
 
 pub(crate) fn build_view(
@@ -295,9 +282,9 @@ fn row_from_runtime(
         || sandbox
             .as_ref()
             .is_some_and(|s| s.provider.readiness == SandboxReadiness::Ready)
-        || acp_host
-            .as_ref()
-            .is_some_and(|h| h.readiness == AcpHostReadiness::Ready);
+        || acp_host.as_ref().is_some_and(|h| {
+            h.kind != AcpHostKind::StaticHttp && h.readiness == AcpHostReadiness::Ready
+        });
     let enabled = row_enabled(Some(&target), sandbox.as_ref(), acp_host.as_ref());
     let tone = if connected && !enabled {
         UiTone::Muted
@@ -305,7 +292,8 @@ fn row_from_runtime(
         runtime_row_tone(&target, sandbox.as_ref())
     };
     let capabilities = capabilities_for(true, sandbox.is_some(), acp_host.is_some());
-    let (quota_pct, quota_left_label, quota_right_label) = sandbox_quota(sandbox.as_ref(), connected);
+    let (quota_pct, quota_left_label, quota_right_label) =
+        sandbox_quota(sandbox.as_ref(), connected);
     let subtitle = if connected && !enabled {
         "Paused".to_owned()
     } else {
@@ -334,19 +322,16 @@ fn row_from_runtime(
     }
 }
 
-fn row_from_sandbox(
-    view: SandboxProviderView,
-    acp_host: Option<AcpHostDescriptor>,
-) -> ComputeRow {
+fn row_from_sandbox(view: SandboxProviderView, acp_host: Option<AcpHostDescriptor>) -> ComputeRow {
     let key = view
         .provider
         .connection_id
         .clone()
         .unwrap_or_else(|| format!("sandbox:{}", view.provider.id));
     let connected = view.provider.readiness == SandboxReadiness::Ready
-        || acp_host
-            .as_ref()
-            .is_some_and(|h| h.readiness == AcpHostReadiness::Ready);
+        || acp_host.as_ref().is_some_and(|h| {
+            h.kind != AcpHostKind::StaticHttp && h.readiness == AcpHostReadiness::Ready
+        });
     let enabled = row_enabled(None, Some(&view), acp_host.as_ref());
     let pct = view.usage.remaining_included_pct;
     let tone = if connected && !enabled {
@@ -383,13 +368,15 @@ fn row_from_host(host: AcpHostDescriptor) -> ComputeRow {
         .connection_id
         .clone()
         .unwrap_or_else(|| format!("host:{}", host.id));
-    let connected = host.readiness == AcpHostReadiness::Ready;
+    let connected =
+        host.kind != AcpHostKind::StaticHttp && host.readiness == AcpHostReadiness::Ready;
     let enabled = host.enabled;
     let tone = if connected && !enabled {
         UiTone::Muted
     } else {
         match host.readiness {
-            AcpHostReadiness::Ready => UiTone::Success,
+            AcpHostReadiness::Ready if connected => UiTone::Success,
+            AcpHostReadiness::Ready => UiTone::Muted,
             AcpHostReadiness::NeedsSetup => UiTone::Muted,
             AcpHostReadiness::Error => UiTone::Danger,
         }
@@ -401,7 +388,11 @@ fn row_from_host(host: AcpHostDescriptor) -> ComputeRow {
             .clone()
             .unwrap_or_else(|| host.description.clone())
     } else {
-        host.description.clone()
+        if host.readiness == AcpHostReadiness::Ready {
+            "Saved · Not checked".to_owned()
+        } else {
+            host.description.clone()
+        }
     };
     ComputeRow {
         key,

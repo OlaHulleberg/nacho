@@ -8,16 +8,16 @@ use serde_json::json;
 use crate::manifest::{ID, UI_SERVICE};
 use crate::model::{ComputeRow, ComputeView};
 use crate::state::ComputeUiState;
-use crate::ui::{agents, spend_limit};
 use crate::ui::primitives::{
     Btn, SegItem, badge, bold, bold_truncated, boxed, hairline_row, hrow, icon_badge, segmented,
     text, text_truncated, vcol,
 };
+use crate::ui::{agents, spend_limit};
 
 const IDLE_STEPS: [(u64, &str); 4] = [(60, "1m"), (300, "5m"), (600, "10m"), (1800, "30m")];
 
 pub(crate) fn render_page(view: &ComputeView, ui_state: &ComputeUiState) -> UiNode {
-    let mut children = vec![header_row()];
+    let mut children = vec![header_row(view)];
     if let Some(msg) = &ui_state.banner {
         children.push(banner_bar(msg));
     }
@@ -41,7 +41,7 @@ pub(crate) fn render_page(view: &ComputeView, ui_state: &ComputeUiState) -> UiNo
     vcol(24, children)
 }
 
-fn header_row() -> UiNode {
+fn header_row(view: &ComputeView) -> UiNode {
     let title = boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -58,7 +58,11 @@ fn header_row() -> UiNode {
                 vec![text("Agents", TextSize::Xl, UiTone::Default)],
             ),
             text(
-                "Manage agents, their model connections and where they run.",
+                format!(
+                    "{} ready · {} discovered",
+                    view.ready_agent_count(),
+                    view.agent_count()
+                ),
                 TextSize::Sm,
                 UiTone::Muted,
             ),
@@ -69,7 +73,22 @@ fn header_row() -> UiNode {
         .icon("refresh-cw")
         .variant(ButtonVariant::Ghost)
         .build();
-    hrow(12, Justify::Between, vec![title, check])
+    let mut items = vec![title];
+    if view.active_host_ready()
+        && view
+            .acp
+            .as_ref()
+            .is_some_and(|a| a.harnesses.iter().any(|h| h.update.is_some()))
+    {
+        items.push(
+            Btn::ui("agents-check-updates", "check_cli_updates")
+                .label("Check updates")
+                .variant(ButtonVariant::Ghost)
+                .build(),
+        );
+    }
+    items.push(check);
+    hrow(8, Justify::Between, items)
 }
 
 fn banner_bar(message: &str) -> UiNode {
@@ -190,11 +209,19 @@ fn compute_host_trailing(row: &ComputeRow) -> UiNode {
         });
         return hrow(12, Justify::End, right);
     }
-    if row.connected {
+    let saved = row
+        .acp_host
+        .as_ref()
+        .is_some_and(|h| h.readiness == nacho_contracts::acp_remote::AcpHostReadiness::Ready);
+    if row.connected || saved {
         if row.has_config() {
             right.push(
                 Btn::ui(format!("compute-open-{}", row.key), "open_provider")
-                    .label("Configure")
+                    .label(if row.connected {
+                        "Configure"
+                    } else {
+                        "Edit host"
+                    })
                     .variant(ButtonVariant::Ghost)
                     .payload(json!({ "key": row.key }))
                     .build(),
