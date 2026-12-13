@@ -191,10 +191,8 @@ fn render_markdown(
     content: &str,
     stream_smooth: bool,
 ) -> AnyElement {
-    let streamed;
     let displayed = if stream_smooth {
-        streamed = rctx.app.smooth_stream_text(content, rctx.cx);
-        streamed.as_str()
+        crate::render_anim::visible_text(rctx, id, content)
     } else {
         content
     };
@@ -629,6 +627,9 @@ fn render_spinner(
             Some(&pulse),
         );
         row = row.child(label_el);
+    }
+    if rctx.virtual_row.is_some() {
+        return row.into_any_element();
     }
     let fade = AnimationSpec {
         kind: AnimationKind::FadeIn,

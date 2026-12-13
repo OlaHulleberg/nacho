@@ -9,6 +9,7 @@
  * @typedef {"vertical" | "horizontal"} Axis
  * @typedef {"fade_in" | "slide_up" | "slide_down" | "slide_left" | "slide_right" | "scale_in" | "collapse_out" | "spin" | "pulse"} AnimationKind
  * @typedef {"linear" | "ease_out" | "ease_in_out"} AnimationEasing
+ * @typedef {{ service: string, action_id: string, field_id: string, text_id: string, skip_prefix?: string, replacement: UiNode }} SubmitPreview
  * @typedef {{ kind: AnimationKind, duration_ms: number, easing?: AnimationEasing, repeat?: boolean, live?: boolean }} AnimationSpec
  * @typedef {"normal" | "medium" | "semibold" | "bold"} FontWeightSpec
  * @typedef {{ bg?: string, border?: string, hover_bg?: string, hover_border?: string, text?: string, hover_text?: string }} NodeColors
@@ -26,6 +27,7 @@
  * @typedef {{ kind?: DiffLineKind, line_no?: number | null, text: string }} DiffLine
  *
  * @typedef {{
+ *   key?: string, layout_transition?: {duration_ms: number, on_action?: string}, submit_preview?: SubmitPreview,
  *   axis?: Axis, gap?: number | null, width?: number | null, max_width?: number | null,
  *   height?: number | null, max_height_pct?: number | null, padding_x?: number | null,
  *   padding_y?: number | null, flex_grow?: number | null, bg?: SurfaceBg | null,

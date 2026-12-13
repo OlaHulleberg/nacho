@@ -424,6 +424,10 @@ export function boxStyle(input, options) {
     css["animation-timing-function"] = EASINGS[style.animation.easing ?? "ease_out"];
     if (style.animation.repeat) css["animation-iteration-count"] = "infinite";
   }
+  if (style.key && style.layout_transition) {
+    attrs["data-layout-duration"] = String(style.layout_transition.duration_ms);
+    if (style.layout_transition.on_action) attrs["data-layout-action"] = style.layout_transition.on_action;
+  }
   if (style.hover_group) {
     attrs["data-hg"] = style.hover_group;
   }
@@ -850,6 +854,18 @@ function renderScroll(node, ctx) {
   } else {
     rendered = renderChildren(children, ctx);
   }
+  const syncScope = (/** @type {Element} */ el, mounted = false) => {
+    if (!virtual) return;
+    const previousKey = el.getAttribute("data-list-key");
+    if (style.key && ((mounted && !ctx.submission) || (previousKey && previousKey !== style.key))) {
+      state.pinned = true;
+      for (const animation of el.getAnimations?.({ subtree: true }) ?? []) {
+        if (animation.effect?.getTiming().iterations === 1) animation.finish();
+      }
+    }
+    if (style.key) el.setAttribute("data-list-key", style.key);
+    else el.removeAttribute("data-list-key");
+  };
   const follow = (/** @type {Element} */ el) => {
     if (tail && scrollState(ctx.state, node.id).pinned) el.scrollTop = el.scrollHeight;
   };
@@ -868,11 +884,13 @@ function renderScroll(node, ctx) {
       },
       hooks: {
         create: (el) => {
+          syncScope(el, true);
           follow(el);
           el.addEventListener("load", () => follow(el), true);
           checkBoundaries(node, el, ctx);
         },
         update: (el) => {
+          syncScope(el);
           follow(el);
           checkBoundaries(node, el, ctx);
         },

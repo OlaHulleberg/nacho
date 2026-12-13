@@ -204,6 +204,7 @@ impl NachoApp {
             return;
         };
         let surface_id = req.surface_id.clone();
+        self.begin_preview(&req);
         let suppresses_burst = suppresses_live_burst(&req.action_id);
         self.mark_action_pending(&surface_id, suppresses_burst, cx);
         let runtime = Arc::clone(&self.runtime);
@@ -246,6 +247,7 @@ impl NachoApp {
                     this.push_toast(msg, is_danger, cx);
                 }
                 let _ = this.apply_snapshot_if_newer(seq, result, cx);
+                this.finish_preview(&surface_id);
                 cx.notify();
             });
         })
@@ -472,6 +474,9 @@ impl NachoApp {
                     .as_mut()
                     .map(take_virtual_scrolls)
                     .unwrap_or_default();
+                if next_root.as_ref().is_some_and(|next| !self.supersedes_preview(next)) {
+                    return false;
+                }
                 let theme_changed = self.ui_root.is_none() || self.ui.theme != snapshot.theme;
                 let root_changed = self.ui_root.as_deref() != next_root.as_ref();
                 let scroll_sync = sync_virtual_scrolls(&mut self.virtual_scrolls, next_scrolls);

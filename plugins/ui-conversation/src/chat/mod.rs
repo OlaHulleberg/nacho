@@ -11,7 +11,7 @@ use nacho_contracts::session::{GetEventsReq, GetEventsRes, ListSessionsRes, Sess
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SuggestGroup, SurfaceBg, TextSize,
+    Align, Axis, BorderSide, ButtonVariant, Justify, LayoutTransition, NodeStyle, SuggestGroup, SurfaceBg, TextSize,
     UiNode, UiTone, WindowRegion,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
@@ -415,14 +415,14 @@ pub(crate) fn assemble_stage_from_frame(frame: &CachedChatFrame) -> UiNode {
         text: text.clone(),
         backend: frame.live.exec_backend.clone(),
     });
-    main.push(stream(
+    let mut body = vec![stream(
+        frame.session_id.as_deref(),
         frame.history_nodes.clone(),
         &frame.live,
         exec_draft.as_ref(),
-    ));
-    if let Some(dock_node) = &frame.dock {
-        main.push(dock_node.clone());
-    }
+    )];
+    body.extend(frame.dock.iter().cloned());
+    main.push(nodes::boxed(NodeStyle { flex_grow: Some(1), ..Default::default() }, body));
     nodes::stage(vec![
         frame.header.clone(),
         stage_body(main, frame.drawer_nodes.clone()),
@@ -878,7 +878,19 @@ fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {
 }
 
 
+fn preview_stream(session_id: Option<&str>) -> UiNode {
+    let live = LiveDraftState {
+        phase: LivePhase::Running,
+        detail: Some("Starting...".to_owned()),
+        markdown: None,
+        exec_text: None,
+        exec_backend: None,
+    };
+    stream(session_id, vec![events::preview_message()], &live, None)
+}
+
 fn stream(
+    session_id: Option<&str>,
     mut children: Vec<UiNode>,
     live: &LiveDraftState,
     exec_draft: Option<&ExecStreamDraft>,
@@ -900,10 +912,12 @@ fn stream(
     if !live_items.is_empty() {
         append_live_items(&mut children, live_items);
     }
+    key_messages(&mut children);
     let inner = nodes::centered(782, 18, children);
     UiNode::Scroll {
         id: "chat-scroll".to_owned(),
         style: NodeStyle {
+            key: session_id.map(str::to_owned),
             axis: Axis::Vertical,
             flex_grow: Some(1),
             padding_x: Some(24),
@@ -915,6 +929,27 @@ fn stream(
         on_near_start: None,
         on_near_end: None,
         children: vec![inner],
+    }
+}
+
+fn key_messages(history: &mut [UiNode]) {
+    let mut users = 0;
+    let mut replies = 0;
+    for turn in history {
+        let UiNode::Box { style, children } = turn else { continue };
+        if style.key.as_deref() == Some("user-turn") {
+            style.key = Some(format!("user-turn-{users}"));
+            users += 1;
+        } else {
+            for item in children {
+                if let UiNode::Box { style, .. } = item
+                    && style.key.as_deref() == Some("reply")
+                {
+                    style.key = Some(format!("reply-{replies}"));
+                    replies += 1;
+                }
+            }
+        }
     }
 }
 
@@ -966,11 +1001,12 @@ fn live_exec_output(exec: &ExecStreamDraft) -> UiNode {
 }
 
 fn live_draft(text: &str) -> UiNode {
-    let mut anim = nodes::fade_in();
+    let mut anim = nodes::slide_up();
     anim.live = true;
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
+            key: Some("reply".to_owned()),
             hover_group: Some("assistant-live-stream".to_owned()),
             animation: Some(anim),
             ..NodeStyle::default()
@@ -1007,6 +1043,11 @@ fn dock(composer: ComposerData<'_>, composer_top: Vec<UiNode>) -> UiNode {
     let inner = nodes::centered(782, 8, children);
     nodes::boxed(
         NodeStyle {
+            key: Some("conversation-input".to_owned()),
+            layout_transition: Some(Box::new(LayoutTransition {
+                duration_ms: 330,
+                on_action: Some("send_prompt".to_owned()),
+            })),
             padding_x: Some(24),
             padding_y: Some(12),
             ..NodeStyle::default()

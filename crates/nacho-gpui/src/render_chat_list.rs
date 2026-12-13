@@ -1,8 +1,13 @@
+mod arrivals;
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
+
+use arrivals::arrivals;
 
 use gpui::{
     AnyElement, Context, FollowMode, IntoElement, ListAlignment, ListState, ParentElement as _,
@@ -26,7 +31,6 @@ const ROW_SAMPLE_LIMIT: u32 = 512;
 pub struct VirtualListRow {
     pub node: UiNode,
     pub gap_above: u16,
-    pub animate: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,16 +43,43 @@ pub struct VirtualListMetrics {
 
 #[derive(Clone, PartialEq)]
 pub struct VirtualListData {
+    pub key: Option<String>,
     pub rows: Arc<Vec<VirtualListRow>>,
     pub metrics: VirtualListMetrics,
 }
 
 pub struct VirtualScrollEntry {
     pub data: VirtualListData,
+    mounted: Option<Instant>,
+    arrivals: Arc<HashMap<usize, Instant>>,
     pub state: ListState,
     pub near_start_fired: bool,
     pub near_end_fired: bool,
     pub row_heights: Rc<Cell<RowHeights>>,
+}
+
+impl VirtualScrollEntry {
+    pub fn new(data: VirtualListData, animate_rows: bool) -> Self {
+        let state = new_list_state(data.metrics.mode);
+        state.reset_with_uniform_height(data.rows.len(), px(UNMEASURED_ROW_PX));
+        if data.metrics.mode == ScrollMode::VirtualizedTail {
+            state.scroll_to_end();
+        }
+        let starts = if animate_rows {
+            arrivals(&[], &data.rows, &HashMap::new())
+        } else {
+            HashMap::new()
+        };
+        Self {
+            mounted: (animate_rows || data.key.is_none()).then(Instant::now),
+            arrivals: Arc::new(starts),
+            data,
+            state,
+            near_start_fired: false,
+            near_end_fired: false,
+            row_heights: Rc::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -242,6 +273,7 @@ fn build_virtual_list_data_owned(
         push_turn_rows_owned(item, first_gap, &mut rows);
     }
     VirtualListData {
+        key: style.key.clone(),
         rows: Arc::new(rows),
         metrics: VirtualListMetrics {
             max_width,
@@ -267,6 +299,10 @@ pub fn sync_virtual_scrolls(
             let item_outcome = sync_single_list_state(&entry.data, &next_data, &entry.state);
             if item_outcome == VirtualSyncOutcome::Reset {
                 apply_follow_mode(&entry.state, next_data.metrics.mode);
+                entry.mounted = None;
+                entry.arrivals = Arc::default();
+            } else if item_outcome == VirtualSyncOutcome::Updated {
+                entry.arrivals = Arc::new(arrivals(&entry.data.rows, &next_data.rows, &entry.arrivals));
             }
             if item_outcome != VirtualSyncOutcome::Unchanged {
                 if entry.data.rows.len() != next_data.rows.len() {
@@ -278,21 +314,7 @@ pub fn sync_virtual_scrolls(
                 outcome = merge_outcome(outcome, item_outcome);
             }
         } else {
-            let state = new_list_state(next_data.metrics.mode);
-            state.reset_with_uniform_height(next_data.rows.len(), px(UNMEASURED_ROW_PX));
-            if next_data.metrics.mode == ScrollMode::VirtualizedTail {
-                state.scroll_to_end();
-            }
-            entries.insert(
-                id,
-                VirtualScrollEntry {
-                    data: next_data,
-                    state,
-                    near_start_fired: false,
-                    near_end_fired: false,
-                    row_heights: Rc::default(),
-                },
-            );
+            entries.insert(id, VirtualScrollEntry::new(next_data, false));
             outcome = VirtualSyncOutcome::Reset;
         }
     }
@@ -319,7 +341,8 @@ pub fn sync_single_list_state(
     let next_len = next.rows.len();
     let tail = next.metrics.mode == ScrollMode::VirtualizedTail;
     let same_mode = prev.metrics.mode == next.metrics.mode;
-    let diff = if same_mode {
+    let same_key = prev.key.is_none() || prev.key == next.key;
+    let diff = if same_mode && same_key {
         diff_rows(&prev.rows, &next.rows)
     } else {
         None
@@ -335,7 +358,7 @@ pub fn sync_single_list_state(
         return VirtualSyncOutcome::Reset;
     };
     if diff.is_empty() {
-        return if prev.metrics == next.metrics {
+        return if prev.metrics == next.metrics && prev.key == next.key {
             VirtualSyncOutcome::Unchanged
         } else {
             VirtualSyncOutcome::Updated
@@ -392,7 +415,7 @@ fn diff_rows(prev: &[VirtualListRow], next: &[VirtualListRow]) -> Option<RowDiff
     let old_kept = &old[prefix..prefix + kept];
     let new_kept = &new[prefix..prefix + kept];
     let shared = dropped_front + added_front + prefix + suffix > 0
-        || old_kept.iter().zip(new_kept).any(|(a, b)| a == b);
+        || old_kept.iter().zip(new_kept).any(|(a, b)| a.matches(b));
     if !shared && !prev.is_empty() {
         return None;
     }
@@ -415,14 +438,14 @@ fn align_front(prev: &[VirtualListRow], next: &[VirtualListRow]) -> (usize, usiz
     let (Some(first_prev), Some(first_next)) = (prev.first(), next.first()) else {
         return (0, 0);
     };
-    if first_prev.node == first_next.node {
+    if first_prev.matches(first_next) {
         return (0, 0);
     }
-    if let Some(dropped) = prev.iter().position(|row| row.node == first_next.node) {
+    if let Some(dropped) = prev.iter().position(|row| row.matches(first_next)) {
         return (dropped, 0);
     }
     next.iter()
-        .position(|row| row.node == first_prev.node)
+        .position(|row| row.matches(first_prev))
         .map_or((0, 0), |added| (0, added))
 }
 
@@ -439,18 +462,7 @@ fn ensure_virtual_entry<'a>(
 ) -> &'a mut VirtualScrollEntry {
     let entry = entries.entry(args.id.to_owned()).or_insert_with(|| {
         let data = build_virtual_list_data(args.style, args.mode, args.children);
-        let state = new_list_state(args.mode);
-        state.reset_with_uniform_height(data.rows.len(), px(UNMEASURED_ROW_PX));
-        if args.mode == ScrollMode::VirtualizedTail {
-            state.scroll_to_end();
-        }
-        VirtualScrollEntry {
-            data,
-            state,
-            near_start_fired: false,
-            near_end_fired: false,
-            row_heights: Rc::default(),
-        }
+        VirtualScrollEntry::new(data, false)
     });
     let total = entry.data.rows.len();
     if entry.state.item_count() != total {
@@ -477,6 +489,8 @@ pub fn render_virtual_scroll(
     let heights = Rc::clone(&entry.row_heights);
     let rows = Arc::clone(&entry.data.rows);
     let metrics = entry.data.metrics;
+    let starts = Arc::clone(&entry.arrivals);
+    let mounted = entry.mounted;
     let total = rows.len();
     let actions = check_boundary_triggers(entry, args.id, args.on_near_start, args.on_near_end);
     for req in actions {
@@ -485,12 +499,15 @@ pub fn render_virtual_scroll(
     let view = rctx.cx.entity().clone();
     let palette = rctx.palette;
     let list_id = args.id.to_owned();
+    let row_state = list_state.clone();
     let list_el = list(list_state.clone(), move |ix, window, cx| {
         let Some(row) = rows.get(ix) else {
             return div().into_any_element();
         };
         let spec = RowRenderSpec {
             list_id: &list_id,
+            state: &row_state,
+            since: starts.get(&ix).copied(),
             row,
             ix,
             total,
@@ -502,7 +519,7 @@ pub fn render_virtual_scroll(
     })
     .size_full();
 
-    div()
+    let outer = div()
         .relative()
         .flex()
         .flex_col()
@@ -512,8 +529,12 @@ pub fn render_virtual_scroll(
         .min_w_0()
         .overflow_hidden()
         .child(list_el)
-        .vertical_scrollbar(&list_state)
-        .into_any_element()
+        .vertical_scrollbar(&list_state);
+    match args.style.animation.as_ref() {
+        Some(spec) if spec.repeat => crate::render_anim::apply_animation(outer, format!("scroll-{}", args.id).into(), Some(spec)),
+        Some(spec) if !rctx.cx.reduce_motion() => crate::render_anim::entrance(outer, spec, mounted, rctx.window),
+        _ => outer.into_any_element(),
+    }
 }
 
 fn record_row_height(row: AnyElement, heights: Rc<Cell<RowHeights>>) -> AnyElement {
@@ -571,6 +592,8 @@ fn target_to_req(scroll_id: &str, target: &UiActionTarget) -> UiActionReq {
 
 struct RowRenderSpec<'a> {
     list_id: &'a str,
+    state: &'a ListState,
+    since: Option<Instant>,
     row: &'a VirtualListRow,
     ix: usize,
     total: usize,
@@ -589,7 +612,7 @@ fn render_virtual_row(
         window,
         cx,
         palette: spec.palette,
-        suppress_animations: !spec.row.animate,
+        virtual_row: Some((spec.state.clone(), spec.ix)),
         overlays: None,
     };
     let row_path = format!("vscroll-{}-row-{}", spec.list_id, spec.ix);
@@ -614,13 +637,18 @@ fn render_virtual_row(
     } else {
         div().w_full().min_w_0().child(content)
     };
-    div()
+    let row = div()
         .w_full()
         .px(px(f32::from(spec.metrics.pad_x)))
         .pt(px(top_pad))
         .pb(px(bottom_pad))
-        .child(inner)
-        .into_any_element()
+        .child(inner);
+    if let Some(anim) = spec.row.animation().filter(|anim| !anim.repeat)
+        && !cx.reduce_motion()
+    {
+        return crate::render_anim::entrance(row, anim, spec.since, window);
+    }
+    row.into_any_element()
 }
 
 fn unwrap_centered_owned(
@@ -641,39 +669,22 @@ fn unwrap_centered_owned(
 }
 
 fn push_turn_rows_owned(turn: UiNode, first_gap: u16, out: &mut Vec<VirtualListRow>) {
-    if let UiNode::Box { style, children } = turn {
-        if is_flattenable_turn_box(&style) && !children.is_empty() {
+    match turn {
+        UiNode::Box { style, children } if is_flattenable_turn_box(&style) && !children.is_empty() => {
             let item_gap = style.gap.unwrap_or(6);
-            for (idx, item) in children.into_iter().enumerate() {
+            for (idx, node) in children.into_iter().enumerate() {
                 let gap_above = if idx == 0 { first_gap } else { item_gap };
-                let animate = is_live_node(&item);
-                out.push(VirtualListRow {
-                    node: item,
-                    gap_above,
-                    animate,
-                });
+                out.push(VirtualListRow { node, gap_above });
             }
-            return;
         }
-        let wrapped = UiNode::Box { style, children };
-        let animate = is_live_node(&wrapped);
-        out.push(VirtualListRow {
-            node: wrapped,
-            gap_above: first_gap,
-            animate,
-        });
-        return;
+        node => out.push(VirtualListRow { node, gap_above: first_gap }),
     }
-    let animate = is_live_node(&turn);
-    out.push(VirtualListRow {
-        node: turn,
-        gap_above: first_gap,
-        animate,
-    });
 }
 
 fn is_flattenable_turn_box(style: &NodeStyle) -> bool {
     style.axis == Axis::Vertical
+        && style.key.is_none()
+        && style.submit_preview.is_none()
         && style.bg.is_none()
         && style.border.is_none()
         && style.hover_group.is_none()
@@ -683,16 +694,6 @@ fn is_flattenable_turn_box(style: &NodeStyle) -> bool {
         && style.padding_y.is_none()
         && style.drag.is_none()
         && style.drop.is_none()
-}
-
-fn is_live_node(node: &UiNode) -> bool {
-    match node {
-        UiNode::Spinner { .. } | UiNode::ActionButton { loading: true, .. } => true,
-        UiNode::Collapsible { live, .. } => *live,
-        UiNode::Markdown { stream_smooth, .. } => *stream_smooth,
-        UiNode::Box { style, .. } => style.animation.as_ref().is_some_and(|a| a.live),
-        _ => false,
-    }
 }
 
 fn collect_virtual_scrolls_mut(node: &mut UiNode, out: &mut HashMap<String, VirtualListData>) {
@@ -785,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn flattens_assistant_turn_boxes_with_preserved_gaps_and_live_flags() {
+    fn flattens_turn_boxes_with_preserved_gaps_and_spinners() {
         let turn = UiNode::Box {
             style: NodeStyle {
                 axis: Axis::Vertical,
@@ -817,8 +818,7 @@ mod tests {
         assert_eq!(data.rows[1].gap_above, 18);
         assert_eq!(data.rows[2].gap_above, 6);
         assert_eq!(data.rows[3].gap_above, 6);
-        assert!(!data.rows[0].animate);
-        assert!(data.rows[3].animate);
+        assert!(matches!(data.rows[3].node, UiNode::Spinner { .. }));
         assert_eq!(data.metrics.max_width, Some(736));
         assert_eq!(data.metrics.pad_x, 24);
     }

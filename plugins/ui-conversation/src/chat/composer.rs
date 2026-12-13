@@ -2,7 +2,7 @@ use nacho_contracts::llm::{PermissionMode, ReasoningEffort};
 use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, DropdownAction, DropdownItem, DropdownPin, DropdownSegmentOption,
-    DropdownSegmentPicker, DropdownSidePanel, Justify, MenuDivider, MenuPlacement, NodeStyle,
+    DropdownSegmentPicker, DropdownSidePanel, Justify, MenuDivider, MenuPlacement, NodeStyle, SubmitPreview,
     SuggestGroup, TextSize, UiNode, UiTone,
 };
 use serde_json::json;
@@ -18,19 +18,31 @@ pub(super) fn hero(
     studio: &crate::state::StudioState,
     extra: Vec<UiNode>,
 ) -> UiNode {
-    let mut columns = vec![crate::art::welcome(studio)];
-    columns.extend(extra);
-    columns.push(composer_surface(composer));
+    let welcome = nodes::centered(782, 0, vec![crate::art::welcome(studio)]);
+    let preview = SubmitPreview {
+        service: SERVICE.to_owned(),
+        action_id: "send_prompt".to_owned(),
+        field_id: "prompt".to_owned(),
+        text_id: "user-pending".to_owned(),
+        skip_prefix: Some("/".to_owned()),
+        replacement: super::preview_stream(studio.selected_session_id.as_deref()),
+    };
+    let intro = nodes::boxed(
+        NodeStyle {
+            padding_x: Some(24),
+            animation: Some(nodes::fade_in()),
+            submit_preview: Some(Box::new(preview)),
+            ..Default::default()
+        },
+        vec![welcome],
+    );
     nodes::boxed(
         NodeStyle {
             flex_grow: Some(1),
-            align: Some(Align::Center),
             justify: Some(Justify::Center),
-            padding_x: Some(28),
-            animation: Some(nodes::fade_in()),
             ..Default::default()
         },
-        vec![nodes::centered(782, 12, columns)],
+        vec![intro, super::dock(composer, extra)],
     )
 }
 

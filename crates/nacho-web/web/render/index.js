@@ -1,4 +1,5 @@
 import { SVG_NS, h } from "./h.js";
+import { previewNode } from "./motion.js";
 import { renderLayoutNode } from "./layout.js";
 import { renderContentNode } from "./content.js";
 import { renderControlNode } from "./controls.js";
@@ -22,6 +23,7 @@ import { renderComposer } from "./composer.js";
  *
  * @typedef {{
  *   state: ClientState,
+ *   submission?: UiActionReq | null,
  *   viewport: Viewport,
  *   layout: LayoutPlan,
  *   overlays: UiActionReq[],
@@ -257,7 +259,10 @@ function reconcile(parent, children, ns, created) {
     const prev = node ? vnodes.get(node) : undefined;
     const placed = node && sameType(prev, next) ? patchNode(node, next, ns, created) : mount(next, ns, created);
     const ref = parent.childNodes[index] ?? null;
-    if (ref !== placed) parent.insertBefore(placed, ref);
+    if (ref !== placed) {
+      if (placed.parentNode === parent && parent.moveBefore) parent.moveBefore(placed, ref);
+      else parent.insertBefore(placed, ref);
+    }
   }
   while (parent.childNodes.length > children.length) {
     const last = parent.lastChild;
@@ -283,6 +288,8 @@ export function patchChildren(container, children) {
  */
 export function nodeKey(node) {
   switch (node.type) {
+    case "box":
+      return node.style?.key ? `box:${node.style.key}` : undefined;
     case "text_input":
     case "composer":
       return `${node.type}:${node.field_id}`;
@@ -311,6 +318,10 @@ export function nodeKey(node) {
  * @returns {VChild}
  */
 export function renderNode(node, ctx) {
+  if (node.type === "box" && node.style?.submit_preview && ctx.submission) {
+    const replacement = previewNode(node.style.submit_preview, ctx.submission);
+    if (replacement) node = replacement;
+  }
   const key = nodeKey(node);
   const out = renderVariant(node, ctx);
   if (typeof out !== "string" && key !== undefined && out.key === undefined) out.key = key;

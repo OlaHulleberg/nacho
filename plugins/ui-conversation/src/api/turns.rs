@@ -145,13 +145,17 @@ async fn start_turn<H: Host>(
         }
     };
     studio.status_banner = None;
-    if draft_key.as_deref() != Some(&session_id) {
+    let previous = if draft_key.as_deref() != Some(&session_id) {
         pending::save(host, &session_id, &effective_prompt, &images, &files).await?;
-        if let Some(previous) = draft_key.replace(session_id.clone()) {
-            pending::clear(host, &previous).await;
-        }
+        draft_key.replace(session_id.clone())
+    } else {
+        None
+    };
+    let saved = state::save(host, studio).await;
+    if let Some(previous) = previous {
+        pending::clear(host, &previous).await;
     }
-    state::save(host, studio).await?;
+    saved?;
     state::emit_updated(host).await?;
     let request = RunTurnReq {
         session_id,

@@ -1,16 +1,28 @@
-use std::time::Duration;
+mod offset;
+mod stream;
+
+pub use offset::transition;
+pub use stream::visible_text;
+
+use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, IntoElement, SharedString, Styled, ease_in_out,
-    ease_out_quint, linear, px,
+    Animation, AnimationExt as _, AnyElement, IntoElement, SharedString, Styled, Window,
+    ease_in_out, ease_out_quint, linear, point, px,
 };
 use nacho_contracts::ui::{AnimationEasing, AnimationKind, AnimationSpec};
 
-pub fn apply_animation<E>(
-    el: E,
-    id: SharedString,
-    spec: Option<&AnimationSpec>,
-) -> AnyElement
+struct Frame<E>(E, gpui::Point<gpui::Pixels>);
+
+impl<E: IntoElement> IntoElement for Frame<E> {
+    type Element = AnyElement;
+
+    fn into_element(self) -> Self::Element {
+        offset::translate(self.0.into_any_element(), self.1)
+    }
+}
+
+pub fn apply_animation<E>(el: E, id: SharedString, spec: Option<&AnimationSpec>) -> AnyElement
 where
     E: Styled + IntoElement + 'static,
 {
@@ -19,7 +31,10 @@ where
     };
     let anim = build_gpui_animation(spec);
     let kind = spec.kind;
-    el.with_animation(id, anim, move |el, delta| apply_anim_frame(el, kind, delta))
+    Frame(el, Default::default())
+        .with_animation(id, anim, move |frame, delta| {
+            apply_anim_frame(frame.0, kind, delta)
+        })
         .into_any_element()
 }
 
@@ -29,11 +44,12 @@ where
 {
     let anim = Animation::new(Duration::from_millis(u64::from(duration_ms.max(16))))
         .with_easing(ease_out_quint());
-    el.with_animation(id, anim, |el, delta| {
-        let inv = 1.0 - delta;
-        el.opacity(inv).mt(px(-5.0 * delta))
-    })
-    .into_any_element()
+    Frame(el, Default::default())
+        .with_animation(id, anim, |frame, delta| {
+            let inv = 1.0 - delta;
+            Frame(frame.0.opacity(inv), point(px(0.), px(-5. * delta)))
+        })
+        .into_any_element()
 }
 
 fn build_gpui_animation(spec: &AnimationSpec) -> Animation {
@@ -49,21 +65,42 @@ fn build_gpui_animation(spec: &AnimationSpec) -> Animation {
     }
 }
 
-fn apply_anim_frame<E: Styled>(el: E, kind: AnimationKind, delta: f32) -> E {
-    match kind {
-        AnimationKind::FadeIn => el.opacity(delta),
-        AnimationKind::SlideUp => el.opacity(delta).mt(px((1.0 - delta) * 6.0)),
-        AnimationKind::SlideDown => el.opacity(delta).mt(px((delta - 1.0) * 5.0)),
-        AnimationKind::SlideLeft => el.opacity(delta).ml(px((1.0 - delta) * 10.0)),
-        AnimationKind::SlideRight => el.opacity(delta).mr(px((1.0 - delta) * 10.0)),
-        AnimationKind::ScaleIn => el.opacity(delta).mt(px((1.0 - delta) * 3.0)),
-        AnimationKind::CollapseOut => el
-            .opacity(1.0 - delta)
-            .ml(px(-delta * 10.0))
-            .mt(px(-delta * 6.0)),
-        AnimationKind::Spin => el.opacity(0.60 + 0.40 * ping_pong(delta)),
-        AnimationKind::Pulse => el.opacity(0.50 + 0.50 * ping_pong(delta)),
+pub fn entrance<E: Styled + IntoElement>(
+    el: E,
+    spec: &AnimationSpec,
+    since: Option<Instant>,
+    window: &mut Window,
+) -> AnyElement {
+    let Some(since) = since else {
+        return el.into_any_element();
+    };
+    let t = since.elapsed().as_secs_f32() * 1000. / spec.duration_ms.max(16) as f32;
+    if t >= 1. {
+        return apply_anim_frame(el, spec.kind, 1.).into_element();
     }
+    window.request_animation_frame();
+    let delta = match spec.easing {
+        AnimationEasing::Linear => t,
+        AnimationEasing::EaseOut => 1. - (1. - t).powi(3),
+        AnimationEasing::EaseInOut => ease_in_out(t),
+    };
+    apply_anim_frame(el, spec.kind, delta).into_element()
+}
+
+fn apply_anim_frame<E: Styled + IntoElement>(el: E, kind: AnimationKind, delta: f32) -> Frame<E> {
+    let remaining = 1. - delta;
+    let (opacity, x, y) = match kind {
+        AnimationKind::FadeIn => (delta, 0., 0.),
+        AnimationKind::SlideUp => (delta, 0., remaining * 14.),
+        AnimationKind::SlideDown => (delta, 0., -remaining * 5.),
+        AnimationKind::SlideLeft => (delta, remaining * 10., 0.),
+        AnimationKind::SlideRight => (delta, -remaining * 10., 0.),
+        AnimationKind::ScaleIn => (delta, 0., remaining * 3.),
+        AnimationKind::CollapseOut => (remaining, -delta * 10., -delta * 6.),
+        AnimationKind::Spin => (0.60 + 0.40 * ping_pong(delta), 0., 0.),
+        AnimationKind::Pulse => (0.50 + 0.50 * ping_pong(delta), 0., 0.),
+    };
+    Frame(el.opacity(opacity), point(px(x), px(y)))
 }
 
 fn ping_pong(delta: f32) -> f32 {
