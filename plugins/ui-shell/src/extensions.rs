@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvListReq, KvListRes, KvPutReq};
@@ -158,10 +158,11 @@ pub(crate) async fn unregister_plugin<H: Host>(
         (&x.id, &x.plugin_id)
     })
     .await?;
-    delete_by_plugin::<_, ViewExtension>(host, NS_VIEWS, &request.plugin_id, |x| {
-        (&x.id, &x.plugin_id)
-    })
-    .await?;
+    let removed_views =
+        delete_by_plugin::<_, ViewExtension>(host, NS_VIEWS, &request.plugin_id, |x| {
+            (&x.id, &x.plugin_id)
+        })
+        .await?;
     delete_by_plugin::<_, SettingsSectionExtension>(host, NS_SETTINGS, &request.plugin_id, |x| {
         (&x.id, &x.plugin_id)
     })
@@ -170,6 +171,9 @@ pub(crate) async fn unregister_plugin<H: Host>(
         (&x.id, &x.plugin_id)
     })
     .await?;
+    if !removed_views.is_empty() {
+        state::forget_views(host, &removed_views).await?;
+    }
     state::emit_updated(host).await?;
     Ok(Value::Null)
 }
@@ -255,40 +259,28 @@ pub(crate) async fn render_slot_with_meta<H: Host>(
     meta: &CachedSlotMeta,
     slot: &str,
 ) -> Vec<UiNode> {
-    let mut items: Vec<(i32, String, UiNode)> = meta
+    let mut items: BTreeMap<_, _> = meta
         .surfaces
         .iter()
         .filter(|s| s.slot == slot)
-        .map(|s| (s.priority, s.id.clone(), s.root.clone()))
+        .map(|s| ((s.id.clone(), &s.plugin_id), (s.priority, s.root.clone())))
         .collect();
     for provider in meta.providers.iter().filter(|p| p.slot == slot) {
         if let Some(surface) = invoke_slot_provider(host, provider).await {
-            items.push((surface.priority, surface.id, surface.root));
+            items.insert(
+                (surface.id, &provider.plugin_id),
+                (surface.priority, surface.root),
+            );
         }
     }
-    items.sort_by(|a, b| order_ext(a.0, &a.1, b.0, &b.1));
-    items.into_iter().map(|(_, _, node)| node).collect()
+    let mut ordered: Vec<_> = items.into_values().collect();
+    ordered.sort_by_key(|(priority, _)| *priority);
+    ordered.into_iter().map(|(_, node)| node).collect()
 }
 
 pub(crate) async fn render_slot<H: Host>(host: &H, slot: &str) -> Result<Vec<UiNode>, HostError> {
-    let active = active_plugins(host).await;
-    let mut surfaces: Vec<SlotSurface> = list_records(host, NS_SLOT_SURFACES).await?;
-    let mut providers: Vec<SlotProvider> = list_records(host, NS_SLOT_PROVIDERS).await?;
-    surfaces.retain(|s| s.slot == slot && is_active(&active, &s.plugin_id));
-    providers.retain(|p| p.slot == slot && is_active(&active, &p.plugin_id));
-
-    let mut items: Vec<(i32, String, UiNode)> = surfaces
-        .into_iter()
-        .map(|s| (s.priority, s.id, s.root))
-        .collect();
-    providers.sort_by(|a, b| order_ext(a.priority, &a.id, b.priority, &b.id));
-    for provider in providers {
-        if let Some(surface) = invoke_slot_provider(host, &provider).await {
-            items.push((surface.priority, surface.id, surface.root));
-        }
-    }
-    items.sort_by(|a, b| order_ext(a.0, &a.1, b.0, &b.1));
-    Ok(items.into_iter().map(|(_, _, node)| node).collect())
+    let meta = load_slot_meta(host).await?;
+    Ok(render_slot_with_meta(host, &meta, slot).await)
 }
 
 async fn invoke_slot_provider<H: Host>(host: &H, provider: &SlotProvider) -> Option<UiSurface> {
@@ -296,12 +288,6 @@ async fn invoke_slot_provider<H: Host>(host: &H, provider: &SlotProvider) -> Opt
     call_json(host, &provider.service, "render_ui", &req)
         .await
         .ok()
-}
-
-fn is_active(active: &Option<BTreeSet<String>>, plugin_id: &str) -> bool {
-    active
-        .as_ref()
-        .is_none_or(|set| set.contains(plugin_id))
 }
 
 fn order_ext(left_ord: i32, left_id: &str, right_ord: i32, right_id: &str) -> Ordering {
@@ -353,12 +339,13 @@ async fn delete_by_plugin<H, T>(
     namespace: &str,
     plugin_id: &str,
     extract: impl Fn(&T) -> (&str, &str),
-) -> Result<(), HostError>
+) -> Result<Vec<String>, HostError>
 where
     H: Host,
     T: DeserializeOwned,
 {
     let items: Vec<T> = list_records(host, namespace).await?;
+    let mut removed = Vec::new();
     for item in items {
         let (id, owner) = extract(&item);
         if owner == plugin_id {
@@ -366,8 +353,9 @@ where
                 namespace: namespace.to_owned(),
                 key: id.to_owned(),
             };
-            let _ = call_void(host, services::STORAGE, "kv_delete", &req).await;
+            call_void(host, services::STORAGE, "kv_delete", &req).await?;
+            removed.push(req.key);
         }
     }
-    Ok(())
+    Ok(removed)
 }

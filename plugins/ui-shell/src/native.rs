@@ -11,7 +11,6 @@ use crate::extensions::{self, CachedSlotMeta, RenderSlotReq, RenderSlotRes};
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::render;
-use crate::state;
 
 const SUBSCRIBED_TOPICS: [&str; 16] = [
     topics::UI_UPDATED,
@@ -103,26 +102,15 @@ impl ShellNativePlugin {
                 .apply_render_req(&req);
         }
         let (version, meta) = self.load_meta(host).await?;
-        let studio = state::load(host).await.unwrap_or_default();
-        let main_slot = render::resolve_main_slot_from_views(&meta.views, &studio.active_view);
-        let left = self
-            .render_slot_cached(host, &meta, version, "left_rail")
-            .await;
-        let main = self
-            .render_slot_cached(host, &meta, version, &main_slot)
-            .await;
-        let bar = self
-            .render_slot_cached(host, &meta, version, "status_bar")
-            .await;
-        let overlay = self
-            .render_slot_cached(host, &meta, version, "overlay")
-            .await;
+        let surface = render::window(host, &meta, |slot| {
+            self.render_slot_cached(host, &meta, version, slot)
+        })
+        .await
+        .map_err(kernel_error)?;
         self.cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .finish_render(version, meta);
-        let left = render::visible_rail(&studio, left, &main);
-        let surface = render::assemble_surface(left, main, bar, overlay);
         Payload::json(&surface)
     }
 

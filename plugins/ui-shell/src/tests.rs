@@ -434,7 +434,7 @@ fn overlay_slot_omits_spacer_nodes() {
                 id: "mv".to_owned(),
                 dim_backdrop: true,
                 dismiss: None,
-                children: Vec::new(),
+                children: vec![text_node("modal")],
             },
         },
     );
@@ -619,6 +619,7 @@ fn slot_cache_invalidates_legacy_unscoped_slot_on_stream_events() {
 }
 
 mod back;
+mod composition;
 
 #[test]
 fn focus_and_settings_preserve_panel_preferences() {

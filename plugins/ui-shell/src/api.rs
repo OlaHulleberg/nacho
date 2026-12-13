@@ -16,7 +16,7 @@ use crate::render;
 use crate::state::{self, CHANGES, CHAT, CLOSED};
 
 pub(crate) const PRIORITY: i32 = 100;
-const BUILTIN_VIEWS: [&str; 3] = ["chat", "plugins", "settings"];
+pub(crate) const BUILTIN_VIEWS: [&str; 3] = ["chat", "plugins", "settings"];
 const BUILTIN_DRAWERS: [&str; 3] = ["changes", "files", "agents"];
 
 pub(crate) async fn mount<H: Host>(host: &H, scoped_invalidation: bool) -> Result<(), HostError> {
@@ -153,8 +153,12 @@ async fn toggle_focus<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 
 async fn toggle_sidebar<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut studio = state::load(host).await?;
-    studio.preferences.remove("focus");
-    studio.sidebar_open = !studio.sidebar_open;
+    if studio.focused() {
+        studio.preferences.remove("focus");
+        studio.sidebar_open = true;
+    } else {
+        studio.sidebar_open = !studio.sidebar_open;
+    }
     persist(host, &studio).await?;
     Ok(done(json!({ "sidebar_open": studio.sidebar_open })))
 }
@@ -172,11 +176,12 @@ async fn set_view<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Hos
     }
     if view == "settings"
         && let Some(tab) = state::payload_string(payload, "tab")
+        && studio.settings_tab != tab
     {
         studio.settings_tab = tab;
+        studio.status_banner = None;
     }
-    studio.active_view = view.clone();
-    studio.selected_file = None;
+    studio.navigate(&view);
     persist(host, &studio).await?;
     Ok(done(json!({ "active_view": view })))
 }
@@ -187,8 +192,8 @@ async fn back<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         Some(view) if view != studio.active_view && is_valid_view(host, &view).await => view,
         _ => CHAT.to_owned(),
     };
-    studio.active_view = target.clone();
-    studio.selected_file = None;
+    studio.navigate(&target);
+    studio.clear_view_state();
     state::save_previous_view(host, None).await?;
     persist(host, &studio).await?;
     Ok(done(json!({ "active_view": target })))
@@ -199,8 +204,12 @@ async fn select_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
         return Ok(failed("missing session_id".to_owned()));
     };
     let mut studio = state::load(host).await?;
-    studio.selected_session_id = Some(id.clone());
-    studio.active_view = state::CHAT.to_owned();
+    if studio.selected_session_id.as_ref() != Some(&id) {
+        studio.selected_session_id = Some(id.clone());
+        studio.clear_view_state();
+    }
+    studio.navigate(CHAT);
+    state::save_previous_view(host, None).await?;
     persist(host, &studio).await?;
     Ok(done(json!({ "session_id": id })))
 }
@@ -209,9 +218,11 @@ async fn is_valid_view<H: Host>(host: &H, view: &str) -> bool {
     if BUILTIN_VIEWS.contains(&view) {
         return true;
     }
-    extensions::list_extensions(host)
-        .await
-        .is_ok_and(|ext| ext.views.iter().any(|item| item.id == view))
+    extensions::list_extensions(host).await.is_ok_and(|ext| {
+        ext.views
+            .iter()
+            .any(|item| item.id == view && !item.slot.trim().is_empty())
+    })
 }
 
 async fn toggle_drawer<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
@@ -227,7 +238,7 @@ async fn toggle_drawer<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
     } else {
         target
     };
-    studio.active_view = CHAT.to_owned();
+    studio.navigate(CHAT);
     persist(host, &studio).await?;
     Ok(done(json!({ "drawer": studio.drawer })))
 }
@@ -249,13 +260,16 @@ async fn toggle_panel<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     } else {
         CHANGES.to_owned()
     };
-    studio.active_view = CHAT.to_owned();
+    studio.navigate(CHAT);
     persist(host, &studio).await?;
     Ok(done(json!({ "drawer": studio.drawer })))
 }
 
 async fn close_drawer<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut studio = state::load(host).await?;
+    if studio.active_view != CHAT {
+        return Ok(done(Value::Null));
+    }
     if studio.focused() {
         studio.preferences.remove("focus");
     } else {

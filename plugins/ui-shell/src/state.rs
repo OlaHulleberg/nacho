@@ -31,6 +31,19 @@ pub(crate) struct StudioState {
 }
 
 impl StudioState {
+    pub(crate) fn navigate(&mut self, view: &str) {
+        if self.active_view != view {
+            self.active_view = view.to_owned();
+            self.preferences.remove("focus");
+            self.clear_view_state();
+        }
+    }
+
+    pub(crate) fn clear_view_state(&mut self) {
+        self.selected_file = None;
+        self.status_banner = None;
+    }
+
     pub(crate) fn focused(&self) -> bool {
         self.active_view == CHAT
             && self
@@ -114,4 +127,22 @@ pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
 
 pub(crate) fn payload_string(payload: &Value, key: &str) -> Option<String> {
     payload.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+pub(crate) async fn forget_views<H: Host>(
+    host: &H,
+    removed: &[String],
+) -> Result<StudioState, HostError> {
+    let mut studio = load(host).await?;
+    if removed.contains(&studio.active_view) {
+        studio.navigate(CHAT);
+        save(host, &studio).await?;
+        save_previous_view(host, None).await?;
+    } else if load_previous_view(host)
+        .await?
+        .is_some_and(|view| removed.contains(&view))
+    {
+        save_previous_view(host, None).await?;
+    }
+    Ok(studio)
 }

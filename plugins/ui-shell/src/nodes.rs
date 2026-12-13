@@ -1,8 +1,13 @@
-use nacho_contracts::ui::{Axis, NodeStyle, SurfaceBg, UiNode};
+use std::collections::BTreeSet;
+
+use nacho_contracts::ui::{
+    Axis, LayoutTransition, NodeStyle, ScrollMode, SurfaceBg, UiNode, WindowRegion,
+};
 
 pub(crate) fn root(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {
+            key: Some("shell-root".into()),
             axis: Axis::Horizontal,
             full_height: true,
             bg: Some(SurfaceBg::Canvas),
@@ -12,26 +17,134 @@ pub(crate) fn root(children: Vec<UiNode>) -> UiNode {
     }
 }
 
-pub(crate) fn stage(children: Vec<UiNode>) -> UiNode {
+fn align_chrome(panes: &mut [UiNode]) {
+    if let Some(UiNode::Box { children, .. }) = panes.first_mut()
+        && let Some(UiNode::Box { style, .. }) = children.first_mut()
+        && style.window_region == WindowRegion::Drag
+        && style.axis == Axis::Horizontal
+        && matches!(style.height, Some(32..=64))
+    {
+        style.height = Some(46);
+    }
+}
+
+pub(crate) fn rail(mut children: Vec<UiNode>, expanded: bool) -> Option<UiNode> {
+    children.retain(|node| !matches!(node, UiNode::Spacer));
+    if children.is_empty() {
+        return None;
+    }
+    align_chrome(&mut children);
+    let mut width = if expanded { 252 } else { 48 };
+    if let [UiNode::Box { style, .. }] = children.as_mut_slice() {
+        style.key.get_or_insert_with(|| "shell-rail".into());
+        style.width.get_or_insert(width);
+        return children.pop();
+    }
+    for node in &mut children {
+        if let UiNode::Box { style, .. } = node
+            && style.full_height
+        {
+            width = style.width.unwrap_or(width);
+            style.full_height = false;
+            style.flex_grow = Some(1);
+        }
+    }
+    Some(UiNode::Box {
+        style: NodeStyle {
+            key: Some("shell-rail".into()),
+            width: Some(width),
+            full_height: true,
+            gap: Some(8),
+            ..NodeStyle::default()
+        },
+        children,
+    })
+}
+
+pub(crate) fn stage(view: &str, mut main: Vec<UiNode>, mut bar: Vec<UiNode>) -> UiNode {
+    main.retain(|node| !matches!(node, UiNode::Spacer));
+    bar.retain(|node| !matches!(node, UiNode::Spacer));
+    align_chrome(&mut main);
+    let moves_content = main.iter_mut().any(prepare_column);
+    main.extend(bar);
     UiNode::Box {
         style: NodeStyle {
+            key: Some(format!("shell-stage-{view}")),
+            layout_transition: (!moves_content).then(relocation),
             axis: Axis::Vertical,
             flex_grow: Some(1),
             full_height: true,
             bg: Some(SurfaceBg::Canvas),
             ..NodeStyle::default()
         },
-        children,
+        children: main,
     }
 }
 
-pub(crate) fn wrap_nodes(nodes: Vec<UiNode>) -> Option<UiNode> {
-    match nodes.len() {
-        0 => None,
-        1 => nodes.into_iter().next(),
-        _ => Some(UiNode::Column {
-            gap: 8,
-            children: nodes,
-        }),
+fn relocation() -> Box<LayoutTransition> {
+    Box::new(LayoutTransition {
+        duration_ms: 210,
+        on_action: None,
+    })
+}
+
+fn prepare_column(node: &mut UiNode) -> bool {
+    match node {
+        UiNode::Box { style, children } => {
+            if let Some(preview) = &style.submit_preview
+                && let [UiNode::Box { style: column, .. }] = children.as_mut_slice()
+                && column.center_x
+            {
+                column
+                    .key
+                    .get_or_insert_with(|| format!("shell-preview-{}", preview.field_id));
+                column.layout_transition.get_or_insert_with(relocation);
+                return true;
+            }
+            style.layout_transition.is_some() || children.iter_mut().any(prepare_column)
+        }
+        UiNode::Composer { .. }
+        | UiNode::Scroll {
+            mode: ScrollMode::VirtualizedTail,
+            ..
+        } => true,
+        UiNode::Column { children, .. } | UiNode::Row { children, .. } => {
+            children.iter_mut().any(prepare_column)
+        }
+        _ => false,
     }
+}
+
+pub(crate) fn lift_overlays(nodes: &mut Vec<UiNode>, layers: &mut Vec<UiNode>) {
+    let mut inline = Vec::with_capacity(nodes.len());
+    for mut node in nodes.drain(..) {
+        match &mut node {
+            UiNode::Overlay { .. } => {
+                layers.push(node);
+                continue;
+            }
+            UiNode::Box { children, .. } | UiNode::Column { children, .. } => {
+                layers.extend(
+                    children.extract_if(.., |child| matches!(child, UiNode::Overlay { .. })),
+                );
+            }
+            _ => {}
+        }
+        inline.push(node);
+    }
+    *nodes = inline;
+}
+
+pub(crate) fn overlay_stack(mut layers: Vec<UiNode>) -> Vec<UiNode> {
+    let mut seen = BTreeSet::new();
+    layers.reverse();
+    layers.retain(|node| match node {
+        UiNode::Spacer => false,
+        UiNode::Overlay { id, children, .. } => {
+            seen.insert(id.clone()) && children.iter().any(|n| !matches!(n, UiNode::Spacer))
+        }
+        _ => true,
+    });
+    layers.reverse();
+    layers
 }
