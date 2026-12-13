@@ -11,7 +11,7 @@ use crate::manifest::{ID, UI_SERVICE};
 use crate::model::ComputeView;
 use crate::ui::primitives::{Btn, bold, boxed, hrow, input_with_action, text, vcol};
 use crate::ui::sheets::{
-    active_host_label, auth_error_box, loopback_fallback_paste, open_link_block, poll_button,
+    active_host_label, auth_error, loopback_fallback_paste, open_link_block, poll_button,
     sheet_header,
 };
 
@@ -26,11 +26,16 @@ pub(crate) fn render(
     let subtitle = format!("{} · runs on {host_label}", harness.label);
     let icon = harness.icon.as_deref().unwrap_or("terminal");
     let mut children = vec![
-        sheet_header(icon, &format!("Connect {}", integration.name), &subtitle, true),
+        sheet_header(
+            icon,
+            &format!("Connect {}", integration.name),
+            &subtitle,
+            true,
+        ),
         UiNode::Divider,
     ];
     if let Some(err) = error {
-        children.push(auth_error_box(err));
+        children.extend(auth_error(view, err));
     }
     if let Some(att) = attempt {
         children.extend(oauth_attempt_body(harness, integration, att));
@@ -214,17 +219,15 @@ fn oauth_attempt_body(
     attempt: &AcpAuthAttempt,
 ) -> Vec<UiNode> {
     let mut nodes = Vec::new();
-    if let Some(detail) = &attempt.detail {
-        nodes.push(text(detail, TextSize::Sm, UiTone::Muted));
-    }
+
     if let Some(code) = &attempt.user_code {
         nodes.push(UiNode::Code {
             value: code.clone(),
             language: Some("text".to_owned()),
         });
     }
-    if let Some(url) = &attempt.verification_url {
-        nodes.push(open_link_block(url));
+    if attempt.verification_url.is_some() {
+        nodes.push(open_link_block());
     }
     if attempt.challenge_kind == AcpAuthChallengeKind::PasteCodeBack {
         nodes.push(paste_oauth_code_form(&harness.id, &attempt.attempt_id));
@@ -234,10 +237,7 @@ fn oauth_attempt_body(
             Justify::Between,
             vec![
                 UiNode::Spinner {
-                    label: Some(format!(
-                        "Waiting for {} authorization...",
-                        integration.name
-                    )),
+                    label: Some(format!("Waiting for {} authorization...", integration.name)),
                     size: Some(16),
                 },
                 poll_button(&attempt.attempt_id, "Check status"),
@@ -272,7 +272,7 @@ fn paste_oauth_code_form(harness_id: &str, attempt_id: &str) -> UiNode {
         value: String::new(),
         icon: Some("key".to_owned()),
         shortcut_hint: None,
-        masked: false,
+        masked: true,
         service: UI_SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         submit_action: Some("submit_harness_code".to_owned()),

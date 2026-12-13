@@ -82,11 +82,11 @@ pub(crate) async fn open_provider<H: Host>(
     let probe = probe_for_row(host, view.find_row(key)).await;
     let mut ui_state = state::load(host).await;
     auth_actions::cancel_pending_if_any(host, &ui_state).await;
-    ui_state.active_sheet = Some(ActiveSheet::Provider {
+    ui_state.replace_sheet(Some(ActiveSheet::Provider {
         key: key.to_owned(),
         connect_probe: probe,
         feedback: None,
-    });
+    }));
     state::save(host, &ui_state).await?;
     emit_updated(host).await?;
     Ok(ok_res(None))
@@ -169,6 +169,12 @@ async fn dispatch_to_provider<H: Host>(
     action_id: &str,
     body: Value,
 ) -> Result<UiActionRes, HostError> {
+    let before = state::load(host).await;
+    let field = body
+        .get("fields")
+        .and_then(Value::as_object)
+        .and_then(|f| f.keys().next())
+        .cloned();
     let req = UiActionReq {
         surface_id: "compute-active-sheet".to_owned(),
         plugin_id: plugin_id.to_owned(),
@@ -176,26 +182,46 @@ async fn dispatch_to_provider<H: Host>(
         action_id: action_id.to_owned(),
         payload: body,
     };
-    let res = match host.call(service, "ui_action", encode(&req)?).await {
-        Ok(val) => decode::<UiActionRes>(val).unwrap_or_else(|_| ok_res(None)),
+    let mut res = match host.call(service, "ui_action", encode(&req)?).await {
+        Ok(val) => decode::<UiActionRes>(val)
+            .unwrap_or_else(|_| failed("Invalid provider response".to_owned())),
         Err(err) => failed(err.message),
     };
-    update_sheet_after_action(host, &res).await?;
+    if field.is_some() && res.ok {
+        res.message = None;
+    }
+    if !res.ok && res.message.as_deref() != Some("Invalid API key") {
+        res.message = Some("Could not apply the change. Check the host settings.".to_owned());
+    }
+    update_sheet_after_action(host, &res, field, before.sheet_revision).await?;
+    res.message = None;
     Ok(res)
 }
 
 async fn update_sheet_after_action<H: Host>(
     host: &H,
     res: &UiActionRes,
+    field: Option<String>,
+    revision: u64,
 ) -> Result<(), HostError> {
+    let view = model::load(host).await;
     let mut ui_state = state::load(host).await;
+    if revision != ui_state.sheet_revision {
+        return Ok(());
+    }
+    ui_state.saved_field = if res.ok { field } else { None };
+    if let Some(ActiveSheet::Provider { key, .. }) = &ui_state.active_sheet
+        && let Some(active) = view.find_row(key).and_then(|r| r.acp_host.as_ref())
+        && ui_state.saved_field.is_some()
+    {
+        ui_state.record_contact(active, crate::connection::Contact::Saved);
+    }
     if let Some(ActiveSheet::Provider {
         key,
         connect_probe,
         feedback,
     }) = &mut ui_state.active_sheet
     {
-        let view = model::load(host).await;
         let row = view.find_row(key);
         let now_connected = row.is_some_and(|r| r.connected);
         if now_connected {

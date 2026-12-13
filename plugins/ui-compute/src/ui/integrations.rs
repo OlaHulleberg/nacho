@@ -20,13 +20,22 @@ pub(crate) fn multi_provider_subtitle(
     host_label: &str,
 ) -> (UiTone, String) {
     if ui_state.installing_harness.as_deref() == Some(harness.id.as_str()) {
-        return (UiTone::Warning, format!("Installing... · runs on {host_label}"));
+        return (
+            UiTone::Warning,
+            format!("Installing... · runs on {host_label}"),
+        );
     }
     let Some(entry) = view.integrations_for(&harness.id) else {
-        return (UiTone::Muted, format!("Not installed · runs on {host_label}"));
+        return (
+            UiTone::Muted,
+            format!("Not installed · runs on {host_label}"),
+        );
     };
     if !entry.installed {
-        return (UiTone::Muted, format!("Not installed · runs on {host_label}"));
+        return (
+            UiTone::Muted,
+            format!("Not installed · runs on {host_label}"),
+        );
     }
     let connected: Vec<&str> = entry
         .integrations
@@ -34,17 +43,9 @@ pub(crate) fn multi_provider_subtitle(
         .filter(|item| !item.connections.is_empty())
         .map(|item| item.name.as_str())
         .collect();
-    let ready_dot = if view
-        .auth_for(&harness.id)
-        .is_some_and(|st| st.state == nacho_contracts::acp_remote::AcpAuthState::SignedIn)
-    {
-        UiTone::Success
-    } else {
-        UiTone::Muted
-    };
     match connected.len() {
         0 => (
-            ready_dot,
+            UiTone::Muted,
             format!("Installed · add a provider · runs on {host_label}"),
         ),
         1 => (
@@ -135,11 +136,7 @@ fn install_btn(
     btn.build()
 }
 
-fn not_installed_row(
-    harness: &AcpHarnessProfile,
-    host_label: &str,
-    host_ready: bool,
-) -> UiNode {
+fn not_installed_row(harness: &AcpHarnessProfile, host_label: &str, host_ready: bool) -> UiNode {
     hrow(
         12,
         Justify::Between,
@@ -149,7 +146,11 @@ fn not_installed_row(
                 vec![
                     bold("Runtime", TextSize::Xs, UiTone::Muted),
                     text(
-                        format!("Not installed on {host_label}"),
+                        if host_ready {
+                            format!("Not installed on {host_label}")
+                        } else {
+                            format!("Connect {host_label} first")
+                        },
                         TextSize::Xs,
                         UiTone::Default,
                     ),

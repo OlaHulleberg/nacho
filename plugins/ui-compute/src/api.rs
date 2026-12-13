@@ -311,9 +311,18 @@ async fn action_check_all<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     if view.active_host_ready()
         && let Some(acp) = &view.acp
     {
-        let _ = host.call(services::ACP_REMOTE, "check_health", Value::Null).await;
+        if let Some(active) = view.active_acp_host()
+            && !crate::connection::check_host(host, active).await
+        {
+            emit_updated(host).await?;
+            return Ok(ok_res(None));
+        }
         let _ = host
-            .call(services::ACP_REMOTE, "check_versions", json!({ "force": true }))
+            .call(
+                services::ACP_REMOTE,
+                "check_versions",
+                json!({ "force": true }),
+            )
             .await;
         for h in &acp.harnesses {
             if h.auth.is_some() {
@@ -351,10 +360,11 @@ async fn action_dismiss_banner<H: Host>(host: &H) -> Result<UiActionRes, HostErr
 
 async fn action_close_sheet<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut ui_state = state::load(host).await;
-    auth_actions::cancel_pending_if_any(host, &ui_state).await;
-    ui_state.active_sheet = None;
+    let old = ui_state.clone();
+    ui_state.replace_sheet(None);
     state::save(host, &ui_state).await?;
     emit_updated(host).await?;
+    auth_actions::cancel_pending_if_any(host, &old).await;
     Ok(ok_res(None))
 }
 
@@ -370,7 +380,13 @@ async fn forward_acp_action<H: Host>(
         payload: req.payload.clone(),
     };
     let out = host.call(ACP_UI_SERVICE, "ui_action", encode(&forwarded)?).await?;
-    let res: UiActionRes = decode(out)?;
+    let mut res: UiActionRes = decode(out)?;
+    if req.action_id == "set_mcp_base_url" && res.ok {
+        let mut ui = state::load(host).await;
+        ui.saved_field = Some("compute-mcp-base".to_owned());
+        state::save(host, &ui).await?;
+        res.message = None;
+    }
     emit_updated(host).await?;
     Ok(res)
 }

@@ -33,6 +33,8 @@ pub(crate) enum ActiveSheet {
     IntegrationConnect {
         harness_id: String,
         integration_id: String,
+        #[serde(default)]
+        starting: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attempt: Option<AcpAuthAttempt>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,9 +47,15 @@ const INSTALLING_BANNER: &str = "Installing agent runtime on host...";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ComputeUiState {
+    #[serde(default)]
+    pub sheet_revision: u64,
+    #[serde(default)]
+    pub host_check: Option<crate::connection::HostCheck>,
+    #[serde(default)]
+    pub saved_field: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_sheet: Option<ActiveSheet>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "notice", skip_serializing_if = "Option::is_none")]
     pub banner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded_agent: Option<String>,
@@ -70,6 +78,13 @@ pub(crate) struct ComputeUiState {
 }
 
 impl ComputeUiState {
+    pub(crate) fn replace_sheet(&mut self, sheet: Option<ActiveSheet>) {
+        self.sheet_revision = self.sheet_revision.wrapping_add(1);
+        self.active_sheet = sheet;
+        self.saved_field = None;
+        self.banner = None;
+    }
+
     pub(crate) fn set_installing(&mut self, harness_id: Option<String>) {
         self.installing_started_ms = harness_id.as_ref().map(|_| now_epoch_ms());
         self.installing_harness = harness_id;
@@ -159,7 +174,8 @@ pub(crate) async fn clear_stale_on_mount<H: Host>(host: &H) {
     else {
         return;
     };
-    if state.clear_in_flight() {
+    if state.clear_in_flight() || state.active_sheet.is_some() || state.banner.is_some() {
+        state.replace_sheet(None);
         let _ = save(host, &state).await;
     }
 }

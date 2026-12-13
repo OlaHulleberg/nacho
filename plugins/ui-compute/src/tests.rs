@@ -575,7 +575,8 @@ fn paste_code_auth_sheet_renders_overlay_and_completes_sign_in() {
     let surface: UiSurface = serde_json::from_value(ov_val).unwrap();
     assert!(matches!(surface.root, UiNode::Overlay { .. }));
     let rendered = serde_json::to_string(&surface.root).unwrap();
-    assert!(rendered.contains("https://auth.example.com/login"));
+    assert!(!rendered.contains("https://auth.example.com/login"));
+    assert!(rendered.contains("Open sign-in link"));
     assert!(rendered.contains("Verify & Sign in"));
 
     dispatch_ui_action(
@@ -896,3 +897,5 @@ fn host_row_truncates_label_and_update_button_centers_without_broken_icon() {
         } if lbl == "Update"
     ));
 }
+
+mod connections;

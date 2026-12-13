@@ -156,8 +156,8 @@ pub(crate) async fn save_api_provider<H: Host>(
             });
             ok_res(Some("Saved provider configuration".to_owned()))
         }
-        Err(err) => {
-            let msg = clean_error(&err.message);
+        Err(_) => {
+            let msg = "Request failed. Check the configuration and try again.".to_owned();
             ui_state.provider_feedback = Some(SheetFeedback {
                 message: msg.clone(),
                 is_error: true,
@@ -183,34 +183,35 @@ pub(crate) async fn test_api_provider<H: Host>(
         account_id: None,
     };
     let mut ui_state = state::load(host).await;
-    let res = match call_json::<_, _, TestProviderRes>(
-        host,
-        services::PROVIDERS,
-        "test_provider",
-        &req,
-    )
-    .await
-    {
-        Ok(test) => {
-            ui_state.provider_feedback = Some(SheetFeedback {
-                message: test.message.clone(),
-                is_error: !test.ok,
-            });
-            if test.ok {
-                ok_res(Some(test.message))
-            } else {
-                failed(test.message)
+    let res =
+        match call_json::<_, _, TestProviderRes>(host, services::PROVIDERS, "test_provider", &req)
+            .await
+        {
+            Ok(mut test) => {
+                test.message = if test.ok {
+                    "Provider responded".to_owned()
+                } else {
+                    "Provider test failed. Check the URL and credentials.".to_owned()
+                };
+                ui_state.provider_feedback = Some(SheetFeedback {
+                    message: test.message.clone(),
+                    is_error: !test.ok,
+                });
+                if test.ok {
+                    ok_res(Some(test.message))
+                } else {
+                    failed(test.message)
+                }
             }
-        }
-        Err(err) => {
-            let msg = clean_error(&err.message);
-            ui_state.provider_feedback = Some(SheetFeedback {
-                message: msg.clone(),
-                is_error: true,
-            });
-            failed(msg)
-        }
-    };
+            Err(_) => {
+                let msg = "Request failed. Check the configuration and try again.".to_owned();
+                ui_state.provider_feedback = Some(SheetFeedback {
+                    message: msg.clone(),
+                    is_error: true,
+                });
+                failed(msg)
+            }
+        };
     state::save(host, &ui_state).await?;
     emit_updated(host).await?;
     Ok(res)
@@ -265,8 +266,8 @@ pub(crate) async fn check_cli_updates<H: Host>(host: &H) -> Result<UiActionRes, 
             ui_state.banner = Some(msg.clone());
             ok_res(Some(msg))
         }
-        Err(err) => {
-            let msg = clean_error(&err.message);
+        Err(_) => {
+            let msg = "Request failed. Check the configuration and try again.".to_owned();
             ui_state.banner = Some(msg.clone());
             failed(msg)
         }
@@ -296,18 +297,17 @@ pub(crate) async fn update_cli_harness<H: Host>(
     .await
     {
         Ok(status) => {
-            let msg = status.message.clone();
             if status.phase == AcpUpdatePhase::Failed {
-                let err_msg = msg.unwrap_or_else(|| "CLI update failed".to_owned());
+                let err_msg = "CLI update failed".to_owned();
                 ui_state.banner = Some(err_msg.clone());
                 failed(err_msg)
             } else {
-                ui_state.banner = msg.clone();
-                ok_res(msg)
+                ui_state.banner = None;
+                ok_res(None)
             }
         }
-        Err(err) => {
-            let msg = clean_error(&err.message);
+        Err(_) => {
+            let msg = "Request failed. Check the configuration and try again.".to_owned();
             ui_state.banner = Some(msg.clone());
             failed(msg)
         }
@@ -347,13 +347,4 @@ fn extract_named_field(payload: &Value, field_id: &str) -> Option<String> {
             .map(str::to_owned);
     }
     None
-}
-
-fn clean_error(msg: &str) -> String {
-    if let Some(rest) = msg.strip_prefix("plugin error [")
-        && let Some((_, tail)) = rest.split_once("]: ")
-    {
-        return tail.trim().to_owned();
-    }
-    msg.trim().to_owned()
 }

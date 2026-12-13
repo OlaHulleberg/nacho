@@ -22,6 +22,7 @@ pub(crate) fn render(
     view: &ComputeView,
     probe: Option<&SandboxConnectProbeRes>,
     feedback: Option<&SheetFeedback>,
+    saved: Option<&str>,
 ) -> Vec<UiNode> {
     let subtitle = provider_subtitle(row);
     let mut children = vec![
@@ -38,12 +39,12 @@ pub(crate) fn render(
         if row.connected {
             children.extend(connected_sandbox_body(sb));
         } else {
-            children.extend(disconnected_sandbox_body(sb, probe));
+            children.extend(disconnected_sandbox_body(sb, probe, saved));
         }
     } else if let Some(host) = &row.acp_host {
-        children.extend(standalone_host_fields(host));
+        children.extend(standalone_host_fields(host, saved));
     }
-    let advanced = provider_advanced_nodes(row, view);
+    let advanced = provider_advanced_nodes(row, view, saved);
     if !advanced.is_empty() {
         children.push(UiNode::Collapsible {
             id: format!("compute-adv-{}", row.key),
@@ -61,11 +62,18 @@ pub(crate) fn render(
 }
 
 fn provider_subtitle(row: &ComputeRow) -> String {
+    if row.acp_host.is_some() && row.sandbox.is_none() && row.runtime.is_none() {
+        return row.subtitle.clone();
+    }
     if row.connected {
         row.runtime
             .as_ref()
             .and_then(|r| r.status_detail.clone())
-            .or_else(|| row.sandbox.as_ref().and_then(|s| s.provider.status_detail.clone()))
+            .or_else(|| {
+                row.sandbox
+                    .as_ref()
+                    .and_then(|s| s.provider.status_detail.clone())
+            })
             .or_else(|| row.acp_host.as_ref().and_then(|h| h.status_detail.clone()))
             .unwrap_or_else(|| "Connected".to_owned())
     } else {
@@ -91,6 +99,7 @@ fn connected_sandbox_body(sb: &SandboxProviderView) -> Vec<UiNode> {
 fn disconnected_sandbox_body(
     sb: &SandboxProviderView,
     probe: Option<&SandboxConnectProbeRes>,
+    saved: Option<&str>,
 ) -> Vec<UiNode> {
     let mut nodes = Vec::new();
     let has_probe_card = probe.is_some_and(|p| p.cli_state != SandboxCliAuthState::Unavailable);
@@ -101,7 +110,7 @@ fn disconnected_sandbox_body(
         }
     }
     for field in &sb.provider.config_fields {
-        nodes.push(sandbox_field_row(sb, field));
+        nodes.push(sandbox_field_row(sb, field, saved));
     }
     if !has_probe_card {
         for act in sb
@@ -153,24 +162,19 @@ fn probe_authenticated_card(
         action_id,
         payload: Value::Null,
     });
-    option_card(
-        &format!("Use authenticated {cli}"),
-        detail,
-        vec![btn],
-    )
+    option_card(&format!("Use authenticated {cli}"), detail, vec![btn])
 }
 
-fn probe_login_card(
-    sb: &SandboxProviderView,
-    probe: &SandboxConnectProbeRes,
-    cli: &str,
-) -> UiNode {
+fn probe_login_card(sb: &SandboxProviderView, probe: &SandboxConnectProbeRes, cli: &str) -> UiNode {
     let detail = probe
         .detail
         .as_deref()
         .unwrap_or("The CLI is installed, but not signed in yet.");
     let auth_action = probe.cli_auth_action.as_deref().unwrap_or("run_cli_auth");
-    let auth_label = probe.cli_auth_label.as_deref().unwrap_or("Sign in with CLI");
+    let auth_label = probe
+        .cli_auth_label
+        .as_deref()
+        .unwrap_or("Sign in with CLI");
     let run_btn = provider_proxy_btn(ProxyBtn {
         id: format!("compute-cli-login-{}", sb.provider.id),
         label: auth_label,
@@ -291,13 +295,29 @@ fn sandbox_grouped_actions(sb: &SandboxProviderView) -> Vec<SegItem> {
         .collect()
 }
 
-fn sandbox_field_row(sb: &SandboxProviderView, field: &SandboxConfigField) -> UiNode {
+fn sandbox_field_row(
+    sb: &SandboxProviderView,
+    field: &SandboxConfigField,
+    saved: Option<&str>,
+) -> UiNode {
     let field_id = format!("compute-sb-field-{}-{}", sb.provider.id, field.key);
+    let confirmed = saved == Some(&field_id);
     let input = UiNode::TextInput {
         field_id: field_id.clone(),
         placeholder: field.placeholder.clone(),
-        value: field.current_value.clone().unwrap_or_default(),
-        icon: Some(if field.secret { "key" } else { "sliders-horizontal" }.to_owned()),
+        value: if field.secret {
+            String::new()
+        } else {
+            field.current_value.clone().unwrap_or_default()
+        },
+        icon: Some(
+            if field.secret {
+                "key"
+            } else {
+                "sliders-horizontal"
+            }
+            .to_owned(),
+        ),
         shortcut_hint: None,
         masked: field.secret,
         service: UI_SERVICE.to_owned(),
@@ -308,7 +328,7 @@ fn sandbox_field_row(sb: &SandboxProviderView, field: &SandboxConfigField) -> Ui
         format!("compute-sb-save-{}-{}", sb.provider.id, field.key),
         "run_provider_action",
     )
-    .label("Save")
+    .label(format!("Save {}", field.label))
     .variant(ButtonVariant::Secondary)
     .payload(json!({
         "service": sb.provider.service,
@@ -318,13 +338,7 @@ fn sandbox_field_row(sb: &SandboxProviderView, field: &SandboxConfigField) -> Ui
     }))
     .fields(vec![field_id])
     .build();
-    vcol(
-        6,
-        vec![
-            text(&field.label, TextSize::Xs, UiTone::Muted),
-            input_with_action(input, save),
-        ],
-    )
+    config_field(&field.label, confirmed, input, save)
 }
 
 fn sandbox_action_btn(
@@ -371,19 +385,32 @@ fn provider_proxy_btn(spec: ProxyBtn<'_>) -> UiNode {
     btn.build()
 }
 
-fn standalone_host_fields(host: &AcpHostDescriptor) -> Vec<UiNode> {
+fn config_field(label: &str, confirmed: bool, input: UiNode, save: UiNode) -> UiNode {
+    let caption = if confirmed {
+        text(format!("{label} · Saved"), TextSize::Xs, UiTone::Success)
+    } else {
+        text(label, TextSize::Xs, UiTone::Muted)
+    };
+    vcol(6, vec![caption, input_with_action(input, save)])
+}
+
+fn standalone_host_fields(host: &AcpHostDescriptor, saved: Option<&str>) -> Vec<UiNode> {
     host.config_fields
         .iter()
-        .map(|f| host_field_row(host, f))
+        .map(|f| host_field_row(host, f, saved))
         .collect()
 }
 
-fn provider_advanced_nodes(row: &ComputeRow, view: &ComputeView) -> Vec<UiNode> {
+fn provider_advanced_nodes(
+    row: &ComputeRow,
+    view: &ComputeView,
+    saved: Option<&str>,
+) -> Vec<UiNode> {
     let mut nodes = Vec::new();
     if let Some(sb) = &row.sandbox {
         if row.connected {
             for field in &sb.provider.config_fields {
-                nodes.push(sandbox_field_row(sb, field));
+                nodes.push(sandbox_field_row(sb, field, saved));
             }
         }
         if let Some(spec) = &sb.provider.instance_spec {
@@ -392,7 +419,12 @@ fn provider_advanced_nodes(row: &ComputeRow, view: &ComputeView) -> Vec<UiNode> 
                 value: spec.clone(),
             });
         }
-        for act in sb.provider.actions.iter().filter(|a| a.action == "disconnect") {
+        for act in sb
+            .provider
+            .actions
+            .iter()
+            .filter(|a| a.action == "disconnect")
+        {
             nodes.push(sandbox_action_btn(sb, act, ButtonVariant::Danger));
         }
     }
@@ -406,7 +438,7 @@ fn provider_advanced_nodes(row: &ComputeRow, view: &ComputeView) -> Vec<UiNode> 
         && let Some(host) = &row.acp_host
     {
         for field in &host.config_fields {
-            nodes.push(host_field_row(host, field));
+            nodes.push(host_field_row(host, field, saved));
         }
         for act in &host.actions {
             nodes.push(host_action_btn(host, act));
@@ -416,17 +448,31 @@ fn provider_advanced_nodes(row: &ComputeRow, view: &ComputeView) -> Vec<UiNode> 
         && (row.connected || row.sandbox.is_none())
         && let Some(acp) = &view.acp
     {
-        nodes.push(mcp_callback_row(acp.mcp_public_base_url.as_deref()));
+        nodes.push(mcp_callback_row(acp.mcp_public_base_url.as_deref(), saved));
     }
     nodes
 }
 
-fn host_field_row(host: &AcpHostDescriptor, field: &AcpConfigField) -> UiNode {
+fn host_field_row(host: &AcpHostDescriptor, field: &AcpConfigField, saved: Option<&str>) -> UiNode {
     let field_id = format!("compute-host-field-{}-{}", host.id, field.key);
+    let is_url = field.key.ends_with("url");
+    let confirmed = saved == Some(&field_id);
     let input = UiNode::TextInput {
         field_id: field_id.clone(),
-        placeholder: field.placeholder.clone(),
-        value: field.current_value.clone().unwrap_or_default(),
+        placeholder: if is_url {
+            "https://proxy.example.com".to_owned()
+        } else {
+            field.placeholder.clone()
+        },
+        value: if field.secret {
+            String::new()
+        } else {
+            field
+                .current_value
+                .clone()
+                .filter(|v| !is_url || !v.contains(['@', '?', '#']))
+                .unwrap_or_default()
+        },
         icon: Some(if field.secret { "key" } else { "link" }.to_owned()),
         shortcut_hint: None,
         masked: field.secret,
@@ -438,7 +484,7 @@ fn host_field_row(host: &AcpHostDescriptor, field: &AcpConfigField) -> UiNode {
         format!("compute-host-save-{}-{}", host.id, field.key),
         "run_provider_action",
     )
-    .label("Save")
+    .label(format!("Save {}", field.label))
     .variant(ButtonVariant::Secondary)
     .payload(json!({
         "service": host.service,
@@ -448,13 +494,7 @@ fn host_field_row(host: &AcpHostDescriptor, field: &AcpConfigField) -> UiNode {
     }))
     .fields(vec![field_id])
     .build();
-    vcol(
-        6,
-        vec![
-            text(&field.label, TextSize::Xs, UiTone::Muted),
-            input_with_action(input, save),
-        ],
-    )
+    config_field(&field.label, confirmed, input, save)
 }
 
 fn host_action_btn(host: &AcpHostDescriptor, act: &AcpActionButton) -> UiNode {
@@ -470,12 +510,15 @@ fn host_action_btn(host: &AcpHostDescriptor, act: &AcpActionButton) -> UiNode {
     })
 }
 
-fn mcp_callback_row(current: Option<&str>) -> UiNode {
+fn mcp_callback_row(current: Option<&str>, saved: Option<&str>) -> UiNode {
     let field_id = "compute-mcp-base".to_owned();
     let input = UiNode::TextInput {
         field_id: field_id.clone(),
-        placeholder: "Auto-synced from cloud runtime or enter URL".to_owned(),
-        value: current.unwrap_or_default().to_owned(),
+        placeholder: "https://callback.example.com".to_owned(),
+        value: current
+            .filter(|v| !v.contains(['@', '?', '#']))
+            .unwrap_or_default()
+            .to_owned(),
         icon: Some("link".to_owned()),
         shortcut_hint: None,
         masked: false,
@@ -484,15 +527,14 @@ fn mcp_callback_row(current: Option<&str>) -> UiNode {
         submit_action: Some("set_mcp_base_url".to_owned()),
     };
     let save = Btn::ui("compute-save-mcp", "set_mcp_base_url")
-        .label("Save")
+        .label("Save callback URL")
         .variant(ButtonVariant::Secondary)
         .fields(vec![field_id])
         .build();
-    vcol(
-        6,
-        vec![
-            text("MCP Callback URL", TextSize::Xs, UiTone::Muted),
-            input_with_action(input, save),
-        ],
+    config_field(
+        "MCP Callback URL",
+        saved == Some("compute-mcp-base"),
+        input,
+        save,
     )
 }
