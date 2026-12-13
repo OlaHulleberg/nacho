@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,6 +43,34 @@ fn suppresses_live_burst(action_id: &str) -> bool {
             | "install_plugin"
             | "update_plugin"
     )
+}
+
+fn pin_key(req: &UiActionReq, target: bool) -> String {
+    format!("dropdown-pin:{target}:{}:{}", req.service, req.surface_id)
+}
+
+fn pending_pin(actions: &HashSet<String>, req: &UiActionReq) -> Option<bool> {
+    [true, false]
+        .into_iter()
+        .find(|&target| actions.contains(&pin_key(req, target)))
+}
+
+fn begin_pin(actions: &mut HashSet<String>, req: &UiActionReq, pinned: bool) -> Option<String> {
+    if pending_pin(actions, req).is_some() {
+        return None;
+    }
+    let key = pin_key(req, !pinned);
+    actions.insert(key.clone());
+    Some(key)
+}
+
+fn finish_background<T>(
+    actions: &mut HashSet<String>,
+    key: &str,
+    outcome: Result<T, ClientError>,
+) -> Option<T> {
+    actions.remove(key);
+    outcome.ok()
 }
 
 impl NachoApp {
@@ -265,45 +294,66 @@ impl NachoApp {
         .detach();
     }
 
-    pub fn dispatch_background_ui_action(&mut self, req: UiActionReq, cx: &mut Context<Self>) {
-        let Some(transport) = self.transport.as_ref().map(Arc::clone) else {
+    pub fn dropdown_pin_state(&self, req: &UiActionReq, pinned: bool) -> bool {
+        pending_pin(&self.pending_actions, req).unwrap_or(pinned)
+    }
+
+    pub fn dispatch_pin_action(&mut self, req: UiActionReq, pinned: bool, cx: &mut Context<Self>) {
+        let Some(transport) = self.transport.clone() else {
             return;
         };
-        let surface_id = req.surface_id.clone();
-        if !surface_id.is_empty() {
-            self.pending_actions.insert(surface_id.clone());
+        if let Some(key) = begin_pin(&mut self.pending_actions, &req, pinned) {
+            cx.notify();
+            self.dispatch_background(transport, req, key, cx);
         }
+    }
+
+    pub fn dispatch_background_ui_action(&mut self, req: UiActionReq, cx: &mut Context<Self>) {
+        let Some(transport) = self.transport.clone() else {
+            return;
+        };
+        let key = req.surface_id.clone();
+        if !key.is_empty() {
+            self.pending_actions.insert(key.clone());
+        }
+        self.dispatch_background(transport, req, key, cx);
+    }
+
+    fn dispatch_background(
+        &mut self,
+        transport: Arc<UiTransport>,
+        req: UiActionReq,
+        key: String,
+        cx: &mut Context<Self>,
+    ) {
         let runtime = Arc::clone(&self.runtime);
         let snapshot_gen = Arc::clone(&self.snapshot_gen);
         cx.spawn(async move |this, cx| {
             let outcome = run_on_tokio(&runtime, async move {
                 let res = transport.dispatch_ui_action(&req).await;
                 let toast = extract_action_toast(&res);
-                let unchanged = res.as_ref().is_ok_and(|out| {
-                    out.data.get("changed").and_then(Value::as_bool) == Some(false)
-                });
-                if unchanged {
+                if !res.as_ref().is_ok_and(|out| {
+                    out.ok && out.data.get("changed").and_then(Value::as_bool) != Some(false)
+                }) {
                     return Ok((None, toast));
                 }
                 let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                let snap = match res {
-                    Ok(_) => transport.get_ui_snapshot().await,
-                    Err(err) => Err(err),
-                };
+                let snap = transport.get_ui_snapshot().await;
                 Ok((Some((seq, snap)), toast))
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                this.pending_actions.remove(&surface_id);
-                if let Ok((maybe_snap, toast)) = outcome {
+                if let Some((maybe_snap, toast)) =
+                    finish_background(&mut this.pending_actions, &key, outcome)
+                {
                     if let Some((msg, is_danger)) = toast {
                         this.push_toast(msg, is_danger, cx);
                     }
                     if let Some((seq, result)) = maybe_snap {
                         let _ = this.apply_snapshot_if_newer(seq, result, cx);
-                        cx.notify();
                     }
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -793,6 +843,32 @@ mod tests {
         assert_eq!(toast(false, Some("  ")), None);
         assert_eq!(toast(false, Some(" Failed ")), Some(("Failed".into(), true)));
         assert_eq!(toast(true, Some("Saved")), Some(("Saved".into(), false)));
+    }
+
+    #[test]
+    fn optimistic_pin_survives_intermediate_updates_and_rolls_back_on_failure() {
+        let req = UiActionReq {
+            surface_id: "pin-row".into(),
+            service: "test".into(),
+            plugin_id: "test".into(),
+            action_id: "arbitrary".into(),
+            payload: Value::Null,
+        };
+        let mut actions = HashSet::new();
+        let shown = |actions: &HashSet<String>, pinned| pending_pin(actions, &req).unwrap_or(pinned);
+        assert!(!shown(&actions, false));
+        let key = begin_pin(&mut actions, &req, false).unwrap();
+        assert!(shown(&actions, false));
+        assert!(shown(&actions, true));
+        assert!(begin_pin(&mut actions, &req, true).is_none());
+        let confirmed = finish_background(&mut actions, &key, Ok(true)).unwrap();
+        assert!(shown(&actions, confirmed));
+        assert!(!shown(&actions, false));
+        let key = begin_pin(&mut actions, &req, true).unwrap();
+        assert!(!shown(&actions, true));
+        let failure = Err::<bool, _>(ClientError::Network("offline".into()));
+        assert!(finish_background(&mut actions, &key, failure).is_none());
+        assert!(shown(&actions, confirmed));
     }
 
     struct EmptyUiService;

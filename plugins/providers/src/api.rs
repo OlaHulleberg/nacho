@@ -114,7 +114,7 @@ async fn sync_registered_preset_state<H: Host>(
             sync::clear_fetched_models(&mut cfg);
             let _ = store::save_config(host, &preset.id, None, &cfg).await;
         }
-        let _ = migrate_stale_active(host, &preset.id, None, &preset.models).await?;
+        let _ = migrate_stale_active(host, &preset.id, None, &preset.models, None).await?;
     }
     Ok(())
 }
@@ -147,7 +147,7 @@ async fn save_provider<H: Host>(
         ));
     }
     sync::clear_backoff(&preset.id);
-    let _ = sync::sync_provider_models(host, preset, &mut config, true).await;
+    sync::sync_provider_models(host, preset, &mut config).await;
     if !preset.requires_key && config.fetched_models.is_empty() && preset.models.is_empty() {
         return Err(HostError::new(
             "unreachable",
@@ -181,6 +181,7 @@ pub(crate) async fn migrate_stale_active<H: Host>(
     provider_id: &str,
     account_id: Option<&str>,
     live_models: &[String],
+    expected: Option<&ActiveChoice>,
 ) -> Result<bool, HostError> {
     let Some(first) = live_models.first() else {
         return Ok(false);
@@ -188,7 +189,8 @@ pub(crate) async fn migrate_stale_active<H: Host>(
     let Some(active) = store::load_active(host).await? else {
         return Ok(false);
     };
-    if active.provider_id == provider_id
+    if expected.is_none_or(|choice| choice == &active)
+        && active.provider_id == provider_id
         && active.account_id.as_deref() == account_id
         && !live_models.iter().any(|known| known == &active.model)
     {
@@ -226,24 +228,11 @@ async fn select_model<H: Host>(
     let model = presets::non_empty(Some(request.model.as_str()))
         .ok_or_else(|| HostError::new("invalid_model", "model must not be empty"))?;
     remember_model(host, preset, account_id.as_deref(), &model).await?;
-    let mut cfg = account_config.unwrap_or_default();
-    let final_model = if !cfg.models_synced
-        && sync::sync_provider_models(host, registered, &mut cfg, false).await
-    {
-        store::save_config(host, &preset.id, account_id.as_deref(), &cfg).await?;
-        if cfg.fetched_models.iter().any(|m| m == &model) {
-            model
-        } else {
-            cfg.fetched_models.first().cloned().unwrap_or(model)
-        }
-    } else {
-        model
-    };
     store::save_active(
         host,
         &ActiveChoice {
             provider_id: preset.id.clone(),
-            model: final_model,
+            model,
             account_id,
             reasoning_effort: request.reasoning_effort.or(loaded.active.reasoning_effort),
             permission_mode: loaded.active.permission_mode,

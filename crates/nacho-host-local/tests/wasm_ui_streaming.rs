@@ -175,7 +175,7 @@ async fn exercise(
     let start = Instant::now();
     let turn = tokio::spawn(send(kernel.clone(), PROMPT));
     verify_pending(kernel, rx, &mut version, start).await?;
-    assert!(!turn.is_finished());
+    verify_fast_pin(kernel, &turn).await?;
     verify_user(kernel, rx, &tx, &mut version).await?;
     assert!(!turn.is_finished());
     verify_stream(kernel, rx, &tx, &mut version).await?;
@@ -189,6 +189,34 @@ async fn exercise(
     drop(tx);
     assert!(timeout(Duration::from_secs(5), turn).await???.ok);
     verify_finish(kernel, &mut version).await
+}
+
+async fn verify_fast_pin<T>(kernel: &Kernel, turn: &tokio::task::JoinHandle<T>) -> Result<()> {
+    assert!(!turn.is_finished());
+    let request = UiActionReq {
+        surface_id: "pin-row".into(),
+        plugin_id: "nacho.ui.conversation".into(),
+        service: "service.ui.conversation".into(),
+        action_id: "toggle_pin_model".into(),
+        payload: json!({"provider_id":"test", "model":"choice"}),
+    };
+    let start = Instant::now();
+    let pins = async {
+        tokio::try_join!(
+            dispatch_ui_action(kernel, &request),
+            dispatch_ui_action(kernel, &request),
+        )
+    };
+    let (first, second) = timeout(Duration::from_millis(150), pins).await??;
+    let elapsed = start.elapsed();
+    eprintln!("Two pin toggles while sending took {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(150));
+    let first: UiActionRes = first.parse_json()?;
+    let second: UiActionRes = second.parse_json()?;
+    assert!(first.ok && second.ok);
+    assert_ne!(first.data["pinned"], second.data["pinned"]);
+    assert!(!turn.is_finished());
+    Ok(())
 }
 
 async fn verify_pending(

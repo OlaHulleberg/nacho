@@ -14,7 +14,7 @@ use crate::host::{Host, HostError, decode, encode, join_all};
 use crate::models_fetch::{self, FetchedModels};
 use crate::presets;
 use crate::state::{self, LoadedState};
-use crate::store::{self, ProviderConfig};
+use crate::store::{self, ActiveChoice, ProviderConfig};
 
 pub(crate) const MODEL_SYNC_TTL_MS: u64 = 300_000;
 const FAILURE_COOLDOWN_BASE_MS: u64 = 60_000;
@@ -91,19 +91,13 @@ pub(crate) async fn sync_provider_models<H: Host>(
     host: &H,
     preset: &ProviderPreset,
     config: &mut ProviderConfig,
-    force: bool,
-) -> bool {
-    let now = now_ms();
-    if !force && !is_stale(config, now) {
-        return false;
-    }
+) {
     if let Some(fetched) = models_fetch::fetch_live_models(host, preset, config).await
         && !fetched.models.is_empty()
     {
         clear_backoff(&preset.id);
-        return apply_fetched_models(config, fetched, now);
+        apply_fetched_models(config, fetched, now_ms());
     }
-    false
 }
 
 pub(crate) async fn refresh_models<H: Host>(
@@ -121,7 +115,7 @@ pub(crate) async fn refresh_models<H: Host>(
     if targets.is_empty() {
         return Ok((state::build(&loaded), false));
     }
-    let any_changed = execute_targets(host, targets, now).await;
+    let any_changed = execute_targets(host, targets, now, &loaded.active).await;
     if force || any_changed {
         refresh_catalog(host, &loaded, force).await;
         emit(host).await?;
@@ -247,7 +241,12 @@ async fn collect_all_connected_targets<H: Host>(
     Ok(targets)
 }
 
-async fn execute_targets<H: Host>(host: &H, targets: Vec<SyncTarget>, started_ms: u64) -> bool {
+async fn execute_targets<H: Host>(
+    host: &H,
+    targets: Vec<SyncTarget>,
+    started_ms: u64,
+    active: &ActiveChoice,
+) -> bool {
     let fetched = join_all(
         targets
             .iter()
@@ -263,6 +262,14 @@ async fn execute_targets<H: Host>(host: &H, targets: Vec<SyncTarget>, started_ms
             record_failure(&key, synced_at);
             continue;
         };
+        let Ok(latest) = store::load_config(host, &target.preset.id, target.account_id.as_deref()).await else {
+            continue;
+        };
+        let latest = latest.unwrap_or_default();
+        if latest.api_key != target.config.api_key || latest.base_url != target.config.base_url {
+            continue;
+        }
+        target.config = latest;
         clear_backoff(&key);
         let changed = apply_fetched_models(&mut target.config, live, synced_at);
         let _ = store::save_config(
@@ -277,6 +284,7 @@ async fn execute_targets<H: Host>(host: &H, targets: Vec<SyncTarget>, started_ms
             &target.preset.id,
             target.account_id.as_deref(),
             &target.config.fetched_models,
+            Some(active),
         )
         .await
         .unwrap_or(false);

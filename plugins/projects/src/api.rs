@@ -310,13 +310,18 @@ async fn git_diff<H: Host>(host: &H, input: ProjectTarget) -> Result<Value, Host
 }
 
 async fn list_files<H: Host>(host: &H, input: ProjectTarget) -> Result<Value, HostError> {
-    let project = resolve_project(
+    let Some(project) = resolve_project(
         host,
         input.project_id.as_deref(),
         input.session_id.as_deref(),
     )
     .await?
-    .ok_or_else(|| HostError::new("no_project", "no project is available"))?;
+    else {
+        if input.project_id.is_some() || input.path.as_deref().is_some_and(|path| !path.is_empty()) {
+            return Err(HostError::new("no_project", "no project is available"));
+        }
+        return encode(&LocalFsListRes { entries: Vec::new() });
+    };
     let request = LocalFsListReq {
         root: project.root_path,
         path: input.path.unwrap_or_default(),
