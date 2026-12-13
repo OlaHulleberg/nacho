@@ -352,7 +352,7 @@ async fn sleep<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostE
             .await?
             .is_some()
     {
-        client::stop_sandbox(host, &cfg, &session.sandbox_id).await?;
+        let _ = client::stop_sandbox(host, &cfg, &session.sandbox_id).await?;
     }
     let machine = session.as_ref().map_or(cfg.machine_type.as_str(), |s| {
         sizing::active_machine_type(s, &cfg)
@@ -413,7 +413,7 @@ async fn collect<H: Host>(
     if !release {
         return Ok((value, Outcome::Clean));
     }
-    client::stop_sandbox(host, cfg, vm).await?;
+    let _ = client::stop_sandbox(host, cfg, vm).await?;
     let version = lifecycle::stopped_version(host, cfg, session, vm).await?;
     Ok((json!({"released":vm}), Outcome::Released(version)))
 }

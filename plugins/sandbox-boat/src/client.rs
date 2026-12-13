@@ -197,7 +197,7 @@ pub(crate) async fn run_command<H: Host>(
         .get("timeoutSeconds")
         .and_then(Value::as_u64)
         .unwrap_or(60);
-    let timeout_ms = cmd_timeout_secs.saturating_add(30).saturating_mul(1_000);
+    let timeout_ms = cmd_timeout_secs.saturating_add(65).saturating_mul(1_000);
     request_json(
         host,
         cfg,

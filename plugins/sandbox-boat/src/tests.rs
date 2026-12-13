@@ -37,6 +37,7 @@ struct FakeHost {
     sandbox_type: Mutex<Option<String>>,
     sandbox_state_sequence: Mutex<Vec<String>>,
     sandbox_archive_after: Mutex<Option<String>>,
+    resume_returns_ready: Mutex<bool>,
 }
 
 impl FakeHost {
@@ -118,7 +119,14 @@ impl FakeHost {
             .unwrap_or_else(|| "small".to_owned());
         let state = self.next_sandbox_state(&req);
         let archive_after = self.sandbox_archive_after.lock().unwrap().clone();
-        let mut body = mock_http_body(&req, &current_type, &state, archive_after.as_deref());
+        let resume_ready = *self.resume_returns_ready.lock().unwrap();
+        let mut body = mock_http_body(
+            &req,
+            &current_type,
+            &state,
+            archive_after.as_deref(),
+            resume_ready,
+        );
         if let Some(row) = body.get_mut("sandbox") {
             row["labels"] = self.labels.lock().unwrap().clone();
         }
@@ -465,6 +473,7 @@ fn mock_http_body(
     current_type: &str,
     state: &str,
     archive_after: Option<&str>,
+    resume_ready: bool,
 ) -> Value {
     if req.url.ends_with("/limits") {
         json!({
@@ -484,12 +493,18 @@ fn mock_http_body(
             }
         })
     } else if (req.method == "POST" && req.url.ends_with("/sandboxes"))
+        || (req.method == "POST" && req.url.ends_with("/resume") && resume_ready)
         || (req.method == "GET" && req.url.contains("/sandboxes/bx_test_1"))
         || (req.method == "PATCH" && req.url.contains("/sandboxes/bx_test_1"))
     {
+        let effective_state = if req.method == "POST" && req.url.ends_with("/resume") {
+            "ready"
+        } else {
+            state
+        };
         let mut sandbox = json!({
             "id": "bx_test_1",
-            "state": state,
+            "state": effective_state,
             "type": current_type
         });
         if let Some(ts) = archive_after
@@ -783,4 +798,50 @@ fn status_and_changes_are_strictly_passive_and_report_expired_or_archived_as_sle
 
     let log = host.http_log.lock().unwrap().clone();
     assert!(log.iter().all(|(m, _)| m == "GET"));
+}
+
+#[test]
+fn mid_stop_archiving_waits_then_resumes_and_skips_ready_poll_when_resume_is_ready() {
+    let host = FakeHost::default();
+    let cfg = crate::client::BoatConfig {
+        machine_type: "small".to_owned(),
+        ttl_seconds: 60,
+        available_machine_types: Vec::new(),
+        connection: nacho_boat_client::Connection {
+            api_key: "boat_secret_123".to_owned(),
+            api_base: "https://boat.dev/api/v1".to_owned(),
+            ready_poll_interval_ms: Some(1),
+            ready_timeout_ms: Some(1_000),
+            ..Default::default()
+        },
+    };
+    host.kv.lock().unwrap().insert(
+        (
+            crate::manifest::NAMESPACE.to_owned(),
+            crate::manifest::CONFIG_KEY.to_owned(),
+        ),
+        serde_json::to_value(&cfg).unwrap(),
+    );
+    let _ = run_tier_exec(&host, "sess-archiving", None);
+    *host.resume_returns_ready.lock().unwrap() = true;
+    *host.sandbox_archive_after.lock().unwrap() = Some("2099-01-01T00:00:00Z".to_owned());
+    *host.sandbox_state_sequence.lock().unwrap() = vec![
+        "archiving".to_owned(),
+        "stopping".to_owned(),
+        "archived".to_owned(),
+    ];
+    host.http_log.lock().unwrap().clear();
+
+    let res = run_tier_exec(&host, "sess-archiving", None);
+    assert_eq!(res.result.exit_code, 0);
+    let log = host.http_log.lock().unwrap().clone();
+    let resume_pos = log
+        .iter()
+        .position(|(m, u)| m == "POST" && u.ends_with("/resume"))
+        .unwrap();
+    let gets_after_resume = log[resume_pos + 1..]
+        .iter()
+        .filter(|(m, u)| m == "GET" && u.ends_with("/sandboxes/bx_test_1"))
+        .count();
+    assert_eq!(gets_after_resume, 0);
 }
