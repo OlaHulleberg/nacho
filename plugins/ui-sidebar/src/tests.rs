@@ -8,7 +8,7 @@ use nacho_contracts::runtime::{
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{
-    CreateSessionReq, DeleteSessionReq, SessionKind, SessionMeta, SetArchivedReq,
+    CreateSessionReq, DeleteSessionReq, SessionKind, SessionMeta, SetArchivedReq, SetTitleReq,
 };
 use nacho_contracts::storage::{KvGetReq, KvPutReq};
 use nacho_contracts::tools::TurnStatusReq;
@@ -24,11 +24,15 @@ mod polish;
 mod profile;
 mod remote;
 mod thread_card;
+mod titles;
 
 #[derive(Default)]
 struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
     sessions: Mutex<Vec<SessionMeta>>,
+    title_requests: Mutex<Vec<SetTitleReq>>,
+    kernel_status: Option<Value>,
+    regenerated: Mutex<Vec<Value>>,
     running: Mutex<BTreeSet<String>>,
     remote_running: Mutex<BTreeSet<String>>,
     projects: Mutex<ListProjectsRes>,
@@ -55,12 +59,10 @@ impl FakeHost {
             (services::SESSION, "create_session") => self.create_session(input),
             (services::SESSION, "delete_session") => self.delete_session(input),
             (services::SESSION, "set_archived") => self.set_archived(input),
-            (services::PROVIDERS, "get_state") => self
-                .provider_state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone()
-                .ok_or(HostError::new("missing", "providers")),
+            (services::SESSION, "set_title") => self.set_title(input),
+            (services::KERNEL_CONTROL, "status") => self.status(),
+            (services::THREAD_TITLES, "regenerate") => self.regenerate(input),
+            (services::PROVIDERS, "get_state") => self.provider_state(),
             (services::STORAGE, "kv_list") if input["namespace"] == "thread_model" => {
                 assert_eq!(input["prefix"], "");
                 let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
@@ -107,6 +109,14 @@ impl FakeHost {
             }
             _ => Err(HostError::new("unknown", "unknown call")),
         }
+    }
+
+    fn provider_state(&self) -> Result<Value, HostError> {
+        self.provider_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .ok_or(HostError::new("missing", "providers"))
     }
 
     fn remote_mounted(&self) -> bool {
@@ -188,6 +198,7 @@ impl FakeHost {
         let meta = SessionMeta {
             id: request.id,
             title: request.title,
+            title_source: Default::default(),
             parent_session_id: None,
             forked_from_seq: None,
             kind: SessionKind::Thread,
@@ -289,6 +300,7 @@ impl FakeHost {
             .push(SessionMeta {
                 id: id.to_owned(),
                 title: title.to_owned(),
+                title_source: Default::default(),
                 parent_session_id: parent.map(str::to_owned),
                 forked_from_seq: parent.map(|_| 1),
                 kind: if parent.is_some() {
@@ -309,6 +321,7 @@ impl FakeHost {
             .push(SessionMeta {
                 id: id.to_owned(),
                 title: title.to_owned(),
+                title_source: Default::default(),
                 parent_session_id: None,
                 forked_from_seq: None,
                 kind: SessionKind::Thread,
@@ -331,6 +344,7 @@ impl FakeHost {
             .push(SessionMeta {
                 id: id.to_owned(),
                 title: title.to_owned(),
+                title_source: Default::default(),
                 parent_session_id: None,
                 forked_from_seq: None,
                 kind: SessionKind::Thread,
@@ -347,6 +361,7 @@ impl FakeHost {
             .push(SessionMeta {
                 id: id.to_owned(),
                 title: title.to_owned(),
+                title_source: Default::default(),
                 parent_session_id: Some(parent.to_owned()),
                 forked_from_seq: None,
                 kind: SessionKind::Subagent,

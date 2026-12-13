@@ -4,6 +4,7 @@ pub mod services {
     pub const STORAGE: &str = "service.storage";
     pub const HTTP: &str = "service.http";
     pub const SESSION: &str = "service.session";
+    pub const THREAD_TITLES: &str = "service.thread_titles";
     pub const LLM: &str = "service.llm";
     pub const WORKSPACE: &str = "service.workspace";
     pub const EXEC: &str = "service.exec";

@@ -2,8 +2,8 @@ use std::future::Future;
 
 use nacho_contracts::services;
 use nacho_contracts::storage::{
-    KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq, LogAppendReq,
-    LogAppendRes, LogEntry, LogReadReq, LogReadRes,
+    KvComparePutReq, KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
+    LogAppendReq, LogAppendRes, LogEntry, LogReadReq, LogReadRes,
 };
 use nacho_sdk::{Payload, PluginCtx};
 use serde::Serialize;
@@ -37,6 +37,11 @@ pub trait Store {
         key: &str,
         value: Value,
     ) -> impl Future<Output = Result<(), Fault>> + MaybeSend;
+
+    fn kv_compare_put(
+        &self,
+        request: KvComparePutReq,
+    ) -> impl Future<Output = Result<bool, Fault>> + MaybeSend;
 
     fn kv_delete(
         &self,
@@ -112,6 +117,10 @@ impl Store for GuestStore {
             value,
         };
         self.send("kv_put", &request)
+    }
+
+    async fn kv_compare_put(&self, request: KvComparePutReq) -> Result<bool, Fault> {
+        self.call("kv_compare_put", &request)
     }
 
     async fn kv_delete(&self, namespace: &str, key: &str) -> Result<(), Fault> {

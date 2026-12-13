@@ -106,6 +106,7 @@ impl FakeHost {
                 let meta = SessionMeta {
                     id: req.id.clone(),
                     title: req.title,
+                    title_source: Default::default(),
                     parent_session_id: Some(req.parent_session_id),
                     forked_from_seq: None,
                     kind: SessionKind::Subagent,

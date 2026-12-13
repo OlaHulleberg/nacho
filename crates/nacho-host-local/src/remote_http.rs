@@ -422,6 +422,7 @@ mod tests {
         SessionMeta {
             id: id.to_owned(),
             title: String::new(),
+            title_source: Default::default(),
             parent_session_id: parent.map(str::to_owned),
             forked_from_seq: forked,
             kind,

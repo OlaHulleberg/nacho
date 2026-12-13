@@ -1,7 +1,11 @@
+mod metadata;
+
+pub(crate) use metadata::touch_session;
+
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq, CreateChildSessionReq,
     CreateSessionReq, DeleteSessionReq, ForkSessionReq, GetEventsReq, GetEventsRes, GetSessionReq,
-    GetSessionRes, ListSessionsRes, SessionEvent, SessionKind, SessionMeta, SetArchivedReq,
+    GetSessionRes, ListSessionsRes, SessionEvent, SessionKind, SessionMeta,
 };
 use nacho_contracts::topics;
 use nacho_contracts::storage::LogEntry;
@@ -21,7 +25,8 @@ pub async fn handle<S: Store + Sync>(
         "create_child_session" => create_child_session(store, codec::decode(body)?).await,
         "get_session" => get_session(store, codec::decode(body)?).await,
         "delete_session" => delete_session(store, codec::decode(body)?).await,
-        "set_archived" => set_archived(store, codec::decode(body)?).await,
+        "set_title" => metadata::set_title(store, codec::decode(body)?).await,
+        "set_archived" => metadata::set_archived(store, codec::decode(body)?).await,
         "project_remote" => crate::remote::project(store, codec::decode(body)?).await,
         "append_event" => append_event(store, codec::decode(body)?).await,
         "get_events" => get_events(store, codec::decode(body)?).await,
@@ -44,6 +49,7 @@ async fn create_session<S: Store + Sync>(
     let meta = SessionMeta {
         id: request.id,
         title: request.title,
+        title_source: Default::default(),
         parent_session_id: None,
         forked_from_seq: None,
         kind: SessionKind::Thread,
@@ -63,6 +69,7 @@ async fn create_child_session<S: Store + Sync>(
     let meta = SessionMeta {
         id: request.id,
         title: request.title,
+        title_source: Default::default(),
         parent_session_id: Some(request.parent_session_id),
         forked_from_seq: None,
         kind: SessionKind::Subagent,
@@ -93,22 +100,6 @@ async fn delete_session<S: Store + Sync>(
     store.kv_delete(SESSIONS, &request.id).await?;
     store.kv_delete(CHECKPOINTS, &request.id).await?;
     Ok(Value::Null)
-}
-
-async fn set_archived<S: Store + Sync>(
-    store: &S,
-    request: SetArchivedReq,
-) -> Result<Value, Fault> {
-    let Some(raw) = store.kv_get(SESSIONS, &request.id).await? else {
-        return Err(Fault::new(
-            "session_not_found",
-            format!("session `{}` not found", request.id),
-        ));
-    };
-    let mut meta: SessionMeta = serde_json::from_value(raw)?;
-    meta.archived = request.archived;
-    save_meta(store, &meta).await?;
-    codec::encode(&meta)
 }
 
 async fn append_event<S: Store + Sync>(
@@ -144,6 +135,7 @@ async fn fork_session<S: Store + Sync>(
     let meta = SessionMeta {
         id: request.new_session_id.clone(),
         title: request.title,
+        title_source: Default::default(),
         parent_session_id: Some(request.source_session_id),
         forked_from_seq: entries.iter().map(|entry| entry.seq).max(),
         kind: SessionKind::Fork,
@@ -187,16 +179,6 @@ async fn save_checkpoint<S: Store + Sync>(
 
 async fn save_meta<S: Store + Sync>(store: &S, meta: &SessionMeta) -> Result<(), Fault> {
     store.kv_put(SESSIONS, &meta.id, codec::encode(meta)?).await
-}
-
-pub(crate) async fn touch_session<S: Store + Sync>(store: &S, session_id: &str) -> Result<(), Fault> {
-    let Some(raw) = store.kv_get(SESSIONS, session_id).await? else {
-        return Ok(());
-    };
-    let mut meta: SessionMeta = serde_json::from_value(raw)?;
-    let now = codec::next_timestamp_ms();
-    meta.updated_at_ms = meta.updated_at_ms.max(now);
-    save_meta(store, &meta).await
 }
 
 async fn push_event<S: Store + Sync>(store: &S, request: &AppendEventReq) -> Result<SessionEvent, Fault> {

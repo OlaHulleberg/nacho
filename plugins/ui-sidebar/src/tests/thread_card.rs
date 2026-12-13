@@ -211,3 +211,44 @@ fn archived_thread_restore_button_lives_in_top_row_not_bottom_row() {
     assert!(!bottom_json.contains("thread-restore-sess-arch"));
     assert!(!bottom_json.contains("unarchive_session"));
 }
+
+#[test]
+fn regenerate_menu_tracks_active_services_and_dispatches_the_clicked_thread() {
+    use nacho_contracts::services;
+
+    let mut host = FakeHost::default();
+    host.seed_session("s", "Seed", None);
+    host.seed_session("other", "Other", None);
+    host.select("other");
+    assert!(!super::render(&host).contains("Regenerate title"));
+    host.kernel_status = Some(json!({"active_services":[services::SESSION]}));
+    assert!(!super::render(&host).contains("Regenerate title"));
+    host.kernel_status =
+        Some(json!({"active_services":[services::SESSION, services::THREAD_TITLES]}));
+    let surface = block_on(crate::render::surface(&host)).expect("surface");
+    let UiNode::Clickable { context_menu, .. } =
+        find_clickable(&surface.root, "thread-s").expect("thread")
+    else {
+        panic!("expected thread menu");
+    };
+    let item = context_menu
+        .iter()
+        .find(|item| item.label == "Regenerate title")
+        .expect("regenerate");
+    assert_eq!(item.service, super::SERVICE);
+    let response = action(&host, &item.action_id, item.payload.clone());
+    assert!(response.ok);
+    assert_eq!(
+        *host.regenerated.lock().expect("calls"),
+        [json!({"session_id":"s"})]
+    );
+    host.kernel_status = Some(json!({
+        "active_services":[],
+        "plugins":[{"state":"Disabled","provides":[services::THREAD_TITLES]}]
+    }));
+    assert!(!super::render(&host).contains("Regenerate title"));
+    let stale = action(&host, &item.action_id, item.payload.clone());
+    assert!(!stale.ok);
+    assert!(stale.message.is_some());
+    assert_eq!(host.regenerated.lock().expect("calls").len(), 1);
+}

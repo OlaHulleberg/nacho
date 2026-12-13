@@ -9,10 +9,21 @@ pub enum SessionKind {
     Subagent,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleSource {
+    #[default]
+    Seed,
+    Auto,
+    Manual,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub title_source: TitleSource,
     pub parent_session_id: Option<String>,
     pub forked_from_seq: Option<u64>,
     #[serde(default)]
@@ -70,6 +81,24 @@ pub struct DeleteSessionReq {
 pub struct SetArchivedReq {
     pub id: String,
     pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetTitleReq {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub source: TitleSource,
+    #[serde(default)]
+    pub only_if_not_manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetTitleRes {
+    pub updated: bool,
+    pub session: Option<SessionMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,4 +173,22 @@ pub struct RemoteEventPage {
     pub events: Vec<SessionEvent>,
     #[serde(default)]
     pub children: Vec<SessionMeta>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SessionMeta, SetTitleReq, TitleSource};
+    use serde_json::json;
+
+    #[test]
+    fn legacy_sessions_and_minimal_title_requests_default_to_seed() {
+        let value = json!({"id": "thread", "title": "Original"});
+        let meta: SessionMeta = serde_json::from_value(value.clone()).expect("legacy session");
+        assert_eq!(meta.title_source, TitleSource::Seed);
+        let request: SetTitleReq = serde_json::from_value(value).expect("minimal request");
+        assert_eq!(request.source, TitleSource::Seed);
+        assert!(!request.only_if_not_manual);
+        assert_eq!(request.expected_title, None);
+        assert!(json!(request).get("expected_title").is_none());
+    }
 }

@@ -14,7 +14,9 @@ pub(crate) fn apply_titles(studio: &StudioState, sessions: &mut [SessionMeta]) {
         return;
     };
     for session in sessions {
-        if let Some(title) = names[&session.id].as_str() {
+        if session.title_source == nacho_contracts::session::TitleSource::Seed
+            && let Some(title) = names[&session.id].as_str()
+        {
             session.title = title.into();
         }
     }

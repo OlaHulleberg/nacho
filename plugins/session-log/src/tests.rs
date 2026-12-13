@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use nacho_contracts::session::{
     GetEventsRes, GetSessionRes, ListSessionsRes, SessionKind, SessionMeta,
 };
-use nacho_contracts::storage::{KvEntry, LogEntry};
+use nacho_contracts::storage::{KvComparePutReq, KvEntry, LogEntry};
 use serde_json::{Value, json};
 
 use crate::api;
@@ -12,8 +12,11 @@ use crate::fault::Fault;
 use crate::rt::block_on;
 use crate::store::Store;
 
+mod titles;
+
 #[derive(Default)]
 struct Fake {
+    before_compare: Option<(&'static str, Value)>,
     entries: BTreeMap<(String, String), Value>,
     logs: BTreeMap<String, Vec<Value>>,
     emitted: Vec<(String, Value)>,
@@ -45,6 +48,20 @@ impl Store for FakeStore {
         let lookup = (namespace.to_owned(), key.to_owned());
         self.with(|state| state.entries.insert(lookup, value));
         Ok(())
+    }
+
+    async fn kv_compare_put(&self, request: KvComparePutReq) -> Result<bool, Fault> {
+        if let Some((method, body)) = self.with(|state| state.before_compare.take()) {
+            call(self, method, &body);
+        }
+        self.with(|state| {
+            let key = (request.write.namespace, request.write.key);
+            if state.entries.get(&key) != request.expected.as_ref() {
+                return Ok(false);
+            }
+            state.entries.insert(key, request.write.value);
+            Ok(true)
+        })
     }
 
     async fn kv_delete(&self, namespace: &str, key: &str) -> Result<(), Fault> {
