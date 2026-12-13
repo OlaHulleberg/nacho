@@ -143,24 +143,56 @@ async fn load_swarm<H: Host>(
 pub(crate) fn panel(view: &AgentsView, studio: &StudioState) -> Vec<UiNode> {
     let mut children = Vec::new();
     if view.use_lineage_panel() {
-        children.push(lineage::section(&view.lineage, &view.icons, false));
-    } else {
+        children.push(lineage::section(&view.lineage, &view.icons, None));
+    } else if !view.tasks.is_empty() {
         children.push(section_header("bot", "Subagents", view.tasks.len()));
-        if view.tasks.is_empty() {
-            children.push(nodes::text(
-                "No delegated tasks in this thread.",
-                TextSize::Xs,
-                UiTone::Muted,
-            ));
-        }
         for task in view.tasks.iter().take(TASK_LIMIT) {
             let icon = view.icons.for_session(&task.child_session_id);
             children.push(task_card(task, studio.selected_session_id.as_deref(), icon));
         }
     }
-    children.push(UiNode::Divider);
-    children.extend(swarm_section(view, studio.selected_session_id.as_deref()));
+    if let Some(board) = &view.board {
+        if !children.is_empty() {
+            children.push(UiNode::Divider);
+        }
+        children.extend(swarm_section(board, view, studio.selected_session_id.as_deref()));
+    }
+    if children.is_empty() {
+        children.push(empty_agents());
+    }
     children
+}
+
+fn empty_agents() -> UiNode {
+    nodes::boxed(
+        NodeStyle {
+            padding_x: Some(8),
+            padding_y: Some(12),
+            gap: Some(8),
+            ..NodeStyle::default()
+        },
+        vec![
+            nodes::row(
+                8,
+                vec![
+                    nodes::icon("bot", 16, UiTone::Accent),
+                    nodes::bold("No agents in this thread yet", TextSize::Sm, UiTone::Default),
+                ],
+            ),
+            nodes::text(
+                "Ask in chat to delegate a task. Track subagents and background work here.",
+                TextSize::Sm,
+                UiTone::Muted,
+            ),
+            Action::new("workbench-draft-task", "client.input", "insert")
+                .label("Add example to draft")
+                .payload(json!({
+                    "field_id": "prompt",
+                    "text": "Ask a subagent to review my changes and summarize its findings."
+                }))
+                .build(),
+        ],
+    )
 }
 
 fn section_header(icon: &str, label: &str, count: usize) -> UiNode {
@@ -284,17 +316,7 @@ fn task_card_header(task: &DelegatedTask, icon: &str) -> UiNode {
     )
 }
 
-fn swarm_section(view: &AgentsView, selected: Option<&str>) -> Vec<UiNode> {
-    let Some(board) = &view.board else {
-        return vec![
-            section_header("users", "Swarm Board", 0),
-            nodes::text(
-                "Start a board with /swarm <goal> in chat.",
-                TextSize::Xs,
-                UiTone::Muted,
-            ),
-        ];
-    };
+fn swarm_section(board: &SwarmBoard, view: &AgentsView, selected: Option<&str>) -> Vec<UiNode> {
     let mut children = vec![
         section_header("users", "Swarm Board", board.members.len()),
         nodes::bold(&board.title, TextSize::Sm, UiTone::Default),

@@ -14,6 +14,7 @@ use crate::manifest::SERVICE;
 
 mod agent_icons;
 mod card;
+mod drawer;
 mod remote;
 
 #[derive(Default)]
@@ -44,6 +45,7 @@ impl FakeHost {
         match (service, method) {
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
+            (services::STORAGE, "kv_compare_put") => self.kv_compare_put(input),
             (services::PROJECTS, "list") => Ok(self.get(&self.projects)),
             (services::PROJECTS, "get_session_project") => self.session_project(input),
             (services::PROJECTS, "git_status") => self.git_status(input),
@@ -113,6 +115,14 @@ impl FakeHost {
         let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
         let value = store.get(&(request.namespace, request.key)).cloned();
         Ok(json!({ "value": value }))
+    }
+
+    fn kv_compare_put(&self, input: Value) -> Result<Value, HostError> {
+        if self.studio() != input["expected"] {
+            return Ok(json!(false));
+        }
+        self.kv_put(input)?;
+        Ok(json!(true))
     }
 
     fn kv_put(&self, input: Value) -> Result<Value, HostError> {
@@ -379,7 +389,7 @@ fn files_drawer_lists_real_project_files_and_content() {
     let host = host();
     host.seed_studio(json!({"drawer": "files", "selected_file": "src/main.rs"}));
     let tree = render(&host);
-    assert!(tree.contains("1 files"));
+    assert!(tree.contains("1 file"));
     assert!(tree.contains("src/main.rs"));
     assert!(tree.contains("println!"));
     assert!(!tree.contains("\"path\":\"src\","));
@@ -398,7 +408,7 @@ fn files_drawer_falls_back_to_cloud_snapshot() {
         "selected_file": "notes.md"
     }));
     let tree = render(&host);
-    assert!(tree.contains("cloud files"));
+    assert!(tree.contains("Thread snapshot"));
     assert!(tree.contains("notes.md"));
     assert!(tree.contains("hello cloud"));
 }

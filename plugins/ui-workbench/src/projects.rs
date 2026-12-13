@@ -48,16 +48,15 @@ async fn list_active<H: Host>(host: &H) -> ProjectView {
         .active_project_id
         .as_deref()
         .and_then(|id| list.projects.iter().find(|project| project.id == id))
-        .or_else(|| list.projects.first())
         .cloned();
     ProjectView { active }
 }
 
-pub(crate) async fn git_status<H: Host>(host: &H, project: &ProjectInfo) -> GitStatusRes {
+pub(crate) async fn git_status<H: Host>(host: &H, project: &ProjectInfo) -> Option<GitStatusRes> {
     let request = json!({ "project_id": &project.id });
     call_json::<_, _, GitStatusRes>(host, services::PROJECTS, "git_status", &request)
         .await
-        .unwrap_or_default()
+        .ok()
 }
 
 pub(crate) async fn git_diff<H: Host>(

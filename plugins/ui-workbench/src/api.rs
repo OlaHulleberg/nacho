@@ -1,25 +1,13 @@
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::compute;
-use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::render;
 use crate::state::{self, CHAT};
 
 pub(crate) const PRIORITY: i32 = 100;
-
-#[derive(Debug, Default, Deserialize)]
-struct ShellDrawerExt {
-    id: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ShellExtRes {
-    #[serde(default)]
-    drawer_tabs: Vec<ShellDrawerExt>,
-}
 
 pub(crate) async fn mount<H: Host>(host: &H, scoped_invalidation: bool) -> Result<(), HostError> {
     let request = json!({
@@ -54,7 +42,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
     let response = match request.action_id.as_str() {
         "set_drawer" => set_drawer(host, &request.payload).await?,
         "select_file" => select_file(host, &request.payload).await?,
-        "toggle_changes" => toggle_changes(host).await?,
+        "toggle_changes" => toggle_changes(host, &request.payload).await?,
         "toggle_previous_agents" => toggle_previous_agents(host).await?,
         "show_all_previous_agents" => show_all_previous_agents(host).await?,
         "sleep_compute" => sleep_compute(host, &request.payload).await?,
@@ -81,13 +69,22 @@ async fn show_all_previous_agents<H: Host>(host: &H) -> Result<UiActionRes, Host
     Ok(done(json!({ "previous_agents_all": true })))
 }
 
-async fn toggle_changes<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    let mut studio = state::load(host).await?;
-    let next = studio.selected_file.is_none() && !state::load_changes_expanded(host).await;
-    state::save_changes_expanded(host, next).await?;
-    if !next && studio.selected_file.take().is_some() {
-        state::save(host, &studio).await?;
+fn stale() -> UiActionRes {
+    failed("The workbench has changed. Try again.".to_owned())
+}
+
+async fn toggle_changes<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let studio = state::load(host).await?;
+    if !studio.accepts(payload) {
+        return Ok(stale());
     }
+    let next = studio.selected_file.is_none() && !state::load_changes_expanded(host).await;
+    if studio.selected_file.is_some()
+        && !state::save(host, studio, json!({"selected_file": null})).await?
+    {
+        return Ok(stale());
+    }
+    state::save_changes_expanded(host, next).await?;
     state::emit_updated(host).await?;
     Ok(done(json!({ "changes_expanded": next })))
 }
@@ -96,33 +93,28 @@ async fn set_drawer<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, H
     let Some(drawer) = state::payload_string(payload, "drawer") else {
         return Ok(failed("missing drawer".to_owned()));
     };
-    if !is_valid_drawer(host, &drawer).await {
+    if !render::is_valid_drawer(host, &drawer).await {
         return Ok(failed(format!("unknown drawer {drawer}")));
     }
-    let mut studio = state::load(host).await?;
-    studio.drawer = drawer.clone();
-    studio.active_view = CHAT.to_owned();
-    state::save(host, &studio).await?;
+    let studio = state::load(host).await?;
+    if !studio.accepts(payload)
+        || !state::save(host, studio, json!({"drawer":drawer, "active_view":CHAT})).await?
+    {
+        return Ok(stale());
+    }
     state::emit_updated(host).await?;
     Ok(done(json!({ "drawer": drawer })))
-}
-
-async fn is_valid_drawer<H: Host>(host: &H, drawer: &str) -> bool {
-    if matches!(drawer, "changes" | "files" | "agents") {
-        return true;
-    }
-    call_json::<_, _, ShellExtRes>(host, "service.ui.shell", "list_extensions", &Value::Null)
-        .await
-        .is_ok_and(|ext| ext.drawer_tabs.iter().any(|tab| tab.id == drawer))
 }
 
 async fn select_file<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let Some(path) = state::payload_string(payload, "path") else {
         return Ok(failed("missing path".to_owned()));
     };
-    let mut studio = state::load(host).await?;
-    studio.selected_file = Some(path.clone());
-    state::save(host, &studio).await?;
+    let studio = state::load(host).await?;
+    if !studio.accepts(payload) || !state::save(host, studio, json!({"selected_file":path})).await?
+    {
+        return Ok(stale());
+    }
     state::emit_updated(host).await?;
     Ok(done(json!({ "path": path })))
 }
