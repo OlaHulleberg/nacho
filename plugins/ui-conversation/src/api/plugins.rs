@@ -34,7 +34,6 @@ pub(super) async fn plugin_repo_action<H: Host>(
         "add_plugin_repo" => add_plugin_repo(host, &request.payload).await,
         "remove_plugin_repo" => remove_plugin_repo(host, &request.payload).await,
         "toggle_plugin_repo" => toggle_plugin_repo(host, &request.payload).await,
-        "set_plugin_auto_update" => set_plugin_auto_update(host, &request.payload).await,
         "install_repo_plugin" => install_repo_plugin(host, &request.payload).await,
         "update_all_plugins" => update_all_plugins(host).await,
         "revert_plugin" => revert_plugin(host, &request.payload).await,
@@ -232,24 +231,6 @@ async fn toggle_plugin_repo<H: Host>(
         "toggle_repo",
         json!({ "repo_id": repo_id, "enabled": enabled }),
         "Updated repository.",
-    )
-    .await
-}
-
-async fn set_plugin_auto_update<H: Host>(
-    host: &H,
-    payload: &Value,
-) -> Result<UiActionRes, HostError> {
-    let enabled = payload
-        .get("checked")
-        .or_else(|| payload.get("enabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    call_plugin_repos(
-        host,
-        "set_auto_update",
-        json!({ "enabled": enabled }),
-        "Saved auto-update preference.",
     )
     .await
 }

@@ -44,6 +44,18 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let mut status = status(host).await;
     let mut view = state::load_plugins_view(host).await;
     let mut repos = repos_view::load(host).await;
+    if let Some(data) = &mut repos
+        && matches!(view.tab.as_str(), "updates" | "repos")
+    {
+        data.updates_settings = host
+            .call("service.ui.shell", "list_extensions", Value::Null)
+            .await
+            .is_ok_and(|ext| {
+                ext["settings_sections"]
+                    .as_array()
+                    .is_some_and(|sections| sections.iter().any(|s| s["id"] == "updates"))
+            });
+    }
     let ctx = identity::load_context(
         host,
         repos.as_mut(),

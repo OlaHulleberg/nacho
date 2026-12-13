@@ -1,6 +1,6 @@
 [package]
 name = "nacho-app-updater"
-version = "0.1.13"
+version = "0.1.14"
 edition = "2024"
 license = "MIT"
 description = "Desktop application update checker and installer UI plugin for Nacho."
@@ -9,6 +9,7 @@ description = "Desktop application update checker and installer UI plugin for Na
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+tokio = { version = "1", features = ["sync"] }
 nacho-contracts = { path = "../../crates/nacho-contracts" }
 nacho-sdk = { path = "../../crates/nacho-sdk" }
 nacho-kernel = { path = "../../crates/nacho-kernel", optional = true }

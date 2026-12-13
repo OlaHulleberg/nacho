@@ -29,6 +29,11 @@ async fn offer(host: &MockHost, version: &str) {
 async fn version_and_restart_match_across_install_actions() {
     let host = MockHost::new(appimage_env("0.1.0"));
     offer(&host, "0.1.1").await;
+    host.respond(
+        services::KERNEL_CONTROL,
+        "status",
+        json!({"is_idle":true,"active_work_count":0}),
+    );
     for slot in [
         SETTINGS_SLOT,
         SIDEBAR_FOOTER_SLOT,
@@ -41,10 +46,10 @@ async fn version_and_restart_match_across_install_actions() {
             install["tooltip"]
                 .as_str()
                 .unwrap()
-                .contains("Install v0.1.1 & Restart")
+                .contains("Update & Restart")
         );
         if slot != SIDEBAR_FOOTER_COMPACT_SLOT {
-            assert_eq!(install["label"], "Install v0.1.1 & Restart");
+            assert_eq!(install["label"], "Update & Restart");
         }
     }
     let failed = ui_action(&host, "install_update", json!({"version":"0.1.1"})).await;
@@ -73,7 +78,9 @@ async fn dismissal_survives_remount_without_targeting_the_next_patch() {
     assert!(ui_action(&host, "dismiss_banner", payload.clone()).await.ok);
     api::unmount(&host).await.unwrap();
     api::mount(&host).await.unwrap();
-    api::handle_event(&host, AUTO_CHECK_TOPIC).await.unwrap();
+    api::handle_event(&host, AUTO_CHECK_TOPIC, Value::Null)
+        .await
+        .unwrap();
     for slot in [SIDEBAR_FOOTER_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT] {
         assert!(render(&host, slot).await.is_null());
     }
@@ -118,7 +125,7 @@ async fn standalone_shows_availability_without_an_install_action_and_overrides_s
         render(&host, SETTINGS_SLOT)
             .await
             .to_string()
-            .contains("latest version")
+            .contains("Standalone")
     );
     offer(&host, "0.1.1").await;
     let root = render(&host, SETTINGS_SLOT).await;
@@ -183,31 +190,12 @@ async fn one_progress_surface_and_stable_notice_height() {
     let host = MockHost::new(appimage_env("0.1.0"));
     offer(&host, "0.1.1").await;
     let initial = render(&host, SIDEBAR_FOOTER_SLOT).await;
-    for running in [true, false] {
-        host.respond(
-            services::PLUGIN_REPOS,
-            "get_update_notice",
-            json!({
-                "message":"Managed update", "running":running, "warning":!running
-            }),
-        );
-        host.respond(UI_SHELL_SERVICE, "get_state", json!({"active_view":"chat"}));
-        let sidebar = render(&host, SIDEBAR_FOOTER_SLOT).await;
-        assert_eq!(sidebar["style"]["height"], initial["style"]["height"]);
-        assert!(sidebar.to_string().contains("Managed update"));
-        assert!(find(&sidebar, "action_id", "install_update").is_none());
-        host.respond(
-            UI_SHELL_SERVICE,
-            "get_state",
-            json!({"active_view":"settings", "settings_tab":"updates"}),
-        );
-        let settings = render(&host, SETTINGS_SLOT).await;
-        assert!(settings.to_string().contains("Managed update"));
-        for slot in [SIDEBAR_FOOTER_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT] {
-            let root = render(&host, slot).await;
-            assert!(!root.to_string().contains("Managed update"));
-            assert_eq!(root["style"]["height"], initial["style"]["height"]);
-        }
+    host.live().view().progress = Some("Updating engine…".into());
+    for slot in [SIDEBAR_FOOTER_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT] {
+        let root = render(&host, slot).await;
+        assert_eq!(root["style"]["height"], initial["style"]["height"]);
+        assert!(root.to_string().contains("spinner"));
+        assert!(find(&root, "action_id", "install_update").is_none());
     }
 }
 
@@ -227,7 +215,7 @@ async fn in_flight_checks_respect_dismissals_and_feed_changes() {
         ui_action(&host, "save_config", json!({"app_updater_feed_url":feed})),
     );
     assert!(!old_check.ok && save.ok);
-    let st = crate::state::load(&host).await;
+    let st = crate::state::load(&host).await.unwrap();
     assert_eq!(st.feed_url, feed);
     assert!(st.available.is_none());
 }
@@ -256,7 +244,14 @@ async fn manual_actions_preserve_outcomes_and_legacy_failures() {
         assert_eq!(result.ok, ok);
         assert_eq!(result.data["outcome"], expected);
         assert_eq!(
-            host.calls.lock().unwrap().last().unwrap().2["background"],
+            host.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(_, m, _)| m == "apply")
+                .unwrap()
+                .2["background"],
             false
         );
     }

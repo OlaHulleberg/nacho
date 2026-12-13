@@ -1,3 +1,4 @@
+use crate::host::Live;
 use std::sync::Mutex;
 
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
@@ -8,6 +9,7 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{AUTO_CHECK_TOPIC, ID, PROVIDES, REQUIRES, UI_SERVICE, VERSION};
 
 pub struct AppUpdaterNativePlugin {
+    live: Live,
     ctx: Mutex<Option<Context>>,
 }
 
@@ -15,6 +17,7 @@ impl AppUpdaterNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            live: Default::default(),
         }
     }
 
@@ -33,11 +36,16 @@ impl Default for AppUpdaterNativePlugin {
     }
 }
 
-struct ContextHost {
+struct ContextHost<'a> {
+    live: &'a Live,
     ctx: Context,
 }
 
-impl Host for ContextHost {
+impl Host for ContextHost<'_> {
+    fn live(&self) -> &Live {
+        self.live
+    }
+
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -86,9 +94,19 @@ impl PluginInstance for AppUpdaterNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(UI_SERVICE)?;
-            let _ = ctx.subscribe(AUTO_CHECK_TOPIC)?;
+            for topic in [
+                AUTO_CHECK_TOPIC,
+                crate::manifest::PERIODIC_TOPIC,
+                crate::manifest::RETRY_TOPIC,
+                nacho_contracts::topics::AGENT_DONE,
+            ] {
+                let _ = ctx.subscribe(topic)?;
+            }
             let _ = ctx.subscribe(nacho_contracts::topics::UPDATES_CHANGED)?;
-            let host = ContextHost { ctx: ctx.clone() };
+            let host = ContextHost {
+                live: &self.live,
+                ctx: ctx.clone(),
+            };
             *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
             api::mount(&host).await.map_err(kernel_error)?;
             Ok(())
@@ -99,7 +117,10 @@ impl PluginInstance for AppUpdaterNativePlugin {
         Box::pin(async move {
             let ctx = self.ctx.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(ctx) = ctx {
-                let host = ContextHost { ctx };
+                let host = ContextHost {
+                    live: &self.live,
+                    ctx,
+                };
                 let _ = api::unmount(&host).await;
             }
             Ok(())
@@ -109,12 +130,15 @@ impl PluginInstance for AppUpdaterNativePlugin {
     fn on_event<'a>(
         &'a self,
         topic: &'a str,
-        _payload: Payload,
+        payload: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
-            let host = ContextHost { ctx };
-            api::handle_event(&host, topic)
+            let host = ContextHost {
+                live: &self.live,
+                ctx,
+            };
+            api::handle_event(&host, topic, payload.parse_json().unwrap_or_default())
                 .await
                 .map_err(kernel_error)
         })
@@ -128,7 +152,10 @@ impl PluginInstance for AppUpdaterNativePlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
-            let host = ContextHost { ctx };
+            let host = ContextHost {
+                live: &self.live,
+                ctx,
+            };
             let input_val = response_json(&input).map_err(kernel_error)?;
             let output = api::dispatch(&host, service, method, input_val)
                 .await

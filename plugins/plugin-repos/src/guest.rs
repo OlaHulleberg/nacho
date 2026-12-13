@@ -1,3 +1,4 @@
+use crate::host::Progress;
 use nacho_contracts::services;
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
 use serde_json::Value;
@@ -7,14 +8,21 @@ use crate::host::{Host, HostError, HostFuture, block_on};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
 #[derive(Clone, Copy)]
-struct WasmHost {
+struct WasmHost<'a> {
+    live: &'a Progress,
     ctx: PluginCtx,
 }
 
 #[derive(Default)]
-struct PluginReposPlugin;
+struct PluginReposPlugin {
+    live: Progress,
+}
 
-impl Host for WasmHost {
+impl Host for WasmHost<'_> {
+    fn live(&self) -> &Progress {
+        self.live
+    }
+
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -63,7 +71,10 @@ impl NachoPlugin for PluginReposPlugin {
         input: Payload,
     ) -> Result<Payload, PluginError> {
         let value = request_json(&input)?;
-        let host = WasmHost { ctx };
+        let host = WasmHost {
+            live: &self.live,
+            ctx,
+        };
         let output =
             block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
         Payload::json(&output)

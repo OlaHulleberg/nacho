@@ -1,3 +1,4 @@
+mod footer;
 mod icons;
 pub(crate) mod navigation;
 mod profile;
@@ -70,6 +71,10 @@ struct ShellViewExt {
 struct ShellExtRes {
     #[serde(default)]
     views: Vec<ShellViewExt>,
+    #[serde(default)]
+    slot_providers: Vec<footer::Provider>,
+    #[serde(default)]
+    slot_surfaces: Vec<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -85,8 +90,9 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
     )
     .await;
     let studio = studio?;
-    let (views, sidebar_ui) = join2(load_shell_views(host), state::load_sidebar_ui(host)).await;
-    let dock = profile::dock(&studio, &runtimes, &accounts, &views);
+    let (extensions, sidebar_ui) =
+        join2(load_shell_views(host), state::load_sidebar_ui(host)).await;
+    let dock = profile::dock(&studio, &runtimes, &accounts, &extensions.views);
     let needs_data = studio.sidebar_open || sidebar_ui.search_open || sidebar_ui.rename.is_some();
     let (mut sessions, projects) = if needs_data {
         join2(load_sessions(host), projects::load(host)).await
@@ -113,9 +119,9 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
             running_ids: &running_ids,
             can_regenerate_title,
         };
-        expanded_rail(host, &list_input, updates, dock).await
+        expanded_rail(host, &list_input, updates, dock, &extensions).await
     } else {
-        let compact_footer = load_shell_slot(host, "sidebar_footer_compact").await;
+        let compact_footer = footer::load(host, &extensions, "sidebar_footer_compact").await;
         compact_rail(compact_footer, dock)
     };
     if (sidebar_ui.search_open || sidebar_ui.rename.is_some())
@@ -142,10 +148,11 @@ async fn expanded_rail<H: Host>(
     input: &ThreadListInput<'_>,
     updates: u64,
     dock: UiNode,
+    extensions: &ShellExtRes,
 ) -> UiNode {
     let (top_ext, footer_ext) = join2(
         load_shell_slot(host, "sidebar_top"),
-        load_shell_slot(host, "sidebar_footer"),
+        footer::load(host, extensions, "sidebar_footer"),
     )
     .await;
     let mut children = vec![top_bar()];
@@ -172,10 +179,10 @@ async fn load_shell_slot<H: Host>(host: &H, slot: &str) -> Vec<UiNode> {
     .map_or_else(|_| Vec::new(), |res| res.nodes)
 }
 
-async fn load_shell_views<H: Host>(host: &H) -> Vec<ShellViewExt> {
+async fn load_shell_views<H: Host>(host: &H) -> ShellExtRes {
     call_json::<_, _, ShellExtRes>(host, "service.ui.shell", "list_extensions", &Value::Null)
         .await
-        .map_or_else(|_| Vec::new(), |res| res.views)
+        .unwrap_or_default()
 }
 
 async fn title_service_active<H: Host>(host: &H) -> bool {

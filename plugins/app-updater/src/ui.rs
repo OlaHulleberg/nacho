@@ -1,8 +1,7 @@
-pub(crate) mod managed;
+mod managed;
 pub(crate) mod strip;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, FontWeightSpec, NodeStyle, SurfaceBg, TextSize, UiNode,
-    UiTone,
+    Align, Axis, BorderSide, ButtonVariant, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde_json::Value;
 
@@ -44,16 +43,25 @@ fn rich_text(value: &str, size: TextSize, tone: UiTone, bold: bool) -> UiNode {
     }
 }
 
-pub(crate) fn render_settings_page(
-    st: &UpdaterState,
-    entries: &[crate::managed::Entry],
-    setup: Option<&str>,
-    notice: Option<&nacho_contracts::managed_updates::ManagedUpdateNotice>,
-) -> UiNode {
-    let mut children = vec![render_header(), render_status_card(st)];
-    if !entries.is_empty() || notice.is_some() {
-        children.push(managed::section(entries, setup, notice));
+pub(crate) struct Page<'a> {
+    pub st: &'a UpdaterState,
+    pub entries: &'a [crate::managed::Entry],
+    pub setup: Option<&'a str>,
+    pub guard: Option<&'a str>,
+    pub live: &'a crate::live::View,
+    pub catalog: &'a crate::inventory::Catalog,
+}
+
+pub(crate) fn render_settings_page(page: Page<'_>) -> UiNode {
+    let st = page.st;
+    let mut children = vec![header(&page), card(vec![policy(st), desktop(&page)])];
+    if !page.entries.is_empty() {
+        children.push(managed::section(&page));
     }
+    if !page.catalog.catalog.is_empty() {
+        children.push(managed::plugins(&page));
+    }
+    children.push(history(st));
     children.push(render_config_card(st));
     if let Some(upd) = &st.available
         && let Some(notes) = upd
@@ -64,111 +72,199 @@ pub(crate) fn render_settings_page(
     {
         children.push(render_notes_card(&upd.version, notes));
     }
-    UiNode::Box {
-        style: NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(16),
-            ..NodeStyle::default()
+    UiNode::Column { gap: 16, children }
+}
+
+fn elapsed(at: u64) -> String {
+    let mins = crate::state::now().saturating_sub(at) / 60;
+    match mins {
+        0 => "just now".into(),
+        1..60 => format!("{mins} min ago"),
+        60..1440 => format!("{} hr ago", mins / 60),
+        _ => format!("{} d ago", mins / 1440),
+    }
+}
+
+fn line(children: Vec<UiNode>, divider: bool) -> UiNode {
+    boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(10),
+            padding_y: Some(6),
+            border: divider.then_some(BorderSide::Bottom),
+            ..Default::default()
         },
         children,
-    }
+    )
 }
 
-fn render_header() -> UiNode {
-    UiNode::Column {
-        gap: 4,
-        children: vec![
-            UiNode::RichText {
-                value: "App Updates".to_owned(),
-                size: TextSize::Lg,
-                tone: UiTone::Default,
-                bold: true,
-                mono: false,
-                truncate: false,
-                color: None,
-                size_px: None,
-                weight: Some(FontWeightSpec::Semibold),
-            },
-            UiNode::Text {
-                value: "Check for signed releases of the Nacho desktop app.".to_owned(),
-                tone: UiTone::Muted,
-                bold: false,
-            },
+fn copy(title: &str, subtitle: &str) -> UiNode {
+    boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            flex_grow: Some(1),
+            gap: Some(3),
+            ..Default::default()
+        },
+        vec![
+            rich_text(title, TextSize::Base, UiTone::Default, true),
+            rich_text(subtitle, TextSize::Xs, UiTone::Muted, false),
         ],
-    }
+    )
 }
 
-fn render_status_card(st: &UpdaterState) -> UiNode {
-    let Some(env) = &st.last_env else {
-        return card(vec![text_line(
-            "Check for updates in the local desktop app.".into(),
-            UiTone::Muted,
-        )]);
-    };
-    let mut rows = vec![version_row(env)];
-    if let Some(hint) = &env.managed_hint {
-        rows.push(text_line(hint.clone(), UiTone::Muted));
+fn header(page: &Page) -> UiNode {
+    let mut last = page.st.last_checked.map_or_else(
+        || "No checks yet".into(),
+        |at| format!("Last checked {}", elapsed(at)),
+    );
+    let available = usize::from(page.st.available.is_some())
+        + page
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.item.status == nacho_contracts::managed_updates::UpdateStatus::Available
+            })
+            .count()
+        + page
+            .catalog
+            .catalog
+            .iter()
+            .filter(|p| p.status == "update_available")
+            .count();
+    if available > 0 {
+        last.push_str(&format!("  ·  {available} available"));
     }
-    if let Some(err) = &st.last_error {
-        rows.push(text_line(err.clone(), UiTone::Danger));
-    } else if let Some(msg) = &st.status_message {
-        rows.push(text_line(msg.clone(), UiTone::Success));
-    }
-    if let Some(update) = st.installable_update() {
-        rows.push(UiNode::Row {
-            gap: 0,
-            children: vec![strip::install(update, "app-updater-install", false)],
-        });
-    }
-    if env.self_update_supported {
-        rows.push(UiNode::ToggleSwitch {
-            id: "app-updater-toggle-auto".to_owned(),
-            label: Some("Auto-check on launch".to_owned()),
-            checked: st.auto_check,
-            service: UI_SERVICE.to_owned(),
-            plugin_id: ID.to_owned(),
-            action_id: "toggle_auto_check".to_owned(),
-            payload: Value::Null,
-        });
-    }
-    card(rows)
-}
-
-fn version_row(env: &nacho_contracts::app_update::AppEnvironment) -> UiNode {
-    let mut platform = env.install_kind.label().to_owned();
-    if let Some(target) = &env.target {
-        platform.push_str(&format!(" · {target}"));
-    }
-    let version = format!("Nacho v{}", env.current_version);
-    let details = boxed(
+    let text = page.live.progress.as_deref().unwrap_or(&last);
+    let mut children = vec![boxed(
         NodeStyle {
             flex_grow: Some(1),
             gap: Some(4),
             ..Default::default()
         },
         vec![
-            rich_text(&version, TextSize::Base, UiTone::Default, true),
-            rich_text(&platform, TextSize::Xs, UiTone::Muted, false),
+            rich_text("Updates", TextSize::Lg, UiTone::Default, true),
+            rich_text(text, TextSize::Sm, UiTone::Muted, false),
         ],
-    );
-    boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            gap: Some(8),
-            align: Some(Align::Center),
-            ..Default::default()
-        },
+    )];
+    if page.live.progress.is_some() {
+        children.push(UiNode::Spinner {
+            label: None,
+            size: Some(16),
+        });
+    } else {
+        children.push(btn(
+            "app-updater-check",
+            "Check now",
+            "refresh-cw",
+            ButtonVariant::Secondary,
+            "check_updates",
+        ));
+    }
+    line(children, false)
+}
+
+fn switch(key: Option<&str>, checked: bool) -> UiNode {
+    UiNode::ToggleSwitch {
+        id: format!("app-updater-auto-{}", key.unwrap_or("all")),
+        label: key.map(|_| "Auto".into()),
+        checked,
+        service: UI_SERVICE.into(),
+        plugin_id: ID.into(),
+        action_id: "set_auto_update".into(),
+        payload: serde_json::json!({"key":key}),
+    }
+}
+
+fn policy(st: &UpdaterState) -> UiNode {
+    let detail = if st.auto_update {
+        "Update plugins and tools when idle. You choose when to restart."
+    } else {
+        "Automatic updates are paused. Your individual choices are saved."
+    };
+    line(
         vec![
-            details,
-            btn(
-                "app-updater-check",
-                "Check for updates",
-                "refresh-cw",
-                ButtonVariant::Secondary,
-                "check_updates",
-            ),
+            copy("Automatic updates", detail),
+            switch(None, st.auto_update),
         ],
+        true,
     )
+}
+
+fn desktop(page: &Page) -> UiNode {
+    let st = page.st;
+    let Some(env) = &st.last_env else {
+        return copy(
+            "Desktop app",
+            "Check for desktop releases in the local app.",
+        );
+    };
+    let title = format!("Desktop app  ·  v{}", env.current_version);
+    let status = if let Some(update) = &st.available {
+        format!("v{} is available", update.version)
+    } else if page.live.desktop_error.is_none()
+        && st.last_checked.is_some()
+        && env.self_update_supported
+    {
+        "Up to date".into()
+    } else {
+        env.install_kind.label().into()
+    };
+    let mut content = vec![copy(&title, &status)];
+    if let Some(update) = st.installable_update() {
+        content.push(strip::install(update, "app-updater-install", false));
+    }
+    let mut rows = vec![line(content, false)];
+    if let Some(hint) = &env.managed_hint {
+        rows.push(rich_text(hint, TextSize::Xs, UiTone::Muted, false));
+    }
+    if let Some(msg) = page.guard {
+        rows.push(rich_text(msg, TextSize::Sm, UiTone::Warning, false));
+    }
+    if let Some(err) = &page.live.desktop_error {
+        rows.push(rich_text(err, TextSize::Sm, UiTone::Danger, false));
+    }
+    UiNode::Column {
+        gap: 4,
+        children: rows,
+    }
+}
+
+fn history(st: &UpdaterState) -> UiNode {
+    let children = st
+        .history
+        .iter()
+        .map(|h| {
+            let kind = if h.background { "Automatic" } else { "Manual" };
+            let detail = if h.version.is_empty() {
+                kind.into()
+            } else {
+                format!("v{}  ·  {kind}", h.version)
+            };
+            line(
+                vec![
+                    copy(&h.label, &detail),
+                    rich_text(&elapsed(h.at), TextSize::Xs, UiTone::Muted, false),
+                ],
+                false,
+            )
+        })
+        .collect();
+    UiNode::Collapsible {
+        id: "app-updater-history".into(),
+        title: "Recently updated".into(),
+        subtitle: Some(st.history.first().map_or_else(
+            || "No updates installed yet".into(),
+            |h| format!("{}  ·  {}", h.label, elapsed(h.at)),
+        )),
+        trailing: None,
+        icon: None,
+        tone: UiTone::Default,
+        default_open: false,
+        live: false,
+        children,
+    }
 }
 
 fn text_line(value: String, tone: UiTone) -> UiNode {
@@ -274,9 +370,9 @@ fn card(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(10),
+            gap: Some(4),
             padding_x: Some(16),
-            padding_y: Some(14),
+            padding_y: Some(8),
             radius: Some(10),
             bg: Some(SurfaceBg::Card),
             border: Some(BorderSide::All),

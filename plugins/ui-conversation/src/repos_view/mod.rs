@@ -19,7 +19,7 @@ use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
 use crate::state::PluginsViewState;
 
-use self::sources::{add_repo_card, auto_update_card, sources_card};
+use self::sources::{add_repo_card, sources_card, updates_link};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct ReposState {
@@ -33,8 +33,8 @@ pub(crate) struct ReposState {
     pub sources: Vec<RepoSourceView>,
     #[serde(default)]
     pub catalog: Vec<CatalogItemView>,
-    #[serde(default)]
-    pub auto_update: bool,
+    #[serde(skip)]
+    pub updates_settings: bool,
     #[serde(default)]
     pub contracts_version: String,
     #[serde(default)]
@@ -162,18 +162,9 @@ pub(crate) fn repos_section(repos: &ReposState) -> Vec<UiNode> {
     let mut rows = vec![crate::art::display("Repositories", 32, false, None)];
     rows.push(sources_card(repos));
     rows.push(add_repo_card(repos));
-    rows.push(
-        Action::new("repos-update-settings", SERVICE, "set_plugin_tab")
-            .label(if repos.auto_update {
-                "Auto-update is on · Manage in Updates"
-            } else {
-                "Auto-update is off · Manage in Updates"
-            })
-            .icon("arrow-right")
-            .variant(ButtonVariant::Ghost)
-            .payload(json!({"tab":"updates"}))
-            .build(),
-    );
+    if repos.updates_settings {
+        rows.push(updates_link());
+    }
     if !repos.contracts_version.is_empty() {
         rows.push(nodes::text(
             format!("Host contracts v{}", repos.contracts_version),

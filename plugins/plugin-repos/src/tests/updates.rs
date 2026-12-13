@@ -51,8 +51,9 @@ fn origin_wins_over_higher_versions_and_changed_binaries_from_other_sources() {
     let patch = plugin_entry("tool", "1.0.0", "0.1.0", b"patch");
     host.set_http(&patch.wasm_url, 200, STANDARD.encode(b"patch"));
     publish(&host, ORIGIN, 1, vec![patch]);
-    dispatch_state(&host, "set_auto_update", json!({"enabled": true}));
     let state = dispatch_state(&host, "refresh_repos", Value::Null);
+    assert_eq!(state.updates_available, 1);
+    let state = dispatch_state(&host, "apply_updates", json!({"ids":["tool"]}));
     assert_eq!(state.updates_available, 0);
     assert_eq!(
         *host.loaded.lock().unwrap(),
@@ -99,14 +100,14 @@ fn batch_and_auto_updates_report_each_failure_and_leave_batch_untouched() {
     let state = dispatch_state(&host, "get_state", Value::Null);
     assert_eq!(state.updates_available, 3);
     assert_eq!(state.catalog[2].installed_version.as_deref(), Some("1.0.0"));
-    dispatch_state(&host, "set_auto_update", json!({"enabled": true}));
-    let req = json!({
-        "surface_id": "plugins", "plugin_id": "nacho.plugin-repos",
-        "service": SERVICE, "action_id": "refresh_repos"
-    });
-    let response = block_on(api::dispatch(&host, SERVICE, "ui_action", req)).unwrap();
-    assert_eq!(response["ok"], false);
-    assert!(response["message"].as_str().unwrap().contains("broken"));
+    let err = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "apply_updates",
+        json!({"ids":["broken","missing","working"]}),
+    ))
+    .unwrap_err();
+    assert!(err.message.contains("broken"));
 }
 
 #[test]
@@ -116,7 +117,6 @@ fn live_plugins_without_an_origin_require_an_explicit_source_for_bulk_updates() 
     host.set_http(&entry.wasm_url, 200, STANDARD.encode(b"other"));
     publish(&host, OTHER, 2, vec![entry]);
     dispatch_state(&host, "add_repo", json!({"url": OTHER}));
-    dispatch_state(&host, "set_auto_update", json!({"enabled": true}));
     dispatch_state(&host, "refresh_repos", Value::Null);
     let err = block_on(api::dispatch(&host, SERVICE, "update_all", Value::Null)).unwrap_err();
     assert!(
@@ -225,8 +225,14 @@ fn bundled_live_plugins_update_via_update_all_from_pinned_official_repo_in_depen
     let installed_key = ("plugin_repos".to_owned(), "installed".to_owned());
     let installed = host.store.lock().unwrap()[&installed_key].clone();
     assert_eq!(installed[ID]["version"], "0.2.0");
-    assert_eq!(installed["nacho.zeta-provider"]["repo_id"], OFFICIAL_REPO_ID);
-    assert_eq!(installed["nacho.alpha-consumer"]["repo_id"], OFFICIAL_REPO_ID);
+    assert_eq!(
+        installed["nacho.zeta-provider"]["repo_id"],
+        OFFICIAL_REPO_ID
+    );
+    assert_eq!(
+        installed["nacho.alpha-consumer"]["repo_id"],
+        OFFICIAL_REPO_ID
+    );
 }
 
 #[test]
@@ -329,83 +335,72 @@ fn update_all_clears_updating_plugins_even_when_updates_fail() {
 }
 
 const PROVIDER: &str = "service.update_provider.first";
-const OTHER_PROVIDER: &str = "service.update_provider.second";
 
 pub(super) fn managed(
     host: &FakeHost,
     service: &str,
     method: &str,
-    input: Value,
+    _input: Value,
 ) -> Result<Value, crate::host::HostError> {
-    let id = input["id"].as_str().unwrap_or_default();
-    let mut calls = host.managed_calls.lock().unwrap();
-    calls.push(format!("{service} {method} {id}"));
-    if method == "list" {
-        let item = |id: &str| {
-            let fresh = calls.contains(&format!("{service} check {id}"));
-            json!({
-                "id":id, "label":id, "target":"local", "category":"Daemon",
-                "auto_update":!(fresh && id == "manual"),
-                "status":if fresh && id == "current" {"current"} else {"available"},
-                "can_apply":!(fresh && id == "blocked")
-            })
-        };
-        return Ok(json!([
-            item("manual"),
-            item("blocked"),
-            item("current"),
-            item("failed"),
-            item("ready")
-        ]));
-    }
-    if id == "failed" {
-        return Err(crate::host::HostError::new("offline", "Connection lost"));
-    }
-    Ok(json!({"ok":true}))
+    host.managed_calls
+        .lock()
+        .unwrap()
+        .push(format!("{service} {method}"));
+    Ok(Value::Null)
 }
 
 #[test]
-fn individual_updates_use_active_ownership_and_revalidate_each_offer() {
+fn sync_never_installs_and_manual_updates_work_without_coordinator() {
     let host = FakeHost::default();
-    install(&host, &["tool"]);
-    host.set_kernel_status(json!({
-        "active_services":[PROVIDER, OTHER_PROVIDER],
-        "plugins":[
-            {"id":"tool","version":"1.0.0","state":"Active","provides":[PROVIDER,"service.update_provider.inactive"]},
-            {"id":"other","version":"1.0.0","state":"Active","provides":[OTHER_PROVIDER]}
-        ]
-    }));
-    for method in ["install_plugin", "update_plugin"] {
-        let result = dispatch_state(&host, method, json!({"plugin_id":"tool"}));
-        let summary = result.update_summary.unwrap();
-        assert!(summary.contains("Updated 1 plugin · Updated ready"));
-        assert!(summary.contains("failed: Connection lost"));
-        let calls = std::mem::take(&mut *host.managed_calls.lock().unwrap());
-        assert!(calls.iter().all(|call| call.starts_with(PROVIDER)));
-        assert_eq!(calls.iter().filter(|c| c.contains(" check ")).count(), 5);
-        assert_eq!(
-            calls
-                .into_iter()
-                .filter(|c| c.contains(" apply "))
-                .collect::<Vec<_>>(),
-            [format!("{PROVIDER} apply ready")]
-        );
-        assert!(result.update_progress.is_none());
-    }
-}
-
-#[test]
-fn automatic_refresh_only_reconciles_after_committing_plugins() {
-    let host = FakeHost::default();
-    install(&host, &["tool"]);
+    install(&host, &["tool", "held"]);
     host.set_kernel_status(json!({"active_services":[PROVIDER]}));
-    dispatch_state(&host, "set_auto_update", json!({"enabled": true}));
-    dispatch_state(&host, "refresh_repos", Value::Null);
+    host.store.lock().unwrap().insert(
+        ("plugin_repos".into(), "settings".into()),
+        json!({"auto_update":true}),
+    );
+    let entries = ["tool", "held"].map(|id| {
+        let entry = plugin_entry(id, "2.0.0", "0.1.0", b"next");
+        host.set_http(&entry.wasm_url, 200, STANDARD.encode(b"next"));
+        entry
+    });
+    publish(&host, ORIGIN, 1, entries.into());
+    let result = dispatch_state(&host, "refresh_repos", Value::Null);
+    assert_eq!(result.updates_available, 2);
+    *host.busy.lock().unwrap() = true;
+    let batch = json!({"ids":["tool"]});
+    let deferred = dispatch_state(&host, "apply_updates", batch.clone());
+    assert!(deferred.deferred && deferred.updated.is_empty());
+    assert_eq!(deferred.updates_available, 2);
+    *host.busy.lock().unwrap() = false;
+    let updated = dispatch_state(&host, "apply_updates", batch);
+    assert_eq!(updated.updates_available, 1);
+    assert_eq!(updated.updated["tool"], "2.0.0");
+    *host.busy.lock().unwrap() = true;
+    let result = dispatch_state(
+        &host,
+        "update_plugin",
+        json!({"plugin_id":"held","skip_reconcile":true}),
+    );
+    assert_eq!(result.updates_available, 0);
     assert!(host.managed_calls.lock().unwrap().is_empty());
+    assert!(
+        host.store
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|(_, k)| !matches!(k.as_str(), "updating_plugins" | "syncing" | "update_notice"))
+    );
+}
+
+#[test]
+fn update_all_dispatch_reports_reconciliation_and_skip_reconcile_suppresses_it() {
+    let host = FakeHost::default();
+    install(&host, &["tool"]);
     let entry = plugin_entry("tool", "2.0.0", "0.1.0", b"next");
     host.set_http(&entry.wasm_url, 200, STANDARD.encode(b"next"));
     publish(&host, ORIGIN, 1, vec![entry]);
-    let result = dispatch_state(&host, "refresh_repos", Value::Null);
-    assert_eq!(result.updates_available, 0);
-    assert!(result.update_summary.unwrap().contains("Updated ready"));
+    dispatch_state(&host, "refresh_repos", Value::Null);
+    let result = dispatch_state(&host, "update_all", Value::Null);
+    assert_eq!(result.update_summary.as_deref(), Some("reconciled"));
+    assert_eq!(host.managed_calls.lock().unwrap().len(), 1);
 }

@@ -130,12 +130,13 @@ fn details_expose_review_data_and_updates_distinguish_rebuilds() {
         assert!(detail.contains(value), "missing {value}");
     }
     assert!(action(&host, "set_plugin_tab", json!({"tab":"updates"})).ok);
+    host.settings_sections.lock().unwrap().push(json!({"id":"updates"}));
     let updates = render(&host);
     for value in [
         "v1.0 → v2.0",
         "Rebuilt package",
         "Update all",
-        "set_plugin_auto_update",
+        "repos-update-settings",
     ] {
         assert!(updates.contains(value), "missing {value}");
     }

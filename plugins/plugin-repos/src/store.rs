@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::managed_updates::ManagedUpdateNotice;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
 use serde_json::Value;
@@ -12,16 +11,16 @@ use crate::manifest::{
     OFFICIAL_REPO_OWNER, OFFICIAL_REPO_URL,
 };
 use crate::model::{
-    InstalledRecord, PendingDeviceAuth, RepoAuthState, RepoSettings, RepoSource, SignedRepoIndex,
-    StoredAuthToken,
+    InstalledRecord, PendingDeviceAuth, RepoAuthState, RepoSource, SignedRepoIndex, StoredAuthToken,
 };
 
 const NAMESPACE: &str = "plugin_repos";
 const AUTH_NAMESPACE: &str = "plugin_repos_auth";
 const SOURCES_KEY: &str = "sources";
-const SETTINGS_KEY: &str = "settings";
 const INSTALLED_KEY: &str = "installed";
+#[cfg(feature = "native")]
 const NOTICE_KEY: &str = "update_notice";
+#[cfg(feature = "native")]
 const UPDATING_KEY: &str = "updating_plugins";
 
 pub(crate) async fn load_sources<H: Host>(host: &H) -> Result<Vec<RepoSource>, HostError> {
@@ -63,20 +62,6 @@ pub(crate) async fn save_sources<H: Host>(
     sources: &[RepoSource],
 ) -> Result<(), HostError> {
     kv_put(host, SOURCES_KEY, encode(&sources)?).await
-}
-
-pub(crate) async fn load_settings<H: Host>(host: &H) -> Result<RepoSettings, HostError> {
-    match kv_get(host, SETTINGS_KEY).await? {
-        Some(value) => decode(value),
-        None => Ok(RepoSettings::default()),
-    }
-}
-
-pub(crate) async fn save_settings<H: Host>(
-    host: &H,
-    settings: &RepoSettings,
-) -> Result<(), HostError> {
-    kv_put(host, SETTINGS_KEY, encode(settings)?).await
 }
 
 pub(crate) async fn load_index<H: Host>(
@@ -131,46 +116,12 @@ pub(crate) async fn save_installed<H: Host>(
     kv_put(host, INSTALLED_KEY, encode(installed)?).await
 }
 
-pub(crate) async fn notice<H: Host>(host: &H) -> Option<ManagedUpdateNotice> {
-    decode(kv_get(host, NOTICE_KEY).await.ok()??).ok()
-}
-
-pub(crate) async fn save_notice<H: Host>(host: &H, notice: Option<&ManagedUpdateNotice>) {
-    if let Some(value) = notice {
-        let _ = kv_put(host, NOTICE_KEY, serde_json::json!(value)).await;
-    } else {
-        let _ = kv_delete_ns(host, NAMESPACE, NOTICE_KEY).await;
-    }
-}
-
 #[cfg(feature = "native")]
 pub(crate) async fn reset_updates<H: Host>(host: &H) {
-    let _ = set_syncing(host, &[]).await;
+    for key in ["syncing", UPDATING_KEY, NOTICE_KEY] {
+        let _ = kv_delete_ns(host, NAMESPACE, key).await;
+    }
     let _ = set_add_error(host, None).await;
-    clear_updating(host).await;
-    save_notice(host, None).await;
-}
-
-pub(crate) async fn load_updating<H: Host>(host: &H) -> Result<Vec<String>, HostError> {
-    match kv_get(host, UPDATING_KEY).await? {
-        Some(value) => decode(value),
-        None => Ok(Vec::new()),
-    }
-}
-
-pub(crate) async fn save_updating<H: Host>(
-    host: &H,
-    updating: &[String],
-) -> Result<(), HostError> {
-    if updating.is_empty() {
-        let _ = kv_delete_ns(host, NAMESPACE, UPDATING_KEY).await;
-        return Ok(());
-    }
-    kv_put(host, UPDATING_KEY, encode(&updating)?).await
-}
-
-pub(crate) async fn clear_updating<H: Host>(host: &H) {
-    let _ = kv_delete_ns(host, NAMESPACE, UPDATING_KEY).await;
 }
 
 pub(crate) async fn load_token<H: Host>(
@@ -294,19 +245,14 @@ async fn kv_delete_ns<H: Host>(host: &H, namespace: &str, key: &str) -> Result<(
     call_void(host, services::STORAGE, "kv_delete", &req).await
 }
 
-pub(crate) async fn syncing<H: Host>(host: &H) -> Result<Vec<String>, HostError> {
-    Ok(kv_get(host, "syncing").await?.map(decode).transpose()?.unwrap_or_default())
-}
-
-pub(crate) async fn set_syncing<H: Host>(host: &H, ids: &[String]) -> Result<(), HostError> {
-    kv_put(host, "syncing", encode(&ids)?).await
-}
-
 pub(crate) async fn add_error<H: Host>(host: &H) -> Result<Option<String>, HostError> {
     kv_get(host, "add_error").await?.map(decode).transpose()
 }
 
-pub(crate) async fn set_add_error<H: Host>(host: &H, message: Option<&str>) -> Result<(), HostError> {
+pub(crate) async fn set_add_error<H: Host>(
+    host: &H,
+    message: Option<&str>,
+) -> Result<(), HostError> {
     match message {
         Some(text) => kv_put(host, "add_error", encode(&text)?).await,
         None => kv_delete_ns(host, NAMESPACE, "add_error").await,

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -213,12 +214,6 @@ impl Default for RepoSource {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct RepoSettings {
-    pub auto_update: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InstalledRecord {
     pub plugin_id: String,
@@ -233,7 +228,9 @@ impl InstalledRecord {
     pub fn matches_source(&self, source: &RepoSource) -> bool {
         self.repo_id == source.id
             && (self.repo_public_key.is_empty()
-                || self.repo_public_key.eq_ignore_ascii_case(&source.public_key))
+                || self
+                    .repo_public_key
+                    .eq_ignore_ascii_case(&source.public_key))
     }
 }
 
@@ -278,7 +275,10 @@ pub(crate) struct PluginReposStateRes {
     pub add_error: Option<String>,
     pub sources: Vec<RepoSource>,
     pub catalog: Vec<CatalogPlugin>,
-    pub auto_update: bool,
+    #[serde(default)]
+    pub deferred: bool,
+    #[serde(default)]
+    pub updated: BTreeMap<String, String>,
     pub contracts_version: String,
     pub updates_available: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -320,16 +320,13 @@ pub(crate) struct InstallPluginReq {
     pub plugin_id: String,
     #[serde(default)]
     pub repo_id: Option<String>,
+    #[serde(default)]
+    pub skip_reconcile: bool,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct PluginIdReq {
     pub plugin_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct AutoUpdateReq {
-    pub enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]

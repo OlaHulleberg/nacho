@@ -1,3 +1,4 @@
+use crate::host::Progress;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -10,6 +11,7 @@ use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 use crate::{api, catalog, store};
 
 pub struct PluginReposNativePlugin {
+    live: Progress,
     ctx: Mutex<Option<Context>>,
     reset_on_boot: AtomicBool,
 }
@@ -18,6 +20,7 @@ impl PluginReposNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            live: Default::default(),
             reset_on_boot: AtomicBool::new(false),
         }
     }
@@ -34,9 +37,7 @@ impl PluginReposNativePlugin {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
-            .ok_or_else(|| {
-                KernelError::plugin("not_mounted", "plugin-repos plugin is not mounted")
-            })
+            .ok_or_else(|| KernelError::plugin("not_mounted", "plugin-repos plugin is not mounted"))
     }
 }
 
@@ -47,15 +48,25 @@ impl Default for PluginReposNativePlugin {
 }
 
 pub async fn read_official_index(ctx: &Context) -> Result<Value, KernelError> {
-    let host = ContextHost { ctx: ctx.clone() };
-    catalog::read_official_index(&host).await.map_err(kernel_error)
+    let host = ContextHost {
+        live: &Progress::default(),
+        ctx: ctx.clone(),
+    };
+    catalog::read_official_index(&host)
+        .await
+        .map_err(kernel_error)
 }
 
-struct ContextHost {
+struct ContextHost<'a> {
+    live: &'a Progress,
     ctx: Context,
 }
 
-impl Host for ContextHost {
+impl Host for ContextHost<'_> {
+    fn live(&self) -> &Progress {
+        self.live
+    }
+
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -105,7 +116,11 @@ impl PluginInstance for PluginReposNativePlugin {
         Box::pin(async move {
             let _ = ctx.provide_service(services::PLUGIN_REPOS)?;
             if self.reset_on_boot.swap(false, Ordering::Relaxed) {
-                store::reset_updates(&ContextHost { ctx: ctx.clone() }).await;
+                store::reset_updates(&ContextHost {
+                    live: &self.live,
+                    ctx: ctx.clone(),
+                })
+                .await;
             }
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             Ok(())
@@ -127,7 +142,10 @@ impl PluginInstance for PluginReposNativePlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
-            let host = ContextHost { ctx };
+            let host = ContextHost {
+                live: &self.live,
+                ctx,
+            };
             let value = request_json(&input)?;
             let output = api::dispatch(&host, service, method, value)
                 .await
