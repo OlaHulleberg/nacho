@@ -206,8 +206,14 @@ fn updates_page_marks_updating_rows_and_update_all_button_as_loading() {
     assert!(action(&host, "set_plugin_tab", json!({"tab":"updates"})).ok);
     host.plugin_repos.lock().unwrap()["update_progress"] = json!("Checking runtime…");
     let tree: Value = serde_json::from_str(&render(&host)).unwrap();
-    assert!(tree.to_string().contains("Checking runtime…"));
     let root = &tree["root"];
+    assert!(
+        root["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|child| child["type"] != "spinner")
+    );
     assert_eq!(
         find_by_id(root, "repos-update-all").unwrap()["loading"],
         true

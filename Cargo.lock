@@ -2041,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-host-boat"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -2071,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-app-updater"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-repos"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2423,7 +2423,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2559,7 +2559,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

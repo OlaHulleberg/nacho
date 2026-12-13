@@ -1,4 +1,5 @@
 use nacho_contracts::managed_updates::ListManagedUpdatesRes;
+use nacho_contracts::storage::{KvComparePutReq, KvPutReq};
 use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
@@ -31,11 +32,32 @@ pub(super) async fn route<H: Host>(
         return Ok(None);
     };
     if input["method"] != "list" {
-        store::delete(host, NAMESPACE, &key(service)).await;
+        mark_stale(host, cfg, service).await;
     } else if input["input"]["cached_only"] == true {
         return cached(host, cfg, service).await.map(Some);
     }
     Ok(None)
+}
+
+async fn mark_stale<H: Host>(host: &H, cfg: &CloudflareConfig, service: &str) {
+    let key = key(service);
+    let Ok(Some(saved)) = store::get::<Value, _>(host, NAMESPACE, &key).await else {
+        return;
+    };
+    if saved["scope"] != scope(cfg) || saved["at"].is_null() {
+        return;
+    }
+    let mut stale = saved.clone();
+    stale["at"] = Value::Null;
+    let request = KvComparePutReq {
+        expected: Some(saved),
+        write: KvPutReq {
+            namespace: NAMESPACE.into(),
+            key,
+            value: stale,
+        },
+    };
+    let _ = call_void(host, services::STORAGE, "kv_compare_put", &request).await;
 }
 
 async fn cached<H: Host>(
@@ -76,9 +98,10 @@ pub(crate) async fn refresh<H: Host>(host: &H, event: Value) -> Result<(), HostE
     }
     let url = format!("{}/pool/manage", cfg.worker_url.trim_end_matches('/'));
     let request = json!({"service":service, "method":"list", "input":{"sidebar_only":false}});
-    let items: ListManagedUpdatesRes = post_json(host, &cfg, &url, &request)
-        .await
-        .unwrap_or_default();
+    let Ok(items) = post_json::<_, _, ListManagedUpdatesRes>(host, &cfg, &url, &request).await
+    else {
+        return Ok(());
+    };
     let cache = json!({"at":release::now_ms(),"scope":scope(&cfg),"items":items});
     store::put(host, NAMESPACE, &key(service), &cache).await?;
     let _ = host.emit(topics::UPDATES_CHANGED, Value::Null).await;

@@ -1,10 +1,10 @@
 use nacho_contracts::managed_updates::{
-    ListManagedUpdatesReq, ListManagedUpdatesRes, ManagedUpdate, ManagedUpdateReq,
-    ManagedUpdateRes, UpdateStatus,
+    ListManagedUpdatesReq, ListManagedUpdatesRes, ManagedUpdate, ManagedUpdateOutcome,
+    ManagedUpdateReq, ManagedUpdateRes, UpdateStatus,
 };
 use nacho_contracts::services;
 use nacho_contracts::ui::UiActionRes;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::host::{Host, call_json};
 
@@ -91,13 +91,23 @@ pub(crate) async fn action<H: Host>(host: &H, method: &str, payload: &Value) -> 
     if id.is_empty() || !providers(host).await.iter().any(|p| p == service) {
         return crate::api::failed("This update provider is no longer active.".into());
     }
-    let request = ManagedUpdateReq { id: id.into() };
+    let request = ManagedUpdateReq {
+        id: id.into(),
+        background: false,
+    };
     match call_json::<_, _, ManagedUpdateRes>(host, service, method, &request).await {
-        Ok(result) => UiActionRes {
-            ok: result.ok,
-            message: result.message,
-            data: Value::Null,
-        },
+        Ok(result) => {
+            let outcome = if !result.ok && result.outcome == ManagedUpdateOutcome::Applied {
+                ManagedUpdateOutcome::Failed
+            } else {
+                result.outcome
+            };
+            UiActionRes {
+                ok: result.ok && outcome != ManagedUpdateOutcome::Failed,
+                message: result.message,
+                data: json!({"outcome": outcome}),
+            }
+        }
         Err(error) => crate::api::failed(error.message),
     }
 }

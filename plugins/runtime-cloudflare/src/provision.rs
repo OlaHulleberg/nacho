@@ -20,9 +20,11 @@ pub(crate) async fn deploy_worker<H: Host>(
     interactive: bool,
 ) -> Result<Deployment, HostError> {
     let account = identity::resolve(host, existing.as_ref(), interactive).await?;
-    crate::api::set_setup_phase(host, "Verifying Cloudflare Worker release...").await?;
-    let bundle = deploy::verified_release(host, &account.id).await?;
     let initial = existing.is_none();
+    if initial {
+        crate::api::set_setup_phase(host, "Verifying Cloudflare Worker release...").await?;
+    }
+    let bundle = deploy::verified_release(host, &account.id).await?;
     let mut config = existing.unwrap_or_else(|| CloudflareConfig {
         worker_url: String::new(),
         api_token: None,
@@ -68,6 +70,7 @@ async fn deploy<H: Host>(
     let initial = config.worker_url.is_empty();
     if initial {
         config.api_token = Some(generate_token()?);
+        crate::api::set_setup_phase(host, "Deploying Cloudflare Worker...").await?;
     } else {
         let live = release::probe(host, &config)
             .await
@@ -83,7 +86,6 @@ async fn deploy<H: Host>(
             ));
         }
     }
-    crate::api::set_setup_phase(host, "Deploying Cloudflare Worker...").await?;
     record.claim(host).await?;
     let token = if initial {
         config.api_token.as_deref()

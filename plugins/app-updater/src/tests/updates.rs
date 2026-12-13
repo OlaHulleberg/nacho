@@ -231,3 +231,33 @@ async fn in_flight_checks_respect_dismissals_and_feed_changes() {
     assert_eq!(st.feed_url, feed);
     assert!(st.available.is_none());
 }
+
+#[tokio::test]
+async fn manual_actions_preserve_outcomes_and_legacy_failures() {
+    let host = MockHost::new(appimage_env("0.1.0"));
+    host.respond(
+        services::KERNEL_CONTROL,
+        "status",
+        json!({"active_services":[PROVIDER]}),
+    );
+    let payload = json!({"provider":PROVIDER,"id":"item"});
+    for (response, expected, ok) in [
+        (json!({"ok":true}), "applied", true),
+        (json!({"ok":false}), "failed", false),
+        (json!({"ok":true,"outcome":"failed"}), "failed", false),
+        (
+            json!({"ok":true,"outcome":"deferred_busy"}),
+            "deferred_busy",
+            true,
+        ),
+    ] {
+        host.respond(PROVIDER, "apply", response);
+        let result = ui_action(&host, "managed_apply", payload.clone()).await;
+        assert_eq!(result.ok, ok);
+        assert_eq!(result.data["outcome"], expected);
+        assert_eq!(
+            host.calls.lock().unwrap().last().unwrap().2["background"],
+            false
+        );
+    }
+}

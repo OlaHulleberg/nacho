@@ -1,6 +1,7 @@
 use nacho_contracts::acp_remote::EnsureAcpEndpointReq;
 use nacho_contracts::managed_updates::{
-    ManagedUpdate, ManagedUpdateReq, ManagedUpdateRes, UpdateStatus,
+    ManagedUpdate, ManagedUpdateOutcome as Outcome, ManagedUpdateReq, ManagedUpdateRes,
+    UpdateStatus,
 };
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
@@ -58,29 +59,48 @@ async fn local<H: Host>(host: &H, method: &str, input: Value) -> Result<Value, H
         ));
     }
     if method == "apply" && state.identity.is_none() {
-        return Err(HostError::new(
-            "proxy_inactive",
-            "No installed proxy to update.",
-        ));
+        return response(Outcome::Skipped, "No installed proxy to update.");
     }
-    let next = release::latest(host, method == "check")
-        .await
-        .ok_or_else(|| {
-            HostError::new(
-                "proxy_release",
-                "Proxy release unavailable. The installed proxy was left unchanged.",
-            )
-        })?;
-    let current = checked_identity(host, &cfg, state, method).await?;
-    let pending = current.as_ref().is_some_and(|id| next.advances(id));
-    let message = match (method, pending, current.is_some()) {
-        ("apply", true, _) => "Proxy update deferred. Retry when idle or check the release assets.",
-        (_, true, _) => "A proxy update is available.",
-        (_, _, false) => "The proxy will be installed on first use.",
-        _ => "Proxy is up to date.",
+    let Some(next) = release::latest(host, method == "check").await else {
+        return Err(HostError::new(
+            "proxy_release",
+            "Proxy release unavailable. The installed proxy was left unchanged.",
+        ));
     };
+    if method == "apply" {
+        if state.identity.as_ref().is_some_and(|id| !next.advances(id)) {
+            return response(Outcome::UpToDate, "Proxy is up to date.");
+        }
+        if req.background && super::peek_cached_endpoint(host, &cfg).await.is_none() {
+            return response(Outcome::Skipped, "No active proxy to update.");
+        }
+    }
+    let current = match checked_identity(host, &cfg, state, method).await {
+        Ok(current) => current,
+        Err(error) => return response(Outcome::Failed, &error.message),
+    };
+    match current {
+        None if method == "apply" => response(Outcome::Failed, "Could not verify proxy update."),
+        None => response(
+            Outcome::Skipped,
+            "The proxy will be installed on first use.",
+        ),
+        Some(id) if !next.advances(&id) && method == "apply" => {
+            response(Outcome::Applied, "Proxy updated.")
+        }
+        Some(id) if !next.advances(&id) => response(Outcome::UpToDate, "Proxy is up to date."),
+        Some(_) if method == "check" => response(Outcome::Applied, "A proxy update is available."),
+        Some(_) => response(
+            Outcome::DeferredBusy,
+            "Proxy update deferred. Retry when idle or check the release assets.",
+        ),
+    }
+}
+
+fn response(outcome: Outcome, message: &str) -> Result<Value, HostError> {
     encode(&ManagedUpdateRes {
-        ok: method == "check" || !pending,
+        ok: outcome != Outcome::Failed,
+        outcome,
         message: Some(message.into()),
     })
 }
