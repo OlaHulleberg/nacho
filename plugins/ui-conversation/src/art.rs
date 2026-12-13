@@ -1,9 +1,15 @@
+mod atlas;
+#[cfg(test)]
+mod tests;
+mod welcome;
+
 use crate::nodes;
 use crate::state::StudioState;
 use nacho_contracts::ui::{
-    Align, FontFamily, FontWeightSpec, ImageFit, ImageSourceSpec, Justify, NodeStyle, OverflowMode,
+    FontFamily, FontWeightSpec, ImageFit, ImageSourceSpec, Justify, NodeStyle, OverflowMode,
     PositionSpec, TextSize, UiNode, UiTone,
 };
+pub(crate) use welcome::welcome;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Scene {
@@ -100,6 +106,10 @@ pub(crate) fn illustrated(height: u16, radius: u16, image: UiNode, copy: UiNode)
         },
         vec![image],
     );
+    framed(height, radius, backdrop, copy)
+}
+
+fn framed(height: u16, radius: u16, backdrop: UiNode, copy: UiNode) -> UiNode {
     nodes::boxed(
         NodeStyle {
             position: Some(PositionSpec::Relative),
@@ -111,26 +121,4 @@ pub(crate) fn illustrated(height: u16, radius: u16, image: UiNode, copy: UiNode)
         },
         vec![backdrop, copy],
     )
-}
-
-pub(crate) fn welcome(studio: &StudioState) -> UiNode {
-    let night = studio.theme_mode != "light";
-    let accent = if night { "#FFB48B" } else { "#A24722" };
-    let title = nodes::boxed(
-        NodeStyle {
-            position: Some(PositionSpec::Relative),
-            align: Some(Align::Start),
-            padding_x: Some(8),
-            ..Default::default()
-        },
-        vec![
-            display("What should we", 48, false, None),
-            display("build?", 48, true, Some(accent)),
-        ],
-    );
-    if enabled(studio) && !studio.focused() {
-        illustrated(220, 0, Scene::Welcome.image("welcome", night, 220), title)
-    } else {
-        nodes::row(18, vec![nodes::avatar(48), title])
-    }
 }
