@@ -720,3 +720,47 @@ test("an empty snapshot cannot replace a working view", async () => {
   assert.equal(root.querySelector(".n-composer"), composer);
   app.destroy();
 });
+
+test("dropdown details follow pointer, keyboard and filtered results without dispatching", async () => {
+  const { win, doc } = installFakeDom({ width: 1280 });
+  const label = "Shared prefix with a long title ending in Blue";
+  const transport = fakeTransport({
+    root: {
+      type: "dropdown", id: "details", label: "Pick", search_placeholder: "Find", placement: "top",
+      items: [
+        { id: "one", label: "Plain", active: true },
+        { id: "two", label, group: "Shelf", subgroup: "Set", badge: "New", detail: { identifier: "item-42", tags: ["Large"], description: "A description" } },
+        { id: "three", label: "Green", detail: { identifier: "Green" } },
+      ],
+    },
+  });
+  const root = doc.createElement("div");
+  doc.body.appendChild(root);
+  const app = boot(/** @type {any} */ (transport), { root, window: /** @type {any} */ (win) });
+  await tick();
+  win.flushFrames();
+  root.querySelector('[data-dd-trigger="details"]').click();
+  win.flushFrames();
+  const search = root.querySelector(".n-menu-search-input");
+  assert.equal(root.querySelector(".n-menu-detail"), null);
+  root.querySelectorAll(".n-menu-item")[1].dispatchEvent(new FakeEvent("pointermove", { pointerType: "mouse" }));
+  win.flushFrames();
+  assert.equal(root.querySelector(".n-detail-title").textContent, label);
+  assert.equal(root.querySelector(".n-detail-meta").textContent, "A description");
+  assert.equal(root.querySelector(".n-menu-detail").textContent, label + "A description");
+  assert.equal(root.querySelector(".n-menu-search-input"), search);
+  win.dispatchEvent(new FakeEvent("keydown", { key: "ArrowDown" }));
+  win.flushFrames();
+  assert.equal(root.querySelector(".n-detail-title").textContent, "Green");
+  assert.equal(root.querySelector(".n-detail-meta"), null);
+  search.value = "42 Large";
+  search.dispatchEvent(new FakeEvent("input"));
+  win.flushFrames();
+  assert.equal(root.querySelector(".n-detail-title").textContent, label);
+  assert.equal(root.querySelectorAll(".n-menu-item").length, 1);
+  assert.equal(transport.actions.length, 0);
+  win.dispatchEvent(new FakeEvent("keydown", { key: "Escape" }));
+  win.flushFrames();
+  assert.equal(root.querySelector(".n-menu-detail"), null);
+  app.destroy();
+});

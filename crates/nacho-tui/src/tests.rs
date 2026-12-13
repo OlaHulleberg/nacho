@@ -228,6 +228,7 @@ fn sample_side_panel() -> DropdownSidePanel {
             group_icon: None,
             subgroup: None,
             subgroup_icon: None,
+            detail: None,
             divider: MenuDivider::None,
             active: false,
             disabled: false,
@@ -266,6 +267,7 @@ fn sample_dropdown_snapshot() -> UiSnapshot {
                 group_icon: None,
                 subgroup: None,
                 subgroup_icon: None,
+                detail: None,
                 divider: MenuDivider::None,
                 active: true,
                 disabled: false,
@@ -411,6 +413,7 @@ fn sample_pinned_dropdown_item(
         group_icon: None,
         subgroup: None,
         subgroup_icon: None,
+        detail: None,
         divider: MenuDivider::None,
         active,
         disabled: false,
@@ -597,4 +600,47 @@ async fn navigates_live_views_and_renders_chat_settings_and_plugins() {
     if std::env::var_os("NACHO_TUI_DUMP").is_some() {
         eprintln!("=== HERO ===\n{hero_frame}\n=== SETTINGS ===\n{settings_frame}\n=== PLUGINS ===\n{plugins_frame}");
     }
+}
+
+#[test]
+fn dropdown_wraps_highlighted_details_without_selecting() {
+    let mut snapshot = sample_dropdown_snapshot();
+    if let Some(UiNode::Dropdown { items, .. }) = snapshot.root.as_mut() {
+        let mut next = items[0].clone();
+        next.id = "next".to_owned();
+        next.active = false;
+        next.label = "Shared prefix with a particularly long title ending in Blue".into();
+        next.detail = Some(nacho_contracts::ui::DropdownItemDetail {
+            identifier: Some("item-42".into()),
+            description: Some("In stock".into()),
+            ..Default::default()
+        });
+        items.push(next);
+    }
+    let mut state = TuiState::default();
+    let _ = render_to_string(&snapshot, &mut state, 80, 20);
+    let _ = handle_mouse(click(2, 0), &mut state);
+    let _ = handle_key(
+        press(KeyCode::Down, KeyModifiers::NONE),
+        &snapshot,
+        &mut state,
+    );
+    let rendered = render_to_string(&snapshot, &mut state, 80, 20);
+    assert!(rendered.contains("ending in Blue"));
+    assert!(rendered.contains("In stock"));
+    assert!(!rendered.contains("item-42"));
+    let first = state
+        .hit_regions
+        .iter()
+        .find(|hit| hit.id == "dd-item:false:0")
+        .expect("first row")
+        .rect;
+    let mut mouse = click(first.x, first.y);
+    mouse.kind = MouseEventKind::Moved;
+    assert!(matches!(
+        handle_mouse(mouse, &mut state),
+        EventOutcome::Redraw
+    ));
+    assert_eq!(state.open_dropdown.as_ref().expect("open").selected, 0);
+    assert!(!render_to_string(&snapshot, &mut state, 80, 20).contains("In stock"));
 }

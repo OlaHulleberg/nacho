@@ -26,6 +26,7 @@ use super::{
 #[derive(Clone, Default)]
 pub struct DropdownOpenOpts {
     pub search: Option<String>,
+    pub has_detail: bool,
     pub on_open_action: Option<DropdownAction>,
 }
 
@@ -495,7 +496,7 @@ impl NachoApp {
         if images.is_empty() {
             return;
         }
-        self.open_dropdown = None;
+        self.dropdown = Default::default();
         self.open_context_menu = None;
         self.lightbox = Some(LightboxState {
             index: index.min(images.len() - 1),
@@ -747,25 +748,31 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.open_dropdown.as_deref() == Some(id.as_str()) {
+        if self.dropdown.id.as_deref() == Some(id.as_str()) {
             self.close_dropdown(cx);
             return;
         }
-        self.open_dropdown = Some(id.clone());
+        self.dropdown.id = Some(id);
+        self.dropdown.cursor.reset();
+        self.dropdown.focus = (opts.has_detail && opts.search.is_none()).then(|| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            focus
+        });
         if let Some(placeholder) = opts.search {
             let state = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             cx.subscribe_in(&state, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.dropdown.cursor.reset();
+                    this.dropdown.cursor.preview = true;
                     cx.notify();
-                } else if matches!(event, InputEvent::Blur) {
-                    let _ = this;
                 }
             })
             .detach();
             state.update(cx, |input, cx| input.focus(window, cx));
-            self.dropdown_search = Some((id, state));
+            self.dropdown.search = Some(state);
         } else {
-            self.dropdown_search = None;
+            self.dropdown.search = None;
         }
         if let Some(req) = crate::render_controls::dropdown_on_open_req(
             opts.on_open_action.as_ref(),
@@ -777,9 +784,8 @@ impl NachoApp {
     }
 
     pub fn close_dropdown(&mut self, cx: &mut Context<Self>) {
-        let had = self.open_dropdown.take().is_some();
-        self.dropdown_search = None;
-        if had {
+        if self.dropdown.id.is_some() {
+            self.dropdown = Default::default();
             cx.notify();
         }
     }
@@ -791,8 +797,7 @@ impl NachoApp {
         items: Vec<DropdownItem>,
         cx: &mut Context<Self>,
     ) {
-        self.open_dropdown = None;
-        self.dropdown_search = None;
+        self.dropdown = Default::default();
         self.open_context_menu = Some(ContextMenuState {
             id,
             position,
@@ -808,10 +813,11 @@ impl NachoApp {
     }
 
     pub fn dropdown_search_entity(&self, id: &str) -> Option<Entity<InputState>> {
-        self.dropdown_search
+        self.dropdown
+            .search
             .as_ref()
-            .filter(|(owner, _)| owner == id)
-            .map(|(_, entity)| entity.clone())
+            .filter(|_| self.dropdown.id.as_deref() == Some(id))
+            .cloned()
     }
 
     pub fn dropdown_query(&self, id: &str, cx: &App) -> String {
@@ -832,6 +838,7 @@ impl NachoApp {
         group: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.dropdown.cursor.reset();
         self.dropdown_group.insert(id, group);
         cx.notify();
     }

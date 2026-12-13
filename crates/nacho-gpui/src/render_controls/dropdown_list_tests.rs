@@ -143,6 +143,7 @@ fn sample_model_item(
         group_icon: Some("terminal".to_owned()),
         subgroup: subgroup.map(str::to_owned),
         subgroup_icon: subgroup.map(|_| "cpu".to_owned()),
+        detail: None,
         divider: MenuDivider::None,
         active: false,
         disabled: false,
@@ -212,4 +213,42 @@ fn filter_puts_pinned_items_first_in_all_and_group_tabs_with_pinned_section() {
     let search = filter_dropdown_items(&refs, "beta", None);
     let search_ids: Vec<&str> = search.iter().map(|item| item.id.as_str()).collect();
     assert_eq!(search_ids, vec!["b2", "b1"]);
+}
+
+#[test]
+fn detail_cursor_tracks_identity_across_filtering_and_reordering() {
+    let mut cursor = super::DropdownCursor::default();
+    let mut first: DropdownItem = serde_json::from_value(json!({
+        "id": "a", "label": "Shared prefix One"
+    }))
+    .expect("legacy item");
+    let mut second: DropdownItem = serde_json::from_value(json!({
+        "id": "b", "label": "Shared prefix Two"
+    }))
+    .expect("legacy item");
+    assert!(
+        serde_json::to_value(&first)
+            .expect("item")
+            .get("detail")
+            .is_none()
+    );
+    assert_eq!(cursor.resolve(&[&first, &second]), None);
+    first.detail = Some(Default::default());
+    second.active = true;
+    second.detail = Some(nacho_contracts::ui::DropdownItemDetail {
+        identifier: Some("folder/item-42".into()),
+        tags: vec!["Blue".into()],
+        ..Default::default()
+    });
+    assert_eq!(cursor.resolve(&[&first, &second]), Some(1));
+    assert_eq!(cursor.resolve(&[&second, &first]), Some(0));
+    assert_eq!(cursor.id.as_deref(), Some("b"));
+    assert_eq!(
+        filter_dropdown_items(&[&first, &second], "shared 42 blue", None),
+        [&second]
+    );
+    assert_eq!(cursor.resolve(&[&first]), Some(0));
+    assert_eq!(cursor.id.as_deref(), Some("a"));
+    assert_eq!(cursor.resolve(&[]), None);
+    assert!(cursor.id.is_none());
 }

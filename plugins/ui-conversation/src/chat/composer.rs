@@ -212,6 +212,7 @@ fn runtime_items(runtimes: &RuntimeView) -> Vec<DropdownItem> {
             group_icon: None,
             subgroup: None,
             subgroup_icon: None,
+            detail: None,
             divider: MenuDivider::None,
             active: target.id == runtimes.active.id,
             disabled: false,
@@ -253,6 +254,7 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
             group_icon: None,
             subgroup: None,
             subgroup_icon: None,
+            detail: None,
             divider: if idx == 0 {
                 MenuDivider::Before
             } else {
@@ -283,6 +285,7 @@ fn no_workspace_item(active: bool) -> DropdownItem {
         group_icon: None,
         subgroup: None,
         subgroup_icon: None,
+        detail: None,
         divider: MenuDivider::None,
         active,
         disabled: false,
@@ -306,6 +309,7 @@ fn manage_workspaces_item() -> DropdownItem {
         group_icon: None,
         subgroup: None,
         subgroup_icon: None,
+        detail: None,
         divider: MenuDivider::Before,
         active: false,
         disabled: false,
@@ -344,6 +348,11 @@ pub(crate) fn model_choice_items(providers: &ProvidersView, prefix: &str) -> Vec
                 group_icon,
                 subgroup,
                 subgroup_icon,
+                detail: Some(nacho_contracts::ui::DropdownItemDetail {
+                    identifier: Some(choice.model.clone()),
+                    tags: choice.tags,
+                    ..Default::default()
+                }),
                 divider: MenuDivider::None,
                 active: choice.provider_id == providers.state.active_provider_id
                     && choice.model == providers.state.active_model,
@@ -531,6 +540,7 @@ fn permission_dropdown_items(providers: &ProvidersView) -> Vec<DropdownItem> {
                 group_icon: None,
                 subgroup: None,
                 subgroup_icon: None,
+                detail: None,
                 divider: MenuDivider::None,
                 active: active == mode,
                 disabled: !allowed,
@@ -570,6 +580,7 @@ fn reasoning_item(
         group_icon: None,
         subgroup: None,
         subgroup_icon: None,
+        detail: None,
         divider: MenuDivider::None,
         active: active == effort,
         disabled: false,

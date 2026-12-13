@@ -68,6 +68,7 @@ fn compute_menu_rect(spec: &DropdownPopupSpec, viewport: Rect) -> Rect {
         .map(|act| measure::str_cols(&act.tooltip).saturating_add(8))
         .max()
         .unwrap_or(0);
+    let has_detail = spec.items.iter().any(|item| item.detail.is_some());
     let desired_w = spec
         .items
         .iter()
@@ -76,7 +77,7 @@ fn compute_menu_rect(spec: &DropdownPopupSpec, viewport: Rect) -> Rect {
         .unwrap_or(20)
         .max(header_w)
         .max(rail_w)
-        .clamp(22, 46)
+        .clamp(if has_detail { 40 } else { 22 }, 46)
         .min(viewport.width.saturating_sub(2).max(1));
     let header_rows = if spec.header_action.is_some() { 2 } else { 0 };
     let rail_rows = if spec.rail_actions.is_empty() {
@@ -85,6 +86,7 @@ fn compute_menu_rect(spec: &DropdownPopupSpec, viewport: Rect) -> Rect {
         (spec.rail_actions.len() as u16).saturating_add(1)
     };
     let desired_h = menu_rows(&spec.items)
+        .saturating_add(if has_detail { 4 } else { 0 })
         .saturating_add(header_rows)
         .saturating_add(rail_rows)
         .saturating_add(2)
@@ -204,7 +206,55 @@ fn render_menu_panel(
     let inner = block.inner(rect);
     block.render(rect, buf);
     let list_area = render_panel_chrome(ctx, &spec, inner, buf);
+    let list_area = render_detail(ctx, &spec, list_area, buf);
     render_menu_items(ctx, &spec, list_area, buf);
+}
+
+fn render_detail(
+    ctx: &RenderCtx<'_>,
+    spec: &MenuPanelSpec<'_>,
+    mut area: Rect,
+    buf: &mut Buffer,
+) -> Rect {
+    let Some(item) = spec.items.get(spec.selected) else {
+        return area;
+    };
+    let Some(detail) = &item.detail else {
+        return area;
+    };
+    if area.height < 5 || area.width < 4 {
+        return area;
+    }
+    let height = 4.min(area.height - 2);
+    area.height -= height;
+    let y = area.bottom();
+    draw_divider_line(ctx, Rect::new(area.x, y, area.width, 1), buf);
+    let width = usize::from(area.width - 2);
+    let title = Style::default()
+        .fg(ctx.palette.text)
+        .add_modifier(Modifier::BOLD);
+    let mut lines: Vec<_> = markdown::wrap_plain(&item.label, width)
+        .into_iter()
+        .map(|line| Line::styled(line, title))
+        .collect();
+    if let Some(text) = detail
+        .description
+        .as_deref()
+        .filter(|text| !text.trim().is_empty() && *text != item.label)
+    {
+        lines.push(Line::from(markdown::truncate(text, width)));
+    }
+    Paragraph::new(lines)
+        .style(
+            Style::default()
+                .fg(ctx.palette.muted)
+                .bg(ctx.palette.surface),
+        )
+        .render(
+            Rect::new(area.x + 1, y + 1, area.width - 2, height - 1),
+            buf,
+        );
+    area
 }
 
 fn render_panel_chrome(

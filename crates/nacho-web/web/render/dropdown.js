@@ -75,7 +75,10 @@ export function splitFooterItems(items, hasRail) {
  * @returns {boolean}
  */
 function matchesTokens(item, tokens) {
-  const haystacks = [item.label, item.subtitle ?? "", item.badge ?? "", item.group ?? "", item.subgroup ?? ""].map((part) => part.toLowerCase());
+  const haystacks = [
+    item.label, item.subtitle, item.badge, item.group, item.subgroup,
+    item.detail?.identifier, item.detail?.description, ...(item.detail?.tags ?? []),
+  ].map((part) => part?.toLowerCase() ?? "");
   return tokens.every((token) => haystacks.some((part) => part.includes(token)));
 }
 
@@ -288,9 +291,9 @@ function toggleDropdown(node, ctx) {
     return;
   }
   ctx.state.contextMenu = null;
-  ctx.state.dropdown = { id: node.id, query: "", highlight: 0 };
+  ctx.state.dropdown = { id: node.id, query: "", highlight: 0, reveal: true };
   const initial = dropdownModel(node, ctx.state);
-  ctx.state.dropdown.highlight = Math.max(0, initial.filtered.findIndex((item) => item.active));
+  ctx.state.dropdown.highlight = Math.max(0, initial.filtered.slice(0, VISIBLE_LIMIT).findIndex((item) => item.active));
   ctx.requestRender();
   const onOpen = node.on_open_action ?? null;
   if (onOpen && !ctx.state.pendingActions.has(onOpen.id)) {
@@ -348,13 +351,35 @@ export function renderDropdown(node, ctx) {
 }
 
 /**
+ * @param {DropdownItem | undefined} item
+ * @param {boolean} above
+ * @returns {VElement | null}
+ */
+function detailLine(item, above) {
+  const detail = item?.detail;
+  if (!item || !detail) return null;
+  const meta = detail.description?.trim();
+  return h("div", {
+    key: "detail",
+    class: cx("n-menu-detail", "n-scrollbar", above && "is-above"),
+    role: "status",
+    "aria-atomic": "true",
+  }, [
+    item.icon ? icon(item.icon, 13) : null,
+    h("span", { class: "n-detail-title" }, item.label),
+    meta && meta !== item.label ? h("span", { class: "n-detail-meta n-truncate" }, meta) : null,
+  ]);
+}
+
+/**
  * @param {DropdownItem} item
  * @param {number} index
  * @param {boolean} highlighted
+ * @param {boolean} preview
  * @param {RenderCtx} ctx
  * @returns {VElement}
  */
-function menuItem(item, index, highlighted, ctx) {
+function menuItem(item, index, highlighted, preview, ctx) {
   const danger = item.tone === "danger";
   const accent = item.active || item.tone === "accent";
   const badge = item.badge?.trim();
@@ -368,16 +393,23 @@ function menuItem(item, index, highlighted, ctx) {
       "aria-selected": item.active ? "true" : "false",
       "aria-disabled": item.disabled ? "true" : undefined,
       "data-index": index >= 0 ? String(index) : undefined,
-      on: item.disabled
-        ? {}
-        : {
-            click: (/** @type {MouseEvent} */ event) => {
-              event.stopPropagation();
-              ctx.state.dropdown = null;
-              ctx.requestRender();
-              void ctx.dispatch(itemRequest(item, item.id));
-            },
-          },
+      "data-detail": item.detail ? "true" : undefined,
+      on: {
+        pointermove: preview ? (/** @type {PointerEvent} */ event) => {
+          const open = ctx.state.dropdown;
+          if (!open || event.pointerType === "touch" || (open.preview && open.highlight === index)) return;
+          open.preview = true;
+          open.highlight = index;
+          open.reveal = false;
+          ctx.requestRender();
+        } : undefined,
+        click: item.disabled ? undefined : (/** @type {MouseEvent} */ event) => {
+          event.stopPropagation();
+          ctx.state.dropdown = null;
+          ctx.requestRender();
+          void ctx.dispatch(itemRequest(item, item.id));
+        },
+      },
     },
     [
       item.icon ? icon(item.icon, 13, { class: "n-menu-icon" }) : null,
@@ -420,6 +452,7 @@ function menuItem(item, index, highlighted, ctx) {
  */
 function menuRows(model, ctx) {
   const highlight = ctx.state.dropdown?.highlight ?? -1;
+  const preview = model.filtered.some((item) => item.detail);
   /** @type {VChild[]} */
   const rows = [];
   /** @type {string | null} */
@@ -433,7 +466,7 @@ function menuRows(model, ctx) {
       if (group) rows.push(h("div", { class: "n-menu-group" }, [headerIcon ? icon(headerIcon, 12) : null, h("span", { class: "n-truncate" }, group)]));
       currentGroup = group;
     }
-    rows.push(menuItem(item, index, index === highlight, ctx));
+    rows.push(menuItem(item, index, index === highlight, preview, ctx));
   });
   if (model.filtered.length > VISIBLE_LIMIT) {
     rows.push(h("div", { class: "n-menu-more" }, `Type to filter ${model.filtered.length - VISIBLE_LIMIT} more…`));
@@ -448,6 +481,13 @@ function menuRows(model, ctx) {
  */
 function mainColumn(model, ctx) {
   const empty = "No matches";
+  const reveal = (/** @type {HTMLElement} */ el) => {
+    const open = ctx.state.dropdown;
+    if (!open?.reveal) return;
+    const active = el.querySelector(".n-menu-item.is-highlight");
+    if (active instanceof HTMLElement) active.scrollIntoView({ block: "nearest" });
+    open.reveal = false;
+  };
   const list =
     model.filtered.length === 0
       ? h("div", { class: "n-menu-empty" }, empty)
@@ -456,12 +496,7 @@ function mainColumn(model, ctx) {
           {
             class: cx("n-menu-list", "n-scrollbar", model.filtered.length > SEARCH_THRESHOLD && "is-tall"),
             role: "listbox",
-            hooks: {
-              update: (el) => {
-                const active = el.querySelector(".n-menu-item.is-highlight");
-                if (active instanceof HTMLElement) active.scrollIntoView({ block: "nearest" });
-              },
-            },
+            hooks: { create: reveal, update: reveal },
           },
           menuRows(model, ctx),
         );
@@ -484,6 +519,8 @@ function mainColumn(model, ctx) {
                 if (!open) return;
                 open.query = /** @type {HTMLInputElement} */ (event.currentTarget).value;
                 open.highlight = 0;
+                open.preview = true;
+                open.reveal = true;
                 ctx.requestRender();
               },
             },
@@ -502,7 +539,7 @@ function mainColumn(model, ctx) {
     list,
     hasFooter
       ? h("div", { class: "n-menu-footer" }, [
-          ...model.footer.map((item) => menuItem(item, -1, false, ctx)),
+          ...model.footer.map((item) => menuItem(item, -1, false, false, ctx)),
           ...fallbackActions.map((action) => fallbackActionItem(action, ctx)),
         ])
       : null,
@@ -535,7 +572,10 @@ function groupRail(node, model, ctx) {
           click: (/** @type {MouseEvent} */ event) => {
             event.stopPropagation();
             ctx.state.dropdownGroups.set(node.id, group);
-            if (ctx.state.dropdown) ctx.state.dropdown.highlight = 0;
+            if (ctx.state.dropdown) {
+              ctx.state.dropdown.highlight = 0;
+              ctx.state.dropdown.reveal = true;
+            }
             ctx.requestRender();
           },
         },
@@ -685,6 +725,10 @@ export function renderDropdownMenu(node, ctx) {
   const model = dropdownModel(node, ctx.state);
   const sheet = ctx.viewport.width < DRAWER_BREAKPOINT;
   const width = menuWidth(node.variant, model);
+  const open = ctx.state.dropdown;
+  if (open && open.highlight >= Math.min(model.filtered.length, VISIBLE_LIMIT)) open.highlight = 0;
+  const above = sheet || node.placement === "top";
+  const detail = open?.preview ? detailLine(model.filtered[open.highlight], above) : null;
   const close = () => {
     ctx.state.dropdown = null;
     ctx.requestRender();
@@ -707,11 +751,13 @@ export function renderDropdownMenu(node, ctx) {
       },
       [
         sheet ? h("div", { class: "n-sheet-handle", "aria-hidden": "true" }) : null,
-        h("div", { class: cx("n-menu-split", (model.hasRail || model.sidePanel) && "has-split") }, [
+        above ? detail : null,
+        h("div", { key: "split", class: cx("n-menu-split", (model.hasRail || model.sidePanel) && "has-split") }, [
           model.hasRail ? groupRail(node, model, ctx) : null,
           mainColumn(model, ctx),
           model.sidePanel ? sidePanel(model.sidePanel, ctx) : null,
         ]),
+        above ? null : detail,
       ],
     ),
   ]);
@@ -730,10 +776,11 @@ export function handleDropdownKey(node, ctx, event) {
   const count = Math.min(model.filtered.length, VISIBLE_LIMIT);
   if (event.key === "Escape") {
     ctx.state.dropdown = null;
-  } else if (event.key === "ArrowDown" && count > 0) {
-    open.highlight = (open.highlight + 1 + count) % count;
-  } else if (event.key === "ArrowUp" && count > 0) {
-    open.highlight = (open.highlight - 1 + count) % count;
+  } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && count > 0) {
+    open.preview = true;
+    open.reveal = true;
+    const step = event.key === "ArrowDown" ? 1 : -1;
+    open.highlight = (open.highlight + step + count) % count;
   } else if (event.key === "Enter") {
     const item = model.filtered[open.highlight];
     if (!item || item.disabled) return false;

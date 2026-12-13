@@ -362,6 +362,16 @@ pub struct DropdownPin {
     pub payload: serde_json::Value,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropdownItemDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DropdownItem {
     pub id: String,
@@ -380,6 +390,8 @@ pub struct DropdownItem {
     pub subgroup: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subgroup_icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<DropdownItemDetail>,
     #[serde(default)]
     pub divider: MenuDivider,
     #[serde(default)]

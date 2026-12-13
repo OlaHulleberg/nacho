@@ -171,6 +171,9 @@ pub fn handle_paste(text: &str, state: &mut TuiState) -> EventOutcome {
 
 pub fn handle_mouse(mouse: MouseEvent, state: &mut TuiState) -> EventOutcome {
     match mouse.kind {
+        MouseEventKind::Moved if state.open_dropdown.is_some() => {
+            hover_dropdown(mouse.column, mouse.row, state)
+        }
         MouseEventKind::Down(MouseButton::Left) => handle_left_click(mouse.column, mouse.row, state),
         MouseEventKind::Drag(MouseButton::Left) => handle_split_drag(mouse.column, mouse.row, state),
         MouseEventKind::Up(MouseButton::Left) => {
@@ -181,6 +184,26 @@ pub fn handle_mouse(mouse: MouseEvent, state: &mut TuiState) -> EventOutcome {
         MouseEventKind::ScrollDown => scroll_at_point(state, mouse.column, mouse.row, 3),
         _ => EventOutcome::None,
     }
+}
+
+fn hover_dropdown(col: u16, row: u16, state: &mut TuiState) -> EventOutcome {
+    let Some(HitAction::SelectDropdownItem {
+        in_side_panel: false,
+        index,
+    }) = state.hit_test(col, row).map(|region| &region.action)
+    else {
+        return EventOutcome::None;
+    };
+    let index = *index;
+    if let Some(popup) = &mut state.open_dropdown
+        && (popup.side_focused || popup.selected != index)
+        && popup.spec.items.iter().any(|item| item.detail.is_some())
+    {
+        popup.side_focused = false;
+        popup.selected = index;
+        return EventOutcome::Redraw;
+    }
+    EventOutcome::None
 }
 
 fn handle_left_click(col: u16, row: u16, state: &mut TuiState) -> EventOutcome {

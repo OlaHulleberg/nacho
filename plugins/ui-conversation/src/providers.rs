@@ -29,6 +29,7 @@ pub(crate) struct ModelChoice {
     pub provider_icon: Option<String>,
     pub model: String,
     pub model_label: String,
+    pub tags: Vec<String>,
 }
 
 pub(crate) fn fallback() -> ProviderStateRes {
@@ -148,6 +149,36 @@ pub(crate) fn active_provider_icon(state: &ProviderStateRes) -> Option<String> {
         .and_then(|provider| provider.icon.clone())
 }
 
+fn capability_tags(
+    provider: &ProviderPreset,
+    model: &str,
+    state: &ProviderStateRes,
+) -> Vec<String> {
+    let active = provider.id == state.active_provider_id && model == state.active_model;
+    let vision = provider
+        .model_vision
+        .get(model)
+        .copied()
+        .unwrap_or(active && state.active_supports_vision);
+    let levels = provider
+        .model_reasoning_levels
+        .get(model)
+        .map(Vec::as_slice)
+        .unwrap_or(if active {
+            &state.active_reasoning_levels
+        } else {
+            &[]
+        });
+    let mut tags = Vec::new();
+    if vision {
+        tags.push("Vision".to_owned());
+    }
+    if levels.iter().any(|level| *level != ReasoningEffort::Off) {
+        tags.push("Reasoning".to_owned());
+    }
+    tags
+}
+
 pub(crate) fn choices(state: &ProviderStateRes) -> Vec<ModelChoice> {
     let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
     let mut engine_choices: Vec<ModelChoice> = Vec::new();
@@ -163,6 +194,7 @@ pub(crate) fn choices(state: &ProviderStateRes) -> Vec<ModelChoice> {
                 let model_label = provider
                     .model_labels
                     .get(model)
+                    .filter(|label| !label.trim().is_empty())
                     .cloned()
                     .unwrap_or_else(|| split_model_display(model).0.to_owned());
                 target.push(ModelChoice {
@@ -172,6 +204,7 @@ pub(crate) fn choices(state: &ProviderStateRes) -> Vec<ModelChoice> {
                     provider_icon: provider.icon.clone(),
                     model: model.clone(),
                     model_label,
+                    tags: capability_tags(provider, model, state),
                 });
             }
         }

@@ -8,7 +8,7 @@
  * @typedef {{ src: string, name: string, sizeBytes?: number }} LightboxEntry
  * @typedef {{ entries: LightboxEntry[], index: number }} LightboxState
  * @typedef {{ id: string, items: DropdownItem[], x: number, y: number }} ContextMenuState
- * @typedef {{ id: string, query: string, highlight: number }} OpenDropdown
+ * @typedef {{ id: string, query: string, highlight: number, reveal?: boolean, preview?: boolean }} OpenDropdown
  * @typedef {{ id: number, message: string, tone: "default" | "danger" }} Toast
  * @typedef {{ channel: string, payload: unknown }} DragState
  * @typedef {{ trigger: string, start: number, query: string }} SuggestToken
