@@ -28,6 +28,7 @@ struct FakeHost {
     events: Mutex<BTreeMap<String, Vec<SessionEvent>>>,
     providers: Mutex<Value>,
     projects: Mutex<Value>,
+    project_files: Mutex<Value>,
     kernel: Mutex<Value>,
     plugin_repos: Mutex<Value>,
     devtools: Mutex<Option<Value>>,
@@ -71,6 +72,7 @@ impl FakeHost {
                 Ok(json!({ "plugin_id": "custom.tool", "reloaded": false }))
             }
             (services::PROVIDERS, method) => self.handle_providers(method, input),
+            (services::PROJECTS, "list_files") => Ok(self.project_files.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             (services::PROJECTS, "list") => Ok(self.projects()),
             (services::PROJECTS, "git_status") => Ok(json!({
                 "is_repo": true,
@@ -124,7 +126,18 @@ impl FakeHost {
                 }
                 Ok(state)
             }
-            "resolve_model" => Ok(self.resolve_model()),
+            "resolve_model" => Ok(self.resolve_model(input)),
+            "select_model" | "set_reasoning" => {
+                let mut state = self.providers.lock().unwrap_or_else(|e| e.into_inner());
+                if method == "select_model" {
+                    state["active_provider_id"] = input["provider_id"].clone();
+                    state["active_model"] = input["model"].clone();
+                }
+                if method == "set_reasoning" || !input["reasoning_effort"].is_null() {
+                    state["active_reasoning_effort"] = input["reasoning_effort"].clone();
+                }
+                Ok(state.clone())
+            }
             "test_provider" => Ok(json!({"ok": true, "message": "reachable"})),
             _ => Ok(Value::Null),
         }
@@ -293,12 +306,13 @@ impl FakeHost {
             .clone()
     }
 
-    fn resolve_model(&self) -> Value {
+    fn resolve_model(&self, input: Value) -> Value {
         let state = self.providers();
         json!({
             "config": {
-                "provider": state["active_provider_id"],
-                "model": state["active_model"],
+                "provider": input.get("provider_id").unwrap_or(&state["active_provider_id"]),
+                "model": input.get("model").unwrap_or(&state["active_model"]),
+                "reasoning_effort": input.get("reasoning_effort").filter(|v| !v.is_null()).unwrap_or(&state["active_reasoning_effort"]),
                 "base_url": null,
                 "api_key": null,
                 "max_tokens": null
@@ -1157,7 +1171,7 @@ fn model_dropdown_filters_reasoning_levels_and_hosts_workbench_below_header() {
     let tree = render(&host);
     for needle in [
         "claude-sonnet-4-5 High",
-        "\"title\":\"Thinking Level\"",
+        "\"title\":\"Current model\"",
         "\"subtitle\":\"claude-sonnet-4-5\"",
         "\"id\":\"reasoning-level-auto\"",
         "\"id\":\"reasoning-level-low\"",
@@ -1802,4 +1816,215 @@ fn model_preview_preserves_catalog_labels_and_reports_only_known_capabilities() 
     assert_eq!(detail.tags, ["Vision", "Reasoning"]);
     assert_eq!(green.payload["model"], "suite/green");
     assert_eq!(green.badge.as_deref(), Some("suite"));
+}
+
+fn model_host() -> FakeHost {
+    FakeHost {
+        providers: Mutex::new(json!({
+            "providers": [{
+                "id": "fixture",
+                "label": "Fixture",
+                "protocol": "local",
+                "default_base_url": "",
+                "key_source": "stored",
+                "models": ["first", "second"],
+                "model_labels": {"first": "First", "second": "Second"},
+                "model_reasoning_levels": {"first": ["high"], "second": ["low"]},
+                "model_vision": {"first": true, "second": false}
+            }],
+            "active_provider_id": "fixture",
+            "active_model": "second",
+            "active_reasoning_levels": ["low"],
+            "ready": true
+        })),
+        runtimes: Mutex::new(runtimes(true)),
+        ..FakeHost::default()
+    }
+}
+
+#[test]
+fn model_and_reasoning_are_bound_to_the_original_thread_and_new_default() {
+    let host = model_host();
+    host.seed_studio(json!({"selected_session_id": "a"}));
+    assert!(
+        action(
+            &host,
+            "set_model",
+            json!({"provider_id":"fixture","model":"first"})
+        )
+        .ok
+    );
+    assert!(action(&host, "set_reasoning", json!({"reasoning_effort":"high"})).ok);
+    assert!(
+        action(
+            &host,
+            "set_model",
+            json!({
+                "session_id":"b","provider_id":"fixture","model":"second","reasoning_effort":"low"
+            })
+        )
+        .ok
+    );
+    assert_eq!(host.providers()["active_model"], "second");
+    let tree = render(&host);
+    assert!(tree.contains("First High"));
+    assert!(tree.contains("composer-thread-a"));
+    assert!(tree.contains("reasoning-level-high"));
+    assert!(!tree.contains("reasoning-level-low"));
+    assert!(tree.contains("Attach images only"));
+    let resolved = block_on(crate::providers::resolve(&host));
+    assert_eq!(resolved.config.model, "first");
+}
+
+#[test]
+fn auto_clears_the_last_default_without_rewriting_other_threads() {
+    let host = model_host();
+    host.seed_studio(json!({"selected_session_id": "a"}));
+    assert!(
+        action(
+            &host,
+            "set_model",
+            json!({"provider_id":"fixture","model":"first"})
+        )
+        .ok
+    );
+    assert!(
+        action(
+            &host,
+            "set_model",
+            json!({
+                "session_id":"b","provider_id":"fixture","model":"second","reasoning_effort":"low"
+            })
+        )
+        .ok
+    );
+    assert!(action(&host, "set_reasoning", json!({"reasoning_effort":null})).ok);
+    assert_eq!(host.providers()["active_model"], "first");
+    assert!(host.providers()["active_reasoning_effort"].is_null());
+    host.seed_studio(json!({"selected_session_id":"b"}));
+    assert!(render(&host).contains("Second Low"));
+    assert_eq!(
+        host.store.lock().expect("store")[&("thread_model".into(), "a".into())],
+        json!({"provider_id":"fixture","model":"first","reasoning_effort":null})
+    );
+    host.seed_studio(json!({}));
+    assert!(render(&host).contains("composer-draft"));
+    assert!(
+        action(
+            &host,
+            "set_model",
+            json!({"provider_id":"fixture","model":"second"})
+        )
+        .ok
+    );
+    assert!(render(&host).contains("Second"));
+    host.seed_studio(json!({"selected_session_id":"a"}));
+    assert_eq!(
+        block_on(crate::providers::resolve(&host)).config.model,
+        "first"
+    );
+    assert!(
+        block_on(crate::providers::load_thread_model(&host, "other"))
+            .expect("read")
+            .is_none()
+    );
+}
+
+#[test]
+fn disconnected_composer_routes_setup_and_workspaces_without_submitting() {
+    let host = FakeHost::default();
+    let tree = render(&host);
+    assert!(tree.contains("Connect a model"));
+    assert!(tree.contains(r#""tab":"agents","view":"settings""#));
+    assert!(tree.contains(r#""tab":"workspaces","view":"settings""#));
+    assert!(!tree.contains("conv-send"));
+    assert!(!tree.contains("composer-model-dd"));
+    assert!(!tree.contains("@ for files"));
+    assert!(!tree.contains("/ for commands"));
+    assert!(tree.contains("0% context"));
+}
+
+#[test]
+fn mentions_follow_file_sources_and_running_turn_keeps_context() {
+    let host = model_host();
+    *host.project_files.lock().expect("files") = json!({"entries":[
+        {"path":"notes.md","size_bytes":10,"is_dir":false},
+        {"path":"src","size_bytes":0,"is_dir":true}
+    ]});
+    let tree = render(&host);
+    assert!(tree.contains("@ for files"));
+    assert!(tree.contains("@notes.md "));
+    assert!(!tree.contains("@src "));
+    host.seed_studio(json!({"selected_session_id":"active"}));
+    *host.running.lock().expect("running") = true;
+    let tree = render(&host);
+    assert!(tree.contains("Steer or queue a follow-up…"));
+    assert!(tree.contains("conv-stop"));
+    assert!(tree.contains("0% context"));
+    assert!(!tree.contains("Enter to send"));
+}
+
+#[test]
+fn malformed_uploads_and_non_images_never_send_a_partial_message() {
+    let host = model_host();
+    for payload in [
+        json!({"text":"review","attachments":[{"name":"missing-id"}]}),
+        json!({"text":"review","images":[{"id":"bad","name":"doc","mime_type":"text/plain",
+            "size_bytes":3,"data_base64":"AAAA"}]}),
+    ] {
+        let result = action(&host, "send_prompt", payload);
+        assert!(!result.ok);
+        assert!(result.message.is_some());
+    }
+    assert!(host.runtime_turns.lock().expect("turns").is_empty());
+}
+
+#[test]
+fn unavailable_thread_provider_never_borrows_default_capabilities() {
+    let host = model_host();
+    host.seed_studio(json!({"selected_session_id":"existing"}));
+    block_on(crate::providers::save_thread_model(
+        &host, "existing", "absent", "first", None,
+    ))
+    .expect("save");
+    let view = block_on(crate::providers::load(&host, ""));
+    assert_eq!(view.state.active_provider_id, "absent");
+    assert_eq!(view.state.active_model, "first");
+    assert!(!view.state.ready);
+    assert!(!view.state.active_supports_vision);
+    assert!(view.state.active_reasoning_levels.is_empty());
+    let tree = render(&host);
+    assert!(!tree.contains("conv-send"));
+    assert!(tree.contains("composer-model-dd"));
+    assert!(tree.contains("Connect a model"));
+}
+
+#[test]
+fn legacy_threads_follow_the_default_until_selected_and_draft_actions_stay_unscoped() {
+    let host = model_host();
+    host.seed_studio(json!({"selected_session_id":"existing"}));
+    assert!(
+        action(
+            &host,
+            "set_model",
+            json!({
+                "session_id":null,"provider_id":"fixture","model":"first"
+            })
+        )
+        .ok
+    );
+    assert!(
+        block_on(crate::providers::load_thread_model(&host, "existing"))
+            .expect("read")
+            .is_none()
+    );
+    assert_eq!(
+        block_on(crate::providers::load(&host, ""))
+            .state
+            .active_model,
+        "first"
+    );
+    assert!(action(&host, "set_reasoning", json!({"reasoning_effort":"high"})).ok);
+    let previous = block_on(crate::providers::load_thread_model(&host, "existing")).expect("read");
+    assert_eq!(previous.expect("selection").model, "first");
 }

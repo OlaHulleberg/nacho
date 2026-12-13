@@ -5,7 +5,7 @@ mod turns;
 
 use nacho_contracts::projects::{AddProjectReq, ProjectInfo, SelectProjectReq};
 use nacho_contracts::providers::{
-    SaveProviderReq, SelectModelReq, SetPermissionModeReq, SetReasoningReq, TestProviderReq,
+    ProviderStateRes, SaveProviderReq, SelectModelReq, SetPermissionModeReq, SetReasoningReq, TestProviderReq,
     TestProviderRes,
 };
 use nacho_contracts::runtime::{SetDefaultRuntimeReq, SetThreadRuntimeReq};
@@ -132,7 +132,12 @@ async fn thread_action<H: Host>(
     request: &UiActionReq,
 ) -> Result<UiActionRes, HostError> {
     match request.action_id.as_str() {
-        "send_prompt" => send_prompt(host, &request.payload).await,
+        "send_prompt" => {
+            if let Err(message) = attachments::validate(&request.payload) {
+                return Ok(failed(message.into()));
+            }
+            send_prompt(host, &request.payload).await
+        }
         "send_quick_prompt" => quick_prompt(host, &request.payload).await,
         "stop_turn" => stop_turn(host).await,
         "resume" => resume(host).await,
@@ -327,7 +332,7 @@ async fn save_provider<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
     let Some(provider_id) = provider_id_from_payload(payload) else {
         return Ok(failed("missing provider_id".to_owned()));
     };
-    let view = providers::load(host, &provider_id).await;
+    let view = providers::load_for_session(host, &provider_id, None).await;
     let model = view.selected.as_ref().and_then(|provider| {
         if provider.id == view.state.active_provider_id && !view.state.active_model.is_empty() {
             Some(view.state.active_model.clone())
@@ -415,7 +420,7 @@ async fn clear_provider_key<H: Host>(host: &H, payload: &Value) -> Result<UiActi
     let Some(provider_id) = state::payload_string(payload, "provider_id") else {
         return Ok(failed("missing provider_id".to_owned()));
     };
-    let view = providers::load(host, &provider_id).await;
+    let view = providers::load_for_session(host, &provider_id, None).await;
     let label = view
         .selected
         .as_ref()
@@ -438,6 +443,61 @@ async fn clear_provider_key<H: Host>(host: &H, payload: &Value) -> Result<UiActi
     Ok(failed("Could not disconnect provider.".to_owned()))
 }
 
+async fn selection_session<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<Option<String>, HostError> {
+    match payload.get("session_id") {
+        None => Ok(state::load(host).await?.selected_session_id),
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) if !id.trim().is_empty() => Ok(Some(id.clone())),
+        Some(_) => Err(HostError::new(
+            "invalid_session",
+            "Invalid thread selection",
+        )),
+    }
+}
+
+async fn persist_selection<H: Host>(
+    host: &H,
+    session_id: Option<&str>,
+    selected: ProviderStateRes,
+) -> Result<UiActionRes, HostError> {
+    if let Some(id) = session_id {
+        providers::save_thread_model(
+            host,
+            id,
+            &selected.active_provider_id,
+            &selected.active_model,
+            selected.active_reasoning_effort,
+        )
+        .await?;
+    }
+    update(host, |studio| {
+        studio.selected_provider_id = selected.active_provider_id
+    })
+    .await?;
+    Ok(done(json!({
+        "model": selected.active_model,
+        "reasoning_effort": selected.active_reasoning_effort,
+    })))
+}
+
+async fn select_default<H: Host>(
+    host: &H,
+    request: &SelectModelReq,
+) -> Result<ProviderStateRes, HostError> {
+    let selected: ProviderStateRes =
+        call_json(host, services::PROVIDERS, "select_model", request).await?;
+    if request.reasoning_effort.is_none() && selected.active_reasoning_effort.is_some() {
+        let auto = SetReasoningReq {
+            reasoning_effort: None,
+        };
+        return call_json(host, services::PROVIDERS, "set_reasoning", &auto).await;
+    }
+    Ok(selected)
+}
+
 async fn set_model<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let Some(provider_id) = state::payload_string(payload, "provider_id") else {
         return Ok(failed("missing provider_id".to_owned()));
@@ -445,23 +505,49 @@ async fn set_model<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Ho
     let Some(model) = state::payload_string(payload, "model") else {
         return Ok(failed("missing model".to_owned()));
     };
+    let session = selection_session(host, payload).await?;
+    let reasoning_effort = if payload.get("reasoning_effort").is_some() {
+        decode::<SetReasoningReq>(payload.clone())?.reasoning_effort
+    } else {
+        providers::thread_state(host, session.as_deref())
+            .await?
+            .active_reasoning_effort
+    };
     let request = SelectModelReq {
-        provider_id: provider_id.clone(),
-        model: model.clone(),
-        reasoning_effort: None,
+        provider_id,
+        model,
+        reasoning_effort,
         account_id: None,
     };
-    call_json::<_, _, Value>(host, services::PROVIDERS, "select_model", &request).await?;
-    update(host, |studio| studio.selected_provider_id = provider_id).await?;
-    Ok(done(json!({ "model": model })))
+    let selected = select_default(host, &request).await?;
+    persist_selection(host, session.as_deref(), selected).await
 }
 
 async fn set_reasoning<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
-    let request: SetReasoningReq = serde_json::from_value(payload.clone())
-        .map_err(|error| HostError::new("decode", error.to_string()))?;
-    call_json::<_, _, Value>(host, services::PROVIDERS, "set_reasoning", &request).await?;
-    state::emit_updated(host).await?;
-    Ok(done(json!({ "reasoning_effort": request.reasoning_effort })))
+    let request: SetReasoningReq = decode(payload.clone())?;
+    let session = selection_session(host, payload).await?;
+    let choice = match session.as_deref() {
+        Some(id) => providers::load_thread_model(host, id).await?,
+        None => None,
+    };
+    let global = providers::get_state(host).await;
+    let selected = if let Some(choice) = choice
+        && (choice.provider_id != global.active_provider_id || choice.model != global.active_model)
+    {
+        select_default(
+            host,
+            &SelectModelReq {
+                provider_id: choice.provider_id,
+                model: choice.model,
+                reasoning_effort: request.reasoning_effort,
+                account_id: None,
+            },
+        )
+        .await?
+    } else {
+        call_json(host, services::PROVIDERS, "set_reasoning", &request).await?
+    };
+    persist_selection(host, session.as_deref(), selected).await
 }
 
 async fn set_permission_mode<H: Host>(

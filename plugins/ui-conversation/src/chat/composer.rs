@@ -1,9 +1,9 @@
 use nacho_contracts::llm::{PermissionMode, ReasoningEffort};
 use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::ui::{
-    Align, Axis, ButtonVariant, DropdownAction, DropdownItem, DropdownPin, DropdownSegmentOption,
-    DropdownSegmentPicker, DropdownSidePanel, Justify, MenuDivider, MenuPlacement, NodeStyle, SubmitPreview,
-    SuggestGroup, TextSize, UiNode, UiTone,
+    Align, Axis, ButtonVariant, DropdownAction, DropdownItem, DropdownPin, DropdownSidePanel,
+    Justify, MenuDivider, MenuPlacement, NodeStyle, SubmitPreview, SuggestGroup, TextSize, UiNode,
+    UiTone,
 };
 use serde_json::json;
 
@@ -58,23 +58,16 @@ pub(super) struct ComposerData<'a> {
 }
 
 pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
-    let supports_attachments = data.providers.state.active_supports_vision;
+    let state = &data.providers.state;
+    let supports_attachments = state.ready && state.active_supports_vision;
     let attachment_scope = data.attachment_scope.map(str::to_owned);
-    let attachment_hint = if attachment_scope.is_some() {
-        Some("Attach files (or paste / drop)".to_owned())
-    } else if !data.providers.state.ready {
-        Some("Connect a vision-capable model to attach images".to_owned())
-    } else if supports_attachments {
-        Some("Attach images (or paste / drop)".to_owned())
-    } else {
-        let model = providers::split_model_display(&data.providers.state.active_model).0;
-        Some(format!("{model} does not support image attachments"))
+    let attachment_hint = match (attachment_scope.is_some(), supports_attachments) {
+        (true, true) => "Attach images or upload files where supported",
+        (true, false) => "File uploads only. Choose a vision model for images.",
+        (false, true) => "Attach images only (PNG, JPEG, WebP or GIF up to 10 MB)",
+        (false, false) => "Choose a vision model to attach images",
     };
-    let placeholder = if data.running {
-        "Send a follow-up to steer the current turn..."
-    } else {
-        "Ask anything, @ to mention files, / for commands"
-    };
+    let placeholder = super::suggest::placeholder(data.running, data.suggest);
     let card = UiNode::Composer {
         field_id: "prompt".to_owned(),
         placeholder: placeholder.to_owned(),
@@ -83,7 +76,7 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
         action_id: "send_prompt".to_owned(),
         supports_attachments,
         attachment_scope,
-        attachment_hint,
+        attachment_hint: Some(attachment_hint.into()),
         bottom_left: composer_left(data.providers),
         bottom_right: composer_right(data.running, data.providers),
         suggest: data.suggest.to_vec(),
@@ -92,7 +85,11 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(6),
+            key: Some(match &data.providers.session_id {
+                Some(id) => format!("composer-thread-{id}"),
+                None => "composer-draft".into(),
+            }),
+            gap: Some(8),
             ..NodeStyle::default()
         },
         vec![card, strip],
@@ -100,6 +97,10 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
 }
 
 fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
+    let items = model_choice_items(providers, "composer-model");
+    if items.is_empty() {
+        return Vec::new();
+    }
     let label = providers::model_label(&providers.state);
     let icon = providers::active_provider_icon(&providers.state);
     let model = Dropdown::new("composer-model-dd", label.as_str())
@@ -109,7 +110,7 @@ fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
         .header_action(model_refresh_action(providers))
         .on_open_action(model_sync_stale_action(providers))
         .rail_action(model_configure_action())
-        .items(model_choice_items(providers, "composer-model"))
+        .items(items)
         .side_panel(reasoning_side_panel(providers))
         .build();
     vec![model]
@@ -127,6 +128,25 @@ fn composer_right(running: bool, providers: &ProvidersView) -> Vec<UiNode> {
             .build();
         controls.push(perm);
     }
+    if running {
+        controls.push(
+            Action::new("conv-stop", SERVICE, "stop_turn")
+                .icon("square")
+                .tooltip("Stop generating")
+                .variant(ButtonVariant::CircleStop)
+                .build(),
+        );
+    }
+    if !providers.state.ready {
+        controls.push(
+            Action::new("composer-connect-model", "service.ui.shell", "set_view")
+                .label("Connect a model")
+                .variant(ButtonVariant::Primary)
+                .payload(json!({ "view": "settings", "tab": "agents" }))
+                .build(),
+        );
+        return controls;
+    }
     let send = Action::new("conv-send", SERVICE, "send_prompt")
         .icon("arrow-up")
         .tooltip(if running {
@@ -137,16 +157,7 @@ fn composer_right(running: bool, providers: &ProvidersView) -> Vec<UiNode> {
         .variant(ButtonVariant::CircleSend)
         .fields(&["prompt"])
         .build();
-    if !running {
-        controls.push(send);
-        return controls;
-    }
-    let stop = Action::new("conv-stop", SERVICE, "stop_turn")
-        .icon("square")
-        .tooltip("Stop generating")
-        .variant(ButtonVariant::CircleStop)
-        .build();
-    controls.extend([stop, send]);
+    controls.push(send);
     controls
 }
 
@@ -206,7 +217,11 @@ fn context_strip_right(runtimes: &RuntimeView, context: &str) -> UiNode {
         .disabled(runtimes.active.readiness == RuntimeReadiness::SettingUp)
         .build();
     }
-    nodes::text(context, TextSize::Xs, UiTone::Muted)
+    let readout = match context {
+        "Enter to send" | "" => "0% context",
+        value => value,
+    };
+    nodes::text(readout, TextSize::Xs, UiTone::Muted)
 }
 
 fn runtime_items(runtimes: &RuntimeView) -> Vec<DropdownItem> {
@@ -313,7 +328,7 @@ fn no_workspace_item(active: bool) -> DropdownItem {
 fn manage_workspaces_item() -> DropdownItem {
     DropdownItem {
         id: "composer-project-manage".to_owned(),
-        label: "Manage workspaces...".to_owned(),
+        label: "Manage workspaces…".to_owned(),
         subtitle: None,
         icon: Some("sliders-horizontal".to_owned()),
         badge: None,
@@ -329,7 +344,7 @@ fn manage_workspaces_item() -> DropdownItem {
         service: "service.ui.shell".to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "set_view".to_owned(),
-        payload: json!({ "view": "settings", "tab": "agents" }),
+        payload: json!({ "view": "settings", "tab": "workspaces" }),
         pin: None,
     }
 }
@@ -343,10 +358,12 @@ pub(crate) fn model_choice_items(providers: &ProvidersView, prefix: &str) -> Vec
                 .provider_icon
                 .clone()
                 .or_else(|| Some("sparkles".to_owned()));
-            let pinned = providers::is_pinned(&providers.pinned, &choice.provider_id, &choice.model);
+            let pinned =
+                providers::is_pinned(&providers.pinned, &choice.provider_id, &choice.model);
             let payload = json!({
                 "provider_id": &choice.provider_id,
-                "model": &choice.model
+                "model": &choice.model,
+                "session_id": &providers.session_id,
             });
             let (group, group_icon, subgroup, subgroup_icon) =
                 model_item_grouping(&choice, providers.engine.as_ref(), &icon);
@@ -406,7 +423,12 @@ fn model_item_grouping(
             icon.clone(),
         );
     }
-    (Some(choice.provider_label.clone()), icon.clone(), None, None)
+    (
+        Some(choice.provider_label.clone()),
+        icon.clone(),
+        None,
+        None,
+    )
 }
 
 fn model_refresh_action(providers: &ProvidersView) -> Option<DropdownAction> {
@@ -458,26 +480,31 @@ fn model_configure_action() -> DropdownAction {
 }
 
 pub(crate) fn reasoning_side_panel(providers: &ProvidersView) -> Option<DropdownSidePanel> {
-    let supported = &providers.state.active_reasoning_levels;
-    if supported.is_empty() && !providers.state.ready {
+    if !providers.state.ready {
         return None;
     }
-    let active = providers.state.active_reasoning_effort;
-    let subtitle = (!providers.state.active_model.is_empty())
-        .then(|| providers::active_model_display(&providers.state));
-    let mut items = Vec::new();
-    if !supported.is_empty() {
-        items.push(reasoning_item(None, "auto", active));
+    let supported = &providers.state.active_reasoning_levels;
+    let items = if supported.is_empty() {
+        permission_dropdown_items(providers)
+    } else {
+        let active = providers.state.active_reasoning_effort;
+        let session = providers.session_id.as_deref();
+        let mut items = vec![reasoning_item(None, "auto", active, session)];
         for &effort in supported {
-            items.push(reasoning_item(Some(effort), reasoning_key(effort), active));
+            items.push(reasoning_item(
+                Some(effort),
+                reasoning_key(effort),
+                active,
+                session,
+            ));
         }
-    }
-    let footer_picker = providers.state.ready.then(|| permissions_picker(providers));
+        items
+    };
     Some(DropdownSidePanel {
-        title: "Thinking Level".to_owned(),
-        subtitle,
+        title: "Current model".to_owned(),
+        subtitle: Some(providers::active_model_display(&providers.state)),
         items,
-        footer_picker,
+        footer_picker: None,
     })
 }
 
@@ -503,34 +530,6 @@ fn permission_mode_meta(mode: PermissionMode) -> (&'static str, &'static str, &'
             "Allow commands and edits without prompts.",
             "shield-off",
         ),
-    }
-}
-
-fn permissions_picker(providers: &ProvidersView) -> DropdownSegmentPicker {
-    let active = providers.state.active_permission_mode;
-    let supported = &providers.state.active_permission_modes;
-    let options = PermissionMode::ALL
-        .into_iter()
-        .map(|mode| {
-            let (label, description, icon) = permission_mode_meta(mode);
-            let allowed = supported.is_empty() || supported.contains(&mode);
-            DropdownSegmentOption {
-                id: format!("permission-mode-{}", mode.as_str()),
-                label: label.to_owned(),
-                description: description.to_owned(),
-                icon: icon.to_owned(),
-                active: active == mode,
-                disabled: !allowed,
-                service: SERVICE.to_owned(),
-                plugin_id: ID.to_owned(),
-                action_id: "set_permission_mode".to_owned(),
-                payload: json!({ "mode": mode }),
-            }
-        })
-        .collect();
-    DropdownSegmentPicker {
-        title: "Permissions".to_owned(),
-        options,
     }
 }
 
@@ -581,10 +580,11 @@ fn reasoning_item(
     effort: Option<ReasoningEffort>,
     key: &str,
     active: Option<ReasoningEffort>,
+    session_id: Option<&str>,
 ) -> DropdownItem {
     DropdownItem {
         id: format!("reasoning-level-{key}"),
-        label: providers::reasoning_label(effort).to_owned(),
+        label: format!("Thinking · {}", providers::reasoning_label(effort)),
         subtitle: None,
         icon: None,
         badge: None,
@@ -600,10 +600,7 @@ fn reasoning_item(
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "set_reasoning".to_owned(),
-        payload: json!({ "reasoning_effort": effort }),
+        payload: json!({ "reasoning_effort": effort, "session_id": session_id }),
         pin: None,
     }
 }
-
-
-

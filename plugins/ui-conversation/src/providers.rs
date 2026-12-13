@@ -2,13 +2,16 @@ use nacho_contracts::agent::AgentEngineDescriptor;
 use nacho_contracts::llm::{ModelConfig, ReasoningEffort};
 use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes, ResolveModelRes};
 use nacho_contracts::services;
+use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::host::{Host, call_json};
+use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::state;
 
 pub(crate) struct ProvidersView {
     pub state: ProviderStateRes,
+    pub session_id: Option<String>,
     pub selected: Option<ProviderPreset>,
     pub pinned: Vec<String>,
     pub engine: Option<AgentEngineDescriptor>,
@@ -53,19 +56,142 @@ pub(crate) async fn get_state<H: Host>(host: &H) -> ProviderStateRes {
         .unwrap_or_else(|_| fallback())
 }
 
+const THREAD_MODEL: &str = "thread_model";
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct ThreadModel {
+    pub provider_id: String,
+    pub model: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+pub(crate) async fn load_thread_model<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<Option<ThreadModel>, HostError> {
+    let request = KvGetReq {
+        namespace: THREAD_MODEL.into(),
+        key: session_id.into(),
+    };
+    let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
+    response.value.map(decode).transpose()
+}
+
+pub(crate) async fn save_thread_model<H: Host>(
+    host: &H,
+    session_id: &str,
+    provider_id: &str,
+    model: &str,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> Result<(), HostError> {
+    let request = KvPutReq {
+        namespace: THREAD_MODEL.into(),
+        key: session_id.into(),
+        value: encode(&ThreadModel {
+            provider_id: provider_id.into(),
+            model: model.into(),
+            reasoning_effort,
+        })?,
+    };
+    call_void(host, services::STORAGE, "kv_put", &request).await
+}
+
+pub(crate) async fn thread_state<H: Host>(
+    host: &H,
+    session_id: Option<&str>,
+) -> Result<ProviderStateRes, HostError> {
+    let mut state = get_state(host).await;
+    if let Some(id) = session_id
+        && let Some(choice) = load_thread_model(host, id).await?
+    {
+        overlay_model(host, &mut state, choice).await;
+    }
+    Ok(state)
+}
+
+async fn overlay_model<H: Host>(host: &H, state: &mut ProviderStateRes, choice: ThreadModel) {
+    let same_provider = state.active_provider_id == choice.provider_id;
+    if same_provider && state.active_model == choice.model {
+        state.active_reasoning_effort = choice.reasoning_effort;
+        return;
+    }
+    if !same_provider {
+        state.active_account_id = None;
+    }
+    let preset = state.providers.iter().find(|p| p.id == choice.provider_id);
+    state.ready = preset.is_some_and(|p| ready(p) && p.models.contains(&choice.model));
+    state.active_permission_modes = preset
+        .map(|p| p.supported_permission_modes.clone())
+        .unwrap_or_default();
+    if let Some(first) = state.active_permission_modes.first()
+        && !state
+            .active_permission_modes
+            .contains(&state.active_permission_mode)
+    {
+        state.active_permission_mode = *first;
+    }
+    let levels = preset.and_then(|p| p.model_reasoning_levels.get(&choice.model));
+    let vision = preset
+        .and_then(|p| p.model_vision.get(&choice.model))
+        .copied();
+    let inferred = if state.ready
+        && (vision.is_none() || levels.is_none() && choice.reasoning_effort.is_some())
+    {
+        resolve_choice(host, &choice).await.filter(|res| res.ready)
+    } else {
+        None
+    };
+    state.active_supports_vision = state.ready
+        && vision.unwrap_or_else(|| inferred.as_ref().is_some_and(|res| res.supports_vision));
+    state.active_reasoning_levels = levels.cloned().unwrap_or_else(|| {
+        inferred
+            .and_then(|res| res.config.reasoning_effort)
+            .into_iter()
+            .collect()
+    });
+    state.active_provider_id = choice.provider_id;
+    state.active_model = choice.model;
+    state.active_reasoning_effort = choice.reasoning_effort;
+}
+
+async fn resolve_choice<H: Host>(host: &H, choice: &ThreadModel) -> Option<ResolveModelRes> {
+    let mut response: ResolveModelRes =
+        call_json(host, services::PROVIDERS, "resolve_model", choice)
+            .await
+            .ok()?;
+    if response.config.model != choice.model {
+        return None;
+    }
+    if choice.reasoning_effort.is_none() {
+        response.config.reasoning_effort = None;
+    }
+    Some(response)
+}
+
 pub(crate) async fn load<H: Host>(host: &H, selected_id: &str) -> ProvidersView {
-    let state = get_state(host).await;
+    let session_id = state::load(host)
+        .await
+        .ok()
+        .and_then(|studio| studio.selected_session_id);
+    load_for_session(host, selected_id, session_id).await
+}
+
+pub(crate) async fn load_for_session<H: Host>(
+    host: &H,
+    selected_id: &str,
+    session_id: Option<String>,
+) -> ProvidersView {
+    let state = thread_state(host, session_id.as_deref())
+        .await
+        .unwrap_or_else(|_| fallback());
     let selected = pick(&state, selected_id);
     let pinned = state::load_pinned_models(host).await;
-    let engine = call_json::<_, _, AgentEngineDescriptor>(
-        host,
-        services::LOOP,
-        "describe",
-        &Value::Null,
-    )
-    .await
-    .ok();
+    let engine =
+        call_json::<_, _, AgentEngineDescriptor>(host, services::LOOP, "describe", &Value::Null)
+            .await
+            .ok();
     ProvidersView {
+        session_id,
         state,
         selected,
         pinned,
@@ -190,7 +316,7 @@ pub(crate) fn choices(state: &ProviderStateRes) -> Vec<ModelChoice> {
             &mut engine_choices
         };
         for model in &provider.models {
-            if seen.insert((provider.id.as_str(), model.as_str())) {
+            if !model.trim().is_empty() && seen.insert((provider.id.as_str(), model.as_str())) {
                 let model_label = provider
                     .model_labels
                     .get(model)
@@ -214,22 +340,40 @@ pub(crate) fn choices(state: &ProviderStateRes) -> Vec<ModelChoice> {
 }
 
 pub(crate) async fn resolve<H: Host>(host: &H) -> Resolved {
-    if let Ok(response) = call_json::<_, _, ResolveModelRes>(
-        host,
-        services::PROVIDERS,
-        "resolve_model",
-        &Value::Null,
-    )
-    .await
+    let Ok(studio) = state::load(host).await else {
+        return not_ready();
+    };
+    resolve_for_session(host, studio.selected_session_id.as_deref()).await
+}
+
+pub(crate) async fn resolve_for_session<H: Host>(host: &H, session_id: Option<&str>) -> Resolved {
+    if let Some(id) = session_id {
+        match load_thread_model(host, id).await {
+            Ok(Some(choice)) => {
+                return resolve_choice(host, &choice)
+                    .await
+                    .map_or_else(not_ready, resolved);
+            }
+            Err(_) => return not_ready(),
+            Ok(None) => {}
+        }
+    }
+    if let Ok(response) =
+        call_json::<_, _, ResolveModelRes>(host, services::PROVIDERS, "resolve_model", &Value::Null)
+            .await
     {
-        return Resolved {
-            config: response.config,
-            supports_vision: response.supports_vision,
-            context_window: response.context_window,
-            ready: response.ready,
-        };
+        return resolved(response);
     }
     fallback_resolve(host).await
+}
+
+fn resolved(response: ResolveModelRes) -> Resolved {
+    Resolved {
+        config: response.config,
+        supports_vision: response.supports_vision,
+        context_window: response.context_window,
+        ready: response.ready,
+    }
 }
 
 async fn fallback_resolve<H: Host>(host: &H) -> Resolved {
