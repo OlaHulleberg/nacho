@@ -27,6 +27,8 @@ struct FakeHost {
     shell_calls: Mutex<Vec<String>>,
     emitted: Mutex<Vec<String>>,
     limits_res: Mutex<Option<UsageLimitsRes>>,
+    active_services: Mutex<Option<Vec<String>>>,
+    usage_providers: Mutex<BTreeMap<String, Option<UsageLimitsRes>>>,
     pricing: Mutex<Option<ModelPricing>>,
     catalog_calls: Mutex<usize>,
     active_view: Mutex<String>,
@@ -69,11 +71,25 @@ impl FakeHost {
                 self.shell_calls.lock().unwrap().push(method.to_owned());
                 Ok(Value::Null)
             }
+            (services::KERNEL_CONTROL, "status") => {
+                let active = self.active_services.lock().unwrap().clone();
+                match active {
+                    Some(list) => Ok(json!({ "active_services": list })),
+                    None => Err(HostError::new("unavailable", "kernel_control unavailable")),
+                }
+            }
             (services::ACP_REMOTE, "read_usage_limits") => {
                 let res = self.limits_res.lock().unwrap().clone();
                 match res {
                     Some(r) => encode(&r),
                     None => Err(HostError::new("unavailable", "acp_remote disabled")),
+                }
+            }
+            (svc, "read_usage_limits") if svc.starts_with(services::USAGE_LIMITS_PREFIX) => {
+                let entry = self.usage_providers.lock().unwrap().get(svc).cloned();
+                match entry {
+                    Some(Some(r)) => encode(&r),
+                    _ => Err(HostError::new("unavailable", "usage provider failed")),
                 }
             }
             (services::MODEL_CATALOG, "lookup") => {
@@ -612,4 +628,96 @@ fn refresh_limits_with_harness_id_merges_without_overwriting_other_harnesses() {
     assert_eq!(stored.snapshots[0].plan.as_deref(), Some("team"));
     assert_eq!(stored.snapshots[1].source_id, "acp_beta");
     assert_eq!(stored.snapshots[1].plan.as_deref(), Some("max"));
+}
+
+#[test]
+fn dynamic_discovery_combines_usage_limit_providers_deduplicates_and_degrades_cleanly() {
+    let host = FakeHost::default();
+    let now = crate::host::now_ms();
+    *host.active_services.lock().unwrap() = Some(vec![
+        services::ACP_REMOTE.to_owned(),
+        "service.usage_limits.provider_a".to_owned(),
+        "service.usage_limits.provider_b".to_owned(),
+        "service.usage_limits.failing".to_owned(),
+    ]);
+    *host.limits_res.lock().unwrap() = Some(UsageLimitsRes {
+        snapshots: vec![UsageLimitSnapshot {
+            source_id: "acp_alpha".to_owned(),
+            source_label: "Alpha".to_owned(),
+            host_id: "local".to_owned(),
+            checked_at_ms: now,
+            windows: vec![UsageLimitWindow {
+                id: "session".to_owned(),
+                kind: UsageWindowKind::Session,
+                label: "Session".to_owned(),
+                used_percent: 20.0,
+                window_duration_mins: Some(300),
+                resets_at_ms: Some(now + 3_600_000),
+            }],
+            ..UsageLimitSnapshot::default()
+        }],
+    });
+    let mut map = host.usage_providers.lock().unwrap();
+    map.insert(
+        "service.usage_limits.provider_a".to_owned(),
+        Some(UsageLimitsRes {
+            snapshots: vec![
+                UsageLimitSnapshot {
+                    source_id: "provider_a".to_owned(),
+                    source_label: "Provider A".to_owned(),
+                    host_id: "direct".to_owned(),
+                    checked_at_ms: now,
+                    windows: vec![UsageLimitWindow {
+                        id: "rolling".to_owned(),
+                        kind: UsageWindowKind::Session,
+                        label: "5-hour rolling".to_owned(),
+                        used_percent: 30.0,
+                        window_duration_mins: Some(300),
+                        resets_at_ms: Some(now + 7_200_000),
+                    }],
+                    ..UsageLimitSnapshot::default()
+                },
+                UsageLimitSnapshot {
+                    source_id: "acp_alpha".to_owned(),
+                    source_label: "Alpha Duplicate".to_owned(),
+                    host_id: "local".to_owned(),
+                    checked_at_ms: now,
+                    windows: Vec::new(),
+                    ..UsageLimitSnapshot::default()
+                },
+            ],
+        }),
+    );
+    map.insert(
+        "service.usage_limits.provider_b".to_owned(),
+        Some(UsageLimitsRes {
+            snapshots: Vec::new(),
+        }),
+    );
+    map.insert("service.usage_limits.failing".to_owned(), None);
+    drop(map);
+
+    let refreshed: UsageLimitsRes =
+        serde_json::from_value(usage_call(&host, "refresh_limits", Value::Null)).unwrap();
+    assert_eq!(refreshed.snapshots.len(), 2);
+    let alpha = refreshed
+        .snapshots
+        .iter()
+        .find(|s| s.source_id == "acp_alpha")
+        .unwrap();
+    assert_eq!(alpha.windows.len(), 1);
+    let provider_a = refreshed
+        .snapshots
+        .iter()
+        .find(|s| s.source_id == "provider_a")
+        .unwrap();
+    assert_eq!(provider_a.host_id, "direct");
+    assert_eq!(provider_a.windows[0].used_percent, 30.0);
+
+    *host.active_services.lock().unwrap() = Some(vec![services::STORAGE.to_owned()]);
+    let empty_res: UsageLimitsRes =
+        serde_json::from_value(usage_call(&host, "refresh_limits", Value::Null)).unwrap();
+    assert!(empty_res.snapshots.is_empty());
+    let state = block_on(crate::store::load_state(&host));
+    assert!(!state.status_is_error);
 }

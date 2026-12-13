@@ -1,12 +1,14 @@
 use nacho_contracts::llm::{CompleteReq, CompleteRes};
 use nacho_contracts::providers::RegisterProviderReq;
 use nacho_contracts::services;
+use nacho_contracts::usage::READ_USAGE_LIMITS_METHOD;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, decode, encode};
-use crate::manifest::SERVICE;
+use crate::manifest::{SERVICE, USAGE_LIMITS_SERVICE};
 use crate::preset;
 use crate::session;
+use crate::usage;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     register(host, preset::preset()).await
@@ -26,6 +28,12 @@ pub(crate) async fn dispatch<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    if service == USAGE_LIMITS_SERVICE {
+        return match method {
+            READ_USAGE_LIMITS_METHOD => usage::read_usage_limits(host, input).await,
+            _ => Err(unknown(service, method)),
+        };
+    }
     if service != SERVICE {
         return Err(unknown(service, method));
     }
@@ -78,7 +86,7 @@ fn uses_anthropic_protocol(model: &str) -> bool {
         || matches!(model, "minimax-m2.7" | "minimax-m3")
 }
 
-fn inference_root(configured_base: Option<&str>) -> String {
+pub(crate) fn inference_root(configured_base: Option<&str>) -> String {
     let Some(raw) = configured_base
         .map(str::trim)
         .filter(|value| !value.is_empty())

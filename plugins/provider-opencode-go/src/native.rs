@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
-use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
+use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, USAGE_LIMITS_SERVICE, VERSION};
 
 pub struct ProviderOpencodeGoNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -79,6 +79,7 @@ impl PluginInstance for ProviderOpencodeGoNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(SERVICE)?;
+            let _ = ctx.provide_service(USAGE_LIMITS_SERVICE)?;
             let host = ContextHost { ctx: ctx.clone() };
             api::mount(&host).await.map_err(kernel_error)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);

@@ -36,6 +36,7 @@ pub mod services {
     pub const APP_UPDATE: &str = "service.app_update";
     pub const UPDATE_PROVIDER_PREFIX: &str = "service.update_provider.";
     pub const USAGE: &str = "service.usage";
+    pub const USAGE_LIMITS_PREFIX: &str = "service.usage_limits.";
 }
 
 pub mod topics {

@@ -45,3 +45,8 @@ These rules are mandatory for all humans and coding agents working in this repos
   - `max_struct_bools <= 2`
   - `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` denied outside tests
 - Always run plugin tests with `--features native` for touched plugins, `crates/nacho-gpui` Clippy + tests when touching GPUI, plus `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`.
+
+## 5. Officially Documented APIs & Native Protocols Only (Usage Limits & Integrations)
+
+- Usage-limit providers and external integrations MUST **ONLY** query officially documented public REST endpoints explicitly intended for clients (for example, OpenCode Go's `GET https://opencode.ai/inference/go/v1/usage`, documented at `https://opencode.ai/docs/go/#usage`) or native local CLI/ACP protocols.
+- **NEVER** call undocumented or internal subscription endpoints, scrape web dashboards, or spoof first-party client headers or tokens. Many subscription plans prohibit direct undocumented polling and will suspend or ban user accounts.

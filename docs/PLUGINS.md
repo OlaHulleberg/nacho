@@ -143,6 +143,7 @@ All service keys are defined in `nacho_contracts::services`:
 |---|---|---|
 | `service.storage` | `kv_get`, `kv_put`, `kv_delete`, `kv_list`, `log_append`, `log_read` | Persistent SQLite KV store (namespaced) & append-only event logs. |
 | `service.update_provider.*` | `list`, `check`, `apply`, optional `dismiss` | Companion artifacts managed by a plugin. |
+| `service.usage_limits.*` | `read_usage_limits` | Generic rate-limit / quota provider discovered dynamically by `nacho.usage`. |
 | `service.timer` | `schedule`, `cancel`, `cancel_owner` | Bounded one-shot wakeups (`50ms..24h`, max `64` per owner) emitting events onto the kernel bus; auto-cancelled when the owning plugin is disabled, unloaded, or hot-swapped. |
 | `service.ui` | `register_surface`, `register_provider`, `register_keybindings`, `set_theme_patch`, `set_layout_patch`, `unregister_plugin`, `get_snapshot`, `dispatch_action` | Pure replace window-root UI registry, keyboard shortcuts, themes, and window chrome (`use_system_titlebar`). |
 | `service.ui.shell` | `register_slot_provider`, `register_slot_surface`, `register_view`, `register_settings_section`, `register_drawer_tab`, `unregister_plugin`, `list_extensions`, `render_slot`, `get_state` | Optional, replaceable UI Framework plugin (`nacho.ui.shell`) used by bundled & external UI plugins alike. Its `ui_action`s include `select_session { session_id }`, which selects that session, switches to the chat view and emits `ui.updated`; any plugin can send it instead of writing the studio state. `set_view { view }` remembers the view it replaces under the `ui_state` key `previous_view`, and `back` returns to that view if it is still built in or registered, else to `chat`. |
@@ -175,6 +176,17 @@ Declare a unique `service.update_provider.<name>` in your manifest and provide i
 - When `sidebar_only` is true, return only updates that need the shared sidebar slot. Return an empty array if your plugin already renders its own notice. A desktop update takes priority in the shared slot.
 - `check`, `apply` and optional `dismiss` take `ManagedUpdateReq` with the item ID and return `ManagedUpdateRes` with `ok` and an optional `message`. Refresh release metadata on an explicit check. Revalidate the target before installing. For background work, publish `updating` while it runs.
 - Emit `topics::UPDATES_CHANGED` after state changes. The UI reads the current service list again, so disabling or unloading a provider removes its rows.
+
+### Usage Limits Providers
+
+Declare a unique `service.usage_limits.<name>` in your manifest (`nacho_contracts::services::USAGE_LIMITS_PREFIX`) and provide it when mounted. `nacho.usage` discovers active services with that prefix through `service.kernel_control.status` and calls `read_usage_limits` on each one, deduplicating snapshots by `(source_id, host_id)`.
+
+- `read_usage_limits` accepts `ReadUsageLimitsReq` (`harness_id`, `force`) and returns `UsageLimitsRes { snapshots: Vec<UsageLimitSnapshot> }` from `nacho_contracts::usage`.
+- If the provider has no configured credentials, return an empty `UsageLimitsRes { snapshots: vec![] }` cleanly rather than an error. Never leak API keys or tokens in logs, snapshots, or error messages.
+- Respect `force`: cache recent successful responses briefly (e.g. 60 seconds) so repeated UI refreshes do not hammer upstream APIs, and bypass the cache when `force` is `true`.
+- Degrade cleanly on auth or subscription errors (for example, return a snapshot with an empty `windows` list and a concise `detail` string) so other active usage-limit providers continue to load normally.
+
+> **Mandatory API Policy:** Usage-limit providers MUST **ONLY** query officially documented public REST endpoints explicitly intended for clients (such as OpenCode Go's `GET https://opencode.ai/inference/go/v1/usage`, documented at `https://opencode.ai/docs/go/#usage`) or native CLI/ACP local protocols. **NEVER** call undocumented/internal subscription endpoints, scrape web dashboards, or spoof first-party client headers or tokens — many subscription plans forbid direct undocumented polling and will ban accounts.
 
 ---
 

@@ -13,11 +13,17 @@ mod native_tests;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod preset;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod rfc3339;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod session;
 #[cfg(all(test, feature = "native"))]
 mod session_tests;
 #[cfg(all(test, feature = "native"))]
 mod tests;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod usage;
+#[cfg(all(test, feature = "native"))]
+mod usage_tests;
 
 #[cfg(feature = "native")]
 pub use native::ProviderOpencodeGoNativePlugin;

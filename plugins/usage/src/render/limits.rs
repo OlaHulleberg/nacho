@@ -100,12 +100,12 @@ fn empty_limits_state(data: &UsageRenderData<'_>) -> UiNode {
     } else if data.state.refreshed_at_ms.is_some() {
         (
             "No limits reported",
-            "Sign in to a supported harness, then refresh to check again.",
+            "Sign in to a supported provider or harness, then refresh to check again.",
         )
     } else {
         (
             "Check your available quota",
-            "Refresh to read limits from connected harnesses.",
+            "Refresh to read limits from connected providers and harnesses.",
         )
     };
     card(vec![
