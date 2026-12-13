@@ -732,8 +732,7 @@ fn extract_action_toast(res: &Result<UiActionRes, ClientError>) -> Option<(Strin
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty())
-            .map(|m| (m.to_owned(), !action_res.ok))
-            .or_else(|| (!action_res.ok).then(|| ("Action was declined.".to_owned(), true))),
+            .map(|m| (m.to_owned(), !action_res.ok)),
         Err(err) => Some((err.to_string(), true)),
     }
 }
@@ -780,6 +779,21 @@ mod tests {
     use super::*;
     use nacho_contracts::services;
     use nacho_kernel::{BoxFuture, Context as KernelContext, KernelError, Manifest, Payload, PluginInstance};
+
+    #[test]
+    fn action_toasts_respect_silent_rejections_and_explicit_messages() {
+        let toast = |ok, message: Option<&str>| {
+            extract_action_toast(&Ok(UiActionRes {
+                ok,
+                message: message.map(str::to_owned),
+                data: Value::Null,
+            }))
+        };
+        assert_eq!(toast(false, None), None);
+        assert_eq!(toast(false, Some("  ")), None);
+        assert_eq!(toast(false, Some(" Failed ")), Some(("Failed".into(), true)));
+        assert_eq!(toast(true, Some("Saved")), Some(("Saved".into(), false)));
+    }
 
     struct EmptyUiService;
 
