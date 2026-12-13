@@ -145,6 +145,14 @@ pub struct ShellRunReq {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellRunWithLimitsReq {
+    #[serde(flatten)]
+    pub run: ShellRunReq,
+    #[serde(default)]
+    pub max_stdout_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellCancelReq {
     pub session_id: String,
 }
