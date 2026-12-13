@@ -166,7 +166,7 @@ fn descendants_of(root_id: &str, sessions: &[SessionMeta]) -> Vec<SessionMeta> {
     out
 }
 
-pub(crate) fn section(view: &LineageView, icons: &AgentIcons, inspect: bool) -> UiNode {
+pub(crate) fn section(view: &LineageView, icons: &AgentIcons, inspect: Option<&str>) -> UiNode {
     let mut items = Vec::new();
     if !view.running.is_empty() {
         items.push(section_header(view, inspect));
@@ -193,16 +193,16 @@ pub(crate) fn section(view: &LineageView, icons: &AgentIcons, inspect: bool) -> 
     )
 }
 
-fn section_header(view: &LineageView, inspect: bool) -> UiNode {
+fn section_header(view: &LineageView, inspect: Option<&str>) -> UiNode {
     let title = format!("Subagents · {} running", view.running.len());
     let mut children = vec![nodes::text(title, TextSize::Xs, UiTone::Muted)];
-    if inspect {
+    if let Some(session_id) = inspect {
         children.push(
             Action::new("lineage-open-agents", SERVICE, "set_drawer")
                 .icon("arrow-up-right")
                 .tooltip("Inspect agents and swarm")
                 .variant(ButtonVariant::CompactIcon)
-                .payload(json!({"drawer": "agents"}))
+                .payload(json!({"drawer": "agents", "session_id": session_id}))
                 .build(),
         );
     }

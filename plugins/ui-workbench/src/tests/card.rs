@@ -26,7 +26,7 @@ fn check_header_and_scroll(card: &Value) {
     assert!(header.to_string().contains("accent_soft"));
     assert!(header.to_string().contains("workbench-close"));
     let scroll = &card["children"][1];
-    assert_eq!(scroll["id"], "drawer-scroll");
+    assert_eq!(scroll["id"], "drawer-scroll-changes");
     assert_eq!(scroll["style"]["full_height"], false);
     assert_eq!(scroll["style"]["flex_grow"], Value::Null);
     assert_eq!(scroll["style"]["height"], Value::Null);

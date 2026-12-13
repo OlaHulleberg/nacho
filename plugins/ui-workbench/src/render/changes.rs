@@ -1,12 +1,12 @@
-use nacho_contracts::projects::{GitChangedFile, GitDiffRes, GitStatusRes, ProjectInfo};
+use nacho_contracts::projects::{GitChangedFile, GitStatusRes, ProjectInfo};
 use nacho_contracts::ui::{Align, Axis, Justify, NodeStyle, TextSize, UiNode, UiTone};
 use serde_json::json;
 
-use super::{DrawerContext, hint};
+use super::{DrawerContext, files, hint};
 use crate::compute;
 use crate::host::Host;
 use crate::manifest::{ID, SERVICE};
-use crate::nodes::{self, ListEntry};
+use crate::nodes;
 use crate::projects;
 use crate::state::StudioState;
 
@@ -16,33 +16,75 @@ pub(super) async fn panel<H: Host>(
     ctx: &DrawerContext,
 ) -> Vec<UiNode> {
     let Some(project) = &ctx.view.active else {
-        return vec![hint("No workspace selected.")];
+        return vec![hint(
+            "No workspace selected. Choose a workspace in chat to review changes.",
+        )];
     };
-    let Some(status) = &ctx.status else {
-        return vec![hint("No changes available.")];
+    let Some(status) = ctx.status() else {
+        return vec![hint("Unable to load workspace changes.")];
     };
+    if !status.is_repo && status.files.is_empty() {
+        return vec![hint("This workspace is not a Git repository.")];
+    }
+    let selected = status
+        .files
+        .iter()
+        .find(|file| studio.selected_file.as_ref() == Some(&file.path));
     let expanded = studio.changes_expanded || studio.selected_file.is_some();
-    let mut children = vec![changes_toggle_header(project, status, expanded)];
-    if status.files.is_empty() {
-        if expanded {
-            children.push(hint("Working tree clean."));
-        }
+    let mut children = vec![changes_toggle_header(project, status, expanded, studio)];
+    if !expanded {
         return children;
     }
-    if expanded {
-        children.extend(status.files.iter().map(|file| change_item(studio, file)));
-        if let Some(path) = &studio.selected_file {
-            let diff = if ctx.use_remote_diff
-                && let Some(sid) = studio.selected_session_id.as_deref()
-            {
-                compute::remote_git_diff(host, sid, path).await
-            } else {
-                projects::git_diff(host, project, path).await
-            };
-            children.push(diff_node(&diff));
-        }
+    if status.files.is_empty() {
+        children.push(hint("Working tree clean."));
+    }
+    for file in &status.files {
+        let entry = files::item(studio, "change", &file.path);
+        children.push(files::with_status(entry, file).build());
+    }
+    if let Some(file) = selected {
+        let remote = ctx
+            .remote_status
+            .as_ref()
+            .and(studio.selected_session_id.as_deref());
+        children.extend(review(host, project, remote, file).await);
     }
     children
+}
+
+async fn review<H: Host>(
+    host: &H,
+    project: &ProjectInfo,
+    remote: Option<&str>,
+    file: &GitChangedFile,
+) -> Vec<UiNode> {
+    let path = &file.path;
+    if files::untracked(file) {
+        let content = match remote {
+            Some(sid) => projects::snapshot(host, Some(sid)).await.remove(path),
+            None => projects::read_file(host, project, path).await,
+        };
+        return files::preview(path, content);
+    }
+    if file.additions == 0 && file.deletions == 0 {
+        return vec![hint("No line changes reported for this file.")];
+    }
+    let diff = match remote {
+        Some(sid) => compute::remote_git_diff(host, sid, path).await,
+        None => projects::git_diff(host, project, path).await,
+    };
+    if diff.lines.is_empty() {
+        return vec![hint("Patch unavailable.")];
+    }
+    vec![
+        nodes::bold("Unified diff", TextSize::Sm, UiTone::Default),
+        UiNode::DiffView {
+            path: path.clone(),
+            additions: file.additions,
+            deletions: file.deletions,
+            lines: diff.lines,
+        },
+    ]
 }
 
 fn totals(status: &GitStatusRes, expanded: bool) -> UiNode {
@@ -51,6 +93,9 @@ fn totals(status: &GitStatusRes, expanded: bool) -> UiNode {
     } else {
         "chevron-right"
     };
+    if status.total_additions == 0 && status.total_deletions == 0 {
+        return nodes::icon(chevron, 13, UiTone::Muted);
+    }
     nodes::row(
         6,
         vec![
@@ -69,7 +114,12 @@ fn totals(status: &GitStatusRes, expanded: bool) -> UiNode {
     )
 }
 
-fn changes_toggle_header(project: &ProjectInfo, status: &GitStatusRes, expanded: bool) -> UiNode {
+fn changes_toggle_header(
+    project: &ProjectInfo,
+    status: &GitStatusRes,
+    expanded: bool,
+    studio: &StudioState,
+) -> UiNode {
     let title = nodes::row(
         7,
         vec![
@@ -109,41 +159,8 @@ fn changes_toggle_header(project: &ProjectInfo, status: &GitStatusRes, expanded:
         service: SERVICE.to_owned(),
         plugin_id: ID.to_owned(),
         action_id: "toggle_changes".to_owned(),
-        payload: json!({}),
+        payload: json!({"session_id":studio.selected_session_id}),
         children,
         context_menu: Vec::new(),
-    }
-}
-
-fn change_item(studio: &StudioState, file: &GitChangedFile) -> UiNode {
-    let selected = studio.selected_file.as_deref() == Some(file.path.as_str());
-    let metric = format!("+{} -{}", file.additions, file.deletions);
-    ListEntry::new(&format!("change-{}", file.path), &file.path)
-        .icon("file-code")
-        .badge(Some(file.status.as_str()))
-        .trailing(Some(metric.as_str()))
-        .active(selected)
-        .action(SERVICE, "select_file")
-        .payload(json!({ "path": &file.path }))
-        .build()
-}
-
-fn diff_node(diff: &GitDiffRes) -> UiNode {
-    if diff.lines.is_empty() {
-        return UiNode::Card {
-            title: Some("No diff available".to_owned()),
-            tone: UiTone::Muted,
-            children: vec![nodes::text(
-                "This file has no tracked changes.",
-                TextSize::Xs,
-                UiTone::Muted,
-            )],
-        };
-    }
-    UiNode::DiffView {
-        path: diff.path.clone(),
-        additions: diff.additions,
-        deletions: diff.deletions,
-        lines: diff.lines.clone(),
     }
 }

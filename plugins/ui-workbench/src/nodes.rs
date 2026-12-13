@@ -1,9 +1,11 @@
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant, Justify,
-    NodeStyle, ShadowSize, SurfaceBg, TextSize, UiNode, UiTone,
+    LayoutTransition, NodeStyle, ShadowSize, SurfaceBg, TextSize, UiNode, UiTone,
 };
 
 use crate::manifest::ID;
+
+const DRAWER_MS: u32 = 210;
 
 pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
     let card = UiNode::Box {
@@ -16,7 +18,7 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
             shadow: Some(ShadowSize::Sm),
             animation: Some(AnimationSpec {
                 kind: AnimationKind::SlideLeft,
-                duration_ms: 160,
+                duration_ms: DRAWER_MS,
                 easing: AnimationEasing::EaseOut,
                 repeat: false,
                 live: false,
@@ -28,10 +30,15 @@ pub(crate) fn frame(children: Vec<UiNode>) -> UiNode {
     UiNode::Box {
         style: NodeStyle {
             axis: Axis::Vertical,
+            key: Some("workbench-frame".to_owned()),
+            layout_transition: Some(Box::new(LayoutTransition {
+                duration_ms: DRAWER_MS,
+                on_action: None,
+            })),
             width: Some(354),
             full_height: true,
             justify: Some(Justify::Start),
-            padding_x: Some(14),
+            padding_x: Some(12),
             padding_y: Some(16),
             ..NodeStyle::default()
         },

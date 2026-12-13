@@ -8,11 +8,11 @@ use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
 use crate::state::StudioState;
 
-const TAB_HEIGHT: u16 = 28;
-const SEGMENT_INSET: u16 = 3;
+const TAB_HEIGHT: u16 = 32;
+const SEGMENT_INSET: u16 = 4;
 const ROW_HEIGHT: u16 = TAB_HEIGHT + 2 * SEGMENT_INSET;
-const ROW_GAP: u16 = 5;
-const HEADER_INSET: u16 = 9;
+const ROW_GAP: u16 = 4;
+const HEADER_INSET: u16 = 8;
 
 pub(super) fn header(
     studio: &StudioState,
@@ -28,7 +28,7 @@ pub(super) fn header(
     let close = Action::new("workbench-close", "service.ui.shell", "close_drawer")
         .icon("x")
         .tooltip("Close Workbench")
-        .variant(ButtonVariant::CompactIcon)
+        .variant(ButtonVariant::Icon)
         .build();
     let mut rows = vec![nodes::boxed(
         NodeStyle {
@@ -58,7 +58,7 @@ pub(super) fn header(
     nodes::boxed(
         NodeStyle {
             height: Some(height),
-            padding_x: Some(10),
+            padding_x: Some(8),
             padding_y: Some(HEADER_INSET),
             gap: Some(ROW_GAP),
             border: Some(BorderSide::Bottom),
@@ -113,16 +113,16 @@ fn tab(studio: &StudioState, name: &str, icon: &str, label: String) -> UiNode {
             width: (name == "files").then_some(69),
             flex_grow: (name != "files").then_some(1),
             height: Some(TAB_HEIGHT),
-            gap: Some(5),
+            gap: Some(4),
             bg: active.then_some(SurfaceBg::AccentSoft),
-            radius: Some(7),
+            radius: Some(6),
             ..NodeStyle::default()
         },
         active,
         service: SERVICE.into(),
         plugin_id: ID.into(),
         action_id: "set_drawer".into(),
-        payload: json!({"drawer": name}),
+        payload: json!({"drawer": name, "session_id": studio.selected_session_id}),
         children: vec![nodes::icon(icon, 13, tone), title],
         context_menu: Vec::new(),
     }

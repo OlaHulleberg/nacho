@@ -1,9 +1,9 @@
-use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{KvComparePutReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::{services, topics};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::host::{Host, HostError, call_json, call_void, encode};
+use crate::host::{Host, HostError, call_json, call_void, decode};
 
 pub(crate) const NAMESPACE: &str = "ui_state";
 pub(crate) const KEY: &str = "studio";
@@ -13,46 +13,40 @@ pub(crate) const PREV_AGENTS_ALL_KEY: &str = "workbench_prev_agents_all";
 pub(crate) const CHANGES: &str = "changes";
 pub(crate) const CHAT: &str = "chat";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct StudioState {
     pub selected_session_id: Option<String>,
-    pub sidebar_open: bool,
-    pub active_view: String,
+    #[serde(default = "default_drawer")]
     pub drawer: String,
     pub changes_expanded: bool,
     pub selected_file: Option<String>,
-    pub search_query: String,
-    pub selected_provider_id: String,
-    pub settings_tab: String,
-    pub theme_mode: String,
-    #[serde(flatten)]
-    pub preferences: serde_json::Map<String, serde_json::Value>,
-    pub status_banner: Option<String>,
+    #[serde(skip)]
+    original: Option<Value>,
 }
 
-impl Default for StudioState {
-    fn default() -> Self {
-        Self {
-            selected_session_id: None,
-            sidebar_open: true,
-            active_view: CHAT.to_owned(),
-            drawer: CHANGES.to_owned(),
-            changes_expanded: false,
-            selected_file: None,
-            search_query: String::new(),
-            selected_provider_id: String::new(),
-            settings_tab: "agents".to_owned(),
-            theme_mode: "dark".to_owned(),
-            preferences: Default::default(),
-            status_banner: None,
-        }
-    }
+fn default_drawer() -> String {
+    CHANGES.to_owned()
 }
 
 impl StudioState {
     pub(crate) fn drawer_is(&self, name: &str) -> bool {
         self.drawer == name
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.drawer.is_empty() || self.drawer_is("closed")
+    }
+
+    pub(crate) fn accepts(&self, payload: &Value) -> bool {
+        !self.closed()
+            && payload.get("session_id").is_none_or(|session| {
+                session.as_str() == self.selected_session_id.as_deref()
+                    && self.original.as_ref().is_none_or(|value| {
+                        value["active_view"].as_str().unwrap_or(CHAT) == CHAT
+                            && value["focus"] != true
+                    })
+            })
     }
 }
 
@@ -62,20 +56,29 @@ pub(crate) async fn load<H: Host>(host: &H) -> Result<StudioState, HostError> {
         key: KEY.to_owned(),
     };
     let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
-    match response.value {
-        Some(value) => serde_json::from_value(value)
-            .map_err(|error| HostError::new("decode", error.to_string())),
-        None => Ok(StudioState::default()),
-    }
+    let mut studio: StudioState = decode(response.value.clone().unwrap_or_else(|| json!({})))?;
+    studio.original = response.value;
+    Ok(studio)
 }
 
-pub(crate) async fn save<H: Host>(host: &H, state: &StudioState) -> Result<(), HostError> {
-    let request = KvPutReq {
-        namespace: NAMESPACE.to_owned(),
-        key: KEY.to_owned(),
-        value: encode(state)?,
+pub(crate) async fn save<H: Host>(
+    host: &H,
+    studio: StudioState,
+    fields: Value,
+) -> Result<bool, HostError> {
+    let mut value = studio.original.clone().unwrap_or_else(|| json!({}));
+    if let (Some(target), Value::Object(changes)) = (value.as_object_mut(), fields) {
+        target.extend(changes);
+    }
+    let request = KvComparePutReq {
+        write: KvPutReq {
+            namespace: NAMESPACE.to_owned(),
+            key: KEY.to_owned(),
+            value,
+        },
+        expected: studio.original,
     };
-    call_void(host, services::STORAGE, "kv_put", &request).await
+    call_json(host, services::STORAGE, "kv_compare_put", &request).await
 }
 
 pub(crate) async fn load_changes_expanded<H: Host>(host: &H) -> bool {
