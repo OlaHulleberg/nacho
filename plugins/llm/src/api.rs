@@ -47,17 +47,15 @@ async fn registered<T: Transport + Sync>(
     request: &mut CompleteReq,
     provider: &str,
 ) -> Result<CompleteRes, Fault> {
-    if provider.starts_with("service.") {
-        let input = codec::encode(request)?;
-        let value = transport.call(provider, "complete", &input).await?;
-        return Ok(serde_json::from_value(value)?);
+    if provider.starts_with("service.") && provider != services::LLM {
+        return complete_via_service(transport, provider, request).await;
     }
     if let Some(preset) = find_preset(transport, provider).await {
         if request.config.base_url.is_none() && !preset.default_base_url.trim().is_empty() {
             request.config.base_url = Some(preset.default_base_url);
         }
         request.config.provider = preset.protocol;
-        return dispatch_protocol(transport, request).await;
+        return dispatch_protocol(transport, request, &preset.service).await;
     }
     Err(Fault::new(
         "unknown_provider",
@@ -78,18 +76,35 @@ async fn find_preset<T: Transport + Sync>(
         .providers
         .into_iter()
         .find(|preset| {
-            preset.id == provider || preset.service == provider || preset.plugin_id == provider
+            preset.id == provider
+                || preset.protocol == provider
+                || preset.service == provider
+                || preset.plugin_id == provider
         })
+}
+
+async fn complete_via_service<T: Transport + Sync>(
+    transport: &T,
+    service: &str,
+    request: &CompleteReq,
+) -> Result<CompleteRes, Fault> {
+    let input = codec::encode(request)?;
+    let value = transport.call(service, "complete", &input).await?;
+    Ok(serde_json::from_value(value)?)
 }
 
 async fn dispatch_protocol<T: Transport + Sync>(
     transport: &T,
     request: &CompleteReq,
+    service: &str,
 ) -> Result<CompleteRes, Fault> {
     match request.config.provider.as_str() {
         "anthropic" => anthropic::complete(transport, request).await,
         "gemini" => gemini::complete(transport, request).await,
         "openai-compatible" => openai::complete(transport, request).await,
+        _ if service.starts_with("service.") && service != services::LLM => {
+            complete_via_service(transport, service, request).await
+        }
         other => Err(Fault::new(
             "unknown_provider",
             format!("unsupported provider protocol {other}"),

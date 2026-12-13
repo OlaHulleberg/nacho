@@ -11,6 +11,7 @@ use nacho_contracts::acp_remote::{
     AcpModelDiscovery, AcpPermissionBinding, AcpProtocol, AcpUsageLimitsProbe,
 };
 use nacho_contracts::llm::PermissionMode;
+use nacho_contracts::providers::FastModelCandidate;
 use nacho_contracts::services;
 
 #[cfg(feature = "native")]
@@ -41,6 +42,7 @@ pub fn profile() -> AcpHarnessProfile {
         auth: Some(auth_spec()),
         update: Some(update_spec()),
         models: Vec::new(),
+        fast_models: fast_models(),
         model_labels: BTreeMap::new(),
         model_flag: Some("--model".to_owned()),
         model_reasoning_levels: BTreeMap::new(),
@@ -49,6 +51,15 @@ pub fn profile() -> AcpHarnessProfile {
 
 fn launch_spec() -> AcpHarnessLaunchSpec {
     AcpHarnessLaunchSpec {
+        ephemeral_args: vec![
+            "-c".into(),
+            "mcp_servers={}".into(),
+            "-c".into(),
+            "web_search=\"disabled\"".into(),
+            "--disable".into(),
+            "apps".into(),
+        ],
+        ephemeral_thread_params: [("ephemeral".to_owned(), true.into())].into_iter().collect(),
         base_args: vec!["app-server".to_owned()],
         disable_tools_args: vec!["--disable".to_owned(), "shell_tool".to_owned()],
         mcp_delivery: AcpMcpDelivery::TemplatedArgsAndEnv {
@@ -135,4 +146,23 @@ fn update_spec() -> AcpHarnessUpdateSpec {
         }),
         update_command: Some("npm install -g @openai/codex@latest".to_owned()),
     }
+}
+
+fn fast_models() -> Vec<FastModelCandidate> {
+    vec![FastModelCandidate {
+        model: "gpt-6-luna".to_owned(),
+        priority: 900,
+    }]
+}
+
+#[test]
+fn declares_fast_models_in_priority_order() {
+    let preset = crate::profile();
+    let candidates: Vec<_> = preset
+        .fast_models
+        .iter()
+        .map(|candidate| (candidate.model.as_str(), candidate.priority))
+        .collect();
+    assert_eq!(candidates, [("gpt-6-luna", 900),]);
+    assert_eq!(preset.launch.ephemeral_thread_params["ephemeral"], true);
 }

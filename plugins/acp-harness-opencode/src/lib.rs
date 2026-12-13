@@ -12,6 +12,7 @@ use nacho_contracts::acp_remote::{
     AcpMcpDelivery, AcpModelDiscovery, AcpPermissionBinding, AcpProtocol, AcpUsageLimitsProbe,
 };
 use nacho_contracts::llm::PermissionMode;
+use nacho_contracts::providers::FastModelCandidate;
 use nacho_contracts::services;
 
 #[cfg(feature = "native")]
@@ -43,6 +44,7 @@ pub fn profile() -> AcpHarnessProfile {
         auth: Some(auth_spec()),
         update: Some(update_spec()),
         models: Vec::new(),
+        fast_models: fast_models(),
         model_labels: BTreeMap::new(),
         model_flag: None,
         model_reasoning_levels: BTreeMap::new(),
@@ -53,6 +55,12 @@ fn launch_spec() -> AcpHarnessLaunchSpec {
     AcpHarnessLaunchSpec {
         base_args: vec!["acp".to_owned()],
         extra_path_dirs: vec!["~/.opencode/bin".to_owned()],
+        ephemeral_env: BTreeMap::from([(
+            "OPENCODE_CONFIG_CONTENT".into(),
+            serde_json::json!({
+                "permissions": [{"action":"*","resource":"*","effect":"deny"}]
+            }).to_string(),
+        )]),
         disable_tools_env: BTreeMap::from([(
             "OPENCODE_CONFIG_CONTENT".to_owned(),
             permissions::config(PermissionMode::FullAccess),
@@ -130,6 +138,23 @@ fn update_spec() -> AcpHarnessUpdateSpec {
         }),
         update_command: Some(INSTALL.to_owned()),
     }
+}
+
+fn fast_models() -> Vec<FastModelCandidate> {
+    [
+        ("opencode-go/gpt-6-luna", 900),
+        ("opencode-go/claude-haiku-5-5", 800),
+        ("opencode-go/deepseek-v4.1-flash-1017", 720),
+        ("opencode-go/deepseek-v4.1-flash", 700),
+        ("opencode-go/qwen3.8-flash", 600),
+        ("opencode/big-pickle", 400),
+    ]
+    .into_iter()
+    .map(|(model, priority)| FastModelCandidate {
+        model: model.to_owned(),
+        priority,
+    })
+    .collect()
 }
 
 #[cfg(test)]

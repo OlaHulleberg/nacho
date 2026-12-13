@@ -1865,7 +1865,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "llm"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2004,7 +2004,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-harness-claude"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2013,7 +2013,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-harness-codex"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2022,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-harness-opencode"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2032,7 +2032,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-harness-vibe"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2056,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -2323,7 +2323,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-alibaba-token-plan"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-anthropic"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2345,7 +2345,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-deepseek"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2356,7 +2356,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-gemini"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-ollama"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2378,7 +2378,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-openai"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-opencode-go"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-provider-openrouter"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2412,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-providers"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

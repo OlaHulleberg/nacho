@@ -268,6 +268,8 @@ fn preset(id: &str, requires_key: bool) -> ProviderPreset {
         requires_key,
         env_var: None,
         models: vec!["m-one".to_owned(), "m-two".to_owned()],
+        fast_models: Vec::new(),
+        fast_text_ready: false,
         model_labels: BTreeMap::new(),
         key_source: if requires_key {
             KeySource::Missing
@@ -754,4 +756,33 @@ fn permission_mode_updates_and_clamps_to_provider_capabilities() {
         ))
         .is_err()
     );
+}
+
+#[test]
+fn fast_candidates_round_trip_and_readiness_follows_connection() -> Result<(), serde_json::Error> {
+    let host = FakeHost::default();
+    let mut direct = preset("alpha", true);
+    let mut legacy = serde_json::to_value(&direct)?;
+    assert!(legacy.get("fast_models").is_none());
+    legacy
+        .as_object_mut()
+        .map(|obj| obj.remove("fast_text_ready"));
+    assert_eq!(serde_json::from_value::<ProviderPreset>(legacy)?, direct);
+    direct.fast_models = vec![nacho_contracts::providers::FastModelCandidate {
+        model: "m-one".to_owned(),
+        priority: 650,
+    }];
+    register(&host, direct.clone());
+    assert!(!find(&state(&host), "alpha").fast_text_ready);
+    let connected = save(&host, "alpha", Some("test-key"), None, None);
+    assert!(find(&connected, "alpha").fast_text_ready);
+    assert_eq!(find(&connected, "alpha").fast_models, direct.fast_models);
+    let mut remote = preset("beta", false);
+    remote.default_base_url.clear();
+    register(&host, remote.clone());
+    assert!(!find(&state(&host), "beta").fast_text_ready);
+    remote.fast_text_ready = true;
+    register(&host, remote);
+    assert!(find(&state(&host), "beta").fast_text_ready);
+    Ok(())
 }

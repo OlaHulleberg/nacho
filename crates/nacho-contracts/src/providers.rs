@@ -66,6 +66,12 @@ pub enum KeySource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastModelCandidate {
+    pub model: String,
+    pub priority: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderPreset {
     pub id: String,
     #[serde(default)]
@@ -81,6 +87,10 @@ pub struct ProviderPreset {
     pub requires_key: bool,
     pub env_var: Option<String>,
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fast_models: Vec<FastModelCandidate>,
+    #[serde(default)]
+    pub fast_text_ready: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_labels: BTreeMap<String, String>,
     pub key_source: KeySource,

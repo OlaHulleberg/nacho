@@ -1,4 +1,4 @@
-use nacho_contracts::providers::{KeySource, ProviderPreset};
+use nacho_contracts::providers::{FastModelCandidate, KeySource, ProviderPreset};
 
 use crate::manifest::{ID, SERVICE};
 
@@ -16,6 +16,8 @@ pub(crate) fn preset() -> ProviderPreset {
         requires_key: false,
         env_var: None,
         models: Vec::new(),
+        fast_models: fast_models(),
+        fast_text_ready: false,
         model_labels: std::collections::BTreeMap::new(),
         key_source: KeySource::Missing,
         base_url_override: None,
@@ -24,4 +26,14 @@ pub(crate) fn preset() -> ProviderPreset {
         model_vision: Default::default(),
         supported_permission_modes: Vec::new(),
     }
+}
+
+fn fast_models() -> Vec<FastModelCandidate> {
+    [("qwen3:0.6b", 450), ("llama3.2:1b", 400)]
+        .into_iter()
+        .map(|(model, priority)| FastModelCandidate {
+            model: model.to_owned(),
+            priority,
+        })
+        .collect()
 }

@@ -167,3 +167,14 @@ fn unmount_unregisters_the_provider() {
     assert_eq!(call.0, services::PROVIDERS);
     assert_eq!(call.2["id"], json!("gemini"));
 }
+
+#[test]
+fn declares_fast_models_in_priority_order() {
+    let preset = crate::preset::preset();
+    let candidates: Vec<_> = preset
+        .fast_models
+        .iter()
+        .map(|candidate| (candidate.model.as_str(), candidate.priority))
+        .collect();
+    assert_eq!(candidates, [("gemini-2.5-flash-lite", 650),]);
+}

@@ -102,3 +102,27 @@ fn v2_permissions_put_specific_overrides_last() -> serde_json::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn declares_fast_models_in_priority_order() {
+    let preset = crate::profile();
+    let config = &preset.launch.ephemeral_env["OPENCODE_CONFIG_CONTENT"];
+    assert!(config.contains("deny"));
+    assert!(!config.contains("allow"));
+    let candidates: Vec<_> = preset
+        .fast_models
+        .iter()
+        .map(|candidate| (candidate.model.as_str(), candidate.priority))
+        .collect();
+    assert_eq!(
+        candidates,
+        [
+            ("opencode-go/gpt-6-luna", 900),
+            ("opencode-go/claude-haiku-5-5", 800),
+            ("opencode-go/deepseek-v4.1-flash-1017", 720),
+            ("opencode-go/deepseek-v4.1-flash", 700),
+            ("opencode-go/qwen3.8-flash", 600),
+            ("opencode/big-pickle", 400),
+        ]
+    );
+}

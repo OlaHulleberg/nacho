@@ -167,3 +167,26 @@ fn unmount_unregisters_the_provider() {
     assert_eq!(call.0, services::PROVIDERS);
     assert_eq!(call.2["id"], json!("openrouter"));
 }
+
+#[test]
+fn declares_fast_models_in_priority_order() {
+    let preset = crate::preset::preset();
+    let candidates: Vec<_> = preset
+        .fast_models
+        .iter()
+        .map(|candidate| (candidate.model.as_str(), candidate.priority))
+        .collect();
+    assert_eq!(
+        candidates,
+        [
+            ("openai/gpt-6-luna", 900),
+            ("anthropic/claude-haiku-5.5", 800),
+            ("deepseek/deepseek-v4.1-flash-1017", 720),
+            ("deepseek/deepseek-v4.1-flash", 700),
+            ("google/gemini-2.5-flash-lite", 650),
+            ("qwen/qwen3.8-flash", 600),
+            ("z-ai/glm-5.3-flash", 550),
+            ("mistralai/mistral-small", 500),
+        ]
+    );
+}

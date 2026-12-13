@@ -3,6 +3,7 @@ mod acp_stdio;
 mod auth;
 mod auth_parse;
 mod cli_stream;
+mod complete;
 mod drain;
 mod integrations;
 mod integrations_parse;
@@ -130,6 +131,7 @@ pub(crate) fn validate_bind_auth(
 
 pub(crate) fn router(state: ProxyState) -> Router {
     Router::new()
+        .route("/v1/complete", post(complete::handle))
         .route("/v1/turns/stream", post(run_turn_stream))
         .route("/v1/operations/{id}", get(operations::lookup))
         .route("/v1/operations/{id}/stream", get(operations::attach))
@@ -196,6 +198,9 @@ async fn run_turn_stream(
     }
     state.touch_global().await;
     let req = submission.request;
+    if req.ephemeral {
+        return complete::respond(&state, req).await;
+    }
     let operation = if let Some(id) = submission.operation_id {
         match state.operations.access(id.clone(), Some(&req)).await {
             Ok(operations::Entry::New(sender)) => Some((id, sender)),

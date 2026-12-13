@@ -30,10 +30,10 @@ pub(crate) async fn run_cli_stream(
     tx: &mpsc::UnboundedSender<Value>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<String, String> {
-    if req.harness.launch.persistent_stdin_turns {
+    if !req.ephemeral && req.harness.launch.persistent_stdin_turns {
         return crate::persistent_cli::run_persistent_cli(state, req, tx, cancel_rx).await;
     }
-    let resume_id = if req.fresh {
+    let resume_id = if req.ephemeral || req.fresh {
         None
     } else {
         match state.external_id(&req.session_id).await {
@@ -467,6 +467,10 @@ async fn execute_cli_spec(
         match next {
             Ok(Some(line)) => {
                 process_stream_line(state, req, &line, tx, &mut collector).await;
+                if req.ephemeral && collector.lifecycle == TurnLifecycle::Completed {
+                    let _ = child.kill().await;
+                    break;
+                }
             }
             Ok(None) => break,
             Err(e) => return Err(format!("read error: {e}")),
@@ -492,6 +496,7 @@ fn spawn_cli_child(req: &AcpProxyTurnReq, spec: &CliSpec) -> Result<tokio::proce
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
+    crate::complete::apply_env(&mut cmd, req);
     cmd.spawn()
         .map_err(|e| format!("failed to spawn `{}`: {e}", spec.program))
 }
@@ -539,7 +544,7 @@ pub(crate) async fn process_stream_line(
         push_plain_line(trimmed, tx, collector);
         return;
     };
-    if let Some(ext_id) = val
+    if !req.ephemeral && let Some(ext_id) = val
         .get("session_id")
         .or_else(|| val.get("thread_id"))
         .and_then(Value::as_str)

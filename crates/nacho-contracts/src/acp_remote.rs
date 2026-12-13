@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::llm::{ImageAttachment, PermissionMode, ReasoningEffort};
+use crate::providers::FastModelCandidate;
 use crate::usage::UsageLimitWindow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -127,6 +128,12 @@ pub struct AcpPermissionBinding {
 pub struct AcpHarnessLaunchSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub base_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ephemeral_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ephemeral_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub ephemeral_thread_params: serde_json::Map<String, Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resume_prefix_args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -697,6 +704,8 @@ pub struct AcpHarnessProfile {
     pub update: Option<AcpHarnessUpdateSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fast_models: Vec<FastModelCandidate>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -828,6 +837,8 @@ pub struct AcpProxyTurnReq {
     pub system_prompt: Option<String>,
     #[serde(default)]
     pub fresh: bool,
+    #[serde(default)]
+    pub ephemeral: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_session_id: Option<String>,
     pub harness: AcpHarnessProfile,

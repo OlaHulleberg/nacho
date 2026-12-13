@@ -28,6 +28,8 @@ struct FakeHost {
     pool_error: Mutex<Option<HostError>>,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     emitted: Mutex<Vec<String>>,
+    preset: Mutex<Option<nacho_contracts::providers::ProviderPreset>>,
+    warm_endpoint: Mutex<Option<AcpHostEndpoint>>,
     last_proxy_req: Mutex<Option<AcpProxyTurnReq>>,
     last_headers: Mutex<BTreeMap<String, String>>,
     last_extractor: Mutex<Option<SseDeltaExtractor>>,
@@ -119,6 +121,42 @@ impl FakeHost {
         })
     }
 
+    fn warm_grant(&self, input: Value) -> Result<Value, HostError> {
+        assert_eq!(input["ephemeral"], true);
+        assert_eq!(input["harness_id"], "demo-cli");
+        assert!(input.get("session_id").is_none());
+        self.remote_calls.lock().unwrap().push("acp_grant".into());
+        Ok(serde_json::json!({
+            "endpoint":{"host_id":"remote","endpoint_url":sample_http_config().static_http.endpoint_url},
+            "ticket":"temporary", "revision":1, "idle_timeout_secs":60,
+            "expires_at_ms":crate::updates::now_epoch_ms()+30_000, "harness":sample_harness()
+        }))
+    }
+
+    fn pool_operation(&self, input: Value) -> Result<Value, HostError> {
+        let snapshot = self.pool_projection.lock().unwrap().clone();
+        if input["method"] == "list" {
+            assert_eq!(input["input"]["include_catalogs"], true);
+            self.pool_error.lock().unwrap().clone().map_or(Ok(snapshot), Err)
+        } else {
+            assert_eq!(input["include_acp_projection"], true);
+            Ok(serde_json::json!({"result":{"ok":true},"acp_projection":snapshot}))
+        }
+    }
+
+    fn handle_complete(&self, req: nacho_contracts::http::HttpRequest) -> Result<Value, HostError> {
+        let body: Value = serde_json::from_str(req.body.as_deref().unwrap()).unwrap();
+        assert_eq!(req.method, "POST");
+        assert!(body.get("operation_id").is_none());
+        assert!(body.get("tools").is_none());
+        *self.last_proxy_req.lock().unwrap() = Some(serde_json::from_value(body).unwrap());
+        encode(&HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: r#"{"content":"clean answer","finish_reason":"stop"}"#.into(),
+        })
+    }
+
     fn handle_http_request(&self, input: Value) -> Result<Value, HostError> {
         let req: nacho_contracts::http::HttpRequest = serde_json::from_value(input).unwrap();
         if *self.recover_terminal.lock().unwrap() && req.url.contains("/v1/operations/") {
@@ -134,6 +172,9 @@ impl FakeHost {
                     body: "archived".to_owned(),
                 });
             }
+        }
+        if req.url.ends_with("/v1/complete") {
+            return self.handle_complete(req);
         }
         if req.url.ends_with("/v1/models") {
             if let Some(resp) = self.models_response.lock().unwrap().clone() {
@@ -273,15 +314,11 @@ impl Host for FakeHost {
             self.remote_calls.lock().unwrap().push(method.to_owned());
         }
         let out = match (service, method) {
-            (services::RUNTIMES, "pool_operation") => {
-                let snapshot = self.pool_projection.lock().unwrap().clone();
-                if input["method"] == "list" {
-                    assert_eq!(input["input"]["include_catalogs"], true);
-                    self.pool_error.lock().unwrap().clone().map_or(Ok(snapshot), Err)
-                } else {
-                    assert_eq!(input["include_acp_projection"], true);
-                    Ok(serde_json::json!({"result":{"ok":true},"acp_projection":snapshot}))
-                }
+            (services::RUNTIMES, "pool_operation") => self.pool_operation(input),
+            (services::RUNTIMES, "acp_grant") => self.warm_grant(input),
+            (services::RUNTIMES, "acp_release") => {
+                self.remote_calls.lock().unwrap().push(method.into());
+                Ok(Value::Null)
             }
             (services::STORAGE, _) => self.handle_storage(method, input),
             (services::HTTP, "request_stream") => self.handle_stream(input),
@@ -292,17 +329,17 @@ impl Host for FakeHost {
                 }
                 Ok(Value::Null)
             }
-            ("service.acp_host.custom", "peek_endpoint") => Ok(Value::Null),
+            ("service.acp_host.custom", "peek_endpoint") => {
+                encode(&*self.warm_endpoint.lock().unwrap())
+            }
+            (services::PROVIDERS, "register_provider") => {
+                let preset = serde_json::from_value(input["preset"].clone()).unwrap();
+                *self.preset.lock().unwrap() = Some(preset);
+                Ok(Value::Null)
+            }
             ("service.acp_host.custom", "ensure_endpoint") => {
-                let force = input
-                    .get("force_refresh")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let sid = input
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
+                let force = input["force_refresh"] == true;
+                let sid = input["session_id"].as_str().unwrap_or_default().to_owned();
                 self.ensure_refresh_flags.lock().unwrap().push(force);
                 self.ensure_session_ids.lock().unwrap().push(sid);
                 if let Some(err) = self.ensure_endpoint_error.lock().unwrap().clone() {
@@ -399,6 +436,10 @@ fn sample_harness() -> AcpHarnessProfile {
         auth: None,
         update: None,
         models: Vec::new(),
+        fast_models: vec![nacho_contracts::providers::FastModelCandidate {
+            model: "quick".into(),
+            priority: 600,
+        }],
         model_labels: BTreeMap::new(),
         model_flag: None,
         model_reasoning_levels: BTreeMap::new(),
@@ -1831,3 +1872,5 @@ fn cloud_list_retains_harnesses_on_timeout_and_refreshes_after_mutation() {
     assert_eq!(list(Value::Null).unwrap_err().code, "kernel");
     assert!(block_on(crate::cloud::cached(&host, "cloud")).unwrap().is_none());
 }
+
+mod complete;

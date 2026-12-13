@@ -731,6 +731,7 @@ fn pr4_test_harness(base_url: &str) -> AcpHarnessProfile {
             update_command: Some("upgrade-pr4-cli".to_owned()),
         }),
         models: Vec::new(),
+        fast_models: Vec::new(),
         model_labels: BTreeMap::new(),
         model_flag: None,
         model_reasoning_levels: BTreeMap::new(),
