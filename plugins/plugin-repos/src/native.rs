@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nacho_contracts::services;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
@@ -10,12 +11,21 @@ use crate::{api, catalog, store};
 
 pub struct PluginReposNativePlugin {
     ctx: Mutex<Option<Context>>,
+    reset_on_boot: AtomicBool,
 }
 
 impl PluginReposNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            reset_on_boot: AtomicBool::new(false),
+        }
+    }
+
+    pub fn for_startup() -> Self {
+        Self {
+            reset_on_boot: AtomicBool::new(true),
+            ..Self::new()
         }
     }
 
@@ -94,7 +104,9 @@ impl PluginInstance for PluginReposNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(services::PLUGIN_REPOS)?;
-            store::reset_updates(&ContextHost { ctx: ctx.clone() }).await;
+            if self.reset_on_boot.swap(false, Ordering::Relaxed) {
+                store::reset_updates(&ContextHost { ctx: ctx.clone() }).await;
+            }
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             Ok(())
         })

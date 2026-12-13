@@ -1,6 +1,7 @@
 use super::*;
-use nacho_contracts::protocol::{PluginArtifact, PluginBatchReq};
+use nacho_contracts::protocol::{PluginArtifact, PluginBatchReq, PluginBatchRes};
 use nacho_contracts::ui::{UiSnapshot, UiSurface};
+use nacho_kernel::kernel::BatchOptions;
 
 #[derive(Default)]
 pub(crate) struct PluginStage {
@@ -138,6 +139,12 @@ impl KernelControlPlugin {
                 .ok_or_else(|| KernelError::plugin("storage", "atomic storage unavailable"))?
                 .authorize_namespace(caller, &receipt.namespace)?;
         }
+        if req.defer_if_busy && !self.kernel.is_idle() {
+            return Payload::json(&PluginBatchRes {
+                committed: false,
+                deferred: true,
+            });
+        }
         let mut instances = Vec::new();
         let mut records = Vec::new();
         for artifact in req.plugins {
@@ -145,8 +152,13 @@ impl KernelControlPlugin {
             instances.push(instance);
             records.push(record);
         }
-        self.activate(instances, records, req.receipt).await?;
-        Payload::json(&json!({"committed":true}))
+        let committed = self
+            .activate_batch(instances, records, req.receipt, req.defer_if_busy)
+            .await?;
+        Payload::json(&PluginBatchRes {
+            committed,
+            deferred: !committed,
+        })
     }
 
     async fn prepare_artifact(
@@ -192,6 +204,17 @@ impl KernelControlPlugin {
         records: Vec<StoredWasmRecord>,
         receipt: Option<KvPutReq>,
     ) -> Result<(), KernelError> {
+        self.activate_batch(instances, records, receipt, false).await?;
+        Ok(())
+    }
+
+    async fn activate_batch(
+        &self,
+        instances: Vec<Arc<dyn PluginInstance>>,
+        records: Vec<StoredWasmRecord>,
+        receipt: Option<KvPutReq>,
+        defer_if_busy: bool,
+    ) -> Result<bool, KernelError> {
         let stage = Arc::new(PluginStage {
             ids: instances
                 .iter()
@@ -201,9 +224,13 @@ impl KernelControlPlugin {
         });
         let entries = stage.prepare_writes(records, receipt)?;
         let check_root = PluginStage::needs_root(&self.kernel).await;
-        let batch = self.kernel.replace_batch(
+        let options = BatchOptions {
+            context: stage.clone(),
+            defer_if_busy,
+        };
+        let batch = self.kernel.replace_batch_with_options(
             order_by_dependencies(instances),
-            stage.clone(),
+            options,
             async {
                 if self.storage.is_none() {
                     let probe = KvGetReq {
@@ -234,9 +261,11 @@ impl KernelControlPlugin {
                 Ok(())
             },
         );
-        batch.await?;
-        emit_ui_updated(&self.kernel).await;
-        Ok(())
+        let committed = batch.await?;
+        if committed {
+            emit_ui_updated(&self.kernel).await;
+        }
+        Ok(committed)
     }
 }
 

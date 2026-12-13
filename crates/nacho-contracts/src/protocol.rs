@@ -104,6 +104,24 @@ pub struct PersistedPluginsRes {
 pub struct PluginBatchReq {
     pub plugins: Vec<PluginArtifact>,
     pub receipt: Option<crate::storage::KvPutReq>,
+    #[serde(default)]
+    pub defer_if_busy: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginBatchRes {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub committed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelWorkStatus {
+    #[serde(default)]
+    pub active_work_count: usize,
+    #[serde(default)]
+    pub is_idle: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

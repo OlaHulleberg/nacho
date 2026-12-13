@@ -89,7 +89,20 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
         policy = policy.with_service_class(service, CallClass::LongRunning);
     }
 
+    protect_turns(policy)
+}
+
+fn protect_turns(policy: DispatchPolicy) -> DispatchPolicy {
     policy
+        .with_blocking_method("run_turn")
+        .with_blocking_method("resume")
+        .with_blocking_method("run_external_turn")
+        .with_blocking_method("resume_external_turn")
+        .with_blocking_service_method(services::LLM, "complete")
+        .with_blocking_service_method(services::LLM, "chat_stream")
+        .with_blocking_service_method(services::HTTP, "request_stream")
+        .with_blocking_service_method(services::ORCHESTRATION, "_execute_thread_turn")
+        .with_blocking_service_method(services::SWARM, "_wake_member")
 }
 
 #[derive(Clone)]
@@ -211,7 +224,7 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_provider_opencode_go::ProviderOpencodeGoNativePlugin::new()),
         Arc::new(nacho_accounts::AccountsNativePlugin::new()),
         Arc::new(nacho_github::GithubNativePlugin::new()),
-        Arc::new(nacho_plugin_repos::PluginReposNativePlugin::new()),
+        Arc::new(nacho_plugin_repos::PluginReposNativePlugin::for_startup()),
         Arc::new(nacho_plugin_devtools::PluginDevtoolsNativePlugin::new()),
         Arc::new(nacho_runtime_registry::RuntimeRegistryNativePlugin::new()),
         Arc::new(nacho_runtime_local::RuntimeLocalNativePlugin::new()),

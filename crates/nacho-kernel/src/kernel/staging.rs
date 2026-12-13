@@ -1,6 +1,11 @@
 use super::*;
 use crate::dispatch::{RETIRING, STAGE};
 
+pub struct BatchOptions<T> {
+    pub context: Arc<T>,
+    pub defer_if_busy: bool,
+}
+
 struct Stage<'a> {
     kernel: &'a Kernel,
     revision: u64,
@@ -17,19 +22,46 @@ impl Kernel {
         validate: impl Future<Output = Result<(), KernelError>>,
         commit: impl FnOnce() -> Result<(), KernelError>,
     ) -> Result<(), KernelError> {
-        STAGE
-            .scope(Some(context), async {
+        let options = BatchOptions {
+            context,
+            defer_if_busy: false,
+        };
+        self.replace_batch_with_options(instances, options, validate, commit)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn replace_batch_with_options<T: std::any::Any + Send + Sync>(
+        &self,
+        instances: Vec<Arc<dyn PluginInstance>>,
+        options: BatchOptions<T>,
+        validate: impl Future<Output = Result<(), KernelError>>,
+        commit: impl FnOnce() -> Result<(), KernelError>,
+    ) -> Result<bool, KernelError> {
+        let committed = STAGE
+            .scope(Some(options.context), async {
                 let mut stage = Stage::begin(self)?;
                 for instance in instances {
                     stage.mount(instance).await?;
                 }
                 stage.check_dependencies()?;
                 validate.await?;
-                stage.publish(commit)
+                let _exclusive = if options.defer_if_busy {
+                    let Some(guard) = self.try_hot_swap() else {
+                        return Ok(false);
+                    };
+                    Some(guard)
+                } else {
+                    None
+                };
+                stage.publish(commit)?;
+                Ok(true)
             })
             .await?;
-        self.reconcile().await;
-        Ok(())
+        if committed {
+            self.reconcile().await;
+        }
+        Ok(committed)
     }
 }
 

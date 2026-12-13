@@ -96,7 +96,11 @@ async fn commit<H: Host>(host: &H, prepared: Vec<Prepared>) -> Result<(), HostEr
         plugins.push(artifact);
     }
     let receipt = Some(store::install_receipt(&installed)?);
-    let request = PluginBatchReq { plugins, receipt };
+    let request = PluginBatchReq {
+        plugins,
+        receipt,
+        defer_if_busy: false,
+    };
     let result = host
         .call(services::KERNEL_CONTROL, "install_batch", encode(&request)?)
         .await

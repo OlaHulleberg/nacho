@@ -72,6 +72,7 @@ async fn install(kernel: &Kernel, plugins: Vec<PluginArtifact>) -> Result<Value,
     let input = Payload::json(&PluginBatchReq {
         plugins,
         receipt: None,
+        defer_if_busy: false,
     })?;
     kernel
         .call_service(services::KERNEL_CONTROL, "install_batch", input)

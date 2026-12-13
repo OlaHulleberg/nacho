@@ -143,6 +143,7 @@ pub(crate) async fn save_notice<H: Host>(host: &H, notice: Option<&ManagedUpdate
     }
 }
 
+#[cfg(feature = "native")]
 pub(crate) async fn reset_updates<H: Host>(host: &H) {
     let _ = set_syncing(host, &[]).await;
     let _ = set_add_error(host, None).await;

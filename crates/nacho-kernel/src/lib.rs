@@ -5,6 +5,7 @@ mod lock_order;
 pub mod plugin;
 pub mod scope;
 pub mod types;
+mod work;
 
 pub use context::Context;
 pub use dispatch::{CallClass, DispatchPolicy, PluginQueuePolicy};
