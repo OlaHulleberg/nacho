@@ -228,3 +228,82 @@ Call `ui_register_surface`:
 1. Disable `nacho.ui.shell` (which cascades `nacho.ui.sidebar`, `nacho.ui.conversation`, and `nacho.ui.workbench` to `Pending` automatically) or disable all 4 UI plugins via `plugin_disable` / `service.kernel_control`.
 2. Mount a standalone WASM plugin that registers a root provider on `service.ui` (`priority: 100`), registers its own `UiKeybinding`s, schedules background polls via `service.timer`, and renders a full custom desktop UI using `split_pane`, `scroll` (`virtualized_top`), `image`, `overlay`, `colors`, `position`, and `drag`/`drop`.
 3. Every default sidebar, header, chat panel, and shortcut vanishes cleanly — Nacho becomes your bespoke native GPUI application.
+
+---
+
+## 5. Shared craft conventions
+
+These are design targets for plugins and renderers. Keep the meaning in the plugin and implement layout, interaction and timing in clients. A missing theme, optional view or motion hint must leave the remaining controls usable.
+
+### Tokens and geometry
+
+Use the merged `ThemePatch` from section 2. Apply semantic tones and surface roles first. Pair status color with an icon and text. Preserve higher-priority overrides, including during overlay and theme changes. Check the final composited colors over selection fills and artwork using linearized sRGB relative luminance. Aim for 4.5:1 for ordinary text and 3:1 for large text, focus and meaningful control boundaries. A decorative separator can be quieter. Check Day accent and warning text separately on light surfaces.
+
+| Purpose | Logical pixels |
+|---|---|
+| Spacing on a 4 px unit | 4 icon to label, 8 related controls, 12 row inset, 16 card inset, 24 gutter, 32 between sections |
+| Desktop geometry where space permits | 46 chrome height, 252 expanded sidebar width, 782 maximum reading width |
+| Hit targets | 32 desktop, 44 touch, optically center 14–16 glyphs with up to 1 px correction |
+| Corner radius | 6 small control, 10 group, 14 floating surface, 16 composer |
+| Type size / line height | 12/16 metadata, 13/18 controls, 15/23 prose, 14/21 code, 28/34 page heading, 48/54 welcome, 26/30 narrow Web welcome |
+
+Align title baselines, use tabular figures for numeric comparisons and preserve code alignment. Verify the resolved serif and italic fallback faces. Respect platform window controls. Reserve access and Send/Stop before measuring the model label. Wrap controls or move secondary surfaces out of flow before controls collide. Expose complete truncated names on focus as well as hover.
+
+### Keyboard and focus
+
+- Follow reading order with Tab and Shift+Tab. Keep a visible 2 px focus indicator. Give icon actions accessible names and keyboard equivalents. Enter or Space activates a focused button immediately.
+- Focus the first useful field in a modal, cycle Tab within the top modal and dismiss only the topmost eligible layer with Escape. Restore the invoker or the nearest surviving control after removal. Clear stale focus and bindings on unload.
+- In a picker, arrows move the visible highlight and preview without committing. Skip disabled entries, keep the highlighted row in view, commit on Enter and cancel on Escape. Distinguish the current selection from the preview.
+- In a composer, an active suggestion consumes Enter or Tab first. Respect input composition. Enter submits and Shift+Enter inserts a line break (Alt+Enter is also available in TUI). Preserve draft text, selection and attachment ownership on rejection. Keep shortcuts scoped as in section 3. Cmd/Ctrl+K opens thread and workspace search when registered.
+
+### Motion and identity
+
+| Interaction | Enter / exit or completion target (ms) |
+|---|---|
+| Press fill, hover | 60, 100 |
+| Menu | 140 / 100, travel ≤4 px |
+| Disclosure | 160 / 120 |
+| Sheet | 180 / 140, travel ≤8 px |
+| Drawer and keyed row relocation | 200–220, drawer reveal offset ≤8 px |
+| Submit preview to dock | about 320, full composer distance |
+
+Use `AnimationSpec` with ease-out and compare painted progress at 25%, 50% and 75% across clients. Check the actual transform and opacity. Use a stable `NodeStyle.key` and `LayoutTransition` for moving siblings, `SubmitPreview` for local acknowledgement. Retarget from current painted positions. Maintain one keyed message through acknowledgement and stream updates, preserve scroll anchors and render received text immediately. Keyboard focus and activation never wait for motion.
+
+Reduced motion reaches final geometry on the first applicable paint, including when enabled mid-transition. Cancel repeating, entering and exiting motion. Render decoration as a still from first paint. No global timer, event-bus frames, text-based identity or layout changes per frame.
+
+### Optional image patches
+
+**Decision at `ee0b68c`** — keep one static `image` child and put an optional `image_patch_atlas` on its `box` style. The [media probe](../scripts/craft-audit/media-probe.cjs) exercised the existing Web image renderer. In Chromium 156 and 158 a two-pixel GIF changed while typing and with reduced motion, and blended colors at 1×, 1.25× and 2×. A background tab in Chromium 156 retained the GIF source. This does not measure hidden decoder work. Web requests pixelated sampling for inline cover PNGs. GPUI's `remote_image::scale_pixel_art` enlarges small static cover PNGs with nearest sampling. Its ordinary image path has no typing or menu reset and cannot promise a return to frame zero on hide. Replacing the child's source with animated media would also expose motion to older clients. Use a separate, optional hint for clients that implement all playback rules. This contract alone does not enable playback.
+
+```json
+{
+  "type": "box",
+  "style": {
+    "key": "swatch-layer",
+    "image_patch_atlas": {
+      "source_width": 2, "source_height": 1,
+      "atlas_width": 1, "atlas_height": 1, "rgba_base64": "/wAA/w==",
+      "frames": [{"atlas_x": 0, "atlas_y": 0, "width": 1, "height": 1, "x": 1, "y": 0}],
+      "timeline": [{"frame": null, "hold_ms": 2400}, {"frame": 0, "hold_ms": 160}]
+    }
+  },
+  "children": [
+    {"type": "image", "id": "swatch", "source": {"kind": "asset", "name": "swatch"}, "alt": "Two colors", "fit": "cover"}
+  ]
+}
+```
+
+- The static child owns size, fit, clipping, hits and the single alt label. With no hint, omit the field. Unsupported clients and TUI render the child normally. TUI paints the same single row on every repaint. Ignore the entire hint for an unsupported wrapper, unknown hint field, invalid metadata, missing media, decode error or mismatch with the still's intrinsic dimensions. Keep the child and other style fields intact.
+- Dimensions and coordinates are unsigned 16-bit source pixels with a top-left origin. Both grids and every rectangle have positive dimensions. The atlas is row-major straight RGBA8, standard padded base64 without whitespace, exactly four bytes per atlas pixel. Limit the encoded field to 256 KiB and the combined declared still and atlas RGBA8 grids to 4 MiB. Check lengths and bounds with wide arithmetic before allocating. No network requests for patch data.
+- Define 1–16 frames. Copy the rectangle starting at `atlas_x, atlas_y` to `x, y` without scaling. Both half-open rectangles must fit fully. Each frame composites over the original still. Transparent pixels preserve it, opaque pixels replace it, including any background needed to erase a prior pose. Apply a single nearest-sampled physical transform and cover crop to both layers. Keep type independent.
+- A loop contains one or more holds, each ≥100 ms, total ≤30,000 ms (at most 300 holds). A zero-based frame index can repeat. Null or absent `frame` selects the still. Start on the still and encode the idle lead-in as the first hold. Resolve time locally, schedule only the next changed hold and invalidate only the image. Cache by content hash, release on unmount and switch themes atomically.
+- Typing, menus, focus mode, a hidden or inactive window and scrolling out of view reset to the still and cancel wakeups. Restart after fresh idle. Keep artwork enablement independent of motion. For welcome art use 2.4 s initial idle, ≥85% still time per 14 s cycle and a 16 px safe inset around the subject on phones. Two alternating cycles can share one 28 s timeline. Limit differences to authored rectangles and keep other covers and thumbnails static.
+
+### Verification and evidence
+
+Use the [capture harness](../scripts/craft-audit/README.md) with isolated state. Record base and candidate SHA, platform, GPU activity, fonts, fixture, scale, input sequence and client-local differences. Keep original captures outside source. Compare the same machine and settings, including a neighboring interaction outside the changed surface.
+
+1. Capture home, submit, resize and archive on real GPUI and Web in Day and Night at 1440×900 and 1024×720. Stress 900×640 with both side surfaces and 390×844 on Web. Dump real 80×24 and 132×40 terminals for shared contracts. Include short, long and localized labels.
+2. Exercise pointer enter/down/up/leave, keyboard focus, Escape, interruption, rapid reversal, reduced motion from startup and mid-transition, and disable/re-enable/unload of an adjacent optional plugin. Fail on clipped or overlapping controls, hidden focus, stale actions, draft loss, duplicate messages, false success, silent errors or stationary anchors moving more than 1 px.
+3. For motion, capture input-aligned 60 Hz video or lossless timestamped frames from 250 ms before input until 500 ms after settlement. Compare 0/50/100/150/220/320/500 ms and rest. Measure frame intervals separately from capture overhead over ten warm runs. Target p95 local acknowledgement ≤50 ms, p95 frame interval ≤20 ms at 60 Hz, and investigate stalls above 50 ms. Stills alone establish no timing result.
+4. Verify unchanged pixels outside patch masks, fixed text bounds and matching grids at 1×, 1.25× and 2×. Test still-only, malformed and unknown hints, theme changes, scrolling, hiding and resuming. Check zero hidden decoration work, no redraw during unchanged holds, no decode on unrelated refresh and no per-frame transport.
