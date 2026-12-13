@@ -189,7 +189,12 @@ struct ImageRenderSpec<'a> {
     lightbox: bool,
 }
 
-pub fn render_image_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElement {
+pub fn render_image_node(
+    rctx: &mut RenderCtx<'_, '_>,
+    node: &UiNode,
+    hint: Option<&nacho_contracts::ui::ImagePatchAtlas>,
+    path: &str,
+) -> AnyElement {
     let UiNode::Image {
         id,
         source,
@@ -212,12 +217,60 @@ pub fn render_image_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElem
         alt: alt.as_deref(),
         lightbox: *lightbox,
     };
+    if let Some(atlas) = hint
+        && let RemoteImageState::Ready(image) = unscaled_source(rctx, &spec, source, path)
+        && let Some(player) =
+            crate::atlas::mount(rctx, atlas, &image, path, (spec.fit, spec.radius))
+    {
+        let width = f32::from(spec.width.unwrap_or(atlas.source_width));
+        let height = spec.height.map(f32::from).unwrap_or_else(|| {
+            width * f32::from(atlas.source_height) / f32::from(atlas.source_width)
+        });
+        let mut el = div().flex_shrink_0().h(px(height)).child(player);
+        el = if spec.width.is_some() {
+            el.w(px(width))
+        } else {
+            el.w_full()
+        };
+        return wrap_image(rctx, &spec, image, el.into_any_element());
+    }
     let state = resolve_image_source(rctx, &spec, source);
     match state {
         RemoteImageState::Ready(image) => render_ready_image(rctx, &spec, image),
         RemoteImageState::Loading => render_placeholder(&spec, rctx.palette, false),
         RemoteImageState::Failed => render_placeholder(&spec, rctx.palette, true),
     }
+}
+
+fn unscaled_source(
+    rctx: &mut RenderCtx<'_, '_>,
+    spec: &ImageRenderSpec<'_>,
+    source: &ImageSourceSpec,
+    path: &str,
+) -> RemoteImageState {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let ImageSourceSpec::Base64 {
+        mime_type,
+        data_base64,
+    } = source
+    else {
+        return resolve_image_source(rctx, spec, source);
+    };
+    let mut hash = DefaultHasher::new();
+    (mime_type, data_base64).hash(&mut hash);
+    let key = SharedString::from(format!("original-{path}-{}", hash.finish()));
+    rctx.window
+        .use_keyed_state(key, rctx.cx, |_, _| {
+            let Ok(bytes) = BASE64.decode(data_base64.trim()) else {
+                return RemoteImageState::Failed;
+            };
+            let Some(format) = detect_image_format(Some(mime_type), &bytes) else {
+                return RemoteImageState::Failed;
+            };
+            RemoteImageState::Ready(Arc::new(Image::from_bytes(format, bytes)))
+        })
+        .read(rctx.cx)
+        .clone()
 }
 
 fn resolve_image_source(
@@ -345,8 +398,17 @@ fn render_ready_image(
     if let Some(r) = spec.radius {
         el = el.rounded(px(f32::from(r)));
     }
+    wrap_image(rctx, spec, image, el.into_any_element())
+}
+
+fn wrap_image(
+    rctx: &mut RenderCtx<'_, '_>,
+    spec: &ImageRenderSpec<'_>,
+    image: Arc<Image>,
+    el: AnyElement,
+) -> AnyElement {
     if !spec.lightbox {
-        return el.into_any_element();
+        return el;
     }
     let name = spec.alt.unwrap_or(spec.id).to_owned();
     let size_bytes = image.bytes().len() as u64;

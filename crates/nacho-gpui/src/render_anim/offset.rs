@@ -3,9 +3,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, Entity, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Pixels, Point, SharedString, Window,
+    IntoElement, LayoutId, Pixels, Point, SharedString, Window, point, px,
 };
-use nacho_contracts::ui::NodeStyle;
+use nacho_contracts::ui::{NodeStyle, UiNode};
 
 use crate::ui_renderer::RenderCtx;
 
@@ -61,10 +61,15 @@ impl Motion {
 
 enum Translation {
     Fixed(Position),
+    Column {
+        state: Entity<Cell<Option<Motion>>>,
+        measure: Pixels,
+    },
     Layout {
         state: Entity<Cell<Option<Motion>>>,
         duration: Duration,
         armed: bool,
+        vertical_only: bool,
     },
 }
 
@@ -87,6 +92,7 @@ pub(super) fn translate(child: AnyElement, offset: Position) -> AnyElement {
 pub fn transition(
     child: AnyElement,
     style: &NodeStyle,
+    children: &[UiNode],
     rctx: &mut RenderCtx<'_, '_>,
 ) -> AnyElement {
     let (Some(key), Some(spec)) = (&style.key, &style.layout_transition) else {
@@ -102,15 +108,90 @@ pub fn transition(
         .as_ref()
         .is_none_or(|action| Some(action) == rctx.app.frame_action.as_ref());
     let duration = Duration::from_millis(u64::from(spec.duration_ms));
+    let column =
+        spec.on_action.is_some() && matches!(children, [UiNode::Box {style, ..}] if style.center_x);
+    let child = if let [UiNode::Box { style: inner, .. }] = children
+        && column
+    {
+        column_transition(
+            child,
+            key,
+            inner.max_width,
+            style.padding_x.unwrap_or_default(),
+            rctx,
+        )
+    } else {
+        child
+    };
     Offset {
         child,
         translation: Translation::Layout {
             state,
             duration,
             armed,
+            vertical_only: column,
         },
     }
     .into_any_element()
+}
+
+pub fn column_transition(
+    child: AnyElement,
+    key: &str,
+    max_width: Option<u16>,
+    padding: u16,
+    rctx: &mut RenderCtx<'_, '_>,
+) -> AnyElement {
+    let state = rctx.window.use_keyed_state(
+        SharedString::from(format!("column-{key}")),
+        rctx.cx,
+        |_, _| Cell::new(None),
+    );
+    let measure = px(f32::from(max_width.unwrap_or(u16::MAX)) + 2. * f32::from(padding));
+    Offset {
+        child,
+        translation: Translation::Column { state, measure },
+    }
+    .into_any_element()
+}
+
+impl Translation {
+    fn offset(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) -> Position {
+        let mut origin = bounds.origin - window.element_offset();
+        let (state, duration, armed) = match self {
+            Translation::Fixed(offset) => return *offset,
+            Translation::Column { state, measure } => {
+                let inset = (bounds.size.width - *measure).max(px(0.)) * 0.5;
+                origin = point(origin.x + inset, px(0.));
+                (state, Duration::from_millis(210), true)
+            }
+            Translation::Layout {
+                state,
+                duration,
+                armed,
+                vertical_only,
+            } => {
+                if *vertical_only {
+                    origin.x = px(0.);
+                }
+                (state, *duration, *armed)
+            }
+        };
+        let now = Instant::now();
+        let cell = state.read(cx);
+        let mut motion = cell.get().unwrap_or_else(|| Motion::at(origin, now));
+        let duration = if cx.reduce_motion() {
+            Duration::ZERO
+        } else {
+            duration
+        };
+        let offset = motion.advance(origin, duration, now, armed);
+        cell.set(Some(motion));
+        if offset != Position::default() {
+            window.request_animation_frame();
+        }
+        offset
+    }
 }
 
 impl Element for Offset {
@@ -144,30 +225,7 @@ impl Element for Offset {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let offset = match &self.translation {
-            Translation::Fixed(offset) => *offset,
-            Translation::Layout {
-                state,
-                duration,
-                armed,
-            } => {
-                let now = Instant::now();
-                let origin = bounds.origin - window.element_offset();
-                let cell = state.read(cx);
-                let mut motion = cell.get().unwrap_or_else(|| Motion::at(origin, now));
-                let duration = if cx.reduce_motion() {
-                    Duration::ZERO
-                } else {
-                    *duration
-                };
-                let offset = motion.advance(origin, duration, now, *armed);
-                cell.set(Some(motion));
-                if offset != Position::default() {
-                    window.request_animation_frame();
-                }
-                offset
-            }
-        };
+        let offset = self.translation.offset(bounds, window, cx);
         window.with_element_offset(offset, |window| self.child.prepaint(window, cx));
     }
 

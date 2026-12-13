@@ -22,7 +22,14 @@ pub fn render_layout_node(
     node: &UiNode,
     path: &str,
 ) -> AnyElement {
-    match node {
+    let depth = rctx.keys.len();
+    if let UiNode::Box { style, .. }
+    | UiNode::Clickable { style, .. }
+    | UiNode::Scroll { style, .. } = node
+    {
+        rctx.keys.extend(style.key.iter().cloned());
+    }
+    let element = match node {
         UiNode::Box { style, children } => render_box(rctx, style, children, path),
         UiNode::Clickable { .. } => render_clickable(rctx, node, path),
         UiNode::Scroll {
@@ -65,9 +72,37 @@ pub fn render_layout_node(
         UiNode::Divider => div()
             .w_full()
             .h(px(1.))
-            .bg(rctx.palette.border)
+            .bg(rctx.palette.separator())
             .into_any_element(),
         _ => div().into_any_element(),
+    };
+    rctx.keys.truncate(depth);
+    element
+}
+
+fn box_children(
+    rctx: &mut RenderCtx<'_, '_>,
+    style: &NodeStyle,
+    children: &[UiNode],
+    path: &str,
+) -> Vec<AnyElement> {
+    match (style.change_action.as_deref(), children) {
+        (Some(action), [input @ UiNode::TextInput { .. }]) => {
+            vec![crate::render_controls::render_text_input(
+                rctx,
+                input,
+                Some(action),
+            )]
+        }
+        (_, [image @ UiNode::Image { .. }]) if style.image_patch_atlas.is_some() => {
+            vec![crate::remote_image::render_image_node(
+                rctx,
+                image,
+                style.image_patch_atlas.as_deref(),
+                path,
+            )]
+        }
+        _ => render_children(rctx, children, path, "b"),
     }
 }
 
@@ -77,16 +112,7 @@ fn render_box(
     children: &[UiNode],
     path: &str,
 ) -> AnyElement {
-    let rendered = match (style.change_action.as_deref(), children) {
-        (Some(action), [input @ UiNode::TextInput { .. }]) => {
-            vec![crate::render_controls::render_text_input(
-                rctx,
-                input,
-                Some(action),
-            )]
-        }
-        _ => render_children(rctx, children, path, "b"),
-    };
+    let rendered = box_children(rctx, style, children, path);
     let mut el = apply_node_style(div().flex().min_w_0(), style, rctx.palette);
     el = apply_custom_hover(el, style.colors.as_ref());
     el = apply_overflow_mode(
@@ -133,7 +159,10 @@ fn render_box(
             rctx.virtual_row.is_some(),
         )
     };
-    wrap_z_index(crate::render_anim::transition(out, style, rctx), style.z_index)
+    wrap_z_index(
+        crate::render_anim::transition(out, style, children, rctx),
+        style.z_index,
+    )
 }
 
 fn wrap_z_index(el: AnyElement, z_index: Option<u16>) -> AnyElement {
@@ -162,31 +191,45 @@ fn apply_overflow_mode<E: gpui::Styled>(el: E, mode: OverflowMode, auto_clip: bo
 fn overlay_field(children: &[UiNode]) -> Option<&str> {
     children.iter().find_map(|node| match node {
         UiNode::TextInput { field_id, .. } => Some(field_id.as_str()),
-        UiNode::Box { children, .. } | UiNode::Row { children, .. }
-        | UiNode::Column { children, .. } => overlay_field(children),
+        UiNode::Box { children, .. }
+        | UiNode::Row { children, .. }
+        | UiNode::Column { children, .. }
+        | UiNode::Grid { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Scroll { children, .. } => overlay_field(children),
         _ => None,
     })
 }
 
-fn overlay_children(
+fn overlay_backdrop(
     rctx: &mut RenderCtx<'_, '_>,
     id: &str,
-    children: &[UiNode],
-    path: &str,
-) -> Vec<AnyElement> {
-    let first = overlay_field(children).filter(|field| {
-        let key = SharedString::from(format!("overlay-focus-{id}-{field}"));
-        let mounted = rctx.window.use_keyed_state(key, rctx.cx, |_, _| std::cell::Cell::new(false));
-        !mounted.read(rctx.cx).replace(true)
-    });
-    if let Some(field) = first {
-        rctx.app.text_inputs.remove(field);
+    dim_backdrop: bool,
+    scope: &gpui::FocusHandle,
+    dismiss: Option<UiActionReq>,
+) -> Stateful<Div> {
+    let mut backdrop = div()
+        .id(SharedString::from(format!("overlay-backdrop-{id}")))
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_start()
+        .pt(px(
+            (f32::from(rctx.window.viewport_size().height) * 0.1).min(80.)
+        ))
+        .justify_center()
+        .track_focus(scope)
+        .text_color(rctx.palette.text)
+        .occlude();
+    if dim_backdrop {
+        backdrop = backdrop.bg(rgba(0x0000_0088));
     }
-    let rendered = render_children(rctx, children, path, "ov");
-    if let Some(input) = first.and_then(|id| rctx.app.text_inputs.get(id)) {
-        input.update(rctx.cx, |input, cx| input.focus(rctx.window, cx));
+    if let Some(req) = dismiss {
+        backdrop = backdrop.on_click(rctx.cx.listener(move |this, _, _, cx| {
+            this.dispatch_ui_action(req.clone(), cx);
+        }));
     }
-    rendered
+    backdrop
 }
 
 fn render_overlay(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
@@ -200,36 +243,40 @@ fn render_overlay(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> An
         return div().into_any_element();
     };
     let layer_at = rctx.overlays.as_ref().map(Vec::len);
-    let rendered = overlay_children(rctx, id, children, path);
+    let (layer, fresh) = rctx
+        .app
+        .layers
+        .mount(id, dismiss.as_ref(), rctx.window, rctx.cx);
+    let field = fresh.then(|| overlay_field(children)).flatten();
+    if let Some(key) = field {
+        rctx.app.text_inputs.remove(key);
+    }
+    if fresh {
+        layer.start.focus(rctx.window, rctx.cx);
+    }
+    let rendered = render_children(rctx, children, path, "ov");
+    if layer.start.is_focused(rctx.window)
+        && let Some(input) = field.and_then(|key| rctx.app.text_inputs.get(key))
+    {
+        input.update(rctx.cx, |input, cx| input.focus(rctx.window, cx));
+    }
     let content = div()
         .id(SharedString::from(format!("overlay-content-{id}")))
         .on_click(|_, _, cx| cx.stop_propagation())
         .children(rendered);
-    let mut backdrop = div()
-        .id(SharedString::from(format!("overlay-backdrop-{id}")))
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(rctx.palette.text)
-        .occlude();
-    if *dim_backdrop {
-        backdrop = backdrop.bg(rgba(0x0000_0088));
-    }
-    if let Some(target) = dismiss {
-        let req = UiActionReq {
-            surface_id: id.clone(),
-            plugin_id: target.plugin_id.clone(),
-            service: target.service.clone(),
-            action_id: target.action_id.clone(),
-            payload: target.payload.clone(),
-        };
-        backdrop = backdrop.on_click(rctx.cx.listener(move |this, _, _, cx| {
-            this.dispatch_ui_action(req.clone(), cx);
-        }));
-    }
-    let layer = backdrop.child(content).into_any_element();
+    let backdrop = overlay_backdrop(rctx, id, *dim_backdrop, &layer.scope, layer.dismiss.clone());
+    let content = crate::render_anim::reveal(
+        content,
+        format!("sheet-{id}"),
+        crate::render_anim::Surface::Sheet,
+        !rctx.app.pending_actions.contains(id),
+        rctx,
+    );
+    let layer = backdrop
+        .child(layer.boundary(false))
+        .child(content)
+        .child(layer.boundary(true))
+        .into_any_element();
     match (rctx.overlays.as_mut(), layer_at) {
         (Some(overlays), Some(at)) => {
             overlays.insert(at, layer);
@@ -354,6 +401,9 @@ fn render_clickable(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
     let mut el = apply_node_style(
         div()
             .id(SharedString::from(format!("click-{id}-{path}")))
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.shadow(vec![palette.ring()]))
             .flex()
             .w_full()
             .min_w_0(),
@@ -685,11 +735,7 @@ fn apply_node_style<E: gpui::Styled>(mut el: E, style: &NodeStyle, palette: Nach
 fn apply_font_style<E: gpui::Styled>(mut el: E, style: &NodeStyle) -> E {
     use nacho_contracts::ui::FontFamily;
     el = match style.font_family {
-        Some(FontFamily::Serif) => el.font_family(if cfg!(target_os = "linux") {
-            "Liberation Serif"
-        } else {
-            "Georgia"
-        }),
+        Some(FontFamily::Serif) => el.font_family(crate::theme::display_serif()),
         Some(FontFamily::Sans) => el.font_family(".SystemUIFont"),
         Some(FontFamily::Mono) => el.font_family("monospace"),
         None => el,
@@ -770,8 +816,10 @@ fn apply_flex_and_box_style<E: gpui::Styled>(
                 a: 0.30,
                 ..palette.accent
             }
-        } else {
+        } else if border == BorderSide::All {
             palette.border
+        } else {
+            palette.separator()
         };
         el = apply_border_side(el, border, color);
     }

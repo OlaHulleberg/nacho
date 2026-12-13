@@ -1,7 +1,7 @@
 use gpui::{
     AnyElement, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StyleRefinement, Styled as _, div, img, px, relative, rems,
-    rgba,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, StyleRefinement,
+    Styled as _, div, img, px, relative, rems, rgba,
 };
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{Icon, h_flex, v_flex};
@@ -14,7 +14,7 @@ use crate::render_anim::apply_animation;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, tone_badge_colors, tone_dot_color, tone_fg};
 
-pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyElement {
+pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
     let palette = rctx.palette;
     match node {
         UiNode::Text { value, tone, bold } => render_text(value, *tone, *bold, palette),
@@ -36,7 +36,7 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyEl
             tone,
             color,
         } => render_icon(name, *size, *tone, color.as_deref(), palette),
-        UiNode::Image { .. } => crate::remote_image::render_image_node(rctx, node),
+        UiNode::Image { .. } => crate::remote_image::render_image_node(rctx, node, None, ""),
         UiNode::Avatar {
             asset,
             size,
@@ -44,7 +44,7 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyEl
         } => render_avatar(rctx, asset, *size, *rounded),
         UiNode::StatusDot { tone, size } => render_status_dot(*tone, *size, palette),
         UiNode::Badge { label, tone } => render_badge(label, *tone, palette),
-        UiNode::Code { value, language } => render_code(value, language.as_deref(), palette),
+        UiNode::Code { value, language } => render_code(rctx, path, value, language.as_deref()),
         UiNode::DiffView {
             path,
             additions,
@@ -163,8 +163,9 @@ pub fn escape_plain_html(text: &str) -> String {
 
 pub fn build_markdown_style(palette: NachoPalette) -> TextViewStyle {
     let mut code_block = StyleRefinement::default();
-    code_block.text.font_size = Some(px(12.).into());
-    code_block.text.line_height = Some(px(18.).into());
+    code_block.padding.top = Some(px(42.).into());
+    code_block.text.font_size = Some(px(14.).into());
+    code_block.text.line_height = Some(px(21.).into());
     let inline_code = HighlightStyle {
         background_color: Some(palette.code_bg),
         ..HighlightStyle::default()
@@ -189,15 +190,12 @@ fn render_markdown(
     rctx: &mut RenderCtx<'_, '_>,
     id: &str,
     content: &str,
-    stream_smooth: bool,
+    _stream_smooth: bool,
 ) -> AnyElement {
-    let displayed = if stream_smooth {
-        crate::render_anim::visible_text(rctx, id, content)
-    } else {
-        content
-    };
+    let view = rctx.cx.weak_entity();
+    let palette = rctx.palette;
     let style = rctx.app.markdown_style.clone();
-    let state = rctx.app.cached_text_view(id, displayed, true, rctx.cx);
+    let state = rctx.app.cached_text_view(id, content, true, rctx.cx);
     div()
         .w_full()
         .min_w_0()
@@ -205,7 +203,21 @@ fn render_markdown(
         .text_size(px(15.))
         .line_height(px(24.))
         .text_color(rctx.palette.text)
-        .child(TextView::new(&state).style(style).selectable(true))
+        .child(
+            TextView::new(&state)
+                .style(style)
+                .selectable(true)
+                .stream_fade(false)
+                .code_block_actions(move |block, _, _| {
+                    fence_actions(
+                        view.clone(),
+                        "copy".into(),
+                        block.lang(),
+                        block.code(),
+                        palette,
+                    )
+                }),
+        )
         .into_any_element()
 }
 
@@ -265,8 +277,69 @@ fn render_badge(label: &str, tone: UiTone, palette: NachoPalette) -> AnyElement 
     el.child(label.to_owned()).into_any_element()
 }
 
-fn render_code(value: &str, language: Option<&str>, palette: NachoPalette) -> AnyElement {
-    let mut box_el = v_flex()
+fn fence_actions(
+    view: gpui::WeakEntity<crate::app::NachoApp>,
+    id: SharedString,
+    language: Option<SharedString>,
+    code: SharedString,
+    palette: NachoPalette,
+) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .text_color(palette.muted)
+        .child(
+            div()
+                .max_w(px(96.))
+                .truncate()
+                .child(language.unwrap_or_else(|| "Code".into())),
+        )
+        .child(
+            h_flex()
+                .id(id)
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .focus_visible(move |s| s.shadow(vec![palette.ring()]))
+                .rounded(px(6.))
+                .px_2()
+                .h(px(28.))
+                .gap_1()
+                .text_color(palette.text)
+                .hover(move |s| s.bg(palette.hover))
+                .active(move |s| s.bg(palette.pressed))
+                .child(
+                    Icon::empty()
+                        .path(crate::assets::resolve_icon_path("copy"))
+                        .size(px(14.)),
+                )
+                .child("Copy")
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = view.update(cx, |this, cx| this.copy_text(&code, cx));
+                }),
+        )
+}
+
+fn render_code(
+    rctx: &mut RenderCtx<'_, '_>,
+    path: &str,
+    value: &str,
+    language: Option<&str>,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let state = rctx
+        .app
+        .cached_text_view(&format!("code-{path}"), value, false, rctx.cx);
+    let actions = fence_actions(
+        rctx.cx.weak_entity(),
+        format!("copy-{path}").into(),
+        language.map(|l| l.to_owned().into()),
+        value.to_owned().into(),
+        palette,
+    );
+    v_flex()
         .w_full()
         .min_w_0()
         .overflow_hidden()
@@ -275,26 +348,17 @@ fn render_code(value: &str, language: Option<&str>, palette: NachoPalette) -> An
         .rounded(px(palette.radius))
         .bg(palette.code_bg)
         .border_1()
-        .border_color(palette.border);
-    if let Some(lang) = language.filter(|l| !l.trim().is_empty()) {
-        box_el = box_el.child(
-            div()
-                .text_xs()
-                .font_family("monospace")
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.muted)
-                .child(lang.to_owned()),
-        );
-    }
-    box_el
+        .border_color(palette.separator())
+        .child(h_flex().justify_end().child(actions))
         .child(
             div()
                 .w_full()
                 .min_w_0()
                 .font_family("monospace")
-                .text_xs()
+                .text_size(px(14.))
+                .line_height(px(21.))
                 .text_color(palette.text)
-                .child(value.to_owned()),
+                .child(TextView::new(&state).selectable(true)),
         )
         .into_any_element()
 }

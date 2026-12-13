@@ -41,9 +41,12 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let key = spec.key(&rctx.keys, scope);
+    rctx.app.drafts.active.insert(field_id.clone(), key.clone());
+    let field_id = key.as_str();
     sync_composer_modes(rctx.app, field_id, *supports_attachments, scope);
     rctx.app.sync_composer_suggest(field_id, suggest);
-    let state = rctx.app.ensure_composer(&spec, rctx.window, rctx.cx);
+    let state = composer_editor(rctx, &spec, field_id);
     let focused = state.focus_handle(rctx.cx).is_focused(rctx.window);
     let palette = rctx.palette;
     let pending = rctx.app.composer_attachments.get(field_id).cloned().unwrap_or_default();
@@ -58,18 +61,36 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
     let right_nodes = render_children(rctx, bottom_right, path, "cr");
 
     let shell = composer_shell(focused, field_id, palette, rctx.cx);
-    let mut box_el = attach_composer_tray(
+    let box_el = attach_composer_tray(
         rctx,
         shell,
         field_id,
         scope.is_some(),
         (*supports_attachments, attachment_hint.as_deref(), &pending),
     )
-    .child(render_composer_textarea(rctx, &state, field_id, &pending));
-    if !left_nodes.is_empty() || !right_nodes.is_empty() {
-        box_el = box_el.child(render_composer_footer(left_nodes, right_nodes));
-    }
+    .child(render_composer_textarea(
+        rctx,
+        &state,
+        field_id,
+        &pending,
+        placeholder,
+    ));
+    let box_el = box_el.child(render_composer_footer(left_nodes, right_nodes));
     crate::suggest::wrap_composer(rctx, field_id, box_el)
+}
+
+fn composer_editor(
+    rctx: &mut RenderCtx<'_, '_>,
+    spec: &ComposerSpec<'_>,
+    field_id: &str,
+) -> Entity<TextareaState> {
+    let state = rctx
+        .app
+        .ensure_composer(spec, field_id, rctx.window, rctx.cx);
+    rctx.app
+        .drafts
+        .focus_editor(field_id, &state, rctx.window, rctx.cx);
+    state
 }
 
 fn attach_composer_tray(
@@ -135,7 +156,7 @@ fn composer_shell(
         .w_full()
         .rounded(px(16.))
         .bg(palette.card)
-        .border_1()
+        .border_2()
         .border_color(if focused {
             palette.accent
         } else {
@@ -167,6 +188,7 @@ fn render_composer_textarea(
     state: &Entity<TextareaState>,
     field_id: &str,
     pending: &[PendingImage],
+    placeholder: &str,
 ) -> AnyElement {
     let palette = rctx.palette;
     let paste_view = rctx.cx.entity().clone();
@@ -204,7 +226,41 @@ fn render_composer_textarea(
                 });
             });
     }
-    div().w_full().min_h(px(56.)).child(textarea).into_any_element()
+    let placeholder = placeholder.replace(['\n', '\r'], " ");
+    let editor = state.clone();
+    let label = placeholder.clone();
+    div()
+        .w_full()
+        .min_h(px(56.))
+        .on_children_prepainted(move |bounds, window, cx| {
+            let Some(child) = bounds.first() else { return };
+            let visible = fit_placeholder(&placeholder, child.size.width, window);
+            if editor.read(cx).presentation().placeholder().as_ref() != visible {
+                let editor = editor.clone();
+                window.on_next_frame(move |window, cx| {
+                    editor.update(cx, |state, cx| state.set_placeholder(visible, window, cx))
+                });
+            }
+        })
+        .id(SharedString::from(format!("editor-{field_id}")))
+        .aria_label(label)
+        .child(textarea)
+        .into_any_element()
+}
+
+fn fit_placeholder(text: &str, width: gpui::Pixels, window: &gpui::Window) -> String {
+    let run = window.text_style().to_run(text.len());
+    let line = window
+        .text_system()
+        .shape_line(text.to_owned().into(), px(15.), &[run], None);
+    let available = (width - px(24.)).max(px(0.));
+    if line.width <= available {
+        return text.to_owned();
+    }
+    let end = line
+        .index_for_x((available - px(16.)).max(px(0.)))
+        .unwrap_or_default();
+    format!("{}…", text.get(..end).unwrap_or_default().trim_end())
 }
 
 fn render_attach_button(
@@ -245,7 +301,10 @@ fn render_attach_button(
     if !enabled {
         return btn.opacity(0.45).into_any_element();
     }
-    btn.cursor_pointer()
+    btn.focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.shadow(vec![palette.ring()]))
+        .cursor_pointer()
         .hover(move |s| s.bg(palette.hover))
         .active(move |s| s.bg(palette.pressed))
         .on_mouse_down(MouseButton::Left, |_, window, _| {
@@ -296,13 +355,24 @@ fn render_composer_footer(
         .w_full()
         .min_w_0()
         .items_center()
+        .flex_wrap()
         .justify_between()
         .gap_2()
-        .child(h_flex().min_w_0().items_center().gap_1().children(left_nodes))
+        .child(
+            h_flex()
+                .flex_grow(1.)
+                .flex_basis(px(176.))
+                .min_w_0()
+                .max_w_full()
+                .items_center()
+                .gap_1()
+                .children(left_nodes),
+        )
         .child(
             h_flex()
                 .min_w_0()
-                .flex_shrink_0()
+                .ml_auto()
+                .max_w_full()
                 .items_center()
                 .gap_1p5()
                 .children(right_nodes),

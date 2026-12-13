@@ -42,6 +42,15 @@ pub struct NachoPalette {
 }
 
 impl NachoPalette {
+    pub fn separator(self) -> Hsla {
+        self.border.opacity(0.30)
+    }
+    pub fn ring(self) -> gpui::BoxShadow {
+        gpui::BoxShadow::new(gpui::px(0.), gpui::px(0.), self.accent)
+            .spread_radius(gpui::px(2.))
+            .inset()
+    }
+
     pub fn for_mode(mode: NachoThemeMode) -> Self {
         match mode {
             NachoThemeMode::Dark => Self::dark(),
@@ -173,7 +182,31 @@ pub fn effective_theme_mode(base: NachoThemeMode, patch: &ThemePatch) -> NachoTh
     }
 }
 
+static DISPLAY_SERIF: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+
+fn serif_family(names: &[String]) -> &'static str {
+    [
+        "Liberation Serif",
+        "Noto Serif",
+        "Source Serif 4",
+        "DejaVu Serif",
+        "Georgia",
+        "Times New Roman",
+        "FreeSerif",
+    ]
+    .into_iter()
+    .find(|family| names.iter().any(|name| name.eq_ignore_ascii_case(family)))
+    .unwrap_or("serif")
+}
+
+pub fn display_serif() -> &'static str {
+    DISPLAY_SERIF.get().copied().unwrap_or("Georgia")
+}
+
 pub fn apply_gpui_theme(mode: NachoThemeMode, cx: &mut App) {
+    if cfg!(target_os = "linux") {
+        DISPLAY_SERIF.get_or_init(|| serif_family(&cx.text_system().all_font_names()));
+    }
     apply_gpui_theme_with_patch(mode, &ThemePatch::default(), cx);
 }
 
@@ -220,7 +253,13 @@ pub fn apply_gpui_theme_with_patch(base_mode: NachoThemeMode, patch: &ThemePatch
         theme.colors.list_hover = palette.hover;
         theme.colors.ring = palette.accent;
         theme.colors.sidebar = palette.panel;
-        theme.colors.sidebar_border = palette.border;
+        theme.colors.sidebar_border = palette.separator();
+        theme.colors.switch = palette.muted;
+        theme.colors.switch_thumb = palette.accent_ink;
+        theme.scrollbar_mode = gpui_component::scroll::ScrollbarMode::Scrolling;
+        theme.colors.scrollbar = gpui::transparent_black();
+        theme.colors.scrollbar_thumb = with_alpha(palette.muted, 0.45);
+        theme.colors.scrollbar_thumb_hover = with_alpha(palette.muted, 0.8);
         theme.colors.sidebar_foreground = palette.text;
     });
 }

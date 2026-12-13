@@ -8,7 +8,7 @@ use futures_util::StreamExt as _;
 use gpui::{Context, Entity, Focusable as _, KeyDownEvent, Window};
 use gpui_component::input::{InputEvent, InputState};
 use nacho_contracts::ui::{
-    UiActionReq, UiActionRes, UiNode, UiPatchOp, UiSnapshot, UiUpdateRes, apply_patch_op,
+    UiActionReq, UiActionRes, UiPatchOp, UiSnapshot, UiUpdateRes, apply_patch_op,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -197,10 +197,18 @@ impl NachoApp {
     }
 
     pub fn dispatch_ui_action(&mut self, req: UiActionReq, cx: &mut Context<Self>) {
-        if self.try_handle_client_action(&req, cx) {
-            return;
-        }
-        let Some(transport) = self.transport.as_ref().map(Arc::clone) else {
+        self.dispatch_with_drafts(req, Vec::new(), cx);
+    }
+
+    pub(super) fn dispatch_with_drafts(
+        &mut self,
+        req: UiActionReq,
+        drafts: Vec<super::drafts::Submission>,
+        cx: &mut Context<Self>,
+    ) {
+        let handled = self.try_handle_client_action(&req, cx);
+        let Some(transport) = self.transport.clone().filter(|_| !handled) else {
+            self.finish_submissions(drafts, false);
             return;
         };
         let surface_id = req.surface_id.clone();
@@ -219,6 +227,7 @@ impl NachoApp {
             let outcome = run_on_tokio(&runtime, async move {
                 let res = transport.dispatch_ui_action(&req).await;
                 let toast = extract_action_toast(&res);
+                let accepted = res.as_ref().is_ok_and(|out| out.ok);
                 let snapshot_started = Instant::now();
                 let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let snap = match res {
@@ -229,15 +238,16 @@ impl NachoApp {
                     action_in_flight.fetch_sub(1, Ordering::SeqCst);
                     let _ = notify_tx.send(RefreshSignal::ActionFinished { snapshot_started });
                 }
-                Ok((seq, snap, toast))
+                Ok((seq, snap, toast, accepted))
             })
             .await;
-            let (seq, result, toast) = match outcome {
+            let (seq, result, toast, accepted) = match outcome {
                 Ok(triple) => triple,
                 Err(err) => (
                     gen_for_err.fetch_add(1, Ordering::SeqCst) + 1,
                     Err(err),
                     None,
+                    false,
                 ),
             };
             let _ = this.update(cx, |this, cx| {
@@ -247,6 +257,7 @@ impl NachoApp {
                     this.push_toast(msg, is_danger, cx);
                 }
                 let _ = this.apply_snapshot_if_newer(seq, result, cx);
+                this.finish_submissions(drafts, accepted);
                 this.finish_preview(&surface_id);
                 cx.notify();
             });
@@ -314,11 +325,28 @@ impl NachoApp {
         cx.notify();
     }
 
+    pub fn copy_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
+        let confirmed = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref()
+            == Some(text);
+        if confirmed {
+            self.push_toast("Copied to clipboard", false, cx);
+        } else {
+            self.push_toast(
+                "Couldn’t confirm copy. Select the text and copy manually.",
+                true,
+                cx,
+            );
+        }
+    }
+
     fn try_handle_client_action(&mut self, req: &UiActionReq, cx: &mut Context<Self>) -> bool {
         if req.service == "client.clipboard" {
             if let Some(text) = req.payload.get("text").and_then(Value::as_str) {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.to_owned()));
-                self.push_toast("Copied to clipboard", false, cx);
+                self.copy_text(text, cx);
             }
             return true;
         }
@@ -560,8 +588,8 @@ impl NachoApp {
                 self.close_dropdown(cx);
                 return;
             }
-            if let Some(root) = self.ui_root.as_ref()
-                && let Some(req) = find_top_overlay_dismiss(root)
+            if let Some(req) = self.layers.dismissal()
+                && !self.pending_actions.contains(&req.surface_id)
             {
                 self.dispatch_ui_action(req, cx);
                 return;
@@ -580,45 +608,6 @@ impl NachoApp {
             };
             self.dispatch_ui_action(req, cx);
         }
-    }
-}
-
-pub(super) fn find_top_overlay_dismiss(node: &UiNode) -> Option<UiActionReq> {
-    match node {
-        UiNode::Overlay {
-            id,
-            dismiss,
-            children,
-            ..
-        } => {
-            for child in children.iter().rev() {
-                if let Some(found) = find_top_overlay_dismiss(child) {
-                    return Some(found);
-                }
-            }
-            dismiss.as_ref().map(|target| UiActionReq {
-                surface_id: id.clone(),
-                plugin_id: target.plugin_id.clone(),
-                service: target.service.clone(),
-                action_id: target.action_id.clone(),
-                payload: target.payload.clone(),
-            })
-        }
-        UiNode::Box { children, .. }
-        | UiNode::Clickable { children, .. }
-        | UiNode::Scroll { children, .. }
-        | UiNode::Column { children, .. }
-        | UiNode::Row { children, .. }
-        | UiNode::Grid { children, .. }
-        | UiNode::Card { children, .. }
-        | UiNode::Collapsible { children, .. } => children
-            .iter()
-            .rev()
-            .find_map(find_top_overlay_dismiss),
-        UiNode::SplitPane { first, second, .. } => {
-            find_top_overlay_dismiss(second).or_else(|| find_top_overlay_dismiss(first))
-        }
-        _ => None,
     }
 }
 
@@ -743,7 +732,8 @@ fn extract_action_toast(res: &Result<UiActionRes, ClientError>) -> Option<(Strin
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty())
-            .map(|m| (m.to_owned(), !action_res.ok)),
+            .map(|m| (m.to_owned(), !action_res.ok))
+            .or_else(|| (!action_res.ok).then(|| ("Action was declined.".to_owned(), true))),
         Err(err) => Some((err.to_string(), true)),
     }
 }

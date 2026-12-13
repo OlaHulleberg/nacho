@@ -13,7 +13,7 @@ use nacho_contracts::ui::{
 };
 
 use crate::app::{DropdownOpenOpts, NachoApp};
-use crate::render_anim::apply_animation;
+use crate::render_anim::{Surface, reveal};
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, tone_dot_color};
 
@@ -46,6 +46,8 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
         || items.len() > DROPDOWN_SEARCH_THRESHOLD
         || items.iter().any(|item| item.pin.is_some());
     let is_open = rctx.app.dropdown.id.as_deref() == Some(id.as_str());
+    let closing = !rctx.cx.reduce_motion() && rctx.app.dropdown.closing.as_ref() == Some(id);
+    rctx.app.dropdown.mounted |= is_open || closing;
     let trigger_bounds = rctx
         .window
         .use_keyed_state(
@@ -58,6 +60,9 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
     let bounds_capture = Rc::clone(&trigger_bounds);
     let trigger = render_dropdown_trigger(rctx, node, path, is_open, searchable);
     let trigger_wrap = div()
+        .flex()
+        .min_w_0()
+        .max_w_full()
         .when(full_width_profile, |el| el.w_full())
         .on_children_prepainted(move |bounds, _, _| {
             if let Some(first) = bounds.first() {
@@ -67,11 +72,13 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
         .child(trigger);
 
     let opens_up = matches!(placement, MenuPlacement::Top);
-    let popup = is_open.then(|| {
+    let popup = (is_open || closing).then(|| {
         let menu = render_dropdown_menu(rctx, node, path, trigger_bounds, searchable);
         render_dropdown_anchor(menu, opens_up)
     });
     let mut container = v_flex()
+        .min_w_0()
+        .max_w_full()
         .relative()
         .when(full_width_profile, |el| el.w_full());
     if opens_up && let Some(el) = popup {
@@ -190,7 +197,15 @@ fn render_standard_trigger(
         group_id,
     );
     let dropdown_id = id.to_owned();
+    let full = label.to_owned();
     trigger
+        .aria_label(label.to_owned())
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.shadow(vec![palette.ring()]))
+        .tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+        })
         .child(left)
         .child(chevron)
         .on_mouse_down(MouseButton::Left, |_, window, _| {
@@ -259,6 +274,9 @@ fn render_profile_trigger(rctx: &mut RenderCtx<'_, '_>, data: ProfileTriggerData
     if data.label.trim().is_empty() {
         return h_flex()
             .id(elem_id)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.shadow(vec![palette.ring()]))
             .size(px(34.))
             .rounded(px(9.))
             .items_center()
@@ -279,9 +297,17 @@ fn render_profile_trigger(rctx: &mut RenderCtx<'_, '_>, data: ProfileTriggerData
     }
     let group_id = SharedString::from(format!("dd-prof-grp-{}-{}", data.id, data.path));
     let text = render_profile_text(data.label, data.subtitle, data.status_tone, palette);
-    let chevrons =
-        hover_icon_path("icons/chevrons-up-down.svg", 13., palette.muted, palette.text, group_id.clone());
+    let chevrons = hover_icon_path(
+        "icons/chevrons-up-down.svg",
+        13.,
+        palette.muted,
+        palette.text,
+        group_id.clone(),
+    );
     profile_trigger_shell(elem_id, group_id, data.is_open, palette)
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.shadow(vec![palette.ring()]))
         .child(avatar)
         .child(text)
         .child(chevrons)
@@ -414,7 +440,11 @@ fn render_dropdown_trigger_left(
     palette: NachoPalette,
     group_id: SharedString,
 ) -> AnyElement {
-    let mut left = h_flex().items_center().gap_1p5().min_w_0();
+    let mut left = h_flex()
+        .items_center()
+        .gap_1p5()
+        .min_w_0()
+        .overflow_hidden();
     if let Some(icon_name) = icon {
         let base_color = if is_secondary {
             palette.accent
@@ -436,6 +466,7 @@ fn render_dropdown_trigger_left(
     }
     left.child(
         div()
+            .min_w_0()
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.text)
@@ -466,7 +497,6 @@ fn render_dropdown_menu(
     let UiNode::Dropdown {
         id,
         variant,
-        menu_animation,
         placement,
         items,
         side_panel,
@@ -504,11 +534,11 @@ fn render_dropdown_menu(
         }
     }))
     .child(content);
-    apply_animation(
-        menu,
-        SharedString::from(format!("anim-dd-{id}-{path}")),
-        menu_animation.as_ref(),
-    )
+    let open = rctx.app.dropdown.id.is_some();
+    let menu = menu.when(!open, |menu| {
+        menu.relative().child(div().absolute().inset_0().occlude())
+    });
+    reveal(menu, format!("menu-{id}-{path}"), Surface::Menu, open, rctx)
 }
 
 pub(crate) fn dropdown_menu_shell(

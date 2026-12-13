@@ -28,7 +28,7 @@ fn button_style(variant: ButtonVariant, palette: NachoPalette) -> ButtonStyle {
         ButtonVariant::Primary | ButtonVariant::CircleSend => ButtonStyle {
             bg: palette.accent,
             hover_bg: palette.accent_hover,
-            pressed_bg: palette.accent,
+            pressed_bg: palette.accent.blend(palette.accent_ink.opacity(0.24)),
             border: None,
             hover_border: None,
             fg: palette.accent_ink,
@@ -144,10 +144,14 @@ pub(super) fn render_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &
     if let Some(border) = style.border {
         el = el.border_1().border_color(border);
     }
-    el.on_click(rctx.cx.listener(move |this, _, _, cx| {
-        this.dispatch_ui_action(req.clone(), cx);
-    }))
-    .into_any_element()
+    let ring = rctx.palette.ring();
+    el.focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.shadow(vec![ring]))
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            this.dispatch_ui_action(req.clone(), cx);
+        }))
+        .into_any_element()
 }
 
 fn apply_button_interactions(
@@ -156,7 +160,7 @@ fn apply_button_interactions(
 ) -> gpui::Stateful<gpui::Div> {
     el.cursor_pointer()
         .hover(move |s| {
-            let s = s.bg(style.hover_bg).text_color(style.hover_fg);
+            let s = s.text_color(style.hover_fg);
             if let Some(border) = style.hover_border {
                 s.border_color(border)
             } else {
@@ -225,6 +229,7 @@ pub(super) fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, 
     if *disabled {
         return el.opacity(0.45).into_any_element();
     }
+    let el = crate::render_anim::hover_fill(el, style.bg, style.hover_bg, path.to_owned(), rctx);
     bind_action_click(rctx, el, style, base_req, field_ids.clone())
 }
 
@@ -235,17 +240,23 @@ fn bind_action_click(
     base_req: UiActionReq,
     field_ids: Vec<String>,
 ) -> AnyElement {
+    let ring = rctx.palette.ring();
     apply_button_interactions(el, style)
-        .on_mouse_down(MouseButton::Left, |_, window, _| {
-            window.prevent_default();
-        })
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.shadow(vec![ring]))
         .on_click(rctx.cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
             let mut req = base_req.clone();
             if req.service == "client.input" && req.action_id == "insert" {
-                if let (Some(id), Some(text)) =
-                    (req.payload["field_id"].as_str(), req.payload["text"].as_str())
-                    && let Some(field) = this.composers.get(id)
+                if let (Some(id), Some(text)) = (
+                    req.payload["field_id"].as_str(),
+                    req.payload["text"].as_str(),
+                ) && let Some(field) = this
+                    .drafts
+                    .active
+                    .get(id)
+                    .and_then(|k| this.composers.get(k))
                 {
                     field.update(cx, |state, cx| {
                         let current = state.value();
@@ -276,7 +287,8 @@ fn apply_action_tooltip(
     match tooltip.filter(|t| !t.trim().is_empty()) {
         Some(tip) => {
             let tip_text = tip.to_owned();
-            el.tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
+            el.aria_label(tip_text.clone())
+                .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
         }
         None => el,
     }
@@ -432,10 +444,11 @@ fn render_circle_action(
             && field_ids
                 .iter()
                 .any(|f| rctx.app.pending_actions.contains(f.as_str())));
+    let disabled = *disabled || pending || (!is_stop && rctx.app.send_disabled(field_ids, rctx.cx));
     let icon_name = icon
         .as_deref()
         .unwrap_or(if is_stop { "square" } else { "arrow-up" });
-    let (bg, hover_bg, icon_color) = circle_action_colors(is_stop, *disabled, rctx.palette);
+    let (bg, hover_bg, icon_color) = circle_action_colors(is_stop, disabled, rctx.palette);
     let glyph = circle_glyph(
         rctx,
         SharedString::from(format!("send-spin-{id}-{path}")),
@@ -445,7 +458,8 @@ fn render_circle_action(
     );
     let mut el = div()
         .id(SharedString::from(format!("send-{id}-{path}")))
-        .size(px(30.))
+        .aria_label(tooltip.clone().unwrap_or_else(|| icon_name.to_owned()))
+        .size(px(32.))
         .rounded(px(99.))
         .flex()
         .items_center()
@@ -454,16 +468,19 @@ fn render_circle_action(
         .bg(bg)
         .child(glyph);
     el = apply_action_tooltip(el, tooltip.as_deref());
-    if !*disabled {
+    if !disabled {
         let field_ids = field_ids.clone();
-        el = el
+        let ring = gpui::BoxShadow::new(px(0.), px(0.), rctx.palette.text).spread_radius(px(2.));
+        el = crate::render_anim::hover_fill(el, bg, hover_bg, path.to_owned(), rctx)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.shadow(vec![ring]))
             .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .active(move |s| s.bg(bg).opacity(0.88))
+            .active(move |s| s.bg(bg.blend(icon_color.opacity(0.24))))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(rctx.cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                dispatch_circle_action(this, base_req.clone(), &field_ids, window, cx);
+                dispatch_circle_action(this, base_req.clone(), (&field_ids, is_stop), window, cx);
             }));
     }
     el.into_any_element()
@@ -472,18 +489,17 @@ fn render_circle_action(
 fn dispatch_circle_action(
     app: &mut NachoApp,
     mut req: UiActionReq,
-    field_ids: &[String],
+    (field_ids, is_stop): (&[String], bool),
     window: &mut gpui::Window,
     cx: &mut gpui::Context<NachoApp>,
 ) {
     if !field_ids.is_empty() {
-        if app.composer_has_uploading_files(field_ids) {
+        if !is_stop && app.send_disabled(field_ids, cx) {
             return;
         }
-        let images = app.collect_composer_images(field_ids);
         req.payload = inject_fields(app, &req.payload, field_ids, cx);
-        if images.is_empty() || app.composer_allows_images(field_ids) {
-            app.clear_composer_fields(field_ids, window, cx);
+        if !is_stop {
+            return app.submit(req, &app.local_fields(field_ids), window, cx);
         }
     }
     app.dispatch_ui_action(req, cx);
@@ -496,8 +512,9 @@ fn inject_fields(
     cx: &App,
 ) -> Value {
     let fields = app.collect_field_values(field_ids, cx);
-    let images = app.collect_composer_images(field_ids);
-    let attachments = app.collect_composer_files(field_ids);
+    let local = app.local_fields(field_ids);
+    let images = app.collect_composer_images(&local);
+    let attachments = app.collect_composer_files(&local);
     let mut merged = match base_payload {
         Value::Object(map) => map.clone(),
         _ => serde_json::Map::new(),

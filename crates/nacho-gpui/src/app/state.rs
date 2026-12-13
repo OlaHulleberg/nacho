@@ -37,29 +37,17 @@ impl NachoApp {
             if let Some(input) = self.text_inputs.get(field_id) {
                 let val = input.read(cx).value().to_string();
                 fields.insert(field_id.clone(), Value::String(val));
-            } else if let Some(composer) = self.composers.get(field_id) {
+            } else if let Some(composer) = self
+                .drafts
+                .active
+                .get(field_id)
+                .and_then(|key| self.composers.get(key))
+            {
                 let val = composer.read(cx).value().to_string();
                 fields.insert(field_id.clone(), Value::String(val));
             }
         }
         fields
-    }
-
-    pub fn clear_composer_fields(
-        &mut self,
-        field_ids: &[String],
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        for field_id in field_ids {
-            if let Some(composer) = self.composers.get(field_id) {
-                composer.update(cx, |state, cx| {
-                    state.set_value("", window, cx);
-                });
-            }
-            self.composer_attachments.remove(field_id);
-            self.composer_files.remove(field_id);
-        }
     }
 
     pub fn collect_composer_images(&self, field_ids: &[String]) -> Vec<ImageAttachment> {
@@ -654,14 +642,14 @@ impl NachoApp {
         let epoch = self.disclosure_epoch(id).wrapping_add(1);
         self.disclosure_epochs.insert(id.to_owned(), epoch);
         self.disclosures.insert(id.to_owned(), next);
-        if next {
+        if next || cx.reduce_motion() {
             self.collapsing_disclosures.remove(id);
         } else {
             self.collapsing_disclosures.insert(id.to_owned(), epoch);
             let target_id = id.to_owned();
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(Duration::from_millis(145))
+                    .timer(Duration::from_millis(120))
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.collapsing_disclosures.get(&target_id) == Some(&epoch) {
@@ -688,6 +676,9 @@ impl NachoApp {
             self.close_dropdown(cx);
             return;
         }
+        self.dropdown.exit = None;
+        self.dropdown.closing = None;
+        self.dropdown.opener = window.focused(cx);
         self.dropdown.id = Some(id);
         self.dropdown.cursor.reset();
         self.dropdown.focus = (opts.has_detail && opts.search.is_none()).then(|| {
@@ -720,8 +711,22 @@ impl NachoApp {
     }
 
     pub fn close_dropdown(&mut self, cx: &mut Context<Self>) {
-        if self.dropdown.id.is_some() {
-            self.dropdown = Default::default();
+        if let Some(id) = self.dropdown.id.take() {
+            self.dropdown.focus = None;
+            if !cx.reduce_motion() {
+                self.dropdown.closing = Some(id);
+                self.dropdown.exit = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.dropdown = Default::default();
+                        cx.notify();
+                    });
+                }));
+            } else {
+                self.dropdown.search = None;
+            }
             cx.notify();
         }
     }
@@ -752,7 +757,13 @@ impl NachoApp {
         self.dropdown
             .search
             .as_ref()
-            .filter(|_| self.dropdown.id.as_deref() == Some(id))
+            .filter(|_| {
+                self.dropdown
+                    .id
+                    .as_deref()
+                    .or(self.dropdown.closing.as_deref())
+                    == Some(id)
+            })
             .cloned()
     }
 
@@ -840,15 +851,17 @@ impl NachoApp {
     pub fn ensure_composer(
         &mut self,
         spec: &ComposerSpec<'_>,
+        key: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextareaState> {
-        if let Some(existing) = self.composers.get(spec.field_id) {
+        if let Some(existing) = self.composers.get(key) {
             return existing.clone();
         }
         let placeholder = spec.placeholder.to_owned();
         let state = cx.new(|cx| {
             TextareaState::new(window, cx)
+                .submit_on_enter(true)
                 .auto_grow(2, 6)
                 .placeholder(placeholder)
         });
@@ -856,14 +869,21 @@ impl NachoApp {
         let service = spec.service.to_owned();
         let plugin_id = spec.plugin_id.to_owned();
         let action_id = spec.action_id.to_owned();
+        let local = key.to_owned();
         self.composer_submits
             .insert((service.clone(), action_id.clone()));
         cx.subscribe_in(&state, window, move |this, entity, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+            if matches!(event, InputEvent::Change) {
+                this.activity.reset();
+                this.drafts.edited.insert(local.clone());
+                cx.notify();
+            }
+            if matches!(event, InputEvent::PressEnter { shift: false, .. })
+                && this.drafts.active.get(&field_id) == Some(&local)
+            {
                 let text = entity.read(cx).value().trim().to_owned();
-                let ids = [field_id.clone()];
-                let Some(payload) = this.build_composer_submit_payload(&ids, text, window, cx)
-                else {
+                let ids = [local.clone()];
+                let Some(payload) = this.build_composer_submit_payload(&ids, text) else {
                     return;
                 };
                 let req = UiActionReq {
@@ -873,13 +893,12 @@ impl NachoApp {
                     action_id: action_id.clone(),
                     payload,
                 };
-                this.dispatch_ui_action(req, cx);
+                this.submit(req, &ids, window, cx);
             }
         })
         .detach();
-        self.watch_composer_suggest(spec.field_id, &state, window, cx);
-        self.composers
-            .insert(spec.field_id.to_owned(), state.clone());
+        self.watch_composer_suggest(key, &state, window, cx);
+        self.composers.insert(key.to_owned(), state.clone());
         state
     }
 
@@ -887,8 +906,6 @@ impl NachoApp {
         &mut self,
         ids: &[String],
         text: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
     ) -> Option<Value> {
         let scoped = ids
             .first()
@@ -901,7 +918,6 @@ impl NachoApp {
             if text.is_empty() && attachments.is_empty() {
                 return None;
             }
-            self.clear_composer_fields(ids, window, cx);
             let mut payload = Map::new();
             payload.insert("text".to_owned(), Value::String(text));
             if !attachments.is_empty()
@@ -914,9 +930,6 @@ impl NachoApp {
         let images = self.collect_composer_images(ids);
         if text.is_empty() && images.is_empty() {
             return None;
-        }
-        if images.is_empty() || self.composer_allows_images(ids) {
-            self.clear_composer_fields(ids, window, cx);
         }
         let mut payload = Map::new();
         payload.insert("text".to_owned(), Value::String(text));

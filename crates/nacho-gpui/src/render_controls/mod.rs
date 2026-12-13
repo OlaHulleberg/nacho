@@ -12,12 +12,10 @@ use gpui::{
 };
 use gpui_component::switch::Switch;
 use gpui_component::{Icon, Sizable as _, Size, h_flex, v_flex};
-use nacho_contracts::ui::{
-    AnimationEasing, AnimationKind, AnimationSpec, UiActionReq, UiNode, UiTone,
-};
+use nacho_contracts::ui::{UiActionReq, UiNode, UiTone};
 use serde_json::{Value, json};
 
-use crate::render_anim::{apply_animation, apply_collapse_animation};
+use crate::render_anim::{Surface, reveal};
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, render_children, tone_badge_colors, tone_fg};
 
@@ -199,7 +197,10 @@ fn render_list_item(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> 
         group_id.clone(),
         *active,
         palette,
-    );
+    )
+    .focusable()
+    .tab_stop(true)
+    .focus_visible(move |s| s.shadow(vec![palette.ring()]));
     if let Some(icon_name) = icon {
         let icon_color = if *active { palette.text } else { palette.muted };
         row = row.child(hover_icon(
@@ -339,8 +340,8 @@ fn render_collapsible(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -
     };
     let palette = rctx.palette;
     let open = rctx.app.is_disclosure_open(id, *default_open);
-    let collapsing = !open && rctx.app.is_disclosure_collapsing(id);
-    let epoch = rctx.app.disclosure_epoch(id);
+    let collapsing = !open && !rctx.cx.reduce_motion() && rctx.app.is_disclosure_collapsing(id);
+
     let header = render_collapsible_header(rctx, node, path, open);
     let mut container = v_flex().w_full().gap_1().child(header);
     if (open || collapsing) && !children.is_empty() {
@@ -350,24 +351,15 @@ fn render_collapsible(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -
             .pl_4()
             .pt_1()
             .border_l_1()
-            .border_color(palette.border)
+            .border_color(palette.separator())
             .children(rendered);
-        let animated = if collapsing {
-            apply_collapse_animation(body, SharedString::from(format!("coll-close-{id}-{epoch}")), 140)
-        } else {
-            let expand_spec = AnimationSpec {
-                kind: AnimationKind::SlideDown,
-                duration_ms: 175,
-                easing: AnimationEasing::EaseOut,
-                repeat: false,
-                live: false,
-            };
-            apply_animation(
-                body,
-                SharedString::from(format!("coll-open-{id}-{epoch}")),
-                Some(&expand_spec),
-            )
-        };
+        let animated = reveal(
+            body,
+            format!("disclosure-{id}-{path}"),
+            Surface::Disclosure,
+            open,
+            rctx,
+        );
         container = container.child(animated);
     }
     container.into_any_element()
@@ -395,6 +387,9 @@ fn render_collapsible_header(
     let default_val = *default_open;
     let mut header = h_flex()
         .id(SharedString::from(format!("coll-{id}-{path}")))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.shadow(vec![palette.ring()]))
         .group(group_id)
         .w_full()
         .items_center()
