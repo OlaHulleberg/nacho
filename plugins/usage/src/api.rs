@@ -37,17 +37,14 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         "scoped_invalidation": true
     });
     let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &slot).await;
+    crate::shortcuts::register(host).await;
     Ok(())
 }
 
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
-    let _ = call_void(
-        host,
-        UI_SHELL_SERVICE,
-        "unregister_plugin",
-        &json!({ "plugin_id": ID }),
-    )
-    .await;
+    for service in [UI_SHELL_SERVICE, services::UI] {
+        let _ = call_void(host, service, "unregister_plugin", &json!({ "plugin_id": ID })).await;
+    }
     Ok(())
 }
 
@@ -161,9 +158,11 @@ async fn get_summary_rpc<H: Host>(host: &H) -> Result<Value, HostError> {
         &provider_labels,
     );
     Ok(json!({
-        "total_cost_usd": summary.total_cost_usd,
+        "total_cost_usd": (summary.total.priced_calls > 0).then_some(summary.total.cost_usd),
+        "priced_call_count": summary.total.priced_calls,
+        "call_count": summary.total.calls,
         "cache_savings_usd": summary.cache_savings_usd,
-        "total_tokens": summary.total_tokens,
+        "total_tokens": summary.total.tokens,
         "input_tokens": summary.input_tokens,
         "cached_tokens": summary.cached_tokens,
         "cache_write_tokens": summary.cache_write_tokens,
@@ -176,6 +175,12 @@ async fn get_summary_rpc<H: Host>(host: &H) -> Result<Value, HostError> {
 
 async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostError> {
     let res = match req.action_id.as_str() {
+        "cycle" => {
+            if crate::shortcuts::cycle(host, &req.payload).await? {
+                emit_slot_updated(host).await;
+            }
+            ok_res(Value::Null)
+        }
         "set_tab" => action_set_tab(host, &req.payload).await?,
         "set_breakdown" => action_set_breakdown(host, &req.payload).await?,
         "set_period" => action_set_period(host, &req.payload).await?,
@@ -295,7 +300,6 @@ async fn perform_refresh_limits<H: Host>(
     host: &H,
     req: &ReadUsageLimitsReq,
 ) -> Result<UsageLimitsRes, HostError> {
-    let mut state = store::load_state(host).await;
     let checked = now_ms();
     match call_json::<_, _, UsageLimitsRes>(host, services::ACP_REMOTE, "read_usage_limits", req)
         .await
@@ -315,6 +319,7 @@ async fn perform_refresh_limits<H: Host>(
                 },
             )
             .await?;
+            let mut state = store::load_state(host).await;
             state.refreshed_at_ms = Some(checked);
             state.status_message = None;
             state.status_is_error = false;
@@ -323,13 +328,17 @@ async fn perform_refresh_limits<H: Host>(
             Ok(res)
         }
         Err(_) => {
-            state.refreshed_at_ms = Some(checked);
-            state.status_message =
-                Some("Remote harness service unavailable; showing cached limits.".to_owned());
-            state.status_is_error = false;
+            let mut state = store::load_state(host).await;
+            let cached = store::load_limits(host).await;
+            let message = if cached.snapshots.is_empty() {
+                "Could not refresh limits. No cached limits are available."
+            } else {
+                "Could not refresh limits. Showing the last available data."
+            };
+            state.status_message = Some(message.to_owned());
+            state.status_is_error = true;
             store::save_state(host, &state).await?;
             emit_slot_updated(host).await;
-            let cached = store::load_limits(host).await;
             Ok(UsageLimitsRes {
                 snapshots: cached.snapshots,
             })

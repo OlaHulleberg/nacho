@@ -5,9 +5,10 @@ use nacho_contracts::usage::{UsageLimitSnapshot, UsageLimitWindow};
 use serde_json::json;
 
 use super::primitives::{
-    badge, bold, boxed, card, heading, hero_num, hrow, icon, icon_btn, mono, text, vcol,
+    badge, bold, boxed, card, heading, hero_num, hrow, icon, icon_btn, mono, section_header, text,
+    vcol,
 };
-use super::{UsageRenderData, provider_color};
+use super::{UsageRenderData, filters, provider_color};
 use crate::manifest::ID;
 use crate::math::{PaceStatus, WindowMetrics, compute_window_metrics, format_reset_countdown};
 
@@ -31,7 +32,7 @@ pub(crate) fn render_limits_tab(data: &UsageRenderData<'_>) -> UiNode {
 }
 
 fn limits_heading(data: &UsageRenderData<'_>) -> UiNode {
-    let mut right = Vec::new();
+    let mut right = vec![filters(data)];
     if let Some(at) = data
         .state
         .refreshed_at_ms
@@ -54,10 +55,12 @@ fn limits_heading(data: &UsageRenderData<'_>) -> UiNode {
             json!({ "force": true }),
         ));
     }
-    let mut sections = vec![hrow(
-        12,
-        Justify::Between,
-        vec![heading("Rate limits", 34), hrow(8, Justify::End, right)],
+    let mut sections = vec![section_header(
+        heading("Rate limits", 28),
+        UiNode::Row {
+            gap: 8,
+            children: right,
+        },
     )];
     if data
         .snapshots
@@ -87,7 +90,12 @@ fn key(mark: &str, label: &str) -> UiNode {
 
 fn empty_limits_state(data: &UsageRenderData<'_>) -> UiNode {
     let filtered = data.state.provider_filter.is_some() || data.state.env_filter.is_some();
-    let (title, message) = if filtered {
+    let (title, message) = if data.state.status_is_error {
+        (
+            "Limits unavailable",
+            "Check your connection and refresh to try again.",
+        )
+    } else if filtered {
         ("No matching limits", "Try another environment or provider.")
     } else if data.state.refreshed_at_ms.is_some() {
         (
