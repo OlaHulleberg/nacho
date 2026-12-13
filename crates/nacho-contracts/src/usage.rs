@@ -84,3 +84,4 @@ pub struct ReadUsageLimitsReq {
 }
 
 pub const REMOTE_USAGE_STREAM: &str = "usage:remote";
+pub const READ_USAGE_LIMITS_METHOD: &str = "read_usage_limits";

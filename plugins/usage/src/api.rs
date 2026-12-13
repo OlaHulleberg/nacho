@@ -6,7 +6,7 @@ use nacho_contracts::services;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSlotUpdatedEvent, UiSurface};
 use nacho_contracts::usage::{
-    ReadUsageLimitsReq, UsageLimitSnapshot, UsageLimitsRes, UsageRecord,
+    READ_USAGE_LIMITS_METHOD, ReadUsageLimitsReq, UsageLimitSnapshot, UsageLimitsRes, UsageRecord,
 };
 use serde_json::{Value, json};
 
@@ -301,15 +301,13 @@ async fn perform_refresh_limits<H: Host>(
     req: &ReadUsageLimitsReq,
 ) -> Result<UsageLimitsRes, HostError> {
     let checked = now_ms();
-    match call_json::<_, _, UsageLimitsRes>(host, services::ACP_REMOTE, "read_usage_limits", req)
-        .await
-    {
-        Ok(res) => {
+    match fetch_limit_snapshots(host, req).await {
+        Ok(incoming) => {
             let snapshots = if req.harness_id.as_deref().is_some_and(|id| !id.trim().is_empty()) {
                 let existing = store::load_limits(host).await.snapshots;
-                merge_refreshed_snapshots(existing, req.harness_id.as_deref(), &res.snapshots)
+                merge_refreshed_snapshots(existing, req.harness_id.as_deref(), &incoming)
             } else {
-                res.snapshots.clone()
+                incoming.clone()
             };
             store::save_limits(
                 host,
@@ -325,9 +323,11 @@ async fn perform_refresh_limits<H: Host>(
             state.status_is_error = false;
             store::save_state(host, &state).await?;
             notify_usage_view(host).await;
-            Ok(res)
+            Ok(UsageLimitsRes {
+                snapshots: incoming,
+            })
         }
-        Err(_) => {
+        Err(()) => {
             let mut state = store::load_state(host).await;
             let cached = store::load_limits(host).await;
             let message = if cached.snapshots.is_empty() {
@@ -342,6 +342,84 @@ async fn perform_refresh_limits<H: Host>(
             Ok(UsageLimitsRes {
                 snapshots: cached.snapshots,
             })
+        }
+    }
+}
+
+async fn discover_limit_providers<H: Host>(host: &H) -> Vec<String> {
+    let Ok(status) = host
+        .call(services::KERNEL_CONTROL, "status", Value::Null)
+        .await
+    else {
+        return vec![services::ACP_REMOTE.to_owned()];
+    };
+    let Some(active) = status["active_services"].as_array() else {
+        return vec![services::ACP_REMOTE.to_owned()];
+    };
+    let mut providers = BTreeSet::new();
+    let mut has_acp_remote = false;
+    let mut has_acp_usage_service = false;
+    for name in active.iter().filter_map(Value::as_str) {
+        if name.starts_with(services::USAGE_LIMITS_PREFIX) {
+            if name == "service.usage_limits.acp_remote" {
+                has_acp_usage_service = true;
+            }
+            providers.insert(name.to_owned());
+        } else if name == services::ACP_REMOTE {
+            has_acp_remote = true;
+        }
+    }
+    if has_acp_remote && !has_acp_usage_service {
+        providers.insert(services::ACP_REMOTE.to_owned());
+    }
+    providers.into_iter().collect()
+}
+
+async fn fetch_limit_snapshots<H: Host>(
+    host: &H,
+    req: &ReadUsageLimitsReq,
+) -> Result<Vec<UsageLimitSnapshot>, ()> {
+    let providers = discover_limit_providers(host).await;
+    if providers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut snapshots = Vec::new();
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    for service in providers {
+        match call_json::<_, _, UsageLimitsRes>(host, &service, READ_USAGE_LIMITS_METHOD, req).await
+        {
+            Ok(res) => {
+                succeeded += 1;
+                append_unique_snapshots(&mut snapshots, res.snapshots);
+            }
+            Err(_) => {
+                failed += 1;
+            }
+        }
+    }
+    if succeeded == 0 && failed > 0 {
+        return Err(());
+    }
+    Ok(snapshots)
+}
+
+fn append_unique_snapshots(
+    target: &mut Vec<UsageLimitSnapshot>,
+    incoming: Vec<UsageLimitSnapshot>,
+) {
+    for snap in incoming {
+        if let Some(pos) = target
+            .iter()
+            .position(|existing| {
+                existing.source_id == snap.source_id && existing.host_id == snap.host_id
+            })
+        {
+            if !snap.windows.is_empty() || target[pos].windows.is_empty() {
+                target[pos] = snap;
+            }
+        } else {
+            target.push(snap);
         }
     }
 }
