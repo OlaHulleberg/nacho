@@ -25,14 +25,14 @@ use self::turns::{fork_session, open_file, quick_prompt, resume, send_prompt, st
 
 pub(crate) const PRIORITY: i32 = 100;
 
-pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+pub(crate) async fn mount<H: Host>(host: &H, scoped_invalidation: bool) -> Result<(), HostError> {
     let request = json!({
         "id": "nacho.ui.conversation.center-stage",
         "plugin_id": ID,
         "service": SERVICE,
         "slot": "center_stage",
         "priority": PRIORITY,
-        "scoped_invalidation": true
+        "scoped_invalidation": scoped_invalidation
     });
     let _ = call_void(host, "service.ui.shell", "register_slot_provider", &request).await;
     Ok(())

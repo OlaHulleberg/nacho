@@ -362,18 +362,44 @@ fn user_message(event: &SessionEvent) -> UiNode {
     let raw_text = content(&event.payload);
     let display_text = format_user_display_text(&raw_text);
     let images = user_images(&event.payload);
+    let row = user_bubble(&event.seq.to_string(), &display_text, images);
+    let actions = user_hover_actions(event, &display_text, &group_id);
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(6),
+            hover_group: Some(group_id),
+            animation: Some(nodes::slide_up()),
+            ..NodeStyle::default()
+        },
+        vec![row, actions],
+    )
+}
+
+pub(crate) fn pending_message(draft: crate::pending::PendingUser) -> UiNode {
+    let mut text = format_user_display_text(&draft.prompt);
+    for name in draft.attachments {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!("[{name}]"));
+    }
+    user_bubble("pending", &text, Vec::new())
+}
+
+fn user_bubble(id: &str, display_text: &str, images: Vec<ImageAttachment>) -> UiNode {
     let mut bubble_children = Vec::new();
     if !images.is_empty() {
         bubble_children.push(UiNode::ImageGallery {
-            id: format!("user-imgs-{}", event.seq),
+            id: format!("user-imgs-{id}"),
             images,
             thumb_size: Some(72),
         });
     }
     if !display_text.trim().is_empty() {
         bubble_children.push(UiNode::SelectableText {
-            id: format!("user-{}", event.seq),
-            value: display_text.clone(),
+            id: format!("user-{id}"),
+            value: display_text.to_owned(),
             size: TextSize::Sm,
             tone: UiTone::Default,
         });
@@ -391,24 +417,13 @@ fn user_message(event: &SessionEvent) -> UiNode {
         },
         bubble_children,
     );
-    let row = nodes::boxed(
+    nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
             justify: Some(Justify::End),
             ..NodeStyle::default()
         },
         vec![bubble],
-    );
-    let actions = user_hover_actions(event, &display_text, &group_id);
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(6),
-            hover_group: Some(group_id),
-            animation: Some(nodes::slide_up()),
-            ..NodeStyle::default()
-        },
-        vec![row, actions],
     )
 }
 

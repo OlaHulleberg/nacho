@@ -22,6 +22,7 @@ use crate::cache::{CachedChatFrame, LiveDraftState, LivePhase};
 use crate::events;
 use crate::host::{Host, HostError, call_json, join2};
 use crate::nodes::{self, Action};
+use crate::pending::{self, PendingUser};
 use crate::projects::{self, ProjectsView};
 use crate::providers;
 use crate::runtime;
@@ -57,6 +58,15 @@ enum LoadedEvents {
 }
 
 impl LoadedEvents {
+    fn has_user_after(&self, seq: u64) -> bool {
+        let recorded = |event: &SessionEvent| event.seq > seq && event.kind == "user_message";
+        match self {
+            Self::Empty => false,
+            Self::Cached { raw, .. } => parse_events_bytes(raw).iter().any(recorded),
+            Self::Fresh { events, .. } => events.iter().any(recorded),
+        }
+    }
+
     fn has_events(&self) -> bool {
         match self {
             Self::Empty => false,
@@ -212,6 +222,7 @@ struct StageInputs {
     projects: ProjectsView,
     slash: Vec<SuggestGroup>,
     loaded_events: LoadedEvents,
+    pending: Option<PendingUser>,
     running: bool,
     turn_detail: Option<String>,
     has_file_store: bool,
@@ -222,6 +233,7 @@ async fn load_stage_inputs<H: Host>(
     studio: &StudioState,
 ) -> Result<StageInputs, HostError> {
     let sid = studio.selected_session_id.as_deref();
+    let pending = pending::load(host, sid).await;
     let (
         ((sessions, runtimes), (providers, (projects, slash))),
         ((loaded_events, status), (has_file_store, context)),
@@ -239,6 +251,8 @@ async fn load_stage_inputs<H: Host>(
         ),
     )
     .await;
+    let loaded_events = loaded_events?;
+    let pending = pending.filter(|draft| !loaded_events.has_user_after(draft.after_seq));
     Ok(StageInputs {
         context,
         sessions,
@@ -246,9 +260,10 @@ async fn load_stage_inputs<H: Host>(
         providers,
         projects,
         slash,
-        loaded_events: loaded_events?,
-        running: status.running,
-        turn_detail: status.detail,
+        loaded_events,
+        running: status.running || pending.is_some(),
+        turn_detail: pending.as_ref().map(|_| "Starting...".to_owned()).or(status.detail),
+        pending,
         has_file_store,
     })
 }
@@ -342,10 +357,13 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
             (hero_node, ctx.drawer_nodes),
         );
     }
-    let history_nodes = ctx
+    let mut history_nodes = ctx
         .inputs
         .loaded_events
         .into_nodes(&ctx.files, &ctx.inputs.providers);
+    if let Some(draft) = ctx.inputs.pending {
+        history_nodes.push(events::pending_message(draft));
+    }
     let dock_node = dock(composer, ctx.composer_top);
     let frame = CachedChatFrame {
         session_id: ctx.studio.selected_session_id,

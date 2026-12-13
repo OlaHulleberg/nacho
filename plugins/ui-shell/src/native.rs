@@ -235,7 +235,7 @@ impl PluginInstance for ShellNativePlugin {
                 .unwrap_or_else(|e| e.into_inner())
                 .mark_all_dirty();
             let host = ContextHost { ctx: ctx.clone() };
-            api::mount(&host).await.map_err(kernel_error)?;
+            api::mount(&host, true).await.map_err(kernel_error)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             Ok(())
         })

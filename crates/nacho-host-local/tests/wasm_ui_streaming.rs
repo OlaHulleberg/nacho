@@ -1,0 +1,298 @@
+pub mod common;
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use nacho_contracts::protocol::RpcNotification;
+use nacho_contracts::ui::{UiActionReq, UiActionRes};
+use nacho_contracts::{services, topics};
+use nacho_host_local::{boot_full_kernel, dispatch_ui_action};
+use nacho_kernel::{Kernel, Payload};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::time::timeout;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const SID: &str = "streaming";
+const PROMPT: &str = "Describe a sunset";
+
+async fn call(kernel: &Kernel, service: &str, method: &str, input: Value) -> Result<Value> {
+    let out = kernel
+        .call_service(service, method, Payload::json(&input)?)
+        .await?;
+    Ok(out.parse_json()?)
+}
+
+async fn serve() -> Result<(String, mpsc::Sender<Value>)> {
+    let (tx, rx) = mpsc::channel::<Value>(1);
+    let rx = Arc::new(Mutex::new(Some(rx)));
+    let stream = move || async move {
+        let Some(receiver) = rx.lock().await.take() else {
+            return Body::from("data: {\"type\":\"error\",\"message\":\"turn rejected\"}\n\n");
+        };
+        Body::from_stream(futures_util::stream::unfold(
+            receiver,
+            |mut receiver| async move {
+                let frame = receiver.recv().await?;
+                Some((Ok::<_, Infallible>(format!("data: {frame}\n\n")), receiver))
+            },
+        ))
+    };
+    let app = Router::new()
+        .route("/sessions/streaming/turn/stream", post(stream))
+        .route(
+            "/sessions/streaming/events",
+            get(async || Json(json!({"events":[]}))),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    Ok((url, tx))
+}
+
+async fn configure(kernel: &Kernel, url: &str) -> Result<()> {
+    call(
+        kernel,
+        services::SESSION,
+        "create_session",
+        json!({"id":SID,"title":"Test"}),
+    )
+    .await?;
+    for (namespace, key, value) in [
+        (
+            "ui_state",
+            "studio",
+            json!({"selected_session_id":SID,"drawer":"closed"}),
+        ),
+        (
+            "runtime_cf",
+            "config",
+            json!({"account":"test","worker_url":url,"worker_api":5}),
+        ),
+    ] {
+        call(
+            kernel,
+            services::STORAGE,
+            "kv_put",
+            json!({ "namespace":namespace,"key":key,"value":value }),
+        )
+        .await?;
+    }
+    call(
+        kernel,
+        services::RUNTIMES,
+        "set_thread_runtime",
+        json!({"session_id":SID,"runtime_id":"cloudflare"}),
+    )
+    .await?;
+    call(
+        kernel,
+        services::PROJECTS,
+        "bind_session",
+        json!({"session_id":SID,"project_id":""}),
+    )
+    .await?;
+    let saved = call(
+        kernel,
+        services::PROVIDERS,
+        "save_provider",
+        json!({
+            "provider_id":"anthropic","model":"claude-sonnet-4-5","api_key":"test-placeholder"
+        }),
+    )
+    .await?;
+    assert_eq!(saved["ready"], true);
+    Ok(())
+}
+
+async fn read(kernel: &Kernel, namespace: &str) -> Result<Value> {
+    Ok(call(
+        kernel,
+        services::STORAGE,
+        "kv_get",
+        json!({"namespace":namespace,"key":SID}),
+    )
+    .await?["value"]
+        .take())
+}
+
+async fn update(kernel: &Kernel, version: &mut u64) -> Result<String> {
+    let req = json!({"since_version":*version,"include_surfaces":false});
+    let res = call(kernel, services::UI, "get_update", req).await?;
+    let snapshot = &res["snapshot"];
+    let next = snapshot["version"]
+        .as_u64()
+        .ok_or_else(|| format!("expected snapshot, got {res}"))?;
+    assert!(next > *version);
+    *version = next;
+    Ok(snapshot["root"].to_string())
+}
+
+async fn notification(
+    rx: &mut broadcast::Receiver<RpcNotification>,
+    topic: &str,
+    kind: &str,
+) -> Result<()> {
+    loop {
+        let params = timeout(Duration::from_secs(5), rx.recv()).await??.params;
+        if params["topic"] == topic && (kind.is_empty() || params["data"]["kind"] == kind) {
+            return Ok(());
+        }
+    }
+}
+
+async fn send(
+    kernel: Kernel,
+    text: &str,
+) -> std::result::Result<UiActionRes, nacho_kernel::KernelError> {
+    let request = UiActionReq {
+        surface_id: "nacho.ui.conversation.center-stage".into(),
+        plugin_id: "nacho.ui.conversation".into(),
+        service: "service.ui.conversation".into(),
+        action_id: "send_prompt".into(),
+        payload: json!({"text":text}),
+    };
+    dispatch_ui_action(&kernel, &request).await?.parse_json()
+}
+
+fn event(seq: u64, kind: &str, content: &str) -> Value {
+    json!({"type":"event","event":{"session_id":SID,"seq":seq,"kind":kind,"payload":{"content":content}}})
+}
+
+async fn exercise(
+    kernel: &Kernel,
+    rx: &mut broadcast::Receiver<RpcNotification>,
+    tx: mpsc::Sender<Value>,
+) -> Result<()> {
+    let mut version = 0;
+    assert!(update(kernel, &mut version).await?.contains("conv-send"));
+    let start = Instant::now();
+    let turn = tokio::spawn(send(kernel.clone(), PROMPT));
+    verify_pending(kernel, rx, &mut version, start).await?;
+    assert!(!turn.is_finished());
+    verify_user(kernel, rx, &tx, &mut version).await?;
+    assert!(!turn.is_finished());
+    verify_stream(kernel, rx, &tx, &mut version).await?;
+    assert!(!turn.is_finished());
+    tx.send(event(2, "assistant_message", "gold sky")).await?;
+    tx.send(
+        json!({"type":"done","turn":{"session_id":SID,"turn_id":1,"step":1,
+        "phase":{"phase":"completed","answer":"gold sky"},"steps_executed":1}}),
+    )
+    .await?;
+    drop(tx);
+    assert!(timeout(Duration::from_secs(5), turn).await???.ok);
+    verify_finish(kernel, &mut version).await
+}
+
+async fn verify_pending(
+    kernel: &Kernel,
+    rx: &mut broadcast::Receiver<RpcNotification>,
+    version: &mut u64,
+    start: Instant,
+) -> Result<()> {
+    notification(rx, topics::UI_UPDATED, "state").await?;
+    let notified = start.elapsed();
+    let draft = update(kernel, version).await?;
+    let rendered = start.elapsed();
+    eprintln!("Pending user notification in {notified:?}, snapshot in {rendered:?}");
+    assert_eq!(draft.matches("\"id\":\"user-pending\"").count(), 1);
+    assert!(draft.contains(PROMPT) && draft.contains("Starting..."));
+    assert_eq!(read(kernel, "loop_pending_user").await?["prompt"], PROMPT);
+    let transcript = call(
+        kernel,
+        services::SESSION,
+        "get_events",
+        json!({"session_id":SID}),
+    )
+    .await?;
+    assert_eq!(transcript["events"], json!([]));
+    Ok(())
+}
+
+async fn verify_user(
+    kernel: &Kernel,
+    rx: &mut broadcast::Receiver<RpcNotification>,
+    tx: &mpsc::Sender<Value>,
+    version: &mut u64,
+) -> Result<()> {
+    tx.send(event(1, "user_message", PROMPT)).await?;
+    notification(rx, topics::UI_UPDATED, "stream_event").await?;
+    let recorded = update(kernel, version).await?;
+    assert_eq!(recorded.matches("\"id\":\"user-").count(), 1);
+    assert!(recorded.contains("\"id\":\"user-1\"") && recorded.contains(PROMPT));
+    assert!(read(kernel, "loop_pending_user").await?.is_null());
+    Ok(())
+}
+
+async fn verify_stream(
+    kernel: &Kernel,
+    rx: &mut broadcast::Receiver<RpcNotification>,
+    tx: &mpsc::Sender<Value>,
+    version: &mut u64,
+) -> Result<()> {
+    for (delta, text) in [("gold", "gold"), (" sky", "gold sky")] {
+        tx.send(json!({"type":"delta","delta":delta})).await?;
+        notification(rx, topics::AGENT_DELTA, "").await?;
+        notification(rx, topics::UI_UPDATED, "stream").await?;
+        let live = update(kernel, version).await?;
+        assert!(live.contains("assistant-live-stream"));
+        assert!(live.contains(&format!("\"content\":\"{text}\"")));
+    }
+    tx.send(json!({"type":"exec_output","chunk":"line one"}))
+        .await?;
+    notification(rx, topics::EXEC_OUTPUT, "").await?;
+    notification(rx, topics::UI_UPDATED, "exec_stream").await?;
+    assert!(update(kernel, version).await?.contains("line one"));
+    Ok(())
+}
+
+async fn verify_finish(kernel: &Kernel, version: &mut u64) -> Result<()> {
+    let final_view = update(kernel, version).await?;
+    assert_eq!(final_view.matches("\"id\":\"user-").count(), 1);
+    assert!(final_view.contains("\"id\":\"assistant-2\"") && final_view.contains("gold sky"));
+    assert!(
+        !final_view.contains("assistant-live-stream") && !final_view.contains("exec-live-stream")
+    );
+    assert!(read(kernel, "loop_pending_user").await?.is_null());
+    assert!(!send(kernel.clone(), "reject this turn").await?.ok);
+    assert!(!update(kernel, version).await?.contains("reject this turn"));
+    for ns in ["loop_pending_user", "loop_stream", "exec_stream"] {
+        assert!(read(kernel, ns).await?.is_null());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compiled_conversation_streams_during_send_with_native_and_compiled_shell() -> Result<()> {
+    let build = |dir, name| {
+        common::build_wasm(
+            dir,
+            name,
+            "ui-streaming",
+            "release",
+            &["--release", "--locked"],
+        )
+    };
+    let shell = build("plugins/ui-shell", "nacho_ui_shell")?;
+    let conversation = build("plugins/ui-conversation", "nacho_ui_conversation")?;
+    for wasm_shell in [false, true] {
+        eprintln!("Compiled conversation with WASM shell = {wasm_shell}");
+        let (kernel, rpc) = boot_full_kernel(None).await?;
+        if wasm_shell {
+            kernel.reload_bytes("nacho.ui.shell", &shell, None).await?;
+        }
+        kernel
+            .reload_bytes("nacho.ui.conversation", &conversation, None)
+            .await?;
+        let (url, tx) = serve().await?;
+        configure(&kernel, &url).await?;
+        let mut rx = rpc.subscribe_notifications();
+        timeout(Duration::from_secs(20), exercise(&kernel, &mut rx, tx)).await??;
+    }
+    Ok(())
+}

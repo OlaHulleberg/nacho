@@ -21,14 +21,14 @@ struct ShellExtRes {
     drawer_tabs: Vec<ShellDrawerExt>,
 }
 
-pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+pub(crate) async fn mount<H: Host>(host: &H, scoped_invalidation: bool) -> Result<(), HostError> {
     let request = json!({
         "id": "nacho.ui.workbench.right-drawer",
         "plugin_id": ID,
         "service": SERVICE,
         "slot": "right_drawer",
         "priority": PRIORITY,
-        "scoped_invalidation": true
+        "scoped_invalidation": scoped_invalidation
     });
     let _ = call_void(host, "service.ui.shell", "register_slot_provider", &request).await;
     Ok(())

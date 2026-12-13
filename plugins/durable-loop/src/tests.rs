@@ -795,6 +795,20 @@ fn emitted_topics(host: &FakeHost) -> Vec<String> {
 }
 
 #[test]
+fn user_append_clears_only_the_matching_pending_draft() {
+    let host = scripted_host();
+    let key = ("loop_pending_user".to_owned(), "session".to_owned());
+    let storage = || host.storage.lock().unwrap_or_else(|e| e.into_inner());
+    storage().insert(key.clone(), json!({"prompt": "hello"}));
+    for (id, kind) in [("other", "user_message"), ("session", "error")] {
+        assert!(block_on(store::append(&host, id, kind, json!({}))).is_ok());
+        assert!(storage().contains_key(&key));
+    }
+    assert!(block_on(store::append(&host, "session", "user_message", json!({}))).is_ok());
+    assert!(!storage().contains_key(&key));
+}
+
+#[test]
 fn run_turn_completes_after_tool_call() {
     let host = scripted_host();
     let result = block_on(driver::run_turn(&host, request(4, None))).ok();

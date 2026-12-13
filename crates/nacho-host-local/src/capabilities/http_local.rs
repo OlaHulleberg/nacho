@@ -317,6 +317,10 @@ impl StreamTracker {
         }
     }
 
+    fn has_pending_output(&self) -> bool {
+        !self.pending_deltas.is_empty() || !self.pending_exec.is_empty()
+    }
+
     fn push_chunk(&mut self, bytes: &[u8], spec: &StreamSpec<'_>) {
         let offset = self.raw_body.len();
         self.raw_body.extend_from_slice(bytes);
@@ -554,15 +558,24 @@ async fn stream_body(
     let idle_timeout = stream_idle_timeout(spec.protocol);
     let mut last_activity = Instant::now();
     loop {
-        match next_stream_step(
+        let next = next_stream_step(
             &mut stream,
             ctx.as_ref(),
             spec.session_id,
             idle_timeout,
             last_activity,
-        )
-        .await
-        {
+        );
+        let step = if let Some(ctx) = &ctx && tracker.has_pending_output() {
+            let wait = FLUSH_INTERVAL.saturating_sub(tracker.last_flush.elapsed());
+            let Ok(step) = tokio::time::timeout(wait, next).await else {
+                flush_pending(ctx, &mut tracker).await;
+                continue;
+            };
+            step
+        } else {
+            next.await
+        };
+        match step {
             StreamStep::Chunk(next) => {
                 let bytes = next.map_err(http_err)?;
                 last_activity = Instant::now();
@@ -576,7 +589,7 @@ async fn stream_body(
             StreamStep::Eof | StreamStep::Cancelled => break,
             StreamStep::TimedOut => {
                 if let Some(ref ctx) = ctx {
-                    flush_final(ctx, &mut tracker).await;
+                    flush_pending(ctx, &mut tracker).await;
                 }
                 return Err(KernelError::plugin(
                     "http_timeout",
@@ -589,7 +602,7 @@ async fn stream_body(
         }
     }
     if let Some(ref ctx) = ctx {
-        flush_final(ctx, &mut tracker).await;
+        flush_pending(ctx, &mut tracker).await;
     }
     Ok(String::from_utf8_lossy(&tracker.raw_body).into_owned())
 }
@@ -612,11 +625,8 @@ async fn tick_stream(
             )
             .await;
     }
-    if (!tracker.pending_deltas.is_empty() || !tracker.pending_exec.is_empty())
-        && tracker.last_flush.elapsed() >= FLUSH_INTERVAL
-    {
-        flush_deltas(ctx, tracker).await;
-        flush_exec_output(ctx, tracker).await;
+    if tracker.has_pending_output() && tracker.last_flush.elapsed() >= FLUSH_INTERVAL {
+        flush_pending(ctx, tracker).await;
     }
     if tracker.last_cancel_check.elapsed() >= CANCEL_CHECK_INTERVAL {
         tracker.last_cancel_check = Instant::now();
@@ -625,7 +635,7 @@ async fn tick_stream(
     Ok(false)
 }
 
-async fn flush_final(ctx: &Context, tracker: &mut StreamTracker) {
+async fn flush_pending(ctx: &Context, tracker: &mut StreamTracker) {
     if !tracker.pending_deltas.is_empty() {
         flush_deltas(ctx, tracker).await;
     }

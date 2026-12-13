@@ -121,6 +121,7 @@ impl SlotCache {
 
     pub(crate) fn on_stream_event(&mut self) -> Vec<String> {
         let Some(entry) = &self.meta else {
+            self.mark_all_slots_dirty();
             return Vec::new();
         };
         let legacy: BTreeSet<String> = entry
