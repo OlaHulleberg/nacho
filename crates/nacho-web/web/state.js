@@ -2,20 +2,21 @@
  * @typedef {import("./types.js").DropdownItem} DropdownItem
  * @typedef {import("./types.js").ImageAttachment} ImageAttachment
  *
- * @typedef {{ value: string, dirty: boolean }} FieldState
+ * @typedef {{ value: string, dirty: boolean, revision?: number, selection?: [number, number, "forward" | "backward" | "none"] }} FieldState
  * @typedef {{ pinned: boolean, tail: boolean, count: number, nearStartFired: boolean, nearEndFired: boolean }} ScrollState
  * @typedef {{ attachment: ImageAttachment, url: string }} PendingImage
  * @typedef {{ src: string, name: string, sizeBytes?: number }} LightboxEntry
  * @typedef {{ entries: LightboxEntry[], index: number }} LightboxState
  * @typedef {{ id: string, items: DropdownItem[], x: number, y: number }} ContextMenuState
- * @typedef {{ id: string, query: string, highlight: number, reveal?: boolean, preview?: boolean }} OpenDropdown
- * @typedef {{ id: number, message: string, tone: "default" | "danger" }} Toast
+ * @typedef {{ id: string, query: string, highlight: number, reveal?: boolean, preview?: boolean, inDrawer?: boolean }} OpenDropdown
+ * @typedef {{ id: number, message: string, tone: "default" | "danger", pause: () => void, resume: () => void }} Toast
  * @typedef {{ channel: string, payload: unknown }} DragState
  * @typedef {{ trigger: string, start: number, query: string }} SuggestToken
  * @typedef {{ fieldId: string, token: SuggestToken, selected: number, dismissed: boolean, pressed: boolean }} SuggestPopup
  * @typedef {"left" | "inner" | "right"} DrawerSlot
  *
  * @typedef {{
+ *   draftKeys: Map<string, string>,
  *   fields: Map<string, FieldState>,
  *   revealed: Set<string>,
  *   masked: Set<string>,
@@ -43,6 +44,7 @@
 /** @returns {ClientState} */
 export function createClientState() {
   return {
+    draftKeys: new Map(),
     fields: new Map(),
     revealed: new Set(),
     masked: new Set(),
@@ -133,17 +135,37 @@ export function composersAcceptImages(state, fieldIds) {
  * @param {string[]} fieldIds
  */
 export function clearComposerFields(state, fieldIds) {
+  takeDrafts(state, fieldIds)(true);
+}
+
+/**
+ * Hold the submitted objects until dispatch settles. An edit, even back to
+ * the empty string, owns the new draft and must win over late failures.
+ * @param {ClientState} state
+ * @param {string[]} fieldIds
+ */
+export function takeDrafts(state, fieldIds) {
+  /** @type {{id: string, entry: FieldState, saved: FieldState, images: PendingImage[]}[]} */
+  const drafts = [];
   for (const id of fieldIds) {
     if (!state.composerSupports.has(id)) continue;
-    const entry = state.fields.get(id);
-    if (entry) {
-      entry.value = "";
-      entry.dirty = false;
-    }
-    for (const item of state.attachments.get(id) ?? []) URL.revokeObjectURL(item.url);
+    const entry = fieldState(state, id);
+    const images = state.attachments.get(id) ?? [];
+    drafts.push({ id, entry, saved: { ...entry }, images });
+    Object.assign(entry, { value: "", dirty: false, selection: undefined, revision: (entry.revision ?? 0) + 1 });
     state.attachments.delete(id);
     if (state.suggest?.fieldId === id) state.suggest = null;
   }
+  return (/** @type {boolean} */ accepted) => {
+    for (const { id, entry, saved, images } of drafts) {
+      if (accepted) {
+        for (const item of images) URL.revokeObjectURL(item.url);
+      } else {
+        if (!entry.dirty && entry.revision === (saved.revision ?? 0) + 1) Object.assign(entry, saved);
+        if (images.length) state.attachments.set(id, [...images, ...(state.attachments.get(id) ?? [])]);
+      }
+    }
+  };
 }
 
 /**

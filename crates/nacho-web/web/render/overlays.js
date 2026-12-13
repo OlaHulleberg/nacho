@@ -243,7 +243,10 @@ export function renderOverlayLayer(ctx, status) {
           "div",
           { key: "toasts", class: "n-toasts", role: "status", "aria-live": "polite" },
           state.toasts.map((toast) =>
-            h("div", { key: toast.id, class: cx("n-toast", toast.tone === "danger" && "is-danger") }, [
+            h("div", {
+              key: toast.id, tabindex: "0",
+              on: { pointerenter: toast.pause, pointerleave: toast.resume, focus: toast.pause, blur: toast.resume },
+              class: cx("n-toast", toast.tone === "danger" && "is-danger") }, [
               icon(toast.tone === "danger" ? "circle-alert" : "check", 14),
               h("span", null, toast.message),
             ]),
@@ -251,4 +254,84 @@ export function renderOverlayLayer(ctx, status) {
         )
       : null,
   ].filter((child) => child !== null);
+}
+
+const CONTROLS = 'button, [href], input, textarea, select, [tabindex]';
+
+/** @param {Element} root */
+function controls(root) {
+  return Array.from(root.querySelectorAll(CONTROLS)).filter(
+    (el) => el instanceof HTMLElement && !el.hasAttribute("disabled") && el.getAttribute("tabindex") !== "-1"
+      && !el.closest("[inert], [hidden]") && (!el.getClientRects || el.getClientRects().length),
+  );
+}
+
+/** @param {Element} root @param {KeyboardEvent} event */
+export function trapFocus(root, event) {
+  const items = controls(root);
+  const active = root.ownerDocument.activeElement;
+  const outside = !active || !items.includes(active);
+  const boundary = event.shiftKey ? items[0] : items.at(-1);
+  if (!outside && active !== boundary) return;
+  event.preventDefault();
+  const target = (event.shiftKey ? items.at(-1) : items[0]) ?? root;
+  if (target instanceof HTMLElement) target.focus();
+}
+
+/** @param {HTMLElement} mount */
+export function focusStack(mount) {
+  const doc = mount.ownerDocument;
+  /** @type {{ layer: Element, opener: Element | null, index: number }[]} */
+  const stack = [];
+  /** @type {Element | null} */
+  let trigger = null;
+  let index = 0;
+  const remember = (/** @type {Event} */ event) => {
+    trigger = event.target instanceof Element ? event.target.closest(CONTROLS) : null;
+    if (trigger) index = Array.from(mount.querySelectorAll(CONTROLS)).indexOf(trigger);
+  };
+  const clearTrigger = (/** @type {KeyboardEvent} */ event) => {
+    if (event.key !== "Enter" && event.key !== " ") trigger = null;
+  };
+  mount.addEventListener("keydown", clearTrigger, true);
+  mount.addEventListener("click", remember, true);
+  return {
+    destroy: () => {
+      mount.removeEventListener("click", remember, true);
+      mount.removeEventListener("keydown", clearTrigger, true);
+    },
+    trap: (/** @type {KeyboardEvent} */ event) => {
+      const top = stack.at(-1);
+      if (top && event.key === "Tab") trapFocus(top.layer, event);
+    },
+    beforePatch() {
+      const opener = trigger && mount.contains(trigger) ? trigger : doc.activeElement;
+
+      return () => {
+        const layers = Array.from(mount.querySelectorAll('[aria-modal="true"], .n-menu-layer'));
+        const top = layers.at(-1);
+        const previous = stack.at(-1);
+        if (top !== previous?.layer) trigger = null;
+        if (!previous && !top) return;
+        let restore;
+        while (stack.length && !layers.includes(stack[stack.length - 1].layer)) restore = stack.pop();
+        if (top && top !== stack.at(-1)?.layer) {
+          stack.push({ layer: top, opener: restore?.opener ?? opener, index: restore?.index ?? index });
+        }
+        if (top && top === previous?.layer && top.contains(doc.activeElement)) return;
+        const items = controls(top ?? mount);
+        const back = restore?.opener;
+        if (top?.classList.contains("is-sheet") && !restore) {
+          const sheet = top.querySelector(".n-sheet");
+          if (sheet instanceof HTMLElement) sheet.focus({ preventScroll: true });
+          return;
+        }
+        const target = back && items.includes(back) ? back : top
+          ? items.find((el) => el.tagName === "INPUT" || el.tagName === "TEXTAREA")
+            ?? items.find((el) => !el.classList.contains("n-modal-close")) ?? items[0] ?? top
+          : items[Math.min(Math.max(0, restore?.index ?? 0), items.length - 1)];
+        if (target instanceof HTMLElement && target !== doc.activeElement) target.focus({ preventScroll: true });
+      };
+    },
+  };
 }

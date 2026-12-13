@@ -1,4 +1,5 @@
 import { cx, h, memo, px } from "./h.js";
+import { deepEqual } from "./index.js";
 import { icon } from "../icons.js";
 import { codeBlock, renderMarkdown } from "../markdown.js";
 import { parseHexColor, toneBadge, toneDot, toneFg } from "../theme.js";
@@ -9,6 +10,7 @@ import { parseHexColor, toneBadge, toneDot, toneFg } from "../theme.js";
  * @typedef {import("./index.js").RenderCtx} RenderCtx
  * @typedef {import("../types.js").UiNode} UiNode
  * @typedef {import("../types.js").TextSize} TextSize
+ * @typedef {import("../types.js").ImagePatchAtlas} ImagePatchAtlas
  * @typedef {import("../types.js").ImageNode} ImageNode
  * @typedef {import("../types.js").ImageSourceSpec} ImageSourceSpec
  * @typedef {import("../types.js").DiffViewNode} DiffViewNode
@@ -80,9 +82,10 @@ const IMAGE_EVENTS = {
 /**
  * @param {ImageNode} node
  * @param {RenderCtx} ctx
+ * @param {ImagePatchAtlas} [atlas]
  * @returns {VElement}
  */
-function renderImage(node, ctx) {
+export function renderImage(node, ctx, atlas) {
   const src = imageSourceUrl(node.source, ctx);
   const name = node.alt?.trim() || "Image";
   const zoom = node.lightbox && src !== null;
@@ -125,6 +128,7 @@ function renderImage(node, ctx) {
             },
             on: IMAGE_EVENTS,
           }),
+      src && atlas ? patchCanvas(src, atlas) : null,
       h("span", { class: cx("n-img-fallback", src === null && "is-shown") }, icon("image-off", 16)),
     ],
   );
@@ -304,4 +308,248 @@ export function renderContentNode(node, ctx) {
     default:
       return h("div", { hidden: true });
   }
+}
+
+/** @param {unknown} value @param {string[]} fields */
+function knownFields(value, fields) {
+  return !!value && typeof value === "object" && !Array.isArray(value)
+    && Object.keys(value).every((key) => fields.includes(key));
+}
+
+/** @param {number} n */
+function dimension(n) {
+  return Number.isInteger(n) && n > 0 && n <= 65535;
+}
+
+/** @param {number} start @param {number} size @param {number} limit */
+function fits(start, size, limit) {
+  return Number.isInteger(start) && start >= 0 && dimension(size) && start + size <= limit;
+}
+
+/** @param {ImagePatchAtlas} hint */
+export function validAtlas(hint) {
+  if (!knownFields(hint, ["source_width", "source_height", "atlas_width", "atlas_height", "frames", "timeline", "rgba_base64"])) return false;
+  const { source_width: w, source_height: h, atlas_width: aw, atlas_height: ah, frames, timeline, rgba_base64: data } = hint;
+  if (![w, h, aw, ah].every(dimension) || 4 * (w * h + aw * ah) > 4194304) return false;
+  const bytes = aw * ah * 4;
+  if (typeof data !== "string" || data.length > 262144 || data.length !== 4 * Math.ceil(bytes / 3)) return false;
+  const padding = (3 - bytes % 3) % 3;
+  if (!data.endsWith("=".repeat(padding)) || /[^A-Za-z0-9+/]/.test(data.slice(0, data.length - padding))) return false;
+  const last = data[data.length - padding - 1];
+  if ((padding === 2 && !/[AQgw]/.test(last)) || (padding === 1 && !/[AEIMQUYcgkosw048]/.test(last))) return false;
+  if (!Array.isArray(frames) || !frames.length || frames.length > 16) return false;
+  for (const f of frames) {
+    if (!knownFields(f, ["atlas_x", "atlas_y", "x", "y", "width", "height"]) ||
+      !fits(f.x, f.width, w) || !fits(f.y, f.height, h) || !fits(f.atlas_x, f.width, aw) || !fits(f.atlas_y, f.height, ah)) return false;
+  }
+  if (!Array.isArray(timeline) || !timeline.length || timeline.length > 300) return false;
+  let total = 0;
+  for (const hold of timeline) {
+    if (!knownFields(hold, ["frame", "hold_ms"]) || !Number.isInteger(hold.hold_ms) || hold.hold_ms < 100) return false;
+    if (hold.frame != null && !fits(hold.frame, 1, frames.length)) return false;
+    total += hold.hold_ms;
+  }
+  return total <= 30000;
+}
+
+/** @param {ImagePatchAtlas["timeline"]} timeline @param {number} index */
+export function nextChange(timeline, index) {
+  const current = timeline[index].frame ?? null;
+  let delay = 0;
+  for (let n = 0; n < timeline.length; n++) {
+    delay += timeline[index].hold_ms;
+    index = (index + 1) % timeline.length;
+    if ((timeline[index].frame ?? null) !== current) return { index, delay };
+  }
+  return null;
+}
+
+/** @type {Map<string, {canvas: HTMLCanvasElement, refs: number}>} */
+const decoded = new Map();
+
+/** @param {ImagePatchAtlas} hint */
+function acquireAtlas(hint) {
+  const { atlas_width: width, atlas_height: height, rgba_base64: data } = hint;
+  // Map hashes the canonical content and compares the full key on collision.
+  const key = width + ":" + data;
+  let entry = decoded.get(key);
+  if (!entry) {
+    const bytes = atob(data);
+    const pixels = new ImageData(width, height);
+    for (let i = 0; i < bytes.length; i++) pixels.data[i] = bytes.charCodeAt(i);
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Canvas unavailable");
+    context.putImageData(pixels, 0, 0);
+    entry = { canvas, refs: 0 };
+    decoded.set(key, entry);
+  }
+  entry.refs++;
+  return {
+    canvas: entry.canvas,
+    release: () => { if (--entry.refs === 0) decoded.delete(key); },
+  };
+}
+
+/** @param {HTMLImageElement} img @param {HTMLCanvasElement} canvas @param {HTMLCanvasElement} source */
+function paintImage(img, canvas, source) {
+  const { objectFit, objectPosition } = getComputedStyle(img);
+  const [x, y] = objectPosition.split(" ").map(parseFloat);
+  const rect = img.getBoundingClientRect();
+  const ratio = window.devicePixelRatio;
+  const width = Math.round(rect.right * ratio) - Math.round(rect.left * ratio);
+  const height = Math.round(rect.bottom * ratio) - Math.round(rect.top * ratio);
+  if (width <= 0 || height <= 0) return;
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+  const sx = width / source.width, sy = height / source.height;
+  const scale = objectFit === "cover" ? Math.max(sx, sy) : Math.min(sx, sy, objectFit === "scale-down" ? ratio : Infinity);
+  const w = objectFit === "fill" ? width : Math.round(source.width * scale);
+  const h = objectFit === "fill" ? height : Math.round(source.height * scale);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas unavailable");
+  ctx.imageSmoothingEnabled = false;
+  ctx.clearRect(0, 0, width, height);
+  ctx.drawImage(source, Math.round((width - w) * x / 100), Math.round((height - h) * y / 100), w, h);
+  canvas.hidden = false;
+  img.classList.add("is-composited");
+}
+
+/** @type {Map<HTMLCanvasElement, ReturnType<typeof player>>} */
+const players = new Map();
+
+/** @param {Element} [destroy] */
+export function syncPlayback(destroy) {
+  for (const [canvas, playback] of players) {
+    if (!canvas.isConnected || destroy?.contains(canvas) || canvas.closest("[data-exiting]")) {
+      playback.dispose();
+      players.delete(canvas);
+    } else playback.sync();
+  }
+}
+
+/** @param {string} src @param {ImagePatchAtlas} hint */
+function patchCanvas(src, hint) {
+  const update = (/** @type {HTMLCanvasElement} */ canvas) => {
+    if (typeof IntersectionObserver !== "function" || typeof ResizeObserver !== "function") return;
+    const old = players.get(canvas);
+    const img = canvas.parentElement?.querySelector("img");
+    if (!img || (old?.img === img && deepEqual(hint, old.hint))) return;
+    old?.dispose();
+    players.set(canvas, player(canvas, img, hint));
+  };
+  return h("canvas", {
+    key: "patch:" + src, class: "n-image-patch", "aria-hidden": "true", hidden: true,
+    hooks: { create: update, update },
+  });
+}
+
+/** @param {HTMLCanvasElement} canvas @param {HTMLImageElement} img @param {ImagePatchAtlas} hint */
+function player(canvas, img, hint) {
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const controller = new AbortController();
+  const options = { signal: controller.signal };
+  const source = document.createElement("canvas");
+  const context = source.getContext("2d");
+  /** @type {ReturnType<typeof acquireAtlas> | undefined} */
+  let atlas;
+  /** @type {number | null} */
+  let current = null;
+  let timer = 0;
+  let visible = false;
+  let failed = false;
+
+  function cancel() {
+    window.clearTimeout(timer);
+    timer = 0;
+  }
+
+  /** @param {number | null} frame */
+  function paint(frame) {
+    if (!context) return;
+    try {
+      if (!atlas) {
+        source.width = hint.source_width;
+        source.height = hint.source_height;
+        atlas = acquireAtlas(hint);
+      }
+      context.clearRect(0, 0, source.width, source.height);
+      context.drawImage(img, 0, 0);
+      if (frame !== null) {
+        const f = hint.frames[frame];
+        context.drawImage(atlas.canvas, f.atlas_x, f.atlas_y, f.width, f.height, f.x, f.y, f.width, f.height);
+      }
+      paintImage(img, canvas, source);
+      current = frame;
+    } catch {
+      failed = true;
+      cancel();
+      canvas.hidden = true;
+      img.classList.remove("is-composited");
+    }
+  }
+
+  function inactive() {
+    return document.hidden || !document.hasFocus() || !visible || reduced.matches || !canvas.isConnected ||
+      !!canvas.closest(".is-solo-stage") || !!document.querySelector('[aria-modal="true"], .n-menu-layer:not([data-exiting]), .n-suggest');
+  }
+
+  function reset() {
+    cancel();
+    if (current !== null) paint(null);
+  }
+
+  /** @param {number} index */
+  function schedule(index) {
+    const next = index < 0 ? { delay: 100, index: 0 } : nextChange(hint.timeline, index);
+    if (!next || failed) return;
+    timer = window.setTimeout(() => {
+      timer = 0;
+      if (inactive()) return reset();
+      paint(hint.timeline[next.index].frame ?? null);
+      schedule(next.index);
+    }, next.delay);
+  }
+
+  function sync() {
+    if (failed || !context || img.naturalWidth !== hint.source_width || img.naturalHeight !== hint.source_height) return;
+    if (!visible || document.hidden) return reset();
+    if (!atlas) paint(null);
+    if (inactive()) return reset();
+    if (!timer) schedule(hint.timeline[0].frame == null ? 0 : -1);
+  }
+
+  const observer = new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    if (visible && atlas && !failed && !document.hidden) paint(null);
+    sync();
+  });
+  const resize = new ResizeObserver(() => {
+    if (visible && atlas && !failed && !document.hidden) paint(current);
+  });
+  observer.observe(img);
+  resize.observe(img);
+  img.addEventListener("load", sync, options);
+  window.addEventListener("blur", reset, options);
+  window.addEventListener("focus", sync, options);
+  document.addEventListener("visibilitychange", sync, options);
+  window.addEventListener("resize", () => {
+    if (visible && !document.hidden && atlas && !failed) paint(current);
+  }, options);
+  reduced.addEventListener("change", sync, options);
+  document.addEventListener("input", () => { reset(); sync(); }, options);
+  return {
+    img, hint, sync,
+    dispose() {
+      cancel();
+      controller.abort();
+      resize.disconnect();
+      observer.disconnect();
+      atlas?.release();
+      canvas.hidden = true;
+      img.classList.remove("is-composited");
+    },
+  };
 }

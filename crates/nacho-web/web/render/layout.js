@@ -1,4 +1,5 @@
 import { cx, h, memo, px } from "./h.js";
+import { renderImage, validAtlas } from "./content.js";
 import { nodeKey, renderChildren, renderNode } from "./index.js";
 import { icon } from "../icons.js";
 import { parseHexColor, toneCard } from "../theme.js";
@@ -424,6 +425,7 @@ export function boxStyle(input, options) {
     css["animation-timing-function"] = EASINGS[style.animation.easing ?? "ease_out"];
     if (style.animation.repeat) css["animation-iteration-count"] = "infinite";
   }
+  if (style.key) attrs["data-layout-key"] = style.key;
   if (style.key && style.layout_transition) {
     attrs["data-layout-duration"] = String(style.layout_transition.duration_ms);
     if (style.layout_transition.on_action) attrs["data-layout-action"] = style.layout_transition.on_action;
@@ -613,6 +615,7 @@ function drawer(slot, panels, ctx) {
       key: `drawer-${slot}`,
       class: cx("n-drawer", `n-drawer-${side}`, open && "is-open"),
       role: "dialog",
+      tabindex: "-1",
       "aria-modal": open ? "true" : undefined,
       "aria-hidden": open ? undefined : "true",
       inert: open ? undefined : true,
@@ -692,7 +695,9 @@ function renderBox(node, ctx) {
   }
   /** @type {VChild[]} */
   let rendered;
-  if (style.change_action && children.length === 1 && children[0]?.type === "text_input") {
+  if (children.length === 1 && first.type === "image" && style.image_patch_atlas && validAtlas(style.image_patch_atlas)) {
+    rendered = [renderImage(first, ctx, style.image_patch_atlas)];
+  } else if (style.change_action && children.length === 1 && children[0]?.type === "text_input") {
     rendered = [renderNode({ ...children[0], change_action: style.change_action }, ctx)];
   } else if (role === "row") {
     styled.classes.push("n-promoted");
@@ -704,9 +709,13 @@ function renderBox(node, ctx) {
     rendered = renderChildren(children, ctx);
   }
   if (role === "stage") styled.classes.push("n-stage");
-  if (role === "topbar") {
+  const compactHeader = ctx.viewport.width < DRAWER_BREAKPOINT && style.window_region === "drag"
+    && style.axis === "horizontal" && style.height && style.height <= TOPBAR_MAX_HEIGHT;
+  if (role === "topbar" || compactHeader) {
     styled.classes.push("n-topbar");
     if (style.justify === "between") styled.classes.push("n-topbar-split");
+  }
+  if (role === "topbar") {
     rendered = [drawerToggle("left", ctx), drawerToggle("inner", ctx), ...rendered, drawerToggle("right", ctx)].filter((child) => child !== null);
   }
   const dnd = dragAndDrop(style, "", ctx);
@@ -738,6 +747,10 @@ export function openContextMenu(items, id, x, y, ctx) {
 function renderClickable(node, ctx) {
   const style = node.style ?? {};
   const styled = boxStyle(style, { clipWhenSized: true });
+  if (style.hover_group && !style.layout_transition) {
+    styled.attrs["data-layout-duration"] = "210";
+    styled.attrs["data-layout-key"] = node.id;
+  }
   const hasBg = Boolean(style.bg) || Boolean(parseHexColor(style.colors?.bg));
   const hasBorder = Boolean(style.border) || Boolean(parseHexColor(style.colors?.border));
   const inDrawer = ctx.inDrawer;
@@ -866,14 +879,20 @@ function renderScroll(node, ctx) {
     if (style.key) el.setAttribute("data-list-key", style.key);
     else el.removeAttribute("data-list-key");
   };
+  /** @type {{row: Element, top: number} | null} */
+  let anchor = null;
   const follow = (/** @type {Element} */ el) => {
-    if (tail && scrollState(ctx.state, node.id).pinned) el.scrollTop = el.scrollHeight;
+    if (!tail) return;
+    if (state.pinned) el.scrollTop = el.scrollHeight;
+    else if (anchor && el.contains(anchor.row)) el.scrollTop += anchor.row.getBoundingClientRect().top - anchor.top;
+    anchor = null;
   };
   return h(
     "div",
     {
       class: cx("n-box", "n-scroll", "n-scrollbar", ...styled.classes, tail && "n-scroll-tail"),
       style: styled.style,
+      "aria-live": tail ? "off" : undefined,
       ...styled.attrs,
       on: {
         scroll: (/** @type {Event} */ event) => {
@@ -883,6 +902,19 @@ function renderScroll(node, ctx) {
         },
       },
       hooks: {
+        prepatch: (el) => {
+          if (!tail || state.pinned || !centered || !el.firstElementChild) return;
+          const edge = el.getBoundingClientRect().top;
+          const rows = el.firstElementChild.children;
+          let low = 0, high = rows.length;
+          while (low < high) {
+            const mid = (low + high) >>> 1;
+            if (rows[mid].getBoundingClientRect().bottom <= edge) low = mid + 1;
+            else high = mid;
+          }
+          const row = rows[low];
+          if (row) anchor = { row, top: row.getBoundingClientRect().top };
+        },
         create: (el) => {
           syncScope(el, true);
           follow(el);
@@ -907,7 +939,8 @@ function renderScroll(node, ctx) {
  */
 function renderOverlay(node, ctx) {
   const dismiss = node.dismiss ? targetRequest(node.dismiss, node.id) : null;
-  if (dismiss) ctx.overlays.push(dismiss);
+  ctx.overlays.push(dismiss);
+  const children = renderChildren(node.children, ctx);
   return h(
     "div",
     {
@@ -916,41 +949,18 @@ function renderOverlay(node, ctx) {
         click: (/** @type {MouseEvent} */ event) => {
           if (event.target === event.currentTarget && dismiss) void ctx.dispatch(dismiss);
         },
-        keydown: (/** @type {KeyboardEvent} */ event) => {
-          if (event.key === "Tab") trapFocus(/** @type {Element} */ (event.currentTarget), event);
-        },
-      },
-      hooks: {
-        create: (el) => {
-          if (!el.contains(document.activeElement)) {
-            const first = el.querySelector(FOCUSABLE);
-            if (first instanceof HTMLElement) first.focus({ preventScroll: true });
-          }
-        },
       },
     },
-    h("div", { class: "n-overlay-content", role: "dialog", "aria-modal": "true" }, renderChildren(node.children, ctx)),
+    h("div", {
+      class: "n-overlay-content", role: "dialog", "aria-modal": "true", tabindex: "-1",
+      hooks: {
+        create: (el) => {
+          const inset = Math.max(0, (el.parentElement.clientHeight - el.offsetHeight) / 2 - 12);
+          el.style.marginTop = `min(${inset}px, 12dvh)`;
+        },
+      },
+    }, children),
   );
-}
-
-export const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-/**
- * @param {Element} container
- * @param {KeyboardEvent} event
- */
-export function trapFocus(container, event) {
-  const items = Array.from(container.querySelectorAll(FOCUSABLE)).filter((el) => el instanceof HTMLElement && el.offsetParent !== null);
-  if (items.length === 0) return;
-  const first = /** @type {HTMLElement} */ (items[0]);
-  const last = /** @type {HTMLElement} */ (items[items.length - 1]);
-  if (event.shiftKey && document.activeElement === first) {
-    event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && document.activeElement === last) {
-    event.preventDefault();
-    first.focus();
-  }
 }
 
 /**

@@ -15,6 +15,9 @@
  * @typedef {{ bg?: string, border?: string, hover_bg?: string, hover_border?: string, text?: string, hover_text?: string }} NodeColors
  * @typedef {{ kind: "url", url: string } | { kind: "asset", name: string } | { kind: "base64", mime_type: string, data_base64: string }} ImageSourceSpec
  * @typedef {"contain" | "cover" | "fill" | "scale_down"} ImageFit
+ * @typedef {{ atlas_x: number, atlas_y: number, x: number, y: number, width: number, height: number }} ImagePatchFrame
+ * @typedef {{ frame?: number | null, hold_ms: number }} ImagePatchHold
+ * @typedef {{ source_width: number, source_height: number, atlas_width: number, atlas_height: number, rgba_base64: string, frames: ImagePatchFrame[], timeline: ImagePatchHold[] }} ImagePatchAtlas
  * @typedef {{ kind: "relative" } | { kind: "absolute", top?: number, right?: number, bottom?: number, left?: number }} PositionSpec
  * @typedef {"auto" | "visible" | "hidden" | "scroll_x" | "scroll_y"} OverflowMode
  * @typedef {"none" | "sm" | "md" | "lg"} ShadowSize
@@ -27,6 +30,7 @@
  * @typedef {{ kind?: DiffLineKind, line_no?: number | null, text: string }} DiffLine
  *
  * @typedef {{
+ *   image_patch_atlas?: ImagePatchAtlas,
  *   key?: string, layout_transition?: {duration_ms: number, on_action?: string}, submit_preview?: SubmitPreview,
  *   axis?: Axis, gap?: number | null, width?: number | null, max_width?: number | null,
  *   height?: number | null, max_height_pct?: number | null, padding_x?: number | null,
@@ -90,7 +94,7 @@
  * @typedef {{ type: "text_input", field_id: string, placeholder?: string, value?: string, icon?: string | null, shortcut_hint?: string | null, masked?: boolean, service?: string, plugin_id?: string, submit_action?: string | null, change_action?: string }} TextInputNode
  * @typedef {{ label: string, detail?: string | null, insert: string }} Suggestion
  * @typedef {{ trigger: string, items?: Suggestion[] }} SuggestGroup
- * @typedef {{ type: "composer", field_id: string, placeholder?: string, service?: string, plugin_id?: string, action_id: string, supports_attachments?: boolean, attachment_hint?: string | null, bottom_left?: UiNode[], bottom_right?: UiNode[], suggest?: SuggestGroup[] }} ComposerNode
+ * @typedef {{ type: "composer", field_id: string, placeholder?: string, service?: string, plugin_id?: string, action_id: string, attachment_scope?: string | null, supports_attachments?: boolean, attachment_hint?: string | null, bottom_left?: UiNode[], bottom_right?: UiNode[], suggest?: SuggestGroup[] }} ComposerNode
  * @typedef {{ type: "image_gallery", id: string, images?: ImageAttachment[], thumb_size?: number | null }} ImageGalleryNode
  * @typedef {{ type: "key_value", key: string, value: string }} KeyValueNode
  * @typedef {{ type: "progress", value: number, max: number, label?: string | null, tone?: UiTone, compact?: boolean, marker?: number | null, color?: string | null }} ProgressNode

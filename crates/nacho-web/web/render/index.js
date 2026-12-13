@@ -1,7 +1,7 @@
 import { SVG_NS, h } from "./h.js";
-import { previewNode } from "./motion.js";
+import { leaveSurface, previewNode } from "./motion.js";
 import { renderLayoutNode } from "./layout.js";
-import { renderContentNode } from "./content.js";
+import { renderContentNode, syncPlayback } from "./content.js";
 import { renderControlNode } from "./controls.js";
 import { renderDropdown } from "./dropdown.js";
 import { renderComposer } from "./composer.js";
@@ -23,17 +23,18 @@ import { renderComposer } from "./composer.js";
  *
  * @typedef {{
  *   state: ClientState,
+ *   draftScope?: string[],
  *   submission?: UiActionReq | null,
  *   viewport: Viewport,
  *   layout: LayoutPlan,
- *   overlays: UiActionReq[],
+ *   overlays: (UiActionReq | null)[],
  *   version: number,
  *   inDrawer: boolean,
  *   portalDropdown: DropdownNode | null,
- *   dispatch: (req: UiActionReq, opts?: { background?: boolean }) => Promise<void>,
+ *   dispatch: (req: UiActionReq, opts?: { background?: boolean }) => Promise<boolean | void>,
  *   assetUrl: (path: string) => string,
  *   requestRender: () => void,
- *   copyText: (text: string) => void,
+ *   copyText: (text: string) => Promise<boolean>,
  *   openLightbox: (entries: LightboxEntry[], index: number) => void,
  *   closeDrawers: () => void,
  *   armTailFollow: () => void,
@@ -268,6 +269,7 @@ function reconcile(parent, children, ns, created) {
     const last = parent.lastChild;
     if (!last) break;
     parent.removeChild(last);
+    leaveSurface(last);
   }
 }
 
@@ -280,6 +282,7 @@ export function patchChildren(container, children) {
   const created = [];
   reconcile(container, children, null, created);
   for (const [el, v] of created) v.hooks?.create?.(el);
+  syncPlayback();
 }
 
 /**
@@ -323,7 +326,19 @@ export function renderNode(node, ctx) {
     if (replacement) node = replacement;
   }
   const key = nodeKey(node);
+  const previous = ctx.draftScope;
+  if (node.type === "box" || node.type === "column" || node.type === "row") {
+    if (node.type === "box" && node.style?.key) ctx.draftScope = [...previous ?? [], node.style.key];
+    for (const child of node.children ?? []) {
+      const list = child.type === "box" ? child.style?.submit_preview?.replacement : child;
+      if (list?.type === "scroll" && list.mode === "virtualized_tail" && list.style?.key) {
+        ctx.draftScope = [...ctx.draftScope ?? [], list.style.key];
+        break;
+      }
+    }
+  }
   const out = renderVariant(node, ctx);
+  ctx.draftScope = previous;
   if (typeof out !== "string" && key !== undefined && out.key === undefined) out.key = key;
   return out;
 }
