@@ -22,15 +22,6 @@ const GUIDES: [(&str, &str, &str, &str); 3] = [
     ),
 ];
 
-pub(super) fn guide_name(scene: usize) -> String {
-    let (lead, emphasis, end, _) = GUIDES[scene % GUIDES.len()];
-    if end.is_empty() {
-        format!("{lead} {emphasis}")
-    } else {
-        format!("{lead} {emphasis} {end}")
-    }
-}
-
 pub(super) fn includes(scene: usize, item: &CatalogItemView) -> bool {
     let keywords: &[&str] = match scene {
         1 => &[
@@ -41,16 +32,27 @@ pub(super) fn includes(scene: usize, item: &CatalogItemView) -> bool {
             "pull request",
             "board",
         ],
-        2 => &["service.ui.", "theme", "workbench", "sidebar", "conversation"],
+        2 => &[
+            "service.ui.",
+            "theme",
+            "workbench",
+            "sidebar",
+            "conversation",
+        ],
         _ => &["local", "workspace", "tools", "codemode", "on your machine"],
     };
-    let description = format!("{} {} {}", item.name, item.summary, item.provides.join(" ")).to_lowercase();
+    let description =
+        format!("{} {} {}", item.name, item.summary, item.provides.join(" ")).to_lowercase();
     keywords.iter().any(|word| description.contains(word))
 }
 
 pub(super) fn arrow(id: &str, forward: bool, payload: Value) -> UiNode {
     Action::new(id, SERVICE, "browse_plugins")
-        .icon(if forward { "chevron-right" } else { "chevron-left" })
+        .icon(if forward {
+            "chevron-right"
+        } else {
+            "chevron-left"
+        })
         .tooltip(if forward { "Next" } else { "Previous" })
         .variant(ButtonVariant::Secondary)
         .payload(payload)
@@ -89,20 +91,23 @@ pub(super) fn hero(index: usize, night: bool, open: bool) -> UiNode {
     };
     let mut actions = vec![button];
     if !open {
-        actions.push(UiNode::Spacer);
-        actions.push(arrow("collection-prev", false, json!({"slide":(scene+2)%3})));
+        actions.push(arrow(
+            "collection-prev",
+            false,
+            json!({"slide":(scene+2)%3}),
+        ));
         actions.push(arrow("collection-next", true, json!({"slide":(scene+1)%3})));
     }
     let copy = nodes::boxed(
         NodeStyle {
             gap: Some(12),
-            padding_x: Some(32),
+            padding_x: Some(20),
             position: Some(nacho_contracts::ui::PositionSpec::Relative),
             ..Default::default()
         },
         vec![
             colored("FEATURED COLLECTION", ink, 11),
-            title(scene, 44, Some(ink)),
+            title(scene, 36, Some(ink)),
             nodes::boxed(
                 NodeStyle {
                     max_width: Some(316),
@@ -113,7 +118,54 @@ pub(super) fn hero(index: usize, night: bool, open: bool) -> UiNode {
             nodes::row(8, actions),
         ],
     );
-    art::illustrated(272, 18, Scene::Banner(scene).image("feature", night, 272), copy)
+    if open {
+        return art::illustrated(
+            272,
+            16,
+            Scene::Banner(scene).image("feature", night, 272),
+            copy,
+        );
+    }
+    carousel(scene, night, copy)
+}
+
+fn carousel(scene: usize, night: bool, copy: UiNode) -> UiNode {
+    use nacho_contracts::ui::{OverflowMode, PositionSpec};
+    let mut layers = Vec::new();
+    for i in 0..GUIDES.len() {
+        let mut image = Scene::Banner(i).image(&format!("feature-{night}-{i}"), night, 272);
+        if i != scene
+            && let UiNode::Image { alt, .. } = &mut image
+        {
+            *alt = None;
+        }
+        layers.push(nodes::boxed(
+            NodeStyle {
+                key: Some(format!("cover-{i}")),
+                position: Some(PositionSpec::Absolute {
+                    top: Some(0),
+                    right: Some(0),
+                    bottom: Some(0),
+                    left: Some(0),
+                }),
+                opacity: Some(if i == scene { 100 } else { 0 }),
+                ..Default::default()
+            },
+            vec![image],
+        ));
+    }
+    layers.push(copy);
+    nodes::boxed(
+        NodeStyle {
+            position: Some(PositionSpec::Relative),
+            height: Some(272),
+            radius: Some(16),
+            overflow: Some(OverflowMode::Hidden),
+            justify: Some(Justify::Center),
+            ..Default::default()
+        },
+        layers,
+    )
 }
 
 fn colored(text: &str, color: &str, size: u16) -> UiNode {
@@ -134,26 +186,16 @@ pub(super) fn gallery(state: &ReposState, night: bool) -> Vec<UiNode> {
     let children = GUIDES
         .iter()
         .enumerate()
-        .map(|(i, guide)| {
-            let count = state.catalog.iter().filter(|item| includes(i, item)).count();
-            let caption = nodes::boxed(
-                NodeStyle {
-                    padding_x: Some(16),
-                    padding_y: Some(18),
-                    gap: Some(8),
-                    ..Default::default()
-                },
-                vec![
-                    nodes::text(
-                        format!("0{}   ·   {count} plugins", i + 1),
-                        TextSize::Xs,
-                        UiTone::Muted,
-                    ),
-                    title(i, 24, None),
-                    nodes::text(guide.3, TextSize::Sm, UiTone::Muted),
-                ],
-            );
-            UiNode::Clickable {
+        .filter_map(|(i, _)| {
+            let count = state
+                .catalog
+                .iter()
+                .filter(|item| includes(i, item))
+                .count();
+            if count == 0 {
+                return None;
+            }
+            Some(UiNode::Clickable {
                 id: format!("guide-{i}"),
                 active: false,
                 service: SERVICE.into(),
@@ -168,11 +210,14 @@ pub(super) fn gallery(state: &ReposState, night: bool) -> Vec<UiNode> {
                 },
                 children: vec![
                     Scene::Cover(i).image(&format!("guide-art-{i}"), night, 160),
-                    caption,
+                    guide_caption(i, count),
                 ],
-            }
+            })
         })
-        .collect();
+        .collect::<Vec<_>>();
+    if children.is_empty() {
+        return vec![empty_box("No collections match this catalog.")];
+    }
     vec![
         art::display("Collections", 34, false, None),
         UiNode::Grid {
@@ -181,4 +226,28 @@ pub(super) fn gallery(state: &ReposState, night: bool) -> Vec<UiNode> {
             children,
         },
     ]
+}
+
+fn guide_caption(i: usize, count: usize) -> UiNode {
+    nodes::boxed(
+        NodeStyle {
+            padding_x: Some(16),
+            padding_y: Some(18),
+            gap: Some(8),
+            ..Default::default()
+        },
+        vec![
+            nodes::text(
+                format!(
+                    "0{}   ·   {count} {}",
+                    i + 1,
+                    if count == 1 { "plugin" } else { "plugins" }
+                ),
+                TextSize::Xs,
+                UiTone::Muted,
+            ),
+            title(i, 24, None),
+            nodes::text(GUIDES[i].3, TextSize::Sm, UiTone::Muted),
+        ],
+    )
 }

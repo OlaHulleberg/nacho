@@ -184,6 +184,7 @@ pub(crate) struct RepoSource {
     pub enabled: bool,
     pub public_key: String,
     pub fingerprint: String,
+    pub verified_at_secs: Option<u64>,
     pub last_synced_at: Option<String>,
     pub last_error: Option<String>,
     pub plugin_count: usize,
@@ -202,6 +203,7 @@ impl Default for RepoSource {
             enabled: true,
             public_key: String::new(),
             fingerprint: String::new(),
+            verified_at_secs: None,
             last_synced_at: None,
             last_error: None,
             plugin_count: 0,
@@ -271,6 +273,9 @@ pub(crate) struct CatalogPlugin {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PluginReposStateRes {
+    pub action_plugin: String,
+    pub syncing: Vec<String>,
+    pub add_error: Option<String>,
     pub sources: Vec<RepoSource>,
     pub catalog: Vec<CatalogPlugin>,
     pub auto_update: bool,

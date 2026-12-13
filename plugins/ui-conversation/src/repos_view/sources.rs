@@ -7,8 +7,7 @@ use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
 
 use super::{
-    RepoAuthStateView, RepoAuthView, RepoSourceView, ReposState, color_pill, colored_icon_tile,
-    empty_box, group_style, row_style,
+    RepoAuthStateView, RepoAuthView, RepoSourceView, ReposState, empty_box, group_style, sync,
 };
 
 pub(super) fn auto_update_card(repos: &ReposState) -> UiNode {
@@ -74,45 +73,68 @@ fn repo_input(field_id: &str, placeholder: &str, icon: &str, submit: Option<&str
     )
 }
 
-pub(super) fn add_repo_card() -> UiNode {
+pub(super) fn add_repo_card(state: &ReposState) -> UiNode {
+    UiNode::Collapsible {
+        id: "add-source".into(),
+        title: "Add repository".into(),
+        icon: Some("plus".into()),
+        tone: UiTone::Default,
+        subtitle: None,
+        trailing: None,
+        default_open: false,
+        live: false,
+        children: vec![add_form(state)],
+    }
+}
+
+fn add_form(state: &ReposState) -> UiNode {
     let url_input = repo_input("repo_add_url", "Repository URL", "globe", None);
     let fp_input = repo_input(
         "repo_add_fingerprint",
-        "Expected Ed25519 fingerprint (optional)",
+        "Key fingerprint (optional)",
         "shield-check",
         None,
     );
-    let add = Action::new("repo-add-submit", SERVICE, "add_plugin_repo")
-        .icon("plus")
-        .label("Add repository")
-        .variant(ButtonVariant::Primary)
-        .fields(&["repo_add_url", "repo_add_fingerprint"])
-        .build();
+    let add = match &state.action_plugin {
+        Some(owner) => Action::new(
+            "repo-add-submit",
+            nacho_contracts::services::PLUGIN_REPOS,
+            "submit_repository",
+        )
+        .plugin_id(owner),
+        None => Action::new("repo-add-submit", SERVICE, "add_plugin_repo"),
+    }
+    .icon("plus")
+    .label("Add repository")
+    .variant(ButtonVariant::Primary)
+    .fields(&["repo_add_url", "repo_add_fingerprint"])
+    .build();
+    let mut rows = vec![
+        url_input,
+        fp_input,
+        nodes::text(
+            "Enter the Ed25519 fingerprint to check the signing key. Leave it blank to trust the first key you receive.",
+            TextSize::Sm,
+            UiTone::Muted,
+        ),
+    ];
+    if let Some(message) = &state.add_error {
+        rows.push(nodes::text(message, TextSize::Sm, UiTone::Danger));
+    }
+    rows.push(nodes::row(8, vec![add]));
     nodes::boxed(
-        group_style(),
-        vec![nodes::boxed(
-            NodeStyle {
-                axis: Axis::Vertical,
-                gap: Some(10),
-                padding_x: Some(16),
-                padding_y: Some(14),
-                ..NodeStyle::default()
-            },
-            vec![
-                nodes::bold("Add repository source", TextSize::Sm, UiTone::Default),
-                nodes::text(
-                    "Enter the fingerprint to check the signing key. Leave it blank to trust the first key you receive. Private repositories can request sign-in.",
-                    TextSize::Xs,
-                    UiTone::Muted,
-                ),
-                nodes::row(8, vec![url_input, add]),
-                fp_input,
-            ],
-        )],
+        NodeStyle {
+            gap: Some(12),
+            padding_x: Some(16),
+            padding_y: Some(16),
+            ..group_style()
+        },
+        rows,
     )
 }
 
-pub(super) fn sources_card(sources: &[RepoSourceView]) -> UiNode {
+pub(super) fn sources_card(state: &ReposState) -> UiNode {
+    let sources = &state.sources;
     if sources.is_empty() {
         return empty_box("No repository sources configured.");
     }
@@ -121,21 +143,16 @@ pub(super) fn sources_card(sources: &[RepoSourceView]) -> UiNode {
         if idx > 0 {
             rows.push(UiNode::Divider);
         }
-        rows.push(source_row(src));
+        rows.push(source_row(src, state));
     }
     nodes::boxed(group_style(), rows)
 }
 
-fn source_controls(src: &RepoSourceView) -> UiNode {
+fn source_controls(src: &RepoSourceView, state: &ReposState) -> UiNode {
     nodes::row(
         8,
         vec![
-            Action::new(&format!("repo-sync-{}", src.id), SERVICE, "refresh_plugin_repos")
-                .icon("refresh-cw")
-                .tooltip("Sync this repository")
-                .variant(ButtonVariant::Icon)
-                .payload(json!({ "repo_id": &src.id }))
-                .build(),
+            sync::button(state, Some(src)),
             UiNode::ToggleSwitch {
                 id: format!("repo-toggle-{}", src.id),
                 label: None,
@@ -145,12 +162,16 @@ fn source_controls(src: &RepoSourceView) -> UiNode {
                 action_id: "toggle_plugin_repo".to_owned(),
                 payload: json!({ "repo_id": &src.id }),
             },
-            Action::new(&format!("repo-remove-{}", src.id), SERVICE, "remove_plugin_repo")
-                .icon("trash")
-                .tooltip("Remove repository")
-                .variant(ButtonVariant::Icon)
-                .payload(json!({ "repo_id": &src.id }))
-                .build(),
+            Action::new(
+                &format!("repo-remove-{}", src.id),
+                SERVICE,
+                "remove_plugin_repo",
+            )
+            .icon("trash")
+            .tooltip("Remove repository")
+            .variant(ButtonVariant::Icon)
+            .payload(json!({ "repo_id": &src.id }))
+            .build(),
         ],
     )
 }
@@ -208,36 +229,57 @@ fn source_auth_section(src: &RepoSourceView) -> Option<UiNode> {
         } => Some(pending_device_box(
             &src.id,
             user_code,
-            verification_uri_complete.as_deref().unwrap_or(verification_uri),
+            verification_uri_complete
+                .as_deref()
+                .unwrap_or(verification_uri),
         )),
-        RepoAuthStateView::SignedOut => src.auth.as_ref().and_then(|cfg| sign_in_methods_box(&src.id, cfg)),
+        RepoAuthStateView::SignedOut => src
+            .auth
+            .as_ref()
+            .and_then(|cfg| sign_in_methods_box(&src.id, cfg)),
         RepoAuthStateView::None => None,
     }
 }
 
-fn pending_device_box(repo_id: &str, user_code: &str, open_url: &str) -> UiNode {
-    let actions = nodes::row(
+fn device_controls(repo_id: &str, open_url: &str) -> UiNode {
+    nodes::row(
         8,
         vec![
-            Action::new(&format!("repo-poll-auth-{repo_id}"), SERVICE, "poll_plugin_repo_auth")
-                .icon("check")
-                .label("Complete sign-in")
-                .variant(ButtonVariant::Primary)
-                .payload(json!({ "repo_id": repo_id }))
-                .build(),
-            Action::new(&format!("repo-open-auth-{repo_id}"), SERVICE, "open_repo_auth_url")
-                .icon("external-link")
-                .label("Open browser")
-                .variant(ButtonVariant::Secondary)
-                .payload(json!({ "url": open_url }))
-                .build(),
-            Action::new(&format!("repo-cancel-auth-{repo_id}"), SERVICE, "cancel_plugin_repo_auth")
-                .label("Cancel")
-                .variant(ButtonVariant::Ghost)
-                .payload(json!({ "repo_id": repo_id }))
-                .build(),
+            Action::new(
+                &format!("repo-poll-auth-{repo_id}"),
+                SERVICE,
+                "poll_plugin_repo_auth",
+            )
+            .icon("check")
+            .label("Complete sign-in")
+            .variant(ButtonVariant::Primary)
+            .payload(json!({ "repo_id": repo_id }))
+            .build(),
+            Action::new(
+                &format!("repo-open-auth-{repo_id}"),
+                SERVICE,
+                "open_repo_auth_url",
+            )
+            .icon("external-link")
+            .label("Open browser")
+            .variant(ButtonVariant::Secondary)
+            .payload(json!({ "url": open_url }))
+            .build(),
+            Action::new(
+                &format!("repo-cancel-auth-{repo_id}"),
+                SERVICE,
+                "cancel_plugin_repo_auth",
+            )
+            .label("Cancel")
+            .variant(ButtonVariant::Ghost)
+            .payload(json!({ "repo_id": repo_id }))
+            .build(),
         ],
-    );
+    )
+}
+
+fn pending_device_box(repo_id: &str, user_code: &str, open_url: &str) -> UiNode {
+    let actions = device_controls(repo_id, open_url);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -327,79 +369,113 @@ fn auth_consent_summary(cfg: &RepoAuthView) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-fn source_row_title(src: &RepoSourceView) -> UiNode {
-    let dot_tone = if src.last_error.is_some() {
-        UiTone::Danger
-    } else if src.enabled {
-        UiTone::Success
+fn source_row_title(src: &RepoSourceView, syncing: bool) -> UiNode {
+    let (label, tone) = if !src.enabled {
+        ("Disabled", UiTone::Muted)
+    } else if syncing {
+        ("Syncing…", UiTone::Accent)
+    } else if src.last_error.is_some() {
+        ("Sync failed", UiTone::Danger)
+    } else if src.last_synced_at.is_some() {
+        ("Verified", UiTone::Success)
     } else {
-        UiTone::Muted
+        ("Never synced", UiTone::Muted)
     };
     let mut items = vec![
-        UiNode::StatusDot {
-            tone: dot_tone,
-            size: Some(6),
-        },
-        nodes::bold(&src.name, TextSize::Sm, UiTone::Default),
+        nodes::icon("globe", 16, UiTone::Muted),
+        nodes::bold(&src.name, TextSize::Base, UiTone::Default),
+        nodes::badge(label, tone),
     ];
-    if !src.owner.trim().is_empty() {
-        items.push(color_pill(
-            &format!("by {}", src.owner.trim()),
-            "#8b5cf624",
-            "#a78bfa55",
-            "#c4b5fd",
-        ));
-    }
-    items.push(nodes::badge(
-        format!("{} plugins", src.plugin_count),
-        UiTone::Muted,
-    ));
     if let Some(badge) = source_auth_badge(src) {
         items.push(badge);
     }
-    nodes::row(6, items)
+    nodes::row(8, items)
 }
 
-fn source_row(src: &RepoSourceView) -> UiNode {
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn elapsed_seconds(timestamp: u64) -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs()
+        .checked_sub(timestamp)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn elapsed_seconds(_: u64) -> Option<u64> {
+    None
+}
+
+fn last_sync(src: &RepoSourceView) -> String {
+    let Some(timestamp) = src.verified_at_secs else {
+        return if src.last_synced_at.is_some() {
+            "Verified index · Last sync time unknown".into()
+        } else {
+            "Signature not checked yet".into()
+        };
+    };
+    let age = elapsed_seconds(timestamp);
+    let when = match age {
+        None => "time unknown".into(),
+        Some(0..60) => "just now".into(),
+        Some(seconds @ 60..3600) => format!("{} min ago", seconds / 60),
+        Some(seconds @ 3600..86400) => format!("{} h ago", seconds / 3600),
+        Some(seconds) => format!("{} d ago", seconds / 86400),
+    };
+    let unit = if src.plugin_count == 1 {
+        "plugin"
+    } else {
+        "plugins"
+    };
+    format!(
+        "Last successful sync {when} · Signature verified · {} {unit}",
+        src.plugin_count
+    )
+}
+
+fn source_row(src: &RepoSourceView, state: &ReposState) -> UiNode {
+    let syncing = state.syncing.contains(&src.id);
     let mut lines = vec![
-        source_row_title(src),
-        nodes::text(&src.url, TextSize::Xs, UiTone::Muted),
+        source_row_title(src, syncing),
+        nodes::text(last_sync(src), TextSize::Sm, UiTone::Default),
     ];
-    if !src.fingerprint.is_empty() {
-        lines.push(UiNode::RichText {
-            value: format!("Ed25519 · {}", src.fingerprint),
-            size: TextSize::Xs,
-            tone: UiTone::Muted,
-            bold: false,
-            mono: true,
-            truncate: false,
-            color: None,
-            size_px: None,
-            weight: None,
-        });
-    }
-    if let Some(err) = src.last_error.as_deref() {
-        lines.push(nodes::text(format!("Sync error: {err}"), TextSize::Xs, UiTone::Danger));
+    if !syncing && let Some(err) = src.last_error.as_deref() {
+        lines.push(nodes::text(err, TextSize::Sm, UiTone::Danger));
     }
     if let Some(auth_ui) = source_auth_section(src) {
         lines.push(auth_ui);
     }
-    let info = nodes::boxed(
+    lines.push(source_controls(src, state));
+    let mut info = vec![nodes::text(&src.url, TextSize::Sm, UiTone::Muted)];
+    if !src.owner.is_empty() {
+        info.push(nodes::text(&src.owner, TextSize::Sm, UiTone::Muted));
+    }
+    if !src.fingerprint.is_empty() {
+        info.push(UiNode::SelectableText {
+            id: format!("repo-key-{}", src.id),
+            value: format!("Ed25519 · {}", src.fingerprint),
+            size: TextSize::Sm,
+            tone: UiTone::Default,
+        });
+    }
+    lines.push(UiNode::Collapsible {
+        id: format!("repo-trust-{}", src.id),
+        title: "Source and signing key".into(),
+        icon: Some("shield-check".into()),
+        subtitle: None,
+        trailing: None,
+        tone: UiTone::Muted,
+        default_open: false,
+        live: false,
+        children: info,
+    });
+    nodes::boxed(
         NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(5),
-            flex_grow: Some(1),
-            ..NodeStyle::default()
+            gap: Some(12),
+            padding_x: Some(16),
+            padding_y: Some(16),
+            ..Default::default()
         },
         lines,
-    );
-    nodes::boxed(
-        row_style(16, 13),
-        vec![
-            colored_icon_tile("globe", "#06b6d424", "#22d3ee55", "#67e8f9", 36),
-            info,
-            source_controls(src),
-        ],
     )
 }
-

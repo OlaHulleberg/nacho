@@ -53,7 +53,10 @@ pub(crate) fn title(raw: &str) -> String {
     raw.split(['.', '_', '-', ' '])
         .filter(|s| !s.is_empty())
         .map(|part| {
-            if matches!(part.to_ascii_lowercase().as_str(), "ui" | "acp" | "rpc" | "llm") {
+            if matches!(
+                part.to_ascii_lowercase().as_str(),
+                "ui" | "acp" | "rpc" | "llm"
+            ) {
                 return part.to_ascii_uppercase();
             }
             let mut chars = part.chars();
@@ -86,6 +89,9 @@ pub(crate) fn name(item: &CatalogItemView) -> String {
 }
 
 fn matching(item: &CatalogItemView, query: &str) -> bool {
+    if name(item).to_lowercase().contains(query) {
+        return true;
+    }
     let values = [
         &item.id,
         &item.name,
@@ -102,11 +108,28 @@ fn matching(item: &CatalogItemView, query: &str) -> bool {
 
 pub(crate) fn browse(view: &PluginsViewState, state: &ReposState, night: bool) -> Vec<UiNode> {
     let query = view.query.trim().to_lowercase();
-    if query.is_empty() && view.tab == "collections" && view.collection.is_none() {
-        return collections::gallery(state, night);
+    let mut rows = vec![sync::status(state)];
+    if state.catalog.is_empty() {
+        rows.insert(
+            0,
+            art::display(
+                match view.tab.as_str() {
+                    "collections" => "Collections",
+                    "all" => "All plugins",
+                    _ => "Discover",
+                },
+                28,
+                false,
+                None,
+            ),
+        );
+        return rows;
     }
-    let mut rows = Vec::new();
-    if query.is_empty() && view.tab == "discover" && !state.catalog.is_empty() {
+    if query.is_empty() && view.tab == "collections" && view.collection.is_none() {
+        rows.extend(collections::gallery(state, night));
+        return rows;
+    }
+    if query.is_empty() && view.tab == "discover" {
         rows.push(collections::hero(view.slide, night, false));
         rows.extend(picks(view, state));
     }
@@ -138,11 +161,7 @@ pub(crate) fn browse(view: &PluginsViewState, state: &ReposState, night: bool) -
         rows.push(chips);
     }
     rows.push(if items.is_empty() {
-        empty_box(if state.catalog.is_empty() {
-            "No catalog available. Check Repositories to sign in or sync a source."
-        } else {
-            "No matching plugins."
-        })
+        empty_box("No matching plugins. Try another search or category.")
     } else {
         grid(items, "catalog")
     });
@@ -180,7 +199,7 @@ fn picks(view: &PluginsViewState, state: &ReposState) -> Vec<UiNode> {
     });
     first.extend(sorted);
     let count = first.len();
-    if count == 0 {
+    if count <= 1 {
         return vec![];
     }
     let start = view.picks % count;
@@ -191,7 +210,11 @@ fn picks(view: &PluginsViewState, state: &ReposState) -> Vec<UiNode> {
         heading.push(nodes::row(
             6,
             vec![
-                collections::arrow("picks-prev", false, json!({"picks": (start + count - 1) % count})),
+                collections::arrow(
+                    "picks-prev",
+                    false,
+                    json!({"picks": (start + count - 1) % count}),
+                ),
                 collections::arrow("picks-next", true, json!({"picks": (start + 1) % count})),
             ],
         ));
@@ -211,14 +234,20 @@ fn grid(items: Vec<&CatalogItemView>, prefix: &str) -> UiNode {
 }
 
 pub(crate) fn tile(item: &CatalogItemView) -> UiNode {
-    if let Some(icon) = item.icon.as_deref().map(str::trim).filter(|s| s.starts_with("<svg")) {
+    if let Some(icon) = item
+        .icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("<svg"))
+    {
         return icon_tile(icon, 48);
     }
-    let colors = ["#563D87", "#22545A", "#A44730", "#28446B", "#834920", "#362F45"];
-    let key = item
-        .id
-        .bytes()
-        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(usize::from(b)));
+    let colors = [
+        "#563D87", "#22545A", "#A44730", "#28446B", "#834920", "#362F45",
+    ];
+    let key = item.id.bytes().fold(0usize, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(usize::from(b))
+    });
     let bg = colors[key % colors.len()];
     colored_icon_tile(
         item.icon
@@ -273,38 +302,45 @@ fn service_symbol(item: &CatalogItemView) -> &'static str {
     "puzzle"
 }
 
-fn card(item: &CatalogItemView, prefix: &str) -> UiNode {
-    let label = match item.status.as_str() {
-        "update_available" => "Update",
-        "installed" => "Installed",
-        "incompatible" => "Incompatible",
-        _ => "Install",
-    };
-    let heading = nodes::justify_row(
+fn card_heading(item: &CatalogItemView) -> UiNode {
+    let installed = item.installed_version.is_some() || item.status == "installed";
+    let mut badges = Vec::new();
+    if installed {
+        badges.push(nodes::badge("Installed", UiTone::Success));
+    }
+    match item.status.as_str() {
+        "update_available" => badges.push(nodes::badge("Update", UiTone::Accent)),
+        "incompatible" => badges.push(nodes::badge("Incompatible", UiTone::Warning)),
+        _ if !installed => badges.push(nodes::badge("Available", UiTone::Muted)),
+        _ => {}
+    }
+    nodes::justify_row(
         8,
         Justify::Between,
         vec![
             tile(item),
-            nodes::badge(
-                label,
-                if label == "Installed" {
-                    UiTone::Success
-                } else {
-                    UiTone::Accent
+            nodes::boxed(
+                NodeStyle {
+                    gap: Some(4),
+                    align: Some(Align::End),
+                    ..Default::default()
                 },
+                badges,
             ),
         ],
-    );
-    let summary = card_summary(item);
+    )
+}
+
+fn card(item: &CatalogItemView, prefix: &str) -> UiNode {
     UiNode::Clickable {
         id: format!("{prefix}-{}", item.id),
         active: false,
         style: NodeStyle {
-            height: Some(204),
+            height: Some(196),
             overflow: Some(nacho_contracts::ui::OverflowMode::Hidden),
-            gap: Some(10),
-            padding_x: Some(17),
-            padding_y: Some(17),
+            gap: Some(8),
+            padding_x: Some(16),
+            padding_y: Some(16),
             radius: Some(15),
             ..group_style()
         },
@@ -314,39 +350,59 @@ fn card(item: &CatalogItemView, prefix: &str) -> UiNode {
         payload: json!({"detail": item.id}),
         context_menu: vec![],
         children: vec![
-            heading,
-            nodes::bold(name(item), TextSize::Base, UiTone::Default),
-            nodes::text(summary, TextSize::Sm, UiTone::Muted),
+            card_heading(item),
+            card_title(name(item)),
+            nodes::boxed(
+                NodeStyle {
+                    height: Some(36),
+                    overflow: Some(nacho_contracts::ui::OverflowMode::Hidden),
+                    ..Default::default()
+                },
+                vec![nodes::text(purpose(item), TextSize::Sm, UiTone::Muted)],
+            ),
             UiNode::Spacer,
             nodes::row(
                 6,
                 vec![
                     nodes::icon("puzzle", 14, UiTone::Muted),
-                    nodes::text(title(&item.category), TextSize::Xs, UiTone::Muted),
+                    nodes::text(
+                        format!("{} · v{}", title(&item.category), item.version),
+                        TextSize::Xs,
+                        UiTone::Muted,
+                    ),
                 ],
             ),
         ],
     }
 }
 
-fn card_summary(item: &CatalogItemView) -> String {
-    let raw = if !item.summary.trim().is_empty() {
-        item.summary.trim().to_owned()
-    } else if !item.provides.is_empty() {
-        item.provides.join(", ")
-    } else {
-        format!("{} plugin for Nacho.", title(&item.category))
-    };
-    truncate_summary(&raw, 88)
+fn card_title(value: String) -> UiNode {
+    UiNode::RichText {
+        value,
+        size: TextSize::Base,
+        tone: UiTone::Default,
+        bold: true,
+        mono: false,
+        truncate: true,
+        color: None,
+        size_px: None,
+        weight: None,
+    }
 }
 
-fn truncate_summary(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
+pub(crate) fn purpose(item: &CatalogItemView) -> String {
+    if !item.summary.trim().is_empty() {
+        return item
+            .summary
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
     }
-    let clipped: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    let trimmed = clipped.trim_end();
-    format!("{trimmed}…")
+    if let Some(service) = item.provides.first() {
+        let name = title(service.trim_start_matches("service."));
+        return format!("Provides {name} for the workspace.");
+    }
+    "No description provided.".into()
 }
 
 pub(crate) fn updates(state: &ReposState) -> Vec<UiNode> {
@@ -379,7 +435,9 @@ pub(crate) fn updates(state: &ReposState) -> Vec<UiNode> {
         ));
     }
     if rows.is_empty() {
-        rows.push(empty_box("All plugins are up to date."));
+        if sync::health(state) == sync::Health::Verified && !state.catalog.is_empty() {
+            rows.push(empty_box("No updates found in the verified catalog."));
+        }
     } else {
         let updating_any = !state.updating_plugins.is_empty();
         heading.push(
@@ -391,6 +449,7 @@ pub(crate) fn updates(state: &ReposState) -> Vec<UiNode> {
                 .build(),
         );
     }
+    rows.insert(0, sync::status(state));
     rows.insert(0, nodes::justify_row(8, Justify::Between, heading));
     rows.push(auto_update_card(state));
     rows

@@ -2,7 +2,8 @@ mod catalog;
 mod collections;
 mod navigation;
 mod sources;
-pub(crate) use catalog::{browse, icon_tile, name, tile, title, updates};
+mod sync;
+pub(crate) use catalog::{browse, icon_tile, name, purpose, tile, title, updates};
 pub(crate) use navigation::{breadcrumb, search, tab_bar};
 
 use nacho_contracts::services;
@@ -22,6 +23,12 @@ use self::sources::{add_repo_card, auto_update_card, sources_card};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct ReposState {
+    #[serde(default)]
+    pub action_plugin: Option<String>,
+    pub add_error: Option<String>,
+    pub update_summary: Option<String>,
+    #[serde(default)]
+    pub syncing: Vec<String>,
     #[serde(default)]
     pub sources: Vec<RepoSourceView>,
     #[serde(default)]
@@ -89,6 +96,8 @@ pub(crate) struct RepoSourceView {
     #[serde(default)]
     pub fingerprint: String,
     #[serde(default)]
+    pub verified_at_secs: Option<u64>,
+    pub last_synced_at: Option<String>,
     pub last_error: Option<String>,
     #[serde(default)]
     pub plugin_count: usize,
@@ -151,18 +160,27 @@ pub(crate) async fn load<H: Host>(host: &H) -> Option<ReposState> {
 
 pub(crate) fn repos_section(repos: &ReposState) -> Vec<UiNode> {
     let mut rows = vec![crate::art::display("Repositories", 32, false, None)];
+    rows.push(sources_card(repos));
+    rows.push(add_repo_card(repos));
+    rows.push(
+        Action::new("repos-update-settings", SERVICE, "set_plugin_tab")
+            .label(if repos.auto_update {
+                "Auto-update is on · Manage in Updates"
+            } else {
+                "Auto-update is off · Manage in Updates"
+            })
+            .icon("arrow-right")
+            .variant(ButtonVariant::Ghost)
+            .payload(json!({"tab":"updates"}))
+            .build(),
+    );
     if !repos.contracts_version.is_empty() {
         rows.push(nodes::text(
             format!("Host contracts v{}", repos.contracts_version),
-            TextSize::Sm,
+            TextSize::Xs,
             UiTone::Muted,
         ));
     }
-    rows.extend([
-        add_repo_card(),
-        sources_card(&repos.sources),
-        auto_update_card(repos),
-    ]);
     rows
 }
 
@@ -191,39 +209,6 @@ pub(super) fn colored_icon_tile(icon: &str, bg: &str, border: &str, fg: &str, si
             size: Some(size * 65 / 100),
             tone: UiTone::Default,
             color: Some(fg.to_owned()),
-        }],
-    )
-}
-
-pub(super) fn color_pill(label: &str, bg: &str, border: &str, fg: &str) -> UiNode {
-    nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            padding_x: Some(8),
-            padding_y: Some(2),
-            radius: Some(99),
-            border: Some(BorderSide::All),
-            colors: Some(NodeColors {
-                bg: Some(bg.to_owned()),
-                border: Some(border.to_owned()),
-                hover_bg: None,
-                hover_border: None,
-                text: None,
-                hover_text: None,
-            }),
-            ..NodeStyle::default()
-        },
-        vec![UiNode::RichText {
-            value: label.to_owned(),
-            size: TextSize::Xs,
-            tone: UiTone::Default,
-            bold: true,
-            mono: false,
-            truncate: false,
-            color: Some(fg.to_owned()),
-            size_px: Some(10),
-            weight: Some(FontWeightSpec::Semibold),
         }],
     )
 }
@@ -281,7 +266,6 @@ pub(crate) fn catalog_action(item: &CatalogItemView, updating: bool) -> UiNode {
     }
 }
 
-
 pub(super) fn empty_box(text: &str) -> UiNode {
     nodes::boxed(
         group_style(),
@@ -312,3 +296,6 @@ pub(super) fn row_style(padding_x: u16, padding_y: u16) -> NodeStyle {
         ..NodeStyle::default()
     }
 }
+
+#[cfg(test)]
+mod tests;
