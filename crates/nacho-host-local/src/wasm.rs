@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
+use nacho_kernel::dispatch::{
+    DEFAULT_LONG_RUNNING_TIMEOUT, DEFAULT_STANDARD_TIMEOUT, in_plugin_scope,
+};
 use nacho_kernel::{
     BoxFuture, Caller, CallerPolicy, Context, InterceptOutcome, KernelError, Manifest, Payload,
     PluginInstance, PluginLoader,
@@ -320,7 +323,7 @@ impl WasmPluginInstance {
     fn hold<F: Future>(&self, call: F) -> impl Future<Output = F::Output> {
         let mut held = HELD_BY_TASK.try_with(Clone::clone).unwrap_or_default();
         held.push(self.key());
-        HELD_BY_TASK.scope(held, call)
+        in_plugin_scope(&self.manifest.id, HELD_BY_TASK.scope(held, call))
     }
 
     fn reentrant_events(&self) -> MutexGuard<'_, VecDeque<(String, Payload)>> {
@@ -427,7 +430,25 @@ impl WasmPluginInstance {
         Ok(())
     }
 
+    async fn event_runtime(&self) -> Result<tokio::sync::MutexGuard<'_, WasmRuntime>, KernelError> {
+        tokio::time::timeout(DEFAULT_STANDARD_TIMEOUT, self.runtime.lock())
+            .await
+            .map_err(|_| {
+                KernelError::plugin("event_timeout", "WASM event waited too long for runtime")
+            })
+    }
+
     async fn deliver_reentrant_events(&self, rt: &mut WasmRuntime) {
+        if tokio::time::timeout(DEFAULT_LONG_RUNNING_TIMEOUT, self.drain_events(rt))
+            .await
+            .is_err()
+        {
+            self.poisoned.store(true, Ordering::Release);
+            warn!(plugin = %self.manifest.id, "WASM event delivery timed out");
+        }
+    }
+
+    async fn drain_events(&self, rt: &mut WasmRuntime) {
         loop {
             let Some((topic, data)) = self.reentrant_events().pop_front() else {
                 return;
@@ -442,6 +463,15 @@ impl WasmPluginInstance {
             }
         }
     }
+}
+
+async fn event_call<T>(
+    budget: Duration,
+    call: impl Future<Output = Result<T, KernelError>>,
+) -> Result<T, KernelError> {
+    tokio::time::timeout(budget, call)
+        .await
+        .map_err(|_| KernelError::plugin("event_timeout", "WASM event handler timed out"))?
 }
 
 async fn lifecycle_call(
@@ -599,12 +629,12 @@ impl PluginInstance for WasmPluginInstance {
         topic: &'a str,
         data: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
-        Box::pin(async move {
+        Box::pin(event_call(DEFAULT_LONG_RUNNING_TIMEOUT, async move {
             if self.is_reentrant_call() {
                 self.reentrant_events().push_back((topic.to_owned(), data));
                 return Ok(());
             }
-            let mut rt = self.runtime.lock().await;
+            let mut rt = self.event_runtime().await?;
             self.recover_if_poisoned(&mut rt).await?;
             let guard = GuestCallGuard::enter(&self.poisoned)?;
             let res = self.hold(rt.deliver_event(topic, data)).await;
@@ -614,7 +644,7 @@ impl PluginInstance for WasmPluginInstance {
             self.deliver_reentrant_events(&mut rt).await;
             guard.complete();
             res
-        })
+        }))
     }
 
     fn on_intercept<'a>(
@@ -622,8 +652,8 @@ impl PluginInstance for WasmPluginInstance {
         topic: &'a str,
         data: Payload,
     ) -> BoxFuture<'a, Result<InterceptOutcome, KernelError>> {
-        Box::pin(async move {
-            let mut rt = self.runtime.lock().await;
+        Box::pin(event_call(DEFAULT_STANDARD_TIMEOUT, async move {
+            let mut rt = self.event_runtime().await?;
             self.recover_if_poisoned(&mut rt).await?;
             let guard = GuestCallGuard::enter(&self.poisoned)?;
             rt.store.data_mut().current_caller = None;
@@ -644,7 +674,7 @@ impl PluginInstance for WasmPluginInstance {
                 wit::InterceptOutcome::Halt(p) => InterceptOutcome::Halt(wit_to_payload(p)),
             })
             .map_err(wit_to_kernel_err)
-        })
+        }))
     }
 }
 

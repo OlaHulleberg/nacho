@@ -25,6 +25,8 @@ pub(crate) struct WorkerUpdateState {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismissed_required_api: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
 }
 
 pub(crate) fn render_sidebar_strip(

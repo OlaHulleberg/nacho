@@ -23,6 +23,7 @@ use nacho_kernel::Caller;
 
 mod activation;
 pub(crate) use activation::PluginStage;
+mod parallel;
 mod recovery;
 
 const PLUGIN_ID: &str = "nacho.host.kernel-control";
@@ -234,6 +235,7 @@ impl PluginInstance for KernelControlPlugin {
             }
             match method {
                 "status" => return self.status(input).await,
+                "call_parallel" => return self.call_parallel(caller, input).await,
                 "list_persisted" => return self.list_persisted().await,
                 _ => {}
             }

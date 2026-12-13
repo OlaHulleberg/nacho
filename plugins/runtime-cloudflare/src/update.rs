@@ -16,15 +16,26 @@ use crate::provision::{self, REQUIRED_WORKER_API};
 use crate::sidebar_ui::{WorkerUpdatePhase, WorkerUpdateState};
 use crate::store;
 
+pub(crate) const UPDATE_TIMEOUT_MS: u64 = 600_000;
+pub(crate) const TIMEOUT_MESSAGE: &str = "Worker update timed out. Check the deployment and retry.";
 const CLEAR_NOTICE_DELAY_MS: u64 = 6_000;
 const MAX_SIDEBAR_ERROR_CHARS: usize = 96;
 
 pub(crate) async fn load_update_state<H: Host>(host: &H) -> WorkerUpdateState {
-    store::get(host, NAMESPACE, UPDATE_UI_KEY)
+    let mut state: WorkerUpdateState = store::get(host, NAMESPACE, UPDATE_UI_KEY)
         .await
         .ok()
         .flatten()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if state.phase == WorkerUpdatePhase::Updating
+        && state
+            .expires_at_ms
+            .is_some_and(|at| at <= crate::release::now_ms())
+    {
+        state.phase = WorkerUpdatePhase::Failed;
+        state.message = Some(TIMEOUT_MESSAGE.into());
+    }
+    state
 }
 
 pub(crate) async fn save_update_state<H: Host>(
@@ -50,10 +61,12 @@ pub(crate) async fn reset_stale_updating<H: Host>(host: &H) {
 pub(crate) async fn mark_updating<H: Host>(host: &H) {
     let state = WorkerUpdateState {
         phase: WorkerUpdatePhase::Updating,
+        expires_at_ms: Some(crate::release::now_ms() + UPDATE_TIMEOUT_MS as i64),
         message: None,
-        dismissed_required_api: None,
+        ..Default::default()
     };
     let _ = save_update_state(host, &state).await;
+    schedule_clear_notice(host, UPDATE_TIMEOUT_MS).await;
     emit_sidebar_slots_updated(host).await;
 }
 
@@ -61,10 +74,10 @@ pub(crate) async fn mark_succeeded<H: Host>(host: &H) {
     let state = WorkerUpdateState {
         phase: WorkerUpdatePhase::Succeeded,
         message: None,
-        dismissed_required_api: None,
+        ..Default::default()
     };
     let _ = save_update_state(host, &state).await;
-    schedule_clear_notice(host).await;
+    schedule_clear_notice(host, CLEAR_NOTICE_DELAY_MS).await;
     emit_sidebar_slots_updated(host).await;
 }
 
@@ -72,7 +85,7 @@ pub(crate) async fn mark_failed<H: Host>(host: &H, error: &str) {
     let state = WorkerUpdateState {
         phase: WorkerUpdatePhase::Failed,
         message: Some(truncate_error(error)),
-        dismissed_required_api: None,
+        ..Default::default()
     };
     let _ = save_update_state(host, &state).await;
     emit_sidebar_slots_updated(host).await;
@@ -99,6 +112,9 @@ pub(crate) async fn dismiss_worker_update<H: Host>(host: &H) -> Result<UiActionR
 
 pub(crate) async fn handle_clear_notice<H: Host>(host: &H) -> Result<(), HostError> {
     let mut state = load_update_state(host).await;
+    if state.phase == WorkerUpdatePhase::Failed && state.expires_at_ms.is_some() {
+        emit_sidebar_slots_updated(host).await;
+    }
     if state.phase == WorkerUpdatePhase::Succeeded {
         state.phase = WorkerUpdatePhase::Idle;
         state.message = None;
@@ -109,10 +125,10 @@ pub(crate) async fn handle_clear_notice<H: Host>(host: &H) -> Result<(), HostErr
     Ok(())
 }
 
-async fn schedule_clear_notice<H: Host>(host: &H) {
+async fn schedule_clear_notice<H: Host>(host: &H, delay_ms: u64) {
     let req = ScheduleTimerReq {
         timer_id: Some("nacho.runtime.cloudflare.clear-update-notice".to_owned()),
-        delay_ms: CLEAR_NOTICE_DELAY_MS,
+        delay_ms,
         topic: CLEAR_UPDATE_NOTICE_TOPIC.to_owned(),
         payload: json!({}),
         owner_plugin_id: ID.to_owned(),

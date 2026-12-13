@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::kernel::{KernelInner, ServiceCall, ServiceRegistration};
@@ -11,10 +11,16 @@ pub struct Context {
     pub(crate) inner: Arc<KernelInner>,
     pub(crate) scope: ScopeId,
     pub(crate) owner: PluginId,
-    pub(crate) instance: Arc<dyn PluginInstance>,
+    pub(crate) instance: Weak<dyn PluginInstance>,
 }
 
 impl Context {
+    fn instance(&self) -> Result<Arc<dyn PluginInstance>, KernelError> {
+        self.instance
+            .upgrade()
+            .ok_or_else(|| KernelError::PluginNotFound(self.owner.clone()))
+    }
+
     pub fn scope(&self) -> ScopeId {
         self.scope
     }
@@ -29,12 +35,12 @@ impl Context {
             inner: Arc::clone(&self.inner),
             scope: child_scope,
             owner: self.owner.clone(),
-            instance: Arc::clone(&self.instance),
+            instance: self.instance.clone(),
         })
     }
 
     pub fn provide_service(&self, service: impl Into<String>) -> Result<Handle, KernelError> {
-        self.provide_service_with_policy(service, self.instance.caller_policy())
+        self.provide_service_with_policy(service, self.instance()?.caller_policy())
     }
 
     pub fn provide_service_with_policy(
@@ -46,7 +52,7 @@ impl Context {
             scope: self.scope,
             owner: &self.owner,
             service: service.into(),
-            instance: Arc::clone(&self.instance),
+            instance: self.instance()?,
             policy,
         })
     }
@@ -82,7 +88,7 @@ impl Context {
 
     pub fn subscribe(&self, topic: impl Into<String>) -> Result<Handle, KernelError> {
         self.inner
-            .subscribe(self.scope, topic.into(), Arc::clone(&self.instance))
+            .subscribe(self.scope, topic.into(), self.instance()?)
     }
 
     pub fn intercept(
@@ -90,12 +96,8 @@ impl Context {
         topic: impl Into<String>,
         priority: i32,
     ) -> Result<Handle, KernelError> {
-        self.inner.intercept(
-            self.scope,
-            topic.into(),
-            priority,
-            Arc::clone(&self.instance),
-        )
+        self.inner
+            .intercept(self.scope, topic.into(), priority, self.instance()?)
     }
 
     pub async fn emit(&self, topic: &str, data: Payload) -> Result<Payload, KernelError> {

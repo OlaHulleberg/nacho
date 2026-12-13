@@ -136,7 +136,7 @@ fn mount_registers_sidebar_slots_and_resets_stale_updating_and_unmount_cleans_up
         &WorkerUpdateState {
             phase: WorkerUpdatePhase::Updating,
             message: None,
-            dismissed_required_api: None,
+            ..Default::default()
         },
     ))
     .expect("save state");
@@ -492,3 +492,44 @@ fn background_request_defers_an_active_update_without_changing_state() {
 
 #[path = "tests_busy.rs"]
 mod busy;
+
+#[test]
+fn fast_commands_and_version_probe_have_separate_short_deadlines() {
+    use crate::cli::{Command, run};
+    let host = with_shell(vec![shell_ok(""); 8]);
+    for command in [
+        Command::Whoami,
+        Command::Verify(b"", b""),
+        Command::Workers,
+        Command::Containers,
+        Command::Instances("item"),
+        Command::Buckets,
+        Command::Deploy("", None),
+    ] {
+        block_on(run(&host, "", command)).unwrap();
+    }
+    let requests = host.shell_requests();
+    assert_eq!(requests.len(), 8);
+    for request in &requests[..7] {
+        assert!(matches!(request.timeout_ms, Some(1..=15_000)));
+    }
+    assert!(requests[6].command.contains("cf --version"));
+    assert!(requests[7].command.contains("cf deploy"));
+    assert_eq!(requests[7].timeout_ms, Some(300_000));
+}
+
+#[test]
+fn interrupted_update_expires_without_remounting() {
+    let host = with_config();
+    block_on(crate::update::mark_updating(&host));
+    let mut state = block_on(crate::update::load_update_state(&host));
+    assert!(state.expires_at_ms.unwrap() > crate::release::now_ms());
+    state.expires_at_ms = Some(1);
+    block_on(crate::update::save_update_state(&host, &state)).unwrap();
+    block_on(api::handle_event(&host, CLEAR_UPDATE_NOTICE_TOPIC)).unwrap();
+    let strip = render_slot(&host, SIDEBAR_FOOTER_SLOT).to_string();
+    assert!(strip.contains("Retry") && strip.contains("timed out"));
+    let list = block_on(crate::managed::dispatch(&host, "list", json!({}))).unwrap();
+    assert_eq!(list[0]["status"], "failed");
+    assert_eq!(list[0]["can_apply"], true);
+}

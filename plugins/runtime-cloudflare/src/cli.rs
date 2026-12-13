@@ -35,7 +35,6 @@ gh attestation verify SHA256SUMS --bundle bundle.json --repo OlaHulleberg/nacho 
 "#;
 
 const STAGE: &str = r#"
-[[ "$(cf --version </dev/null)" == "1.1.0" ]] || exit 73
 mkdir -p .cloudflare/output/v1/workers/default/bundle
 for i in 1 2 3 4 5; do
   IFS= read -r path
@@ -51,6 +50,7 @@ cf deploy --prebuilt --secrets-file secrets.json
 "#;
 
 pub(crate) enum Command<'a> {
+    Version,
     Whoami,
     Login,
     Containers,
@@ -62,8 +62,19 @@ pub(crate) enum Command<'a> {
 }
 
 impl Command<'_> {
+    fn timeout_ms(&self) -> u64 {
+        match self {
+            Self::Deploy(..) => 300_000,
+            Self::Login => 120_000,
+            Self::Version => 5_000,
+            Self::Whoami | Self::Verify(..) => 10_000,
+            Self::Containers | Self::Workers | Self::Instances(_) | Self::Buckets => 15_000,
+        }
+    }
+
     fn script(&self, input: &mut String) -> String {
         match self {
+            Self::Version => r#"[[ "$(cf --version </dev/null)" == "1.1.0" ]] || exit 73"#.into(),
             Self::Whoami => "cf auth whoami --json".into(),
             Self::Login => r#"[[ -z "${CLOUDFLARE_API_TOKEN:-}" ]] || exit 74
 cf auth login --browser --no-device --force --use-keyring"#
@@ -124,6 +135,17 @@ pub(crate) async fn run<H: Host>(
     account: &str,
     command: Command<'_>,
 ) -> Result<String, HostError> {
+    if matches!(command, Command::Deploy(..)) {
+        execute(host, account, Command::Version).await?;
+    }
+    execute(host, account, command).await
+}
+
+async fn execute<H: Host>(
+    host: &H,
+    account: &str,
+    command: Command<'_>,
+) -> Result<String, HostError> {
     let mut input = format!("{account}\n");
     let script = command.script(&mut input);
     let request = ShellRunReq {
@@ -131,7 +153,7 @@ pub(crate) async fn run<H: Host>(
         command: format!("{PRELUDE}{script}"),
         stdin: Some(input),
         session_id: None,
-        timeout_ms: Some(600_000),
+        timeout_ms: Some(command.timeout_ms()),
     };
     let result: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &request)
         .await

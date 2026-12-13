@@ -232,7 +232,11 @@ impl RuntimeCloudflareNativePlugin {
         tokio::spawn(async move {
             let _guard = guard;
             let bg_host = ContextHost::new(ctx);
-            let _ = update::run_update_worker(&bg_host, true).await;
+            let limit = std::time::Duration::from_millis(update::UPDATE_TIMEOUT_MS);
+            let deploy = update::run_update_worker(&bg_host, true);
+            if tokio::time::timeout(limit, deploy).await.is_err() {
+                update::mark_failed(&bg_host, update::TIMEOUT_MESSAGE).await;
+            }
         });
         Ok(UiActionRes {
             ok: true,

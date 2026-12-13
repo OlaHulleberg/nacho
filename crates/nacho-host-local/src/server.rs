@@ -36,10 +36,8 @@ const UI_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 pub fn default_host_dispatch_policy() -> DispatchPolicy {
     let mut policy = DispatchPolicy::default()
         .with_default_method_class("render_ui", CallClass::Interactive)
-        .with_default_method_class("ui_action", CallClass::Stream)
+        .with_default_method_class("ui_action", CallClass::LongRunning)
         .with_default_method_class("ensure_endpoint", CallClass::LongRunning)
-        .with_default_method_class("check", CallClass::LongRunning)
-        .with_default_method_class("apply", CallClass::LongRunning)
         .with_default_method_class("run_turn", CallClass::Stream)
         .with_default_method_class("resume", CallClass::Stream)
         .with_default_method_class("run_external_turn", CallClass::Stream)
@@ -48,7 +46,7 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
         .with_method_class(services::UI, "get_update", CallClass::Interactive)
         .with_method_timeout(services::UI, "get_snapshot", Some(UI_SNAPSHOT_TIMEOUT))
         .with_method_timeout(services::UI, "get_update", Some(UI_SNAPSHOT_TIMEOUT))
-        .with_method_class(services::UI, "dispatch_action", CallClass::Stream)
+        .with_method_class(services::UI, "dispatch_action", CallClass::LongRunning)
         .with_method_class(services::HTTP, "request_stream", CallClass::Stream)
         .with_method_class(services::LOOP, "run_turn", CallClass::Stream)
         .with_method_class(services::LOOP, "resume", CallClass::Stream)
@@ -89,7 +87,25 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
         policy = policy.with_service_class(service, CallClass::LongRunning);
     }
 
-    protect_turns(policy)
+    protect_turns(update_policy(policy))
+}
+
+fn update_policy(policy: DispatchPolicy) -> DispatchPolicy {
+    policy
+        .with_default_method_class("check", CallClass::LongRunning)
+        .with_default_method_class("check_now", CallClass::LongRunning)
+        .with_default_method_class("update_components", CallClass::LongRunning)
+        .with_default_method_class("apply", CallClass::LongRunning)
+        .with_prefix_method_class(
+            services::UPDATE_PROVIDER_PREFIX,
+            "list",
+            CallClass::Interactive,
+        )
+        .with_prefix_method_class(
+            services::UPDATE_PROVIDER_PREFIX,
+            "check",
+            CallClass::Standard,
+        )
 }
 
 pub(crate) fn concurrent_wasm_methods(
@@ -116,7 +132,10 @@ pub(crate) fn concurrent_wasm_methods(
 }
 
 fn protect_turns(policy: DispatchPolicy) -> DispatchPolicy {
+    let turns = &["send_prompt", "send_quick_prompt", "resume"];
     policy
+        .with_stream_selector("ui_action", "action_id", turns)
+        .with_stream_selector("dispatch_action", "action_id", turns)
         .with_blocking_method("run_turn")
         .with_blocking_method("resume")
         .with_blocking_method("run_external_turn")

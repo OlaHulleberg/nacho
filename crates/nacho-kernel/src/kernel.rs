@@ -317,7 +317,7 @@ impl KernelInner {
         method: &str,
         input: Payload,
     ) -> Result<Payload, KernelError> {
-        let timeout = self.policy.resolve_timeout(service, method);
+        let timeout = self.policy.timeout_for_input(service, method, &input);
         self.call_service_with_timeout(ServiceCall {
             caller,
             service,
@@ -714,8 +714,19 @@ impl Kernel {
         method: &str,
         input: Payload,
     ) -> Result<Payload, KernelError> {
+        self.forward_service(&Caller::Host, service, method, input)
+            .await
+    }
+
+    pub async fn forward_service(
+        &self,
+        caller: &Caller,
+        service: &str,
+        method: &str,
+        input: Payload,
+    ) -> Result<Payload, KernelError> {
         self.inner
-            .call_service(&Caller::Host, service, method, input)
+            .call_service(caller, service, method, input)
             .await
     }
 
@@ -822,7 +833,7 @@ impl Kernel {
             inner: Arc::clone(&self.inner),
             scope,
             owner: owner.to_owned(),
-            instance: Arc::clone(instance),
+            instance: Arc::downgrade(instance),
         }
     }
 

@@ -2,11 +2,12 @@ use nacho_contracts::managed_updates::{
     ListManagedUpdatesReq, ListManagedUpdatesRes, ManagedUpdate, ManagedUpdateOutcome,
     ManagedUpdateReq, ManagedUpdateRes, UpdateStatus,
 };
+use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::services;
 use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
 
-use crate::host::{Host, call_json};
+use crate::host::{Host, HostError, call_json};
 
 pub(crate) struct Entry {
     pub service: String,
@@ -157,27 +158,63 @@ impl Entry {
         format!("component:{}:{}", self.service, self.item.id)
     }
     pub fn eligible(&self) -> bool {
-        self.item.auto_update
-            && !matches!(
-                self.item.status,
-                UpdateStatus::Pinned | UpdateStatus::Unavailable | UpdateStatus::Updating
-            )
+        self.item.auto_update && self.checkable()
     }
+    fn checkable(&self) -> bool {
+        !matches!(
+            self.item.status,
+            UpdateStatus::Pinned | UpdateStatus::Unavailable | UpdateStatus::Updating
+        )
+    }
+}
+
+pub(crate) async fn check_all<H: Host>(host: &H, entries: &[Entry]) -> Result<(), HostError> {
+    let items: Vec<_> = entries.iter().filter(|entry| entry.checkable()).collect();
+    if items.is_empty() {
+        return Ok(());
+    }
+    let calls: Vec<_> = items
+        .iter()
+        .map(|entry| ParallelCall {
+            service: entry.service.clone(),
+            method: "check".into(),
+            input: json!({"id":entry.item.id,"background":false}),
+        })
+        .collect();
+    let results: Vec<Result<Value, String>> =
+        call_json(host, services::KERNEL_CONTROL, "call_parallel", &calls).await?;
+    let mut view = host.live().view();
+    let mut results = results.into_iter();
+    for entry in items {
+        let result = results
+            .next()
+            .and_then(Result::ok)
+            .and_then(|value| serde_json::from_value(value).ok());
+        if result.is_some_and(|res| outcome(res).is_ok()) {
+            view.failed.remove(&entry.key());
+        } else {
+            view.failed.insert(entry.key());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn request<H: Host>(
     host: &H,
     entry: &Entry,
     method: &str,
-    background: bool,
 ) -> Result<ManagedUpdateOutcome, String> {
     let req = ManagedUpdateReq {
         id: entry.item.id.clone(),
-        background,
+        background: true,
     };
     let result: ManagedUpdateRes = call_json(host, &entry.service, method, &req)
         .await
         .map_err(|e| e.message)?;
+    outcome(result)
+}
+
+fn outcome(result: ManagedUpdateRes) -> Result<ManagedUpdateOutcome, String> {
     if result.outcome == ManagedUpdateOutcome::Failed
         || (!result.ok && result.outcome == ManagedUpdateOutcome::Applied)
     {
