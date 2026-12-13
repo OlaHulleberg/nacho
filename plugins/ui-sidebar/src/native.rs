@@ -107,7 +107,6 @@ impl PluginInstance for SidebarNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(SERVICE)?;
-            let _ = ctx.subscribe(api::ARCHIVE_DONE_TOPIC)?;
             let host = ContextHost { ctx: ctx.clone() };
             api::mount(&host).await.map_err(kernel_error)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
@@ -140,20 +139,6 @@ impl PluginInstance for SidebarNativePlugin {
                 .await
                 .map_err(kernel_error)?;
             Payload::json(&output)
-        })
-    }
-
-    fn on_event<'a>(
-        &'a self,
-        topic: &'a str,
-        data: Payload,
-    ) -> BoxFuture<'a, Result<(), KernelError>> {
-        Box::pin(async move {
-            let ctx = self.context()?;
-            let host = ContextHost { ctx };
-            let value = request_json(&data)?;
-            api::on_event(&host, topic, value).await;
-            Ok(())
         })
     }
 }

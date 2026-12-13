@@ -20,49 +20,48 @@ pub(crate) fn apply_titles(studio: &StudioState, sessions: &mut [SessionMeta]) {
     }
 }
 
-fn destination(id: &str, label: &str, icon: &str, action: &str, payload: Value) -> UiNode {
-    UiNode::ListItem {
-        id: format!("rail-{id}"),
-        title: label.into(),
-        icon: Some(icon.into()),
-        subtitle: None,
-        trailing: None,
-        badge: None,
-        active: false,
-        service: SERVICE.into(),
-        plugin_id: ID.into(),
-        action_id: action.into(),
-        payload,
-    }
+pub(super) fn search_button() -> UiNode {
+    Action::new("rail-search", SERVICE, "open_search")
+        .icon("search")
+        .tooltip("Search threads and workspaces (Ctrl+K)")
+        .variant(ButtonVariant::Icon)
+        .build()
+}
+
+pub(super) fn workspaces_button() -> UiNode {
+    Action::new("rail-project-switch", "service.ui.shell", "set_view")
+        .icon("folder")
+        .tooltip("Workspaces")
+        .variant(ButtonVariant::Icon)
+        .payload(json!({ "view": "settings", "tab": "workspaces" }))
+        .build()
+}
+
+pub(super) fn new_thread_button() -> UiNode {
+    Action::new("rail-new-thread", SERVICE, "new_thread")
+        .icon("square-pen")
+        .tooltip("New thread (Ctrl+N)")
+        .variant(ButtonVariant::Icon)
+        .payload(json!({}))
+        .build()
+}
+
+pub(super) fn clear_button() -> UiNode {
+    Action::new("rail-search-clear", SERVICE, "clear_search")
+        .label("Clear")
+        .tooltip("Clear search")
+        .variant(ButtonVariant::Ghost)
+        .build()
 }
 
 pub(super) fn action_bar(studio: &StudioState, ui: &SidebarUiState) -> UiNode {
-    let mut children = vec![inline_search(studio, ui)];
-    if !studio.search_query.is_empty() {
-        children.push(
-            Action::new("rail-search-clear", SERVICE, "clear_search")
-                .icon("x")
-                .tooltip("Clear search")
-                .variant(ButtonVariant::CompactIcon)
-                .build(),
-        );
+    let mut children = vec![search_field(studio, ui, false)];
+    if !studio.search_query.is_empty() && !ui.search_open {
+        children.push(clear_button());
+    } else {
+        children.push(search_button());
     }
-    children.push(
-        Action::new("rail-project-switch", "service.ui.shell", "set_view")
-            .icon("folder")
-            .tooltip("Projects")
-            .variant(ButtonVariant::Icon)
-            .payload(json!({ "view": "settings", "tab": "workspaces" }))
-            .build(),
-    );
-    children.push(
-        Action::new("rail-new-thread", SERVICE, "new_thread")
-            .icon("square-pen")
-            .tooltip("New thread (Ctrl+N)")
-            .variant(ButtonVariant::Icon)
-            .payload(json!({}))
-            .build(),
-    );
+    children.extend([workspaces_button(), new_thread_button()]);
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -100,18 +99,33 @@ pub(super) fn customize_button(studio: &StudioState, updates: u64) -> UiNode {
     )
 }
 
-fn inline_search(studio: &StudioState, ui: &SidebarUiState) -> UiNode {
+pub(super) fn search_field(studio: &StudioState, ui: &SidebarUiState, modal: bool) -> UiNode {
+    let name = if modal {
+        "sidebar_search"
+    } else {
+        "sidebar_inline_search"
+    };
+    let field = if ui.search_epoch == 0 {
+        name.to_owned()
+    } else {
+        format!("{name}_{}", ui.search_epoch)
+    };
     nodes::boxed(
         NodeStyle {
-            flex_grow: Some(1),
+            flex_grow: (!modal).then_some(1),
             change_action: Some("set_search".into()),
             ..Default::default()
         },
         vec![UiNode::TextInput {
-            field_id: search_field_id(ui),
-            placeholder: "Search".into(),
+            field_id: field,
+            placeholder: if modal {
+                "Search threads and workspaces"
+            } else {
+                "Search"
+            }
+            .into(),
             value: studio.search_query.clone(),
-            icon: Some("search".into()),
+            icon: modal.then(|| "search".into()),
             shortcut_hint: None,
             masked: false,
             service: SERVICE.into(),
@@ -119,14 +133,6 @@ fn inline_search(studio: &StudioState, ui: &SidebarUiState) -> UiNode {
             submit_action: Some("search_submit".into()),
         }],
     )
-}
-
-fn search_field_id(ui: &SidebarUiState) -> String {
-    if ui.search_epoch == 0 {
-        "sidebar_inline_search".to_owned()
-    } else {
-        format!("sidebar_inline_search_{}", ui.search_epoch)
-    }
 }
 
 pub(super) fn thread_heading(title: UiNode, selected: bool) -> UiNode {
@@ -157,21 +163,34 @@ pub(super) fn thread_heading(title: UiNode, selected: bool) -> UiNode {
     )
 }
 
-pub(super) async fn modal<H: Host>(host: &H, studio: &StudioState, ui: &SidebarUiState) -> UiNode {
-    let mut sessions = load_sessions(host).await;
-    apply_titles(studio, &mut sessions);
-    let mut children = if let Some(id) = ui.rename.as_deref() {
-        rename(&sessions, id)
+pub(super) fn modal(
+    studio: &StudioState,
+    ui: &SidebarUiState,
+    sessions: &[SessionMeta],
+    projects: &ProjectView,
+) -> UiNode {
+    let title = if ui.rename.is_some() {
+        "Rename thread"
     } else {
-        results(studio, &sessions, &projects::load(host).await)
+        "Threads and workspaces"
     };
-    children.push(
-        Action::new("close-search", SERVICE, "close_modal")
-            .icon("x")
-            .tooltip("Close")
-            .variant(ButtonVariant::Icon)
-            .build(),
-    );
+    let close = Action::new("close-search", SERVICE, "close_modal")
+        .icon("x")
+        .tooltip("Close")
+        .variant(ButtonVariant::Icon)
+        .build();
+    let mut children = vec![nodes::boxed(
+        nodes::bar_style(32),
+        vec![
+            nodes::label(title, TextSize::Base, UiTone::Default, true),
+            close,
+        ],
+    )];
+    if let Some(id) = ui.rename.as_deref() {
+        children.extend(rename(sessions, id, ui));
+    } else {
+        children.extend(search::results(studio, ui, sessions, projects));
+    }
     let dismiss = UiActionTarget {
         service: SERVICE.into(),
         plugin_id: ID.into(),
@@ -187,9 +206,9 @@ pub(super) async fn modal<H: Host>(host: &H, studio: &StudioState, ui: &SidebarU
                 width: Some(510),
                 max_height_pct: Some(80),
                 gap: Some(12),
-                padding_x: Some(18),
+                padding_x: Some(16),
                 padding_y: Some(16),
-                radius: Some(16),
+                radius: Some(14),
                 bg: Some(SurfaceBg::Card),
                 border: Some(BorderSide::All),
                 ..Default::default()
@@ -199,112 +218,48 @@ pub(super) async fn modal<H: Host>(host: &H, studio: &StudioState, ui: &SidebarU
     }
 }
 
-fn results(studio: &StudioState, sessions: &[SessionMeta], projects: &ProjectView) -> Vec<UiNode> {
-    let query = studio.search_query.to_lowercase();
-    let mut rows: Vec<_> = sessions
-        .iter()
-        .filter(|s| {
-            !s.is_subagent() && matches_thread(s, projects.project_name_for(&s.id), &query)
-        })
-        .map(|s| {
-            destination(
-                &s.id,
-                &s.title,
-                "message-square",
-                "pick_thread",
-                json!({"session_id":s.id}),
-            )
-        })
-        .collect();
-    rows.extend(
-        projects
-            .projects
-            .iter()
-            .filter(|p| p.name.to_lowercase().contains(&query))
-            .map(|p| {
-                destination(
-                    &format!("project-{}", p.id),
-                    &p.name,
-                    "folder",
-                    "new_thread",
-                    json!({"project_id":p.id}),
-                )
-            }),
-    );
-    if rows.is_empty() {
-        rows.extend(empty_threads(&query));
-    }
-    let search = nodes::boxed(
-        NodeStyle {
-            change_action: Some("set_search".into()),
-            ..Default::default()
-        },
-        vec![input("sidebar_search", &studio.search_query, "search_submit")],
-    );
-    vec![
-        search,
-        UiNode::Scroll {
-            id: "thread-results".into(),
-            style: NodeStyle {
-                max_height_pct: Some(70),
-                ..Default::default()
-            },
-            mode: Default::default(),
-            on_near_start: None,
-            on_near_end: None,
-            children: rows,
-        },
-    ]
-}
-
-fn input(field: &str, value: &str, action: &str) -> UiNode {
-    UiNode::TextInput {
-        field_id: field.into(),
-        placeholder: if action == "search_submit" {
-            "Search threads and projects…"
-        } else {
-            "Thread title"
-        }
-        .into(),
-        value: value.into(),
-        icon: Some(
-            if action == "search_submit" {
-                "search"
-            } else {
-                "pencil"
-            }
-            .into(),
-        ),
-        shortcut_hint: None,
-        masked: false,
-        service: SERVICE.into(),
-        plugin_id: ID.into(),
-        submit_action: Some(action.into()),
-    }
-}
-
-fn rename(sessions: &[SessionMeta], id: &str) -> Vec<UiNode> {
+fn rename(sessions: &[SessionMeta], id: &str, ui: &SidebarUiState) -> Vec<UiNode> {
     let title = sessions
         .iter()
         .find(|s| s.id == id)
         .map_or("", |s| s.title.as_str());
-    let field = format!("title-{id}");
-    vec![
-        nodes::label("Rename thread", TextSize::Lg, UiTone::Default, true),
-        input(&field, title, "save_title"),
-        UiNode::ActionButton {
-            id: "save-title".into(),
-            label: Some("Save".into()),
-            icon: None,
-            tooltip: None,
-            variant: ButtonVariant::Primary,
-            service: SERVICE.into(),
-            plugin_id: ID.into(),
-            action_id: "save_title".into(),
-            payload: json!({}),
-            field_ids: vec![field],
-            disabled: false,
-            loading: false,
+    let field = ui.title_field(id);
+    let input = UiNode::TextInput {
+        field_id: field.clone(),
+        placeholder: "Thread title".into(),
+        value: title.into(),
+        icon: Some("pencil".into()),
+        shortcut_hint: None,
+        masked: false,
+        service: SERVICE.into(),
+        plugin_id: ID.into(),
+        submit_action: Some("save_title".into()),
+    };
+    let cancel = Action::new("cancel-title", SERVICE, "close_modal")
+        .label("Cancel")
+        .build();
+    let save = UiNode::ActionButton {
+        id: "save-title".into(),
+        label: Some("Save".into()),
+        icon: None,
+        tooltip: None,
+        variant: ButtonVariant::Primary,
+        service: SERVICE.into(),
+        plugin_id: ID.into(),
+        action_id: "save_title".into(),
+        payload: json!({}),
+        field_ids: vec![field],
+        disabled: false,
+        loading: false,
+    };
+    let footer = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            justify: Some(Justify::End),
+            gap: Some(8),
+            ..Default::default()
         },
-    ]
+        vec![cancel, save],
+    );
+    vec![input, footer]
 }

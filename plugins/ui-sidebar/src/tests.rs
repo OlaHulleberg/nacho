@@ -20,6 +20,7 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::SERVICE;
 
+mod polish;
 mod profile;
 mod remote;
 mod thread_card;
@@ -39,8 +40,8 @@ struct FakeHost {
     project_assignments: Mutex<BTreeMap<String, String>>,
     bindings: Mutex<Vec<ProjectSessionReq>>,
     runtime_sets: Mutex<Vec<SetThreadRuntimeReq>>,
-    timer_enabled: Mutex<bool>,
-    scheduled_timers: Mutex<Vec<Value>>,
+    provider_state: Mutex<Option<Value>>,
+    shortcuts: Mutex<Value>,
     calls: Mutex<Vec<String>>,
     emitted: Mutex<Vec<String>>,
 }
@@ -54,12 +55,21 @@ impl FakeHost {
             (services::SESSION, "create_session") => self.create_session(input),
             (services::SESSION, "delete_session") => self.delete_session(input),
             (services::SESSION, "set_archived") => self.set_archived(input),
-            (services::TIMER, "schedule") if self.timer_is_enabled() => {
-                self.scheduled_timers
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .push(input);
-                Ok(json!({ "timer_id": "t", "delay_ms": 210 }))
+            (services::PROVIDERS, "get_state") => self
+                .provider_state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+                .ok_or(HostError::new("missing", "providers")),
+            (services::STORAGE, "kv_list") if input["namespace"] == "thread_model" => {
+                assert_eq!(input["prefix"], "");
+                let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+                let entries: Vec<_> = store
+                    .iter()
+                    .filter(|((ns, _), _)| ns == "thread_model")
+                    .map(|((_, key), value)| json!({"key":key,"value":value}))
+                    .collect();
+                Ok(json!({"entries":entries}))
             }
             (services::RUNTIMES, "turn_status") if self.remote_mounted() => {
                 self.remote_turn_status(&input)
@@ -88,23 +98,15 @@ impl FakeHost {
                 Ok(json!({ "views": views }))
             }
             (services::PLUGIN_REPOS, "get_state") => Ok(json!({"updates_available": self.updates})),
-            (services::UI, "register_keybindings") => Ok(Value::Null),
+            (services::UI, "register_keybindings") => {
+                *self
+                    .shortcuts
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = input;
+                Ok(Value::Null)
+            }
             _ => Err(HostError::new("unknown", "unknown call")),
         }
-    }
-
-    fn timer_is_enabled(&self) -> bool {
-        *self
-            .timer_enabled
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-
-    fn enable_timer(&self) {
-        *self
-            .timer_enabled
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = true;
     }
 
     fn remote_mounted(&self) -> bool {
@@ -509,6 +511,7 @@ fn mount_registers_left_rail_provider() {
             .clone(),
         vec![
             "service.ui.shell.register_slot_provider".to_owned(),
+            "service.storage.kv_get".to_owned(),
             "service.ui.register_keybindings".to_owned(),
         ]
     );
@@ -531,7 +534,7 @@ fn render_draws_compact_action_bar_and_flat_thread_list() {
         "sliders-horizontal",
         "sidebar_inline_search",
         "\"change_action\":\"set_search\"",
-        "\"tooltip\":\"Projects\"",
+        "\"tooltip\":\"Workspaces\"",
         "\"tooltip\":\"New thread (Ctrl+N)\"",
         "rail-customize",
         "\"title\":\"Customize\"",
@@ -609,17 +612,16 @@ fn compact_top_bar_has_inline_search_projects_and_new_thread_in_one_row() {
         panic!("expected action bar box");
     };
     assert_eq!(style.axis, nacho_contracts::ui::Axis::Horizontal);
-    assert_eq!(row_items.len(), 3);
+    assert_eq!(row_items.len(), 4);
+    assert_eq!(json!(row_items[1])["id"], "rail-search");
     assert_eq!(
         serde_json::to_value(&row_items[0]).expect("search json")["children"][0]["field_id"],
         json!("sidebar_inline_search")
     );
-    let search_style = &serde_json::to_value(&row_items[0]).expect("search json")["style"];
-    assert_eq!(
-        (search_style["flex_grow"].clone(), search_style["change_action"].clone()),
-        (json!(1), json!("set_search"))
-    );
-    let projects = serde_json::to_value(&row_items[1]).expect("projects json");
+    let search_style = &json!(row_items[0])["style"];
+    assert_eq!(search_style["flex_grow"], 1);
+    assert_eq!(search_style["change_action"], "set_search");
+    let projects = serde_json::to_value(&row_items[2]).expect("projects json");
     assert_eq!(
         (
             projects["id"].clone(),
@@ -632,13 +634,13 @@ fn compact_top_bar_has_inline_search_projects_and_new_thread_in_one_row() {
         (
             json!("rail-project-switch"),
             json!("folder"),
-            json!("Projects"),
+            json!("Workspaces"),
             json!("service.ui.shell"),
             json!("set_view"),
             json!({ "view": "settings", "tab": "workspaces" }),
         )
     );
-    let new_thread = serde_json::to_value(&row_items[2]).expect("new thread json");
+    let new_thread = serde_json::to_value(&row_items[3]).expect("new thread json");
     assert_eq!(
         (
             new_thread["id"].clone(),
@@ -662,8 +664,8 @@ fn threads_show_runtime_icons_and_labels() {
     host.seed_session("sess-1", "Local thread", None);
     host.seed_session("sess-2", "Forked cloud thread", Some("sess-1"));
     host.seed_session("sess-3", "Cloud thread", None);
-    host.seed_assignment("sess-2", "cloudflare");
-    host.seed_assignment("sess-3", "cloudflare");
+    host.seed_assignment("sess-2", "remote");
+    host.seed_assignment("sess-3", "remote");
     let tree = render(&host);
     assert!(tree.contains("\"name\":\"laptop\""));
     assert!(tree.contains("\"name\":\"cloud\""));
@@ -676,15 +678,15 @@ fn threads_show_runtime_icons_and_labels() {
 #[test]
 fn footer_shows_runtime_setup_state_generically() {
     let host = FakeHost::default();
-    host.seed_runtimes(runtime_list(RuntimeReadiness::NeedsAuth, "cloudflare"));
+    host.seed_runtimes(runtime_list(RuntimeReadiness::NeedsAuth, "remote"));
     let tree = render(&host);
-    assert!(tree.contains("Cloudflare · Setup"));
+    assert!(tree.contains("Remote · Setup"));
     assert!(tree.contains("\"status_tone\":\"warning\""));
 
     host.seed_runtimes(runtime_list(RuntimeReadiness::NeedsAuth, "local"));
     let local_tree = render(&host);
     assert!(local_tree.contains("This machine"));
-    assert!(!local_tree.contains("Cloudflare · Setup"));
+    assert!(!local_tree.contains("Remote · Setup"));
 }
 
 #[test]
@@ -733,10 +735,7 @@ fn new_thread_clears_selection_without_creating_empty_session() {
         .unwrap_or_else(|error| error.into_inner())
         .clone();
     assert!(sessions.is_empty());
-    assert_eq!(
-        host.emitted().last(),
-        Some(&topics::UI_UPDATED.to_owned())
-    );
+    assert_eq!(host.emitted().last(), Some(&topics::UI_UPDATED.to_owned()));
 }
 
 #[test]
@@ -775,37 +774,15 @@ fn archive_and_restore_thread_updates_archived_dock() {
     assert!(expanded.contains("First"));
     assert!(expanded.contains("thread-restore-sess-1"));
 
-    let restored = action(&host, "unarchive_session", json!({ "session_id": "sess-1" }));
+    let restored = action(
+        &host,
+        "unarchive_session",
+        json!({ "session_id": "sess-1" }),
+    );
     assert!(restored.ok);
     let final_tree = render(&host);
     assert!(final_tree.contains("First"));
     assert!(!final_tree.contains("sidebar-archived-toggle"));
-}
-
-#[test]
-fn archive_with_timer_animates_collapse_out_before_finalizing() {
-    let host = FakeHost::default();
-    host.enable_timer();
-    host.seed_session("sess-1", "First", None);
-    host.seed_session("sess-2", "Second", None);
-    host.select("sess-1");
-
-    let res = action(&host, "archive_session", json!({ "session_id": "sess-1" }));
-    assert!(res.ok);
-    let animating = render(&host);
-    assert!(animating.contains("collapse_out"));
-    assert!(animating.contains("First"));
-
-    block_on(api::on_event(
-        &host,
-        api::ARCHIVE_DONE_TOPIC,
-        json!({ "session_id": "sess-1" }),
-    ));
-    assert!(host.studio()["selected_session_id"].is_null());
-    let done_tree = render(&host);
-    assert!(!done_tree.contains("collapse_out"));
-    assert!(!done_tree.contains("First"));
-    assert!(done_tree.contains("sidebar-archived-toggle"));
 }
 
 #[test]
@@ -826,8 +803,14 @@ fn collapsed_sidebar_renders_compact_icon_rail() {
     assert!(tree.contains("new_thread"));
     assert!(tree.contains("rail-project-switch"));
     assert!(tree.contains("rail-search"));
-    for icon in ["compact-cpu", "compact-puzzle", "compact-sliders-horizontal", "sidebar-theme"] {
-        assert!(tree.contains(icon));
+    assert!(tree.contains("rail-customize"));
+    for icon in [
+        "compact-cpu",
+        "compact-puzzle",
+        "compact-sliders-horizontal",
+        "sidebar-theme",
+    ] {
+        assert!(!tree.contains(icon));
     }
     assert!(!tree.contains("nav-plugins"));
     assert!(tree.contains("nav-settings"));
@@ -850,22 +833,22 @@ fn account_sign_out_is_last_and_styled_danger() {
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Some(json!({
         "accounts": [{
-            "id": "cloudflare",
-            "plugin_id": "nacho.runtime.cloudflare",
-            "service": "service.runtime.cloudflare",
-            "label": "Cloudflare",
+            "id": "remote",
+            "plugin_id": "nacho.runtime.remote",
+            "service": "service.runtime.remote",
+            "label": "Remote",
             "icon": "cloud",
             "status": "signed_in",
-            "identity": "dev@nacho.sh",
+            "identity": "Workspace member",
             "detail": null,
             "sign_in_action": "sign_in",
             "sign_out_action": "sign_out"
         }],
-        "primary_id": "cloudflare"
+        "primary_id": "remote"
     }));
     let tree = render(&host);
     let settings_idx = tree.find("nav-settings").expect("settings item");
-    let signout_idx = tree.find("account-signout-cloudflare").expect("signout item");
+    let signout_idx = tree.find("account-signout-remote").expect("signout item");
     assert!(settings_idx < signout_idx);
     assert!(!tree.contains("rail-theme"));
     assert!(tree.contains("\"tone\":\"danger\""));
@@ -876,14 +859,14 @@ fn account_sign_out_is_last_and_styled_danger() {
 fn subagents_are_hidden_from_sidebar_and_only_counted_when_running() {
     let host = FakeHost::default();
     host.seed_session("root-1", "Main orchestration thread", None);
-    host.seed_subagent("sub-1", "@alice · Smoke test", "root-1");
-    host.seed_subagent("sub-2", "@bob · Smoke test", "root-1");
+    host.seed_subagent("sub-1", "@review · Smoke test", "root-1");
+    host.seed_subagent("sub-2", "@build · Smoke test", "root-1");
     let idle_tree = render(&host);
     assert!(idle_tree.contains("Main orchestration thread"));
     assert!(!idle_tree.contains("+2"));
     assert!(!idle_tree.contains("+1"));
-    assert!(!idle_tree.contains("@alice"));
-    assert!(!idle_tree.contains("@bob"));
+    assert!(!idle_tree.contains("@review"));
+    assert!(!idle_tree.contains("@build"));
 
     host.mark_running("sub-1");
     let one_running = render(&host);
@@ -921,7 +904,7 @@ fn runtime_list(remote_readiness: RuntimeReadiness, default_runtime_id: &str) ->
     ListRuntimesRes {
         runtimes: vec![
             target("local", "This machine", "laptop", RuntimeReadiness::Ready),
-            target("cloudflare", "Cloudflare", "cloud", remote_readiness),
+            target("remote", "Remote", "cloud", remote_readiness),
         ],
         default_runtime_id: default_runtime_id.to_owned(),
     }
@@ -933,7 +916,14 @@ fn modal_rename_and_search_keep_the_selected_session() {
     host.seed_session("s", "Old title", None);
     assert!(action(&host, "rename_thread", json!({"session_id":"s"})).ok);
     assert!(render(&host).contains("title-s"));
-    assert!(action(&host, "save_title", json!({"fields":{"title-s":"New title"}})).ok);
+    assert!(
+        action(
+            &host,
+            "save_title",
+            json!({"fields":{"title-s":"New title"}})
+        )
+        .ok
+    );
     assert!(action(&host, "open_search", Value::Null).ok);
     assert!(render(&host).contains("thread-dialog"));
     assert!(action(&host, "search_submit", json!({"value":"new title"})).ok);
@@ -945,17 +935,24 @@ fn modal_rename_and_search_keep_the_selected_session() {
 fn scroll_child_ids(surface: &UiSurface, scroll_id: &str) -> Vec<String> {
     fn visit(node: &nacho_contracts::ui::UiNode, scroll_id: &str) -> Option<Vec<String>> {
         match node {
-            nacho_contracts::ui::UiNode::Scroll { id, children, .. } if id == scroll_id => {
-                Some(
-                    children
-                        .iter()
-                        .filter_map(|child| match child {
-                            nacho_contracts::ui::UiNode::Clickable { id, .. } => Some(id.clone()),
-                            _ => None,
-                        })
-                        .collect(),
-                )
-            }
+            nacho_contracts::ui::UiNode::Scroll { id, children, .. } if id == scroll_id => Some(
+                children
+                    .iter()
+                    .filter_map(|child| match child {
+                        nacho_contracts::ui::UiNode::Box { style, children } => {
+                            assert!(style.key.is_some());
+                            assert_eq!(style.layout_transition.as_ref()?.duration_ms, 210);
+                            match children.first()? {
+                                nacho_contracts::ui::UiNode::Clickable { id, .. } => {
+                                    Some(id.clone())
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            ),
             nacho_contracts::ui::UiNode::Box { children, .. }
             | nacho_contracts::ui::UiNode::Scroll { children, .. }
             | nacho_contracts::ui::UiNode::Clickable { children, .. }
@@ -979,9 +976,9 @@ fn find_clickable<'a>(
         | nacho_contracts::ui::UiNode::Scroll { children, .. }
         | nacho_contracts::ui::UiNode::Clickable { children, .. }
         | nacho_contracts::ui::UiNode::Row { children, .. }
-        | nacho_contracts::ui::UiNode::Column { children, .. } => {
-            children.iter().find_map(|child| find_clickable(child, target_id))
-        }
+        | nacho_contracts::ui::UiNode::Column { children, .. } => children
+            .iter()
+            .find_map(|child| find_clickable(child, target_id)),
         _ => None,
     }
 }

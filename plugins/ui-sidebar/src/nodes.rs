@@ -126,6 +126,11 @@ impl Action {
         }
     }
 
+    pub(crate) fn label(mut self, text: &str) -> Self {
+        self.label = Some(text.to_owned());
+        self
+    }
+
     pub(crate) fn icon(mut self, name: &str) -> Self {
         self.icon = Some(name.to_owned());
         self

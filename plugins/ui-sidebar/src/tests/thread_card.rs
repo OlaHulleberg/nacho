@@ -135,7 +135,7 @@ fn archive_button_lives_in_top_row_alongside_title_not_bottom_row() {
         "Implement multi-runtime orchestration pipeline",
         None,
     );
-    host.seed_subagent("sub-1", "@alice · Smoke test", "sess-1");
+    host.seed_subagent("sub-1", "@review · Smoke test", "sess-1");
     host.seed_project_assignment("sess-1", "nacho");
     host.seed_assignment("sess-1", "remote");
     host.mark_running("sess-1");
@@ -153,7 +153,9 @@ fn archive_button_lives_in_top_row_alongside_title_not_bottom_row() {
         ))
     );
 
-    let top_json = serde_json::to_value(&top_row).expect("top json").to_string();
+    let top_json = serde_json::to_value(&top_row)
+        .expect("top json")
+        .to_string();
     assert!(top_json.contains("Implement multi-runtime") && top_json.contains('…'));
 
     let bottom_json = serde_json::to_value(&bottom_row)

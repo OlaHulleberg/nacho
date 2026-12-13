@@ -1,9 +1,9 @@
 [package]
 name = "nacho-ui-sidebar"
-version = "0.1.14"
+version = "0.1.15"
 edition = "2024"
 license = "MIT"
-description = "Stateless DeepSeek Harness x T3 Code left rail provider for Nacho Studio."
+description = "Workspace navigation and thread sidebar for Nacho Studio."
 
 [lib]
 crate-type = ["cdylib", "rlib"]

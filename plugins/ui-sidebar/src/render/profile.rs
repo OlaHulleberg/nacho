@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::ShellViewExt;
 use crate::manifest::ID;
-use crate::nodes::{self, Action};
+use crate::nodes;
 use crate::runtime::{self, RuntimeView};
 use crate::state::StudioState;
 
@@ -191,98 +191,16 @@ fn account_sign_in_item(provider: &AccountProvider) -> Option<DropdownItem> {
     })
 }
 
-struct Destination {
-    id: &'static str,
-    label: &'static str,
-    icon: &'static str,
-    tab: Option<&'static str>,
-}
-
-const SETTINGS: Destination = Destination {
-    id: "settings",
-    label: "Settings",
-    icon: "sliders-horizontal",
-    tab: Some("appearance"),
-};
-const AGENTS: Destination = Destination {
-    id: "agents",
-    label: "Agents & compute",
-    icon: "cpu",
-    tab: Some("agents"),
-};
-const PLUGINS: Destination = Destination {
-    id: "plugins",
-    label: "Plugins",
-    icon: "puzzle",
-    tab: None,
-};
-
-impl Destination {
-    fn payload(&self) -> Value {
-        match self.tab {
-            Some(tab) => json!({"view": "settings", "tab": tab}),
-            None => json!({"view": self.id}),
-        }
-    }
-
-    fn item(&self, studio: &StudioState) -> DropdownItem {
-        let active = studio.active_view == self.id;
-        let mut item = menu_item(self.id, self.label, self.icon);
-        item.active = active;
-        item.payload = self.payload();
-        item
-    }
-
-    fn shortcut(&self) -> UiNode {
-        Action::new(
-            &format!("compact-{}", self.icon),
-            "service.ui.shell",
-            "set_view",
-        )
-        .icon(self.icon)
-        .tooltip(self.label)
-        .variant(ButtonVariant::Icon)
-        .payload(self.payload())
-        .build()
-    }
-}
-
-fn theme_choice(studio: &StudioState) -> (&'static str, &'static str) {
-    if studio.is_dark() {
-        ("Day", "sun")
-    } else {
-        ("Night", "moon")
-    }
-}
-
-pub(super) fn compact_actions(studio: &StudioState) -> UiNode {
-    let (mode, icon) = theme_choice(studio);
-    let theme = Action::new("sidebar-theme", "service.ui.theme", "toggle_mode")
-        .icon(icon)
-        .tooltip(&format!("Switch to {mode}"))
-        .variant(ButtonVariant::Icon)
-        .build();
-    nodes::boxed(
-        NodeStyle {
-            padding_x: Some(6),
-            padding_y: Some(8),
-            gap: Some(2),
-            border: Some(BorderSide::Top),
-            ..NodeStyle::default()
-        },
-        vec![
-            AGENTS.shortcut(),
-            PLUGINS.shortcut(),
-            SETTINGS.shortcut(),
-            theme,
-        ],
-    )
-}
-
 fn menu_items(studio: &StudioState, views: &[ShellViewExt]) -> Vec<DropdownItem> {
-    let mut items = vec![SETTINGS.item(studio)];
+    let mut settings = menu_item("settings", "Settings", "sliders-horizontal");
+    settings.active = studio.active_view == "settings";
+    settings.payload = json!({"view":"settings","tab":"appearance"});
+    let mut items = vec![settings];
     for view in views {
-        if matches!(view.id.as_str(), "chat" | "settings" | "plugins") {
+        if view.id.trim().is_empty()
+            || view.title.trim().is_empty()
+            || matches!(view.id.as_str(), "chat" | "settings" | "plugins")
+        {
             continue;
         }
         let mut item = menu_item(&view.id, &view.title, &view.icon);
