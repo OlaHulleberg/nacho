@@ -191,6 +191,10 @@ impl Default for LocalWorkspacePlugin {
 }
 
 impl PluginInstance for LocalWorkspacePlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(include_str!("icons/workspace_local.svg"))
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: PLUGIN_ID.to_owned(),

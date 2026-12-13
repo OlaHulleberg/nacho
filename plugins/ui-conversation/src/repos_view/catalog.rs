@@ -53,8 +53,8 @@ pub(crate) fn title(raw: &str) -> String {
     raw.split(['.', '_', '-', ' '])
         .filter(|s| !s.is_empty())
         .map(|part| {
-            if part.eq_ignore_ascii_case("ui") {
-                return "UI".to_owned();
+            if matches!(part.to_ascii_lowercase().as_str(), "ui" | "acp" | "rpc" | "llm") {
+                return part.to_ascii_uppercase();
             }
             let mut chars = part.chars();
             chars.next().map_or_else(String::new, |ch| {
@@ -212,7 +212,7 @@ fn grid(items: Vec<&CatalogItemView>, prefix: &str) -> UiNode {
 
 pub(crate) fn tile(item: &CatalogItemView) -> UiNode {
     if let Some(icon) = item.icon.as_deref().map(str::trim).filter(|s| s.starts_with("<svg")) {
-        return brand_icon_tile(icon, 48);
+        return icon_tile(icon, 48);
     }
     let colors = ["#563D87", "#22545A", "#A44730", "#28446B", "#834920", "#362F45"];
     let key = item
@@ -232,7 +232,8 @@ pub(crate) fn tile(item: &CatalogItemView) -> UiNode {
     )
 }
 
-fn brand_icon_tile(svg: &str, size: u16) -> UiNode {
+pub(crate) fn icon_tile(icon: &str, size: u16) -> UiNode {
+    let svg = icon.trim().starts_with("<svg");
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -246,9 +247,9 @@ fn brand_icon_tile(svg: &str, size: u16) -> UiNode {
             ..NodeStyle::default()
         },
         vec![UiNode::Icon {
-            name: svg.to_owned(),
-            size: Some(size * 58 / 100),
-            tone: UiTone::Default,
+            name: icon.trim().to_owned(),
+            size: Some(if svg { size * 2 / 3 } else { 14 }),
+            tone: if svg { UiTone::Default } else { UiTone::Muted },
             color: None,
         }],
     )

@@ -18,6 +18,10 @@ impl AcpHarnessOpencodePlugin {
 }
 
 impl PluginInstance for AcpHarnessOpencodePlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(crate::ICON_SVG)
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: ID.to_owned(),

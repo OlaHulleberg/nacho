@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT"
 description = "Boat.dev Linux VM sandbox provider plugin for Nacho's budget-aware sandbox pool."
 
+[package.metadata.nacho]
+icon = "../boat-client/icon.svg"
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 

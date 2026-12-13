@@ -521,6 +521,10 @@ impl SqliteStoragePlugin {
 }
 
 impl PluginInstance for SqliteStoragePlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(include_str!("../icons/storage_sqlite.svg"))
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: PLUGIN_ID.to_owned(),

@@ -206,6 +206,10 @@ impl Default for SessionLogNativePlugin {
 }
 
 impl PluginInstance for SessionLogNativePlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(include_str!("../icon.svg"))
+    }
+
     fn describe(&self) -> Manifest {
         crate::kernel_manifest()
     }

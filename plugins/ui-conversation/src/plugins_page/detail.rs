@@ -11,7 +11,7 @@ pub(super) fn render(
     let mut rows = Vec::new();
     let live = status.plugins.iter().find(|row| row.id == id);
     let entry = repos.and_then(|r| r.catalog.iter().find(|entry| entry.id == id));
-    let Some(item) = entry.cloned().or_else(|| live.map(local_item)) else {
+    let Some(item) = entry.cloned().or_else(|| live.map(|row| local_item(row, ctx))) else {
         rows.push(repos_view::empty_box("This plugin is no longer available."));
         return rows;
     };
@@ -57,13 +57,13 @@ pub(super) fn render(
     rows
 }
 
-fn local_item(row: &PluginRow) -> CatalogItemView {
+fn local_item(row: &PluginRow, ctx: &PluginContext) -> CatalogItemView {
     CatalogItemView {
         id: row.id.clone(),
         version: row.version.clone(),
         provides: row.provides.clone(),
         requires: row.requires.clone(),
-        icon: Some(fallback_icon(row).into()),
+        icon: Some(ctx.icon(row).into()),
         ..Default::default()
     }
 }

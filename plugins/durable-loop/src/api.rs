@@ -47,7 +47,7 @@ pub(crate) async fn dispatch<H: Host>(
     }
 }
 
-const ENGINE_ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11V4.2a.8.8 0 0 1 1.32-.6L8.9 6.6a10.3 10.3 0 0 1 6.2 0l3.58-3a.8.8 0 0 1 1.32.6V11c0 5-3.58 9-8 9s-8-4-8-9Z" fill="#EF9869"/><path d="M5.8 6.4 8.1 8.3l-2.3.8V6.4Zm12.4 0-2.3 1.9 2.3.8V6.4Z" fill="#F6C8A0"/><ellipse cx="12" cy="15.3" rx="3.4" ry="2.3" fill="#F6C8A0"/><circle cx="9.1" cy="12" r="1.25" fill="#2B1B14"/><circle cx="14.9" cy="12" r="1.25" fill="#2B1B14"/><path d="M10.9 14.3h2.2L12 15.6Z" fill="#2B1B14"/></svg>"##;
+pub(crate) const ENGINE_ICON_SVG: &str = include_str!("../icon.svg");
 
 fn describe() -> Result<Value, HostError> {
     encode(&AgentEngineDescriptor {

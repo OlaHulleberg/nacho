@@ -32,6 +32,12 @@ On startup the local host validates saved overrides together, then retries them 
 
 ## 2. Quickstart: Write, Build, and Hot-Load a WASM Plugin
 
+### Plugin artwork
+
+Place a self-contained `icon.svg` next to the plugin’s `Cargo.toml`. Use a square viewBox, explicit fills or strokes, and shapes that stay legible at 21 and 32 pixels. Use `currentColor` for marks that should follow the theme. To share one SVG across plugins, set `icon = "../shared-client/icon.svg"` in `[package.metadata.nacho]`. The path must stay inside the plugins directory.
+
+The publisher includes the SVG in the signed catalog, including when an incremental build reuses a previously released binary. A native plugin can return the same asset from `PluginInstance::icon` so the installed list also works offline. The plugins page requests this optional metadata with `{"include_icons": true}` on `service.kernel_control.status`. A catalog SVG takes priority.
+
 ### Fast Iteration Setup (1–2s Rebuilds)
 Use `plugin_scaffold` (or create a standalone crate under `~/.local/share/nacho/plugins/<name>`) with a shared target directory so `serde`, `wit-bindgen`, `nacho-sdk`, and `nacho-contracts` compile only once:
 

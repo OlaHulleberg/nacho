@@ -4645,7 +4645,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -5052,7 +5052,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

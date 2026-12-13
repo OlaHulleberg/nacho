@@ -2,7 +2,7 @@ mod catalog;
 mod collections;
 mod navigation;
 mod sources;
-pub(crate) use catalog::{browse, name, tile, title, updates};
+pub(crate) use catalog::{browse, icon_tile, name, tile, title, updates};
 pub(crate) use navigation::{breadcrumb, search, tab_bar};
 
 use nacho_contracts::services;

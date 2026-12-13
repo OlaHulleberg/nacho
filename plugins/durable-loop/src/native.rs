@@ -111,6 +111,10 @@ impl Host for ContextHost {
 }
 
 impl PluginInstance for DurableLoopNativePlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(crate::api::ENGINE_ICON_SVG)
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: ID.to_owned(),

@@ -87,6 +87,10 @@ impl Host for ContextHost {
 }
 
 impl PluginInstance for SwarmNativePlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(include_str!("../icon.svg"))
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: ID.to_owned(),

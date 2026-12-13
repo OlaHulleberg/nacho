@@ -18,6 +18,10 @@ impl AcpHarnessVibePlugin {
 }
 
 impl PluginInstance for AcpHarnessVibePlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(crate::ICON_SVG)
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: ID.to_owned(),

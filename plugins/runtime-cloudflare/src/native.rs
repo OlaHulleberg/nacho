@@ -85,6 +85,10 @@ impl Host for ContextHost {
 }
 
 impl PluginInstance for RuntimeCloudflareNativePlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(include_str!("../../sandbox-cloudflare/icon.svg"))
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: ID.to_owned(),

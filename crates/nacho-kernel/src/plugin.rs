@@ -14,6 +14,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub trait PluginInstance: Send + Sync {
     fn describe(&self) -> Manifest;
 
+    fn icon(&self) -> Option<&'static str> {
+        None
+    }
+
     fn caller_policy(&self) -> CallerPolicy {
         CallerPolicy::AllowAll
     }
