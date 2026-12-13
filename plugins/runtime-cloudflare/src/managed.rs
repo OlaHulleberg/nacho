@@ -1,18 +1,14 @@
-use nacho_contracts::managed_updates::{ManagedUpdate, ManagedUpdateReq, UpdateStatus};
+use nacho_contracts::managed_updates::{
+    ManagedUpdate, ManagedUpdateOutcome as Outcome, ManagedUpdateReq, ManagedUpdateRes,
+    UpdateStatus,
+};
+use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
 
 use crate::api::{CloudflareConfig, load_config};
 use crate::host::{Host, HostError, decode, encode};
 use crate::sidebar_ui::{WorkerUpdatePhase, WorkerUpdateState};
 use crate::update;
-
-fn validate(input: Value) -> Result<(), HostError> {
-    let req: ManagedUpdateReq = decode(input)?;
-    if req.id != "worker" {
-        return Err(HostError::new("unknown_item", "Unknown Worker update"));
-    }
-    Ok(())
-}
 
 pub(crate) async fn dispatch<H: Host>(
     host: &H,
@@ -28,13 +24,62 @@ pub(crate) async fn dispatch<H: Host>(
         };
         return encode(&[item(&cfg, update::load_update_state(host).await)]);
     }
-    validate(input)?;
-    match method {
-        "check" => encode(&update::check_worker(host).await?),
-        "apply" => encode(&update::run_update_worker(host, false).await?),
-        "dismiss" => encode(&update::dismiss_worker_update(host).await?),
-        _ => Err(HostError::new("unknown_method", "Unknown Worker action")),
+    let req: ManagedUpdateReq = decode(input)?;
+    if req.id != "worker" {
+        return Err(HostError::new("unknown_item", "Unknown Worker update"));
     }
+    if req.background
+        && matches!(method, "check" | "apply")
+        && update::load_update_state(host).await.phase == WorkerUpdatePhase::Updating
+    {
+        return encode(&ManagedUpdateRes {
+            ok: true,
+            outcome: Outcome::DeferredBusy,
+            message: Some("Worker update already in progress.".into()),
+        });
+    }
+    let result = match method {
+        "check" => update::check_worker(host).await,
+        "apply" => update::run_update_worker(host, false).await,
+        "dismiss" => update::dismiss_worker_update(host).await,
+        _ => return Err(HostError::new("unknown_method", "Unknown Worker action")),
+    };
+    response(method, result)
+}
+
+#[derive(serde::Serialize)]
+struct WorkerResponse {
+    #[serde(flatten)]
+    result: ManagedUpdateRes,
+    data: Value,
+}
+
+fn response(method: &str, result: Result<UiActionRes, HostError>) -> Result<Value, HostError> {
+    let action = match result {
+        Ok(action) => action,
+        Err(error) => {
+            return encode(&ManagedUpdateRes {
+                ok: false,
+                outcome: Outcome::Failed,
+                message: Some(error.message),
+            });
+        }
+    };
+    let outcome = match method {
+        _ if !action.ok => Outcome::Failed,
+        "check" if action.data["available"].is_null() => Outcome::UpToDate,
+        "apply" if action.data["changed"] == false => Outcome::UpToDate,
+        "dismiss" => Outcome::Skipped,
+        _ => Outcome::Applied,
+    };
+    encode(&WorkerResponse {
+        result: ManagedUpdateRes {
+            ok: action.ok,
+            outcome,
+            message: action.message,
+        },
+        data: action.data,
+    })
 }
 
 fn item(cfg: &CloudflareConfig, state: WorkerUpdateState) -> ManagedUpdate {

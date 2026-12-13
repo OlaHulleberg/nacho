@@ -60,7 +60,7 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     );
     let progress = repos
         .as_ref()
-        .and_then(|state| state.update_progress.clone());
+        .and_then(|state| state.update_progress.as_ref());
     let message = studio
         .status_banner
         .as_deref()
@@ -79,12 +79,6 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     }
     if let Some(crumb) = repos_view::breadcrumb(&view) {
         stage_children.push(crumb);
-    }
-    if let Some(label) = progress {
-        stage_children.push(UiNode::Spinner {
-            label: Some(label),
-            size: Some(16),
-        });
     }
     stage_children.push(list_scroll(&view, children));
     if let Some(id) = &view.detail {

@@ -287,9 +287,23 @@ async fn check_update_persists_renders_banner_emits_slot_ids_and_clears_after_up
 }
 
 #[tokio::test]
-async fn active_managed_progress_renders_without_discovery_or_provider_calls() {
+async fn managed_progress_keeps_cached_siblings_visible_in_settings() {
     let host = MockHost::new(appimage_env("0.1.0"));
     api::mount(&host).await.unwrap();
+    let provider = "service.update_provider.test";
+    host.respond(
+        services::KERNEL_CONTROL,
+        "status",
+        json!({"active_services":[provider]}),
+    );
+    host.respond(
+        provider,
+        "list",
+        json!([
+            {"id":"a","label":"First component","category":"Runtime","target":"A","status":"updating"},
+            {"id":"b","label":"Sibling component","category":"Tool","target":"B","status":"current"}
+        ]),
+    );
     for running in [true, false] {
         let message = if running {
             "Updating runtime…"
@@ -320,16 +334,18 @@ async fn active_managed_progress_renders_without_discovery_or_provider_calls() {
             if slot != SIDEBAR_FOOTER_COMPACT_SLOT {
                 assert!(rendered.contains(message));
             }
-        }
-        if running {
-            assert!(
-                host.calls
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .all(|(s, _, _)| s != services::KERNEL_CONTROL
-                        && !s.starts_with(services::UPDATE_PROVIDER_PREFIX))
-            );
+            if slot == SETTINGS_SLOT {
+                assert!(rendered.contains("First component"));
+                assert!(rendered.contains("Sibling component"));
+            }
         }
     }
+    let calls = host.calls.lock().unwrap();
+    let lists: Vec<_> = calls.iter().filter(|(s, _, _)| s == provider).collect();
+    assert_eq!(lists.len(), 2);
+    assert!(
+        lists
+            .iter()
+            .all(|(_, method, req)| method == "list" && req["cached_only"] == true)
+    );
 }

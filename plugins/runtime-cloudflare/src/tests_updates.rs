@@ -324,9 +324,9 @@ fn configured_worker_opts_into_same_api_build_updates() {
     assert_eq!(item["can_apply"], true);
 }
 
-#[test]
-fn managed_settings_read_cache_while_reconciliation_bypasses_it() {
-    let service = "service.update_provider.test";
+const PROVIDER: &str = "service.update_provider.test";
+
+fn managed_pool() -> (FakeHost, Value) {
     let item = json!({"id":"demo","label":"Demo","target":"remote","category":"Daemon","status":"current"});
     let host = with_http(json!([item]));
     let mut cfg = config();
@@ -338,25 +338,130 @@ fn managed_settings_read_cache_while_reconciliation_bypasses_it() {
         highest_sequence: 1,
         manifest_digest: None,
     });
-    let event = json!({"service":service,"scope":[cfg.worker_url,cfg.account_id,cfg.channel]});
+    let event = json!({"service":PROVIDER,"scope":[cfg.worker_url,cfg.account_id,cfg.channel]});
     set_config(&host, cfg);
-    let list = |cached| {
-        dispatch(
-            &host,
-            "pool_operation",
-            json!({
-                "service":service,"method":"list","input":{"cached_only":cached}
-            }),
-        )
-        .unwrap()
-    };
-    assert_eq!(list(true), json!([]));
+    (host, event)
+}
+
+fn list_managed(host: &FakeHost, cached: bool) -> Value {
+    dispatch(
+        host,
+        "pool_operation",
+        json!({"service":PROVIDER,"method":"list","input":{"cached_only":cached}}),
+    )
+    .unwrap()
+}
+
+#[test]
+fn managed_settings_read_cache_while_reconciliation_bypasses_it() {
+    let (host, event) = managed_pool();
+    assert_eq!(list_managed(&host, true), json!([]));
     assert!(host.http_requests().is_empty());
     assert!(host.calls().contains(&"service.timer.schedule".into()));
     block_on(crate::pool::updates::refresh(&host, event)).unwrap();
-    assert_eq!(list(true)[0]["label"], "Demo");
+    assert_eq!(list_managed(&host, true)[0]["label"], "Demo");
     assert_eq!(host.http_requests().len(), 1);
     *host.http.lock().unwrap() = Some(json!({"status":200,"headers":{},"body":"[]"}));
-    assert_eq!(list(false), json!([]));
+    assert_eq!(list_managed(&host, false), json!([]));
     assert_eq!(host.http_requests().len(), 2);
+}
+
+#[test]
+fn cached_inventory_survives_mutations_and_errors_until_a_successful_refresh() {
+    let (host, event) = managed_pool();
+    block_on(crate::pool::updates::refresh(&host, event.clone())).unwrap();
+    *host.http.lock().unwrap() = Some(json!({"status":200,"body":"{}"}));
+    dispatch(
+        &host,
+        "pool_operation",
+        json!({"service":PROVIDER,"method":"apply","input":{"id":"demo"}}),
+    )
+    .unwrap();
+    assert_eq!(list_managed(&host, true)[0]["label"], "Demo");
+    assert_eq!(
+        host.calls()
+            .iter()
+            .filter(|c| *c == "service.timer.schedule")
+            .count(),
+        1
+    );
+    let emitted = host.emitted();
+    for (status, body) in [(503, "[]"), (200, "invalid")] {
+        *host.http.lock().unwrap() = Some(json!({"status":status,"body":body}));
+        block_on(crate::pool::updates::refresh(&host, event.clone())).unwrap();
+        assert_eq!(list_managed(&host, true)[0]["label"], "Demo");
+        assert_eq!(host.emitted(), emitted);
+    }
+    *host.http.lock().unwrap() = Some(json!({"status":200,"body":"[]"}));
+    block_on(crate::pool::updates::refresh(&host, event)).unwrap();
+    assert_eq!(list_managed(&host, true), json!([]));
+}
+
+fn assert_stayed_ready(host: &FakeHost) {
+    let registrations = host.registered();
+    assert!(registrations.len() >= 2);
+    for input in registrations {
+        let registration: RegisterRuntimeReq = decode(input).unwrap();
+        assert_eq!(registration.target.readiness, RuntimeReadiness::Ready);
+    }
+}
+
+#[test]
+fn managed_apply_revalidates_current_worker_without_leaving_ready() {
+    use sha2::{Digest, Sha256};
+
+    let host = with_shell(vec![identity_response(), shell_ok("")]);
+    set_config(&host, config());
+    block_on(api::mount(&host)).unwrap();
+    let index = json!({
+        "worker_api":5, "release":release(2), "root":".cloudflare/output/v1",
+        "tools":{"cf":"1.1.0"}, "variants":{}
+    })
+    .to_string();
+    let sums = format!("{:x}  cf-build-output.json", Sha256::digest(&index));
+    let health = json!({"ok":true, "worker_api":5, "release":release(2)});
+    *host.http_responses.lock().unwrap() = [sums, "{}".into(), index, health.to_string()]
+        .map(|body| json!({"status":200,"body":body,"headers":{}}))
+        .into();
+    let req = json!({"id":"worker","background":true});
+    let result = block_on(crate::managed::dispatch(&host, "apply", req)).unwrap();
+    assert_eq!(result["outcome"], "up_to_date", "{result}");
+    assert_eq!(result["data"]["changed"], false);
+    assert_stayed_ready(&host);
+}
+
+#[test]
+fn automatic_update_failure_keeps_worker_ready_but_initial_setup_reports_progress() {
+    let host = with_shell(vec![identity_response()]);
+    set_config(&host, config());
+    block_on(api::mount(&host)).unwrap();
+    *host.http.lock().unwrap() = Some(json!({"status":200,"body":r#"{"ok":true,"worker_api":4}"#}));
+    block_on(crate::update::ensure_worker_current(&host, config(), None));
+    let state = block_on(crate::update::load_update_state(&host));
+    assert_eq!(state.phase, WorkerUpdatePhase::Failed);
+    assert_stayed_ready(&host);
+
+    let initial = with_shell(vec![identity_response()]);
+    assert!(block_on(provision::deploy_worker(&initial, None, true)).is_err());
+    assert_eq!(
+        initial.last_registered().target.readiness,
+        RuntimeReadiness::SettingUp
+    );
+}
+
+#[test]
+fn background_request_defers_an_active_update_without_changing_state() {
+    let host = with_config();
+    block_on(crate::update::mark_updating(&host));
+    for method in ["check", "apply"] {
+        let req = json!({"id":"worker","background":true});
+        let result = block_on(crate::managed::dispatch(&host, method, req)).unwrap();
+        assert_eq!(result["outcome"], "deferred_busy");
+    }
+    assert!(host.shell_requests().is_empty());
+    assert!(host.http_requests().is_empty());
+    assert_eq!(
+        block_on(crate::update::load_update_state(&host)).phase,
+        WorkerUpdatePhase::Updating
+    );
 }

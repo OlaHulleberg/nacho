@@ -175,11 +175,7 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
     if st.last_env.is_none() {
         st.last_env = state::fetch_env(host).await;
     }
-    let entries = if notice.as_ref().is_some_and(|n| n.running) {
-        Vec::new()
-    } else {
-        managed::list(host, false).await
-    };
+    let entries = managed::list(host, false).await;
     let setup = managed::setup_tab(host, &entries).await;
     let surface = UiSurface {
         id: "nacho.app-updater.settings".to_owned(),

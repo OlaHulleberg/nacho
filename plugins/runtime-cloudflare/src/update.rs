@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::api::{
     self, CloudflareConfig, emit_sidebar_slots_updated, emit_updated, load_config,
-    register_ready_inventory, set_loop_phase, set_setup_phase,
+    register_ready_inventory, set_loop_phase,
 };
 use crate::host::{Host, HostError, call_void};
 use crate::manifest::{
@@ -165,7 +165,6 @@ pub(crate) async fn run_update_worker<H: Host>(
         });
     };
     mark_updating(host).await;
-    set_setup_phase(host, "Updating Cloudflare Worker...").await?;
     match deploy_and_persist(host, config.clone(), interactive).await {
         Ok(updated) => Ok(UiActionRes {
             ok: true,
@@ -249,7 +248,6 @@ async fn auto_update<H: Host>(
         set_loop_phase(host, sid, "Updating Cloud worker...").await;
     }
     mark_updating(host).await;
-    let _ = set_setup_phase(host, "Updating Cloudflare Worker...").await;
     match deploy_and_persist(host, config.clone(), false).await {
         Ok(updated) => updated.config,
         Err(err) => {

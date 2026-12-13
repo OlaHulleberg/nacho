@@ -239,7 +239,6 @@ impl RuntimeCloudflareNativePlugin {
         };
         let host = ContextHost::new(ctx.clone());
         update::mark_updating(&host).await;
-        api::set_setup_phase(&host, "Updating Cloudflare Worker...").await?;
         tokio::spawn(async move {
             let _guard = guard;
             let bg_host = ContextHost::new(ctx);

@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use nacho_contracts::managed_updates::{
-    ListManagedUpdatesReq, ManagedUpdate, ManagedUpdateNotice, ManagedUpdateReq, ManagedUpdateRes,
-    UpdateStatus,
+    ListManagedUpdatesReq, ManagedUpdate, ManagedUpdateNotice, ManagedUpdateOutcome,
+    ManagedUpdateReq, ManagedUpdateRes, UpdateStatus,
 };
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ use crate::store;
 #[derive(Default)]
 struct Report {
     updated: Vec<String>,
+    deferred: Vec<String>,
     failed: Vec<String>,
 }
 
@@ -25,6 +26,9 @@ impl Report {
         )];
         if !self.updated.is_empty() {
             parts.push(format!("Updated {}", self.updated.join(", ")));
+        }
+        if !self.deferred.is_empty() {
+            parts.push(format!("Deferred while busy: {}", self.deferred.join(", ")));
         }
         if !self.failed.is_empty() {
             parts.push(format!(
@@ -163,8 +167,9 @@ async fn run<H: Host>(host: &H, services: &BTreeSet<String>, report: &mut Report
 
 async fn process<H: Host>(host: &H, service: &str, item: ManagedUpdate, report: &mut Report) {
     match check_and_apply(host, service, &item).await {
-        Ok(true) => report.updated.push(item.label),
-        Ok(false) => {}
+        Ok(ManagedUpdateOutcome::Applied) => report.updated.push(item.label),
+        Ok(ManagedUpdateOutcome::DeferredBusy) => report.deferred.push(item.label),
+        Ok(_) => {}
         Err(error) => report
             .failed
             .push(format!("{}: {}", item.label, error.message)),
@@ -175,15 +180,18 @@ async fn check_and_apply<H: Host>(
     host: &H,
     service: &str,
     item: &ManagedUpdate,
-) -> Result<bool, HostError> {
+) -> Result<ManagedUpdateOutcome, HostError> {
     progress(host, format!("Checking {}…", item.label)).await;
-    action(host, service, "check", item).await?;
+    let checked = action(host, service, "check", item).await?;
+    if checked != ManagedUpdateOutcome::Applied {
+        return Ok(checked);
+    }
     let Some(fresh) = list(host, service)
         .await?
         .into_iter()
         .find(|i| i.id == item.id && i.target == item.target)
     else {
-        return Ok(false);
+        return Ok(ManagedUpdateOutcome::Skipped);
     };
     if fresh.status == UpdateStatus::Failed {
         return Err(HostError::new(
@@ -192,11 +200,10 @@ async fn check_and_apply<H: Host>(
         ));
     }
     if !eligible(&fresh) || fresh.status != UpdateStatus::Available || !fresh.can_apply {
-        return Ok(false);
+        return Ok(ManagedUpdateOutcome::Skipped);
     }
     progress(host, format!("Updating {}…", fresh.label)).await;
-    action(host, service, "apply", &fresh).await?;
-    Ok(true)
+    action(host, service, "apply", &fresh).await
 }
 
 async fn action<H: Host>(
@@ -204,16 +211,19 @@ async fn action<H: Host>(
     service: &str,
     method: &str,
     item: &ManagedUpdate,
-) -> Result<(), HostError> {
+) -> Result<ManagedUpdateOutcome, HostError> {
     let request = ManagedUpdateReq {
         id: item.id.clone(),
+        background: false,
     };
     let result: ManagedUpdateRes = call_json(host, service, method, &request).await?;
-    if !result.ok {
+    if result.outcome == ManagedUpdateOutcome::Failed
+        || (!result.ok && result.outcome == ManagedUpdateOutcome::Applied)
+    {
         return Err(HostError::new(
             "managed_update",
             result.message.unwrap_or_else(|| format!("{method} failed")),
         ));
     }
-    Ok(())
+    Ok(result.outcome)
 }
