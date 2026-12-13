@@ -77,6 +77,10 @@ impl Default for LocalEnvPlugin {
 }
 
 impl PluginInstance for LocalEnvPlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(include_str!("icons/env_local.svg"))
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: PLUGIN_ID.to_owned(),

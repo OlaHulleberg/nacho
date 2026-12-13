@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::crypto::{RepoPluginEntry, sha256_hex};
 
 mod contracts;
+mod icons;
 use contracts::{declarations, infer_category};
 
 pub struct ScanConfig {
@@ -17,9 +18,11 @@ pub struct ScanConfig {
     pub auth_accept: Option<String>,
 }
 
+#[derive(Default)]
 pub struct ScanResult {
     pub scanned: Vec<(RepoPluginEntry, String)>,
     pub active_ids: BTreeMap<String, String>,
+    pub unbuilt_icons: BTreeMap<String, String>,
 }
 
 pub fn scan_plugins_with_artifacts(cfg: &ScanConfig) -> Result<ScanResult, String> {
@@ -33,37 +36,11 @@ pub fn scan_plugins_with_artifacts(cfg: &ScanConfig) -> Result<ScanResult, Strin
         }
     }
     dirs.sort();
-    let mut scanned = Vec::new();
-    let mut active_ids = BTreeMap::new();
+    let mut result = ScanResult::default();
     for dir in dirs {
-        if let Some((id, dir_name)) = inspect_active_plugin_id(&dir)? {
-            active_ids.insert(id, dir_name);
-        }
-        if let Some(item) = inspect_plugin_dir(&dir, cfg)? {
-            scanned.push(item);
-        }
+        inspect_plugin_dir(&dir, cfg, &mut result)?;
     }
-    Ok(ScanResult {
-        scanned,
-        active_ids,
-    })
-}
-
-fn inspect_active_plugin_id(dir: &Path) -> Result<Option<(String, String)>, String> {
-    let dir_name = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_owned();
-    let cargo_toml = fs::read_to_string(dir.join("Cargo.toml"))
-        .map_err(|err| format!("read Cargo.toml for {dir_name}: {err}"))?;
-    if !cargo_toml.contains("cdylib") {
-        return Ok(None);
-    }
-    let crate_name = toml_string(&cargo_toml, "name").unwrap_or_else(|| dir_name.clone());
-    let manifest_src = read_manifest_sources(dir);
-    let id = extract_const_str(&manifest_src, "ID").unwrap_or(crate_name);
-    Ok(Some((id, dir_name)))
+    Ok(result)
 }
 
 fn read_manifest_sources(dir: &Path) -> String {
@@ -77,7 +54,8 @@ fn read_manifest_sources(dir: &Path) -> String {
 fn inspect_plugin_dir(
     dir: &Path,
     cfg: &ScanConfig,
-) -> Result<Option<(RepoPluginEntry, String)>, String> {
+    result: &mut ScanResult,
+) -> Result<(), String> {
     let dir_name = dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -85,18 +63,23 @@ fn inspect_plugin_dir(
     let cargo_toml = fs::read_to_string(dir.join("Cargo.toml"))
         .map_err(|err| format!("read Cargo.toml for {dir_name}: {err}"))?;
     if !cargo_toml.contains("cdylib") {
-        return Ok(None);
+        return Ok(());
     }
     let crate_name = toml_string(&cargo_toml, "name").unwrap_or_else(|| dir_name.to_owned());
     let artifact_name = format!("{}.wasm", crate_name.replace('-', "_"));
     let wasm_path = Path::new(&cfg.artifacts_dir).join(&artifact_name);
+    let manifest_src = read_manifest_sources(dir);
+    let id = extract_const_str(&manifest_src, "ID").unwrap_or(crate_name);
+    let icon = icons::load(dir, &cargo_toml)?;
+    result.active_ids.insert(id.clone(), dir_name.to_owned());
     if !wasm_path.is_file() {
-        return Ok(None);
+        if let Some(icon) = icon {
+            result.unbuilt_icons.insert(id, icon);
+        }
+        return Ok(());
     }
     let bytes =
         fs::read(&wasm_path).map_err(|err| format!("read {}: {err}", wasm_path.display()))?;
-    let manifest_src = read_manifest_sources(dir);
-    let id = extract_const_str(&manifest_src, "ID").unwrap_or_else(|| crate_name.clone());
     let version = toml_string(&cargo_toml, "version")
         .or_else(|| extract_const_str(&manifest_src, "VERSION"))
         .unwrap_or_else(|| "0.1.0".to_owned());
@@ -108,7 +91,6 @@ fn inspect_plugin_dir(
     let auth_wasm_url = cfg.auth_asset_urls.get(&artifact_name).cloned();
     let auth_accept = auth_wasm_url.as_ref().and_then(|_| cfg.auth_accept.clone());
     let name = extract_const_str(&manifest_src, "NAME").unwrap_or_else(|| human_name(dir_name));
-    let icon = extract_plugin_svg(dir);
     let entry = RepoPluginEntry {
         id,
         name,
@@ -126,7 +108,8 @@ fn inspect_plugin_dir(
         source_url: format!("{source_base}/{dir_name}"),
         icon,
     };
-    Ok(Some((entry, artifact_name)))
+    result.scanned.push((entry, artifact_name));
+    Ok(())
 }
 
 fn toml_string(content: &str, key: &str) -> Option<String> {
@@ -159,30 +142,6 @@ fn extract_const_str(src: &str, name: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn extract_plugin_svg(dir: &Path) -> Option<String> {
-    for rel in ["src/manifest.rs", "src/preset.rs", "src/lib.rs", "src/api.rs"] {
-        let Ok(src) = fs::read_to_string(dir.join(rel)) else {
-            continue;
-        };
-        if let Some(svg) = find_inline_svg(&src) {
-            return Some(svg);
-        }
-    }
-    None
-}
-
-fn find_inline_svg(src: &str) -> Option<String> {
-    let start = src.find("<svg")?;
-    let tail = &src[start..];
-    let end = tail.find("</svg>")?;
-    let svg = tail[..end + "</svg>".len()].trim();
-    let lower = svg.to_ascii_lowercase();
-    if lower.contains("<script") || lower.contains("javascript:") {
-        return None;
-    }
-    Some(svg.to_owned())
 }
 
 fn human_name(dir_name: &str) -> String {

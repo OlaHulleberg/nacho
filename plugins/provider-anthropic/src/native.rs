@@ -59,6 +59,10 @@ impl Host for ContextHost {
 }
 
 impl PluginInstance for ProviderAnthropicNativePlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(crate::preset::ICON_SVG)
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: ID.to_owned(),

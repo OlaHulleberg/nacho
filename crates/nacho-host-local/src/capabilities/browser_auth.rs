@@ -135,6 +135,10 @@ impl Default for LocalBrowserAuthPlugin {
 }
 
 impl PluginInstance for LocalBrowserAuthPlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(include_str!("icons/browser_auth.svg"))
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: PLUGIN_ID.to_owned(),

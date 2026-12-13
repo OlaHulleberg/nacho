@@ -74,6 +74,10 @@ impl Default for LlmNativePlugin {
 }
 
 impl PluginInstance for LlmNativePlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(include_str!("../icon.svg"))
+    }
+
     fn describe(&self) -> Manifest {
         crate::kernel_manifest()
     }

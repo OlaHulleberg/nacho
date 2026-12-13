@@ -92,10 +92,16 @@ impl KernelControlPlugin {
         }
     }
 
-    async fn status(&self) -> Result<Payload, KernelError> {
+    async fn status(&self, input: Payload) -> Result<Payload, KernelError> {
         let mut value = serde_json::to_value(self.kernel.status())
             .map_err(|error| KernelError::plugin("encode", error.to_string()))?;
         if let Some(map) = value.as_object_mut() {
+            if input
+                .parse_json::<serde_json::Value>()
+                .is_ok_and(|request| request["include_icons"] == true)
+            {
+                map.insert("plugin_icons".to_owned(), json!(self.kernel.plugin_icons()));
+            }
             map.insert(
                 "plugin_recovery".to_owned(),
                 json!(*self.recovery.lock().unwrap_or_else(PoisonError::into_inner)),
@@ -179,6 +185,10 @@ impl KernelControlPlugin {
 }
 
 impl PluginInstance for KernelControlPlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(include_str!("icons/kernel_control.svg"))
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: PLUGIN_ID.to_owned(),
@@ -223,7 +233,7 @@ impl PluginInstance for KernelControlPlugin {
                 ));
             }
             match method {
-                "status" => return self.status().await,
+                "status" => return self.status(input).await,
                 "list_persisted" => return self.list_persisted().await,
                 _ => {}
             }

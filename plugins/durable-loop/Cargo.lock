@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "js-sys",
  "nacho-contracts",

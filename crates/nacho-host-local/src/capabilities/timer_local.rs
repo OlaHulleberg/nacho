@@ -251,6 +251,10 @@ fn spawn_fire_task(
 }
 
 impl PluginInstance for LocalTimerPlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(include_str!("icons/timer_local.svg"))
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: PLUGIN_ID.to_owned(),

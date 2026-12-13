@@ -419,3 +419,21 @@ fn assert_captured_hook_messages(captured: &Mutex<Vec<Value>>) -> Result<(), Box
     assert!(msgs.iter().any(|m| m["content"] == "Runtime reminder."));
     Ok(())
 }
+
+#[tokio::test]
+async fn installed_icons_are_opt_in_and_available_while_disabled() -> Result<(), Box<dyn Error>> {
+    let (kernel, _rpc) = boot_full_kernel(None).await?;
+    let service = services::KERNEL_CONTROL;
+    let plain: Value = call_json(&kernel, service, "status", &Value::Null).await?;
+    assert!(plain.get("plugin_icons").is_none());
+    let req = json!({"include_icons": true});
+    let status: Value = call_json(&kernel, service, "status", &req).await?;
+    for row in kernel.status().plugins {
+        let icon = status["plugin_icons"][&row.id].as_str().unwrap_or_default();
+        assert!(icon.trim().starts_with("<svg"), "missing icon for {}", row.id);
+    }
+    kernel.disable("nacho.ui.sidebar").await?;
+    let disabled: Value = call_json(&kernel, service, "status", &req).await?;
+    assert_eq!(disabled["plugin_icons"], status["plugin_icons"]);
+    Ok(())
+}

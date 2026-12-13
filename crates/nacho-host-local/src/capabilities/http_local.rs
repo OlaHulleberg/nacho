@@ -206,6 +206,10 @@ impl Default for LocalHttpPlugin {
 }
 
 impl PluginInstance for LocalHttpPlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(include_str!("icons/http_local.svg"))
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: PLUGIN_ID.to_owned(),

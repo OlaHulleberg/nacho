@@ -43,6 +43,10 @@ impl Default for LocalWasmExecPlugin {
 }
 
 impl PluginInstance for LocalWasmExecPlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(include_str!("icons/exec_local_wasm.svg"))
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: PLUGIN_ID.to_owned(),

@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT"
 description = "Stateless Cloudflare Workers runtime provider for Nacho's per-thread runtime selection."
 
+[package.metadata.nacho]
+icon = "../sandbox-cloudflare/icon.svg"
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 

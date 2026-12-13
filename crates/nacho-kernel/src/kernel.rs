@@ -739,6 +739,20 @@ impl Kernel {
         self.inner.read_reg().plugins.contains_key(plugin_id)
     }
 
+    pub fn plugin_icons(&self) -> HashMap<PluginId, &'static str> {
+        let instances: Vec<_> = self
+            .inner
+            .read_reg()
+            .plugins
+            .iter()
+            .map(|(id, slot)| (id.clone(), Arc::clone(&slot.instance)))
+            .collect();
+        instances
+            .into_iter()
+            .filter_map(|(id, instance)| instance.icon().map(|icon| (id, icon)))
+            .collect()
+    }
+
     pub fn status(&self) -> KernelStatus {
         let reg = self.inner.read_reg();
         let mut plugins: Vec<PluginSnapshot> = reg

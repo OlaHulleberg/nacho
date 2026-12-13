@@ -101,8 +101,13 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
     let key_hex = load_signing_key(args)?;
     let signing_key = signing_key_from_hex(&key_hex)?;
     let pub_bytes = signing_key.verifying_key().to_bytes();
-    let scan = scan_plugins_with_artifacts(&parsed.cfg)?;
-    let existing = load_existing_plugins(parsed.merge_index.as_deref())?;
+    let mut scan = scan_plugins_with_artifacts(&parsed.cfg)?;
+    let mut existing = load_existing_plugins(parsed.merge_index.as_deref())?;
+    for entry in &mut existing {
+        if let Some(icon) = scan.unbuilt_icons.remove(&entry.id) {
+            entry.icon = Some(icon);
+        }
+    }
     let merged = merge_plugins(
         scan.scanned,
         &MergeOptions {

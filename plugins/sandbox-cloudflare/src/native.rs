@@ -68,6 +68,10 @@ impl Host for ContextHost {
 }
 
 impl PluginInstance for SandboxCloudflareNativePlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(crate::manifest::ICON_SVG)
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: ID.to_owned(),

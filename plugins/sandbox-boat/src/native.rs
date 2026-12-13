@@ -68,6 +68,10 @@ impl Host for ContextHost {
 }
 
 impl PluginInstance for SandboxBoatNativePlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(nacho_boat_client::ICON_SVG)
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: ID.to_owned(),

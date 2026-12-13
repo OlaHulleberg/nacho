@@ -572,6 +572,7 @@ fn kernel() -> Value {
 mod attachments;
 mod commands;
 mod editorial;
+mod plugin_identity;
 mod suggest;
 
 #[test]

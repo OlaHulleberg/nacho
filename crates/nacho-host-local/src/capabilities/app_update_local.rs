@@ -28,6 +28,10 @@ impl Default for LocalAppUpdatePlugin {
 }
 
 impl PluginInstance for LocalAppUpdatePlugin {
+    fn icon(&self) -> Option<&'static str> {
+        Some(include_str!("icons/app_update_local.svg"))
+    }
+
     fn describe(&self) -> Manifest {
         Manifest {
             id: PLUGIN_ID.to_owned(),
