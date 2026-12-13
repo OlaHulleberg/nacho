@@ -142,6 +142,8 @@ fn rfc3339_parses_utc_offsets_fractional_and_rejects_invalid() {
     assert_eq!(rfc3339::parse_ms("2026-11-21T15:00:00.5Z"), Some(1_795_273_200_500));
     assert_eq!(rfc3339::parse_ms("2024-02-29T00:00:00Z"), Some(1_709_164_800_000));
     assert_eq!(rfc3339::parse_ms("2026-02-29T00:00:00Z"), None);
+    assert_eq!(rfc3339::parse_ms("2026-11-21T15:00:00+a\u{00e9}x"), None);
+    assert_eq!(rfc3339::parse_ms("2026-11-21T15:00:00++1:00"), None);
     assert_eq!(rfc3339::parse_ms("not-a-timestamp"), None);
     assert_eq!(rfc3339::parse_ms("2026-13-01T00:00:00Z"), None);
 }
@@ -249,6 +251,17 @@ fn parses_official_documented_usage_schema_and_respects_cache_and_force() {
     assert_eq!(host.http_requests().len(), 1);
     assert_eq!(fetch_usage(&host, json!({ "force": true })).snapshots.len(), 1);
     assert_eq!(host.http_requests().len(), 2);
+
+    host.set_http(
+        401,
+        r#"{"type":"error","error":{"type":"AuthError","message":"Unauthorized"}}"#,
+    );
+    let err = fetch_usage(&host, json!({ "force": true }));
+    assert!(err.snapshots[0].windows.is_empty());
+    assert_eq!(host.http_requests().len(), 3);
+    let after_err = fetch_usage(&host, json!({ "force": false }));
+    assert!(after_err.snapshots[0].windows.is_empty());
+    assert_eq!(host.http_requests().len(), 4);
 }
 
 #[test]

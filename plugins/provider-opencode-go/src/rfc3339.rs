@@ -64,10 +64,17 @@ fn split_timezone(rest: &str) -> Option<(&str, i64)> {
     let digits = &tz[1..];
     let (h_str, m_str) = match digits.split_once(':') {
         Some((h, m)) => (h, m),
-        None if digits.len() == 4 => digits.split_at(2),
-        None if digits.len() == 2 => (digits, "0"),
+        None if digits.len() == 4 && digits.is_ascii() => digits.split_at(2),
+        None if digits.len() == 2 && digits.is_ascii() => (digits, "0"),
         _ => return None,
     };
+    if h_str.is_empty()
+        || m_str.is_empty()
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
     let hours: i64 = h_str.parse().ok()?;
     let mins: i64 = m_str.parse().ok()?;
     if !(0..=23).contains(&hours) || !(0..=59).contains(&mins) {

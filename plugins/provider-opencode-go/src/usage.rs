@@ -102,6 +102,8 @@ pub(crate) async fn read_usage_limits<H: Host>(
             fetched_at_ms: now,
             snapshot: snapshot.clone(),
         });
+    } else {
+        clear_cache_entry();
     }
     encode(&UsageLimitsRes {
         snapshots: vec![snapshot],
