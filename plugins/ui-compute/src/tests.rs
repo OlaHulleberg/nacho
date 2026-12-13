@@ -37,6 +37,8 @@ struct MockHost {
     shell_calls: Mutex<Vec<(String, Value)>>,
     provider_calls: Mutex<Vec<(String, Value)>>,
     compute_calls: Mutex<Vec<(String, String, Value)>>,
+    list_calls: Mutex<Vec<(String, Value)>>,
+    state_reads: Mutex<usize>,
     connect_probe: Option<SandboxConnectProbeRes>,
     provider_action_res: Option<UiActionRes>,
 }
@@ -53,6 +55,8 @@ impl MockHost {
             shell_calls: Mutex::new(Vec::new()),
             provider_calls: Mutex::new(Vec::new()),
             compute_calls: Mutex::new(Vec::new()),
+            list_calls: Mutex::new(Vec::new()),
+            state_reads: Mutex::new(0),
             connect_probe: None,
             provider_action_res: None,
         }
@@ -71,6 +75,9 @@ impl MockHost {
             (services::STORAGE, "kv_get") => {
                 let ns = input["namespace"].as_str().unwrap_or_default().to_owned();
                 let key = input["key"].as_str().unwrap_or_default().to_owned();
+                if ns == crate::manifest::NAMESPACE && key == crate::manifest::STATE_KEY {
+                    *self.state_reads.lock().unwrap() += 1;
+                }
                 let val = self.kv.lock().unwrap().get(&(ns, key)).cloned();
                 Ok(json!({ "value": val }))
             }
@@ -112,8 +119,20 @@ impl MockHost {
             (services::LOOP, "describe") => opt_json(&self.engine, "loop unloaded"),
             (services::PROVIDERS, "get_state") => opt_json(&self.providers, "providers unloaded"),
             (services::RUNTIMES, "list") => opt_json(&self.runtimes, "runtimes unloaded"),
-            (services::SANDBOXES, "list") => opt_json(&self.sandboxes, "sandboxes unloaded"),
-            (services::ACP_REMOTE, "list") => opt_json(&self.acp, "acp unloaded"),
+            (services::SANDBOXES, "list") => {
+                self.list_calls
+                    .lock()
+                    .unwrap()
+                    .push((svc.to_owned(), input));
+                opt_json(&self.sandboxes, "sandboxes unloaded")
+            }
+            (services::ACP_REMOTE, "list") => {
+                self.list_calls
+                    .lock()
+                    .unwrap()
+                    .push((svc.to_owned(), input));
+                opt_json(&self.acp, "acp unloaded")
+            }
             (services::ACP_REMOTE, "start_auth") => Ok(sample_pending_attempt(&input)),
             (services::ACP_REMOTE, "submit_auth") => Ok(sample_signed_in_attempt()),
             ("service.sandbox.vm", "probe_connect") => opt_json(&self.connect_probe, "no probe"),
@@ -801,14 +820,16 @@ fn render_ui_triggers_deduplicated_stale_sync_and_skips_when_fresh() {
     let host = MockHost::full();
     let _ = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
     let _ = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
-    let sync_calls = host
+    let sync_calls: Vec<_> = host
         .compute_calls
         .lock()
         .unwrap()
         .iter()
         .filter(|(s, m, _)| s == services::ACP_REMOTE && m == "sync_stale_status")
-        .count();
-    assert_eq!(sync_calls, 1);
+        .cloned()
+        .collect();
+    assert_eq!(sync_calls.len(), 1);
+    assert_eq!(sync_calls[0].2["defer"], true);
 
     let mut fresh_acp = sample_acp();
     fresh_acp.auth_statuses[0].checked_at_ms = Some(crate::state::now_epoch_ms());
@@ -901,6 +922,54 @@ fn host_row_truncates_label_and_update_button_centers_without_broken_icon() {
             ..
         } if lbl == "Update"
     ));
+}
+
+fn assert_list_calls_flag(host: &MockHost, flag: &str) {
+    let calls = host.list_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, services::SANDBOXES);
+    assert_eq!(calls[0].1[flag], true);
+    assert_eq!(calls[1].0, services::ACP_REMOTE);
+    assert_eq!(calls[1].1[flag], true);
+}
+
+#[test]
+fn render_ui_uses_cached_only_lists_defers_stale_sync_and_reads_state_once() {
+    let host = MockHost::full();
+    let _ = block_on(api::dispatch(&host, UI_SERVICE, "render_ui", Value::Null)).unwrap();
+    assert_eq!(*host.state_reads.lock().unwrap(), 1);
+    assert_list_calls_flag(&host, "cached_only");
+    let sync_calls: Vec<_> = host
+        .compute_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(s, m, _)| s == services::ACP_REMOTE && m == "sync_stale_status")
+        .cloned()
+        .collect();
+    assert_eq!(sync_calls.len(), 1);
+    assert_eq!(sync_calls[0].2["defer"], true);
+
+    let mut ui_state = block_on(crate::state::load(&host));
+    ui_state.active_sheet = Some(crate::state::ActiveSheet::Provider {
+        key: "shared-vm".to_owned(),
+        connect_probe: None,
+        feedback: None,
+    });
+    block_on(crate::state::save(&host, &ui_state)).unwrap();
+    host.list_calls.lock().unwrap().clear();
+    *host.state_reads.lock().unwrap() = 0;
+
+    let _ = block_on(api::dispatch(&host, OVERLAY_SERVICE, "render_ui", Value::Null)).unwrap();
+    assert_eq!(*host.state_reads.lock().unwrap(), 1);
+    assert_list_calls_flag(&host, "cached_only");
+}
+
+#[test]
+fn manual_check_all_forces_live_list_refresh() {
+    let host = MockHost::full();
+    dispatch_ui_action(&host, "check_all", Value::Null);
+    assert_list_calls_flag(&host, "force");
 }
 
 mod connections;

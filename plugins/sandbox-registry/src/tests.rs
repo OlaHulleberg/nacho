@@ -12,6 +12,8 @@ use nacho_contracts::sandbox::{
 };
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
+use nacho_contracts::timer::ScheduleTimerReq;
+use nacho_contracts::topics;
 use serde_json::{Value, json};
 
 use crate::api;
@@ -20,10 +22,13 @@ use crate::host::{Host, HostError, HostFuture, block_on, encode};
 #[derive(Default)]
 struct FakeHost {
     pool_results: Mutex<std::collections::VecDeque<Result<Value, HostError>>>,
+    pool_calls: Mutex<usize>,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     exec_errors: Mutex<BTreeMap<String, HostError>>,
     probes: Mutex<BTreeMap<String, SandboxProbeRes>>,
     emitted: Mutex<Vec<String>>,
+    scheduled_timers: Mutex<Vec<ScheduleTimerReq>>,
+    timer_unavailable: Mutex<bool>,
 }
 
 impl FakeHost {
@@ -140,7 +145,17 @@ impl Host for FakeHost {
     ) -> HostFuture<'a, Result<Value, HostError>> {
         let out = match service {
             services::STORAGE => self.storage_call(method, input),
+            services::TIMER if method == "schedule" => {
+                if *self.timer_unavailable.lock().unwrap() {
+                    Err(HostError::new("service_not_found", service))
+                } else {
+                    let req: ScheduleTimerReq = serde_json::from_value(input).unwrap();
+                    self.scheduled_timers.lock().unwrap().push(req);
+                    Ok(Value::Null)
+                }
+            }
             services::RUNTIMES if method == "pool_operation" => {
+                *self.pool_calls.lock().unwrap() += 1;
                 if input["method"] == "list" {
                     self.pool_results.lock().unwrap().pop_front().unwrap()
                 } else {
@@ -498,4 +513,85 @@ fn cloud_refresh_propagates_denials_and_keeps_the_last_valid_list() {
     assert_eq!(call_err(&host, "list", refresh.clone()).code, "invalid_response");
     assert_eq!(call(&host, "list", refresh), snapshot);
     assert!(host.pool_results.lock().unwrap().is_empty());
+}
+
+fn expire_cloud_cache(host: &FakeHost) {
+    let mut kv = host.kv.lock().unwrap();
+    let (_, entry) = kv
+        .iter_mut()
+        .find(|((_, key), _)| key.starts_with("cloud_list:"))
+        .unwrap();
+    entry["fetched_ms"] = json!(1);
+}
+
+fn pop_refresh_timer(host: &FakeHost) -> ScheduleTimerReq {
+    let mut timers = host.scheduled_timers.lock().unwrap();
+    assert_eq!(timers.len(), 1);
+    let timer = timers.remove(0);
+    assert_eq!(timer.delay_ms, 10);
+    assert_eq!(timer.topic, crate::manifest::REFRESH_CLOUD_LIST_TOPIC);
+    timer
+}
+
+#[test]
+fn cloud_cached_only_swr_returns_stale_and_emits_only_when_changed() {
+    let host = FakeHost::default();
+    let p = provider("alpha", "service.alpha", 100, SandboxBudgetPolicy::default());
+    call(&host, "register", encode(&RegisterSandboxReq { provider: p }).unwrap());
+    let snapshot = call(&host, "list", Value::Null);
+    let mut updated = snapshot.clone();
+    updated["providers"][0]["provider"]["label"] = json!("Updated Alpha");
+    block_on(crate::store::put(&host, "runtimes", "default", &"cloud")).unwrap();
+    host.pool_results.lock().unwrap().extend([
+        Ok(snapshot.clone()),
+        Ok(snapshot.clone()),
+        Ok(updated.clone()),
+    ]);
+
+    assert_eq!(call(&host, "list", Value::Null), snapshot);
+    assert_eq!(call(&host, "list", json!({"cached_only": true})), snapshot);
+    assert_eq!(*host.pool_calls.lock().unwrap(), 1);
+    assert!(host.scheduled_timers.lock().unwrap().is_empty());
+
+    expire_cloud_cache(&host);
+    assert_eq!(call(&host, "list", json!({"cached_only": true})), snapshot);
+    assert_eq!(*host.pool_calls.lock().unwrap(), 1);
+    let timer = pop_refresh_timer(&host);
+
+    host.emitted.lock().unwrap().clear();
+    block_on(api::handle_event(&host, &timer.topic, timer.payload)).unwrap();
+    assert_eq!(*host.pool_calls.lock().unwrap(), 2);
+    assert!(host.emitted.lock().unwrap().is_empty());
+
+    expire_cloud_cache(&host);
+    assert_eq!(call(&host, "list", json!({"cached_only": true})), snapshot);
+    let timer2 = pop_refresh_timer(&host);
+    block_on(api::handle_event(&host, &timer2.topic, timer2.payload)).unwrap();
+    assert_eq!(*host.pool_calls.lock().unwrap(), 3);
+    assert_eq!(host.emitted.lock().unwrap().as_slice(), [topics::UI_UPDATED]);
+    assert_eq!(call(&host, "list", json!({"cached_only": true})), updated);
+}
+
+#[test]
+fn cloud_cached_only_on_cold_cache_returns_empty_and_schedules_refresh() {
+    let host = FakeHost::default();
+    block_on(crate::store::put(&host, "runtimes", "default", &"cloud")).unwrap();
+    let live = json!({"providers":[], "period":"2035-01"});
+    host.pool_results.lock().unwrap().push_back(Ok(live.clone()));
+
+    let cold = call(&host, "list", json!({"cached_only": true}));
+    let parsed: ListSandboxesRes = serde_json::from_value(cold).unwrap();
+    assert!(parsed.providers.is_empty());
+    assert_eq!(*host.pool_calls.lock().unwrap(), 0);
+    let timer = pop_refresh_timer(&host);
+
+    block_on(api::handle_event(&host, &timer.topic, timer.payload)).unwrap();
+    assert_eq!(*host.pool_calls.lock().unwrap(), 1);
+    assert_eq!(host.emitted.lock().unwrap().as_slice(), [topics::UI_UPDATED]);
+    assert_eq!(call(&host, "list", json!({"cached_only": true})), live);
+
+    *host.timer_unavailable.lock().unwrap() = true;
+    expire_cloud_cache(&host);
+    assert_eq!(call(&host, "list", json!({"cached_only": true})), live);
+    assert_eq!(*host.pool_calls.lock().unwrap(), 1);
 }

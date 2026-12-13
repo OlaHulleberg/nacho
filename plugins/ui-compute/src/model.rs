@@ -10,7 +10,7 @@ use nacho_contracts::runtime::{ListRuntimesRes, RuntimeReadiness, RuntimeTarget}
 use nacho_contracts::sandbox::{ListSandboxesRes, SandboxProviderView, SandboxReadiness};
 use nacho_contracts::services;
 use nacho_contracts::ui::UiTone;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::host::{Host, call_json};
 
@@ -172,6 +172,27 @@ pub(crate) fn is_multi_provider_harness(harness: &AcpHarnessProfile) -> bool {
 }
 
 pub(crate) async fn load<H: Host>(host: &H) -> ComputeView {
+    let ui_state = crate::state::load(host).await;
+    load_with(host, &Value::Null, ui_state.host_check.as_ref()).await
+}
+
+pub(crate) async fn load_cached<H: Host>(
+    host: &H,
+    host_check: Option<&crate::connection::HostCheck>,
+) -> ComputeView {
+    load_with(host, &json!({ "cached_only": true }), host_check).await
+}
+
+pub(crate) async fn load_fresh<H: Host>(host: &H) -> ComputeView {
+    let ui_state = crate::state::load(host).await;
+    load_with(host, &json!({ "force": true }), ui_state.host_check.as_ref()).await
+}
+
+async fn load_with<H: Host>(
+    host: &H,
+    list_input: &Value,
+    host_check: Option<&crate::connection::HostCheck>,
+) -> ComputeView {
     let engine =
         call_json::<_, _, AgentEngineDescriptor>(host, services::LOOP, "describe", &Value::Null)
             .await
@@ -185,14 +206,14 @@ pub(crate) async fn load<H: Host>(host: &H) -> ComputeView {
             .await
             .ok();
     let sandboxes =
-        call_json::<_, _, ListSandboxesRes>(host, services::SANDBOXES, "list", &Value::Null)
+        call_json::<_, _, ListSandboxesRes>(host, services::SANDBOXES, "list", list_input)
             .await
             .ok();
-    let acp = call_json::<_, _, ListAcpRemoteRes>(host, services::ACP_REMOTE, "list", &Value::Null)
+    let acp = call_json::<_, _, ListAcpRemoteRes>(host, services::ACP_REMOTE, "list", list_input)
         .await
         .ok();
     let mut view = build_view(engine, providers, runtimes, sandboxes, acp);
-    view.apply_host_check(crate::state::load(host).await.host_check.as_ref());
+    view.apply_host_check(host_check);
     view
 }
 

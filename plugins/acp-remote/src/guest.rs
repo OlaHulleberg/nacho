@@ -5,8 +5,8 @@ use serde_json::Value;
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on};
 use crate::manifest::{
-    AUTO_VERSION_CHECK_TOPIC, CLEAR_UPDATE_NOTICE_TOPIC, ID, PROVIDES, REQUIRES, UI_SERVICE,
-    VERSION,
+    AUTO_VERSION_CHECK_TOPIC, CLEAR_UPDATE_NOTICE_TOPIC, ID, PROVIDES, REFRESH_CLOUD_LIST_TOPIC,
+    REQUIRES, SYNC_STALE_STATUS_TOPIC, UI_SERVICE, VERSION,
 };
 
 #[derive(Clone, Copy)]
@@ -60,6 +60,8 @@ impl NachoPlugin for AcpRemotePlugin {
         let _ = ctx.intercept(topics::AGENT_PRE_TURN, 100)?;
         let _ = ctx.subscribe(AUTO_VERSION_CHECK_TOPIC)?;
         let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;
+        let _ = ctx.subscribe(REFRESH_CLOUD_LIST_TOPIC)?;
+        let _ = ctx.subscribe(SYNC_STALE_STATUS_TOPIC)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)
     }

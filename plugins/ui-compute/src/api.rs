@@ -92,8 +92,8 @@ pub(crate) async fn dispatch<H: Host>(
 }
 
 async fn render_page_surface<H: Host>(host: &H) -> Result<Value, HostError> {
-    let view = model::load(host).await;
     let mut ui_state = state::load(host).await;
+    let view = model::load_cached(host, ui_state.host_check.as_ref()).await;
     maybe_trigger_stale_acp_sync(host, &view, &mut ui_state).await;
     let surface = UiSurface {
         id: "nacho.ui-compute.settings".to_owned(),
@@ -129,7 +129,11 @@ async fn maybe_trigger_stale_acp_sync<H: Host>(
     ui_state.last_acp_sync_ms = Some(now);
     let _ = state::save(host, ui_state).await;
     let _ = host
-        .call(services::ACP_REMOTE, "sync_stale_status", json!({}))
+        .call(
+            services::ACP_REMOTE,
+            "sync_stale_status",
+            json!({ "defer": true }),
+        )
         .await;
 }
 
@@ -165,7 +169,7 @@ fn is_ts_stale(checked_at_ms: Option<u64>, now_ms: u64, ttl_ms: u64) -> bool {
 async fn render_overlay_surface<H: Host>(host: &H) -> Result<Value, HostError> {
     let ui_state = state::load(host).await;
     let root = if ui_state.active_sheet.is_some() {
-        let view = model::load(host).await;
+        let view = model::load_cached(host, ui_state.host_check.as_ref()).await;
         ui::sheets::render_overlay(&view, &ui_state)
     } else {
         nacho_contracts::ui::UiNode::Spacer
@@ -307,7 +311,7 @@ async fn action_check_all<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         },
     )
     .await;
-    let view = model::load(host).await;
+    let view = model::load_fresh(host).await;
     if view.active_host_ready()
         && let Some(acp) = &view.acp
     {

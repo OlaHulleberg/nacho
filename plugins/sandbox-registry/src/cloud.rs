@@ -1,19 +1,29 @@
 use nacho_contracts::sandbox::ListSandboxesRes;
 use nacho_contracts::services;
+use nacho_contracts::timer::ScheduleTimerReq;
 use serde_json::{Value, json};
 
 use crate::api::emit_updated;
 use crate::clock;
-use crate::host::{Host, HostError, decode};
-use crate::manifest::NAMESPACE;
+use crate::host::{Host, HostError, call_void, decode, encode};
+use crate::manifest::{ID, NAMESPACE, REFRESH_CLOUD_LIST_TOPIC};
 use crate::store;
 
 const LIST_TTL_MS: u64 = 5_000;
+const REFRESH_DELAY_MS: u64 = 10;
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct CachedList {
     fetched_ms: u64,
     result: Value,
+}
+
+fn is_forced(input: &Value) -> bool {
+    input["force"] == true || input["refresh"] == true || input["force_refresh"] == true
+}
+
+fn cached_only(input: &Value) -> bool {
+    input["cached_only"] == true && !is_forced(input)
 }
 
 impl CachedList {
@@ -22,9 +32,7 @@ impl CachedList {
             && clock::current_now_ms(None)
                 .checked_sub(self.fetched_ms)
                 .is_some_and(|age| age < LIST_TTL_MS)
-            && input["force"] != true
-            && input["refresh"] != true
-            && input["force_refresh"] != true
+            && !is_forced(input)
     }
 }
 
@@ -90,7 +98,7 @@ pub(crate) async fn forward<H: Host>(
     }
     let key = cache_key(host, runtime).await?;
     if method == "list" {
-        return list(host, &key, request).await;
+        return list(host, runtime, &key, request).await;
     }
     let result = host
         .call(services::RUNTIMES, "pool_operation", request)
@@ -104,11 +112,45 @@ pub(crate) async fn forward<H: Host>(
     Ok(result)
 }
 
-async fn list<H: Host>(host: &H, key: &str, request: Value) -> Result<Value, HostError> {
+async fn schedule_refresh<H: Host>(host: &H, runtime: &str, key: &str) {
+    let req = ScheduleTimerReq {
+        timer_id: Some(format!("{REFRESH_CLOUD_LIST_TOPIC}:{key}")),
+        delay_ms: REFRESH_DELAY_MS,
+        topic: REFRESH_CLOUD_LIST_TOPIC.to_owned(),
+        payload: json!({ "runtime": runtime, "key": key }),
+        owner_plugin_id: ID.to_owned(),
+    };
+    let _ = call_void(host, services::TIMER, "schedule", &req).await;
+}
+
+fn validate_list(result: &Value) -> Result<(), HostError> {
+    if !result["providers"].is_array() {
+        return Err(HostError::new(
+            "invalid_response",
+            "Missing sandbox providers",
+        ));
+    }
+    decode::<ListSandboxesRes>(result.clone())?;
+    Ok(())
+}
+
+async fn list<H: Host>(
+    host: &H,
+    runtime: &str,
+    key: &str,
+    request: Value,
+) -> Result<Value, HostError> {
     let cached = match store::get::<CachedList, _>(host, NAMESPACE, key).await? {
         Some(entry) if entry.fresh(&request["input"]) => return Ok(entry.result),
         stale => stale,
     };
+    if cached_only(&request["input"]) {
+        schedule_refresh(host, runtime, key).await;
+        return match cached {
+            Some(entry) => Ok(entry.result),
+            None => encode(&ListSandboxesRes::default()),
+        };
+    }
     let result = match host
         .call(services::RUNTIMES, "pool_operation", request)
         .await
@@ -117,17 +159,55 @@ async fn list<H: Host>(host: &H, key: &str, request: Value) -> Result<Value, Hos
         Err(error) if transient(&error) => return cached.map(|entry| entry.result).ok_or(error),
         Err(error) => return Err(error),
     };
-    if !result["providers"].is_array() {
-        return Err(HostError::new(
-            "invalid_response",
-            "Missing sandbox providers",
-        ));
-    }
-    decode::<ListSandboxesRes>(result.clone())?;
+    validate_list(&result)?;
     let entry = CachedList {
         fetched_ms: clock::current_now_ms(None),
         result,
     };
     store::put(host, NAMESPACE, key, &entry).await?;
     Ok(entry.result)
+}
+
+pub(crate) async fn refresh_list<H: Host>(host: &H, event: Value) -> Result<(), HostError> {
+    let Some(current_runtime) = runtime(host).await? else {
+        return Ok(());
+    };
+    if event["runtime"]
+        .as_str()
+        .is_some_and(|expected| expected != current_runtime)
+    {
+        return Ok(());
+    }
+    let key = cache_key(host, &current_runtime).await?;
+    if event["key"]
+        .as_str()
+        .is_some_and(|expected| expected != key)
+    {
+        return Ok(());
+    }
+    let request = json!({
+        "service": services::SANDBOXES,
+        "method": "list",
+        "input": Value::Null,
+    });
+    let Ok(result) = host
+        .call(services::RUNTIMES, "pool_operation", request)
+        .await
+    else {
+        return Ok(());
+    };
+    if validate_list(&result).is_err() {
+        return Ok(());
+    }
+    let previous = store::get::<CachedList, _>(host, NAMESPACE, &key).await?;
+    let changed = previous.as_ref().map(|entry| &entry.result) != Some(&result);
+    let entry = CachedList {
+        fetched_ms: clock::current_now_ms(None),
+        result,
+    };
+    store::put(host, NAMESPACE, &key, &entry).await?;
+    if changed {
+        let _ = emit_updated(host).await;
+    }
+    Ok(())
 }
