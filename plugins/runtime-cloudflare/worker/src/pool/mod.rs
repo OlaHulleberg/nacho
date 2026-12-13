@@ -1,12 +1,13 @@
-pub(crate) mod error;
+mod access;
 #[cfg(target_arch = "wasm32")]
 mod bridge;
+pub(crate) mod error;
 #[cfg(target_arch = "wasm32")]
 mod management;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use bridge::{Bridge, connection, grant, workspace_proof};
+pub(crate) use access::blocked;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use management::blocked;
+pub(crate) use bridge::{Bridge, connection, grant, workspace_proof};
 #[cfg(target_arch = "wasm32")]
 mod ledger;
 #[cfg(target_arch = "wasm32")]

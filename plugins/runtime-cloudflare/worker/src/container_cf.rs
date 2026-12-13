@@ -10,6 +10,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use worker::{Env, Headers, Method, Request, RequestInit, Response, Stub};
 
+use crate::deadline;
 use crate::stream_cf::StreamHub;
 
 pub const CONTAINER_BINDING: &str = "SANDBOX_CONTAINER";
@@ -158,8 +159,16 @@ fn build_request(
 }
 
 async fn stub_fetch(stub: &Stub, req: Request) -> Result<Response, String> {
-    stub.fetch_with_request(req)
+    deadline::within(300_000, stub.fetch_with_request(req))
         .await
+        .ok_or_else(|| "Container request timed out".to_owned())?
+        .map_err(|e| e.to_string())
+}
+
+async fn response_text(resp: &mut Response) -> Result<String, String> {
+    deadline::within(deadline::DEFAULT_MS, resp.text())
+        .await
+        .ok_or_else(|| "Container response timed out".to_owned())?
         .map_err(|e| e.to_string())
 }
 
@@ -173,7 +182,7 @@ pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
     let Ok(mut resp) = stub_fetch(&stub, req).await else {
         return sleeping_status(session_id, None);
     };
-    let Ok(text) = resp.text().await else {
+    let Ok(text) = response_text(&mut resp).await else {
         return sleeping_status(session_id, None);
     };
     let parsed: SandboxStatusPayload = serde_json::from_str(&text).unwrap_or_default();
@@ -248,7 +257,7 @@ pub async fn fetch_changes(env: &Env, session_id: &str) -> Result<Option<Value>,
     let stub = container_stub(env, session_id)?;
     let req = build_request(session_id, Method::Get, "/changes", None)?;
     let mut resp = stub_fetch(&stub, req).await?;
-    let text = resp.text().await.map_err(|e| e.to_string())?;
+    let text = response_text(&mut resp).await?;
     let val: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     Ok(Some(val))
 }
@@ -285,8 +294,11 @@ async fn ensure_hydrated(
     let http_req = build_request(&req.session_id, Method::Post, "/sync", Some(payload))?;
     let mut resp = stub_fetch(&stub, http_req).await?;
     if resp.status_code() >= 400 {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(format!("container sync failed ({}): {text}", resp.status_code()));
+        let text = response_text(&mut resp).await?;
+        return Err(format!(
+            "container sync failed ({}): {text}",
+            resp.status_code()
+        ));
     }
     Ok(())
 }
@@ -316,8 +328,11 @@ async fn post_full_hydrate(
     let http_req = build_request(&req.session_id, Method::Post, "/hydrate", Some(payload))?;
     let mut resp = stub_fetch(stub, http_req).await?;
     if resp.status_code() >= 400 {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(format!("container hydrate failed ({}): {text}", resp.status_code()));
+        let text = response_text(&mut resp).await?;
+        return Err(format!(
+            "container hydrate failed ({}): {text}",
+            resp.status_code()
+        ));
     }
     Ok(())
 }
@@ -339,12 +354,23 @@ pub async fn exec_streaming(
     };
     let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
     let http_req = build_request(&req.session_id, Method::Post, "/exec/stream", Some(payload))?;
-    let mut resp = stub_fetch(&stub, http_req).await?;
-    if resp.status_code() >= 400 {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(format!("container exec failed ({}): {text}", resp.status_code()));
-    }
-    stream_sse_response(&req.session_id, &mut resp, hub).await
+    let work = async {
+        let mut resp = stub
+            .fetch_with_request(http_req)
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status_code() >= 400 {
+            let text = response_text(&mut resp).await?;
+            return Err(format!(
+                "container exec failed ({}): {text}",
+                resp.status_code()
+            ));
+        }
+        stream_sse_response(&req.session_id, &mut resp, hub).await
+    };
+    deadline::within(deadline::exec_ms(req.timeout_ms), work)
+        .await
+        .ok_or_else(|| "Container execution timed out".to_owned())?
 }
 
 async fn stream_sse_response(
@@ -353,7 +379,7 @@ async fn stream_sse_response(
     hub: &StreamHub,
 ) -> Result<ExecResult, String> {
     let Ok(mut stream) = resp.stream() else {
-        let raw = resp.text().await.map_err(|e| e.to_string())?;
+        let raw = response_text(resp).await?;
         return parse_fallback_response(session_id, &raw, hub);
     };
     let mut raw_body = String::new();

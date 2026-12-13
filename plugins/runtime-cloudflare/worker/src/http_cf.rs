@@ -1,17 +1,16 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use crate::alarm::Owner;
+use crate::deadline;
 
-use futures_util::future::{Either, select};
-use futures_util::{StreamExt, pin_mut};
+use futures_util::StreamExt;
 use nacho_contracts::storage::KvPutReq;
 use nacho_contracts::{http, services, topics};
 use nacho_kernel::{BoxFuture, Caller, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::{Value, json};
-use worker::{AbortController, Delay, Fetch, Headers, Method, Request, RequestInit};
+use worker::{AbortController, Fetch, Headers, Method, Request, RequestInit};
 
 const PLUGIN_ID: &str = "nacho.cf.http";
 const VERSION: &str = "0.1.0";
@@ -85,7 +84,10 @@ fn collect_headers(headers: &Headers) -> BTreeMap<String, String> {
 
 impl CfHttpPlugin {
     pub(crate) fn new(owner: Arc<Owner>) -> Self {
-        Self { owner, ctx: Mutex::default() }
+        Self {
+            owner,
+            ctx: Mutex::default(),
+        }
     }
 
     fn context(&self) -> Option<Context> {
@@ -97,7 +99,7 @@ impl CfHttpPlugin {
 
     async fn fetch_raw(
         req: &RawFetchSpec<'_>,
-        signal: Option<&worker::AbortSignal>,
+        signal: &worker::AbortSignal,
     ) -> Result<worker::Response, KernelError> {
         let mut init = RequestInit::new();
         init.with_method(parse_method(req.method)?);
@@ -106,18 +108,16 @@ impl CfHttpPlugin {
             init.with_body(Some(body.into()));
         }
         let request = Request::new_with_init(req.url, &init).map_err(request_failure)?;
-        let fetch = Fetch::Request(request);
-        match signal {
-            Some(sig) => fetch.send_with_signal(sig).await.map_err(request_failure),
-            None => fetch.send().await.map_err(request_failure),
-        }
+        Fetch::Request(request)
+            .send_with_signal(signal)
+            .await
+            .map_err(request_failure)
     }
 
     pub(crate) async fn request(req: http::HttpRequest) -> Result<http::HttpResponse, KernelError> {
-        let timeout_ms = req.timeout_ms.filter(|&ms| ms > 0);
-        let controller = timeout_ms.map(|_| AbortController::default());
-        let signal = controller.as_ref().map(AbortController::signal);
-        let url = req.url.clone();
+        let timeout_ms = deadline::request_ms(req.timeout_ms);
+        let controller = AbortController::default();
+        let signal = controller.signal();
         let spec = RawFetchSpec {
             method: &req.method,
             url: &req.url,
@@ -125,7 +125,7 @@ impl CfHttpPlugin {
             body: req.body.as_deref(),
         };
         let work = async {
-            let mut response = Self::fetch_raw(&spec, signal.as_ref()).await?;
+            let mut response = Self::fetch_raw(&spec, &signal).await?;
             let status = response.status_code();
             let headers = collect_headers(response.headers());
             let body = if is_binary_content_type(&headers) {
@@ -140,13 +140,7 @@ impl CfHttpPlugin {
                 body,
             })
         };
-        let result = race_timeout(work, timeout_ms, &url).await;
-        if matches!(&result, Err(KernelError::Plugin { code, .. }) if code == "http_timeout")
-            && let Some(ctrl) = controller
-        {
-            ctrl.abort();
-        }
-        result
+        race_timeout(work, timeout_ms, controller).await
     }
 
     async fn request_stream(
@@ -162,23 +156,20 @@ impl CfHttpPlugin {
             headers: &req.headers,
             body: req.body.as_deref(),
         };
-        let mut response = match race_timeout(
-            Self::fetch_raw(&spec, Some(&signal)),
-            Some(header_ms),
-            &req.url,
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                controller.abort();
-                return Err(err);
-            }
+        let Some(response) = deadline::within(header_ms, Self::fetch_raw(&spec, &signal)).await
+        else {
+            return Err(abort_timeout(controller, header_ms));
         };
+        let mut response = response?;
         let status = response.status_code();
         let headers = collect_headers(response.headers());
         if !(200..300).contains(&status) {
-            let body = response.text().await.map_err(request_failure)?;
+            let body = race_timeout(
+                async { response.text().await.map_err(request_failure) },
+                deadline::DEFAULT_MS,
+                controller,
+            )
+            .await?;
             return Ok(http::HttpResponse {
                 status,
                 headers,
@@ -190,7 +181,12 @@ impl CfHttpPlugin {
             protocol: &req.protocol,
             extractor: req.delta_extractor.as_ref(),
         };
-        let body = read_sse_stream(&mut response, self.context(), &line_spec, controller).await?;
+        let body = race_timeout(
+            read_sse_stream(&mut response, self.context(), &line_spec),
+            deadline::MAX_MS,
+            controller,
+        )
+        .await?;
         Ok(http::HttpResponse {
             status,
             headers,
@@ -222,26 +218,23 @@ fn stream_idle_timeout_ms(protocol: &str) -> u64 {
     }
 }
 
-async fn race_timeout<F, T>(
-    fut: F,
-    timeout_ms: Option<u64>,
-    url: &str,
-) -> Result<T, KernelError>
-where
-    F: Future<Output = Result<T, KernelError>>,
-{
-    let Some(ms) = timeout_ms else {
-        return fut.await;
-    };
-    let delay = Delay::from(Duration::from_millis(ms));
-    pin_mut!(fut);
-    pin_mut!(delay);
-    match select(fut, delay).await {
-        Either::Left((res, _)) => res,
-        Either::Right((_, _)) => Err(KernelError::plugin(
-            "http_timeout",
-            format!("request timed out after {ms}ms: {url}"),
-        )),
+fn abort_timeout(controller: AbortController, ms: u64) -> KernelError {
+    controller.abort();
+    KernelError::plugin("http_timeout", format!("request timed out after {ms}ms"))
+}
+
+async fn race_timeout<T>(
+    work: impl Future<Output = Result<T, KernelError>>,
+    ms: u64,
+    controller: AbortController,
+) -> Result<T, KernelError> {
+    match deadline::within(ms, work).await {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(error)) => {
+            controller.abort();
+            Err(error)
+        }
+        None => Err(abort_timeout(controller, ms)),
     }
 }
 
@@ -255,24 +248,25 @@ async fn read_sse_stream(
     response: &mut worker::Response,
     ctx: Option<Context>,
     spec: &SseLineSpec<'_>,
-    controller: AbortController,
 ) -> Result<String, KernelError> {
     let Ok(mut stream) = response.stream() else {
-        return response.text().await.map_err(request_failure);
+        return deadline::within(deadline::DEFAULT_MS, response.text())
+            .await
+            .ok_or_else(|| KernelError::plugin("http_timeout", "Stream body timed out"))?
+            .map_err(request_failure);
     };
     let idle_ms = stream_idle_timeout_ms(spec.protocol);
     let mut raw_body = String::new();
     let mut line_buf = String::new();
     let mut last_status = String::new();
     loop {
-        let next_chunk = next_stream_chunk(&mut stream, idle_ms).await;
-        let Some(chunk) = (match next_chunk {
-            Ok(item) => item,
-            Err(err) => {
-                controller.abort();
-                return Err(err);
-            }
-        }) else {
+        let Some(next) = deadline::within(idle_ms, stream.next()).await else {
+            return Err(KernelError::plugin(
+                "http_timeout",
+                format!("SSE stream stalled after {}s without data", idle_ms / 1000),
+            ));
+        };
+        let Some(chunk) = next else {
             break;
         };
         let bytes = chunk.map_err(request_failure)?;
@@ -288,26 +282,6 @@ async fn read_sse_stream(
         }
     }
     Ok(raw_body)
-}
-
-async fn next_stream_chunk<S>(
-    stream: &mut S,
-    idle_ms: u64,
-) -> Result<Option<Result<Vec<u8>, worker::Error>>, KernelError>
-where
-    S: futures_util::Stream<Item = Result<Vec<u8>, worker::Error>> + Unpin,
-{
-    let next_fut = stream.next();
-    let delay = Delay::from(Duration::from_millis(idle_ms));
-    pin_mut!(next_fut);
-    pin_mut!(delay);
-    match select(next_fut, delay).await {
-        Either::Left((item, _)) => Ok(item),
-        Either::Right((_, _)) => Err(KernelError::plugin(
-            "http_timeout",
-            format!("SSE stream stalled after {}s without data", idle_ms / 1000),
-        )),
-    }
 }
 
 async fn process_sse_line(
@@ -423,7 +397,12 @@ async fn dispatch(
     match method {
         "request" => {
             let req: http::HttpRequest = input.parse_json()?;
-            let plan = plugin.owner.plan(caller, &req.method, &req.url, req.timeout_ms)?;
+            let plan = plugin.owner.plan(
+                caller,
+                &req.method,
+                &req.url,
+                Some(deadline::request_ms(req.timeout_ms)),
+            )?;
             Payload::json(&plugin.owner.run(plan, CfHttpPlugin::request(req)).await?)
         }
         "request_stream" => {

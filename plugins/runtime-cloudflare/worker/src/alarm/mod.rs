@@ -4,7 +4,7 @@ mod schedule;
 mod timer;
 
 use futures_util::future::try_join;
-use futures_util::lock::Mutex;
+use nacho_acp_host_boat::LeaseLock;
 use nacho_contracts::http::HttpResponse;
 use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_kernel::KernelError;
@@ -16,11 +16,12 @@ use schedule::{Grant, MAX_OPERATION, MINUTE, Schedule, Ticket};
 pub(crate) use timer::TimerPlugin;
 
 pub(crate) const INTERNAL_PATH: &str = "/internal/lease";
+const TRANSITION_LEASE_MS: u64 = 25_000;
 const KEY: &str = "alarm-schedule-v1";
 
 pub(crate) struct Owner {
     storage: SendWrapper<Storage>,
-    transition: Mutex<()>,
+    transition: LeaseLock,
     env: Env,
     pool: bool,
 }
@@ -70,7 +71,7 @@ impl Owner {
     pub fn new(state: &State, env: &Env, pool: bool) -> Self {
         Self {
             storage: SendWrapper::new(state.storage()),
-            transition: Mutex::new(()),
+            transition: LeaseLock::default(),
             env: env.clone(),
             pool,
         }
@@ -156,7 +157,12 @@ impl Owner {
     }
 
     pub async fn apply(&self, command: Command) -> Result<Reply, KernelError> {
-        let _guard = self.transition.lock().await;
+        self.transition
+            .run(TRANSITION_LEASE_MS, self.apply_locked(command))
+            .await
+    }
+
+    async fn apply_locked(&self, command: Command) -> Result<Reply, KernelError> {
         let mut schedule = self.load().await?;
         if let Command::Acquire { vm, .. }
         | Command::Stop { vm, .. }
@@ -250,7 +256,6 @@ impl Owner {
 
     pub async fn fire(&self) -> Result<Vec<ScheduleTimerReq>, KernelError> {
         let due = {
-            let _guard = self.transition.lock().await;
             let schedule = self.load().await?;
             schedule
                 .leases
@@ -260,9 +265,16 @@ impl Owner {
                 .collect::<Vec<_>>()
         };
         for (vm, epoch) in due {
-            self.check(&vm, epoch).await?;
+            self.transition
+                .run(TRANSITION_LEASE_MS, self.check(&vm, epoch))
+                .await?;
         }
-        let _guard = self.transition.lock().await;
+        self.transition
+            .run(TRANSITION_LEASE_MS, self.take_timers())
+            .await
+    }
+
+    async fn take_timers(&self) -> Result<Vec<ScheduleTimerReq>, KernelError> {
         let mut schedule = self.load().await?;
         let mut timers = Vec::new();
         schedule.timers.retain(|_, timer| {
@@ -277,7 +289,6 @@ impl Owner {
     }
 
     async fn check(&self, vm: &str, epoch: u64) -> Result<(), KernelError> {
-        let _guard = self.transition.lock().await;
         let mut schedule = self.load().await?;
         let next = schedule.next_epoch();
         let Some(lease) = schedule.leases.get_mut(vm) else {

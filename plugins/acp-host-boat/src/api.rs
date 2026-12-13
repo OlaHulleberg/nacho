@@ -113,6 +113,23 @@ pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
     Ok(())
 }
 
+pub(crate) fn mutates_lifecycle(service: &str, method: &str) -> bool {
+    matches!(
+        (service, method),
+        (crate::manifest::UPDATE_SERVICE, "apply")
+            | (
+                SERVICE,
+                "ensure_endpoint"
+                    | "sleep"
+                    | "sleep_now"
+                    | "set_field"
+                    | "ui_action"
+                    | "save_saved_snapshot"
+                    | "restore_saved_snapshot"
+            )
+    )
+}
+
 pub(crate) async fn dispatch<H: Host>(
     host: &H,
     service: &str,
@@ -123,11 +140,16 @@ pub(crate) async fn dispatch<H: Host>(
         return managed::dispatch(host, method, input).await;
     }
     if cloud_selected(host).await? {
+        if service == SERVICE && method == "peek_endpoint" {
+            return Ok(Value::Null);
+        }
         let request = json!({"service":service,"method":method,"input":input});
         let result = host
             .call(services::RUNTIMES, "pool_operation", request)
             .await?;
-        emit_updated(host).await?;
+        if mutates_lifecycle(service, method) || method == "refresh" {
+            emit_updated(host).await?;
+        }
         return Ok(result);
     }
     dispatch_local(host, service, method, input).await

@@ -11,6 +11,9 @@ pub(crate) const PROXY_RELEASE_BASE: &str =
 const PROXY_BINARY_ASSET_PREFIX: &str = "nacho-acp-proxy-linux";
 const PROXY_CHECKSUMS_FILE: &str = "SHA256SUMS";
 
+const DEPLOY_SECONDS: u64 = 270;
+pub(crate) const DEPLOY_TIMEOUT_MS: u64 = (DEPLOY_SECONDS + 30) * 1000;
+
 pub(crate) const MIN_PROXY_API: u32 = 16;
 
 pub(crate) const DEPLOY_COMMAND: &str = concat!(
@@ -95,7 +98,7 @@ pub(crate) async fn ensure_proxy_ready<H: Host>(
             "NACHO_ACP_TOKEN": cfg.proxy_token.trim(),
             "NACHO_ACP_DEPLOY": deployment_config(cfg, opts)?.to_string(),
         },
-        "timeoutSeconds": 270,
+        "timeoutSeconds": DEPLOY_SECONDS,
     });
     let res: Value = request_json(
         host,
@@ -105,7 +108,7 @@ pub(crate) async fn ensure_proxy_ready<H: Host>(
             method: "POST",
             path: &format!("/sandboxes/{}/commands", opts.sandbox_id),
             body: Some(body),
-            timeout_ms: Some(300_000),
+            timeout_ms: Some(DEPLOY_TIMEOUT_MS),
         },
     )
     .await?;

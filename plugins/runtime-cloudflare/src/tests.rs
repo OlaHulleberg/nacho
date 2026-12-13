@@ -961,3 +961,81 @@ fn inventory_uses_verified_worker_even_without_cli_and_never_requests_gc() {
         json!({"service":"service.sandbox.boat","method":"inventory","input":null})
     );
 }
+
+#[test]
+fn post_json_bounds_reads_and_preserves_long_operations() {
+    let host = with_http(json!({}));
+    for (path, method, timeout) in [
+        ("/pool/manage", "list", 60_000),
+        ("/pool/manage", "peek_endpoint", 60_000),
+        ("/pool/manage", "apply", 600_000),
+        ("/resume", "", 3_600_000),
+        ("/turn", "", 3_600_000),
+        ("/sync", "", 60_000),
+    ] {
+        let _: Value = block_on(api::post_json(
+            &host,
+            &config(),
+            path,
+            &json!({"method":method}),
+        ))
+        .unwrap();
+        assert_eq!(host.http_requests().last().unwrap()["timeout_ms"], timeout);
+    }
+}
+
+#[test]
+fn only_auth_failures_suggest_reconnecting() {
+    for (status, body, reason) in [
+        (401, r#"{"error":"unsupported_pool_operation"}"#, None),
+        (403, "", None),
+        (403, "Forbidden", None),
+        (403, r#"{"error":"unauthorized"}"#, None),
+        (403, r#"{"error":"forbidden"}"#, None),
+        (403, r#"{"error":"invalid_worker_token"}"#, None),
+        (403, r#"{"error":{"code":"AUTH_FAILED"}}"#, None),
+        (
+            403,
+            r#"{"error":"unsupported_pool_operation"}"#,
+            Some("unsupported_pool_operation"),
+        ),
+        (
+            403,
+            r#"{"error":"use_pool_management"}"#,
+            Some("use_pool_management"),
+        ),
+        (
+            403,
+            r#"{"error":{"code":"policy_denied"}}"#,
+            Some("policy_denied"),
+        ),
+        (
+            403,
+            r#"{"message":"invalid_policy"}"#,
+            Some("invalid_policy"),
+        ),
+        (500, r#"{"error":"unauthorized"}"#, Some("unauthorized")),
+    ] {
+        let host = FakeHost::default();
+        *host.http.lock().unwrap() = Some(json!({"status":status,"headers":{},"body":body}));
+        let result: Result<Value, _> = block_on(api::post_json(
+            &host,
+            &config(),
+            "/pool/manage",
+            &Value::Null,
+        ));
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.message.contains("Reconnect Cloudflare"),
+            reason.is_none(),
+            "{body}"
+        );
+        assert!(error.message.contains(&status.to_string()));
+        if let Some(detail) = reason {
+            assert_eq!(error.code, "cloudflare_http");
+            assert!(error.message.contains(detail));
+        } else {
+            assert_eq!(error.code, "cloudflare_auth");
+        }
+    }
+}

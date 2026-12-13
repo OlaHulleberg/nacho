@@ -5,96 +5,8 @@ use nacho_kernel::{Kernel, KernelError, Payload};
 use serde_json::{Value, json};
 use worker::{Response, SqlStorage};
 
-pub(super) const HOST: &str = "service.acp_host.boat";
-const PROXY_UPDATES: &str = "service.update_provider.acp_proxy";
-const HARNESS_UPDATES: &str = "service.update_provider.harnesses";
-const ACP_UI: &str = "service.ui.acp_remote";
-const SANDBOX_UI: &str = "service.ui.sandboxes";
-
-pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) -> bool {
-    match service {
-        services::STORAGE => matches!(
-            input["namespace"].as_str(),
-            Some(
-                "boat_lifecycle"
-                    | "acp_host_boat"
-                    | "sandbox_boat"
-                    | "acp_remote"
-                    | "sandbox_registry"
-                    | "runtime_pool_v1"
-                    | "sandbox_usage"
-                    | "runtimes"
-            )
-        ),
-        HOST | ACP_UI | SANDBOX_UI | services::RUNTIMES | PROXY_UPDATES | HARNESS_UPDATES => true,
-        "service.sandbox.boat" => !matches!(
-            method,
-            "exec" | "sleep" | "changes" | "status" | "probe_usage" | "release_workspace"
-        ),
-        services::ACP_REMOTE => {
-            method != "list" && (pool || !matches!(method, "cancel_session" | "delete_session"))
-        }
-        services::SANDBOXES => {
-            method != "list" && (!pool || !matches!(method, "select" | "record_usage"))
-        }
-        _ => false,
-    }
-}
-
-fn allowed(service: &str, method: &str) -> bool {
-    match service {
-        services::ACP_REMOTE => matches!(
-            method,
-            "list"
-                | "check_health"
-                | "sleep_host"
-                | "cancel_session"
-                | "auth_status"
-                | "start_auth"
-                | "poll_auth"
-                | "submit_auth"
-                | "cancel_auth"
-                | "set_auth_key"
-                | "logout_auth"
-                | "install_harness"
-                | "list_integrations"
-                | "connect_integration_key"
-                | "start_integration_oauth"
-                | "disconnect_integration"
-                | "refresh_models"
-                | "list_models"
-                | "check_versions"
-                | "update_harness"
-                | "update_all_harnesses"
-                | "dismiss_update"
-                | "sync_stale_status"
-                | "read_usage_limits"
-                | "set_host_enabled"
-                | "set_config"
-                | "set_mcp_base_url"
-        ),
-        services::SANDBOXES => matches!(
-            method,
-            "list" | "set_strategy" | "set_budget" | "reset_usage" | "probe_usage"
-        ),
-        PROXY_UPDATES => matches!(method, "list" | "check" | "apply"),
-        HARNESS_UPDATES => matches!(method, "list" | "check" | "apply" | "dismiss"),
-        ACP_UI | SANDBOX_UI => matches!(method, "render_ui" | "ui_action"),
-        "service.sandbox.boat" => matches!(method, "inventory" | "lifecycle_gc"),
-        HOST => matches!(
-            method,
-            "ui_action"
-                | "sleep_now"
-                | "sleep"
-                | "set_field"
-                | "refresh"
-                | "inventory"
-                | "save_saved_snapshot"
-                | "restore_saved_snapshot"
-        ),
-        _ => false,
-    }
-}
+pub(super) use super::access::HOST;
+use super::access::{ACP_UI, HARNESS_UPDATES, SANDBOX_UI, allowed, public_result};
 
 pub(super) fn edit(input: &Value) -> bool {
     matches!(
@@ -226,10 +138,7 @@ pub(super) async fn manage(
             }
         }
     }
-    if method == "check_health" {
-        value["endpoint_url"] = Value::Null;
-    }
-    respond(kernel, &request, value).await
+    respond(kernel, &request, public_result(service, method, value)).await
 }
 
 async fn respond(kernel: &Kernel, request: &Value, result: Value) -> Result<Response, KernelError> {

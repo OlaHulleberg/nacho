@@ -8,8 +8,8 @@ use crate::{
 
 use futures_channel::oneshot;
 use futures_util::future::{Either, select};
-use futures_util::lock::Mutex;
 use futures_util::pin_mut;
+use nacho_acp_host_boat::LeaseLock;
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
 use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::runtime::ComputeState;
@@ -227,7 +227,9 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
     };
     let namespace = env.durable_object(SESSION_BINDING)?;
     let stub = namespace.id_from_name(name)?.get_stub()?;
-    stub.fetch_with_request(req).await
+    crate::deadline::within(crate::deadline::MAX_MS, stub.fetch_with_request(req))
+        .await
+        .ok_or_else(|| worker::Error::RustError("Durable Object request timed out".into()))?
 }
 
 #[durable_object(alarm)]
@@ -235,7 +237,8 @@ pub struct NachoSessionDo {
     role: Role,
     last_turn: std::cell::Cell<Option<u64>>,
     origin: Arc<std::sync::OnceLock<String>>,
-    kernel: Mutex<Option<Kernel>>,
+    kernel: std::cell::OnceCell<Kernel>,
+    boot: LeaseLock,
     alarms: Arc<alarm::Owner>,
     hub: StreamHub,
     state: State,
@@ -821,7 +824,8 @@ impl DurableObject for NachoSessionDo {
             role,
             last_turn: Default::default(),
             origin: Arc::default(),
-            kernel: Mutex::new(None),
+            kernel: std::cell::OnceCell::new(),
+            boot: LeaseLock::default(),
             alarms: Arc::new(alarm::Owner::new(&state, &env, role == Role::Pool)),
             hub: StreamHub::default(),
             state,

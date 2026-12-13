@@ -287,13 +287,18 @@ pub(crate) async fn pool_request<Req: Serialize, Res: DeserializeOwned>(
     init.with_headers(headers);
     init.with_body(Some(JsValue::from_str(&body)));
     let req = Request::new_with_init(url, &init).map_err(|e| e.to_string())?;
-    let mut resp = stub
-        .fetch_with_request(req)
+    let work = async {
+        let mut resp = stub
+            .fetch_with_request(req)
+            .await
+            .map_err(|e| e.to_string())?;
+        let text = resp.text().await.map_err(|e| e.to_string())?;
+        if resp.status_code() >= 400 {
+            return Err(text);
+        }
+        serde_json::from_str(&text).map_err(|e| e.to_string())
+    };
+    crate::deadline::within(900_000, work)
         .await
-        .map_err(|e| e.to_string())?;
-    let text = resp.text().await.map_err(|e| e.to_string())?;
-    if resp.status_code() >= 400 {
-        return Err(text);
-    }
-    serde_json::from_str(&text).map_err(|e| e.to_string())
+        .ok_or_else(|| "Pool request timed out".to_owned())?
 }
