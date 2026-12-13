@@ -376,7 +376,11 @@ fn sync_never_installs_and_manual_updates_work_without_coordinator() {
     assert_eq!(updated.updates_available, 1);
     assert_eq!(updated.updated["tool"], "2.0.0");
     *host.busy.lock().unwrap() = true;
-    let result = dispatch_state(&host, "update_plugin", json!({"plugin_id":"held"}));
+    let result = dispatch_state(
+        &host,
+        "update_plugin",
+        json!({"plugin_id":"held","skip_reconcile":true}),
+    );
     assert_eq!(result.updates_available, 0);
     assert!(host.managed_calls.lock().unwrap().is_empty());
     assert!(
@@ -386,4 +390,17 @@ fn sync_never_installs_and_manual_updates_work_without_coordinator() {
             .keys()
             .all(|(_, k)| !matches!(k.as_str(), "updating_plugins" | "syncing" | "update_notice"))
     );
+}
+
+#[test]
+fn update_all_dispatch_reports_reconciliation_and_skip_reconcile_suppresses_it() {
+    let host = FakeHost::default();
+    install(&host, &["tool"]);
+    let entry = plugin_entry("tool", "2.0.0", "0.1.0", b"next");
+    host.set_http(&entry.wasm_url, 200, STANDARD.encode(b"next"));
+    publish(&host, ORIGIN, 1, vec![entry]);
+    dispatch_state(&host, "refresh_repos", Value::Null);
+    let result = dispatch_state(&host, "update_all", Value::Null);
+    assert_eq!(result.update_summary.as_deref(), Some("reconciled"));
+    assert_eq!(host.managed_calls.lock().unwrap().len(), 1);
 }

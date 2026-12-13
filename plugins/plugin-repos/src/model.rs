@@ -320,6 +320,8 @@ pub(crate) struct InstallPluginReq {
     pub plugin_id: String,
     #[serde(default)]
     pub repo_id: Option<String>,
+    #[serde(default)]
+    pub skip_reconcile: bool,
 }
 
 #[derive(Debug, Deserialize)]

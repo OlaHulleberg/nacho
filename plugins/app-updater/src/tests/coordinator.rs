@@ -326,3 +326,32 @@ async fn a_changed_receipt_postpones_startup_until_manual_updates_settle() {
     event(&host, AUTO_CHECK_TOPIC).await;
     assert_eq!(calls(&host, "apply_updates").len(), 1);
 }
+
+#[tokio::test]
+async fn per_item_toggle_without_checked_flips_held_state_and_plugin_update_reconciles_owned_components()
+{
+    let host = setup();
+    host.respond(
+        services::KERNEL_CONTROL,
+        "status",
+        json!({"active_services":[PROVIDER],"plugins":[{"id":"one","state":"Active","provides":[PROVIDER]}]}),
+    );
+    host.respond(services::PLUGIN_REPOS, "update_plugin", json!({"updated":{"one":"2"}}));
+    let key = "component:service.update_provider.demo:held";
+    assert!(ui_action(&host, "set_auto_update", json!({"key":key})).await.ok);
+    assert!(state::load(&host).await.unwrap().held.contains(key));
+    assert!(ui_action(&host, "set_auto_update", json!({"key":key})).await.ok);
+    assert!(!state::load(&host).await.unwrap().held.contains(key));
+    assert!(ui_action(&host, "set_auto_update", json!({"key":key})).await.ok);
+    host.live().view().failed.insert("plugin:one".into());
+    assert!(ui_action(&host, "update_plugin", json!({"id":"one"})).await.ok);
+    assert!(!host.live().view().failed.contains("plugin:one"));
+    assert_eq!(
+        calls(&host, "update_plugin"),
+        [json!({"plugin_id":"one","skip_reconcile":true})]
+    );
+    assert_eq!(
+        calls(&host, "apply"),
+        [json!({"id":"engine","background":true})]
+    );
+}

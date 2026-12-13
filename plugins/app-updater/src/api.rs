@@ -361,7 +361,7 @@ async fn action_toggle_auto<H: Host>(host: &H, payload: &Value) -> Result<UiActi
     let checked = payload["checked"].as_bool();
     let policy = state::change(host, |st| {
         if let Some(key) = payload["key"].as_str() {
-            if checked == Some(true) {
+            if checked.unwrap_or_else(|| st.held.contains(key)) {
                 st.held.remove(key);
             } else {
                 st.held.insert(key.into());

@@ -169,11 +169,21 @@ pub(crate) async fn update_plugin<H: Host>(host: &H, payload: &Value) -> Result<
         .call(
             nacho_contracts::services::PLUGIN_REPOS,
             "update_plugin",
-            json!({"plugin_id":id}),
+            json!({"plugin_id":id,"skip_reconcile":true}),
         )
         .await;
     if result.is_err() {
         host.live().view().failed.insert(item.key());
+    } else {
+        host.live().view().clear(&item.key());
+        if state::load(host).await.is_ok_and(|st| st.auto_update) {
+            let mut pass = Pass {
+                mode: Mode::Components(1, Some(id.to_owned())),
+                retry: BTreeSet::new(),
+                report: Report::default(),
+            };
+            let _ = components::reconcile(host, &mut pass).await;
+        }
     }
     drop(guard);
     api::emit_updated(host).await;

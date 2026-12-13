@@ -72,6 +72,13 @@ impl FakeHost {
             service if service.starts_with(services::UPDATE_PROVIDER_PREFIX) => {
                 updates::managed(self, service, method, input)
             }
+            "service.ui.app_updater" if method == "update_components" => {
+                self.managed_calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("{service} {method} {input}"));
+                Ok(Value::String("reconciled".into()))
+            }
             services::STORAGE => self.handle_storage(method, input),
             services::HTTP => self.handle_http(input),
             services::KERNEL_CONTROL => self.handle_kernel(method, input),

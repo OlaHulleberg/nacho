@@ -132,10 +132,7 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<UiActionRes, H
             install_plugin(host, decode(req.payload)?, &req.action_id).await,
             "Plugin installed live.",
         ),
-        "update_all" => run_action(
-            updates::update_everything(host).await,
-            "Plugins updated live.",
-        ),
+        "update_all" => run_action(update_all(host).await, "Plugins updated live."),
         "revert_plugin" => run_action(
             revert_plugin(host, decode(req.payload)?).await,
             "Plugin override cleared.",

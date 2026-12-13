@@ -43,7 +43,7 @@ pub(super) async fn install_plugin<H: Host>(
     };
     drop(guard);
     let mut state = complete(host, outcome, updating).await?;
-    if updating {
+    if updating && !req.skip_reconcile {
         report_update(host, &mut state, Some(&req.plugin_id)).await;
     }
     Ok(state)
@@ -159,11 +159,7 @@ async fn commit<H: Host>(
 }
 
 pub(super) async fn update_all<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError> {
-    apply_available_updates(host, None).await
-}
-
-pub(super) async fn update_everything<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError> {
-    let mut state = update_all(host).await?;
+    let mut state = apply_available_updates(host, None).await?;
     report_update(host, &mut state, None).await;
     Ok(state)
 }
@@ -299,6 +295,7 @@ async fn apply_single_update<H: Host>(
     let req = InstallPluginReq {
         plugin_id: item.id,
         repo_id: Some(repo_id.clone()),
+        skip_reconcile: false,
     };
     match prepare(host, &req, pin).await {
         Ok(plugin) => UpdateStep::Ready(Box::new(plugin)),
