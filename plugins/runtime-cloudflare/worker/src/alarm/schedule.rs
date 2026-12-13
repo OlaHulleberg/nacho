@@ -133,6 +133,10 @@ impl Schedule {
 }
 
 impl Lease {
+    pub fn busy(&self, now: u64) -> bool {
+        crate::busy::lease_busy(self.last_seen, self.holders.values().map(|h| h.deadline), now)
+    }
+
     pub fn next_alarm(&self) -> u64 {
         self.idle_at.unwrap_or_else(|| {
             self.holders

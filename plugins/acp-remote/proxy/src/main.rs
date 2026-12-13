@@ -161,6 +161,7 @@ pub(crate) fn router(state: ProxyState) -> Router {
         .layer(axum::middleware::from_fn_with_state(state.clone(), drain::admit))
         .route("/health", get(health))
         .route("/v1/drain", post(drain::begin))
+        .route("/v1/drain/abort", post(drain::abort))
         .with_state(state)
 }
 
@@ -212,7 +213,7 @@ async fn run_turn_stream(
     };
     let (tx, rx) = mpsc::unbounded_channel::<Value>();
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    state.register_turn(&req, cancel_tx).await;
+    let reader = state.register_turn(&req, cancel_tx).await;
     let task_state = state.clone();
     tokio::spawn(async move {
         let run = run_harness(&task_state, &req, &tx, cancel_rx);
@@ -239,8 +240,9 @@ async fn run_turn_stream(
         } else {
             final_frame
         };
-        task_state.clear_turn(&req.session_id).await;
         let _ = tx.send(frame);
+        task_state.clear_turn(&req.session_id).await;
+        drop(reader);
     });
     sse_response(rx)
 }
@@ -348,6 +350,7 @@ async fn auth_status(
         return unauthorized();
     }
     state.touch_global().await;
+    let _guard = state.command_lock(&req.harness.command).read_owned().await;
     Json(auth::check_status(&state, &req).await).into_response()
 }
 
@@ -418,6 +421,7 @@ async fn auth_set_key(
         return unauthorized();
     }
     state.touch_global().await;
+    let _guard = state.command_lock(&req.harness.command).read_owned().await;
     match auth::set_auth_key(&req).await {
         Ok(status) => Json(status).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
@@ -433,6 +437,7 @@ async fn auth_logout(
         return unauthorized();
     }
     state.touch_global().await;
+    let _guard = state.command_lock(&req.harness.command).read_owned().await;
     match auth::logout_auth(&req).await {
         Ok(status) => Json(status).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
@@ -480,7 +485,7 @@ async fn install_harness(
     state.touch_global().await;
     match integrations::install_harness(&state, &req).await {
         Ok(res) => Json(res).into_response(),
-        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -507,7 +512,7 @@ async fn update_harness(
     state.touch_global().await;
     match version::update_harness(&state, &req).await {
         Ok(res) => Json(res).into_response(),
-        Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -520,6 +525,7 @@ async fn integrations_list(
         return unauthorized();
     }
     state.touch_global().await;
+    let _guard = state.command_lock(&req.harness.command).read_owned().await;
     match integrations::list_integrations(&state, &req.harness).await {
         Ok(res) => Json(res).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
@@ -535,6 +541,7 @@ async fn integrations_connect_key(
         return unauthorized();
     }
     state.touch_global().await;
+    let _guard = state.command_lock(&req.harness.command).read_owned().await;
     match integrations::connect_key(&state, &req).await {
         Ok(res) => Json(res).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
@@ -565,6 +572,7 @@ async fn integrations_disconnect(
         return unauthorized();
     }
     state.touch_global().await;
+    let _guard = state.command_lock(&req.harness.command).read_owned().await;
     match integrations::disconnect_credential(&state, &req).await {
         Ok(res) => Json(res).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),

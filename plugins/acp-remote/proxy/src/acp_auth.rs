@@ -113,6 +113,7 @@ pub(crate) async fn start_auth(
     spec: &AcpHarnessAuthSpec,
     method_id: &str,
 ) -> Result<AcpAuthAttempt, String> {
+    let command_guard = state.command_lock(&req.harness.command).read_owned().await;
     ensure_cli_installed(&req.harness.command, spec).await?;
     let mut proc = spawn_acp_proc(&req.harness)?;
     send_initialize(&mut proc, method_id).await?;
@@ -144,6 +145,7 @@ pub(crate) async fn start_auth(
     };
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let record = Arc::new(Mutex::new(AuthAttemptRecord {
+        command_guard: None,
         snapshot: snapshot.clone(),
         output: String::new(),
         stdin: None,
@@ -164,6 +166,7 @@ pub(crate) async fn start_auth(
             timeout: Duration::from_secs(timeout_secs),
         },
         cancel_rx,
+        command_guard,
     );
     Ok(snapshot)
 }
@@ -179,8 +182,10 @@ fn spawn_completion_task(
     record: Arc<Mutex<AuthAttemptRecord>>,
     spec: CompletionSpec,
     cancel_rx: oneshot::Receiver<()>,
+    command_guard: tokio::sync::OwnedRwLockReadGuard<()>,
 ) {
     tokio::spawn(async move {
+        let _reader = command_guard;
         let params = json!({
             "methodId": spec.method_id,
             "_meta": {

@@ -6,14 +6,13 @@ use serde_json::{Value, json};
 
 use crate::api::{
     self, CloudflareConfig, emit_sidebar_slots_updated, emit_updated, load_config,
-    register_ready_inventory, set_loop_phase,
+    register_ready_inventory,
 };
 use crate::host::{Host, HostError, call_void};
 use crate::manifest::{
     CLEAR_UPDATE_NOTICE_TOPIC, CONFIG_KEY, ID, INVENTORY_KEY, NAMESPACE, UPDATE_UI_KEY,
 };
 use crate::provision::{self, REQUIRED_WORKER_API};
-use crate::release;
 use crate::sidebar_ui::{WorkerUpdatePhase, WorkerUpdateState};
 use crate::store;
 
@@ -182,6 +181,16 @@ pub(crate) async fn run_update_worker<H: Host>(
                 "worker_api": updated.config.worker_api,
             }),
         }),
+        Err(err) if err.code == crate::rollout::BUSY => {
+            clear_update_state(host).await;
+            emit_sidebar_slots_updated(host).await;
+            let _ = emit_updated(host).await;
+            Ok(UiActionRes {
+                ok: true,
+                message: Some(err.message),
+                data: json!({"deferred_busy":true}),
+            })
+        }
         Err(err) => {
             restore_after_failed_update(host, &config, &err.message).await;
             Ok(UiActionRes {
@@ -204,56 +213,12 @@ async fn still_selected<H: Host>(host: &H, config: &CloudflareConfig) -> bool {
     load_config(host).await.is_ok_and(|saved| same_deployment(&saved, config))
 }
 
-pub(crate) async fn ensure_worker_current<H: Host>(
-    host: &H,
-    mut config: CloudflareConfig,
-    session_id: Option<&str>,
-) -> CloudflareConfig {
-    if session_id.is_some()
-        && config
-            .observed
-            .as_ref()
-            .is_some_and(|obs| (0..300_000).contains(&(release::now_ms() - obs.observed_at_ms)))
+#[cfg(feature = "native")]
+pub(crate) async fn observe_legacy<H: Host>(host: &H, mut config: CloudflareConfig) {
+    if crate::rollout::Record::observe(host, &mut config).await.is_ok()
+        && persist_ready(host, &config).await.is_ok()
     {
-        return config;
-    }
-    let outdated = config.outdated();
-    if crate::rollout::Record::observe(host, &mut config)
-        .await
-        .is_err()
-    {
-        return config;
-    }
-    if !still_selected(host, &config).await {
-        return config;
-    }
-    if !config.outdated() {
-        if outdated {
-            clear_update_state(host).await;
-        }
-        let _ = persist_ready(host, &config).await;
         emit_sidebar_slots_updated(host).await;
-        return config;
-    }
-    auto_update(host, config, session_id).await
-}
-
-async fn auto_update<H: Host>(
-    host: &H,
-    config: CloudflareConfig,
-    session_id: Option<&str>,
-) -> CloudflareConfig {
-    let _ = store::put(host, NAMESPACE, CONFIG_KEY, &config).await;
-    if let Some(sid) = session_id {
-        set_loop_phase(host, sid, "Updating Cloud worker...").await;
-    }
-    mark_updating(host).await;
-    match deploy_and_persist(host, config.clone(), false).await {
-        Ok(updated) => updated.config,
-        Err(err) => {
-            restore_after_failed_update(host, &config, &err.message).await;
-            config
-        }
     }
 }
 

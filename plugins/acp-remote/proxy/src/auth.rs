@@ -33,6 +33,7 @@ const STATUS_TIMEOUT_SECS: u64 = 10;
 const INSTALL_TIMEOUT_SECS: u64 = 180;
 
 pub(crate) struct AuthAttemptRecord {
+    pub command_guard: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
     pub snapshot: AcpAuthAttempt,
     pub output: String,
     pub stdin: Option<ChildStdin>,
@@ -102,7 +103,8 @@ async fn probe_cli_status(
         .env("BROWSER", "none")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     apply_saved_env(&mut cmd, &harness.id);
     let output = tokio::time::timeout(Duration::from_secs(STATUS_TIMEOUT_SECS), cmd.output()).await;
     match output {
@@ -149,6 +151,7 @@ pub(crate) async fn start_auth(
     if spec.challenge_kind == AcpAuthChallengeKind::Secret || spec.login_args.is_empty() {
         return Err("Harness uses secret key authentication rather than interactive login".to_owned());
     }
+    let command_guard = state.command_lock(&req.harness.command).read_owned().await;
     ensure_cli_installed(&req.harness.command, &spec).await?;
     let attempt_id = format!("auth_{}", random_hex_secret()?);
     let timeout_secs = req.timeout_secs.unwrap_or(DEFAULT_AUTH_TIMEOUT_SECS).clamp(30, 900);
@@ -169,6 +172,7 @@ pub(crate) async fn start_auth(
         detail: Some("Starting sign-in...".to_owned()),
     };
     let record = Arc::new(Mutex::new(AuthAttemptRecord {
+        command_guard: Some(Arc::new(command_guard)),
         snapshot: snapshot.clone(),
         output: String::new(),
         stdin,
@@ -193,7 +197,10 @@ pub(crate) async fn poll_auth(state: &ProxyState, attempt_id: &str) -> Result<Ac
     let Some(record) = state.get_auth_attempt(attempt_id).await else {
         return Err("Auth attempt not found or expired".to_owned());
     };
-    let remote = record.lock().await.remote_oauth.clone();
+    let (_reader, remote) = {
+        let guard = record.lock().await;
+        (guard.command_guard.clone(), guard.remote_oauth.clone())
+    };
     if let Some(remote) = remote {
         let mut snap = record.lock().await.snapshot.clone();
         if snap.state == AcpAuthState::Pending {
@@ -202,6 +209,7 @@ pub(crate) async fn poll_auth(state: &ProxyState, attempt_id: &str) -> Result<Ac
             guard.snapshot = snap.clone();
             if snap.state != AcpAuthState::Pending {
                 guard.remote_oauth = None;
+                guard.command_guard = None;
             }
         }
         return Ok(snap);
@@ -223,7 +231,10 @@ pub(crate) async fn respond_auth(
     let Some(record) = state.get_auth_attempt(attempt_id).await else {
         return Err("Auth attempt not found or expired".to_owned());
     };
-    let remote = record.lock().await.remote_oauth.clone();
+    let (_reader, remote) = {
+        let guard = record.lock().await;
+        (guard.command_guard.clone(), guard.remote_oauth.clone())
+    };
     if let Some(remote) = remote {
         return respond_remote_oauth(state, &record, &remote, trimmed).await;
     }
@@ -248,6 +259,7 @@ async fn respond_remote_oauth(
     guard.snapshot = snap.clone();
     if snap.state != AcpAuthState::Pending {
         guard.remote_oauth = None;
+        guard.command_guard = None;
     }
     Ok(snap)
 }
@@ -354,7 +366,7 @@ pub(crate) async fn cancel_auth(state: &ProxyState, attempt_id: &str) -> bool {
     let Some(record) = state.remove_auth_attempt(attempt_id).await else {
         return false;
     };
-    let remote = {
+    let (_reader, remote) = {
         let mut guard = record.lock().await;
         guard.stdin = None;
         if let Some(tx) = guard.cancel_tx.take() {
@@ -363,7 +375,7 @@ pub(crate) async fn cancel_auth(state: &ProxyState, attempt_id: &str) -> bool {
         if let Some(child) = guard.child.as_mut() {
             let _ = child.kill().await;
         }
-        guard.remote_oauth.take()
+        (guard.command_guard.take(), guard.remote_oauth.take())
     };
     if let Some(remote) = remote {
         integrations::cancel_remote_oauth(state, &remote).await;
@@ -409,7 +421,8 @@ pub(crate) async fn logout_auth(req: &AcpProxyAuthStatusReq) -> Result<AcpAuthSt
                 .env("NO_COLOR", "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
             let _ =
                 tokio::time::timeout(Duration::from_secs(STATUS_TIMEOUT_SECS), cmd.status()).await;
         }
@@ -487,7 +500,8 @@ pub(crate) async fn ensure_cli_installed_with(
         .env("NONINTERACTIVE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(INSTALL_TIMEOUT_SECS), cmd.output())
         .await
         .map_err(|_| format!("Installing `{program}` timed out"))?
@@ -742,6 +756,7 @@ pub(crate) async fn refresh_attempt_exit(record: &Arc<Mutex<AuthAttemptRecord>>)
         guard.stdin = None;
         guard.snapshot.state = AcpAuthState::Error;
         guard.snapshot.detail = Some("Sign-in timed out".to_owned());
+        guard.command_guard = None;
         return;
     }
     let status = match guard.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
@@ -750,6 +765,7 @@ pub(crate) async fn refresh_attempt_exit(record: &Arc<Mutex<AuthAttemptRecord>>)
     };
     guard.child = None;
     guard.stdin = None;
+    guard.command_guard = None;
     update_snapshot_from_output(&mut guard);
     if status.success() {
         guard.snapshot.state = AcpAuthState::SignedIn;

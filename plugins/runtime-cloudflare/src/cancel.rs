@@ -55,6 +55,13 @@ pub(crate) fn begin_local_turn(session_id: &str) -> LocalTurnGuard {
     }
 }
 
+pub(crate) fn has_active_turns() -> bool {
+    !ACTIVE_TURNS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_empty()
+}
+
 pub(crate) fn is_local_turn_active(session_id: &str) -> bool {
     ACTIVE_TURNS
         .lock()

@@ -86,7 +86,7 @@ async fn deploy<H: Host>(
             ));
         }
     }
-    record.claim(host).await?;
+    record.claim_if_idle(host, &config).await?;
     let token = if initial {
         config.api_token.as_deref()
     } else {

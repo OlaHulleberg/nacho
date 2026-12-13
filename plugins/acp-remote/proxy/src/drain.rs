@@ -19,16 +19,28 @@ pub(crate) async fn begin(State(state): State<ProxyState>, headers: HeaderMap) -
     if state.token.is_none() || !crate::is_authorized(&state, &headers) {
         return crate::unauthorized();
     }
+    let mut task = state.drain_task.lock().await;
     let Ok(guard) = state.admission.clone().try_write_owned() else {
         return StatusCode::CONFLICT.into_response();
     };
     if state.busy().await {
         return StatusCode::CONFLICT.into_response();
     }
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(30)).await;
+    *task = Some(tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
         drop(guard);
-    });
+    }));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+pub(crate) async fn abort(State(state): State<ProxyState>, headers: HeaderMap) -> Response {
+    if state.token.is_none() || !crate::is_authorized(&state, &headers) {
+        return crate::unauthorized();
+    }
+    if let Some(task) = state.drain_task.lock().await.take() {
+        task.abort();
+        let _ = task.await;
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 

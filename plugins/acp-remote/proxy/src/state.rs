@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 use nacho_contracts::acp_remote::{AcpMcpBinding, AcpProxyTurnReq};
 use tokio::io::{BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, oneshot};
 
 use crate::auth::AuthAttemptRecord;
 use crate::integrations::WarmIntegrationDaemon;
@@ -149,7 +149,6 @@ fn evict_excess_warm(sessions: &mut HashMap<String, SessionRecord>, keep_session
 
 pub(crate) struct ActiveTurn {
     pub cancel_tx: Option<oneshot::Sender<()>>,
-    pub active_command: Option<String>,
 }
 
 pub(crate) struct SessionRecord {
@@ -177,7 +176,8 @@ pub(crate) struct ProxyState {
     pub sessions: Arc<Mutex<HashMap<String, SessionRecord>>>,
     pub auth_attempts: Arc<Mutex<HashMap<String, Arc<Mutex<AuthAttemptRecord>>>>>,
     pub integration_daemons: Arc<Mutex<HashMap<String, WarmIntegrationDaemon>>>,
-    pub updating_harnesses: Arc<StdMutex<HashSet<String>>>,
+    command_locks: Arc<StdMutex<HashMap<String, Arc<RwLock<()>>>>>,
+    pub drain_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub last_global_activity: Arc<Mutex<Instant>>,
 }
 
@@ -207,7 +207,8 @@ impl ProxyState {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             auth_attempts: Arc::new(Mutex::new(HashMap::new())),
             integration_daemons: Arc::new(Mutex::new(HashMap::new())),
-            updating_harnesses: Arc::new(StdMutex::new(HashSet::new())),
+            command_locks: Arc::default(),
+            drain_task: Arc::default(),
             last_global_activity: Arc::new(Mutex::new(Instant::now())),
         })
     }
@@ -317,11 +318,21 @@ impl ProxyState {
         }
     }
 
+    pub(crate) fn command_lock(&self, command: &str) -> Arc<RwLock<()>> {
+        let mut locks = self
+            .command_locks
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks.entry(command.trim().to_owned()).or_default().clone()
+    }
+
     pub(crate) async fn register_turn(
         &self,
         req: &AcpProxyTurnReq,
         cancel_tx: oneshot::Sender<()>,
-    ) {
+    ) -> OwnedRwLockReadGuard<()> {
+        let reader = self.command_lock(&req.harness.command).read_owned().await;
         let mut guard = self.sessions.lock().await;
         let session_idle = Duration::from_secs(req.idle_timeout_secs.max(60)).min(self.idle_timeout);
         let entry = guard
@@ -338,31 +349,16 @@ impl ProxyState {
         entry.active_mcp = req.mcp.clone();
         entry.active_turn = Some(ActiveTurn {
             cancel_tx: Some(cancel_tx),
-            active_command: Some(req.harness.command.clone()),
         });
+        reader
     }
 
-    pub(crate) async fn evict_warm_for_harness(
-        &self,
-        harness_id: &str,
-        command: &str,
-    ) -> Result<(), String> {
+    pub(crate) async fn evict_warm_for_harness(&self, harness_id: &str, command: &str) {
         let mut acp_victims: Vec<WarmAcpProcess> = Vec::new();
         let mut cli_victims: Vec<WarmCliProcess> = Vec::new();
         let mut rpc_victims: Vec<WarmRpcProcess> = Vec::new();
         {
             let mut guard = self.sessions.lock().await;
-            let busy = guard.values().any(|rec| {
-                rec.active_turn
-                    .as_ref()
-                    .and_then(|turn| turn.active_command.as_deref())
-                    == Some(command)
-            });
-            if busy {
-                return Err(format!(
-                    "Cannot update `{command}` while an active turn is running"
-                ));
-            }
             for rec in guard.values_mut() {
                 if rec.warm_acp.as_ref().is_some_and(|p| p.command == command)
                     && let Some(p) = rec.warm_acp.take()
@@ -393,7 +389,6 @@ impl ProxyState {
         if let Some(mut daemon) = self.integration_daemons.lock().await.remove(harness_id) {
             let _ = daemon.child.kill().await;
         }
-        Ok(())
     }
 
     pub(crate) async fn clear_turn(&self, session_id: &str) {
@@ -463,7 +458,7 @@ impl ProxyState {
             });
         }
         sweep_stale_temp_files(self.idle_timeout);
-        if self.exit_on_idle && empty && !auth_busy {
+        if self.exit_on_idle && empty && !auth_busy && !self.commands_busy() {
             let last = *self.last_global_activity.lock().await;
             return now.duration_since(last) >= self.idle_timeout;
         }
@@ -473,6 +468,15 @@ impl ProxyState {
     pub(crate) async fn busy(&self) -> bool {
         self.sessions.lock().await.values().any(|rec| rec.active_turn.is_some())
             || self.reap_expired_auth_attempts(Instant::now()).await
+            || self.commands_busy()
+    }
+
+    fn commands_busy(&self) -> bool {
+        self.command_locks
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .values()
+            .any(|lock| lock.try_write().is_err())
     }
 
     async fn reap_expired_auth_attempts(&self, now: Instant) -> bool {
@@ -486,18 +490,11 @@ impl ProxyState {
         let mut expired_ids = Vec::new();
         let mut active_pending = false;
         for (id, rec) in attempts {
-            let mut guard = rec.lock().await;
+            crate::auth::refresh_attempt_exit(&rec).await;
+            let guard = rec.lock().await;
             if now >= guard.expires_at {
-                if let Some(child) = guard.child.as_mut() {
-                    let _ = child.kill().await;
-                }
-                guard.child = None;
-                guard.stdin = None;
                 expired_ids.push(id);
-            } else if guard.child.is_some()
-                || (guard.remote_oauth.is_some()
-                    && guard.snapshot.state == nacho_contracts::acp_remote::AcpAuthState::Pending)
-            {
+            } else if guard.snapshot.state == nacho_contracts::acp_remote::AcpAuthState::Pending {
                 active_pending = true;
             }
         }

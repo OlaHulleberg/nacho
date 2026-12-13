@@ -1,6 +1,4 @@
-use std::collections::HashSet;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -18,28 +16,26 @@ const VERSION_PROBE_TIMEOUT_SECS: u64 = 5;
 const UPDATE_TIMEOUT_SECS: u64 = 180;
 const MAX_OUTPUT_BYTES: usize = 4_096;
 
-struct HarnessUpdateGuard {
-    lock: Arc<StdMutex<HashSet<String>>>,
-    harness_id: String,
+#[derive(Debug)]
+pub(crate) enum UpdateError {
+    Busy,
+    Failed(String),
 }
 
-impl HarnessUpdateGuard {
-    fn acquire(lock: &Arc<StdMutex<HashSet<String>>>, harness_id: &str) -> Result<Self, String> {
-        let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-        if !guard.insert(harness_id.to_owned()) {
-            return Err(format!("Update already in progress for `{harness_id}`"));
-        }
-        Ok(Self {
-            lock: Arc::clone(lock),
-            harness_id: harness_id.to_owned(),
-        })
+impl From<String> for UpdateError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
     }
 }
 
-impl Drop for HarnessUpdateGuard {
-    fn drop(&mut self) {
-        let mut guard = self.lock.lock().unwrap_or_else(|err| err.into_inner());
-        guard.remove(&self.harness_id);
+impl axum::response::IntoResponse for UpdateError {
+    fn into_response(self) -> axum::response::Response {
+        use axum::http::StatusCode;
+        let (status, message) = match self {
+            Self::Busy => (StatusCode::CONFLICT, "Harness is busy".to_owned()),
+            Self::Failed(message) => (StatusCode::BAD_REQUEST, message),
+        };
+        (status, axum::Json(serde_json::json!({"error": message}))).into_response()
     }
 }
 
@@ -115,7 +111,7 @@ fn interpret_version_output(
 pub(crate) async fn update_harness(
     state: &ProxyState,
     req: &AcpProxyUpdateReq,
-) -> Result<AcpProxyUpdateRes, String> {
+) -> Result<AcpProxyUpdateRes, UpdateError> {
     let update_cmd = req
         .harness
         .update
@@ -131,13 +127,16 @@ pub(crate) async fn run_install_or_update(
     state: &ProxyState,
     harness: &AcpHarnessProfile,
     command: &str,
-) -> Result<AcpProxyUpdateRes, String> {
-    let _guard = HarnessUpdateGuard::acquire(&state.updating_harnesses, &harness.id)?;
+) -> Result<AcpProxyUpdateRes, UpdateError> {
+    let _guard = state
+        .command_lock(&harness.command)
+        .try_write_owned()
+        .map_err(|_| UpdateError::Busy)?;
     state
         .evict_warm_for_harness(&harness.id, &harness.command)
-        .await?;
+        .await;
     let output = run_update_shell(harness, command).await;
-    let _ = state
+    state
         .evict_warm_for_harness(&harness.id, &harness.command)
         .await;
     let tail = output?;

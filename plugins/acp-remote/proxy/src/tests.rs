@@ -15,7 +15,7 @@ use crate::cli_stream;
 use crate::state::ProxyState;
 use crate::{is_authorized, validate_bind_auth};
 
-fn sample_req(
+pub(crate) fn sample_req(
     command: &str,
     protocol: AcpProtocol,
     launch: AcpHarnessLaunchSpec,
@@ -1218,11 +1218,11 @@ async fn proxy_version_check_and_update_with_temp_shim_cli() {
 
     let (tx, _rx) = tokio::sync::oneshot::channel();
     let busy_req = sample_req(&harness.command, AcpProtocol::CliJsonStream, harness.launch.clone());
-    state.register_turn(&busy_req, tx).await;
+    let _reader = state.register_turn(&busy_req, tx).await;
     let err = crate::version::update_harness(&state, &AcpProxyUpdateReq { harness })
         .await
         .unwrap_err();
-    assert!(err.contains("active turn"), "unexpected err: {err}");
+    assert!(matches!(err, crate::version::UpdateError::Busy));
     state.clear_turn(&busy_req.session_id).await;
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1537,11 +1537,12 @@ async fn authenticated_drain_waits_for_turn_and_excludes_new_work() {
     headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer test"));
     let req = sample_req("test", AcpProtocol::CliJsonStream, AcpHarnessLaunchSpec::default());
     let (tx, _rx) = tokio::sync::oneshot::channel();
-    state.register_turn(&req, tx).await;
+    let reader = state.register_turn(&req, tx).await;
     let drain = || crate::drain::begin(axum::extract::State(state.clone()), headers.clone());
     assert_eq!(drain().await.status(), 409);
     assert!(state.admission.try_read().is_ok());
     state.clear_turn(&req.session_id).await;
+    drop(reader);
     let in_flight = state.admission.read().await;
     assert_eq!(drain().await.status(), 409);
     drop(in_flight);
@@ -1606,7 +1607,9 @@ async fn explicit_integration_install_runs_even_when_cli_exists() {
     let error = crate::integrations::install_harness(&state, &AcpProxyInstallReq { harness })
         .await
         .unwrap_err();
-    assert!(error.contains("migration failed"), "{error}");
+    assert!(
+        matches!(error, crate::version::UpdateError::Failed(msg) if msg.contains("migration failed"))
+    );
 }
 
 #[tokio::test]
@@ -1639,3 +1642,4 @@ async fn integration_oauth_uses_form_answer_and_pasted_callback() {
 }
 
 mod complete;
+pub(crate) mod safety;

@@ -1874,3 +1874,41 @@ fn cloud_list_retains_harnesses_on_timeout_and_refreshes_after_mutation() {
 }
 
 mod complete;
+
+#[test]
+fn managed_cli_conflict_defers_without_losing_the_available_update() {
+    use nacho_contracts::acp_remote::AcpUpdatePhase;
+    use serde_json::json;
+
+    let host = setup_updatable_host();
+    let available = sample_version_status("demo-cli", "1.0.0", "2.0.0", AcpUpdatePhase::Idle);
+    let statuses = BTreeMap::from([("http:demo-cli", available)]);
+    block_on(crate::store::put(
+        &host,
+        crate::manifest::NAMESPACE,
+        "version_statuses",
+        &statuses,
+    ))
+    .unwrap();
+    *host.update_response.lock().unwrap() = Some(HttpResponse {
+        status: 409,
+        headers: BTreeMap::new(),
+        body: String::new(),
+    });
+    let action = |method| {
+        block_on(api::dispatch(
+            &host,
+            crate::manifest::UPDATE_SERVICE,
+            method,
+            json!({"id":"demo-cli","background":true}),
+        ))
+        .unwrap()
+    };
+    assert_eq!(action("list")[0]["auto_update"], true);
+    let result = action("apply");
+    assert_eq!(result["outcome"], "deferred_busy");
+    assert_eq!(result["ok"], true);
+    assert_eq!(host.update_calls.lock().unwrap().len(), 1);
+    assert_eq!(action("list")[0]["status"], "available");
+    assert_eq!(action("list")[0]["can_apply"], true);
+}

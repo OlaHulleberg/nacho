@@ -206,3 +206,88 @@ fn failed_refresh_retries_immediately_and_preserves_the_last_success() {
     );
     assert_eq!(fetch_count(&host), 3);
 }
+
+fn background(host: &FakeHost, method: &str) -> Value {
+    block_on(api::dispatch(
+        host,
+        UPDATE_SERVICE,
+        method,
+        json!({"id":"proxy","background":true}),
+    ))
+    .unwrap()
+}
+
+#[test]
+fn inactive_background_check_and_apply_never_wake_or_probe_the_vm() {
+    let host = FakeHost::default();
+    ensure(&host);
+    host.http_log.lock().unwrap().clear();
+    *host.last_health_timeout_ms.lock().unwrap() = None;
+    for state in ["sleeping", "stopped", "archived"] {
+        for method in ["check", "apply"] {
+            host.acp_state_sequence.lock().unwrap().push(state.into());
+            assert_eq!(background(&host, method)["outcome"], "skipped");
+        }
+    }
+    assert!(host.last_health_timeout_ms.lock().unwrap().is_none());
+    assert!(
+        host.http_log
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(method, _, _)| method == "GET")
+    );
+    assert_eq!(*host.resumed.lock().unwrap(), 0);
+    assert!(!*host.stopped.lock().unwrap());
+}
+
+#[test]
+fn active_background_apply_defers_live_identity_and_never_restarts_on_timeout() {
+    let host = FakeHost::default();
+    ensure(&host);
+    *host.release.lock().unwrap() = Some(manifest("abcdef123456", "0.1.3"));
+    host.vm_cmd_responses
+        .lock()
+        .unwrap()
+        .push(json!({"exitCode":75}));
+    assert_eq!(background(&host, "apply")["outcome"], "deferred_busy");
+    *host.fail_first_cmd_504.lock().unwrap() = true;
+    assert_eq!(background(&host, "apply")["outcome"], "failed");
+    assert_eq!(*host.resumed.lock().unwrap(), 0);
+    assert!(!*host.stopped.lock().unwrap());
+    assert_eq!(host.vm_commands.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn rollback_aborts_only_a_successful_drain() {
+    let code = concat!(
+        "import http.client, sys, atexit\nspec = dict(defer_if_busy=True)\n",
+        "from unittest.mock import Mock\n",
+        "request = Mock()\n",
+        include_str!("../drain.py"),
+        r#"
+http.client.HTTPConnection = Mock()
+proxy_request.return_value = 409
+try:
+    request(1, "test", drain=True)
+except SystemExit as error:
+    assert error.code == 75
+else:
+    raise AssertionError("expected deferral")
+atexit._run_exitfuncs()
+http.client.HTTPConnection.assert_not_called()
+proxy_request.return_value = 204
+assert request(1, "test", drain=True) == 204
+atexit._run_exitfuncs()
+http.client.HTTPConnection.return_value.request.assert_called_once_with(
+    "POST", "/v1/drain/abort", headers={"Authorization": "Bearer test"})
+"#
+    );
+    assert!(
+        std::process::Command::new("python3")
+            .args(["-I", "-c", code])
+            .status()
+            .unwrap()
+            .success()
+    );
+}

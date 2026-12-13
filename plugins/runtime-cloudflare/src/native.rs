@@ -108,7 +108,15 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
             api::mount(&host).await.map_err(kernel_error)?;
-            self.spawn_startup_update_if_needed(ctx).await;
+            if let Ok(config) = api::load_config(&host).await
+                && config.observed.is_none()
+                && let Ok(guard) = self.update_lock.clone().try_lock_owned()
+            {
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    update::observe_legacy(&host, config).await;
+                });
+            }
             Ok(())
         })
     }
@@ -153,9 +161,6 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
                 && let Some(update_out) = self.try_update_action(ctx.clone(), method, &value).await?
             {
                 return Ok(update_out);
-            }
-            if service == SERVICE && method == "run_turn" {
-                self.wait_for_active_update(&ctx, &value).await;
             }
             let session_to_clear = session_for_invalidation(method, &value);
             let clear_all = method == "sign_out" || method == "sleep_all";
@@ -214,21 +219,6 @@ impl RuntimeCloudflareNativePlugin {
         Ok(Some(Payload::json(&out)?))
     }
 
-    async fn spawn_startup_update_if_needed(&self, ctx: Context) {
-        let host = ContextHost::new(ctx.clone());
-        let Ok(config) = api::load_config(&host).await else {
-            return;
-        };
-        let Ok(guard) = self.update_lock.clone().try_lock_owned() else {
-            return;
-        };
-        tokio::spawn(async move {
-            let _guard = guard;
-            let bg_host = ContextHost::new(ctx);
-            let _ = update::ensure_worker_current(&bg_host, config, None).await;
-        });
-    }
-
     async fn start_background_update(&self, ctx: Context) -> Result<UiActionRes, HostError> {
         let Ok(guard) = self.update_lock.clone().try_lock_owned() else {
             return Ok(UiActionRes {
@@ -251,16 +241,6 @@ impl RuntimeCloudflareNativePlugin {
         })
     }
 
-    async fn wait_for_active_update(&self, ctx: &Context, value: &Value) {
-        if self.update_lock.try_lock().is_ok() {
-            return;
-        }
-        if let Some(sid) = value.get("session_id").and_then(Value::as_str) {
-            let host = ContextHost::new(ctx.clone());
-            api::set_loop_phase(&host, sid, "Updating Cloud worker...").await;
-        }
-        let _guard = self.update_lock.lock().await;
-    }
     async fn try_cached(
         &self,
         ctx: Context,

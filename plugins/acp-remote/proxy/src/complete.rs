@@ -24,6 +24,7 @@ pub(crate) async fn handle(
 }
 
 pub(crate) async fn respond(state: &ProxyState, mut req: AcpProxyTurnReq) -> Response {
+    let _guard = state.command_lock(&req.harness.command).read_owned().await;
     req.ephemeral = true;
     req.fresh = true;
     req.external_session_id = None;

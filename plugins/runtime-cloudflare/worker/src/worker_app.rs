@@ -216,7 +216,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
     if req.method().as_ref() == "GET" && path == "/health" {
         return Response::from_json(&json!({
             "ok": true,
-            "capabilities": ["pool_revisions_v1","boat_inventory_v1"],
+            "capabilities": ["pool_revisions_v1","boat_inventory_v1","pool_busy_v1"],
             "worker_api": WORKER_API_VERSION,
             "release": release(),
             "version": env!("CARGO_PKG_VERSION"),
@@ -233,6 +233,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
 #[durable_object(alarm)]
 pub struct NachoSessionDo {
     role: Role,
+    last_turn: std::cell::Cell<Option<u64>>,
     origin: Arc<std::sync::OnceLock<String>>,
     kernel: Mutex<Option<Kernel>>,
     alarms: Arc<alarm::Owner>,
@@ -284,6 +285,7 @@ impl NachoSessionDo {
     ) -> Result<Response, KernelError> {
         let mut turn: RunTurnReq = read_json(req).await?;
         turn.session_id = session_id.to_owned();
+        let _heartbeat = crate::busy::heartbeat(&self.env);
         let _guard = self.hub.begin_turn(session_id);
         let output = kernel
             .call_service(services::LOOP, "run_turn", Payload::json(&turn)?)
@@ -304,7 +306,9 @@ impl NachoSessionDo {
         let kernel = kernel.clone();
         let hub = self.hub.clone();
         let sid = session_id.to_owned();
+        let heartbeat = crate::busy::heartbeat(&self.env);
         self.state.wait_until(async move {
+            let _heartbeat = heartbeat;
             let _guard = hub.begin_turn(&sid);
             let frame = run_loop_frame(&kernel, method, payload).await;
             let _ = tx.unbounded_send(Ok(sse_frame(&frame)));
@@ -356,6 +360,7 @@ impl NachoSessionDo {
     ) -> Result<Response, KernelError> {
         let mut resume: ResumeReq = read_json(req).await?;
         resume.session_id = session_id.to_owned();
+        let _heartbeat = crate::busy::heartbeat(&self.env);
         let _guard = self.hub.begin_turn(session_id);
         let output = kernel
             .call_service(services::LOOP, "resume", Payload::json(&resume)?)
@@ -620,6 +625,26 @@ impl NachoSessionDo {
 
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
+        if self.role == Role::Pool {
+            match (req.method().as_ref(), path.as_str()) {
+                ("POST", "/internal/turn-heartbeat") => {
+                    self.last_turn.set(Some(js_sys::Date::now() as u64));
+                    return json_response(&true, 200);
+                }
+                ("GET", "/pool/busy") => {
+                    let leases = self.alarms.busy().await?;
+                    let busy = leases
+                        || crate::busy::recent(self.last_turn.get(), js_sys::Date::now() as u64);
+                    let mut response = json_response(&json!({"busy":busy}), 200)?;
+                    response
+                        .headers_mut()
+                        .set("cache-control", "no-store")
+                        .map_err(worker_failure)?;
+                    return Ok(response);
+                }
+                _ => {}
+            }
+        }
         if self.role == Role::Pool && path == "/internal/workspace-proof" {
             return pool::workspace_proof(&self.kernel().await?, read_json(req).await?).await;
         }
@@ -794,6 +819,7 @@ impl DurableObject for NachoSessionDo {
         let role = Role::of(&state, &env);
         Self {
             role,
+            last_turn: Default::default(),
             origin: Arc::default(),
             kernel: Mutex::new(None),
             alarms: Arc::new(alarm::Owner::new(&state, &env, role == Role::Pool)),

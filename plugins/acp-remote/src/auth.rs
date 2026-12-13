@@ -512,6 +512,12 @@ where
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req)
         .await
         .map_err(ProxyPostError::Retryable)?;
+    if resp.status == 409 && path == "/v1/update" {
+        return Err(ProxyPostError::Fatal(HostError::new(
+            "acp_update_busy",
+            "CLI is busy. Retry when idle.",
+        )));
+    }
     if resp.status >= 400 {
         let err = build_proxy_http_error(resp.status, &resp.body);
         if is_retryable_status(resp.status) {
