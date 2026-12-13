@@ -1,3 +1,5 @@
+mod contrast;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Mutex;
@@ -121,7 +123,7 @@ fn toggle_mode_switches_to_editorial_light() {
     let theme = host.last_theme().expect("theme");
     assert_eq!(theme.patch.mode.as_deref(), Some("light"));
     assert_eq!(theme.patch.canvas.as_deref(), Some("#FDFCF9"));
-    assert_eq!(theme.patch.accent.as_deref(), Some("#C95326"));
+    assert_eq!(theme.patch.accent.as_deref(), Some("#9E3A09"));
 }
 
 #[test]
@@ -158,4 +160,30 @@ fn unknown_action_reports_failure() {
     #[allow(clippy::unwrap_used)]
     let response: UiActionRes = serde_json::from_value(value).unwrap();
     assert!(!response.ok);
+}
+
+#[test]
+fn switching_and_remounting_publish_one_base_patch_and_preserve_other_preferences() {
+    let host = FakeHost::default();
+    let key = ("ui_state".to_owned(), "studio".to_owned());
+    let overlay = json!({"open": true, "query": "draft"});
+    host.store.lock().unwrap().insert(
+        key.clone(),
+        json!({"theme_mode": "light", "overlay": overlay}),
+    );
+
+    block_on(api::mount(&host)).expect("initial mount");
+    assert!(toggle(&host).ok);
+    block_on(api::mount(&host)).expect("remount");
+
+    let themes = host.themes.lock().unwrap();
+    assert_eq!(themes.len(), 3);
+    for request in themes.iter() {
+        assert_eq!(request.plugin_id, crate::manifest::ID);
+        assert_eq!(request.priority, 0);
+    }
+    assert_eq!(themes[0].patch.canvas.as_deref(), Some("#FDFCF9"));
+    assert_eq!(themes[1].patch.canvas.as_deref(), Some("#121317"));
+    assert_eq!(themes[1].patch, themes[2].patch);
+    assert_eq!(host.store.lock().unwrap()[&key]["overlay"], overlay);
 }
