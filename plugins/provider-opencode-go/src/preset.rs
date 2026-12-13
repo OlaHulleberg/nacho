@@ -59,8 +59,6 @@ pub(crate) fn preset() -> ProviderPreset {
 
 fn fast_models() -> Vec<FastModelCandidate> {
     [
-        ("gpt-6-luna", 900),
-        ("claude-haiku-5-5", 800),
         ("deepseek-v4.1-flash-1017", 720),
         ("deepseek-v4.1-flash", 700),
         ("qwen3.8-flash", 600),
