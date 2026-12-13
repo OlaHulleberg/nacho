@@ -38,6 +38,7 @@ struct ThreadMeta<'a> {
     icons: &'a ThreadIcons,
     child_counts: &'a BTreeMap<String, usize>,
     running_ids: &'a BTreeSet<String>,
+    can_regenerate_title: bool,
     active_root_id: Option<&'a str>,
 }
 
@@ -49,6 +50,7 @@ struct ThreadListInput<'a> {
     projects: &'a ProjectView,
     icons: &'a ThreadIcons,
     running_ids: &'a BTreeSet<String>,
+    can_regenerate_title: bool,
 }
 
 pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
@@ -93,8 +95,8 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
     };
     navigation::apply_titles(&studio, &mut sessions);
     let mut root = if studio.sidebar_open {
-        let (icons, (updates, running_ids)) = join2(
-            ThreadIcons::load(host),
+        let ((icons, can_regenerate_title), (updates, running_ids)) = join2(
+            join2(ThreadIcons::load(host), title_service_active(host)),
             join2(
                 navigation::updates(host),
                 load_running_sessions(host, &sessions),
@@ -109,6 +111,7 @@ pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
             projects: &projects,
             icons: &icons,
             running_ids: &running_ids,
+            can_regenerate_title,
         };
         expanded_rail(host, &list_input, updates, dock).await
     } else {
@@ -173,6 +176,16 @@ async fn load_shell_views<H: Host>(host: &H) -> Vec<ShellViewExt> {
     call_json::<_, _, ShellExtRes>(host, "service.ui.shell", "list_extensions", &Value::Null)
         .await
         .map_or_else(|_| Vec::new(), |res| res.views)
+}
+
+async fn title_service_active<H: Host>(host: &H) -> bool {
+    host.call(services::KERNEL_CONTROL, "status", Value::Null)
+        .await
+        .is_ok_and(|status| {
+            status["active_services"]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|key| key == services::THREAD_TITLES))
+        })
 }
 
 async fn load_accounts<H: Host>(host: &H) -> ListAccountsRes {
@@ -409,6 +422,7 @@ fn build_thread_meta<'a>(
         icons: input.icons,
         child_counts,
         running_ids: effective_running,
+        can_regenerate_title: input.can_regenerate_title,
         active_root_id: active_root,
     }
 }
@@ -614,7 +628,7 @@ fn thread_card(meta: &ThreadMeta<'_>, session: &SessionMeta) -> UiNode {
             action_id: "select_session".to_owned(),
             payload: json!({ "session_id": &session.id }),
             children: vec![top_row, bottom_row],
-            context_menu: thread_context_menu(session),
+            context_menu: thread_context_menu(session, meta.can_regenerate_title),
         }],
     )
 }
@@ -646,7 +660,7 @@ fn thread_card_top(session: &SessionMeta, group_id: &str, selected: bool) -> UiN
     )
 }
 
-fn thread_context_menu(session: &SessionMeta) -> Vec<DropdownItem> {
+fn thread_context_menu(session: &SessionMeta, can_regenerate_title: bool) -> Vec<DropdownItem> {
     let mut items = vec![copy_id(session)];
     items.push(menu_action_item(ThreadMenuSpec {
         id: format!("ctx-rename-{}", session.id),
@@ -657,6 +671,17 @@ fn thread_context_menu(session: &SessionMeta) -> Vec<DropdownItem> {
         session_id: &session.id,
         divider: MenuDivider::None,
     }));
+    if can_regenerate_title {
+        items.push(menu_action_item(ThreadMenuSpec {
+            id: format!("ctx-regenerate-title-{}", session.id),
+            label: "Regenerate title",
+            icon: "refresh-cw",
+            tone: UiTone::Default,
+            action_id: "regenerate_title",
+            session_id: &session.id,
+            divider: MenuDivider::None,
+        }));
+    }
     if session.archived {
         items.push(menu_action_item(ThreadMenuSpec {
             id: format!("ctx-restore-thread-{}", session.id),

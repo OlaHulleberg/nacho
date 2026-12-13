@@ -1,5 +1,6 @@
 mod archive;
 mod search;
+mod titles;
 
 use nacho_contracts::services;
 use nacho_contracts::session::{DeleteSessionReq, SetArchivedReq};
@@ -83,6 +84,7 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "archive_session" | "unarchive_session" | "undo_archive" => {
             archive::change(host, &request).await?
         }
+        "regenerate_title" => titles::regenerate(host, &request.payload).await,
         "toggle_archived" => toggle_archived(host).await?,
         "delete_session" => delete_session(host, &request.payload).await?,
         "search_submit" | "search_next" | "search_previous" | "search_page" => {
@@ -116,19 +118,12 @@ async fn navigation<H: Host>(host: &H, req: &UiActionReq) -> Result<UiActionRes,
                 return Ok(failed("No thread selected".into()));
             };
             let field = ui.title_field(&id);
-            let title = req.payload["fields"][&field]
-                .as_str()
-                .or_else(|| req.payload["value"].as_str())
-                .unwrap_or_default()
-                .trim();
-            if title.is_empty() {
-                return Ok(failed("Enter a title".into()));
+            if let Err(message) = titles::save(host, &id, &field, &req.payload).await {
+                return Ok(failed(message));
             }
-            studio
-                .preferences
-                .entry("thread_titles")
-                .or_insert_with(|| json!({}))[&id] =
-                json!(title.chars().take(160).collect::<String>());
+            if let Some(Value::Object(names)) = studio.preferences.get_mut("thread_titles") {
+                names.remove(&id);
+            }
         }
         _ => {
             if req.action_id == "pick_thread" && id.is_some() {
