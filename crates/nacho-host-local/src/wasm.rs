@@ -291,11 +291,16 @@ impl WasmPluginInstance {
 
     fn concurrent_action(&self, service: &str, method: &str, input: &Payload) -> Option<String> {
         let methods = crate::server::concurrent_wasm_methods(&self.manifest, service);
-        if methods.is_empty() || !self.parallel_actions.load(Ordering::Acquire) {
+        let update_provider = service.starts_with(nacho_contracts::services::UPDATE_PROVIDER_PREFIX);
+        if methods.is_empty()
+            || (!update_provider && !self.parallel_actions.load(Ordering::Acquire))
+        {
             return None;
         }
         if !matches!(method, "ui_action" | "dispatch_action") {
-            return methods.contains(&method).then(|| method.to_owned());
+            return methods
+                .contains(&method)
+                .then(|| format!("{service}:{method}"));
         }
         #[derive(serde::Deserialize)]
         struct Action {

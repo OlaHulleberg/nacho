@@ -201,8 +201,14 @@ async fn retirement_timeout_cannot_pin_the_replacement_or_leak_the_old_store() -
     kernel.register_plugin(old, Payload::empty()).await?;
     pause();
     let k = kernel.clone();
-    let task =
-        tokio::spawn(async move { k.call_service(PROVIDER, "apply", Payload::empty()).await });
+    let task = tokio::spawn(async move {
+        k.call_service(
+            RUNTIME,
+            "ui_action",
+            Payload::json(&json!({"action_id":"update_item"}))?,
+        )
+        .await
+    });
     timeout(SHORT, probe.waiting.notified()).await?;
     kernel
         .replace_batch(vec![new], Arc::new(()), async { Ok(()) }, || Ok(()))
@@ -301,4 +307,35 @@ fn only_turn_actions_stream_and_only_managed_lists_use_the_interactive_lane() ->
         Some(Duration::from_secs(30))
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn update_provider_check_and_apply_bypass_an_occupied_primary_store() -> TestResult {
+    let (kernel, probe, loader) = setup().await?;
+    kernel
+        .register_plugin(loader.load_async(&fixture()?).await?, Payload::empty())
+        .await?;
+    pause();
+    let k = kernel.clone();
+    let stuck = tokio::spawn(async move {
+        k.call_service(
+            RUNTIME,
+            "ui_action",
+            Payload::json(&json!({"action_id":"update_item"}))?,
+        )
+        .await
+    });
+    timeout(SHORT, probe.waiting.notified()).await?;
+    let fast = Payload::json(&json!({"fast":true}))?;
+    for method in ["check", "apply"] {
+        let call = kernel.call_service(PROVIDER, method, fast.clone());
+        assert_eq!(timeout(SHORT, call).await??.parse_json::<String>()?, method);
+    }
+    assert!(!stuck.is_finished());
+    advance(Duration::from_secs(600)).await;
+    assert!(matches!(
+        timeout(SHORT, stuck).await??,
+        Err(KernelError::CallTimeout { .. })
+    ));
+    responsive(&kernel).await
 }
