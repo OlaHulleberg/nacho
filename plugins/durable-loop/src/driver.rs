@@ -638,13 +638,13 @@ async fn recover_model_error<H: Host>(
     checkpoint: &mut LoopCheckpoint,
     host_error: HostError,
 ) -> Result<(), HostError> {
+    if store::is_cancelled(host, &checkpoint.session_id).await {
+        return cancelled(host, checkpoint).await;
+    }
     let error = format!("model error: {}", host_error.message);
     machine::set_failed(checkpoint, &error);
     store::save(host, checkpoint).await?;
-    store::clear_stream(host, &checkpoint.session_id).await;
-    on_failure(host, checkpoint, &error, Some(&host_error.code)).await?;
-    store::finish_turn(host, &checkpoint.session_id).await;
-    Ok(())
+    on_failure(host, checkpoint, &error, Some(&host_error.code)).await
 }
 
 pub(crate) async fn cancelled<H: Host>(

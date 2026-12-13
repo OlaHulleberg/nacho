@@ -7,11 +7,11 @@ use nacho_contracts::session::{
     AppendEventReq, CreateSessionReq, ForkSessionReq, GetEventsReq, GetEventsRes, ListSessionsRes,
     SessionMeta,
 };
-use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
+use nacho_contracts::tools::CancelTurnReq;
 use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
 
-use crate::host::{Host, HostError, call_json, encode};
+use crate::host::{Host, HostError, call_json, call_void, encode};
 use crate::nodes::hash_id;
 use crate::pending;
 use crate::projects;
@@ -23,7 +23,10 @@ use super::attachments;
 use super::commands::{self, SlashOutcome};
 use super::{done, failed, failure, field, update};
 
-pub(super) async fn send_prompt<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+pub(super) async fn send_prompt<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
     let prompt = prompt_text(payload).unwrap_or_default();
     let images = prompt_images(payload);
     let files = attachments::prompt_attachments(payload);
@@ -33,11 +36,55 @@ pub(super) async fn send_prompt<H: Host>(host: &H, payload: &Value) -> Result<Ui
     run_prompt(host, &prompt, images, files).await
 }
 
-pub(super) async fn quick_prompt<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+pub(super) async fn quick_prompt<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    if let Some(seq) = payload["retry_seq"].as_u64() {
+        return retry(host, payload, seq).await;
+    }
     let Some(prompt) = state::payload_string(payload, "prompt") else {
         return Ok(failed("missing prompt".to_owned()));
     };
     run_prompt(host, &prompt, Vec::new(), Vec::new()).await
+}
+
+async fn retry<H: Host>(host: &H, payload: &Value, seq: u64) -> Result<UiActionRes, HostError> {
+    let mut studio = state::load(host).await?;
+    let Some(id) = studio
+        .selected_session_id
+        .as_deref()
+        .filter(|id| payload["session_id"] == *id)
+    else {
+        return Ok(failed("Return to the original thread to retry.".into()));
+    };
+    let request = GetEventsReq {
+        session_id: id.into(),
+        after_seq: 0,
+        limit: None,
+    };
+    let history: GetEventsRes = call_json(host, services::SESSION, "get_events", &request).await?;
+    if crate::chat::turn_running(host, Some(id)).await {
+        return Ok(failed("This request has already changed.".into()));
+    }
+    let Some(event) = crate::events::retry_source(&history.events, seq) else {
+        return Ok(failed("The original message is unavailable.".into()));
+    };
+    let input = Prompt {
+        text: event.payload["content"].as_str().unwrap_or_default(),
+        images: prompt_images(&event.payload),
+        files: attachments::prompt_attachments(&event.payload),
+    };
+    let resolved = providers::resolve_for_session(host, Some(id)).await;
+    if !resolved.ready || resolved.config.model.trim().is_empty() {
+        return needs_provider(host).await;
+    }
+    if !input.images.is_empty() && !resolved.supports_vision {
+        return Ok(failed(
+            "Choose a vision model to retry this message.".into(),
+        ));
+    }
+    dispatch_prompt(host, &mut studio, input, resolved).await
 }
 
 fn prompt_images(payload: &Value) -> Vec<ImageAttachment> {
@@ -65,47 +112,17 @@ async fn run_prompt<H: Host>(
     images: Vec<ImageAttachment>,
     files: Vec<AttachmentRef>,
 ) -> Result<UiActionRes, HostError> {
-    let mut draft_key = None;
-    let input = Prompt { text: prompt, images, files };
-    let result = submit_prompt(host, input, &mut draft_key).await;
-    if let Some(key) = draft_key {
-        pending::clear(host, &key).await;
-        let refreshed = state::emit_updated(host).await;
-        let response = result?;
-        refreshed?;
-        return Ok(response);
-    }
-    result
-}
-
-struct Prompt<'a> {
-    text: &'a str,
-    images: Vec<ImageAttachment>,
-    files: Vec<AttachmentRef>,
-}
-
-async fn submit_prompt<H: Host>(
-    host: &H,
-    input: Prompt<'_>,
-    draft_key: &mut Option<String>,
-) -> Result<UiActionRes, HostError> {
     let mut studio = state::load(host).await?;
     let selected = studio.selected_session_id.as_deref();
-    let steering = match selected {
-        Some(id) => is_turn_running(host, id).await,
-        None => false,
+    let steering = crate::chat::turn_running(host, selected).await;
+    let resolved = match selected {
+        Some(_) => providers::resolve_for_session(host, selected).await,
+        None => providers::resolve(host).await,
     };
-    if !steering && !input.text.starts_with('/') {
-        let key = selected.unwrap_or(pending::NEW_THREAD);
-        pending::save(host, key, input.text, &input.images, &input.files).await?;
-        *draft_key = Some(key.to_owned());
-        state::emit_updated(host).await?;
-    }
-    let resolved = providers::resolve(host).await;
-    if !resolved.ready {
+    if !resolved.ready || resolved.config.model.trim().is_empty() {
         return needs_provider(host).await;
     }
-    if !input.images.is_empty() && !resolved.supports_vision {
+    if !images.is_empty() && !resolved.supports_vision {
         let model = providers::split_model_display(&resolved.config.model).0;
         let msg = format!(
             "Model {model} does not support image attachments. Switch to a vision-capable model or remove the images."
@@ -115,14 +132,25 @@ async fn submit_prompt<H: Host>(
     if steering && let Some(session_id) = selected {
         let req = SteerReq {
             session_id: session_id.to_owned(),
-            content: input.text.to_owned(),
-            images: input.images,
-            attachments: input.files,
+            content: prompt.to_owned(),
+            images,
+            attachments: files,
             visible: true,
         };
         return steer_running_turn(host, &mut studio, req).await;
     }
-    start_turn(host, &mut studio, input, resolved, draft_key).await
+    let input = Prompt {
+        text: prompt,
+        images,
+        files,
+    };
+    start_turn(host, &mut studio, input, resolved).await
+}
+
+struct Prompt<'a> {
+    text: &'a str,
+    images: Vec<ImageAttachment>,
+    files: Vec<AttachmentRef>,
 }
 
 async fn start_turn<H: Host>(
@@ -130,11 +158,17 @@ async fn start_turn<H: Host>(
     studio: &mut StudioState,
     input: Prompt<'_>,
     resolved: providers::Resolved,
-    draft_key: &mut Option<String>,
 ) -> Result<UiActionRes, HostError> {
-    let Prompt { text: prompt, images, files } = input;
+    if !input.text.starts_with('/') {
+        return dispatch_prompt(host, studio, input, resolved).await;
+    }
+    let Prompt {
+        text: prompt,
+        images,
+        files,
+    } = input;
     let seed = title_seed(prompt, &images, &files);
-    let session_id = prepare_session(host, studio, &seed).await?;
+    let session_id = prepare_session(host, studio, &seed, &resolved).await?;
     let effective_prompt = match commands::run(host, &session_id, prompt).await {
         SlashOutcome::Send(text) => text,
         SlashOutcome::Failed(message) => {
@@ -144,36 +178,80 @@ async fn start_turn<H: Host>(
             return finish_handled_command(host, studio, session_id, banner).await;
         }
     };
-    studio.status_banner = None;
-    let previous = if draft_key.as_deref() != Some(&session_id) {
-        pending::save(host, &session_id, &effective_prompt, &images, &files).await?;
-        draft_key.replace(session_id.clone())
-    } else {
-        None
+    let input = Prompt {
+        text: &effective_prompt,
+        images,
+        files,
     };
-    let saved = state::save(host, studio).await;
-    if let Some(previous) = previous {
-        pending::clear(host, &previous).await;
+    dispatch_prompt(host, studio, input, resolved).await
+}
+
+async fn dispatch_prompt<H: Host>(
+    host: &H,
+    studio: &mut StudioState,
+    input: Prompt<'_>,
+    resolved: providers::Resolved,
+) -> Result<UiActionRes, HostError> {
+    let welcome = studio.selected_session_id.is_none();
+    if welcome {
+        pending::save(
+            host,
+            pending::NEW_THREAD,
+            input.text,
+            &input.images,
+            &input.files,
+        )
+        .await?;
     }
-    saved?;
-    state::emit_updated(host).await?;
+    let published = publish_prompt(host, studio, &input, &resolved).await;
+    if welcome {
+        pending::clear(host, pending::NEW_THREAD).await;
+    }
+    let (session_id, after_seq) = published?;
     let request = RunTurnReq {
         session_id,
-        prompt: effective_prompt,
-        images,
-        attachments: files,
+        prompt: input.text.into(),
+        images: input.images,
+        attachments: input.files,
         model_config: resolved.config,
         max_steps: 200,
         step_budget: None,
         supports_vision: Some(resolved.supports_vision),
         context_window: resolved.context_window,
     };
-    finish_turn_dispatch(host, studio, &request).await
+    let result = dispatch_turn(host, "run_turn", &request, &request.session_id, after_seq).await;
+    pending::clear(host, &request.session_id).await;
+    state::emit_updated(host).await?;
+    result
+}
+
+async fn publish_prompt<H: Host>(
+    host: &H,
+    studio: &mut StudioState,
+    input: &Prompt<'_>,
+    resolved: &providers::Resolved,
+) -> Result<(String, u64), HostError> {
+    let seed = title_seed(input.text, &input.images, &input.files);
+    let session_id = prepare_session(host, studio, &seed, resolved).await?;
+    let after_seq =
+        pending::save(host, &session_id, input.text, &input.images, &input.files).await?;
+    studio.status_banner = None;
+    let published = async {
+        state::save(host, studio).await?;
+        state::emit_updated(host).await
+    }
+    .await;
+    if let Err(error) = published {
+        pending::clear(host, &session_id).await;
+        return Err(error);
+    }
+    Ok((session_id, after_seq))
 }
 
 fn title_seed(prompt: &str, images: &[ImageAttachment], files: &[AttachmentRef]) -> String {
-    if !prompt.is_empty() {
-        return prompt.to_owned();
+    let title = crate::events::display_title(prompt);
+    if !title.is_empty() {
+        return title;
     }
     if let Some(img) = images.first() {
         return format!("Image: {}", img.name);
@@ -184,56 +262,63 @@ fn title_seed(prompt: &str, images: &[ImageAttachment], files: &[AttachmentRef])
         .unwrap_or_else(|| "Image".to_owned())
 }
 
-async fn finish_turn_dispatch<H: Host>(
+async fn dispatch_turn<H: Host, R: serde::Serialize>(
     host: &H,
-    studio: &mut StudioState,
-    request: &RunTurnReq,
+    method: &str,
+    request: &R,
+    session_id: &str,
+    after_seq: u64,
 ) -> Result<UiActionRes, HostError> {
-    let mut response = dispatch_turn(host, request).await?;
-    if !response.ok {
-        if let Some(msg) = response.message.take() {
-            ensure_inline_error(host, &request.session_id, &msg).await;
-        }
-        studio.status_banner = None;
-        state::save(host, studio).await?;
-    }
-    Ok(response)
-}
-
-async fn ensure_inline_error<H: Host>(host: &H, session_id: &str, message: &str) {
-    let req = GetEventsReq {
-        session_id: session_id.to_owned(),
-        after_seq: 0,
-        limit: None,
-    };
-    let already_recorded = call_json::<_, _, GetEventsRes>(host, services::SESSION, "get_events", &req)
-        .await
-        .ok()
-        .and_then(|res| res.events.last().map(|ev| ev.kind == "error"))
-        .unwrap_or(false);
-    if already_recorded {
-        return;
-    }
-    let clean = super::clean_error_message(message);
-    let append = AppendEventReq {
-        session_id: session_id.to_owned(),
-        kind: "error".to_owned(),
-        payload: json!({ "role": "system", "content": clean }),
-    };
-    let _ = call_json::<_, _, Value>(host, services::SESSION, "append_event", &append).await;
-}
-
-async fn is_turn_running<H: Host>(host: &H, session_id: &str) -> bool {
-    let req = TurnStatusReq {
-        session_id: session_id.to_owned(),
-    };
-    let status = match call_json::<_, _, TurnStatusRes>(host, services::RUNTIMES, "turn_status", &req).await {
+    let result = match call_json::<_, _, TurnRes>(host, services::RUNTIMES, method, request).await {
         Err(error) if runtime::unavailable(&error) => {
-            call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &req).await
+            call_json(host, services::LOOP, method, request).await
         }
         other => other,
     };
-    status.is_ok_and(|status| status.running)
+    match result {
+        Ok(turn) => Ok(done(encode(&turn)?)),
+        Err(error) => Ok(turn_failure(host, session_id, after_seq, error).await),
+    }
+}
+
+async fn turn_failure<H: Host>(
+    host: &H,
+    session_id: &str,
+    after_seq: u64,
+    error: HostError,
+) -> UiActionRes {
+    let req = GetEventsReq {
+        session_id: session_id.to_owned(),
+        after_seq,
+        limit: None,
+    };
+    let history =
+        call_json::<_, _, GetEventsRes>(host, services::SESSION, "get_events", &req).await;
+    let latest = history
+        .as_ref()
+        .ok()
+        .and_then(|res| res.events.last())
+        .filter(|ev| ev.seq > after_seq)
+        .map(|ev| ev.kind.as_str());
+    if latest == Some("cancelled") {
+        return done(json!({"session_id": session_id, "cancelled": true}));
+    }
+    let mut response = failure(error);
+    if latest != Some("error") {
+        let append = AppendEventReq {
+            session_id: session_id.to_owned(),
+            kind: "error".to_owned(),
+            payload: json!({ "role": "system", "content": response.message }),
+        };
+        if call_void(host, services::SESSION, "append_event", &append)
+            .await
+            .is_err()
+        {
+            return response;
+        }
+    }
+    response.message = None;
+    response
 }
 
 async fn steer_running_turn<H: Host>(
@@ -266,13 +351,35 @@ async fn prepare_session<H: Host>(
     host: &H,
     studio: &mut StudioState,
     prompt: &str,
+    resolved: &providers::Resolved,
 ) -> Result<String, HostError> {
-    let created = studio.selected_session_id.is_none();
-    let session_id = ensure_session(host, studio, prompt).await?;
-    if created {
-        bind_project(host, &session_id).await;
-        bind_runtime(host, &session_id).await;
+    if let Some(id) = &studio.selected_session_id {
+        return Ok(id.clone());
     }
+    let state = providers::get_state(host).await;
+    if !state.ready
+        || state.active_provider_id.is_empty()
+        || state.active_model != resolved.config.model
+    {
+        return Err(HostError::new(
+            "model_changed",
+            "Model selection changed. Review it and send again.",
+        ));
+    }
+    let session_id = create_session(host, prompt).await?;
+    providers::save_thread_model(
+        host,
+        &session_id,
+        &state.active_provider_id,
+        &resolved.config.model,
+        resolved.config.reasoning_effort,
+    )
+    .await?;
+    studio.selected_session_id = Some(session_id.clone());
+    studio.drawer = "closed".into();
+    studio.selected_file = None;
+    bind_project(host, &session_id).await;
+    bind_runtime(host, &session_id).await;
     Ok(session_id)
 }
 
@@ -300,23 +407,24 @@ async fn finish_handled_command<H: Host>(
 }
 
 async fn needs_provider<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    let previous = nacho_contracts::storage::KvPutReq {
+        namespace: state::NAMESPACE.into(),
+        key: "previous_view".into(),
+        value: json!(state::CHAT),
+    };
+    call_void(host, services::STORAGE, "kv_put", &previous).await?;
     update(host, |studio| {
-        studio.status_banner = Some("Connect a model provider first to run threads.".to_owned());
-        studio.active_view = "settings".to_owned();
+        studio.status_banner = Some(crate::chat::SETUP_MESSAGE.into());
+        studio.active_view = "settings".into();
+        studio.settings_tab = "agents".into();
+        studio.preferences.remove("focus");
     })
     .await?;
-    Ok(failed("connect a model provider first".to_owned()))
-}
-
-async fn dispatch_turn<H: Host>(host: &H, request: &RunTurnReq) -> Result<UiActionRes, HostError> {
-    match call_json::<_, _, TurnRes>(host, services::RUNTIMES, "run_turn", request).await {
-        Ok(turn) => Ok(done(encode(&turn)?)),
-        Err(error) if runtime::unavailable(&error) => {
-            let turn: TurnRes = call_json(host, services::LOOP, "run_turn", request).await?;
-            Ok(done(encode(&turn)?))
-        }
-        Err(error) => Ok(failure(error)),
-    }
+    Ok(UiActionRes {
+        ok: false,
+        message: None,
+        data: Value::Null,
+    })
 }
 
 pub(super) async fn resume<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
@@ -329,25 +437,10 @@ pub(super) async fn resume<H: Host>(host: &H) -> Result<UiActionRes, HostError> 
         session_id: session_id.clone(),
         step_budget: None,
     };
-    let mut response = dispatch_resume(host, &request).await?;
-    if !response.ok
-        && let Some(msg) = response.message.take()
-    {
-        ensure_inline_error(host, &session_id, &msg).await;
-    }
+    let after_seq = pending::last_sequence(host, &session_id).await;
+    let response = dispatch_turn(host, "resume", &request, &session_id, after_seq).await?;
     state::emit_updated(host).await?;
     Ok(response)
-}
-
-async fn dispatch_resume<H: Host>(host: &H, request: &ResumeReq) -> Result<UiActionRes, HostError> {
-    match call_json::<_, _, TurnRes>(host, services::RUNTIMES, "resume", request).await {
-        Ok(turn) => Ok(done(encode(&turn)?)),
-        Err(error) if runtime::unavailable(&error) => {
-            let turn: TurnRes = call_json(host, services::LOOP, "resume", request).await?;
-            Ok(done(encode(&turn)?))
-        }
-        Err(error) => Ok(failure(error)),
-    }
 }
 
 pub(super) async fn stop_turn<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
@@ -356,17 +449,27 @@ pub(super) async fn stop_turn<H: Host>(host: &H) -> Result<UiActionRes, HostErro
         return Ok(failed("no session selected".to_owned()));
     };
     let request = CancelTurnReq { session_id };
-    if let Err(error) =
-        call_json::<_, _, Value>(host, services::RUNTIMES, "cancel_turn", &request).await
-        && runtime::unavailable(&error)
+    let result = match host
+        .call(services::RUNTIMES, "cancel_turn", encode(&request)?)
+        .await
     {
-        let _ = call_json::<_, _, Value>(host, services::LOOP, "cancel_turn", &request).await;
+        Err(error) if runtime::unavailable(&error) => {
+            host.call(services::LOOP, "cancel_turn", encode(&request)?)
+                .await
+        }
+        other => other,
+    };
+    if let Err(error) = result {
+        return Ok(failure(error));
     }
     state::emit_updated(host).await?;
     Ok(done(Value::Null))
 }
 
-pub(super) async fn fork_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+pub(super) async fn fork_session<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
     let mut studio = state::load(host).await?;
     let Some(source) = studio.selected_session_id.clone() else {
         return Ok(failed("no session selected".to_owned()));
@@ -377,7 +480,11 @@ pub(super) async fn fork_session<H: Host>(host: &H, payload: &Value) -> Result<U
         .find(|session| session.id == source)
         .map_or_else(|| "Thread".to_owned(), |session| session.title.clone());
     let up_to_seq = payload.get("up_to_seq").and_then(Value::as_u64);
-    let id = hash_id("fork", &format!("{source}:{}:{up_to_seq:?}", sessions.len()));
+    let id = hash_id(
+        "fork",
+        &format!("{source}:{}:{up_to_seq:?}", sessions.len()),
+    );
+    let choice = providers::load_thread_model(host, &source).await?;
     let request = ForkSessionReq {
         source_session_id: source,
         new_session_id: id.clone(),
@@ -385,6 +492,16 @@ pub(super) async fn fork_session<H: Host>(host: &H, payload: &Value) -> Result<U
         up_to_seq,
     };
     let _: SessionMeta = call_json(host, services::SESSION, "fork_session", &request).await?;
+    if let Some(choice) = choice {
+        providers::save_thread_model(
+            host,
+            &id,
+            &choice.provider_id,
+            &choice.model,
+            choice.reasoning_effort,
+        )
+        .await?;
+    }
     studio.selected_session_id = Some(id.clone());
     studio.active_view = state::CHAT.to_owned();
     state::save(host, &studio).await?;
@@ -392,7 +509,10 @@ pub(super) async fn fork_session<H: Host>(host: &H, payload: &Value) -> Result<U
     Ok(done(json!({ "session_id": id })))
 }
 
-pub(super) async fn open_file<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+pub(super) async fn open_file<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
     let Some(path) = state::payload_string(payload, "path") else {
         return Ok(failed("missing path".to_owned()));
     };
@@ -406,15 +526,7 @@ pub(super) async fn open_file<H: Host>(host: &H, payload: &Value) -> Result<UiAc
     Ok(done(json!({ "path": path })))
 }
 
-
-async fn ensure_session<H: Host>(
-    host: &H,
-    studio: &mut StudioState,
-    prompt: &str,
-) -> Result<String, HostError> {
-    if let Some(id) = studio.selected_session_id.clone() {
-        return Ok(id);
-    }
+async fn create_session<H: Host>(host: &H, prompt: &str) -> Result<String, HostError> {
     let sessions = sessions(host).await;
     let id = hash_id("thread", &format!("turn:{}:{prompt}", sessions.len()));
     let request = CreateSessionReq {
@@ -422,7 +534,6 @@ async fn ensure_session<H: Host>(
         title: title_from(prompt),
     };
     let _: SessionMeta = call_json(host, services::SESSION, "create_session", &request).await?;
-    studio.selected_session_id = Some(id.clone());
     Ok(id)
 }
 
@@ -461,6 +572,160 @@ async fn bind_runtime<H: Host>(host: &H, session_id: &str) {
         session_id: session_id.to_owned(),
         runtime_id: target,
     };
-    let _ = call_json::<_, _, Value>(host, services::RUNTIMES, "set_thread_runtime", &request).await;
+    let _ =
+        call_json::<_, _, Value>(host, services::RUNTIMES, "set_thread_runtime", &request).await;
 }
 
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::host::HostFuture;
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    #[derive(Default)]
+    struct Fixture {
+        kv: Mutex<BTreeMap<(String, String), Value>>,
+        turns: Mutex<Vec<Value>>,
+        model: Mutex<String>,
+        events: Vec<Value>,
+    }
+
+    impl Fixture {
+        fn call_service(&self, method: &str, input: Value) -> Result<Value, HostError> {
+            let key = (input["namespace"].to_string(), input["key"].to_string());
+            let model = self.model.lock().unwrap();
+            let mut kv = self.kv.lock().unwrap();
+            match method {
+                "kv_get" => Ok(json!({"value":kv.get(&key)})),
+                "kv_put" => {
+                    kv.insert(key, input["value"].clone());
+                    Ok(Value::Null)
+                }
+                "kv_delete" => {
+                    kv.remove(&key);
+                    Ok(Value::Null)
+                }
+                "create_session" => {
+                    let preview = (
+                        json!("loop_pending_user").to_string(),
+                        json!("").to_string(),
+                    );
+                    assert!(kv.contains_key(&preview));
+                    Ok(input)
+                }
+                "get_events" => Ok(json!({"events":self.events})),
+                "get_state" => Ok(json!({
+                    "providers":[], "active_provider_id":"catalog-entry", "active_model":*model,
+                    "active_reasoning_effort":"high", "ready":!model.is_empty()
+                })),
+                "resolve_model" => Ok(json!({
+                    "config":{"model":input["model"].as_str().unwrap_or(&model),
+                        "provider":"shared-protocol", "reasoning_effort":"high"},
+                    "provider_label":"Fixture", "ready":!model.is_empty()
+                })),
+                "run_turn" => {
+                    self.turns.lock().unwrap().push(input.clone());
+                    Ok(
+                        json!({"session_id":input["session_id"], "turn_id":1, "step":1,
+                        "phase":{"phase":"completed","answer":"OK"}, "steps_executed":1}),
+                    )
+                }
+                _ => Err(HostError::new("unknown", method)),
+            }
+        }
+    }
+
+    impl Host for Fixture {
+        fn call<'a>(
+            &'a self,
+            _: &'a str,
+            method: &'a str,
+            input: Value,
+        ) -> HostFuture<'a, Result<Value, HostError>> {
+            Box::pin(async move { self.call_service(method, input) })
+        }
+
+        fn emit<'a>(&'a self, _: &'a str, _: Value) -> HostFuture<'a, Result<(), HostError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn run<F: Future>(future: F) -> F::Output {
+        let mut task = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match task.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn setup_rejection_routes_to_agents_without_staging_or_consuming_the_draft() {
+        let host = Fixture::default();
+        let studio = StudioState {
+            settings_tab: "appearance".into(),
+            ..Default::default()
+        };
+        run(state::save(&host, &studio)).unwrap();
+        let result = run(send_prompt(&host, &json!({"text":"keep me"}))).unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.message, None);
+        let studio = run(state::load(&host)).unwrap();
+        assert_eq!(studio.settings_tab, "agents");
+        assert_eq!(studio.active_view, "settings");
+        assert!(studio.selected_session_id.is_none());
+        let banner = crate::chat::banner(studio.status_banner.as_deref().unwrap());
+        assert!(json!(banner).to_string().contains("Return to draft"));
+        assert!(host.turns.lock().unwrap().is_empty());
+        assert!(run(pending::load(&host, None)).is_none());
+    }
+
+    #[test]
+    fn only_a_cancellation_from_this_dispatch_overrides_the_error() {
+        let host = Fixture {
+            events: vec![json!({"session_id":"thread","kind":"cancelled","seq":5,"payload":{}})],
+            ..Default::default()
+        };
+        let fail = |seq| {
+            run(turn_failure(
+                &host,
+                "thread",
+                seq,
+                HostError::new("transport", "EOF"),
+            ))
+        };
+        assert!(fail(4).ok);
+        assert!(!fail(5).ok);
+    }
+
+    #[test]
+    fn first_send_snapshots_provider_identity_and_preserves_the_prompt() {
+        let host = Fixture::default();
+        *host.model.lock().unwrap() = "one".into();
+        let text = "[Image: sample.png; ref=img_2] Check colors";
+        assert_eq!(title_seed(text, &[], &[]), "Check colors");
+        assert!(run(send_prompt(&host, &json!({"text":text}))).unwrap().ok);
+        let studio = run(state::load(&host)).unwrap();
+        assert_eq!(studio.drawer, "closed");
+        let id = studio.selected_session_id.unwrap();
+        assert!(run(pending::load(&host, None)).is_none());
+        assert!(run(pending::load(&host, Some(&id))).is_none());
+        let choice = run(providers::load_thread_model(&host, &id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(choice.provider_id, "catalog-entry");
+        assert_eq!(choice.model, "one");
+        assert_eq!(json!(choice.reasoning_effort), "high");
+        *host.model.lock().unwrap() = "two".into();
+        assert!(
+            run(send_prompt(&host, &json!({"text":"follow up"})))
+                .unwrap()
+                .ok
+        );
+        let turns = host.turns.lock().unwrap();
+        assert_eq!(turns[0]["prompt"], text);
+        assert_eq!(turns[1]["model_config"]["model"], "one");
+    }
+}

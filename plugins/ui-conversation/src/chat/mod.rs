@@ -11,8 +11,8 @@ use nacho_contracts::session::{GetEventsReq, GetEventsRes, ListSessionsRes, Sess
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, LayoutTransition, NodeStyle, SuggestGroup, SurfaceBg, TextSize,
-    UiNode, UiTone, WindowRegion,
+    Align, Axis, BorderSide, ButtonVariant, Justify, LayoutTransition, NodeStyle, SuggestGroup,
+    SurfaceBg, TextSize, UiActionReq, UiNode, UiTone, WindowRegion,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde::Deserialize;
@@ -29,6 +29,8 @@ use crate::runtime;
 use crate::state::{self, StudioState};
 
 use self::composer::{ComposerData, composer_surface, hero};
+
+pub(crate) const SETUP_MESSAGE: &str = "Draft kept. Connect a model, then return to send.";
 
 struct CachedEventUi {
     session_id: String,
@@ -225,7 +227,16 @@ struct StageInputs {
     pending: Option<PendingUser>,
     running: bool,
     turn_detail: Option<String>,
+    cancel_action: Option<UiActionReq>,
     has_file_store: bool,
+}
+
+async fn stage_providers<H: Host>(host: &H, studio: &StudioState) -> providers::ProvidersView {
+    let provider = &studio.selected_provider_id;
+    match &studio.selected_session_id {
+        Some(id) => providers::load_for_session(host, provider, Some(id.clone())).await,
+        None => providers::load(host, provider).await,
+    }
 }
 
 async fn load_stage_inputs<H: Host>(
@@ -241,8 +252,11 @@ async fn load_stage_inputs<H: Host>(
         join2(
             join2(load_sessions(host), runtime::view(host, sid)),
             join2(
-                providers::load(host, &studio.selected_provider_id),
-                join2(projects::load(host, sid), suggest::command_suggestions(host)),
+                stage_providers(host, studio),
+                join2(
+                    projects::load(host, sid),
+                    suggest::command_suggestions(host),
+                ),
             ),
         ),
         join2(
@@ -261,8 +275,12 @@ async fn load_stage_inputs<H: Host>(
         projects,
         slash,
         loaded_events,
-        running: status.running || pending.is_some(),
-        turn_detail: pending.as_ref().map(|_| "Starting...".to_owned()).or(status.detail),
+        running: status.turn.running,
+        cancel_action: status.cancel_action,
+        turn_detail: pending
+            .as_ref()
+            .map(|_| "Starting...".to_owned())
+            .or(status.turn.detail),
         pending,
         has_file_store,
     })
@@ -274,20 +292,25 @@ pub(crate) async fn stage_with_frame<H: Host>(
     let studio = state::load(host).await?;
     let inputs = load_stage_inputs(host, &studio).await?;
     let (stream_draft, exec_draft) = load_live_drafts(host, &studio, inputs.running).await;
-    let has_messages = inputs.loaded_events.has_events() || stream_draft.is_some() || inputs.running;
+    let has_messages =
+        inputs.loaded_events.has_events() || inputs.pending.is_some() || inputs.running;
     let (files, git) = load_thread_extras(host, &studio, &inputs.projects, has_messages).await?;
     let (header_extra, composer_top) = join2(
         shell_slot(host, "header_extra"),
         shell_slot(host, "composer_top"),
     )
     .await;
-    let drawer_nodes = if has_messages && !studio.focused() && is_drawer_open(&studio.drawer) {
+    let drawer_nodes = if has_messages
+        && studio.selected_session_id.is_some()
+        && !studio.focused()
+        && is_drawer_open(&studio.drawer)
+    {
         shell_slot(host, "right_drawer").await
     } else {
         Vec::new()
     };
     let live = LiveDraftState {
-        phase: if inputs.running {
+        phase: if inputs.running || inputs.pending.is_some() {
             LivePhase::Running
         } else {
             LivePhase::Idle
@@ -364,7 +387,7 @@ fn finalize_chat_stage(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
     if let Some(draft) = ctx.inputs.pending {
         history_nodes.push(events::pending_message(draft));
     }
-    let dock_node = dock(composer, ctx.composer_top);
+    let dock_node = build_dock(composer, ctx.composer_top, ctx.inputs.cancel_action);
     let frame = CachedChatFrame {
         session_id: ctx.studio.selected_session_id,
         has_messages: true,
@@ -444,7 +467,7 @@ pub(crate) async fn reload_live_drafts<H: Host>(
     .await;
     LiveDraftState {
         phase: LivePhase::Running,
-        detail: status.detail,
+        detail: status.turn.detail,
         markdown,
         exec_text: exec.as_ref().map(|d| d.text.clone()),
         exec_backend: exec.and_then(|d| d.backend),
@@ -645,43 +668,31 @@ async fn load_exec_stream<H: Host>(host: &H, session_id: Option<&str>) -> Option
     Some(ExecStreamDraft { text, backend })
 }
 
-pub(crate) async fn turn_status<H: Host>(host: &H, session_id: Option<&str>) -> TurnStatusRes {
-    let Some(session_id) = session_id else {
-        return TurnStatusRes {
-            session_id: String::new(),
-            running: false,
-            step: 0,
-            detail: None,
-        };
-    };
-    let request = TurnStatusReq {
-        session_id: session_id.to_owned(),
-    };
-    let res = match call_json::<_, _, TurnStatusRes>(
-        host,
-        services::RUNTIMES,
-        "turn_status",
-        &request,
-    )
-    .await
-    {
-        Ok(response) => Ok(response),
-        Err(error) if runtime::unavailable(&error) => {
-            call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &request).await
-        }
-        Err(error) => Err(error),
-    };
-    res.unwrap_or(TurnStatusRes {
-        session_id: session_id.to_owned(),
-        running: false,
-        step: 0,
-        detail: None,
-    })
+#[derive(Default, Deserialize)]
+struct TurnStatus {
+    #[serde(flatten)]
+    turn: TurnStatusRes,
+    cancel_action: Option<UiActionReq>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+async fn turn_status<H: Host>(host: &H, session_id: Option<&str>) -> TurnStatus {
+    let Some(session_id) = session_id else {
+        return TurnStatus::default();
+    };
+    let request = TurnStatusReq {
+        session_id: session_id.into(),
+    };
+    match call_json(host, services::RUNTIMES, "turn_status", &request).await {
+        Err(error) if runtime::unavailable(&error) => {
+            call_json(host, services::LOOP, "turn_status", &request).await
+        }
+        other => other,
+    }
+    .unwrap_or_default()
+}
+
 pub(crate) async fn turn_running<H: Host>(host: &H, session_id: Option<&str>) -> bool {
-    turn_status(host, session_id).await.running
+    turn_status(host, session_id).await.turn.running
 }
 
 async fn project_status<H: Host>(host: &H, projects: &ProjectsView) -> GitStatusRes {
@@ -700,13 +711,13 @@ fn thread_title(studio: &StudioState, sessions: &[SessionMeta]) -> String {
             .and_then(|v| v.get(id))
             .and_then(Value::as_str)
     {
-        return title.to_owned();
+        return events::display_title(title);
     }
     let raw = sessions
         .iter()
         .find(|session| Some(session.id.as_str()) == selected)
         .map_or_else(|| "New Thread".to_owned(), |session| session.title.clone());
-    let single: String = raw.split_whitespace().collect::<Vec<&str>>().join(" ");
+    let single = events::display_title(&raw);
     if single.is_empty() {
         "New Thread".to_owned()
     } else {
@@ -781,7 +792,17 @@ pub(crate) fn banner(message: &str) -> UiNode {
         animation: Some(nodes::menu_slide_down()),
         ..NodeStyle::default()
     };
-    nodes::boxed(style, vec![left, dismiss])
+    let mut children = vec![left];
+    if message == SETUP_MESSAGE {
+        children.push(
+            Action::new("return-to-draft", "service.ui.shell", "back")
+                .label("Return to draft")
+                .variant(ButtonVariant::Secondary)
+                .build(),
+        );
+    }
+    children.push(dismiss);
+    nodes::boxed(style, children)
 }
 
 fn subagent_parent(studio: &StudioState, sessions: &[SessionMeta]) -> Option<(String, String)> {
@@ -799,7 +820,7 @@ fn subagent_parent(studio: &StudioState, sessions: &[SessionMeta]) -> Option<(St
 }
 
 fn clean_title(raw: &str, max_chars: usize) -> String {
-    let single: String = raw.split_whitespace().collect::<Vec<&str>>().join(" ");
+    let single = events::display_title(raw);
     if single.chars().count() <= max_chars {
         return single;
     }
@@ -837,7 +858,22 @@ fn header(data: HeaderData<'_>) -> UiNode {
         let drawer_open = is_drawer_open(&data.studio.drawer);
         right.push(right_actions(data.git, drawer_open));
     }
-    let bar_children = vec![nodes::row(10, left), nodes::row(8, right)];
+    let identity = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(10),
+            key: data
+                .studio
+                .selected_session_id
+                .as_ref()
+                .map(|id| format!("thread-heading-{id}")),
+            animation: Some(nodes::fade_in()),
+            ..NodeStyle::default()
+        },
+        left,
+    );
+    let bar_children = vec![identity, nodes::row(8, right)];
     nodes::boxed(header_style(), bar_children)
 }
 
@@ -902,12 +938,11 @@ fn stream(
     if let Some(text) = live.markdown.as_deref() {
         live_items.push(live_draft(text));
     }
-    if live.phase == LivePhase::Running {
-        live_items.push(running_row(
-            live.markdown.is_some(),
-            exec_draft.is_some(),
-            live.detail.as_deref(),
-        ));
+    if live.phase == LivePhase::Running
+        && !events::has_active_tool(&children)
+        && exec_draft.is_none()
+    {
+        live_items.push(running_row(live.markdown.is_some(), live.detail.as_deref()));
     }
     if !live_items.is_empty() {
         append_live_items(&mut children, live_items);
@@ -922,7 +957,10 @@ fn stream(
             flex_grow: Some(1),
             padding_x: Some(24),
             padding_y: Some(24),
-            animation: Some(nodes::fade_in()),
+            animation: Some(nacho_contracts::ui::AnimationSpec {
+                duration_ms: 48,
+                ..nodes::fade_in()
+            }),
             ..NodeStyle::default()
         },
         mode: nacho_contracts::ui::ScrollMode::VirtualizedTail,
@@ -936,7 +974,9 @@ fn key_messages(history: &mut [UiNode]) {
     let mut users = 0;
     let mut replies = 0;
     for turn in history {
-        let UiNode::Box { style, children } = turn else { continue };
+        let UiNode::Box { style, children } = turn else {
+            continue;
+        };
         if style.key.as_deref() == Some("user-turn") {
             style.key = Some(format!("user-turn-{users}"));
             users += 1;
@@ -988,7 +1028,7 @@ fn live_exec_output(exec: &ExecStreamDraft) -> UiNode {
         id: "exec-live-stream".to_owned(),
         title: "Live output".to_owned(),
         subtitle,
-        trailing: Some("running".to_owned()),
+        trailing: None,
         icon: Some("terminal".to_owned()),
         tone: UiTone::Default,
         default_open: true,
@@ -1019,10 +1059,8 @@ fn live_draft(text: &str) -> UiNode {
     )
 }
 
-fn running_row(streaming: bool, exec_streaming: bool, detail: Option<&str>) -> UiNode {
-    let label = if exec_streaming {
-        "Running command..."
-    } else if streaming {
+fn running_row(streaming: bool, detail: Option<&str>) -> UiNode {
+    let label = if streaming {
         "Streaming..."
     } else {
         detail
@@ -1037,7 +1075,18 @@ fn running_row(streaming: bool, exec_streaming: bool, detail: Option<&str>) -> U
 }
 
 fn dock(composer: ComposerData<'_>, composer_top: Vec<UiNode>) -> UiNode {
-    let surface = composer_surface(composer);
+    build_dock(composer, composer_top, None)
+}
+
+fn build_dock(
+    composer: ComposerData<'_>,
+    composer_top: Vec<UiNode>,
+    cancel: Option<UiActionReq>,
+) -> UiNode {
+    let mut surface = composer_surface(composer);
+    if let Some(action) = cancel {
+        bind_stop_action(&mut surface, action);
+    }
     let mut children = composer_top;
     children.push(surface);
     let inner = nodes::centered(782, 8, children);
@@ -1054,6 +1103,34 @@ fn dock(composer: ComposerData<'_>, composer_top: Vec<UiNode>) -> UiNode {
         },
         vec![inner],
     )
+}
+
+fn bind_stop_action(surface: &mut UiNode, action: UiActionReq) {
+    let UiNode::Box { children, .. } = surface else {
+        return;
+    };
+    for child in children {
+        let UiNode::Composer { bottom_right, .. } = child else {
+            continue;
+        };
+        for button in bottom_right {
+            if let UiNode::ActionButton {
+                variant: ButtonVariant::CircleStop,
+                service,
+                plugin_id,
+                action_id,
+                payload,
+                ..
+            } = button
+            {
+                *service = action.service;
+                *plugin_id = action.plugin_id;
+                *action_id = action.action_id;
+                *payload = action.payload;
+                return;
+            }
+        }
+    }
 }
 
 fn header_identity(data: &HeaderData<'_>) -> Vec<UiNode> {
