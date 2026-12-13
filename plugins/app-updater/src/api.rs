@@ -14,7 +14,7 @@ use crate::manifest::{
     SIDEBAR_UPDATES_ID, STATUS_BAR_SLOT, UI_SERVICE, UI_SHELL_SERVICE,
 };
 use crate::state::{self, UpdaterState};
-use crate::ui;
+use crate::{managed, ui};
 
 const STARTUP_CHECK_DELAY_MS: u64 = 4_000;
 
@@ -101,7 +101,9 @@ async fn schedule_startup_check<H: Host>(host: &H) {
 }
 
 pub(crate) async fn handle_event<H: Host>(host: &H, topic: &str) -> Result<(), HostError> {
-    if topic == AUTO_CHECK_TOPIC {
+    if topic == topics::UPDATES_CHANGED {
+        emit_updated(host).await;
+    } else if topic == AUTO_CHECK_TOPIC {
         let _ = run_check(host, true).await;
     }
     Ok(())
@@ -131,31 +133,27 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
     if slot == STATUS_BAR_SLOT {
         return Ok(Value::Null);
     }
-    if slot == SIDEBAR_FOOTER_SLOT {
-        let Some(update) = st.visible_banner_update() else {
+    if matches!(slot, SIDEBAR_FOOTER_SLOT | SIDEBAR_FOOTER_COMPACT_SLOT) {
+        let compact = slot == SIDEBAR_FOOTER_COMPACT_SLOT;
+        let root = if let Some(update) = st.visible_banner_update() {
+            let can_install = !st.effective_pubkey().is_empty();
+            if compact {
+                ui::render_compact_strip(update, can_install)
+            } else {
+                ui::render_sidebar_strip(update, can_install)
+            }
+        } else if let Some(node) = ui::managed::sidebar(&managed::list(host, true).await, compact) {
+            node
+        } else {
             return Ok(Value::Null);
         };
-        let surface = UiSurface {
-            id: SIDEBAR_UPDATES_ID.to_owned(),
-            plugin_id: ID.to_owned(),
-            service: UI_SERVICE.to_owned(),
+        return encode(&UiSurface {
+            id: if compact { SIDEBAR_UPDATES_COMPACT_ID } else { SIDEBAR_UPDATES_ID }.into(),
+            plugin_id: ID.into(),
+            service: UI_SERVICE.into(),
             priority: 10,
-            root: ui::render_sidebar_strip(update, !st.effective_pubkey().is_empty()),
-        };
-        return encode(&surface);
-    }
-    if slot == SIDEBAR_FOOTER_COMPACT_SLOT {
-        let Some(update) = st.visible_banner_update() else {
-            return Ok(Value::Null);
-        };
-        let surface = UiSurface {
-            id: SIDEBAR_UPDATES_COMPACT_ID.to_owned(),
-            plugin_id: ID.to_owned(),
-            service: UI_SERVICE.to_owned(),
-            priority: 10,
-            root: ui::render_compact_strip(update, !st.effective_pubkey().is_empty()),
-        };
-        return encode(&surface);
+            root,
+        });
     }
     if st.last_env.is_none() {
         st.last_env = state::fetch_env(host).await;
@@ -165,13 +163,15 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
         plugin_id: ID.to_owned(),
         service: UI_SERVICE.to_owned(),
         priority: 100,
-        root: ui::render_settings_page(&st),
+        root: ui::render_settings_page(&st, &managed::list(host, false).await),
     };
     encode(&surface)
 }
 
 async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostError> {
     let res = match req.action_id.as_str() {
+        "managed_check" => managed::action(host, "check", &req.payload).await,
+        "managed_apply" => managed::action(host, "apply", &req.payload).await,
         "check_updates" => action_check(host).await?,
         "install_update" => action_install(host).await?,
         "dismiss_banner" => action_dismiss(host).await?,
@@ -354,7 +354,7 @@ fn ok_res(message: Option<String>) -> UiActionRes {
     }
 }
 
-fn failed(message: String) -> UiActionRes {
+pub(crate) fn failed(message: String) -> UiActionRes {
     UiActionRes {
         ok: false,
         message: Some(message),

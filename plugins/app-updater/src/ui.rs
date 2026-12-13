@@ -1,3 +1,4 @@
+pub(crate) mod managed;
 use nacho_contracts::app_update::AvailableUpdate;
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, FontWeightSpec, Justify, NodeStyle, SurfaceBg,
@@ -164,12 +165,12 @@ fn rich_text(value: &str, size: TextSize, tone: UiTone, bold: bool) -> UiNode {
     }
 }
 
-pub(crate) fn render_settings_page(st: &UpdaterState) -> UiNode {
-    let mut children = vec![
-        render_header(),
-        render_status_card(st),
-        render_config_card(st),
-    ];
+pub(crate) fn render_settings_page(st: &UpdaterState, entries: &[crate::managed::Entry]) -> UiNode {
+    let mut children = vec![render_header(), render_status_card(st)];
+    if !entries.is_empty() {
+        children.push(managed::section(entries));
+    }
+    children.push(render_config_card(st));
     if let Some(upd) = &st.available
         && let Some(notes) = upd
             .notes

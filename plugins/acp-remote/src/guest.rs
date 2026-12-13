@@ -56,6 +56,7 @@ impl NachoPlugin for AcpRemotePlugin {
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(services::ACP_REMOTE)?;
         let _ = ctx.provide_service(UI_SERVICE)?;
+        let _ = ctx.provide_service(crate::manifest::UPDATE_SERVICE)?;
         let _ = ctx.intercept(topics::AGENT_PRE_TURN, 100)?;
         let _ = ctx.subscribe(AUTO_VERSION_CHECK_TOPIC)?;
         let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;

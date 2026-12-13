@@ -52,6 +52,7 @@ impl NachoPlugin for AppUpdaterPlugin {
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(UI_SERVICE)?;
         let _ = ctx.subscribe(AUTO_CHECK_TOPIC)?;
+        let _ = ctx.subscribe(nacho_contracts::topics::UPDATES_CHANGED)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)
     }

@@ -136,6 +136,7 @@ All service keys are defined in `nacho_contracts::services`:
 | Service Key | Key Methods | Purpose |
 |---|---|---|
 | `service.storage` | `kv_get`, `kv_put`, `kv_delete`, `kv_list`, `log_append`, `log_read` | Persistent SQLite KV store (namespaced) & append-only event logs. |
+| `service.update_provider.*` | `list`, `check`, `apply`, optional `dismiss` | Companion artifacts managed by a plugin. |
 | `service.timer` | `schedule`, `cancel`, `cancel_owner` | Bounded one-shot wakeups (`50ms..24h`, max `64` per owner) emitting events onto the kernel bus; auto-cancelled when the owning plugin is disabled, unloaded, or hot-swapped. |
 | `service.ui` | `register_surface`, `register_provider`, `register_keybindings`, `set_theme_patch`, `set_layout_patch`, `unregister_plugin`, `get_snapshot`, `dispatch_action` | Pure replace window-root UI registry, keyboard shortcuts, themes, and window chrome (`use_system_titlebar`). |
 | `service.ui.shell` | `register_slot_provider`, `register_slot_surface`, `register_view`, `register_settings_section`, `register_drawer_tab`, `unregister_plugin`, `list_extensions`, `render_slot`, `get_state` | Optional, replaceable UI Framework plugin (`nacho.ui.shell`) used by bundled & external UI plugins alike. Its `ui_action`s include `select_session { session_id }`, which selects that session, switches to the chat view and emits `ui.updated`; any plugin can send it instead of writing the studio state. `set_view { view }` remembers the view it replaces under the `ui_state` key `previous_view`, and `back` returns to that view if it is still built in or registered, else to `chat`. |
@@ -159,6 +160,15 @@ All service keys are defined in `nacho_contracts::services`:
 | `service.devtools` | `get_permissions`, `set_permission`, `reset_overrides`, `invoke_tool`, `ui_action` | Self-editing devtools & scoped agent permissions. |
 
 A native plugin that only displays the official catalog can call `nacho_plugin_repos::read_official_index(&ctx)` with the `native` feature and declare `service.http` in its manifest. The reader returns the verified index as JSON using the built-in official URL and signing key. It does not require `service.plugin_repos` or use repository settings, credentials, or lifecycle methods.
+
+### Managed updates
+
+Declare a unique `service.update_provider.<name>` in your manifest and provide it when mounted. Settings → Updates discovers active services through `service.kernel_control.status`. The service name and the item's stable `id` identify one update. The provider owns release verification, credentials, installation and recovery.
+
+- `list` takes `ListManagedUpdatesReq` and returns an array of `ManagedUpdate` from `nacho_contracts::managed_updates`. Return cached metadata without waking targets or starting an update. Set `can_apply` only when an update is actionable. Mark pinned and unavailable items with the corresponding status. Keep tokens and private endpoints out of all display fields.
+- When `sidebar_only` is true, return only updates that need the shared sidebar slot. Return an empty array if your plugin already renders its own notice. A desktop update takes priority in the shared slot.
+- `check`, `apply` and optional `dismiss` take `ManagedUpdateReq` with the item ID and return `ManagedUpdateRes` with `ok` and an optional `message`. Refresh release metadata on an explicit check. Revalidate the target before installing. For background work, publish `updating` while it runs.
+- Emit `topics::UPDATES_CHANGED` after state changes. The UI reads the current service list again, so disabling or unloading a provider removes its rows.
 
 ---
 

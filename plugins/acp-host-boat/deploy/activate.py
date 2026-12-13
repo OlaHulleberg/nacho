@@ -76,6 +76,7 @@ def ensure():
     old_token = old.get("NACHO_ACP_TOKEN", token)
     live = request(old_port, old_token)
     known = identity(current) if (current / "verified").exists() else None
+    managed = select_release(known)
     pinned = spec["expected_sha256"]
     usable = known and known["proxy_api"] >= minimum and (not pinned or known["sha256"] == pinned)
     changed = configure_unit() if SYSTEMD and usable else False
@@ -83,16 +84,30 @@ def ensure():
             and matches(live, known) and running()):
         return live
     stale = {(live or {}).get("instance_generation")}
+    optional = (managed and known and known["proxy_api"] >= minimum
+                and old_port == port and old_token == token and running())
     if usable:
         candidate = current
     else:
-        candidate, generation = stage_release()
+        try:
+            candidate, generation = stage_release()
+        except Exception:
+            if optional and matches(live, known):
+                return live
+            raise
         stale.add(generation)
         if SYSTEMD:
             configure_unit()
         live = request(old_port, old_token)
         stale.add((live or {}).get("instance_generation"))
-    drain(old_port, old_token, live)
+    if optional:
+        require(matches(live, known), "cannot verify running proxy before upgrade")
+        status = request(port, token, drain=True)
+        if status == 409:
+            return live
+        require(status == 204, "proxy drain failed")
+    else:
+        drain(old_port, old_token, live)
     if not known and live and not running():
         stop_legacy(old_port)
     atomic_write(env_path, "".join(f"{k}={json.dumps(v, ensure_ascii=False)}\n"

@@ -3,6 +3,7 @@ use nacho_boat_client::{host, lease, store};
 
 mod manifest;
 mod provision;
+mod release;
 
 #[cfg(not(feature = "native"))]
 mod guest;
