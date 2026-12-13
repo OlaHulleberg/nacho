@@ -41,6 +41,8 @@ struct FakeHost {
     acp_state_sequence: Mutex<Vec<String>>,
     fail_patch_status: Mutex<Option<u16>>,
     patch_archive_after: Mutex<Option<String>>,
+    resume_sandbox_body: Mutex<Option<Value>>,
+    health_calls: Mutex<usize>,
 }
 
 fn identity() -> Value {
@@ -64,6 +66,7 @@ impl FakeHost {
     }
 
     fn handle_health_probe(&self, req: &HttpRequest) -> Result<Value, HostError> {
+        *self.health_calls.lock().unwrap() += 1;
         *self.last_health_timeout_ms.lock().unwrap() = req.timeout_ms;
         assert!(req.headers["authorization"].starts_with("Bearer "));
         if req.url.contains("stale.on.boat.dev") {
@@ -248,6 +251,9 @@ impl FakeHost {
                 .and_then(|u| u.rsplit('/').next())
             {
                 self.resumed_ids.lock().unwrap().push(id.to_owned());
+            }
+            if let Some(body) = self.resume_sandbox_body.lock().unwrap().clone() {
+                return body;
             }
             return json!({ "ok": true });
         }
@@ -633,7 +639,7 @@ fn iso_timestamp_and_shorter_grant_renewal_schedule() {
     let policy = LeasePolicy::from_config(&cfg);
     assert_eq!(policy.active_ttl_secs(60), 300);
     assert_eq!(policy.renew_interval_ms, 60_000);
-    assert_eq!(policy.ready_poll_interval_ms, 1_000);
+    assert_eq!(policy.ready_poll_interval_ms, 200);
     assert_eq!(policy.ready_timeout_ms, 90_000);
 
     let now_ms = 1_700_000_000_000_u64;
@@ -771,6 +777,145 @@ fn passive_peek_never_renews_or_wakes_and_returns_null_when_archived() {
     assert!(log.iter().all(|(m, _, _)| m == "GET"));
     assert_eq!(*host.resumed.lock().unwrap(), 0);
     assert_eq!(*host.created_count.lock().unwrap(), 0);
+}
+
+#[test]
+fn warm_wake_preserves_endpoint_uses_direct_resume_and_skips_get_commands_and_host() {
+    let host = FakeHost::default();
+    block_on(api::mount(&host)).unwrap();
+    let req = encode(&EnsureAcpEndpointReq {
+        session_id: "s-warm".to_owned(),
+        idle_timeout_secs: 600,
+        force_refresh: false,
+    })
+    .unwrap();
+    let first: AcpHostEndpoint =
+        serde_json::from_value(block_on(api::dispatch(&host, SERVICE, "ensure_endpoint", req.clone())).unwrap())
+            .unwrap();
+    let _ = block_on(api::dispatch(&host, SERVICE, "sleep", Value::Null)).unwrap();
+    let saved = host
+        .kv
+        .lock()
+        .unwrap()
+        .get(&(
+            crate::manifest::NAMESPACE.to_owned(),
+            crate::manifest::STATE_KEY.to_owned(),
+        ))
+        .cloned()
+        .unwrap();
+    assert_eq!(saved["endpoint_url"], json!(first.endpoint_url));
+    assert_eq!(saved["identity"], identity());
+    assert_eq!(saved["verified_at_ms"], json!(0));
+    *host.acp_state_sequence.lock().unwrap() = vec!["archived".to_owned()];
+    *host.resume_sandbox_body.lock().unwrap() = Some(json!({
+        "ok": true,
+        "sandbox": {
+            "id": "bx_acp_1",
+            "state": "ready",
+            "archiveAfter": "2099-01-01T00:00:00Z"
+        }
+    }));
+    host.http_log.lock().unwrap().clear();
+    host.vm_commands.lock().unwrap().clear();
+    *host.health_calls.lock().unwrap() = 0;
+
+    let woke: AcpHostEndpoint =
+        serde_json::from_value(block_on(api::dispatch(&host, SERVICE, "ensure_endpoint", req)).unwrap())
+            .unwrap();
+    assert_eq!(woke.endpoint_url, first.endpoint_url);
+    assert_eq!(woke.headers, first.headers);
+    let log = host.http_log.lock().unwrap().clone();
+    let gets = log
+        .iter()
+        .filter(|(m, u, _)| m == "GET" && u.ends_with("/sandboxes/bx_acp_1"))
+        .count();
+    assert_eq!(gets, 0);
+    assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/resume")).count(), 1);
+    assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/commands")).count(), 0);
+    assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/host")).count(), 0);
+    assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/manifest.json")).count(), 0);
+    assert_eq!(*host.health_calls.lock().unwrap(), 1);
+    assert!(host.vm_commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn mid_stop_archiving_waits_then_resumes_cleanly_on_warm_wake() {
+    let host = FakeHost::default();
+    host.kv.lock().unwrap().insert(
+        (
+            crate::manifest::NAMESPACE.to_owned(),
+            crate::manifest::CONFIG_KEY.to_owned(),
+        ),
+        json!({ "api_key": "boat_shared_key", "ready_poll_interval_ms": 1, "ready_timeout_ms": 1000 }),
+    );
+    let req = encode(&EnsureAcpEndpointReq {
+        session_id: "s-arch".to_owned(),
+        idle_timeout_secs: 600,
+        force_refresh: false,
+    })
+    .unwrap();
+    let first: AcpHostEndpoint =
+        serde_json::from_value(block_on(api::dispatch(&host, SERVICE, "ensure_endpoint", req.clone())).unwrap())
+            .unwrap();
+    let _ = block_on(api::dispatch(&host, SERVICE, "sleep", Value::Null)).unwrap();
+    *host.acp_state_sequence.lock().unwrap() = vec![
+        "archiving".to_owned(),
+        "stopping".to_owned(),
+        "archived".to_owned(),
+    ];
+    *host.resume_sandbox_body.lock().unwrap() = Some(json!({
+        "ok": true,
+        "sandbox": {
+            "id": "bx_acp_1",
+            "state": "ready",
+            "archiveAfter": "2099-01-01T00:00:00Z"
+        }
+    }));
+    host.http_log.lock().unwrap().clear();
+    let woke: AcpHostEndpoint =
+        serde_json::from_value(block_on(api::dispatch(&host, SERVICE, "ensure_endpoint", req)).unwrap())
+            .unwrap();
+    assert_eq!(woke.endpoint_url, first.endpoint_url);
+    let log = host.http_log.lock().unwrap().clone();
+    assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/resume")).count(), 1);
+    assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/commands")).count(), 0);
+    assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/host")).count(), 0);
+}
+
+#[test]
+fn warm_wake_falls_back_when_expected_sha_is_configured() {
+    let host = FakeHost::default();
+    block_on(api::mount(&host)).unwrap();
+    let req = encode(&EnsureAcpEndpointReq {
+        session_id: "s-sha".to_owned(),
+        idle_timeout_secs: 600,
+        force_refresh: false,
+    })
+    .unwrap();
+    let _ = block_on(api::dispatch(&host, SERVICE, "ensure_endpoint", req.clone())).unwrap();
+    let _ = block_on(api::dispatch(&host, SERVICE, "sleep", Value::Null)).unwrap();
+    host.kv.lock().unwrap().insert(
+        (
+            crate::manifest::NAMESPACE.to_owned(),
+            crate::manifest::CONFIG_KEY.to_owned(),
+        ),
+        json!({ "proxy_binary_sha256": "a".repeat(64) }),
+    );
+    *host.acp_state_sequence.lock().unwrap() = vec!["archived".to_owned()];
+    *host.resume_sandbox_body.lock().unwrap() = Some(json!({
+        "ok": true,
+        "sandbox": {
+            "id": "bx_acp_1",
+            "state": "ready",
+            "archiveAfter": "2099-01-01T00:00:00Z"
+        }
+    }));
+    host.http_log.lock().unwrap().clear();
+    let _ = block_on(api::dispatch(&host, SERVICE, "ensure_endpoint", req)).unwrap();
+    let log = host.http_log.lock().unwrap().clone();
+    assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/commands")).count(), 1);
+    assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/host")).count(), 0);
+    assert!(*host.health_calls.lock().unwrap() >= 1);
 }
 
 #[cfg(all(feature = "native", target_os = "linux"))]

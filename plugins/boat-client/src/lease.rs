@@ -11,7 +11,8 @@ pub const DEFAULT_IDLE_TTL_SECS: u64 = 60;
 pub const DEFAULT_ACTIVE_OP_TTL_SECS: u64 = 300;
 pub const DEFAULT_RENEW_INTERVAL_MS: u64 = 60_000;
 pub const DEFAULT_MIN_RENEW_INTERVAL_MS: u64 = 1_000;
-pub const DEFAULT_READY_POLL_INTERVAL_MS: u64 = 1_000;
+pub const DEFAULT_READY_POLL_INTERVAL_MS: u64 = 200;
+pub const MAX_READY_POLL_INTERVAL_MS: u64 = 1_000;
 pub const DEFAULT_READY_TIMEOUT_MS: u64 = 90_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +102,26 @@ pub fn is_waking_state(state: &str) -> bool {
         state,
         "provisioning" | "cloning" | "resuming" | "starting" | "creating" | "pending" | "booting"
     )
+}
+
+pub fn is_stopped_state(state: &str) -> bool {
+    matches!(state, "stopped" | "archived")
+}
+
+pub fn is_stopping_state(state: &str) -> bool {
+    matches!(state, "archiving" | "stopping")
+}
+
+pub fn poll_backoff_ms(base_ms: u64, attempt: u64) -> u64 {
+    let base = base_ms.max(1);
+    let cap = base.max(MAX_READY_POLL_INTERVAL_MS);
+    let scaled = match attempt {
+        0 => base,
+        1 => base.saturating_mul(3) / 2,
+        2 => base.saturating_mul(5) / 2,
+        _ => base.saturating_mul(5),
+    };
+    scaled.clamp(base, cap)
 }
 
 pub fn parse_sandbox_record(val: &Value) -> SandboxRecord {
@@ -253,20 +274,81 @@ pub async fn wait_for_vm_ready<H: Host>(
         }
         let elapsed = now_epoch_ms().saturating_sub(started_ms);
         if attempt == max_attempts || elapsed >= policy.ready_timeout_ms {
-            return Err(HostError::new(
-                "boat_vm_ready_timeout",
-                format!(
-                    "Boat VM {sandbox_id} did not become ready within {}ms (last state: `{}`)",
-                    policy.ready_timeout_ms, rec.state
-                ),
+            return Err(ready_timeout_error(
+                sandbox_id,
+                policy.ready_timeout_ms,
+                &rec.state,
             ));
         }
-        sleep_ms(poll_ms).await;
+        let remaining = policy.ready_timeout_ms.saturating_sub(elapsed);
+        sleep_ms(poll_backoff_ms(poll_ms, attempt).min(remaining)).await;
     }
     Err(HostError::new(
         "boat_vm_ready_timeout",
         format!("Boat VM {sandbox_id} readiness polling exhausted"),
     ))
+}
+
+pub async fn wait_for_vm_stopped<H: Host>(
+    host: &H,
+    cfg: &Connection,
+    expected: &SandboxRecord,
+    policy: &LeasePolicy,
+) -> Result<SandboxRecord, HostError> {
+    let sandbox_id = &expected.id;
+    let started_ms = now_epoch_ms();
+    let poll_ms = policy.ready_poll_interval_ms.max(1);
+    let max_attempts = (policy.ready_timeout_ms / poll_ms).clamp(2, 600);
+    let mut last_state = expected.state.clone();
+    for attempt in 0..=max_attempts {
+        let elapsed = now_epoch_ms().saturating_sub(started_ms);
+        if attempt == max_attempts || elapsed >= policy.ready_timeout_ms {
+            return Err(stopping_timeout_error(
+                sandbox_id,
+                policy.ready_timeout_ms,
+                &last_state,
+            ));
+        }
+        let remaining = policy.ready_timeout_ms.saturating_sub(elapsed);
+        sleep_ms(poll_backoff_ms(poll_ms, attempt).min(remaining)).await;
+        let Some((rec, _)) = get_bound(host, cfg, &expected.labels, sandbox_id).await? else {
+            return Err(HostError::new(
+                "boat_vm_not_found",
+                format!("Boat VM {sandbox_id} disappeared while waiting to stop"),
+            ));
+        };
+        if is_stopped_state(&rec.state)
+            || is_active_state(&rec.state)
+            || is_waking_state(&rec.state)
+        {
+            return Ok(rec);
+        }
+        if !is_stopping_state(&rec.state) {
+            return Err(non_ready_error(sandbox_id, &rec.state));
+        }
+        last_state = rec.state;
+    }
+    Err(stopping_timeout_error(
+        sandbox_id,
+        policy.ready_timeout_ms,
+        &last_state,
+    ))
+}
+
+fn ready_timeout_error(sandbox_id: &str, timeout_ms: u64, state: &str) -> HostError {
+    HostError::new(
+        "boat_vm_ready_timeout",
+        format!("Boat VM {sandbox_id} did not become ready within {timeout_ms}ms (last state: `{state}`)"),
+    )
+}
+
+fn stopping_timeout_error(sandbox_id: &str, timeout_ms: u64, state: &str) -> HostError {
+    HostError::new(
+        "boat_vm_ready_timeout",
+        format!(
+            "Boat VM {sandbox_id} did not finish stopping within {timeout_ms}ms (last state: `{state}`)"
+        ),
+    )
 }
 
 fn non_ready_error(sandbox_id: &str, state: &str) -> HostError {
@@ -345,6 +427,46 @@ where
     B: Future + Unpin,
 {
     SelectFirst { left, right }
+}
+
+pub async fn join_both<A, B>(left: A, right: B) -> (A::Output, B::Output)
+where
+    A: Future,
+    B: Future,
+{
+    let mut left_fut = std::pin::pin!(left);
+    let mut right_fut = std::pin::pin!(right);
+    match select_first(left_fut.as_mut(), right_fut.as_mut()).await {
+        SelectEither::Left(left_out) => (left_out, right_fut.await),
+        SelectEither::Right(right_out) => (left_fut.await, right_out),
+    }
+}
+
+pub async fn race_guard<G, W, F>(guard: G, work: W, proceed: F) -> (G::Output, Option<W::Output>)
+where
+    G: Future,
+    W: Future,
+    F: FnOnce(&G::Output) -> bool,
+{
+    let mut guard_fut = std::pin::pin!(guard);
+    let mut work_fut = std::pin::pin!(work);
+    match select_first(guard_fut.as_mut(), work_fut.as_mut()).await {
+        SelectEither::Left(guard_out) => {
+            if proceed(&guard_out) {
+                (guard_out, Some(work_fut.await))
+            } else {
+                (guard_out, None)
+            }
+        }
+        SelectEither::Right(work_out) => {
+            let guard_out = guard_fut.await;
+            if proceed(&guard_out) {
+                (guard_out, Some(work_out))
+            } else {
+                (guard_out, None)
+            }
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -520,4 +642,146 @@ pub fn now_epoch_ms() -> u64 {
 
 pub fn is_record_expired(record: &SandboxRecord, now_ms: u64) -> bool {
     record.archive_after_ms.is_some_and(|exp| exp <= now_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{HostFuture, block_on};
+    use nacho_contracts::http::HttpResponse;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    struct SeqHost {
+        states: Mutex<Vec<String>>,
+        labels: Value,
+    }
+
+    impl Host for SeqHost {
+        fn call<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: Value,
+        ) -> HostFuture<'a, Result<Value, HostError>> {
+            let state = {
+                let mut seq = self.states.lock().unwrap_or_else(|e| e.into_inner());
+                if seq.is_empty() {
+                    "archived".to_owned()
+                } else {
+                    seq.remove(0)
+                }
+            };
+            let body = json!({
+                "ok": true,
+                "sandbox": {
+                    "id": "sbx_seq",
+                    "state": state,
+                    "labels": self.labels.clone()
+                }
+            })
+            .to_string();
+            let resp = HttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body,
+            };
+            let encoded = serde_json::to_value(resp).unwrap_or(Value::Null);
+            Box::pin(async move { Ok(encoded) })
+        }
+
+        fn emit<'a>(&'a self, _: &'a str, _: Value) -> HostFuture<'a, Result<(), HostError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn poll_backoff_ramps_gently_and_respects_floor_and_cap() {
+        assert_eq!(poll_backoff_ms(200, 0), 200);
+        assert_eq!(poll_backoff_ms(200, 1), 300);
+        assert_eq!(poll_backoff_ms(200, 2), 500);
+        assert_eq!(poll_backoff_ms(200, 3), 1_000);
+        assert_eq!(poll_backoff_ms(200, 10), 1_000);
+        assert_eq!(poll_backoff_ms(2_000, 0), 2_000);
+        assert_eq!(poll_backoff_ms(2_000, 5), 2_000);
+        assert_eq!(poll_backoff_ms(1, 0), 1);
+        assert_eq!(poll_backoff_ms(1, 3), 5);
+    }
+
+    #[test]
+    fn wait_for_vm_stopped_waits_through_archiving_and_stopping_states() -> Result<(), HostError> {
+        let cfg = Connection {
+            api_key: "boat_test".into(),
+            ready_poll_interval_ms: Some(1),
+            ready_timeout_ms: Some(500),
+            ..Default::default()
+        };
+        let policy = LeasePolicy::from_config(&cfg);
+        let labels = json!({"nacho_managed": "true"});
+        let expected = SandboxRecord {
+            id: "sbx_seq".into(),
+            state: "archiving".into(),
+            labels: labels.clone(),
+            ..Default::default()
+        };
+        let host = SeqHost {
+            states: Mutex::new(vec![
+                "archiving".into(),
+                "stopping".into(),
+                "archived".into(),
+            ]),
+            labels: labels.clone(),
+        };
+        let settled = block_on(wait_for_vm_stopped(&host, &cfg, &expected, &policy))?;
+        assert_eq!(settled.state, "archived");
+
+        let recovered_host = SeqHost {
+            states: Mutex::new(vec!["archiving".into(), "ready".into()]),
+            labels,
+        };
+        let recovered = block_on(wait_for_vm_stopped(&recovered_host, &cfg, &expected, &policy))?;
+        assert_eq!(recovered.state, "ready");
+        Ok(())
+    }
+
+    #[test]
+    fn race_guard_cancels_work_when_guard_rejects_and_joins_when_allowed() {
+        struct PendingOnce {
+            polled: bool,
+        }
+        impl Future for PendingOnce {
+            type Output = &'static str;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if self.polled {
+                    Poll::Ready("done")
+                } else {
+                    self.polled = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }
+        }
+        struct NeverReady;
+        impl Future for NeverReady {
+            type Output = &'static str;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Pending
+            }
+        }
+
+        let (guard, skipped) = block_on(race_guard(async { false }, NeverReady, |ok| *ok));
+        assert!(!guard);
+        assert!(skipped.is_none());
+
+        let (guard, completed) = block_on(race_guard(
+            async { true },
+            PendingOnce { polled: false },
+            |ok| *ok,
+        ));
+        assert!(guard);
+        assert_eq!(completed, Some("done"));
+
+        let (a, b) = block_on(join_both(PendingOnce { polled: false }, async { 42 }));
+        assert_eq!((a, b), ("done", 42));
+    }
 }

@@ -66,7 +66,7 @@ fn cached_endpoint_rechecks_rebuilds_and_skips_current_release() {
     assert_eq!(fetch_count(&host), 0);
     ensure(&host);
     ensure(&host);
-    assert_eq!(fetch_count(&host), 2);
+    assert_eq!(fetch_count(&host), 1);
     let release = manifest("abcd12345678", "0.1.1");
     *host.release.lock().unwrap() = Some(release.clone());
     action(&host, "check").unwrap();
@@ -79,7 +79,7 @@ fn cached_endpoint_rechecks_rebuilds_and_skips_current_release() {
     complete(&host, "abcd12345678", "0.1.1");
     ensure(&host);
     ensure(&host);
-    assert_eq!(fetch_count(&host), 3);
+    assert_eq!(fetch_count(&host), 2);
     assert_eq!(host.vm_commands.lock().unwrap().len(), 2);
     assert_eq!(action(&host, "list").unwrap()[0]["status"], "current");
     let log = host.http_log.lock().unwrap();
@@ -290,4 +290,28 @@ http.client.HTTPConnection.return_value.request.assert_called_once_with(
             .unwrap()
             .success()
     );
+}
+
+#[test]
+fn stale_release_cache_does_not_block_warm_wake() {
+    let host = FakeHost::default();
+    ensure(&host);
+    let _ = block_on(api::dispatch(&host, SERVICE, "sleep", Value::Null)).unwrap();
+    let key = (NAMESPACE.to_owned(), "proxy_release_v1".to_owned());
+    host.kv.lock().unwrap().insert(
+        key,
+        json!({"checked_ms": 1, "release": manifest("abc123000000", "0.1.0")}),
+    );
+    *host.acp_state_sequence.lock().unwrap() = vec!["archived".to_owned()];
+    *host.resume_sandbox_body.lock().unwrap() = Some(json!({
+        "ok": true,
+        "sandbox": {
+            "id": "bx_acp_1",
+            "state": "ready",
+            "archiveAfter": "2099-01-01T00:00:00Z"
+        }
+    }));
+    host.http_log.lock().unwrap().clear();
+    ensure(&host);
+    assert_eq!(fetch_count(&host), 0);
 }

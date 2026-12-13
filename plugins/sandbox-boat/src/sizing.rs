@@ -1,3 +1,4 @@
+use nacho_boat_client::http::is_stopping_conflict_error;
 use nacho_boat_client::ownership::Scope;
 use serde_json::json;
 
@@ -69,6 +70,43 @@ pub(crate) async fn ensure_session_ready<H: Host>(
     reuse_or_resize_session(host, cfg, state, req, (&record, &intent)).await
 }
 
+fn resume_candidates_with_current(candidates: &[String], current: &str) -> Vec<String> {
+    let mut list = candidates.to_vec();
+    if !list.iter().any(|item| item == current) {
+        list.push(current.to_owned());
+    }
+    list
+}
+
+async fn try_abort_stopping_resume<H: Host>(
+    host: &H,
+    cfg: &mut BoatConfig,
+    existing: &BoatSessionState,
+    req: &SessionReadyReq<'_>,
+    ctx: (&BoatSandboxRecord, &TierIntent),
+) -> Result<Option<ReadySession>, HostError> {
+    let (record, intent) = ctx;
+    let current = effective_session_machine(existing, record, cfg).to_owned();
+    let target = intent.candidates.first().map_or("small", String::as_str);
+    if intent.requested.is_some() && machine_rank(target) > machine_rank(&current) {
+        return Ok(None);
+    }
+    let resume_candidates = resume_candidates_with_current(&intent.candidates, &current);
+    match resume_and_save_session(
+        host,
+        cfg,
+        existing.clone(),
+        req,
+        (&resume_candidates, target, record),
+    )
+    .await
+    {
+        Ok(session) => Ok(Some(session)),
+        Err(err) if is_stopping_conflict_error(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 async fn reuse_or_resize_session<H: Host>(
     host: &H,
     cfg: &mut BoatConfig,
@@ -76,12 +114,24 @@ async fn reuse_or_resize_session<H: Host>(
     req: &SessionReadyReq<'_>,
     ctx: (&BoatSandboxRecord, &TierIntent),
 ) -> Result<ReadySession, HostError> {
-    let (record, intent) = ctx;
+    let (initial_record, intent) = ctx;
+    if lease::is_stopping_state(&initial_record.state)
+        && let Some(resumed) = try_abort_stopping_resume(host, cfg, &existing, req, ctx).await?
+    {
+        return Ok(resumed);
+    }
+    let settled;
+    let record = if lease::is_stopping_state(&initial_record.state) {
+        settled = lease::wait_for_vm_stopped(host, cfg, initial_record, req.policy).await?;
+        &settled
+    } else {
+        initial_record
+    };
     let current = effective_session_machine(&existing, record, cfg).to_owned();
     let target = intent.candidates.first().map_or("small", String::as_str);
     if client::is_active_state(&record.state) || client::is_waking_state(&record.state) {
         if intent.requested.is_some() && machine_rank(target) > machine_rank(&current) {
-            client::stop_sandbox(host, cfg, &existing.sandbox_id).await?;
+            stop_before_resize(host, cfg, record, req.policy).await?;
             return resume_and_save_session(
                 host,
                 cfg,
@@ -106,11 +156,8 @@ async fn reuse_or_resize_session<H: Host>(
             reused: true,
         });
     }
-    if matches!(record.state.as_str(), "stopped" | "archived") {
-        let mut resume_candidates = intent.candidates.clone();
-        if !resume_candidates.contains(&current) {
-            resume_candidates.push(current);
-        }
+    if lease::is_stopped_state(&record.state) {
+        let resume_candidates = resume_candidates_with_current(&intent.candidates, &current);
         return resume_and_save_session(
             host,
             cfg,
@@ -126,6 +173,20 @@ async fn reuse_or_resize_session<H: Host>(
     ))
 }
 
+async fn stop_before_resize<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    record: &BoatSandboxRecord,
+    policy: &LeasePolicy,
+) -> Result<(), HostError> {
+    if let Some(stopped) = client::stop_sandbox(host, cfg, &record.id).await?
+        && lease::is_stopping_state(&stopped.state)
+    {
+        let _ = lease::wait_for_vm_stopped(host, cfg, record, policy).await?;
+    }
+    Ok(())
+}
+
 async fn resume_and_save_session<H: Host>(
     host: &H,
     cfg: &mut BoatConfig,
@@ -134,9 +195,15 @@ async fn resume_and_save_session<H: Host>(
     plan: (&[String], &str, &BoatSandboxRecord),
 ) -> Result<ReadySession, HostError> {
     let (candidates, target, record) = plan;
-    let resolved =
+    let (resolved, resumed) =
         resume_with_fallback(host, cfg, &existing.sandbox_id, candidates, req.op_ttl_secs).await?;
-    let ready = lease::wait_for_vm_ready(host, cfg, record, req.policy).await?;
+    let ready = match resumed {
+        Some(mut rec) if client::is_active_state(&rec.state) => {
+            rec.labels = record.labels.clone();
+            rec
+        }
+        _ => lease::wait_for_vm_ready(host, cfg, record, req.policy).await?,
+    };
     record_fallback_cap(host, cfg, target, &resolved).await;
     existing.machine_type = resolved;
     store::put(host, SESSIONS_NAMESPACE, req.session_id, &existing).await?;
@@ -178,11 +245,11 @@ async fn resume_with_fallback<H: Host>(
     sandbox_id: &str,
     candidates: &[String],
     ttl_seconds: u64,
-) -> Result<String, HostError> {
+) -> Result<(String, Option<BoatSandboxRecord>), HostError> {
     let mut last_err = None;
     for (idx, machine) in candidates.iter().enumerate() {
         match client::resume_sandbox(host, cfg, sandbox_id, machine, ttl_seconds).await {
-            Ok(()) => return Ok(machine.clone()),
+            Ok(rec) => return Ok((machine.clone(), rec)),
             Err(err) if idx + 1 < candidates.len() && is_tier_fallback_error(&err) => {
                 last_err = Some(err);
             }

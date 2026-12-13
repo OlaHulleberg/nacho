@@ -1,6 +1,7 @@
 use crate::{
     Connection,
     host::{Host, HostError, call_json},
+    lease::{SandboxRecord, parse_sandbox_record},
 };
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
@@ -93,10 +94,18 @@ pub fn map_http_error(status: u16, body: &str) -> HostError {
         .chars()
         .take(240)
         .collect();
+    let lower = snippet.to_ascii_lowercase();
     let code = match status {
         _ if status == 504 || parsed["code"] == "sandbox_unresponsive" => {
             "boat_sandbox_unresponsive"
         }
+        409 if parsed["code"] == "sandbox_stopping"
+            || lower.contains("stopping")
+            || lower.contains("archiv") =>
+        {
+            "boat_sandbox_stopping"
+        }
+        404 => "boat_not_found",
         401 | 403 => "sandbox_unconfigured",
         402 => "sandbox_quota_exhausted",
         429 => "sandbox_rate_limited",
@@ -144,13 +153,44 @@ pub async fn boat_json<H: Host>(
     .await
 }
 
+pub(crate) fn is_stopping_conflict(err: &HostError) -> bool {
+    err.code == "boat_sandbox_stopping"
+}
+
+pub fn is_stopping_conflict_error(err: &HostError) -> bool {
+    is_stopping_conflict(err)
+}
+
+pub fn is_not_found_error(err: &HostError) -> bool {
+    err.code == "boat_not_found"
+}
+
+fn parse_optional_sandbox(id: &str, res: &Value) -> Result<Option<SandboxRecord>, HostError> {
+    if !res.get("sandbox").is_some_and(Value::is_object) {
+        return Ok(None);
+    }
+    if let Some(other) = res["sandbox"].get("id")
+        && other != id
+    {
+        return Err(HostError::new(
+            "boat_ownership",
+            "Sandbox response for another sandbox",
+        ));
+    }
+    let mut rec = parse_sandbox_record(res);
+    if rec.id.is_empty() {
+        rec.id = id.to_owned();
+    }
+    Ok((!rec.state.is_empty()).then_some(rec))
+}
+
 pub async fn resume_sandbox<H: Host>(
     host: &H,
     cfg: &Connection,
     id: &str,
     machine: &str,
     ttl: u64,
-) -> Result<(), HostError> {
+) -> Result<Option<SandboxRecord>, HostError> {
     let path = format!("/sandboxes/{id}/resume");
     let res = boat_json(
         host,
@@ -168,11 +208,15 @@ pub async fn resume_sandbox<H: Host>(
             "Resume response for another sandbox",
         ));
     }
-    Ok(())
+    parse_optional_sandbox(id, &res)
 }
 
-pub async fn stop_sandbox<H: Host>(host: &H, cfg: &Connection, id: &str) -> Result<(), HostError> {
-    boat_json(
+pub async fn stop_sandbox<H: Host>(
+    host: &H,
+    cfg: &Connection,
+    id: &str,
+) -> Result<Option<SandboxRecord>, HostError> {
+    let res = boat_json(
         host,
         cfg,
         "POST",
@@ -180,5 +224,92 @@ pub async fn stop_sandbox<H: Host>(host: &H, cfg: &Connection, id: &str) -> Resu
         Some(json!({})),
     )
     .await?;
-    Ok(())
+    parse_optional_sandbox(id, &res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{HostFuture, block_on};
+    use std::sync::Mutex;
+
+    struct StaticHttp(Mutex<Value>);
+
+    impl Host for StaticHttp {
+        fn call<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: Value,
+        ) -> HostFuture<'a, Result<Value, HostError>> {
+            let body = self.0.lock().unwrap_or_else(|e| e.into_inner()).to_string();
+            let resp = HttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body,
+            };
+            let encoded = serde_json::to_value(resp).unwrap_or(Value::Null);
+            Box::pin(async move { Ok(encoded) })
+        }
+
+        fn emit<'a>(&'a self, _: &'a str, _: Value) -> HostFuture<'a, Result<(), HostError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn resume_sandbox_parses_ready_record_and_handles_legacy_empty_response() -> Result<(), HostError>
+    {
+        let cfg = Connection {
+            api_key: "boat_test".into(),
+            ..Default::default()
+        };
+        let ready_host = StaticHttp(Mutex::new(json!({
+            "ok": true,
+            "sandbox": {
+                "id": "sbx_1",
+                "state": "ready",
+                "type": "default",
+                "archiveAfter": "2099-01-01T00:00:00Z"
+            }
+        })));
+        let parsed = block_on(resume_sandbox(&ready_host, &cfg, "sbx_1", "default", 300))?;
+        let Some(rec) = parsed else {
+            return Err(HostError::new("test", "expected parsed SandboxRecord"));
+        };
+        assert_eq!(rec.id, "sbx_1");
+        assert_eq!(rec.state, "ready");
+        assert_eq!(rec.machine_type.as_deref(), Some("default"));
+        assert!(rec.archive_after_ms.is_some());
+
+        let legacy_host = StaticHttp(Mutex::new(json!({ "ok": true })));
+        let legacy = block_on(resume_sandbox(&legacy_host, &cfg, "sbx_1", "default", 300))?;
+        assert!(legacy.is_none());
+
+        let wrong_id = StaticHttp(Mutex::new(json!({
+            "ok": true,
+            "sandbox": { "id": "sbx_other", "state": "ready" }
+        })));
+        let err = block_on(resume_sandbox(&wrong_id, &cfg, "sbx_1", "default", 300))
+            .err()
+            .ok_or_else(|| HostError::new("test", "expected ownership error"))?;
+        assert_eq!(err.code, "boat_ownership");
+
+        let archiving_host = StaticHttp(Mutex::new(json!({
+            "ok": true,
+            "sandbox": { "id": "sbx_1", "state": "archiving" }
+        })));
+        let stopped = block_on(stop_sandbox(&archiving_host, &cfg, "sbx_1"))?;
+        assert_eq!(
+            stopped.as_ref().map(|r| r.state.as_str()),
+            Some("archiving")
+        );
+        let conflict = map_http_error(
+            409,
+            &json!({"code": "sandbox_stopping", "message": "Sandbox is still stopping"}).to_string(),
+        );
+        assert!(is_stopping_conflict_error(&conflict));
+        assert!(is_not_found_error(&map_http_error(404, "not found")));
+        Ok(())
+    }
 }

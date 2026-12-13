@@ -63,7 +63,15 @@ pub(super) async fn boot(
     Ok(kernel)
 }
 
-pub(super) async fn manifest(headers: HeaderMap) -> impl axum::response::IntoResponse {
+pub(super) async fn manifest(
+    State(state): State<Arc<MockBoatState>>,
+    headers: HeaderMap,
+) -> impl axum::response::IntoResponse {
+    state.lock_telemetry().manifest_calls += 1;
+    let delay_ms = state.lock_cfg().manifest_delay_ms;
+    if delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
     let base = headers["x-fixture-base"].to_str().unwrap_or_default();
     let tag = format!("acp-proxy-{BUILD_ID}-1-1");
     let filename = "nacho-acp-proxy-linux-x86_64";
