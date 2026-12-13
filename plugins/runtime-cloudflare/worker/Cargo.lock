@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-theme-obsidian"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
