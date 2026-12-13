@@ -4,11 +4,15 @@ use nacho_contracts::ui::{
 };
 use serde_json::json;
 
-use super::{boxed, card, rich_text};
+use super::{boxed, card, rich_text, settings_link, strip};
 use crate::managed::Entry;
 use crate::manifest::{ID, UI_SERVICE};
 
-pub(super) fn section(entries: &[Entry]) -> UiNode {
+pub(super) fn section(
+    entries: &[Entry],
+    setup: Option<&str>,
+    result: Option<&ManagedUpdateNotice>,
+) -> UiNode {
     let mut children = vec![rich_text(
         "Managed components",
         TextSize::Lg,
@@ -16,16 +20,21 @@ pub(super) fn section(entries: &[Entry]) -> UiNode {
         true,
     )];
     let last = entries.len().saturating_sub(1);
-    let rows = entries
-        .iter()
-        .enumerate()
-        .map(|(i, entry)| row(entry, i != last))
-        .collect();
+    let mut rows = Vec::new();
+    if let Some(result) = result {
+        rows.push(notice(result));
+    }
+    rows.extend(
+        entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| row(entry, i != last, setup)),
+    );
     children.push(card(rows));
     UiNode::Column { gap: 10, children }
 }
 
-fn row(entry: &Entry, divider: bool) -> UiNode {
+fn row(entry: &Entry, divider: bool, setup: Option<&str>) -> UiNode {
     let item = &entry.item;
     let mut children = vec![details(item)];
     match item.status {
@@ -33,7 +42,18 @@ fn row(entry: &Entry, divider: bool) -> UiNode {
             label: None,
             size: Some(16),
         }),
-        UpdateStatus::Pinned | UpdateStatus::Unavailable => {}
+        UpdateStatus::Unavailable => {
+            if let Some(tab) = setup {
+                children.push(settings_link(
+                    format!("managed-setup-{}-{}", entry.service, item.id),
+                    tab,
+                    "Set up host",
+                    "arrow-right",
+                    &format!("Set up host for {}", item.label),
+                ));
+            }
+        }
+        UpdateStatus::Pinned => {}
         _ => {
             children.push(button(
                 entry,
@@ -165,32 +185,41 @@ pub(crate) fn sidebar(entries: &[Entry], compact: bool) -> Option<UiNode> {
             ButtonVariant::Secondary,
         )
     };
-    Some(button(entry, "apply", label, variant))
+    Some(strip::dock(
+        compact,
+        vec![button(entry, "apply", label, variant)],
+    ))
 }
 
-pub(crate) fn notice(notice: &ManagedUpdateNotice, compact: bool) -> UiNode {
-    if notice.running {
-        return UiNode::Spinner {
-            label: (!compact).then(|| notice.message.clone()),
-            size: Some(16),
-        };
-    }
-    let mut children = Vec::new();
-    if !compact {
-        let tone = if notice.warning {
-            UiTone::Warning
-        } else {
-            UiTone::Success
-        };
-        children.push(boxed(
-            NodeStyle {
-                flex_grow: Some(1),
-                ..Default::default()
+fn notice(notice: &ManagedUpdateNotice) -> UiNode {
+    let tone = match (notice.running, notice.warning) {
+        (true, _) => UiTone::Default,
+        (_, true) => UiTone::Warning,
+        _ => UiTone::Success,
+    };
+    let message = boxed(
+        NodeStyle {
+            flex_grow: Some(1),
+            ..Default::default()
+        },
+        vec![rich_text(&notice.message, TextSize::Sm, tone, false)],
+    );
+    let children = if notice.running {
+        vec![
+            UiNode::Spinner {
+                label: None,
+                size: Some(16),
             },
-            vec![rich_text(&notice.message, TextSize::Sm, tone, false)],
-        ));
-    }
-    children.push(UiNode::ActionButton {
+            message,
+        ]
+    } else {
+        vec![message, dismiss(notice, false)]
+    };
+    UiNode::Row { gap: 6, children }
+}
+
+pub(super) fn dismiss(notice: &ManagedUpdateNotice, compact: bool) -> UiNode {
+    UiNode::ActionButton {
         id: "dismiss-managed-notice".into(),
         label: None,
         icon: Some(
@@ -210,6 +239,5 @@ pub(crate) fn notice(notice: &ManagedUpdateNotice, compact: bool) -> UiNode {
         field_ids: Vec::new(),
         disabled: false,
         loading: false,
-    });
-    UiNode::Row { gap: 6, children }
+    }
 }

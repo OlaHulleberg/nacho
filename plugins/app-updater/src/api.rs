@@ -1,4 +1,6 @@
-use nacho_contracts::app_update::{CheckUpdateReq, CheckUpdateRes, InstallUpdateReq, InstallUpdateRes};
+use nacho_contracts::app_update::{
+    CheckUpdateReq, CheckUpdateRes, InstallUpdateReq, InstallUpdateRes,
+};
 use nacho_contracts::managed_updates::ManagedUpdateNotice;
 use nacho_contracts::services;
 #[cfg(feature = "native")]
@@ -28,7 +30,13 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         "slot": SETTINGS_SLOT,
         "order": 95
     });
-    let _ = call_void(host, UI_SHELL_SERVICE, "register_settings_section", &section).await;
+    let _ = call_void(
+        host,
+        UI_SHELL_SERVICE,
+        "register_settings_section",
+        &section,
+    )
+    .await;
     register_slot(host, "nacho.app-updater.settings", SETTINGS_SLOT, 100).await;
     register_slot(host, SIDEBAR_UPDATES_ID, SIDEBAR_FOOTER_SLOT, 10).await;
     register_slot(
@@ -40,7 +48,8 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     .await;
 
     let mut st = state::load(host).await;
-    if let Some(env) = state::fetch_env(host).await {
+    st.last_env = state::fetch_env(host).await;
+    if let Some(env) = &st.last_env {
         let should_schedule = st.auto_check && env.self_update_supported;
         if st.available.as_ref().is_some_and(|upd| {
             upd.version == env.current_version || upd.current_version != env.current_version
@@ -48,12 +57,12 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
             st.available = None;
             st.status_message = None;
         }
-        st.last_env = Some(env);
-        let _ = state::save(host, &st).await;
+
         if should_schedule {
             schedule_startup_check(host).await;
         }
     }
+    let _ = state::save(host, &st).await;
     Ok(())
 }
 
@@ -129,7 +138,10 @@ pub(crate) async fn dispatch<H: Host>(
 }
 
 async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError> {
-    let slot = input.get("slot").and_then(Value::as_str).unwrap_or(SETTINGS_SLOT);
+    let slot = input
+        .get("slot")
+        .and_then(Value::as_str)
+        .unwrap_or(SETTINGS_SLOT);
     let mut st = state::load(host).await;
     if slot == STATUS_BAR_SLOT {
         return Ok(Value::Null);
@@ -148,7 +160,12 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
             return Ok(Value::Null);
         };
         return encode(&UiSurface {
-            id: if compact { SIDEBAR_UPDATES_COMPACT_ID } else { SIDEBAR_UPDATES_ID }.into(),
+            id: if compact {
+                SIDEBAR_UPDATES_COMPACT_ID
+            } else {
+                SIDEBAR_UPDATES_ID
+            }
+            .into(),
             plugin_id: ID.into(),
             service: UI_SERVICE.into(),
             priority: 10,
@@ -163,12 +180,13 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
     } else {
         managed::list(host, false).await
     };
+    let setup = managed::setup_tab(host, &entries).await;
     let surface = UiSurface {
         id: "nacho.app-updater.settings".to_owned(),
         plugin_id: ID.to_owned(),
         service: UI_SERVICE.to_owned(),
         priority: 100,
-        root: ui::render_settings_page(&st, &entries, notice.as_ref()),
+        root: ui::render_settings_page(&st, &entries, setup.as_deref(), notice.as_ref()),
     };
     encode(&surface)
 }
@@ -179,30 +197,25 @@ async fn sidebar<H: Host>(
     notice: Option<&ManagedUpdateNotice>,
     compact: bool,
 ) -> Option<UiNode> {
-    if let Some(progress) = notice.filter(|n| n.running) {
-        return Some(ui::managed::notice(progress, compact));
+    if let Some(notice) = notice {
+        let studio = host
+            .call(UI_SHELL_SERVICE, "get_state", Value::Null)
+            .await
+            .unwrap_or_default();
+        let on_updates =
+            studio["active_view"] == "settings" && studio["settings_tab"] == SETTINGS_SECTION_ID;
+        let on_progress_page = notice.running && studio["active_view"] == "plugins";
+        if !on_updates && !on_progress_page {
+            return Some(ui::strip::notice(notice, compact));
+        }
     }
-    let strip = if let Some(update) = state.visible_banner_update() {
-        let can_install = !state.effective_pubkey().is_empty();
-        Some(if compact {
-            ui::render_compact_strip(update, can_install)
-        } else {
-            ui::render_sidebar_strip(update, can_install)
-        })
-    } else {
-        ui::managed::sidebar(&managed::list(host, true).await, compact)
-    };
-    let Some(notice) = notice else {
-        return strip;
-    };
-    let result = ui::managed::notice(notice, compact);
-    Some(match strip {
-        Some(node) => UiNode::Column {
-            gap: 6,
-            children: vec![result, node],
-        },
-        None => result,
-    })
+    if let Some(update) = state.visible_banner_update() {
+        return Some(ui::strip::app(update, compact));
+    }
+    if notice.is_some_and(|notice| notice.running) {
+        return None;
+    }
+    ui::managed::sidebar(&managed::list(host, true).await, compact)
 }
 
 async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostError> {
@@ -220,8 +233,8 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
         "managed_check" => managed::action(host, "check", &req.payload).await,
         "managed_apply" => managed::action(host, "apply", &req.payload).await,
         "check_updates" => action_check(host).await?,
-        "install_update" => action_install(host).await?,
-        "dismiss_banner" => action_dismiss(host).await?,
+        "install_update" => action_install(host, &req.payload).await?,
+        "dismiss_banner" => action_dismiss(host, &req.payload).await?,
         "toggle_auto_check" => action_toggle_auto(host).await?,
         "save_config" => action_save_config(host, &req.payload).await?,
         "reset_feed" => action_reset_feed(host).await?,
@@ -242,14 +255,22 @@ async fn action_check<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 }
 
 async fn run_check<H: Host>(host: &H, silent: bool) -> Result<UpdaterState, HostError> {
-    let mut st = state::load(host).await;
+    let initial = state::load(host).await;
     let req = CheckUpdateReq {
-        endpoints: vec![st.effective_feed_url()],
-        pubkey: st.effective_pubkey(),
+        endpoints: vec![initial.effective_feed_url()],
+        pubkey: initial.effective_pubkey(),
         timeout_secs: Some(20),
     };
-    match call_json::<_, _, CheckUpdateRes>(host, services::APP_UPDATE, "check_update", &req).await
-    {
+    let result =
+        call_json::<_, _, CheckUpdateRes>(host, services::APP_UPDATE, "check_update", &req).await;
+    let mut st = state::load(host).await;
+    if st.feed_url != initial.feed_url || st.pubkey != initial.pubkey {
+        return Err(HostError::new(
+            "feed_changed",
+            "Update settings changed. Check again.",
+        ));
+    }
+    match result {
         Ok(res) => {
             st.last_env = Some(res.env);
             st.last_error = None;
@@ -274,16 +295,26 @@ async fn run_check<H: Host>(host: &H, silent: bool) -> Result<UpdaterState, Host
     }
 }
 
-async fn action_install<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    let mut st = state::load(host).await;
+async fn action_install<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let st = state::load(host).await;
+    if !st
+        .installable_update()
+        .is_some_and(|update| payload["version"] == update.version)
+    {
+        return Ok(failed(
+            "This update is no longer available. Check again.".into(),
+        ));
+    }
     let req = InstallUpdateReq {
         endpoints: vec![st.effective_feed_url()],
         pubkey: st.effective_pubkey(),
         restart: true,
     };
-    match call_json::<_, _, InstallUpdateRes>(host, services::APP_UPDATE, "install_update", &req)
-        .await
-    {
+    let result =
+        call_json::<_, _, InstallUpdateRes>(host, services::APP_UPDATE, "install_update", &req)
+            .await;
+    let mut st = state::load(host).await;
+    match result {
         Ok(res) => {
             st.last_error = None;
             st.status_message = Some(res.message.clone());
@@ -298,6 +329,7 @@ async fn action_install<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         }
         Err(err) => {
             st.last_error = Some(err.message.clone());
+            st.status_message = None;
             let _ = state::save(host, &st).await;
             emit_updated(host).await;
             Ok(failed(err.message))
@@ -305,9 +337,11 @@ async fn action_install<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     }
 }
 
-async fn action_dismiss<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+async fn action_dismiss<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let mut st = state::load(host).await;
-    if let Some(upd) = &st.available {
+    if let Some(upd) = &st.available
+        && (payload.is_null() || payload["version"] == upd.version)
+    {
         st.dismissed_version = Some(upd.version.clone());
         state::save(host, &st).await?;
         emit_updated(host).await;
@@ -325,6 +359,7 @@ async fn action_toggle_auto<H: Host>(host: &H) -> Result<UiActionRes, HostError>
 
 async fn action_save_config<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let mut st = state::load(host).await;
+    let previous = (st.effective_feed_url(), st.effective_pubkey());
     if let Some(feed) = read_field(payload, "app_updater_feed_url") {
         let trimmed = feed.trim();
         st.feed_url = if trimmed.is_empty() {
@@ -335,6 +370,9 @@ async fn action_save_config<H: Host>(host: &H, payload: &Value) -> Result<UiActi
     }
     if let Some(pubkey) = read_field(payload, "app_updater_pubkey") {
         st.pubkey = pubkey.trim().to_owned();
+    }
+    if previous != (st.effective_feed_url(), st.effective_pubkey()) {
+        st.available = None;
     }
     st.last_error = None;
     st.status_message = Some("Update feed settings saved.".to_owned());
@@ -365,6 +403,9 @@ fn read_field<'a>(payload: &'a Value, field_id: &str) -> Option<&'a str> {
 
 async fn action_reset_feed<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut st = state::load(host).await;
+    if st.effective_feed_url() != DEFAULT_FEED_URL {
+        st.available = None;
+    }
     st.feed_url = DEFAULT_FEED_URL.to_owned();
     st.last_error = None;
     st.status_message = Some("Reset update feed to default.".to_owned());
@@ -410,5 +451,8 @@ pub(crate) fn failed(message: String) -> UiActionRes {
 }
 
 fn unknown(service: &str, method: &str) -> HostError {
-    HostError::new("unknown_method", format!("unsupported call {service}.{method}"))
+    HostError::new(
+        "unknown_method",
+        format!("unsupported call {service}.{method}"),
+    )
 }
