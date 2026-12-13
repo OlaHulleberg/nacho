@@ -665,3 +665,5 @@ fn motion_metadata_is_inert_in_terminal_layout() {
     let frame = render_to_string(&snapshot, &mut state, 32, 6);
     assert!(frame.contains("Ready") && !frame.contains("Pending"));
 }
+
+mod image_fallback;

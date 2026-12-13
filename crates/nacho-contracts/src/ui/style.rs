@@ -188,6 +188,114 @@ pub enum ImageFit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImagePatchFrame {
+    pub atlas_x: u16,
+    pub atlas_y: u16,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImagePatchHold {
+    pub frame: Option<u8>,
+    pub hold_ms: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImagePatchAtlas {
+    pub source_width: u16,
+    pub source_height: u16,
+    pub atlas_width: u16,
+    pub atlas_height: u16,
+    pub rgba_base64: String,
+    pub frames: Vec<ImagePatchFrame>,
+    pub timeline: Vec<ImagePatchHold>,
+}
+
+impl ImagePatchAtlas {
+    fn valid_pixels(&self) -> bool {
+        let pixels = u64::from(self.atlas_width) * u64::from(self.atlas_height);
+        let source = u64::from(self.source_width) * u64::from(self.source_height);
+        let data = self.rgba_base64.as_bytes();
+        if pixels == 0 || source == 0 || (pixels + source) * 4 > 4 * 1024 * 1024 {
+            return false;
+        }
+        if data.len() > 256 * 1024 || data.len() as u64 != (pixels * 4).div_ceil(3) * 4 {
+            return false;
+        }
+        let padding = match pixels % 3 {
+            1 => 2,
+            2 => 1,
+            _ => 0,
+        };
+        let (payload, suffix) = data.split_at(data.len() - padding);
+        let canonical = match padding {
+            2 => payload.last().is_some_and(|b| b"AQgw".contains(b)),
+            1 => payload.last().is_some_and(|b| b"AEIMQUYcgkosw048".contains(b)),
+            _ => true,
+        };
+        canonical
+            && suffix.iter().all(|b| *b == b'=')
+            && payload
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    }
+
+    fn contains_frame(&self, frame: &ImagePatchFrame) -> bool {
+        let fits = |start: u16, size: u16, limit: u16| {
+            size > 0 && start.checked_add(size).is_some_and(|end| end <= limit)
+        };
+        fits(frame.atlas_x, frame.width, self.atlas_width)
+            && fits(frame.atlas_y, frame.height, self.atlas_height)
+            && fits(frame.x, frame.width, self.source_width)
+            && fits(frame.y, frame.height, self.source_height)
+    }
+
+    fn is_valid(&self) -> bool {
+        (1..=16).contains(&self.frames.len())
+            && (1..=300).contains(&self.timeline.len())
+            && self.frames.iter().all(|frame| self.contains_frame(frame))
+            && self.timeline.iter().all(|hold| {
+                hold.hold_ms >= 100
+                    && hold
+                        .frame
+                        .is_none_or(|i| usize::from(i) < self.frames.len())
+            })
+            && self
+                .timeline
+                .iter()
+                .map(|hold| u32::from(hold.hold_ms))
+                .sum::<u32>()
+                <= 30_000
+            && self.valid_pixels()
+    }
+}
+
+fn omit_atlas(atlas: &Option<Box<ImagePatchAtlas>>) -> bool {
+    atlas.as_deref().is_none_or(|atlas| !atlas.is_valid())
+}
+
+fn read_atlas<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<ImagePatchAtlas>>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if value["frames"].as_array().is_none_or(|v| v.len() > 16)
+        || value["timeline"].as_array().is_none_or(|v| v.len() > 300)
+    {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value::<ImagePatchAtlas>(value)
+        .ok()
+        .filter(ImagePatchAtlas::is_valid)
+        .map(Box::new))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PositionSpec {
     Relative,
@@ -264,6 +372,12 @@ pub struct SubmitPreview {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct NodeStyle {
+    #[serde(
+        default,
+        deserialize_with = "read_atlas",
+        skip_serializing_if = "omit_atlas"
+    )]
+    pub image_patch_atlas: Option<Box<ImagePatchAtlas>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,3 +606,7 @@ pub struct DropdownSidePanel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footer_picker: Option<DropdownSegmentPicker>,
 }
+
+#[cfg(test)]
+#[path = "image_patch_tests.rs"]
+mod image_patch_tests;
