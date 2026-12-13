@@ -1,3 +1,5 @@
+mod drafts;
+mod focus;
 mod preview;
 mod refresh_gate;
 mod state;
@@ -119,6 +121,10 @@ struct CachedTextView {
 
 #[derive(Default)]
 pub struct DropdownState {
+    pub closing: Option<String>,
+    pub mounted: bool,
+    opener: Option<FocusHandle>,
+    exit: Option<gpui::Task<()>>,
     pub id: Option<String>,
     pub cursor: crate::render_controls::DropdownCursor,
     pub focus: Option<FocusHandle>,
@@ -144,6 +150,9 @@ pub struct NachoApp {
     pub spinner_image: Arc<Image>,
     pub text_inputs: HashMap<String, Entity<InputState>>,
     pub masked_text_inputs: HashSet<String>,
+    pub activity: crate::atlas::Activity,
+    pub layers: focus::Layers,
+    pub drafts: drafts::Drafts,
     pub composers: HashMap<String, Entity<TextareaState>>,
     pub composer_attachments: HashMap<String, Vec<PendingImage>>,
     pub composer_files: HashMap<String, Vec<PendingFile>>,
@@ -186,6 +195,9 @@ impl NachoApp {
     ) -> Self {
         let (notify_tx, notify_rx) = mpsc::unbounded_channel();
         let mut app = Self::build_initial(runtime, &launch_mode, &notify_tx, window, cx);
+        let listener = cx.listener(Self::capture_key);
+        let keys = cx.intercept_keystrokes(listener);
+        cx.on_release(move |_, _| drop(keys)).detach();
         app.spawn_refresh_loop(notify_rx, cx);
         app.begin_initial_sync(launch_mode, cx);
         app
@@ -223,6 +235,9 @@ impl NachoApp {
             spinner_image,
             text_inputs: HashMap::new(),
             masked_text_inputs: HashSet::new(),
+            activity: Default::default(),
+            layers: Default::default(),
+            drafts: Default::default(),
             composers: HashMap::new(),
             composer_attachments: HashMap::new(),
             composer_files: HashMap::new(),
@@ -285,6 +300,29 @@ fn format_text_view_content(raw_text: &str, is_markdown: bool) -> std::borrow::C
     }
 }
 
+impl NachoApp {
+    fn sync_layers(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dropdown.mounted && (self.dropdown.id.is_some() || self.dropdown.closing.is_some())
+        {
+            self.dropdown = DropdownState::default();
+        }
+        if self.dropdown.id.is_none()
+            && let Some(opener) = self.dropdown.opener.take()
+            && opener.is_rendered(window)
+        {
+            opener.focus(window, cx);
+        }
+        self.activity.pause(
+            visible
+                || self.dropdown.id.is_some()
+                || self.lightbox.is_some()
+                || self.open_context_menu.is_some()
+                || self.suggest_popup.is_some(),
+        );
+        self.layers.finish(window, &self.focus_handle);
+    }
+}
+
 impl Render for NachoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let want_server = self.ui.layout.use_system_titlebar.unwrap_or(false);
@@ -297,6 +335,8 @@ impl Render for NachoApp {
             });
         }
         let palette = self.palette;
+        self.drafts.active.clear();
+        self.dropdown.mounted = false;
         let (content, overlays) = if let Some(root) = self.ui_root.clone() {
             render_ui_root(self, &root, palette, window, cx)
         } else {
@@ -310,6 +350,7 @@ impl Render for NachoApp {
             };
             (fallback, Vec::new())
         };
+        self.sync_layers(!overlays.is_empty(), window, cx);
         self.frame_action = None;
         let mut root = div()
             .relative()

@@ -808,7 +808,10 @@ fn render_dropdown_item(
         return row.opacity(0.45).into_any_element();
     }
     let req = dropdown_item_req(item);
-    row.cursor_pointer()
+    row.focusable()
+        .tab_stop(rctx.app.dropdown.id.is_some())
+        .focus_visible(move |s| s.shadow(vec![palette.ring()]))
+        .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(pressed_bg))
         .on_click(rctx.cx.listener(move |this, _, _, cx| {

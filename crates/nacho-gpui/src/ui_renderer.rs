@@ -12,6 +12,7 @@ pub struct RenderCtx<'a, 'b> {
     pub window: &'a mut Window,
     pub cx: &'a mut Context<'b, NachoApp>,
     pub palette: NachoPalette,
+    pub keys: Vec<String>,
     pub virtual_row: Option<(gpui::ListState, usize)>,
     pub overlays: Option<Vec<AnyElement>>,
 }
@@ -28,6 +29,7 @@ pub fn render_ui_root(
         window,
         cx,
         palette,
+        keys: Vec::new(),
         virtual_row: None,
         overlays: Some(Vec::new()),
     };
@@ -68,7 +70,7 @@ pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         | UiNode::KeyValue { .. }
         | UiNode::Progress { .. }
         | UiNode::Spinner { .. }
-        | UiNode::ImageGallery { .. } => render_content_node(rctx, node),
+        | UiNode::ImageGallery { .. } => render_content_node(rctx, node, path),
         UiNode::Dropdown { .. }
         | UiNode::Button { .. }
         | UiNode::ActionButton { .. }
@@ -87,11 +89,24 @@ pub fn render_children(
     path: &str,
     tag: &str,
 ) -> Vec<AnyElement> {
+    let depth = rctx.keys.len();
+    for child in children {
+        if let UiNode::Scroll {
+            mode: nacho_contracts::ui::ScrollMode::VirtualizedTail,
+            style,
+            ..
+        } = child
+            && let Some(key) = &style.key
+        {
+            rctx.keys.push(key.clone());
+        }
+    }
     let mut rendered = Vec::with_capacity(children.len());
     for (idx, child) in children.iter().enumerate() {
         let child_path = format!("{path}-{tag}{idx}");
         rendered.push(render_node(rctx, child, &child_path));
     }
+    rctx.keys.truncate(depth);
     rendered
 }
 

@@ -26,7 +26,7 @@ fn text_input_shell(focused: bool, palette: NachoPalette) -> gpui::Div {
         .py_1p5()
         .rounded(px(8.))
         .bg(palette.code_bg)
-        .border_1()
+        .border_2()
         .border_color(if focused { palette.accent } else { palette.border })
         .hover(move |s| s.border_color(hover_border))
 }

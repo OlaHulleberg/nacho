@@ -530,11 +530,12 @@ pub fn render_virtual_scroll(
         .overflow_hidden()
         .child(list_el)
         .vertical_scrollbar(&list_state);
-    match args.style.animation.as_ref() {
+    let child = match args.style.animation.as_ref() {
         Some(spec) if spec.repeat => crate::render_anim::apply_animation(outer, format!("scroll-{}", args.id).into(), Some(spec)),
         Some(spec) if !rctx.cx.reduce_motion() => crate::render_anim::entrance(outer, spec, mounted, rctx.window),
         _ => outer.into_any_element(),
-    }
+    };
+    crate::render_anim::column_transition(child, args.id, metrics.max_width, metrics.pad_x, rctx)
 }
 
 fn record_row_height(row: AnyElement, heights: Rc<Cell<RowHeights>>) -> AnyElement {
@@ -612,6 +613,7 @@ fn render_virtual_row(
         window,
         cx,
         palette: spec.palette,
+        keys: vec![spec.list_id.to_owned()],
         virtual_row: Some((spec.state.clone(), spec.ix)),
         overlays: None,
     };

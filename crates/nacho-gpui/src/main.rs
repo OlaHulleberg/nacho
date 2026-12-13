@@ -1,5 +1,6 @@
 mod app;
 mod assets;
+mod atlas;
 mod client;
 mod keybindings;
 mod media;
@@ -44,6 +45,11 @@ fn main() {
         .with_assets(assets::NachoAssets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
+            if std::env::var("NACHO_REDUCE_MOTION")
+                .is_ok_and(|v| matches!(v.as_str(), "1" | "true"))
+            {
+                cx.set_reduce_motion(true);
+            }
             apply_gpui_theme(NachoThemeMode::Dark, cx);
 
             let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
