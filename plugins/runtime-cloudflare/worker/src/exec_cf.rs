@@ -414,7 +414,12 @@ async fn dispatch(
             } else if is_shell(&req.language) {
                 plugin.run_shell_tiered(req).await?
             } else if is_javascript(&req.language) {
-                plugin.run_isolate(req).await?
+                crate::deadline::within(
+                    crate::deadline::exec_ms(req.timeout_ms),
+                    plugin.run_isolate(req),
+                )
+                .await
+                .ok_or_else(|| plugin_err("http_timeout", "Isolate execution timed out"))??
             } else {
                 let lang = req.language;
                 error_exec_result(

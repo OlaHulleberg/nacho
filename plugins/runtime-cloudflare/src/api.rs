@@ -654,7 +654,52 @@ where
     }
 }
 
+fn forbidden_reason(body: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(body).ok()?;
+    let error = &value["error"];
+    let reason = error["code"]
+        .as_str()
+        .or_else(|| value["code"].as_str())
+        .or_else(|| error.as_str())
+        .or_else(|| error["message"].as_str())
+        .or_else(|| value["message"].as_str())?
+        .trim();
+    let auth = reason
+        .to_ascii_lowercase()
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|word| {
+            matches!(
+                word,
+                "auth"
+                    | "authentication"
+                    | "authorization"
+                    | "unauthorized"
+                    | "unauthenticated"
+                    | "forbidden"
+                    | "token"
+            )
+        });
+    if reason.is_empty() || auth {
+        return None;
+    }
+    Some(match reason {
+        "unsupported_pool_operation" => {
+            "Unsupported pool operation (unsupported_pool_operation)".into()
+        }
+        "use_pool_management" => "Use the pool management endpoint (use_pool_management)".into(),
+        other => other.chars().take(240).collect(),
+    })
+}
+
 fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
+    if status == 403
+        && let Some(reason) = forbidden_reason(body)
+    {
+        return HostError::new(
+            "cloudflare_http",
+            format!("Cloud worker rejected the request (HTTP 403). {reason}"),
+        );
+    }
     if status == 401 || status == 403 {
         return HostError::new(
             "cloudflare_auth",
@@ -783,6 +828,22 @@ pub(crate) fn auth_headers(config: &CloudflareConfig) -> BTreeMap<String, String
     headers
 }
 
+fn post_timeout_ms(url: &str, body: &str) -> u64 {
+    if url.ends_with("/turn") || url.ends_with("/resume") {
+        return 3_600_000;
+    }
+    if url.ends_with("/pool/manage") {
+        let request = serde_json::from_str::<Value>(body).unwrap_or_default();
+        if !matches!(
+            request["method"].as_str(),
+            Some("list" | "peek_endpoint" | "refresh")
+        ) {
+            return 600_000;
+        }
+    }
+    60_000
+}
+
 pub(crate) async fn post_json<H, Req, Res>(
     host: &H,
     config: &CloudflareConfig,
@@ -802,8 +863,8 @@ where
         method: "POST".to_owned(),
         url: url.to_owned(),
         headers,
+        timeout_ms: Some(post_timeout_ms(url, &body)),
         body: Some(body),
-        timeout_ms: None,
     };
     let response: HttpResponse = call_json(host, services::HTTP, "request", &http_request).await?;
     if !(200..300).contains(&response.status) {

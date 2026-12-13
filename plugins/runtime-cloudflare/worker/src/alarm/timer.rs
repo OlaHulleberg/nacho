@@ -36,11 +36,15 @@ impl PluginInstance for TimerPlugin {
             let owner = caller
                 .plugin_id()
                 .ok_or_else(|| failure("Timer requires a plugin owner"))?;
-            let _guard = self.0.transition.lock().await;
-            let mut schedule = self.0.load().await?;
-            let out = update(&mut schedule, owner, method, input)?;
-            self.0.save(&mut schedule).await?;
-            Ok(out)
+            self.0
+                .transition
+                .run(super::TRANSITION_LEASE_MS, async {
+                    let mut schedule = self.0.load().await?;
+                    let out = update(&mut schedule, owner, method, input)?;
+                    self.0.save(&mut schedule).await?;
+                    Ok(out)
+                })
+                .await
         })
     }
 }

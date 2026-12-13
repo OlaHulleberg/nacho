@@ -7,7 +7,7 @@ use serde_json::Value;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsValue;
 #[cfg(target_arch = "wasm32")]
-use worker::{Fetch, Headers, Method, Request, RequestInit};
+use worker::{AbortController, Fetch, Headers, Method, Request, RequestInit};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurlSpec {
@@ -231,21 +231,40 @@ pub async fn cmd_curl(state: &mut ShellState, args: &[String]) -> (String, Strin
         Ok(req) => req,
         Err(err) => return (String::new(), err, 3),
     };
-    let mut response = match Fetch::Request(request).send().await {
-        Ok(resp) => resp,
-        Err(err) => return (String::new(), format!("curl: {err}"), 7),
-    };
-    let body = if spec.flags.head_only {
-        String::new()
-    } else {
-        match response.text().await {
-            Ok(text) => text,
-            Err(err) => return (String::new(), format!("curl: {err}"), 18),
-        }
+    let (response, body) = match fetch_text(request, spec.flags.head_only).await {
+        Ok(pair) => pair,
+        Err((message, code)) => return (String::new(), format!("curl: {message}"), code),
     };
     let elapsed_ms = (js_sys::Date::now() - start_ms).max(0.0);
     let out = finalize_curl_output(state, &spec, &response, &body, elapsed_ms);
     (out, String::new(), 0)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn fetch_text(
+    request: Request,
+    head_only: bool,
+) -> Result<(worker::Response, String), (String, i32)> {
+    let controller = AbortController::default();
+    let signal = controller.signal();
+    let work = async {
+        let mut response = Fetch::Request(request)
+            .send_with_signal(&signal)
+            .await
+            .map_err(|e| (e.to_string(), 7))?;
+        let text = if head_only {
+            String::new()
+        } else {
+            response.text().await.map_err(|e| (e.to_string(), 18))?
+        };
+        Ok((response, text))
+    };
+    crate::deadline::within(crate::deadline::DEFAULT_MS, work)
+        .await
+        .ok_or_else(|| {
+            controller.abort();
+            ("request timed out".to_owned(), 28)
+        })?
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -342,8 +361,9 @@ async fn doh_lookup(host: &str, rtype: &str) -> Result<Vec<String>, String> {
     init.with_method(Method::Get);
     init.with_headers(headers);
     let req = Request::new_with_init(&url, &init).map_err(|e| e.to_string())?;
-    let mut resp = Fetch::Request(req).send().await.map_err(|e| e.to_string())?;
-    let text = resp.text().await.map_err(|e| e.to_string())?;
+    let (_, text) = fetch_text(req, false)
+        .await
+        .map_err(|(message, _)| message)?;
     let parsed: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let out = parsed
         .get("Answer")

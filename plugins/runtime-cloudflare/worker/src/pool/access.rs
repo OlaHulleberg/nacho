@@ -1,0 +1,146 @@
+use nacho_contracts::services;
+use serde_json::{Value, json};
+
+pub(super) const HOST: &str = "service.acp_host.boat";
+const PROXY_UPDATES: &str = "service.update_provider.acp_proxy";
+pub(super) const HARNESS_UPDATES: &str = "service.update_provider.harnesses";
+pub(super) const ACP_UI: &str = "service.ui.acp_remote";
+pub(super) const SANDBOX_UI: &str = "service.ui.sandboxes";
+
+pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) -> bool {
+    match service {
+        services::STORAGE => matches!(
+            input["namespace"].as_str(),
+            Some(
+                "boat_lifecycle"
+                    | "acp_host_boat"
+                    | "sandbox_boat"
+                    | "acp_remote"
+                    | "sandbox_registry"
+                    | "runtime_pool_v1"
+                    | "sandbox_usage"
+                    | "runtimes"
+            )
+        ),
+        HOST | ACP_UI | SANDBOX_UI | services::RUNTIMES | PROXY_UPDATES | HARNESS_UPDATES => true,
+        "service.sandbox.boat" => !matches!(
+            method,
+            "exec" | "sleep" | "changes" | "status" | "probe_usage" | "release_workspace"
+        ),
+        services::ACP_REMOTE => {
+            method != "list" && (pool || !matches!(method, "cancel_session" | "delete_session"))
+        }
+        services::SANDBOXES => {
+            method != "list" && (!pool || !matches!(method, "select" | "record_usage"))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn allowed(service: &str, method: &str) -> bool {
+    match service {
+        services::ACP_REMOTE => matches!(
+            method,
+            "list"
+                | "check_health"
+                | "sleep_host"
+                | "cancel_session"
+                | "auth_status"
+                | "start_auth"
+                | "poll_auth"
+                | "submit_auth"
+                | "cancel_auth"
+                | "set_auth_key"
+                | "logout_auth"
+                | "install_harness"
+                | "list_integrations"
+                | "connect_integration_key"
+                | "start_integration_oauth"
+                | "disconnect_integration"
+                | "refresh_models"
+                | "list_models"
+                | "check_versions"
+                | "update_harness"
+                | "update_all_harnesses"
+                | "dismiss_update"
+                | "sync_stale_status"
+                | "read_usage_limits"
+                | "set_host_enabled"
+                | "set_config"
+                | "set_mcp_base_url"
+        ),
+        services::SANDBOXES => matches!(
+            method,
+            "list" | "set_strategy" | "set_budget" | "reset_usage" | "probe_usage"
+        ),
+        PROXY_UPDATES => matches!(method, "list" | "check" | "apply"),
+        HARNESS_UPDATES => matches!(method, "list" | "check" | "apply" | "dismiss"),
+        ACP_UI | SANDBOX_UI => matches!(method, "render_ui" | "ui_action"),
+        "service.sandbox.boat" => matches!(method, "inventory" | "lifecycle_gc"),
+        HOST => matches!(
+            method,
+            "peek_endpoint"
+                | "ui_action"
+                | "sleep_now"
+                | "sleep"
+                | "set_field"
+                | "refresh"
+                | "inventory"
+                | "save_saved_snapshot"
+                | "restore_saved_snapshot"
+        ),
+        _ => false,
+    }
+}
+
+pub(super) fn public_result(service: &str, method: &str, mut value: Value) -> Value {
+    match (service, method) {
+        (HOST, "peek_endpoint") => {
+            if value["endpoint_url"]
+                .as_str()
+                .is_some_and(|url| !url.trim().is_empty())
+            {
+                return json!({"ready": true});
+            }
+            return Value::Null;
+        }
+        (services::ACP_REMOTE, "check_health") => value["endpoint_url"] = Value::Null,
+        _ => {}
+    }
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn management_exposes_only_warmth_and_keeps_grants_internal() {
+        assert!(allowed(HOST, "peek_endpoint"));
+        assert!(blocked(HOST, "peek_endpoint", &Value::Null, true));
+        assert!(!allowed(HOST, "ensure_endpoint"));
+        assert!(!allowed(services::ACP_REMOTE, "prepare_endpoint"));
+        assert!(!allowed(services::ACP_REMOTE, "peek_endpoint"));
+        let endpoint = json!({
+            "host_id": "boat", "endpoint_url": "private",
+            "headers": {"authorization": "Bearer fixture"},
+            "extra": {"secret": "fixture"}
+        });
+        assert_eq!(
+            public_result(HOST, "peek_endpoint", endpoint),
+            json!({"ready": true})
+        );
+        assert_eq!(
+            public_result(HOST, "peek_endpoint", Value::Null),
+            Value::Null
+        );
+        assert_eq!(
+            public_result(
+                services::ACP_REMOTE,
+                "check_health",
+                json!({"endpoint_url":"private","ok":true})
+            ),
+            json!({"endpoint_url":null,"ok":true})
+        );
+    }
+}

@@ -140,6 +140,9 @@ impl PluginInstance for Bridge {
         Box::pin(async move {
             let input: Value = input.parse_json()?;
             if service == super::management::HOST {
+                if method == "peek_endpoint" {
+                    return Payload::json(&Value::Null);
+                }
                 return self
                     .management(json!({"service":service,"method":method,"input":input}))
                     .await;

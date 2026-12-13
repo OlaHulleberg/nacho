@@ -4549,10 +4549,9 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-host-boat"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "base64 0.22.1",
- "futures-util",
  "nacho-boat-client",
  "nacho-contracts",
  "nacho-kernel",
@@ -4938,7 +4937,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "base64 0.22.1",
  "flate2",

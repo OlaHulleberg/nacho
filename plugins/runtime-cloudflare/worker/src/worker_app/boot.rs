@@ -180,12 +180,17 @@ impl NachoSessionDo {
     }
 
     pub(super) async fn load_kernel(&self, restoring: bool) -> Result<Kernel, KernelError> {
-        let mut slot = self.kernel.lock().await;
-        if let Some(kernel) = slot.as_ref() {
+        if let Some(kernel) = self.kernel.get() {
             return Ok(kernel.clone());
         }
-        let kernel = self.boot_kernel(restoring).await?;
-        *slot = Some(kernel.clone());
-        Ok(kernel)
+        self.boot
+            .run(90_000, async {
+                if let Some(kernel) = self.kernel.get() {
+                    return Ok(kernel.clone());
+                }
+                let kernel = self.boot_kernel(restoring).await?;
+                Ok(self.kernel.get_or_init(|| kernel).clone())
+            })
+            .await
     }
 }

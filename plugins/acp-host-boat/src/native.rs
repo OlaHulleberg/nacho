@@ -9,16 +9,16 @@ use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 
 pub struct AcpHostBoatNativePlugin {
     ctx: Mutex<Option<Context>>,
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    lifecycle: futures_util::lock::Mutex<()>,
+    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+    lifecycle: crate::LeaseLock,
 }
 
 impl AcpHostBoatNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            lifecycle: futures_util::lock::Mutex::new(()),
+            #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+            lifecycle: crate::LeaseLock::default(),
         }
     }
 
@@ -142,12 +142,21 @@ impl PluginInstance for AcpHostBoatNativePlugin {
             let ctx = self.context()?;
             let host = ContextHost { ctx };
             let value = request_json(&input)?;
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            let _guard = self.lifecycle.lock().await;
-            let output = api::dispatch(&host, service, method, value)
-                .await
-                .map_err(kernel_error)?;
-            Payload::json(&output)
+            let work = async {
+                let output = api::dispatch(&host, service, method, value)
+                    .await
+                    .map_err(kernel_error)?;
+                Payload::json(&output)
+            };
+            #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+            if api::mutates_lifecycle(service, method) {
+                let lease_ms = match method {
+                    "ensure_endpoint" | "apply" => crate::provision::DEPLOY_TIMEOUT_MS + 30_000,
+                    _ => 60_000,
+                };
+                return self.lifecycle.run(lease_ms, work).await;
+            }
+            work.await
         })
     }
 }

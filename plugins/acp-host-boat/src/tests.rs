@@ -15,6 +15,8 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on, encode};
 use crate::manifest::SERVICE;
 
+#[cfg(feature = "native")]
+mod lifecycle;
 #[path = "../../boat-client/tests/support/mod.rs"]
 mod support;
 mod updates;
@@ -178,6 +180,9 @@ impl FakeHost {
     }
 
     fn route_sandbox_get(&self, url: &str) -> Value {
+        if url.ends_with("/snapshots") || url.ends_with("/saved-snapshots") {
+            return json!({"snapshots": []});
+        }
         if url.ends_with("/sandboxes") {
             return json!({ "ok": true, "sandboxes": self.listed_sandboxes.lock().unwrap().clone() });
         }
@@ -287,6 +292,17 @@ impl Host for FakeHost {
                     .get(&(req.namespace, req.key))
                     .cloned();
                 encode(&KvGetRes { value })
+            }
+            (services::STORAGE, "kv_compare_put") => {
+                let req: nacho_contracts::storage::KvComparePutReq =
+                    serde_json::from_value(input).unwrap();
+                let key = (req.write.namespace, req.write.key);
+                let mut kv = self.kv.lock().unwrap();
+                let matches = kv.get(&key) == req.expected.as_ref();
+                if matches {
+                    kv.insert(key, req.write.value);
+                }
+                Ok(json!(matches))
             }
             (services::STORAGE, "kv_put") => {
                 let req: KvPutReq = serde_json::from_value(input).unwrap();
@@ -928,4 +944,16 @@ fn deployment_rejects_corrupt_missing_or_unrunnable_assets() {
         .status()
         .unwrap();
     assert!(result.success());
+}
+
+#[test]
+fn cloud_peek_never_requests_a_direct_proxy_endpoint() {
+    let host = FakeHost::default();
+    host.kv
+        .lock()
+        .unwrap()
+        .insert(("runtimes".into(), "default".into()), json!("remote"));
+    let result = block_on(api::dispatch(&host, SERVICE, "peek_endpoint", Value::Null));
+    assert_eq!(result, Ok(Value::Null));
+    assert!(host.http_log.lock().unwrap().is_empty());
 }
