@@ -429,6 +429,46 @@ where
     SelectFirst { left, right }
 }
 
+pub async fn join_both<A, B>(left: A, right: B) -> (A::Output, B::Output)
+where
+    A: Future,
+    B: Future,
+{
+    let mut left_fut = std::pin::pin!(left);
+    let mut right_fut = std::pin::pin!(right);
+    match select_first(left_fut.as_mut(), right_fut.as_mut()).await {
+        SelectEither::Left(left_out) => (left_out, right_fut.await),
+        SelectEither::Right(right_out) => (left_fut.await, right_out),
+    }
+}
+
+pub async fn race_guard<G, W, F>(guard: G, work: W, proceed: F) -> (G::Output, Option<W::Output>)
+where
+    G: Future,
+    W: Future,
+    F: FnOnce(&G::Output) -> bool,
+{
+    let mut guard_fut = std::pin::pin!(guard);
+    let mut work_fut = std::pin::pin!(work);
+    match select_first(guard_fut.as_mut(), work_fut.as_mut()).await {
+        SelectEither::Left(guard_out) => {
+            if proceed(&guard_out) {
+                (guard_out, Some(work_fut.await))
+            } else {
+                (guard_out, None)
+            }
+        }
+        SelectEither::Right(work_out) => {
+            let guard_out = guard_fut.await;
+            if proceed(&guard_out) {
+                (guard_out, Some(work_out))
+            } else {
+                (guard_out, None)
+            }
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn sleep_ms(ms: u64) {
     if ms == 0 {
@@ -702,5 +742,46 @@ mod tests {
         let recovered = block_on(wait_for_vm_stopped(&recovered_host, &cfg, &expected, &policy))?;
         assert_eq!(recovered.state, "ready");
         Ok(())
+    }
+
+    #[test]
+    fn race_guard_cancels_work_when_guard_rejects_and_joins_when_allowed() {
+        struct PendingOnce {
+            polled: bool,
+        }
+        impl Future for PendingOnce {
+            type Output = &'static str;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if self.polled {
+                    Poll::Ready("done")
+                } else {
+                    self.polled = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }
+        }
+        struct NeverReady;
+        impl Future for NeverReady {
+            type Output = &'static str;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Pending
+            }
+        }
+
+        let (guard, skipped) = block_on(race_guard(async { false }, NeverReady, |ok| *ok));
+        assert!(!guard);
+        assert!(skipped.is_none());
+
+        let (guard, completed) = block_on(race_guard(
+            async { true },
+            PendingOnce { polled: false },
+            |ok| *ok,
+        ));
+        assert!(guard);
+        assert_eq!(completed, Some("done"));
+
+        let (a, b) = block_on(join_both(PendingOnce { polled: false }, async { 42 }));
+        assert_eq!((a, b), ("done", 42));
     }
 }

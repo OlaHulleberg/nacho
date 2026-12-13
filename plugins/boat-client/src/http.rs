@@ -94,10 +94,18 @@ pub fn map_http_error(status: u16, body: &str) -> HostError {
         .chars()
         .take(240)
         .collect();
+    let lower = snippet.to_ascii_lowercase();
     let code = match status {
         _ if status == 504 || parsed["code"] == "sandbox_unresponsive" => {
             "boat_sandbox_unresponsive"
         }
+        409 if parsed["code"] == "sandbox_stopping"
+            || lower.contains("stopping")
+            || lower.contains("archiv") =>
+        {
+            "boat_sandbox_stopping"
+        }
+        404 => "boat_not_found",
         401 | 403 => "sandbox_unconfigured",
         402 => "sandbox_quota_exhausted",
         429 => "sandbox_rate_limited",
@@ -143,6 +151,18 @@ pub async fn boat_json<H: Host>(
         },
     )
     .await
+}
+
+pub(crate) fn is_stopping_conflict(err: &HostError) -> bool {
+    err.code == "boat_sandbox_stopping"
+}
+
+pub fn is_stopping_conflict_error(err: &HostError) -> bool {
+    is_stopping_conflict(err)
+}
+
+pub fn is_not_found_error(err: &HostError) -> bool {
+    err.code == "boat_not_found"
 }
 
 fn parse_optional_sandbox(id: &str, res: &Value) -> Result<Option<SandboxRecord>, HostError> {
@@ -284,6 +304,12 @@ mod tests {
             stopped.as_ref().map(|r| r.state.as_str()),
             Some("archiving")
         );
+        let conflict = map_http_error(
+            409,
+            &json!({"code": "sandbox_stopping", "message": "Sandbox is still stopping"}).to_string(),
+        );
+        assert!(is_stopping_conflict_error(&conflict));
+        assert!(is_not_found_error(&map_http_error(404, "not found")));
         Ok(())
     }
 }

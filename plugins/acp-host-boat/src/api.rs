@@ -1,8 +1,8 @@
 use nacho_boat_client::{
     Connection,
-    http::{boat_json, resume_sandbox, stop_sandbox},
+    http::{boat_json, is_stopping_conflict_error, resume_sandbox, stop_sandbox},
     lease::now_epoch_ms,
-    ownership::Scope,
+    ownership::{ResumeBoundReq, Scope},
 };
 use std::collections::BTreeMap;
 
@@ -247,19 +247,23 @@ async fn refresh_registration<H: Host>(host: &H) -> Result<Value, HostError> {
     Ok(Value::Null)
 }
 
-const FAST_PROBE_WINDOW_MS: u64 = 1_500;
-const FAST_PROBE_RETRY_MS: u64 = 200;
-const FAST_PROBE_MAX_ATTEMPTS: u64 = 3;
+const FAST_PROBE_WINDOW_MS: u64 = 2_500;
+const FAST_PROBE_RETRY_MS: u64 = 150;
+const FAST_PROBE_MAX_ATTEMPTS: u64 = 5;
+const DEFAULT_PROBE_TIMEOUT_MS: u64 = 4_000;
+const FAST_PROBE_ATTEMPT_TIMEOUT_MS: u64 = 1_500;
 
 struct CachedEndpointCtx<'a> {
     state: &'a BoatAcpVmState,
     policy: &'a LeasePolicy,
     op_ttl_secs: u64,
     release: Option<&'a crate::release::Release>,
+    session_id: Option<&'a str>,
 }
 
 enum CachedEndpointCheck {
     Ready(AcpHostEndpoint),
+    Woke(AcpHostEndpoint),
     NeedsWake {
         record: SandboxRecord,
         probe_failed: bool,
@@ -285,6 +289,19 @@ struct ProvisionCtx<'a> {
     allow_fast_probe: bool,
 }
 
+async fn resolve_cached_endpoint<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    ctx: &CachedEndpointCtx<'_>,
+) -> Result<CachedEndpointCheck, HostError> {
+    let outcome = check_cached_or_direct_resume(host, cfg, ctx).await?;
+    if matches!(outcome, CachedEndpointCheck::Woke(_)) {
+        let _ = register_host(host, cfg).await;
+        let _ = emit_updated(host).await;
+    }
+    Ok(outcome)
+}
+
 async fn ensure_endpoint<H: Host>(
     host: &H,
     req: EnsureAcpEndpointReq,
@@ -304,6 +321,7 @@ async fn ensure_endpoint<H: Host>(
         None
     };
     let cached_state = store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key()).await?;
+    let session_id = (!req.session_id.trim().is_empty()).then_some(req.session_id.as_str());
     let (prefetched, allow_fast_probe) = if !req.force_refresh && !expected_sha_pinned {
         if let Some(state) = cached_state.as_ref() {
             let check_ctx = CachedEndpointCtx {
@@ -311,9 +329,12 @@ async fn ensure_endpoint<H: Host>(
                 policy: &policy,
                 op_ttl_secs,
                 release: cached_release.as_ref(),
+                session_id,
             };
-            match try_active_cached_endpoint(host, &cfg, &check_ctx).await? {
-                CachedEndpointCheck::Ready(endpoint) => return encode(&endpoint),
+            match resolve_cached_endpoint(host, &cfg, &check_ctx).await? {
+                CachedEndpointCheck::Ready(endpoint) | CachedEndpointCheck::Woke(endpoint) => {
+                    return encode(&endpoint);
+                }
                 CachedEndpointCheck::NeedsWake {
                     record,
                     probe_failed,
@@ -326,7 +347,6 @@ async fn ensure_endpoint<H: Host>(
     } else {
         (None, false)
     };
-    let session_id = (!req.session_id.trim().is_empty()).then_some(req.session_id.as_str());
     report_status(host, &cfg, session_id, "Waking Boat.dev VM...").await;
     let ctx = ProvisionCtx {
         defer_if_busy,
@@ -394,6 +414,198 @@ async fn active_proxy<'a, H: Host>(
     None
 }
 
+async fn check_cached_or_direct_resume<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    ctx: &CachedEndpointCtx<'_>,
+) -> Result<CachedEndpointCheck, HostError> {
+    let state = ctx.state;
+    let now = now_epoch_ms();
+    let likely_asleep = state.archive_after_ms.is_none_or(|exp| exp <= now);
+    if likely_asleep
+        && let Some(outcome) = try_direct_resume(host, cfg, ctx).await?
+    {
+        return Ok(outcome);
+    }
+    try_active_cached_endpoint(host, cfg, ctx).await
+}
+
+async fn try_direct_resume<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    ctx: &CachedEndpointCtx<'_>,
+) -> Result<Option<CachedEndpointCheck>, HostError> {
+    let state = ctx.state;
+    let id = state.sandbox_id.trim();
+    let Some(url) = cached_endpoint_url(state) else {
+        return Ok(None);
+    };
+    let Some(expected) = state.identity.as_ref() else {
+        return Ok(None);
+    };
+    if id.is_empty() || ctx.release.is_some_and(|next| next.advances(expected)) {
+        return Ok(None);
+    }
+    report_status(host, cfg, ctx.session_id, "Waking Boat.dev VM...").await;
+    let scope = Scope::new(host, cfg, None).await?;
+    let resume_req = ResumeBoundReq {
+        id,
+        machine: &cfg.machine_type,
+        ttl_secs: ctx.op_ttl_secs,
+    };
+    let rec = match scope.resume_bound(host, cfg, &resume_req).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => return Ok(None),
+        Err(err) if is_stopping_conflict_error(&err) => {
+            let Some(resumed) =
+                wait_and_resume_bound(host, cfg, &scope, &resume_req, ctx.policy).await?
+            else {
+                return Ok(None);
+            };
+            resumed
+        }
+        Err(err) => return Err(err),
+    };
+    finish_direct_resume(host, cfg, ctx, (rec, url, expected)).await
+}
+
+async fn wait_and_resume_bound<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    scope: &Scope,
+    resume_req: &ResumeBoundReq<'_>,
+    policy: &LeasePolicy,
+) -> Result<Option<SandboxRecord>, HostError> {
+    let Some(current) = scope.inspect(host, cfg, resume_req.id).await? else {
+        return Ok(None);
+    };
+    let settled = if lease::is_stopping_state(&current.state) {
+        lease::wait_for_vm_stopped(host, cfg, &current, policy).await?
+    } else {
+        current
+    };
+    if lease::is_stopped_state(&settled.state) {
+        scope.resume_bound(host, cfg, resume_req).await
+    } else {
+        Ok(Some(settled))
+    }
+}
+
+async fn finish_direct_resume<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    ctx: &CachedEndpointCtx<'_>,
+    args: (SandboxRecord, &str, &provision::Identity),
+) -> Result<Option<CachedEndpointCheck>, HostError> {
+    let (rec, url, expected) = args;
+    let ready = if lease::is_active_state(&rec.state) {
+        rec
+    } else if lease::is_waking_state(&rec.state) {
+        lease::wait_for_vm_ready(host, cfg, &rec, ctx.policy).await?
+    } else {
+        return Ok(Some(CachedEndpointCheck::NeedsWake {
+            record: rec,
+            probe_failed: false,
+        }));
+    };
+    let mut lease_grant = lease::ensure_active_lease(
+        host,
+        cfg,
+        &EnsureLeaseReq {
+            sandbox_id: &ready.id,
+            record: &ready,
+            op_ttl_secs: ctx.op_ttl_secs,
+            force_extend: false,
+        },
+    )
+    .await?;
+    let mut lease_ctx = LeaseRunCtx {
+        sandbox_id: &ready.id,
+        lease: &mut lease_grant,
+        policy: ctx.policy,
+        op_ttl_secs: ctx.op_ttl_secs,
+    };
+    report_status(host, cfg, ctx.session_id, "Connecting to Boat.dev...").await;
+    let probed = lease::run_with_lease_renewal(host, cfg, &mut lease_ctx, async {
+        Ok(probe_cached_after_wake(host, cfg, url, expected, ctx.policy).await)
+    })
+    .await?;
+    let Some(identity) = probed else {
+        return Ok(Some(CachedEndpointCheck::NeedsWake {
+            record: ready,
+            probe_failed: true,
+        }));
+    };
+    save_verified_state(
+        host,
+        cfg,
+        (&ready.id, url, identity),
+        lease_ctx.lease.effective_deadline_ms,
+    )
+    .await;
+    Ok(Some(CachedEndpointCheck::Woke(build_endpoint(
+        cfg,
+        url.to_owned(),
+    ))))
+}
+
+fn cached_endpoint_url(state: &BoatAcpVmState) -> Option<&str> {
+    state
+        .endpoint_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+}
+
+async fn save_verified_state<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    info: (&str, &str, provision::Identity),
+    deadline_ms: u64,
+) {
+    let (sandbox_id, url, identity) = info;
+    let cached = BoatAcpVmState {
+        restored_generation: cfg.restored_generation,
+        identity: Some(identity),
+        sandbox_id: sandbox_id.to_owned(),
+        endpoint_url: Some(url.to_owned()),
+        verified_at_ms: now_epoch_ms(),
+        archive_after_ms: Some(deadline_ms),
+    };
+    let _ = store::put(host, NAMESPACE, cfg.state_key(), &cached).await;
+}
+
+async fn fetch_record_with_optional_probe<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    ctx: &CachedEndpointCtx<'_>,
+    url: &str,
+    now: u64,
+) -> Result<(Option<SandboxRecord>, Option<ProbeResult>), HostError> {
+    let state = ctx.state;
+    let can_parallel_probe = state.identity.as_ref().is_some_and(|identity| {
+        !ctx.release.is_some_and(|next| next.advances(identity))
+            && state.archive_after_ms.is_some_and(|exp| exp > now)
+    });
+    if !can_parallel_probe {
+        return Ok((get_sandbox_record(host, cfg, &state.sandbox_id).await?, None));
+    }
+    let (record_res, probe) = lease::race_guard(
+        get_sandbox_record(host, cfg, &state.sandbox_id),
+        probe_url_detail(host, cfg, url, DEFAULT_PROBE_TIMEOUT_MS),
+        |res| {
+            matches!(
+                res,
+                Ok(Some(rec))
+                    if lease::is_active_state(&rec.state)
+                        && !lease::is_record_expired(rec, now)
+            )
+        },
+    )
+    .await;
+    Ok((record_res?, probe))
+}
+
 async fn try_active_cached_endpoint<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
@@ -403,18 +615,15 @@ async fn try_active_cached_endpoint<H: Host>(
     if state.sandbox_id.trim().is_empty() {
         return Ok(CachedEndpointCheck::Miss);
     }
-    let Some(url) = state
-        .endpoint_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-    else {
-        return Ok(CachedEndpointCheck::Miss);
-    };
-    let Some(record) = get_sandbox_record(host, cfg, &state.sandbox_id).await? else {
+    let Some(url) = cached_endpoint_url(state) else {
         return Ok(CachedEndpointCheck::Miss);
     };
     let now = now_epoch_ms();
+    let (record_opt, prefetched_probe) =
+        fetch_record_with_optional_probe(host, cfg, ctx, url, now).await?;
+    let Some(record) = record_opt else {
+        return Ok(CachedEndpointCheck::Miss);
+    };
     if !lease::is_active_state(&record.state) || lease::is_record_expired(&record, now) {
         return Ok(CachedEndpointCheck::NeedsWake {
             record,
@@ -427,15 +636,29 @@ async fn try_active_cached_endpoint<H: Host>(
             probe_failed: true,
         });
     };
-    if ctx.release.is_some_and(|next| next.advances(identity))
-        || probe_url(host, cfg, url).await.as_ref() != Some(identity)
-    {
+    if ctx.release.is_some_and(|next| next.advances(identity)) {
         return Ok(CachedEndpointCheck::NeedsWake {
             record,
             probe_failed: true,
         });
     }
-    let endpoint = finish_active_cached_endpoint(host, cfg, ctx, &record, url).await?;
+    let probe = match prefetched_probe {
+        Some(res) => res,
+        None => probe_url_detail(host, cfg, url, DEFAULT_PROBE_TIMEOUT_MS).await,
+    };
+    let ProbeResult::Matched(live) = probe else {
+        return Ok(CachedEndpointCheck::NeedsWake {
+            record,
+            probe_failed: true,
+        });
+    };
+    if &live != identity {
+        return Ok(CachedEndpointCheck::NeedsWake {
+            record,
+            probe_failed: true,
+        });
+    }
+    let endpoint = finish_active_cached_endpoint(host, cfg, ctx, &record, (url, live)).await?;
     Ok(CachedEndpointCheck::Ready(endpoint))
 }
 
@@ -444,8 +667,9 @@ async fn finish_active_cached_endpoint<H: Host>(
     cfg: &BoatAcpConfig,
     ctx: &CachedEndpointCtx<'_>,
     record: &SandboxRecord,
-    url: &str,
+    target: (&str, provision::Identity),
 ) -> Result<AcpHostEndpoint, HostError> {
+    let (url, live_identity) = target;
     let now = now_epoch_ms();
     let op_ms = ctx.op_ttl_secs.saturating_mul(1_000);
     let hot_window_ms = (op_ms / 2)
@@ -459,22 +683,30 @@ async fn finish_active_cached_endpoint<H: Host>(
         && now.saturating_sub(ctx.state.verified_at_ms) < hot_window_ms
         && lease_fresh
     {
+        if ctx.state.identity.as_ref() != Some(&live_identity) {
+            let deadline = record.archive_after_ms.unwrap_or(now.saturating_add(op_ms));
+            save_verified_state(host, cfg, (&ctx.state.sandbox_id, url, live_identity), deadline)
+                .await;
+        }
         return Ok(build_endpoint(cfg, url.to_owned()));
     }
     let grant = lease::extend_lease(host, cfg, &ctx.state.sandbox_id, ctx.op_ttl_secs).await?;
-    let updated = BoatAcpVmState {
-        restored_generation: ctx.state.restored_generation,
-        sandbox_id: ctx.state.sandbox_id.clone(),
-        endpoint_url: Some(url.to_owned()),
-        verified_at_ms: now,
-        archive_after_ms: Some(grant.effective_deadline_ms),
-        identity: ctx.state.identity.clone(),
-    };
-    let _ = store::put(host, NAMESPACE, cfg.state_key(), &updated).await;
+    save_verified_state(
+        host,
+        cfg,
+        (&ctx.state.sandbox_id, url, live_identity),
+        grant.effective_deadline_ms,
+    )
+    .await;
     Ok(build_endpoint(cfg, url.to_owned()))
 }
 
-async fn probe_url_detail<H: Host>(host: &H, cfg: &BoatAcpConfig, base_url: &str) -> ProbeResult {
+async fn probe_url_detail<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    base_url: &str,
+    timeout_ms: u64,
+) -> ProbeResult {
     let token = cfg.proxy_token.trim();
     let local = base_url
         .strip_prefix("http://127.0.0.1:")
@@ -490,7 +722,7 @@ async fn probe_url_detail<H: Host>(host: &H, cfg: &BoatAcpConfig, base_url: &str
         url,
         headers,
         body: None,
-        timeout_ms: Some(4_000),
+        timeout_ms: Some(timeout_ms),
     };
     let Ok(resp) = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &req).await
     else {
@@ -510,7 +742,7 @@ async fn probe_url<H: Host>(
     cfg: &BoatAcpConfig,
     base_url: &str,
 ) -> Option<provision::Identity> {
-    match probe_url_detail(host, cfg, base_url).await {
+    match probe_url_detail(host, cfg, base_url, DEFAULT_PROBE_TIMEOUT_MS).await {
         ProbeResult::Matched(id) => Some(id),
         ProbeResult::Mismatch | ProbeResult::Unavailable => None,
     }
@@ -526,7 +758,7 @@ async fn probe_cached_after_wake<H: Host>(
     let started_ms = now_epoch_ms();
     let base_delay_ms = policy.ready_poll_interval_ms.clamp(1, FAST_PROBE_RETRY_MS);
     for attempt in 0..FAST_PROBE_MAX_ATTEMPTS {
-        match probe_url_detail(host, cfg, base_url).await {
+        match probe_url_detail(host, cfg, base_url, FAST_PROBE_ATTEMPT_TIMEOUT_MS).await {
             ProbeResult::Matched(live) if &live == expected => return Some(live),
             ProbeResult::Matched(_) | ProbeResult::Mismatch => return None,
             ProbeResult::Unavailable => {}
@@ -556,6 +788,35 @@ fn build_endpoint(cfg: &BoatAcpConfig, hosted_url: String) -> AcpHostEndpoint {
         headers,
         ephemeral: true,
     }
+}
+
+async fn deploy_and_expose_proxy<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    opts: &provision::EnsureProxyOpts<'_>,
+    lease_ctx: &mut LeaseRunCtx<'_>,
+    cached_url: Option<String>,
+) -> Result<(provision::Identity, String), HostError> {
+    if let Some(existing_url) = cached_url {
+        let identity = ensure_proxy_with_recovery(host, cfg, opts, lease_ctx).await?;
+        report_status(host, cfg, opts.session_id, "Connecting to Boat.dev...").await;
+        if probe_url(host, cfg, &existing_url).await.as_ref() == Some(&identity) {
+            return Ok((identity, existing_url));
+        }
+        let fresh_url = expose_proxy_port(host, cfg, opts.sandbox_id).await?;
+        verify_hosted_route(host, cfg, &fresh_url, &identity).await?;
+        return Ok((identity, fresh_url));
+    }
+    let (identity_res, url_res) = lease::join_both(
+        ensure_proxy_with_recovery(host, cfg, opts, lease_ctx),
+        expose_proxy_port(host, cfg, opts.sandbox_id),
+    )
+    .await;
+    let identity = identity_res?;
+    let fresh_url = url_res?;
+    report_status(host, cfg, opts.session_id, "Connecting to Boat.dev...").await;
+    verify_hosted_route(host, cfg, &fresh_url, &identity).await?;
+    Ok((identity, fresh_url))
 }
 
 async fn provision_and_expose<H: Host>(
@@ -589,25 +850,37 @@ async fn provision_and_expose<H: Host>(
         idle_secs: ctx.idle_secs,
         session_id: ctx.session_id,
     };
-    let identity = ensure_proxy_with_recovery(host, cfg, &opts, &mut lease_ctx).await?;
-    report_status(host, cfg, ctx.session_id, "Connecting to Boat.dev...").await;
-    let hosted_url = expose_proxy_port(host, cfg, &sandbox_id).await?;
-    if probe_url(host, cfg, &hosted_url).await.as_ref() != Some(&identity) {
+    let cached_url = ctx
+        .cached_state
+        .as_ref()
+        .filter(|s| s.sandbox_id == sandbox_id)
+        .and_then(cached_endpoint_url)
+        .map(str::to_owned);
+    let (identity, hosted_url) =
+        deploy_and_expose_proxy(host, cfg, &opts, &mut lease_ctx, cached_url).await?;
+    save_verified_state(
+        host,
+        cfg,
+        (&sandbox_id, &hosted_url, identity),
+        lease_grant.effective_deadline_ms,
+    )
+    .await;
+    encode(&build_endpoint(cfg, hosted_url))
+}
+
+async fn verify_hosted_route<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    hosted_url: &str,
+    identity: &provision::Identity,
+) -> Result<(), HostError> {
+    if probe_url(host, cfg, hosted_url).await.as_ref() != Some(identity) {
         return Err(HostError::new(
             "boat_acp_route",
             "Hosted proxy identity did not match authenticated loopback health",
         ));
     }
-    let cached = BoatAcpVmState {
-        restored_generation: cfg.restored_generation,
-        identity: Some(identity),
-        sandbox_id,
-        endpoint_url: Some(hosted_url.clone()),
-        verified_at_ms: now_epoch_ms(),
-        archive_after_ms: Some(lease_grant.effective_deadline_ms),
-    };
-    let _ = store::put(host, NAMESPACE, cfg.state_key(), &cached).await;
-    encode(&build_endpoint(cfg, hosted_url))
+    Ok(())
 }
 
 async fn try_fast_wake_endpoint<H: Host>(
@@ -839,17 +1112,48 @@ async fn wake_vm_to_ready<H: Host>(
     policy: &LeasePolicy,
     op_ttl_secs: u64,
 ) -> Result<(SandboxRecord, bool), HostError> {
-    let record = if lease::is_stopping_state(&record.state) {
-        lease::wait_for_vm_stopped(host, cfg, &record, policy).await?
-    } else {
-        record
-    };
+    if lease::is_stopping_state(&record.state) {
+        return wake_stopping_vm(host, cfg, record, policy, op_ttl_secs).await;
+    }
     let sleeping = lease::is_stopped_state(&record.state);
     let resumed = if sleeping {
         resume_sandbox(host, cfg, &record.id, &cfg.machine_type, op_ttl_secs).await?
     } else {
         None
     };
+    finish_wake_record(host, cfg, record, resumed, (sleeping, policy)).await
+}
+
+async fn wake_stopping_vm<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    record: SandboxRecord,
+    policy: &LeasePolicy,
+    op_ttl_secs: u64,
+) -> Result<(SandboxRecord, bool), HostError> {
+    match resume_sandbox(host, cfg, &record.id, &cfg.machine_type, op_ttl_secs).await {
+        Ok(resumed) => return finish_wake_record(host, cfg, record, resumed, (true, policy)).await,
+        Err(err) if is_stopping_conflict_error(&err) => {}
+        Err(err) => return Err(err),
+    }
+    let settled = lease::wait_for_vm_stopped(host, cfg, &record, policy).await?;
+    let sleeping = lease::is_stopped_state(&settled.state);
+    let resumed = if sleeping {
+        resume_sandbox(host, cfg, &settled.id, &cfg.machine_type, op_ttl_secs).await?
+    } else {
+        None
+    };
+    finish_wake_record(host, cfg, settled, resumed, (sleeping, policy)).await
+}
+
+async fn finish_wake_record<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    record: SandboxRecord,
+    resumed: Option<SandboxRecord>,
+    opts: (bool, &LeasePolicy),
+) -> Result<(SandboxRecord, bool), HostError> {
+    let (sleeping, policy) = opts;
     let ready = match resumed {
         Some(mut rec) if lease::is_active_state(&rec.state) => {
             rec.labels = record.labels;

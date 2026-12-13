@@ -24,10 +24,17 @@ use tokio::net::TcpListener;
 const ACP_BOAT_SERVICE: &str = "service.acp_host.boat";
 const SANDBOX_BOAT_SERVICE: &str = "service.sandbox.boat";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArchivingResumePolicy {
+    Conflict,
+    AbortStop,
+}
+
 #[derive(Clone)]
 struct MockBoatConfig {
     ready_polls: usize,
     archiving_polls: usize,
+    archiving_resume: ArchivingResumePolicy,
     max_grant_ms: Option<u64>,
     long_cmd_delay_ms: u64,
     health_delay_ms: u64,
@@ -42,6 +49,7 @@ impl Default for MockBoatConfig {
         Self {
             ready_polls: 2,
             archiving_polls: 0,
+            archiving_resume: ArchivingResumePolicy::Conflict,
             max_grant_ms: Some(700),
             long_cmd_delay_ms: 1_500,
             health_delay_ms: 0,
@@ -396,13 +404,21 @@ async fn handle_resume(
             Json(json!({ "ok": false, "message": "sandbox not found" })),
         );
     };
-    if matches!(sb.state.as_str(), "archiving" | "stopping") {
+    let archiving_resume = state.lock_cfg().archiving_resume;
+    if matches!(sb.state.as_str(), "archiving" | "stopping")
+        && archiving_resume == ArchivingResumePolicy::Conflict
+    {
         state.lock_telemetry().not_ready_rejections += 1;
         return (
             StatusCode::CONFLICT,
-            Json(json!({ "ok": false, "message": "sandbox is archiving" })),
+            Json(json!({
+                "ok": false,
+                "code": "sandbox_stopping",
+                "message": "sandbox is archiving"
+            })),
         );
     }
+    sb.archiving_polls_left = 0;
     sb.state = if ready_polls > 0 {
         "provisioning".to_owned()
     } else {
@@ -1051,7 +1067,7 @@ async fn boot_warm_acp_fixture(
 }
 
 #[tokio::test]
-async fn warm_wake_fast_path_uses_single_get_renews_lease_and_skips_commands_host_and_manifest()
+async fn warm_wake_fast_path_uses_direct_resume_renews_lease_and_skips_get_commands_host_and_manifest()
 -> Result<(), Box<dyn Error>> {
     let (kernel, server, first) = boot_warm_acp_fixture(
         MockBoatConfig {
@@ -1079,7 +1095,7 @@ async fn warm_wake_fast_path_uses_single_get_renews_lease_and_skips_commands_hos
     assert_eq!(woke.endpoint_url, first.endpoint_url);
     assert_eq!(woke.headers, first.headers);
     let tel = server.lock_telemetry();
-    assert_eq!(tel.get_polls, 1);
+    assert_eq!(tel.get_polls, 0);
     assert_eq!(tel.resume_calls, 1);
     assert_eq!(tel.health_calls, 1);
     assert!(tel.commands_seen.is_empty());
@@ -1138,11 +1154,11 @@ async fn warm_wake_falls_back_to_full_deploy_when_cached_health_fails()
     let woke = claims::ensure(&kernel, "warm-fallback").await?;
     assert_eq!(woke.endpoint_url, first.endpoint_url);
     let tel = server.lock_telemetry();
-    assert_eq!(tel.get_polls, 1);
+    assert_eq!(tel.get_polls, 0);
     assert_eq!(tel.resume_calls, 1);
     assert!(tel.health_calls >= 2);
     assert!(!tel.commands_seen.is_empty());
-    assert_eq!(tel.host_calls, 1);
+    assert_eq!(tel.host_calls, 0);
     Ok(())
 }
 
@@ -1164,8 +1180,8 @@ async fn acp_and_sandbox_boat_wait_through_archiving_then_resume_cleanly()
     assert_eq!(woke.endpoint_url, first.endpoint_url);
     {
         let tel = server.lock_telemetry();
-        assert_eq!(tel.resume_calls, 1);
-        assert_eq!(tel.not_ready_rejections, 0);
+        assert_eq!(tel.resume_calls, 2);
+        assert_eq!(tel.not_ready_rejections, 1);
         assert!(tel.commands_seen.is_empty());
         assert_eq!(tel.host_calls, 0);
     }
@@ -1189,6 +1205,63 @@ async fn acp_and_sandbox_boat_wait_through_archiving_then_resume_cleanly()
         "sleep",
         &SandboxSessionReq {
             session_id: "archiving-sb".to_owned(),
+        },
+    )
+    .await?;
+    *server.lock_telemetry() = MockBoatTelemetry::default();
+    let res: SandboxExecRes = call_json(&kernel, SANDBOX_BOAT_SERVICE, "exec", &req).await?;
+    assert_eq!(res.result.exit_code, 0);
+    let tel = server.lock_telemetry();
+    assert_eq!(tel.resume_calls, 2);
+    assert_eq!(tel.not_ready_rejections, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn acp_and_sandbox_boat_abort_archiving_immediately_when_boat_accepts_resume()
+-> Result<(), Box<dyn Error>> {
+    let (kernel, server, first) = boot_warm_acp_fixture(
+        MockBoatConfig {
+            ready_polls: 0,
+            archiving_polls: 5,
+            archiving_resume: ArchivingResumePolicy::AbortStop,
+            max_grant_ms: None,
+            long_cmd_delay_ms: 0,
+            ..MockBoatConfig::default()
+        },
+        json!({"ready_poll_interval_ms": 15}),
+    )
+    .await?;
+    let woke = claims::ensure(&kernel, "abort-archiving-acp").await?;
+    assert_eq!(woke.endpoint_url, first.endpoint_url);
+    {
+        let tel = server.lock_telemetry();
+        assert_eq!(tel.get_polls, 0);
+        assert_eq!(tel.resume_calls, 1);
+        assert_eq!(tel.not_ready_rejections, 0);
+        assert!(tel.commands_seen.is_empty());
+        assert_eq!(tel.host_calls, 0);
+    }
+
+    kv_put(
+        &kernel,
+        "sandbox_boat",
+        "config",
+        json!({
+            "api_key": "boat_e2e_key",
+            "api_base": format!("http://{}", server.addr),
+            "ready_poll_interval_ms": 15
+        }),
+    )
+    .await?;
+    let req = build_long_exec_req("abort-archiving-sb");
+    let _: SandboxExecRes = call_json(&kernel, SANDBOX_BOAT_SERVICE, "exec", &req).await?;
+    let _: ComputeStatus = call_json(
+        &kernel,
+        SANDBOX_BOAT_SERVICE,
+        "sleep",
+        &SandboxSessionReq {
+            session_id: "abort-archiving-sb".to_owned(),
         },
     )
     .await?;

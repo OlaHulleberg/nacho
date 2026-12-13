@@ -780,7 +780,7 @@ fn passive_peek_never_renews_or_wakes_and_returns_null_when_archived() {
 }
 
 #[test]
-fn warm_wake_preserves_endpoint_uses_single_get_and_skips_commands_and_host() {
+fn warm_wake_preserves_endpoint_uses_direct_resume_and_skips_get_commands_and_host() {
     let host = FakeHost::default();
     block_on(api::mount(&host)).unwrap();
     let req = encode(&EnsureAcpEndpointReq {
@@ -829,7 +829,7 @@ fn warm_wake_preserves_endpoint_uses_single_get_and_skips_commands_and_host() {
         .iter()
         .filter(|(m, u, _)| m == "GET" && u.ends_with("/sandboxes/bx_acp_1"))
         .count();
-    assert_eq!(gets, 1);
+    assert_eq!(gets, 0);
     assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/resume")).count(), 1);
     assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/commands")).count(), 0);
     assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/host")).count(), 0);
@@ -914,7 +914,8 @@ fn warm_wake_falls_back_when_expected_sha_is_configured() {
     let _ = block_on(api::dispatch(&host, SERVICE, "ensure_endpoint", req)).unwrap();
     let log = host.http_log.lock().unwrap().clone();
     assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/commands")).count(), 1);
-    assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/host")).count(), 1);
+    assert_eq!(log.iter().filter(|(_, u, _)| u.ends_with("/host")).count(), 0);
+    assert!(*host.health_calls.lock().unwrap() >= 1);
 }
 
 #[cfg(all(feature = "native", target_os = "linux"))]

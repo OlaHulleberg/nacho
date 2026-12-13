@@ -9,6 +9,12 @@ use crate::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+pub struct ResumeBoundReq<'a> {
+    pub id: &'a str,
+    pub machine: &'a str,
+    pub ttl_secs: u64,
+}
+
 pub struct Scope {
     labels: Value,
     stream: String,
@@ -235,6 +241,78 @@ impl Scope {
             None => self.verify_binding(host, cfg, &mut journal, id).await,
             _ => Err(mismatch()),
         }
+    }
+
+    pub async fn resume_bound<H: Host>(
+        &self,
+        host: &H,
+        cfg: &Connection,
+        req: &ResumeBoundReq<'_>,
+    ) -> Result<Option<SandboxRecord>, HostError> {
+        let id = req.id;
+        if !valid_id(id) {
+            return Err(mismatch());
+        }
+        let mut journal = Journal::default();
+        journal.refresh(host, &self.stream).await?;
+        if !matches!(&journal.state, State::Bound(bound) if bound == id) {
+            return Ok(None);
+        }
+        let resp = send_raw(
+            host,
+            cfg,
+            BoatCall {
+                method: "POST",
+                path: &format!("/sandboxes/{id}/resume"),
+                body: Some(json!({"type": req.machine, "ttlSeconds": req.ttl_secs.max(1)})),
+                idem_key: None,
+                timeout_ms: Some(DEFAULT_BOAT_TIMEOUT_MS),
+            },
+        )
+        .await?;
+        if resp.status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(map_http_error(resp.status, &resp.body));
+        }
+        let val: Value = serde_json::from_str(&resp.body).unwrap_or_default();
+        self.verify_resume_response(host, cfg, id, &val).await
+    }
+
+    async fn verify_resume_response<H: Host>(
+        &self,
+        host: &H,
+        cfg: &Connection,
+        id: &str,
+        val: &Value,
+    ) -> Result<Option<SandboxRecord>, HostError> {
+        let row = val.get("sandbox").unwrap_or(val);
+        if row.get("id").is_some_and(|other| other != id) {
+            return Err(mismatch());
+        }
+        if row.get("labels").is_some_and(Value::is_object) {
+            if matches_scope(row, cfg, &self.labels) || legacy_labels(row, cfg, &self.labels).is_ok()
+            {
+                return checked_record(val, &self.labels, id).map(Some);
+            }
+            return Err(mismatch());
+        }
+        let Some((mut bound, _)) = get_bound(host, cfg, &self.labels, id).await? else {
+            return Ok(None);
+        };
+        let parsed = parse_sandbox_record(val);
+        if !parsed.state.is_empty() {
+            bound.state = parsed.state;
+        }
+        if parsed.archive_after.is_some() {
+            bound.archive_after = parsed.archive_after;
+            bound.archive_after_ms = parsed.archive_after_ms;
+        }
+        if parsed.ttl_seconds.is_some() {
+            bound.ttl_seconds = parsed.ttl_seconds;
+        }
+        Ok(Some(bound))
     }
 
     async fn verify_binding<H: Host>(
