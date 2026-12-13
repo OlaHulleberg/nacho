@@ -500,13 +500,7 @@ pub(crate) fn parse_control_initialize_catalog(resp: &Value) -> AcpDiscoveredCat
         if id.is_empty() || !seen.insert(id.to_owned()) {
             continue;
         }
-        let label = item
-            .get("displayName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_owned();
+        let label = resolve_control_model_label(item, id);
         let raw_levels: Vec<String> = item
             .get("supportedEffortLevels")
             .and_then(Value::as_array)
@@ -526,6 +520,117 @@ pub(crate) fn parse_control_initialize_catalog(resp: &Value) -> AcpDiscoveredCat
         models,
         ..AcpDiscoveredCatalog::default()
     }
+}
+
+const MAX_VERSIONED_PREFIX_CHARS: usize = 48;
+
+fn resolve_control_model_label(item: &Value, id: &str) -> String {
+    let Some(display_name) = item
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return id.to_owned();
+    };
+    if display_name.bytes().any(|b| b.is_ascii_digit()) {
+        return display_name.to_owned();
+    }
+    let is_default = item
+        .get("value")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("default"));
+    if let Some(prefix) = item
+        .get("description")
+        .and_then(Value::as_str)
+        .and_then(description_leading_segment)
+        && (is_default || prefix_matches_display_name(prefix, display_name))
+    {
+        return prefix.to_owned();
+    }
+    if !is_default
+        && !display_name.chars().any(char::is_whitespace)
+        && let Some(version) = extract_trailing_version(id)
+    {
+        return format!("{display_name} {version}");
+    }
+    display_name.to_owned()
+}
+
+fn description_leading_segment(description: &str) -> Option<&str> {
+    let split_at = ["·", " - ", " — ", " – "]
+        .iter()
+        .filter_map(|sep| description.find(sep))
+        .min()?;
+    let prefix = description.get(..split_at)?.trim();
+    if prefix.is_empty()
+        || prefix.chars().count() > MAX_VERSIONED_PREFIX_CHARS
+        || !prefix.bytes().any(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(prefix)
+}
+
+fn prefix_matches_display_name(prefix: &str, display_name: &str) -> bool {
+    let Some((head, tail)) = prefix.split_at_checked(display_name.len()) else {
+        return false;
+    };
+    head.eq_ignore_ascii_case(display_name) && tail.starts_with(char::is_whitespace)
+}
+
+fn extract_trailing_version(id: &str) -> Option<String> {
+    let mut parts: Vec<&str> = id.split('-').filter(|p| !p.is_empty()).collect();
+    if parts.last().is_some_and(|p| is_date_stamp(p)) {
+        parts.pop();
+    }
+    if parts.len() < 2 {
+        return None;
+    }
+    if let Some(last) = parts.last().copied().filter(|p| is_dotted_version(p)) {
+        let prefix = parts.get(..parts.len().saturating_sub(1)).unwrap_or(&[]);
+        return prefix
+            .iter()
+            .any(|p| p.bytes().any(|b| b.is_ascii_alphabetic()))
+            .then(|| last.to_owned());
+    }
+    let mut digits = Vec::new();
+    while parts.len() > 1 && digits.len() < 3 {
+        let Some(last) = parts.last().copied().filter(|p| is_version_number(p)) else {
+            break;
+        };
+        parts.pop();
+        digits.push(last);
+    }
+    if digits.is_empty()
+        || !parts
+            .iter()
+            .any(|p| p.bytes().any(|b| b.is_ascii_alphabetic()))
+    {
+        return None;
+    }
+    digits.reverse();
+    Some(digits.join("."))
+}
+
+fn is_date_stamp(part: &str) -> bool {
+    part.len() == 8 && part.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_version_number(part: &str) -> bool {
+    (1..=2).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_dotted_version(part: &str) -> bool {
+    let mut segments = part.split('.');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let rest: Vec<&str> = segments.collect();
+    !rest.is_empty()
+        && rest.len() <= 2
+        && is_version_number(first)
+        && rest.iter().all(|seg| is_version_number(seg))
 }
 
 #[cfg(test)]
