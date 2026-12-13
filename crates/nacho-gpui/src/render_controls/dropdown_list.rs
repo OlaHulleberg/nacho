@@ -587,18 +587,17 @@ fn render_dropdown_list(
             .children(rows)
             .into_any_element();
     }
-    div()
+    let scroll = &rctx.app.dropdown.cursor.scroll;
+    v_flex()
+        .id(SharedString::from(format!("dd-scroll-{id}-{path}")))
         .w_full()
         .h(px(300.))
-        .child(
-            v_flex()
-                .w_full()
-                .p_1p5()
-                .gap_0p5()
-                .overflow_y_scrollbar()
-                .id(SharedString::from(format!("dd-scroll-{id}-{path}")))
-                .children(rows),
-        )
+        .p_1p5()
+        .gap_0p5()
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .children(rows)
+        .vertical_scrollbar(scroll)
         .into_any_element()
 }
 
@@ -624,6 +623,11 @@ fn build_dropdown_rows(
                 rows.push(render_dropdown_group_header(group, header_icon, palette));
             }
             current_group = next_group;
+        }
+        let cursor = &mut rctx.app.dropdown.cursor;
+        if cursor.reveal && cursor.id.as_ref() == Some(&item.id) {
+            cursor.scroll.scroll_to_item(rows.len());
+            cursor.reveal = false;
         }
         rows.push(render_dropdown_item(rctx, item, path, idx));
     }
@@ -712,34 +716,24 @@ pub(super) fn filter_dropdown_items<'a>(
 }
 
 fn item_matches_tokens(item: &DropdownItem, tokens: &[&str]) -> bool {
-    let label = item.label.to_ascii_lowercase();
-    let sub = item
-        .subtitle
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let badge = item
-        .badge
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let group = item
-        .group
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let subgroup = item
-        .subgroup
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    tokens.iter().all(|tok| {
-        label.contains(tok)
-            || sub.contains(tok)
-            || badge.contains(tok)
-            || group.contains(tok)
-            || subgroup.contains(tok)
-    })
+    let detail = item.detail.as_ref();
+    let fields = [
+        Some(item.label.as_str()),
+        item.subtitle.as_deref(),
+        item.badge.as_deref(),
+        item.group.as_deref(),
+        item.subgroup.as_deref(),
+        detail.and_then(|data| data.identifier.as_deref()),
+        detail.and_then(|data| data.description.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(detail.into_iter().flat_map(|data| data.tags.iter().map(String::as_str)))
+    .map(str::to_ascii_lowercase)
+    .collect::<Vec<_>>();
+    tokens
+        .iter()
+        .all(|token| fields.iter().any(|field| field.contains(token)))
 }
 
 pub(super) fn dropdown_item_colors(item: &DropdownItem, palette: NachoPalette) -> (Hsla, Hsla, Hsla, Hsla) {
@@ -769,6 +763,7 @@ fn render_dropdown_item(
     let palette = rctx.palette;
     let group_id = SharedString::from(format!("dd-it-grp-{}-{path}-{idx}", item.id));
     let (icon_fg, icon_hover, hover_bg, pressed_bg) = dropdown_item_colors(item, palette);
+    let cursor = &rctx.app.dropdown.cursor;
     let mut row = h_flex()
         .id(SharedString::from(format!("dd-item-{}-{path}-{idx}", item.id)))
         .group(group_id.clone())
@@ -779,7 +774,9 @@ fn render_dropdown_item(
         .px_2p5()
         .py_1p5()
         .rounded(px(7.))
-        .bg(if item.active {
+        .bg(if cursor.preview && cursor.id.as_ref() == Some(&item.id) {
+            hover_bg
+        } else if item.active {
             palette.accent_soft
         } else {
             gpui::transparent_black()
@@ -792,6 +789,16 @@ fn render_dropdown_item(
             icon_hover,
             group_id,
         ));
+    }
+    if cursor.id.is_some() && idx < DROPDOWN_VISIBLE_LIMIT {
+        let id = item.id.clone();
+        row = row.on_hover(rctx.cx.listener(move |this, hovered: &bool, _, cx| {
+            if *hovered {
+                this.dropdown.cursor.preview = true;
+                this.dropdown.cursor.id = Some(id.clone());
+                cx.notify();
+            }
+        }));
     }
     row = append_dropdown_item_meta(row.child(render_dropdown_item_text(item, palette)), item, palette);
     if let Some(pin) = &item.pin {

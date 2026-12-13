@@ -47,6 +47,7 @@
  *   divider?: "none" | "before", active?: boolean, disabled?: boolean, tone?: UiTone,
  *   service?: string, plugin_id?: string, action_id?: string, payload?: unknown,
  *   pin?: DropdownPin | null,
+ *   detail?: { identifier?: string | null, description?: string | null, tags?: string[] } | null,
  * }} DropdownItem
  *
  * @typedef {{ id: string, icon: string, tooltip: string, spin_while_pending?: boolean, keep_open?: boolean, service?: string, plugin_id?: string, action_id: string, payload?: unknown }} DropdownAction

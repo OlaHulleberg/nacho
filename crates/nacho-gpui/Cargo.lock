@@ -4670,7 +4670,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-gpui"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -5052,7 +5052,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

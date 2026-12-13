@@ -1760,3 +1760,38 @@ fn sync_stale_models_action_runs_silently_without_status_banner() {
     assert_eq!(res.data["changed"], json!(true));
     assert!(host.studio()["status_banner"].is_null());
 }
+
+#[test]
+fn model_preview_preserves_catalog_labels_and_reports_only_known_capabilities() {
+    use nacho_contracts::ui::UiNode;
+    let mut state = provider_state(true);
+    let preset = &mut state["providers"][0];
+    preset["models"] = json!(["suite/blue", "suite/green"]);
+    preset["model_labels"] = json!({
+        "suite/blue": "Studio / Long shared prefix / Blue",
+        "suite/green": "Studio / Long shared prefix / Green"
+    });
+    preset["model_vision"] = json!({"suite/green": true});
+    preset["model_reasoning_levels"] = json!({"suite/green": ["high"], "suite/blue": ["off"]});
+    let host = FakeHost {
+        providers: Mutex::new(state),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    let value = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null)).expect("render");
+    let surface: UiSurface = serde_json::from_value(value).expect("surface");
+    let Some(UiNode::Dropdown { items, .. }) = find_dropdown(&surface.root, "composer-model-dd")
+    else {
+        panic!("missing dropdown");
+    };
+    assert_eq!(items[0].label, "Studio / Long shared prefix / Blue");
+    assert!(items[0].detail.as_ref().expect("detail").tags.is_empty());
+    let green = &items[1];
+    assert_eq!(green.label, "Studio / Long shared prefix / Green");
+    let detail = green.detail.as_ref().expect("detail");
+    assert_eq!(detail.identifier.as_deref(), Some("suite/green"));
+    assert_eq!(detail.tags, ["Vision", "Reasoning"]);
+    assert_eq!(green.payload["model"], "suite/green");
+    assert_eq!(green.badge.as_deref(), Some("suite"));
+}

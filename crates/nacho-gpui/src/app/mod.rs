@@ -116,6 +116,14 @@ struct CachedTextView {
     entity: Entity<TextViewState>,
 }
 
+#[derive(Default)]
+pub struct DropdownState {
+    pub id: Option<String>,
+    pub cursor: crate::render_controls::DropdownCursor,
+    pub focus: Option<FocusHandle>,
+    search: Option<Entity<InputState>>,
+}
+
 pub struct NachoApp {
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub launch_mode: LaunchMode,
@@ -148,8 +156,7 @@ pub struct NachoApp {
     pub disclosures: HashMap<String, bool>,
     pub disclosure_epochs: HashMap<String, u64>,
     pub collapsing_disclosures: HashMap<String, u64>,
-    pub open_dropdown: Option<String>,
-    pub dropdown_search: Option<(String, Entity<InputState>)>,
+    pub dropdown: DropdownState,
     pub dropdown_group: HashMap<String, Option<String>>,
     pub open_context_menu: Option<ContextMenuState>,
     stream_target: String,
@@ -230,8 +237,7 @@ impl NachoApp {
             disclosures: HashMap::new(),
             disclosure_epochs: HashMap::new(),
             collapsing_disclosures: HashMap::new(),
-            open_dropdown: None,
-            dropdown_search: None,
+            dropdown: DropdownState::default(),
             dropdown_group: HashMap::new(),
             open_context_menu: None,
             stream_target: String::new(),

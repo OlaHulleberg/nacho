@@ -45,7 +45,7 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
     let searchable = search_placeholder.is_some()
         || items.len() > DROPDOWN_SEARCH_THRESHOLD
         || items.iter().any(|item| item.pin.is_some());
-    let is_open = rctx.app.open_dropdown.as_deref() == Some(id.as_str());
+    let is_open = rctx.app.dropdown.id.as_deref() == Some(id.as_str());
     let trigger_bounds = rctx
         .window
         .use_keyed_state(
@@ -123,11 +123,21 @@ fn render_dropdown_trigger(
         status_tone,
         variant,
         trigger_style,
+        items,
         on_open_action,
         ..
     } = node
     else {
         return div().into_any_element();
+    };
+    let opts = DropdownOpenOpts {
+        has_detail: items.iter().any(|item| item.detail.is_some()),
+        search: searchable.then(|| {
+            search_placeholder
+                .clone()
+                .unwrap_or_else(|| "Search…".into())
+        }),
+        on_open_action: on_open_action.clone(),
     };
     if matches!(trigger_style, DropdownTriggerStyle::Profile) {
         return render_profile_trigger(
@@ -140,15 +150,10 @@ fn render_dropdown_trigger(
                 avatar: avatar.as_deref(),
                 status_tone: *status_tone,
                 is_open,
-                searchable,
-                on_open_action: on_open_action.as_ref(),
+                open_opts: opts,
             },
         );
     }
-    let opts = DropdownOpenOpts {
-        search: searchable.then(|| search_placeholder.clone().unwrap_or_else(|| "Search…".into())),
-        on_open_action: on_open_action.clone(),
-    };
     render_standard_trigger(
         rctx,
         (id, path, label),
@@ -205,8 +210,7 @@ struct ProfileTriggerData<'a> {
     avatar: Option<&'a str>,
     status_tone: Option<UiTone>,
     is_open: bool,
-    searchable: bool,
-    on_open_action: Option<&'a DropdownAction>,
+    open_opts: DropdownOpenOpts,
 }
 
 fn profile_trigger_shell(
@@ -249,10 +253,7 @@ fn profile_trigger_shell(
 fn render_profile_trigger(rctx: &mut RenderCtx<'_, '_>, data: ProfileTriggerData<'_>) -> AnyElement {
     let palette = rctx.palette;
     let dropdown_id = data.id.to_owned();
-    let open_opts = DropdownOpenOpts {
-        search: data.searchable.then(|| "Search…".into()),
-        on_open_action: data.on_open_action.cloned(),
-    };
+    let open_opts = data.open_opts;
     let avatar = render_profile_avatar(rctx, data.avatar.is_some(), data.status_tone);
     let elem_id = SharedString::from(format!("dd-profile-{}-{}", data.id, data.path));
     if data.label.trim().is_empty() {
@@ -452,6 +453,7 @@ struct DropdownMenuSpec<'a> {
     header_action: Option<&'a DropdownAction>,
     rail_actions: &'a [DropdownAction],
     searchable: bool,
+    above: bool,
 }
 
 fn render_dropdown_menu(
@@ -465,6 +467,7 @@ fn render_dropdown_menu(
         id,
         variant,
         menu_animation,
+        placement,
         items,
         side_panel,
         header_action,
@@ -483,6 +486,7 @@ fn render_dropdown_menu(
             id,
             path,
             items,
+            above: matches!(placement, MenuPlacement::Top),
             side_panel: side_panel.as_ref().filter(|panel| side_panel_visible(panel)),
             header_action: header_action.as_ref(),
             rail_actions,
@@ -536,6 +540,7 @@ fn render_dropdown_menu_body(
     let selected_group = resolve_dropdown_group(rctx.app, spec.id, &groups);
     let query = rctx.app.dropdown_query(spec.id, rctx.cx);
     let filtered = filter_dropdown_items(&body_items, &query, selected_group.as_deref());
+    let index = rctx.app.dropdown.cursor.resolve(&filtered);
     let main_col = render_dropdown_main_col(
         rctx,
         DropdownMainCol {
@@ -549,7 +554,9 @@ fn render_dropdown_menu_body(
         },
     );
     if !has_rail && spec.side_panel.is_none() {
-        return (main_col, false);
+        let body =
+            super::dropdown_detail::with_detail(rctx, main_col, &filtered, index, spec.above);
+        return (body, false);
     }
     let mut split = h_flex().w_full().items_stretch();
     if has_rail {
@@ -568,7 +575,14 @@ fn render_dropdown_menu_body(
     if let Some(panel) = spec.side_panel {
         split = split.child(render_dropdown_side_panel(rctx, panel, spec.path));
     }
-    (split.into_any_element(), has_rail)
+    let content = super::dropdown_detail::with_detail(
+        rctx,
+        split.into_any_element(),
+        &filtered,
+        index,
+        spec.above,
+    );
+    (content, has_rail)
 }
 
 fn side_panel_visible(panel: &DropdownSidePanel) -> bool {

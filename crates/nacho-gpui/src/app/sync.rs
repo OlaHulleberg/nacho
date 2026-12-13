@@ -551,7 +551,7 @@ impl NachoApp {
                 self.close_context_menu(cx);
                 return;
             }
-            if self.open_dropdown.is_some() {
+            if self.dropdown.id.is_some() {
                 self.close_dropdown(cx);
                 return;
             }

@@ -383,6 +383,7 @@ fn copy_thread_id_item(session_id: &str) -> DropdownItem {
         group_icon: None,
         subgroup: None,
         subgroup_icon: None,
+        detail: None,
         divider: MenuDivider::None,
         active: false,
         disabled: false,

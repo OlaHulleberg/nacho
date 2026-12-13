@@ -281,6 +281,7 @@ fn integration_dropdown_item(harness_id: &str, item: &AcpIntegrationInfo) -> Dro
         group_icon: None,
         subgroup: None,
         subgroup_icon: None,
+        detail: None,
         divider: MenuDivider::None,
         active: connected,
         disabled: false,

@@ -213,6 +213,7 @@ pub(crate) fn dropdown_item(
         group_icon: None,
         subgroup: None,
         subgroup_icon: None,
+        detail: None,
         divider: Default::default(),
         active,
         disabled: false,
