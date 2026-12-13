@@ -1,4 +1,5 @@
 mod managed;
+mod sync;
 pub(crate) mod updates;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +24,7 @@ use crate::model::{
     RepoSource, SignedRepoIndex, StartAuthReq, ToggleRepoReq,
 };
 use crate::store;
+use sync::{refresh_repos, sync_single_source};
 use updates::{apply_available_updates, install_plugin, update_all};
 
 #[derive(Debug, Default, Deserialize)]
@@ -96,6 +98,7 @@ async fn dispatch_auth<H: Host>(
 
 async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<UiActionRes, HostError> {
     match req.action_id.as_str() {
+        "submit_repository" => sync::submit(host, req.payload).await,
         "add_repo" => run_action(add_repo(host, decode(req.payload)?).await, "Repository added."),
         "remove_repo" => {
             run_action(remove_repo(host, decode(req.payload)?).await, "Repository removed.")
@@ -107,10 +110,7 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<UiActionRes, H
             set_auto_update(host, decode(req.payload)?).await,
             "Auto-update setting saved.",
         ),
-        "refresh_repos" => run_action(
-            refresh_repos(host, decode_or_default(req.payload)).await,
-            "Repositories synced.",
-        ),
+        "refresh_repos" => sync::sync_catalog(host, req.payload).await,
         "install_plugin" | "update_plugin" => run_action(
             install_plugin(host, decode(req.payload)?, &req.action_id).await,
             "Plugin installed live.",
@@ -229,6 +229,7 @@ async fn build_added_source<H: Host>(
                 enabled: true,
                 public_key: pub_hex,
                 fingerprint: fp,
+                verified_at_secs: sync::now(),
                 last_synced_at: Some(index.generated_at.clone()),
                 last_error: None,
                 plugin_count: index.plugins.len(),
@@ -250,6 +251,7 @@ async fn build_added_source<H: Host>(
             enabled: true,
             public_key: String::new(),
             fingerprint: meta.expected_fp.unwrap_or_default(),
+            verified_at_secs: None,
             last_synced_at: None,
             last_error: None,
             plugin_count: 0,
@@ -351,66 +353,6 @@ async fn sign_out_repo<H: Host>(
     auth::sign_out(host, &req.repo_id).await?;
     emit_updated(host).await?;
     build_state(host).await
-}
-
-async fn sync_single_source<H: Host>(host: &H, repo_id: &str) -> Result<(), HostError> {
-    let mut sources = store::load_sources(host).await?;
-    if let Some(source) = sources.iter_mut().find(|src| src.id == repo_id) {
-        sync_source_in_place(host, source).await?;
-        store::save_sources(host, &sources).await?;
-    }
-    Ok(())
-}
-
-async fn refresh_repos<H: Host>(
-    host: &H,
-    req: RefreshReposReq,
-) -> Result<PluginReposStateRes, HostError> {
-    let mut sources = store::load_sources(host).await?;
-    for source in &mut sources {
-        let wanted = req.repo_id.as_deref().is_none_or(|id| id == source.id);
-        if !wanted || !source.enabled {
-            continue;
-        }
-        sync_source_in_place(host, source).await?;
-    }
-    store::save_sources(host, &sources).await?;
-    let settings = store::load_settings(host).await?;
-    emit_updated(host).await?;
-    if settings.auto_update {
-        return apply_available_updates(host, true).await;
-    }
-    build_state(host).await
-}
-
-async fn sync_source_in_place<H: Host>(host: &H, source: &mut RepoSource) -> Result<(), HostError> {
-    let pinned = (!source.public_key.is_empty()).then_some(source.public_key.as_str());
-    let expected_fp = (source.public_key.is_empty() && !source.fingerprint.is_empty())
-        .then_some(source.fingerprint.as_str());
-    match fetch_index_outcome(host, Some(&source.id), &source.url, pinned, expected_fp).await {
-        Ok(IndexFetch::Verified { index, pub_hex, fp }) => {
-            source.name = index.repo.name.clone();
-            source.owner = index.repo.owner.clone();
-            source.description = index.repo.description.clone();
-            source.public_key = pub_hex;
-            source.fingerprint = fp;
-            source.last_synced_at = Some(index.generated_at.clone());
-            source.last_error = None;
-            source.plugin_count = index.plugins.len();
-            if index.repo.auth.is_some() {
-                source.auth = index.repo.auth.clone();
-            }
-            store::save_index(host, &source.id, &index).await?;
-        }
-        Ok(IndexFetch::AuthRequired(cfg)) => {
-            source.auth = Some(cfg);
-            source.last_error = Some("Authentication required — sign in to sync.".to_owned());
-        }
-        Err(err) => {
-            source.last_error = Some(err.message);
-        }
-    }
-    Ok(())
 }
 
 async fn revert_plugin<H: Host>(
@@ -576,13 +518,16 @@ async fn build_state<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError
         persisted,
         host_version: host_version.clone(),
     };
-    let catalog = merge_catalog(host, &sources, &ctx).await?;
+    let catalog = merge_catalog(host, &mut sources, &ctx).await?;
     let updates_available = catalog
         .iter()
         .filter(|item| item.status == CatalogStatus::UpdateAvailable)
         .count();
     let updating_plugins = store::load_updating(host).await.unwrap_or_default();
     Ok(PluginReposStateRes {
+        action_plugin: crate::manifest::ID.to_owned(),
+        syncing: store::syncing(host).await?,
+        add_error: store::add_error(host).await?,
         sources,
         catalog,
         auto_update: settings.auto_update,
@@ -606,12 +551,14 @@ struct CatalogContext {
 
 async fn merge_catalog<H: Host>(
     host: &H,
-    sources: &[RepoSource],
+    sources: &mut [RepoSource],
     ctx: &CatalogContext,
 ) -> Result<Vec<CatalogPlugin>, HostError> {
     let mut by_id: BTreeMap<String, CatalogPlugin> = BTreeMap::new();
-    for source in sources.iter().filter(|src| src.enabled) {
+    for source in sources.iter_mut().filter(|src| src.enabled) {
         let Some(index) = store::load_index(host, &source.id).await? else {
+            source.verified_at_secs = None;
+            source.last_synced_at = None;
             continue;
         };
         for entry in index.plugins {

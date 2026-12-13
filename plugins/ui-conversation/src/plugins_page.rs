@@ -44,7 +44,12 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let mut status = status(host).await;
     let mut view = state::load_plugins_view(host).await;
     let mut repos = repos_view::load(host).await;
-    let ctx = identity::load_context(host, repos.as_mut(), std::mem::take(&mut status.plugin_icons)).await;
+    let ctx = identity::load_context(
+        host,
+        repos.as_mut(),
+        std::mem::take(&mut status.plugin_icons),
+    )
+    .await;
     prepare_view(&mut view, repos.as_ref());
     let mut children = contents(
         &view,
@@ -56,38 +61,23 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     let progress = repos
         .as_ref()
         .and_then(|state| state.update_progress.clone());
+    let message = studio
+        .status_banner
+        .as_deref()
+        .or_else(|| repos.as_ref().and_then(|r| r.update_summary.as_deref()));
     if progress.is_none()
-        && let Some(message) = &studio.status_banner
+        && let Some(message) = message
     {
         children.insert(0, chat::banner(message));
     }
-    let scroll = UiNode::Scroll {
-        id: format!(
-            "plugins-{}-{}",
-            view.tab,
-            view.detail.as_deref().unwrap_or("list")
-        ),
-        style: NodeStyle {
-            flex_grow: Some(1),
-            padding_x: Some(32),
-            padding_y: Some(24),
-            animation: Some(nodes::fade_in()),
-            ..Default::default()
-        },
-        mode: Default::default(),
-        on_near_start: None,
-        on_near_end: None,
-        children: vec![nodes::centered(1080, 20, children)],
-    };
-    let detail_name = view
-        .detail
-        .as_deref()
-        .map(|id| ctx.name(id));
     let mut stage_children = vec![
-        top_bar(&view, repos.is_some(), studio.sidebar_open),
+        top_bar(&view, studio.sidebar_open),
         repos_view::tab_bar(&view, repos.as_ref(), status.plugins.len()),
     ];
-    if let Some(crumb) = repos_view::breadcrumb(&view, detail_name.as_deref()) {
+    if !matches!(view.tab.as_str(), "repos" | "updates" | "local") {
+        stage_children.push(repos_view::search(&view));
+    }
+    if let Some(crumb) = repos_view::breadcrumb(&view) {
         stage_children.push(crumb);
     }
     if let Some(label) = progress {
@@ -96,20 +86,42 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
             size: Some(16),
         });
     }
-    stage_children.push(scroll);
+    stage_children.push(list_scroll(&view, children));
+    if let Some(id) = &view.detail {
+        stage_children.push(detail::render(id, &view, repos.as_ref(), &status, &ctx));
+    }
     nodes::stage(stage_children)
+}
+
+fn list_scroll(view: &PluginsViewState, children: Vec<UiNode>) -> UiNode {
+    UiNode::Scroll {
+        id: format!("plugins-{}-list", view.tab),
+        style: NodeStyle {
+            flex_grow: Some(1),
+            padding_x: Some(24),
+            padding_y: Some(24),
+            ..Default::default()
+        },
+        mode: Default::default(),
+        on_near_start: None,
+        on_near_end: None,
+        children: vec![nodes::centered(1080, 20, children)],
+    }
 }
 
 fn prepare_view(view: &mut PluginsViewState, repos: Option<&ReposState>) {
     if let Some(state) = repos {
-        if state.catalog.is_empty() && view.tab == "discover" {
-            view.tab = "installed".into();
-        }
-        if !state.catalog.iter().any(|item| item.category == view.category) {
+        if !state
+            .catalog
+            .iter()
+            .any(|item| item.category == view.category)
+        {
             view.category = "all".into();
         }
     } else if view.tab != "local" {
         view.tab = "installed".into();
+        view.collection = None;
+        view.category = "all".into();
     }
 }
 
@@ -120,25 +132,32 @@ fn contents(
     ctx: &PluginContext,
     night: bool,
 ) -> Vec<UiNode> {
-    if let Some(id) = &view.detail {
-        return detail::render(id, view, repos, status, ctx);
-    }
     if view.tab == "local" {
         return vec![
             crate::art::display("Load local WASM", 34, false, None),
             load_wasm_card(),
         ];
     }
+    let mut rows = Vec::new();
     if let Some(state) = repos {
         match view.tab.as_str() {
             "repos" => return repos_view::repos_section(state),
             "updates" => return repos_view::updates(state),
             "installed" => {}
+            "discover" if state.catalog.is_empty() => {
+                rows = repos_view::browse(view, state, night);
+            }
             _ => return repos_view::browse(view, state, night),
         }
     }
     let active = status.plugins.iter().filter(|row| is_active(row)).count();
-    let mut rows = installed_section(status, view, ctx, status.plugins.len(), active);
+    rows.extend(installed_section(
+        status,
+        view,
+        ctx,
+        status.plugins.len(),
+        active,
+    ));
     if repos.is_none() {
         rows.push(load_wasm_card());
         rows.insert(
@@ -164,23 +183,33 @@ fn installed_section(
     let filtered: Vec<&PluginRow> = status
         .plugins
         .iter()
-        .filter(|row| matches_filter(row, view))
+        .filter(|row| matches_filter(row, view, ctx))
         .collect();
     vec![
+        crate::art::display("Installed", 28, false, None),
+        nodes::text(
+            "Includes built-in plugins and plugins loaded locally or from repositories.",
+            TextSize::Sm,
+            UiTone::Muted,
+        ),
         toolbar(view, total, active_count, inactive_count),
         plugins_list(&filtered, ctx),
     ]
 }
 
 async fn status<H: Host>(host: &H) -> KernelStatus {
-    host.call(services::KERNEL_CONTROL, "status", json!({"include_icons": true}))
-        .await
-        .ok()
-        .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default()
+    host.call(
+        services::KERNEL_CONTROL,
+        "status",
+        json!({"include_icons": true}),
+    )
+    .await
+    .ok()
+    .and_then(|value| serde_json::from_value(value).ok())
+    .unwrap_or_default()
 }
 
-fn matches_filter(row: &PluginRow, view: &PluginsViewState) -> bool {
+fn matches_filter(row: &PluginRow, view: &PluginsViewState, ctx: &PluginContext) -> bool {
     let state_ok = match view.filter.as_str() {
         "active" => is_active(row),
         "inactive" => !is_active(row),
@@ -189,11 +218,12 @@ fn matches_filter(row: &PluginRow, view: &PluginsViewState) -> bool {
     if !state_ok {
         return false;
     }
-    let query = view.query.trim().to_ascii_lowercase();
+    let query = view.query.trim().to_lowercase();
     if query.is_empty() {
         return true;
     }
-    row.id.to_ascii_lowercase().contains(&query)
+    ctx.name(&row.id).to_lowercase().contains(&query)
+        || row.id.to_ascii_lowercase().contains(&query)
         || row
             .provides
             .iter()
@@ -204,17 +234,13 @@ fn matches_filter(row: &PluginRow, view: &PluginsViewState) -> bool {
             .any(|svc| svc.to_ascii_lowercase().contains(&query))
 }
 
-fn top_bar(view: &PluginsViewState, connected: bool, sidebar_open: bool) -> UiNode {
+fn top_bar(view: &PluginsViewState, sidebar_open: bool) -> UiNode {
     let mut left = Vec::new();
     if !sidebar_open {
         left.push(UiNode::WindowControls);
     }
     left.push(nodes::bold("Customize", TextSize::Sm, UiTone::Default));
-    let mut controls = vec![nodes::row(8, left)];
-    if view.detail.is_none() && !matches!(view.tab.as_str(), "repos" | "updates" | "local") {
-        controls.push(repos_view::search(view));
-    }
-    controls.push(top_bar_actions(view, connected));
+    let controls = vec![nodes::row(8, left), local_action(view)];
     nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
@@ -231,61 +257,45 @@ fn top_bar(view: &PluginsViewState, connected: bool, sidebar_open: bool) -> UiNo
     )
 }
 
-fn top_bar_actions(view: &PluginsViewState, connected: bool) -> UiNode {
-    let mut trailing = vec![
-        Action::new("plugins-tab-local", SERVICE, "set_plugin_tab")
-            .icon("upload")
-            .label("Load local WASM")
-            .variant(if view.tab == "local" {
-                ButtonVariant::Secondary
-            } else {
-                ButtonVariant::Ghost
-            })
-            .payload(json!({ "tab": "local" }))
-            .build(),
-    ];
-    if connected {
-        trailing.push(
-            Action::new("repos-refresh-all", SERVICE, "refresh_plugin_repos")
-                .label("Sync")
-                .icon("refresh-cw")
-                .tooltip("Sync plugin repositories")
-                .variant(ButtonVariant::Ghost)
-                .build(),
-        );
-    }
-    nodes::row(6, trailing)
+fn local_action(view: &PluginsViewState) -> UiNode {
+    Action::new("plugins-tab-local", SERVICE, "set_plugin_tab")
+        .icon("upload")
+        .label("Load local WASM")
+        .variant(if view.tab == "local" {
+            ButtonVariant::Secondary
+        } else {
+            ButtonVariant::Ghost
+        })
+        .payload(json!({ "tab": "local" }))
+        .build()
 }
 
 fn toolbar(view: &PluginsViewState, total: usize, active: usize, inactive: usize) -> UiNode {
-    nodes::justify_row(
-        10,
-        Justify::Between,
+    nodes::row(
+        6,
         vec![
-            crate::art::display("Installed", 32, false, None),
-            nodes::row(
-                6,
-                vec![
-                    filter_button("all", &format!("All ({total})"), &view.filter),
-                    filter_button("active", &format!("Active ({active})"), &view.filter),
-                    filter_button("inactive", &format!("Inactive ({inactive})"), &view.filter),
-                ],
-            ),
+            filter_button("all", &format!("All ({total})"), &view.filter),
+            filter_button("active", &format!("Active ({active})"), &view.filter),
+            filter_button("inactive", &format!("Inactive ({inactive})"), &view.filter),
         ],
     )
 }
 
 fn filter_button(id: &str, label: &str, current: &str) -> UiNode {
     let selected = current == id || (id == "all" && current != "active" && current != "inactive");
-    Action::new(&format!("plugins-filter-{id}"), SERVICE, "set_plugin_filter")
-        .label(label)
-        .variant(if selected {
-            ButtonVariant::Secondary
-        } else {
-            ButtonVariant::Ghost
-        })
-        .payload(json!({ "filter": id }))
-        .build()
+    Action::new(
+        &format!("plugins-filter-{id}"),
+        SERVICE,
+        "set_plugin_filter",
+    )
+    .label(label)
+    .variant(if selected {
+        ButtonVariant::Secondary
+    } else {
+        ButtonVariant::Ghost
+    })
+    .payload(json!({ "filter": id }))
+    .build()
 }
 
 fn load_wasm_card() -> UiNode {
@@ -383,7 +393,7 @@ fn plugins_list(rows: &[&PluginRow], ctx: &PluginContext) -> UiNode {
 }
 
 fn plugin_row(row: &PluginRow, ctx: &PluginContext) -> UiNode {
-    let (label_badge, configure_link) = ctx.configuration(&row.id);
+    let (label_badge, _) = ctx.configuration(&row.id);
     let display = ctx.name(&row.id);
     let mut meta_parts = Vec::new();
     if !row.version.is_empty() {
@@ -405,7 +415,10 @@ fn plugin_row(row: &PluginRow, ctx: &PluginContext) -> UiNode {
             nodes::text(meta_parts.join(" · "), TextSize::Xs, UiTone::Muted),
         ],
     );
-    let mut info_lines = vec![nodes::bold(display, TextSize::Sm, UiTone::Default), meta_row];
+    let mut info_lines = vec![
+        nodes::bold(display, TextSize::Sm, UiTone::Default),
+        meta_row,
+    ];
     if let Some((detail, detail_tone)) = state_detail(row) {
         info_lines.push(nodes::text(detail, TextSize::Xs, detail_tone));
     }
@@ -416,7 +429,7 @@ fn plugin_row(row: &PluginRow, ctx: &PluginContext) -> UiNode {
         active: false,
         action_id: "browse_plugins".into(),
         payload: json!({"detail":row.id}),
-        context_menu: vec![],
+        context_menu: vec![removal_menu(row)],
         style: NodeStyle {
             axis: Axis::Vertical,
             gap: Some(3),
@@ -425,104 +438,58 @@ fn plugin_row(row: &PluginRow, ctx: &PluginContext) -> UiNode {
         },
         children: info_lines,
     };
-    let controls = row_controls(row, configure_link, ctx.catalog.get(&row.id));
+    let controls = state_action(row, "plugin-toggle");
     nodes::boxed(
         row_style(16, 12),
         vec![repos_view::icon_tile(ctx.icon(row), 32), info, controls],
     )
 }
 
-fn row_repo_controls(row: &PluginRow, catalog: Option<&CatalogItemView>, items: &mut Vec<UiNode>) {
-    let Some(entry) = catalog else {
-        return;
-    };
-    if entry.status == "update_available" {
-        items.push(
-            Action::new(
-                &format!("plugin-update-{}", row.id),
-                SERVICE,
-                "install_repo_plugin",
-            )
-            .icon("download")
-            .label(&format!("Update v{}", entry.version))
-            .variant(ButtonVariant::Primary)
-            .payload(json!({ "plugin_id": &row.id, "repo_id": &entry.repo_id }))
-            .build(),
-        );
-    }
-    if entry.persisted_wasm {
-        items.push(
-            Action::new(
-                &format!("plugin-revert-{}", row.id),
-                SERVICE,
-                "revert_plugin",
-            )
-            .icon("rotate-ccw")
-            .tooltip("Clear persisted WASM override")
-            .variant(ButtonVariant::Icon)
-            .payload(json!({ "plugin_id": &row.id }))
-            .build(),
-        );
+fn removal_menu(row: &PluginRow) -> nacho_contracts::ui::DropdownItem {
+    nacho_contracts::ui::DropdownItem {
+        id: format!("plugin-unload-{}", row.id),
+        label: "Review removal".into(),
+        icon: Some("trash".into()),
+        tone: UiTone::Danger,
+        service: SERVICE.into(),
+        plugin_id: ID.into(),
+        action_id: "browse_plugins".into(),
+        payload: json!({"detail":row.id,"confirm_remove":true}),
+        disabled: false,
+        active: false,
+        divider: Default::default(),
+        detail: None,
+        subtitle: None,
+        badge: None,
+        group: None,
+        group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
+        pin: None,
     }
 }
 
-fn row_controls(
-    row: &PluginRow,
-    configure_link: Option<ConfigureLink>,
-    catalog: Option<&CatalogItemView>,
-) -> UiNode {
-    let mut items = Vec::new();
-    row_repo_controls(row, catalog, &mut items);
-    if let Some(link) = configure_link {
-        let payload = match link {
-            ConfigureLink::Provider(provider_id) => {
-                json!({ "tab": "agents", "provider_id": provider_id })
-            }
-            ConfigureLink::Runtime => json!({ "tab": "runtimes" }),
-        };
-        items.push(
-            Action::new(
-                &format!("plugin-config-{}", row.id),
-                SERVICE,
-                "set_settings_tab",
-            )
-            .label("Configure")
-            .variant(ButtonVariant::Ghost)
-            .payload(payload)
-            .build(),
-        );
-    }
-    items.push(UiNode::ToggleSwitch {
-        id: format!("plugin-toggle-{}", row.id),
-        label: None,
-        checked: !is_disabled(row),
-        service: SERVICE.to_owned(),
-        plugin_id: ID.to_owned(),
-        action_id: "toggle_plugin".to_owned(),
-        payload: json!({ "plugin_id": &row.id }),
-    });
-    items.push(
-        Action::new(&format!("plugin-unload-{}", row.id), SERVICE, "browse_plugins")
-            .icon("trash")
-            .tooltip("Review removal")
-            .variant(ButtonVariant::Icon)
-            .payload(json!({ "detail": &row.id, "confirm_remove": true }))
-            .build(),
-    );
-    nodes::row(8, items)
+fn state_action(row: &PluginRow, prefix: &str) -> UiNode {
+    let enable = is_disabled(row);
+    Action::new(&format!("{prefix}-{}", row.id), SERVICE, "toggle_plugin")
+        .label(if enable { "Enable" } else { "Disable" })
+        .payload(json!({"plugin_id":row.id,"checked":enable}))
+        .build()
 }
 
 fn fallback_icon(row: &PluginRow) -> &'static str {
     row.provides
         .iter()
-        .find_map(|name| match name.strip_prefix("service.")?.split('.').next()? {
-            "provider" => Some("zap"),
-            "runtime" => Some("terminal"),
-            "ui" => Some("panel-left"),
-            "tools" => Some("file-code"),
-            "projects" | "workspace" => Some("folder"),
-            _ => None,
-        })
+        .find_map(
+            |name| match name.strip_prefix("service.")?.split('.').next()? {
+                "provider" => Some("zap"),
+                "runtime" => Some("terminal"),
+                "ui" => Some("panel-left"),
+                "tools" => Some("file-code"),
+                "projects" | "workspace" => Some("folder"),
+                _ => None,
+            },
+        )
         .unwrap_or("puzzle")
 }
 
@@ -571,7 +538,10 @@ fn state_detail(row: &PluginRow) -> Option<(String, UiTone)> {
     if let Some(missing) = pending_missing(row)
         && !missing.is_empty()
     {
-        return Some((format!("Waiting for: {}", missing.join(", ")), UiTone::Warning));
+        return Some((
+            format!("Waiting for: {}", missing.join(", ")),
+            UiTone::Warning,
+        ));
     }
     None
 }

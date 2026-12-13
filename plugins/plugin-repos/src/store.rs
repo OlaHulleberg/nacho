@@ -144,6 +144,8 @@ pub(crate) async fn save_notice<H: Host>(host: &H, notice: Option<&ManagedUpdate
 }
 
 pub(crate) async fn reset_updates<H: Host>(host: &H) {
+    let _ = set_syncing(host, &[]).await;
+    let _ = set_add_error(host, None).await;
     clear_updating(host).await;
     save_notice(host, None).await;
 }
@@ -227,6 +229,7 @@ fn default_official_source() -> RepoSource {
         enabled: true,
         public_key: OFFICIAL_PUBLIC_KEY.to_owned(),
         fingerprint: crypto::fingerprint_from_hex(OFFICIAL_PUBLIC_KEY),
+        verified_at_secs: None,
         last_synced_at: None,
         last_error: None,
         plugin_count: 0,
@@ -288,4 +291,23 @@ async fn kv_delete_ns<H: Host>(host: &H, namespace: &str, key: &str) -> Result<(
         key: key.to_owned(),
     };
     call_void(host, services::STORAGE, "kv_delete", &req).await
+}
+
+pub(crate) async fn syncing<H: Host>(host: &H) -> Result<Vec<String>, HostError> {
+    Ok(kv_get(host, "syncing").await?.map(decode).transpose()?.unwrap_or_default())
+}
+
+pub(crate) async fn set_syncing<H: Host>(host: &H, ids: &[String]) -> Result<(), HostError> {
+    kv_put(host, "syncing", encode(&ids)?).await
+}
+
+pub(crate) async fn add_error<H: Host>(host: &H) -> Result<Option<String>, HostError> {
+    kv_get(host, "add_error").await?.map(decode).transpose()
+}
+
+pub(crate) async fn set_add_error<H: Host>(host: &H, message: Option<&str>) -> Result<(), HostError> {
+    match message {
+        Some(text) => kv_put(host, "add_error", encode(&text)?).await,
+        None => kv_delete_ns(host, NAMESPACE, "add_error").await,
+    }
 }

@@ -21,6 +21,7 @@ use crate::model::{
 };
 
 mod official_catalog;
+mod sync;
 mod updates;
 
 type HttpHandler = Box<dyn Fn(&HttpRequest) -> Option<HttpResponse> + Send + Sync>;

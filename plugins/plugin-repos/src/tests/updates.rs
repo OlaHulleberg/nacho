@@ -6,15 +6,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-const ORIGIN: &str = "https://origin.test";
+pub(super) const ORIGIN: &str = "https://origin.test";
 const OTHER: &str = "https://other.test";
 
-fn publish(host: &FakeHost, url: &str, seed: u8, entries: Vec<RepoPluginEntry>) {
+pub(super) fn publish(host: &FakeHost, url: &str, seed: u8, entries: Vec<RepoPluginEntry>) {
     let (index, _) = sign_test_index([seed; 32], url, entries);
     host.set_http(&format!("{url}/index.json"), 200, index);
 }
 
-fn install(host: &FakeHost, ids: &[&str]) {
+pub(super) fn install(host: &FakeHost, ids: &[&str]) {
     let plugins = ids
         .iter()
         .map(|id| {

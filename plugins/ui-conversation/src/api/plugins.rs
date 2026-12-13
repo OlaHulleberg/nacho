@@ -118,7 +118,7 @@ async fn set_plugin_tab<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     view.detail = None;
     view.category = "all".into();
     state::save_plugins_view(host, &view).await?;
-    state::emit_updated(host).await?;
+    update(host, |studio| studio.status_banner = None).await?;
     Ok(done(json!({ "tab": tab })))
 }
 
