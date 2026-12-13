@@ -4,7 +4,9 @@ use serde_json::Value;
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on};
-use crate::manifest::{ID, PROVIDES, REQUIRES, UI_SERVICE, VERSION};
+use crate::manifest::{
+    ID, PROVIDES, REFRESH_CLOUD_LIST_TOPIC, REQUIRES, UI_SERVICE, VERSION,
+};
 
 #[derive(Clone, Copy)]
 struct WasmHost {
@@ -53,6 +55,7 @@ impl NachoPlugin for SandboxRegistryPlugin {
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(services::SANDBOXES)?;
         let _ = ctx.provide_service(UI_SERVICE)?;
+        let _ = ctx.subscribe(REFRESH_CLOUD_LIST_TOPIC)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)
     }
@@ -69,6 +72,12 @@ impl NachoPlugin for SandboxRegistryPlugin {
         let output =
             block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
         Payload::json(&output)
+    }
+
+    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
+        let value = request_json(&data)?;
+        let host = WasmHost { ctx };
+        block_on(api::handle_event(&host, topic, value)).map_err(plugin_error)
     }
 }
 

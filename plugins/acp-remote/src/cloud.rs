@@ -1,11 +1,12 @@
 use nacho_contracts::acp_remote::{AcpAuthState, AcpHostReadiness, ListAcpRemoteRes};
 use nacho_contracts::providers::{ProviderPreset, RegisterProviderReq};
 use nacho_contracts::services;
+use nacho_contracts::timer::ScheduleTimerReq;
 use serde_json::{Value, json};
 
 use crate::api::{emit_updated, preset_for_harness};
-use crate::host::{Host, HostError, call_void, decode};
-use crate::manifest::NAMESPACE;
+use crate::host::{Host, HostError, call_void, decode, encode};
+use crate::manifest::{ID, NAMESPACE, REFRESH_CLOUD_LIST_TOPIC};
 use crate::store;
 use crate::updates::now_epoch_ms;
 
@@ -30,11 +31,20 @@ pub(crate) async fn selected<H: Host>(host: &H) -> Result<bool, HostError> {
 }
 
 const LIST_TTL_MS: u64 = 5_000;
+const REFRESH_DELAY_MS: u64 = 10;
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct CachedList {
     fetched_ms: u64,
     result: Value,
+}
+
+fn is_forced(input: &Value) -> bool {
+    input["force"] == true || input["refresh"] == true || input["force_refresh"] == true
+}
+
+fn cached_only(input: &Value) -> bool {
+    input["cached_only"] == true && !is_forced(input)
 }
 
 impl CachedList {
@@ -43,9 +53,7 @@ impl CachedList {
             && now_epoch_ms()
                 .checked_sub(self.fetched_ms)
                 .is_some_and(|age| age < LIST_TTL_MS)
-            && input["force"] != true
-            && input["refresh"] != true
-            && input["force_refresh"] != true
+            && !is_forced(input)
     }
 }
 
@@ -114,16 +122,63 @@ async fn fetch_list<H: Host>(host: &H) -> Result<Value, HostError> {
     Ok(result)
 }
 
-async fn list<H: Host>(host: &H, key: &str, input: &Value) -> Result<Value, HostError> {
+async fn schedule_refresh<H: Host>(host: &H, runtime: &str, key: &str) {
+    let req = ScheduleTimerReq {
+        timer_id: Some(format!("{REFRESH_CLOUD_LIST_TOPIC}:{key}")),
+        delay_ms: REFRESH_DELAY_MS,
+        topic: REFRESH_CLOUD_LIST_TOPIC.to_owned(),
+        payload: json!({ "runtime": runtime, "key": key }),
+        owner_plugin_id: ID.to_owned(),
+    };
+    let _ = call_void(host, services::TIMER, "schedule", &req).await;
+}
+
+async fn list<H: Host>(
+    host: &H,
+    runtime: &str,
+    key: &str,
+    input: &Value,
+) -> Result<Value, HostError> {
     let cached = match store::get::<CachedList, _>(host, NAMESPACE, key).await? {
         Some(entry) if entry.fresh(input) => return Ok(entry.result),
         stale => stale,
     };
+    if cached_only(input) {
+        schedule_refresh(host, runtime, key).await;
+        return match cached {
+            Some(entry) => Ok(entry.result),
+            None => encode(&ListAcpRemoteRes::default()),
+        };
+    }
     match fetch_list(host).await {
         Ok(result) => project(host, key, result).await,
         Err(error) if transient(&error) => cached.map(|entry| entry.result).ok_or(error),
         Err(error) => Err(error),
     }
+}
+
+pub(crate) async fn refresh_list<H: Host>(host: &H, event: Value) -> Result<(), HostError> {
+    let Some(current_runtime) = runtime(host).await? else {
+        return Ok(());
+    };
+    if event["runtime"]
+        .as_str()
+        .is_some_and(|expected| expected != current_runtime)
+    {
+        return Ok(());
+    }
+    let key = cache_key(host, &current_runtime).await?;
+    if event["key"]
+        .as_str()
+        .is_some_and(|expected| expected != key)
+    {
+        return Ok(());
+    }
+    let Ok(result) = fetch_list(host).await else {
+        return Ok(());
+    };
+    let _ = project(host, &key, result).await;
+    Ok(())
 }
 
 pub(crate) async fn forward<H: Host>(
@@ -135,7 +190,7 @@ pub(crate) async fn forward<H: Host>(
 ) -> Result<Value, HostError> {
     let key = cache_key(host, runtime).await?;
     if service == services::ACP_REMOTE && method == "list" {
-        return list(host, &key, &input).await;
+        return list(host, runtime, &key, &input).await;
     }
     let refresh = !matches!(method, "list" | "read_usage_limits" | "list_models");
     let request = json!({

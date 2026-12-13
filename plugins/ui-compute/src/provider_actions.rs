@@ -99,7 +99,7 @@ pub(crate) async fn recheck_provider_connect<H: Host>(
     let Some(key) = active_provider_key(&ui_state) else {
         return Ok(failed("No provider sheet is open".to_owned()));
     };
-    let view = model::load(host).await;
+    let view = model::load_fresh(host).await;
     let probe = probe_for_row(host, view.find_row(&key)).await;
     let feedback = probe.as_ref().map(probe_recheck_feedback);
     ui_state.active_sheet = Some(ActiveSheet::Provider {

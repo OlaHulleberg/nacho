@@ -52,8 +52,28 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
 
 #[cfg(feature = "native")]
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    let _ = call_void(
+        host,
+        services::TIMER,
+        "cancel_owner",
+        &nacho_contracts::timer::CancelOwnerTimersReq {
+            owner_plugin_id: ID.to_owned(),
+        },
+    )
+    .await;
     let req = json!({ "plugin_id": ID });
     let _ = call_void(host, UI_SHELL_SERVICE, "unregister_plugin", &req).await;
+    Ok(())
+}
+
+pub(crate) async fn handle_event<H: Host>(
+    host: &H,
+    topic: &str,
+    payload: Value,
+) -> Result<(), HostError> {
+    if topic == crate::manifest::REFRESH_CLOUD_LIST_TOPIC {
+        return cloud::refresh_list(host, payload).await;
+    }
     Ok(())
 }
 

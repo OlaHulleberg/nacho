@@ -22,3 +22,5 @@ pub(crate) const SIDEBAR_UPDATES_ID: &str = "nacho.acp-remote.sidebar-updates";
 pub(crate) const SIDEBAR_UPDATES_COMPACT_ID: &str = "nacho.acp-remote.sidebar-updates-compact";
 pub(crate) const AUTO_VERSION_CHECK_TOPIC: &str = "acp_remote.auto_version_check";
 pub(crate) const CLEAR_UPDATE_NOTICE_TOPIC: &str = "acp_remote.clear_update_notice";
+pub(crate) const REFRESH_CLOUD_LIST_TOPIC: &str = "acp_remote.refresh_cloud_list";
+pub(crate) const SYNC_STALE_STATUS_TOPIC: &str = "acp_remote.sync_stale_status";

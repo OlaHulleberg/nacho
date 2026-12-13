@@ -17,6 +17,7 @@ use nacho_contracts::http::{
 };
 use nacho_contracts::providers::{KeySource, ProviderPreset, RegisterProviderReq};
 use nacho_contracts::services;
+use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSurface};
 use serde::{Deserialize, Serialize};
@@ -27,9 +28,10 @@ use crate::cloud;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::integrations;
 use crate::manifest::{
-    CONFIG_KEY, HARNESSES_KEY, HOSTS_KEY, ID, NAMESPACE, PROVIDER_ID, SETTINGS_SECTION_ID,
-    SETTINGS_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_FOOTER_SLOT, SIDEBAR_UPDATES_COMPACT_ID,
-    SIDEBAR_UPDATES_ID, STATIC_HOST_ID, UI_SERVICE, UI_SHELL_SERVICE,
+    CONFIG_KEY, HARNESSES_KEY, HOSTS_KEY, ID, NAMESPACE, PROVIDER_ID, REFRESH_CLOUD_LIST_TOPIC,
+    SETTINGS_SECTION_ID, SETTINGS_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_FOOTER_SLOT,
+    SIDEBAR_UPDATES_COMPACT_ID, SIDEBAR_UPDATES_ID, STATIC_HOST_ID, SYNC_STALE_STATUS_TOPIC,
+    UI_SERVICE, UI_SHELL_SERVICE,
 };
 use crate::models;
 use crate::sidebar_ui;
@@ -80,11 +82,60 @@ async fn register_slot<H: Host>(host: &H, id: &str, slot: &str, priority: i32) {
     let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &req).await;
 }
 
+const DEFER_SYNC_DELAY_MS: u64 = 10;
+
+fn is_deferred_sync(input: &Value) -> bool {
+    input["defer"] == true || input["background"] == true
+}
+
+fn strip_defer_flags(input: Value) -> Value {
+    match input {
+        Value::Object(mut map) => {
+            map.remove("defer");
+            map.remove("background");
+            Value::Object(map)
+        }
+        other => other,
+    }
+}
+
+async fn schedule_deferred_stale_sync<H: Host>(
+    host: &H,
+    input: Value,
+) -> Result<Value, HostError> {
+    let req = ScheduleTimerReq {
+        timer_id: Some(SYNC_STALE_STATUS_TOPIC.to_owned()),
+        delay_ms: DEFER_SYNC_DELAY_MS,
+        topic: SYNC_STALE_STATUS_TOPIC.to_owned(),
+        payload: strip_defer_flags(input),
+        owner_plugin_id: ID.to_owned(),
+    };
+    let _ = call_void(host, services::TIMER, "schedule", &req).await;
+    Ok(json!({ "scheduled": true }))
+}
+
+async fn run_deferred_stale_sync<H: Host>(host: &H, payload: Value) -> Result<(), HostError> {
+    let clean = strip_defer_flags(payload);
+    if let Some(runtime) = cloud::runtime(host).await? {
+        let _ = cloud::forward(host, &runtime, services::ACP_REMOTE, "sync_stale_status", clean)
+            .await;
+        return Ok(());
+    }
+    let _ = sync::sync_stale_status_rpc(host, clean).await?;
+    Ok(())
+}
+
 pub(crate) async fn handle_event<H: Host>(
     host: &H,
     topic: &str,
     payload: Value,
 ) -> Result<(), HostError> {
+    if topic == REFRESH_CLOUD_LIST_TOPIC {
+        return cloud::refresh_list(host, payload).await;
+    }
+    if topic == SYNC_STALE_STATUS_TOPIC {
+        return run_deferred_stale_sync(host, payload).await;
+    }
     if cloud::selected(host).await? {
         return Ok(());
     }
@@ -144,6 +195,10 @@ pub(crate) async fn dispatch<H: Host>(
     }
     if method == "render_ui" && service != UI_SERVICE {
         return Err(unknown(service, method));
+    }
+    if service == services::ACP_REMOTE && method == "sync_stale_status" && is_deferred_sync(&input)
+    {
+        return schedule_deferred_stale_sync(host, input).await;
     }
     if !matches!(
         method,

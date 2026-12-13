@@ -50,6 +50,7 @@ struct FakeHost {
     update_phases_seen: Mutex<Vec<BTreeMap<String, nacho_contracts::acp_remote::AcpUpdatePhase>>>,
     upstream_response: Mutex<Option<HttpResponse>>,
     scheduled_timers: Mutex<Vec<String>>,
+    scheduled_timer_reqs: Mutex<Vec<nacho_contracts::timer::ScheduleTimerReq>>,
 }
 
 impl FakeHost {
@@ -326,6 +327,9 @@ impl Host for FakeHost {
             (services::TIMER, "schedule") => {
                 if let Some(topic) = input.get("topic").and_then(Value::as_str) {
                     self.scheduled_timers.lock().unwrap().push(topic.to_owned());
+                }
+                if let Ok(req) = serde_json::from_value::<nacho_contracts::timer::ScheduleTimerReq>(input) {
+                    self.scheduled_timer_reqs.lock().unwrap().push(req);
                 }
                 Ok(Value::Null)
             }
@@ -1911,4 +1915,145 @@ fn managed_cli_conflict_defers_without_losing_the_available_update() {
     assert_eq!(host.update_calls.lock().unwrap().len(), 1);
     assert_eq!(action("list")[0]["status"], "available");
     assert_eq!(action("list")[0]["can_apply"], true);
+}
+
+fn expire_acp_cloud_cache(host: &FakeHost) {
+    let mut kv = host.kv.lock().unwrap();
+    let (_, entry) = kv
+        .iter_mut()
+        .find(|((_, key), _)| key.starts_with("cloud_list:"))
+        .unwrap();
+    entry["fetched_ms"] = serde_json::json!(1);
+}
+
+fn pop_acp_timer(host: &FakeHost, expected_topic: &str) -> nacho_contracts::timer::ScheduleTimerReq {
+    let timer = host.scheduled_timer_reqs.lock().unwrap().remove(0);
+    assert_eq!(timer.delay_ms, 10);
+    assert_eq!(timer.topic, expected_topic);
+    timer
+}
+
+#[test]
+fn cloud_cached_only_swr_returns_stale_and_emits_only_when_changed() {
+    use serde_json::json;
+
+    let host = FakeHost::default();
+    block_on(crate::store::put(&host, "runtimes", "default", &"cloud")).unwrap();
+    let list = |input| block_on(api::dispatch(&host, services::ACP_REMOTE, "list", input)).unwrap();
+    let snapshot = json!({
+        "active_host_id":"remote", "idle_timeout_secs":120, "hosts":[],
+        "harnesses":[updatable_harness("one", "First")],
+        "catalogs":{"one":{"models":[]}}, "dismissed":{}
+    });
+    let mut updated = snapshot.clone();
+    updated["harnesses"][0]["label"] = json!("First Updated");
+    *host.pool_projection.lock().unwrap() = snapshot.clone();
+
+    assert_eq!(list(Value::Null), snapshot);
+    assert_eq!(list(json!({"cached_only": true})), snapshot);
+    assert_eq!(host.remote_calls.lock().unwrap().len(), 1);
+    assert!(host.scheduled_timer_reqs.lock().unwrap().is_empty());
+
+    expire_acp_cloud_cache(&host);
+    assert_eq!(list(json!({"cached_only": true})), snapshot);
+    assert_eq!(host.remote_calls.lock().unwrap().len(), 1);
+    let timer = pop_acp_timer(&host, crate::manifest::REFRESH_CLOUD_LIST_TOPIC);
+
+    host.emitted.lock().unwrap().clear();
+    block_on(api::handle_event(&host, &timer.topic, timer.payload)).unwrap();
+    assert_eq!(host.remote_calls.lock().unwrap().len(), 2);
+    assert!(host.emitted.lock().unwrap().is_empty());
+
+    expire_acp_cloud_cache(&host);
+    *host.pool_projection.lock().unwrap() = updated.clone();
+    assert_eq!(list(json!({"cached_only": true})), snapshot);
+    let timer2 = pop_acp_timer(&host, crate::manifest::REFRESH_CLOUD_LIST_TOPIC);
+    block_on(api::handle_event(&host, &timer2.topic, timer2.payload)).unwrap();
+    assert_eq!(host.remote_calls.lock().unwrap().len(), 3);
+    assert_eq!(
+        host.emitted.lock().unwrap().as_slice(),
+        [topics::UPDATES_CHANGED, topics::UI_UPDATED]
+    );
+    assert_eq!(list(json!({"cached_only": true})), updated);
+}
+
+#[test]
+fn cloud_cached_only_on_cold_cache_returns_empty_and_schedules_refresh() {
+    use nacho_contracts::acp_remote::ListAcpRemoteRes;
+    use serde_json::json;
+
+    let host = FakeHost::default();
+    block_on(crate::store::put(&host, "runtimes", "default", &"cloud")).unwrap();
+    let live = json!({
+        "active_host_id":"remote", "idle_timeout_secs":120, "hosts":[],
+        "harnesses":[updatable_harness("one", "First")],
+        "catalogs":{}, "dismissed":{}
+    });
+    *host.pool_projection.lock().unwrap() = live.clone();
+
+    let cold = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "list",
+        json!({"cached_only": true}),
+    ))
+    .unwrap();
+    let parsed: ListAcpRemoteRes = serde_json::from_value(cold).unwrap();
+    assert!(parsed.hosts.is_empty() && parsed.harnesses.is_empty());
+    assert!(host.remote_calls.lock().unwrap().is_empty());
+
+    let timer = pop_acp_timer(&host, crate::manifest::REFRESH_CLOUD_LIST_TOPIC);
+    block_on(api::handle_event(&host, &timer.topic, timer.payload)).unwrap();
+    assert_eq!(host.remote_calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        host.emitted.lock().unwrap().as_slice(),
+        [topics::UPDATES_CHANGED, topics::UI_UPDATED]
+    );
+    let cached = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "list",
+        json!({"cached_only": true}),
+    ))
+    .unwrap();
+    assert_eq!(cached, live);
+}
+
+#[test]
+fn cloud_sync_stale_status_defer_schedules_timer_and_runs_on_event() {
+    use serde_json::json;
+
+    let host = FakeHost::default();
+    block_on(crate::store::put(&host, "runtimes", "default", &"cloud")).unwrap();
+    let projection = json!({
+        "active_host_id":"remote", "idle_timeout_secs":120,
+        "hosts":[{"id":"remote","label":"Remote host","service":"fixture","plugin_id":"test",
+            "icon":"","description":"","readiness":"ready"}],
+        "harnesses":[updatable_harness("demo-cli", "Demo CLI")],
+        "catalogs":{}, "dismissed":{}
+    });
+    *host.pool_projection.lock().unwrap() = projection.clone();
+
+    let res = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "sync_stale_status",
+        json!({"defer": true}),
+    ))
+    .unwrap();
+    assert_eq!(res["scheduled"], true);
+    assert!(host.remote_calls.lock().unwrap().is_empty());
+    let timer = pop_acp_timer(&host, crate::manifest::SYNC_STALE_STATUS_TOPIC);
+    assert!(timer.payload.get("defer").is_none());
+
+    block_on(api::handle_event(&host, &timer.topic, timer.payload)).unwrap();
+    assert_eq!(host.remote_calls.lock().unwrap().as_slice(), ["pool_operation"]);
+    let cached = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "list",
+        json!({"cached_only": true}),
+    ))
+    .unwrap();
+    assert_eq!(cached, projection);
 }
