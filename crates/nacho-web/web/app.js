@@ -1,11 +1,11 @@
-import { capturePositions } from "./render/motion.js";
+import { capturePositions, settleExits } from "./render/motion.js";
 import { h } from "./render/h.js";
 import { applyPatchOps } from "./patch.js";
 import { deepEqual, patchChildren, renderNode } from "./render/index.js";
 import { EMPTY_PLAN, collectHoverGroups, planLayout } from "./render/layout.js";
-import { renderOverlayLayer } from "./render/overlays.js";
+import { focusStack, renderOverlayLayer } from "./render/overlays.js";
 import { handleDropdownKey } from "./render/dropdown.js";
-import { spinner } from "./render/content.js";
+import { spinner, syncPlayback } from "./render/content.js";
 import { RefreshGate } from "./transport.js";
 import { DARK, applyTheme, applyThemePatch } from "./theme.js";
 import { createClientState, fieldState } from "./state.js";
@@ -22,7 +22,7 @@ import { icon } from "./icons.js";
  * @typedef {import("./render/h.js").VChild} VChild
  *
  * @typedef {{ root?: HTMLElement | null, window?: Window }} BootOptions
- * @typedef {{ state: import("./state.js").ClientState, dispatch: (req: UiActionReq, opts?: { background?: boolean }) => Promise<void>, refresh: () => Promise<void>, render: () => void, destroy: () => void }} App
+ * @typedef {{ state: import("./state.js").ClientState, dispatch: (req: UiActionReq, opts?: { background?: boolean }) => Promise<boolean | void>, refresh: () => Promise<void>, render: () => void, destroy: () => void }} App
  */
 
 const TOAST_MS = 2600;
@@ -32,7 +32,7 @@ const TOAST_MS = 2600;
  * @param {Document} doc
  * @returns {Promise<void>}
  */
-function writeClipboard(text, doc) {
+async function writeClipboard(text, doc) {
   if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
   const area = doc.createElement("textarea");
   area.value = text;
@@ -41,9 +41,11 @@ function writeClipboard(text, doc) {
   area.style.opacity = "0";
   doc.body.appendChild(area);
   area.select();
-  const ok = doc.execCommand("copy");
-  area.remove();
-  return ok ? Promise.resolve() : Promise.reject(new Error("copy failed"));
+  try {
+    if (!doc.execCommand("copy")) throw new Error("copy failed");
+  } finally {
+    area.remove();
+  }
 }
 
 /**
@@ -67,7 +69,16 @@ export function boot(transport, options = {}) {
   doc.head.appendChild(hoverStyle);
   let hoverCss = "";
 
+  const focus = focusStack(mount);
   const state = createClientState();
+  const reduced = win.matchMedia("(prefers-reduced-motion: reduce)");
+  const settleMotion = () => {
+    if (!reduced.matches) return;
+    for (const animation of mount.getAnimations?.({ subtree: true }) ?? []) animation.cancel();
+    state.collapsing.clear();
+    schedule(true);
+  };
+  reduced.addEventListener("change", settleMotion);
   /** @type {UiSnapshot | null} */
   let snapshot = null;
   /** @type {"connecting" | "ready" | "auth" | "error"} */
@@ -99,12 +110,22 @@ export function boot(transport, options = {}) {
   const toast = (message, tone = "default") => {
     const id = state.nextToastId;
     state.nextToastId += 1;
-    state.toasts = [...state.toasts.slice(-2), { id, message, tone }];
+    let timer = 0;
+    let holds = 0;
+    const pause = () => {
+      holds++;
+      win.clearTimeout(timer);
+    };
+    const resume = () => {
+      if (holds && --holds) return;
+      timer = win.setTimeout(() => {
+        state.toasts = state.toasts.filter((item) => item.id !== id);
+        schedule(false);
+      }, TOAST_MS);
+    };
+    state.toasts = [...state.toasts.slice(-2), { id, message, tone, pause, resume }];
+    resume();
     schedule(false);
-    win.setTimeout(() => {
-      state.toasts = state.toasts.filter((item) => item.id !== id);
-      schedule(false);
-    }, TOAST_MS);
   };
 
   /** @type {RenderCtx} */
@@ -120,9 +141,9 @@ export function boot(transport, options = {}) {
     assetUrl: (path) => transport.assetUrl(path),
     requestRender: () => schedule(true),
     copyText: (text) => {
-      writeClipboard(text, doc).then(
-        () => toast("Copied to clipboard"),
-        () => toast("Couldn't copy to the clipboard", "danger"),
+      return writeClipboard(text, doc).then(
+        () => { toast("Copied to clipboard"); return true; },
+        () => { toast("Couldn't copy to the clipboard.", "danger"); return false; },
       );
     },
     openLightbox: (entries, index) => {
@@ -259,15 +280,16 @@ export function boot(transport, options = {}) {
   /**
    * @param {UiActionReq} req
    * @param {{ background?: boolean }} [opts]
-   * @returns {Promise<void>}
+   * @returns {Promise<boolean | void>}
    */
   async function dispatch(req, opts) {
     if (req.service === "client.input" && req.action_id === "insert") {
       const payload = /** @type {{ field_id?: string, text?: string } | null} */ (req.payload);
       if (!payload?.field_id || typeof payload.text !== "string") return;
-      const field = fieldState(state, payload.field_id);
+      const field = fieldState(state, state.draftKeys.get(payload.field_id) ?? payload.field_id);
       field.value = field.value ? field.value + " " + payload.text : payload.text;
       field.dirty = true;
+      field.selection = undefined;
       schedule(true);
       const target = doc.querySelector('textarea[data-field="' + CSS.escape(payload.field_id) + '"]');
       if (target instanceof HTMLTextAreaElement) target.focus();
@@ -314,6 +336,7 @@ export function boot(transport, options = {}) {
       if (sent && !unchanged) await fetchAndApply(true);
       const msg = outcome.res && typeof outcome.res.message === "string" ? outcome.res.message.trim() : "";
       if (msg) toast(msg, outcome.res?.ok === false ? "danger" : "default");
+      return sent && outcome.res?.ok === true;
     } finally {
       if (ctx.submission === req) ctx.submission = null;
       if (actionKey) {
@@ -365,20 +388,28 @@ export function boot(transport, options = {}) {
     renderQueued = false;
     const root = mode === "ready" ? snapshot?.root ?? null : null;
     ctx.layout = planLayout(root, ctx.viewport.width);
+    const panes = root?.type === "box" && root.style?.full_height && root.style.axis === "horizontal"
+      ? root.children?.filter((child) => child.type !== "overlay") : null;
+    const solo = panes?.length === 1 && panes[0].type === "box" && panes[0].style?.flex_grow;
+    appEl.classList.toggle("is-solo-stage", Boolean(solo));
     if (state.drawer && !ctx.layout[state.drawer]) state.drawer = null;
     if (ctx.layout.right && !hadRightDrawer && lastFromAction) state.drawer = "right";
     hadRightDrawer = ctx.layout.right;
     lastFromAction = false;
+    state.draftKeys.clear();
     ctx.overlays = [];
     ctx.portalDropdown = null;
     ctx.inDrawer = false;
     appEl.hidden = mode === "auth";
+    const updateFocus = focus.beforePatch();
     const animate = capturePositions(appEl, frameAction, win);
     frameAction = undefined;
     patchChildren(appEl, [root ? renderNode(root, ctx) : statusView()]);
     animate?.();
     if (state.dropdown && ctx.portalDropdown === null) state.dropdown = null;
     patchChildren(overlayEl, renderOverlayLayer(ctx, mode === "ready" ? status : null));
+    settleExits(mount);
+    updateFocus();
     const css = Array.from(collectHoverGroups(root), (name) => {
       const id = CSS.escape(name);
       return `[data-hg=${id}]:hover [data-reveal=${id}],[data-hg=${id}]:focus-within [data-reveal=${id}]{opacity:1}`;
@@ -391,6 +422,11 @@ export function boot(transport, options = {}) {
 
   /** @param {KeyboardEvent} event */
   const onKeyDown = (event) => {
+    if (event.defaultPrevented || event.isComposing) return;
+    if (event.key === "Tab") {
+      focus.trap(event);
+      return;
+    }
     if (state.lightbox) {
       const total = state.lightbox.entries.length;
       if (event.key === "Escape") state.lightbox = null;
@@ -408,16 +444,18 @@ export function boot(transport, options = {}) {
       return;
     }
     if (state.dropdown && ctx.portalDropdown && handleDropdownKey(ctx.portalDropdown, ctx, event)) return;
+    if (ctx.overlays.length && event.key === "Escape") {
+      const dismiss = ctx.overlays.at(-1);
+      if (dismiss) {
+        event.preventDefault();
+        void dispatch(dismiss);
+      }
+      return;
+    }
     if (event.key === "Escape" && state.drawer) {
       state.drawer = null;
       event.preventDefault();
       schedule(true);
-      return;
-    }
-    const dismiss = ctx.overlays[ctx.overlays.length - 1];
-    if (event.key === "Escape" && dismiss) {
-      event.preventDefault();
-      void dispatch(dismiss);
       return;
     }
     if (event.defaultPrevented || mode !== "ready") return;
@@ -455,6 +493,13 @@ export function boot(transport, options = {}) {
     refresh,
     render,
     destroy: () => {
+      for (const toast of state.toasts) toast.pause();
+      for (const images of state.attachments.values()) {
+        for (const item of images) URL.revokeObjectURL(item.url);
+      }
+      syncPlayback(mount);
+      focus.destroy();
+      reduced.removeEventListener("change", settleMotion);
       unsubscribe();
       stopViewport();
       win.removeEventListener("keydown", onKeyDown);

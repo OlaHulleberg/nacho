@@ -34,6 +34,37 @@ export function previewNode(spec, request) {
   return bindText(node, spec.text_id, text) ? node : null;
 }
 
+/** @type {WeakMap<Element, Animation>} */
+const moving = new WeakMap();
+
+/** @param {Element} container */
+function targets(container) {
+  const elements = Array.from(container.querySelectorAll("[data-layout-duration], .n-composer, .n-scroll-tail"));
+  return elements.map((el) => {
+    const column = el.classList.contains("n-scroll-tail");
+    const composer = el.classList.contains("n-composer");
+    const key = column ? el.getAttribute("data-list-key") : composer
+      ? el.querySelector("textarea")?.getAttribute("data-field") : el.getAttribute("data-layout-key");
+    const measure = column ? el.firstElementChild ?? el : el;
+    return { el, id: key && JSON.stringify([column, composer, key]), horizontal: column || composer, measure };
+  });
+}
+
+/** @param {Element} el @param {number} x @param {number} y @param {number} duration */
+function move(el, x, y, duration) {
+  const previous = moving.get(el);
+  if (previous?.playState === "running") {
+    const [dx, dy] = getComputedStyle(el).translate.split(" ").map(parseFloat);
+    x += dx || 0;
+    y += dy || 0;
+    previous.cancel();
+  }
+  const animation = el.animate([{ translate: `${x}px ${y}px` }, { translate: "0 0" }], {
+    duration, easing: "cubic-bezier(.22,.61,.36,1)",
+  });
+  moving.set(el, animation);
+}
+
 /**
  * @param {Element} container
  * @param {string | undefined} action
@@ -41,19 +72,61 @@ export function previewNode(spec, request) {
  */
 export function capturePositions(container, action, win) {
   if (win.matchMedia("(prefers-reduced-motion: reduce)").matches) return null;
-  const before = Array.from(container.querySelectorAll("[data-layout-duration]"))
-    .filter((el) => !el.hasAttribute("data-layout-action") || el.getAttribute("data-layout-action") === action)
-    .map((el) => ({ el, rect: el.getBoundingClientRect() }));
+  const before = targets(container).map((target) => ({ ...target, rect: target.measure.getBoundingClientRect() }));
   return () => {
-    for (const { el, rect } of before) {
-      if (!container.contains(el) || !el.animate) continue;
-      const duration = Number(el.getAttribute("data-layout-duration"));
-      const next = el.getBoundingClientRect();
-      const x = rect.left - next.left;
-      const y = rect.top - next.top;
-      if (duration > 0 && (x || y)) {
-        el.animate([{ translate: `${x}px ${y}px` }, { translate: "0 0" }], { duration, easing: "cubic-bezier(.3,.42,.26,1)" });
-      }
+    const after = targets(container);
+    const byId = new Map(after.map((target) => [target.id, target]));
+    const byElement = new Map(after.map((target) => [target.el, target]));
+    const changes = [];
+    for (const old of before) {
+      const target = byElement.get(old.el) ?? (old.id && byId.get(old.id));
+      if (!target || !target.el.animate) continue;
+      const { el, measure, horizontal } = target;
+      if (el.hasAttribute("data-layout-action") && el.getAttribute("data-layout-action") !== action) continue;
+      const next = measure.getBoundingClientRect();
+      const x = !horizontal && el.querySelector(".n-composer") ? 0 : old.rect.left - next.left;
+      const y = horizontal ? 0 : old.rect.top - next.top;
+      const duration = horizontal ? 210 : Number(el.getAttribute("data-layout-duration"));
+      if (duration > 0 && (x || y)) changes.push({ el, x, y, duration });
     }
+    for (const { el, x, y, duration } of changes) move(el, x, y, duration);
   };
+}
+
+/** @type {Map<Element, Animation>} */
+const exits = new Map();
+
+/** @param {Node} node */
+export function leaveSurface(node) {
+  if (!(node instanceof HTMLElement) || !node.animate) return;
+  const modal = node.classList.contains("n-overlay");
+  if (!modal && !node.classList.contains("n-menu-layer")) return;
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+  if (reduced.matches) return;
+  const sheet = modal || node.classList.contains("is-sheet");
+  const panel = node.querySelector(".n-overlay-content, .n-menu, .n-ctx");
+  if (!(panel instanceof HTMLElement)) return;
+  node.inert = true;
+  node.setAttribute("aria-hidden", "true");
+  node.setAttribute("data-exiting", "");
+  node.querySelector("[aria-modal]")?.removeAttribute("aria-modal");
+  document.body.appendChild(node);
+  const options = { duration: sheet ? 140 : 100, easing: "ease-out", fill: /** @type {const} */ ("forwards") };
+  panel.animate([{ translate: "0 0" }, { translate: sheet ? "0 8px" : "0 -4px" }], options);
+  const fade = node.animate([{ opacity: 1 }, { opacity: 0 }], options);
+  exits.set(node, fade);
+  const remove = () => {
+    reduced.removeEventListener("change", remove);
+    exits.delete(node);
+    node.remove();
+  };
+  reduced.addEventListener("change", remove);
+  fade.finished.then(remove, remove);
+}
+
+/** @param {Element} mount */
+export function settleExits(mount) {
+  if (exits.size && mount.querySelector(".n-menu-layer, .n-overlay")) {
+    for (const animation of exits.values()) animation.cancel();
+  }
 }

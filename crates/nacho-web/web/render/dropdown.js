@@ -197,6 +197,7 @@ function triggerDropdownAction(action, ctx, event) {
   event.stopPropagation();
   if (ctx.state.pendingActions.has(action.id)) return;
   if (!action.keep_open) {
+    if (ctx.state.dropdown?.inDrawer) ctx.closeDrawers();
     ctx.state.dropdown = null;
     ctx.requestRender();
   }
@@ -283,17 +284,20 @@ function fallbackActionItem(action, ctx) {
 /**
  * @param {DropdownNode} node
  * @param {RenderCtx} ctx
+ * @param {boolean} inDrawer
  */
-function toggleDropdown(node, ctx) {
+function toggleDropdown(node, ctx, inDrawer) {
   if (ctx.state.dropdown?.id === node.id) {
     ctx.state.dropdown = null;
     ctx.requestRender();
     return;
   }
   ctx.state.contextMenu = null;
-  ctx.state.dropdown = { id: node.id, query: "", highlight: 0, reveal: true };
+  ctx.state.dropdown = { id: node.id, inDrawer, query: "", highlight: 0, reveal: true };
   const initial = dropdownModel(node, ctx.state);
-  ctx.state.dropdown.highlight = Math.max(0, initial.filtered.slice(0, VISIBLE_LIMIT).findIndex((item) => item.active));
+  const visible = initial.filtered.slice(0, VISIBLE_LIMIT);
+  const active = visible.findIndex((item) => item.active && !item.disabled);
+  ctx.state.dropdown.highlight = active >= 0 ? active : Math.max(0, visible.findIndex((item) => !item.disabled));
   ctx.requestRender();
   const onOpen = node.on_open_action ?? null;
   if (onOpen && !ctx.state.pendingActions.has(onOpen.id)) {
@@ -309,16 +313,17 @@ function toggleDropdown(node, ctx) {
 export function renderDropdown(node, ctx) {
   const open = ctx.state.dropdown?.id === node.id;
   if (open) ctx.portalDropdown = node;
+  const inDrawer = ctx.inDrawer;
   const profile = node.trigger_style === "profile";
   const label = node.label.trim();
   const on = {
     mousedown: keepFocus,
     click: (/** @type {MouseEvent} */ event) => {
       event.stopPropagation();
-      toggleDropdown(node, ctx);
+      toggleDropdown(node, ctx, inDrawer);
     },
   };
-  const common = { type: "button", "data-dd-trigger": node.id, "aria-haspopup": "listbox", "aria-expanded": String(open), on };
+  const common = { title: label || undefined, type: "button", "data-dd-trigger": node.id, "aria-haspopup": "listbox", "aria-expanded": String(open), on };
   if (profile) {
     const avatar = h(
       "span",
@@ -397,7 +402,7 @@ function menuItem(item, index, highlighted, preview, ctx) {
       on: {
         pointermove: preview ? (/** @type {PointerEvent} */ event) => {
           const open = ctx.state.dropdown;
-          if (!open || event.pointerType === "touch" || (open.preview && open.highlight === index)) return;
+          if (!open || item.disabled || event.pointerType === "touch" || (open.preview && open.highlight === index)) return;
           open.preview = true;
           open.highlight = index;
           open.reveal = false;
@@ -405,6 +410,7 @@ function menuItem(item, index, highlighted, preview, ctx) {
         } : undefined,
         click: item.disabled ? undefined : (/** @type {MouseEvent} */ event) => {
           event.stopPropagation();
+          if (ctx.state.dropdown?.inDrawer) ctx.closeDrawers();
           ctx.state.dropdown = null;
           ctx.requestRender();
           void ctx.dispatch(itemRequest(item, item.id));
@@ -496,6 +502,7 @@ function mainColumn(model, ctx) {
           {
             class: cx("n-menu-list", "n-scrollbar", model.filtered.length > SEARCH_THRESHOLD && "is-tall"),
             role: "listbox",
+            tabindex: model.searchable ? "-1" : "0",
             hooks: { create: reveal, update: reveal },
           },
           menuRows(model, ctx),
@@ -615,12 +622,18 @@ function sidePanel(panel, ctx) {
               h(
                 "div",
                 {
+                  tabindex: item.disabled ? "-1" : "0",
                   class: cx("n-menu-side-item", item.active && "is-active", item.disabled && "is-disabled", item.tone === "danger" && "is-danger"),
                   role: "option",
                   "aria-selected": item.active ? "true" : "false",
                   on: item.disabled
                     ? {}
                     : {
+                        keydown: (/** @type {KeyboardEvent} */ event) => {
+                          if (event.key !== "Enter" && event.key !== " ") return;
+                          event.preventDefault();
+                          void ctx.dispatch(itemRequest(item, item.id));
+                        },
                         click: (/** @type {MouseEvent} */ event) => {
                           event.stopPropagation();
                           void ctx.dispatch(itemRequest(item, item.id));
@@ -726,7 +739,9 @@ export function renderDropdownMenu(node, ctx) {
   const sheet = ctx.viewport.width < DRAWER_BREAKPOINT;
   const width = menuWidth(node.variant, model);
   const open = ctx.state.dropdown;
-  if (open && open.highlight >= Math.min(model.filtered.length, VISIBLE_LIMIT)) open.highlight = 0;
+  if (open && (open.highlight >= Math.min(model.filtered.length, VISIBLE_LIMIT) || model.filtered[open.highlight]?.disabled)) {
+    open.highlight = Math.max(0, model.filtered.slice(0, VISIBLE_LIMIT).findIndex((item) => !item.disabled));
+  }
   const above = sheet || node.placement === "top";
   const detail = open?.preview ? detailLine(model.filtered[open.highlight], above) : null;
   const close = () => {
@@ -739,6 +754,7 @@ export function renderDropdownMenu(node, ctx) {
     h(
       "div",
       {
+        tabindex: "-1",
         class: cx("n-menu", sheet && "n-sheet", animation && "n-anim", animation && `n-anim-${animation.kind.replace(/_/g, "-")}`),
         style: {
           width: sheet ? undefined : px(width),
@@ -780,10 +796,15 @@ export function handleDropdownKey(node, ctx, event) {
     open.preview = true;
     open.reveal = true;
     const step = event.key === "ArrowDown" ? 1 : -1;
-    open.highlight = (open.highlight + step + count) % count;
+    for (let i = 0; i < count; i++) {
+      open.highlight = (open.highlight + step + count) % count;
+      if (!model.filtered[open.highlight].disabled) break;
+    }
   } else if (event.key === "Enter") {
+    if (event.target instanceof Element && event.target.closest("button") && !event.target.closest("[data-dd-trigger]")) return false;
     const item = model.filtered[open.highlight];
     if (!item || item.disabled) return false;
+    if (open.inDrawer) ctx.closeDrawers();
     ctx.state.dropdown = null;
     void ctx.dispatch(itemRequest(item, item.id));
   } else {

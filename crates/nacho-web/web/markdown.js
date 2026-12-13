@@ -1,6 +1,8 @@
 import { h } from "./render/h.js";
 import { icon } from "./icons.js";
 
+const attempts = new WeakMap();
+
 /**
  * @typedef {import("./render/h.js").VChild} VChild
  * @typedef {"left" | "center" | "right" | null} CellAlign
@@ -534,7 +536,7 @@ function renderInlines(inlines) {
 }
 
 /**
- * @typedef {{ copy: (text: string) => void }} MarkdownOptions
+ * @typedef {{ copy: (text: string) => Promise<boolean> }} MarkdownOptions
  */
 
 /**
@@ -590,7 +592,7 @@ function renderBlock(block, options) {
 /**
  * @param {string} text
  * @param {string} lang
- * @param {(text: string) => void} copy
+ * @param {(text: string) => Promise<boolean>} copy
  * @returns {import("./render/h.js").VElement}
  */
 export function codeBlock(text, lang, copy) {
@@ -605,11 +607,23 @@ export function codeBlock(text, lang, copy) {
           title: "Copy code",
           "aria-label": "Copy code",
           on: {
-            click: (/** @type {MouseEvent} */ event) => {
-              copy(text);
+            click: async (/** @type {MouseEvent} */ event) => {
               const button = /** @type {HTMLElement} */ (event.currentTarget);
+              const attempt = {};
+              attempts.set(button, attempt);
+              button.classList.remove("is-copied");
+              const copied = await copy(text).catch(() => false);
+              if (!button.isConnected || attempts.get(button) !== attempt) return;
+              const code = button.closest(".n-code")?.querySelector("code");
+              if (code?.textContent !== text) return;
+              if (!copied) {
+                window.getSelection()?.selectAllChildren(code);
+                return;
+              }
               button.classList.add("is-copied");
-              setTimeout(() => button.classList.remove("is-copied"), 1400);
+              setTimeout(() => {
+                if (attempts.get(button) === attempt) button.classList.remove("is-copied");
+              }, 1400);
             },
           },
         },

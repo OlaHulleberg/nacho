@@ -2,7 +2,7 @@ import { cx, h } from "./h.js";
 import { renderChildren } from "./index.js";
 import { icon } from "../icons.js";
 import { toneFg } from "../theme.js";
-import { clearComposerFields, clearMaskedFields, collectFields, collectImages, composersAcceptImages, fieldState } from "../state.js";
+import { takeDrafts, clearMaskedFields, collectFields, collectImages, composersAcceptImages, fieldState } from "../state.js";
 
 /**
  * @typedef {import("./h.js").VNode} VNode
@@ -18,7 +18,7 @@ import { clearComposerFields, clearMaskedFields, collectFields, collectImages, c
  * @typedef {import("../types.js").TextInputNode} TextInputNode
  */
 
-const COLLAPSE_MS = 145;
+const COLLAPSE_MS = 120;
 
 /**
  * @param {unknown} value
@@ -67,32 +67,44 @@ function renderActionButton(node, ctx) {
   const variant = node.variant ?? "secondary";
   const circle = variant === "circle_send" || variant === "circle_stop";
   const fieldIds = node.field_ids ?? [];
+  const keys = fieldIds.map((id) => ctx.state.draftKeys.get(id) ?? id);
   const tooltip = node.tooltip?.trim() || undefined;
   const label = node.label ?? null;
+  const close = node.icon === "x" && !label && !tooltip;
   const pending =
     Boolean(node.loading) ||
     ctx.state.pendingActions.has(node.id) ||
     (variant === "circle_send" && fieldIds.some((id) => ctx.state.pendingActions.has(id)));
   const disabled = Boolean(node.disabled) || (!circle && pending);
-  const fire = (/** @type {MouseEvent} */ event) => {
+  const inDrawer = ctx.inDrawer;
+  const empty = () => variant === "circle_send" && fieldIds.length > 0 &&
+    !Object.values(collectFields(ctx.state, keys)).some((value) => value.trim()) && !collectImages(ctx.state, keys).length;
+  const fire = async (/** @type {MouseEvent} */ event) => {
     event.stopPropagation();
-    if (disabled) return;
+    if (disabled || empty()) return;
+    if (inDrawer) ctx.closeDrawers();
+    let settle;
     let payload = node.payload ?? null;
     if (fieldIds.length > 0) {
       const merged = objectPayload(payload);
-      merged.fields = collectFields(ctx.state, fieldIds);
-      const images = collectImages(ctx.state, fieldIds);
+      const values = collectFields(ctx.state, keys);
+      merged.fields = Object.fromEntries(fieldIds.flatMap((id, i) => Object.hasOwn(values, keys[i]) ? [[id, values[keys[i]]]] : []));
+      const images = collectImages(ctx.state, keys);
       if (images.length > 0) merged.images = images;
       payload = merged;
       if (circle) {
-        if (images.length === 0 || composersAcceptImages(ctx.state, fieldIds)) clearComposerFields(ctx.state, fieldIds);
+        if (images.length === 0 || composersAcceptImages(ctx.state, keys)) settle = takeDrafts(ctx.state, keys);
         ctx.armTailFollow();
       } else {
         clearMaskedFields(ctx.state, fieldIds);
       }
       ctx.requestRender();
     }
-    void ctx.dispatch({ surface_id: node.id, plugin_id: node.plugin_id ?? "", service: node.service ?? "", action_id: node.action_id, payload });
+    const accepted = await ctx.dispatch({ surface_id: node.id, plugin_id: node.plugin_id ?? "", service: node.service ?? "", action_id: node.action_id, payload });
+    if (settle) {
+      settle(accepted !== false);
+      ctx.requestRender();
+    }
   };
   const baseIcon = circle ? node.icon ?? (variant === "circle_stop" ? "square" : "arrow-up") : node.icon;
   const iconName = pending ? (baseIcon === "refresh-cw" ? "refresh-cw" : "loader-circle") : baseIcon;
@@ -101,10 +113,11 @@ function renderActionButton(node, ctx) {
     "button",
     {
       type: "button",
-      class: cx("n-btn", `n-btn-${variant.replace("_", "-")}`, !circle && label === null && "is-icon-only", pending && "is-pending"),
+      class: cx("n-btn", close && "n-modal-close", `n-btn-${variant.replace("_", "-")}`, empty() && "is-empty", !circle && label === null && "is-icon-only", pending && "is-pending"),
       title: tooltip,
-      "aria-label": tooltip ?? label ?? node.icon ?? undefined,
+      "aria-label": tooltip ?? label ?? (node.icon === "x" ? "Close" : node.icon) ?? undefined,
       "aria-busy": pending ? "true" : undefined,
+      "aria-disabled": empty() ? "true" : undefined,
       disabled,
       on: { click: fire, mousedown: keepFocus },
     },
@@ -189,13 +202,14 @@ function renderToggle(node, ctx) {
  */
 function renderCollapsible(node, ctx) {
   const open = ctx.state.collapsibles.get(node.id) ?? Boolean(node.default_open);
-  const closing = !open && ctx.state.collapsing.has(node.id);
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const closing = !reduced && !open && ctx.state.collapsing.has(node.id);
   const tone = node.tone ?? "default";
   const subtitle = node.subtitle?.trim();
   const toggle = () => {
     const next = !open;
     ctx.state.collapsibles.set(node.id, next);
-    if (next) {
+    if (next || reduced) {
       ctx.state.collapsing.delete(node.id);
     } else {
       const stamp = Date.now();
@@ -234,7 +248,7 @@ function renderCollapsible(node, ctx) {
         trailing(node.trailing),
       ],
     ),
-    (open || closing) && children.length > 0 ? h("div", { key: "body", class: cx("n-coll-body", closing && "is-closing") }, renderChildren(children, ctx)) : null,
+    (open || closing) && children.length > 0 ? h("div", { key: "body", inert: closing, class: cx("n-coll-body", closing && "is-closing") }, renderChildren(children, ctx)) : null,
   ]);
 }
 
@@ -332,6 +346,7 @@ function renderTextInput(node, ctx) {
 export function renderControlNode(node, ctx) {
   switch (node.type) {
     case "button": {
+      const inDrawer = ctx.inDrawer;
       const variant = node.tone === "accent" ? "primary" : node.tone === "danger" ? "danger" : node.tone === "muted" ? "ghost" : "secondary";
       return h(
         "button",
@@ -341,6 +356,7 @@ export function renderControlNode(node, ctx) {
           on: {
             click: (/** @type {MouseEvent} */ event) => {
               event.stopPropagation();
+              if (inDrawer) ctx.closeDrawers();
               void ctx.dispatch({ surface_id: "", plugin_id: "", service: "", action_id: node.action_id, payload: node.payload ?? null });
             },
           },

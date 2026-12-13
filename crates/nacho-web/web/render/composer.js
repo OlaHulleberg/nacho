@@ -2,7 +2,7 @@ import { cx, h } from "./h.js";
 import { renderChildren } from "./index.js";
 import { icon } from "../icons.js";
 import { keepFocus } from "./controls.js";
-import { clearComposerFields, fieldState } from "../state.js";
+import { takeDrafts, fieldState } from "../state.js";
 import { handleSuggestKey, renderSuggestMenu, trackSuggest } from "./suggest.js";
 
 /**
@@ -19,6 +19,7 @@ const ACCEPTED_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 const LINE_HEIGHT = 20;
 const MIN_ROWS = 2;
 const MAX_ROWS = 6;
+const owners = new WeakMap();
 
 /**
  * @param {File} file
@@ -94,7 +95,10 @@ function autoGrow(el) {
  * @returns {VElement}
  */
 export function renderComposer(node, ctx) {
-  const fieldId = node.field_id;
+  const fieldId = ctx.draftScope || node.attachment_scope
+    ? JSON.stringify([node.plugin_id, node.service, node.field_id, ctx.draftScope, node.attachment_scope])
+    : node.field_id;
+  ctx.state.draftKeys.set(node.field_id, fieldId);
   const entry = fieldState(ctx.state, fieldId);
   const supports = Boolean(node.supports_attachments);
   ctx.state.composerSupports.set(fieldId, supports);
@@ -103,22 +107,41 @@ export function renderComposer(node, ctx) {
   const groups = node.suggest ?? [];
   const suggesting = groups.length > 0;
   const track = (/** @type {Event} */ event) => trackSuggest(/** @type {HTMLTextAreaElement} */ (event.currentTarget), fieldId, groups, ctx);
-  const submit = () => {
+  const submit = async () => {
     const text = entry.value.trim();
     const images = pending.map((item) => item.attachment);
     if (text === "" && images.length === 0) return;
-    if (images.length === 0 || supports) clearComposerFields(ctx.state, [fieldId]);
+    const settle = images.length === 0 || supports ? takeDrafts(ctx.state, [fieldId]) : null;
     /** @type {Record<string, unknown>} */
     const payload = { text };
     if (images.length > 0) payload.images = images;
     ctx.armTailFollow();
     ctx.requestRender();
-    void ctx.dispatch({ surface_id: fieldId, plugin_id: node.plugin_id ?? "", service: node.service ?? "", action_id: node.action_id, payload });
+    const accepted = await ctx.dispatch({ surface_id: node.field_id, plugin_id: node.plugin_id ?? "", service: node.service ?? "", action_id: node.action_id, payload });
+    settle?.(accepted !== false);
+    ctx.requestRender();
   };
   /** @param {HTMLTextAreaElement} el */
   const sync = (el) => {
-    if (el.value !== entry.value) el.value = entry.value;
+    if (el.value !== entry.value || owners.get(el) !== entry) {
+      owners.set(el, entry);
+      el.value = entry.value;
+      if (entry.selection) el.setSelectionRange(...entry.selection);
+    }
+    syncSend(el);
     autoGrow(el);
+  };
+  /** @param {HTMLTextAreaElement} el */
+  const syncSend = (el) => {
+    const send = el.closest(".n-composer")?.querySelector(".n-btn-circle-send");
+    if (!send) return;
+    const empty = !el.value.trim() && !pending.length;
+    send.classList.toggle("is-empty", empty);
+    send.setAttribute("aria-disabled", String(empty || send.hasAttribute("disabled")));
+  };
+  const remember = (/** @type {Event} */ event) => {
+    const el = /** @type {HTMLTextAreaElement} */ (event.currentTarget);
+    if (entry.value === el.value) entry.selection = [el.selectionStart, el.selectionEnd, el.selectionDirection];
   };
   const lightboxEntries = pending.map((item) => ({ src: item.url, name: item.attachment.name, sizeBytes: item.attachment.size_bytes }));
   return h(
@@ -192,25 +215,33 @@ export function renderComposer(node, ctx) {
         ? h("div", { class: "n-vision-warning", role: "status" }, [icon("triangle-alert", 12), h("span", null, hint ?? "Selected model does not support images")])
         : null,
       h("textarea", {
+        key: "editor",
         class: "n-composer-input",
         rows: MIN_ROWS,
         placeholder: node.placeholder ?? "",
         "aria-label": node.placeholder || "Message",
         enterkeyhint: ctx.viewport.coarse ? "enter" : "send",
-        "data-field": fieldId,
+        "data-field": node.field_id,
         on: {
+          select: remember,
+          selectionchange: remember,
           input: (/** @type {Event} */ event) => {
             const el = /** @type {HTMLTextAreaElement} */ (event.currentTarget);
             entry.value = el.value;
             entry.dirty = true;
+            entry.revision = (entry.revision ?? 0) + 1;
+            remember(event);
+            syncSend(el);
             autoGrow(el);
             if (suggesting) track(event);
           },
           keydown: (/** @type {KeyboardEvent} */ event) => {
+            if (event.isComposing) return;
             if (suggesting && handleSuggestKey(event, fieldId, groups, ctx)) return;
-            if (event.key !== "Enter" || event.shiftKey || event.isComposing || ctx.viewport.coarse) return;
+            if (event.key !== "Enter" || event.shiftKey || ctx.viewport.coarse) return;
             event.preventDefault();
-            submit();
+            remember(event);
+            void submit();
           },
           keyup: suggesting ? track : undefined,
           click: suggesting ? track : undefined,
@@ -229,7 +260,7 @@ export function renderComposer(node, ctx) {
         },
         hooks: { create: sync, update: sync },
       }),
-      h("div", { class: "n-composer-footer" }, [
+      h("div", { key: "footer", class: "n-composer-footer" }, [
         h("div", { class: "n-composer-left" }, [
           h("input", {
             type: "file",
