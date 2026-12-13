@@ -470,6 +470,132 @@ fn parses_control_initialize_and_jsonrpc_model_lists() {
     assert_eq!(rpc.models[0].reasoning_levels, vec![ReasoningEffort::Low, ReasoningEffort::Extra]);
 }
 
+fn parse_control_model_labels(models: serde_json::Value) -> Vec<(String, String)> {
+    use serde_json::json;
+
+    let ctrl = crate::models::parse_control_initialize_catalog(&json!({
+        "type": "control_response",
+        "response": {
+            "request_id": "nacho-models",
+            "response": { "models": models }
+        }
+    }));
+    ctrl.models.into_iter().map(|m| (m.id, m.label)).collect()
+}
+
+#[test]
+fn control_initialize_preserves_versioned_labels_from_description_and_id() {
+    use serde_json::json;
+
+    let labels = parse_control_model_labels(json!([
+        {
+            "value": "opus",
+            "resolvedModel": "claude-opus-5-5",
+            "displayName": "Opus",
+            "description": "Opus 5.5 · For complex work and everyday tasks"
+        },
+        {
+            "value": "fable",
+            "resolvedModel": "claude-fable-5-2",
+            "displayName": "Fable",
+            "description": "Fable 5.2 · Most capable for ambitious work"
+        },
+        {
+            "value": "sonnet",
+            "resolvedModel": "claude-sonnet-5-5",
+            "displayName": "Sonnet",
+            "description": "Most efficient for simpler tasks"
+        },
+        {
+            "value": "sonnet-major",
+            "resolvedModel": "claude-sonnet-5",
+            "displayName": "Sonnet",
+            "description": "Balanced everyday model"
+        },
+        {
+            "value": "haiku",
+            "resolvedModel": "claude-haiku-4-5-20251001",
+            "displayName": "Haiku",
+            "description": "Fastest for quick answers"
+        },
+        {
+            "value": "already-versioned",
+            "resolvedModel": "claude-opus-5-6",
+            "displayName": "Opus 5.5",
+            "description": "Opus 5.5 · For complex work and everyday tasks"
+        }
+    ]));
+    let expected: Vec<(&str, &str)> = vec![
+        ("claude-opus-5-5", "Opus 5.5"),
+        ("claude-fable-5-2", "Fable 5.2"),
+        ("claude-sonnet-5-5", "Sonnet 5.5"),
+        ("claude-sonnet-5", "Sonnet 5"),
+        ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+        ("claude-opus-5-6", "Opus 5.5"),
+    ];
+    let actual: Vec<(&str, &str)> = labels
+        .iter()
+        .map(|(id, label)| (id.as_str(), label.as_str()))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn control_initialize_handles_default_entry_separators_and_fallbacks() {
+    use serde_json::json;
+
+    let labels = parse_control_model_labels(json!([
+        {
+            "value": "default",
+            "resolvedModel": "claude-opus-5-5",
+            "displayName": "Default (recommended)",
+            "description": "Opus 5.5 · For complex work and everyday tasks"
+        },
+        {
+            "value": "alpha",
+            "resolvedModel": "alpha-2-0",
+            "displayName": "Alpha",
+            "description": "Alpha 2.0 - Dash separated description"
+        },
+        {
+            "value": "beta",
+            "resolvedModel": "beta-3-1",
+            "displayName": "Beta",
+            "description": "Beta 3.1 — Em-dash separated description"
+        },
+        {
+            "value": "gamma",
+            "resolvedModel": "gamma-1-0",
+            "displayName": "   "
+        }
+    ]));
+    assert_eq!(
+        labels,
+        vec![
+            ("claude-opus-5-5".to_owned(), "Opus 5.5".to_owned()),
+            ("alpha-2-0".to_owned(), "Alpha 2.0".to_owned()),
+            ("beta-3-1".to_owned(), "Beta 3.1".to_owned()),
+            ("gamma-1-0".to_owned(), "gamma-1-0".to_owned()),
+        ]
+    );
+
+    let without_prefix = parse_control_model_labels(json!([
+        {
+            "value": "default",
+            "resolvedModel": "claude-opus-5-5",
+            "displayName": "Default (recommended)",
+            "description": "For complex work and everyday tasks"
+        }
+    ]));
+    assert_eq!(
+        without_prefix,
+        vec![(
+            "claude-opus-5-5".to_owned(),
+            "Default (recommended)".to_owned()
+        )]
+    );
+}
+
 const MOCK_ACP_AUTH_SCRIPT: &str = r#"import json, sys
 for line in sys.stdin:
     req = json.loads(line)
