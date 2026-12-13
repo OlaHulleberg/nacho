@@ -60,8 +60,13 @@ fn apply(host: &FakeHost, busy: bool) -> Value {
     ]
     .map(|body| json!({"status":200,"body":body,"headers":{}}))
     .into();
-    *host.shell_responses.lock().unwrap() =
-        [identity_response(), shell_ok(""), shell_ok("")].into();
+    *host.shell_responses.lock().unwrap() = [
+        identity_response(),
+        shell_ok(""),
+        shell_ok(""),
+        shell_ok(""),
+    ]
+    .into();
     let request = json!({"id":"worker","background":true});
     block_on(crate::managed::dispatch(host, "apply", request)).unwrap()
 }

@@ -1,5 +1,6 @@
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
 
+const PROVIDER: &str = "service.update_provider.fixture";
 const SERVICE: &str = "fixture.spin";
 
 #[derive(Default)]
@@ -10,19 +11,29 @@ impl NachoPlugin for SpinService {
         Manifest {
             id: "test.spin-service".to_owned(),
             version: "0.1.0".to_owned(),
-            provides: vec![SERVICE.to_owned()],
+            provides: vec![SERVICE.to_owned(), PROVIDER.to_owned()],
             requires: Vec::new(),
         }
     }
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(SERVICE)?;
+        ctx.provide_service(PROVIDER)?;
+        ctx.subscribe("fixture.timer")?;
+        ctx.subscribe("fixture.ack")?;
+        ctx.subscribe("fixture.wait")?;
         ctx.subscribe("fixture.busy")?;
         Ok(())
     }
 
-    fn on_event(&self, ctx: PluginCtx, _topic: &str, data: Payload) -> Result<(), PluginError> {
-        self.invoke_service(ctx, SERVICE, "spin", data).map(|_| ())
+    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
+        let method = match topic {
+            "fixture.timer" => return ctx.emit("fixture.relay", data).map(|_| ()),
+            "fixture.ack" => "pool_operation",
+            "fixture.wait" => "apply",
+            _ => "spin",
+        };
+        self.invoke_service(ctx, SERVICE, method, data).map(|_| ())
     }
 
     fn invoke_service(
@@ -30,9 +41,16 @@ impl NachoPlugin for SpinService {
         ctx: PluginCtx,
         _service: &str,
         method: &str,
-        _input: Payload,
+        input: Payload,
     ) -> Result<Payload, PluginError> {
         match method {
+            "list" => Ok(Payload {
+                content_type: "application/json".into(),
+                body: br#"[{"id":"sample","label":"Sample","target":"local","category":"Runtime","status":"current"}]"#.to_vec(),
+            }),
+            "pool_operation" => ctx.call_service("fixture.host", "ping", input),
+            "ui_action" if input.body.is_empty() => Payload::json(&"ok"),
+            "ui_action" | "check" | "apply" => ctx.call_service("fixture.host", "wait", input),
             "trap" => core::arch::wasm32::unreachable(),
             "render_ui" | "ping" => Payload::json(&"pong"),
             "call_healthy" => ctx.call_service("service.healthy", "ping", Payload::empty()),

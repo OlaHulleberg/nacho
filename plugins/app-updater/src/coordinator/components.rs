@@ -25,6 +25,10 @@ pub(super) async fn reconcile<H: Host>(host: &H, pass: &mut Pass) -> Result<(), 
         return Ok(());
     }
     progress(host, "Checking managed components…".into(), BTreeSet::new()).await;
+    if pass.mode == Mode::Check {
+        check_manually(host, &entries).await;
+        return Ok(());
+    }
     for entry in entries.iter().filter(|e| e.item.category == "Runtime") {
         process(host, pass, entry).await?;
     }
@@ -37,34 +41,32 @@ pub(super) async fn reconcile<H: Host>(host: &H, pass: &mut Pass) -> Result<(), 
     Ok(())
 }
 
+async fn check_manually<H: Host>(host: &H, entries: &[Entry]) {
+    if let Err(error) = managed::check_all(host, entries).await {
+        let message = if error.code == "unknown_method" {
+            "Update the desktop app to check managed components together."
+        } else {
+            "Could not check managed components. Try again."
+        };
+        notify(host, message, false).await;
+    }
+}
+
 async fn process<H: Host>(host: &H, pass: &mut Pass, entry: &Entry) -> Result<(), HostError> {
     let key = entry.key();
-    let auto = pass.mode != Mode::Check;
-    if !pass.selects(&key)
-        || matches!(
-            entry.item.status,
-            UpdateStatus::Unavailable | UpdateStatus::Pinned | UpdateStatus::Updating
-        )
-    {
-        return Ok(());
-    }
-    if auto && (!entry.eligible() || !state::load(host).await?.allows(&key)) {
+    if !pass.selects(&key) || !entry.eligible() || !state::load(host).await?.allows(&key) {
         return Ok(());
     }
     let label = entry.item.label.clone();
-    let result = check_and_apply(host, entry, auto).await;
+    let result = check_and_apply(host, entry).await;
     let mut view = host.live().view();
     view.active.clear();
     view.failed.remove(&key);
-    if auto {
-        view.deferred.remove(&key);
-    }
+    view.deferred.remove(&key);
     match result {
         Ok(Outcome::Applied) => pass.report.updated.push(label),
         Ok(Outcome::DeferredBusy) => {
-            if auto {
-                view.deferred.insert(key);
-            }
+            view.deferred.insert(key);
             pass.report.deferred.push(label);
         }
         Err(error) => {
@@ -76,19 +78,16 @@ async fn process<H: Host>(host: &H, pass: &mut Pass, entry: &Entry) -> Result<()
     Ok(())
 }
 
-async fn check_and_apply<H: Host>(host: &H, entry: &Entry, auto: bool) -> Result<Outcome, String> {
+async fn check_and_apply<H: Host>(host: &H, entry: &Entry) -> Result<Outcome, String> {
     progress(
         host,
         format!("Checking {}…", entry.item.label),
         BTreeSet::new(),
     )
     .await;
-    let checked = managed::request(host, entry, "check", auto).await?;
+    let checked = managed::request(host, entry, "check").await?;
     if checked != Outcome::Applied {
         return Ok(checked);
-    }
-    if !auto {
-        return Ok(Outcome::Skipped);
     }
     let Some(fresh) = managed::fresh(host, entry).await? else {
         return Ok(Outcome::Skipped);
@@ -112,7 +111,7 @@ async fn check_and_apply<H: Host>(host: &H, entry: &Entry, auto: bool) -> Result
     {
         return Ok(Outcome::Skipped);
     }
-    let result = managed::request(host, &fresh, "apply", true).await?;
+    let result = managed::request(host, &fresh, "apply").await?;
     if result == Outcome::Applied {
         state::change(host, |st| {
             st.record(

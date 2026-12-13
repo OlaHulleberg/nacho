@@ -66,6 +66,8 @@ pub struct DispatchPolicy {
     service_classes: HashMap<String, CallClass>,
     method_classes: HashMap<String, HashMap<String, CallClass>>,
     default_method_classes: HashMap<String, CallClass>,
+    prefix_classes: Vec<(String, String, CallClass)>,
+    stream_selectors: HashMap<String, (String, HashSet<String>)>,
     service_timeouts: HashMap<String, Option<Duration>>,
     method_timeouts: HashMap<String, HashMap<String, Option<Duration>>>,
     plugin_queues: HashMap<PluginId, PluginQueuePolicy>,
@@ -84,6 +86,8 @@ impl Default for DispatchPolicy {
             service_classes: HashMap::new(),
             method_classes: HashMap::new(),
             default_method_classes: HashMap::new(),
+            prefix_classes: Vec::new(),
+            stream_selectors: HashMap::new(),
             service_timeouts: HashMap::new(),
             method_timeouts: HashMap::new(),
             plugin_queues: HashMap::new(),
@@ -154,6 +158,24 @@ impl DispatchPolicy {
         self
     }
 
+    pub fn with_prefix_method_class(
+        mut self,
+        prefix: &str,
+        method: &str,
+        class: CallClass,
+    ) -> Self {
+        self.prefix_classes
+            .push((prefix.into(), method.into(), class));
+        self
+    }
+
+    pub fn with_stream_selector(mut self, method: &str, field: &str, values: &[&str]) -> Self {
+        let values = values.iter().map(|value| (*value).to_owned()).collect();
+        self.stream_selectors
+            .insert(method.into(), (field.into(), values));
+        self
+    }
+
     pub fn with_service_timeout(
         mut self,
         service: impl Into<String>,
@@ -210,6 +232,11 @@ impl DispatchPolicy {
         if let Some(&class) = self.service_classes.get(service) {
             return class;
         }
+        for (prefix, name, class) in &self.prefix_classes {
+            if name == method && service.starts_with(prefix) {
+                return *class;
+            }
+        }
         if let Some(&class) = self.default_method_classes.get(method) {
             return class;
         }
@@ -217,6 +244,15 @@ impl DispatchPolicy {
     }
 
     pub fn resolve_timeout(&self, service: &str, method: &str) -> Option<Duration> {
+        self.timeout_for_input(service, method, &Payload::empty())
+    }
+
+    pub fn timeout_for_input(
+        &self,
+        service: &str,
+        method: &str,
+        input: &Payload,
+    ) -> Option<Duration> {
         if let Some(&timeout) = self
             .method_timeouts
             .get(service)
@@ -226,6 +262,12 @@ impl DispatchPolicy {
         }
         if let Some(&timeout) = self.service_timeouts.get(service) {
             return timeout;
+        }
+        if let Some((field, values)) = self.stream_selectors.get(method)
+            && let Ok(value) = input.parse_json::<serde_json::Value>()
+            && value[field].as_str().is_some_and(|id| values.contains(id))
+        {
+            return self.stream_timeout;
         }
         self.class_timeout(self.resolve_class(service, method))
     }
@@ -286,6 +328,15 @@ mod native_lane {
         ACTIVE_PLUGINS
             .try_with(|stack| stack.iter().filter(|id| id.as_str() == plugin_id).count())
             .unwrap_or(0)
+    }
+
+    pub async fn in_plugin_scope<F: Future>(id: &str, call: F) -> F::Output {
+        if is_plugin_in_call_stack(id) {
+            return call.await;
+        }
+        ACTIVE_PLUGINS
+            .scope(next_call_stack(&Caller::Host, id), call)
+            .await
     }
 
     pub fn interactive() -> bool {
@@ -641,7 +692,7 @@ pub fn plugin_call_depth(_plugin_id: &str) -> usize {
 pub(crate) use native_lane::{RETIRING, STAGE};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native_lane::interactive;
+pub use native_lane::{in_plugin_scope, interactive};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn staging_context<T: std::any::Any + Send + Sync>() -> Option<Arc<T>> {

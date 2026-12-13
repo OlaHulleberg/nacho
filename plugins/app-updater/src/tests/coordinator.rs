@@ -355,3 +355,59 @@ async fn per_item_toggle_without_checked_flips_held_state_and_plugin_update_reco
         [json!({"id":"engine","background":true})]
     );
 }
+
+#[tokio::test]
+async fn manual_check_publishes_desktop_before_independent_component_failures() {
+    let host = setup();
+    host.set_env(appimage_env("0.1.20"));
+    host.set_update(Some(sample_update("0.1.20", "0.1.21")));
+    host.respond(
+        services::KERNEL_CONTROL,
+        "call_parallel",
+        json!([{"Err":"timeout"},{"Ok":{"ok":false}},{"Ok":{"ok":true}}]),
+    );
+    assert!(ui_action(&host, "check_updates", Value::Null).await.ok);
+    let calls = host.calls.lock().unwrap().clone();
+    let index = |method: &str| calls.iter().position(|(_, m, _)| m == method).unwrap();
+    assert!(index("check_update") < index("refresh_inventory"));
+    assert!(index("kv_put") < index("list"));
+    let checks = &calls[index("call_parallel")].2;
+    assert_eq!(checks.as_array().unwrap().len(), 3);
+    assert_eq!(checks[0]["method"], "check");
+    assert_eq!(
+        checks[0]["input"],
+        json!({"id":"engine","background":false})
+    );
+    let view = host.live().view().clone();
+    assert!(view.progress.is_none() && view.active.is_empty());
+    assert_eq!(view.failed.len(), 2);
+    assert!(
+        !view
+            .failed
+            .contains(&format!("component:{PROVIDER}:custom"))
+    );
+    let page = slot(&host, SETTINGS_SLOT).await.to_string();
+    assert!(page.contains("v0.1.21 is available") && page.contains("install_update"));
+    assert!(page.contains("Check now"));
+}
+
+#[tokio::test]
+async fn older_hosts_keep_the_desktop_offer_without_retrying_unbounded_component_checks() {
+    let host = setup();
+    host.set_env(appimage_env("1"));
+    host.set_update(Some(sample_update("1", "2")));
+    assert!(ui_action(&host, "check_updates", Value::Null).await.ok);
+    assert!(calls(&host, "check").is_empty());
+    assert!(host.live().view().failed.is_empty());
+    assert!(host.take_emitted().iter().any(|(_, event)| {
+        event["notice"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("Update the desktop app"))
+    }));
+    assert!(
+        slot(&host, SETTINGS_SLOT)
+            .await
+            .to_string()
+            .contains("install_update")
+    );
+}

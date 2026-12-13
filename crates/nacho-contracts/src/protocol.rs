@@ -56,6 +56,13 @@ pub struct SessionPromptReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParallelCall {
+    pub service: String,
+    pub method: String,
+    pub input: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginLoadReq {
     pub wasm_base64: String,
 }

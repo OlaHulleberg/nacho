@@ -101,36 +101,47 @@ async fn execute<H: Host>(
     initial: &UpdaterState,
     pass: &mut Pass,
 ) -> Result<Value, HostError> {
-    if !matches!(pass.mode, Mode::Components(..)) {
+    let desktop = if matches!(pass.mode, Mode::Components(..) | Mode::Retry) {
+        Ok(())
+    } else {
         api::emit_updated(host).await;
+        let result = check_desktop(host, initial, &pass.mode).await;
+        state::change(host, |st| st.last_checked = Some(state::now())).await?;
+        api::emit_updated(host).await;
+        result
+    };
+    if !matches!(pass.mode, Mode::Components(..)) {
         plugins::sync(host, pass).await?;
     }
     components::reconcile(host, pass).await?;
-    if let Mode::Components(count, _) = pass.mode {
-        let summary = pass.report.summary(count);
-        notify(host, &summary, false).await;
-        return Ok(Value::String(summary));
+    match pass.mode {
+        Mode::Components(count, _) => {
+            let summary = pass.report.summary(count);
+            notify(host, &summary, false).await;
+            Ok(Value::String(summary))
+        }
+        Mode::Retry => Ok(Value::Null),
+        _ => {
+            if pass.mode == Mode::Check {
+                desktop?;
+            }
+            crate::host::encode(&state::load(host).await?)
+        }
     }
-    if pass.mode == Mode::Retry {
-        return Ok(Value::Null);
-    }
-    let env = state::fetch_env(host).await;
-    let check = if env
-        .as_ref()
-        .is_some_and(|e| e.self_update_supported || pass.mode == Mode::Check)
+}
+
+async fn check_desktop<H: Host>(
+    host: &H,
+    initial: &UpdaterState,
+    mode: &Mode,
+) -> Result<(), HostError> {
+    if !state::fetch_env(host)
+        .await
+        .is_some_and(|env| *mode == Mode::Check || env.self_update_supported)
     {
-        api::check_desktop(host, initial).await
-    } else {
-        Ok(())
-    };
-    let st = state::change(host, |st| {
-        st.last_checked = Some(state::now());
-    })
-    .await?;
-    if pass.mode == Mode::Check {
-        check?;
+        return Ok(());
     }
-    crate::host::encode(&st)
+    api::check_desktop(host, initial).await
 }
 
 async fn notify<H: Host>(host: &H, message: &str, running: bool) {
