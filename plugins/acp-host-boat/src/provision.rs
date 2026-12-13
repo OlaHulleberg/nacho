@@ -6,7 +6,7 @@ use crate::api::{BoatAcpConfig, report_status};
 use crate::host::{Host, HostError};
 use nacho_boat_client::http::{BoatCall, request_json};
 
-const PROXY_RELEASE_BASE: &str =
+pub(crate) const PROXY_RELEASE_BASE: &str =
     "https://github.com/OlaHulleberg/nacho/releases/download/acp-proxy-latest";
 const PROXY_BINARY_ASSET_PREFIX: &str = "nacho-acp-proxy-linux";
 const PROXY_CHECKSUMS_FILE: &str = "SHA256SUMS";
@@ -24,10 +24,10 @@ pub(crate) const DEPLOY_COMMAND: &str = concat!(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Identity {
     ok: bool,
-    version: String,
-    build_id: String,
+    pub version: String,
+    pub build_id: String,
     instance_generation: String,
-    proxy_api: u32,
+    pub proxy_api: u32,
 }
 
 impl Identity {
@@ -51,11 +51,15 @@ pub(crate) struct ProxyInstallSpec {
 
 pub(crate) struct EnsureProxyOpts<'a> {
     pub sandbox_id: &'a str,
+    pub release: Option<&'a crate::release::Release>,
     pub idle_secs: u64,
     pub session_id: Option<&'a str>,
 }
 
-pub(crate) fn deployment_config(cfg: &BoatAcpConfig, idle_secs: u64) -> Result<Value, HostError> {
+pub(crate) fn deployment_config(
+    cfg: &BoatAcpConfig,
+    opts: &EnsureProxyOpts<'_>,
+) -> Result<Value, HostError> {
     let spec = resolve_install_spec(cfg)?;
     Ok(json!({
         "binary_url": spec.binary_url,
@@ -64,7 +68,8 @@ pub(crate) fn deployment_config(cfg: &BoatAcpConfig, idle_secs: u64) -> Result<V
         "start_command": cfg.start_command,
         "minimum": MIN_PROXY_API,
         "port": cfg.proxy_port,
-        "idle": idle_secs,
+        "idle": opts.idle_secs,
+        "release": opts.release,
     }))
 }
 
@@ -84,7 +89,7 @@ pub(crate) async fn ensure_proxy_ready<H: Host>(
         "command": DEPLOY_COMMAND,
         "env": {
             "NACHO_ACP_TOKEN": cfg.proxy_token.trim(),
-            "NACHO_ACP_DEPLOY": deployment_config(cfg, opts.idle_secs)?.to_string(),
+            "NACHO_ACP_DEPLOY": deployment_config(cfg, opts)?.to_string(),
         },
         "timeoutSeconds": 270,
     });
@@ -142,6 +147,12 @@ pub(crate) fn resolve_install_spec(cfg: &BoatAcpConfig) -> Result<ProxyInstallSp
         checksums_url,
         expected_sha256,
     })
+}
+
+pub(crate) fn managed(cfg: &BoatAcpConfig) -> bool {
+    effective_binary_url(cfg).is_none()
+        && effective_binary_sha256(cfg).is_none()
+        && effective_checksums_url(cfg).is_none()
 }
 
 fn effective_binary_url(cfg: &BoatAcpConfig) -> Option<String> {

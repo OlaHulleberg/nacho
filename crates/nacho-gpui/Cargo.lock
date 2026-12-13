@@ -4549,20 +4549,21 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-host-boat"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "futures-util",
  "nacho-boat-client",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
+ "semver",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -4577,7 +4578,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-app-updater"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -4933,7 +4934,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.22"
+version = "0.1.24"
 dependencies = [
  "base64 0.22.1",
  "flate2",

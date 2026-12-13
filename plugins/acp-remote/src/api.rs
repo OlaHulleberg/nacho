@@ -1,3 +1,4 @@
+mod managed;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -137,6 +138,9 @@ pub(crate) async fn dispatch<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    if service == crate::manifest::UPDATE_SERVICE {
+        return managed::dispatch(host, method, input).await;
+    }
     if method == "render_ui" && service != UI_SERVICE {
         return Err(unknown(service, method));
     }
@@ -1656,6 +1660,7 @@ fn extract_field(payload: &Value, field_id: &str, key: &str) -> Option<String> {
 }
 
 pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
+    let _ = host.emit(topics::UPDATES_CHANGED, Value::Null).await;
     host.emit(
         topics::UI_UPDATED,
         json!({ "kind": "acp_remote", "plugin_id": ID }),

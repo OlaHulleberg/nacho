@@ -634,7 +634,7 @@ fn native_manifest_matches_cloudflare_contract() {
     let plugin = RuntimeCloudflareNativePlugin::new();
     let manifest = plugin.describe();
     assert_eq!(manifest.id, ID);
-    assert_eq!(manifest.provides, vec![SERVICE.to_owned()]);
+    assert_eq!(manifest.provides, [SERVICE, crate::manifest::UPDATE_SERVICE]);
     assert_eq!(
         manifest.requires,
         vec![

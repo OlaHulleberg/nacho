@@ -659,7 +659,7 @@ fn cleanup_db(path: &PathBuf) {
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
 }
 
-async fn spawn_pr4_version_server()
+async fn spawn_pr4_version_server(installed: &'static str)
 -> Result<(SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>), Box<dyn Error>> {
     use axum::Json;
     use axum::routing::{get, post};
@@ -680,8 +680,8 @@ async fn spawn_pr4_version_server()
                         versions: vec![AcpProxyInstalledVersion {
                             harness_id: "pr4-cli".to_owned(),
                             installed: true,
-                            version: Some("2.0.0".to_owned()),
-                            detail: Some("2.0.0".to_owned()),
+                            version: Some(installed.to_owned()),
+                            detail: Some(installed.to_owned()),
                         }],
                     })
                 }
@@ -919,7 +919,7 @@ async fn assert_pr4_orphans_quarantined(kernel: &Kernel) -> Result<Option<Value>
 async fn pr4_restart_and_hot_swap_migrates_orphans_clears_updater_and_skips_reinstall()
 -> Result<(), Box<dyn Error>> {
     let db = pr4_temp_db_path();
-    let (addr, version_checks, update_calls) = spawn_pr4_version_server().await?;
+    let (addr, version_checks, update_calls) = spawn_pr4_version_server("2.0.0").await?;
     let base_url = format!("http://{addr}");
 
     {
@@ -974,3 +974,6 @@ async fn pr4_restart_and_hot_swap_migrates_orphans_clears_updater_and_skips_rein
 #[cfg(unix)]
 #[path = "acp_remote_e2e/reattach.rs"]
 mod reattach;
+
+#[path = "acp_remote_e2e/managed.rs"]
+mod managed;

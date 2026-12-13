@@ -28,6 +28,9 @@ async fn stage(
             Json(json!({"error":"dropped batch"})),
         );
     }
+    if remote.pending["revision"] != batch["revision"] {
+        remote.staged.clear();
+    }
     let mut ack = json!({"revision":batch["revision"],"staged":{}});
     for (name, text) in batch["files"].as_object().into_iter().flatten() {
         let text = text.as_str().unwrap_or_default();
@@ -46,9 +49,24 @@ async fn stage(
 async fn commit(State(server): State<Server>, Json(body): Json<Value>) -> Json<Value> {
     let mut remote = server.lock().unwrap_or_else(|e| e.into_inner());
     let manifest = &body["manifest"];
+    let old = &remote.committed;
+    assert_eq!(
+        manifest["parent"],
+        old["revision"].as_str().unwrap_or_default()
+    );
+    let deleted: Vec<_> = old["files"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, _)| manifest["files"][name].is_null().then_some(name))
+        .collect();
+    assert_eq!(manifest["deleted_files"], json!(deleted));
     for (name, stamp) in manifest["files"].as_object().into_iter().flatten() {
-        assert_eq!(remote.staged.get(name), Some(stamp));
+        if old["files"][name] != *stamp {
+            assert_eq!(remote.staged.get(name), Some(stamp));
+        }
     }
+    remote.staged.clear();
     remote.committed = manifest.clone();
     remote.pending = Value::Null;
     if remote.lose_commit {
@@ -250,5 +268,90 @@ async fn binary_files_do_not_abort_turns_or_delete_prior_text() -> Result<(), Bo
     assert_eq!(next["files"]["more.txt"]["size"], 4);
     assert_eq!(next["deleted_files"], json!(["README"]));
     assert_eq!(next, server.lock().unwrap().committed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_files_commit_and_oversized_files_preserve_prior_stamps() -> Result<(), Box<dyn Error>>
+{
+    let temp = Temp::new()?;
+    let (kernel, _) = boot_full_kernel(None).await?;
+    let server = Server::default();
+    let key = configure(&kernel, server.clone(), &temp.0).await?;
+    let limit = 1_536 * 1024;
+    let oversized = "x".repeat(limit + 1);
+    fs::write(temp.0.join("Cargo.lock"), "l".repeat(300 * 1024))?;
+    fs::write(temp.0.join("maximum"), "m".repeat(limit))?;
+    fs::write(temp.0.join("skipped"), &oversized)?;
+    fs::write(temp.0.join("escaped"), "\0".repeat(400 * 1024))?;
+    fs::write(temp.0.join("gone"), "remove")?;
+    turn(&kernel).await?;
+    let first = receipt(&kernel, &key).await?;
+    assert_eq!(first["files"].as_object().unwrap().len(), 3);
+    assert_eq!(first["files"]["Cargo.lock"]["size"], 300 * 1024);
+    assert_eq!(first["files"]["maximum"]["size"], limit);
+    assert_eq!(first, server.lock().unwrap().committed);
+
+    fs::write(temp.0.join("Cargo.lock"), oversized)?;
+    fs::remove_file(temp.0.join("gone"))?;
+    fs::write(temp.0.join("next"), "ok")?;
+    turn(&kernel).await?;
+    let next = receipt(&kernel, &key).await?;
+    assert_eq!(next["files"]["Cargo.lock"], first["files"]["Cargo.lock"]);
+    assert_eq!(next["deleted_files"], json!(["gone"]));
+    assert_eq!(next, server.lock().unwrap().committed);
+
+    fs::remove_file(temp.0.join("skipped"))?;
+    fs::remove_file(temp.0.join("Cargo.lock"))?;
+    turn(&kernel).await?;
+    let last = receipt(&kernel, &key).await?;
+    assert_eq!(last["deleted_files"], json!(["Cargo.lock"]));
+    assert_eq!(last, server.lock().unwrap().committed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_inventory_reaches_the_worker_without_truncation() -> Result<(), Box<dyn Error>> {
+    let temp = Temp::new()?;
+    let (kernel, _) = boot_full_kernel(None).await?;
+    let server = Server::default();
+    let key = configure(&kernel, server.clone(), &temp.0).await?;
+    for n in 0..1_501 {
+        fs::write(temp.0.join(format!("file-{n:045}")), "ok")?;
+    }
+    turn(&kernel).await?;
+    let committed = receipt(&kernel, &key).await?;
+    assert_eq!(committed["files"].as_object().unwrap().len(), 1_501);
+    assert_eq!(committed, server.lock().unwrap().committed);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a local Nacho checkout"]
+async fn nacho_checkout_uploads_the_desktop_lockfile() -> Result<(), Box<dyn Error>> {
+    let root = Disk::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()?;
+    let (kernel, _) = boot_full_kernel(None).await?;
+    let server = Server::default();
+    let key = configure(&kernel, server.clone(), &root).await?;
+    turn(&kernel).await?;
+    let committed = receipt(&kernel, &key).await?;
+    assert_eq!(committed, server.lock().unwrap().committed);
+    let files = committed["files"].as_object().unwrap();
+    for path in [
+        "crates/nacho-gpui/Cargo.lock",
+        "plugins/plugin-repos/worker/src/storefront/art.css",
+    ] {
+        let bytes = fs::read(root.join(path))?;
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        assert_eq!(files[path], json!({"sha256":hash,"size":bytes.len()}));
+        println!("{path} committed {} bytes", bytes.len());
+    }
+    println!(
+        "{} files, {} receipt bytes",
+        files.len(),
+        serde_json::to_vec(&committed)?.len()
+    );
     Ok(())
 }

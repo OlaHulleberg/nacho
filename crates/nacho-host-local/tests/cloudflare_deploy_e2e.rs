@@ -275,6 +275,27 @@ async fn verify_legacy_account(kernel: &Kernel, root: &Path) -> Result<()> {
     check_cleanup(root)
 }
 
+async fn managed(kernel: &Kernel, method: &str) -> Result<Value> {
+    let req = Payload::json(&json!({"id":"worker"}))?;
+    let result = kernel
+        .call_service("service.update_provider.worker", method, req)
+        .await?;
+    Ok(result.parse_json()?)
+}
+
+async fn apply_managed_release(kernel: &Kernel, root: &Path) -> Result<()> {
+    let offer = managed(kernel, "check").await?;
+    assert_eq!(offer["data"]["available"]["sequence"], 2, "{offer}");
+    assert_eq!(deploys(root)?, 1);
+    let items = managed(kernel, "list").await?;
+    assert_eq!(items[0]["can_apply"], true);
+    assert_eq!(items[0]["latest_build_id"], offer["data"]["available"]["build_id"]);
+    assert_eq!(managed(kernel, "apply").await?["ok"], true);
+    wait_for_update(kernel, "succeeded").await?;
+    assert_eq!(managed(kernel, "list").await?[0]["status"], "current");
+    Ok(())
+}
+
 async fn verify_upgrade(
     root: &Path,
     kernel: &Kernel,
@@ -283,10 +304,7 @@ async fn verify_upgrade(
     original: &Value,
 ) -> Result<()> {
     release(root, variant, "upgrade")?;
-    let offer = action(kernel, "check_worker").await?;
-    assert_eq!(offer["data"]["available"]["sequence"], 2, "{offer}");
-    assert_eq!(deploys(root)?, 1);
-    update(kernel, "succeeded").await?;
+    apply_managed_release(kernel, root).await?;
     let upgraded = stored(kernel, "config").await?;
     assert_eq!(upgraded["api_token"], original["api_token"]);
     assert_eq!(upgraded["observed"]["release"]["sequence"], 2);
@@ -430,6 +448,10 @@ async fn verify_mismatch(root: &Path, kernel: &Kernel, key: &str, current: &Valu
 async fn update(kernel: &Kernel, phase: &str) -> Result<()> {
     let result = action(kernel, "update_worker").await?;
     assert_eq!(result["ok"], true, "{result}");
+    wait_for_update(kernel, phase).await
+}
+
+async fn wait_for_update(kernel: &Kernel, phase: &str) -> Result<()> {
     for _ in 0..500 {
         let state = stored(kernel, "update_ui").await?;
         if state["phase"] != "updating" {
