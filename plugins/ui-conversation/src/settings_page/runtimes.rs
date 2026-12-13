@@ -1,10 +1,9 @@
 use nacho_contracts::runtime::{
-    ListRuntimesRes, RuntimeAuthPrompt, RuntimeDeployPlan, RuntimeDeployResource,
-    RuntimeDeployedResource, RuntimeDeploymentInventory, RuntimeReadiness, RuntimeTarget,
+    ListRuntimesRes, RuntimeAuthPrompt, RuntimeDeployedResource, RuntimeDeploymentInventory,
+    RuntimeReadiness, RuntimeTarget,
 };
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiNode,
-    UiTone,
+    Align, Axis, BorderSide, ButtonVariant, NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -13,11 +12,12 @@ use crate::nodes::{self, Action};
 use crate::runtime;
 
 use super::{section_title, settings_group_style};
+mod review;
 
 fn expanded_panel_style() -> NodeStyle {
     NodeStyle {
         axis: Axis::Vertical,
-        gap: Some(14),
+        gap: Some(12),
         padding_x: Some(16),
         padding_y: Some(16),
         bg: Some(SurfaceBg::Code),
@@ -45,7 +45,7 @@ pub(super) fn runtimes_section(list: &ListRuntimesRes) -> UiNode {
         vec![
             section_title(
                 "Execution Runtimes",
-                "Choose where new threads execute by default. Any runtime plugin can register a host here.",
+                "Choose where new threads run. Existing threads keep their runtime.",
             ),
             group,
         ],
@@ -81,7 +81,7 @@ fn runtime_row(target: &RuntimeTarget, default_id: &str) -> UiNode {
             align: Some(Align::Center),
             gap: Some(12),
             padding_x: Some(16),
-            padding_y: Some(14),
+            padding_y: Some(12),
             ..NodeStyle::default()
         },
         vec![info, action],
@@ -90,7 +90,7 @@ fn runtime_row(target: &RuntimeTarget, default_id: &str) -> UiNode {
     if let Some(prompt) = target.auth_prompt.as_ref() {
         blocks.push(runtime_auth_prompt_panel(target, prompt));
     } else if let Some(plan) = target.deploy_plan.as_ref() {
-        blocks.push(runtime_deploy_plan_panel(target, plan));
+        blocks.push(review::panel(target, plan));
     } else if target.readiness == RuntimeReadiness::Ready
         && let Some(inventory) = target.inventory.as_ref()
     {
@@ -133,7 +133,7 @@ fn runtime_auth_prompt_panel(target: &RuntimeTarget, prompt: &RuntimeAuthPrompt)
     let mut children = vec![
         nodes::bold(prompt.title.as_str(), TextSize::Sm, UiTone::Default),
         nodes::text(prompt.instructions.as_str(), TextSize::Xs, UiTone::Muted),
-        nodes::justify_row(10, Justify::Between, vec![link, copy]),
+        nodes::row(8, vec![link, copy]),
     ];
     if let Some(error) = prompt.error.as_deref().filter(|s| !s.trim().is_empty()) {
         children.push(nodes::text(error, TextSize::Xs, UiTone::Danger));
@@ -209,103 +209,6 @@ fn auth_prompt_actions(
     nodes::row(8, buttons)
 }
 
-fn runtime_deploy_plan_panel(target: &RuntimeTarget, plan: &RuntimeDeployPlan) -> UiNode {
-    let mut children = vec![
-        nodes::bold(plan.title.as_str(), TextSize::Sm, UiTone::Default),
-        nodes::text(plan.summary.as_str(), TextSize::Xs, UiTone::Muted),
-    ];
-    if !plan.resources.is_empty() {
-        let rows = plan
-            .resources
-            .iter()
-            .map(deploy_resource_row)
-            .collect::<Vec<_>>();
-        children.push(nodes::boxed(
-            NodeStyle {
-                axis: Axis::Vertical,
-                gap: Some(6),
-                padding_x: Some(12),
-                padding_y: Some(10),
-                radius: Some(8),
-                bg: Some(SurfaceBg::Card),
-                border: Some(BorderSide::All),
-                ..NodeStyle::default()
-            },
-            rows,
-        ));
-    }
-    for note in &plan.cost_notes {
-        children.push(nodes::row(
-            6,
-            vec![
-                nodes::icon("info", 12, UiTone::Muted),
-                nodes::text(note.as_str(), TextSize::Xs, UiTone::Muted),
-            ],
-        ));
-    }
-    children.push(deploy_plan_actions(target, plan));
-    nodes::boxed(expanded_panel_style(), children)
-}
-
-fn deploy_resource_row(res: &RuntimeDeployResource) -> UiNode {
-    let left = nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(2),
-            flex_grow: Some(1),
-            ..NodeStyle::default()
-        },
-        vec![
-            nodes::row(
-                6,
-                vec![
-                    nodes::badge(res.kind.as_str(), UiTone::Muted),
-                    nodes::bold(res.name.as_str(), TextSize::Xs, UiTone::Default),
-                ],
-            ),
-            nodes::text(res.spec.as_str(), TextSize::Xs, UiTone::Muted),
-        ],
-    );
-    nodes::justify_row(
-        10,
-        Justify::Between,
-        vec![
-            left,
-            nodes::text(res.cost_estimate.as_str(), TextSize::Xs, UiTone::Default),
-        ],
-    )
-}
-
-fn deploy_plan_actions(target: &RuntimeTarget, plan: &RuntimeDeployPlan) -> UiNode {
-    let mut buttons = vec![
-        Action::new(
-            &format!("runtime-confirm-deploy-{}", target.id),
-            &target.service,
-            &plan.confirm_action,
-        )
-        .plugin_id(&target.plugin_id)
-        .icon("check")
-        .label(&plan.confirm_label)
-        .variant(ButtonVariant::Primary)
-        .disabled(target.readiness == RuntimeReadiness::SettingUp)
-        .build(),
-    ];
-    if let Some(cancel) = plan.cancel_action.as_deref() {
-        buttons.push(
-            Action::new(
-                &format!("runtime-cancel-deploy-{}", target.id),
-                &target.service,
-                cancel,
-            )
-            .plugin_id(&target.plugin_id)
-            .label("Cancel")
-            .variant(ButtonVariant::Ghost)
-            .build(),
-        );
-    }
-    nodes::row(8, buttons)
-}
-
 fn runtime_inventory_panel(
     target: &RuntimeTarget,
     inventory: &RuntimeDeploymentInventory,
@@ -346,10 +249,7 @@ fn runtime_inventory_panel(
     nodes::boxed(expanded_panel_style(), children)
 }
 
-fn inventory_summary_row(
-    target: &RuntimeTarget,
-    inventory: &RuntimeDeploymentInventory,
-) -> UiNode {
+fn inventory_summary_row(target: &RuntimeTarget, inventory: &RuntimeDeploymentInventory) -> UiNode {
     let active_tone = if inventory.active_instances > 0 {
         UiTone::Success
     } else {
@@ -403,7 +303,10 @@ fn inventory_summary_row(
             .build(),
         );
     }
-    nodes::justify_row(8, Justify::Between, vec![stats, nodes::row(4, actions)])
+    UiNode::Column {
+        gap: 8,
+        children: vec![stats, nodes::row(8, actions)],
+    }
 }
 
 fn update_action_btn(
@@ -445,27 +348,21 @@ fn deployed_resource_row(res: &RuntimeDeployedResource) -> UiNode {
                 tone,
                 size: Some(6),
             },
-            nodes::badge(res.kind.as_str(), UiTone::Muted),
+            nodes::text(res.kind.as_str(), TextSize::Xs, UiTone::Muted),
             nodes::bold(res.name.as_str(), TextSize::Xs, UiTone::Default),
         ],
     )];
     if let Some(detail) = res.detail.as_deref().filter(|s| !s.is_empty()) {
         info.push(nodes::text(detail, TextSize::Xs, UiTone::Muted));
     }
-    let left = nodes::boxed(
-        NodeStyle {
-            axis: Axis::Vertical,
-            gap: Some(2),
-            flex_grow: Some(1),
-            ..NodeStyle::default()
-        },
-        info,
-    );
-    nodes::justify_row(
-        10,
-        Justify::Between,
-        vec![left, nodes::text(res.status.as_str(), TextSize::Xs, tone)],
-    )
+    let left = UiNode::Column {
+        gap: 4,
+        children: info,
+    };
+    UiNode::Column {
+        gap: 4,
+        children: vec![left, nodes::text(res.status.as_str(), TextSize::Xs, tone)],
+    }
 }
 
 fn parse_tone(name: &str) -> UiTone {
@@ -479,7 +376,11 @@ fn parse_tone(name: &str) -> UiTone {
 }
 
 fn runtime_description(target: &RuntimeTarget) -> String {
-    match target.status_detail.as_deref().filter(|s| !s.trim().is_empty()) {
+    match target
+        .status_detail
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         Some(detail) if !target.description.is_empty() => {
             format!("{detail} · {}", target.description)
         }
@@ -497,17 +398,22 @@ fn runtime_tone(target: &RuntimeTarget) -> UiTone {
 }
 
 fn runtime_action(target: &RuntimeTarget, default_id: &str) -> UiNode {
-    if target.readiness != RuntimeReadiness::Ready && target.auth_prompt.is_some() {
-        return nodes::badge("Waiting for sign-in", UiTone::Warning);
+    if target.auth_prompt.is_some() {
+        return nodes::badge("Signing in…", UiTone::Warning);
     }
-    if target.readiness != RuntimeReadiness::Ready
-        && target.deploy_plan.is_some()
-    {
-        return nodes::badge("Reviewing plan", UiTone::Accent);
+    if let Some(plan) = &target.deploy_plan {
+        return review::cancel(target, plan, "header")
+            .unwrap_or_else(|| nodes::badge("Review", UiTone::Muted));
     }
-    if target.readiness != RuntimeReadiness::Ready
-        && let Some(action) = target.connect_action.as_deref()
-    {
+    if target.readiness != RuntimeReadiness::Ready {
+        let Some(action) = target.connect_action.as_deref() else {
+            let label = match target.readiness {
+                RuntimeReadiness::NeedsAuth => "Sign-in required",
+                RuntimeReadiness::SettingUp => "Setting up…",
+                _ => "Unavailable",
+            };
+            return nodes::badge(label, runtime_tone(target));
+        };
         let label = target.connect_label.as_deref().unwrap_or("Connect");
         return Action::new(
             &format!("runtime-connect-{}", target.id),
@@ -521,6 +427,10 @@ fn runtime_action(target: &RuntimeTarget, default_id: &str) -> UiNode {
         .disabled(target.readiness == RuntimeReadiness::SettingUp)
         .build();
     }
+    ready_action(target, default_id)
+}
+
+fn ready_action(target: &RuntimeTarget, default_id: &str) -> UiNode {
     let primary = if target.id == default_id {
         nodes::badge("Default", UiTone::Accent)
     } else {
@@ -534,9 +444,7 @@ fn runtime_action(target: &RuntimeTarget, default_id: &str) -> UiNode {
         .payload(json!({ "runtime_id": &target.id }))
         .build()
     };
-    if target.readiness == RuntimeReadiness::Ready
-        && let Some(action) = target.disconnect_action.as_deref()
-    {
+    if let Some(action) = target.disconnect_action.as_deref() {
         let disconnect = Action::new(
             &format!("runtime-disconnect-{}", target.id),
             &target.service,
@@ -547,8 +455,13 @@ fn runtime_action(target: &RuntimeTarget, default_id: &str) -> UiNode {
         .label("Disconnect")
         .variant(ButtonVariant::Danger)
         .build();
-        return nodes::row(8, vec![primary, disconnect]);
+        return nodes::boxed(
+            NodeStyle {
+                gap: Some(8),
+                ..Default::default()
+            },
+            vec![primary, disconnect],
+        );
     }
     primary
 }
-
