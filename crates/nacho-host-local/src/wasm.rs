@@ -1,7 +1,7 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use nacho_kernel::{
@@ -34,6 +34,7 @@ struct HostState {
     table: ResourceTable,
     ctx: Option<Context>,
     current_caller: Option<Caller>,
+    has_event_handlers: bool,
 }
 
 impl WasiView for HostState {
@@ -97,6 +98,7 @@ impl Host for HostState {
             code: "no_context".into(),
             message: "plugin context is not active".into(),
         })?;
+        self.has_event_handlers = true;
         ctx.subscribe(topic).map(|h| h.0).map_err(kernel_err_to_wit)
     }
 
@@ -105,6 +107,7 @@ impl Host for HostState {
             code: "no_context".into(),
             message: "plugin context is not active".into(),
         })?;
+        self.has_event_handlers = true;
         ctx.intercept(topic, priority)
             .map(|h| h.0)
             .map_err(kernel_err_to_wit)
@@ -253,6 +256,8 @@ pub struct WasmPluginInstance {
     component: Component,
     runtime: Mutex<WasmRuntime>,
     mounted_ctx: std::sync::Mutex<Option<Context>>,
+    parallel_actions: AtomicBool,
+    action_locks: std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>,
     available: tokio::sync::Semaphore,
     reentrant_pool: std::sync::Mutex<Vec<WasmRuntime>>,
     reentrant_events: std::sync::Mutex<VecDeque<(String, Payload)>>,
@@ -279,6 +284,37 @@ impl WasmPluginInstance {
     fn is_reentrant_service_call(&self) -> bool {
         self.held_by_current_task()
             || nacho_kernel::dispatch::plugin_call_depth(&self.manifest.id) >= 2
+    }
+
+    fn concurrent_action(&self, service: &str, method: &str, input: &Payload) -> Option<String> {
+        let methods = crate::server::concurrent_wasm_methods(&self.manifest, service);
+        if methods.is_empty() || !self.parallel_actions.load(Ordering::Acquire) {
+            return None;
+        }
+        if !matches!(method, "ui_action" | "dispatch_action") {
+            return methods.contains(&method).then(|| method.to_owned());
+        }
+        #[derive(serde::Deserialize)]
+        struct Action {
+            action_id: String,
+        }
+        let id = input.parse_json::<Action>().ok()?.action_id;
+        (methods.contains(&method) || methods.contains(&id.as_str())).then_some(id)
+    }
+
+    fn action_lock(&self, id: String) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .action_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let slot = locks.entry(id).or_default();
+        if let Some(lock) = slot.upgrade() {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        *slot = Arc::downgrade(&lock);
+        lock
     }
 
     fn hold<F: Future>(&self, call: F) -> impl Future<Output = F::Output> {
@@ -426,7 +462,10 @@ impl PluginInstance for WasmPluginInstance {
     }
 
     fn max_concurrency(&self) -> Option<usize> {
-        Some(1)
+        let concurrent = self.manifest.provides.iter().any(|service| {
+            !crate::server::concurrent_wasm_methods(&self.manifest, service).is_empty()
+        });
+        Some(if concurrent { 1 + MAX_REENTRANT_POOL } else { 1 })
     }
 
     fn mount<'a>(
@@ -461,6 +500,8 @@ impl PluginInstance for WasmPluginInstance {
                 self.set_mounted_ctx(None);
                 return Err(wit_to_kernel_err(err));
             }
+            self.parallel_actions
+                .store(!rt.store.data().has_event_handlers, Ordering::Release);
             Ok(())
         }))
     }
@@ -469,6 +510,7 @@ impl PluginInstance for WasmPluginInstance {
         Box::pin(lifecycle_call(async move {
             let mut rt = self.runtime.lock().await;
             rt.store.data_mut().current_caller = None;
+            self.parallel_actions.store(false, Ordering::Release);
             self.set_mounted_ctx(None);
             self.clear_reentrant_pool();
             if self.poisoned.load(Ordering::Acquire) {
@@ -521,7 +563,17 @@ impl PluginInstance for WasmPluginInstance {
                 }
                 return result;
             }
-            let mut rt = self.runtime.lock().await;
+            let action = match self.concurrent_action(service, method, &input) {
+                Some(id) => Some(self.action_lock(id).lock_owned().await),
+                None => None,
+            };
+            let mut rt = match self.runtime.try_lock() {
+                Ok(rt) => rt,
+                Err(_) if action.is_some() => {
+                    return self.invoke_reentrant(caller, service, method, input).await;
+                }
+                Err(_) => self.runtime.lock().await,
+            };
             self.recover_if_poisoned(&mut rt).await?;
             let guard = GuestCallGuard::enter(&self.poisoned)?;
             rt.store.data_mut().current_caller = Some(caller.clone());
@@ -734,6 +786,7 @@ async fn create_runtime(
             table: ResourceTable::new(),
             ctx: None,
             current_caller: None,
+            has_event_handlers: false,
         },
     );
     store.set_epoch_deadline(1);
@@ -774,6 +827,8 @@ async fn instantiate_component(
         component,
         runtime: Mutex::new(rt),
         mounted_ctx: std::sync::Mutex::new(None),
+        parallel_actions: AtomicBool::new(false),
+        action_locks: std::sync::Mutex::default(),
         available: tokio::sync::Semaphore::new(MAX_REENTRANT_POOL),
         reentrant_pool: std::sync::Mutex::new(Vec::new()),
         reentrant_events: std::sync::Mutex::default(),

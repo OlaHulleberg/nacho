@@ -167,3 +167,12 @@ fn declares_fast_models_in_priority_order() {
         ]
     );
 }
+
+#[test]
+fn list_models_uses_registered_static_models_without_network() -> Result<(), HostError> {
+    let host = FakeHost::default();
+    let response = block_on(api::dispatch(&host, SERVICE, "list_models", json!({})))?;
+    assert_eq!(response["models"], json!(crate::preset::preset().models));
+    assert!(host.calls().is_empty());
+    Ok(())
+}

@@ -225,3 +225,17 @@ fn register_provider_clears_models_synced_at_ms_when_clearing_fetched_models() {
     assert!(cfg.fetched_models.is_empty());
     assert_eq!(find(&state(&host), "reg-gamma").models, vec!["new-1"]);
 }
+
+#[test]
+fn selection_does_not_start_a_second_fetch_for_unsynced_models() {
+    let host = FakeHost::default();
+    register(&host, plugin_preset("selection", false));
+    set_list_models(&host, "selection", Ok(json!({"models": ["other"]})));
+    let selected = dispatch(
+        &host,
+        "select_model",
+        json!({"provider_id": "selection", "model": "chosen"}),
+    );
+    assert_eq!(selected["active_model"], "chosen");
+    assert!(list_models_calls(&host).is_empty());
+}

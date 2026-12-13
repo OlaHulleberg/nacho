@@ -472,3 +472,16 @@ fn select_and_bind_empty_project_allows_no_workspace_threads() {
     .unwrap();
     assert!(unbound.project.is_none());
 }
+
+#[test]
+fn workspace_suggestions_are_empty_without_a_project_but_explicit_targets_fail() {
+    let host = FakeHost::default();
+    for input in [json!({}), json!({"session_id": "unbound"})] {
+        let files: LocalFsListRes = decode(call(&host, "list_files", input).unwrap()).unwrap();
+        assert!(files.entries.is_empty());
+    }
+    for input in [json!({"project_id": "missing"}), json!({"path": "src"})] {
+        assert_eq!(call(&host, "list_files", input).unwrap_err().code, "no_project");
+    }
+    assert_eq!(call(&host, "read_file", json!({"path":"file"})).unwrap_err().code, "no_project");
+}

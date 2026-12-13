@@ -29,6 +29,7 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
+        "list_models" => Ok(serde_json::json!({ "models": preset::preset().models })),
         "complete" => complete(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }

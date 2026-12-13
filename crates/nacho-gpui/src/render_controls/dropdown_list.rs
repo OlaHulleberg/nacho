@@ -829,21 +829,22 @@ fn render_dropdown_pin_button(
     idx: usize,
 ) -> AnyElement {
     let palette = rctx.palette;
-    let tip = if pin.pinned { "Unpin" } else { "Pin" };
-    let color = if pin.pinned {
-        palette.pending_fg
-    } else {
-        Hsla {
-            a: 0.45,
-            ..palette.muted
-        }
-    };
     let req = UiActionReq {
         surface_id: format!("pin-{}", item.id),
         plugin_id: item.plugin_id.clone(),
         service: item.service.clone(),
         action_id: pin.action_id.clone(),
         payload: pin.payload.clone(),
+    };
+    let pinned = rctx.app.dropdown_pin_state(&req, pin.pinned);
+    let tip = if pinned { "Unpin" } else { "Pin" };
+    let color = if pinned {
+        palette.pending_fg
+    } else {
+        Hsla {
+            a: 0.45,
+            ..palette.muted
+        }
     };
     h_flex()
         .id(SharedString::from(format!("dd-pin-{}-{path}-{idx}", item.id)))
@@ -861,7 +862,7 @@ fn render_dropdown_pin_button(
         })
         .on_click(rctx.cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
-            this.dispatch_ui_action(req.clone(), cx);
+            this.dispatch_pin_action(req.clone(), pinned, cx);
         }))
         .child(Icon::empty().path(resolve_icon_path("star")).size(px(12.)))
         .into_any_element()

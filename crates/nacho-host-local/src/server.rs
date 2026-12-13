@@ -92,6 +92,29 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
     protect_turns(policy)
 }
 
+pub(crate) fn concurrent_wasm_methods(
+    manifest: &nacho_kernel::Manifest,
+    service: &str,
+) -> &'static [&'static str] {
+    if service == services::PROVIDERS {
+        return &[
+            "get_state",
+            "select_model",
+            "set_model",
+            "set_reasoning",
+            "set_permission_mode",
+            "resolve_model",
+        ];
+    }
+    if service == services::UI {
+        return &["dispatch_action"];
+    }
+    if manifest.requires.iter().any(|key| key == services::UI) {
+        return &["ui_action"];
+    }
+    &[]
+}
+
 fn protect_turns(policy: DispatchPolicy) -> DispatchPolicy {
     policy
         .with_blocking_method("run_turn")
