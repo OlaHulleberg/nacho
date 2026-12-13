@@ -514,6 +514,7 @@ async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(),
 
 pub(crate) async fn finish_turn_local<H: Host>(host: &H, session_id: &str) {
     cancel::clear_local_cancel(host, session_id).await;
+    store::delete(host, "loop_pending_user", session_id).await;
     store::delete(host, "loop_stream", session_id).await;
     store::delete(host, "exec_stream", session_id).await;
     set_loop_status(host, session_id, false, None).await;

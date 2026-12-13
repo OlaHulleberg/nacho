@@ -52,7 +52,7 @@ impl NachoPlugin for ShellPlugin {
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(SERVICE)?;
         let host = WasmHost { ctx };
-        block_on(api::mount(&host)).map_err(plugin_error)
+        block_on(api::mount(&host, false)).map_err(plugin_error)
     }
 
     fn invoke_service(

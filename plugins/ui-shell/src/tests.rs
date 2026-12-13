@@ -214,7 +214,7 @@ fn text_node(value: &str) -> UiNode {
 #[test]
 fn mount_registers_window_root_provider() {
     let host = FakeHost::default();
-    block_on(api::mount(&host)).expect("mount");
+    block_on(api::mount(&host, true)).expect("mount");
     let calls = host.calls();
     assert!(calls.iter().any(|call| call == "service.ui.register_provider"));
     assert!(calls.iter().any(|call| call == "service.ui.set_layout_patch"));
@@ -590,6 +590,20 @@ fn slot_cache_preserves_clean_slots_and_applies_live_patches_in_place() {
         cache.slot_if_clean("left_rail"),
         Some(vec![text_node("sidebar-cached")])
     );
+}
+
+#[test]
+fn stream_during_metadata_reload_prevents_stale_slot_commit() {
+    let mut cache = crate::cache::SlotCache::new();
+    let version = cache.version();
+    cache.on_stream_event();
+    cache.store_slot(version, "center_stage", vec![text_node("old draft")]);
+    cache.finish_render(version, crate::extensions::CachedSlotMeta {
+        views: Vec::new(),
+        providers: Vec::new(),
+        surfaces: Vec::new(),
+    });
+    assert!(cache.slot_if_clean("center_stage").is_none());
 }
 
 #[test]

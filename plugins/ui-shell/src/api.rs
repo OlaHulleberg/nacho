@@ -19,13 +19,13 @@ pub(crate) const PRIORITY: i32 = 100;
 const BUILTIN_VIEWS: [&str; 3] = ["chat", "plugins", "settings"];
 const BUILTIN_DRAWERS: [&str; 3] = ["changes", "files", "agents"];
 
-pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+pub(crate) async fn mount<H: Host>(host: &H, scoped_invalidation: bool) -> Result<(), HostError> {
     let request = RegisterUiProviderReq {
         id: "nacho.ui.shell.window-root".to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
         priority: PRIORITY,
-        scoped_invalidation: true,
+        scoped_invalidation,
     };
     call_void(host, services::UI, "register_provider", &request).await?;
     let keybindings = RegisterKeybindingsReq {

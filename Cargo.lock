@@ -2138,7 +2138,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -2422,7 +2422,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2558,7 +2558,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2580,7 +2580,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2613,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

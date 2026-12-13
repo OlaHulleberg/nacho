@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, encode};
 use crate::nodes::hash_id;
+use crate::pending;
 use crate::projects;
 use crate::providers;
 use crate::runtime;
@@ -64,43 +65,93 @@ async fn run_prompt<H: Host>(
     images: Vec<ImageAttachment>,
     files: Vec<AttachmentRef>,
 ) -> Result<UiActionRes, HostError> {
+    let mut draft_key = None;
+    let input = Prompt { text: prompt, images, files };
+    let result = submit_prompt(host, input, &mut draft_key).await;
+    if let Some(key) = draft_key {
+        pending::clear(host, &key).await;
+        let refreshed = state::emit_updated(host).await;
+        let response = result?;
+        refreshed?;
+        return Ok(response);
+    }
+    result
+}
+
+struct Prompt<'a> {
+    text: &'a str,
+    images: Vec<ImageAttachment>,
+    files: Vec<AttachmentRef>,
+}
+
+async fn submit_prompt<H: Host>(
+    host: &H,
+    input: Prompt<'_>,
+    draft_key: &mut Option<String>,
+) -> Result<UiActionRes, HostError> {
+    let mut studio = state::load(host).await?;
+    let selected = studio.selected_session_id.as_deref();
+    let steering = match selected {
+        Some(id) => is_turn_running(host, id).await,
+        None => false,
+    };
+    if !steering && !input.text.starts_with('/') {
+        let key = selected.unwrap_or(pending::NEW_THREAD);
+        pending::save(host, key, input.text, &input.images, &input.files).await?;
+        *draft_key = Some(key.to_owned());
+        state::emit_updated(host).await?;
+    }
     let resolved = providers::resolve(host).await;
     if !resolved.ready {
         return needs_provider(host).await;
     }
-    let mut studio = state::load(host).await?;
-    if !images.is_empty() && !resolved.supports_vision {
+    if !input.images.is_empty() && !resolved.supports_vision {
         let model = providers::split_model_display(&resolved.config.model).0;
         let msg = format!(
             "Model {model} does not support image attachments. Switch to a vision-capable model or remove the images."
         );
         return report_prompt_error(host, &mut studio, msg).await;
     }
-    if let Some(session_id) = studio.selected_session_id.clone()
-        && is_turn_running(host, &session_id).await
-    {
+    if steering && let Some(session_id) = selected {
         let req = SteerReq {
-            session_id,
-            content: prompt.to_owned(),
-            images,
-            attachments: files,
+            session_id: session_id.to_owned(),
+            content: input.text.to_owned(),
+            images: input.images,
+            attachments: input.files,
             visible: true,
         };
         return steer_running_turn(host, &mut studio, req).await;
     }
+    start_turn(host, &mut studio, input, resolved, draft_key).await
+}
+
+async fn start_turn<H: Host>(
+    host: &H,
+    studio: &mut StudioState,
+    input: Prompt<'_>,
+    resolved: providers::Resolved,
+    draft_key: &mut Option<String>,
+) -> Result<UiActionRes, HostError> {
+    let Prompt { text: prompt, images, files } = input;
     let seed = title_seed(prompt, &images, &files);
-    let session_id = prepare_session(host, &mut studio, &seed).await?;
+    let session_id = prepare_session(host, studio, &seed).await?;
     let effective_prompt = match commands::run(host, &session_id, prompt).await {
         SlashOutcome::Send(text) => text,
         SlashOutcome::Failed(message) => {
-            return report_prompt_error(host, &mut studio, message).await;
+            return report_prompt_error(host, studio, message).await;
         }
         SlashOutcome::Handled(banner) => {
-            return finish_handled_command(host, &mut studio, session_id, banner).await;
+            return finish_handled_command(host, studio, session_id, banner).await;
         }
     };
     studio.status_banner = None;
-    state::save(host, &studio).await?;
+    if draft_key.as_deref() != Some(&session_id) {
+        pending::save(host, &session_id, &effective_prompt, &images, &files).await?;
+        if let Some(previous) = draft_key.replace(session_id.clone()) {
+            pending::clear(host, &previous).await;
+        }
+    }
+    state::save(host, studio).await?;
     state::emit_updated(host).await?;
     let request = RunTurnReq {
         session_id,
@@ -113,7 +164,7 @@ async fn run_prompt<H: Host>(
         supports_vision: Some(resolved.supports_vision),
         context_window: resolved.context_window,
     };
-    finish_turn_dispatch(host, &mut studio, &request).await
+    finish_turn_dispatch(host, studio, &request).await
 }
 
 fn title_seed(prompt: &str, images: &[ImageAttachment], files: &[AttachmentRef]) -> String {
@@ -142,7 +193,6 @@ async fn finish_turn_dispatch<H: Host>(
         studio.status_banner = None;
         state::save(host, studio).await?;
     }
-    state::emit_updated(host).await?;
     Ok(response)
 }
 

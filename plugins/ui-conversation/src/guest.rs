@@ -30,6 +30,24 @@ impl Host for WasmHost {
         })
     }
 
+    fn call_bytes<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        body: Vec<u8>,
+    ) -> HostFuture<'a, Result<Vec<u8>, HostError>> {
+        let ctx = self.ctx;
+        Box::pin(async move {
+            let payload = Payload {
+                content_type: Payload::JSON.to_owned(),
+                body,
+            };
+            ctx.call_service(service, method, payload)
+                .map(|response| response.body)
+                .map_err(host_error)
+        })
+    }
+
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
         let ctx = self.ctx;
         Box::pin(async move {
@@ -52,7 +70,7 @@ impl NachoPlugin for ConversationPlugin {
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(SERVICE)?;
         let host = WasmHost { ctx };
-        block_on(api::mount(&host)).map_err(plugin_error)
+        block_on(api::mount(&host, false)).map_err(plugin_error)
     }
 
     fn invoke_service(
@@ -64,6 +82,10 @@ impl NachoPlugin for ConversationPlugin {
     ) -> Result<Payload, PluginError> {
         let value = request_json(&input)?;
         let host = WasmHost { ctx };
+        if service == SERVICE && method == "render_ui" {
+            let surface = block_on(crate::render::surface(&host)).map_err(plugin_error)?;
+            return Payload::json(&surface);
+        }
         let output =
             block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
         Payload::json(&output)

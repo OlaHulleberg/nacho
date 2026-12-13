@@ -67,13 +67,21 @@ impl<'a> Replay<'a> {
             session_id: sid.to_owned(),
             event: event.cloned(),
         };
-        ctx.call_service(
+        let cursor: u64 = ctx.call_service(
             services::SESSION,
             "project_remote",
             Payload::json(&request)?,
         )
         .await?
-        .parse_json()
+        .parse_json()?;
+        if event.is_some_and(|ev| ev.kind == "user_message" && cursor >= ev.seq) {
+            let request = KvDeleteReq {
+                namespace: "loop_pending_user".to_owned(),
+                key: sid.to_owned(),
+            };
+            let _ = ctx.call_service(services::STORAGE, "kv_delete", Payload::json(&request)?).await;
+        }
+        Ok(cursor)
     }
 
     async fn read_until(

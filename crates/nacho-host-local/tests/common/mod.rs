@@ -15,12 +15,23 @@ pub fn build_wasm_plugin(
     artifact_name: &str,
     out_tag: &str,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
+    build_wasm(crate_dir, artifact_name, out_tag, "debug", &[])
+}
+
+pub fn build_wasm(
+    crate_dir: &str,
+    artifact_name: &str,
+    out_tag: &str,
+    profile: &str,
+    flags: &[&str],
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let root = repo_root()?;
     let manifest = root.join(crate_dir).join("Cargo.toml");
     let target_dir = root.join("target").join("wasm-test-builds").join(out_tag);
 
     let output = Command::new("cargo")
         .arg("build")
+        .args(flags)
         .arg("--manifest-path")
         .arg(&manifest)
         .arg("--target")
@@ -38,7 +49,7 @@ pub fn build_wasm_plugin(
 
     let wasm_path = target_dir
         .join("wasm32-wasip2")
-        .join("debug")
+        .join(profile)
         .join(format!("{artifact_name}.wasm"));
     Ok(std::fs::read(&wasm_path)?)
 }

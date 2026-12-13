@@ -304,7 +304,7 @@ fn host() -> FakeHost {
 #[test]
 fn mount_registers_right_drawer() {
     let host = host();
-    block_on(api::mount(&host)).expect("mount");
+    block_on(api::mount(&host, true)).expect("mount");
     assert_eq!(
         host.calls
             .lock()

@@ -52,6 +52,12 @@ impl FakeHost {
         match (service, method) {
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
+            (services::STORAGE, "kv_delete") => {
+                let request: nacho_contracts::storage::KvDeleteReq = decode(input)?;
+                self.store.lock().unwrap_or_else(|e| e.into_inner())
+                    .remove(&(request.namespace, request.key));
+                Ok(Value::Null)
+            }
             (services::SESSION, "list_sessions") => Ok(json!({ "sessions": self.sessions() })),
             (services::SESSION, "create_session") => self.create_session(input),
             (services::SESSION, "fork_session") => self.fork_session(input),

@@ -98,7 +98,11 @@ pub(crate) async fn append<H: Host>(
         kind: kind.to_owned(),
         payload,
     };
-    call_void(host, services::SESSION, "append_event", &request).await
+    call_void(host, services::SESSION, "append_event", &request).await?;
+    if kind == "user_message" {
+        delete_key(host, "loop_pending_user", session_id).await;
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "native"))]
@@ -225,19 +229,19 @@ pub(crate) async fn save_external_receipt<H: Host>(
 }
 
 pub(crate) async fn clear_stream<H: Host>(host: &H, session_id: &str) {
+    delete_key(host, STREAM_NS, session_id).await;
+}
+
+async fn delete_key<H: Host>(host: &H, namespace: &str, session_id: &str) {
     let request = KvDeleteReq {
-        namespace: STREAM_NS.to_owned(),
+        namespace: namespace.to_owned(),
         key: session_id.to_owned(),
     };
     let _ = call_void(host, services::STORAGE, "kv_delete", &request).await;
 }
 
 pub(crate) async fn clear_cancel<H: Host>(host: &H, session_id: &str) {
-    let request = KvDeleteReq {
-        namespace: CANCEL_NS.to_owned(),
-        key: session_id.to_owned(),
-    };
-    let _ = call_void(host, services::STORAGE, "kv_delete", &request).await;
+    delete_key(host, CANCEL_NS, session_id).await;
 }
 
 async fn cancel_requested<H: Host>(host: &H, session_id: &str) -> bool {
