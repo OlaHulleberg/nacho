@@ -810,3 +810,174 @@ fn cloud_readonly_schedules_refresh_only_on_state_or_integration_change() {
         vec![crate::manifest::REFRESH_CLOUD_LIST_TOPIC.to_owned()]
     );
 }
+
+type SeenEtags = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+struct EtagVersionsHost {
+    inner: FakeHost,
+    awake: Arc<AtomicBool>,
+    ensure_calls: Arc<AtomicUsize>,
+    probe_timeouts: Arc<std::sync::Mutex<Vec<Option<u64>>>>,
+    sent_etags: SeenEtags,
+}
+
+impl Host for EtagVersionsHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        if method == "ensure_endpoint" {
+            self.ensure_calls.fetch_add(1, Ordering::SeqCst);
+            return self.inner.call(service, method, input);
+        }
+        if method == "peek_endpoint" {
+            if !self.awake.load(Ordering::SeqCst) {
+                return Box::pin(async { Ok(Value::Null) });
+            }
+            return Box::pin(async {
+                Ok(json!({
+                    "host_id": "custom",
+                    "endpoint_url": "https://warm.example.com",
+                    "headers": {},
+                    "ephemeral": true
+                }))
+            });
+        }
+        if service == services::HTTP && method == "request" {
+            let url = input["url"].as_str().unwrap_or_default().to_owned();
+            if url.ends_with("/v1/versions/check") {
+                self.probe_timeouts
+                    .lock()
+                    .unwrap()
+                    .push(input["timeout_ms"].as_u64());
+                return self.inner.call(service, method, input);
+            }
+            if url.contains("upstream.example.com") {
+                let inm = input["headers"]["if-none-match"].as_str().map(str::to_owned);
+                self.sent_etags.lock().unwrap().push((url.clone(), inm.clone()));
+                if inm.as_deref() == Some("\"etag-v2\"") {
+                    let resp = encode(&HttpResponse {
+                        status: 304,
+                        headers: BTreeMap::from([("etag".into(), "\"etag-v2\"".into())]),
+                        body: String::new(),
+                    });
+                    return Box::pin(async move { resp });
+                }
+                let resp = encode(&HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::from([("etag".into(), "\"etag-v2\"".into())]),
+                    body: r#"{"version":"2.0.0"}"#.to_owned(),
+                });
+                return Box::pin(async move { resp });
+            }
+        }
+        self.inner.call(service, method, input)
+    }
+
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.inner.emit(topic, data)
+    }
+}
+
+fn setup_batch_version_host(awake: bool) -> EtagVersionsHost {
+    let inner = setup_ephemeral_host();
+    let mut a = updatable_harness("cli-a", "CLI A");
+    a.update.as_mut().unwrap().latest_source = Some(
+        nacho_contracts::acp_remote::AcpLatestVersionSource::JsonHttp {
+            url: "https://upstream.example.com/a".to_owned(),
+            pointer: "/version".to_owned(),
+        },
+    );
+    let mut b = updatable_harness("cli-b", "CLI B");
+    b.update.as_mut().unwrap().latest_source = Some(
+        nacho_contracts::acp_remote::AcpLatestVersionSource::JsonHttp {
+            url: "https://upstream.example.com/b".to_owned(),
+            pointer: "/version".to_owned(),
+        },
+    );
+    register_harnesses(&inner, vec![a, b]);
+    set_json_resp(
+        &inner.versions_response,
+        serde_json::to_string(&AcpProxyVersionsCheckRes {
+            versions: vec![
+                AcpProxyInstalledVersion {
+                    harness_id: "cli-a".to_owned(),
+                    installed: true,
+                    version: Some("1.0.0".to_owned()),
+                    detail: None,
+                },
+                AcpProxyInstalledVersion {
+                    harness_id: "cli-b".to_owned(),
+                    installed: true,
+                    version: Some("2.0.0".to_owned()),
+                    detail: None,
+                },
+            ],
+        })
+        .unwrap(),
+    );
+    EtagVersionsHost {
+        inner,
+        awake: Arc::new(AtomicBool::new(awake)),
+        ensure_calls: Arc::new(AtomicUsize::new(0)),
+        probe_timeouts: Arc::new(std::sync::Mutex::new(Vec::new())),
+        sent_etags: Arc::new(std::sync::Mutex::new(Vec::new())),
+    }
+}
+
+fn count_updates_events(host: &EtagVersionsHost) -> usize {
+    host.inner
+        .emitted
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|topic| topic.as_str() == nacho_contracts::topics::UPDATES_CHANGED)
+        .count()
+}
+
+fn assert_batch_outcomes(res: &Value) {
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["outcome"], "applied");
+    assert_eq!(res["items"].as_array().unwrap().len(), 2);
+    assert_eq!(res["items"][0]["outcome"], "applied");
+    assert_eq!(res["items"][1]["outcome"], "up_to_date");
+}
+
+#[test]
+fn managed_batch_check_never_wakes_asleep_vm_uses_etags_and_emits_once() {
+    let host = setup_batch_version_host(true);
+    host.inner.emitted.lock().unwrap().clear();
+    let payload = json!({"id": "*", "ids": ["cli-a", "cli-b"]});
+    let first = block_on(api::dispatch(
+        &host,
+        crate::manifest::UPDATE_SERVICE,
+        "check",
+        payload.clone(),
+    ))
+    .unwrap();
+    assert_batch_outcomes(&first);
+    assert_eq!(*host.probe_timeouts.lock().unwrap(), vec![Some(3_000)]);
+    assert_eq!(count_updates_events(&host), 1);
+
+    host.awake.store(false, Ordering::SeqCst);
+    host.probe_timeouts.lock().unwrap().clear();
+    host.inner.emitted.lock().unwrap().clear();
+    let second = block_on(api::dispatch(
+        &host,
+        crate::manifest::UPDATE_SERVICE,
+        "check",
+        payload,
+    ))
+    .unwrap();
+    assert_batch_outcomes(&second);
+    assert_eq!(host.ensure_calls.load(Ordering::SeqCst), 0);
+    assert!(host.probe_timeouts.lock().unwrap().is_empty());
+    let etags = host.sent_etags.lock().unwrap().clone();
+    assert_eq!(etags.len(), 4);
+    assert!(etags[0].1.is_none() && etags[1].1.is_none());
+    assert_eq!(etags[2].1.as_deref(), Some("\"etag-v2\""));
+    assert_eq!(etags[3].1.as_deref(), Some("\"etag-v2\""));
+    assert_eq!(count_updates_events(&host), 1);
+}

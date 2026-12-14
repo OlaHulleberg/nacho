@@ -84,26 +84,28 @@ impl Probe {
         assert!(summary.contains("busy: active turn"), "{summary}");
         assert!(summary.contains("Settings → Updates"));
         let events = self.events.lock().unwrap();
-        for topic in [topics::UPDATES_CHANGED, topics::UI_UPDATED] {
-            let messages = events
-                .iter()
-                .filter(|(t, _)| t == topic)
-                .map(|(_, m)| m.as_str())
-                .collect::<Vec<_>>();
-            assert_eq!(
-                messages,
-                [
-                    "Checking managed components…",
-                    "Checking engine…",
-                    "Updating engine…",
-                    "Checking busy…",
-                    "Updating busy…",
-                    "Checking agent…",
-                    "Updating agent…",
-                    summary
-                ]
-            );
-        }
+        let messages = events
+            .iter()
+            .filter(|(t, _)| t == topics::UPDATES_CHANGED)
+            .map(|(_, m)| m.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            messages,
+            [
+                "Checking managed components…",
+                "Checking engine…",
+                "Updating engine…",
+                "Checking busy…",
+                "Updating busy…",
+                "Checking agent…",
+                "Updating agent…",
+                summary
+            ]
+        );
+        assert!(
+            events.iter().all(|(t, _)| t != topics::UI_UPDATED),
+            "app-updater must not broadcast global UI_UPDATED notices: {events:?}"
+        );
     }
 }
 

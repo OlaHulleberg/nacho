@@ -85,9 +85,16 @@ impl Record {
         host: &H,
         config: &mut CloudflareConfig,
     ) -> Result<(), HostError> {
-        let mut current = release::probe(host, config)
-            .await
-            .ok_or_else(release::unavailable)?;
+        let probed = release::probe(host, config).await;
+        Self::observe_with_probe(host, config, probed).await
+    }
+
+    pub async fn observe_with_probe<H: Host>(
+        host: &H,
+        config: &mut CloudflareConfig,
+        probed: Option<Observation>,
+    ) -> Result<(), HostError> {
+        let mut current = probed.ok_or_else(release::unavailable)?;
         if let Some(account) = &config.account_id
             && let Some(mut last) =
                 store::get::<Self, _>(host, NAMESPACE, &format!("deployment:{account}")).await?

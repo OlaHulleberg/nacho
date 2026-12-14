@@ -25,6 +25,8 @@ mod updates;
 struct FakeHost {
     logs: support::Logs,
     release: Mutex<Option<Value>>,
+    release_etag: Mutex<Option<String>>,
+    manifest_if_none_match: Mutex<Vec<Option<String>>>,
     labels: Mutex<Value>,
     kv: Mutex<BTreeMap<(String, String), Value>>,
     registered: Mutex<Vec<RegisterAcpHostReq>>,
@@ -152,6 +154,9 @@ impl FakeHost {
                 });
             }
         }
+        if req.url.ends_with("/manifest.json") {
+            return self.handle_manifest_request(&req);
+        }
         let mut body = self.route_boat_request(&req);
         if let Some(row) = body.get_mut("sandbox") {
             row["labels"] = self.labels.lock().unwrap().clone();
@@ -214,6 +219,36 @@ impl FakeHost {
             obj.insert("archiveAfter".to_owned(), Value::String(ts));
         }
         json!({ "ok": true, "sandbox": sandbox })
+    }
+
+    fn handle_manifest_request(&self, req: &HttpRequest) -> Result<Value, HostError> {
+        assert!(!req.headers.contains_key("authorization"));
+        let sent_etag = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
+            .map(|(_, v)| v.clone());
+        self.manifest_if_none_match.lock().unwrap().push(sent_etag.clone());
+        let etag = self.release_etag.lock().unwrap().clone();
+        if let (Some(sent), Some(current)) = (&sent_etag, &etag)
+            && sent == current
+        {
+            return encode(&HttpResponse {
+                status: 304,
+                headers: BTreeMap::from([("etag".into(), current.clone())]),
+                body: String::new(),
+            });
+        }
+        let mut headers = BTreeMap::new();
+        if let Some(current) = etag {
+            headers.insert("etag".into(), current);
+        }
+        let body = self.release.lock().unwrap().clone().unwrap_or(Value::Null);
+        encode(&HttpResponse {
+            status: 200,
+            headers,
+            body: body.to_string(),
+        })
     }
 
     fn route_boat_request(&self, req: &HttpRequest) -> Value {

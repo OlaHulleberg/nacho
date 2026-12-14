@@ -17,8 +17,7 @@ use crate::api::{
     sync_provider_preset,
 };
 use crate::auth::{
-    PROXY_INSTALL_TIMEOUT_MS, PROXY_JSON_TIMEOUT_MS, ProxyCall, post_proxy_json_with_retry,
-    refresh_models_on_sign_in,
+    PROXY_INSTALL_TIMEOUT_MS, ProxyCall, post_proxy_json_with_retry, refresh_models_on_sign_in,
 };
 use crate::host::{Host, HostError, call_json, call_void, decode, encode, join_all, join2};
 use crate::manifest::{
@@ -38,6 +37,7 @@ const STARTUP_CHECK_DELAY_MS: u64 = 6_000;
 const CLEAR_NOTICE_DELAY_MS: u64 = 6_000;
 const PIGGYBACK_DELAY_MS: u64 = 100;
 const UPSTREAM_TIMEOUT_MS: u64 = 10_000;
+const VERSION_PROBE_TIMEOUT_MS: u64 = 3_000;
 
 type StatusMap = BTreeMap<String, AcpHarnessVersionStatus>;
 type LatestMap = BTreeMap<String, CachedLatestVersion>;
@@ -51,6 +51,10 @@ struct CachedLatestVersion {
     fetched_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_known: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_url: Option<String>,
 }
 
 fn cache_key(host_id: &str, harness_id: &str) -> String {
@@ -240,27 +244,54 @@ pub(crate) async fn check_versions<H: Host>(
     host: &H,
     req: &AcpCheckVersionsReq,
 ) -> Result<Vec<AcpHarnessVersionStatus>, HostError> {
+    check_versions_batch(host, req.harness_id.as_ref().map(std::slice::from_ref), req.force).await
+}
+
+pub(crate) async fn check_versions_batch<H: Host>(
+    host: &H,
+    harness_ids: Option<&[String]>,
+    force: bool,
+) -> Result<Vec<AcpHarnessVersionStatus>, HostError> {
     let cfg = load_config(host).await?;
-    let targets = select_check_targets(host, &cfg, req.harness_id.as_deref()).await?;
+    let targets = select_check_targets_batch(host, &cfg, harness_ids).await?;
     if targets.is_empty() {
         return Ok(load_version_statuses(host, &cfg.active_host_id).await);
     }
-    let body = AcpProxyVersionsCheckReq {
-        harnesses: targets.clone(),
-    };
-    let (latest, probe_res) = join2(
-        fetch_all_latest(host, &targets, req.force),
-        post_proxy_json_with_retry::<_, _, AcpProxyVersionsCheckRes>(
-            host,
-            &cfg,
-            ProxyCall::new("/v1/versions/check", &body),
-        ),
-    )
-    .await;
-    let (endpoint, probed) = probe_res?;
-    merge_probed_statuses(host, &endpoint.host_id, &probed.versions, &latest).await?;
+    let has_cached = targets_have_cached_versions(host, &cfg.active_host_id, &targets).await;
+    let warm_endpoint = resolve_warm_endpoint_no_wake(host, &cfg).await;
+    if let Some(endpoint) = warm_endpoint {
+        let (latest, probe_res) = join2(
+            fetch_all_latest(host, &targets, force),
+            probe_proxy_versions(host, &endpoint, &targets),
+        )
+        .await;
+        match probe_res {
+            Ok(probed) => {
+                merge_probed_statuses(host, &endpoint.host_id, &probed.versions, &latest).await?;
+            }
+            Err(_) if has_cached => {
+                refresh_cached_latest_only(host, &cfg.active_host_id, &targets, &latest).await?;
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        let latest = fetch_all_latest(host, &targets, force).await;
+        refresh_cached_latest_only(host, &cfg.active_host_id, &targets, &latest).await?;
+    }
     let _ = emit_updated(host).await;
-    Ok(load_version_statuses(host, &endpoint.host_id).await)
+    Ok(load_version_statuses(host, &cfg.active_host_id).await)
+}
+
+async fn targets_have_cached_versions<H: Host>(
+    host: &H,
+    host_id: &str,
+    targets: &[AcpHarnessProfile],
+) -> bool {
+    let map = load_status_map(host).await;
+    targets.iter().all(|h| {
+        map.get(&cache_key(host_id, &h.id))
+            .is_some_and(|st| st.installed_version.is_some())
+    })
 }
 
 pub(crate) async fn update_harness_rpc<H: Host>(
@@ -574,15 +605,15 @@ async fn clear_succeeded_notices<H: Host>(host: &H) -> Result<(), HostError> {
     Ok(())
 }
 
-async fn select_check_targets<H: Host>(
+async fn select_check_targets_batch<H: Host>(
     host: &H,
     cfg: &AcpRemoteConfig,
-    harness_id: Option<&str>,
+    harness_ids: Option<&[String]>,
 ) -> Result<Vec<AcpHarnessProfile>, HostError> {
     let harnesses = effective_harnesses(host, cfg).await?;
     Ok(harnesses
         .into_iter()
-        .filter(|h| harness_id.is_none_or(|id| h.id == id))
+        .filter(|h| harness_ids.is_none_or(|ids| ids.iter().any(|id| id == &h.id)))
         .filter(|h| h.update.is_some())
         .collect())
 }
@@ -643,7 +674,7 @@ async fn probe_proxy_versions<H: Host>(
         url: append_url_path(&endpoint.endpoint_url, "/v1/versions/check"),
         headers,
         body: Some(body),
-        timeout_ms: Some(PROXY_JSON_TIMEOUT_MS),
+        timeout_ms: Some(VERSION_PROBE_TIMEOUT_MS),
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req).await?;
     if resp.status >= 400 {
@@ -691,16 +722,14 @@ async fn fetch_all_latest<H: Host>(
     }
     let futures: Vec<_> = to_fetch
         .iter()
-        .map(|(_, source)| query_latest_source(host, source))
+        .map(|(id, source)| {
+            let etag = cached_etag_for(cache.get(id), latest_source_url(source));
+            query_latest_source(host, source, etag)
+        })
         .collect();
     let fetched_all = join_all(futures).await;
-    for ((harness_id, _), fetched) in to_fetch.into_iter().zip(fetched_all) {
-        let prev_known = cache.get(&harness_id).and_then(|e| e.last_known.clone());
-        let next = CachedLatestVersion {
-            version: fetched.clone(),
-            fetched_at_ms: now,
-            last_known: fetched.or(prev_known),
-        };
+    for ((harness_id, source), fetched) in to_fetch.into_iter().zip(fetched_all) {
+        let next = apply_latest_fetch(cache.get(&harness_id), latest_source_url(source), fetched, now);
         let resolved = next.version.clone().or_else(|| next.last_known.clone());
         cache.insert(harness_id.clone(), next);
         out.insert(harness_id, resolved);
@@ -723,17 +752,73 @@ async fn fetch_latest_version<H: Host>(
     {
         return entry.version.clone().or_else(|| entry.last_known.clone());
     }
-    let prev_known = cache.get(&harness.id).and_then(|e| e.last_known.clone());
-    let fetched = query_latest_source(host, source).await;
-    let next = CachedLatestVersion {
-        version: fetched.clone(),
-        fetched_at_ms: now,
-        last_known: fetched.clone().or(prev_known),
-    };
+    let url = latest_source_url(source);
+    let etag = cached_etag_for(cache.get(&harness.id), url);
+    let fetched = query_latest_source(host, source, etag).await;
+    let next = apply_latest_fetch(cache.get(&harness.id), url, fetched, now);
     let resolved = next.version.clone().or_else(|| next.last_known.clone());
     cache.insert(harness.id.clone(), next);
     let _ = store::put(host, NAMESPACE, LATEST_VERSIONS_KEY, &cache).await;
     resolved
+}
+
+enum LatestFetch {
+    NotModified(Option<String>),
+    Fetched {
+        version: Option<String>,
+        etag: Option<String>,
+    },
+}
+
+fn latest_source_url(source: &AcpLatestVersionSource) -> &str {
+    match source {
+        AcpLatestVersionSource::JsonHttp { url, .. }
+        | AcpLatestVersionSource::PlainTextHttp { url } => url.as_str(),
+    }
+}
+
+fn header_value(headers: &BTreeMap<String, String>, name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn cached_etag_for<'a>(entry: Option<&'a CachedLatestVersion>, url: &str) -> Option<&'a str> {
+    let entry = entry?;
+    if entry.source_url.as_deref() != Some(url) {
+        return None;
+    }
+    if entry.version.is_none() && entry.last_known.is_none() {
+        return None;
+    }
+    entry.etag.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn apply_latest_fetch(
+    prev: Option<&CachedLatestVersion>,
+    url: &str,
+    fetched: LatestFetch,
+    now: u64,
+) -> CachedLatestVersion {
+    let prev_known = prev.and_then(|e| e.version.clone().or_else(|| e.last_known.clone()));
+    match fetched {
+        LatestFetch::NotModified(new_etag) => CachedLatestVersion {
+            version: prev_known.clone(),
+            fetched_at_ms: now,
+            last_known: prev_known,
+            etag: new_etag.or_else(|| prev.and_then(|e| e.etag.clone())),
+            source_url: Some(url.to_owned()),
+        },
+        LatestFetch::Fetched { version, etag } => CachedLatestVersion {
+            etag: version.as_ref().and(etag),
+            last_known: version.clone().or(prev_known),
+            version,
+            fetched_at_ms: now,
+            source_url: Some(url.to_owned()),
+        },
+    }
 }
 
 fn is_latest_fresh(entry: &CachedLatestVersion, now_ms: u64) -> bool {
@@ -748,7 +833,8 @@ fn is_latest_fresh(entry: &CachedLatestVersion, now_ms: u64) -> bool {
 async fn query_latest_source<H: Host>(
     host: &H,
     source: &AcpLatestVersionSource,
-) -> Option<String> {
+    if_none_match: Option<&str>,
+) -> LatestFetch {
     let (url, pointer) = match source {
         AcpLatestVersionSource::JsonHttp { url, pointer } => (url.as_str(), Some(pointer.as_str())),
         AcpLatestVersionSource::PlainTextHttp { url } => (url.as_str(), None),
@@ -759,6 +845,9 @@ async fn query_latest_source<H: Host>(
         "application/json, text/plain;q=0.9".to_owned(),
     );
     headers.insert("user-agent".to_owned(), "nacho-acp-remote/0.1".to_owned());
+    if let Some(etag) = if_none_match {
+        headers.insert("if-none-match".to_owned(), etag.to_owned());
+    }
     let req = HttpRequest {
         method: "GET".to_owned(),
         url: url.to_owned(),
@@ -766,17 +855,30 @@ async fn query_latest_source<H: Host>(
         body: None,
         timeout_ms: Some(UPSTREAM_TIMEOUT_MS),
     };
-    let resp: HttpResponse = call_json(host, services::HTTP, "request", &req).await.ok()?;
+    let Ok(resp) = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &req).await
+    else {
+        return LatestFetch::Fetched {
+            version: None,
+            etag: None,
+        };
+    };
+    let etag = header_value(&resp.headers, "etag");
+    if resp.status == 304 && if_none_match.is_some() {
+        return LatestFetch::NotModified(etag);
+    }
     if resp.status >= 400 {
-        return None;
+        return LatestFetch::Fetched {
+            version: None,
+            etag: None,
+        };
     }
-    match pointer {
-        Some(ptr) => {
-            let val: Value = serde_json::from_str(&resp.body).ok()?;
-            val.pointer(ptr).and_then(Value::as_str).and_then(extract_semver)
-        }
+    let version = match pointer {
+        Some(ptr) => serde_json::from_str::<Value>(&resp.body)
+            .ok()
+            .and_then(|val| val.pointer(ptr).and_then(Value::as_str).and_then(extract_semver)),
         None => extract_semver(&resp.body),
-    }
+    };
+    LatestFetch::Fetched { version, etag }
 }
 
 async fn merge_probed_statuses<H: Host>(
@@ -825,6 +927,7 @@ async fn refresh_cached_latest_only<H: Host>(
     harnesses: &[AcpHarnessProfile],
     latest: &BTreeMap<String, Option<String>>,
 ) -> Result<(), HostError> {
+    let now = now_epoch_ms();
     let mut map = load_status_map(host).await;
     let mut changed = false;
     for h in harnesses {
@@ -838,6 +941,7 @@ async fn refresh_cached_latest_only<H: Host>(
                     .installed_version
                     .as_deref()
                     .is_some_and(|inst| is_newer(inst, lat));
+            st.checked_at_ms = Some(now);
             changed = true;
         }
     }

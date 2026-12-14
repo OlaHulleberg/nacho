@@ -847,7 +847,16 @@ async fn probe_url<H: Host>(
     cfg: &BoatAcpConfig,
     base_url: &str,
 ) -> Option<provision::Identity> {
-    match probe_url_detail(host, cfg, base_url, DEFAULT_PROBE_TIMEOUT_MS).await {
+    probe_url_with_timeout(host, cfg, base_url, DEFAULT_PROBE_TIMEOUT_MS).await
+}
+
+async fn probe_url_with_timeout<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    base_url: &str,
+    timeout_ms: u64,
+) -> Option<provision::Identity> {
+    match probe_url_detail(host, cfg, base_url, timeout_ms).await {
         ProbeResult::Matched(id) => Some(id),
         ProbeResult::Mismatch | ProbeResult::Unavailable => None,
     }

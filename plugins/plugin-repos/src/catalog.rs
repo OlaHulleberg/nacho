@@ -19,7 +19,7 @@ pub(crate) async fn read_official_index<H: Host>(host: &H) -> Result<serde_json:
     use crate::manifest::{OFFICIAL_PUBLIC_KEY, OFFICIAL_REPO_URL};
 
     let url = index_url(OFFICIAL_REPO_URL);
-    let response = send_get(host, &url, Some("application/json"), None).await?;
+    let response = send_get_conditional(host, &url, Some("application/json"), None, None).await?;
     let (index, _, _) = verify_response(&url, response, Some(OFFICIAL_PUBLIC_KEY), None)?;
     crate::host::encode(&index)
 }
@@ -55,12 +55,20 @@ pub(crate) fn verify_response(
     Ok((index, pub_hex, fp))
 }
 
-pub(crate) async fn send_get<H: Host>(
-    host: &H,
+pub(crate) fn header_value(headers: &BTreeMap<String, String>, name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+pub(crate) fn build_get_request(
     url: &str,
     accept: Option<&str>,
     auth_header: Option<&str>,
-) -> Result<HttpResponse, HostError> {
+    if_none_match: Option<&str>,
+) -> HttpRequest {
     let mut headers = BTreeMap::new();
     headers.insert("user-agent".to_owned(), USER_AGENT.to_owned());
     if let Some(acc) = accept.filter(|s| !s.trim().is_empty()) {
@@ -69,12 +77,25 @@ pub(crate) async fn send_get<H: Host>(
     if let Some(auth) = auth_header {
         headers.insert("authorization".to_owned(), auth.to_owned());
     }
-    let req = HttpRequest {
+    if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+        headers.insert("if-none-match".to_owned(), etag.to_owned());
+    }
+    HttpRequest {
         method: "GET".to_owned(),
         url: url.to_owned(),
         headers,
         body: None,
         timeout_ms: None,
-    };
+    }
+}
+
+pub(crate) async fn send_get_conditional<H: Host>(
+    host: &H,
+    url: &str,
+    accept: Option<&str>,
+    auth_header: Option<&str>,
+    if_none_match: Option<&str>,
+) -> Result<HttpResponse, HostError> {
+    let req = build_get_request(url, accept, auth_header, if_none_match);
     call_json(host, services::HTTP, "request", &req).await
 }

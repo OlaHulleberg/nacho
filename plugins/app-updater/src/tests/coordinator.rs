@@ -357,38 +357,112 @@ async fn per_item_toggle_without_checked_flips_held_state_and_plugin_update_reco
 }
 
 #[tokio::test]
-async fn manual_check_publishes_desktop_before_independent_component_failures() {
+async fn manual_check_runs_single_parallel_batch_and_emits_only_scoped_events() {
     let host = setup();
     host.set_env(appimage_env("0.1.20"));
     host.set_update(Some(sample_update("0.1.20", "0.1.21")));
+    let desktop_res = serde_json::to_value(CheckUpdateRes {
+        env: appimage_env("0.1.20"),
+        update: Some(sample_update("0.1.20", "0.1.21")),
+    })
+    .unwrap();
     host.respond(
         services::KERNEL_CONTROL,
         "call_parallel",
-        json!([{"Err":"timeout"},{"Ok":{"ok":false}},{"Ok":{"ok":true}}]),
+        json!([
+            {"Ok": desktop_res},
+            {"Ok": inventory()},
+            {"Ok": {"ok": true, "outcome": "applied", "items": [
+                {"id": "engine", "ok": false, "outcome": "failed"},
+                {"id": "held", "ok": false, "outcome": "failed"},
+                {"id": "custom", "ok": true, "outcome": "up_to_date"}
+            ]}}
+        ]),
     );
+    let _ = host.take_emitted();
     assert!(ui_action(&host, "check_updates", Value::Null).await.ok);
     let calls = host.calls.lock().unwrap().clone();
-    let index = |method: &str| calls.iter().position(|(_, m, _)| m == method).unwrap();
-    assert!(index("check_update") < index("refresh_inventory"));
-    assert!(index("kv_put") < index("list"));
-    let checks = &calls[index("call_parallel")].2;
-    assert_eq!(checks.as_array().unwrap().len(), 3);
-    assert_eq!(checks[0]["method"], "check");
-    assert_eq!(
-        checks[0]["input"],
-        json!({"id":"engine","background":false})
-    );
+    assert!(calls.iter().any(|(s, m, v)| s == PROVIDER && m == "list" && v["cached_only"] == true));
+    let parallel_calls: Vec<_> = calls
+        .iter()
+        .filter(|(s, m, _)| s == services::KERNEL_CONTROL && m == "call_parallel")
+        .collect();
+    assert_eq!(parallel_calls.len(), 1);
+    let batch = parallel_calls[0].2.as_array().unwrap();
+    assert_eq!(batch.len(), 3);
+    assert_eq!((&batch[0]["service"], &batch[0]["method"]), (&json!(services::APP_UPDATE), &json!("check_update")));
+    assert_eq!((&batch[1]["service"], &batch[1]["method"]), (&json!(services::PLUGIN_REPOS), &json!("refresh_inventory")));
+    assert_eq!((&batch[2]["service"], &batch[2]["method"]), (&json!(PROVIDER), &json!("check")));
+    assert_eq!(batch[2]["input"], json!({"id":"*","background":false,"ids":["custom","held","engine"]}));
     let view = host.live().view().clone();
     assert!(view.progress.is_none() && view.active.is_empty());
     assert_eq!(view.failed.len(), 2);
-    assert!(
-        !view
-            .failed
-            .contains(&format!("component:{PROVIDER}:custom"))
-    );
+    assert!(!view.failed.contains(&format!("component:{PROVIDER}:custom")));
+    let emitted = host.take_emitted();
+    assert!(emitted.iter().any(|(t, _)| t == topics::UI_SLOT_UPDATED));
+    assert!(emitted.iter().any(|(t, _)| t == topics::UPDATES_CHANGED));
+    assert!(emitted.iter().all(|(t, _)| t != topics::UI_UPDATED));
     let page = slot(&host, SETTINGS_SLOT).await.to_string();
     assert!(page.contains("v0.1.21 is available") && page.contains("install_update"));
     assert!(page.contains("Check now"));
+}
+
+#[tokio::test]
+async fn manual_check_falls_back_when_provider_rejects_wildcard_and_parallelizes_multi_provider_list()
+{
+    let host = setup();
+    let second = "service.update_provider.second";
+    host.respond(
+        services::KERNEL_CONTROL,
+        "status",
+        json!({"active_services":[PROVIDER, second]}),
+    );
+    host.set_env(appimage_env("0.1.20"));
+    let list_a = json!([
+        {"id":"engine","label":"Engine","category":"Runtime","target":"Local","auto_update":true,"can_apply":true,"status":"current"}
+    ]);
+    let list_b = json!([
+        {"id":"proxy","label":"Proxy","category":"Daemon","target":"Remote","auto_update":true,"can_apply":true,"status":"current"}
+    ]);
+    host.respond(
+        services::KERNEL_CONTROL,
+        "call_parallel",
+        json!([{"Ok": list_a}, {"Ok": list_b}]),
+    );
+    let entries = crate::managed::list(&host, true, None).await;
+    assert_eq!(entries.len(), 2);
+    let list_parallel = host
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(s, m, _)| s == services::KERNEL_CONTROL && m == "call_parallel")
+        .unwrap()
+        .2
+        .clone();
+    assert_eq!(list_parallel.as_array().unwrap().len(), 2);
+    assert_eq!(list_parallel[0]["method"], "list");
+    assert_eq!(list_parallel[1]["method"], "list");
+
+    let groups = crate::managed::check_groups(&entries);
+    let fallback = crate::managed::apply_batch_results(
+        &host,
+        &groups,
+        &[
+            Err("plugin error [unknown_item]: unknown id *".to_owned()),
+            Ok(json!({"ok": true, "outcome": "up_to_date"})),
+        ],
+    );
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].item.id, "proxy");
+    host.respond(
+        services::KERNEL_CONTROL,
+        "call_parallel",
+        json!([{"Ok": {"ok": true, "outcome": "up_to_date"}}]),
+    );
+    crate::managed::run_fallback_checks(&host, &fallback).await;
+    assert!(host.live().view().failed.is_empty());
 }
 
 #[tokio::test]

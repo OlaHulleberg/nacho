@@ -46,6 +46,8 @@ struct FakeHost {
     seen_auth_headers: Mutex<Vec<SeenAuth>>,
     emitted_updating: Mutex<Vec<Vec<String>>>,
     managed_calls: Mutex<Vec<String>>,
+    enable_call_parallel: Mutex<bool>,
+    parallel_batches: Mutex<Vec<usize>>,
 }
 
 impl FakeHost {
@@ -260,8 +262,33 @@ impl FakeHost {
                     .push(id);
                 Ok(json!({ "reverted": true }))
             }
+            "call_parallel"
+                if *self
+                    .enable_call_parallel
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =>
+            {
+                self.handle_call_parallel(input)
+            }
             _ => Err(HostError::new("unknown", format!("kernel.{method}"))),
         }
+    }
+
+    fn handle_call_parallel(&self, input: Value) -> Result<Value, HostError> {
+        let calls: Vec<nacho_contracts::protocol::ParallelCall> =
+            serde_json::from_value(input).map_err(err)?;
+        self.parallel_batches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(calls.len());
+        let results: Vec<Result<Value, String>> = calls
+            .into_iter()
+            .map(|call| {
+                self.handle(&call.service, &call.method, call.input)
+                    .map_err(|e| e.message)
+            })
+            .collect();
+        serde_json::to_value(results).map_err(err)
     }
 }
 

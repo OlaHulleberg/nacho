@@ -2,11 +2,13 @@ mod components;
 mod plugins;
 use crate::{
     api,
-    host::{Host, HostError},
-    inventory,
+    host::{Host, HostError, call_json, decode, encode},
+    inventory, managed,
     state::{self, UpdaterState},
 };
-use nacho_contracts::topics;
+use nacho_contracts::app_update::CheckUpdateRes;
+use nacho_contracts::protocol::ParallelCall;
+use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -101,15 +103,15 @@ async fn execute<H: Host>(
     initial: &UpdaterState,
     pass: &mut Pass,
 ) -> Result<Value, HostError> {
-    let desktop = if matches!(pass.mode, Mode::Components(..) | Mode::Retry) {
-        Ok(())
-    } else {
+    if pass.mode == Mode::Check {
+        return execute_check(host, initial).await;
+    }
+    if !matches!(pass.mode, Mode::Components(..) | Mode::Retry) {
         api::emit_updated(host).await;
-        let result = check_desktop(host, initial, &pass.mode).await;
+        let _ = check_desktop(host, initial, &pass.mode).await;
         state::change(host, |st| st.last_checked = Some(state::now())).await?;
         api::emit_updated(host).await;
-        result
-    };
+    }
     if !matches!(pass.mode, Mode::Components(..)) {
         plugins::sync(host, pass).await?;
     }
@@ -121,12 +123,101 @@ async fn execute<H: Host>(
             Ok(Value::String(summary))
         }
         Mode::Retry => Ok(Value::Null),
-        _ => {
-            if pass.mode == Mode::Check {
-                desktop?;
-            }
-            crate::host::encode(&state::load(host).await?)
+        _ => encode(&state::load(host).await?),
+    }
+}
+
+async fn execute_check<H: Host>(host: &H, initial: &UpdaterState) -> Result<Value, HostError> {
+    api::emit_updated(host).await;
+    let include_desktop = state::fetch_env(host).await.is_some();
+    let entries = managed::list(host, true, None).await;
+    let groups = managed::check_groups(&entries);
+    if !groups.is_empty() {
+        progress(host, "Checking managed components…".into(), BTreeSet::new()).await;
+    }
+    let desktop = run_parallel_check(host, initial, include_desktop, &groups).await?;
+    state::change(host, |st| st.last_checked = Some(state::now())).await?;
+    desktop?;
+    encode(&state::load(host).await?)
+}
+
+async fn run_parallel_check<H: Host>(
+    host: &H,
+    initial: &UpdaterState,
+    include_desktop: bool,
+    groups: &[(String, Vec<&managed::Entry>)],
+) -> Result<Result<(), HostError>, HostError> {
+    let mut calls = Vec::with_capacity(groups.len() + 2);
+    let desktop_idx = if include_desktop {
+        let idx = calls.len();
+        calls.push(ParallelCall {
+            service: services::APP_UPDATE.to_owned(),
+            method: "check_update".to_owned(),
+            input: encode(&api::desktop_check_req(initial))?,
+        });
+        Some(idx)
+    } else {
+        None
+    };
+    calls.push(ParallelCall {
+        service: services::PLUGIN_REPOS.to_owned(),
+        method: "refresh_inventory".to_owned(),
+        input: json!({}),
+    });
+    let providers_offset = calls.len();
+    for (service, items) in groups {
+        calls.push(managed::batch_check_call(service, items)?);
+    }
+    let batch: Result<Vec<Result<Value, String>>, HostError> =
+        call_json(host, services::KERNEL_CONTROL, "call_parallel", &calls).await;
+    let results = match batch {
+        Ok(results) => results,
+        Err(error) => {
+            return Ok(fallback_check(host, initial, include_desktop, !groups.is_empty(), &error).await);
         }
+    };
+    let desktop = match desktop_idx {
+        Some(idx) => {
+            let parsed = decode_desktop_result(results.get(idx));
+            api::apply_desktop_check(host, initial, parsed).await
+        }
+        None => Ok(()),
+    };
+    let provider_results = results.get(providers_offset..).unwrap_or_default();
+    let fallback = managed::apply_batch_results(host, groups, provider_results);
+    managed::run_fallback_checks(host, &fallback).await;
+    Ok(desktop)
+}
+
+async fn fallback_check<H: Host>(
+    host: &H,
+    initial: &UpdaterState,
+    include_desktop: bool,
+    has_components: bool,
+    error: &HostError,
+) -> Result<(), HostError> {
+    let desktop = if include_desktop {
+        api::check_desktop(host, initial).await
+    } else {
+        Ok(())
+    };
+    let _ = inventory::catalog(host, true).await;
+    if has_components {
+        let message = if error.code == "unknown_method" {
+            "Update the desktop app to check managed components together."
+        } else {
+            "Could not check managed components. Try again."
+        };
+        notify(host, message, false).await;
+    }
+    desktop
+}
+
+fn decode_desktop_result(slot: Option<&Result<Value, String>>) -> Result<CheckUpdateRes, HostError> {
+    match slot {
+        Some(Ok(value)) => decode(value.clone()),
+        Some(Err(message)) => Err(HostError::new("check_update", message.clone())),
+        None => Err(HostError::new("check_update", "Check failed. Try again.")),
     }
 }
 
@@ -146,8 +237,8 @@ async fn check_desktop<H: Host>(
 
 async fn notify<H: Host>(host: &H, message: &str, running: bool) {
     let event = json!({"kind":"updates","notice":{"message":message,"running":running}});
-    let _ = host.emit(topics::UPDATES_CHANGED, event.clone()).await;
-    let _ = host.emit(topics::UI_UPDATED, event).await;
+    let _ = host.emit(topics::UPDATES_CHANGED, event).await;
+    api::emit_updated(host).await;
 }
 
 async fn progress<H: Host>(host: &H, message: String, active: BTreeSet<String>) {

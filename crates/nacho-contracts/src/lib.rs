@@ -35,6 +35,7 @@ pub mod services {
     pub const TIMER: &str = "service.timer";
     pub const FILE_STORE: &str = "service.file_store";
     pub const APP_UPDATE: &str = "service.app_update";
+    pub const RUNTIME_PREFIX: &str = "service.runtime.";
     pub const UPDATE_PROVIDER_PREFIX: &str = "service.update_provider.";
     pub const USAGE: &str = "service.usage";
     pub const USAGE_LIMITS_PREFIX: &str = "service.usage_limits.";
