@@ -185,9 +185,12 @@ async fn pull(
     replay::catch_up(host, c, state, !threads.is_empty()).await?;
     state.hydrated = true;
     state.last_pull_rev = rev;
+    let summary_changed = state.summary != changes["summary"];
     state.summary = changes["summary"].clone();
     store::put(host, NAMESPACE, &state_key(c)?, state).await?;
-    if changed || !threads.is_empty() {
+    if summary_changed {
+        account::emit_pool_updated(host).await?;
+    } else if changed || !threads.is_empty() {
         api::emit_updated(host).await?;
     }
     Ok(changes["summary"].clone())

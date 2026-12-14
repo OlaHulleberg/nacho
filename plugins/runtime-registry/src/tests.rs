@@ -37,6 +37,7 @@ impl FakeHost {
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::KERNEL_CONTROL, "status") => self.kernel_status(),
+            ("service.runtime.remote", "pool_operation") => Ok(input),
             ("service.runtime.local", "run_turn") => {
                 self.record_binding(&input);
                 Ok(turn_response(input))
@@ -633,4 +634,54 @@ fn turn_response(input: Value) -> Value {
         "phase": { "phase": "completed", "answer": "done" },
         "steps_executed": 1
     })
+}
+
+#[test]
+fn explicit_pool_target_respects_availability_without_switching_default() {
+    let host = FakeHost::default();
+    register_standard_pair(&host);
+    ok(&host, "set_default", json!({"runtime_id":"local"}));
+    let request = json!({"runtime_id":"remote","method":"list"});
+    assert_eq!(ok(&host, "pool_operation", request.clone()), request);
+    assert_eq!(host.stored("runtimes", "default"), Some(json!("local")));
+    for input in [
+        json!({}),
+        json!({"runtime_id":"local"}),
+        json!({"runtime_id":"missing"}),
+    ] {
+        assert_eq!(
+            call(&host, "pool_operation", input).unwrap_err().code,
+            "pool_unavailable"
+        );
+    }
+    ok(
+        &host,
+        "set_enabled",
+        json!({"runtime_id":"remote","enabled":false}),
+    );
+    assert_eq!(
+        call(&host, "pool_operation", request.clone())
+            .unwrap_err()
+            .code,
+        "pool_unavailable"
+    );
+    ok(
+        &host,
+        "set_enabled",
+        json!({"runtime_id":"remote","enabled":true}),
+    );
+    register(
+        &host,
+        target(
+            "remote",
+            "remote",
+            "service.runtime.remote",
+            50,
+            RuntimeReadiness::NeedsAuth,
+        ),
+    );
+    assert_eq!(
+        call(&host, "pool_operation", request).unwrap_err().code,
+        "pool_unavailable"
+    );
 }

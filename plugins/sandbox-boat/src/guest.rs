@@ -50,9 +50,20 @@ impl NachoPlugin for SandboxBoatPlugin {
     }
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
+        let _ = ctx.subscribe(nacho_contracts::topics::UI_UPDATED)?;
         let _ = ctx.provide_service(SERVICE)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)
+    }
+
+    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
+        let host = WasmHost { ctx };
+        block_on(api::handle_event(
+            &host,
+            topic,
+            request_json(&data).unwrap_or_default(),
+        ))
+        .map_err(plugin_error)
     }
 
     fn invoke_service(

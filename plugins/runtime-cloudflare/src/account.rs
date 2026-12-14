@@ -102,7 +102,13 @@ async fn secret(host: &impl Host, input: &Value) -> Result<Value, HostError> {
         return Err(invalid());
     }
     cli::run(host, account_id(&verified)?, Command::Secret(name, value)).await?;
+    emit_pool_updated(host).await?;
     Ok(json!({"ok":true}))
+}
+
+pub(crate) async fn emit_pool_updated(host: &impl Host) -> Result<(), HostError> {
+    let data = json!({"kind":"runtime","id":RUNTIME_ID,"pool_changed":true});
+    host.emit(nacho_contracts::topics::UI_UPDATED, data).await
 }
 
 pub(crate) async fn dispatch(

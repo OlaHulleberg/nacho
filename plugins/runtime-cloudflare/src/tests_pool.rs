@@ -229,3 +229,12 @@ fn compute_status_and_changes_enforce_explicit_bounded_timeouts() {
     assert_eq!(api::get_timeout_ms("https://w.test/sessions/a/changes?x=1"), Some(10_000));
     assert_eq!(api::get_timeout_ms("https://w.test/pool/projection"), None);
 }
+
+#[test]
+fn optional_pool_discovery_requires_device_enrollment() {
+    let host = host_with_managed_config(&worker_url());
+    let request = json!({"require_enrollment":true,"service":"service.sandboxes","method":"list"});
+    let error = dispatch(&host, "pool_operation", request).unwrap_err();
+    assert_eq!(error.code, "pool_unavailable");
+    assert!(host.http_requests().is_empty());
+}

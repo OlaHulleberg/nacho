@@ -395,6 +395,7 @@ fn login_only_discovers_and_boat_secret_stays_on_stdin() {
         json!({"name":"BOAT_API_KEY","value":"boat-private"}),
     )
     .unwrap();
+    assert!(host.emitted().contains(&topics::UI_UPDATED.to_owned()));
     let shell = &host.shell_requests()[2];
     assert!(shell.command.contains("secrets update BOAT_API_KEY"));
     assert!(!shell.command.contains("boat-private"));
@@ -504,4 +505,16 @@ fn switching_accounts_requests_interactive_login_before_discovery() {
     assert_eq!(account["status"], "NewAccount");
     assert!(host.shell_requests()[0].command.contains("auth login"));
     assert!(host.config().is_none());
+}
+
+#[test]
+fn sync_notifies_runtime_consumers_when_only_the_summary_changes() {
+    let host = enrolled();
+    for (ready, count) in [(true, 1), (true, 1), (false, 2)] {
+        host.http_responses.lock().unwrap().push_back(reply(json!({
+            "rev":1,"config_items":[],"threads":[],"summary":{"boat_ready":ready}
+        })));
+        dispatch(&host, "sync_now", Value::Null).unwrap();
+        assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned(); count]);
+    }
 }

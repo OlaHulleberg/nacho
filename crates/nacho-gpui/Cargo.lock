@@ -4549,7 +4549,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-host-boat"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "base64 0.22.1",
  "nacho-boat-client",
@@ -4590,7 +4590,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-boat-client"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -4938,7 +4938,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -4967,7 +4967,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-registry"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -4978,7 +4978,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",

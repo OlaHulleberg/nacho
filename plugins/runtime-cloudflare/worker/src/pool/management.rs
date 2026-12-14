@@ -19,6 +19,7 @@ pub(super) fn edit(input: &Value) -> bool {
                 | "set_budget"
                 | "set_mcp_base_url"
                 | "set_field"
+                | "set_machine_type"
                 | "restore_saved_snapshot"
                 | "lifecycle_gc"
                 | "ui_action"
