@@ -258,6 +258,7 @@ fn has_setting(ext: &Value, id: &str) -> bool {
 async fn ui_shell_framework_extensions_render_and_clean_up_on_disable()
 -> Result<(), Box<dyn Error>> {
     let (kernel, _rpc) = boot_full_kernel(None).await?;
+    kernel.disable("nacho.ui-onboarding").await?;
     let base_ext: Value = call_json(&kernel, UI_SHELL, "list_extensions", &Value::Null).await?;
     let base_views = base_ext["views"].as_array().map_or(0, Vec::len);
     let base_settings = base_ext["settings_sections"].as_array().map_or(0, Vec::len);
@@ -320,6 +321,7 @@ async fn ui_shell_framework_extensions_render_and_clean_up_on_disable()
 #[tokio::test]
 async fn durable_loop_hooks_and_steer_work_end_to_end() -> Result<(), Box<dyn Error>> {
     let (kernel, _rpc) = boot_full_kernel(None).await?;
+    kernel.disable("nacho.ui-onboarding").await?;
     kernel
         .register_plugin(Arc::new(LoopHooksPlugin), Payload::empty())
         .await?;
@@ -428,6 +430,7 @@ fn assert_captured_hook_messages(captured: &Mutex<Vec<Value>>) -> Result<(), Box
 #[tokio::test]
 async fn installed_icons_are_opt_in_and_available_while_disabled() -> Result<(), Box<dyn Error>> {
     let (kernel, _rpc) = boot_full_kernel(None).await?;
+    kernel.disable("nacho.ui-onboarding").await?;
     let service = services::KERNEL_CONTROL;
     let plain: Value = call_json(&kernel, service, "status", &Value::Null).await?;
     assert!(plain.get("plugin_icons").is_none());

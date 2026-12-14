@@ -3,7 +3,7 @@ use crate::{
     host::{Host, HostError, decode, encode},
     manifest::ID,
 };
-use nacho_contracts::{services, storage::StorageMeta, topics};
+use nacho_contracts::{services, topics};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -54,13 +54,7 @@ impl State {
     }
 
     pub async fn load(host: &impl Host) -> Option<(Self, Contributors)> {
-        let meta: StorageMeta = decode(
-            host.call(services::STORAGE, "meta", Value::Null)
-                .await
-                .ok()?,
-        )
-        .ok()?;
-        if !meta.fresh_install || get(host, "done").await.ok()? == true {
+        if get(host, "done").await.ok()? == true {
             return None;
         }
         let saved = get(host, "flow").await.ok()?;
@@ -96,19 +90,14 @@ async fn unconfigured(host: &impl Host) -> Result<bool, HostError> {
     let providers = host
         .call(services::PROVIDERS, "get_state", Value::Null)
         .await?;
-    let accounts = host.call(services::ACCOUNTS, "list", Value::Null).await?;
     let runtimes = host.call(services::RUNTIMES, "list", Value::Null).await?;
     Ok(providers["ready"] != true
         && providers["providers"].as_array().is_some_and(|rows| {
             rows.iter().all(|p| {
-                p["key_source"] == "missing"
+                p["key_source"] != "stored"
                     && p["base_url_override"].is_null()
                     && p["masked_key"].is_null()
             })
-        })
-        && accounts["accounts"].as_array().is_some_and(|rows| {
-            rows.iter()
-                .all(|a| a["status"] == "signed_out" && a["identity"].is_null())
         })
         && runtimes["runtimes"].as_array().is_some_and(|rows| {
             rows.iter().all(|r| {

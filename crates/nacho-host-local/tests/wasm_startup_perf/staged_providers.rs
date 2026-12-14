@@ -91,6 +91,7 @@ async fn persisted(kernel: &Kernel) -> Result<PersistedPluginsRes, KernelError> 
 async fn install_batch_rolls_back_invalid_slot_then_commits_hidden_slot_and_mount_log()
 -> Result<(), Box<dyn Error>> {
     let (kernel, _) = boot_full_kernel_with_options(None, true).await?;
+    kernel.disable("nacho.ui-onboarding").await?;
     let invalid = setup(&kernel).await?;
     let plugins = providers(&kernel)?;
     assert!(deployment_log(&kernel).await?.entries.is_empty());
