@@ -4752,11 +4752,14 @@ dependencies = [
  "reqwest 0.13.5",
  "rpc-acp",
  "rusqlite",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "session-log",
  "sha2 0.10.9",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "wasmtime",
@@ -4938,7 +4941,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -4967,7 +4970,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-registry"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5069,7 +5072,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "getrandom 0.3.4",
  "nacho-contracts",
@@ -8197,7 +8200,11 @@ checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite",
 ]
 
@@ -8452,6 +8459,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.21",
 ]

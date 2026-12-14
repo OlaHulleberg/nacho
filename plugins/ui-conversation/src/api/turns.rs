@@ -271,7 +271,7 @@ async fn dispatch_turn<H: Host, R: serde::Serialize>(
     let result = runtime::turn_call::<TurnRes>(host, session_id, method, request).await;
     match result {
         Ok(turn) => Ok(done(encode(&turn)?)),
-        Err(error) if runtime::ownership_error(&error) => Ok(failure(error)),
+        Err(error) if runtime::turn_rejected(&error) => Ok(failure(error)),
         Err(error) => Ok(turn_failure(host, session_id, after_seq, error).await),
     }
 }

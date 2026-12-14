@@ -74,9 +74,14 @@ impl Thread {
         self.created_at_ms = old.created_at_ms;
         self.project_id.clone_from(&old.project_id);
         self.model_json.clone_from(&old.model_json);
-        if self.deleted || !has_meta {
+        if self.deleted
+            || self.title.trim().is_empty()
+            || (!has_meta && !old.title.trim().is_empty())
+        {
             self.title.clone_from(&old.title);
             self.title_source = old.title_source;
+        }
+        if self.deleted || !has_meta {
             self.kind = old.kind;
             self.parent_session_id.clone_from(&old.parent_session_id);
             self.forked_from_seq = old.forked_from_seq;

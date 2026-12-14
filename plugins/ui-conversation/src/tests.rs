@@ -36,6 +36,7 @@ struct FakeHost {
     assignments: Mutex<BTreeMap<String, String>>,
     runtime_turns: Mutex<Vec<RunTurnReq>>,
     registry_missing: bool,
+    turn_error: Option<HostError>,
     bindings: Mutex<Vec<Value>>,
     runtime_sets: Mutex<Vec<SetThreadRuntimeReq>>,
     calls: Mutex<Vec<String>>,
@@ -441,6 +442,11 @@ impl Host for FakeHost {
                 "kernel",
                 "service 'service.runtimes' not found",
             ))
+        } else if service == services::RUNTIMES
+            && matches!(method, "run_turn" | "resume")
+            && let Some(error) = &self.turn_error
+        {
+            Err(error.clone())
         } else {
             self.handle(service, method, input)
         };

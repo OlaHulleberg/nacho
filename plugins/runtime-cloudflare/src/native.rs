@@ -106,12 +106,14 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
             let _ = ctx.provide_service(SERVICE)?;
             let _ = ctx.provide_service(crate::manifest::UPDATE_SERVICE)?;
             let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;
+            let _ = ctx.subscribe(crate::profile_sync::watch_topic())?;
             for topic in crate::profile_sync::TOPICS {
                 let _ = ctx.subscribe(topic)?;
             }
             let _ = ctx.subscribe(crate::pool::updates::REFRESH)?;
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
+            let _sync = self.sync_lock.lock().await;
             api::mount(&host).await.map_err(kernel_error)?;
             if let Ok(config) = api::load_config(&host).await
                 && config.observed.is_none()
@@ -215,12 +217,15 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
                     .await
                     .map_err(kernel_error);
             }
-            let _sync = if crate::profile_sync::is_timer(&topic) {
+            let data = request_json(&data)?;
+            let _sync = if crate::profile_sync::serialized(&topic, &data) {
                 Some(self.sync_lock.lock().await)
             } else {
                 None
             };
-            api::handle_event(&host, &topic).await.map_err(kernel_error)
+            api::handle_event(&host, &topic, data)
+                .await
+                .map_err(kernel_error)
         })
     }
 }

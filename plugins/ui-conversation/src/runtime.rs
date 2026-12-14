@@ -45,8 +45,10 @@ pub(crate) fn fallback_list() -> ListRuntimesRes {
     }
 }
 
-pub(crate) fn ownership_error(error: &HostError) -> bool {
-    error.code == "runtime_unavailable" || error.message.contains("[runtime_unavailable]")
+pub(crate) fn turn_rejected(error: &HostError) -> bool {
+    matches!(error.code.as_str(), "runtime_unavailable" | "turn_busy")
+        || error.message.contains("[runtime_unavailable]")
+        || error.message.starts_with("plugin error [turn_busy]:")
 }
 
 async fn stored_owner(host: &impl Host, session_id: &str) -> Result<Option<String>, HostError> {
@@ -68,7 +70,7 @@ pub(crate) async fn turn_call<T: serde::de::DeserializeOwned>(
         Ok(value) => return Ok(value),
         Err(error) => error,
     };
-    if ownership_error(&error) {
+    if turn_rejected(&error) {
         return Err(error);
     }
     if let Some(owner) = stored_owner(host, session_id).await?

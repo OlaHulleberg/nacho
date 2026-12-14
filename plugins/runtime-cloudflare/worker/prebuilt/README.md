@@ -61,12 +61,15 @@ Call `GET /sync/changes?after_rev=0` to hydrate a new device before pushing.
 A push before hydration returns HTTP 409 with `{"error":"hydrate_required"}`.
 Each subsequent pull takes the last successfully applied **pull** revision.
 Enrollment and push revisions can include changes the device has yet to read.
-Both arrays include tombstones and contain rows with `rev > after_rev` in
+The config and thread arrays include tombstones and contain rows with `rev > after_rev` in
 ascending revision order. Omitting `after_rev` requests full hydration.
+Only full hydration includes `summary`. Every pull includes the complete
+`active_sessions` list, even if no rows changed.
 
 ```json
 {
   "rev": 2,
+  "active_sessions": [],
   "config_items": [{
     "collection": "projects", "item_key": "app", "value_json": "{\"name\":\"App\"}",
     "updated_at_ms": 1700000000000, "updated_by": "dev_0123456789abcdef", "rev": 1
@@ -102,6 +105,18 @@ counts, for example `{"rev":2,"applied_config":1,"applied_threads":1}`.
   priority wins across timestamps, in descending order `manual`, `auto`,
   `seed`. The largest `last_seq` survives. Set `deleted` to true to
   remove a thread from search.
+
+### Watching an account
+
+When health advertises `account_watch_v1`, upgrade `GET /sync/watch?after_rev=N`
+to a WebSocket with a device bearer token. Legacy tokens cannot watch.
+The first frame is `{"type":"hello","rev":2,"active_sessions":[]}`. Compare
+the current revision with the last applied pull revision, including on reconnect.
+Pull changes when the revision advances. A `changed` frame carries the new
+`rev`. Session updates also include `session_id` and a nullable `running` flag.
+A push skips sockets belonging to the sender. Send text `ping` for a `pong`
+response. Revoking the device closes its sockets with code 4001 and reason
+`device_revoked`. A session expires after 90 seconds without a heartbeat.
 
 ### Pairing, devices and search
 
@@ -314,6 +329,16 @@ uncertain outcome. Rollback records identify the previous healthy build
 and its manifest digest when known. They never trigger a downgrade.
 
 ## Remote session replay
+
+When health advertises `turn_watch_v1`, attach with authenticated
+`GET /sessions/{root}/turn/stream`. An idle session sends one SSE `idle`
+frame and closes. An active session starts with a `snapshot` containing
+the root log position `seq`, current `status`, and two maps keyed by session ID.
+`drafts` holds text and `exec_drafts` holds objects with `text` and `backend`.
+Live frames follow in order until `done` or `error`. The Worker sends a
+keepalive comment after 15 seconds of silence. If a subscriber falls behind
+and its 256-frame queue fills, reconnect and reconcile with the event log.
+A concurrent turn or resume POST returns HTTP 409 with `{"error":"turn_busy"}`.
 
 The stream carries typed status and sequenced session events. Each event
 belongs to the root session or one of its subagents. Read the next page

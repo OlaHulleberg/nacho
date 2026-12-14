@@ -1,21 +1,24 @@
 mod replay;
+mod snapshot;
+mod watch;
 use replay::Replay;
+pub(crate) use watch::WatchStage;
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures_util::StreamExt;
 use nacho_contracts::http::{
     HttpMultipartPart, HttpMultipartRequest, HttpRequest, HttpResponse, HttpStreamReq,
-    SseDeltaExtractor,
+    HttpWatchReq, SseDeltaExtractor,
 };
 use nacho_contracts::session::SessionEvent;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::TurnStatusRes;
 use nacho_contracts::{services, topics};
-use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use nacho_kernel::{BoxFuture, Caller, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::{Value, json};
 
 const PLUGIN_ID: &str = "nacho.host.http-local";
@@ -35,6 +38,8 @@ const MAX_EXEC_STREAM_BYTES: usize = 16_384;
 pub struct LocalHttpPlugin {
     client: reqwest::Client,
     ctx: Mutex<Option<Context>>,
+    watches: watch::Watches,
+    active_turn_streams: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl LocalHttpPlugin {
@@ -46,6 +51,8 @@ impl LocalHttpPlugin {
         Self {
             client,
             ctx: Mutex::new(None),
+            watches: watch::Watches::default(),
+            active_turn_streams: Arc::default(),
         }
     }
 
@@ -58,8 +65,13 @@ impl LocalHttpPlugin {
 
     async fn request(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: HttpRequest = input.parse_json()?;
-        let mut builder =
-            self.build_request(&request.method, &request.url, &request.headers, request.body)?;
+        let mut builder = Self::build_request(
+            &self.client,
+            &request.method,
+            &request.url,
+            &request.headers,
+            request.body,
+        )?;
         if let Some(ms) = request.timeout_ms.filter(|&v| v > 0) {
             builder = builder.timeout(Duration::from_millis(ms));
         }
@@ -100,7 +112,8 @@ impl LocalHttpPlugin {
             "content-type".to_owned(),
             format!("multipart/form-data; boundary={boundary}"),
         );
-        let mut builder = self.build_request(&request.method, &request.url, &headers, None)?;
+        let mut builder =
+            Self::build_request(&self.client, &request.method, &request.url, &headers, None)?;
         builder = builder.body(body);
         if let Some(ms) = request.timeout_ms.filter(|&v| v > 0) {
             builder = builder.timeout(Duration::from_millis(ms));
@@ -127,26 +140,8 @@ impl LocalHttpPlugin {
 
     async fn request_stream(&self, input: Payload) -> Result<Payload, KernelError> {
         let mut req: HttpStreamReq = input.parse_json()?;
-        let header_timeout = stream_header_timeout(&req.protocol);
-        let send_fut = self
-            .build_request(&req.method, &req.url, &req.headers, req.body.take())?
-            .send();
-        let response = tokio::time::timeout(header_timeout, send_fut)
-            .await
-            .map_err(|_| {
-                KernelError::plugin(
-                    "http_timeout",
-                    format!(
-                        "request timed out after {}s waiting for response headers: {}",
-                        header_timeout.as_secs(),
-                        req.url
-                    ),
-                )
-            })?
-            .map_err(|err| {
-                log_http_failure(&req.method, &req.url, &err);
-                http_err(err)
-            })?;
+        let _writer = self.begin_turn_stream(&req).await?;
+        let response = self.send_stream(&mut req).await?;
         let status = response.status().as_u16();
         if status >= 500 {
             log_http_server_error(&req.method, &req.url, status);
@@ -167,9 +162,11 @@ impl LocalHttpPlugin {
             session_id: &req.session_id,
             protocol: &req.protocol,
             extractor: req.delta_extractor.as_ref(),
-            replay: Replay::for_stream(self, &req),
+            replay: Replay::for_stream(&self.client, &req),
+            passive: false,
         };
-        let body = stream_body(response, self.context(), &spec).await?;
+        let tracker = stream_body(response, self.context(), &spec).await?;
+        let body = String::from_utf8_lossy(&tracker.raw_body).into_owned();
         Payload::json(&HttpResponse {
             status,
             headers,
@@ -177,15 +174,43 @@ impl LocalHttpPlugin {
         })
     }
 
+    async fn send_stream(&self, req: &mut HttpStreamReq) -> Result<reqwest::Response, KernelError> {
+        let header_timeout = stream_header_timeout(&req.protocol);
+        let send_fut = Self::build_request(
+            &self.client,
+            &req.method,
+            &req.url,
+            &req.headers,
+            req.body.take(),
+        )?
+        .send();
+        tokio::time::timeout(header_timeout, send_fut)
+            .await
+            .map_err(|_| {
+                KernelError::plugin(
+                    "http_timeout",
+                    format!(
+                        "request timed out after {}s waiting for response headers: {}",
+                        header_timeout.as_secs(),
+                        req.url
+                    ),
+                )
+            })?
+            .map_err(|err| {
+                log_http_failure(&req.method, &req.url, &err);
+                http_err(err)
+            })
+    }
+
     fn build_request(
-        &self,
+        client: &reqwest::Client,
         method: &str,
         url: &str,
         headers: &BTreeMap<String, String>,
         body: Option<String>,
     ) -> Result<reqwest::RequestBuilder, KernelError> {
         let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(header_err)?;
-        let mut builder = self.client.request(method, url);
+        let mut builder = client.request(method, url);
         for (name, value) in headers {
             let name =
                 reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(header_err)?;
@@ -226,6 +251,7 @@ impl PluginInstance for LocalHttpPlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             ctx.provide_service(services::HTTP)?;
+            ctx.subscribe(topics::PLUGIN_DEACTIVATED)?;
             *self
                 .ctx
                 .lock()
@@ -240,6 +266,25 @@ impl PluginInstance for LocalHttpPlugin {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
+            self.watches.cancel_all();
+            Ok(())
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            if topic == topics::PLUGIN_DEACTIVATED {
+                #[derive(serde::Deserialize)]
+                struct Deactivated {
+                    plugin_id: String,
+                }
+                let event: Deactivated = data.parse_json()?;
+                self.watches.cancel_owner(&event.plugin_id);
+            }
             Ok(())
         })
     }
@@ -250,11 +295,24 @@ impl PluginInstance for LocalHttpPlugin {
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        self.invoke_service_with_caller(&Caller::Host, service, method, input)
+    }
+
+    fn invoke_service_with_caller<'a>(
+        &'a self,
+        caller: &'a Caller,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             if service != services::HTTP {
                 return Err(KernelError::ServiceNotFound(service.to_owned()));
             }
             match method {
+                "watch" => self.watch(caller, input),
+                "unwatch" => self.unwatch(caller, input),
+                "stream_state" => self.stream_state(input),
                 "request" => self.request(input).await,
                 "request_multipart" => self.request_multipart(input).await,
                 "request_stream" => self.request_stream(input).await,
@@ -263,7 +321,7 @@ impl PluginInstance for LocalHttpPlugin {
                         .context()
                         .ok_or_else(|| KernelError::plugin("http", "Not mounted"))?;
                     let replay = Replay {
-                        http: self,
+                        client: &self.client,
                         request: input.parse_json()?,
                     };
                     replay.catch_up(&ctx).await?;
@@ -283,6 +341,7 @@ struct StreamSpec<'a> {
     protocol: &'a str,
     extractor: Option<&'a SseDeltaExtractor>,
     replay: Option<Replay<'a>>,
+    passive: bool,
 }
 
 struct StreamTracker {
@@ -293,6 +352,7 @@ struct StreamTracker {
     exec_drafts: BTreeMap<String, (String, Option<String>)>,
     pending_exec: BTreeMap<String, (String, String, Option<String>)>,
     frames: Vec<TurnFrame>,
+    terminal: Option<(&'static str, Option<String>)>,
     pending_status: Option<KvPutReq>,
     last_proxy_status: String,
     last_flush: Instant,
@@ -310,6 +370,7 @@ impl StreamTracker {
             exec_drafts: BTreeMap::new(),
             pending_exec: BTreeMap::new(),
             frames: Vec::new(),
+            terminal: None,
             pending_status: None,
             last_proxy_status: String::new(),
             last_flush: now.checked_sub(FLUSH_INTERVAL).unwrap_or(now),
@@ -333,6 +394,10 @@ impl StreamTracker {
                 self.handle_line(line.trim_end_matches('\r'), spec);
             }
         }
+        if spec.passive {
+            self.raw_body.drain(..self.line_start);
+            self.line_start = 0;
+        }
     }
 
     fn handle_line(&mut self, line: &str, spec: &StreamSpec<'_>) {
@@ -345,14 +410,7 @@ impl StreamTracker {
             return;
         }
         if let Some(delta) = spec.extractor.and_then(|ext| ext.extract_line(line)) {
-            self.drafts
-                .entry(spec.session_id.to_owned())
-                .or_default()
-                .push_str(&delta);
-            self.pending_deltas
-                .entry(spec.session_id.to_owned())
-                .or_default()
-                .push_str(&delta);
+            self.push_delta(spec.session_id.to_owned(), &delta);
             return;
         }
         if spec.protocol == "acp-proxy"
@@ -371,6 +429,11 @@ impl StreamTracker {
                 }),
             });
         }
+    }
+
+    fn push_delta(&mut self, sid: String, delta: &str) {
+        self.drafts.entry(sid.clone()).or_default().push_str(delta);
+        self.pending_deltas.entry(sid).or_default().push_str(delta);
     }
 
     fn push_exec(&mut self, sid: String, stream: String, chunk: String, backend: Option<String>) {
@@ -397,6 +460,12 @@ impl StreamTracker {
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum TurnFrame {
+    Snapshot(snapshot::Snapshot),
+    Done,
+    Error {
+        message: Option<String>,
+    },
+    Idle,
     Status {
         status: TurnStatusRes,
     },
@@ -552,7 +621,7 @@ async fn stream_body(
     response: reqwest::Response,
     ctx: Option<Context>,
     spec: &StreamSpec<'_>,
-) -> Result<String, KernelError> {
+) -> Result<StreamTracker, KernelError> {
     let mut stream = response.bytes_stream();
     let mut tracker = StreamTracker::new();
     let idle_timeout = stream_idle_timeout(spec.protocol);
@@ -560,7 +629,7 @@ async fn stream_body(
     loop {
         let next = next_stream_step(
             &mut stream,
-            ctx.as_ref(),
+            ctx.as_ref().filter(|_| !spec.passive),
             spec.session_id,
             idle_timeout,
             last_activity,
@@ -604,7 +673,7 @@ async fn stream_body(
     if let Some(ref ctx) = ctx {
         flush_pending(ctx, &mut tracker).await;
     }
-    Ok(String::from_utf8_lossy(&tracker.raw_body).into_owned())
+    Ok(tracker)
 }
 
 async fn tick_stream(
@@ -627,6 +696,9 @@ async fn tick_stream(
     }
     if tracker.has_pending_output() && tracker.last_flush.elapsed() >= FLUSH_INTERVAL {
         flush_pending(ctx, tracker).await;
+    }
+    if spec.passive {
+        return Ok(tracker.terminal.is_some());
     }
     if tracker.last_cancel_check.elapsed() >= CANCEL_CHECK_INTERVAL {
         tracker.last_cancel_check = Instant::now();
@@ -656,6 +728,10 @@ async fn flush_frames(
     };
     for frame in std::mem::take(&mut tracker.frames) {
         match frame {
+            TurnFrame::Snapshot(snapshot) => snapshot.apply(ctx, tracker, replay).await?,
+            TurnFrame::Done => tracker.terminal = Some(("done", None)),
+            TurnFrame::Idle => tracker.terminal = Some(("idle", None)),
+            TurnFrame::Error { message } => tracker.terminal = Some(("error", message)),
             TurnFrame::Status { status } if status.session_id == *root => {
                 tracker.pending_status = Some(KvPutReq {
                     namespace: "loop_status".to_owned(),
@@ -672,17 +748,7 @@ async fn flush_frames(
                 }
             }
             TurnFrame::Delta { session_id, delta } if !delta.is_empty() => {
-                let sid = target(session_id);
-                tracker
-                    .drafts
-                    .entry(sid.clone())
-                    .or_default()
-                    .push_str(&delta);
-                tracker
-                    .pending_deltas
-                    .entry(sid)
-                    .or_default()
-                    .push_str(&delta);
+                tracker.push_delta(target(session_id), &delta);
             }
             TurnFrame::ExecOutput {
                 session_id,
@@ -698,6 +764,9 @@ async fn flush_frames(
                 );
             }
             _ => {}
+        }
+        if tracker.terminal.is_some() {
+            break;
         }
     }
     Ok(())

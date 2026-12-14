@@ -204,7 +204,7 @@ impl DoSqliteStoragePlugin {
                 step: req.value["step"].as_u64().unwrap_or_default() as u32,
                 detail: req.value["detail"].as_str().map(str::to_owned),
             };
-            self.hub.broadcast(&status.session_id, &json!({"type":"status","status":status}));
+            self.hub.broadcast_status(&status.session_id, json!(status));
         }
         Ok(serde_json::json!({ "ok": true }))
     }

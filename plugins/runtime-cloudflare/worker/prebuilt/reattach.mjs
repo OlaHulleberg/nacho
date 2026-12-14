@@ -1,3 +1,4 @@
+import { exerciseTurnWatch } from "./account.mjs";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { Miniflare } from "miniflare";
@@ -94,6 +95,7 @@ export async function exerciseReattach(config, token) {
     }
     assert.deepEqual(posts,["before","running","executed","completed"]);
     assert.deepEqual(effects,["running","executed","completed"]);
+    await exerciseTurnWatch(mf, request, streams, config.env.NACHO_BOOTSTRAP_TOKEN.value);
     console.log("Session DO resets at four stages used GET recovery with one effect per accepted turn");
   } finally {
     for (const controller of streams.values()) {

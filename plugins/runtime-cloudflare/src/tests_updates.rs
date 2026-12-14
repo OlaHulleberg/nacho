@@ -104,7 +104,7 @@ fn sidebar_strip_renders_failed_and_succeeded_states_and_clears_notice() {
             .contains("check-circle")
     );
 
-    block_on(api::handle_event(&host, CLEAR_UPDATE_NOTICE_TOPIC)).expect("clear notice");
+    block_on(api::handle_event(&host, CLEAR_UPDATE_NOTICE_TOPIC, Value::Null)).expect("clear notice");
     assert!(render_slot(&host, SIDEBAR_FOOTER_SLOT).is_null());
 }
 
@@ -526,7 +526,7 @@ fn interrupted_update_expires_without_remounting() {
     assert!(state.expires_at_ms.unwrap() > crate::release::now_ms());
     state.expires_at_ms = Some(1);
     block_on(crate::update::save_update_state(&host, &state)).unwrap();
-    block_on(api::handle_event(&host, CLEAR_UPDATE_NOTICE_TOPIC)).unwrap();
+    block_on(api::handle_event(&host, CLEAR_UPDATE_NOTICE_TOPIC, Value::Null)).unwrap();
     let strip = render_slot(&host, SIDEBAR_FOOTER_SLOT).to_string();
     assert!(strip.contains("Retry") && strip.contains("timed out"));
     let list = block_on(crate::managed::dispatch(&host, "list", json!({}))).unwrap();

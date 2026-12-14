@@ -4,6 +4,8 @@ use super::{
     edge,
     enrollment::{Challenge, Enroll},
     index::Update,
+    sync::full_sync,
+    watch,
 };
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
@@ -109,6 +111,49 @@ fn query(req: &Request, key: &str) -> Result<Option<String>> {
         .map(|(_, v)| v.into_owned()))
 }
 
+fn upsert(state: &State, update: Update) -> Result<Value> {
+    let sid = update.thread.session_id.clone();
+    let running = update.running;
+    let result = atomic(state, move |db| {
+        let now = edge::now();
+        db.prune(now)?;
+        let before = db.rev()?;
+        if let Some(running) = running {
+            db.set_active(&update.thread.session_id, running, now)?;
+        }
+        let applied = db.upsert(update.thread, Some((update.body, update.has_meta)))?;
+        let rev = db.rev()?;
+        Ok(json!({"applied":applied, "rev":rev, "changed":before != rev}))
+    })?;
+    if result["changed"] == true {
+        watch::broadcast(
+            state,
+            json!({
+                "type":"changed","rev":result["rev"],"session_id":sid,"running":running
+            }),
+            None,
+        );
+    }
+    Ok(result)
+}
+
+async fn push(state: &State, req: &mut Request, device: Option<String>) -> Result<Value> {
+    let input = body(req, 1_048_576).await?;
+    let sender = device.clone();
+    let result = atomic(state, move |db| {
+        db.prune(edge::now())?;
+        db.push(input, device.as_deref())
+    })?;
+    if result["applied_config"] != 0 || result["applied_threads"] != 0 {
+        watch::broadcast(
+            state,
+            json!({"type":"changed","rev":result["rev"]}),
+            sender.as_deref(),
+        );
+    }
+    Ok(result)
+}
+
 async fn handle(state: &State, env: &Env, req: &mut Request) -> Result<Value> {
     let db = Db(state.storage().sql());
     let method = req.method();
@@ -119,12 +164,12 @@ async fn handle(state: &State, env: &Env, req: &mut Request) -> Result<Value> {
             return db.verify(&edge::bearer(req).unwrap_or_default(), edge::now());
         }
         ("POST", "/internal/threads/upsert") => {
-            let update: Update = body(req, 65_536).await?;
-            return atomic(state, move |db| {
-                db.prune(edge::now())?;
-                let applied = db.upsert(update.thread, Some((update.body, update.has_meta)))?;
-                Ok(json!({"applied":applied}))
-            });
+            return upsert(state, body(req, 65_536).await?);
+        }
+        ("POST", "/internal/threads/heartbeat") => {
+            let input: Value = body(req, 4096).await?;
+            db.renew_active(input["session_id"].as_str().ok_or(INVALID)?, edge::now())?;
+            return Ok(json!({"ok":true}));
         }
         ("POST", "/sync/enroll") => return summary(env, &db, enroll(state, env, req).await?).await,
         _ => {}
@@ -144,15 +189,14 @@ async fn handle(state: &State, env: &Env, req: &mut Request) -> Result<Value> {
                 .unwrap_or_else(|| "0".into())
                 .parse()
                 .map_err(|_| INVALID)?;
-            summary(env, &db, db.changes(after, device.as_deref(), edge::now())?).await
+            let changes = db.changes(after, device.as_deref(), edge::now())?;
+            if full_sync(after) {
+                summary(env, &db, changes).await
+            } else {
+                Ok(changes)
+            }
         }
-        ("POST", "/sync/push") => {
-            let input = body(req, 1_048_576).await?;
-            atomic(state, move |db| {
-                db.prune(edge::now())?;
-                db.push(input, device.as_deref())
-            })
-        }
+        ("POST", "/sync/push") => push(state, req, device).await,
         ("POST", "/sync/pair-code") => db.pair_code(edge::now()),
         ("GET", "/sync/devices") => db.devices(device.as_deref()),
         ("POST", "/sync/devices/revoke") => {
@@ -160,7 +204,10 @@ async fn handle(state: &State, env: &Env, req: &mut Request) -> Result<Value> {
             if let Some(id) = device {
                 db.active(&id)?;
             }
-            db.revoke(input["device_id"].as_str().ok_or(INVALID)?, edge::now())
+            let id = input["device_id"].as_str().ok_or(INVALID)?;
+            let result = db.revoke(id, edge::now())?;
+            watch::revoke(state, id);
+            Ok(result)
         }
         ("GET", "/sync/search") => db.search(&query(req, "q")?.unwrap_or_default()),
         _ => Err(Failure(404, "not_found")),
@@ -178,11 +225,16 @@ pub(crate) async fn dispatch(
             Db(state.storage().sql()).initialize()?;
             ready.set(true);
         }
-        handle(state, env, req).await
+        if req.method() == worker::Method::Get && req.path() == "/sync/watch" {
+            return watch::open(state, req);
+        }
+        let value = handle(state, env, req).await?;
+        Response::from_json(&value).map_err(|_| STORAGE)
     }
     .await;
     let mut response = match result {
-        Ok(value) => Response::from_json(&value)?,
+        Ok(response) if response.status_code() == 101 => return Ok(response),
+        Ok(response) => response,
         Err(Failure(status, error)) => {
             Response::from_json(&json!({"error":error}))?.with_status(status)
         }

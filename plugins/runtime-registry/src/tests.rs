@@ -38,6 +38,9 @@ impl FakeHost {
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::KERNEL_CONTROL, "status") => self.kernel_status(),
             ("service.runtime.remote", "pool_operation") => Ok(input),
+            ("service.runtime.remote", "run_turn" | "resume") => {
+                Err(HostError::new("turn_busy", "Already running."))
+            }
             ("service.runtime.local", "run_turn") => {
                 self.record_binding(&input);
                 Ok(turn_response(input))

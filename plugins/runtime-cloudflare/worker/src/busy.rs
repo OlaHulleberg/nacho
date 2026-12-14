@@ -13,7 +13,10 @@ pub(crate) fn lease_busy(
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn heartbeat(env: &worker::Env) -> futures_channel::oneshot::Sender<()> {
+pub(crate) fn heartbeat(
+    env: &worker::Env,
+    session_id: String,
+) -> futures_channel::oneshot::Sender<()> {
     use futures_util::future::select;
     use std::time::Duration;
 
@@ -22,12 +25,15 @@ pub(crate) fn heartbeat(env: &worker::Env) -> futures_channel::oneshot::Sender<(
     wasm_bindgen_futures::spawn_local(async move {
         let pulse = async {
             loop {
-                let _ = crate::sandbox_cf::pool_request::<_, bool>(
+                let pool = crate::sandbox_cf::pool_request::<_, bool>(
                     &env,
                     "https://nacho.internal/internal/turn-heartbeat",
                     &(),
-                )
-                .await;
+                );
+                let _ = futures_util::join!(
+                    crate::deadline::within(5000, pool),
+                    crate::account::heartbeat(&env, &session_id)
+                );
                 worker::Delay::from(Duration::from_millis(TTL_MS / 3)).await;
             }
         };

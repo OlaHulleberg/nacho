@@ -6,6 +6,7 @@ use nacho_kernel::kernel::BatchOptions;
 #[derive(Default)]
 pub(crate) struct PluginStage {
     pub(crate) timers: TimerStage,
+    pub(crate) watches: WatchStage,
     pub(crate) kv: KvStage,
     ids: BTreeSet<String>,
     render_error: Mutex<Option<String>>,
@@ -254,6 +255,9 @@ impl KernelControlPlugin {
                 stage.kv.commit(storage)?;
                 if let Some(timers) = &self.timers {
                     stage.timers.publish(timers, &stage.ids);
+                }
+                if let Some(http) = &self.http {
+                    stage.watches.publish(http, &stage.ids);
                 }
                 for entry in entries {
                     upsert_persisted_cache(&self.persisted_cache, entry);

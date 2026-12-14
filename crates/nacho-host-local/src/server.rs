@@ -87,6 +87,9 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
         policy = policy.with_service_class(service, CallClass::LongRunning);
     }
 
+    for method in ["watch", "unwatch", "stream_state"] {
+        policy = policy.with_method_class(services::HTTP, method, CallClass::Interactive);
+    }
     protect_turns(update_policy(policy))
 }
 
@@ -116,8 +119,27 @@ pub(crate) fn concurrent_wasm_methods(
     if service.starts_with(services::UPDATE_PROVIDER_PREFIX) {
         return &["list", "check", "apply"];
     }
+    if service == services::RUNTIMES {
+        return &[
+            "run_turn",
+            "resume",
+            "turn_status",
+            "cancel_turn",
+            "steer",
+            "get_thread_runtime",
+            "list",
+            "list_thread_runtimes",
+            "compute_status",
+            "remote_git_status",
+        ];
+    }
     if service.starts_with(services::RUNTIME_PREFIX) {
         return &[
+            "run_turn",
+            "resume",
+            "turn_status",
+            "cancel_turn",
+            "steer",
             "pool_operation",
             "compute_status",
             "remote_git_status",
@@ -221,8 +243,9 @@ async fn mount_host_capabilities(
     kernel
         .register_plugin(storage.clone(), Payload::empty())
         .await?;
+    let http = Arc::new(LocalHttpPlugin::new());
     kernel
-        .register_plugin(Arc::new(LocalHttpPlugin::new()), Payload::empty())
+        .register_plugin(http.clone(), Payload::empty())
         .await?;
     kernel
         .register_plugin(Arc::new(LocalWasmExecPlugin::new()), Payload::empty())
@@ -248,6 +271,7 @@ async fn mount_host_capabilities(
         loader,
         storage,
         timers,
+        http,
     ));
     kernel
         .register_plugin(

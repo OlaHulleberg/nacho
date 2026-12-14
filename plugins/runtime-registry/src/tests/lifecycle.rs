@@ -234,3 +234,18 @@ fn unavailable_remote_owners_never_route_turns_or_controls_locally() {
         );
     }
 }
+
+#[test]
+fn remote_busy_turn_keeps_its_code_and_message() {
+    let host = FakeHost::default();
+    register_pair(&host);
+    assign(&host, "s", "remote");
+    let input = json!({
+        "session_id":"s", "prompt":"hi", "model_config":{"provider":"p","model":"m"}
+    });
+    for method in ["run_turn", "resume"] {
+        let error = super::call(&host, method, input.clone()).unwrap_err();
+        assert_eq!(error.code, "turn_busy");
+        assert_eq!(error.message, "Already running.");
+    }
+}

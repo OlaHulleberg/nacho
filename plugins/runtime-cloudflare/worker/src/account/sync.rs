@@ -2,6 +2,8 @@ use super::{Db, Failure, INVALID, MAX_INT, Result, flag, threads::Thread, valid_
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+const ACTIVE_TTL_MS: i64 = 90_000;
+
 #[derive(Deserialize)]
 pub(super) struct Push {
     #[serde(default)]
@@ -40,7 +42,64 @@ impl Push {
     }
 }
 
+pub(super) fn full_sync(after: i64) -> bool {
+    after == 0
+}
+
 impl Db {
+    pub fn active_sessions(&self, now: i64) -> Result<Vec<String>> {
+        self.rows(
+            "SELECT session_id FROM active_runs WHERE expires_at_ms > ? ORDER BY session_id",
+            vec![now.into()],
+        )?
+        .into_iter()
+        .map(|row| {
+            row["session_id"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(super::STORAGE)
+        })
+        .collect()
+    }
+
+    pub fn set_active(&self, sid: &str, running: bool, now: i64) -> Result<bool> {
+        self.rows(
+            "DELETE FROM active_runs WHERE expires_at_ms <= ?",
+            vec![now.into()],
+        )?;
+        let changed = if running {
+            let expiry = now + ACTIVE_TTL_MS;
+            let inserted = self.rows(
+                "INSERT OR IGNORE INTO active_runs(session_id,expires_at_ms) VALUES(?,?) RETURNING session_id",
+                vec![sid.into(), expiry.into()],
+            )?;
+            if inserted.is_empty() {
+                self.renew_active(sid, now)?;
+            }
+            !inserted.is_empty()
+        } else {
+            !self
+                .rows(
+                    "DELETE FROM active_runs WHERE session_id=? RETURNING session_id",
+                    vec![sid.into()],
+                )?
+                .is_empty()
+        };
+        if changed {
+            self.advance()?;
+        }
+        Ok(changed)
+    }
+
+    pub fn renew_active(&self, sid: &str, now: i64) -> Result<()> {
+        let expiry = now + ACTIVE_TTL_MS;
+        self.rows(
+            "UPDATE active_runs SET expires_at_ms=? WHERE session_id=? AND expires_at_ms>?",
+            vec![expiry.into(), sid.into(), now.into()],
+        )?;
+        Ok(())
+    }
+
     pub fn changes(&self, after: i64, device: Option<&str>, now: i64) -> Result<Value> {
         if !(0..=MAX_INT).contains(&after) {
             return Err(INVALID);
@@ -58,13 +117,15 @@ impl Db {
             flag(thread, "deleted");
         }
         let rev = self.rev()?;
-        if after == 0
+        if full_sync(after)
             && let Some(id) = device
         {
             self.rows("UPDATE devices SET hydrated=1,last_seen_ms=? WHERE device_id=? AND revoked_at_ms IS NULL",
                 vec![now.into(),id.into()])?;
         }
-        Ok(json!({"rev":rev,"config_items":config,"threads":threads}))
+        Ok(
+            json!({"rev":rev,"config_items":config,"threads":threads,"active_sessions":self.active_sessions(now)?}),
+        )
     }
 
     pub fn thread_count(&self) -> Result<Value> {

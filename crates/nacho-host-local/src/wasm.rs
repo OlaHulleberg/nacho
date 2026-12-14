@@ -269,6 +269,7 @@ pub struct WasmPluginInstance {
 }
 
 enum ConcurrentAction {
+    PooledOnly,
     Serialized(String),
     Unserialized,
 }
@@ -323,10 +324,14 @@ impl WasmPluginInstance {
             return None;
         }
         let update_provider = service.starts_with(nacho_contracts::services::UPDATE_PROVIDER_PREFIX);
-        let runtime_read = service.starts_with(nacho_contracts::services::RUNTIME_PREFIX)
-            && methods.contains(&method);
-        if runtime_read {
-            return Some(ConcurrentAction::Unserialized);
+        let runtime = service == nacho_contracts::services::RUNTIMES
+            || service.starts_with(nacho_contracts::services::RUNTIME_PREFIX);
+        if runtime && methods.contains(&method) {
+            return Some(if matches!(method, "run_turn" | "resume") {
+                ConcurrentAction::PooledOnly
+            } else {
+                ConcurrentAction::Unserialized
+            });
         }
         if !update_provider && !self.parallel_actions.load(Ordering::Acquire) {
             return None;
@@ -642,6 +647,9 @@ impl PluginInstance for WasmPluginInstance {
             let _action = match &concurrent {
                 Some(ConcurrentAction::Serialized(id)) => {
                     Some(self.action_lock(id.clone()).lock_owned().await)
+                }
+                Some(ConcurrentAction::PooledOnly) => {
+                    return self.invoke_reentrant(caller, service, method, input).await;
                 }
                 Some(ConcurrentAction::Unserialized) | None => None,
             };

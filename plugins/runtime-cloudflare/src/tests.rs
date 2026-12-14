@@ -24,6 +24,11 @@ use crate::provision;
 struct FakeHost {
     active_work: Mutex<usize>,
     timers: Mutex<Vec<Value>>,
+    watches: Mutex<Vec<Value>>,
+    unwatches: Mutex<Vec<Value>>,
+    writer: Mutex<Option<String>>,
+    racing_writer: Mutex<bool>,
+    trace: Mutex<Vec<(String, Value)>>,
     replayed: Mutex<Vec<String>>,
     deployment_log: Mutex<Vec<Value>>,
     store: Mutex<BTreeMap<(String, String), Value>>,
@@ -89,6 +94,7 @@ impl FakeHost {
             ("service.ui.shell", "register_slot_provider" | "unregister_plugin") => Ok(Value::Null),
             (services::ENV, "read_env_key") => self.read_env_key(input),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
+            (services::HTTP, "watch" | "unwatch" | "stream_state") => self.watch(method, input),
             (services::HTTP, "request") => self.http_request(input),
             (services::HTTP, "replay_session") => {
                 self.replayed.lock().unwrap().push(input["session_id"].as_str().unwrap().into());
@@ -96,6 +102,28 @@ impl FakeHost {
             }
             (services::HTTP, "request_stream") => self.http_stream(input),
             _ => Err(HostError::new("unknown", "unknown call")),
+        }
+    }
+
+    fn watch(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        let writer = self.writer.lock().unwrap();
+        match method {
+            "stream_state" => {
+                let active = self.stored("runtime_cf", "watch:turn");
+                Ok(json!({
+                    "active_stream":writer.as_ref().is_some_and(|id| input["session_id"] == *id),
+                    "active_watch":active.is_some_and(|w| w["session"] == input["session_id"] && w["generation"].is_number())
+                }))
+            }
+            "unwatch" => {
+                self.unwatches.lock().unwrap().push(input);
+                Ok(json!({"cancelled":true}))
+            }
+            _ => {
+                let mut watches = self.watches.lock().unwrap();
+                watches.push(input);
+                Ok(json!({"generation":watches.len(),"active_writer":*self.racing_writer.lock().unwrap()}))
+            }
         }
     }
 
@@ -302,11 +330,15 @@ impl Host for FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(format!("{service}.{method}"));
+        if matches!(method, "kv_put" | "kv_compare_put" | "watch" | "replay_session" | "refresh_repos") {
+            self.trace.lock().unwrap().push((method.into(), input.clone()));
+        }
         let result = self.handle(service, method, input);
         Box::pin(async move { result })
     }
 
-    fn emit<'a>(&'a self, topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.trace.lock().unwrap().push((topic.into(), data));
         self.emitted
             .lock()
             .unwrap_or_else(|error| error.into_inner())

@@ -419,7 +419,7 @@ fn timers_debounce_owned_events_and_cancel_on_sign_out() {
     let host = enrolled();
     block_on(api::mount(&host)).unwrap();
     for topic in [topics::UI_UPDATED, topics::GITHUB_UPDATED] {
-        block_on(api::handle_event(&host, topic)).unwrap();
+        block_on(api::handle_event(&host, topic, Value::Null)).unwrap();
     }
     let timers = host.timers.lock().unwrap().clone();
     assert_eq!(timers[0]["delay_ms"], 30_000);
@@ -428,7 +428,7 @@ fn timers_debounce_owned_events_and_cancel_on_sign_out() {
     assert_eq!(timers[1]["timer_id"], timers[2]["timer_id"]);
     assert_eq!(timers[1]["owner_plugin_id"], ID);
     dispatch(&host, "sign_out", Value::Null).unwrap();
-    block_on(api::handle_event(&host, topics::UI_UPDATED)).unwrap();
+    block_on(api::handle_event(&host, topics::UI_UPDATED, Value::Null)).unwrap();
     assert_eq!(host.timers.lock().unwrap().len(), 3);
     assert!(
         host.calls()
@@ -473,6 +473,7 @@ fn replay_is_eager_for_five_then_lazy_and_keeps_cursors_on_domain_change() {
     block_on(api::handle_event(
         &host,
         "runtime_cloudflare.profile_sync_push",
+        Value::Null,
     ))
     .unwrap();
     assert_eq!(host.replayed.lock().unwrap().last().unwrap(), "s1");
@@ -488,6 +489,7 @@ fn replay_is_eager_for_five_then_lazy_and_keeps_cursors_on_domain_change() {
     block_on(api::handle_event(
         &host,
         "runtime_cloudflare.profile_sync_pull",
+        Value::Null,
     ))
     .unwrap();
     assert!(
@@ -515,6 +517,13 @@ fn sync_notifies_runtime_consumers_when_only_the_summary_changes() {
             "rev":1,"config_items":[],"threads":[],"summary":{"boat_ready":ready}
         })));
         dispatch(&host, "sync_now", Value::Null).unwrap();
-        assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned(); count]);
+        let trace = host.trace.lock().unwrap();
+        let notifications = trace.iter().filter(|(topic, data)| {
+            topic == topics::UI_UPDATED && data["pool_changed"] == true
+        });
+        assert_eq!(notifications.count(), count);
     }
 }
+
+#[path = "tests_watch.rs"]
+mod watch;

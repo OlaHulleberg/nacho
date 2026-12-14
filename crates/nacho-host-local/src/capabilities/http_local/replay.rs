@@ -8,22 +8,39 @@ use nacho_contracts::session::{
 const PAGE_SIZE: usize = 256;
 
 pub(super) struct Replay<'a> {
-    pub http: &'a LocalHttpPlugin,
+    pub client: &'a reqwest::Client,
     pub request: SessionReplayReq,
 }
 
 impl<'a> Replay<'a> {
-    pub fn for_stream(http: &'a LocalHttpPlugin, req: &HttpStreamReq) -> Option<Self> {
+    pub fn for_stream(client: &'a reqwest::Client, req: &HttpStreamReq) -> Option<Self> {
         if req.protocol != "nacho-turn" {
             return None;
         }
-        let (base, _) = req.url.strip_suffix("/stream")?.rsplit_once('/')?;
+        Self::from_stream_url(client, &req.session_id, &req.url, &req.headers)
+    }
+
+    pub fn for_watch(client: &'a reqwest::Client, req: &HttpWatchReq) -> Option<Self> {
+        Self::from_stream_url(client, req.session_id.as_deref()?, &req.url, &req.headers)
+    }
+
+    fn from_stream_url(
+        client: &'a reqwest::Client,
+        session_id: &str,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Option<Self> {
+        let mut url = reqwest::Url::parse(url).ok()?;
+        url.set_query(None);
+        url.set_fragment(None);
+        let (base, _) = url.path().strip_suffix("/stream")?.rsplit_once('/')?;
+        url.set_path(&format!("{base}/events"));
         Some(Self {
-            http,
+            client,
             request: SessionReplayReq {
-                session_id: req.session_id.clone(),
-                url: format!("{base}/events"),
-                headers: req.headers.clone(),
+                session_id: session_id.to_owned(),
+                url: url.into(),
+                headers: headers.clone(),
             },
         })
     }
@@ -84,7 +101,7 @@ impl<'a> Replay<'a> {
         Ok(cursor)
     }
 
-    async fn read_until(
+    pub(super) async fn read_until(
         &self,
         ctx: &Context,
         sid: &str,
@@ -138,9 +155,7 @@ impl<'a> Replay<'a> {
         if sid != req.session_id {
             url.query_pairs_mut().append_pair("child", sid);
         }
-        let response = self
-            .http
-            .build_request("GET", url.as_str(), &req.headers, None)?
+        let response = LocalHttpPlugin::build_request(self.client, "GET", url.as_str(), &req.headers, None)?
             .timeout(Duration::from_secs(15))
             .send()
             .await

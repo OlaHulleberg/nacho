@@ -1,0 +1,226 @@
+use super::*;
+use crate::cancel::local_writer;
+use nacho_contracts::session::SessionMeta;
+use std::collections::BTreeSet;
+
+async fn status(host: &impl Host, id: &str) -> Result<Value, HostError> {
+    Ok(store::get(host, "loop_status", id)
+        .await?
+        .unwrap_or_default())
+}
+
+async fn assigned(host: &impl Host, id: &str) -> Result<bool, HostError> {
+    Ok(store::get::<String, _>(host, "runtime_threads", id)
+        .await?
+        .as_deref()
+        == Some(RUNTIME_ID))
+}
+
+async fn update(host: &impl Host, id: &str, old: Value, running: bool) -> Result<bool, HostError> {
+    let next = if running {
+        let mut next = if old["running"] == true {
+            old.clone()
+        } else {
+            json!({"running":true,"step":0})
+        };
+        next["owner"] = json!("remote");
+        next
+    } else {
+        json!({"running":false,"step":0,"detail":null})
+    };
+    if next == old {
+        return Ok(false);
+    }
+    let req = json!({"namespace":"loop_status","key":id,"expected":old,"value":next});
+    let changed = host.call(services::STORAGE, "kv_compare_put", req).await? == true;
+    if changed && !running {
+        for ns in ["loop_stream", "exec_stream"] {
+            store::delete(host, ns, id).await;
+        }
+    }
+    Ok(changed)
+}
+
+pub(super) async fn hint(host: &impl Host, id: &str, running: bool) -> Result<bool, HostError> {
+    if !assigned(host, id).await? {
+        return Ok(false);
+    }
+    let old = status(host, id).await?;
+    if old["owner"] == "local" && old["running"] == true || local_writer(host, id, &old).await {
+        return Ok(false);
+    }
+    if old["owner"] != "remote"
+        && (old["running"] == true || !running)
+        && Watch::read(host, TURN).await?.session.as_deref() != Some(id)
+    {
+        return Ok(false);
+    }
+    update(host, id, old, running).await
+}
+
+pub(in crate::profile_sync) async fn apply_active(
+    host: &impl Host,
+    sessions: &Value,
+) -> Result<bool, HostError> {
+    let Some(ids) = sessions.as_array() else {
+        return Ok(false);
+    };
+    let active: BTreeSet<_> = ids.iter().filter_map(Value::as_str).collect();
+    let watched = Watch::read(host, TURN).await?.session;
+    let mut changed = false;
+    for (id, state) in collections::list(host, "loop_status").await? {
+        if (state["owner"] == "remote" || watched.as_ref() == Some(&id))
+            && !active.contains(id.as_str())
+        {
+            changed |= hint(host, &id, false).await?;
+        }
+    }
+    for id in active {
+        changed |= hint(host, id, true).await?;
+    }
+    Ok(changed)
+}
+
+async fn selected(host: &impl Host) -> Result<Option<String>, HostError> {
+    let studio = store::get::<Value, _>(host, "ui_state", "studio")
+        .await?
+        .unwrap_or_default();
+    let Some(mut id) = studio["selected_session_id"]
+        .as_str()
+        .filter(|_| studio["active_view"] == "chat")
+        .map(str::to_owned)
+    else {
+        return Ok(None);
+    };
+    for _ in 0..8 {
+        let Some(meta) = store::get::<SessionMeta, _>(host, "sessions", &id).await? else {
+            break;
+        };
+        if !meta.is_subagent() {
+            break;
+        }
+        let Some(parent) = meta.parent_session_id else {
+            break;
+        };
+        id = parent;
+    }
+    Ok(Some(id))
+}
+
+async fn desired(host: &impl Host, watch: &Watch) -> Result<Option<String>, HostError> {
+    let Some(id) = selected(host).await? else {
+        return Ok(None);
+    };
+    if !assigned(host, &id).await? {
+        return Ok(None);
+    }
+    let state = status(host, &id).await?;
+    let remote = state["owner"] == "remote"
+        || state["owner"].is_null() && watch.session.as_ref() == Some(&id);
+    if remote && state["running"] == true && !local_writer(host, &id, &state).await {
+        return Ok(Some(id));
+    }
+    Ok(None)
+}
+
+pub(in crate::profile_sync) async fn reconcile(
+    host: &impl Host,
+    c: &CloudflareConfig,
+) -> Result<(), HostError> {
+    attach(host, c, Watch::read(host, TURN).await?, false).await
+}
+
+pub(super) async fn remember(host: &impl Host, id: &str) -> Result<(), HostError> {
+    let state = status(host, id).await?;
+    if state["running"] == true
+        && state["owner"].is_null()
+        && assigned(host, id).await?
+        && !local_writer(host, id, &state).await
+    {
+        update(host, id, state, true).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn attach(
+    host: &impl Host,
+    c: &CloudflareConfig,
+    mut watch: Watch,
+    retry: bool,
+) -> Result<(), HostError> {
+    let next = desired(host, &watch).await?;
+    if next == watch.session {
+        if !retry {
+            return Ok(());
+        }
+    } else if let Some(old) = &watch.session {
+        remember(host, old).await?;
+        watch.stop(host, TURN).await;
+        watch = Watch::default();
+    }
+    let Some(id) = next else { return Ok(()) };
+    watch.session = Some(id.clone());
+    watch
+        .start(
+            host,
+            HttpWatchReq {
+                key: TURN.into(),
+                transport: HttpWatchTransport::Sse,
+                url: api::worker_endpoint(c, &id, "turn/stream"),
+                headers: api::auth_headers(c),
+                session_id: Some(id),
+                protocol: Some("nacho-turn".into()),
+            },
+        )
+        .await
+}
+
+pub(super) async fn closed(
+    host: &impl Host,
+    c: &CloudflareConfig,
+    watch: Watch,
+    data: &Value,
+) -> Result<(), HostError> {
+    let Some(id) = watch.session.as_deref() else {
+        return Ok(());
+    };
+    if data["reason"] == "superseded" {
+        store::delete(host, NAMESPACE, "watch:turn").await;
+        return Ok(());
+    }
+    if matches!(data["terminal"].as_str(), Some("done" | "error" | "idle")) {
+        let _ = replay::catch_up(host, c, id).await;
+        if Watch::read(host, TURN).await?.generation == watch.generation {
+            hint(host, id, false).await?;
+            store::delete(host, NAMESPACE, "watch:turn").await;
+            emit_pull(host).await?;
+        }
+    } else if desired(host, &watch).await? == watch.session {
+        watch.backoff(host, TURN).await?;
+    } else {
+        remember(host, id).await?;
+        store::delete(host, NAMESPACE, "watch:turn").await;
+        reconcile(host, c).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn busy(host: &impl Host, c: &CloudflareConfig, id: &str) {
+    store::delete(host, "loop_pending_user", id).await;
+    if local_writer(host, id, &Value::Null).await
+        || !api::load_config(host)
+            .await
+            .is_ok_and(|saved| saved.worker_url == c.worker_url && saved.device_id == c.device_id)
+    {
+        return;
+    }
+    if let Ok(watch) = Watch::read(host, TURN).await
+        && watch.session.as_deref() == Some(id)
+    {
+        watch.stop(host, TURN).await;
+    }
+    let running = json!({"owner":"remote","running":true,"step":0});
+    let _ = store::put(host, "loop_status", id, &running).await;
+    let _ = reconcile(host, c).await;
+    let _ = emit_pull(host).await;
+}

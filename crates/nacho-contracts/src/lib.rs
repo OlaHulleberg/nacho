@@ -42,6 +42,7 @@ pub mod services {
 }
 
 pub mod topics {
+    pub const HTTP_WATCH_PREFIX: &str = "http.watch.";
     pub const SESSION_EVENT: &str = "session.event";
     pub const AGENT_STEP: &str = "agent.step";
     pub const AGENT_SYSTEM_PROMPT: &str = "agent.system_prompt";
