@@ -134,7 +134,7 @@ async fn apply_index<H: Host>(
 }
 
 async fn sync_sources<H: Host>(host: &H, ids: &[String]) -> Result<(), HostError> {
-    emit_updated(host).await?;
+    emit_progress(host).await?;
     if ids.len() > 1 && sync_sources_parallel(host, ids).await? {
         return Ok(());
     }

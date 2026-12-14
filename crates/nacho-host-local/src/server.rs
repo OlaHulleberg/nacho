@@ -92,6 +92,7 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
 
 fn update_policy(policy: DispatchPolicy) -> DispatchPolicy {
     policy
+        .with_method_class(services::PLUGIN_REPOS, "operations", CallClass::Interactive)
         .with_default_method_class("check", CallClass::LongRunning)
         .with_default_method_class("check_now", CallClass::LongRunning)
         .with_default_method_class("update_components", CallClass::LongRunning)
@@ -123,6 +124,9 @@ pub(crate) fn concurrent_wasm_methods(
             "list_sessions",
             "get_events",
         ];
+    }
+    if service == services::PLUGIN_REPOS {
+        return &["operations"];
     }
     if service == services::PROVIDERS {
         return &[

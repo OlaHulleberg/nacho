@@ -3,7 +3,7 @@ use crate::{
     host::{Host, HostError, decode, encode},
     manifest::ID,
 };
-use nacho_contracts::{services, topics};
+use nacho_contracts::{protocol::CallProgressReq, services, topics};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -27,6 +27,7 @@ pub(crate) struct State {
     pub page: Page,
     pub entry: Option<String>,
     pub account: Value,
+    #[serde(skip)]
     pub progress: Option<String>,
     pub error: Option<String>,
     pub use_cli: bool,
@@ -58,7 +59,7 @@ impl State {
             return None;
         }
         let saved = get(host, "flow").await.ok()?;
-        let state: Self = if saved.is_null() {
+        let mut state: Self = if saved.is_null() {
             Self::default()
         } else {
             decode(saved).ok()?
@@ -71,11 +72,32 @@ impl State {
         } else if !unconfigured(host).await.ok()? {
             return None;
         }
+        state.progress = host
+            .call(services::KERNEL_CONTROL, "call_progress", Value::Null)
+            .await
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned));
         Some((state, plugins))
     }
 
     pub async fn save(&self, host: &impl Host) -> Result<(), HostError> {
         put(host, "flow", encode(self)?).await?;
+        let request = self
+            .progress
+            .as_ref()
+            .map(|progress| CallProgressReq {
+                value: Some(json!(progress)),
+                on_drop: Some(topics::UI_SLOT_UPDATED.into()),
+                event: slot_update(),
+            })
+            .unwrap_or_default();
+        let _ = host
+            .call(
+                services::KERNEL_CONTROL,
+                "set_call_progress",
+                encode(&request)?,
+            )
+            .await;
         notify(host).await
     }
 }
@@ -127,12 +149,12 @@ async fn put(host: &impl Host, key: &str, value: Value) -> Result<(), HostError>
     Ok(())
 }
 
+fn slot_update() -> Value {
+    json!({"plugin_id":ID,"slot_id":"startup"})
+}
+
 async fn notify(host: &impl Host) -> Result<(), HostError> {
-    host.emit(
-        topics::UI_SLOT_UPDATED,
-        json!({"plugin_id":ID,"slot_id":"startup"}),
-    )
-    .await
+    host.emit(topics::UI_SLOT_UPDATED, slot_update()).await
 }
 
 pub(crate) async fn select(host: &impl Host, runtime: &str) -> Result<(), HostError> {
