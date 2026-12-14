@@ -3201,101 +3201,203 @@ button {
   position: fixed;
   inset: 0;
   z-index: 400;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  padding: max(24px, env(safe-area-inset-top)) 24px max(24px, env(safe-area-inset-bottom));
-  background: rgba(0, 0, 0, 0.8);
-  animation: n-fade-in 0.16s ease both;
-  touch-action: pan-y;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--nacho-canvas) 96%, transparent);
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  overscroll-behavior: contain;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .n-lightbox {
+    animation: n-fade-in 140ms ease both;
+  }
 }
 
 .n-lightbox-stage {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 16px;
-  max-width: 100%;
-  min-height: 0;
+  position: absolute;
+  inset: 72px 24px;
+  touch-action: none;
+  overscroll-behavior: contain;
+}
+
+.n-lightbox[data-zoomed="true"] .n-lightbox-stage {
+  overflow: hidden;
+}
+
+.n-lightbox.is-gallery .n-lightbox-stage {
+  inset-inline: 64px;
 }
 
 .n-lightbox-frame {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: max-content;
+  transform-origin: 0 0;
   overflow: hidden;
-  border: 1px solid var(--nacho-border-strong);
-  border-radius: 12px;
-  background: var(--nacho-card);
-  box-shadow: var(--n-shadow-lg);
-  animation: n-scale-in 0.2s var(--n-ease) both;
+  background: var(--nacho-panel);
+  border-radius: calc(6 * var(--lb-unit));
+  outline: var(--lb-unit) solid var(--nacho-border);
+  box-shadow: var(--n-shadow-md);
+  visibility: hidden;
+}
+
+.n-lightbox[data-ready="true"] .n-lightbox-frame {
+  visibility: visible;
 }
 
 .n-lightbox-frame img {
   display: block;
-  max-width: min(960px, calc(100vw - 148px));
-  max-height: min(640px, calc(var(--n-vvh, 100dvh) - 140px));
-  object-fit: contain;
+  max-width: none;
+  max-height: none;
+  -webkit-user-drag: none;
+}
+
+.n-lightbox-error {
+  display: none;
+  height: 100%;
+  place-items: center;
+  font-size: 12px;
+  color: var(--nacho-muted);
+}
+
+.n-lightbox[data-failed="true"] .n-lightbox-error {
+  display: grid;
+}
+
+.n-lightbox[data-zoomed="true"] .n-lightbox-frame {
+  cursor: grab;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.n-lightbox[data-dragging="true"],
+.n-lightbox[data-dragging="true"] .n-lightbox-frame {
+  cursor: grabbing;
+}
+
+.n-lightbox-caption {
+  position: absolute;
+  left: 24px;
+  top: 36px;
+  transform: translateY(-50%);
+  display: flex;
+  max-width: calc(100% - 100px);
+  white-space: nowrap;
+  overflow: hidden;
+  color: var(--nacho-text);
+  font: 12px/16px var(--n-font);
+  opacity: 0.8;
+}
+
+.n-lightbox-caption > :first-child {
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.n-lightbox-details {
+  white-space: pre;
+  flex: none;
+  color: var(--nacho-muted);
+}
+
+.n-lightbox-caption:hover {
+  opacity: 1;
 }
 
 .n-lightbox-btn {
   display: flex;
-  flex-shrink: 0;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
+  width: 32px;
+  height: 32px;
   padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.19);
+  border: 0;
   border-radius: 99px;
-  background: rgba(20, 20, 24, 0.8);
-  color: #ffffff;
+  background: transparent;
+  color: var(--nacho-muted);
   cursor: pointer;
-  transition: background-color 100ms var(--n-ease), border-color 100ms var(--n-ease);
 }
 
-@media (any-hover: hover), not all and (pointer: coarse) {
-  .n-lightbox-btn:hover {
-    border-color: rgba(255, 255, 255, 0.4);
-    background: rgba(34, 34, 42, 0.91);
+.n-lightbox-btn:disabled,
+.n-lightbox[data-dragging="true"] > .n-lightbox-chrome {
+  opacity: 0.35;
+  cursor: inherit;
+}
+
+@media (any-hover: hover) {
+  .n-lightbox-btn:enabled:hover {
+    color: var(--nacho-text);
+    background: var(--nacho-hover);
   }
+}
+
+.n-lightbox-btn:enabled:active {
+  background: var(--nacho-pressed);
 }
 
 .n-lightbox-close {
   position: absolute;
-  top: calc(18px + env(safe-area-inset-top));
-  right: calc(20px + env(safe-area-inset-right));
+  top: 20px;
+  right: 20px;
+  width: 36px;
+  height: 36px;
 }
 
-.n-lightbox-caption {
-  max-width: 100%;
-  padding: 4px 12px;
-  overflow: hidden;
-  border-radius: 8px;
-  background: rgba(0, 0, 0, 0.6);
-  font-size: 12px;
-  line-height: 16px;
-  color: #ffffff;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.n-lightbox-prev,
+.n-lightbox-next {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 40px;
+  height: 40px;
 }
 
-@media (max-width: 639.98px) {
-  .n-lightbox-frame img {
-    max-width: calc(100vw - 32px);
+.n-lightbox-prev {
+  left: 12px;
+}
+
+.n-lightbox-next {
+  right: 12px;
+}
+
+.n-lightbox-hud {
+  position: absolute;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  height: 40px;
+  padding: 4px;
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--nacho-card) 96%, transparent);
+  box-shadow: inset 0 0 0 1px var(--nacho-border-strong), var(--n-shadow-md);
+}
+
+.n-lightbox-actual {
+  width: 60px;
+  font: 500 12px/1 var(--n-mono);
+}
+
+.n-lightbox-hud > span {
+  width: 1px;
+  height: 16px;
+  margin-inline: 4px;
+  background: var(--nacho-border);
+}
+
+@media (pointer: coarse), (max-width: 639.98px) {
+  .n-lightbox-btn {
+    min-width: 44px;
+    height: 44px;
   }
 
-  .n-lightbox-prev,
-  .n-lightbox-next {
-    position: absolute;
-    bottom: calc(22px + env(safe-area-inset-bottom));
-  }
-
-  .n-lightbox-prev {
-    left: 20px;
-  }
-
-  .n-lightbox-next {
-    right: 20px;
+  .n-lightbox-hud {
+    height: 52px;
+    border-radius: 26px;
   }
 }
 

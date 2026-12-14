@@ -249,7 +249,7 @@ pub fn render_image_node(
     }
     let state = resolve_image_source(rctx, &spec, source);
     match state {
-        RemoteImageState::Ready(image) => render_ready_image(rctx, &spec, image),
+        RemoteImageState::Ready(image) => render_ready_image(rctx, &spec, image, source, path),
         RemoteImageState::Loading => render_placeholder(&spec, rctx.palette, false),
         RemoteImageState::Failed => render_placeholder(&spec, rctx.palette, true),
     }
@@ -396,6 +396,8 @@ fn render_ready_image(
     rctx: &mut RenderCtx<'_, '_>,
     spec: &ImageRenderSpec<'_>,
     image: Arc<Image>,
+    source: &ImageSourceSpec,
+    path: &str,
 ) -> AnyElement {
     let mut el = img(Arc::clone(&image))
         .object_fit(to_object_fit(spec.fit))
@@ -411,7 +413,17 @@ fn render_ready_image(
     if let Some(r) = spec.radius {
         el = el.rounded(px(f32::from(r)));
     }
-    wrap_image(rctx, spec, image, el.into_any_element())
+    let mut original = image;
+    if spec.lightbox
+        && spec.fit == ImageFit::Cover
+        && spec.height.is_some()
+        && original.format == ImageFormat::Png
+        && matches!(source, ImageSourceSpec::Base64 { .. })
+        && let RemoteImageState::Ready(unscaled) = unscaled_source(rctx, spec, source, path)
+    {
+        original = unscaled;
+    }
+    wrap_image(rctx, spec, original, el.into_any_element())
 }
 
 fn wrap_image(

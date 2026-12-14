@@ -82,6 +82,7 @@ const ICONS = {
   "message-square": "path|d=M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z",
   "message-square-plus": "path|d=M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z;path|d=M12 8v6;path|d=M9 11h6",
   "minimize": "path|d=M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3",
+  "minus": "path|d=M5 12h14",
   "monitor": "rect|width=20|height=14|x=2|y=3|rx=2;line|x1=8|x2=16|y1=21|y2=21;line|x1=12|x2=12|y1=17|y2=21",
   "moon": "path|d=M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401",
   "orbit": "path|d=M20.341 6.484A10 10 0 0 1 10.266 21.85;path|d=M3.659 17.516A10 10 0 0 1 13.74 2.152;circle|cx=12|cy=12|r=3;circle|cx=19|cy=5|r=2;circle|cx=5|cy=19|r=2",

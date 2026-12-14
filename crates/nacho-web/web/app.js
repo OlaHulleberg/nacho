@@ -4,6 +4,8 @@ import { applyPatchOps } from "./patch.js";
 import { deepEqual, patchChildren, renderNode } from "./render/index.js";
 import { EMPTY_PLAN, collectHoverGroups, planLayout } from "./render/layout.js";
 import { focusStack, renderOverlayLayer } from "./render/overlays.js";
+import { LightboxViewport, lightboxKey } from "./lightbox.js";
+import { lightboxCommand } from "./render/lightbox.js";
 import { handleDropdownKey } from "./render/dropdown.js";
 import { spinner, syncPlayback } from "./render/content.js";
 import { RefreshGate } from "./transport.js";
@@ -149,7 +151,8 @@ export function boot(transport, options = {}) {
     openLightbox: (entries, index) => {
       state.dropdown = null;
       state.contextMenu = null;
-      state.lightbox = { entries, index };
+      state.lightbox?.binding?.dispose();
+      state.lightbox = { entries, index, view: new LightboxViewport() };
       schedule(true);
     },
     closeDrawers: () => {
@@ -428,13 +431,11 @@ export function boot(transport, options = {}) {
       return;
     }
     if (state.lightbox) {
-      const total = state.lightbox.entries.length;
-      if (event.key === "Escape") state.lightbox = null;
-      else if (event.key === "ArrowLeft" && total > 1) state.lightbox.index = (state.lightbox.index - 1 + total) % total;
-      else if (event.key === "ArrowRight" && total > 1) state.lightbox.index = (state.lightbox.index + 1) % total;
-      else return;
-      event.preventDefault();
-      schedule(true);
+      const command = lightboxKey(event);
+      if (command) {
+        event.preventDefault();
+        lightboxCommand(ctx, command);
+      }
       return;
     }
     if (state.contextMenu && event.key === "Escape") {
@@ -498,6 +499,7 @@ export function boot(transport, options = {}) {
         for (const item of images) URL.revokeObjectURL(item.url);
       }
       syncPlayback(mount);
+      state.lightbox?.binding?.dispose();
       focus.destroy();
       reduced.removeEventListener("change", settleMotion);
       unsubscribe();

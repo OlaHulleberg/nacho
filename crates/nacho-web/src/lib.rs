@@ -23,7 +23,7 @@ macro_rules! embed {
     };
 }
 
-const FILES: [(&str, &str, &[u8]); 23] = [
+const FILES: [(&str, &str, &[u8]); 25] = [
     embed!("index.html", HTML),
     embed!("styles.css", CSS),
     embed!("app.js", JS),
@@ -35,6 +35,8 @@ const FILES: [(&str, &str, &[u8]); 23] = [
     embed!("markdown.js", JS),
     embed!("keybindings.js", JS),
     embed!("mobile.js", JS),
+    embed!("lightbox.js", JS),
+    embed!("render/lightbox.js", JS),
     embed!("render/h.js", JS),
     embed!("render/motion.js", JS),
     embed!("render/index.js", JS),
@@ -103,6 +105,8 @@ mod tests {
 
     #[test]
     fn modules_and_bundled_images_resolve_with_types() {
+        assert_eq!(asset("lightbox.js").unwrap().content_type, JS);
+        assert_eq!(asset("render/lightbox.js").unwrap().content_type, JS);
         assert_eq!(asset("app.js").unwrap().content_type, JS);
         assert_eq!(asset("/render/layout.js").unwrap().content_type, JS);
         assert_eq!(asset("styles.css").unwrap().content_type, CSS);

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use gpui::{
-    AnyElement, App, Context, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    AnyElement, Context, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
     MouseButton, ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _,
     Styled as _, StyledImage as _, Window, div, img, px, rgba,
 };
@@ -14,7 +14,6 @@ use gpui_component::{Icon, h_flex, v_flex};
 use nacho_contracts::file_store::AttachmentRef;
 use nacho_contracts::llm::ImageAttachment;
 
-use crate::app::NachoApp;
 use crate::assets::resolve_icon_path;
 use crate::theme::NachoPalette;
 use crate::ui_renderer::RenderCtx;
@@ -44,12 +43,6 @@ pub struct LightboxEntry {
     pub name: String,
     pub size_bytes: u64,
     pub image: Arc<Image>,
-}
-
-#[derive(Clone)]
-pub struct LightboxState {
-    pub images: Vec<LightboxEntry>,
-    pub index: usize,
 }
 
 #[derive(Clone)]
@@ -677,144 +670,6 @@ pub fn render_image_gallery(
         .items_center()
         .gap_2()
         .children(cells)
-        .into_any_element()
-}
-
-pub fn render_lightbox_overlay(
-    state: &LightboxState,
-    palette: NachoPalette,
-    cx: &mut Context<'_, NachoApp>,
-) -> AnyElement {
-    let total = state.images.len();
-    let idx = state.index.min(total.saturating_sub(1));
-    let Some(entry) = state.images.get(idx) else {
-        return div().into_any_element();
-    };
-    let caption = if total > 1 {
-        format!("{} ({}/{})", entry.name, idx + 1, total)
-    } else {
-        format!("{} · {}", entry.name, format_bytes(entry.size_bytes))
-    };
-    let close_btn = lightbox_icon_btn("lightbox-close", "x", cx.listener(|this, _, _, cx| {
-        cx.stop_propagation();
-        this.close_lightbox(cx);
-    }));
-    let body = lightbox_stage(entry, total, palette, cx);
-    div()
-        .id("image-lightbox-backdrop")
-        .absolute()
-        .inset_0()
-        .bg(rgba(0x000000CC))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .p_6()
-        .on_mouse_down(MouseButton::Left, |_, window, _| {
-            window.prevent_default();
-        })
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.close_lightbox(cx);
-        }))
-        .child(div().absolute().top(px(18.)).right(px(20.)).child(close_btn))
-        .child(
-            v_flex()
-                .items_center()
-                .gap_3()
-                .max_w_full()
-                .max_h_full()
-                .child(body)
-                .child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .rounded(px(8.))
-                        .bg(rgba(0x00000099))
-                        .text_xs()
-                        .text_color(gpui::white())
-                        .child(caption),
-                ),
-        )
-        .into_any_element()
-}
-
-fn lightbox_stage(
-    entry: &LightboxEntry,
-    total: usize,
-    palette: NachoPalette,
-    cx: &mut Context<'_, NachoApp>,
-) -> AnyElement {
-    let mut row = h_flex().items_center().justify_center().gap_4();
-    if total > 1 {
-        row = row.child(lightbox_icon_btn(
-            "lightbox-prev",
-            "chevron-left",
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.step_lightbox(-1, cx);
-            }),
-        ));
-    }
-    row = row.child(
-        div()
-            .id("lightbox-image-frame")
-            .rounded(px(12.))
-            .overflow_hidden()
-            .bg(palette.card)
-            .border_1()
-            .border_color(palette.border_strong)
-            .shadow_lg()
-            .max_w(px(960.))
-            .max_h(px(640.))
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                img(entry.image.clone())
-                    .max_w(px(960.))
-                    .max_h(px(640.))
-                    .object_fit(ObjectFit::Contain),
-            ),
-    );
-    if total > 1 {
-        row = row.child(lightbox_icon_btn(
-            "lightbox-next",
-            "chevron-right",
-            cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.step_lightbox(1, cx);
-            }),
-        ));
-    }
-    row.into_any_element()
-}
-
-fn lightbox_icon_btn(
-    id: &'static str,
-    icon_name: &str,
-    handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .size(px(34.))
-        .rounded(px(99.))
-        .bg(rgba(0x141418CC))
-        .border_1()
-        .border_color(rgba(0xFFFFFF30))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(|s| s.bg(rgba(0x22222AE8)).border_color(rgba(0xFFFFFF66)))
-        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-            window.prevent_default();
-            cx.stop_propagation();
-        })
-        .on_click(handler)
-        .child(
-            Icon::empty()
-                .path(resolve_icon_path(icon_name))
-                .size(px(16.))
-                .text_color(gpui::white()),
-        )
         .into_any_element()
 }
 

@@ -2,7 +2,7 @@ import { cx, h } from "./h.js";
 import { icon } from "../icons.js";
 import { toneFg } from "../theme.js";
 import { renderDropdownMenu } from "./dropdown.js";
-import { formatBytes } from "./content.js";
+import { lightbox } from "./lightbox.js";
 import { DRAWER_BREAKPOINT, swipeHandlers } from "../mobile.js";
 
 /**
@@ -10,7 +10,6 @@ import { DRAWER_BREAKPOINT, swipeHandlers } from "../mobile.js";
  * @typedef {import("./h.js").VElement} VElement
  * @typedef {import("./index.js").RenderCtx} RenderCtx
  * @typedef {import("../state.js").ContextMenuState} ContextMenuState
- * @typedef {import("../state.js").LightboxState} LightboxState
  * @typedef {import("../transport.js").RouteStatus} RouteStatus
  */
 
@@ -104,98 +103,6 @@ function contextMenu(menu, ctx) {
       [sheet ? h("div", { class: "n-sheet-handle", "aria-hidden": "true" }) : null, ...rows],
     ),
   ]);
-}
-
-/**
- * @param {LightboxState} box
- * @param {RenderCtx} ctx
- * @returns {VElement}
- */
-function lightbox(box, ctx) {
-  const total = box.entries.length;
-  const index = Math.min(box.index, total - 1);
-  const entry = box.entries[index];
-  const close = () => {
-    ctx.state.lightbox = null;
-    ctx.requestRender();
-  };
-  /** @param {number} delta */
-  const step = (delta) => {
-    if (!ctx.state.lightbox || total <= 1) return;
-    ctx.state.lightbox.index = (index + delta + total) % total;
-    ctx.requestRender();
-  };
-  const caption =
-    total > 1 ? `${entry.name} (${index + 1}/${total})` : entry.sizeBytes !== undefined ? `${entry.name} · ${formatBytes(entry.sizeBytes)}` : entry.name;
-  /**
-   * @param {string} name
-   * @param {string} label
-   * @param {() => void} action
-   * @param {string} extra
-   */
-  const roundButton = (name, label, action, extra) =>
-    h(
-      "button",
-      {
-        type: "button",
-        class: `n-lightbox-btn ${extra}`,
-        "aria-label": label,
-        title: label,
-        on: {
-          click: (/** @type {MouseEvent} */ event) => {
-            event.stopPropagation();
-            action();
-          },
-        },
-      },
-      icon(name, 16),
-    );
-  const swipeLeft = swipeHandlers("left", () => step(1));
-  const swipeRight = swipeHandlers("right", () => step(-1));
-  return h(
-    "div",
-    {
-      key: "lightbox",
-      class: "n-lightbox",
-      role: "dialog",
-      "aria-modal": "true",
-      "aria-label": entry.name,
-      on: {
-        click: close,
-        pointerdown: (/** @type {PointerEvent} */ event) => {
-          swipeLeft.pointerdown(event);
-          swipeRight.pointerdown(event);
-        },
-        pointerup: (/** @type {PointerEvent} */ event) => {
-          swipeLeft.pointerup(event);
-          swipeRight.pointerup(event);
-        },
-        pointercancel: (/** @type {PointerEvent} */ event) => {
-          swipeLeft.pointercancel(event);
-          swipeRight.pointercancel(event);
-        },
-      },
-      hooks: {
-        create: (el) => {
-          const button = el.querySelector(".n-lightbox-close");
-          if (button instanceof HTMLElement) button.focus({ preventScroll: true });
-        },
-      },
-    },
-    [
-      roundButton("x", "Close", close, "n-lightbox-close"),
-      h("div", { class: "n-lightbox-stage" }, [
-        total > 1 ? roundButton("chevron-left", "Previous image", () => step(-1), "n-lightbox-prev") : null,
-        h(
-          "div",
-          { class: "n-lightbox-frame", on: { click: (/** @type {MouseEvent} */ event) => event.stopPropagation() } },
-          h("img", { key: entry.src, src: entry.src, alt: entry.name }),
-        ),
-        total > 1 ? roundButton("chevron-right", "Next image", () => step(1), "n-lightbox-next") : null,
-      ]),
-      h("div", { class: "n-lightbox-caption" }, caption),
-    ],
-  );
 }
 
 /**
