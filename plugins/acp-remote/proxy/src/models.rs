@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::process::Stdio;
 use std::time::Duration;
 
 use nacho_contracts::acp_remote::{
@@ -7,234 +6,170 @@ use nacho_contracts::acp_remote::{
 };
 use nacho_contracts::llm::ReasoningEffort;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::time::Instant;
 
-use crate::acp_stdio;
-use crate::auth;
+use crate::probe_pool::{ProbeError, ProbeProtocol, ProbeSpec, WarmProbeProcess};
+use crate::state::ProxyState;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) async fn discover_models(
+    state: &ProxyState,
+    harness: &AcpHarnessProfile,
+    force: bool,
+) -> Result<AcpDiscoveredCatalog, String> {
+    let task_state = state.clone();
+    let task_harness = harness.clone();
+    state
+        .probe_cache
+        .get_or_fetch_models(harness, force, move || async move {
+            discover_models_live(&task_state, &task_harness).await
+        })
+        .await
+}
+
+async fn discover_models_live(
+    state: &ProxyState,
     harness: &AcpHarnessProfile,
 ) -> Result<AcpDiscoveredCatalog, String> {
     match &harness.launch.model_discovery {
-        AcpModelDiscovery::AcpSession => discover_acp_session(harness).await,
+        AcpModelDiscovery::AcpSession => discover_acp_session(state, harness).await,
         AcpModelDiscovery::ControlInitialize { args } => {
-            discover_control_initialize(harness, args).await
+            discover_control_initialize(state, harness, args).await
         }
         AcpModelDiscovery::JsonRpcModelList { args } => {
-            discover_jsonrpc_model_list(harness, args).await
-        }
-    }
-}
-
-struct ProbeChild {
-    _child: Child,
-    stdin: ChildStdin,
-    lines: Lines<BufReader<ChildStdout>>,
-    stderr: Option<ChildStderr>,
-}
-
-fn spawn_probe(harness: &AcpHarnessProfile, args: &[String]) -> Result<ProbeChild, String> {
-    let extra = &harness.launch.extra_path_dirs;
-    let program = auth::resolve_binary_with(&harness.command, extra);
-    let mut cmd = Command::new(&program);
-    cmd.args(args)
-        .env("PATH", auth::extended_path_with(extra))
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    auth::apply_saved_env(&mut cmd, &harness.id);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn `{}`: {e}", harness.command))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "probe child stdin unavailable".to_owned())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "probe child stdout unavailable".to_owned())?;
-    let stderr = child.stderr.take();
-    Ok(ProbeChild {
-        _child: child,
-        stdin,
-        lines: BufReader::new(stdout).lines(),
-        stderr,
-    })
-}
-
-async fn read_stderr_snippet(stderr: &mut Option<ChildStderr>) -> Option<String> {
-    let mut pipe = stderr.take()?;
-    let mut buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_millis(200), pipe.read_to_end(&mut buf)).await;
-    let text = String::from_utf8_lossy(&buf);
-    text.lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .map(|l| l.trim().chars().take(180).collect())
-}
-
-async fn write_line(stdin: &mut ChildStdin, payload: &Value) -> Result<(), String> {
-    let line = format!("{payload}\n");
-    stdin
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| format!("failed writing probe request: {e}"))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|e| format!("failed flushing probe request: {e}"))
-}
-
-async fn wait_matching(
-    proc: &mut ProbeChild,
-    predicate: impl Fn(&Value) -> bool,
-) -> Result<Value, String> {
-    let future = async {
-        loop {
-            match proc.lines.next_line().await {
-                Ok(Some(raw)) => {
-                    if let Ok(val) = serde_json::from_str::<Value>(&raw)
-                        && predicate(&val)
-                    {
-                        return Ok(val);
-                    }
-                }
-                Ok(None) => {
-                    let detail = read_stderr_snippet(&mut proc.stderr).await;
-                    let msg = match detail {
-                        Some(d) => format!("probe exited early: {d}"),
-                        None => "probe process exited before responding".to_owned(),
-                    };
-                    return Err(msg);
-                }
-                Err(e) => return Err(format!("probe read error: {e}")),
-            }
-        }
-    };
-    match tokio::time::timeout(DISCOVERY_TIMEOUT, future).await {
-        Ok(res) => res,
-        Err(_) => {
-            let detail = read_stderr_snippet(&mut proc.stderr).await;
-            Err(match detail {
-                Some(d) => format!("model discovery timed out: {d}"),
-                None => "model discovery timed out".to_owned(),
-            })
+            discover_jsonrpc_model_list(state, harness, args).await
         }
     }
 }
 
 async fn discover_acp_session(
+    state: &ProxyState,
     harness: &AcpHarnessProfile,
 ) -> Result<AcpDiscoveredCatalog, String> {
     let mut args = harness.launch.base_args.clone();
     args.extend(harness.args.iter().cloned());
-    let mut proc = spawn_probe(harness, &args)?;
-    let init = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": acp_stdio::init_params(),
-    });
-    write_line(&mut proc.stdin, &init).await?;
-    let _ = wait_matching(&mut proc, |v| v.get("id").and_then(Value::as_u64) == Some(1)).await?;
-    let create = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "session/new",
-        "params": { "cwd": "/tmp", "mcpServers": [] },
-    });
-    write_line(&mut proc.stdin, &create).await?;
-    let resp = wait_matching(&mut proc, |v| v.get("id").and_then(Value::as_u64) == Some(2)).await?;
-    if let Some(err) = resp.get("error") {
-        return Err(format!("ACP session/new failed: {err}"));
-    }
-    let result = resp.get("result").cloned().unwrap_or(Value::Null);
-    if let Some(sid) = result.get("sessionId").and_then(Value::as_str) {
-        cleanup_probe_session(&mut proc, sid).await;
-    }
-    Ok(parse_acp_session_catalog(&result))
-}
-
-async fn cleanup_probe_session(proc: &mut ProbeChild, sid: &str) {
-    let close = json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "session/close",
-        "params": { "sessionId": sid },
-    });
-    let _ = write_line(&mut proc.stdin, &close).await;
-    let del = json!({
-        "jsonrpc": "2.0",
-        "id": 4,
-        "method": "session/delete",
-        "params": { "sessionId": sid },
-    });
-    if write_line(&mut proc.stdin, &del).await.is_ok() {
-        let _ = tokio::time::timeout(
-            Duration::from_millis(500),
-            wait_matching(proc, |v| v.get("id").and_then(Value::as_u64) == Some(4)),
-        )
-        .await;
-    }
+    let spec = ProbeSpec {
+        harness,
+        protocol: ProbeProtocol::AcpStdio,
+        args: &args,
+        timeout: DISCOVERY_TIMEOUT,
+    };
+    state
+        .probe_pool
+        .run(spec, |proc, _reused| {
+            Box::pin(async move {
+                let req_id = proc.next_id();
+                let create = json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/new",
+                    "params": {
+                        "cwd": std::env::temp_dir().to_string_lossy().into_owned(),
+                        "mcpServers": []
+                    },
+                });
+                proc.write_line(&create).await?;
+                let resp = proc
+                    .wait_matching(DISCOVERY_TIMEOUT, "model discovery", |v| {
+                        v.get("id").and_then(Value::as_u64) == Some(req_id)
+                    })
+                    .await?;
+                if let Some(err) = resp.get("error") {
+                    return Err(ProbeError::Application(format!("ACP session/new failed: {err}")));
+                }
+                let result = resp.get("result").cloned().unwrap_or(Value::Null);
+                let catalog = parse_acp_session_catalog(&result);
+                if let Some(sid) = result.get("sessionId").and_then(Value::as_str) {
+                    proc.fire_and_forget_acp_cleanup(sid).await;
+                }
+                Ok(catalog)
+            })
+        })
+        .await
 }
 
 async fn discover_control_initialize(
+    state: &ProxyState,
     harness: &AcpHarnessProfile,
     args: &[String],
 ) -> Result<AcpDiscoveredCatalog, String> {
-    let mut proc = spawn_probe(harness, args)?;
-    let req = json!({
-        "type": "control_request",
-        "request_id": "nacho-models",
-        "request": { "subtype": "initialize" },
-    });
-    write_line(&mut proc.stdin, &req).await?;
-    let resp = wait_matching(&mut proc, |v| {
-        v.get("type").and_then(Value::as_str) == Some("control_response")
-            && v.pointer("/response/request_id").and_then(Value::as_str) == Some("nacho-models")
-    })
-    .await?;
-    Ok(parse_control_initialize_catalog(&resp))
+    let spec = ProbeSpec {
+        harness,
+        protocol: ProbeProtocol::ControlStream,
+        args,
+        timeout: DISCOVERY_TIMEOUT,
+    };
+    state
+        .probe_pool
+        .run(spec, |proc, reused| {
+            Box::pin(async move {
+                if !reused
+                    && let Some(init) = proc.init_payload.as_ref()
+                {
+                    return Ok(parse_control_initialize_catalog(init));
+                }
+                let req_id = format!("nacho-models-{}", proc.next_id());
+                let req = json!({
+                    "type": "control_request",
+                    "request_id": req_id,
+                    "request": { "subtype": "initialize" },
+                });
+                proc.write_line(&req).await?;
+                let resp = proc
+                    .wait_matching(DISCOVERY_TIMEOUT, "model discovery", |v| {
+                        v.get("type").and_then(Value::as_str) == Some("control_response")
+                            && v.pointer("/response/request_id").and_then(Value::as_str)
+                                == Some(req_id.as_str())
+                    })
+                    .await?;
+                if resp.pointer("/response/subtype").and_then(Value::as_str) == Some("error") {
+                    let msg = resp
+                        .pointer("/response/error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("control initialize failed");
+                    return Err(ProbeError::Transport(msg.to_owned()));
+                }
+                proc.init_payload = Some(resp.clone());
+                proc.init_observed_at = Some(Instant::now());
+                Ok(parse_control_initialize_catalog(&resp))
+            })
+        })
+        .await
 }
 
 const MODEL_LIST_PAGE_LIMIT: u64 = 100;
 const MAX_MODEL_LIST_PAGES: usize = 10;
 
 async fn discover_jsonrpc_model_list(
+    state: &ProxyState,
     harness: &AcpHarnessProfile,
     args: &[String],
 ) -> Result<AcpDiscoveredCatalog, String> {
-    let mut proc = spawn_probe(harness, args)?;
-    let init = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": { "clientInfo": { "name": "nacho-acp-proxy", "version": "0.1.0" } },
-    });
-    write_line(&mut proc.stdin, &init).await?;
-    let _ = wait_matching(&mut proc, |v| v.get("id").and_then(Value::as_u64) == Some(1)).await?;
-    let notif = json!({ "jsonrpc": "2.0", "method": "initialized" });
-    write_line(&mut proc.stdin, &notif).await?;
-    fetch_all_jsonrpc_model_pages(&mut proc).await
+    let spec = ProbeSpec {
+        harness,
+        protocol: ProbeProtocol::JsonRpcServer,
+        args,
+        timeout: DISCOVERY_TIMEOUT,
+    };
+    state
+        .probe_pool
+        .run(spec, |proc, _reused| {
+            Box::pin(fetch_all_jsonrpc_model_pages(proc))
+        })
+        .await
 }
 
 async fn fetch_all_jsonrpc_model_pages(
-    proc: &mut ProbeChild,
-) -> Result<AcpDiscoveredCatalog, String> {
+    proc: &mut WarmProbeProcess,
+) -> Result<AcpDiscoveredCatalog, ProbeError> {
     let mut seen_ids = BTreeSet::new();
     let mut seen_cursors = BTreeSet::new();
     let mut models = Vec::new();
     let mut cursor: Option<String> = None;
-    let mut next_id: u64 = 2;
     for page in 0..MAX_MODEL_LIST_PAGES {
         let params = build_model_list_params(cursor.as_deref());
-        let resp = send_model_list_request(proc, &mut next_id, params, page == 0).await?;
+        let resp = send_model_list_request(proc, params, page == 0).await?;
         let result = resp.get("result").cloned().unwrap_or(Value::Null);
         let next_cursor = append_jsonrpc_model_list_page(&result, &mut seen_ids, &mut models);
         let Some(cur) = next_cursor.filter(|c| seen_cursors.insert(c.clone())) else {
@@ -256,34 +191,37 @@ fn build_model_list_params(cursor: Option<&str>) -> Value {
 }
 
 async fn send_model_list_request(
-    proc: &mut ProbeChild,
-    next_id: &mut u64,
+    proc: &mut WarmProbeProcess,
     params: Value,
     allow_empty_fallback: bool,
-) -> Result<Value, String> {
-    let req_id = *next_id;
-    *next_id += 1;
+) -> Result<Value, ProbeError> {
+    let req_id = proc.next_id();
     let req = json!({ "jsonrpc": "2.0", "id": req_id, "method": "model/list", "params": params });
-    write_line(&mut proc.stdin, &req).await?;
-    let resp =
-        wait_matching(proc, |v| v.get("id").and_then(Value::as_u64) == Some(req_id)).await?;
+    proc.write_line(&req).await?;
+    let resp = proc
+        .wait_matching(DISCOVERY_TIMEOUT, "model discovery", |v| {
+            v.get("id").and_then(Value::as_u64) == Some(req_id)
+        })
+        .await?;
     let Some(err) = resp.get("error") else {
         return Ok(resp);
     };
     if !allow_empty_fallback {
-        return Err(format!("model/list failed: {err}"));
+        return Err(ProbeError::Application(format!("model/list failed: {err}")));
     }
-    let fallback_id = *next_id;
-    *next_id += 1;
+    let fallback_id = proc.next_id();
     let fallback =
         json!({ "jsonrpc": "2.0", "id": fallback_id, "method": "model/list", "params": {} });
-    write_line(&mut proc.stdin, &fallback).await?;
-    let fallback_resp = wait_matching(proc, |v| {
-        v.get("id").and_then(Value::as_u64) == Some(fallback_id)
-    })
-    .await?;
+    proc.write_line(&fallback).await?;
+    let fallback_resp = proc
+        .wait_matching(DISCOVERY_TIMEOUT, "model discovery", |v| {
+            v.get("id").and_then(Value::as_u64) == Some(fallback_id)
+        })
+        .await?;
     if let Some(fallback_err) = fallback_resp.get("error") {
-        return Err(format!("model/list failed: {fallback_err}"));
+        return Err(ProbeError::Application(format!(
+            "model/list failed: {fallback_err}"
+        )));
     }
     Ok(fallback_resp)
 }

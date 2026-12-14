@@ -1195,15 +1195,18 @@ async fn proxy_version_check_and_update_with_temp_shim_cli() {
     ));
     let harness = make_temp_update_harness(&tmp);
 
-    let checked = crate::version::check_versions(&AcpProxyVersionsCheckReq {
-        harnesses: vec![harness.clone()],
-    })
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let checked = crate::version::check_versions(
+        &state,
+        &AcpProxyVersionsCheckReq {
+            harnesses: vec![harness.clone()],
+        },
+    )
     .await;
     assert_eq!(checked.versions.len(), 1);
     assert!(checked.versions[0].installed);
     assert_eq!(checked.versions[0].version.as_deref(), Some("1.0.0"));
 
-    let state = ProxyState::try_new(None, 300, false).unwrap();
     let updated = crate::version::update_harness(
         &state,
         &AcpProxyUpdateReq {
@@ -1388,7 +1391,10 @@ async fn jsonrpc_model_list_paginates_all_cursors_and_deduplicates() {
         },
         ..AcpHarnessLaunchSpec::default()
     };
-    let catalog = crate::models::discover_models(&harness).await.unwrap();
+    let state = ProxyState::try_new(None, 300, false).unwrap();
+    let catalog = crate::models::discover_models(&state, &harness, false)
+        .await
+        .unwrap();
     let ids: Vec<&str> = catalog.models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, vec!["gpt-6.3-astra", "gpt-6.2-sol"]);
     assert_eq!(catalog.models[0].label, "GPT-6.3-Astra");
@@ -1641,5 +1647,8 @@ async fn integration_oauth_uses_form_answer_and_pasted_callback() {
     assert_eq!(done.state, AcpAuthState::SignedIn);
 }
 
+mod batch;
 mod complete;
+mod probe_cache;
+mod probe_pool;
 pub(crate) mod safety;

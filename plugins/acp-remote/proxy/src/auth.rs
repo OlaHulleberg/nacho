@@ -190,16 +190,24 @@ pub(crate) async fn start_auth(
     }
     wait_for_challenge(&record, spec.challenge_kind, INITIAL_WAIT_MS).await;
     refresh_attempt_exit(&record).await;
-    Ok(record.lock().await.snapshot.clone())
+    let snap = record.lock().await.snapshot.clone();
+    if snap.state == AcpAuthState::SignedIn {
+        state.evict_warm_for_harness(&snap.harness_id).await;
+    }
+    Ok(snap)
 }
 
 pub(crate) async fn poll_auth(state: &ProxyState, attempt_id: &str) -> Result<AcpAuthAttempt, String> {
     let Some(record) = state.get_auth_attempt(attempt_id).await else {
         return Err("Auth attempt not found or expired".to_owned());
     };
-    let (_reader, remote) = {
+    let (_reader, remote, was_pending) = {
         let guard = record.lock().await;
-        (guard.command_guard.clone(), guard.remote_oauth.clone())
+        (
+            guard.command_guard.clone(),
+            guard.remote_oauth.clone(),
+            guard.snapshot.state == AcpAuthState::Pending,
+        )
     };
     if let Some(remote) = remote {
         let mut snap = record.lock().await.snapshot.clone();
@@ -211,11 +219,18 @@ pub(crate) async fn poll_auth(state: &ProxyState, attempt_id: &str) -> Result<Ac
                 guard.remote_oauth = None;
                 guard.command_guard = None;
             }
+            drop(guard);
+            if snap.state == AcpAuthState::SignedIn {
+                state.evict_warm_for_harness(&snap.harness_id).await;
+            }
         }
         return Ok(snap);
     }
     refresh_attempt_exit(&record).await;
     let snap = record.lock().await.snapshot.clone();
+    if was_pending && snap.state == AcpAuthState::SignedIn {
+        state.evict_warm_for_harness(&snap.harness_id).await;
+    }
     Ok(snap)
 }
 
@@ -239,12 +254,16 @@ pub(crate) async fn respond_auth(
         return respond_remote_oauth(state, &record, &remote, trimmed).await;
     }
     if let Some(local_url) = parse_loopback_callback_url(trimmed) {
-        return respond_loopback(&record, &local_url).await;
+        return respond_loopback(state, &record, &local_url).await;
     }
     write_stdin_response(&record, trimmed).await?;
     wait_for_exit(&record, RESPOND_WAIT_MS).await;
     refresh_attempt_exit(&record).await;
-    Ok(record.lock().await.snapshot.clone())
+    let snap = record.lock().await.snapshot.clone();
+    if snap.state == AcpAuthState::SignedIn {
+        state.evict_warm_for_harness(&snap.harness_id).await;
+    }
+    Ok(snap)
 }
 
 async fn respond_remote_oauth(
@@ -261,10 +280,15 @@ async fn respond_remote_oauth(
         guard.remote_oauth = None;
         guard.command_guard = None;
     }
+    drop(guard);
+    if snap.state == AcpAuthState::SignedIn {
+        state.evict_warm_for_harness(&snap.harness_id).await;
+    }
     Ok(snap)
 }
 
 async fn respond_loopback(
+    state: &ProxyState,
     record: &Arc<Mutex<AuthAttemptRecord>>,
     local_url: &str,
 ) -> Result<AcpAuthAttempt, String> {
@@ -272,7 +296,11 @@ async fn respond_loopback(
     replay_loopback_callback(local_url).await?;
     wait_for_exit(record, LOOPBACK_WAIT_MS).await;
     refresh_attempt_exit(record).await;
-    Ok(record.lock().await.snapshot.clone())
+    let snap = record.lock().await.snapshot.clone();
+    if snap.state == AcpAuthState::SignedIn {
+        state.evict_warm_for_harness(&snap.harness_id).await;
+    }
+    Ok(snap)
 }
 
 async fn write_stdin_response(
@@ -580,10 +608,6 @@ fn node_version(name: &str) -> Option<(u64, u64, u64)> {
     Some((major.parse().ok()?, minor.parse().ok()?, patch.parse().ok()?))
 }
 
-pub(crate) fn resolve_binary(program: &str) -> String {
-    resolve_binary_with(program, &[])
-}
-
 pub(crate) fn resolve_binary_with(program: &str, extra_dirs: &[String]) -> String {
     if program.contains('/') {
         return program.to_owned();
@@ -599,10 +623,6 @@ fn find_binary(program: &str, path: &str) -> Option<PathBuf> {
         .filter(|dir| !dir.is_empty())
         .map(|dir| Path::new(dir).join(program))
         .find(|candidate| candidate.is_file())
-}
-
-pub(crate) fn binary_exists(program: &str) -> bool {
-    binary_exists_with(program, &[])
 }
 
 pub(crate) fn binary_exists_with(program: &str, extra_dirs: &[String]) -> bool {
@@ -819,7 +839,7 @@ fn delete_saved_env(harness_id: &str) {
     }
 }
 
-fn load_saved_env(harness_id: &str) -> BTreeMap<String, String> {
+pub(crate) fn load_saved_env(harness_id: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let Some(path) = env_file_path(harness_id) else {
         return map;

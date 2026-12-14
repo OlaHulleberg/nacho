@@ -12,8 +12,8 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, oneshot};
 
 use crate::auth::{
-    AuthAttemptRecord, apply_saved_env, binary_exists, ensure_cli_installed, extended_path,
-    resolve_binary,
+    AuthAttemptRecord, apply_saved_env, binary_exists_with, ensure_cli_installed_with,
+    extended_path_with, resolve_binary_with,
 };
 use crate::state::{ProxyState, random_hex_secret};
 
@@ -32,7 +32,7 @@ pub(crate) async fn check_status(
     method_id: &str,
     checked_at_ms: Option<u64>,
 ) -> AcpAuthStatus {
-    if !binary_exists(&harness.command) {
+    if !binary_exists_with(&harness.command, &harness.launch.extra_path_dirs) {
         return AcpAuthStatus {
             harness_id: harness.id.clone(),
             host_id: String::new(),
@@ -95,7 +95,7 @@ async fn probe_acp_status(
 }
 
 pub(crate) async fn logout(harness: &AcpHarnessProfile, method_id: &str) {
-    if !binary_exists(&harness.command) {
+    if !binary_exists_with(&harness.command, &harness.launch.extra_path_dirs) {
         return;
     }
     let Ok(mut proc) = spawn_acp_proc(harness) else {
@@ -114,7 +114,8 @@ pub(crate) async fn start_auth(
     method_id: &str,
 ) -> Result<AcpAuthAttempt, String> {
     let command_guard = state.command_lock(&req.harness.command).read_owned().await;
-    ensure_cli_installed(&req.harness.command, spec).await?;
+    ensure_cli_installed_with(&req.harness.command, &req.harness.launch.extra_path_dirs, spec)
+        .await?;
     let mut proc = spawn_acp_proc(&req.harness)?;
     send_initialize(&mut proc, method_id).await?;
     let start_params = json!({
@@ -132,17 +133,7 @@ pub(crate) async fn start_auth(
         .timeout_secs
         .unwrap_or(DEFAULT_COMPLETE_TIMEOUT_SECS)
         .clamp(30, 900);
-    let snapshot = AcpAuthAttempt {
-        attempt_id: attempt_id.clone(),
-        harness_id: req.harness.id.clone(),
-        host_id: String::new(),
-        challenge_kind: spec.challenge_kind,
-        state: AcpAuthState::Pending,
-        verification_url: Some(sign_in_url),
-        user_code: None,
-        identity: None,
-        detail: Some("Open the link and approve sign-in in your browser".to_owned()),
-    };
+    let snapshot = build_pending_snapshot(&attempt_id, &req.harness.id, spec, sign_in_url);
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let record = Arc::new(Mutex::new(AuthAttemptRecord {
         command_guard: None,
@@ -161,6 +152,8 @@ pub(crate) async fn start_auth(
         proc,
         record,
         CompletionSpec {
+            state: state.clone(),
+            harness_id: req.harness.id,
             method_id: method_id.to_owned(),
             acp_attempt_id,
             timeout: Duration::from_secs(timeout_secs),
@@ -171,7 +164,28 @@ pub(crate) async fn start_auth(
     Ok(snapshot)
 }
 
+fn build_pending_snapshot(
+    attempt_id: &str,
+    harness_id: &str,
+    spec: &AcpHarnessAuthSpec,
+    sign_in_url: String,
+) -> AcpAuthAttempt {
+    AcpAuthAttempt {
+        attempt_id: attempt_id.to_owned(),
+        harness_id: harness_id.to_owned(),
+        host_id: String::new(),
+        challenge_kind: spec.challenge_kind,
+        state: AcpAuthState::Pending,
+        verification_url: Some(sign_in_url),
+        user_code: None,
+        identity: None,
+        detail: Some("Open the link and approve sign-in in your browser".to_owned()),
+    }
+}
+
 struct CompletionSpec {
+    state: ProxyState,
+    harness_id: String,
     method_id: String,
     acp_attempt_id: String,
     timeout: Duration,
@@ -201,33 +215,47 @@ fn spawn_completion_task(
         let Some(res) = outcome else {
             return;
         };
-        let mut guard = record.lock().await;
-        if guard.snapshot.state != AcpAuthState::Pending {
-            return;
-        }
-        match res {
-            Ok(val) => match rpc_error(&val) {
-                Some(err) => {
-                    guard.snapshot.state = AcpAuthState::Error;
-                    guard.snapshot.detail = Some(err);
-                }
-                None => {
-                    guard.snapshot.state = AcpAuthState::SignedIn;
-                    guard.snapshot.detail = Some("Signed in".to_owned());
-                }
-            },
-            Err(err) => {
-                guard.snapshot.state = AcpAuthState::Error;
-                guard.snapshot.detail = Some(err);
-            }
+        let signed_in = apply_completion_outcome(&record, res).await;
+        if signed_in {
+            spec.state.evict_warm_for_harness(&spec.harness_id).await;
         }
     });
 }
 
+async fn apply_completion_outcome(
+    record: &Arc<Mutex<AuthAttemptRecord>>,
+    res: Result<Value, String>,
+) -> bool {
+    let mut guard = record.lock().await;
+    if guard.snapshot.state != AcpAuthState::Pending {
+        return false;
+    }
+    match res {
+        Ok(val) => match rpc_error(&val) {
+            Some(err) => {
+                guard.snapshot.state = AcpAuthState::Error;
+                guard.snapshot.detail = Some(err);
+                false
+            }
+            None => {
+                guard.snapshot.state = AcpAuthState::SignedIn;
+                guard.snapshot.detail = Some("Signed in".to_owned());
+                true
+            }
+        },
+        Err(err) => {
+            guard.snapshot.state = AcpAuthState::Error;
+            guard.snapshot.detail = Some(err);
+            false
+        }
+    }
+}
+
 fn spawn_acp_proc(harness: &AcpHarnessProfile) -> Result<AcpAuthProc, String> {
-    let mut cmd = Command::new(resolve_binary(&harness.command));
+    let extra = &harness.launch.extra_path_dirs;
+    let mut cmd = Command::new(resolve_binary_with(&harness.command, extra));
     cmd.args(&harness.args)
-        .env("PATH", extended_path())
+        .env("PATH", extended_path_with(extra))
         .env("NO_COLOR", "1")
         .env("BROWSER", "none")
         .stdin(Stdio::piped())
@@ -235,6 +263,7 @@ fn spawn_acp_proc(harness: &AcpHarnessProfile) -> Result<AcpAuthProc, String> {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     apply_saved_env(&mut cmd, &harness.id);
+    cmd.envs(&harness.launch.ephemeral_env);
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("Failed spawning `{}` for sign-in: {err}", harness.command))?;

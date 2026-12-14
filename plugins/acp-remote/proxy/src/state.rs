@@ -6,10 +6,15 @@ use std::time::{Duration, Instant, SystemTime};
 use nacho_contracts::acp_remote::{AcpMcpBinding, AcpProxyTurnReq};
 use tokio::io::{BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, oneshot};
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, Semaphore, oneshot};
 
 use crate::auth::AuthAttemptRecord;
 use crate::integrations::WarmIntegrationDaemon;
+use crate::probe_cache::ProbeCache;
+use crate::probe_pool::ProbePool;
+
+const COLD_SPAWN_CONCURRENCY: usize = 2;
+const MIN_DAEMON_IDLE_SECS: u64 = 360;
 
 pub(crate) struct WarmAcpProcess {
     pub command: String,
@@ -166,6 +171,7 @@ pub(crate) struct SessionRecord {
 pub(crate) struct ProxyState {
     pub token: Option<String>,
     pub idle_timeout: Duration,
+    pub daemon_idle_timeout: Duration,
     pub exit_on_idle: bool,
     pub listen_port: Arc<Mutex<u16>>,
     pub internal_secret: String,
@@ -176,6 +182,9 @@ pub(crate) struct ProxyState {
     pub sessions: Arc<Mutex<HashMap<String, SessionRecord>>>,
     pub auth_attempts: Arc<Mutex<HashMap<String, Arc<Mutex<AuthAttemptRecord>>>>>,
     pub integration_daemons: Arc<Mutex<HashMap<String, WarmIntegrationDaemon>>>,
+    pub probe_pool: ProbePool,
+    pub probe_cache: ProbeCache,
+    pub cold_spawn_sem: Arc<Semaphore>,
     command_locks: Arc<StdMutex<HashMap<String, Arc<RwLock<()>>>>>,
     pub drain_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub last_global_activity: Arc<Mutex<Instant>>,
@@ -188,6 +197,13 @@ impl ProxyState {
         exit_on_idle: bool,
     ) -> Result<Self, String> {
         let token = token.filter(|t| !t.trim().is_empty());
+        let idle_timeout = Duration::from_secs(idle_timeout_secs.max(60));
+        let daemon_idle_timeout = if exit_on_idle {
+            idle_timeout
+        } else {
+            idle_timeout.max(Duration::from_secs(MIN_DAEMON_IDLE_SECS))
+        };
+        let cold_spawn_sem = Arc::new(Semaphore::new(COLD_SPAWN_CONCURRENCY));
         let http_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120))
@@ -196,7 +212,8 @@ impl ProxyState {
             .unwrap_or_else(|_| reqwest::Client::new());
         Ok(Self {
             token,
-            idle_timeout: Duration::from_secs(idle_timeout_secs.max(60)),
+            idle_timeout,
+            daemon_idle_timeout,
             exit_on_idle,
             listen_port: Arc::new(Mutex::new(7430)),
             internal_secret: random_hex_secret()?,
@@ -207,6 +224,9 @@ impl ProxyState {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             auth_attempts: Arc::new(Mutex::new(HashMap::new())),
             integration_daemons: Arc::new(Mutex::new(HashMap::new())),
+            probe_pool: ProbePool::new(Arc::clone(&cold_spawn_sem)),
+            probe_cache: ProbeCache::default(),
+            cold_spawn_sem,
             command_locks: Arc::default(),
             drain_task: Arc::default(),
             last_global_activity: Arc::new(Mutex::new(Instant::now())),
@@ -353,42 +373,43 @@ impl ProxyState {
         reader
     }
 
-    pub(crate) async fn evict_warm_for_harness(&self, harness_id: &str, command: &str) {
-        let mut acp_victims: Vec<WarmAcpProcess> = Vec::new();
-        let mut cli_victims: Vec<WarmCliProcess> = Vec::new();
-        let mut rpc_victims: Vec<WarmRpcProcess> = Vec::new();
-        {
-            let mut guard = self.sessions.lock().await;
-            for rec in guard.values_mut() {
-                if rec.warm_acp.as_ref().is_some_and(|p| p.command == command)
-                    && let Some(p) = rec.warm_acp.take()
-                {
-                    acp_victims.push(p);
-                }
-                if rec.warm_cli.as_ref().is_some_and(|p| p.command == command)
-                    && let Some(p) = rec.warm_cli.take()
-                {
-                    cli_victims.push(p);
-                }
-                if rec.warm_rpc.as_ref().is_some_and(|p| p.command == command)
-                    && let Some(p) = rec.warm_rpc.take()
-                {
-                    rpc_victims.push(p);
-                }
-            }
-        }
-        for mut proc in acp_victims {
-            let _ = proc.child.kill().await;
-        }
-        for mut proc in cli_victims {
-            let _ = proc.child.kill().await;
-        }
-        for mut proc in rpc_victims {
-            let _ = proc.child.kill().await;
+    pub(crate) async fn evict_warm_for_harness(&self, harness_id: &str) {
+        self.probe_pool.evict_harness(harness_id).await;
+        self.probe_cache.evict_harness(harness_id).await;
+    }
+
+    pub(crate) async fn evict_all_for_upgrade(&self, harness_id: &str, command: &str) {
+        self.evict_warm_for_harness(harness_id).await;
+        let victims = self.take_session_warm_for_command(command).await;
+        for victim in victims {
+            victim.kill().await;
         }
         if let Some(mut daemon) = self.integration_daemons.lock().await.remove(harness_id) {
             let _ = daemon.child.kill().await;
         }
+    }
+
+    async fn take_session_warm_for_command(&self, command: &str) -> Vec<WarmVictim> {
+        let mut victims = Vec::new();
+        let mut guard = self.sessions.lock().await;
+        for rec in guard.values_mut() {
+            if rec.warm_acp.as_ref().is_some_and(|p| p.command == command)
+                && let Some(p) = rec.warm_acp.take()
+            {
+                victims.push(WarmVictim::Acp(p));
+            }
+            if rec.warm_cli.as_ref().is_some_and(|p| p.command == command)
+                && let Some(p) = rec.warm_cli.take()
+            {
+                victims.push(WarmVictim::Cli(p));
+            }
+            if rec.warm_rpc.as_ref().is_some_and(|p| p.command == command)
+                && let Some(p) = rec.warm_rpc.take()
+            {
+                victims.push(WarmVictim::Rpc(p));
+            }
+        }
+        victims
     }
 
     pub(crate) async fn clear_turn(&self, session_id: &str) {
@@ -454,9 +475,10 @@ impl ProxyState {
         {
             let mut daemons = self.integration_daemons.lock().await;
             daemons.retain(|_, daemon| {
-                daemon.is_alive() && now.duration_since(daemon.last_used) < self.idle_timeout
+                daemon.is_alive() && now.duration_since(daemon.last_used) < self.daemon_idle_timeout
             });
         }
+        self.probe_pool.reap_idle(self.daemon_idle_timeout).await;
         sweep_stale_temp_files(self.idle_timeout);
         if self.exit_on_idle && empty && !auth_busy && !self.commands_busy() {
             let last = *self.last_global_activity.lock().await;
@@ -505,6 +527,28 @@ impl ProxyState {
             }
         }
         active_pending
+    }
+}
+
+enum WarmVictim {
+    Acp(WarmAcpProcess),
+    Cli(WarmCliProcess),
+    Rpc(WarmRpcProcess),
+}
+
+impl WarmVictim {
+    async fn kill(self) {
+        match self {
+            Self::Acp(mut p) => {
+                let _ = p.child.kill().await;
+            }
+            Self::Cli(mut p) => {
+                let _ = p.child.kill().await;
+            }
+            Self::Rpc(mut p) => {
+                let _ = p.child.kill().await;
+            }
+        }
     }
 }
 
