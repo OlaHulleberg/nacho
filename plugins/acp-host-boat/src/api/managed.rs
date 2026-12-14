@@ -3,11 +3,11 @@ use nacho_contracts::managed_updates::{
     ManagedUpdate, ManagedUpdateOutcome as Outcome, ManagedUpdateReq, ManagedUpdateRes,
     UpdateStatus,
 };
-use nacho_contracts::{services, topics};
+use nacho_contracts::topics;
 use serde_json::{Value, json};
 
 use super::{
-    BoatAcpConfig, BoatAcpVmState, cloud_selected, ensure_endpoint, load_effective_config,
+    BoatAcpConfig, BoatAcpVmState, ensure_endpoint, load_effective_config, operation_pool,
     probe_url, probe_url_with_timeout,
 };
 use crate::host::{Host, HostError, decode, encode};
@@ -22,14 +22,12 @@ pub(super) async fn dispatch<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
-    let cloud = cloud_selected(host).await?;
-    if method == "list" && input["sidebar_only"] == true && cloud {
+    let pool = operation_pool(host).await?;
+    if method == "list" && input["sidebar_only"] == true && pool.is_some() {
         return Ok(json!([]));
     }
-    let result = if cloud {
-        let request = json!({"service": UPDATE_SERVICE, "method":method, "input":input});
-        host.call(services::RUNTIMES, "pool_operation", request)
-            .await
+    let result = if let Some(pool) = pool {
+        pool.call(host, UPDATE_SERVICE, method, input).await
     } else {
         local(host, method, input).await
     };

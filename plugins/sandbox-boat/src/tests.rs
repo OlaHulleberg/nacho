@@ -845,3 +845,10 @@ fn mid_stop_archiving_waits_then_resumes_and_skips_ready_poll_when_resume_is_rea
         .count();
     assert_eq!(gets_after_resume, 0);
 }
+
+#[cfg(feature = "native")]
+#[path = "../../boat-client/tests/support/cloud.rs"]
+mod device;
+
+#[cfg(feature = "native")]
+mod cloud;

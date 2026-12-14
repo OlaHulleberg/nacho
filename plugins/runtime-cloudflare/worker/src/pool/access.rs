@@ -7,6 +7,13 @@ pub(super) const HARNESS_UPDATES: &str = "service.update_provider.harnesses";
 pub(super) const ACP_UI: &str = "service.ui.acp_remote";
 pub(super) const SANDBOX_UI: &str = "service.ui.sandboxes";
 
+fn sandbox_session_method(method: &str) -> bool {
+    matches!(
+        method,
+        "exec" | "sleep" | "changes" | "status" | "probe_usage" | "release_workspace"
+    )
+}
+
 pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) -> bool {
     match service {
         services::STORAGE => matches!(
@@ -23,10 +30,7 @@ pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) ->
             )
         ),
         HOST | ACP_UI | SANDBOX_UI | services::RUNTIMES | PROXY_UPDATES | HARNESS_UPDATES => true,
-        "service.sandbox.boat" => !matches!(
-            method,
-            "exec" | "sleep" | "changes" | "status" | "probe_usage" | "release_workspace"
-        ),
+        "service.sandbox.boat" => !sandbox_session_method(method),
         services::ACP_REMOTE => {
             method != "list" && (pool || !matches!(method, "cancel_session" | "delete_session"))
         }
@@ -78,7 +82,10 @@ pub(super) fn allowed(service: &str, method: &str) -> bool {
         PROXY_UPDATES => matches!(method, "list" | "check" | "apply"),
         HARNESS_UPDATES => matches!(method, "list" | "check" | "apply" | "dismiss"),
         ACP_UI | SANDBOX_UI => matches!(method, "render_ui" | "ui_action"),
-        "service.sandbox.boat" => matches!(method, "inventory" | "lifecycle_gc"),
+        "service.sandbox.boat" => {
+            sandbox_session_method(method)
+                || matches!(method, "inventory" | "lifecycle_gc" | "set_machine_type")
+        }
         HOST => matches!(
             method,
             "peek_endpoint"
@@ -135,6 +142,33 @@ pub(super) fn public_result(service: &str, method: &str, mut value: Value) -> Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_sandbox_calls_exclude_local_credentials_and_cli_actions() {
+        let service = "service.sandbox.boat";
+        for method in [
+            "inventory",
+            "lifecycle_gc",
+            "probe_usage",
+            "set_machine_type",
+            "status",
+            "sleep",
+            "changes",
+            "release_workspace",
+            "exec",
+        ] {
+            assert!(allowed(service, method));
+        }
+        for method in [
+            "ui_action",
+            "set_api_key",
+            "detect_cli_token",
+            "run_cli_auth",
+            "disconnect",
+        ] {
+            assert!(!allowed(service, method));
+        }
+    }
 
     #[test]
     fn management_exposes_only_warmth_and_keeps_grants_internal() {

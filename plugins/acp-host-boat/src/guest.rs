@@ -50,6 +50,7 @@ impl NachoPlugin for AcpHostBoatPlugin {
     }
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
+        let _ = ctx.subscribe(nacho_contracts::topics::UI_UPDATED)?;
         let _ = ctx.provide_service(SERVICE)?;
         let _ = ctx.provide_service(crate::manifest::UPDATE_SERVICE)?;
         let _ = ctx.subscribe(nacho_boat_client::CONNECTION_CHANGED)?;
@@ -57,11 +58,14 @@ impl NachoPlugin for AcpHostBoatPlugin {
         block_on(api::mount(&host)).map_err(plugin_error)
     }
 
-    fn on_event(&self, ctx: PluginCtx, topic: &str, _data: Payload) -> Result<(), PluginError> {
-        if topic == nacho_boat_client::CONNECTION_CHANGED {
-            block_on(api::mount(&WasmHost { ctx })).map_err(plugin_error)?;
-        }
-        Ok(())
+    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
+        let host = WasmHost { ctx };
+        block_on(api::handle_event(
+            &host,
+            topic,
+            request_json(&data).unwrap_or_default(),
+        ))
+        .map_err(plugin_error)
     }
 
     fn invoke_service(

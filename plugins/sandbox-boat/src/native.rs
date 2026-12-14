@@ -88,6 +88,7 @@ impl PluginInstance for SandboxBoatNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(SERVICE)?;
+            let _ = ctx.subscribe(nacho_contracts::topics::UI_UPDATED)?;
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             api::mount(&host).await.map_err(kernel_error)?;
@@ -107,6 +108,21 @@ impl PluginInstance for SandboxBoatNativePlugin {
                 let _ = api::unmount(&host).await;
             }
             Ok(())
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            let host = ContextHost {
+                ctx: self.context()?,
+            };
+            api::handle_event(&host, topic, request_json(&data).unwrap_or_default())
+                .await
+                .map_err(kernel_error)
         })
     }
 

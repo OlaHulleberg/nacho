@@ -452,11 +452,16 @@ fn unknown(service: &str, method: &str) -> HostError {
 }
 
 async fn pool_operation<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
-    let selected: Option<String> = store::get(host, NAMESPACE, DEFAULT_KEY).await?;
+    let selected = match input.get("runtime_id") {
+        Some(id) => Some(decode::<String>(id.clone())?),
+        None => store::get(host, NAMESPACE, DEFAULT_KEY).await?,
+    };
     let target = filtered_targets(host)
         .await?
         .remove(selected.as_deref().unwrap_or_default())
-        .filter(|target| target.id != LOCAL && target.readiness == RuntimeReadiness::Ready)
+        .filter(|target| {
+            target.id != LOCAL && target.enabled && target.readiness == RuntimeReadiness::Ready
+        })
         .ok_or_else(|| {
             HostError::new("pool_unavailable", "Selected cloud runtime is unavailable")
         })?;

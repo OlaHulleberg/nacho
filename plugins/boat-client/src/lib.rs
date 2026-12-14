@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod cloud;
 pub mod host;
 pub mod http;
 mod journal;

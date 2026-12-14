@@ -1190,3 +1190,10 @@ fn peek_endpoint_runs_sandbox_get_and_health_probe_concurrently_outside_hot_wind
     assert_eq!(ep.endpoint_url, "https://bx-acp-1-7430.on.boat.dev");
     assert!(host.health_started.load(std::sync::atomic::Ordering::SeqCst));
 }
+
+#[cfg(feature = "native")]
+#[path = "../../boat-client/tests/support/cloud.rs"]
+mod device;
+
+#[cfg(feature = "native")]
+mod cloud;

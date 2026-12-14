@@ -12,6 +12,8 @@ use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
 
+mod cloud;
+
 use crate::cli;
 use crate::client::{self, BoatCommandRes, BoatConfig, BoatLimitsRes};
 use crate::host::{Host, HostError, call_void, decode, encode};
@@ -33,6 +35,17 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     register_provider(host, cfg.as_ref(), None).await
 }
 
+pub(crate) async fn handle_event(
+    host: &impl Host,
+    topic: &str,
+    data: Value,
+) -> Result<(), HostError> {
+    if nacho_boat_client::cloud::runtime_changed(topic, &data) {
+        mount(host).await?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "native")]
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
     let req = nacho_contracts::sandbox::UnregisterSandboxReq {
@@ -50,6 +63,11 @@ pub(crate) async fn dispatch<H: Host>(
 ) -> Result<Value, HostError> {
     if service != SERVICE {
         return Err(unknown(service, method));
+    }
+    if let Some(operation) = cloud::operation(method, &input)
+        && let Some(pool) = cloud::operation_pool(host).await?
+    {
+        return cloud::forward(host, pool, operation, input).await;
     }
     match method {
         "exec" => exec(host, decode(input)?).await,
@@ -72,15 +90,6 @@ async fn inventory<H: Host>(host: &H, method: &str, input: Value) -> Result<Valu
     } else {
         input
     };
-    if store::get::<String, _>(host, "runtimes", "default")
-        .await?
-        .is_some_and(|id| id != "local")
-    {
-        let request = json!({"service":SERVICE,"method":method,"input":policy});
-        return host
-            .call(services::RUNTIMES, "pool_operation", request)
-            .await;
-    }
     lifecycle::scan(host, &require_config(host).await?.connection, policy).await
 }
 
@@ -572,7 +581,7 @@ async fn register_provider<H: Host>(
             "Add BOAT_API_KEY or click Detect CLI key".to_owned()
         })
     });
-    let provider = SandboxProvider {
+    let mut provider = SandboxProvider {
         id: PROVIDER_ID.to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
@@ -590,6 +599,9 @@ async fn register_provider<H: Host>(
         config_fields: vec![api_key_field(connected)],
         actions: provider_actions(connected, machine),
     };
+    if !connected {
+        cloud::apply_readiness(host, &mut provider).await;
+    }
     let req = RegisterSandboxReq { provider };
     let _ = call_void(host, services::SANDBOXES, "register", &req).await;
     Ok(())

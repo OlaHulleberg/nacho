@@ -1,5 +1,6 @@
 use nacho_boat_client::{
     Connection,
+    cloud::Pool,
     http::{boat_json, is_stopping_conflict_error, resume_sandbox, stop_sandbox},
     lease::now_epoch_ms,
     ownership::{ResumeBoundReq, Scope},
@@ -106,6 +107,20 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     register_host(host, &cfg).await
 }
 
+pub(crate) async fn handle_event(
+    host: &impl Host,
+    topic: &str,
+    data: Value,
+) -> Result<(), HostError> {
+    if topic == nacho_boat_client::CONNECTION_CHANGED
+        || nacho_boat_client::cloud::runtime_changed(topic, &data)
+    {
+        let cfg = load_effective_config(host).await?;
+        register_host(host, &cfg).await?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "native")]
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
     let _ = host.call("service.ui.shell", "unregister_plugin", json!({"plugin_id":ID})).await;
@@ -145,18 +160,21 @@ pub(crate) async fn dispatch<H: Host>(
     if service == SERVICE && method == "ui_action" && input["action_id"] == "connect_worker" {
         return onboarding::connect(host, &input["payload"]).await;
     }
-    if cloud_selected(host).await? {
-        if service == SERVICE && method == "peek_endpoint" {
-            return Ok(Value::Null);
-        }
-        let request = json!({"service":service,"method":method,"input":input});
-        let result = host
-            .call(services::RUNTIMES, "pool_operation", request)
-            .await?;
-        if mutates_lifecycle(service, method) || method == "refresh" {
+    if service == SERVICE && method == "peek_endpoint" {
+        return if cloud_selected(host).await? {
+            Ok(Value::Null)
+        } else {
+            peek_endpoint(host).await
+        };
+    }
+    if let Some(pool) = operation_pool(host).await? {
+        let result = pool.call(host, service, method, input).await;
+        if method == "refresh" {
+            refresh_registration(host).await?;
+        } else if result.is_ok() && mutates_lifecycle(service, method) {
             emit_updated(host).await?;
         }
-        return Ok(result);
+        return result;
     }
     dispatch_local(host, service, method, input).await
 }
@@ -172,7 +190,6 @@ async fn dispatch_local<H: Host>(
     }
     match method {
         "ensure_endpoint" => ensure_endpoint(host, decode(input)?, false).await,
-        "peek_endpoint" => peek_endpoint(host).await,
         "sleep" => sleep(host).await,
         "refresh" => refresh_registration(host).await,
         "persist_auth" => Ok(Value::Null),
@@ -1449,7 +1466,12 @@ async fn register_host_with_detail<H: Host>(
     cfg: &BoatAcpConfig,
     detail_override: Option<String>,
 ) -> Result<(), HostError> {
-    let ready = !cfg.api_key.trim().is_empty();
+    let local = !cfg.api_key.trim().is_empty();
+    let cloud = !local
+        && Pool::ready_descriptor(host, services::ACP_REMOTE)
+            .await
+            .is_some();
+    let ready = local || cloud;
     let desc = AcpHostDescriptor {
         id: HOST_ID.to_owned(),
         plugin_id: ID.to_owned(),
@@ -1467,7 +1489,9 @@ async fn register_host_with_detail<H: Host>(
             AcpHostReadiness::NeedsSetup
         },
         status_detail: detail_override.or_else(|| {
-            Some(if ready {
+            Some(if cloud {
+                "Ready · Managed by Cloud".to_owned()
+            } else if local {
                 format!(
                     "Ready · Boat {} VM (auto-reuses Boat sandbox key)",
                     cfg.machine_type
@@ -1582,4 +1606,8 @@ async fn cloud_selected<H: Host>(host: &H) -> Result<bool, HostError> {
     Ok(store::get::<String, _>(host, "runtimes", "default")
         .await?
         .is_some_and(|id| id != "local"))
+}
+
+async fn operation_pool(host: &impl Host) -> Result<Option<Pool>, HostError> {
+    Pool::for_operation(host, services::ACP_REMOTE, load_effective_config(host)).await
 }
