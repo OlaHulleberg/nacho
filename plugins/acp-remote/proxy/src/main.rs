@@ -13,6 +13,7 @@ mod operations;
 mod persistent_cli;
 mod probe_cache;
 mod probe_pool;
+mod standby_pool;
 mod state;
 mod thread_rpc;
 mod usage;
@@ -717,8 +718,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     state.set_listen_port(listener.local_addr()?.port()).await;
     println!("nacho-acp-proxy listening on {}", listener.local_addr()?);
+    let shutdown_state = state.clone();
     axum::serve(listener, router(state))
         .with_graceful_shutdown(drain::shutdown(shutdown_rx))
         .await?;
+    shutdown_state.shutdown().await;
     Ok(())
 }

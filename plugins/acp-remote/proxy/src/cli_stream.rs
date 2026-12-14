@@ -345,7 +345,7 @@ fn compose_prompt(req: &AcpProxyTurnReq, is_resume: bool) -> String {
     }
 }
 
-fn write_mcp_json_file(
+pub(crate) fn write_mcp_json_file(
     session_id: &str,
     turn_id: u64,
     mcp: &AcpMcpBinding,

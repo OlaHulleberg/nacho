@@ -12,6 +12,7 @@ use crate::auth::AuthAttemptRecord;
 use crate::integrations::WarmIntegrationDaemon;
 use crate::probe_cache::ProbeCache;
 use crate::probe_pool::ProbePool;
+use crate::standby_pool::StandbyPool;
 
 const COLD_SPAWN_CONCURRENCY: usize = 2;
 const MIN_DAEMON_IDLE_SECS: u64 = 360;
@@ -44,6 +45,21 @@ impl WarmAcpProcess {
         let id = self.next_rpc_id;
         self.next_rpc_id += 1;
         id
+    }
+
+    pub(crate) async fn kill_and_reap(mut self) {
+        let _ = self.child.kill().await;
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for WarmAcpProcess {
+    fn drop(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -83,6 +99,7 @@ pub(crate) struct WarmRpcProcess {
     pub next_rpc_id: u64,
     pub open_thread_id: Option<String>,
     pub temp_files: Vec<PathBuf>,
+    pub mcp_route_id: Option<String>,
 }
 
 impl WarmRpcProcess {
@@ -98,6 +115,10 @@ impl WarmRpcProcess {
         let id = self.next_rpc_id;
         self.next_rpc_id += 1;
         id
+    }
+
+    pub(crate) async fn kill_and_reap(mut self) {
+        let _ = self.child.kill().await;
     }
 }
 
@@ -167,6 +188,18 @@ pub(crate) struct SessionRecord {
     pub warm_rpc: Option<WarmRpcProcess>,
 }
 
+pub(crate) struct McpRouteGuard {
+    routes: Arc<StdMutex<HashMap<String, AcpMcpBinding>>>,
+    route_id: String,
+}
+
+impl Drop for McpRouteGuard {
+    fn drop(&mut self) {
+        let mut map = self.routes.lock().unwrap_or_else(|err| err.into_inner());
+        map.remove(&self.route_id);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ProxyState {
     pub token: Option<String>,
@@ -184,8 +217,10 @@ pub(crate) struct ProxyState {
     pub integration_daemons: Arc<Mutex<HashMap<String, WarmIntegrationDaemon>>>,
     pub probe_pool: ProbePool,
     pub probe_cache: ProbeCache,
+    pub standby_procs: StandbyPool,
     pub cold_spawn_sem: Arc<Semaphore>,
     command_locks: Arc<StdMutex<HashMap<String, Arc<RwLock<()>>>>>,
+    mcp_routes: Arc<StdMutex<HashMap<String, AcpMcpBinding>>>,
     pub drain_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub last_global_activity: Arc<Mutex<Instant>>,
 }
@@ -204,6 +239,7 @@ impl ProxyState {
             idle_timeout.max(Duration::from_secs(MIN_DAEMON_IDLE_SECS))
         };
         let cold_spawn_sem = Arc::new(Semaphore::new(COLD_SPAWN_CONCURRENCY));
+        let command_locks: Arc<StdMutex<HashMap<String, Arc<RwLock<()>>>>> = Arc::default();
         let http_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120))
@@ -226,8 +262,10 @@ impl ProxyState {
             integration_daemons: Arc::new(Mutex::new(HashMap::new())),
             probe_pool: ProbePool::new(Arc::clone(&cold_spawn_sem)),
             probe_cache: ProbeCache::default(),
+            standby_procs: StandbyPool::new(Arc::clone(&command_locks)),
             cold_spawn_sem,
-            command_locks: Arc::default(),
+            command_locks,
+            mcp_routes: Arc::default(),
             drain_task: Arc::default(),
             last_global_activity: Arc::new(Mutex::new(Instant::now())),
         })
@@ -255,12 +293,33 @@ impl ProxyState {
         })
     }
 
+    pub(crate) fn bind_mcp_route(&self, route_id: &str, mcp: AcpMcpBinding) -> McpRouteGuard {
+        let mut map = self
+            .mcp_routes
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        map.insert(route_id.to_owned(), mcp);
+        McpRouteGuard {
+            routes: Arc::clone(&self.mcp_routes),
+            route_id: route_id.to_owned(),
+        }
+    }
+
     pub(crate) async fn active_mcp(&self, session_id: &str) -> Option<AcpMcpBinding> {
-        self.sessions
+        if let Some(mcp) = self
+            .sessions
             .lock()
             .await
             .get(session_id)
             .and_then(|s| s.active_mcp.clone())
+        {
+            return Some(mcp);
+        }
+        self.mcp_routes
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(session_id)
+            .cloned()
     }
 
     pub(crate) async fn touch_global(&self) {
@@ -376,10 +435,12 @@ impl ProxyState {
     pub(crate) async fn evict_warm_for_harness(&self, harness_id: &str) {
         self.probe_pool.evict_harness(harness_id).await;
         self.probe_cache.evict_harness(harness_id).await;
+        self.standby_procs.evict_harness(harness_id).await;
     }
 
     pub(crate) async fn evict_all_for_upgrade(&self, harness_id: &str, command: &str) {
         self.evict_warm_for_harness(harness_id).await;
+        self.standby_procs.evict_command(command).await;
         let victims = self.take_session_warm_for_command(command).await;
         for victim in victims {
             victim.kill().await;
@@ -387,6 +448,10 @@ impl ProxyState {
         if let Some(mut daemon) = self.integration_daemons.lock().await.remove(harness_id) {
             let _ = daemon.child.kill().await;
         }
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.standby_procs.shutdown().await;
     }
 
     async fn take_session_warm_for_command(&self, command: &str) -> Vec<WarmVictim> {
@@ -479,6 +544,7 @@ impl ProxyState {
             });
         }
         self.probe_pool.reap_idle(self.daemon_idle_timeout).await;
+        self.standby_procs.reap_idle(self.daemon_idle_timeout).await;
         sweep_stale_temp_files(self.idle_timeout);
         if self.exit_on_idle && empty && !auth_busy && !self.commands_busy() {
             let last = *self.last_global_activity.lock().await;
@@ -539,15 +605,11 @@ enum WarmVictim {
 impl WarmVictim {
     async fn kill(self) {
         match self {
-            Self::Acp(mut p) => {
-                let _ = p.child.kill().await;
-            }
+            Self::Acp(p) => p.kill_and_reap().await,
             Self::Cli(mut p) => {
                 let _ = p.child.kill().await;
             }
-            Self::Rpc(mut p) => {
-                let _ = p.child.kill().await;
-            }
+            Self::Rpc(p) => p.kill_and_reap().await,
         }
     }
 }

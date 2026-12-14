@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::time::Duration;
 
-use nacho_contracts::acp_remote::{AcpMcpBinding, AcpProxyTurnReq};
+use nacho_contracts::acp_remote::{AcpMcpBinding, AcpMcpDelivery, AcpProxyTurnReq};
 use nacho_contracts::llm::PermissionMode;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -9,10 +11,38 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::cli_stream::{
-    StreamCollector, apply_mcp_delivery, apply_permission_mode, apply_tool_lockdown, effort_str,
+    StreamCollector, apply_permission_mode, apply_tool_lockdown, effort_str, write_mcp_json_file,
     write_temp_image,
 };
-use crate::state::{ProxyState, WarmRpcProcess};
+use crate::standby_pool::{
+    StandbyKeyInput, StandbyLaunchSpec, StandbyProtocol, StandbyRpcMcp, build_standby_identity,
+    current_cwd,
+};
+use crate::state::{McpRouteGuard, ProxyState, WarmRpcProcess, render_template};
+
+const DEFAULT_RPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
+const ROUTE_SENTINEL: &str = "\x1fnacho-mcp-route\x1f";
+const MCP_JSON_FILE_SENTINEL: &str = "\x1fnacho-mcp-json-file\x1f";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RpcProcessOrigin {
+    SessionWarm,
+    Standby,
+    Cold,
+}
+
+enum RpcPrepareErr {
+    StandbyBroken(String),
+    Fatal(String),
+}
+
+impl RpcPrepareErr {
+    fn into_message(self) -> String {
+        match self {
+            Self::StandbyBroken(msg) | Self::Fatal(msg) => msg,
+        }
+    }
+}
 
 struct RpcTurnIo<'a> {
     proc: WarmRpcProcess,
@@ -30,58 +60,101 @@ pub(crate) async fn run_thread_rpc(
 ) -> Result<String, String> {
     let loopback = state.loopback_mcp(&req.session_id, req.mcp.as_ref()).await;
     let match_key = rpc_match_key(req, loopback.as_ref());
-    let proc = take_or_spawn_rpc(state, req, loopback.as_ref(), &match_key).await?;
+    let spec = build_rpc_standby_spec(state, req, &match_key).await;
+    let (proc, origin) = acquire_rpc_process(state, req, &spec, &match_key).await?;
+    let mut mcp_guard = bind_rpc_mcp_route(state, req, &proc);
     let mut io = RpcTurnIo {
         proc,
         tx,
         cancel_rx,
         permission_mode: req.permission_mode,
-        disable_default_tools: req.ephemeral || (req.harness.disable_default_tools && req.mcp.is_some()),
+        disable_default_tools: req.ephemeral
+            || (req.harness.disable_default_tools && req.mcp.is_some()),
     };
-    let turn_res = execute_rpc_turn(state, req, &mut io).await;
-    if req.ephemeral {
-        let _ = io.proc.child.kill().await;
-        return turn_res;
-    }
-    match turn_res {
-        Ok(answer) => {
-            if io.proc.is_alive() {
-                state.put_warm_rpc(&req.session_id, io.proc).await;
+    let thread_id = match prepare_with_fallback(state, req, &mut io, origin, &spec).await {
+        Ok((id, updated_guard)) => {
+            if updated_guard.is_some() {
+                mcp_guard = updated_guard;
             }
-            Ok(answer)
+            id
         }
         Err(err) => {
-            let _ = io.proc.child.kill().await;
-            Err(err)
+            drop(mcp_guard);
+            io.proc.kill_and_reap().await;
+            return Err(err);
         }
-    }
+    };
+    let turn_res = send_rpc_turn(req, &thread_id, &mut io).await;
+    drop(mcp_guard);
+    finish_rpc_turn(state, req, io.proc, turn_res).await
 }
 
-async fn execute_rpc_turn(
+async fn prepare_with_fallback(
     state: &ProxyState,
     req: &AcpProxyTurnReq,
     io: &mut RpcTurnIo<'_>,
-) -> Result<String, String> {
-    if io.proc.next_rpc_id == 1 {
-        let init_id = io.proc.next_id();
-        send_rpc(
-            &mut io.proc.stdin,
-            init_id,
-            "initialize",
-            json!({ "clientInfo": { "name": "nacho-acp-proxy", "version": "0.1.0" } }),
-        )
-        .await?;
-        let _ = read_rpc_reply(io, init_id)
-            .await
-            .map_err(RpcReplyErr::into_message)?;
-        send_json_line(
-            &mut io.proc.stdin,
-            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }),
-        )
-        .await?;
+    origin: RpcProcessOrigin,
+    spec: &StandbyLaunchSpec,
+) -> Result<(String, Option<McpRouteGuard>), String> {
+    match prepare_rpc_thread(state, req, io, origin, spec).await {
+        Ok(id) => Ok((id, None)),
+        Err(RpcPrepareErr::StandbyBroken(_)) => {
+            let fresh = spawn_rpc_from_spec(spec)?;
+            let broken = std::mem::replace(&mut io.proc, fresh);
+            broken.kill_and_reap().await;
+            let guard = bind_rpc_mcp_route(state, req, &io.proc);
+            let id = prepare_rpc_thread(state, req, io, RpcProcessOrigin::Cold, spec)
+                .await
+                .map_err(RpcPrepareErr::into_message)?;
+            Ok((id, guard))
+        }
+        Err(err) => Err(err.into_message()),
     }
-    let thread_id = ensure_thread(state, req, io).await?;
-    let (turn_params, turn_temp_files) = build_turn_params(req, &thread_id)?;
+}
+
+async fn prepare_rpc_thread(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    io: &mut RpcTurnIo<'_>,
+    origin: RpcProcessOrigin,
+    spec: &StandbyLaunchSpec,
+) -> Result<String, RpcPrepareErr> {
+    if io.proc.next_rpc_id == 1 {
+        run_rpc_handshake(io)
+            .await
+            .map_err(RpcPrepareErr::Fatal)?;
+        if origin == RpcProcessOrigin::Cold {
+            state.standby_procs.schedule_replenish(spec.clone()).await;
+        }
+    }
+    ensure_thread(state, req, io, origin).await
+}
+
+async fn run_rpc_handshake(io: &mut RpcTurnIo<'_>) -> Result<(), String> {
+    let init_id = io.proc.next_id();
+    send_rpc(
+        &mut io.proc.stdin,
+        init_id,
+        "initialize",
+        json!({ "clientInfo": { "name": "nacho-acp-proxy", "version": "0.1.0" } }),
+    )
+    .await?;
+    let _ = read_rpc_reply(io, init_id)
+        .await
+        .map_err(RpcReplyErr::into_message)?;
+    send_json_line(
+        &mut io.proc.stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }),
+    )
+    .await
+}
+
+async fn send_rpc_turn(
+    req: &AcpProxyTurnReq,
+    thread_id: &str,
+    io: &mut RpcTurnIo<'_>,
+) -> Result<String, String> {
+    let (turn_params, turn_temp_files) = build_turn_params(req, thread_id)?;
     let _ = io.tx.send(json!({ "type": "status", "detail": "Thinking..." }));
     let turn_req_id = io.proc.next_id();
     send_rpc(&mut io.proc.stdin, turn_req_id, "turn/start", turn_params).await?;
@@ -90,6 +163,45 @@ async fn execute_rpc_turn(
         let _ = std::fs::remove_file(path);
     }
     res
+}
+
+async fn finish_rpc_turn(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    mut proc: WarmRpcProcess,
+    turn_res: Result<String, String>,
+) -> Result<String, String> {
+    if req.ephemeral {
+        proc.kill_and_reap().await;
+        return turn_res;
+    }
+    match turn_res {
+        Ok(answer) => {
+            if proc.is_alive() {
+                state.put_warm_rpc(&req.session_id, proc).await;
+            } else {
+                proc.kill_and_reap().await;
+            }
+            Ok(answer)
+        }
+        Err(err) => {
+            proc.kill_and_reap().await;
+            Err(err)
+        }
+    }
+}
+
+fn bind_rpc_mcp_route(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    proc: &WarmRpcProcess,
+) -> Option<McpRouteGuard> {
+    if req.ephemeral {
+        return None;
+    }
+    let route_id = proc.mcp_route_id.as_deref()?;
+    let mcp = req.mcp.as_ref()?;
+    Some(state.bind_mcp_route(route_id, mcp.clone()))
 }
 
 pub(crate) fn rpc_match_key(req: &AcpProxyTurnReq, mcp: Option<&AcpMcpBinding>) -> String {
@@ -115,58 +227,236 @@ pub(crate) fn rpc_match_key(req: &AcpProxyTurnReq, mcp: Option<&AcpMcpBinding>) 
     )
 }
 
-async fn take_or_spawn_rpc(
+async fn acquire_rpc_process(
     state: &ProxyState,
     req: &AcpProxyTurnReq,
-    loopback: Option<&AcpMcpBinding>,
+    spec: &StandbyLaunchSpec,
     match_key: &str,
-) -> Result<WarmRpcProcess, String> {
-    if req.ephemeral {
-        return spawn_rpc_process(req, None, match_key);
-    }
-    let mut warm = state.take_warm_rpc(&req.session_id).await;
-    let reusable = warm
-        .as_mut()
-        .is_some_and(|p| p.matches(&req.harness.command, match_key) && p.is_alive());
-    if reusable
-        && let Some(proc) = warm
+) -> Result<(WarmRpcProcess, RpcProcessOrigin), String> {
+    if !req.ephemeral
+        && let Some(mut proc) = state.take_warm_rpc(&req.session_id).await
     {
-        return Ok(proc);
+        if proc.matches(&req.harness.command, match_key) && proc.is_alive() {
+            return Ok((proc, RpcProcessOrigin::SessionWarm));
+        }
+        proc.kill_and_reap().await;
     }
-    drop(warm);
-    spawn_rpc_process(req, loopback, match_key)
+    if let Some(mut proc) = state.standby_procs.pop_rpc(&spec.key).await {
+        proc.match_key = match_key.to_owned();
+        state.standby_procs.schedule_replenish(spec.clone()).await;
+        return Ok((proc, RpcProcessOrigin::Standby));
+    }
+    let proc = spawn_rpc_from_spec(spec)?;
+    Ok((proc, RpcProcessOrigin::Cold))
 }
 
-fn spawn_rpc_process(
+pub(crate) async fn build_rpc_standby_spec(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    session_match_key: &str,
+) -> StandbyLaunchSpec {
+    let listen_port = state.listen_port().await;
+    build_rpc_standby_spec_in_cwd(
+        req,
+        listen_port,
+        &state.internal_secret,
+        session_match_key,
+        current_cwd(),
+    )
+}
+
+pub(crate) fn build_rpc_standby_spec_in_cwd(
+    req: &AcpProxyTurnReq,
+    listen_port: u16,
+    internal_secret: &str,
+    session_match_key: &str,
+    cwd: Option<PathBuf>,
+) -> StandbyLaunchSpec {
+    let (rpc_mcp, placeholder_lb) = if !req.ephemeral
+        && let Some(mcp) = &req.mcp
+    {
+        let cfg = StandbyRpcMcp {
+            server_name: mcp.server_name.clone(),
+            listen_port,
+            internal_secret: internal_secret.to_owned(),
+        };
+        let lb = AcpMcpBinding {
+            server_name: mcp.server_name.clone(),
+            url: format!("http://localhost:{listen_port}/internal/mcp/{ROUTE_SENTINEL}"),
+            token: internal_secret.to_owned(),
+        };
+        (Some(cfg), Some(lb))
+    } else {
+        (None, None)
+    };
+    let (args, env, removed_env) = build_rpc_canonical_launch(req, placeholder_lb.as_ref());
+    let identity = build_standby_identity(&StandbyKeyInput {
+        protocol: StandbyProtocol::JsonRpcThreadStream,
+        harness_id: &req.harness.id,
+        command: &req.harness.command,
+        extra_path_dirs: &req.harness.launch.extra_path_dirs,
+        args: &args,
+        cwd: cwd.as_ref(),
+        env: &env,
+        removed_env: &removed_env,
+        ephemeral: req.ephemeral,
+        session_match_key,
+    });
+    StandbyLaunchSpec {
+        key: identity.key,
+        harness_id: req.harness.id.clone(),
+        protocol: StandbyProtocol::JsonRpcThreadStream,
+        program: identity.program,
+        binary_path: identity.binary_path,
+        binary_sig: identity.binary_sig,
+        args,
+        cwd,
+        env,
+        removed_env,
+        session_match_key: session_match_key.to_owned(),
+        handshake_timeout: DEFAULT_RPC_HANDSHAKE_TIMEOUT,
+        rpc_mcp,
+    }
+}
+
+fn build_rpc_canonical_launch(
     req: &AcpProxyTurnReq,
     loopback: Option<&AcpMcpBinding>,
-    match_key: &str,
-) -> Result<WarmRpcProcess, String> {
+) -> (Vec<String>, BTreeMap<String, String>, Vec<String>) {
     let mut args = req.harness.launch.base_args.clone();
-    let mut env = Vec::new();
-    let mut temp_files = Vec::new();
-    apply_tool_lockdown(req, loopback, false, &mut args, &mut env);
-    apply_permission_mode(req, loopback, &mut args, &mut env);
-    if let Some(path) = apply_mcp_delivery(req, loopback, &mut args, &mut env)? {
-        temp_files.push(path);
-    }
+    let mut extra_env = Vec::new();
+    apply_tool_lockdown(req, loopback, false, &mut args, &mut extra_env);
+    apply_permission_mode(req, loopback, &mut args, &mut extra_env);
+    apply_canonical_mcp_delivery(req, loopback, &mut args, &mut extra_env);
     args.extend(req.harness.args.iter().cloned());
+    let mut env = BTreeMap::new();
     let extra = &req.harness.launch.extra_path_dirs;
-    let mut cmd = Command::new(crate::auth::resolve_binary_with(&req.harness.command, extra));
-    cmd.args(&args)
-        .env("PATH", crate::auth::extended_path_with(extra))
+    env.insert("PATH".to_owned(), crate::auth::extended_path_with(extra));
+    for (k, v) in crate::auth::load_saved_env(&req.harness.id) {
+        env.insert(k, v);
+    }
+    for (k, v) in extra_env {
+        env.insert(k, v);
+    }
+    let mut removed_env = Vec::new();
+    if req.ephemeral {
+        for (k, v) in &req.harness.launch.ephemeral_env {
+            env.insert(k.clone(), v.clone());
+        }
+        env.remove("NACHO_MCP_TOKEN");
+        env.remove("NACHO_MCP_URL");
+        removed_env.push("NACHO_MCP_TOKEN".to_owned());
+        removed_env.push("NACHO_MCP_URL".to_owned());
+    }
+    (args, env, removed_env)
+}
+
+fn apply_canonical_mcp_delivery(
+    req: &AcpProxyTurnReq,
+    mcp: Option<&AcpMcpBinding>,
+    args: &mut Vec<String>,
+    env: &mut Vec<(String, String)>,
+) {
+    let Some(mcp) = mcp else {
+        return;
+    };
+    match &req.harness.launch.mcp_delivery {
+        AcpMcpDelivery::JsonFileFlag { flag, strict_args } => {
+            args.push(flag.clone());
+            args.push(MCP_JSON_FILE_SENTINEL.to_owned());
+            if req.harness.disable_default_tools {
+                for item in strict_args {
+                    args.push(render_template(item, Some(mcp)));
+                }
+            }
+        }
+        AcpMcpDelivery::TemplatedArgsAndEnv {
+            args: tpl_args,
+            env: tpl_env,
+        } => {
+            for item in tpl_args {
+                args.push(render_template(item, Some(mcp)));
+            }
+            for (k, v) in tpl_env {
+                env.push((k.clone(), render_template(v, Some(mcp))));
+            }
+        }
+        AcpMcpDelivery::EnvOnly | AcpMcpDelivery::AcpSessionServers => {
+            env.push(("NACHO_MCP_URL".to_owned(), mcp.url.clone()));
+            env.push(("NACHO_MCP_TOKEN".to_owned(), mcp.token.clone()));
+        }
+    }
+}
+
+struct MaterializedRpcLaunch {
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    temp_files: Vec<PathBuf>,
+    mcp_route_id: Option<String>,
+}
+
+fn materialize_rpc_launch(spec: &StandbyLaunchSpec) -> Result<MaterializedRpcLaunch, String> {
+    let Some(cfg) = &spec.rpc_mcp else {
+        return Ok(MaterializedRpcLaunch {
+            args: spec.args.clone(),
+            env: spec.env.clone(),
+            temp_files: Vec::new(),
+            mcp_route_id: None,
+        });
+    };
+    let route_id = format!("rpc-{}", crate::state::random_hex_secret()?);
+    let real_lb = AcpMcpBinding {
+        server_name: cfg.server_name.clone(),
+        url: format!(
+            "http://localhost:{}/internal/mcp/{route_id}",
+            cfg.listen_port
+        ),
+        token: cfg.internal_secret.clone(),
+    };
+    let mut temp_files = Vec::new();
+    let mut args = Vec::with_capacity(spec.args.len());
+    for arg in &spec.args {
+        if arg == MCP_JSON_FILE_SENTINEL {
+            let path = write_mcp_json_file(&route_id, 0, &real_lb)?;
+            args.push(path.to_string_lossy().into_owned());
+            temp_files.push(path);
+        } else {
+            args.push(arg.replace(ROUTE_SENTINEL, &route_id));
+        }
+    }
+    let env = spec
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.replace(ROUTE_SENTINEL, &route_id)))
+        .collect();
+    Ok(MaterializedRpcLaunch {
+        args,
+        env,
+        temp_files,
+        mcp_route_id: Some(route_id),
+    })
+}
+
+pub(crate) fn spawn_rpc_from_spec(spec: &StandbyLaunchSpec) -> Result<WarmRpcProcess, String> {
+    let launch = materialize_rpc_launch(spec)?;
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&launch.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    crate::auth::apply_saved_env(&mut cmd, &req.harness.id);
-    for (k, v) in env {
+    if let Some(cwd) = &spec.cwd {
+        cmd.current_dir(cwd);
+    }
+    for (k, v) in &launch.env {
         cmd.env(k, v);
     }
-    crate::complete::apply_env(&mut cmd, req);
+    for k in &spec.removed_env {
+        cmd.env_remove(k);
+    }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("failed to spawn `{}`: {e}", req.harness.command))?;
+        .map_err(|e| format!("failed to spawn `{}`: {e}", spec.key.command))?;
     let stdin = child
         .stdin
         .take()
@@ -176,22 +466,69 @@ fn spawn_rpc_process(
         .take()
         .ok_or_else(|| "rpc stdout unavailable".to_owned())?;
     Ok(WarmRpcProcess {
-        command: req.harness.command.clone(),
-        match_key: match_key.to_owned(),
+        command: spec.key.command.clone(),
+        match_key: spec.session_match_key.clone(),
         child,
         stdin,
         reader: BufReader::new(stdout).lines(),
         next_rpc_id: 1,
         open_thread_id: None,
-        temp_files,
+        temp_files: launch.temp_files,
+        mcp_route_id: launch.mcp_route_id,
     })
+}
+
+pub(crate) async fn spawn_and_init_standby(
+    spec: &StandbyLaunchSpec,
+) -> Result<WarmRpcProcess, String> {
+    let mut proc = spawn_rpc_from_spec(spec)?;
+    match init_rpc_standby(&mut proc, spec.handshake_timeout).await {
+        Ok(()) => Ok(proc),
+        Err(err) => {
+            proc.kill_and_reap().await;
+            Err(err)
+        }
+    }
+}
+
+async fn init_rpc_standby(proc: &mut WarmRpcProcess, timeout: Duration) -> Result<(), String> {
+    let init_id = proc.next_id();
+    send_rpc(
+        &mut proc.stdin,
+        init_id,
+        "initialize",
+        json!({ "clientInfo": { "name": "nacho-acp-proxy", "version": "0.1.0" } }),
+    )
+    .await?;
+    let wait_reply = async {
+        while let Ok(Some(raw)) = proc.reader.next_line().await {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw)
+                && val.get("id").and_then(Value::as_u64) == Some(init_id)
+            {
+                if let Some(err) = val.get("error") {
+                    return Err(format_rpc_error(err));
+                }
+                return Ok(());
+            }
+        }
+        Err("JSON-RPC standby closed stdout before initialize completed".to_owned())
+    };
+    tokio::time::timeout(timeout, wait_reply)
+        .await
+        .map_err(|_| "JSON-RPC standby initialize timed out".to_owned())??;
+    send_json_line(
+        &mut proc.stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }),
+    )
+    .await
 }
 
 async fn ensure_thread(
     state: &ProxyState,
     req: &AcpProxyTurnReq,
     io: &mut RpcTurnIo<'_>,
-) -> Result<String, String> {
+    origin: RpcProcessOrigin,
+) -> Result<String, RpcPrepareErr> {
     let existing = if req.ephemeral || req.fresh {
         None
     } else {
@@ -205,35 +542,70 @@ async fn ensure_thread(
     {
         return Ok(ext_id.clone());
     }
-    if let Some(ext_id) = existing {
-        let resume_id = io.proc.next_id();
-        let params = build_thread_resume_params(req, &ext_id);
-        send_rpc(&mut io.proc.stdin, resume_id, "thread/resume", params).await?;
-        match read_rpc_reply(io, resume_id).await {
-            Ok(_) => {
-                io.proc.open_thread_id = Some(ext_id.clone());
-                return Ok(ext_id);
-            }
-            Err(RpcReplyErr::Server(_)) => {}
-            Err(RpcReplyErr::Fatal(err)) => return Err(err),
-        }
+    if let Some(ext_id) = existing
+        && try_resume_thread(req, &ext_id, io, origin).await?
+    {
+        return Ok(ext_id);
     }
+    start_new_thread(state, req, io, origin).await
+}
+
+async fn try_resume_thread(
+    req: &AcpProxyTurnReq,
+    ext_id: &str,
+    io: &mut RpcTurnIo<'_>,
+    origin: RpcProcessOrigin,
+) -> Result<bool, RpcPrepareErr> {
+    let resume_id = io.proc.next_id();
+    let params = build_thread_resume_params(req, ext_id);
+    send_rpc(&mut io.proc.stdin, resume_id, "thread/resume", params)
+        .await
+        .map_err(|msg| map_transport_err(msg, origin))?;
+    match read_rpc_reply(io, resume_id).await {
+        Ok(_) => {
+            io.proc.open_thread_id = Some(ext_id.to_owned());
+            Ok(true)
+        }
+        Err(RpcReplyErr::Server(_)) => Ok(false),
+        Err(RpcReplyErr::Fatal(err)) => Err(map_transport_err(err, origin)),
+        Err(RpcReplyErr::Cancelled) => Err(RpcPrepareErr::Fatal("turn cancelled".to_owned())),
+    }
+}
+
+async fn start_new_thread(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    io: &mut RpcTurnIo<'_>,
+    origin: RpcProcessOrigin,
+) -> Result<String, RpcPrepareErr> {
     let start_id = io.proc.next_id();
     let params = build_thread_start_params(req);
-    send_rpc(&mut io.proc.stdin, start_id, "thread/start", params).await?;
-    let res = read_rpc_reply(io, start_id)
+    send_rpc(&mut io.proc.stdin, start_id, "thread/start", params)
         .await
-        .map_err(RpcReplyErr::into_message)?;
+        .map_err(|msg| map_transport_err(msg, origin))?;
+    let res = match read_rpc_reply(io, start_id).await {
+        Ok(val) => val,
+        Err(RpcReplyErr::Fatal(msg)) => return Err(map_transport_err(msg, origin)),
+        Err(err) => return Err(RpcPrepareErr::Fatal(err.into_message())),
+    };
     let thread_id = res
         .pointer("/thread/id")
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .ok_or_else(|| "thread/start did not return thread.id".to_owned())?;
+        .ok_or_else(|| RpcPrepareErr::Fatal("thread/start did not return thread.id".to_owned()))?;
     if !req.ephemeral {
         state.set_external_id(&req.session_id, thread_id.clone()).await;
         io.proc.open_thread_id = Some(thread_id.clone());
     }
     Ok(thread_id)
+}
+
+fn map_transport_err(msg: String, origin: RpcProcessOrigin) -> RpcPrepareErr {
+    if origin == RpcProcessOrigin::Standby {
+        RpcPrepareErr::StandbyBroken(msg)
+    } else {
+        RpcPrepareErr::Fatal(msg)
+    }
 }
 
 fn apply_permission_params(req: &AcpProxyTurnReq, obj: &mut Map<String, Value>) {
@@ -324,22 +696,42 @@ fn build_turn_params(
     Ok((Value::Object(obj), temp_files))
 }
 
+enum RpcLineErr {
+    Cancelled,
+    Transport(String),
+}
+
+impl RpcLineErr {
+    fn into_message(self) -> String {
+        match self {
+            Self::Cancelled => "turn cancelled".to_owned(),
+            Self::Transport(msg) => msg,
+        }
+    }
+}
+
 enum RpcReplyErr {
     Server(String),
     Fatal(String),
+    Cancelled,
 }
 
 impl RpcReplyErr {
     fn into_message(self) -> String {
         match self {
             Self::Server(msg) | Self::Fatal(msg) => msg,
+            Self::Cancelled => "turn cancelled".to_owned(),
         }
     }
 }
 
 async fn read_rpc_reply(io: &mut RpcTurnIo<'_>, target_id: u64) -> Result<Value, RpcReplyErr> {
     loop {
-        let line = next_line_or_cancel(io).await.map_err(RpcReplyErr::Fatal)?;
+        let line = match next_line_or_cancel(io).await {
+            Ok(line) => line,
+            Err(RpcLineErr::Cancelled) => return Err(RpcReplyErr::Cancelled),
+            Err(RpcLineErr::Transport(msg)) => return Err(RpcReplyErr::Fatal(msg)),
+        };
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -361,7 +753,9 @@ async fn read_rpc_reply(io: &mut RpcTurnIo<'_>, target_id: u64) -> Result<Value,
 async fn read_turn_stream(io: &mut RpcTurnIo<'_>, turn_req_id: u64) -> Result<String, String> {
     let mut collector = StreamCollector::default();
     loop {
-        let line = next_line_or_cancel(io).await?;
+        let line = next_line_or_cancel(io)
+            .await
+            .map_err(RpcLineErr::into_message)?;
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -588,13 +982,13 @@ fn format_rpc_error(err: &Value) -> String {
         .unwrap_or_else(|| format!("RPC error: {err}"))
 }
 
-async fn next_line_or_cancel(io: &mut RpcTurnIo<'_>) -> Result<String, String> {
+async fn next_line_or_cancel(io: &mut RpcTurnIo<'_>) -> Result<String, RpcLineErr> {
     tokio::select! {
-        _ = &mut io.cancel_rx => Err("turn cancelled".to_owned()),
+        _ = &mut io.cancel_rx => Err(RpcLineErr::Cancelled),
         res = io.proc.reader.next_line() => match res {
             Ok(Some(line)) => Ok(line),
-            Ok(None) => Err("JSON-RPC process closed stdout unexpectedly".to_owned()),
-            Err(e) => Err(format!("JSON-RPC stdout read failed: {e}")),
+            Ok(None) => Err(RpcLineErr::Transport("JSON-RPC process closed stdout unexpectedly".to_owned())),
+            Err(e) => Err(RpcLineErr::Transport(format!("JSON-RPC stdout read failed: {e}"))),
         }
     }
 }
