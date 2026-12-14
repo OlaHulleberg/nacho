@@ -31,7 +31,95 @@ pub(in crate::tests) fn archive() -> (Vec<u8>, BTreeMap<String, String>) {
     (compressed, files)
 }
 
-fn apply(host: &FakeHost, busy: bool) -> Value {
+fn apply(host: &FakeHost, busy: bool, cached_release: bool) -> Value {
+    let (archive, files) = archive();
+    let asset = "cf-build-output-isolate.tar.gz";
+    let index = json!({
+        "worker_api":5, "release":release(2), "root":".cloudflare/output/v1",
+        "tools":{"cf":"1.1.0"}, "variants":{"isolate":{"asset":asset,"files":files}}
+    })
+    .to_string();
+    let sums = format!(
+        "{}  cf-build-output.json\n{}  {asset}",
+        hash(&index),
+        hash(&archive)
+    );
+    let health = |seq| {
+        json!({"ok":true,"worker_api":5,"release":release(seq),"capabilities":["pool_busy_v1"]})
+            .to_string()
+    };
+    let mut responses = Vec::new();
+    responses.push(json!({"status":200,"body":sums,"headers":{"etag":"\"v2\""}}));
+    if !cached_release {
+        responses.push(json!({"status":200,"body":"{}","headers":{}}));
+        responses.push(json!({"status":200,"body":index,"headers":{}}));
+    }
+    responses.push(json!({"status":200,"body":health(1),"headers":{}}));
+    responses.push(json!({"status":200,"body":STANDARD.encode(archive),"headers":{}}));
+    responses.push(json!({"status":200,"body":json!({"busy":busy}).to_string(),"headers":{}}));
+    responses.push(json!({"status":200,"body":health(2),"headers":{}}));
+    *host.http_responses.lock().unwrap() = responses.into();
+    let mut shells = vec![identity_response()];
+    if !cached_release {
+        shells.push(shell_ok(""));
+    }
+    shells.push(shell_ok(""));
+    shells.push(shell_ok(""));
+    *host.shell_responses.lock().unwrap() = shells.into();
+    let request = json!({"id":"worker","background":true});
+    block_on(crate::managed::dispatch(host, "apply", request)).unwrap()
+}
+
+#[test]
+fn busy_deferrals_preserve_the_claim_and_allow_the_same_build_to_deploy() {
+    let host = with_config();
+    set_config(
+        &host,
+        CloudflareConfig {
+            available: Some(release(2)),
+            ..config()
+        },
+    );
+    for local in [true, false] {
+        *host.active_work.lock().unwrap() = usize::from(local);
+        let result = apply(&host, !local, false);
+        assert_eq!(result["outcome"], "deferred_busy", "{result}");
+        assert_eq!(result["ok"], true);
+        assert_eq!(host.config().unwrap().available, Some(release(2)));
+        assert!(host.deployment_log.lock().unwrap().is_empty());
+        assert_ne!(
+            block_on(crate::update::load_update_state(&host)).phase,
+            WorkerUpdatePhase::Updating
+        );
+        assert_eq!(host.shell_requests().len(), if local { 0 } else { 2 });
+    }
+    assert_heartbeat(&host);
+    let result = apply(&host, false, true);
+    assert_eq!(result["outcome"], "applied", "{result}");
+    assert_eq!(result["data"]["changed"], true);
+    let log = host.deployment_log.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0]["data"]["outcome"], "pending");
+    assert_eq!(log[1]["data"]["outcome"], "verified");
+    assert_eq!(
+        host.shell_requests()
+            .iter()
+            .filter(|req| req.command.contains("gh attestation verify"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn post_deploy_health_retries_propagation_before_confirming() {
+    let host = with_config();
+    set_config(
+        &host,
+        CloudflareConfig {
+            available: Some(release(2)),
+            ..config()
+        },
+    );
     let (archive, files) = archive();
     let asset = "cf-build-output-isolate.tar.gz";
     let index = json!({
@@ -54,8 +142,9 @@ fn apply(host: &FakeHost, busy: bool) -> Value {
         index,
         health(1),
         STANDARD.encode(archive),
+        json!({"busy":false}).to_string(),
         health(1),
-        json!({"busy":busy}).to_string(),
+        health(1),
         health(2),
     ]
     .map(|body| json!({"status":200,"body":body,"headers":{}}))
@@ -67,40 +156,18 @@ fn apply(host: &FakeHost, busy: bool) -> Value {
         shell_ok(""),
     ]
     .into();
-    let request = json!({"id":"worker","background":true});
-    block_on(crate::managed::dispatch(host, "apply", request)).unwrap()
-}
-
-#[test]
-fn busy_deferrals_preserve_the_claim_and_allow_the_same_build_to_deploy() {
-    let host = with_config();
-    set_config(
-        &host,
-        CloudflareConfig {
-            available: Some(release(2)),
-            ..config()
-        },
-    );
-    for local in [true, false] {
-        *host.active_work.lock().unwrap() = usize::from(local);
-        let result = apply(&host, !local);
-        assert_eq!(result["outcome"], "deferred_busy", "{result}");
-        assert_eq!(result["ok"], true);
-        assert_eq!(host.config().unwrap().available, Some(release(2)));
-        assert!(host.deployment_log.lock().unwrap().is_empty());
-        assert_ne!(
-            block_on(crate::update::load_update_state(&host)).phase,
-            WorkerUpdatePhase::Updating
-        );
-        assert_eq!(host.shell_requests().len(), if local { 0 } else { 2 });
-    }
-    assert_heartbeat(&host);
-    let result = apply(&host, false);
+    let result =
+        block_on(crate::managed::dispatch(&host, "apply", json!({"id":"worker"}))).unwrap();
     assert_eq!(result["outcome"], "applied", "{result}");
-    assert_eq!(result["data"]["changed"], true);
+    assert_eq!(
+        host.calls()
+            .iter()
+            .filter(|call| call.as_str() == "service.timer.sleep")
+            .count(),
+        2
+    );
     let log = host.deployment_log.lock().unwrap();
     assert_eq!(log.len(), 2);
-    assert_eq!(log[0]["data"]["outcome"], "pending");
     assert_eq!(log[1]["data"]["outcome"], "verified");
 }
 
