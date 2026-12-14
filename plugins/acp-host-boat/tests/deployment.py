@@ -88,9 +88,9 @@ class Deployment(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
 
-    def manifest(self, digest, size, build="abcdef123456", version="0.1.1"):
+    def manifest(self, digest, size, build="abcdef123456", version="0.1.1", proxy_api=16):
         item = dict(filename=ASSET, sha256=digest, size=size)
-        data = dict(schema_version=1, proxy_api=16, version=version, build_id=build,
+        data = dict(schema_version=1, proxy_api=proxy_api, version=version, build_id=build,
                     git_sha=build.ljust(40, "0"), artifacts={ARCH: item})
         (self.dist / "manifest.json").write_text(json.dumps(data))
         (self.dist / "SHA256SUMS").write_text(f"{digest}  {ASSET}\n")
@@ -233,8 +233,9 @@ class SupervisorTests(Deployment):
         digest = hashlib.sha256(self.asset.read_bytes()).hexdigest()
         info = subprocess.check_output([binary, "--version"], text=True)
         build = re.search(r"build_id=([\w.-]+)", info)[1]
+        proxy_api = int(re.search(r"proxy_api=(\d+)", info)[1])
         if re.fullmatch("[0-9a-f]{12}", build):
-            self.manifest(digest, self.asset.stat().st_size, build, info.split()[1])
+            self.manifest(digest, self.asset.stat().st_size, build, info.split()[1], proxy_api)
         else:
             self.spec["expected_sha256"] = digest
         login = self.home / ".login"

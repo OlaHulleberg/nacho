@@ -38,6 +38,14 @@ export class NachoSessionDo {
         kv:sql.exec("SELECT * FROM kv").toArray(),logs:sql.exec("SELECT * FROM logs").toArray(),
         schedule:JSON.parse(await this.ctx.storage.get("alarm-schedule-v1") ?? "{}") });
     }
+    if (path === "/expire-hot-window") {
+      const sql = this.ctx.storage.sql;
+      const row = sql.exec("SELECT value FROM kv WHERE namespace = 'acp_host_boat' AND key = 'vm_state'").one();
+      const state = JSON.parse(row.value);
+      state.verified_at_ms = 1;
+      sql.exec("UPDATE kv SET value = ? WHERE namespace = 'acp_host_boat' AND key = 'vm_state'", JSON.stringify(state));
+      return Response.json(true);
+    }
     const result = await this.owner.fetch(req);
     if (path === "/internal/acp-grant" && result.ok) {
       const value = await result.clone().json();
@@ -205,6 +213,7 @@ export async function exerciseOwnership(config, token) {
     assert.equal(released.grants.length,3);
     assert.deepEqual(released.schedule.leases.shared.holders,{});
     assert.equal(streams.size,0);
+    await ns.get(ns.idFromName("sandbox-pool")).fetch("https://test/expire-hot-window");
     quotaFailure = true;
     const denied = await post("/sessions/quota/turn/stream", {
       session_id:"quota", prompt:"test", model_config:{provider:"acp:codex",model:"codex"},
