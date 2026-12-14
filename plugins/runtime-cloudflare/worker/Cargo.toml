@@ -59,9 +59,11 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 tracing = "0.1"
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+subtle = "2.6"
 getrandom = { version = "0.3", features = ["wasm_js"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 [lints.clippy]
 cognitive_complexity = "deny"

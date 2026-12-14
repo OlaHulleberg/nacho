@@ -1,0 +1,360 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use super::*;
+use serde_json::json;
+use worker::SqlStorageValue as Param;
+
+impl Db {
+    fn memory() -> Self {
+        let db = Db(rusqlite::Connection::open_in_memory().unwrap());
+        db.initialize().unwrap();
+        db
+    }
+    pub fn rows(&self, sql: &str, params: Vec<Param>) -> Result<Vec<Value>> {
+        use rusqlite::{params_from_iter, types::Value as Bound};
+        let values = params.into_iter().map(|p| match p {
+            Param::Null => Bound::Null,
+            Param::Integer(n) => Bound::Integer(n),
+            Param::String(s) => Bound::Text(s),
+            _ => panic!("unsupported binding"),
+        });
+        let mut stmt = self.0.prepare(sql).unwrap();
+        let names: Vec<_> = stmt.column_names().map(str::to_owned).collect();
+        let rows = stmt
+            .query_map(params_from_iter(values), |row| {
+                let mut item = serde_json::json!({});
+                for (index, name) in names.iter().enumerate() {
+                    item[name] = match row.get::<_, Bound>(index)? {
+                        Bound::Null => Value::Null,
+                        Bound::Integer(n) => n.into(),
+                        Bound::Text(s) => s.into(),
+                        _ => panic!("unexpected column"),
+                    };
+                }
+                Ok(item)
+            })
+            .unwrap();
+        Ok(rows.map(|row| row.unwrap()).collect())
+    }
+}
+
+fn request(body: Value) -> enrollment::Enroll {
+    serde_json::from_value(body).unwrap()
+}
+
+fn config(updated: i64, value: Value) -> Value {
+    json!({"collection":"projects","item_key":"current","updated_at_ms":updated,"value_json":value,"updated_by":"spoof"})
+}
+
+fn thread(title: &str, source: &str, time: i64, seq: i64) -> Value {
+    json!({"session_id":"session","title":title,"title_source":source,"runtime_id":"cloudflare",
+        "created_at_ms":1,"updated_at_ms":time,"last_seq":seq,"project_id":"work","model_json":"{}"})
+}
+
+fn push(db: &Db, body: Value, device: Option<&str>) -> Result<Value> {
+    db.push(serde_json::from_value(body).unwrap(), device)
+}
+
+#[test]
+fn r2_validates_path_expiration_and_single_use() {
+    let db = Db::memory();
+    db.initialize().unwrap();
+    let id = "a_B-1234567890XY";
+    let input =
+        |id: &str| request(json!({"challenge_id":id,"nonce":"private","device_name":"laptop"}));
+    assert_eq!(
+        input(id).challenge_key().unwrap().unwrap(),
+        format!("nacho/enroll/{id}")
+    );
+    for bad in [
+        "tooshort",
+        "../unsafe-abcdefghij",
+        "ab%2fdefghijklmn",
+        "aécdefghijklmnop",
+        &"a".repeat(129),
+    ] {
+        assert_eq!(input(bad).challenge_key(), Err(INVALID));
+    }
+    let proof = |nonce: &str, expires| {
+        Some(enrollment::Challenge {
+            nonce_sha256: devices::hash(nonce),
+            expires_at_ms: expires,
+        })
+    };
+    assert_eq!(db.enroll(input(id), None, None, 1), Err(DENIED));
+    assert_eq!(db.enroll(input(id), proof("bad", 2), None, 1), Err(DENIED));
+    assert_eq!(
+        db.enroll(input(id), proof("private", 1), None, 1),
+        Err(DENIED)
+    );
+    let device = db.enroll(input(id), proof("private", 2), None, 1).unwrap();
+    assert!(device["device_id"].as_str().unwrap().starts_with("dev_"));
+    assert_eq!(device["device_id"].as_str().unwrap().len(), 20);
+    assert_eq!(
+        db.enroll(input(id), proof("private", 2), None, 1),
+        Err(DENIED)
+    );
+    db.pair_code(2).unwrap();
+    assert!(
+        db.rows("SELECT * FROM used_nonces", vec![])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn bootstrap_requires_nonempty_secret_and_cannot_be_reused() {
+    let db = Db::memory();
+    let enroll = |token: &str, expected, now| {
+        db.enroll(
+            request(json!({"bootstrap_token":token,"device_name":"tablet"})),
+            None,
+            expected,
+            now,
+        )
+    };
+    assert_eq!(enroll("", Some(""), 1), Err(DENIED));
+    assert_eq!(enroll("other", Some("setup"), 1), Err(DENIED));
+    assert_eq!(enroll("setup", None, 1), Err(DENIED));
+    assert!(enroll("setup", Some("setup"), 1).is_ok());
+    assert_eq!(enroll("setup", Some("setup"), 99_999_999), Err(DENIED));
+    assert!(serde_json::from_value::<enrollment::Enroll>(json!({"device_name":"only"})).is_err());
+    assert!(
+        serde_json::from_value::<enrollment::Enroll>(
+            json!({"device_name":"x","pair_code":"y","bootstrap_token":"z"})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn pair_code_is_normalized_single_use_and_expires() {
+    let db = Db::memory();
+    let enroll = |code: &str, now| {
+        db.enroll(
+            request(json!({"pair_code":code,"device_name":"phone"})),
+            None,
+            None,
+            now,
+        )
+    };
+    let issued = db.pair_code(12).unwrap();
+    assert_eq!(issued["expires_at_ms"], 300_012);
+    let code = issued["pair_code"].as_str().unwrap();
+    assert_eq!(code.len(), 9);
+    assert_eq!(enroll("invalid", 13), Err(DENIED));
+    assert!(enroll(&code.to_ascii_lowercase().replace('-', " "), 300_011).is_ok());
+    assert_eq!(enroll(code, 300_011), Err(DENIED));
+    let expired = db.pair_code(100).unwrap();
+    assert_eq!(
+        enroll(expired["pair_code"].as_str().unwrap(), 300_100),
+        Err(DENIED)
+    );
+    assert!(
+        db.rows("SELECT * FROM pair_codes", vec![])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn legacy_and_device_auth_throttle_and_revoke() {
+    let db = Db::memory();
+    let result = db.mint("phone", 1).unwrap();
+    let id = result["device_id"].as_str().unwrap();
+    let token = result["device_token"].as_str().unwrap();
+    assert!(token.starts_with("ndev_"));
+    assert_eq!(token.len(), 69);
+    assert!(devices::secret_matches("legacy", Some("legacy")));
+    assert!(!devices::secret_matches(token, Some("legacy")));
+    assert_eq!(
+        db.verify("ndev_invalid", 99).unwrap(),
+        json!({"valid":false})
+    );
+    assert_eq!(
+        db.verify(token, 60_000).unwrap(),
+        json!({"device_id":id,"valid":true,"hydrated":false})
+    );
+    let list = db.devices(Some(id)).unwrap();
+    assert_eq!(list["devices"][0]["last_seen_ms"], 1);
+    assert_eq!(list["devices"][0]["current"], true);
+    assert!(!list.to_string().contains("token"));
+    assert!(
+        !db.rows("SELECT * FROM devices", vec![]).unwrap()[0]
+            .to_string()
+            .contains(token)
+    );
+    db.verify(token, 60_001).unwrap();
+    db.revoke(id, 60_002).unwrap();
+    assert_eq!(db.verify(token, 60_003).unwrap(), json!({"valid":false}));
+    assert_eq!(db.active(id), Err(DENIED));
+    let list = db.devices(None).unwrap();
+    assert_eq!(list["devices"][0]["last_seen_ms"], 60_001);
+    assert_eq!(list["devices"][0]["revoked_at_ms"], 60_002);
+}
+
+#[test]
+fn only_full_hydration_unlocks_device_push() {
+    let db = Db::memory();
+    let device = db.mint("phone", 1).unwrap();
+    let id = device["device_id"].as_str();
+    let batch = json!({"config_items":[config(15,json!("true"))]});
+    push(&db, batch.clone(), None).unwrap();
+    db.changes(1, id, 5).unwrap();
+    assert_eq!(
+        push(&db, batch.clone(), id),
+        Err(Failure(409, "hydrate_required"))
+    );
+    let snapshot = db.changes(0, id, 6).unwrap();
+    assert_eq!(snapshot["config_items"][0]["updated_by"], "legacy");
+    assert_eq!(snapshot["rev"], 1);
+    assert_eq!(push(&db, batch, id).unwrap()["rev"], 2);
+    assert_eq!(
+        db.changes(1, id, 8).unwrap()["config_items"][0]["updated_by"],
+        device["device_id"]
+    );
+    assert_eq!(db.devices(id).unwrap()["devices"][0]["last_seen_ms"], 6);
+    let other = db.mint("other", 7).unwrap();
+    assert!(!db.active(other["device_id"].as_str().unwrap()).unwrap());
+}
+
+#[test]
+fn delta_uses_one_ordered_clock_and_retains_tombstones() {
+    let db = Db::memory();
+    let initial =
+        json!({"config_items":[config(5,json!("{}"))],"threads":[thread("Seed","seed",5,1)]});
+    assert_eq!(
+        push(&db, initial, None).unwrap(),
+        json!({"rev":2,"applied_config":1,"applied_threads":1})
+    );
+    let mut other = config(1, json!("42"));
+    other["item_key"] = json!("other");
+    let items = json!({"config_items":[config(4,Value::Null),other,config(5,Value::Null)]});
+    assert_eq!(push(&db, items, None).unwrap()["applied_config"], 2);
+    let changes = db.changes(2, None, 10).unwrap();
+    assert_eq!(changes["threads"], json!([]));
+    assert_eq!(changes["config_items"][0]["rev"], 3);
+    assert_eq!(changes["config_items"][1]["rev"], 4);
+    assert!(changes["config_items"][1]["value_json"].is_null());
+    let stale = json!({"config_items":[config(4,json!("{}"))]});
+    assert_eq!(push(&db, stale, None).unwrap()["rev"], 4);
+    assert_eq!(db.changes(4, None, 11).unwrap()["config_items"], json!([]));
+}
+
+#[test]
+fn validates_entire_batch_before_writing() {
+    let db = Db::memory();
+    for bad in [json!("invalid"), json!(" ".repeat(65536) + "1")] {
+        let batch = json!({"config_items":[config(1,json!("true")),config(2,bad)]});
+        assert_eq!(push(&db, batch, None), Err(INVALID));
+    }
+    let mut missing = config(3, Value::Null);
+    missing.as_object_mut().unwrap().remove("value_json");
+    assert!(serde_json::from_value::<sync::Push>(json!({"config_items":[missing]})).is_err());
+    let batch = json!({"config_items":vec![config(1,Value::Null);257]});
+    assert_eq!(push(&db, batch, None), Err(INVALID));
+    assert_eq!(db.rev().unwrap(), 0);
+}
+
+#[test]
+fn title_priority_is_independent_of_timestamp_and_seq() {
+    let db = Db::memory();
+    let put = |title: &str, source: &str, time, seq| {
+        let item = thread(title, source, time, seq);
+        push(&db, json!({"threads":[item]}), None).unwrap();
+        db.changes(0, None, 10).unwrap()["threads"][0].clone()
+    };
+    put("first", "seed", 5, 3);
+    assert_eq!(put("auto", "auto", 4, 2)["title"], "auto");
+    assert_eq!(put("second", "seed", 6, 5)["title"], "auto");
+    assert_eq!(put("chosen", "manual", 7, 3)["last_seq"], 5);
+    assert_eq!(put("late", "auto", 8, 8)["title"], "chosen");
+    assert_eq!(put("late", "seed", 9, 1)["title_source"], "manual");
+    let old = put("old", "manual", 6, 12);
+    assert_eq!(old["title"], "chosen");
+    assert_eq!(old["last_seq"], 12);
+    assert_eq!(old["updated_at_ms"], 9);
+    assert_eq!(put("tie", "manual", 9, 1)["title"], "tie");
+    assert_eq!(put("last", "manual", 10, 1)["title"], "last");
+    let revision = db.rev().unwrap();
+    assert_eq!(put("ignored", "seed", 3, 1)["rev"], revision);
+}
+
+#[test]
+fn fts_tracks_boundaries_renames_and_deletion() {
+    let db = Db::memory();
+    let content = format!("needle {} invisible", "🦀".repeat(1100));
+    let item = thread("Café", "auto", 2, 1);
+    db.upsert(serde_json::from_value(item).unwrap(), Some((content, true)))
+        .unwrap();
+    assert_eq!(
+        db.search("cafe").unwrap()["items"][0]["session_id"],
+        "session"
+    );
+    let length = db
+        .rows(
+            "SELECT length(cast(title||body AS blob)) AS size FROM thread_fts",
+            vec![],
+        )
+        .unwrap();
+    assert!(length[0]["size"].as_u64().unwrap() <= 4096);
+    assert_eq!(db.search("invisible").unwrap()["items"], json!([]));
+    for query in ["", "*\":^+(-)", "NEAR()", "{a} OR NOT", "👻"] {
+        assert!(db.search(query).is_ok());
+    }
+    let mut renamed = thread("Next", "manual", 3, 2);
+    renamed["archived"] = json!(true);
+    push(&db, json!({"threads":[renamed]}), None).unwrap();
+    assert_eq!(db.search("cafe").unwrap()["items"], json!([]));
+    let hit = db.search("needle*\":()").unwrap();
+    assert_eq!(hit["items"][0]["title"], "Next");
+    assert_eq!(hit["items"][0]["archived"], true);
+    assert_eq!(db.thread_count().unwrap(), 1);
+    renamed["deleted"] = json!(true);
+    push(&db, json!({"threads":[renamed]}), None).unwrap();
+    assert_eq!(db.thread_count().unwrap(), 0);
+    assert_eq!(db.search("needle").unwrap()["items"], json!([]));
+    assert!(
+        db.rows("SELECT * FROM thread_fts", vec![])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn session_snapshot_indexes_only_messages_and_preserves_desktop_context() {
+    let db = Db::memory();
+    db.0.execute_batch("CREATE TABLE kv(namespace TEXT,key TEXT,value TEXT); CREATE TABLE logs(stream TEXT,seq INTEGER,data TEXT);").unwrap();
+    for (seq, kind, content) in [
+        (1, "user_message", "first"),
+        (2, "assistant_message", "last"),
+        (3, "tool", "private"),
+    ] {
+        let event = json!({"kind":kind,"payload":{"content":content}});
+        db.rows(
+            "INSERT INTO logs VALUES('session:session',?,?)",
+            vec![seq.into(), event.to_string().into()],
+        )
+        .unwrap();
+    }
+    let item = thread("Desktop", "manual", 2, 1);
+    push(&db, json!({"threads":[item]}), None).unwrap();
+    let update = db.snapshot("session", false, 3).unwrap();
+    assert_eq!(update.body, "last\nfirst");
+    assert_eq!(update.thread.last_seq, 3);
+    db.upsert(update.thread, Some((update.body, update.has_meta)))
+        .unwrap();
+    assert_eq!(
+        db.search("first").unwrap()["items"][0]["project_id"],
+        "work"
+    );
+    assert_eq!(db.search("private").unwrap()["items"], json!([]));
+    let update = db.snapshot("session", true, 4).unwrap();
+    db.upsert(update.thread, Some((update.body, update.has_meta)))
+        .unwrap();
+    let item = db.changes(3, None, 5).unwrap();
+    assert_eq!(item["threads"], json!([]));
+    let deleted = db.changes(2, None, 5).unwrap();
+    assert_eq!(deleted["threads"][0]["deleted"], true);
+    assert_eq!(deleted["threads"][0]["title"], "Desktop");
+}

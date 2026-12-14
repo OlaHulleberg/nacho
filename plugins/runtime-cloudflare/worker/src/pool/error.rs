@@ -3,7 +3,7 @@ use serde_json::Value;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn sanitize(env: &worker::Env, message: &str) -> String {
-    let secrets = ["NACHO_API_TOKEN", "BOAT_API_KEY"]
+    let secrets = ["NACHO_API_TOKEN", "NACHO_BOOTSTRAP_TOKEN", "BOAT_API_KEY"]
         .into_iter()
         .filter_map(|name| env.secret(name).ok().map(|value| value.to_string()));
     redact(message, secrets)
@@ -31,6 +31,7 @@ fn redact(message: &str, secrets: impl Iterator<Item = String>) -> String {
         "secret",
         "password",
         "nacp_",
+        "ndev_",
         "sk-",
     ];
     if let Some(at) = sensitive
@@ -104,6 +105,7 @@ mod tests {
     fn preserves_plugin_failure_and_removes_credentials() {
         for detail in [
             "Bearer opaque",
+            "ndev_opaque",
             "X-API-Key: opaque",
             "api_key=opaque",
             "fixture-key",

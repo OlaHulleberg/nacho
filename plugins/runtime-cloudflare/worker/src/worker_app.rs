@@ -6,8 +6,8 @@ use std::time::Duration;
 
 #[cfg(target_arch = "wasm32")]
 use crate::{
-    alarm, container_cf, exec_cf, http_cf, mcp_cf, pool, sandbox_cf, storage_do, stream_cf,
-    workspace_cache_cf, workspace_commit,
+    account, alarm, container_cf, exec_cf, http_cf, mcp_cf, pool, sandbox_cf, storage_do,
+    stream_cf, workspace_cache_cf, workspace_commit,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -62,13 +62,11 @@ use boot::Role;
 #[cfg(target_arch = "wasm32")]
 const SESSION_BINDING: &str = "NACHO_SESSION";
 #[cfg(target_arch = "wasm32")]
-const API_TOKEN_SECRET: &str = "NACHO_API_TOKEN";
-#[cfg(target_arch = "wasm32")]
 const NOT_FOUND: &str = "not_found";
 #[cfg(target_arch = "wasm32")]
 const UI_OBJECT: &str = "ui";
 #[cfg(target_arch = "wasm32")]
-const WORKER_API_VERSION: u32 = 5;
+const WORKER_API_VERSION: u32 = 6;
 #[cfg(target_arch = "wasm32")]
 const SSE_KEEPALIVE_SECS: u64 = 15;
 
@@ -311,7 +309,7 @@ fn release() -> Value {
     let sha = option_env!("GITHUB_SHA").unwrap_or("local");
     json!({
         "worker_api": WORKER_API_VERSION,
-        "min_api": WORKER_API_VERSION,
+        "min_api": 5,
         "max_api": WORKER_API_VERSION,
         "do_schema": storage_do::SCHEMA_VERSION,
         "tag": option_env!("NACHO_CF_RELEASE_TAG").unwrap_or("cf-worker-latest"),
@@ -319,46 +317,6 @@ fn release() -> Value {
         "git_sha": sha,
         "build_id": format!("cf-{sequence}-{sha}"),
     })
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
-
-#[cfg(target_arch = "wasm32")]
-fn check_auth(req: &Request, env: &Env) -> Option<worker::Result<Response>> {
-    let expected = env
-        .secret(API_TOKEN_SECRET)
-        .ok()
-        .map(|secret| secret.to_string())
-        .filter(|token| !token.trim().is_empty());
-    let Some(expected) = expected else {
-        return Some(
-            Response::from_json(&json!({ "error": "auth_unconfigured" }))
-                .map(|response| response.with_status(503)),
-        );
-    };
-    let provided = req
-        .headers()
-        .get("authorization")
-        .ok()
-        .flatten()
-        .and_then(|header| header.strip_prefix("Bearer ").map(str::to_owned));
-    match provided {
-        Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => None,
-        _ => Some(
-            Response::from_json(&json!({ "error": "unauthorized" }))
-                .map(|response| response.with_status(401)),
-        ),
-    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -433,6 +391,9 @@ fn is_ui_path(path: &str) -> bool {
 
 #[cfg(target_arch = "wasm32")]
 fn object_name(path: &str) -> Option<&str> {
+    if path.starts_with("/sync/") {
+        return Some(account::edge::OBJECT);
+    }
     if is_ui_path(path) {
         return Some(UI_OBJECT);
     }
@@ -441,6 +402,7 @@ fn object_name(path: &str) -> Option<&str> {
     }
     let (id, endpoint) = split_session_path(path)?;
     match id {
+        account::edge::OBJECT => None,
         UI_OBJECT | sandbox_cf::SANDBOX_POOL_OBJECT
             if endpoint != "status" && !endpoint.starts_with("service/") =>
         {
@@ -486,16 +448,14 @@ async fn read_json<T: DeserializeOwned>(req: &mut Request) -> Result<T, KernelEr
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Response> {
     let path = req.path();
-    let is_post_mcp = req.method().as_ref() == "POST" && mcp_cf::is_mcp_path(&path);
-    if !is_post_mcp
-        && let Some(denied) = check_auth(&req, &env)
-    {
-        return denied;
+    let mut req = req.clone_mut()?;
+    if let Some(denied) = account::edge::authorize(&mut req, &env, &path).await? {
+        return Ok(denied);
     }
     if req.method().as_ref() == "GET" && path == "/health" {
         return Response::from_json(&json!({
             "ok": true,
-            "capabilities": ["pool_revisions_v1","boat_inventory_v1","pool_busy_v1"],
+            "capabilities": ["pool_revisions_v1","boat_inventory_v1","pool_busy_v1","account_sync_v1"],
             "worker_api": WORKER_API_VERSION,
             "release": release(),
             "version": env!("CARGO_PKG_VERSION"),
@@ -506,15 +466,20 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
     };
     let namespace = env.durable_object(SESSION_BINDING)?;
     let stub = namespace.id_from_name(name)?.get_stub()?;
-    crate::deadline::within(crate::deadline::MAX_MS, stub.fetch_with_request(req))
+    let response = crate::deadline::within(crate::deadline::MAX_MS, stub.fetch_with_request(req))
         .await
-        .ok_or_else(|| worker::Error::RustError("Durable Object request timed out".into()))?
+        .ok_or_else(|| worker::Error::RustError("Durable Object request timed out".into()))?;
+    if path == "/sync/devices/revoke" {
+        account::edge::invalidate();
+    }
+    response
 }
 
 #[cfg(target_arch = "wasm32")]
 #[durable_object(alarm)]
 pub struct NachoSessionDo {
     role: Role,
+    account_ready: std::cell::Cell<bool>,
     last_turn: std::cell::Cell<Option<u64>>,
     vfs_tracker_ready: std::cell::Cell<bool>,
     origin: Arc<std::sync::OnceLock<String>>,
@@ -560,6 +525,17 @@ impl NachoSessionDo {
         json_response(&value, 200)
     }
 
+    fn index_thread(&self, id: &str, deleted: bool) {
+        if self.role == Role::Session {
+            self.state.wait_until(account::publish(
+                self.env.clone(),
+                self.state.storage().sql(),
+                id.to_owned(),
+                deleted,
+            ));
+        }
+    }
+
     async fn call_service(
         &self,
         kernel: &Kernel,
@@ -570,21 +546,29 @@ impl NachoSessionDo {
             return json_response(&json!({ "error": "invalid_service_path" }), 400);
         };
         let input = body_payload(req).await?;
-        if pool::blocked(
-            service,
-            method,
-            &input.parse_json()?,
-            self.role == Role::Pool,
-        ) {
+        let value: Value = input.parse_json()?;
+        if pool::blocked(service, method, &value, self.role == Role::Pool) {
             return json_response(&json!({"error":"use_pool_management"}), 403);
         }
-        if self.role == Role::Pool && service == services::SANDBOXES && method == "record_usage" {
-            let value: Value = input.parse_json()?;
-            if value.get("operation_id").is_some() {
-                return pool::usage_request(kernel, &self.state, value);
-            }
+        if self.role == Role::Pool
+            && service == services::SANDBOXES
+            && method == "record_usage"
+            && value.get("operation_id").is_some()
+        {
+            return pool::usage_request(kernel, &self.state, value);
         }
-        payload_response(kernel.call_service(service, method, input).await?)
+        let target = match (service, method) {
+            (services::SESSION, "set_title" | "set_archived" | "delete_session") => Some("id"),
+            (services::LOOP, "run_turn" | "resume") => Some("session_id"),
+            _ => None,
+        };
+        let id = target.and_then(|key| value[key].as_str().map(str::to_owned));
+        drop(value);
+        let output = kernel.call_service(service, method, input).await?;
+        if let Some(id) = id {
+            self.index_thread(&id, method == "delete_session");
+        }
+        payload_response(output)
     }
 
     async fn run_turn(
@@ -599,8 +583,9 @@ impl NachoSessionDo {
         let _guard = self.hub.begin_turn(session_id);
         let output = kernel
             .call_service(services::LOOP, "run_turn", Payload::json(&turn)?)
-            .await?;
-        payload_response(output)
+            .await;
+        self.index_thread(session_id, false);
+        payload_response(output?)
     }
 
     async fn stream_loop_call(
@@ -617,6 +602,8 @@ impl NachoSessionDo {
         let hub = self.hub.clone();
         let sid = session_id.to_owned();
         let heartbeat = crate::busy::heartbeat(&self.env);
+        let env = self.env.clone();
+        let sql = self.state.storage().sql();
         self.state.wait_until(async move {
             let _heartbeat = heartbeat;
             let _guard = hub.begin_turn(&sid);
@@ -625,6 +612,9 @@ impl NachoSessionDo {
             hub.close(sink_id);
             let _ = stop_tx.send(());
             drop(tx);
+            drop(_guard);
+            drop(_heartbeat);
+            account::publish(env, sql, sid, false).await;
         });
         let mut response = Response::from_stream(rx).map_err(worker_failure)?;
         response
@@ -674,8 +664,9 @@ impl NachoSessionDo {
         let _guard = self.hub.begin_turn(session_id);
         let output = kernel
             .call_service(services::LOOP, "resume", Payload::json(&resume)?)
-            .await?;
-        payload_response(output)
+            .await;
+        self.index_thread(session_id, false);
+        payload_response(output?)
     }
 
     async fn turn_status(
@@ -946,6 +937,9 @@ impl NachoSessionDo {
         let path = req.path();
         if self.role == Role::Pool {
             match (req.method().as_ref(), path.as_str()) {
+                ("POST", "/internal/setup") => {
+                    return json_response(&pool::setup(&self.kernel().await?).await?, 200);
+                }
                 ("POST", "/internal/turn-heartbeat") => {
                     self.last_turn.set(Some(js_sys::Date::now() as u64));
                     return json_response(&true, 200);
@@ -1158,6 +1152,7 @@ impl DurableObject for NachoSessionDo {
         let role = Role::of(&state, &env);
         Self {
             role,
+            account_ready: Default::default(),
             last_turn: Default::default(),
             vfs_tracker_ready: std::cell::Cell::new(false),
             origin: Arc::default(),
@@ -1171,6 +1166,9 @@ impl DurableObject for NachoSessionDo {
     }
 
     async fn alarm(&self) -> worker::Result<Response> {
+        if self.role == Role::Account {
+            return Response::empty();
+        }
         let timers = self
             .alarms
             .fire()
@@ -1200,6 +1198,9 @@ impl DurableObject for NachoSessionDo {
     }
 
     async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
+        if self.role == Role::Account {
+            return account::dispatch(&self.state, &self.env, &mut req, &self.account_ready).await;
+        }
         match self.dispatch(&mut req).await {
             Ok(response) => Ok(response),
             Err(error) => error_response(&error, (self.role == Role::Pool).then_some(&self.env)),

@@ -83,6 +83,22 @@ async fn fetch_lists(
     Ok((sandboxes?, acp?))
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn setup(kernel: &Kernel) -> Result<serde_json::Value, KernelError> {
+    use nacho_contracts::{acp_remote::AcpAuthState, sandbox::SandboxReadiness};
+    let (sandboxes, acp) = fetch_lists(kernel, None).await?;
+    let ready = sandboxes.providers.iter().any(|view| {
+        view.provider.id == "boat" && view.provider.readiness == SandboxReadiness::Ready
+    });
+    let signed: Vec<_> = acp
+        .auth_statuses
+        .into_iter()
+        .filter(|status| status.state == AcpAuthState::SignedIn)
+        .map(|status| status.harness_id)
+        .collect();
+    Ok(serde_json::json!({"boat_ready":ready,"signed_in_harnesses":signed}))
+}
+
 fn build_projection(inputs: ProjectionInputs) -> Projection {
     let enabled = Capabilities {
         sandboxes: inputs
