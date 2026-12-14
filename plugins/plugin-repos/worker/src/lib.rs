@@ -1,11 +1,15 @@
 mod storefront;
 
+use std::fmt::Write as _;
+use std::sync::OnceLock;
+
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use worker::{Context, Env, Headers, Method, Request, Response, Result, event};
 
 const INDEX_JSON: &str = include_str!("../repo-index.json");
+const INDEX_CACHE_CONTROL: &str = "public, max-age=60, s-maxage=300";
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RepoIndexView {
@@ -59,12 +63,60 @@ async fn fetch(req: Request, _env: Env, _ctx: Context) -> Result<Response> {
     }
     let path = req.path();
     match path.as_str() {
-        "/index.json" => json_response(INDEX_JSON, "public, max-age=60, s-maxage=300"),
+        "/index.json" => index_response(&req),
         "/pubkey" => pubkey_response(),
         "/health" => health_response(),
         "/" | "/index.html" => landing_response(),
         _ => Response::error("Not Found", 404),
     }
+}
+
+fn index_etag() -> &'static str {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    ETAG.get_or_init(|| format!("\"{}\"", sha256_hex(INDEX_JSON.as_bytes())))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn strip_weak_etag(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("W/")
+        .or_else(|| trimmed.strip_prefix("w/"))
+        .map_or(trimmed, str::trim)
+}
+
+fn etag_matches(header_value: &str, current: &str) -> bool {
+    let target = strip_weak_etag(current);
+    header_value.split(',').any(|candidate| {
+        let trimmed = candidate.trim();
+        trimmed == "*" || strip_weak_etag(trimmed) == target
+    })
+}
+
+fn index_response(req: &Request) -> Result<Response> {
+    let etag = index_etag();
+    if req
+        .headers()
+        .get("if-none-match")
+        .ok()
+        .flatten()
+        .is_some_and(|value| etag_matches(&value, etag))
+    {
+        let mut resp = Response::empty()?.with_status(304);
+        resp.headers_mut().set("etag", etag)?;
+        return with_cors(resp, INDEX_CACHE_CONTROL);
+    }
+    let mut resp = json_response(INDEX_JSON, INDEX_CACHE_CONTROL)?;
+    resp.headers_mut().set("etag", etag)?;
+    Ok(resp)
 }
 
 fn json_response(body: &str, cache_control: &str) -> Result<Response> {
@@ -162,4 +214,22 @@ pub(crate) fn escape_html(raw: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_etag_is_deterministic_sha256_and_matches_rfc_if_none_match() {
+        let etag = index_etag();
+        assert_eq!(etag, index_etag());
+        assert_eq!(etag.len(), 66);
+        assert!(etag.starts_with('"') && etag.ends_with('"'));
+        assert!(etag_matches(etag, etag));
+        assert!(etag_matches(&format!("W/{etag}"), etag));
+        assert!(etag_matches(&format!("\"other\", {etag}"), etag));
+        assert!(etag_matches("*", etag));
+        assert!(!etag_matches("\"different\"", etag));
+    }
 }

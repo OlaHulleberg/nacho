@@ -187,6 +187,9 @@ fn default_official_source() -> RepoSource {
         plugin_count: 0,
         auth: None,
         auth_state: RepoAuthState::None,
+        etag: None,
+        etag_url: None,
+        etag_public_key: None,
     }
 }
 

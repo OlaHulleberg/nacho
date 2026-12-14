@@ -25,7 +25,11 @@ pub(crate) async fn dispatch<H: Host>(
         return encode(&[item(&cfg, update::load_update_state(host).await)]);
     }
     let req: ManagedUpdateReq = decode(input)?;
-    if req.id != "worker" {
+    let matches_worker = req.id == "worker"
+        || (method == "check"
+            && req.id == "*"
+            && (req.ids.is_empty() || req.ids.iter().any(|id| id == "worker")));
+    if !matches_worker {
         return Err(HostError::new("unknown_item", "Unknown Worker update"));
     }
     if req.background
@@ -36,6 +40,7 @@ pub(crate) async fn dispatch<H: Host>(
             ok: true,
             outcome: Outcome::DeferredBusy,
             message: Some("Worker update already in progress.".into()),
+            items: Vec::new(),
         });
     }
     if method == "apply" && crate::rollout::locally_busy(host).await {
@@ -43,6 +48,7 @@ pub(crate) async fn dispatch<H: Host>(
             ok: true,
             outcome: Outcome::DeferredBusy,
             message: Some("Worker update deferred until idle.".into()),
+            items: Vec::new(),
         });
     }
     let result = match method {
@@ -69,6 +75,7 @@ fn response(method: &str, result: Result<UiActionRes, HostError>) -> Result<Valu
                 ok: false,
                 outcome: Outcome::Failed,
                 message: Some(error.message),
+                items: Vec::new(),
             });
         }
     };
@@ -85,6 +92,7 @@ fn response(method: &str, result: Result<UiActionRes, HostError>) -> Result<Valu
             ok: action.ok,
             outcome,
             message: action.message,
+            items: Vec::new(),
         },
         data: action.data,
     })

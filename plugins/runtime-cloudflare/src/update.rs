@@ -137,11 +137,20 @@ async fn schedule_clear_notice<H: Host>(host: &H, delay_ms: u64) {
 }
 
 async fn check_release<H: Host>(host: &H, config: &mut CloudflareConfig) -> Result<(), HostError> {
-    crate::rollout::Record::observe(host, config).await?;
-    let account = crate::identity::resolve(host, Some(config), false).await?;
-    config.account_id = Some(account.id.clone());
-    let bundle = crate::deploy::verified_release(host, &account.id).await?;
-    config.available = crate::rollout::Record::negotiate(host, config, &account.id, bundle.target)
+    let account_id = crate::identity::resolve_saved_account(host, config).await?;
+    config.account_id = Some(account_id.clone());
+    let health_req =
+        crate::release::health_request(config, 5_000).ok_or_else(crate::release::unavailable)?;
+    let prepared = crate::deploy::prepare_sums(host).await?;
+    let (health_res, sums_res) =
+        crate::deploy::parallel_http_pair(host, health_req, prepared.request.clone()).await;
+    let observed = health_res.ok().and_then(crate::release::parse_health);
+    crate::rollout::Record::observe_with_probe(host, config, observed).await?;
+    let sums_resp = sums_res
+        .map_err(|_| HostError::new("cloudflare_bundle", "Worker release download failed."))?;
+    let bundle =
+        crate::deploy::finish_verified_release(host, &account_id, prepared, sums_resp).await?;
+    config.available = crate::rollout::Record::negotiate(host, config, &account_id, bundle.target)
         .await?
         .map(|record| record.target.release);
     Ok(())

@@ -15,9 +15,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::{self, PollOutcome};
-use crate::catalog::{index_url, send_get, verify_response};
+use crate::catalog::{
+    build_get_request, header_value, index_url, send_get_conditional, verify_response,
+};
 use crate::crypto;
-use crate::host::{Host, HostError, decode, encode};
+use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::manifest::SERVICE;
 use crate::model::{
     AddRepoReq, CatalogPlugin, CatalogStatus, InstalledRecord, PluginIdReq, PluginReposStateRes,
@@ -210,7 +212,17 @@ async fn add_repo<H: Host>(host: &H, req: AddRepoReq) -> Result<PluginReposState
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let outcome = fetch_index_outcome(host, None, &url, None, expected_fp).await?;
+    let outcome = fetch_index_outcome(
+        host,
+        &IndexFetchSpec {
+            repo_id: None,
+            repo_url: &url,
+            pinned_key: None,
+            expected_fp,
+            if_none_match: None,
+        },
+    )
+    .await?;
     let meta = NewRepoMeta {
         repo_id,
         url,
@@ -231,19 +243,54 @@ struct NewRepoMeta {
     expected_fp: Option<String>,
 }
 
+fn build_auth_required_source(
+    meta: NewRepoMeta,
+    auth_cfg: crate::model::RepoAuthConfig,
+) -> RepoSource {
+    RepoSource {
+        id: meta.repo_id.clone(),
+        name: meta
+            .custom_name
+            .or_else(|| auth::extract_url_host(&meta.url))
+            .unwrap_or(meta.repo_id),
+        owner: String::new(),
+        description: "Sign in to load signed plugin catalog.".to_owned(),
+        url: meta.url,
+        enabled: true,
+        public_key: String::new(),
+        fingerprint: meta.expected_fp.unwrap_or_default(),
+        verified_at_secs: None,
+        last_synced_at: None,
+        last_error: None,
+        plugin_count: 0,
+        auth: Some(auth_cfg),
+        auth_state: RepoAuthState::SignedOut,
+        etag: None,
+        etag_url: None,
+        etag_public_key: None,
+    }
+}
+
 async fn build_added_source<H: Host>(
     host: &H,
     meta: NewRepoMeta,
     outcome: IndexFetch,
 ) -> Result<RepoSource, HostError> {
     match outcome {
-        IndexFetch::Verified { index, pub_hex, fp } => {
+        IndexFetch::Verified {
+            index,
+            pub_hex,
+            fp,
+            etag,
+        } => {
             let auth_cfg = index.repo.auth.clone();
             let auth_state = if auth_cfg.as_ref().is_some_and(|c| !c.methods.is_empty()) {
                 RepoAuthState::SignedOut
             } else {
                 RepoAuthState::None
             };
+            let etag_url = etag.as_ref().map(|_| meta.url.clone());
+            let etag_public_key = etag.as_ref().map(|_| pub_hex.clone());
             let src = RepoSource {
                 id: meta.repo_id.clone(),
                 name: meta.custom_name.unwrap_or_else(|| index.repo.name.clone()),
@@ -259,29 +306,18 @@ async fn build_added_source<H: Host>(
                 plugin_count: index.plugins.len(),
                 auth: auth_cfg,
                 auth_state,
+                etag,
+                etag_url,
+                etag_public_key,
             };
             store::save_index(host, &meta.repo_id, &index).await?;
             Ok(src)
         }
-        IndexFetch::AuthRequired(auth_cfg) => Ok(RepoSource {
-            id: meta.repo_id.clone(),
-            name: meta
-                .custom_name
-                .or_else(|| auth::extract_url_host(&meta.url))
-                .unwrap_or(meta.repo_id),
-            owner: String::new(),
-            description: "Sign in to load signed plugin catalog.".to_owned(),
-            url: meta.url,
-            enabled: true,
-            public_key: String::new(),
-            fingerprint: meta.expected_fp.unwrap_or_default(),
-            verified_at_secs: None,
-            last_synced_at: None,
-            last_error: None,
-            plugin_count: 0,
-            auth: Some(auth_cfg),
-            auth_state: RepoAuthState::SignedOut,
-        }),
+        IndexFetch::NotModified { .. } => Err(HostError::new(
+            "http_status",
+            format!("HTTP 304 fetching {}", index_url(&meta.url)),
+        )),
+        IndexFetch::AuthRequired(auth_cfg) => Ok(build_auth_required_source(meta, auth_cfg)),
     }
 }
 
@@ -440,33 +476,77 @@ enum IndexFetch {
         index: Box<SignedRepoIndex>,
         pub_hex: String,
         fp: String,
+        etag: Option<String>,
+    },
+    NotModified {
+        etag: Option<String>,
     },
     AuthRequired(crate::model::RepoAuthConfig),
 }
 
+struct IndexFetchSpec<'a> {
+    repo_id: Option<&'a str>,
+    repo_url: &'a str,
+    pinned_key: Option<&'a str>,
+    expected_fp: Option<&'a str>,
+    if_none_match: Option<&'a str>,
+}
+
 async fn fetch_index_outcome<H: Host>(
     host: &H,
-    repo_id: Option<&str>,
-    repo_url: &str,
-    pinned_key: Option<&str>,
-    expected_fp: Option<&str>,
+    spec: &IndexFetchSpec<'_>,
 ) -> Result<IndexFetch, HostError> {
-    let index_url = index_url(repo_url);
-    let resp = http_get_with_auth(host, repo_id, &index_url, Some("application/json")).await?;
+    let url = index_url(spec.repo_url);
+    let resp = http_get_with_auth_conditional(
+        host,
+        spec.repo_id,
+        &url,
+        Some("application/json"),
+        spec.if_none_match,
+    )
+    .await?;
+    interpret_index_response(host, spec, &url, resp).await
+}
+
+async fn interpret_index_response<H: Host>(
+    host: &H,
+    spec: &IndexFetchSpec<'_>,
+    url: &str,
+    mut resp: HttpResponse,
+) -> Result<IndexFetch, HostError> {
+    if resp.status == 401
+        && let Some(id) = spec.repo_id
+        && auth::try_refresh_token(host, id).await
+    {
+        let refreshed = auth::resolve_auth_header(host, id, url).await?;
+        resp = send_get_conditional(
+            host,
+            url,
+            Some("application/json"),
+            refreshed.as_deref(),
+            spec.if_none_match,
+        )
+        .await?;
+    }
     if resp.status == 401 {
-        if let Some(cfg) = auth::discover_from_401(host, repo_url, &resp.headers).await {
+        if let Some(cfg) = auth::discover_from_401(host, spec.repo_url, &resp.headers).await {
             return Ok(IndexFetch::AuthRequired(cfg));
         }
         return Err(HostError::new(
             "auth_required",
-            format!("HTTP 401 fetching {index_url} (no RFC 9728 auth metadata found)."),
+            format!("HTTP 401 fetching {url} (no RFC 9728 auth metadata found)."),
         ));
     }
-    let (index, pub_hex, fp) = verify_response(&index_url, resp, pinned_key, expected_fp)?;
+    let etag = header_value(&resp.headers, "etag");
+    if resp.status == 304 && spec.if_none_match.is_some() {
+        return Ok(IndexFetch::NotModified { etag });
+    }
+    let (index, pub_hex, fp) = verify_response(url, resp, spec.pinned_key, spec.expected_fp)?;
     Ok(IndexFetch::Verified {
         index: Box::new(index),
         pub_hex,
         fp,
+        etag,
     })
 }
 
@@ -476,17 +556,27 @@ async fn http_get_with_auth<H: Host>(
     url: &str,
     accept: Option<&str>,
 ) -> Result<HttpResponse, HostError> {
+    http_get_with_auth_conditional(host, repo_id, url, accept, None).await
+}
+
+async fn http_get_with_auth_conditional<H: Host>(
+    host: &H,
+    repo_id: Option<&str>,
+    url: &str,
+    accept: Option<&str>,
+    if_none_match: Option<&str>,
+) -> Result<HttpResponse, HostError> {
     let auth_header = match repo_id {
         Some(id) => auth::resolve_auth_header(host, id, url).await?,
         None => None,
     };
-    let resp = send_get(host, url, accept, auth_header.as_deref()).await?;
+    let resp = send_get_conditional(host, url, accept, auth_header.as_deref(), if_none_match).await?;
     if resp.status == 401
         && let Some(id) = repo_id
         && auth::try_refresh_token(host, id).await
     {
         let refreshed = auth::resolve_auth_header(host, id, url).await?;
-        return send_get(host, url, accept, refreshed.as_deref()).await;
+        return send_get_conditional(host, url, accept, refreshed.as_deref(), if_none_match).await;
     }
     Ok(resp)
 }

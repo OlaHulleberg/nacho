@@ -61,7 +61,7 @@ impl Release {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Target {
     pub release: Release,
     pub manifest_digest: String,
@@ -145,7 +145,7 @@ struct Health {
     release: Option<Release>,
 }
 
-pub(crate) async fn probe<H: Host>(host: &H, config: &CloudflareConfig) -> Option<Observation> {
+pub(crate) fn health_request(config: &CloudflareConfig, timeout_ms: u64) -> Option<HttpRequest> {
     if config
         .api_token
         .as_deref()
@@ -153,16 +153,16 @@ pub(crate) async fn probe<H: Host>(host: &H, config: &CloudflareConfig) -> Optio
     {
         return None;
     }
-    let req = HttpRequest {
+    Some(HttpRequest {
         method: "GET".to_owned(),
         url: format!("{}/health", config.worker_url.trim_end_matches('/')),
         headers: auth_headers(config),
         body: None,
-        timeout_ms: Some(10_000),
-    };
-    let resp: HttpResponse = call_json(host, services::HTTP, "request", &req)
-        .await
-        .ok()?;
+        timeout_ms: Some(timeout_ms),
+    })
+}
+
+pub(crate) fn parse_health(resp: HttpResponse) -> Option<Observation> {
     if resp.status != 200 {
         return None;
     }
@@ -184,6 +184,14 @@ pub(crate) async fn probe<H: Host>(host: &H, config: &CloudflareConfig) -> Optio
         observed_at_ms: now_ms(),
         manifest_digest: None,
     })
+}
+
+pub(crate) async fn probe<H: Host>(host: &H, config: &CloudflareConfig) -> Option<Observation> {
+    let req = health_request(config, 10_000)?;
+    let resp: HttpResponse = call_json(host, services::HTTP, "request", &req)
+        .await
+        .ok()?;
+    parse_health(resp)
 }
 
 pub(crate) fn unavailable() -> HostError {

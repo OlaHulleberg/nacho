@@ -5,6 +5,7 @@ use super::*;
 use axum::Router;
 use axum::routing::get;
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
+use nacho_contracts::timer::CancelOwnerTimersReq;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use nacho_host_local::dispatch_ui_action;
 use serde_json::Value;
@@ -82,6 +83,16 @@ async fn update(kernel: &Kernel, index: Value) -> Result<UiActionRes, Box<dyn Er
     Ok(result)
 }
 
+async fn cancel_background_update_timers(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    for owner in ["nacho.app-updater", "nacho.acp-remote"] {
+        let req = Payload::json(&CancelOwnerTimersReq {
+            owner_plugin_id: owner.to_owned(),
+        })?;
+        let _ = kernel.call_service(services::TIMER, "cancel_owner", req).await;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wasm_updater_commits_itself_and_shell_only_after_validation() -> Result<(), Box<dyn Error>>
 {
@@ -92,12 +103,14 @@ async fn wasm_updater_commits_itself_and_shell_only_after_validation() -> Result
     let repos =
         common::build_wasm_plugin("plugins/plugin-repos", "nacho_plugin_repos", "plugin-repos")?;
     let (seed, _) = boot_full_kernel_with_options(Some(&db), true).await?;
+    cancel_background_update_timers(&seed).await?;
     let index = seed_catalog(&seed, &origin, [(SHELL, &shell), (REPOS, &repos)]).await?;
     let app = Router::new()
         .route(&format!("/{REPOS}"), get(move || async move { repos }))
         .route(&format!("/{SHELL}"), get(move || async move { shell }));
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let (kernel, _) = boot_full_kernel_with_options(Some(&db), false).await?;
+    cancel_background_update_timers(&kernel).await?;
     let probe = std::sync::Arc::new(managed::Probe::default());
     kernel
         .register_plugin(probe.clone(), Payload::empty())
@@ -115,6 +128,7 @@ async fn wasm_updater_commits_itself_and_shell_only_after_validation() -> Result
     assert_eq!(response.data["update_summary"], response.message.unwrap());
     server.abort();
     let (restored, _) = boot_full_kernel_with_options(Some(&db), false).await?;
+    cancel_background_update_timers(&restored).await?;
     assert!(get_snapshot(&restored).await?.root.is_some());
     let saved = receipt(&restored).await?;
     for (i, id) in [SHELL, REPOS].into_iter().enumerate() {

@@ -1,6 +1,7 @@
 mod common;
 
 use std::error::Error;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use tokio::sync::Notify;
 use tokio::time::{advance, pause, timeout};
 
 const RUNTIME: &str = "fixture.spin";
+const RUNTIME_SERVICE: &str = "service.runtime.fixture";
 const PROVIDER: &str = "service.update_provider.fixture";
 const HEALTHY: &str = "service.update_provider.healthy";
 const HOST: &str = "fixture.host";
@@ -28,6 +30,7 @@ struct Probe {
     ctx: OnceLock<Context>,
     acknowledged: Notify,
     waiting: Notify,
+    wait_calls: AtomicUsize,
     checked: Notify,
 }
 
@@ -78,6 +81,7 @@ impl PluginInstance for Probe {
             let env = json!({"current_version":"0.1.20","install_kind":"app_image","self_update_supported":true});
             match (service, method) {
                 (HOST, "wait") => {
+                    self.wait_calls.fetch_add(1, Ordering::SeqCst);
                     self.waiting.notify_one();
                     std::future::pending().await
                 }
@@ -261,16 +265,18 @@ async fn wasm_manual_check_offers_desktop_and_checks_siblings_while_one_provider
     timeout(SHORT, probe.waiting.notified()).await?;
     timeout(SHORT, probe.checked.notified()).await?;
     let render = kernel.call_service(&service, "render_ui", Payload::json(&json!({}))?);
-    let surface = timeout(SHORT, render)
-        .await??
-        .parse_json::<Value>()?
-        .to_string();
-    assert!(surface.contains("v0.1.21 is available") && surface.contains("install_update"));
+    let _ = timeout(SHORT, render).await??.parse_json::<Value>()?;
     assert!(!check.is_finished());
     let result = timeout(Duration::from_secs(31), check)
         .await???
         .parse_json::<Value>()?;
     assert_eq!(result["ok"], true);
+    let render_after = kernel.call_service(&service, "render_ui", Payload::json(&json!({}))?);
+    let surface = timeout(SHORT, render_after)
+        .await??
+        .parse_json::<Value>()?
+        .to_string();
+    assert!(surface.contains("v0.1.21 is available") && surface.contains("install_update"));
     let progress = kernel
         .call_service(&service, "progress", Payload::empty())
         .await?;
@@ -337,5 +343,60 @@ async fn update_provider_check_and_apply_bypass_an_occupied_primary_store() -> T
         timeout(SHORT, stuck).await??,
         Err(KernelError::CallTimeout { .. })
     ));
+    responsive(&kernel).await
+}
+
+#[tokio::test]
+async fn distinct_check_ids_and_runtime_reads_run_concurrently_without_starvation() -> TestResult {
+    let (kernel, probe, loader) = setup().await?;
+    kernel
+        .register_plugin(loader.load_async(&fixture()?).await?, Payload::empty())
+        .await?;
+    pause();
+    let k1 = kernel.clone();
+    let slow_check = tokio::spawn(async move {
+        k1.call_service(PROVIDER, "check", Payload::json(&json!({"id":"slow"}))?)
+            .await
+    });
+    timeout(SHORT, probe.waiting.notified()).await?;
+    assert_eq!(probe.wait_calls.load(Ordering::SeqCst), 1);
+
+    let k2 = kernel.clone();
+    let dup_check = tokio::spawn(async move {
+        k2.call_service(PROVIDER, "check", Payload::json(&json!({"id":"slow"}))?)
+            .await
+    });
+    advance(Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(probe.wait_calls.load(Ordering::SeqCst), 1);
+
+    let fast_check = kernel.call_service(PROVIDER, "check", Payload::json(&json!({"id":"fast"}))?);
+    assert_eq!(timeout(SHORT, fast_check).await??.parse_json::<String>()?, "check");
+
+    let k3 = kernel.clone();
+    let slow_pool = tokio::spawn(async move {
+        k3.call_service(
+            RUNTIME_SERVICE,
+            "pool_operation",
+            Payload::json(&json!({"wait":true}))?,
+        )
+        .await
+    });
+    timeout(SHORT, probe.waiting.notified()).await?;
+    assert_eq!(probe.wait_calls.load(Ordering::SeqCst), 2);
+
+    let fast_pool = kernel.call_service(RUNTIME_SERVICE, "pool_operation", Payload::empty());
+    assert_eq!(timeout(SHORT, fast_pool).await??.parse_json::<String>()?, "ok");
+    assert!(!slow_check.is_finished());
+    assert!(!dup_check.is_finished());
+    assert!(!slow_pool.is_finished());
+
+    advance(Duration::from_secs(31)).await;
+    for task in [slow_check, dup_check, slow_pool] {
+        assert!(matches!(
+            timeout(SHORT, task).await??,
+            Err(KernelError::CallTimeout { .. })
+        ));
+    }
     responsive(&kernel).await
 }

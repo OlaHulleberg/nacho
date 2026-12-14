@@ -106,6 +106,22 @@ async fn whoami<H: Host>(host: &H, expected: &str) -> Result<Whoami, HostError> 
     Ok(identity)
 }
 
+pub(crate) async fn resolve_saved_account<H: Host>(
+    host: &H,
+    existing: &CloudflareConfig,
+) -> Result<String, HostError> {
+    let configured = env(host, "CLOUDFLARE_ACCOUNT_ID").await?;
+    if let Some(saved) = existing.account_id.as_deref() {
+        if configured.as_deref().is_some_and(|env_id| env_id != saved) || !valid_id(saved) {
+            return Err(mismatch());
+        }
+        return Ok(saved.to_owned());
+    }
+    resolve(host, Some(existing), false)
+        .await
+        .map(|account| account.id)
+}
+
 pub(crate) async fn resolve<H: Host>(
     host: &H,
     existing: Option<&CloudflareConfig>,

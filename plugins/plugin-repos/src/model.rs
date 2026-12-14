@@ -191,6 +191,12 @@ pub(crate) struct RepoSource {
     pub plugin_count: usize,
     pub auth: Option<RepoAuthConfig>,
     pub auth_state: RepoAuthState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag_public_key: Option<String>,
 }
 
 impl Default for RepoSource {
@@ -210,6 +216,9 @@ impl Default for RepoSource {
             plugin_count: 0,
             auth: None,
             auth_state: RepoAuthState::None,
+            etag: None,
+            etag_url: None,
+            etag_public_key: None,
         }
     }
 }

@@ -315,3 +315,53 @@ fn stale_release_cache_does_not_block_warm_wake() {
     ensure(&host);
     assert_eq!(fetch_count(&host), 0);
 }
+
+#[test]
+fn release_cache_sends_etag_and_reuses_validated_release_on_304() {
+    let host = FakeHost::default();
+    *host.release.lock().unwrap() = Some(manifest("abcdef123456", "0.1.3"));
+    *host.release_etag.lock().unwrap() = Some("\"rel-1\"".into());
+    let first = block_on(latest(&host, true)).unwrap();
+    assert_eq!(first.build_id, "abcdef123456");
+    *host.release.lock().unwrap() = None;
+    let second = block_on(latest(&host, true)).unwrap();
+    assert_eq!(second.build_id, "abcdef123456");
+    assert_eq!(
+        *host.manifest_if_none_match.lock().unwrap(),
+        vec![None, Some("\"rel-1\"".to_owned())]
+    );
+    assert_eq!(fetch_count(&host), 2);
+}
+
+#[test]
+fn foreground_check_skips_probe_when_asleep_and_uses_bounded_parallel_probe_when_awake() {
+    let host = FakeHost::default();
+    ensure(&host);
+    *host.release.lock().unwrap() = Some(manifest("abcdef123456", "0.1.3"));
+    *host.release_etag.lock().unwrap() = Some("\"rel-2\"".into());
+    *host.health_calls.lock().unwrap() = 0;
+    *host.last_health_timeout_ms.lock().unwrap() = None;
+
+    let awake = block_on(api::dispatch(
+        &host,
+        UPDATE_SERVICE,
+        "check",
+        json!({"id": "*", "ids": ["proxy"]}),
+    ))
+    .unwrap();
+    assert_eq!(awake["ok"], true);
+    assert_eq!(awake["outcome"], "applied");
+    assert_eq!(*host.health_calls.lock().unwrap(), 1);
+    assert_eq!(*host.last_health_timeout_ms.lock().unwrap(), Some(1_200));
+
+    let state_key = (NAMESPACE.to_owned(), crate::manifest::STATE_KEY.to_owned());
+    host.kv.lock().unwrap().get_mut(&state_key).unwrap()["archive_after_ms"] = json!(1);
+    *host.health_calls.lock().unwrap() = 0;
+    *host.last_health_timeout_ms.lock().unwrap() = None;
+
+    let asleep = action(&host, "check").unwrap();
+    assert_eq!(asleep["ok"], true);
+    assert_eq!(asleep["outcome"], "applied");
+    assert_eq!(*host.health_calls.lock().unwrap(), 0);
+    assert_eq!(*host.last_health_timeout_ms.lock().unwrap(), None);
+}

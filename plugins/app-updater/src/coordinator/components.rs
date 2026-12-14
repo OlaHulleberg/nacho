@@ -25,10 +25,6 @@ pub(super) async fn reconcile<H: Host>(host: &H, pass: &mut Pass) -> Result<(), 
         return Ok(());
     }
     progress(host, "Checking managed components…".into(), BTreeSet::new()).await;
-    if pass.mode == Mode::Check {
-        check_manually(host, &entries).await;
-        return Ok(());
-    }
     for entry in entries.iter().filter(|e| e.item.category == "Runtime") {
         process(host, pass, entry).await?;
     }
@@ -39,17 +35,6 @@ pub(super) async fn reconcile<H: Host>(host: &H, pass: &mut Pass) -> Result<(), 
         process(host, pass, entry).await?;
     }
     Ok(())
-}
-
-async fn check_manually<H: Host>(host: &H, entries: &[Entry]) {
-    if let Err(error) = managed::check_all(host, entries).await {
-        let message = if error.code == "unknown_method" {
-            "Update the desktop app to check managed components together."
-        } else {
-            "Could not check managed components. Try again."
-        };
-        notify(host, message, false).await;
-    }
 }
 
 async fn process<H: Host>(host: &H, pass: &mut Pass, entry: &Entry) -> Result<(), HostError> {

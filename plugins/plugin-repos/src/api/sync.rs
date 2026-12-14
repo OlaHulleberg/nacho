@@ -1,4 +1,39 @@
 use super::*;
+use nacho_contracts::protocol::ParallelCall;
+
+async fn stored_index_matches_source<H: Host>(host: &H, source: &RepoSource) -> bool {
+    if source.public_key.is_empty() || source.verified_at_secs.is_none() {
+        return false;
+    }
+    let Ok(Some(stored)) = store::load_index(host, &source.id).await else {
+        return false;
+    };
+    stored
+        .repo
+        .public_key
+        .eq_ignore_ascii_case(&source.public_key)
+}
+
+async fn conditional_etag<H: Host>(host: &H, source: &RepoSource) -> Option<String> {
+    let etag = source
+        .etag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if source.etag_url.as_deref() != Some(source.url.as_str()) {
+        return None;
+    }
+    if !source
+        .etag_public_key
+        .as_deref()
+        .is_some_and(|key| key.eq_ignore_ascii_case(&source.public_key))
+    {
+        return None;
+    }
+    stored_index_matches_source(host, source)
+        .await
+        .then(|| etag.to_owned())
+}
 
 pub(super) async fn sync_single_source<H: Host>(host: &H, repo_id: &str) -> Result<(), HostError> {
     let sources = store::load_sources(host).await?;
@@ -7,7 +42,15 @@ pub(super) async fn sync_single_source<H: Host>(host: &H, repo_id: &str) -> Resu
     };
     let pinned = (!source.public_key.is_empty()).then_some(source.public_key.as_str());
     let expected = pinned.is_none().then_some(source.fingerprint.as_str());
-    let outcome = fetch_index_outcome(host, Some(repo_id), &source.url, pinned, expected).await;
+    let if_none_match = conditional_etag(host, source).await;
+    let spec = IndexFetchSpec {
+        repo_id: Some(repo_id),
+        repo_url: &source.url,
+        pinned_key: pinned,
+        expected_fp: expected,
+        if_none_match: if_none_match.as_deref(),
+    };
+    let outcome = fetch_index_outcome(host, &spec).await;
     let mut latest = store::load_sources(host).await?;
     if let Some(current) = latest.iter_mut().find(|s| **s == *source) {
         apply_index(host, current, outcome).await?;
@@ -43,20 +86,41 @@ async fn apply_index<H: Host>(
     outcome: Result<IndexFetch, HostError>,
 ) -> Result<(), HostError> {
     match outcome {
-        Ok(IndexFetch::Verified { index, pub_hex, fp }) => {
+        Ok(IndexFetch::Verified {
+            index,
+            pub_hex,
+            fp,
+            etag,
+        }) => {
             source.name = index.repo.name.clone();
             source.owner = index.repo.owner.clone();
             source.description = index.repo.description.clone();
-            source.public_key = pub_hex;
+            source.public_key = pub_hex.clone();
             source.fingerprint = fp;
             source.verified_at_secs = now();
             source.last_synced_at = Some(index.generated_at.clone());
             source.last_error = None;
             source.plugin_count = index.plugins.len();
+            source.etag_url = etag.as_ref().map(|_| source.url.clone());
+            source.etag_public_key = etag.as_ref().map(|_| pub_hex);
+            source.etag = etag;
             if index.repo.auth.is_some() {
                 source.auth = index.repo.auth.clone();
             }
             store::save_index(host, &source.id, &index).await?;
+        }
+        Ok(IndexFetch::NotModified { etag }) => {
+            if stored_index_matches_source(host, source).await {
+                source.verified_at_secs = now();
+                source.last_error = None;
+                if etag.is_some() {
+                    source.etag = etag;
+                }
+            } else {
+                source.last_error = Some(
+                    "Could not load the index. Check the address and your connection.".to_owned(),
+                );
+            }
         }
         Ok(IndexFetch::AuthRequired(cfg)) => {
             source.auth = Some(cfg);
@@ -71,10 +135,108 @@ async fn apply_index<H: Host>(
 
 async fn sync_sources<H: Host>(host: &H, ids: &[String]) -> Result<(), HostError> {
     emit_updated(host).await?;
+    if ids.len() > 1 && sync_sources_parallel(host, ids).await? {
+        return Ok(());
+    }
     for id in ids {
         sync_single_source(host, id).await?;
     }
     Ok(())
+}
+
+struct PreparedSource {
+    source: RepoSource,
+    url: String,
+    if_none_match: Option<String>,
+}
+
+async fn sync_sources_parallel<H: Host>(host: &H, ids: &[String]) -> Result<bool, HostError> {
+    let sources = store::load_sources(host).await?;
+    let mut prepared = Vec::new();
+    let mut calls = Vec::new();
+    for id in ids {
+        let Some(source) = sources.iter().find(|s| s.id == *id && s.enabled) else {
+            continue;
+        };
+        let url = index_url(&source.url);
+        let auth_header = auth::resolve_auth_header(host, &source.id, &url).await?;
+        let if_none_match = conditional_etag(host, source).await;
+        let req = build_get_request(
+            &url,
+            Some("application/json"),
+            auth_header.as_deref(),
+            if_none_match.as_deref(),
+        );
+        calls.push(ParallelCall {
+            service: services::HTTP.to_owned(),
+            method: "request".to_owned(),
+            input: encode(&req)?,
+        });
+        prepared.push(PreparedSource {
+            source: source.clone(),
+            url,
+            if_none_match,
+        });
+    }
+    if prepared.is_empty() {
+        return Ok(true);
+    }
+    let Ok(results) = call_json::<_, _, Vec<Result<Value, String>>>(
+        host,
+        services::KERNEL_CONTROL,
+        "call_parallel",
+        &calls,
+    )
+    .await
+    else {
+        return Ok(false);
+    };
+    apply_parallel_results(host, prepared, results).await?;
+    Ok(true)
+}
+
+async fn apply_parallel_results<H: Host>(
+    host: &H,
+    prepared: Vec<PreparedSource>,
+    results: Vec<Result<Value, String>>,
+) -> Result<(), HostError> {
+    let mut outcomes = Vec::with_capacity(prepared.len());
+    for (item, result) in prepared.into_iter().zip(results) {
+        let outcome = evaluate_parallel_item(host, &item, result).await;
+        outcomes.push((item.source, outcome));
+    }
+    let mut latest = store::load_sources(host).await?;
+    let mut mutated = false;
+    for (source, outcome) in outcomes {
+        if let Some(current) = latest.iter_mut().find(|s| **s == source) {
+            apply_index(host, current, outcome).await?;
+            mutated = true;
+        }
+    }
+    if mutated {
+        store::save_sources(host, &latest).await?;
+    }
+    Ok(())
+}
+
+async fn evaluate_parallel_item<H: Host>(
+    host: &H,
+    item: &PreparedSource,
+    result: Result<Value, String>,
+) -> Result<IndexFetch, HostError> {
+    let raw = result.map_err(|msg| HostError::new("http_error", msg))?;
+    let resp: HttpResponse =
+        serde_json::from_value(raw).map_err(|err| HostError::new("invalid_index", err.to_string()))?;
+    let pinned = (!item.source.public_key.is_empty()).then_some(item.source.public_key.as_str());
+    let expected = pinned.is_none().then_some(item.source.fingerprint.as_str());
+    let spec = IndexFetchSpec {
+        repo_id: Some(&item.source.id),
+        repo_url: &item.source.url,
+        pinned_key: pinned,
+        expected_fp: expected,
+        if_none_match: item.if_none_match.as_deref(),
+    };
+    interpret_index_response(host, &spec, &item.url, resp).await
 }
 
 pub(super) fn now() -> Option<u64> {

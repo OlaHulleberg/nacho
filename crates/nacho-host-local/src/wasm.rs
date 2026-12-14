@@ -268,6 +268,29 @@ pub struct WasmPluginInstance {
     _epoch_ticker: Arc<EpochTicker>,
 }
 
+enum ConcurrentAction {
+    Serialized(String),
+    Unserialized,
+}
+
+fn check_action_key(service: &str, method: &str, input: &Payload) -> String {
+    #[derive(serde::Deserialize)]
+    struct ItemId {
+        id: Option<String>,
+    }
+    if method == "check"
+        && let Some(id) = input
+            .parse_json::<ItemId>()
+            .ok()
+            .and_then(|req| req.id)
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+    {
+        return format!("{service}:{method}:{id}");
+    }
+    format!("{service}:{method}")
+}
+
 impl WasmPluginInstance {
     fn key(&self) -> usize {
         std::ptr::from_ref(self).addr()
@@ -289,25 +312,42 @@ impl WasmPluginInstance {
             || nacho_kernel::dispatch::plugin_call_depth(&self.manifest.id) >= 2
     }
 
-    fn concurrent_action(&self, service: &str, method: &str, input: &Payload) -> Option<String> {
+    fn concurrent_action(
+        &self,
+        service: &str,
+        method: &str,
+        input: &Payload,
+    ) -> Option<ConcurrentAction> {
         let methods = crate::server::concurrent_wasm_methods(&self.manifest, service);
+        if methods.is_empty() {
+            return None;
+        }
         let update_provider = service.starts_with(nacho_contracts::services::UPDATE_PROVIDER_PREFIX);
-        if methods.is_empty()
-            || (!update_provider && !self.parallel_actions.load(Ordering::Acquire))
-        {
+        let runtime_read = service.starts_with(nacho_contracts::services::RUNTIME_PREFIX)
+            && methods.contains(&method);
+        if runtime_read {
+            return Some(ConcurrentAction::Unserialized);
+        }
+        if !update_provider && !self.parallel_actions.load(Ordering::Acquire) {
             return None;
         }
         if !matches!(method, "ui_action" | "dispatch_action") {
-            return methods
-                .contains(&method)
-                .then(|| format!("{service}:{method}"));
+            return methods.contains(&method).then(|| {
+                let key = if update_provider {
+                    check_action_key(service, method, input)
+                } else {
+                    format!("{service}:{method}")
+                };
+                ConcurrentAction::Serialized(key)
+            });
         }
         #[derive(serde::Deserialize)]
         struct Action {
             action_id: String,
         }
         let id = input.parse_json::<Action>().ok()?.action_id;
-        (methods.contains(&method) || methods.contains(&id.as_str())).then_some(id)
+        (methods.contains(&method) || methods.contains(&id.as_str()))
+            .then_some(ConcurrentAction::Serialized(id))
     }
 
     fn action_lock(&self, id: String) -> Arc<Mutex<()>> {
@@ -598,13 +638,16 @@ impl PluginInstance for WasmPluginInstance {
                 }
                 return result;
             }
-            let action = match self.concurrent_action(service, method, &input) {
-                Some(id) => Some(self.action_lock(id).lock_owned().await),
-                None => None,
+            let concurrent = self.concurrent_action(service, method, &input);
+            let _action = match &concurrent {
+                Some(ConcurrentAction::Serialized(id)) => {
+                    Some(self.action_lock(id.clone()).lock_owned().await)
+                }
+                Some(ConcurrentAction::Unserialized) | None => None,
             };
             let mut rt = match self.runtime.try_lock() {
                 Ok(rt) => rt,
-                Err(_) if action.is_some() => {
+                Err(_) if concurrent.is_some() => {
                     return self.invoke_reentrant(caller, service, method, input).await;
                 }
                 Err(_) => self.runtime.lock().await,

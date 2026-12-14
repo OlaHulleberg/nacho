@@ -8,12 +8,14 @@ use serde_json::{Value, json};
 
 use super::{
     BoatAcpConfig, BoatAcpVmState, cloud_selected, ensure_endpoint, load_effective_config,
-    probe_url,
+    probe_url, probe_url_with_timeout,
 };
 use crate::host::{Host, HostError, decode, encode};
 use crate::lease::{self, EnsureLeaseReq, LeasePolicy, LeaseRunCtx, SandboxRecord};
 use crate::manifest::{NAMESPACE, UPDATE_SERVICE};
 use crate::{provision, release, store};
+
+const CHECK_PROBE_TIMEOUT_MS: u64 = 1_200;
 
 pub(super) async fn dispatch<H: Host>(
     host: &H,
@@ -50,7 +52,11 @@ async fn local<H: Host>(host: &H, method: &str, input: Value) -> Result<Value, H
         )]);
     }
     let req: ManagedUpdateReq = decode(input)?;
-    if req.id != "proxy" || !matches!(method, "check" | "apply") {
+    let matches_proxy = req.id == "proxy"
+        || (method == "check"
+            && req.id == "*"
+            && (req.ids.is_empty() || req.ids.iter().any(|id| id == "proxy")));
+    if !matches_proxy || !matches!(method, "check" | "apply") {
         return Err(super::unknown(UPDATE_SERVICE, method));
     }
     if !provision::managed(&cfg) || cfg.api_key.trim().is_empty() {
@@ -70,11 +76,11 @@ async fn local<H: Host>(host: &H, method: &str, input: Value) -> Result<Value, H
     } else {
         None
     };
+    if method == "check" && active.is_none() {
+        return check_foreground(host, &cfg, state).await;
+    }
     let Some(next) = release::latest(host, method == "check").await else {
-        return Err(HostError::new(
-            "proxy_release",
-            "Proxy release unavailable. The installed proxy was left unchanged.",
-        ));
+        return Err(release_unavailable());
     };
     if method == "apply" && state.identity.as_ref().is_some_and(|id| !next.advances(id)) {
         return response(Outcome::UpToDate, "Proxy is up to date.");
@@ -82,9 +88,54 @@ async fn local<H: Host>(host: &H, method: &str, input: Value) -> Result<Value, H
     let result = match active {
         Some(record) if method == "apply" => apply_active(host, &cfg, state, record, &next).await,
         Some(_) => Ok(state.identity),
-        None => checked_identity(host, &cfg, state, method).await,
+        None => apply_foreground(host, &cfg).await,
     };
     update_result(method, &next, result)
+}
+
+fn release_unavailable() -> HostError {
+    HostError::new(
+        "proxy_release",
+        "Proxy release unavailable. The installed proxy was left unchanged.",
+    )
+}
+
+async fn check_foreground<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    state: BoatAcpVmState,
+) -> Result<Value, HostError> {
+    let now = lease::now_epoch_ms();
+    let awake_url = state
+        .archive_after_ms
+        .filter(|&exp| exp > now)
+        .and(state.endpoint_url.as_deref())
+        .map(str::trim)
+        .filter(|url| !url.is_empty());
+    let (next_opt, probed) = match awake_url {
+        Some(url) => {
+            lease::join_both(
+                release::latest(host, true),
+                probe_url_with_timeout(host, cfg, url, CHECK_PROBE_TIMEOUT_MS),
+            )
+            .await
+        }
+        None => (release::latest(host, true).await, None),
+    };
+    let Some(next) = next_opt else {
+        return Err(release_unavailable());
+    };
+    let identity_result = if let Some(live) = probed
+        && state.identity.as_ref() != Some(&live)
+    {
+        Err(HostError::new(
+            "boat_acp_route",
+            "Proxy identity changed. Reconnect before updating.",
+        ))
+    } else {
+        Ok(state.identity)
+    };
+    update_result("check", &next, identity_result)
 }
 
 fn update_result(
@@ -178,39 +229,25 @@ fn response(outcome: Outcome, message: &str) -> Result<Value, HostError> {
         ok: outcome != Outcome::Failed,
         outcome,
         message: Some(message.into()),
+        items: Vec::new(),
     })
 }
 
-async fn checked_identity<H: Host>(
+async fn apply_foreground<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
-    state: BoatAcpVmState,
-    method: &str,
 ) -> Result<Option<provision::Identity>, HostError> {
-    if method == "check" {
-        if let Some(url) = &state.endpoint_url
-            && let Some(live) = probe_url(host, cfg, url).await
-            && state.identity.as_ref() != Some(&live)
-        {
-            return Err(HostError::new(
-                "boat_acp_route",
-                "Proxy identity changed. Reconnect before updating.",
-            ));
-        }
-        Ok(state.identity)
-    } else {
-        let req = EnsureAcpEndpointReq {
-            session_id: String::new(),
-            force_refresh: true,
-            idle_timeout_secs: 0,
-        };
-        ensure_endpoint(host, req, true).await?;
-        Ok(
-            store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key())
-                .await?
-                .and_then(|vm| vm.identity),
-        )
-    }
+    let req = EnsureAcpEndpointReq {
+        session_id: String::new(),
+        force_refresh: true,
+        idle_timeout_secs: 0,
+    };
+    ensure_endpoint(host, req, true).await?;
+    Ok(
+        store::get::<BoatAcpVmState, _>(host, NAMESPACE, cfg.state_key())
+            .await?
+            .and_then(|vm| vm.identity),
+    )
 }
 
 fn item(

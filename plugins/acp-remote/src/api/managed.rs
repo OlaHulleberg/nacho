@@ -2,8 +2,8 @@ use nacho_contracts::acp_remote::{
     AcpHarnessProfile, AcpHarnessVersionStatus, AcpHostReadiness, AcpUpdatePhase, ListAcpRemoteRes,
 };
 use nacho_contracts::managed_updates::{
-    ManagedUpdate, ManagedUpdateOutcome as Outcome, ManagedUpdateReq, ManagedUpdateRes,
-    UpdateStatus,
+    ManagedUpdate, ManagedUpdateItemRes, ManagedUpdateOutcome as Outcome, ManagedUpdateReq,
+    ManagedUpdateRes, UpdateStatus,
 };
 use serde_json::{Value, json};
 
@@ -33,16 +33,109 @@ pub(super) async fn dispatch<H: Host>(
         return encode(&items);
     }
     let req: ManagedUpdateReq = decode(input)?;
+    if method == "check" {
+        return check_managed(host, &items, &req).await;
+    }
     let item = items
         .iter()
         .find(|item| item.id == req.id)
         .ok_or_else(|| HostError::new("missing_harness", "This CLI is no longer active."))?;
     let payload = json!({"harness_id":req.id, "force":true, "latest_version":item.latest_version});
     match method {
-        "check" => encode(&super::action_check_versions(host, &payload).await?),
         "apply" if item.can_apply => apply(host, &req.id).await,
         "dismiss" => updates::dismiss_update_rpc(host, payload).await,
         _ => Err(super::unknown(UPDATE_SERVICE, method)),
+    }
+}
+
+async fn check_managed<H: Host>(
+    host: &H,
+    items: &[ManagedUpdate],
+    req: &ManagedUpdateReq,
+) -> Result<Value, HostError> {
+    let batched = req.id == "*" || !req.ids.is_empty();
+    let wanted: Vec<String> = if batched {
+        if req.ids.is_empty() {
+            items.iter().map(|item| item.id.clone()).collect()
+        } else {
+            items
+                .iter()
+                .filter(|item| req.ids.iter().any(|id| id == &item.id))
+                .map(|item| item.id.clone())
+                .collect()
+        }
+    } else if items.iter().any(|item| item.id == req.id) {
+        vec![req.id.clone()]
+    } else {
+        return Err(HostError::new(
+            "missing_harness",
+            "This CLI is no longer active.",
+        ));
+    };
+    if wanted.is_empty() {
+        return encode(&ManagedUpdateRes {
+            ok: true,
+            outcome: Outcome::Skipped,
+            message: Some("No active CLIs to check.".into()),
+            items: Vec::new(),
+        });
+    }
+    let statuses = match updates::check_versions_batch(host, Some(&wanted), true).await {
+        Ok(statuses) => statuses,
+        Err(err) => {
+            return encode(&ManagedUpdateRes {
+                ok: false,
+                outcome: Outcome::Failed,
+                message: Some(err.message),
+                items: Vec::new(),
+            });
+        }
+    };
+    encode(&format_check_res(&wanted, &statuses, batched))
+}
+
+fn format_check_res(
+    wanted: &[String],
+    statuses: &[AcpHarnessVersionStatus],
+    batched: bool,
+) -> ManagedUpdateRes {
+    let mut outdated = 0usize;
+    let mut item_results = Vec::new();
+    for id in wanted {
+        let avail = statuses
+            .iter()
+            .find(|s| &s.harness_id == id)
+            .is_some_and(|s| s.update_available);
+        if avail {
+            outdated += 1;
+        }
+        if batched {
+            item_results.push(ManagedUpdateItemRes {
+                id: id.clone(),
+                ok: true,
+                outcome: if avail {
+                    Outcome::Applied
+                } else {
+                    Outcome::UpToDate
+                },
+                message: None,
+            });
+        }
+    }
+    let message = match outdated {
+        0 => "All installed CLIs are up to date".to_owned(),
+        1 => "1 CLI update available".to_owned(),
+        n => format!("{n} CLI updates available"),
+    };
+    ManagedUpdateRes {
+        ok: true,
+        outcome: if outdated > 0 {
+            Outcome::Applied
+        } else {
+            Outcome::UpToDate
+        },
+        message: Some(message),
+        items: item_results,
     }
 }
 
@@ -59,6 +152,7 @@ async fn apply<H: Host>(host: &H, id: &str) -> Result<Value, HostError> {
         ok: outcome != Outcome::Failed,
         outcome,
         message,
+        items: Vec::new(),
     })
 }
 

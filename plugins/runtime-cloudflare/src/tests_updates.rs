@@ -533,3 +533,131 @@ fn interrupted_update_expires_without_remounting() {
     assert_eq!(list[0]["status"], "failed");
     assert_eq!(list[0]["can_apply"], true);
 }
+
+fn signed_bundle(seq: u64) -> (String, String) {
+    use sha2::{Digest, Sha256};
+
+    let index = json!({
+        "worker_api": 5, "release": release(seq), "root": ".cloudflare/output/v1",
+        "tools": {"cf": "1.1.0"}, "variants": {}
+    })
+    .to_string();
+    let sums = format!("{:x}  cf-build-output.json", Sha256::digest(&index));
+    (sums, index)
+}
+
+#[test]
+fn check_worker_skips_whoami_and_reuses_verified_release_on_304_and_same_digest() {
+    let host = with_shell(vec![shell_ok("")]);
+    set_config(&host, config());
+    let (sums, index) = signed_bundle(2);
+    let health = json!({"ok": true, "worker_api": 5, "release": release(1)}).to_string();
+    *host.http_responses.lock().unwrap() = [
+        json!({"status": 200, "body": health, "headers": {}}),
+        json!({"status": 200, "body": sums, "headers": {"etag": "\"v2\""}}),
+        json!({"status": 200, "body": "{}", "headers": {}}),
+        json!({"status": 200, "body": index, "headers": {}}),
+        json!({"status": 200, "body": health, "headers": {}}),
+        json!({"status": 304, "body": "", "headers": {"etag": "\"v2\""}}),
+        json!({"status": 200, "body": health, "headers": {}}),
+        json!({"status": 200, "body": sums, "headers": {"etag": "\"v2-b\""}}),
+    ]
+    .into();
+    let req = json!({"id": "*", "ids": ["worker"]});
+    for _ in 0..3 {
+        let res = block_on(crate::managed::dispatch(&host, "check", req.clone())).unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["data"]["available"]["sequence"], 2);
+    }
+    let shells = host.shell_requests();
+    assert_eq!(shells.len(), 1);
+    assert!(shells[0].command.contains("gh attestation verify"));
+    assert!(!shells[0].command.contains("cf auth whoami"));
+    let reqs = host.http_requests();
+    assert_eq!(reqs[0]["timeout_ms"], 5_000);
+    assert_eq!(reqs[5]["headers"]["if-none-match"], "\"v2\"");
+    assert_eq!(reqs[7]["headers"]["if-none-match"], "\"v2\"");
+}
+
+#[test]
+fn verified_release_cache_re_verifies_on_digest_url_or_policy_change_and_rejects_env_mismatch() {
+    let host = with_shell(vec![shell_ok(""), shell_ok(""), shell_ok("")]);
+    set_config(&host, config());
+    let (sums2, idx2) = signed_bundle(2);
+    let (sums3, idx3) = signed_bundle(3);
+    let health = json!({"ok": true, "worker_api": 5, "release": release(1)}).to_string();
+    *host.http_responses.lock().unwrap() = [
+        json!({"status": 200, "body": health, "headers": {}}),
+        json!({"status": 200, "body": sums2, "headers": {"etag": "\"v2\""}}),
+        json!({"status": 200, "body": "{}", "headers": {}}),
+        json!({"status": 200, "body": idx2, "headers": {}}),
+        json!({"status": 200, "body": health, "headers": {}}),
+        json!({"status": 200, "body": sums3, "headers": {"etag": "\"v3\""}}),
+        json!({"status": 200, "body": "{}", "headers": {}}),
+        json!({"status": 200, "body": idx3, "headers": {}}),
+    ]
+    .into();
+    let res2 = block_on(crate::update::check_worker(&host)).unwrap();
+    assert_eq!(res2.data["available"]["sequence"], 2);
+    let res3 = block_on(crate::update::check_worker(&host)).unwrap();
+    assert_eq!(res3.data["available"]["sequence"], 3);
+    assert_eq!(host.shell_requests().len(), 2);
+
+    host.set_env("NACHO_CF_WORKER_BUNDLE_URL", "https://mirror.example/rel");
+    *host.http_responses.lock().unwrap() = [
+        json!({"status": 200, "body": health, "headers": {}}),
+        json!({"status": 200, "body": sums3, "headers": {}}),
+        json!({"status": 200, "body": "{}", "headers": {}}),
+        json!({"status": 200, "body": idx3, "headers": {}}),
+    ]
+    .into();
+    assert!(block_on(crate::update::check_worker(&host)).unwrap().ok);
+    assert_eq!(host.shell_requests().len(), 3);
+    assert!(host.http_requests()[9]["headers"].get("if-none-match").is_none());
+
+    host.set_env("CLOUDFLARE_ACCOUNT_ID", &"c".repeat(32));
+    let mismatch = block_on(crate::update::check_worker(&host)).unwrap();
+    assert!(!mismatch.ok);
+    assert!(mismatch.message.unwrap().contains("mismatch"));
+}
+
+#[test]
+fn verified_release_cache_rejects_stale_policy_version_and_unsolicited_304() {
+    let host = with_shell(vec![shell_ok(""), shell_ok("")]);
+    set_config(&host, config());
+    let (sums, idx) = signed_bundle(2);
+    let health = json!({"ok": true, "worker_api": 5, "release": release(1)}).to_string();
+    *host.http_responses.lock().unwrap() = [
+        json!({"status": 200, "body": health, "headers": {}}),
+        json!({"status": 200, "body": sums, "headers": {"etag": "\"v2\""}}),
+        json!({"status": 200, "body": "{}", "headers": {}}),
+        json!({"status": 200, "body": idx, "headers": {}}),
+    ]
+    .into();
+    assert!(block_on(crate::update::check_worker(&host)).unwrap().ok);
+    {
+        let mut store = host.store.lock().unwrap();
+        let entry = store
+            .get_mut(&("runtime_cf".to_owned(), "verified_release_v1".to_owned()))
+            .unwrap();
+        entry["policy_version"] = json!(0);
+    }
+    *host.http_responses.lock().unwrap() = [
+        json!({"status": 200, "body": health, "headers": {}}),
+        json!({"status": 304, "body": "", "headers": {}}),
+    ]
+    .into();
+    let rejected = block_on(crate::update::check_worker(&host)).unwrap();
+    assert!(!rejected.ok);
+    assert!(host.http_requests()[5]["headers"].get("if-none-match").is_none());
+
+    *host.http_responses.lock().unwrap() = [
+        json!({"status": 200, "body": health, "headers": {}}),
+        json!({"status": 200, "body": sums, "headers": {"etag": "\"v2\""}}),
+        json!({"status": 200, "body": "{}", "headers": {}}),
+        json!({"status": 200, "body": idx, "headers": {}}),
+    ]
+    .into();
+    assert!(block_on(crate::update::check_worker(&host)).unwrap().ok);
+    assert_eq!(host.shell_requests().len(), 2);
+}

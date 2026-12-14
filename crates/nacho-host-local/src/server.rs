@@ -115,6 +115,15 @@ pub(crate) fn concurrent_wasm_methods(
     if service.starts_with(services::UPDATE_PROVIDER_PREFIX) {
         return &["list", "check", "apply"];
     }
+    if service.starts_with(services::RUNTIME_PREFIX) {
+        return &[
+            "pool_operation",
+            "compute_status",
+            "remote_git_status",
+            "list_sessions",
+            "get_events",
+        ];
+    }
     if service == services::PROVIDERS {
         return &[
             "get_state",

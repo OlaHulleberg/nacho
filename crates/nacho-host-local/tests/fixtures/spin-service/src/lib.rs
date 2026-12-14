@@ -1,6 +1,7 @@
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
 
 const PROVIDER: &str = "service.update_provider.fixture";
+const RUNTIME_SERVICE: &str = "service.runtime.fixture";
 const SERVICE: &str = "fixture.spin";
 
 #[derive(Default)]
@@ -11,7 +12,11 @@ impl NachoPlugin for SpinService {
         Manifest {
             id: "test.spin-service".to_owned(),
             version: "0.1.0".to_owned(),
-            provides: vec![SERVICE.to_owned(), PROVIDER.to_owned()],
+            provides: vec![
+                SERVICE.to_owned(),
+                PROVIDER.to_owned(),
+                RUNTIME_SERVICE.to_owned(),
+            ],
             requires: Vec::new(),
         }
     }
@@ -19,6 +24,7 @@ impl NachoPlugin for SpinService {
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(SERVICE)?;
         ctx.provide_service(PROVIDER)?;
+        ctx.provide_service(RUNTIME_SERVICE)?;
         ctx.subscribe("fixture.timer")?;
         ctx.subscribe("fixture.ack")?;
         ctx.subscribe("fixture.wait")?;
@@ -48,9 +54,16 @@ impl NachoPlugin for SpinService {
                 content_type: "application/json".into(),
                 body: br#"[{"id":"sample","label":"Sample","target":"local","category":"Runtime","status":"current"}]"#.to_vec(),
             }),
+            "pool_operation" if input.body == br#"{"wait":true}"# => {
+                ctx.call_service("fixture.host", "wait", input)
+            }
             "pool_operation" => ctx.call_service("fixture.host", "ping", input),
             "ui_action" if input.body.is_empty() => Payload::json(&"ok"),
-            "check" | "apply" if input.body == br#"{"fast":true}"# => Payload::json(&method),
+            "check" | "apply"
+                if input.body == br#"{"fast":true}"# || input.body == br#"{"id":"fast"}"# =>
+            {
+                Payload::json(&method)
+            }
             "ui_action" | "check" | "apply" => ctx.call_service("fixture.host", "wait", input),
             "trap" => core::arch::wasm32::unreachable(),
             "render_ui" | "ping" => Payload::json(&"pong"),

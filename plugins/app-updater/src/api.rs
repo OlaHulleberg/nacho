@@ -251,17 +251,29 @@ async fn action_check<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     }
 }
 
+pub(crate) fn desktop_check_req(initial: &UpdaterState) -> CheckUpdateReq {
+    CheckUpdateReq {
+        endpoints: vec![initial.effective_feed_url()],
+        pubkey: initial.effective_pubkey(),
+        timeout_secs: Some(20),
+    }
+}
+
 pub(crate) async fn check_desktop<H: Host>(
     host: &H,
     initial: &UpdaterState,
 ) -> Result<(), HostError> {
-    let req = CheckUpdateReq {
-        endpoints: vec![initial.effective_feed_url()],
-        pubkey: initial.effective_pubkey(),
-        timeout_secs: Some(20),
-    };
+    let req = desktop_check_req(initial);
     let result =
         call_json::<_, _, CheckUpdateRes>(host, services::APP_UPDATE, "check_update", &req).await;
+    apply_desktop_check(host, initial, result).await
+}
+
+pub(crate) async fn apply_desktop_check<H: Host>(
+    host: &H,
+    initial: &UpdaterState,
+    result: Result<CheckUpdateRes, HostError>,
+) -> Result<(), HostError> {
     let _lock = host.live().writes.lock().await;
     let mut st = state::load(host).await?;
     if st.feed_url != initial.feed_url || st.pubkey != initial.pubkey {
@@ -436,7 +448,6 @@ pub(crate) async fn emit_updated<H: Host>(host: &H) {
             let _ = host.emit(topics::UI_SLOT_UPDATED, payload).await;
         }
     }
-    let _ = host.emit(topics::UI_UPDATED, json!({})).await;
 }
 
 fn ok_res(message: Option<String>) -> UiActionRes {
