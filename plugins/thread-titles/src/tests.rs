@@ -412,3 +412,18 @@ async fn no_connected_provider_is_quiet() {
     assert!(auto(&host, 2).await.is_err());
     assert!(host.lock().unwrap().calls.is_empty());
 }
+
+#[tokio::test]
+async fn replay_does_not_schedule_naming_but_live_and_explicit_requests_work() {
+    let host = Mock::default();
+    let mut replay = event(2);
+    replay["replayed"] = json!(true);
+    assert!(api::trigger(replay.to_string().as_bytes()).is_none());
+    assert!(host.lock().unwrap().calls.is_empty());
+    auto(&host, 2).await.unwrap();
+    assert_eq!(host.lock().unwrap().calls.len(), 1);
+    api::dispatch(&host, services::THREAD_TITLES, "regenerate", replay)
+        .await
+        .unwrap();
+    assert_eq!(host.lock().unwrap().calls.len(), 2);
+}

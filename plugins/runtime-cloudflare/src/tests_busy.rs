@@ -6,7 +6,7 @@ fn hash(data: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
-fn archive() -> (Vec<u8>, BTreeMap<String, String>) {
+pub(in crate::tests) fn archive() -> (Vec<u8>, BTreeMap<String, String>) {
     let mut tar = tar::Builder::new(Vec::new());
     let mut files = BTreeMap::new();
     for suffix in [

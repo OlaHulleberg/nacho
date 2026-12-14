@@ -296,6 +296,7 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(nacho_acp_harness_vibe::AcpHarnessVibePlugin::new()),
         Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()),
         Arc::new(nacho_ui_compute::UiComputeNativePlugin::new()),
+        Arc::new(nacho_ui_onboarding::UiOnboardingNativePlugin::new()),
         Arc::new(nacho_ui_sidebar::SidebarNativePlugin::new()),
         Arc::new(nacho_ui_conversation::ConversationNativePlugin::new()),
         Arc::new(nacho_ui_workbench::WorkbenchNativePlugin::new()),

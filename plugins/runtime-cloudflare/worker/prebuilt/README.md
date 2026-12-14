@@ -15,11 +15,116 @@ python3 -B prebuilt/package_worker.py --desktop-only /tmp/nacho-desktop
 python3 -B prebuilt/test_prebuilt.py /tmp/nacho-desktop
 ```
 
+## Account sync
+
+API 6 advertises `account_sync_v1` at `GET /health` and supports clients on API 5.
+Send `Authorization: Bearer <device_token>` or the existing `NACHO_API_TOKEN`
+on every request except enrollment. The `account-v1` object stores plaintext
+configuration and thread metadata. Send only portable settings. Keep credentials
+out of config and model data.
+
+### Enrollment
+
+`POST /sync/enroll` accepts exactly one of these JSON objects (8 KiB maximum).
+Replace the example values with fresh proof material. Device names are trimmed
+and must contain 1 to 128 UTF-8 bytes.
+
+```json
+{"device_name":"Laptop","challenge_id":"aBcDef1234567890","nonce":"random nonce"}
+{"device_name":"Laptop","bootstrap_token":"one-time secret"}
+{"device_name":"Laptop","pair_code":"ABCD-2345"}
+```
+
+For R2, put `{"nonce_sha256":"<lowercase SHA-256 hex>","expires_at_ms":1800000000000}`
+at `nacho/enroll/{challenge_id}` in the private `NACHO_STORAGE` bucket.
+Use a random ID matching `[A-Za-z0-9_-]{16,128}`. The Worker deletes the object
+before checking the proof. Without R2, a configured `NACHO_BOOTSTRAP_TOKEN`
+can enroll one device. Either deployment accepts a pairing code.
+
+The HTTP 200 response has this shape. Save the token at enrollment. The device list
+omits it. The summary counts non-deleted threads, reports Boat provider readiness,
+and lists signed-in harness IDs. If the pool is unavailable the last two fields
+default to `false` and `[]`.
+
+```json
+{
+  "device_id": "dev_0123456789abcdef",
+  "device_token": "ndev_<64 lowercase hex digits>",
+  "rev": 2,
+  "summary": {"thread_count":1,"boat_ready":false,"signed_in_harnesses":[]}
+}
+```
+
+### Pull and push
+
+Call `GET /sync/changes?after_rev=0` to hydrate a new device before pushing.
+A push before hydration returns HTTP 409 with `{"error":"hydrate_required"}`.
+Each subsequent pull takes the last successfully applied **pull** revision.
+Enrollment and push revisions can include changes the device has yet to read.
+Both arrays include tombstones and contain rows with `rev > after_rev` in
+ascending revision order. Omitting `after_rev` requests full hydration.
+
+```json
+{
+  "rev": 2,
+  "config_items": [{
+    "collection": "projects", "item_key": "app", "value_json": "{\"name\":\"App\"}",
+    "updated_at_ms": 1700000000000, "updated_by": "dev_0123456789abcdef", "rev": 1
+  }],
+  "threads": [{
+    "session_id": "thread_123", "title": "App", "title_source": "manual",
+    "kind": "thread", "parent_session_id": null, "forked_from_seq": null,
+    "runtime_id": "cloudflare", "project_id": "app", "model_json": null,
+    "last_seq": 3, "archived": false, "deleted": false,
+    "created_at_ms": 1700000000000, "updated_at_ms": 1700000000001, "rev": 2
+  }],
+  "summary": {"thread_count":1,"boat_ready":false,"signed_in_harnesses":[]}
+}
+```
+
+`POST /sync/push` accepts `{"config_items":[],"threads":[]}`. Use the same row
+shapes as the pull response. Omit server-assigned `rev` and `updated_by`.
+The author is the device ID or `"legacy"`. Either array can be omitted.
+The request limit is 1 MiB and 256 rows total. The HTTP 200 response contains
+counts, for example `{"rev":2,"applied_config":1,"applied_threads":1}`.
+
+- Supply `value_json` as a JSON-encoded string or explicit JSON null to delete.
+  The string `"null"` stores a live JSON null value. `model_json` is also
+  a JSON-encoded string or null. Each string can contain up to 65,536 bytes.
+- Use nonempty keys and IDs up to 512 bytes. Titles can contain up to 4,096
+  bytes. Numbers are integers from 0 through 9007199254740991. Timestamps
+  use Unix milliseconds.
+- The optional fields `parent_session_id`, `project_id`, `model_json` and
+  `forked_from_seq` default to null. The first three accept strings and
+  the last accepts an integer. `archived` and `deleted` default to false.
+  `kind` accepts `thread` (default), `fork` or `subagent`.
+- Newer timestamps win, with ties going to the incoming row. Higher title
+  priority wins across timestamps, in descending order `manual`, `auto`,
+  `seed`. The largest `last_seq` survives. Set `deleted` to true to
+  remove a thread from search.
+
+### Pairing, devices and search
+
+| Request | JSON body | HTTP 200 JSON response |
+| --- | --- | --- |
+| `POST /sync/pair-code` | `{}` | `{"pair_code":"ABCD-2345","expires_at_ms":1700000300000}` |
+| `GET /sync/devices` | None | `{"devices":[{"device_id":"dev_0123456789abcdef","name":"Laptop","hydrated":true,"created_at_ms":1700000000000,"last_seen_ms":1700000000100,"revoked_at_ms":null,"current":true}]}` |
+| `POST /sync/devices/revoke` | `{"device_id":"dev_0123456789abcdef"}` | `{"ok":true}` |
+| `GET /sync/search?q=app` | None | `{"items":[{"session_id":"thread_123","title":"App","snippet":"App","updated_at_ms":1700000000001,"archived":false,"project_id":"app"}]}` |
+
+Pair codes expire after five minutes, work once, and ignore ASCII case,
+hyphens and ASCII whitespace. Revoked devices remain listed with a numeric
+`revoked_at_ms`. Legacy callers have no current device. The account object
+checks revocation on every sync request. Revocation clears the handling
+isolate's cache immediately. Other isolates can cache successful verification
+for up to 15 seconds for other routes. Search returns up to 50 ranked
+non-deleted results, including archived threads. The project ID can be null.
+
 ## Pool revisions
 
 Authenticated `GET /health` includes `pool_revisions_v1` in `capabilities`.
 Check the latest observation for the selected deployment. Older Workers
-omit the capability. API 5, schema 1 and the existing `sandbox-pool` and
+omit the capability. Schema 1 and the existing `sandbox-pool` and
 `ui` objects stay in place. Their status and service RPCs remain available,
 while turn and workspace routes require an ordinary session ID.
 

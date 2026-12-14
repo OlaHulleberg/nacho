@@ -70,11 +70,13 @@ pub(crate) fn trigger(body: &[u8]) -> Option<Trigger> {
     #[derive(Deserialize)]
     struct Event<'a> {
         kind: &'a str,
+        #[serde(default)]
+        replayed: bool,
         session_id: String,
         seq: u64,
     }
     let event: Event = serde_json::from_slice(body).ok()?;
-    (event.kind == "user_message").then_some(Trigger {
+    (!event.replayed && event.kind == "user_message").then_some(Trigger {
         session_id: event.session_id,
         seq: event.seq,
     })

@@ -8,6 +8,8 @@ mod commands;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod compact;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod credentials;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod driver;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod external;

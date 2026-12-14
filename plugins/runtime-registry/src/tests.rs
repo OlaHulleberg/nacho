@@ -259,16 +259,16 @@ fn register_persists_and_lists_sorted_targets() {
     register(
         &host,
         target(
-            "cloudflare",
-            "nacho.runtime.cloudflare",
-            "service.runtime.cloudflare",
+            "remote",
+            "nacho.runtime.remote",
+            "service.runtime.remote",
             100,
             RuntimeReadiness::Ready,
         ),
     );
     let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
     let ids: Vec<String> = listed.runtimes.iter().map(|item| item.id.clone()).collect();
-    assert_eq!(ids, vec!["cloudflare".to_owned(), "local".to_owned()]);
+    assert_eq!(ids, vec!["remote".to_owned(), "local".to_owned()]);
     assert_eq!(listed.default_runtime_id, "local");
     assert_eq!(host.emitted(), vec![topics::UI_UPDATED.to_owned(); 2]);
 }
@@ -298,7 +298,7 @@ fn list_keeps_only_active_plugins() {
     let host = with_kernel(Some(json!({
         "plugins": [
             { "id": "nacho.runtime.local", "state": "Active" },
-            { "id": "nacho.runtime.cloudflare", "state": "Loaded" }
+            { "id": "nacho.runtime.remote", "state": "Loaded" }
         ]
     })));
     register(
@@ -314,9 +314,9 @@ fn list_keeps_only_active_plugins() {
     register(
         &host,
         target(
-            "cloudflare",
-            "nacho.runtime.cloudflare",
-            "service.runtime.cloudflare",
+            "remote",
+            "nacho.runtime.remote",
+            "service.runtime.remote",
             100,
             RuntimeReadiness::Ready,
         ),
@@ -350,9 +350,9 @@ fn run_turn_pins_thread_to_first_ready_runtime() {
     register(
         &host,
         target(
-            "cloudflare",
-            "nacho.runtime.cloudflare",
-            "service.runtime.cloudflare",
+            "remote",
+            "nacho.runtime.remote",
+            "service.runtime.remote",
             100,
             RuntimeReadiness::NeedsAuth,
         ),
@@ -399,9 +399,9 @@ fn get_thread_runtime_prefers_assignment_then_default() {
     register(
         &host,
         target(
-            "cloudflare",
-            "nacho.runtime.cloudflare",
-            "service.runtime.cloudflare",
+            "remote",
+            "nacho.runtime.remote",
+            "service.runtime.remote",
             100,
             RuntimeReadiness::Ready,
         ),
@@ -416,7 +416,7 @@ fn get_thread_runtime_prefers_assignment_then_default() {
     let _ = ok(
         &host,
         "set_thread_runtime",
-        json!({ "session_id": "s1", "runtime_id": "cloudflare" }),
+        json!({ "session_id": "s1", "runtime_id": "remote" }),
     );
     let assigned: ThreadRuntimeRes = decode(ok(
         &host,
@@ -424,7 +424,7 @@ fn get_thread_runtime_prefers_assignment_then_default() {
         json!({ "session_id": "s1" }),
     ))
     .expect("runtime");
-    assert_eq!(assigned.runtime_id, "cloudflare");
+    assert_eq!(assigned.runtime_id, "remote");
 }
 
 #[test]
@@ -508,16 +508,16 @@ fn effective_default_uses_local_until_explicitly_switched() {
     .expect("runtime");
     assert_eq!(thread.runtime_id, "local");
 
-    let _ = ok(&host, "set_default", json!({ "runtime_id": "cloudflare" }));
+    let _ = ok(&host, "set_default", json!({ "runtime_id": "remote" }));
     let listed: ListRuntimesRes = decode(ok(&host, "list", Value::Null)).expect("list");
-    assert_eq!(listed.default_runtime_id, "cloudflare");
+    assert_eq!(listed.default_runtime_id, "remote");
     let thread: ThreadRuntimeRes = decode(ok(
         &host,
         "get_thread_runtime",
         json!({ "session_id": "unassigned" }),
     ))
     .expect("runtime");
-    assert_eq!(thread.runtime_id, "cloudflare");
+    assert_eq!(thread.runtime_id, "remote");
 }
 
 #[test]
@@ -569,7 +569,7 @@ fn set_thread_runtime_persists_and_emits_for_assignment() {
 }
 
 #[test]
-fn list_thread_runtimes_keeps_only_registered_assignments() {
+fn list_thread_runtimes_preserves_unregistered_owners() {
     let host = FakeHost::default();
     register(
         &host,
@@ -594,7 +594,7 @@ fn list_thread_runtimes_keeps_only_registered_assignments() {
     let listed: ListThreadRuntimesRes =
         decode(ok(&host, "list_thread_runtimes", Value::Null)).expect("assignments");
     assert_eq!(listed.assignments.get("s1"), Some(&"local".to_owned()));
-    assert!(!listed.assignments.contains_key("s2"));
+    assert_eq!(listed.assignments["s2"], "ghost");
 }
 
 fn register_standard_pair(host: &FakeHost) {
@@ -611,9 +611,9 @@ fn register_standard_pair(host: &FakeHost) {
     register(
         host,
         target(
-            "cloudflare",
-            "nacho.runtime.cloudflare",
-            "service.runtime.cloudflare",
+            "remote",
+            "nacho.runtime.remote",
+            "service.runtime.remote",
             100,
             RuntimeReadiness::Ready,
         ),

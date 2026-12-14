@@ -29,6 +29,8 @@ pub(crate) struct SlotProvider {
     pub priority: i32,
     #[serde(default)]
     pub scoped_invalidation: bool,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub metadata: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

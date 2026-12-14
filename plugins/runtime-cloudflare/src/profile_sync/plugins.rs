@@ -1,0 +1,146 @@
+use super::*;
+use collections::{select, write};
+
+pub(super) fn references(v: &Value) -> Value {
+    let mut result = json!({});
+    if let Some(records) = v.as_object() {
+        for (id, record) in records {
+            result[id] = select(
+                record,
+                &[
+                    "plugin_id",
+                    "repo_id",
+                    "version",
+                    "repo_public_key",
+                    "sha256",
+                ],
+            );
+        }
+    }
+    result
+}
+
+pub(super) fn sources(v: &Value) -> Value {
+    let rows = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let mut source = select(
+                row,
+                &[
+                    "id",
+                    "name",
+                    "owner",
+                    "description",
+                    "url",
+                    "enabled",
+                    "public_key",
+                    "fingerprint",
+                    "auth",
+                ],
+            );
+            source["auth_state"] = json!({"state":"none"});
+            source["plugin_count"] = json!(0);
+            source
+        })
+        .collect();
+    Value::Array(rows)
+}
+
+async fn disabled(host: &impl Host, value: &Value) -> Result<(), HostError> {
+    let old = store::get::<Vec<String>, _>(host, "kernel", "disabled_plugins")
+        .await?
+        .unwrap_or_default();
+    let next = if value.is_null() {
+        Vec::new()
+    } else {
+        decode(value.clone())?
+    };
+    for (ids, other, method) in [
+        (&old, &next, "enable_plugin"),
+        (&next, &old, "disable_plugin"),
+    ] {
+        for id in ids.iter().filter(|id| !other.contains(id)) {
+            let _ = host
+                .call(services::KERNEL_CONTROL, method, json!({"plugin_id":id}))
+                .await;
+        }
+    }
+    write(host, "kernel", "disabled_plugins", value).await
+}
+
+pub(super) async fn apply(
+    host: &impl Host,
+    state: &mut Baseline,
+    key: &str,
+    value: Value,
+) -> Result<(), HostError> {
+    match key {
+        "disabled_plugins" => disabled(host, &value).await,
+        "installed" => {
+            state.pending = if value.is_null() {
+                Rows::new()
+            } else {
+                decode(value)?
+            };
+            for id in &state.managed_plugins {
+                state.pending.entry(id.clone()).or_default();
+            }
+            Ok(())
+        }
+        _ => write(host, "plugin_repos", "sources", &value).await,
+    }
+}
+
+pub(super) async fn reconcile(host: &impl Host, state: &mut Baseline) -> Result<(), HostError> {
+    if state.pending.is_empty() {
+        return Ok(());
+    }
+    let installed = store::get::<Value, _>(host, "plugin_repos", "installed")
+        .await?
+        .unwrap_or_default();
+    state.pending.retain(|id, record| installed[id] != *record);
+    if state.pending.is_empty() {
+        return Ok(());
+    }
+    let _ = host
+        .call(services::PLUGIN_REPOS, "refresh_repos", json!({}))
+        .await;
+    for (id, record) in std::mem::take(&mut state.pending) {
+        let method = if record.is_null() {
+            "revert_plugin"
+        } else {
+            "install_plugin"
+        };
+        let req = json!({"plugin_id":id,"repo_id":record["repo_id"]});
+        if host
+            .call(services::PLUGIN_REPOS, method, req)
+            .await
+            .is_err()
+        {
+            state.pending.insert(id, record);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn overlay_pending(rows: &mut Rows, state: &Baseline) {
+    if state.pending.is_empty() {
+        return;
+    }
+    let id = "plugins:plugin_repos.installed";
+    let mut desired = rows.remove(id).unwrap_or(json!({}));
+    for (name, reference) in &state.pending {
+        if reference.is_null() {
+            if let Some(map) = desired.as_object_mut() {
+                map.remove(name);
+            }
+        } else {
+            desired[name] = reference.clone();
+        }
+    }
+    if desired.as_object().is_some_and(|m| !m.is_empty()) {
+        rows.insert(id.into(), desired);
+    }
+}

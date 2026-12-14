@@ -13,6 +13,8 @@ mod ledger;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod projection;
 #[cfg(target_arch = "wasm32")]
+pub(crate) use projection::setup;
+#[cfg(target_arch = "wasm32")]
 mod rpc;
 
 #[cfg(target_arch = "wasm32")]

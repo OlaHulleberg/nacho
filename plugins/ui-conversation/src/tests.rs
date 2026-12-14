@@ -35,6 +35,7 @@ struct FakeHost {
     runtimes: Mutex<ListRuntimesRes>,
     assignments: Mutex<BTreeMap<String, String>>,
     runtime_turns: Mutex<Vec<RunTurnReq>>,
+    registry_missing: bool,
     bindings: Mutex<Vec<Value>>,
     runtime_sets: Mutex<Vec<SetThreadRuntimeReq>>,
     calls: Mutex<Vec<String>>,
@@ -435,7 +436,14 @@ impl Host for FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(format!("{service}.{method}"));
-        let result = self.handle(service, method, input);
+        let result = if service == services::RUNTIMES && self.registry_missing {
+            Err(HostError::new(
+                "kernel",
+                "service 'service.runtimes' not found",
+            ))
+        } else {
+            self.handle(service, method, input)
+        };
         Box::pin(async move { result })
     }
 
@@ -545,8 +553,8 @@ fn runtimes(ready: bool) -> ListRuntimesRes {
         runtimes: vec![
             target("local", "This machine", "laptop", RuntimeReadiness::Ready, None),
             target(
-                "cloudflare",
-                "Cloudflare",
+                "remote",
+                "Remote",
                 "cloud",
                 if ready {
                     RuntimeReadiness::Ready
@@ -817,7 +825,7 @@ fn settings_page_switches_between_runtimes_and_workspaces_tabs() {
     assert!(action(&host, "set_settings_tab", json!({ "tab": "runtimes" })).ok);
     let runtimes_tree = render(&host);
     assert!(runtimes_tree.contains("Execution Runtimes"));
-    assert!(runtimes_tree.contains("runtime-connect-cloudflare"));
+    assert!(runtimes_tree.contains("runtime-connect-remote"));
 
     assert!(action(&host, "set_settings_tab", json!({ "tab": "workspaces" })).ok);
     let workspaces_tree = render(&host);
@@ -830,9 +838,9 @@ fn settings_runtimes_renders_auth_prompt_panel() {
     let mut list = runtimes(false);
     list.runtimes[1].readiness = RuntimeReadiness::SettingUp;
     list.runtimes[1].auth_prompt = Some(nacho_contracts::runtime::RuntimeAuthPrompt {
-        title: "Sign in to Cloudflare".to_owned(),
+        title: "Sign in to Remote".to_owned(),
         instructions: "Open the link below.".to_owned(),
-        auth_url: ["https:", "/", "/dash.cloudflare.com/oauth2/auth?state=s1"].concat(),
+        auth_url: ["https:", "/", "/auth.example.test/oauth2/auth?state=s1"].concat(),
         callback_placeholder: Some("Paste redirect URL".to_owned()),
         submit_action: "submit_auth_callback".to_owned(),
         submit_label: "Complete sign-in".to_owned(),
@@ -847,12 +855,12 @@ fn settings_runtimes_renders_auth_prompt_panel() {
     };
     assert!(action(&host, "set_settings_tab", json!({ "tab": "runtimes" })).ok);
     let tree = render(&host);
-    assert!(tree.contains("Sign in to Cloudflare"));
+    assert!(tree.contains("Sign in to Remote"));
     assert!(tree.contains("Open sign-in page"));
-    assert!(tree.contains("runtime-auth-copy-cloudflare"));
-    assert!(tree.contains("runtime-auth-callback-cloudflare"));
-    assert!(tree.contains("runtime-auth-submit-cloudflare"));
-    assert!(tree.contains("runtime-auth-cancel-cloudflare"));
+    assert!(tree.contains("runtime-auth-copy-remote"));
+    assert!(tree.contains("runtime-auth-callback-remote"));
+    assert!(tree.contains("runtime-auth-submit-remote"));
+    assert!(tree.contains("runtime-auth-cancel-remote"));
 }
 
 #[test]
@@ -1034,8 +1042,8 @@ fn tool_rows_show_description_eye_and_write_diff() {
         .insert(
             "sess-tools".to_owned(),
             vec![
-                tool_event(1, "tool_call", json!({ "call_id": "c-bash", "name": "code_exec", "arguments": { "code": "fetch('https://example.com')", "description": "Fetch Cloudflare egress IP" } })),
-                tool_event(2, "tool_result", json!({ "call_id": "c-bash", "result": { "ok": true, "summary": "Fetch Cloudflare egress IP", "output": "1.1.1.1" } })),
+                tool_event(1, "tool_call", json!({ "call_id": "c-bash", "name": "code_exec", "arguments": { "code": "fetch('https://example.com')", "description": "Fetch Remote egress IP" } })),
+                tool_event(2, "tool_result", json!({ "call_id": "c-bash", "result": { "ok": true, "summary": "Fetch Remote egress IP", "output": "1.1.1.1" } })),
                 tool_event(3, "tool_call", json!({ "call_id": "c-read", "name": "read_file", "arguments": { "path": "src/main.rs" } })),
                 tool_event(4, "tool_result", json!({ "call_id": "c-read", "result": { "ok": true, "file_path": "src/main.rs", "output": "fn main() {}" } })),
                 tool_event(5, "tool_call", json!({ "call_id": "c-write", "name": "write_file", "arguments": { "path": "scratch.txt", "content": "a\nb\nc\n" } })),
@@ -1045,7 +1053,7 @@ fn tool_rows_show_description_eye_and_write_diff() {
             ],
         );
     let tree = render(&host);
-    assert!(tree.contains("Fetch Cloudflare egress IP"));
+    assert!(tree.contains("Fetch Remote egress IP"));
     assert!(tree.contains("1 write, 1 read"));
     assert!(tree.contains("main.rs, scratch.txt"));
     assert!(tree.contains("\"icon\":\"eye\""));

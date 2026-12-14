@@ -516,6 +516,7 @@ fn seeded_slot_cache(center_scoped: bool) -> crate::cache::SlotCache {
         views: Vec::new(),
         providers: vec![
             SlotProvider {
+                metadata: Value::Null,
                 id: "left".to_owned(),
                 plugin_id: "sidebar".to_owned(),
                 service: "service.sidebar".to_owned(),
@@ -524,6 +525,7 @@ fn seeded_slot_cache(center_scoped: bool) -> crate::cache::SlotCache {
                 scoped_invalidation: true,
             },
             SlotProvider {
+                metadata: Value::Null,
                 id: "center".to_owned(),
                 plugin_id: "conversation".to_owned(),
                 service: "service.conversation".to_owned(),
@@ -846,4 +848,60 @@ fn shell_sync_journal_replays_scoped_updates_and_patches_across_pools() {
     journal.apply_to(&mut pool_cache, &mut cursor);
     assert!(pool_cache.slot_if_clean("left_rail").is_none());
     assert!(pool_cache.slot_if_clean("center_stage").is_some());
+}
+
+#[test]
+fn startup_supersedes_workspace_without_changing_navigation() {
+    use crate::{cache::SlotCache, extensions, render, sync};
+    let host = FakeHost::default();
+    for (slot, label) in [("center_stage", "workspace"), ("overlay", "sheet")] {
+        call_shell(
+            &host,
+            "register_slot_surface",
+            json!({"id":slot,"plugin_id":"base","slot":slot,
+            "root":text_node(label)}),
+        );
+    }
+    call_shell(
+        &host,
+        "register_slot_provider",
+        json!({"id":"boot","plugin_id":"boot","service":"boot","slot":"startup"}),
+    );
+    let mut provider = UiSurface {
+        id: "boot".into(),
+        plugin_id: "boot".into(),
+        service: "boot".into(),
+        priority: 100,
+        root: text_node("first screen"),
+    };
+    let cache = Mutex::new(SlotCache::new());
+    let check = |shown: bool| {
+        let meta = block_on(extensions::load_slot_meta(&host)).unwrap();
+        let version = cache.lock().unwrap().version();
+        let cached = block_on(render::window_cached(&host, &meta, &cache, version)).unwrap();
+        cache.lock().unwrap().finish_render(version, meta);
+        let value = call_shell(&host, "render_ui", Value::Null);
+        assert_eq!(value, json!(cached));
+        assert_eq!(value.to_string().contains("first screen"), shown);
+        assert_eq!(value.to_string().contains("workspace"), !shown);
+        assert!(value.to_string().contains("sheet"));
+        assert!(host.studio().is_null());
+    };
+    host.mock_render("boot", &provider);
+    check(true);
+    let invalidate = |topic, data: &[u8]| {
+        let op = sync::classify_event(topic, data).unwrap();
+        cache.lock().unwrap().apply_sync_op(&op);
+    };
+    provider.root = UiNode::Spacer;
+    host.mock_render("boot", &provider);
+    invalidate(topics::UI_SLOT_UPDATED, br#"{"slot_id":"startup"}"#);
+    check(false);
+    provider.root = text_node("first screen");
+    host.mock_render("boot", &provider);
+    invalidate(topics::UI_UPDATED, br#"{"kind":"extensions"}"#);
+    check(true);
+    host.set_active(BTreeMap::from([("base".into(), json!("Active"))]));
+    invalidate(topics::PLUGIN_DEACTIVATED, b"{}");
+    check(false);
 }

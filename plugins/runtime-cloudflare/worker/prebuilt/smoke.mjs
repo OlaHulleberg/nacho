@@ -3,11 +3,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Miniflare } from "miniflare";
+import { exerciseAccount } from "./account.mjs";
 
 const dir = resolve(".cloudflare/output/v1/workers/default");
 const config = JSON.parse(readFileSync(resolve(dir, "worker.config.json")));
 const token = randomUUID();
 config.env.NACHO_API_TOKEN = { type: "text", value: token };
+const bootstrap = randomUUID();
+config.env.NACHO_BOOTSTRAP_TOKEN = { type: "text", value: bootstrap };
 config.manifest.modulesRoot = resolve(dir, "bundle");
 delete config.manifest.type;
 for (const [name, module] of Object.entries(config.manifest.modules)) {
@@ -29,10 +32,12 @@ try {
   assert.equal((await mf.dispatchFetch(health)).status, 401);
   const response = await mf.dispatchFetch(health, { headers });
   assert.equal(response.status, 200);
-  const { ok, worker_api, release } = await response.json();
+  const { ok, worker_api, release, capabilities } = await response.json();
   assert.equal(ok, true);
   assert.equal(worker_api, Number(process.argv[2]));
   assert.equal(release.worker_api, worker_api);
+  assert.ok(capabilities.includes("account_sync_v1"));
+  assert.equal(release.min_api, 5);
   assert.ok(release.min_api <= worker_api && release.max_api >= worker_api);
   assert.equal(release.do_schema, 1);
   assert.equal(release.build_id, `cf-${release.sequence}-${release.git_sha}`);
@@ -41,6 +46,7 @@ try {
   assert.equal(session.status, 200);
   assert.deepEqual((await session.json()).events, []);
   await exerciseWorkspace(headers);
+  await exerciseAccount(mf, token, bootstrap, Boolean(config.env.NACHO_STORAGE));
   await exerciseLegacyState(headers, release);
 } finally {
   await mf.dispose();

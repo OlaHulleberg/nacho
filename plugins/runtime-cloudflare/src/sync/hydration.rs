@@ -34,7 +34,7 @@ pub(super) async fn collect_git_hydration<H: Host>(
     let remote_url = parts
         .next()
         .map(str::trim)
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .filter(|s| shareable_origin(s))
         .map(str::to_owned);
     let ahead = parts
         .next()
@@ -62,6 +62,10 @@ pub(super) async fn collect_git_hydration<H: Host>(
     })
 }
 
+fn shareable_origin(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://")) && !url.contains(['@', '?', '#'])
+}
+
 async fn create_git_bundle<H: Host>(host: &H, root: &str) -> Option<String> {
     let cmd = "tmp=$(mktemp) && git bundle create \"$tmp\" HEAD >/dev/null 2>&1 && base64 -w0 \"$tmp\"; code=$?; rm -f \"$tmp\"; exit $code";
     let encoded = run_git(host, root, cmd).await.ok()?;
@@ -74,4 +78,15 @@ async fn create_git_bundle<H: Host>(host: &H, root: &str) -> Option<String> {
     } else {
         Some(trimmed.to_owned())
     }
+}
+
+#[test]
+fn hydration_does_not_forward_origin_credentials() {
+    assert!(shareable_origin("https://example.test/org/repo.git"));
+    assert!(!shareable_origin(
+        "https://user:secret@example.test/org/repo.git"
+    ));
+    assert!(!shareable_origin(
+        "https://example.test/org/repo?token=secret"
+    ));
 }

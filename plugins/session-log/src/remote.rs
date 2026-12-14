@@ -50,14 +50,14 @@ pub(crate) async fn project<S: Store + Sync>(
         store
             .emit(
                 topics::USAGE_UPDATED,
-                json!({"session_id":event.session_id}),
+                json!({"session_id":event.session_id,"replayed":true}),
             )
             .await?;
     } else {
         touch_session(store, &event.session_id).await?;
-        store
-            .emit(topics::SESSION_EVENT, codec::encode(&event)?)
-            .await?;
+        let mut notification = codec::encode(&event)?;
+        notification["replayed"] = Value::Bool(true);
+        store.emit(topics::SESSION_EVENT, notification).await?;
     }
     Ok(json!(remote_seq))
 }

@@ -1,6 +1,6 @@
 [package]
 name = "nacho-ui-conversation"
-version = "0.1.30"
+version = "0.1.31"
 edition = "2024"
 license = "MIT"
 description = "Stateless centered conversation stream and composer provider for Nacho Studio."
@@ -9,6 +9,7 @@ description = "Stateless centered conversation stream and composer provider for 
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+getrandom = "0.3"
 nacho-contracts = { path = "../../crates/nacho-contracts" }
 nacho-sdk = { path = "../../crates/nacho-sdk" }
 nacho-kernel = { path = "../../crates/nacho-kernel", optional = true }

@@ -61,6 +61,12 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         "scoped_invalidation": true,
     });
     let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &overlay_slot).await;
+    let step = json!({
+        "id": "nacho.ui-compute.onboarding", "slot": "onboarding:step",
+        "plugin_id": ID, "service": UI_SERVICE, "priority": 30, "scoped_invalidation": true,
+        "metadata": {"label":"Agents", "icon":"sparkles", "kind":"agents", "requires":services::ACP_REMOTE}
+    });
+    let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &step).await;
     state::clear_stale_on_mount(host).await;
     Ok(())
 }
@@ -84,6 +90,11 @@ pub(crate) async fn dispatch<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     match (service, method) {
+        (UI_SERVICE, "onboarding_agents") => {
+            let input = json!({"cached_only": true});
+            let response = host.call(services::ACP_REMOTE, "list", input).await?;
+            encode(&ui::agents::onboarding_rows(decode(response)?))
+        }
         (UI_SERVICE, "render_ui") => render_page_surface(host).await,
         (OVERLAY_SERVICE, "render_ui") => render_overlay_surface(host).await,
         (UI_SERVICE | OVERLAY_SERVICE, "ui_action") => ui_action(host, decode(input)?).await,

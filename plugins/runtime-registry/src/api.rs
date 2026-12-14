@@ -121,8 +121,10 @@ async fn get_thread_runtime<H: Host>(
     host: &H,
     request: GetThreadRuntimeReq,
 ) -> Result<Value, HostError> {
-    let (runtimes, default_id) = snapshot(host).await?;
-    let runtime_id = thread_runtime_id(host, &runtimes, &default_id, &request.session_id).await?;
+    let runtime_id = match store::get(host, THREADS_NAMESPACE, &request.session_id).await? {
+        Some(id) => id,
+        None => snapshot(host).await?.1,
+    };
     encode(&ThreadRuntimeRes {
         session_id: request.session_id,
         runtime_id,
@@ -145,10 +147,7 @@ async fn set_thread_runtime<H: Host>(
 }
 
 async fn list_thread_runtimes<H: Host>(host: &H) -> Result<Value, HostError> {
-    let (runtimes, _) = snapshot(host).await?;
-    let mut assignments: BTreeMap<String, String> =
-        store::list_map(host, THREADS_NAMESPACE).await?;
-    assignments.retain(|_, runtime_id| runtimes.iter().any(|target| &target.id == runtime_id));
+    let assignments = store::list_map(host, THREADS_NAMESPACE).await?;
     encode(&ListThreadRuntimesRes { assignments })
 }
 
@@ -156,12 +155,12 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     let target = target_for_thread(host, &request.session_id).await?;
     store::put(host, THREADS_NAMESPACE, &request.session_id, &target.id).await?;
     emit_updated(host).await?;
-    forward(host, &target.service, "run_turn", &request).await
+    forward_turn(host, &target, "run_turn", &request).await
 }
 
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
     let target = target_for_thread(host, &request.session_id).await?;
-    forward(host, &target.service, "resume", &request).await
+    forward_turn(host, &target, "resume", &request).await
 }
 
 async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError> {
@@ -186,16 +185,38 @@ where
     H: Host,
     Req: Serialize,
 {
-    let routed = match target_for_thread(host, session_id).await {
-        Ok(target) => forward(host, &target.service, method, request).await,
-        Err(error) => Err(error),
+    let target = match target_for_thread(host, session_id).await {
+        Ok(target) => target,
+        Err(error) if error.code == "no_runtimes" => {
+            return forward(host, services::LOOP, method, request).await;
+        }
+        Err(error) => return Err(error),
     };
-    match routed {
-        Err(error) if is_unknown_method(&error) || error.code == "no_runtimes" => {
+    match forward_turn(host, &target, method, request).await {
+        Err(error) if target.id == LOCAL && is_unknown_method(&error) => {
             forward(host, services::LOOP, method, request).await
         }
         other => other,
     }
+}
+
+async fn forward_turn(
+    host: &impl Host,
+    target: &RuntimeTarget,
+    method: &str,
+    request: &impl Serialize,
+) -> Result<Value, HostError> {
+    match forward(host, &target.service, method, request).await {
+        Err(error) if target.id != LOCAL => Err(unavailable(&target.id, &error.message)),
+        result => result,
+    }
+}
+
+fn unavailable(id: &str, reason: &str) -> HostError {
+    HostError::new(
+        "runtime_unavailable",
+        format!("Runtime {id} is unavailable. Enable or reconnect it and retry. {reason}"),
+    )
 }
 
 fn is_unknown_method(error: &HostError) -> bool {
@@ -286,31 +307,21 @@ async fn target_for_thread<H: Host>(
 ) -> Result<RuntimeTarget, HostError> {
     let (runtimes, default_id) = snapshot(host).await?;
     let assigned: Option<String> = store::get(host, THREADS_NAMESPACE, session_id).await?;
-    if let Some(assigned) = assigned
-        && let Some(target) = runtimes
-            .iter()
-            .find(|target| target.id == assigned && target.enabled)
-    {
-        return Ok(target.clone());
+    if let Some(id) = assigned {
+        let target = runtimes.iter().find(|t| t.id == id && t.enabled);
+        if id != LOCAL {
+            return target
+                .filter(|t| t.readiness == RuntimeReadiness::Ready)
+                .cloned()
+                .ok_or_else(|| unavailable(&id, "The assigned runtime is not ready."));
+        }
+        if let Some(target) = target {
+            return Ok(target.clone());
+        }
     }
     choose_target(&runtimes, &default_id)
         .cloned()
         .ok_or_else(|| HostError::new("no_runtimes", "no enabled runtime targets are available"))
-}
-
-async fn thread_runtime_id<H: Host>(
-    host: &H,
-    runtimes: &[RuntimeTarget],
-    default_id: &str,
-    session_id: &str,
-) -> Result<String, HostError> {
-    let assigned: Option<String> = store::get(host, THREADS_NAMESPACE, session_id).await?;
-    if let Some(assigned) = assigned
-        && runtimes.iter().any(|target| target.id == assigned)
-    {
-        return Ok(assigned);
-    }
-    Ok(default_id.to_owned())
 }
 
 async fn snapshot<H: Host>(host: &H) -> Result<(Vec<RuntimeTarget>, String), HostError> {
@@ -320,7 +331,7 @@ async fn snapshot<H: Host>(host: &H) -> Result<(Vec<RuntimeTarget>, String), Hos
         .await?
         .into_values()
         .map(|mut target| {
-            target.enabled = !disabled.contains(&target.id);
+            target.enabled &= !disabled.contains(&target.id);
             target
         })
         .collect();

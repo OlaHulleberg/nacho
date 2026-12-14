@@ -14,7 +14,6 @@ const MCP_TOKENS_NAMESPACE: &str = "mcp_turn_tokens";
 const LOOP_STATUS_NAMESPACE: &str = "loop_status";
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const CODE_EXEC: &str = "code_exec";
-const API_TOKEN_SECRET: &str = "NACHO_API_TOKEN";
 
 static NEXT_MCP_CALL_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -34,16 +33,20 @@ pub(crate) async fn authorize_mcp(
     kernel: &Kernel,
     session_id: &str,
 ) -> bool {
+    if req
+        .headers()
+        .get(crate::account::edge::DEVICE)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return true;
+    }
     let Some(token) = bearer_token(req) else {
         return false;
     };
-    if let Ok(secret) = env.secret(API_TOKEN_SECRET) {
-        let expected = secret.to_string();
-        if !expected.trim().is_empty()
-            && crate::worker_app::constant_time_eq(token.as_bytes(), expected.as_bytes())
-        {
-            return true;
-        }
+    if crate::account::secret_matches(&token, crate::account::edge::legacy(env).as_deref()) {
+        return true;
     }
     verify_scoped_token(kernel, session_id, &token).await
 }

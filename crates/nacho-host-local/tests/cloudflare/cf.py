@@ -45,6 +45,10 @@ elif args == ["auth", "login", "--browser", "--no-device", "--force", "--use-key
     if scenario == "revoked":
         sys.exit("forbidden sensitive-output")
     subprocess.run(cipher + ["-out", credential], input=b"first", check=True)
+elif args == ["workers", "get", "--worker", "nacho-host-cf"]:
+    if not (home / "worker-secret-hash").exists():
+        sys.exit("404 Not Found")
+    print(json.dumps({"name":"nacho-host-cf","url":"https://nacho-host-cf.fixture.workers.dev"}))
 elif args == ["workers", "list", "--per-page", "100"]:
     assert os.environ["CLOUDFLARE_ACCOUNT_ID"] in ["b" * 32, "c" * 32]
     print('[{"name":"nacho-host-cf"}]')

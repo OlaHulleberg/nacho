@@ -481,7 +481,7 @@ async fn verify_failure_paths(kernel: &Kernel, root: &Path) -> Result<()> {
         ("deploy-error", "deployment failed"),
     ] {
         release(root, "isolate", scenario)?;
-        let result = action(kernel, "sign_in").await?;
+        let result = action(kernel, "confirm_deploy").await?;
         assert_eq!(result["ok"], false);
         assert!(
             result["message"]

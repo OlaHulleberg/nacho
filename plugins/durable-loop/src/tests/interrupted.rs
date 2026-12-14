@@ -292,7 +292,7 @@ fn seed_pr4_loop_statuses(persisted: &FakeHost, genuine_val: &Value, backed_val:
     );
     kv.insert(
         ("runtime_threads".to_owned(), "real-session-1".to_owned()),
-        json!("cloudflare"),
+        json!("remote"),
     );
     kv.insert(status_key("health"), backed_val.clone());
     kv.insert(

@@ -353,6 +353,7 @@ fn project() -> ProjectInfo {
         id: "p1".to_owned(),
         name: "demo".to_owned(),
         root_path: "/proj".to_owned(),
+        remote_url: None,
         git_branch: Some("main".to_owned()),
         changed_count: 0,
     }

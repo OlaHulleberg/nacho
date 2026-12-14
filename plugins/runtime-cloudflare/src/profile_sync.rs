@@ -1,0 +1,304 @@
+mod collections;
+mod plugins;
+mod projects;
+mod replay;
+mod threads;
+mod timers;
+
+use crate::{
+    account,
+    api::{self, CloudflareConfig},
+    host::{Host, HostError, call_json, decode},
+    manifest::{NAMESPACE, RUNTIME_ID},
+    release, store,
+};
+use nacho_contracts::{services, topics};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+pub(crate) use timers::{TOPICS, cancel, event, schedule_pull};
+
+#[cfg(feature = "native")]
+pub(crate) use timers::is_timer;
+
+type Rows = BTreeMap<String, Value>;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Baseline {
+    device_id: Option<String>,
+    hydrated: bool,
+    last_pull_rev: u64,
+    hashes: BTreeMap<String, String>,
+    aliases: BTreeMap<String, String>,
+    replay: BTreeMap<String, (u64, u64)>,
+    source: String,
+    pending: Rows,
+    managed_plugins: std::collections::BTreeSet<String>,
+    summary: Value,
+}
+
+fn invalid() -> HostError {
+    HostError::new("cloudflare_sync", "Invalid sync response.")
+}
+
+fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str, HostError> {
+    v[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid)
+}
+
+fn parse(v: &Value) -> Result<Value, HostError> {
+    if v.is_null() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(v.as_str().ok_or_else(invalid)?).map_err(|_| invalid())
+}
+
+fn hash(key: &str, v: &Value) -> String {
+    let mut canonical = v.clone();
+    if key.starts_with("thread:")
+        && let Some(row) = canonical.as_object_mut()
+    {
+        for key in ["updated_at_ms", "rev", "last_seq"] {
+            row.remove(key);
+        }
+    }
+    canonical.sort_all_objects();
+    format!("{:x}", Sha256::digest(canonical.to_string()))
+}
+
+impl Baseline {
+    fn track(&mut self, key: &str, value: &Value) {
+        if key == "plugins:plugin_repos.installed" {
+            self.managed_plugins = value
+                .as_object()
+                .into_iter()
+                .flat_map(|map| map.keys().cloned())
+                .collect();
+        }
+        if value.is_null() {
+            self.hashes.remove(key);
+        } else {
+            self.hashes.insert(key.into(), hash(key, value));
+        }
+    }
+}
+
+fn state_key(c: &CloudflareConfig) -> Result<String, HostError> {
+    let id = c
+        .deployment_id
+        .as_ref()
+        .or(c.account_id.as_ref())
+        .ok_or_else(invalid)?;
+    Ok(format!("sync_baseline:{id}"))
+}
+
+pub(crate) async fn summary(host: &impl Host, c: &CloudflareConfig) -> Result<Value, HostError> {
+    Ok(store::get::<Baseline, _>(host, NAMESPACE, &state_key(c)?)
+        .await?
+        .unwrap_or_default()
+        .summary)
+}
+
+async fn snapshot(host: &impl Host, state: &Baseline) -> Result<Rows, HostError> {
+    let mut rows = collections::snapshot(host, state).await?;
+    threads::snapshot(host, state, &mut rows).await?;
+    Ok(rows)
+}
+
+async fn apply_config(
+    host: &impl Host,
+    state: &mut Baseline,
+    changes: &Value,
+    local: &Rows,
+) -> Result<bool, HostError> {
+    let mut touched = Vec::new();
+    let mut items = changes["config_items"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .collect::<Vec<_>>();
+    items.sort_by_key(|v| {
+        !v["item_key"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("project:"))
+    });
+    for item in items {
+        let id = format!(
+            "{}:{}",
+            field(item, "collection")?,
+            field(item, "item_key")?
+        );
+        let v = parse(item.get("value_json").ok_or_else(invalid)?)?;
+        if state.hydrated && state.hashes.get(&id) == Some(&hash(&id, &v)) {
+            continue;
+        }
+        collections::apply(host, state, &id, v).await?;
+        touched.push(id);
+    }
+    let pending = !state.pending.is_empty();
+    plugins::reconcile(host, state).await?;
+    if pending && state.pending.is_empty() {
+        touched.push("plugins:plugin_repos.installed".into());
+    }
+    if touched.is_empty() {
+        return Ok(false);
+    }
+    let applied = collections::snapshot(host, state).await?;
+    for id in touched {
+        state.track(&id, applied.get(&id).unwrap_or(&Value::Null));
+    }
+    Ok(applied.iter().any(|(k, v)| local.get(k) != Some(v))
+        || local
+            .keys()
+            .any(|k| !k.starts_with("thread:") && !applied.contains_key(k)))
+}
+
+async fn pull(
+    host: &impl Host,
+    c: &CloudflareConfig,
+    state: &mut Baseline,
+) -> Result<Value, HostError> {
+    let after = if state.hydrated {
+        state.last_pull_rev
+    } else {
+        0
+    };
+    let changes =
+        account::request(host, c, &format!("/sync/changes?after_rev={after}"), None).await?;
+    let rev = changes["rev"]
+        .as_u64()
+        .filter(|rev| *rev >= after)
+        .ok_or_else(invalid)?;
+    let threads = changes["threads"].as_array().ok_or_else(invalid)?;
+    let mut local = collections::snapshot(host, state).await?;
+    if !state.hydrated || !threads.is_empty() {
+        threads::snapshot(host, state, &mut local).await?;
+    }
+    let changed = apply_config(host, state, &changes, &local).await?;
+    for row in threads {
+        threads::apply(host, state, row.clone(), &local).await?;
+    }
+    replay::catch_up(host, c, state, !threads.is_empty()).await?;
+    state.hydrated = true;
+    state.last_pull_rev = rev;
+    state.summary = changes["summary"].clone();
+    store::put(host, NAMESPACE, &state_key(c)?, state).await?;
+    if changed || !threads.is_empty() {
+        api::emit_updated(host).await?;
+    }
+    Ok(changes["summary"].clone())
+}
+
+fn wire(key: &str, value: &Value, known: bool) -> Result<Value, HostError> {
+    let (collection, id) = key.split_once(':').ok_or_else(invalid)?;
+    if collection == "thread" {
+        if value.is_null() {
+            return Ok(threads::deletion(id));
+        }
+        let mut row = value.clone();
+        if known {
+            row["updated_at_ms"] = json!(release::now_ms());
+        }
+        return Ok(row);
+    }
+    Ok(
+        json!({"collection":collection,"item_key":id,"updated_at_ms":release::now_ms(),
+        "value_json":(!value.is_null()).then(||value.to_string())}),
+    )
+}
+
+fn delta(state: &Baseline, mut rows: Rows) -> Rows {
+    for key in state.hashes.keys() {
+        rows.entry(key.clone()).or_default();
+    }
+    rows.retain(|key, v| state.hashes.get(key) != Some(&hash(key, v)));
+    rows
+}
+
+async fn push(
+    host: &impl Host,
+    c: &CloudflareConfig,
+    state: &mut Baseline,
+) -> Result<usize, HostError> {
+    let snapshot = snapshot(host, state).await?;
+    let bytes: usize = snapshot
+        .iter()
+        .filter(|(key, _)| !key.starts_with("thread:"))
+        .map(|(key, v)| key.len() + v.to_string().len())
+        .sum();
+    if bytes >= 50_000 {
+        return Err(HostError::new(
+            "profile_size",
+            "Portable settings exceed the 50 KB sync limit.",
+        ));
+    }
+    let mut rows = delta(state, snapshot);
+    let count = rows.len();
+    while !rows.is_empty() {
+        let mut data = json!({"config_items":[],"threads":[]});
+        let mut batch = Rows::new();
+        let mut bytes = 64;
+        while let Some((key, value)) = rows.first_key_value() {
+            let row = wire(key, value, state.hashes.contains_key(key))?;
+            bytes += row.to_string().len() + 1;
+            if batch.len() == 256 || bytes > 1_048_576 {
+                break;
+            }
+            let group = if key.starts_with("thread:") {
+                "threads"
+            } else {
+                "config_items"
+            };
+            data[group].as_array_mut().ok_or_else(invalid)?.push(row);
+            let (key, value) = rows.pop_first().ok_or_else(invalid)?;
+            batch.insert(key, value);
+        }
+        if batch.is_empty() {
+            return Err(invalid());
+        }
+        account::request(host, c, "/sync/push", Some(data)).await?;
+        for (key, value) in batch {
+            state.track(&key, &value);
+        }
+        store::put(host, NAMESPACE, &state_key(c)?, state).await?;
+    }
+    Ok(count)
+}
+
+pub(crate) async fn run(host: &impl Host, c: &CloudflareConfig) -> Result<Value, HostError> {
+    sync(host, c, true).await
+}
+
+async fn sync(host: &impl Host, c: &CloudflareConfig, refresh: bool) -> Result<Value, HostError> {
+    let key = state_key(c)?;
+    let mut state = store::get::<Baseline, _>(host, NAMESPACE, &key)
+        .await?
+        .unwrap_or_default();
+    if c.device_id != state.device_id {
+        state.hydrated = false;
+        state.device_id.clone_from(&c.device_id);
+    }
+    replay::migrate(host, &mut state, c).await?;
+    let mut summary = if refresh || !state.hydrated {
+        pull(host, c, &mut state).await?
+    } else {
+        replay::catch_up(host, c, &mut state, false).await?;
+        store::put(host, NAMESPACE, &key, &state).await?;
+        state.summary.clone()
+    };
+    let count = match push(host, c, &mut state).await {
+        Err(err) if err.code == "hydrate_required" => {
+            state.hydrated = false;
+            summary = pull(host, c, &mut state).await?;
+            push(host, c, &mut state).await?
+        }
+        other => other?,
+    };
+    Ok(
+        json!({"ok":true,"last_pull_rev":state.last_pull_rev,"hydrated":true,"pushed":count,"summary":summary}),
+    )
+}

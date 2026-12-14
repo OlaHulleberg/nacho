@@ -1,4 +1,6 @@
 #[cfg(any(test, target_arch = "wasm32"))]
+mod account;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod alarm;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod busy;

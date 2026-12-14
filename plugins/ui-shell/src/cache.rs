@@ -240,6 +240,7 @@ impl SlotCache {
             plugins.insert(pid.to_owned());
         }
         self.collect_settings_slots(&mut slots);
+        slots.insert("startup".to_owned());
         self.mark_scoped_dirty(slots, plugins);
     }
 
@@ -250,6 +251,7 @@ impl SlotCache {
             "right_drawer".to_owned(),
         ]);
         self.collect_settings_slots(&mut slots);
+        slots.insert("startup".to_owned());
         self.mark_scoped_dirty(slots, BTreeSet::new());
     }
 

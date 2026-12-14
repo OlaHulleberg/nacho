@@ -36,6 +36,7 @@ use session_log::SessionLogNativePlugin;
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Role {
+    Account,
     Pool,
     Session,
     Ui,
@@ -49,7 +50,9 @@ impl Role {
                 .and_then(|ns| ns.id_from_name(name).map(|object| object.to_string()))
                 .is_ok_and(|candidate| candidate == id)
         };
-        if named(sandbox_cf::SANDBOX_POOL_OBJECT) {
+        if named(crate::account::edge::OBJECT) {
+            Self::Account
+        } else if named(sandbox_cf::SANDBOX_POOL_OBJECT) {
             Self::Pool
         } else if named(UI_OBJECT) {
             Self::Ui
@@ -156,7 +159,7 @@ impl NachoSessionDo {
                 }
             }
             Role::Ui => plugins.extend(ui_plugins()),
-            Role::Session => {}
+            Role::Session | Role::Account => {}
         }
         if self.role != Role::Pool {
             plugins.push(Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()));
@@ -165,6 +168,12 @@ impl NachoSessionDo {
     }
 
     async fn boot_kernel(&self, restoring: bool) -> Result<Kernel, KernelError> {
+        if self.role == Role::Account {
+            return Err(KernelError::plugin(
+                "account",
+                "Account storage has no kernel",
+            ));
+        }
         let kernel = Kernel::new();
         let plugins = self.plugins(&kernel, restoring);
         for plugin in plugins {

@@ -320,6 +320,11 @@ impl LocalWorkspacePlugin {
 
     async fn dispatch_git(&self, method: &str, input: Payload) -> Result<Payload, KernelError> {
         match method {
+            "origin_url" => {
+                let req: GitStatusReq = input.parse_json()?;
+                let url = run_git(&req.root, &["remote", "get-url", "origin"]).await;
+                Payload::json(&url.as_deref().map(str::trim))
+            }
             "status" => self.git_status(input.parse_json()?).await,
             "diff" => git_diff(input.parse_json()?).await,
             "worktree_add" => git_worktree_add(input.parse_json()?).await,

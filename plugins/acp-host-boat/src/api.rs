@@ -25,6 +25,7 @@ use crate::manifest::{
 };
 mod backups;
 mod managed;
+mod onboarding;
 use crate::provision;
 use crate::store;
 
@@ -101,11 +102,13 @@ struct BoatAcpVmState {
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let cfg = load_effective_config(host).await?;
+    onboarding::register(host).await;
     register_host(host, &cfg).await
 }
 
 #[cfg(feature = "native")]
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    let _ = host.call("service.ui.shell", "unregister_plugin", json!({"plugin_id":ID})).await;
     let req = nacho_contracts::acp_remote::UnregisterAcpHostReq {
         id: HOST_ID.to_owned(),
     };
@@ -138,6 +141,9 @@ pub(crate) async fn dispatch<H: Host>(
 ) -> Result<Value, HostError> {
     if service == crate::manifest::UPDATE_SERVICE {
         return managed::dispatch(host, method, input).await;
+    }
+    if service == SERVICE && method == "ui_action" && input["action_id"] == "connect_worker" {
+        return onboarding::connect(host, &input["payload"]).await;
     }
     if cloud_selected(host).await? {
         if service == SERVICE && method == "peek_endpoint" {

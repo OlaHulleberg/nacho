@@ -47,7 +47,7 @@ def package_legacy(dist):
 
 
 def stage_project(project, env):
-    for name in ("package.json", "package-lock.json", "cloudflare.config.ts", "smoke.mjs", "leases.mjs", "pool.mjs", "ownership.mjs", "reattach.mjs"):
+    for name in ("package.json", "package-lock.json", "cloudflare.config.ts", "smoke.mjs", "account.mjs", "leases.mjs", "pool.mjs", "ownership.mjs", "reattach.mjs"):
         shutil.copyfile(HERE / name, project / name)
     (project / "build").mkdir()
     for name in ("entry.mjs", "build/index.js", "build/index_bg.wasm", "build/package.json"):

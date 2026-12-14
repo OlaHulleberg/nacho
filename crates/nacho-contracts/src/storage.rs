@@ -104,3 +104,8 @@ pub struct LogTailReq {
     pub stream: String,
     pub limit: usize,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct StorageMeta {
+    pub fresh_install: bool,
+}

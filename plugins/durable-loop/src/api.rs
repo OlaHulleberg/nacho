@@ -76,6 +76,7 @@ async fn compact_session<H: Host>(host: &H, request: CompactReq) -> Result<Value
 }
 
 async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError> {
+    store::require_local(host, &request.session_id).await?;
     if request.content.trim().is_empty()
         && request.images.is_empty()
         && request.attachments.is_empty()
@@ -99,6 +100,7 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
 }
 
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
+    store::require_local(host, &request.session_id).await?;
     store::cancel(host, &request.session_id).await?;
     let payload = encode(&request)?;
     let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;

@@ -1049,3 +1049,24 @@ fn model_load_batches_five_rpcs_via_call_parallel_and_matches_sequential() {
 }
 
 mod connections;
+
+#[test]
+fn onboarding_rows_follow_current_host_auth_and_use_existing_sheets() {
+    let mut host = MockHost::full();
+    let rows = |host: &MockHost| {
+        block_on(api::dispatch(host, UI_SERVICE, "onboarding_agents", Value::Null))
+            .unwrap()
+            .to_string()
+    };
+    let before = rows(&host);
+    assert!(before.contains("Alpha"));
+    assert!(before.contains("sign_in"));
+    assert!(before.contains("<svg"));
+    dispatch_ui_action(&host, "sign_in", json!({"harness_id":"alpha"}));
+    let overlay = block_on(api::dispatch(&host, OVERLAY_SERVICE, "render_ui", Value::Null)).unwrap();
+    assert!(overlay.to_string().contains("Sign in to Alpha"));
+    host.acp.as_mut().unwrap().auth_statuses[0].state = AcpAuthState::SignedIn;
+    assert!(rows(&host).contains("Connected ✓"));
+    host.acp.as_mut().unwrap().harnesses[0].enabled = false;
+    assert_eq!(rows(&host), "[]");
+}

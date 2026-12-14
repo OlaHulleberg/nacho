@@ -68,3 +68,79 @@ fn validation_failure_clears_unbound_draft_without_creating_session_or_status() 
             .all(|(ns, _)| ns != "loop_pending_user" && ns != "loop_status")
     );
 }
+
+#[test]
+fn identical_prompts_and_forks_get_random_128_bit_ids() {
+    let host = FakeHost::default();
+    *host.providers.lock().unwrap() = super::provider_state(true);
+    *host.runtimes.lock().unwrap() = super::runtimes(true);
+    let create = || {
+        host.seed_studio(json!({}));
+        assert!(action(&host, "send_prompt", json!({"text":"repeat"})).ok);
+        let thread = host.sessions().last().unwrap().id.clone();
+        let fork = action(&host, "fork_session", json!({}));
+        assert!(fork.ok);
+        let fork = fork.data["session_id"].as_str().unwrap().to_owned();
+        for (id, prefix) in [(&thread, "thread-"), (&fork, "fork-")] {
+            let suffix = id.strip_prefix(prefix).unwrap();
+            assert_eq!(suffix.len(), 32);
+            assert!(
+                suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            );
+        }
+        (thread, fork)
+    };
+    let first = create();
+    let second = create();
+    assert_ne!(first.0, second.0);
+    assert_ne!(first.1, second.1);
+}
+
+#[test]
+fn missing_registry_never_falls_back_or_appends_local_history_for_remote_thread() {
+    let host = FakeHost {
+        registry_missing: true,
+        ..FakeHost::default()
+    };
+    *host.providers.lock().unwrap() = super::provider_state(true);
+    host.seed_studio(json!({"selected_session_id":"s"}));
+    host.store
+        .lock()
+        .unwrap()
+        .insert(("runtime_threads".into(), "s".into()), json!("remote"));
+    for method in ["send_prompt", "resume", "stop_turn"] {
+        let result = action(&host, method, json!({"text":"continue"}));
+        assert!(!result.ok);
+        assert!(result.message.unwrap().contains("remote"));
+    }
+    let calls = host.calls.lock().unwrap();
+    for method in ["run_turn", "resume", "cancel_turn", "turn_status"] {
+        assert!(!calls.contains(&format!("service.loop.{method}")));
+    }
+    assert!(!calls.contains(&"service.session.append_event".to_owned()));
+}
+
+#[test]
+fn missing_registry_still_allows_local_and_unassigned_threads() {
+    let host = FakeHost {
+        registry_missing: true,
+        ..FakeHost::default()
+    };
+    *host.running.lock().unwrap() = true;
+    host.store
+        .lock()
+        .unwrap()
+        .insert(("runtime_threads".into(), "s".into()), json!("local"));
+    for id in ["s", "unassigned"] {
+        assert!(block_on(crate::chat::turn_running(&host, Some(id))));
+        let result = block_on(crate::runtime::turn_call::<serde_json::Value>(
+            &host,
+            id,
+            "steer",
+            &json!({"session_id":id, "content":"hello"}),
+        ));
+        assert!(result.is_ok());
+    }
+}

@@ -6,7 +6,7 @@ use crate::manifest::{
 use crate::sidebar_ui::{WorkerUpdatePhase, WorkerUpdateState};
 use nacho_contracts::ui::UiSurface;
 
-fn release(sequence: u64) -> crate::release::Release {
+pub(super) fn release(sequence: u64) -> crate::release::Release {
     crate::release::Release {
         worker_api: 5,
         min_api: 5,
@@ -491,7 +491,7 @@ fn background_request_defers_an_active_update_without_changing_state() {
 }
 
 #[path = "tests_busy.rs"]
-mod busy;
+pub(super) mod busy;
 
 #[test]
 fn fast_commands_and_version_probe_have_separate_short_deadlines() {

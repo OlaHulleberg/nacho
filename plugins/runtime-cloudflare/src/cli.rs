@@ -55,6 +55,11 @@ pub(crate) enum Command<'a> {
     Login,
     Containers,
     Workers,
+    GetWorker,
+    Metadata,
+    Challenge(&'a str, &'a str),
+    Secret(&'a str, &'a str),
+    DeleteBootstrap,
     Instances(&'a str),
     Buckets,
     Verify(&'a [u8], &'a [u8]),
@@ -68,7 +73,7 @@ impl Command<'_> {
             Self::Login => 120_000,
             Self::Version => 5_000,
             Self::Whoami | Self::Verify(..) => 10_000,
-            Self::Containers | Self::Workers | Self::Instances(_) | Self::Buckets => 15_000,
+            _ => 15_000,
         }
     }
 
@@ -81,6 +86,28 @@ cf auth login --browser --no-device --force --use-keyring"#
                 .into(),
             Self::Containers => "cf containers applications list".into(),
             Self::Workers => "cf workers list --per-page 100".into(),
+            Self::GetWorker => "cf workers get --worker nacho-host-cf".into(),
+            Self::Metadata => format!(
+                r#"[[ "$(cf --version)" == "1.1.0" ]] || exit 73
+node --input-type=module -e '{}' "$(command -v cf)""#,
+                include_str!("cli_metadata.mjs")
+            ),
+            Self::Challenge(id, proof) => {
+                input.push_str(proof);
+                format!(
+                    "cat >proof.json; cf r2 objects put nacho/enroll/{id} --bucket-name nacho-storage --file proof.json"
+                )
+            }
+            Self::Secret(name, value) => {
+                input.push_str(value);
+                format!(
+                    "cf workers secrets update {name} --worker nacho-host-cf --type secret_text"
+                )
+            }
+            Self::DeleteBootstrap => {
+                "cf workers secrets delete NACHO_BOOTSTRAP_TOKEN --worker nacho-host-cf --force"
+                    .into()
+            }
             Self::Instances(id) => {
                 input.push_str(id);
                 input.push('\n');
@@ -159,10 +186,26 @@ async fn execute<H: Host>(
         .await
         .map_err(|_| {
             HostError::new(
-                "cloudflare_cli",
+                "network",
                 "Local Cloudflare command unavailable or timed out.",
             )
         })?;
+    if matches!(command, Command::GetWorker) && result.exit_code == 1 {
+        return Err(worker_error(&format!(
+            "{}\n{}",
+            result.stderr, result.stdout
+        )));
+    }
+    if result.exit_code == 1 && matches!(command, Command::Buckets) {
+        let message = result.stderr.to_ascii_lowercase();
+        if message.trim().is_empty()
+            || message.contains("enable r2")
+            || message.contains("r2 is not enabled")
+        {
+            return Err(HostError::new("no_r2", "R2 is not enabled."));
+        }
+        return Err(worker_error(&message));
+    }
     if result.exit_code != 0 {
         return Err(command.failure(result.exit_code));
     }
@@ -170,4 +213,40 @@ async fn execute<H: Host>(
         return Ok(format!("{}\n{}", result.stdout, result.stderr));
     }
     Ok(result.stdout)
+}
+
+fn worker_error(output: &str) -> HostError {
+    let output = output.to_ascii_lowercase();
+    let status = serde_json::from_str::<serde_json::Value>(&output)
+        .ok()
+        .and_then(|v| v["status"].as_u64().or(v["statuscode"].as_u64()));
+    let kind = if status == Some(403)
+        || ["forbidden", "permission", "access denied", "http 403"]
+            .iter()
+            .any(|word| output.contains(word))
+    {
+        "permission"
+    } else if status == Some(401) || output.contains("unauthorized") || output.contains("http 401")
+    {
+        "auth"
+    } else if output.contains("timeout")
+        || output.contains("timed out")
+        || output.contains("network")
+    {
+        "network"
+    } else if status == Some(404)
+        || output.lines().any(|line| {
+            let line = line.trim_matches(['│', ' ']);
+            matches!(
+                line,
+                "404" | "404 not found" | "http 404" | "http 404 not found" | "status code: 404"
+            ) || line.starts_with("404 not found · http ")
+                && line.contains("/workers/workers/nacho-host-cf")
+        })
+    {
+        "absent"
+    } else {
+        "network"
+    };
+    HostError::new(kind, "Could not confirm Cloudflare Worker status.")
 }

@@ -126,19 +126,19 @@ fn steer_reaches_the_local_target_of_the_thread() {
 }
 
 #[test]
-fn runtime_without_lifecycle_methods_falls_back_to_the_loop() {
+fn local_runtime_without_lifecycle_methods_falls_back_to_the_loop() {
     let host = FakeHost::default();
     register(
         &host,
         target(
-            "bare",
+            "local",
             "nacho.runtime.bare",
             "service.runtime.bare",
             100,
             RuntimeReadiness::Ready,
         ),
     );
-    assign(&host, "bare-1", "bare");
+    assign(&host, "bare-1", "local");
     assert!(status(&host, "bare-1").running);
     assert_eq!(steer(&host, "bare-1", "focus").queued, 2);
     ok(&host, "cancel_turn", json!({ "session_id": "bare-1" }));
@@ -158,4 +158,79 @@ fn lifecycle_calls_use_the_loop_before_any_runtime_registers() {
     let calls = host.calls();
     assert!(calls.contains(&"service.loop.turn_status".to_owned()));
     assert!(calls.contains(&"service.loop.steer".to_owned()));
+}
+
+fn make_unavailable(host: &FakeHost, case: &str) {
+    match case {
+        "disabled" => {
+            ok(
+                host,
+                "set_enabled",
+                json!({"runtime_id":"remote","enabled":false}),
+            );
+        }
+        "unregistered" => {
+            ok(host, "unregister", json!({"id":"remote"}));
+        }
+        "inactive" => {
+            *host.kernel.lock().unwrap() = Some(json!({"plugins":[
+                {"id":"nacho.runtime.local","state":"Active"}
+            ]}));
+        }
+        "offline" => register(
+            host,
+            target(
+                "remote",
+                "remote",
+                "service.runtime.remote",
+                100,
+                RuntimeReadiness::Error,
+            ),
+        ),
+        _ => register(
+            host,
+            target(
+                "remote",
+                "remote",
+                "service.runtime.bare",
+                100,
+                RuntimeReadiness::Ready,
+            ),
+        ),
+    }
+}
+
+#[test]
+fn unavailable_remote_owners_never_route_turns_or_controls_locally() {
+    for case in [
+        "disabled",
+        "unregistered",
+        "inactive",
+        "offline",
+        "rejected",
+    ] {
+        let host = FakeHost::default();
+        register_pair(&host);
+        assign(&host, "s", "remote");
+        make_unavailable(&host, case);
+        let input = json!({
+            "session_id":"s", "prompt":"hi", "content":"focus",
+            "model_config":{"provider":"p","model":"m"}
+        });
+        for method in ["run_turn", "resume", "steer", "turn_status", "cancel_turn"] {
+            let error = super::call(&host, method, input.clone()).unwrap_err();
+            assert_eq!(error.code, "runtime_unavailable", "{case} {method}");
+            assert!(error.message.contains("remote") && error.message.contains("retry"));
+        }
+        assert_eq!(
+            ok(&host, "get_thread_runtime", input)["runtime_id"],
+            "remote"
+        );
+        assert_eq!(host.stored("runtime_threads", "s"), Some(json!("remote")));
+        assert!(
+            host.calls().iter().all(
+                |c| !c.starts_with("service.loop.") && !c.starts_with("service.runtime.local.")
+            )
+        );
+    }
 }

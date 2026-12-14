@@ -2,6 +2,7 @@ use nacho_contracts::runtime::{
     GetThreadRuntimeReq, ListRuntimesRes, RuntimeReadiness, RuntimeTarget, ThreadRuntimeRes,
 };
 use nacho_contracts::services;
+use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use serde_json::Value;
 
 use crate::host::{Host, HostError, call_json};
@@ -44,10 +45,53 @@ pub(crate) fn fallback_list() -> ListRuntimesRes {
     }
 }
 
-pub(crate) fn unavailable(error: &HostError) -> bool {
-    error.code == "unknown"
-        || error.code == "service_not_found"
-        || error.message.contains("not found")
+pub(crate) fn ownership_error(error: &HostError) -> bool {
+    error.code == "runtime_unavailable" || error.message.contains("[runtime_unavailable]")
+}
+
+async fn stored_owner(host: &impl Host, session_id: &str) -> Result<Option<String>, HostError> {
+    let request = KvGetReq {
+        namespace: "runtime_threads".into(),
+        key: session_id.into(),
+    };
+    let stored: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
+    stored.value.map(crate::host::decode).transpose()
+}
+
+pub(crate) async fn turn_call<T: serde::de::DeserializeOwned>(
+    host: &impl Host,
+    session_id: &str,
+    method: &str,
+    request: &impl serde::Serialize,
+) -> Result<T, HostError> {
+    let error = match call_json(host, services::RUNTIMES, method, request).await {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    if ownership_error(&error) {
+        return Err(error);
+    }
+    if let Some(owner) = stored_owner(host, session_id).await?
+        && owner != DEFAULT_ID
+    {
+        return Err(HostError::new(
+            "runtime_unavailable",
+            format!(
+                "Runtime {owner} is unavailable. Enable or reconnect it and retry. {}",
+                error.message
+            ),
+        ));
+    }
+    if matches!(
+        error.code.as_str(),
+        "unknown" | "service_not_found" | "unknown_service"
+    ) || error
+        .message
+        .contains(&format!("service '{}' not found", services::RUNTIMES))
+    {
+        return call_json(host, services::LOOP, method, request).await;
+    }
+    Err(error)
 }
 
 pub(crate) async fn list<H: Host>(host: &H) -> ListRuntimesRes {
@@ -94,7 +138,11 @@ pub(crate) async fn active_id<H: Host>(
     .await
     {
         Ok(response) => response.runtime_id,
-        Err(_) => default_id(list),
+        Err(_) => stored_owner(host, session_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| default_id(list)),
     }
 }
 
@@ -112,9 +160,19 @@ pub(crate) fn resolve(list: &ListRuntimesRes, runtime_id: &str) -> RuntimeTarget
     list.runtimes
         .iter()
         .find(|target| target.id == runtime_id)
-        .or_else(|| list.runtimes.first())
         .cloned()
-        .unwrap_or_else(default_target)
+        .unwrap_or_else(|| RuntimeTarget {
+            id: runtime_id.into(),
+            label: runtime_id.into(),
+            service: String::new(),
+            plugin_id: String::new(),
+            connection_id: None,
+            enabled: false,
+            readiness: RuntimeReadiness::Error,
+            description: "Runtime unavailable".into(),
+            icon: "server".into(),
+            ..default_target()
+        })
 }
 
 pub(crate) fn icon(target: &RuntimeTarget) -> &str {

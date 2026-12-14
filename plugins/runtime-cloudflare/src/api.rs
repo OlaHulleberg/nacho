@@ -10,7 +10,6 @@ use nacho_contracts::runtime::{
 };
 use nacho_contracts::services;
 use nacho_contracts::session::AppendEventReq;
-use nacho_contracts::timer::CancelOwnerTimersReq;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSlotUpdatedEvent, UiSurface};
 use serde::Serialize;
@@ -22,9 +21,10 @@ use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::inventory;
 use crate::manifest::{
     CLEAR_UPDATE_NOTICE_TOPIC, CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, PENDING_CONFIG_KEY,
-    RUNTIME_ID, SERVICE, SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_FOOTER_SLOT, SIDEBAR_UPDATES_COMPACT_ID,
-    SIDEBAR_UPDATES_ID, UI_SHELL_SERVICE, UPDATE_UI_KEY,
+    RUNTIME_ID, SERVICE, SIDEBAR_FOOTER_COMPACT_SLOT, SIDEBAR_FOOTER_SLOT,
+    SIDEBAR_UPDATES_COMPACT_ID, SIDEBAR_UPDATES_ID, UI_SHELL_SERVICE, UPDATE_UI_KEY,
 };
+use crate::profile_sync;
 use crate::provision;
 use crate::sidebar_ui;
 use crate::store;
@@ -40,6 +40,10 @@ pub(crate) struct CloudflareConfig {
     pub r2: Option<bool>,
     pub worker_url: String,
     #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub deployment_id: Option<String>,
+    #[serde(default)]
     pub api_token: Option<String>,
     #[serde(default)]
     pub worker_api: u32,
@@ -54,6 +58,15 @@ pub(crate) struct CloudflareConfig {
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     retire_sync_markers(host).await?;
     unregister_account(host).await;
+    let entry = json!({
+        "id": "nacho.runtime.cloudflare.entry", "slot": "onboarding:entry",
+        "plugin_id": ID, "service": SERVICE, "priority": 10, "scoped_invalidation": true,
+        "metadata": {
+            "label": "Cloudflare", "icon": include_str!("../../sandbox-cloudflare/icon.svg"),
+            "runtime_id": RUNTIME_ID, "capabilities": ["account_sync", "pairing", "worker_secret"]
+        }
+    });
+    let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &entry).await;
     register_sidebar_slot(host, SIDEBAR_UPDATES_ID, SIDEBAR_FOOTER_SLOT, 15).await;
     register_sidebar_slot(
         host,
@@ -70,15 +83,7 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
 }
 
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
-    let _ = call_void(
-        host,
-        services::TIMER,
-        "cancel_owner",
-        &CancelOwnerTimersReq {
-            owner_plugin_id: ID.to_owned(),
-        },
-    )
-    .await;
+    profile_sync::cancel(host).await;
     let _ = call_void(
         host,
         UI_SHELL_SERVICE,
@@ -107,6 +112,7 @@ async fn register_sidebar_slot<H: Host>(host: &H, id: &str, slot: &str, priority
 }
 
 pub(crate) async fn handle_event<H: Host>(host: &H, topic: &str) -> Result<(), HostError> {
+    profile_sync::event(host, topic).await;
     if topic == CLEAR_UPDATE_NOTICE_TOPIC {
         update::handle_clear_notice(host).await?;
     }
@@ -114,6 +120,7 @@ pub(crate) async fn handle_event<H: Host>(host: &H, topic: &str) -> Result<(), H
 }
 
 async fn mount_connected<H: Host>(host: &H, config: CloudflareConfig) -> Result<(), HostError> {
+    profile_sync::schedule_pull(host, &config).await;
     let cached = cached_inventory(host, &config).await;
     register_ready_inventory(host, &config, cached).await
 }
@@ -145,14 +152,7 @@ pub(crate) async fn register_ready_inventory<H: Host>(
     } else {
         format!("Connected ({})", config.account)
     };
-    register_target_full(
-        host,
-        RuntimeReadiness::Ready,
-        Some(detail),
-        None,
-        Some(inv),
-    )
-    .await
+    register_target_full(host, RuntimeReadiness::Ready, Some(detail), None, Some(inv)).await
 }
 
 pub(crate) async fn dispatch<H: Host>(
@@ -175,6 +175,9 @@ pub(crate) async fn dispatch<H: Host>(
     }
     if let Some(res) = dispatch_lifecycle(host, method).await? {
         return encode(&res);
+    }
+    if let Some(result) = crate::account::dispatch(host, method, &input).await? {
+        return Ok(result);
     }
     dispatch_runtime(host, method, input).await
 }
@@ -224,7 +227,11 @@ async fn dispatch_runtime<H: Host>(
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
     let response = match dispatch_lifecycle(host, &request.action_id).await? {
         Some(res) => res,
-        None => failed(format!("unsupported action {}", request.action_id)),
+        None => match crate::account::dispatch(host, &request.action_id, &request.payload).await {
+            Ok(Some(data)) => done(data),
+            Ok(None) => failed(format!("unsupported action {}", request.action_id)),
+            Err(error) => failed(error.message),
+        },
     };
     encode(&response)
 }
@@ -288,8 +295,11 @@ async fn cancel_deploy<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     Ok(done(json!({ "cancelled": true })))
 }
 
-async fn confirm_deploy<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    sign_in(host).await
+async fn sign_in<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+    match crate::account::sign_in(host).await {
+        Ok(status) => Ok(done(status)),
+        Err(error) => fail(host, error.message).await,
+    }
 }
 
 async fn refresh_deployments<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
@@ -357,23 +367,36 @@ pub(crate) async fn set_setup_phase<H: Host>(host: &H, detail: &str) -> Result<(
     emit_updated(host).await
 }
 
-async fn sign_in<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
+async fn confirm_deploy<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let existing = match store::get(host, NAMESPACE, CONFIG_KEY).await? {
         Some(config) => Some(config),
         None => store::get(host, NAMESPACE, PENDING_CONFIG_KEY).await?,
     };
     set_setup_phase(host, "Checking Cloudflare sign-in...").await?;
     match provision::deploy_worker(host, existing, true).await {
+        Ok(mut deployment)
+            if crate::account::sync_capable(&deployment.config)
+                && deployment.config.device_id.is_none() =>
+        {
+            match crate::account::finish(host, &mut deployment.config, &Value::Null, None).await {
+                Ok(value) => {
+                    set_default(host, RUNTIME_ID).await?;
+                    Ok(done(value))
+                }
+                Err(error) => fail(host, error.message).await,
+            }
+        }
         Ok(deployment) => finish_sign_in(host, deployment.config).await,
         Err(error) => fail(host, error.message).await,
     }
 }
 
-async fn finish_sign_in<H: Host>(
+pub(crate) async fn finish_sign_in<H: Host>(
     host: &H,
     config: CloudflareConfig,
 ) -> Result<UiActionRes, HostError> {
     store::put(host, NAMESPACE, CONFIG_KEY, &config).await?;
+    profile_sync::schedule_pull(host, &config).await;
     store::delete(host, NAMESPACE, PENDING_CONFIG_KEY).await;
     update::clear_update_state(host).await;
     let inv = inventory::baseline_inventory(&config);
@@ -411,6 +434,7 @@ async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     for key in [CONFIG_KEY, PENDING_CONFIG_KEY, INVENTORY_KEY, UPDATE_UI_KEY] {
         store::delete(host, NAMESPACE, key).await;
     }
+    profile_sync::cancel(host).await;
     crate::pool::clear_cached_revision(host).await;
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
     set_default(host, LOCAL).await?;
@@ -451,7 +475,11 @@ async fn require_compatible_worker<H: Host>(
     config: &CloudflareConfig,
     session_id: &str,
 ) -> Result<(), HostError> {
-    if config.observed.as_ref().is_some_and(|obs| !obs.compatible()) {
+    if config
+        .observed
+        .as_ref()
+        .is_some_and(|obs| !obs.compatible())
+    {
         finish_turn_local(host, session_id).await;
         let error = HostError::new(
             "cloudflare_api",
@@ -508,7 +536,13 @@ async fn run_turn_synced<H: Host>(
 
 async fn begin_turn_local<H: Host>(host: &H, request: &RunTurnReq) -> Result<(), HostError> {
     cancel::clear_local_cancel(host, &request.session_id).await;
-    set_loop_status(host, &request.session_id, true, Some("Starting in Cloud...")).await;
+    set_loop_status(
+        host,
+        &request.session_id,
+        true,
+        Some("Starting in Cloud..."),
+    )
+    .await;
     emit_updated(host).await
 }
 
@@ -571,28 +605,19 @@ pub(crate) fn is_transient_do_reset(error: &HostError) -> bool {
         || lower.contains("stream closed before completion")
 }
 
-async fn compute_status<H: Host>(
-    host: &H,
-    request: ComputeSessionReq,
-) -> Result<Value, HostError> {
+async fn compute_status<H: Host>(host: &H, request: ComputeSessionReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
     encode(&sync::compute_status(host, &config, &request.session_id).await)
 }
 
-async fn sleep_compute<H: Host>(
-    host: &H,
-    request: ComputeSessionReq,
-) -> Result<Value, HostError> {
+async fn sleep_compute<H: Host>(host: &H, request: ComputeSessionReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
     let status = sync::sleep_compute(host, &config, &request.session_id).await?;
     emit_updated(host).await?;
     encode(&status)
 }
 
-async fn pull_changes<H: Host>(
-    host: &H,
-    request: ComputeSessionReq,
-) -> Result<Value, HostError> {
+async fn pull_changes<H: Host>(host: &H, request: ComputeSessionReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
     let res = sync::pull_changes(host, &config, &request.session_id).await?;
     emit_updated(host).await?;
@@ -607,10 +632,7 @@ async fn remote_git_status<H: Host>(
     encode(&sync::remote_git_status(host, &config, &request.session_id).await?)
 }
 
-async fn remote_git_diff<H: Host>(
-    host: &H,
-    request: RemoteGitDiffReq,
-) -> Result<Value, HostError> {
+async fn remote_git_diff<H: Host>(host: &H, request: RemoteGitDiffReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
     encode(
         &sync::remote_git_diff(host, &config, &request.session_id, request.path.as_deref()).await?,
@@ -764,12 +786,7 @@ pub(crate) async fn set_loop_phase<H: Host>(host: &H, session_id: &str, detail: 
     let _ = emit_updated(host).await;
 }
 
-async fn set_loop_status<H: Host>(
-    host: &H,
-    session_id: &str,
-    running: bool,
-    detail: Option<&str>,
-) {
+async fn set_loop_status<H: Host>(host: &H, session_id: &str, running: bool, detail: Option<&str>) {
     let status = json!({
         "running": running,
         "step": 0,
@@ -951,7 +968,7 @@ async fn register_target_state<H: Host>(host: &H, state: TargetState) -> Result<
     call_void(host, services::RUNTIMES, "register", &request).await
 }
 
-async fn set_default<H: Host>(host: &H, runtime_id: &str) -> Result<(), HostError> {
+pub(crate) async fn set_default<H: Host>(host: &H, runtime_id: &str) -> Result<(), HostError> {
     let request = SetDefaultRuntimeReq {
         runtime_id: runtime_id.to_owned(),
     };

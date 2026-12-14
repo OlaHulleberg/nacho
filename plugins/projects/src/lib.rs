@@ -11,6 +11,8 @@ mod native;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod paths;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod remotes;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod store;
 #[cfg(all(test, feature = "native"))]
 mod tests;

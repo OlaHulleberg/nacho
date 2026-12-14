@@ -53,6 +53,9 @@ impl NachoPlugin for RuntimeCloudflarePlugin {
         let _ = ctx.provide_service(SERVICE)?;
         let _ = ctx.provide_service(crate::manifest::UPDATE_SERVICE)?;
         let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;
+        for topic in crate::profile_sync::TOPICS {
+            let _ = ctx.subscribe(topic)?;
+        }
         let _ = ctx.subscribe(crate::pool::updates::REFRESH)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)

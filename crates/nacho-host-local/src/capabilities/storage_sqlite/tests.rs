@@ -474,3 +474,22 @@ fn staged_writes_remain_private_and_sql_errors_roll_back_the_entire_batch() {
 }
 
 mod staging;
+
+#[test]
+fn metadata_reports_pre_schema_state_only() {
+    fn fresh(storage: SqliteStoragePlugin) -> bool {
+        storage
+            .dispatch(&Caller::Host, "meta", Payload::empty())
+            .unwrap()
+            .parse_json::<nacho_contracts::storage::StorageMeta>()
+            .unwrap()
+            .fresh_install
+    }
+    assert!(!fresh(SqliteStoragePlugin::in_memory().unwrap()));
+    assert!(fresh(SqliteStoragePlugin::in_memory_fresh().unwrap()));
+    let path = std::env::temp_dir().join(format!("nacho-meta-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    assert!(fresh(SqliteStoragePlugin::open(&path).unwrap()));
+    assert!(!fresh(SqliteStoragePlugin::open(&path).unwrap()));
+    std::fs::remove_file(path).unwrap();
+}
