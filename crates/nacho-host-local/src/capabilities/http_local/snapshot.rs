@@ -2,13 +2,21 @@ use super::*;
 use std::collections::BTreeSet;
 
 #[derive(serde::Deserialize)]
+struct ExecDraft {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    backend: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
 pub(super) struct Snapshot {
     seq: u64,
     status: TurnStatusRes,
     #[serde(default)]
     drafts: BTreeMap<String, String>,
     #[serde(default)]
-    exec_drafts: BTreeMap<String, (String, Option<String>)>,
+    exec_drafts: BTreeMap<String, ExecDraft>,
 }
 
 impl Snapshot {
@@ -36,7 +44,11 @@ impl Snapshot {
         tracker.pending_deltas.clear();
         tracker.pending_exec.clear();
         tracker.drafts = self.drafts;
-        tracker.exec_drafts = self.exec_drafts;
+        tracker.exec_drafts = self
+            .exec_drafts
+            .into_iter()
+            .map(|(sid, draft)| (sid, (draft.text, draft.backend)))
+            .collect();
         write(ctx, "loop_status", root, Some(json!(self.status))).await?;
         for sid in sessions {
             let draft = tracker

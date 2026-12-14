@@ -71,7 +71,7 @@ async fn page(uri: Uri, headers: HeaderMap) -> Json<Value> {
 fn snapshot() -> Value {
     json!({
         "type":"snapshot","seq":1,"status":{"session_id":"s","running":true,"step":7},
-        "drafts":{"s":"new"},"exec_drafts":{"s":["start","shell"]}
+        "drafts":{"s":"new"},"exec_drafts":{"s":{"text":"start","backend":"shell"}}
     })
 }
 
