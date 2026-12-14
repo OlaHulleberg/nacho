@@ -63,6 +63,20 @@ async fn seed_catalog(
         });
     }
     store(kernel, "installed", installed).await?;
+    store(
+        kernel,
+        "sources",
+        json!([{
+            "id":"nacho-official",
+            "name":"Local",
+            "owner":"Local",
+            "url":origin,
+            "public_key":"",
+            "enabled":true
+        }]),
+    )
+    .await?;
+    set_auto_update(kernel, false).await?;
     Ok(json!({
         "format_version":1, "generated_at":"123", "signature":"", "plugins":entries,
         "repo":{"name":"Local","url":origin,"public_key":""}
@@ -81,6 +95,18 @@ async fn update(kernel: &Kernel, index: Value) -> Result<UiActionRes, Box<dyn Er
     let result = dispatch_ui_action(kernel, &req).await?.parse_json()?;
     assert!(get_snapshot(kernel).await?.root.is_some());
     Ok(result)
+}
+
+async fn set_auto_update(kernel: &Kernel, enabled: bool) -> Result<(), Box<dyn Error>> {
+    let input = Payload::json(&KvPutReq {
+        namespace: "app_updater".to_owned(),
+        key: "state".to_owned(),
+        value: json!({"auto_update": enabled}),
+    })?;
+    kernel
+        .call_service(services::STORAGE, "kv_put", input)
+        .await?;
+    Ok(())
 }
 
 async fn cancel_background_update_timers(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
@@ -111,6 +137,7 @@ async fn wasm_updater_commits_itself_and_shell_only_after_validation() -> Result
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let (kernel, _) = boot_full_kernel_with_options(Some(&db), false).await?;
     cancel_background_update_timers(&kernel).await?;
+    set_auto_update(&kernel, true).await?;
     let probe = std::sync::Arc::new(managed::Probe::default());
     kernel
         .register_plugin(probe.clone(), Payload::empty())
@@ -127,6 +154,7 @@ async fn wasm_updater_commits_itself_and_shell_only_after_validation() -> Result
     probe.verify(response.message.as_deref().unwrap());
     assert_eq!(response.data["update_summary"], response.message.unwrap());
     server.abort();
+    set_auto_update(&kernel, false).await?;
     let (restored, _) = boot_full_kernel_with_options(Some(&db), false).await?;
     cancel_background_update_timers(&restored).await?;
     assert!(get_snapshot(&restored).await?.root.is_some());
