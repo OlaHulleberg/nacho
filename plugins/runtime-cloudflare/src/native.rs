@@ -14,6 +14,7 @@ use crate::update;
 pub struct RuntimeCloudflareNativePlugin {
     ctx: Mutex<Option<Context>>,
     cache: RemoteCache,
+    sync_lock: tokio::sync::Mutex<()>,
     update_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -22,6 +23,7 @@ impl RuntimeCloudflareNativePlugin {
         Self {
             ctx: Mutex::new(None),
             cache: RemoteCache::default(),
+            sync_lock: tokio::sync::Mutex::new(()),
             update_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -104,6 +106,9 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
             let _ = ctx.provide_service(SERVICE)?;
             let _ = ctx.provide_service(crate::manifest::UPDATE_SERVICE)?;
             let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;
+            for topic in crate::profile_sync::TOPICS {
+                let _ = ctx.subscribe(topic)?;
+            }
             let _ = ctx.subscribe(crate::pool::updates::REFRESH)?;
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
@@ -145,6 +150,24 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
         Box::pin(async move {
             let ctx = self.context()?;
             let value = request_json(&input)?;
+            let action = if method == "ui_action" {
+                value["action_id"].as_str().unwrap_or_default()
+            } else {
+                method
+            };
+            let _sync = if matches!(
+                action,
+                "sync_now"
+                    | "deploy_new_account"
+                    | "enroll_existing_account"
+                    | "sign_in"
+                    | "confirm_deploy"
+                    | "sign_out"
+            ) {
+                Some(self.sync_lock.lock().await)
+            } else {
+                None
+            };
             let _update = if service == crate::manifest::UPDATE_SERVICE
                 && matches!(method, "check" | "apply")
             {
@@ -158,7 +181,8 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
                 return Ok(cached);
             }
             if service == SERVICE
-                && let Some(update_out) = self.try_update_action(ctx.clone(), method, &value).await?
+                && let Some(update_out) =
+                    self.try_update_action(ctx.clone(), method, &value).await?
             {
                 return Ok(update_out);
             }
@@ -191,9 +215,12 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
                     .await
                     .map_err(kernel_error);
             }
-            api::handle_event(&host, &topic)
-                .await
-                .map_err(kernel_error)
+            let _sync = if crate::profile_sync::is_timer(&topic) {
+                Some(self.sync_lock.lock().await)
+            } else {
+                None
+            };
+            api::handle_event(&host, &topic).await.map_err(kernel_error)
         })
     }
 }
@@ -215,7 +242,10 @@ impl RuntimeCloudflareNativePlugin {
         if action != "update_worker" {
             return Ok(None);
         }
-        let out = self.start_background_update(ctx).await.map_err(kernel_error)?;
+        let out = self
+            .start_background_update(ctx)
+            .await
+            .map_err(kernel_error)?;
         Ok(Some(Payload::json(&out)?))
     }
 

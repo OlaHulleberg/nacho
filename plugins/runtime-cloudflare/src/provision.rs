@@ -20,13 +20,10 @@ pub(crate) async fn deploy_worker<H: Host>(
     interactive: bool,
 ) -> Result<Deployment, HostError> {
     let account = identity::resolve(host, existing.as_ref(), interactive).await?;
-    let initial = existing.is_none();
-    if initial {
-        crate::api::set_setup_phase(host, "Verifying Cloudflare Worker release...").await?;
-    }
-    let bundle = deploy::verified_release(host, &account.id).await?;
-    let mut config = existing.unwrap_or_else(|| CloudflareConfig {
+    let config = existing.unwrap_or_else(|| CloudflareConfig {
         worker_url: String::new(),
+        device_id: None,
+        deployment_id: Some(account.id.clone()),
         api_token: None,
         account: account.name,
         account_id: None,
@@ -36,20 +33,47 @@ pub(crate) async fn deploy_worker<H: Host>(
         available: None,
         channel: release::default_channel(),
     });
-    config.account_id = Some(account.id.clone());
+    prepare(host, config, &account.id, false).await
+}
+
+pub(crate) async fn deploy_new(
+    host: &impl Host,
+    config: CloudflareConfig,
+) -> Result<Deployment, HostError> {
+    let account = config.account_id.clone().ok_or_else(release::unavailable)?;
+    prepare(host, config, &account, true).await
+}
+
+async fn prepare(
+    host: &impl Host,
+    mut config: CloudflareConfig,
+    account: &str,
+    require_sync: bool,
+) -> Result<Deployment, HostError> {
+    let initial = config.worker_url.is_empty();
+    if initial {
+        crate::api::set_setup_phase(host, "Verifying Cloudflare Worker release...").await?;
+    }
+    let bundle = deploy::verified_release(host, account).await?;
+    if require_sync && bundle.target.release.worker_api < 6 {
+        return Err(release::unavailable());
+    }
+    config.account_id = Some(account.to_owned());
+    config
+        .deployment_id
+        .get_or_insert_with(|| account.to_owned());
     config.available = None;
     if !initial {
         Record::observe(host, &mut config).await?;
     }
-    let Some(record) =
-        Record::negotiate(host, &mut config, &account.id, bundle.target.clone()).await?
+    let Some(record) = Record::negotiate(host, &mut config, account, bundle.target.clone()).await?
     else {
         return Ok(Deployment {
             config,
             changed: false,
         });
     };
-    deploy(host, config, &account.id, bundle, record).await
+    deploy(host, config, account, bundle, record).await
 }
 
 async fn deploy<H: Host>(
@@ -61,7 +85,16 @@ async fn deploy<H: Host>(
 ) -> Result<Deployment, HostError> {
     let r2 = match config.r2 {
         Some(enabled) => enabled,
-        None => cli::run(host, account, Command::Buckets).await.is_ok(),
+        None => match cli::run(host, account, Command::Buckets).await {
+            Ok(_) => true,
+            Err(err) if err.code == "no_r2" => false,
+            Err(err) => {
+                return Err(HostError::new(
+                    err.code,
+                    "Cannot verify R2 access. No changes were made.",
+                ));
+            }
+        },
     };
     config.r2 = Some(r2);
     let files = bundle
@@ -69,6 +102,7 @@ async fn deploy<H: Host>(
         .await?;
     let initial = config.worker_url.is_empty();
     if initial {
+        crate::account::require_absent(host, account).await?;
         config.api_token = Some(generate_token()?);
         crate::api::set_setup_phase(host, "Deploying Cloudflare Worker...").await?;
     } else {

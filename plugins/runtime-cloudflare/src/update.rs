@@ -271,6 +271,7 @@ async fn persist_ready<H: Host>(host: &H, config: &CloudflareConfig) -> Result<(
         ));
     }
     store::put(host, NAMESPACE, CONFIG_KEY, config).await?;
+    crate::profile_sync::schedule_pull(host,config).await;
     let inv = api::cached_inventory(host, config).await;
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
     register_ready_inventory(host, config, inv).await?;

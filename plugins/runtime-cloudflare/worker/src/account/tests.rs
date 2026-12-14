@@ -2,20 +2,19 @@
 
 use super::*;
 use serde_json::json;
-use worker::SqlStorageValue as Param;
 
 impl Db {
-    fn memory() -> Self {
+    pub(super) fn memory() -> Self {
         let db = Db(rusqlite::Connection::open_in_memory().unwrap());
         db.initialize().unwrap();
         db
     }
-    pub fn rows(&self, sql: &str, params: Vec<Param>) -> Result<Vec<Value>> {
+    pub fn rows(&self, sql: &str, params: Vec<Value>) -> Result<Vec<Value>> {
         use rusqlite::{params_from_iter, types::Value as Bound};
         let values = params.into_iter().map(|p| match p {
-            Param::Null => Bound::Null,
-            Param::Integer(n) => Bound::Integer(n),
-            Param::String(s) => Bound::Text(s),
+            Value::Null => Bound::Null,
+            Value::Number(n) => Bound::Integer(n.as_i64().unwrap()),
+            Value::String(s) => Bound::Text(s),
             _ => panic!("unsupported binding"),
         });
         let mut stmt = self.0.prepare(sql).unwrap();

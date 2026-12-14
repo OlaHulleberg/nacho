@@ -1,4 +1,8 @@
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod account;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod profile_sync;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod api;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod archive;

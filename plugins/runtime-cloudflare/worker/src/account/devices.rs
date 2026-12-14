@@ -1,14 +1,13 @@
 use super::{DENIED, Db, INVALID, Result, STORAGE, flag, valid_key};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 
 pub(super) fn hash(input: &str) -> String {
     format!("{:x}", Sha256::digest(input.as_bytes()))
 }
 
 pub(super) fn equal(left: &str, right: &str) -> bool {
-    bool::from(left.as_bytes().ct_eq(right.as_bytes()))
+    super::equal_bytes(left.as_bytes(), right.as_bytes())
 }
 
 pub(crate) fn secret_matches(input: &str, expected: Option<&str>) -> bool {

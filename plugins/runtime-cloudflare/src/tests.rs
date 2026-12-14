@@ -23,6 +23,8 @@ use crate::provision;
 #[derive(Default)]
 struct FakeHost {
     active_work: Mutex<usize>,
+    timers: Mutex<Vec<Value>>,
+    replayed: Mutex<Vec<String>>,
     deployment_log: Mutex<Vec<Value>>,
     store: Mutex<BTreeMap<(String, String), Value>>,
     env: Mutex<BTreeMap<String, String>>,
@@ -56,7 +58,8 @@ impl FakeHost {
                 log.push(input);
                 Ok(json!({"seq": log.len()}))
             }
-            (services::STORAGE, "kv_list") => Ok(json!({"entries":[]})),
+            (services::STORAGE, "kv_list") => self.list_entries(input),
+            (services::STORAGE, "log_tail") => Ok(json!({"entries":[]})),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_compare_put") => {
@@ -78,15 +81,29 @@ impl FakeHost {
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "list") => Ok(self.runtimes_list()),
             (services::ACCOUNTS, "unregister") => Ok(Value::Null),
-            (services::TIMER, "schedule" | "cancel_owner") => Ok(Value::Null),
+            (services::TIMER, "schedule") => {
+                self.timers.lock().unwrap().push(input);
+                Ok(Value::Null)
+            }
+            (services::TIMER, "cancel_owner") => Ok(Value::Null),
             ("service.ui.shell", "register_slot_provider" | "unregister_plugin") => Ok(Value::Null),
             (services::ENV, "read_env_key") => self.read_env_key(input),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
             (services::HTTP, "request") => self.http_request(input),
-            (services::HTTP, "replay_session") => Ok(Value::Null),
+            (services::HTTP, "replay_session") => {
+                self.replayed.lock().unwrap().push(input["session_id"].as_str().unwrap().into());
+                Ok(Value::Null)
+            }
             (services::HTTP, "request_stream") => self.http_stream(input),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
+    }
+
+    fn list_entries(&self, input: Value) -> Result<Value,HostError> {
+        let store=self.store.lock().unwrap();
+        let entries:Vec<_>=store.iter().filter(|((ns,key),_)|input["namespace"]==*ns && key.starts_with(input["prefix"].as_str().unwrap_or_default()))
+           .map(|((_,key),value)|json!({"key":key,"value":value})).collect();
+        Ok(json!({"entries":entries}))
     }
 
     fn kv_get(&self, input: Value) -> Result<Value, HostError> {
@@ -347,6 +364,8 @@ fn config() -> CloudflareConfig {
         account_id: Some("a".repeat(32)),
         r2: Some(false),
         worker_url: worker_url(),
+        device_id: None,
+        deployment_id: None,
         api_token: Some("tok-secret".to_owned()),
         observed: None,
         available: None,
@@ -670,6 +689,8 @@ fn mount_waits_for_verified_release_before_offering_legacy_upgrade() {
         account_id: Some("a".repeat(32)),
         r2: Some(false),
         worker_url: worker_url(),
+        device_id: None,
+        deployment_id: None,
         api_token: Some("tok-secret".to_owned()),
         observed: None,
         available: None,
@@ -705,6 +726,8 @@ fn observing_current_worker_does_not_deploy() {
         account_id: Some("a".repeat(32)),
         r2: Some(false),
         worker_url: worker_url(),
+        device_id: None,
+        deployment_id: None,
         api_token: Some("tok-keep".to_owned()),
         observed: None,
         available: None,
@@ -1064,3 +1087,7 @@ fn bound_portable_project_skips_upload_and_ignores_active_checkout() {
         ["service.projects.get_session_project"]
     );
 }
+
+
+#[path="tests_account.rs"]
+mod account;
