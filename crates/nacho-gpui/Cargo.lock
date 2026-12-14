@@ -4798,7 +4798,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-repos"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5057,7 +5057,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-compute"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5068,7 +5068,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5079,7 +5079,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-registry"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5090,7 +5090,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5101,7 +5101,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

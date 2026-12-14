@@ -294,12 +294,13 @@ async fn set_system_titlebar<H: Host>(host: &H, payload: &Value) -> Result<UiAct
         .unwrap_or(!studio.use_system_titlebar);
     studio.use_system_titlebar = next;
     state::save(host, &studio).await?;
-    push_layout_patch(host, next).await;
-    state::emit_updated(host).await?;
+    if !push_layout_patch(host, next).await {
+        state::emit_updated(host).await?;
+    }
     Ok(done(json!({ "use_system_titlebar": next })))
 }
 
-async fn push_layout_patch<H: Host>(host: &H, use_system_titlebar: bool) {
+async fn push_layout_patch<H: Host>(host: &H, use_system_titlebar: bool) -> bool {
     let req = SetLayoutPatchReq {
         plugin_id: ID.to_owned(),
         priority: PRIORITY,
@@ -307,7 +308,9 @@ async fn push_layout_patch<H: Host>(host: &H, use_system_titlebar: bool) {
             use_system_titlebar: Some(use_system_titlebar),
         },
     };
-    let _ = call_void(host, services::UI, "set_layout_patch", &req).await;
+    call_void(host, services::UI, "set_layout_patch", &req)
+        .await
+        .is_ok()
 }
 
 async fn persist<H: Host>(host: &H, studio: &state::StudioState) -> Result<(), HostError> {

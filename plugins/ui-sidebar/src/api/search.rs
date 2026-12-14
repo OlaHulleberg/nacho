@@ -62,7 +62,7 @@ pub(super) async fn navigate<H: Host>(
     }
     .min(last);
     state::save_sidebar_ui(host, &ui).await?;
-    state::emit_updated(host).await?;
+    state::emit_rail_updated(host).await?;
     Ok(done(Value::Null))
 }
 
@@ -78,6 +78,6 @@ pub(super) async fn update<H: Host>(host: &H, req: &UiActionReq) -> Result<UiAct
     ui.search_cursor = 0;
     state::save_sidebar_ui(host, &ui).await?;
     state::save(host, &studio).await?;
-    state::emit_updated(host).await?;
+    state::emit_rail_updated(host).await?;
     Ok(done(json!({ "search_query": studio.search_query })))
 }

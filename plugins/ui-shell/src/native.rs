@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiNode, UiPatchEvent, UiRenderReq, UiSlotUpdatedEvent};
+use nacho_contracts::ui::{UiNode, UiRenderReq, UiSlotUpdatedEvent};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
@@ -11,25 +11,7 @@ use crate::extensions::{self, CachedSlotMeta, RenderSlotReq, RenderSlotRes};
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::render;
-
-const SUBSCRIBED_TOPICS: [&str; 16] = [
-    topics::UI_UPDATED,
-    topics::UI_SLOT_UPDATED,
-    topics::UI_PATCH,
-    topics::SESSION_EVENT,
-    topics::AGENT_STEP,
-    topics::AGENT_THINKING,
-    topics::AGENT_DELTA,
-    topics::AGENT_TOOL_CALL,
-    topics::AGENT_TOOL_RESULT,
-    topics::EXEC_OUTPUT,
-    topics::AGENT_DONE,
-    topics::AGENT_CANCELLED,
-    topics::ORCHESTRATION_UPDATED,
-    topics::SWARM_UPDATED,
-    topics::GITHUB_UPDATED,
-    topics::PLUGIN_DEACTIVATED,
-];
+use crate::sync::{SUBSCRIBED_TOPICS, classify_event};
 
 pub struct ShellNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -93,20 +75,19 @@ impl ShellNativePlugin {
         host: &ContextHost,
         input: &Payload,
     ) -> Result<Payload, KernelError> {
-        if !input.body.is_empty()
-            && let Ok(req) = input.parse_json::<UiRenderReq>()
-        {
-            self.cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .apply_render_req(&req);
-        }
+        let req = if input.body.is_empty() {
+            UiRenderReq::default()
+        } else {
+            input.parse_json::<UiRenderReq>().unwrap_or_default()
+        };
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .apply_render_req(&req);
         let (version, meta) = self.load_meta(host).await?;
-        let surface = render::window(host, &meta, |slot| {
-            self.render_slot_cached(host, &meta, version, slot)
-        })
-        .await
-        .map_err(kernel_error)?;
+        let surface = render::window_cached(host, &meta, &self.cache, version)
+            .await
+            .map_err(kernel_error)?;
         self.cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -132,6 +113,24 @@ impl ShellNativePlugin {
             .render_slot_cached(host, &meta, version, &req.slot)
             .await;
         Payload::json(&RenderSlotRes { nodes })
+    }
+
+    async fn list_extensions_cached(&self, host: &ContextHost) -> Result<Payload, KernelError> {
+        let (meta_version, hit) = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            (cache.meta_version(), cache.cached_extensions())
+        };
+        if let Some(extensions) = hit {
+            return Payload::json(&extensions);
+        }
+        let extensions = extensions::list_extensions(host)
+            .await
+            .map_err(kernel_error)?;
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store_extensions(meta_version, extensions.clone());
+        Payload::json(&extensions)
     }
 
     async fn notify_legacy_slots(&self, slots: Vec<String>) {
@@ -234,40 +233,13 @@ impl PluginInstance for ShellNativePlugin {
         topic: &'a str,
         payload: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
-        let legacy_slots = {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            match topic {
-                topics::UI_PATCH => {
-                    if let Ok(event) = payload.parse_json::<UiPatchEvent>() {
-                        cache.on_patch_event(event);
-                    }
-                    Vec::new()
-                }
-                topics::UI_SLOT_UPDATED => {
-                    let event = payload
-                        .parse_json::<UiSlotUpdatedEvent>()
-                        .unwrap_or_default();
-                    cache.on_slot_updated(event);
-                    Vec::new()
-                }
-                topics::AGENT_DELTA | topics::EXEC_OUTPUT => cache.on_stream_event(),
-                topics::UI_UPDATED => {
-                    if is_stream_ui_update(&payload) {
-                        cache.on_stream_event()
-                    } else {
-                        cache.mark_all_dirty();
-                        Vec::new()
-                    }
-                }
-                topics::PLUGIN_DEACTIVATED => {
-                    cache.mark_all_dirty();
-                    Vec::new()
-                }
-                _ => {
-                    cache.mark_all_slots_dirty();
-                    Vec::new()
-                }
-            }
+        let legacy_slots = match classify_event(topic, &payload.body) {
+            Some(op) => self
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apply_sync_op(&op),
+            None => Vec::new(),
         };
         Box::pin(async move {
             self.notify_legacy_slots(legacy_slots).await;
@@ -308,11 +280,19 @@ impl PluginInstance for ShellNativePlugin {
             if service == SERVICE && method == "render_slot" {
                 return self.render_single_slot(&host, &input).await;
             }
+            if service == SERVICE && method == "list_extensions" {
+                return self.list_extensions_cached(&host).await;
+            }
             let value = request_json(&input)?;
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
-            if !matches!(method, "get_state" | "list_extensions") {
+            if method == "ui_action" {
+                self.cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_all_slots_dirty();
+            } else if method != "get_state" {
                 self.cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -321,16 +301,6 @@ impl PluginInstance for ShellNativePlugin {
             Payload::json(&output)
         })
     }
-}
-
-fn is_stream_ui_update(payload: &Payload) -> bool {
-    let Ok(value) = serde_json::from_slice::<Value>(&payload.body) else {
-        return false;
-    };
-    matches!(
-        value.get("kind").and_then(Value::as_str),
-        Some("stream" | "exec_stream")
-    )
 }
 
 fn request_json(payload: &Payload) -> Result<Value, KernelError> {

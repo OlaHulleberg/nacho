@@ -74,3 +74,50 @@ fn composer_has_no_suggestions_without_commands() {
 fn composer_has_no_suggestions_when_the_registry_is_missing() {
     assert!(composer_suggest(&host_with_commands(Value::Null)).is_empty());
 }
+
+#[test]
+fn skips_projects_list_files_when_no_project_is_bound() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(json!({ "projects": [], "active_project_id": null })),
+        command_list: Mutex::new(json!({ "commands": [] })),
+        ..FakeHost::default()
+    };
+    assert!(composer_suggest(&host).is_empty());
+    assert!(
+        !host
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|call| call == "service.projects.list_files")
+    );
+}
+
+#[test]
+fn queries_projects_list_files_when_active_project_exists() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        project_files: Mutex::new(json!({
+            "entries": [
+                { "path": "src/lib.rs", "size_bytes": 10, "is_dir": false }
+            ]
+        })),
+        command_list: Mutex::new(json!({ "commands": [] })),
+        ..FakeHost::default()
+    };
+    let groups = composer_suggest(&host);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].trigger, '@');
+    assert_eq!(groups[0].items[0].label, "src/lib.rs");
+    assert!(
+        host.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|call| call == "service.projects.list_files")
+    );
+}

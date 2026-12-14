@@ -5,6 +5,7 @@ use nacho_contracts::acp_remote::{
     AcpHostDescriptor, AcpHostKind, AcpHostReadiness, ListAcpRemoteRes,
 };
 use nacho_contracts::agent::AgentEngineDescriptor;
+use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes};
 use nacho_contracts::runtime::{ListRuntimesRes, RuntimeReadiness, RuntimeTarget};
 use nacho_contracts::sandbox::{ListSandboxesRes, SandboxProviderView, SandboxReadiness};
@@ -188,11 +189,82 @@ pub(crate) async fn load_fresh<H: Host>(host: &H) -> ComputeView {
     load_with(host, &json!({ "force": true }), ui_state.host_check.as_ref()).await
 }
 
+type LoadedTuple = (
+    Option<AgentEngineDescriptor>,
+    Option<ProviderStateRes>,
+    Option<ListRuntimesRes>,
+    Option<ListSandboxesRes>,
+    Option<ListAcpRemoteRes>,
+);
+
 async fn load_with<H: Host>(
     host: &H,
     list_input: &Value,
     host_check: Option<&crate::connection::HostCheck>,
 ) -> ComputeView {
+    let calls = vec![
+        ParallelCall {
+            service: services::LOOP.to_owned(),
+            method: "describe".to_owned(),
+            input: Value::Null,
+        },
+        ParallelCall {
+            service: services::PROVIDERS.to_owned(),
+            method: "get_state".to_owned(),
+            input: Value::Null,
+        },
+        ParallelCall {
+            service: services::RUNTIMES.to_owned(),
+            method: "list".to_owned(),
+            input: Value::Null,
+        },
+        ParallelCall {
+            service: services::SANDBOXES.to_owned(),
+            method: "list".to_owned(),
+            input: list_input.clone(),
+        },
+        ParallelCall {
+            service: services::ACP_REMOTE.to_owned(),
+            method: "list".to_owned(),
+            input: list_input.clone(),
+        },
+    ];
+    let (engine, providers, runtimes, sandboxes, acp) =
+        match call_json::<_, _, Vec<Result<Value, String>>>(
+            host,
+            services::KERNEL_CONTROL,
+            "call_parallel",
+            &calls,
+        )
+        .await
+        {
+            Ok(results) if results.len() == 5 => parse_parallel_results(results),
+            _ => load_sequential(host, list_input).await,
+        };
+    let mut view = build_view(engine, providers, runtimes, sandboxes, acp);
+    view.apply_host_check(host_check);
+    view
+}
+
+fn parse_parallel_results(results: Vec<Result<Value, String>>) -> LoadedTuple {
+    let mut iter = results.into_iter();
+    let engine = next_parsed(&mut iter);
+    let providers = next_parsed(&mut iter);
+    let runtimes = next_parsed(&mut iter);
+    let sandboxes = next_parsed(&mut iter);
+    let acp = next_parsed(&mut iter);
+    (engine, providers, runtimes, sandboxes, acp)
+}
+
+fn next_parsed<T: serde::de::DeserializeOwned>(
+    iter: &mut std::vec::IntoIter<Result<Value, String>>,
+) -> Option<T> {
+    iter.next()
+        .and_then(Result::ok)
+        .and_then(|value| serde_json::from_value(value).ok())
+}
+
+async fn load_sequential<H: Host>(host: &H, list_input: &Value) -> LoadedTuple {
     let engine =
         call_json::<_, _, AgentEngineDescriptor>(host, services::LOOP, "describe", &Value::Null)
             .await
@@ -212,9 +284,7 @@ async fn load_with<H: Host>(
     let acp = call_json::<_, _, ListAcpRemoteRes>(host, services::ACP_REMOTE, "list", list_input)
         .await
         .ok();
-    let mut view = build_view(engine, providers, runtimes, sandboxes, acp);
-    view.apply_host_check(host_check);
-    view
+    (engine, providers, runtimes, sandboxes, acp)
 }
 
 pub(crate) fn build_view(

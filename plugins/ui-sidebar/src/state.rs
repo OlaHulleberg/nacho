@@ -126,6 +126,14 @@ pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
         .await
 }
 
+pub(crate) async fn emit_rail_updated<H: Host>(host: &H) -> Result<(), HostError> {
+    host.emit(
+        topics::UI_UPDATED,
+        json!({ "kind": "state", "slot": "left_rail" }),
+    )
+    .await
+}
+
 pub(crate) fn payload_string(payload: &Value, key: &str) -> Option<String> {
     payload.get(key).and_then(Value::as_str).map(str::to_owned)
 }

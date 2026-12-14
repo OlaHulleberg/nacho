@@ -1,16 +1,34 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use nacho_contracts::ui::{
     UiPatch, UiPatchEvent, UiPatchOp, UiRenderReq, UiSlotUpdatedEvent, UiSnapshot, UiSurface,
     UiUpdateRes, apply_patch_ops, coalesce_patch_ops,
 };
+use serde_json::Value;
 
 use crate::snapshot::RegistryMeta;
+use crate::sync::SyncOp;
 
-pub(crate) const SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(2);
+pub(crate) const SNAPSHOT_CACHE_TTL_MS: u64 = 60_000;
 const MAX_PATCH_LOG: usize = 64;
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn now_epoch_ms() -> u64 {
+    0
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn now_epoch_ms() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn is_fresh(at_ms: u64) -> bool {
+    now_epoch_ms().saturating_sub(at_ms) < SNAPSHOT_CACHE_TTL_MS
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DirtyState {
@@ -27,13 +45,13 @@ pub(crate) enum DirtyState {
 
 struct CachedMeta {
     meta: RegistryMeta,
-    loaded_at: Instant,
+    loaded_at_ms: u64,
 }
 
 struct CachedSnapshot {
     version: u64,
     include_surfaces: bool,
-    built_at: Instant,
+    built_at_ms: u64,
     data: UiSnapshot,
     bytes: Option<Arc<[u8]>>,
 }
@@ -82,6 +100,60 @@ impl RegistryCache {
         self.dirty = DirtyState::Full { refresh_meta: true };
         self.snapshot = None;
         self.patch_log.clear();
+    }
+
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
+    pub(crate) fn is_clean(&self) -> bool {
+        self.dirty == DirtyState::Clean
+    }
+
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
+    pub(crate) fn ensure_min_version(&mut self, min_version: u64) {
+        if self.version < min_version {
+            self.version = min_version;
+        }
+    }
+
+    pub(crate) fn apply_sync_op(&mut self, op: &SyncOp) {
+        match op {
+            SyncOp::Patch(event) => self.on_patch_event(event.clone()),
+            SyncOp::Slot(event) => self.on_slot_updated(event.clone()),
+            SyncOp::Stream => self.on_stream_event(),
+            SyncOp::UiUpdated(value) => self.on_ui_updated(value.as_ref()),
+            SyncOp::Domain { refresh_meta } => self.on_domain_invalidation(*refresh_meta),
+        }
+    }
+
+    pub(crate) fn on_ui_updated(&mut self, value: Option<&Value>) {
+        let Some(val) = value else {
+            self.on_domain_invalidation(true);
+            return;
+        };
+        let kind = string_field(val, "kind");
+        if matches!(kind.as_deref(), Some("stream" | "exec_stream")) {
+            self.on_stream_event();
+            return;
+        }
+        if is_structural_kind(kind.as_deref()) {
+            self.on_domain_invalidation(true);
+            return;
+        }
+        let slot_id = string_field(val, "slot_id").or_else(|| string_field(val, "slot"));
+        let surface_id = string_field(val, "surface_id");
+        let plugin_id = string_field(val, "plugin_id");
+        let session_id = string_field(val, "session_id");
+        if slot_id.is_some() || surface_id.is_some() {
+            self.on_slot_updated(UiSlotUpdatedEvent {
+                plugin_id,
+                surface_id,
+                slot_id,
+                session_id,
+                kind,
+            });
+            return;
+        }
+        let has_domain_scope = kind.is_some() || session_id.is_some() || plugin_id.is_some();
+        self.on_domain_invalidation(!has_domain_scope);
     }
 
     pub(crate) fn on_domain_invalidation(&mut self, refresh_meta: bool) {
@@ -158,7 +230,7 @@ impl RegistryCache {
         let Some(snap) = self.snapshot.as_mut() else {
             return false;
         };
-        if snap.built_at.elapsed() >= SNAPSHOT_CACHE_TTL {
+        if !is_fresh(snap.built_at_ms) {
             return false;
         }
         let Some(root) = snap.data.root.as_mut() else {
@@ -178,7 +250,7 @@ impl RegistryCache {
         let next_version = self.version;
         snap.version = next_version;
         snap.data.version = next_version;
-        snap.built_at = Instant::now();
+        snap.built_at_ms = now_epoch_ms();
         snap.bytes = None;
         self.push_patch(UiPatch {
             base_version,
@@ -263,9 +335,7 @@ impl RegistryCache {
             return None;
         }
         let snap = self.snapshot.as_mut()?;
-        if snap.include_surfaces != include_surfaces
-            || snap.built_at.elapsed() >= SNAPSHOT_CACHE_TTL
-        {
+        if snap.include_surfaces != include_surfaces || !is_fresh(snap.built_at_ms) {
             return None;
         }
         if let Some(bytes) = &snap.bytes {
@@ -285,9 +355,7 @@ impl RegistryCache {
             return None;
         }
         let snap = self.snapshot.as_ref()?;
-        if snap.include_surfaces != include_surfaces
-            || snap.built_at.elapsed() >= SNAPSHOT_CACHE_TTL
-        {
+        if snap.include_surfaces != include_surfaces || !is_fresh(snap.built_at_ms) {
             return None;
         }
         if let Some(since) = since_version
@@ -338,7 +406,7 @@ impl RegistryCache {
             .meta
             .as_ref()
             .filter(|entry| {
-                entry.loaded_at.elapsed() < SNAPSHOT_CACHE_TTL
+                is_fresh(entry.loaded_at_ms)
                     && !matches!(self.dirty, DirtyState::Full { refresh_meta: true })
             })
             .map(|entry| entry.meta.clone());
@@ -369,10 +437,10 @@ impl RegistryCache {
         if self.version != done.version || done.snapshot.root.is_none() {
             return;
         }
-        let now = Instant::now();
+        let now = now_epoch_ms();
         self.meta = Some(CachedMeta {
             meta: done.meta,
-            loaded_at: now,
+            loaded_at_ms: now,
         });
         self.rendered_providers = done.rendered_providers;
         self.dirty = DirtyState::Clean;
@@ -380,9 +448,33 @@ impl RegistryCache {
         self.snapshot = Some(CachedSnapshot {
             version: done.version,
             include_surfaces: done.include_surfaces,
-            built_at: now,
+            built_at_ms: now,
             data: done.snapshot,
             bytes: None,
         });
     }
+}
+
+fn is_structural_kind(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some(
+            "surface"
+                | "provider"
+                | "theme"
+                | "layout"
+                | "keybindings"
+                | "unregister"
+                | "plugins"
+                | "extensions"
+        )
+    )
+}
+
+fn string_field(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }

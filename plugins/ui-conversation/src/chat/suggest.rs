@@ -4,11 +4,12 @@ use nacho_contracts::services;
 use nacho_contracts::ui::{SuggestGroup, Suggestion};
 use serde_json::json;
 
-use crate::host::{Host, call_json, join2};
-use crate::state;
+use crate::host::{Host, call_json};
 
-pub(super) async fn command_suggestions<H: Host>(host: &H) -> Vec<SuggestGroup> {
-    let (commands, files) = join2(commands(host), workspace_files(host)).await;
+pub(super) fn build_groups(
+    commands: Vec<Suggestion>,
+    files: Vec<Suggestion>,
+) -> Vec<SuggestGroup> {
     [('/', commands), ('@', files)]
         .into_iter()
         .filter(|(_, items)| !items.is_empty())
@@ -16,7 +17,7 @@ pub(super) async fn command_suggestions<H: Host>(host: &H) -> Vec<SuggestGroup> 
         .collect()
 }
 
-async fn commands<H: Host>(host: &H) -> Vec<Suggestion> {
+pub(super) async fn commands<H: Host>(host: &H) -> Vec<Suggestion> {
     let Ok(listed) =
         call_json::<_, _, ListCommandsRes>(host, services::COMMANDS, "list", &json!({})).await
     else {
@@ -33,11 +34,18 @@ async fn commands<H: Host>(host: &H) -> Vec<Suggestion> {
         .collect()
 }
 
-async fn workspace_files<H: Host>(host: &H) -> Vec<Suggestion> {
-    let Ok(studio) = state::load(host).await else {
+pub(super) async fn workspace_files<H: Host>(
+    host: &H,
+    session_id: Option<&str>,
+    project_id: &str,
+) -> Vec<Suggestion> {
+    if project_id.trim().is_empty() {
         return Vec::new();
+    }
+    let request = match session_id {
+        Some(sid) => json!({ "session_id": sid, "project_id": project_id }),
+        None => json!({ "project_id": project_id }),
     };
-    let request = json!({ "session_id": studio.selected_session_id });
     let Ok(files) =
         call_json::<_, _, LocalFsListRes>(host, services::PROJECTS, "list_files", &request).await
     else {

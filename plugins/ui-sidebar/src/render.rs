@@ -75,6 +75,16 @@ struct ShellExtRes {
     slot_providers: Vec<footer::Provider>,
     #[serde(default)]
     slot_surfaces: Vec<Value>,
+    #[serde(skip)]
+    loaded: bool,
+}
+
+impl ShellExtRes {
+    fn has_slot(&self, slot: &str) -> bool {
+        !self.loaded
+            || self.slot_providers.iter().any(|p| p.slot == slot)
+            || self.slot_surfaces.iter().any(|s| s["slot"] == slot)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -151,7 +161,7 @@ async fn expanded_rail<H: Host>(
     extensions: &ShellExtRes,
 ) -> UiNode {
     let (top_ext, footer_ext) = join2(
-        load_shell_slot(host, "sidebar_top"),
+        load_optional_shell_slot(host, extensions, "sidebar_top"),
         footer::load(host, extensions, "sidebar_footer"),
     )
     .await;
@@ -168,6 +178,17 @@ async fn expanded_rail<H: Host>(
     nodes::panel(children)
 }
 
+async fn load_optional_shell_slot<H: Host>(
+    host: &H,
+    ext: &ShellExtRes,
+    slot: &str,
+) -> Vec<UiNode> {
+    if !ext.has_slot(slot) {
+        return Vec::new();
+    }
+    load_shell_slot(host, slot).await
+}
+
 async fn load_shell_slot<H: Host>(host: &H, slot: &str) -> Vec<UiNode> {
     call_json::<_, _, RenderSlotRes>(
         host,
@@ -180,9 +201,15 @@ async fn load_shell_slot<H: Host>(host: &H, slot: &str) -> Vec<UiNode> {
 }
 
 async fn load_shell_views<H: Host>(host: &H) -> ShellExtRes {
-    call_json::<_, _, ShellExtRes>(host, "service.ui.shell", "list_extensions", &Value::Null)
+    match call_json::<_, _, ShellExtRes>(host, "service.ui.shell", "list_extensions", &Value::Null)
         .await
-        .unwrap_or_default()
+    {
+        Ok(mut res) => {
+            res.loaded = true;
+            res
+        }
+        Err(_) => ShellExtRes::default(),
+    }
 }
 
 async fn title_service_active<H: Host>(host: &H) -> bool {

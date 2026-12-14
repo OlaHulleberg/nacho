@@ -1,9 +1,11 @@
-use std::future::Future;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use nacho_contracts::ui::{UiNode, UiSurface};
 use serde_json::Value;
 
 use crate::api::{BUILTIN_VIEWS, PRIORITY};
+use crate::cache::SlotCache;
 use crate::extensions::{self, CachedSlotMeta};
 use crate::host::{Host, HostError, encode};
 use crate::manifest::{ID, SERVICE};
@@ -12,42 +14,117 @@ use crate::state::{self, StudioState};
 
 pub(crate) const SURFACE_ID: &str = "nacho.ui.shell.window-root";
 const CENTER: &str = "center_stage";
+const LEFT_RAIL: &str = "left_rail";
+const STATUS_BAR: &str = "status_bar";
+const OVERLAY: &str = "overlay";
 
 pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let meta = extensions::load_slot_meta(host).await?;
-    let surface = window(host, &meta, |slot| {
-        extensions::render_slot_with_meta(host, &meta, slot)
-    })
-    .await?;
+    let surface = window_uncached(host, &meta).await?;
     encode(&surface)
 }
 
-pub(crate) async fn window<'a, H: Host, F: Future<Output = Vec<UiNode>>>(
+async fn window_uncached<H: Host>(host: &H, meta: &CachedSlotMeta) -> Result<UiSurface, HostError> {
+    let mut studio = state::load(host).await.unwrap_or_default();
+    let main_slot = resolve_main_slot(&studio, meta);
+    let mut slots = vec![LEFT_RAIL, STATUS_BAR, OVERLAY];
+    if let Some(slot) = main_slot
+        && !slots.contains(&slot)
+    {
+        slots.push(slot);
+    }
+    let mut rendered = extensions::render_slots_with_meta(host, meta, &slots).await;
+    let mut main = main_slot
+        .and_then(|slot| rendered.remove(slot))
+        .unwrap_or_default();
+    if !BUILTIN_VIEWS.contains(&studio.active_view.as_str()) && !has_content(&main) {
+        studio = state::forget_views(host, std::slice::from_ref(&studio.active_view)).await?;
+        main = extensions::render_slot_with_meta(host, meta, CENTER).await;
+    }
+    Ok(assemble_surface(
+        &studio,
+        rendered.remove(LEFT_RAIL).unwrap_or_default(),
+        main,
+        rendered.remove(STATUS_BAR).unwrap_or_default(),
+        rendered.remove(OVERLAY).unwrap_or_default(),
+    ))
+}
+
+pub(crate) async fn window_cached<H: Host>(
     host: &H,
-    meta: &'a CachedSlotMeta,
-    slot: impl Fn(&'a str) -> F,
+    meta: &CachedSlotMeta,
+    cache: &Mutex<SlotCache>,
+    version: u64,
 ) -> Result<UiSurface, HostError> {
     let mut studio = state::load(host).await.unwrap_or_default();
+    let main_slot = resolve_main_slot(&studio, meta);
+    let mut wanted = vec![LEFT_RAIL, STATUS_BAR, OVERLAY];
+    if let Some(slot) = main_slot
+        && !wanted.contains(&slot)
+    {
+        wanted.push(slot);
+    }
+    let mut resolved = resolve_slots_cached(host, meta, cache, version, &wanted).await;
+    let mut main = main_slot
+        .and_then(|slot| resolved.remove(slot))
+        .unwrap_or_default();
+    if !BUILTIN_VIEWS.contains(&studio.active_view.as_str()) && !has_content(&main) {
+        studio = state::forget_views(host, std::slice::from_ref(&studio.active_view)).await?;
+        main = resolve_slots_cached(host, meta, cache, version, &[CENTER])
+            .await
+            .remove(CENTER)
+            .unwrap_or_default();
+    }
+    Ok(assemble_surface(
+        &studio,
+        resolved.remove(LEFT_RAIL).unwrap_or_default(),
+        main,
+        resolved.remove(STATUS_BAR).unwrap_or_default(),
+        resolved.remove(OVERLAY).unwrap_or_default(),
+    ))
+}
+
+async fn resolve_slots_cached<H: Host>(
+    host: &H,
+    meta: &CachedSlotMeta,
+    cache: &Mutex<SlotCache>,
+    version: u64,
+    wanted: &[&str],
+) -> BTreeMap<String, Vec<UiNode>> {
+    let mut resolved = BTreeMap::new();
+    let mut dirty = Vec::new();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in wanted {
+            if let Some(nodes) = guard.slot_if_clean(slot) {
+                resolved.insert(slot.to_owned(), nodes);
+            } else {
+                dirty.push(slot);
+            }
+        }
+    }
+    if dirty.is_empty() {
+        return resolved;
+    }
+    let fresh = extensions::render_slots_with_meta(host, meta, &dirty).await;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    for (slot, nodes) in fresh {
+        guard.store_slot(version, &slot, nodes.clone());
+        resolved.insert(slot, nodes);
+    }
+    resolved
+}
+
+fn resolve_main_slot<'a>(studio: &StudioState, meta: &'a CachedSlotMeta) -> Option<&'a str> {
     let selected = meta
         .views
         .iter()
         .find(|view| view.id == studio.active_view && !view.slot.trim().is_empty());
-    let mut main = match selected {
-        Some(view) => slot(&view.slot).await,
-        None if BUILTIN_VIEWS.contains(&studio.active_view.as_str()) => slot(CENTER).await,
-        None => Vec::new(),
-    };
-    if !BUILTIN_VIEWS.contains(&studio.active_view.as_str()) && !has_content(&main) {
-        studio = state::forget_views(host, std::slice::from_ref(&studio.active_view)).await?;
-        main = slot(CENTER).await;
+    match selected {
+        Some(view) => Some(view.slot.as_str()),
+        None if BUILTIN_VIEWS.contains(&studio.active_view.as_str()) => Some(CENTER),
+        None => None,
     }
-    Ok(assemble_surface(
-        &studio,
-        slot("left_rail").await,
-        main,
-        slot("status_bar").await,
-        slot("overlay").await,
-    ))
 }
 
 fn has_content(nodes: &[UiNode]) -> bool {

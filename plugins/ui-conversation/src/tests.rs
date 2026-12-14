@@ -1471,6 +1471,44 @@ fn conversation_cache_emits_o1_patches_for_active_stream_and_ignores_background_
 }
 
 #[test]
+fn conversation_cache_ignores_unrelated_slot_updates_and_matches_fast_key() {
+    use crate::cache::{StreamEventOutcome, StreamFastKey};
+
+    let mut cache = seeded_conversation_cache();
+    let (v1, _, frame) = cache.cached_tail_plan().expect("seeded");
+    let key = StreamFastKey {
+        studio_fp: 42,
+        events_fp: (10, 99),
+        action_gen: 1,
+        has_pending: false,
+    };
+    cache.store_fast_frame(v1, Some(frame), Some(key));
+    assert!(cache.matching_fast_frame(Some("sess-active"), key).is_some());
+    assert!(
+        cache
+            .matching_fast_frame(
+                Some("sess-active"),
+                StreamFastKey {
+                    action_gen: 2,
+                    ..key
+                }
+            )
+            .is_none()
+    );
+    assert_eq!(
+        cache.on_ui_updated(Some(&json!({ "kind": "state", "slot": "left_rail" }))),
+        StreamEventOutcome::NoOp
+    );
+    assert!(cache.cached_tail_plan().is_some());
+
+    assert_eq!(
+        cache.on_ui_updated(Some(&json!({ "kind": "state", "slot": "center_stage" }))),
+        StreamEventOutcome::NoOp
+    );
+    assert!(cache.cached_tail_plan().is_none());
+}
+
+#[test]
 fn conversation_cache_emits_o1_patches_for_exec_stream_tail() {
     use crate::cache::{CacheMode, StreamEventOutcome};
     use nacho_contracts::ui::UiPatchOp;
@@ -1949,6 +1987,7 @@ fn disconnected_composer_routes_setup_and_workspaces_without_submitting() {
 #[test]
 fn mentions_follow_file_sources_and_running_turn_keeps_context() {
     let host = model_host();
+    *host.projects.lock().expect("projects") = projects();
     *host.project_files.lock().expect("files") = json!({"entries":[
         {"path":"notes.md","size_bytes":10,"is_dir":false},
         {"path":"src","size_bytes":0,"is_dir":true}
