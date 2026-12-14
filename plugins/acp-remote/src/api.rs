@@ -200,6 +200,13 @@ pub(crate) async fn dispatch<H: Host>(
     {
         return schedule_deferred_stale_sync(host, input).await;
     }
+    if service == services::ACP_REMOTE
+        && method == "complete"
+        && let Some(runtime) = cloud::runtime(host).await?
+        && runtime != "pool"
+    {
+        return forward_desktop_complete(host, &runtime, service, method, input).await;
+    }
     if !matches!(
         method,
         "register_host"
@@ -221,6 +228,22 @@ pub(crate) async fn dispatch<H: Host>(
         return cloud::forward(host, &runtime, service, method, input).await;
     }
     dispatch_local(host, service, method, input).await
+}
+
+async fn forward_desktop_complete<H: Host>(
+    host: &H,
+    runtime: &str,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    if !cloud::cached(host, runtime)
+        .await?
+        .is_some_and(|p| p.fast_text_ready)
+    {
+        return Err(crate::grant::unavailable());
+    }
+    cloud::forward(host, runtime, service, method, input).await
 }
 
 async fn dispatch_local<H: Host>(

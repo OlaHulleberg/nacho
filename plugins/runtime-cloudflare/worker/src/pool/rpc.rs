@@ -9,6 +9,7 @@ use worker::{Request, Response, SqlStorage, State};
 
 use super::ledger::{self, ACP, POLICY, Receipt};
 use super::{Edit, fingerprint, projection};
+use crate::alarm::Owner;
 use crate::worker_app::{json_failure, json_response, worker_failure};
 
 #[derive(Deserialize)]
@@ -21,6 +22,7 @@ struct Usage {
 pub(crate) async fn dispatch(
     kernel: &Kernel,
     state: &State,
+    owner: &Owner,
     method: &str,
     req: &mut Request,
 ) -> Result<Response, KernelError> {
@@ -45,6 +47,7 @@ pub(crate) async fn dispatch(
             super::management::manage(
                 kernel,
                 &state.storage().sql(),
+                owner,
                 serde_json::from_str(&body).map_err(json_failure)?,
             )
             .await

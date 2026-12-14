@@ -186,6 +186,7 @@ fn needs_projection(service: &str, method: &str) -> bool {
         && matches!(
             method,
             "list"
+                | "complete"
                 | "read_usage_limits"
                 | "list_models"
                 | "list_models_batch"

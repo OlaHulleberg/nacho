@@ -4563,7 +4563,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
