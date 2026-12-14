@@ -842,7 +842,12 @@ fn is_stream_body_error(lower: &str) -> bool {
     [
         "body",
         "stalled",
-        "stream",
+        "sse stream",
+        "stream body",
+        "stream closed",
+        "stream reset",
+        "stream error",
+        "stream timed out",
         "chunk",
         "eof",
         "incomplete message",

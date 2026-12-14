@@ -646,6 +646,14 @@ fn pre_first_byte_stale_turn_recovers_with_force_refresh_once() {
             body: "archived".to_owned(),
         }),
         Err(HostError::new("http", "connection refused")),
+        Err(HostError::new(
+            "http",
+            "error sending request for url (https://stale.example.com/v1/turns/stream): tcp connect error: connection refused",
+        )),
+        Err(HostError::new(
+            "http_timeout",
+            "request timed out after 120s waiting for response headers: https://stale.example.com/v1/turns/stream",
+        )),
     ] {
         let host = setup_ephemeral_host();
         *host.stream_queue.lock().unwrap() = vec![first_err, Ok(ok_sse.clone())];
@@ -741,4 +749,64 @@ fn cloud_readonly_calls_skip_projection_and_patch_local_cache() {
     .unwrap();
     assert_eq!(cached["auth_statuses"][0]["identity"], "cloud-user");
     assert_eq!(cached["harness_integrations"][0]["installed"], true);
+}
+
+#[test]
+fn cloud_readonly_schedules_refresh_only_on_state_or_integration_change() {
+    let host = setup_cloud_readonly_host();
+    host.scheduled_timers.lock().unwrap().clear();
+    let signed_in = AcpAuthStatus {
+        harness_id: "demo-cli".to_owned(),
+        host_id: "remote".to_owned(),
+        state: AcpAuthState::SignedIn,
+        identity: Some("cloud-user".to_owned()),
+        detail: Some("Signed in".to_owned()),
+        checked_at_ms: Some(100),
+    };
+    *host.pool_raw_response.lock().unwrap() = Some(encode(&signed_in).unwrap());
+    let _ = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "auth_status",
+        json!({"harness_id": "demo-cli"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        *host.scheduled_timers.lock().unwrap(),
+        vec![crate::manifest::REFRESH_CLOUD_LIST_TOPIC.to_owned()]
+    );
+
+    host.scheduled_timers.lock().unwrap().clear();
+    let mut steady = signed_in;
+    steady.checked_at_ms = Some(200);
+    *host.pool_raw_response.lock().unwrap() = Some(encode(&steady).unwrap());
+    let _ = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "auth_status",
+        json!({"harness_id": "demo-cli"}),
+    ))
+    .unwrap();
+    assert!(host.scheduled_timers.lock().unwrap().is_empty());
+
+    let integ = AcpHarnessIntegrations {
+        harness_id: "demo-cli".to_owned(),
+        host_id: "remote".to_owned(),
+        installed: true,
+        integrations: Vec::new(),
+        detail: Some("Installed".to_owned()),
+        checked_at_ms: Some(201),
+    };
+    *host.pool_raw_response.lock().unwrap() = Some(encode(&integ).unwrap());
+    let _ = block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "list_integrations",
+        json!({"harness_id": "demo-cli"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        *host.scheduled_timers.lock().unwrap(),
+        vec![crate::manifest::REFRESH_CLOUD_LIST_TOPIC.to_owned()]
+    );
 }

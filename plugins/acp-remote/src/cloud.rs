@@ -215,7 +215,7 @@ pub(crate) async fn forward<H: Host>(
     if !refresh {
         let response = normalize_unsupported_batch(method, response);
         if let Ok(result) = &response {
-            patch_cached_read(host, &key, method, result).await;
+            patch_cached_read(host, runtime, &key, method, result).await;
         }
         return response;
     }
@@ -252,7 +252,19 @@ fn normalize_unsupported_batch(
     }
 }
 
-async fn patch_cached_read<H: Host>(host: &H, key: &str, method: &str, value: &Value) {
+enum PatchChange {
+    Unchanged,
+    Updated,
+    NeedsRefresh,
+}
+
+async fn patch_cached_read<H: Host>(
+    host: &H,
+    runtime: &str,
+    key: &str,
+    method: &str,
+    value: &Value,
+) {
     let field = match method {
         "auth_status" => "auth_statuses",
         "list_integrations" => "harness_integrations",
@@ -264,8 +276,18 @@ async fn patch_cached_read<H: Host>(host: &H, key: &str, method: &str, value: &V
     let Ok(Some(mut entry)) = store::get::<CachedList, _>(host, NAMESPACE, key).await else {
         return;
     };
-    if !upsert_harness_entry(&mut entry.result, field, harness_id, value) {
+    let change = upsert_harness_entry(&mut entry.result, field, harness_id, value);
+    if matches!(change, PatchChange::Unchanged) {
         return;
+    }
+    if method == "auth_status"
+        && value.get("state").and_then(Value::as_str) == Some("signed_out")
+        && let Some(catalogs) = entry.result.get_mut("catalogs").and_then(Value::as_object_mut)
+    {
+        catalogs.remove(harness_id);
+    }
+    if matches!(change, PatchChange::NeedsRefresh) {
+        entry.fetched_ms = 0;
     }
     let _ = store::put(host, NAMESPACE, key, &entry).await;
     let _ = emit_updated(host).await;
@@ -274,30 +296,44 @@ async fn patch_cached_read<H: Host>(host: &H, key: &str, method: &str, value: &V
     {
         let _ = sync_providers(host, projection.snapshot, &entry.result).await;
     }
+    if matches!(change, PatchChange::NeedsRefresh) {
+        schedule_refresh(host, runtime, key).await;
+    }
 }
 
-fn upsert_harness_entry(root: &mut Value, field: &str, harness_id: &str, value: &Value) -> bool {
+fn upsert_harness_entry(
+    root: &mut Value,
+    field: &str,
+    harness_id: &str,
+    value: &Value,
+) -> PatchChange {
     let Some(obj) = root.as_object_mut() else {
-        return false;
+        return PatchChange::Unchanged;
     };
     let list = obj
         .entry(field.to_owned())
         .or_insert_with(|| Value::Array(Vec::new()));
     let Some(arr) = list.as_array_mut() else {
-        return false;
+        return PatchChange::Unchanged;
     };
     if let Some(existing) = arr
         .iter_mut()
         .find(|item| item.get("harness_id").and_then(Value::as_str) == Some(harness_id))
     {
         if existing == value {
-            return false;
+            return PatchChange::Unchanged;
         }
+        let state_changed =
+            field == "harness_integrations" || existing.get("state") != value.get("state");
         *existing = value.clone();
-        return true;
+        return if state_changed {
+            PatchChange::NeedsRefresh
+        } else {
+            PatchChange::Updated
+        };
     }
     arr.push(value.clone());
-    true
+    PatchChange::NeedsRefresh
 }
 
 async fn invalidate<H: Host>(host: &H, key: &str) -> Result<(), HostError> {
