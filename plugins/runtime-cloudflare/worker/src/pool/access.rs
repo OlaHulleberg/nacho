@@ -42,6 +42,7 @@ pub(super) fn allowed(service: &str, method: &str) -> bool {
         services::ACP_REMOTE => matches!(
             method,
             "list"
+                | "complete"
                 | "check_health"
                 | "sleep_host"
                 | "cancel_session"
@@ -102,6 +103,7 @@ pub(super) fn include_acp_projection(service: &str, method: &str, requested: boo
         services::ACP_REMOTE => !matches!(
             method,
             "list"
+                | "complete"
                 | "list_models"
                 | "list_models_batch"
                 | "read_usage_limits"
@@ -175,6 +177,7 @@ mod tests {
         ));
         for method in [
             "list",
+            "complete",
             "list_models",
             "list_models_batch",
             "read_usage_limits",
@@ -186,6 +189,13 @@ mod tests {
                 "{method} must skip ACP projection overhead"
             );
         }
+        assert!(allowed(services::ACP_REMOTE, "complete"));
+        assert!(blocked(
+            services::ACP_REMOTE,
+            "complete",
+            &Value::Null,
+            true
+        ));
         for (service, method) in [
             (services::ACP_REMOTE, "check_health"),
             (services::ACP_REMOTE, "check_versions"),

@@ -91,7 +91,7 @@ fn fast_readiness_and_completion_only_peek_at_on_demand_hosts() {
 fn cloud_completion_requires_warm_projection_and_releases_its_grant() {
     use serde_json::json;
     let host = setup_configured_host();
-    block_on(crate::store::put(&host, "runtimes", "default", &"cloud")).unwrap();
+    block_on(crate::store::put(&host, "runtimes", "default", &"pool")).unwrap();
     let complete = || {
         block_on(api::dispatch(
             &host,
@@ -123,6 +123,82 @@ fn cloud_completion_requires_warm_projection_and_releases_its_grant() {
         *host.remote_calls.lock().unwrap(),
         ["acp_grant", "request", "acp_release"]
     );
+}
+
+#[test]
+fn desktop_cloud_completion_forwards_via_pool_operation_without_acp_grant() {
+    use serde_json::json;
+    let host = setup_configured_host();
+    block_on(crate::store::put(
+        &host,
+        "runtimes",
+        "default",
+        &"remote-cloud",
+    ))
+    .unwrap();
+    let complete = || {
+        block_on(api::dispatch(
+            &host,
+            services::ACP_REMOTE,
+            "complete",
+            completion_input(),
+        ))
+    };
+    host.remote_calls.lock().unwrap().clear();
+    assert_eq!(complete().unwrap_err().code, "acp_unavailable");
+    assert!(host.remote_calls.lock().unwrap().is_empty());
+    *host.pool_projection.lock().unwrap() = json!({
+        "active_host_id":"remote", "idle_timeout_secs":60, "fast_text_ready":true,
+        "hosts":[{"id":"remote","label":"Active","service":"fixture","plugin_id":"test",
+            "icon":"","description":"","readiness":"ready"}],
+        "harnesses":[sample_harness()]
+    });
+    block_on(api::dispatch(
+        &host,
+        services::ACP_REMOTE,
+        "list",
+        Value::Null,
+    ))
+    .unwrap();
+    *host.pool_raw_response.lock().unwrap() = Some(json!({
+        "content": "Concise thread title",
+        "tool_calls": [],
+        "finish_reason": "stop"
+    }));
+    host.remote_calls.lock().unwrap().clear();
+    host.pool_inputs.lock().unwrap().clear();
+    let res = complete().unwrap();
+    assert_eq!(res["content"], "Concise thread title");
+    assert_eq!(*host.remote_calls.lock().unwrap(), ["pool_operation"]);
+    let forwarded = host.pool_inputs.lock().unwrap();
+    assert_eq!(forwarded.len(), 1);
+    assert_eq!(forwarded[0]["service"], services::ACP_REMOTE);
+    assert_eq!(forwarded[0]["method"], "complete");
+    assert_eq!(forwarded[0]["include_acp_projection"], false);
+    assert_eq!(forwarded[0]["input"], completion_input());
+}
+
+#[test]
+fn complete_error_redacts_proxy_endpoint_and_bearer_secret() {
+    let endpoint_url = sample_http_config().static_http.endpoint_url;
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "authorization".into(),
+        "Bearer super-secret-proxy-token".into(),
+    );
+    let endpoint = AcpHostEndpoint {
+        host_id: "custom".into(),
+        endpoint_url: endpoint_url.clone(),
+        headers,
+        ephemeral: true,
+    };
+    let leaked = HostError::new(
+        "http",
+        format!("POST {endpoint_url}/v1/complete failed with super-secret-proxy-token"),
+    );
+    let redacted = crate::grant::redact(&endpoint, leaked);
+    assert!(!redacted.message.contains(&endpoint_url));
+    assert!(!redacted.message.contains("super-secret-proxy-token"));
 }
 
 #[test]

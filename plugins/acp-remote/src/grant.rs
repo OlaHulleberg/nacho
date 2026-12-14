@@ -94,7 +94,7 @@ async fn acquire_opt<H: Host>(
     acquire_input(host, id, input).await
 }
 
-fn unavailable() -> HostError {
+pub(crate) fn unavailable() -> HostError {
     HostError::new("acp_unavailable", "No active endpoint for text completion")
 }
 
