@@ -768,13 +768,9 @@ async fn turn_status<H: Host>(host: &H, session_id: Option<&str>) -> TurnStatus 
     let request = TurnStatusReq {
         session_id: session_id.into(),
     };
-    match call_json(host, services::RUNTIMES, "turn_status", &request).await {
-        Err(error) if runtime::unavailable(&error) => {
-            call_json(host, services::LOOP, "turn_status", &request).await
-        }
-        other => other,
-    }
-    .unwrap_or_default()
+    runtime::turn_call(host, session_id, "turn_status", &request)
+        .await
+        .unwrap_or_default()
 }
 
 pub(crate) async fn turn_running<H: Host>(host: &H, session_id: Option<&str>) -> bool {

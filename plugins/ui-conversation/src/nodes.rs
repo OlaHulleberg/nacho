@@ -1,6 +1,3 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant, DropdownAction,
     DropdownItem, DropdownSidePanel, DropdownTriggerStyle, Justify, MenuPlacement, NodeStyle,
@@ -325,10 +322,4 @@ impl Dropdown {
             on_open_action: self.on_open_action,
         }
     }
-}
-
-pub(crate) fn hash_id(prefix: &str, seed: &str) -> String {
-    let mut hasher = DefaultHasher::new();
-    seed.hash(&mut hasher);
-    format!("{prefix}-{:016x}", hasher.finish())
 }

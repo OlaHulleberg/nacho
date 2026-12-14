@@ -46,6 +46,7 @@ mod pairing;
 mod pre_model_continuation;
 mod prompt_hook;
 mod resume;
+mod safety;
 mod stop_before_dispatch;
 mod turn_hooks;
 
@@ -330,6 +331,7 @@ fn terminal_phases() {
 
 #[derive(Default)]
 struct FakeHost {
+    resolved_model: Option<ModelConfig>,
     checkpoint: Mutex<Option<LoopCheckpoint>>,
     checkpoint_save_fails: Mutex<bool>,
     events: Mutex<Vec<(String, Value)>>,
@@ -365,6 +367,25 @@ impl FakeHost {
             (services::SESSION, "get_checkpoint") => self.get_checkpoint(input),
             (services::SESSION, "save_checkpoint") => self.save_checkpoint(input),
             (services::SESSION, "append_event") => self.append_event(input),
+            (services::PROVIDERS, "get_state") if self.resolved_model.is_some() => Ok(json!({
+                "providers": [{
+                    "id":"registered","protocol":"provider","label":"Test",
+                    "default_base_url":"https://model.test","models":["model"],"key_source":"stored"
+                }],
+                "active_provider_id":"registered","active_model":"model","ready":true
+            })),
+            (services::PROVIDERS, "resolve_model") => {
+                let config = self
+                    .resolved_model
+                    .as_ref()
+                    .ok_or_else(|| HostError::new("unknown", "no provider"))?;
+                if config.base_url.as_deref() == Some("https://model.test") {
+                    assert_eq!(input["provider_id"], "registered");
+                }
+                assert_eq!(input["model"], config.model);
+                assert_eq!(input["account_id"], config.effective_account_id());
+                Ok(json!({"config":config,"provider_label":"Test","ready":true}))
+            }
             (services::LLM, "complete") => self.complete(input),
             (services::CODEMODE, "tool_def") => tool_definition(),
             (services::CODEMODE, "run") => self.run_code(),
@@ -374,6 +395,7 @@ impl FakeHost {
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::STORAGE, "kv_compare_put") => {
                 let req: nacho_contracts::storage::KvComparePutReq = decode(input)?;
+                assert!(req.write.value["model_config"].get("api_key").is_none());
                 let mut saved = self.checkpoint.lock().unwrap_or_else(|err| err.into_inner());
                 if saved.as_ref().map(encode).transpose()? != req.expected {
                     return Ok(Value::Bool(false));
@@ -462,6 +484,7 @@ impl FakeHost {
             return Err(HostError::new("save_failed", "could not save checkpoint"));
         }
         let request: CheckpointSaveReq = decode(input)?;
+        assert!(request.checkpoint["model_config"].get("api_key").is_none());
         let state = serde_json::from_value(request.checkpoint)
             .map_err(|error| HostError::new("decode", error.to_string()))?;
         *self

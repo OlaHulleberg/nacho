@@ -376,6 +376,7 @@ impl FakeHost {
             id: "nacho".to_owned(),
             name: "nacho".to_owned(),
             root_path: "/workspace/nacho".to_owned(),
+            remote_url: None,
             git_branch: Some(branch.to_owned()),
             changed_count: 0,
         };
@@ -1010,6 +1011,7 @@ fn thread_list_sorts_newest_first_across_workspaces_and_running_states() {
                 id: "proj-a".to_owned(),
                 name: "alpha".to_owned(),
                 root_path: "/workspace/alpha".to_owned(),
+                remote_url: None,
                 git_branch: Some("main".to_owned()),
                 changed_count: 0,
             },
@@ -1017,6 +1019,7 @@ fn thread_list_sorts_newest_first_across_workspaces_and_running_states() {
                 id: "proj-b".to_owned(),
                 name: "beta".to_owned(),
                 root_path: "/workspace/beta".to_owned(),
+                remote_url: None,
                 git_branch: Some("main".to_owned()),
                 changed_count: 0,
             },

@@ -41,7 +41,11 @@ impl FakeHost {
     }
 
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
+        if matches!(service, services::GIT_LOCAL | services::FS_LOCAL) {
+            assert!(!input["root"].as_str().unwrap().trim().is_empty());
+        }
         match (service, method) {
+            (services::GIT_LOCAL, "origin_url") if self.git => Ok(json!("git@HOST:org/Repo.git")),
             (services::STORAGE, "kv_get") => self.get(input),
             (services::STORAGE, "kv_put") => self.put(input),
             (services::STORAGE, "kv_delete") => self.delete(input),
@@ -190,6 +194,7 @@ fn add(host: &FakeHost, path: &str, name: Option<&str>) -> Value {
         host,
         "add",
         encode(&AddProjectReq {
+            remote_url: None,
             path: path.to_owned(),
             name: name.map(str::to_owned),
         })
@@ -217,6 +222,7 @@ fn mount_autoregisters_cwd() {
     let project = &projects.projects[0];
     assert_eq!(project.name, "nacho");
     assert_eq!(project.root_path, "/work/nacho");
+    assert_eq!(project.remote_url.as_deref(), Some("https://host/org/Repo"));
     assert_eq!(
         projects.active_project_id.as_deref(),
         Some(project.id.as_str())
@@ -361,6 +367,7 @@ fn absent_git_service_is_best_effort() {
     let projects = list(&host);
     let project = &projects.projects[0];
     assert_eq!(project.git_branch, None);
+    assert_eq!(project.remote_url, None);
     assert_eq!(project.changed_count, 0);
 }
 
@@ -484,4 +491,89 @@ fn workspace_suggestions_are_empty_without_a_project_but_explicit_targets_fail()
         assert_eq!(call(&host, "list_files", input).unwrap_err().code, "no_project");
     }
     assert_eq!(call(&host, "read_file", json!({"path":"file"})).unwrap_err().code, "no_project");
+}
+
+#[test]
+fn origins_normalize_without_credentials_and_preserve_case_sensitive_paths() {
+    for url in [
+        "git@HOST:org/Repo.git",
+        "ssh://git@Host/org/Repo.git/",
+        "https://user:secret@host/org/Repo.git?token=secret",
+        "https://host/org/Repo///",
+    ] {
+        assert_eq!(
+            crate::remotes::normalize_remote_url(url).as_deref(),
+            Some("https://host/org/Repo")
+        );
+    }
+    for url in ["", "/local/dir", "file:///local/repo.git", "https://host/"] {
+        assert!(crate::remotes::normalize_remote_url(url).is_none());
+    }
+}
+
+#[test]
+fn checkout_binds_to_portable_id_without_changing_session_assignment() {
+    let host = FakeHost::new();
+    let project = call(
+        &host,
+        "add",
+        json!({
+            "root_path":"", "name":"Synced", "remote_url":"https://token@host/org/Repo.git/"
+        }),
+    )
+    .unwrap();
+    assert_eq!(project["remote_url"], "https://host/org/Repo");
+    call(
+        &host,
+        "bind_session",
+        json!({"session_id":"s","project_id":project["id"]}),
+    )
+    .unwrap();
+    let checkout = add(&host, "/local/checkout", None);
+    assert_eq!(checkout["id"], project["id"]);
+    assert_eq!(checkout["name"], "Synced");
+    assert_eq!(list(&host).projects.len(), 1);
+    let bound = call(&host, "get_session_project", json!({"session_id":"s"})).unwrap();
+    assert_eq!(bound["project"]["root_path"], "/local/checkout");
+}
+
+#[test]
+fn portable_project_skips_local_operations_even_with_another_active_checkout() {
+    let host = FakeHost::new();
+    let project = call(
+        &host,
+        "add",
+        json!({"path":" ", "remote_url":"git@host:other/repo.git"}),
+    )
+    .unwrap();
+    call(
+        &host,
+        "bind_session",
+        json!({"session_id":"s","project_id":project["id"]}),
+    )
+    .unwrap();
+    add(&host, "/unrelated", None);
+    call(
+        &host,
+        "set_session_root",
+        json!({"session_id":"s","root_path":"/stale"}),
+    )
+    .unwrap();
+    let bound = call(&host, "get_session_project", json!({"session_id":"s"})).unwrap();
+    assert_eq!(bound["project"]["root_path"], "");
+    let target = json!({"session_id":"s","path":"src/main.rs"});
+    assert_eq!(
+        call(&host, "list_files", target.clone()).unwrap()["entries"],
+        json!([])
+    );
+    assert_eq!(
+        call(&host, "read_file", target.clone()).unwrap()["content"],
+        ""
+    );
+    assert_eq!(
+        call(&host, "git_status", target.clone()).unwrap()["is_repo"],
+        false
+    );
+    assert_eq!(call(&host, "git_diff", target).unwrap()["lines"], json!([]));
+    assert_eq!(list(&host).projects.len(), 2);
 }

@@ -342,3 +342,26 @@ fn rejects_unknown_methods() {
     let error = block_on(api::handle(&store, "nope", &bytes)).expect_err("must fail");
     assert_eq!(error.code, "unknown_method");
 }
+
+#[test]
+fn remote_projection_marks_only_the_notification_as_replayed() {
+    let store = FakeStore::default();
+    call(&store, "create_session", &session("s", "Seed"));
+    let event = json!({"session_id":"s","kind":"user_message","seq":1,"payload":{"content":"hi"}});
+    let request = json!({"source":"remote","session_id":"s","event":event});
+    assert_eq!(call(&store, "project_remote", &request), 1);
+    assert_eq!(call(&store, "project_remote", &request), 1);
+    store.with(|state| {
+        assert_eq!(state.emitted.len(), 1);
+        let (topic, notification) = &state.emitted[0];
+        assert_eq!(topic, nacho_contracts::topics::SESSION_EVENT);
+        assert_eq!(notification["replayed"], true);
+        assert_eq!(notification["payload"], event["payload"]);
+    });
+    let history = call(
+        &store,
+        "get_events",
+        &json!({"session_id":"s","after_seq":0}),
+    );
+    assert_eq!(history["events"][0], event);
+}

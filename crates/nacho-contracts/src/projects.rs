@@ -7,6 +7,8 @@ pub struct ProjectInfo {
     pub id: String,
     pub name: String,
     pub root_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
     #[serde(default)]
     pub git_branch: Option<String>,
     #[serde(default)]
@@ -23,7 +25,10 @@ pub struct ListProjectsRes {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddProjectReq {
+    #[serde(default, alias = "root_path")]
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
 }

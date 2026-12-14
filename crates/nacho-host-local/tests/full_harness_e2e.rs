@@ -199,19 +199,46 @@ async fn invoke_tool(
     call_json(kernel, services::TOOLS, "invoke", &serde_json::to_value(req)?).await
 }
 
-async fn verify_real_workspace_tools_and_git(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
-    let temp = std::env::temp_dir().join(format!("nacho-e2e-repo-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&temp);
-    fs::create_dir_all(&temp)?;
-    assert!(Command::new("git").args(["init"]).current_dir(&temp).output()?.status.success());
+async fn add_test_repository(
+    kernel: &Kernel,
+    temp: &std::path::Path,
+) -> Result<ProjectInfo, Box<dyn Error>> {
+    let _ = fs::remove_dir_all(temp);
+    fs::create_dir_all(temp)?;
+    assert!(
+        Command::new("git")
+            .args(["init"])
+            .current_dir(temp)
+            .output()?
+            .status
+            .success()
+    );
 
+    assert!(
+        Command::new("git")
+            .args(["remote", "add", "origin", "git@EXAMPLE.test:org/Repo.git"])
+            .current_dir(temp)
+            .output()?
+            .status
+            .success()
+    );
     let root_str = temp.to_string_lossy().into_owned();
     let add = AddProjectReq {
-        path: root_str.clone(),
+        remote_url: None,
+        path: root_str,
         name: Some("e2e-repo".to_owned()),
     };
-    let project: ProjectInfo =
-        call_json(kernel, services::PROJECTS, "add", &serde_json::to_value(add)?).await?;
+    let project: ProjectInfo = call_json(
+        kernel,
+        services::PROJECTS,
+        "add",
+        &serde_json::to_value(add)?,
+    )
+    .await?;
+    assert_eq!(
+        project.remote_url.as_deref(),
+        Some("https://example.test/org/Repo")
+    );
     let _: Value = call_json(
         kernel,
         services::PROJECTS,
@@ -220,6 +247,12 @@ async fn verify_real_workspace_tools_and_git(kernel: &Kernel) -> Result<(), Box<
     )
     .await?;
 
+    Ok(project)
+}
+
+async fn verify_real_workspace_tools_and_git(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    let temp = std::env::temp_dir().join(format!("nacho-e2e-repo-{}", std::process::id()));
+    let project = add_test_repository(kernel, &temp).await?;
     let w = invoke_tool(
         kernel,
         "s-real",
@@ -253,7 +286,7 @@ async fn verify_real_workspace_tools_and_git(kernel: &Kernel) -> Result<(), Box<
         services::GIT_LOCAL,
         "diff",
         &serde_json::to_value(GitDiffReq {
-            root: root_str,
+            root: project.root_path.clone(),
             path: Some("hello.rs".to_owned()),
         })?,
     )

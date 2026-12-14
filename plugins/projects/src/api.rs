@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::paths;
+use crate::remotes::{normalize_remote_url, origin_url};
 use crate::store::{self, StoredProject};
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
@@ -33,6 +34,9 @@ pub(crate) async fn intercept_system_prompt<H: Host>(
     let Some(project) = resolve_session_project_raw(host, &payload.session_id).await? else {
         return Ok(input);
     };
+    if project.root_path.trim().is_empty() {
+        return Ok(input);
+    }
     payload.sections.push(SystemPromptSection {
         id: "nacho.projects".to_owned(),
         priority: 10,
@@ -46,6 +50,12 @@ async fn resolve_session_project_raw<H: Host>(
     session_id: &str,
 ) -> Result<Option<StoredProject>, HostError> {
     let mut project = resolve_project(host, None, Some(session_id)).await?;
+    if project
+        .as_ref()
+        .is_some_and(|item| item.root_path.trim().is_empty())
+    {
+        return Ok(project);
+    }
     if let Some(root_override) = store::session_root(host, session_id).await? {
         if let Some(ref mut item) = project {
             item.root_path = root_override;
@@ -54,6 +64,7 @@ async fn resolve_session_project_raw<H: Host>(
                 id: format!("wt-{session_id}"),
                 name: paths::project_name(&root_override),
                 root_path: root_override,
+                remote_url: None,
             });
         }
     }
@@ -112,13 +123,6 @@ struct SelectPayload {
     project_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct AddPayload {
-    path: String,
-    #[serde(default)]
-    name: Option<String>,
-}
-
 async fn list_projects<H: Host>(host: &H) -> Result<Value, HostError> {
     let mut projects = store::load_projects(host).await?;
     if projects.is_empty() {
@@ -137,29 +141,66 @@ async fn list_projects<H: Host>(host: &H) -> Result<Value, HostError> {
 
 async fn add_project<H: Host>(host: &H, request: AddProjectReq) -> Result<Value, HostError> {
     let root = paths::normalize_path(&request.path);
-    if root.is_empty() {
-        return Err(HostError::new("invalid_path", "project path is empty"));
+    let remote_url = if root.is_empty() {
+        request.remote_url.as_deref().and_then(normalize_remote_url)
+    } else {
+        origin_url(host, &root).await
+    };
+    if root.is_empty() && remote_url.is_none() {
+        return Err(HostError::new(
+            "invalid_path",
+            "project needs a path or remote URL",
+        ));
     }
     let mut projects = store::load_projects(host).await?;
-    let project = match projects.iter().find(|item| item.root_path == root) {
-        Some(existing) => existing.clone(),
-        None => {
-            let created = StoredProject {
-                id: paths::unique_id(&projects, &root),
-                name: request
-                    .name
-                    .filter(|name| !name.trim().is_empty())
-                    .unwrap_or_else(|| paths::project_name(&root)),
-                root_path: root,
-            };
-            projects.push(created.clone());
-            store::save_projects(host, &projects).await?;
-            created
-        }
-    };
+    let project = upsert_project(&mut projects, root, remote_url, request.name);
+    store::save_projects(host, &projects).await?;
     store::set_active(host, Some(&project.id)).await?;
     emit_ui(host, "add_project", Some(&project.id)).await;
     encode(&enrich(host, &project).await)
+}
+
+fn upsert_project(
+    projects: &mut Vec<StoredProject>,
+    root: String,
+    remote_url: Option<String>,
+    name: Option<String>,
+) -> StoredProject {
+    let by_path = projects
+        .iter()
+        .position(|p| !root.is_empty() && p.root_path == root);
+    let index = by_path.or_else(|| {
+        let remote = remote_url.as_ref()?;
+        projects.iter().position(|p| {
+            (root.is_empty() || p.root_path.trim().is_empty())
+                && p.remote_url.as_ref() == Some(remote)
+        })
+    });
+    if let Some(index) = index {
+        let project = &mut projects[index];
+        if !root.is_empty() {
+            project.root_path = root;
+            if remote_url.is_some() {
+                project.remote_url = remote_url;
+            }
+        }
+        return project.clone();
+    }
+    let identity = if root.is_empty() {
+        remote_url.as_deref().unwrap_or_default()
+    } else {
+        &root
+    };
+    let project = StoredProject {
+        id: paths::unique_id(projects, identity),
+        name: name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| paths::project_name(identity)),
+        root_path: root,
+        remote_url,
+    };
+    projects.push(project.clone());
+    project
 }
 
 const NO_PROJECT_SENTINEL: &str = "__none__";
@@ -237,18 +278,7 @@ async fn get_session_project<H: Host>(
     host: &H,
     request: GetSessionProjectReq,
 ) -> Result<Value, HostError> {
-    let mut project = resolve_project(host, None, Some(&request.session_id)).await?;
-    if let Some(root_override) = store::session_root(host, &request.session_id).await? {
-        if let Some(ref mut item) = project {
-            item.root_path = root_override;
-        } else {
-            project = Some(StoredProject {
-                id: format!("wt-{}", request.session_id),
-                name: paths::project_name(&root_override),
-                root_path: root_override,
-            });
-        }
-    }
+    let project = resolve_session_project_raw(host, &request.session_id).await?;
     let info = match project {
         Some(value) => Some(enrich(host, &value).await),
         None => None,
@@ -277,7 +307,7 @@ async fn git_status<H: Host>(host: &H, input: ProjectTarget) -> Result<Value, Ho
         input.session_id.as_deref(),
     )
     .await?;
-    let Some(project) = project else {
+    let Some(project) = project.filter(|p| !p.root_path.trim().is_empty()) else {
         return encode(&GitStatusRes::default());
     };
     let request = GitStatusReq {
@@ -296,7 +326,7 @@ async fn git_diff<H: Host>(host: &H, input: ProjectTarget) -> Result<Value, Host
         input.session_id.as_deref(),
     )
     .await?;
-    let Some(project) = project else {
+    let Some(project) = project.filter(|p| !p.root_path.trim().is_empty()) else {
         return encode(&GitDiffRes::default());
     };
     let request = GitDiffReq {
@@ -322,6 +352,11 @@ async fn list_files<H: Host>(host: &H, input: ProjectTarget) -> Result<Value, Ho
         }
         return encode(&LocalFsListRes { entries: Vec::new() });
     };
+    if project.root_path.trim().is_empty() {
+        return encode(&LocalFsListRes {
+            entries: Vec::new(),
+        });
+    }
     let request = LocalFsListReq {
         root: project.root_path,
         path: input.path.unwrap_or_default(),
@@ -339,6 +374,12 @@ async fn read_file<H: Host>(host: &H, input: ReadFileInput) -> Result<Value, Hos
     )
     .await?
     .ok_or_else(|| HostError::new("no_project", "no project is available"))?;
+    if project.root_path.trim().is_empty() {
+        return encode(&LocalFsReadRes {
+            content: String::new(),
+            total_lines: 0,
+        });
+    }
     let request = LocalFsReadReq {
         root: project.root_path,
         path: input.path,
@@ -385,19 +426,11 @@ async fn ui_select<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, Hos
 }
 
 async fn ui_add<H: Host>(host: &H, payload: Value) -> Result<UiActionRes, HostError> {
-    let request: AddPayload = match decode(payload) {
+    let request: AddProjectReq = match decode(payload) {
         Ok(value) => value,
         Err(_) => return Ok(ui_failure("add_project requires a path")),
     };
-    match add_project(
-        host,
-        AddProjectReq {
-            path: request.path,
-            name: request.name,
-        },
-    )
-    .await
-    {
+    match add_project(host, request).await {
         Ok(info) => Ok(ui_success("Project added", info)),
         Err(error) => Ok(ui_failure(error.message)),
     }
@@ -458,6 +491,7 @@ async fn ensure_initial<H: Host>(host: &H) -> Result<(), HostError> {
     let project = StoredProject {
         id: paths::unique_id(&projects, &root),
         name: paths::project_name(&root),
+        remote_url: origin_url(host, &root).await,
         root_path: root,
     };
     store::save_projects(host, std::slice::from_ref(&project)).await?;
@@ -477,15 +511,20 @@ async fn enrich<H: Host>(host: &H, project: &StoredProject) -> ProjectInfo {
     let request = GitStatusReq {
         root: project.root_path.clone(),
     };
-    let status: Option<GitStatusRes> = call_json(host, services::GIT_LOCAL, "status", &request)
-        .await
-        .ok();
+    let status: Option<GitStatusRes> = if project.root_path.trim().is_empty() {
+        None
+    } else {
+        call_json(host, services::GIT_LOCAL, "status", &request)
+            .await
+            .ok()
+    };
     let git_branch = status.as_ref().and_then(|value| value.branch.clone());
     let changed_count = status.map(|value| value.files.len() as u32).unwrap_or(0);
     ProjectInfo {
         id: project.id.clone(),
         name: project.name.clone(),
         root_path: project.root_path.clone(),
+        remote_url: project.remote_url.clone(),
         git_branch,
         changed_count,
     }
@@ -509,9 +548,7 @@ async fn resolve_project<H: Host>(
         if is_no_project(&bound) {
             return Ok(None);
         }
-        if let Some(project) = find_project(&projects, &bound) {
-            return Ok(Some(project));
-        }
+        return Ok(find_project(&projects, &bound));
     }
     let active = store::active_id(host).await?;
     Ok(active.and_then(|id| find_project(&projects, &id)))

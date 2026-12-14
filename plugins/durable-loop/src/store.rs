@@ -69,17 +69,51 @@ pub(crate) async fn load<H: Host>(
     };
     let response: CheckpointGetRes =
         call_json(host, services::SESSION, "get_checkpoint", &request).await?;
-    match response.checkpoint {
-        Some(value) => serde_json::from_value(value)
-            .map(Some)
-            .map_err(|error| HostError::new("checkpoint_decode", error.to_string())),
-        None => Ok(None),
+    let Some(value) = response.checkpoint else {
+        return Ok(None);
+    };
+    let mut checkpoint = LoopCheckpoint::deserialize(&value)
+        .map_err(|error| HostError::new("checkpoint_decode", error.to_string()))?;
+    checkpoint.model_config.api_key = None;
+    if value["model_config"].get("api_key").is_some()
+        && matches!(
+            checkpoint.phase,
+            nacho_contracts::agent::LoopPhase::PendingExternal { .. }
+        )
+    {
+        compare_checkpoint(host, value, &checkpoint).await?;
     }
+    Ok(Some(checkpoint))
+}
+
+fn checkpoint_value(checkpoint: &LoopCheckpoint) -> Result<Value, HostError> {
+    let mut value = crate::host::encode(checkpoint)?;
+    if let Some(config) = value["model_config"].as_object_mut() {
+        config.remove("api_key");
+    }
+    Ok(value)
+}
+
+pub(crate) async fn require_local(host: &impl Host, session_id: &str) -> Result<(), HostError> {
+    let request = KvGetReq {
+        namespace: RUNTIME_THREADS_NS.into(),
+        key: session_id.into(),
+    };
+    let owner: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
+    if let Some(value) = owner.value {
+        let id: String = crate::host::decode(value)?;
+        if id != "local" {
+            return Err(HostError::new(
+                "runtime_unavailable",
+                format!("This thread belongs to runtime {id}. Enable or reconnect it and retry."),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn save<H: Host>(host: &H, checkpoint: &LoopCheckpoint) -> Result<(), HostError> {
-    let value = serde_json::to_value(checkpoint)
-        .map_err(|error| HostError::new("checkpoint_encode", error.to_string()))?;
+    let value = checkpoint_value(checkpoint)?;
     let request = CheckpointSaveReq {
         session_id: checkpoint.session_id.clone(),
         checkpoint: value,
@@ -144,13 +178,21 @@ pub(crate) async fn commit_external<H: Host>(
     previous: &LoopCheckpoint,
     checkpoint: &LoopCheckpoint,
 ) -> Result<(), HostError> {
+    compare_checkpoint(host, checkpoint_value(previous)?, checkpoint).await
+}
+
+async fn compare_checkpoint(
+    host: &impl Host,
+    expected: Value,
+    checkpoint: &LoopCheckpoint,
+) -> Result<(), HostError> {
     let request = nacho_contracts::storage::KvComparePutReq {
         write: KvPutReq {
             namespace: CHECKPOINTS_NS.to_owned(),
             key: checkpoint.session_id.clone(),
-            value: crate::host::encode(checkpoint)?,
+            value: checkpoint_value(checkpoint)?,
         },
-        expected: Some(crate::host::encode(previous)?),
+        expected: Some(expected),
     };
     if call_json(host, services::STORAGE, "kv_compare_put", &request).await? {
         return Ok(());

@@ -153,7 +153,11 @@ async fn add_folder<H: Host>(host: &H, input: &str) -> Result<ProjectInfo, &'sta
     call_void(host, services::FS_LOCAL, "list", &check)
         .await
         .map_err(|_| "Check that the folder exists on this machine and is accessible.")?;
-    let request = AddProjectReq { path, name: None };
+    let request = AddProjectReq {
+        path,
+        name: None,
+        remote_url: None,
+    };
     let project: ProjectInfo = call_json(host, services::PROJECTS, "add", &request)
         .await
         .map_err(|_| "Couldn’t add this folder. Check the path and try again.")?;

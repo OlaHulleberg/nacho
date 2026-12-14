@@ -54,6 +54,25 @@ async fn serve() -> Result<(String, mpsc::Sender<Value>)> {
     Ok((url, tx))
 }
 
+async fn remount_thread_runtime(kernel: &Kernel) -> Result<()> {
+    let owner = call(
+        kernel,
+        services::RUNTIMES,
+        "get_thread_runtime",
+        json!({"session_id":SID}),
+    )
+    .await?;
+    let list = call(kernel, services::RUNTIMES, "list", Value::Null).await?;
+    let plugin_id = list["runtimes"]
+        .as_array()
+        .and_then(|targets| targets.iter().find(|target| target["id"] == owner["runtime_id"]))
+        .and_then(|target| target["plugin_id"].as_str())
+        .ok_or("missing test runtime")?;
+    kernel.disable(plugin_id).await?;
+    kernel.enable(plugin_id).await?;
+    Ok(())
+}
+
 async fn configure(kernel: &Kernel, url: &str) -> Result<()> {
     call(
         kernel,
@@ -89,6 +108,7 @@ async fn configure(kernel: &Kernel, url: &str) -> Result<()> {
         json!({"session_id":SID,"runtime_id":"cloudflare"}),
     )
     .await?;
+    remount_thread_runtime(kernel).await?;
     call(
         kernel,
         services::PROJECTS,

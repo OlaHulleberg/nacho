@@ -23,6 +23,7 @@ pub(crate) async fn run_turn<H: Host>(
     host: &H,
     mut request: RunTurnReq,
 ) -> Result<TurnRes, HostError> {
+    store::require_local(host, &request.session_id).await?;
     resolve_turn_attachments(host, &mut request).await;
     let previous = store::load(host, &request.session_id).await?;
     let turn_id = machine::next_turn_id(previous.as_ref());
@@ -38,12 +39,22 @@ pub(crate) async fn run_turn<H: Host>(
             return deny_turn(host, previous, &request, turn_id, reason).await;
         }
     };
+    start_admitted_turn(host, request, previous, external_service).await
+}
+
+async fn start_admitted_turn(
+    host: &impl Host,
+    mut request: RunTurnReq,
+    previous: Option<LoopCheckpoint>,
+    external_service: Option<String>,
+) -> Result<TurnRes, HostError> {
     if external_service.is_some() && request.step_budget == Some(0) {
         return Err(HostError::new(
             "unsupported_step_budget",
             "external turns require a nonzero step budget",
         ));
     }
+    crate::credentials::resolve(host, &mut request.model_config).await;
     let fresh = previous
         .as_ref()
         .is_none_or(|checkpoint| checkpoint.messages.is_empty());
@@ -179,6 +190,7 @@ async fn append_user_turn<H: Host>(
 }
 
 pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, HostError> {
+    store::require_local(host, &request.session_id).await?;
     let mut checkpoint = store::load(host, &request.session_id)
         .await?
         .ok_or_else(|| {
@@ -190,6 +202,7 @@ pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Turn
     if machine::terminal(&checkpoint.phase) {
         return Ok(machine::turn_response(&checkpoint, 0));
     }
+    crate::credentials::resolve(host, &mut checkpoint.model_config).await;
     if let LoopPhase::PendingExternal { service } = checkpoint.phase.clone() {
         if store::status(host, &request.session_id).await?.running {
             return Err(compact::busy(&request.session_id));

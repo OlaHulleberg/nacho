@@ -40,6 +40,13 @@ struct FakeHost {
 impl FakeHost {
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match (service, method) {
+            (services::PROJECTS, "get_session_project") if input["session_id"] == "portable" => Ok(
+                json!({"session_id":"portable","project":{"id":"bound","name":"Remote","root_path":"  "}}),
+            ),
+            (services::PROJECTS, "list") => Ok(json!({
+                "active_project_id":"local",
+                "projects":[{"id":"local","name":"Other","root_path":"/unrelated"}]
+            })),
             (services::KERNEL_CONTROL, "status") => {
                 let count = *self.active_work.lock().unwrap();
                 Ok(json!({"active_work_count":count, "is_idle":count == 0}))
@@ -1041,4 +1048,19 @@ fn only_auth_failures_suggest_reconnecting() {
             assert_eq!(error.code, "cloudflare_auth");
         }
     }
+}
+
+#[test]
+fn bound_portable_project_skips_upload_and_ignores_active_checkout() {
+    let host = FakeHost::default();
+    block_on(crate::sync::sync_project_workspace(
+        &host,
+        &config(),
+        "portable",
+    ))
+    .unwrap();
+    assert_eq!(
+        *host.calls.lock().unwrap(),
+        ["service.projects.get_session_project"]
+    );
 }

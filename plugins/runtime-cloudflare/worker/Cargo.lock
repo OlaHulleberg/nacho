@@ -213,9 +213,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi",
  "wasip2",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -585,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -610,10 +612,11 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "futures-channel",
  "futures-util",
+ "getrandom",
  "js-sys",
  "llm",
  "nacho-accounts",
@@ -702,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-projects"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -857,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-thread-titles"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -893,8 +896,9 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
+ "getrandom",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
@@ -1133,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "session-log"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

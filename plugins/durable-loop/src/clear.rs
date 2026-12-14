@@ -6,6 +6,7 @@ use crate::store;
 
 pub(crate) async fn clear<H: Host>(host: &H, request: ClearReq) -> Result<ClearRes, HostError> {
     let session_id = request.session_id;
+    store::require_local(host, &session_id).await?;
     if store::status(host, &session_id).await?.running {
         return Err(compact::busy(&session_id));
     }

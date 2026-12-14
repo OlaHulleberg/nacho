@@ -29,6 +29,7 @@ pub(crate) async fn compact<H: Host>(
     request: CompactReq,
 ) -> Result<CompactRes, HostError> {
     let session_id = request.session_id;
+    store::require_local(host, &session_id).await?;
     let status = store::status(host, &session_id).await?;
     if status.running {
         return Err(busy(&session_id));
@@ -47,6 +48,7 @@ pub(crate) async fn compact<H: Host>(
     ) {
         return Err(busy(&session_id));
     }
+    crate::credentials::resolve(host, &mut checkpoint.model_config).await;
     compact_checkpoint(host, &mut checkpoint).await
 }
 

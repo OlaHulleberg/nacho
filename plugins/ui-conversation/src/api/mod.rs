@@ -628,7 +628,11 @@ async fn add_project<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, 
     else {
         return Ok(failed("workspace path is required".to_owned()));
     };
-    let request = AddProjectReq { path, name: None };
+    let request = AddProjectReq {
+        path,
+        name: None,
+        remote_url: None,
+    };
     match call_json::<_, _, ProjectInfo>(host, services::PROJECTS, "add", &request).await {
         Ok(project) => {
             let select = SelectProjectReq {

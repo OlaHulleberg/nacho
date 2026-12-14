@@ -121,7 +121,7 @@ pub struct ModelConfig {
     pub model: String,
     #[serde(default)]
     pub base_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     #[serde(default)]
     pub max_tokens: Option<u32>,

@@ -6,14 +6,14 @@ pub(crate) use pull::pull_changes;
 mod upload;
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{
-    GetSessionProjectReq, GitDiffRes, GitStatusRes, ListProjectsRes, LocalFsReadReq,
-    LocalFsReadRes, LocalFsWriteReq, ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
+    GetSessionProjectReq, GitDiffRes, GitStatusRes, LocalFsReadReq, LocalFsReadRes,
+    LocalFsWriteReq, ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
     ShellRunWithLimitsReq,
 };
 use nacho_contracts::runtime::{ComputeState, ComputeStatus, PullChangesRes};
 use nacho_contracts::services;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 pub(crate) use upload::sync_project_workspace;
 
 use crate::api::{
@@ -90,17 +90,11 @@ pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Optio
     let req = GetSessionProjectReq {
         session_id: session_id.to_owned(),
     };
-    if let Ok(res) =
-        call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)
-            .await
-    {
-        return res.project;
-    }
-    let list: ListProjectsRes = call_json(host, services::PROJECTS, "list", &Value::Null)
+    let res: SessionProjectRes = call_json(host, services::PROJECTS, "get_session_project", &req)
         .await
         .ok()?;
-    let active_id = list.active_project_id.as_deref()?;
-    list.projects.into_iter().find(|p| p.id == active_id)
+    res.project
+        .filter(|project| !project.root_path.trim().is_empty())
 }
 
 pub(crate) fn is_syncable_path(path: &str) -> bool {

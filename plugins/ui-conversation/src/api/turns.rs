@@ -12,7 +12,6 @@ use nacho_contracts::ui::UiActionRes;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, encode};
-use crate::nodes::hash_id;
 use crate::pending;
 use crate::projects;
 use crate::providers;
@@ -269,14 +268,10 @@ async fn dispatch_turn<H: Host, R: serde::Serialize>(
     session_id: &str,
     after_seq: u64,
 ) -> Result<UiActionRes, HostError> {
-    let result = match call_json::<_, _, TurnRes>(host, services::RUNTIMES, method, request).await {
-        Err(error) if runtime::unavailable(&error) => {
-            call_json(host, services::LOOP, method, request).await
-        }
-        other => other,
-    };
+    let result = runtime::turn_call::<TurnRes>(host, session_id, method, request).await;
     match result {
         Ok(turn) => Ok(done(encode(&turn)?)),
+        Err(error) if runtime::ownership_error(&error) => Ok(failure(error)),
         Err(error) => Ok(turn_failure(host, session_id, after_seq, error).await),
     }
 }
@@ -327,12 +322,7 @@ async fn steer_running_turn<H: Host>(
     req: SteerReq,
 ) -> Result<UiActionRes, HostError> {
     let session_id = req.session_id.clone();
-    let result = match call_json::<_, _, SteerRes>(host, services::RUNTIMES, "steer", &req).await {
-        Err(error) if runtime::unavailable(&error) => {
-            call_json::<_, _, SteerRes>(host, services::LOOP, "steer", &req).await
-        }
-        other => other,
-    };
+    let result = runtime::turn_call::<SteerRes>(host, &session_id, "steer", &req).await;
     let response = match result {
         Ok(res) => done(json!({ "session_id": session_id, "queued": res.queued })),
         Err(error) => failure(error),
@@ -449,16 +439,8 @@ pub(super) async fn stop_turn<H: Host>(host: &H) -> Result<UiActionRes, HostErro
         return Ok(failed("no session selected".to_owned()));
     };
     let request = CancelTurnReq { session_id };
-    let result = match host
-        .call(services::RUNTIMES, "cancel_turn", encode(&request)?)
-        .await
-    {
-        Err(error) if runtime::unavailable(&error) => {
-            host.call(services::LOOP, "cancel_turn", encode(&request)?)
-                .await
-        }
-        other => other,
-    };
+    let result =
+        runtime::turn_call::<Value>(host, &request.session_id, "cancel_turn", &request).await;
     if let Err(error) = result {
         return Ok(failure(error));
     }
@@ -480,10 +462,7 @@ pub(super) async fn fork_session<H: Host>(
         .find(|session| session.id == source)
         .map_or_else(|| "Thread".to_owned(), |session| session.title.clone());
     let up_to_seq = payload.get("up_to_seq").and_then(Value::as_u64);
-    let id = hash_id(
-        "fork",
-        &format!("{source}:{}:{up_to_seq:?}", sessions.len()),
-    );
+    let id = random_id("fork")?;
     let choice = providers::load_thread_model(host, &source).await?;
     let request = ForkSessionReq {
         source_session_id: source,
@@ -526,9 +505,14 @@ pub(super) async fn open_file<H: Host>(
     Ok(done(json!({ "path": path })))
 }
 
+fn random_id(prefix: &str) -> Result<String, HostError> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|error| HostError::new("random_id", error.to_string()))?;
+    Ok(format!("{prefix}-{:032x}", u128::from_be_bytes(bytes)))
+}
+
 async fn create_session<H: Host>(host: &H, prompt: &str) -> Result<String, HostError> {
-    let sessions = sessions(host).await;
-    let id = hash_id("thread", &format!("turn:{}:{prompt}", sessions.len()));
+    let id = random_id("thread")?;
     let request = CreateSessionReq {
         id: id.clone(),
         title: title_from(prompt),

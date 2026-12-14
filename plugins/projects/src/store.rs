@@ -20,12 +20,21 @@ pub(crate) struct StoredProject {
     pub id: String,
     pub name: String,
     pub root_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
 }
 
 pub(crate) async fn load_projects<H: Host>(host: &H) -> Result<Vec<StoredProject>, HostError> {
-    Ok(kv_get(host, PROJECTS_NS, LIST_KEY)
+    let mut projects: Vec<StoredProject> = kv_get(host, PROJECTS_NS, LIST_KEY)
         .await?
-        .unwrap_or_default())
+        .unwrap_or_default();
+    for project in &mut projects {
+        project.remote_url = project
+            .remote_url
+            .as_deref()
+            .and_then(crate::remotes::normalize_remote_url);
+    }
+    Ok(projects)
 }
 
 pub(crate) async fn save_projects<H: Host>(
