@@ -239,3 +239,147 @@ fn selection_does_not_start_a_second_fetch_for_unsynced_models() {
     assert_eq!(selected["active_model"], "chosen");
     assert!(list_models_calls(&host).is_empty());
 }
+
+fn shared_service_preset(id: &str, service: &str) -> ProviderPreset {
+    let mut p = preset(id, false);
+    p.service = service.to_owned();
+    p.protocol = format!("remote:{id}");
+    p.default_base_url.clear();
+    p.key_source = KeySource::NotRequired;
+    p
+}
+
+fn set_list_models_batch(host: &FakeHost, service: &str, reply: Result<Value, HostError>) {
+    host.list_models_batch_replies
+        .lock()
+        .unwrap()
+        .insert(service.to_owned(), reply);
+}
+
+fn batch_calls(host: &FakeHost) -> Vec<(String, Value)> {
+    host.list_models_batch_calls.lock().unwrap().clone()
+}
+
+#[test]
+fn shared_service_providers_use_single_list_models_batch_call() {
+    let host = FakeHost::default();
+    let shared = "service.shared.runtime";
+    register(&host, shared_service_preset("batch-alpha", shared));
+    register(&host, shared_service_preset("batch-beta", shared));
+    register(&host, shared_service_preset("batch-gamma", shared));
+    register(&host, shared_service_preset("solo-delta", "service.solo.delta"));
+
+    set_list_models_batch(
+        &host,
+        shared,
+        Ok(json!({
+            "items": [
+                {
+                    "provider_id": "batch-alpha",
+                    "models": ["a-fast", "a-pro"],
+                    "model_labels": { "a-fast": "Alpha Fast" },
+                    "reasoning_levels": { "a-pro": ["low", "high"] },
+                    "vision": { "a-pro": true },
+                    "error": null
+                },
+                {
+                    "provider_id": "batch-beta",
+                    "models": ["b-main"],
+                    "error": null
+                },
+                {
+                    "provider_id": "batch-gamma",
+                    "models": [],
+                    "error": "harness offline"
+                }
+            ]
+        })),
+    );
+    set_list_models(&host, "solo-delta", Ok(json!({ "models": ["d-only"] })));
+
+    let refreshed: ProviderStateRes =
+        serde_json::from_value(dispatch(&host, "refresh_models", json!({}))).unwrap();
+    let batches = batch_calls(&host);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].0, shared);
+    assert_eq!(batches[0].1["force"], json!(true));
+    assert_eq!(batches[0].1["items"].as_array().unwrap().len(), 3);
+    assert_eq!(list_models_calls(&host), vec!["solo-delta"]);
+    assert_eq!(find(&refreshed, "batch-alpha").models, vec!["a-fast", "a-pro"]);
+    assert_eq!(
+        find(&refreshed, "batch-alpha")
+            .model_labels
+            .get("a-fast")
+            .map(String::as_str),
+        Some("Alpha Fast")
+    );
+    assert_eq!(find(&refreshed, "batch-beta").models, vec!["b-main"]);
+    assert_eq!(find(&refreshed, "solo-delta").models, vec!["d-only"]);
+}
+
+#[test]
+fn list_models_batch_unknown_method_falls_back_to_per_provider_list_models() {
+    let host = FakeHost::default();
+    let shared = "service.legacy.shared";
+    register(&host, shared_service_preset("fb-one", shared));
+    register(&host, shared_service_preset("fb-two", shared));
+    set_list_models(&host, "fb-one", Ok(json!({ "models": ["one-live"] })));
+    set_list_models(&host, "fb-two", Ok(json!({ "models": ["two-live"] })));
+
+    let refreshed: ProviderStateRes =
+        serde_json::from_value(dispatch(&host, "refresh_models", json!({}))).unwrap();
+    assert_eq!(batch_calls(&host).len(), 1);
+    let singles = list_models_calls(&host);
+    assert_eq!(singles.len(), 2);
+    assert!(singles.contains(&"fb-one".to_owned()));
+    assert!(singles.contains(&"fb-two".to_owned()));
+    assert_eq!(find(&refreshed, "fb-one").models, vec!["one-live"]);
+    assert_eq!(find(&refreshed, "fb-two").models, vec!["two-live"]);
+}
+
+#[test]
+fn single_provider_on_service_calls_list_models_directly() {
+    let host = FakeHost::default();
+    register(&host, shared_service_preset("single-only", "service.only.one"));
+    set_list_models(
+        &host,
+        "single-only",
+        Ok(json!({ "models": ["single-live"] })),
+    );
+
+    let refreshed: ProviderStateRes =
+        serde_json::from_value(dispatch(&host, "refresh_models", json!({}))).unwrap();
+    assert!(batch_calls(&host).is_empty());
+    assert_eq!(list_models_calls(&host), vec!["single-only"]);
+    assert_eq!(find(&refreshed, "single-only").models, vec!["single-live"]);
+}
+
+#[test]
+fn refresh_and_sync_defer_catalog_refresh_without_blocking() {
+    let host = FakeHost::default();
+    let shared = "service.defer.shared";
+    register(&host, shared_service_preset("defer-a", shared));
+    register(&host, shared_service_preset("defer-b", shared));
+    set_list_models_batch(
+        &host,
+        shared,
+        Ok(json!({
+            "items": [
+                { "provider_id": "defer-a", "models": ["da-1"] },
+                { "provider_id": "defer-b", "models": ["db-1"] }
+            ]
+        })),
+    );
+
+    let sync_res = dispatch(&host, "sync_stale_models", json!({}));
+    assert_eq!(sync_res["changed"], json!(true));
+    assert_eq!(batch_calls(&host)[0].1["force"], json!(false));
+
+    let _ = dispatch(&host, "refresh_models", json!({}));
+    let catalog_calls = host.catalog_refresh_requests.lock().unwrap().clone();
+    assert_eq!(catalog_calls.len(), 2);
+    assert_eq!(catalog_calls[0]["defer"], json!(true));
+    assert_eq!(catalog_calls[0]["force"], json!(false));
+    assert_eq!(catalog_calls[1]["defer"], json!(true));
+    assert_eq!(catalog_calls[1]["force"], json!(true));
+}

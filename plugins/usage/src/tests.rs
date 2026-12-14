@@ -3,59 +3,77 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use nacho_contracts::model_catalog::ModelPricing;
+use nacho_contracts::model_catalog::{CatalogLookupBatchReq, CatalogLookupReq, ModelPricing};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvPutReq};
+use nacho_contracts::timer::{CancelOwnerTimersReq, ScheduleTimerReq};
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiNode, UiSurface};
 use nacho_contracts::usage::{
-    UsageLimitSnapshot, UsageLimitWindow, UsageLimitsRes, UsageRecord, UsageWindowKind,
+    ReadUsageLimitsReq, UsageLimitSnapshot, UsageLimitWindow, UsageLimitsRes, UsageRecord,
+    UsageWindowKind,
 };
 use serde_json::{Value, json};
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on, decode, encode};
-use crate::manifest::UI_SHELL_SERVICE;
+use crate::manifest::{ID, REFRESH_LIMITS_TOPIC, UI_SHELL_SERVICE};
 use crate::math::{PaceStatus, aggregate_records, compute_window_metrics, format_reset_countdown};
 use crate::store::UsagePeriod;
 
 mod view;
 
-#[derive(Default)]
 struct FakeHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
     shell_calls: Mutex<Vec<String>>,
     emitted: Mutex<Vec<String>>,
     limits_res: Mutex<Option<UsageLimitsRes>>,
+    limit_requests: Mutex<Vec<ReadUsageLimitsReq>>,
     active_services: Mutex<Option<Vec<String>>>,
     usage_providers: Mutex<BTreeMap<String, Option<UsageLimitsRes>>>,
     pricing: Mutex<Option<ModelPricing>>,
+    pricing_by_key: Mutex<BTreeMap<(String, String), ModelPricing>>,
     catalog_calls: Mutex<usize>,
+    catalog_batch_calls: Mutex<usize>,
+    catalog_single_calls: Mutex<usize>,
+    catalog_batch_unsupported: Mutex<bool>,
+    timer_enabled: Mutex<bool>,
+    scheduled_timers: Mutex<Vec<ScheduleTimerReq>>,
+    cancelled_owners: Mutex<Vec<String>>,
     active_view: Mutex<String>,
     bindings: Mutex<Value>,
+}
+
+impl Default for FakeHost {
+    fn default() -> Self {
+        Self {
+            kv: Mutex::new(BTreeMap::new()),
+            shell_calls: Mutex::new(Vec::new()),
+            emitted: Mutex::new(Vec::new()),
+            limits_res: Mutex::new(None),
+            limit_requests: Mutex::new(Vec::new()),
+            active_services: Mutex::new(None),
+            usage_providers: Mutex::new(BTreeMap::new()),
+            pricing: Mutex::new(None),
+            pricing_by_key: Mutex::new(BTreeMap::new()),
+            catalog_calls: Mutex::new(0),
+            catalog_batch_calls: Mutex::new(0),
+            catalog_single_calls: Mutex::new(0),
+            catalog_batch_unsupported: Mutex::new(false),
+            timer_enabled: Mutex::new(true),
+            scheduled_timers: Mutex::new(Vec::new()),
+            cancelled_owners: Mutex::new(Vec::new()),
+            active_view: Mutex::new(String::new()),
+            bindings: Mutex::new(Value::Null),
+        }
+    }
 }
 
 impl FakeHost {
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match (service, method) {
-            (services::STORAGE, "kv_get") => {
-                let req: KvGetReq = decode(input)?;
-                let val = self
-                    .kv
-                    .lock()
-                    .unwrap()
-                    .get(&(req.namespace, req.key))
-                    .cloned();
-                Ok(json!({ "value": val }))
-            }
-            (services::STORAGE, "kv_put") => {
-                let req: KvPutReq = decode(input)?;
-                self.kv
-                    .lock()
-                    .unwrap()
-                    .insert((req.namespace, req.key), req.value);
-                Ok(Value::Null)
-            }
+            (services::STORAGE, "kv_get") => self.kv_get(input),
+            (services::STORAGE, "kv_put") => self.kv_put(input),
             (UI_SHELL_SERVICE, "get_state") => {
                 Ok(json!({ "active_view": *self.active_view.lock().unwrap() }))
             }
@@ -71,36 +89,125 @@ impl FakeHost {
                 self.shell_calls.lock().unwrap().push(method.to_owned());
                 Ok(Value::Null)
             }
-            (services::KERNEL_CONTROL, "status") => {
-                let active = self.active_services.lock().unwrap().clone();
-                match active {
-                    Some(list) => Ok(json!({ "active_services": list })),
-                    None => Err(HostError::new("unavailable", "kernel_control unavailable")),
-                }
-            }
-            (services::ACP_REMOTE, "read_usage_limits") => {
-                let res = self.limits_res.lock().unwrap().clone();
-                match res {
-                    Some(r) => encode(&r),
-                    None => Err(HostError::new("unavailable", "acp_remote disabled")),
-                }
-            }
+            (services::KERNEL_CONTROL, "status") => self.kernel_status(),
+            (services::ACP_REMOTE, "read_usage_limits") => self.read_acp_limits(input),
             (svc, "read_usage_limits") if svc.starts_with(services::USAGE_LIMITS_PREFIX) => {
-                let entry = self.usage_providers.lock().unwrap().get(svc).cloned();
-                match entry {
-                    Some(Some(r)) => encode(&r),
-                    _ => Err(HostError::new("unavailable", "usage provider failed")),
-                }
+                self.read_provider_limits(svc, input)
             }
-            (services::MODEL_CATALOG, "lookup") => {
-                *self.catalog_calls.lock().unwrap() += 1;
-                let p = self.pricing.lock().unwrap().clone();
-                Ok(json!({
-                    "capabilities": p.map(|pricing| json!({ "pricing": pricing }))
-                }))
-            }
+            (services::MODEL_CATALOG, "lookup") => self.catalog_lookup(input),
+            (services::MODEL_CATALOG, "lookup_batch") => self.catalog_lookup_batch(input),
+            (services::TIMER, "schedule") => self.schedule_timer(input),
+            (services::TIMER, "cancel_owner") => self.cancel_owner(input),
             _ => Err(HostError::new("unavailable", "service unavailable")),
         }
+    }
+
+    fn kv_get(&self, input: Value) -> Result<Value, HostError> {
+        let req: KvGetReq = decode(input)?;
+        let val = self
+            .kv
+            .lock()
+            .unwrap()
+            .get(&(req.namespace, req.key))
+            .cloned();
+        Ok(json!({ "value": val }))
+    }
+
+    fn kv_put(&self, input: Value) -> Result<Value, HostError> {
+        let req: KvPutReq = decode(input)?;
+        self.kv
+            .lock()
+            .unwrap()
+            .insert((req.namespace, req.key), req.value);
+        Ok(Value::Null)
+    }
+
+    fn kernel_status(&self) -> Result<Value, HostError> {
+        match self.active_services.lock().unwrap().clone() {
+            Some(list) => Ok(json!({ "active_services": list })),
+            None => Err(HostError::new("unavailable", "kernel_control unavailable")),
+        }
+    }
+
+    fn read_acp_limits(&self, input: Value) -> Result<Value, HostError> {
+        let req: ReadUsageLimitsReq = decode(input)?;
+        self.limit_requests.lock().unwrap().push(req);
+        match self.limits_res.lock().unwrap().clone() {
+            Some(r) => encode(&r),
+            None => Err(HostError::new("unavailable", "acp_remote disabled")),
+        }
+    }
+
+    fn read_provider_limits(&self, svc: &str, input: Value) -> Result<Value, HostError> {
+        let req: ReadUsageLimitsReq = decode(input)?;
+        self.limit_requests.lock().unwrap().push(req);
+        let entry = self.usage_providers.lock().unwrap().get(svc).cloned();
+        match entry {
+            Some(Some(r)) => encode(&r),
+            _ => Err(HostError::new("unavailable", "usage provider failed")),
+        }
+    }
+
+    fn resolve_pricing(&self, provider_id: &str, model: &str) -> Option<ModelPricing> {
+        self.pricing_by_key
+            .lock()
+            .unwrap()
+            .get(&(provider_id.to_owned(), model.to_owned()))
+            .cloned()
+            .or_else(|| self.pricing.lock().unwrap().clone())
+    }
+
+    fn catalog_lookup(&self, input: Value) -> Result<Value, HostError> {
+        *self.catalog_calls.lock().unwrap() += 1;
+        *self.catalog_single_calls.lock().unwrap() += 1;
+        let req: CatalogLookupReq = decode(input)?;
+        let p = self.resolve_pricing(&req.provider_id, &req.model);
+        Ok(json!({
+            "capabilities": p.map(|pricing| json!({ "pricing": pricing }))
+        }))
+    }
+
+    fn catalog_lookup_batch(&self, input: Value) -> Result<Value, HostError> {
+        *self.catalog_calls.lock().unwrap() += 1;
+        *self.catalog_batch_calls.lock().unwrap() += 1;
+        if *self.catalog_batch_unsupported.lock().unwrap() {
+            return Err(HostError::new(
+                "unknown_method",
+                "unsupported call service.model_catalog.lookup_batch",
+            ));
+        }
+        let req: CatalogLookupBatchReq = decode(input)?;
+        let items: Vec<Value> = req
+            .queries
+            .into_iter()
+            .map(|q| {
+                let p = self.resolve_pricing(&q.provider_id, &q.model);
+                json!({
+                    "capabilities": p.map(|pricing| json!({ "pricing": pricing }))
+                })
+            })
+            .collect();
+        Ok(json!({ "items": items }))
+    }
+
+    fn schedule_timer(&self, input: Value) -> Result<Value, HostError> {
+        if !*self.timer_enabled.lock().unwrap() {
+            return Err(HostError::new("unavailable", "timer disabled"));
+        }
+        let req: ScheduleTimerReq = decode(input)?;
+        let timer_id = req.timer_id.clone().unwrap_or_else(|| "t-1".to_owned());
+        let delay_ms = req.delay_ms;
+        self.scheduled_timers.lock().unwrap().push(req);
+        Ok(json!({ "timer_id": timer_id, "delay_ms": delay_ms }))
+    }
+
+    fn cancel_owner(&self, input: Value) -> Result<Value, HostError> {
+        let req: CancelOwnerTimersReq = decode(input)?;
+        self.cancelled_owners
+            .lock()
+            .unwrap()
+            .push(req.owner_plugin_id);
+        Ok(json!({ "cancelled": 1 }))
     }
 }
 
@@ -720,4 +827,139 @@ fn dynamic_discovery_combines_usage_limit_providers_deduplicates_and_degrades_cl
     assert!(empty_res.snapshots.is_empty());
     let state = block_on(crate::store::load_state(&host));
     assert!(!state.status_is_error);
+}
+
+fn seed_priced_usage(host: &FakeHost) {
+    let mut prices = host.pricing_by_key.lock().unwrap();
+    prices.insert(
+        ("alpha".to_owned(), "model-a".to_owned()),
+        ModelPricing {
+            input_per_m: 2.0,
+            output_per_m: 10.0,
+            cache_read_per_m: None,
+            cache_write_per_m: None,
+        },
+    );
+    prices.insert(
+        ("beta".to_owned(), "model-b".to_owned()),
+        ModelPricing {
+            input_per_m: 4.0,
+            output_per_m: 20.0,
+            cache_read_per_m: None,
+            cache_write_per_m: None,
+        },
+    );
+    prices.insert(
+        ("gamma".to_owned(), "model-c".to_owned()),
+        ModelPricing {
+            input_per_m: 1.0,
+            output_per_m: 5.0,
+            cache_read_per_m: None,
+            cache_write_per_m: None,
+        },
+    );
+    drop(prices);
+    let now = crate::host::now_ms();
+    for (provider_id, model) in [
+        ("alpha", "model-a"),
+        ("acp_beta", "model-b"),
+        ("gamma", "model-c"),
+    ] {
+        usage_call(
+            host,
+            "record_usage",
+            json!({
+                "timestamp_ms": now,
+                "session_id": "sess-batch",
+                "provider_id": provider_id,
+                "model": model,
+                "input_tokens": 500_000,
+                "output_tokens": 100_000,
+            }),
+        );
+    }
+}
+
+#[test]
+fn load_pricing_map_uses_single_lookup_batch_call_for_multiple_models() {
+    let host = FakeHost::default();
+    seed_priced_usage(&host);
+    usage_action(&host, "set_tab", json!({ "tab": "cost" }));
+
+    let summary = usage_call(&host, "get_summary", Value::Null);
+    assert_eq!(*host.catalog_batch_calls.lock().unwrap(), 1);
+    assert_eq!(*host.catalog_single_calls.lock().unwrap(), 0);
+    let cost = summary["total_cost_usd"].as_f64().unwrap();
+    assert!((cost - 7.0).abs() < 1e-6);
+}
+
+#[test]
+fn load_pricing_map_falls_back_to_lookup_on_unknown_method() {
+    let host = FakeHost::default();
+    *host.catalog_batch_unsupported.lock().unwrap() = true;
+    seed_priced_usage(&host);
+    usage_action(&host, "set_tab", json!({ "tab": "cost" }));
+
+    let summary = usage_call(&host, "get_summary", Value::Null);
+    assert_eq!(*host.catalog_batch_calls.lock().unwrap(), 1);
+    assert_eq!(*host.catalog_single_calls.lock().unwrap(), 3);
+    let cost = summary["total_cost_usd"].as_f64().unwrap();
+    assert!((cost - 7.0).abs() < 1e-6);
+}
+
+#[test]
+fn auto_tab_open_refresh_uses_swr_force_false_and_explicit_refresh_uses_force_true() {
+    let host = FakeHost::default();
+    *host.limits_res.lock().unwrap() = Some(UsageLimitsRes {
+        snapshots: vec![UsageLimitSnapshot {
+            source_id: "acp_alpha".to_owned(),
+            source_label: "Alpha".to_owned(),
+            host_id: "local".to_owned(),
+            checked_at_ms: crate::host::now_ms(),
+            ..UsageLimitSnapshot::default()
+        }],
+    });
+
+    usage_action(&host, "set_tab", json!({ "tab": "limits" }));
+    let _ = usage_call(&host, "render_ui", Value::Null);
+    assert!(host.limit_requests.lock().unwrap().is_empty());
+
+    let timers = host.scheduled_timers.lock().unwrap().clone();
+    assert_eq!(timers.len(), 1);
+    assert_eq!(timers[0].timer_id.as_deref(), Some(REFRESH_LIMITS_TOPIC));
+    assert_eq!(timers[0].delay_ms, 10);
+    assert_eq!(timers[0].owner_plugin_id, ID);
+    assert_eq!(timers[0].payload["force"], json!(false));
+
+    block_on(api::on_event(
+        &host,
+        &timers[0].topic,
+        timers[0].payload.clone(),
+    ))
+    .unwrap();
+    {
+        let reqs = host.limit_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(!reqs[0].force);
+    }
+
+    let _ = usage_call(&host, "render_ui", Value::Null);
+    assert_eq!(host.scheduled_timers.lock().unwrap().len(), 1);
+
+    let _ = usage_call(&host, "refresh_limits", Value::Null);
+    {
+        let reqs = host.limit_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(!reqs[1].force);
+    }
+
+    usage_action(&host, "refresh", json!({ "force": true }));
+    {
+        let reqs = host.limit_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[2].force);
+    }
+
+    block_on(api::unmount(&host)).unwrap();
+    assert_eq!(*host.cancelled_owners.lock().unwrap(), vec![ID]);
 }

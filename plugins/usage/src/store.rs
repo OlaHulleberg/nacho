@@ -98,6 +98,7 @@ pub(crate) struct UsageViewState {
     pub status_message: Option<String>,
     pub status_is_error: bool,
     pub refreshed_at_ms: Option<u64>,
+    pub auto_refreshed_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

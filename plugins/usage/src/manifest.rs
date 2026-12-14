@@ -13,3 +13,4 @@ pub(crate) const NAMESPACE: &str = "usage";
 pub(crate) const STATE_KEY: &str = "view_state";
 pub(crate) const RECORDS_KEY: &str = "records";
 pub(crate) const LIMITS_KEY: &str = "limits";
+pub(crate) const REFRESH_LIMITS_TOPIC: &str = "usage.refresh_limits";

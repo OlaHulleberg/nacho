@@ -2,18 +2,22 @@ use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
 use serde_json::Value;
 
 use crate::api;
+use crate::catalog::CatalogCache;
 use crate::host::{Host, HostError, HostFuture, block_on};
-use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
+use crate::manifest::{ID, PROVIDES, REFRESH_TOPIC, REQUIRES, SERVICE, VERSION};
 
 #[derive(Clone, Copy)]
-struct WasmHost {
+struct WasmHost<'a> {
     ctx: PluginCtx,
+    cache: &'a CatalogCache,
 }
 
 #[derive(Default)]
-struct CatalogModelsDevPlugin;
+struct CatalogModelsDevPlugin {
+    cache: CatalogCache,
+}
 
-impl Host for WasmHost {
+impl Host for WasmHost<'_> {
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -29,6 +33,18 @@ impl Host for WasmHost {
             response_json(&response)
         })
     }
+
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        let ctx = self.ctx;
+        Box::pin(async move {
+            let _ = ctx.emit_json(topic, &data).map_err(host_error)?;
+            Ok(())
+        })
+    }
+
+    fn cache(&self) -> &CatalogCache {
+        self.cache
+    }
 }
 
 impl NachoPlugin for CatalogModelsDevPlugin {
@@ -42,11 +58,18 @@ impl NachoPlugin for CatalogModelsDevPlugin {
     }
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
+        self.cache.invalidate();
         let _ = ctx.provide_service(SERVICE)?;
+        let _ = ctx.subscribe(REFRESH_TOPIC)?;
         Ok(())
     }
 
-    fn unmount(&self, _ctx: PluginCtx) -> Result<(), PluginError> {
+    fn unmount(&self, ctx: PluginCtx) -> Result<(), PluginError> {
+        let host = WasmHost {
+            ctx,
+            cache: &self.cache,
+        };
+        let _ = block_on(api::unmount(&host));
         Ok(())
     }
 
@@ -58,10 +81,22 @@ impl NachoPlugin for CatalogModelsDevPlugin {
         input: Payload,
     ) -> Result<Payload, PluginError> {
         let value = request_json(&input)?;
-        let host = WasmHost { ctx };
+        let host = WasmHost {
+            ctx,
+            cache: &self.cache,
+        };
         let output =
             block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
         Payload::json(&output)
+    }
+
+    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
+        let value = request_json(&data)?;
+        let host = WasmHost {
+            ctx,
+            cache: &self.cache,
+        };
+        block_on(api::handle_event(&host, topic, value)).map_err(plugin_error)
     }
 }
 

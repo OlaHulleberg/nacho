@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::model_catalog::{CatalogProviderRef, ModelCapabilities, ModelPricing};
@@ -19,6 +20,34 @@ pub(crate) struct StoredCatalog {
     pub schema: u32,
     pub fetched: bool,
     pub providers: BTreeMap<String, BTreeMap<String, ModelCapabilities>>,
+}
+
+#[derive(Default)]
+pub(crate) struct CatalogCache {
+    cached: Mutex<Option<StoredCatalog>>,
+}
+
+impl CatalogCache {
+    pub(crate) fn get(&self) -> Option<StoredCatalog> {
+        self.cached
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set(&self, catalog: StoredCatalog) {
+        *self
+            .cached
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(catalog);
+    }
+
+    pub(crate) fn invalidate(&self) {
+        *self
+            .cached
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,6 +97,17 @@ struct RawModalities {
 }
 
 pub(crate) async fn load_cached<H: Host>(host: &H) -> StoredCatalog {
+    if let Some(cached) = host.cache().get() {
+        return cached;
+    }
+    let loaded = load_from_storage(host).await;
+    if loaded.fetched {
+        host.cache().set(loaded.clone());
+    }
+    loaded
+}
+
+async fn load_from_storage<H: Host>(host: &H) -> StoredCatalog {
     let request = KvGetReq {
         namespace: NAMESPACE.to_owned(),
         key: CATALOG_KEY.to_owned(),
@@ -84,21 +124,26 @@ pub(crate) async fn refresh<H: Host>(
     host: &H,
     providers: &[CatalogProviderRef],
     force: bool,
-) -> StoredCatalog {
+) -> (StoredCatalog, bool) {
+    if force {
+        host.cache().invalidate();
+    }
     let cached = load_cached(host).await;
     if !force
         && cached.schema == SCHEMA
         && cached.fetched
         && all_present(&cached, providers)
     {
-        return cached;
+        return (cached, false);
     }
     let Some(raw) = fetch_raw(host).await else {
-        return cached;
+        return (cached, false);
     };
     let catalog = extract(&raw, providers);
+    let updated = catalog != cached;
     save_cached(host, &catalog).await;
-    catalog
+    host.cache().set(catalog.clone());
+    (catalog, updated)
 }
 
 pub(crate) fn lookup(

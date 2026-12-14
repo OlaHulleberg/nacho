@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on};
-use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
+use crate::manifest::{ID, PROVIDES, REFRESH_LIMITS_TOPIC, REQUIRES, VERSION};
 
 #[derive(Clone, Copy)]
 struct WasmHost {
@@ -54,6 +54,7 @@ impl NachoPlugin for UsagePlugin {
         let _ = ctx.provide_service(services::USAGE)?;
         let _ = ctx.subscribe(topics::USAGE_RECORDED)?;
         let _ = ctx.subscribe(topics::USAGE_UPDATED)?;
+        let _ = ctx.subscribe(REFRESH_LIMITS_TOPIC)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)
     }
