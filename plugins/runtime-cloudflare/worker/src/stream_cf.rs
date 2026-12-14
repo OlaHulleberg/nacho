@@ -48,7 +48,16 @@ impl ActiveRun {
     }
 
     fn send(&mut self, frame: &Value) {
+        if self.sinks.is_empty() {
+            return;
+        }
         let bytes = sse_frame(frame);
+        if self.sinks.len() == 1 {
+            if self.sinks[0].try_send(Ok(bytes)).is_err() {
+                self.sinks.clear();
+            }
+            return;
+        }
         self.sinks
             .retain_mut(|tx| tx.try_send(Ok(bytes.clone())).is_ok());
     }

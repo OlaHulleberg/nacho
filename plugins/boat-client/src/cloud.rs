@@ -1,12 +1,37 @@
 use crate::host::{Host, HostError};
+use crate::lease::now_epoch_ms;
 use crate::{Connection, store};
+use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::{services, topics};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+const PROBE_CACHE_NS: &str = "boat_cloud_probe";
+const PROBE_CACHE_TTL_MS: u64 = 30_000;
+const PROBE_REFRESH_DELAY_MS: u64 = 10;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedProbe {
+    probed_at_ms: u64,
+    descriptor: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeMode {
+    Cached,
+    Boot,
+    Fresh,
+}
 
 pub fn runtime_changed(topic: &str, data: &Value) -> bool {
     topic == topics::UI_UPDATED
-        && (data["kind"] == "runtimes"
-            || (data["kind"] == "runtime" && data["pool_changed"] == true))
+        && (data["kind"] == "runtimes" || pool_changed(topic, data))
+}
+
+pub fn pool_changed(topic: &str, data: &Value) -> bool {
+    topic == topics::UI_UPDATED
+        && data["kind"] == "runtime"
+        && data["pool_changed"] == true
 }
 
 pub struct Pool {
@@ -15,6 +40,10 @@ pub struct Pool {
 }
 
 impl Pool {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     async fn discover(host: &impl Host) -> Option<Self> {
         if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
             return None;
@@ -69,7 +98,7 @@ impl Pool {
         if !local_config.await?.api_key.trim().is_empty() {
             return Ok(None);
         }
-        Ok(pool.probe(host, registry).await.map(|_| pool))
+        Ok(pool.probe_cached(host, registry, ProbeMode::Cached, None).await.map(|_| pool))
     }
 
     pub async fn call(
@@ -89,7 +118,57 @@ impl Pool {
     }
 
     pub async fn ready_descriptor(host: &impl Host, registry: &str) -> Option<Value> {
-        Self::discover(host).await?.probe(host, registry).await
+        Self::discover(host)
+            .await?
+            .probe_cached(host, registry, ProbeMode::Cached, None)
+            .await
+    }
+
+    pub async fn ready_descriptor_with_mode(
+        host: &impl Host,
+        registry: &str,
+        mode: ProbeMode,
+        refresh: Option<(&str, &str)>,
+    ) -> Option<Value> {
+        Self::discover(host)
+            .await?
+            .probe_cached(host, registry, mode, refresh)
+            .await
+    }
+
+    fn cache_key(&self, registry: &str) -> String {
+        format!("{}:{}:{registry}", self.id, self.selected)
+    }
+
+    async fn probe_cached(
+        &self,
+        host: &impl Host,
+        registry: &str,
+        mode: ProbeMode,
+        refresh: Option<(&str, &str)>,
+    ) -> Option<Value> {
+        let key = self.cache_key(registry);
+        let now = now_epoch_ms();
+        if mode != ProbeMode::Fresh
+            && let Some(cached) = read_cached_probe(host, &key).await
+        {
+            let fresh = cached.probed_at_ms > 0
+                && now
+                    .checked_sub(cached.probed_at_ms)
+                    .is_some_and(|age| age < PROBE_CACHE_TTL_MS);
+            if fresh {
+                return cached.descriptor;
+            }
+            if mode == ProbeMode::Boot {
+                if let Some((owner, topic)) = refresh {
+                    schedule_probe_refresh(host, owner, topic).await;
+                }
+                return cached.descriptor;
+            }
+        }
+        let descriptor = self.probe(host, registry).await;
+        write_cached_probe(host, &key, now, descriptor.clone()).await;
+        descriptor
     }
 
     async fn probe(&self, host: &impl Host, registry: &str) -> Option<Value> {
@@ -109,4 +188,37 @@ impl Pool {
         (descriptor["readiness"] == "ready" && descriptor["enabled"] != false)
             .then(|| descriptor.clone())
     }
+}
+
+async fn read_cached_probe(host: &impl Host, key: &str) -> Option<CachedProbe> {
+    store::get::<CachedProbe, _>(host, PROBE_CACHE_NS, key)
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn write_cached_probe(
+    host: &impl Host,
+    key: &str,
+    probed_at_ms: u64,
+    descriptor: Option<Value>,
+) {
+    let entry = CachedProbe {
+        probed_at_ms,
+        descriptor,
+    };
+    let _ = store::put(host, PROBE_CACHE_NS, key, &entry).await;
+}
+
+async fn schedule_probe_refresh(host: &impl Host, owner: &str, topic: &str) {
+    let req = ScheduleTimerReq {
+        timer_id: Some(topic.to_owned()),
+        delay_ms: PROBE_REFRESH_DELAY_MS,
+        topic: topic.to_owned(),
+        payload: Value::Null,
+        owner_plugin_id: owner.to_owned(),
+    };
+    let _ = host
+        .call(services::TIMER, "schedule", json!(req))
+        .await;
 }

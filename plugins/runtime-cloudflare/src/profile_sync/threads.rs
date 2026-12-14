@@ -1,7 +1,28 @@
-use super::replay::{cursor, cursor_key};
+use super::replay::cursor_key;
 use super::*;
 use collections::{list, write};
 use nacho_contracts::session::SessionMeta;
+
+pub(super) struct ThreadLookup {
+    runtime_threads: Rows,
+    sessions: Rows,
+    cursors: Rows,
+}
+
+impl ThreadLookup {
+    fn conflicts(&self, id: &str) -> bool {
+        match self.runtime_threads.get(id) {
+            Some(runtime) => *runtime != RUNTIME_ID,
+            None => self.sessions.contains_key(id),
+        }
+    }
+
+    fn cursor(&self, source: &str, id: &str) -> Option<u64> {
+        self.cursors
+            .get(&cursor_key(source, id))
+            .and_then(Value::as_u64)
+    }
+}
 
 fn rank(row: &Value) -> u8 {
     match row["title_source"].as_str() {
@@ -11,8 +32,16 @@ fn rank(row: &Value) -> u8 {
     }
 }
 
-async fn sequence(host: &impl Host, state: &Baseline, id: &str) -> Result<u64, HostError> {
-    if let Some(seq) = cursor(host, &state.source, id).await? {
+async fn sequence(
+    host: &impl Host,
+    state: &Baseline,
+    cursors: &Rows,
+    id: &str,
+) -> Result<u64, HostError> {
+    if let Some(seq) = cursors
+        .get(&cursor_key(&state.source, id))
+        .and_then(Value::as_u64)
+    {
         return Ok(seq);
     }
     if state.hashes.contains_key(&format!("thread:{id}")) {
@@ -33,29 +62,44 @@ pub(super) async fn snapshot(
     state: &Baseline,
     rows: &mut Rows,
 ) -> Result<(), HostError> {
-    let mut sessions = list(host, "sessions").await?;
+    let _ = snapshot_with_lookup(host, state, rows).await?;
+    Ok(())
+}
+
+pub(super) async fn snapshot_with_lookup(
+    host: &impl Host,
+    state: &Baseline,
+    rows: &mut Rows,
+) -> Result<ThreadLookup, HostError> {
+    let sessions = list(host, "sessions").await?;
     let models = list(host, "thread_model").await?;
-    for (id, runtime) in list(host, "runtime_threads").await? {
-        if runtime != RUNTIME_ID {
+    let runtime_threads = list(host, "runtime_threads").await?;
+    let cursors = list(host, "remote_event_cursor").await?;
+    for (id, runtime) in &runtime_threads {
+        if *runtime != RUNTIME_ID {
             continue;
         }
-        let Some(meta) = sessions.remove(&id) else {
+        let Some(meta) = sessions.get(id) else {
             continue;
         };
-        let mut row = json!(decode::<SessionMeta>(meta)?);
+        let mut row = json!(decode::<SessionMeta>(meta.clone())?);
         row.as_object_mut().ok_or_else(invalid)?.remove("id");
         row["session_id"] = json!(id);
-        row["runtime_id"] = runtime;
-        row["model_json"] = json!(models.get(&id).map(Value::to_string));
+        row["runtime_id"] = runtime.clone();
+        row["model_json"] = json!(models.get(id).map(Value::to_string));
         row["project_id"] = rows
             .get(&format!("projects:session:{id}"))
             .cloned()
             .unwrap_or_default();
         row["deleted"] = json!(false);
-        row["last_seq"] = json!(sequence(host, state, &id).await?);
+        row["last_seq"] = json!(sequence(host, state, &cursors, id).await?);
         rows.insert(format!("thread:{id}"), row);
     }
-    Ok(())
+    Ok(ThreadLookup {
+        runtime_threads,
+        sessions,
+        cursors,
+    })
 }
 
 pub(super) fn deletion(id: &str) -> Value {
@@ -94,20 +138,12 @@ fn merge(row: &mut Value, local: &Value, dirty: bool) {
     }
 }
 
-async fn conflicts(host: &impl Host, id: &str) -> Result<bool, HostError> {
-    match store::get::<Value, _>(host, "runtime_threads", id).await? {
-        Some(runtime) => Ok(runtime != RUNTIME_ID),
-        None => Ok(store::get::<Value, _>(host, "sessions", id)
-            .await?
-            .is_some()),
-    }
-}
-
 pub(super) async fn apply(
     host: &impl Host,
     state: &mut Baseline,
     mut row: Value,
     local: &Rows,
+    lookup: &ThreadLookup,
 ) -> Result<(), HostError> {
     let id = field(&row, "session_id")?.to_owned();
     if row["runtime_id"] != RUNTIME_ID
@@ -117,7 +153,7 @@ pub(super) async fn apply(
         return Err(invalid());
     }
     let key = format!("thread:{id}");
-    if !local.contains_key(&key) && conflicts(host, &id).await? {
+    if !local.contains_key(&key) && lookup.conflicts(&id) {
         return Ok(());
     }
     let last = row["last_seq"].as_u64().ok_or_else(invalid)?;
@@ -150,7 +186,7 @@ pub(super) async fn apply(
         state.hashes.remove(&format!("projects:session:{id}"));
         return Ok(());
     }
-    if last > cursor(host, &state.source, &id).await?.unwrap_or_default() {
+    if last > lookup.cursor(&state.source, &id).unwrap_or_default() {
         state.replay.insert(id.clone(), (updated, last));
     }
     row["id"] = json!(id);

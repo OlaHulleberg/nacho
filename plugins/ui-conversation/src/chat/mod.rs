@@ -8,7 +8,7 @@ use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
 use nacho_contracts::runtime::RuntimeTarget;
 use nacho_contracts::services;
 use nacho_contracts::session::{GetEventsReq, GetEventsRes, ListSessionsRes, SessionEvent, SessionMeta, TitleSource};
-use nacho_contracts::storage::{KvGetReq, KvGetRes};
+use nacho_contracts::storage::{KvGetReq, KvGetRes, LogTailReq};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, Justify, LayoutTransition, NodeStyle, SuggestGroup,
@@ -35,10 +35,12 @@ pub(crate) const SETUP_MESSAGE: &str = "Draft kept. Connect a model, then return
 struct CachedEventUi {
     session_id: String,
     fingerprint: (usize, u64),
+    tail_fp: Option<(usize, u64)>,
     providers_fp: u64,
     has_events: bool,
     files: BTreeMap<String, usize>,
     nodes: Vec<UiNode>,
+    raw: Vec<u8>,
 }
 
 enum LoadedEvents {
@@ -46,6 +48,7 @@ enum LoadedEvents {
     Cached {
         session_id: String,
         fingerprint: (usize, u64),
+        tail_fp: Option<(usize, u64)>,
         providers_fp: u64,
         has_events: bool,
         files: BTreeMap<String, usize>,
@@ -55,6 +58,8 @@ enum LoadedEvents {
     Fresh {
         session_id: String,
         fingerprint: (usize, u64),
+        tail_fp: Option<(usize, u64)>,
+        raw: Vec<u8>,
         events: Vec<SessionEvent>,
     },
 }
@@ -81,7 +86,16 @@ impl LoadedEvents {
     fn fingerprint(&self) -> (usize, u64) {
         match self {
             Self::Empty => (0, 0),
-            Self::Cached { fingerprint, .. } | Self::Fresh { fingerprint, .. } => *fingerprint,
+            Self::Cached {
+                fingerprint,
+                tail_fp,
+                ..
+            }
+            | Self::Fresh {
+                fingerprint,
+                tail_fp,
+                ..
+            } => tail_fp.unwrap_or(*fingerprint),
         }
     }
 
@@ -96,6 +110,7 @@ impl LoadedEvents {
             Self::Cached {
                 session_id,
                 fingerprint,
+                tail_fp,
                 providers_fp,
                 has_events,
                 files: cached_files,
@@ -110,16 +125,20 @@ impl LoadedEvents {
                 store_events_cache(CachedEventUi {
                     session_id,
                     fingerprint,
+                    tail_fp,
                     providers_fp: pfp,
                     has_events,
                     files: files.clone(),
                     nodes: built.clone(),
+                    raw,
                 });
                 built
             }
             Self::Fresh {
                 session_id,
                 fingerprint,
+                tail_fp,
+                raw,
                 events,
             } => {
                 let has_events = !events.is_empty();
@@ -127,10 +146,12 @@ impl LoadedEvents {
                 store_events_cache(CachedEventUi {
                     session_id,
                     fingerprint,
+                    tail_fp,
                     providers_fp: pfp,
                     has_events,
                     files: files.clone(),
                     nodes: built.clone(),
+                    raw,
                 });
                 built
             }
@@ -327,24 +348,34 @@ pub(crate) async fn stage_with_frame_info<H: Host>(
         has_pending: inputs.pending.is_some(),
         running: inputs.running,
     };
-    let (stream_draft, exec_draft) = load_live_drafts(host, &studio, inputs.running).await;
     let has_messages =
         inputs.loaded_events.has_events() || inputs.pending.is_some() || inputs.running;
-    let (files, git) = load_thread_extras(host, &studio, &inputs.projects, has_messages).await?;
-    let (header_extra, composer_top) = join2(
-        shell_slot(host, "header_extra"),
-        shell_slot(host, "composer_top"),
-    )
-    .await;
-    let drawer_nodes = if has_messages
+    let load_drawer = has_messages
         && studio.selected_session_id.is_some()
         && !studio.focused()
-        && is_drawer_open(&studio.drawer)
-    {
-        shell_slot(host, "right_drawer").await
-    } else {
-        Vec::new()
-    };
+        && is_drawer_open(&studio.drawer);
+    let (((stream_draft, exec_draft), extras), ((header_extra, composer_top), drawer_nodes)) =
+        join2(
+            join2(
+                load_live_drafts(host, &studio, inputs.running),
+                load_thread_extras(host, &studio, &inputs.projects, has_messages),
+            ),
+            join2(
+                join2(
+                    shell_slot(host, "header_extra"),
+                    shell_slot(host, "composer_top"),
+                ),
+                async {
+                    if load_drawer {
+                        shell_slot(host, "right_drawer").await
+                    } else {
+                        Vec::new()
+                    }
+                },
+            ),
+        )
+        .await;
+    let (files, git) = extras?;
     let live = LiveDraftState {
         phase: if inputs.running || inputs.pending.is_some() {
             LivePhase::Running
@@ -536,11 +567,30 @@ pub(crate) async fn reload_live_drafts_if_running<H: Host>(
     })
 }
 
+async fn tail_fingerprint<H: Host>(host: &H, session_id: &str) -> Option<(usize, u64)> {
+    let req = LogTailReq {
+        stream: format!("session:{session_id}"),
+        limit: 1,
+    };
+    let input = serde_json::to_vec(&req).ok()?;
+    let raw = host
+        .call_bytes(services::STORAGE, "log_tail", input)
+        .await
+        .ok()?;
+    if raw.len() <= 16 {
+        return None;
+    }
+    Some((raw.len(), fnv1a_64(&raw)))
+}
+
 #[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
 pub(crate) async fn events_fingerprint<H: Host>(host: &H, session_id: Option<&str>) -> (usize, u64) {
     let Some(sid) = session_id else {
         return (0, 0);
     };
+    if let Some(fp) = tail_fingerprint(host, sid).await {
+        return fp;
+    }
     let request = GetEventsReq {
         session_id: sid.to_owned(),
         after_seq: 0,
@@ -615,29 +665,42 @@ fn stage_body(main: Vec<UiNode>, drawer_nodes: Vec<UiNode>) -> UiNode {
     )
 }
 
+#[derive(Deserialize)]
+struct FileStoreStatusRes {
+    #[serde(default)]
+    active_services: Vec<String>,
+    #[serde(default)]
+    plugins: Vec<FileStorePluginEntry>,
+}
+
+#[derive(Deserialize)]
+struct FileStorePluginEntry {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    provides: Vec<String>,
+}
+
 async fn file_store_active<H: Host>(host: &H) -> bool {
-    let Ok(value) = host
-        .call(services::KERNEL_CONTROL, "status", Value::Null)
-        .await
+    let Ok(status) = call_json::<_, _, FileStoreStatusRes>(
+        host,
+        services::KERNEL_CONTROL,
+        "status",
+        &Value::Null,
+    )
+    .await
     else {
         return false;
     };
-    value
-        .get("plugins")
-        .and_then(Value::as_array)
-        .is_some_and(|plugins| {
-            plugins.iter().any(|plugin| {
-                plugin.get("state").and_then(Value::as_str) == Some("Active")
-                    && plugin
-                        .get("provides")
-                        .and_then(Value::as_array)
-                        .is_some_and(|provides| {
-                            provides
-                                .iter()
-                                .any(|svc| svc.as_str() == Some(services::FILE_STORE))
-                        })
-            })
-        })
+    if !status.active_services.is_empty() {
+        return status
+            .active_services
+            .iter()
+            .any(|svc| svc == services::FILE_STORE);
+    }
+    status.plugins.iter().any(|plugin| {
+        plugin.state == "Active" && plugin.provides.iter().any(|svc| svc == services::FILE_STORE)
+    })
 }
 
 async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
@@ -653,6 +716,12 @@ async fn load_events<H: Host>(
     let Some(session_id) = studio.selected_session_id.clone() else {
         return Ok(LoadedEvents::Empty);
     };
+    let tail_fp = tail_fingerprint(host, &session_id).await;
+    if tail_fp.is_some()
+        && let Some(cached) = cached_events_by_tail(&session_id, tail_fp)
+    {
+        return Ok(cached);
+    }
     let request = GetEventsReq {
         session_id: session_id.clone(),
         after_seq: 0,
@@ -665,28 +734,57 @@ async fn load_events<H: Host>(
         return Ok(LoadedEvents::Empty);
     };
     let fingerprint = (raw.len(), fnv1a_64(&raw));
-    {
-        let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = guard.as_ref()
-            && cached.session_id == session_id
-            && cached.fingerprint == fingerprint
-        {
-            return Ok(LoadedEvents::Cached {
-                session_id,
-                fingerprint,
-                providers_fp: cached.providers_fp,
-                has_events: cached.has_events,
-                files: cached.files.clone(),
-                nodes: cached.nodes.clone(),
-                raw,
-            });
-        }
+    if let Some(cached) = cached_events_by_raw(&session_id, fingerprint, tail_fp, &raw) {
+        return Ok(cached);
     }
     let events = parse_events_bytes(&raw);
     Ok(LoadedEvents::Fresh {
         session_id,
         fingerprint,
+        tail_fp,
+        raw,
         events,
+    })
+}
+
+fn cached_events_by_tail(session_id: &str, tail_fp: Option<(usize, u64)>) -> Option<LoadedEvents> {
+    let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let cached = guard.as_ref()?;
+    if cached.session_id != session_id || cached.tail_fp != tail_fp {
+        return None;
+    }
+    Some(LoadedEvents::Cached {
+        session_id: session_id.to_owned(),
+        fingerprint: cached.fingerprint,
+        tail_fp: cached.tail_fp,
+        providers_fp: cached.providers_fp,
+        has_events: cached.has_events,
+        files: cached.files.clone(),
+        nodes: cached.nodes.clone(),
+        raw: cached.raw.clone(),
+    })
+}
+
+fn cached_events_by_raw(
+    session_id: &str,
+    fingerprint: (usize, u64),
+    tail_fp: Option<(usize, u64)>,
+    raw: &[u8],
+) -> Option<LoadedEvents> {
+    let guard = events_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let cached = guard.as_ref()?;
+    if cached.session_id != session_id || cached.fingerprint != fingerprint {
+        return None;
+    }
+    Some(LoadedEvents::Cached {
+        session_id: session_id.to_owned(),
+        fingerprint,
+        tail_fp,
+        providers_fp: cached.providers_fp,
+        has_events: cached.has_events,
+        files: cached.files.clone(),
+        nodes: cached.nodes.clone(),
+        raw: raw.to_vec(),
     })
 }
 

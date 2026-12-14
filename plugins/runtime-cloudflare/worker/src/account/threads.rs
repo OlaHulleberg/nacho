@@ -91,13 +91,17 @@ impl Thread {
 }
 
 impl Db {
-    fn write_thread(&self, t: &Thread) -> Result<()> {
+    fn write_thread(&self, t: &Thread, next_rev: Option<i64>) -> Result<()> {
+        let rev = match next_rev {
+            Some(rev) => rev,
+            None => self.rev()? + 1,
+        };
         let source = json!(t.title_source);
         let kind = json!(t.kind);
         self.rows(
             "INSERT INTO threads(session_id,title,title_source,kind,parent_session_id,forked_from_seq,
             runtime_id,project_id,model_json,last_seq,archived,deleted,created_at_ms,updated_at_ms,rev)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT rev+1 FROM sync_meta))
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(session_id) DO UPDATE SET title=excluded.title,title_source=excluded.title_source,
             kind=excluded.kind,parent_session_id=excluded.parent_session_id,forked_from_seq=excluded.forked_from_seq,
             runtime_id=excluded.runtime_id,project_id=excluded.project_id,model_json=excluded.model_json,
@@ -118,12 +122,25 @@ impl Db {
                 i64::from(t.deleted).into(),
                 t.created_at_ms.into(),
                 t.updated_at_ms.into(),
+                rev.into(),
             ],
         )?;
-        self.advance()
+        if next_rev.is_none() {
+            self.set_rev(rev)?;
+        }
+        Ok(())
     }
 
-    pub fn upsert(&self, mut next: Thread, index: Option<(String, bool)>) -> Result<bool> {
+    pub fn upsert(&self, next: Thread, index: Option<(String, bool)>) -> Result<bool> {
+        self.upsert_at(next, index, None)
+    }
+
+    pub(super) fn upsert_at(
+        &self,
+        mut next: Thread,
+        index: Option<(String, bool)>,
+        next_rev: Option<i64>,
+    ) -> Result<bool> {
         if !next.valid() {
             return Err(INVALID);
         }
@@ -153,7 +170,7 @@ impl Db {
             next = merged;
             refresh = next.title != previous.0 || next.deleted != previous.1 || body.is_some();
         }
-        self.write_thread(&next)?;
+        self.write_thread(&next, next_rev)?;
         if refresh {
             self.refresh_index(&next, body)?;
         }

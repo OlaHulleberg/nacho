@@ -1,6 +1,6 @@
 use nacho_boat_client::{
     Connection,
-    cloud::Pool,
+    cloud::{Pool, ProbeMode},
     http::{boat_json, is_stopping_conflict_error, resume_sandbox, stop_sandbox},
     lease::now_epoch_ms,
     ownership::{ResumeBoundReq, Scope},
@@ -101,10 +101,12 @@ struct BoatAcpVmState {
     identity: Option<provision::Identity>,
 }
 
+pub(crate) const PROBE_REFRESH_TOPIC: &str = "acp_host_boat.cloud_probe_refresh";
+
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let cfg = load_effective_config(host).await?;
     onboarding::register(host).await;
-    register_host(host, &cfg).await
+    register_host_with_mode(host, &cfg, None, ProbeMode::Boot).await
 }
 
 pub(crate) async fn handle_event(
@@ -112,11 +114,15 @@ pub(crate) async fn handle_event(
     topic: &str,
     data: Value,
 ) -> Result<(), HostError> {
-    if topic == nacho_boat_client::CONNECTION_CHANGED
-        || nacho_boat_client::cloud::runtime_changed(topic, &data)
+    if topic == PROBE_REFRESH_TOPIC
+        || topic == nacho_boat_client::CONNECTION_CHANGED
+        || nacho_boat_client::cloud::pool_changed(topic, &data)
     {
         let cfg = load_effective_config(host).await?;
-        register_host(host, &cfg).await?;
+        register_host_with_mode(host, &cfg, None, ProbeMode::Fresh).await?;
+    } else if nacho_boat_client::cloud::runtime_changed(topic, &data) {
+        let cfg = load_effective_config(host).await?;
+        register_host_with_mode(host, &cfg, None, ProbeMode::Cached).await?;
     }
     Ok(())
 }
@@ -287,7 +293,7 @@ async fn action_sleep_now<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 
 async fn refresh_registration<H: Host>(host: &H) -> Result<Value, HostError> {
     let cfg = load_effective_config(host).await?;
-    register_host(host, &cfg).await?;
+    register_host_with_mode(host, &cfg, None, ProbeMode::Fresh).await?;
     emit_updated(host).await?;
     Ok(Value::Null)
 }
@@ -1458,7 +1464,7 @@ async fn require_config<H: Host>(host: &H) -> Result<BoatAcpConfig, HostError> {
 }
 
 async fn register_host<H: Host>(host: &H, cfg: &BoatAcpConfig) -> Result<(), HostError> {
-    register_host_with_detail(host, cfg, None).await
+    register_host_with_mode(host, cfg, None, ProbeMode::Cached).await
 }
 
 async fn register_host_with_detail<H: Host>(
@@ -1466,9 +1472,19 @@ async fn register_host_with_detail<H: Host>(
     cfg: &BoatAcpConfig,
     detail_override: Option<String>,
 ) -> Result<(), HostError> {
+    register_host_with_mode(host, cfg, detail_override, ProbeMode::Cached).await
+}
+
+async fn register_host_with_mode<H: Host>(
+    host: &H,
+    cfg: &BoatAcpConfig,
+    detail_override: Option<String>,
+    mode: ProbeMode,
+) -> Result<(), HostError> {
     let local = !cfg.api_key.trim().is_empty();
+    let refresh = (mode == ProbeMode::Boot).then_some((ID, PROBE_REFRESH_TOPIC));
     let cloud = !local
-        && Pool::ready_descriptor(host, services::ACP_REMOTE)
+        && Pool::ready_descriptor_with_mode(host, services::ACP_REMOTE, mode, refresh)
             .await
             .is_some();
     let ready = local || cloud;

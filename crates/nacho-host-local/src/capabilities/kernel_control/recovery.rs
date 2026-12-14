@@ -2,14 +2,14 @@ use super::*;
 
 impl KernelControlPlugin {
     pub(crate) async fn apply_persisted_wasm(&self) {
-        let records = load_persisted_records(&self.kernel).await;
+        let records = load_persisted_records(&self.kernel, self.storage.as_deref()).await;
         let meta = sync_persisted_meta_on_boot(&self.kernel, &records).await;
         set_persisted_cache(&self.persisted_cache, meta);
         if records.is_empty() {
             return;
         }
         let mut tasks: JoinSet<CompileOutcome> = JoinSet::new();
-        let permits = Arc::new(Semaphore::new(4));
+        let permits = Arc::new(Semaphore::new(wasm_parallelism()));
         let mut saved = BTreeMap::new();
         for rec in records {
             let kernel = self.kernel.clone();
@@ -81,13 +81,6 @@ async fn restore(
     loader: Option<&Arc<WasmtimeLoader>>,
     rec: &StoredWasmRecord,
 ) -> Result<Arc<dyn PluginInstance>, KernelError> {
-    let bytes = decode_wasm(&rec.wasm_base64)?;
-    if bytes.len() as u64 != rec.size_bytes || sha256_hex(&bytes) != rec.sha256 {
-        return Err(KernelError::plugin(
-            "corrupt_override",
-            "size or checksum mismatch",
-        ));
-    }
     if rec
         .contracts_version
         .as_deref()
@@ -98,6 +91,21 @@ async fn restore(
             "host contracts changed",
         ));
     }
+    let encoded = rec.wasm_base64.clone();
+    let expected_size = rec.size_bytes;
+    let expected_sha = rec.sha256.clone();
+    let bytes = tokio::task::spawn_blocking(move || {
+        let bytes = decode_wasm(&encoded)?;
+        if bytes.len() as u64 != expected_size || sha256_hex(&bytes) != expected_sha {
+            return Err(KernelError::plugin(
+                "corrupt_override",
+                "size or checksum mismatch",
+            ));
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|err| KernelError::Loader(format!("wasm decode task failed: {err}")))??;
     let instance = load_wasm_instance(kernel, loader, &bytes).await?;
     let actual = instance.describe().id;
     if actual != rec.plugin_id {

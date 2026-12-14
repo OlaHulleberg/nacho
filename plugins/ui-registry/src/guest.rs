@@ -58,11 +58,13 @@ impl UiRegistryPlugin {
     fn record_op(&self, host: &WasmHost, op: SyncOp) {
         let snapshot_journal = {
             let mut state = self.lock_state();
+            if !state.cache.apply_sync_op(&op) {
+                return;
+            }
             if state.journal.epoch == 0 {
                 let prev = block_on(load_journal(host)).map_or(0, |j| j.epoch);
                 state.journal = SyncJournal::reset(prev);
             }
-            state.cache.apply_sync_op(&op);
             state.journal.record(op);
             state.cursor.epoch = state.journal.epoch;
             state.cursor.seq = state.journal.seq;

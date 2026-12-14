@@ -73,8 +73,11 @@ impl NachoSessionDo {
                 fallback_title: turn.fallback_title,
                 ..Default::default()
             };
-            account::publish(env.clone(), sql.clone(), sid.clone(), start).await;
-            let (frame, output) = run_loop_frame(&kernel, turn.method, turn.payload).await;
+            let (_, (frame, output)) = futures_util::future::join(
+                account::publish(env.clone(), sql.clone(), sid.clone(), start),
+                run_loop_frame(&kernel, turn.method, turn.payload),
+            )
+            .await;
             hub.finish_turn(&sid, &frame);
             drop(guard);
             drop(heartbeat);

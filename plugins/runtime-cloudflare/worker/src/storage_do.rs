@@ -251,13 +251,9 @@ impl DoSqliteStoragePlugin {
     fn log_append(&self, req: storage::LogAppendReq) -> Result<storage::LogAppendRes, KernelError> {
         let data = encode(&req.data)?;
         let stream = req.stream;
-        self.exec(
-            "INSERT INTO logs (stream, seq, data) VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM logs WHERE stream = ?), ?)",
-            vec![stream.clone().into(), stream.clone().into(), data.into()],
-        )?;
         let rows: Vec<SeqRow> = self.rows(
-            "SELECT COALESCE(MAX(seq), 0) AS seq FROM logs WHERE stream = ?",
-            vec![stream.clone().into()],
+            "INSERT INTO logs (stream, seq, data) VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM logs WHERE stream = ?), ?) RETURNING seq",
+            vec![stream.clone().into(), stream.into(), data.into()],
         )?;
         let seq = rows.first().map_or(0, |row| row.seq) as u64;
         Ok(storage::LogAppendRes { seq })

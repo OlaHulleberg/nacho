@@ -8,9 +8,10 @@ use nacho_contracts::topics;
 use nacho_contracts::ui::{UiNode, UiSurface};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
-use crate::host::{Host, HostError, call_json, call_void, encode};
+use crate::host::{Host, HostError, call_json, call_void, encode, join2};
 use crate::state;
 
 pub(crate) const NS_SLOT_PROVIDERS: &str = "ui_shell_slot_providers";
@@ -188,12 +189,28 @@ async fn emit_extensions_updated<H: Host>(host: &H) -> Result<(), HostError> {
 }
 
 pub(crate) async fn list_extensions<H: Host>(host: &H) -> Result<ListExtensionsRes, HostError> {
-    let active = active_plugins(host).await;
-    let mut views: Vec<ViewExtension> = list_records(host, NS_VIEWS).await?;
-    let mut settings: Vec<SettingsSectionExtension> = list_records(host, NS_SETTINGS).await?;
-    let mut drawers: Vec<DrawerTabExtension> = list_records(host, NS_DRAWERS).await?;
-    let mut providers: Vec<SlotProvider> = list_records(host, NS_SLOT_PROVIDERS).await?;
-    let mut surfaces: Vec<SlotSurface> = list_records(host, NS_SLOT_SURFACES).await?;
+    let (((active, views), (settings, drawers)), (providers, surfaces)) = join2(
+        join2(
+            join2(
+                active_plugins(host),
+                list_records::<_, ViewExtension>(host, NS_VIEWS),
+            ),
+            join2(
+                list_records::<_, SettingsSectionExtension>(host, NS_SETTINGS),
+                list_records::<_, DrawerTabExtension>(host, NS_DRAWERS),
+            ),
+        ),
+        join2(
+            list_records::<_, SlotProvider>(host, NS_SLOT_PROVIDERS),
+            list_records::<_, SlotSurface>(host, NS_SLOT_SURFACES),
+        ),
+    )
+    .await;
+    let mut views = views?;
+    let mut settings = settings?;
+    let mut drawers = drawers?;
+    let mut providers = providers?;
+    let mut surfaces = surfaces?;
 
     if let Some(active) = active {
         views.retain(|x| active.contains(&x.plugin_id));
@@ -244,10 +261,20 @@ pub(crate) struct CachedSlotMeta {
 }
 
 pub(crate) async fn load_slot_meta<H: Host>(host: &H) -> Result<CachedSlotMeta, HostError> {
-    let active = active_plugins(host).await;
-    let mut views: Vec<ViewExtension> = list_records(host, NS_VIEWS).await?;
-    let mut providers: Vec<SlotProvider> = list_records(host, NS_SLOT_PROVIDERS).await?;
-    let mut surfaces: Vec<SlotSurface> = list_records(host, NS_SLOT_SURFACES).await?;
+    let ((active, views), (providers, surfaces)) = join2(
+        join2(
+            active_plugins(host),
+            list_records::<_, ViewExtension>(host, NS_VIEWS),
+        ),
+        join2(
+            list_records::<_, SlotProvider>(host, NS_SLOT_PROVIDERS),
+            list_records::<_, SlotSurface>(host, NS_SLOT_SURFACES),
+        ),
+    )
+    .await;
+    let mut views = views?;
+    let mut providers = providers?;
+    let mut surfaces = surfaces?;
     if let Some(active) = active {
         views.retain(|x| active.contains(&x.plugin_id));
         providers.retain(|x| active.contains(&x.plugin_id));
@@ -338,7 +365,7 @@ async fn invoke_slot_providers<H: Host>(
                     input: json!({ "slot": provider.slot }),
                 })
                 .collect();
-            if let Ok(results) = call_json::<_, _, Vec<Result<Value, String>>>(
+            if let Ok(results) = call_json::<_, _, Vec<Result<Box<RawValue>, String>>>(
                 host,
                 services::KERNEL_CONTROL,
                 "call_parallel",
@@ -349,7 +376,7 @@ async fn invoke_slot_providers<H: Host>(
             {
                 return results
                     .into_iter()
-                    .map(|res| res.ok().and_then(|val| serde_json::from_value(val).ok()))
+                    .map(|res| res.ok().and_then(|raw| serde_json::from_str(raw.get()).ok()))
                     .collect();
             }
             let mut out = Vec::with_capacity(many.len());
@@ -380,11 +407,10 @@ fn order_ext(left_ord: i32, left_id: &str, right_ord: i32, right_id: &str) -> Or
 }
 
 async fn active_plugins<H: Host>(host: &H) -> Option<BTreeSet<String>> {
-    let status = host
-        .call(services::KERNEL_CONTROL, "status", Value::Null)
-        .await
-        .ok()?;
-    let parsed: KernelStatusRes = serde_json::from_value(status).ok()?;
+    let parsed: KernelStatusRes =
+        call_json(host, services::KERNEL_CONTROL, "status", &Value::Null)
+            .await
+            .ok()?;
     Some(
         parsed
             .plugins

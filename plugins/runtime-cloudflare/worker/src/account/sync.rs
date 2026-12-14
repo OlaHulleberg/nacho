@@ -136,10 +136,10 @@ impl Db {
         Ok(row["n"].clone())
     }
 
-    fn config(&self, item: Config, author: &str) -> Result<bool> {
+    fn config_at(&self, item: Config, author: &str, rev: i64) -> Result<bool> {
         let rows = self.rows(
             "INSERT INTO config_items(collection,item_key,value_json,updated_at_ms,updated_by,rev)
-            VALUES(?,?,?,?,?,(SELECT rev+1 FROM sync_meta))
+            VALUES(?,?,?,?,?,?)
             ON CONFLICT(collection,item_key) DO UPDATE SET value_json=excluded.value_json,
             updated_at_ms=excluded.updated_at_ms,updated_by=excluded.updated_by,rev=excluded.rev
             WHERE excluded.updated_at_ms >= config_items.updated_at_ms RETURNING rev",
@@ -149,13 +149,10 @@ impl Db {
                 item.value_json.into(),
                 item.updated_at_ms.into(),
                 author.into(),
+                rev.into(),
             ],
         )?;
-        if rows.is_empty() {
-            return Ok(false);
-        }
-        self.advance()?;
-        Ok(true)
+        Ok(!rows.is_empty())
     }
 
     pub fn push(&self, push: Push, device: Option<&str>) -> Result<Value> {
@@ -167,14 +164,26 @@ impl Db {
         if !push.valid() {
             return Err(INVALID);
         }
+        let start_rev = self.rev()?;
+        let mut rev = start_rev;
         let mut config = 0;
         let mut threads = 0;
+        let author = device.unwrap_or("legacy");
         for item in push.config_items {
-            config += usize::from(self.config(item, device.unwrap_or("legacy"))?);
+            if self.config_at(item, author, rev + 1)? {
+                rev += 1;
+                config += 1;
+            }
         }
         for thread in push.threads {
-            threads += usize::from(self.upsert(thread, None)?);
+            if self.upsert_at(thread, None, Some(rev + 1))? {
+                rev += 1;
+                threads += 1;
+            }
         }
-        Ok(json!({"rev":self.rev()?,"applied_config":config,"applied_threads":threads}))
+        if rev > start_rev {
+            self.set_rev(rev)?;
+        }
+        Ok(json!({"rev":rev,"applied_config":config,"applied_threads":threads}))
     }
 }

@@ -114,29 +114,37 @@ impl RegistryCache {
         }
     }
 
-    pub(crate) fn apply_sync_op(&mut self, op: &SyncOp) {
+    pub(crate) fn apply_sync_op(&mut self, op: &SyncOp) -> bool {
         match op {
-            SyncOp::Patch(event) => self.on_patch_event(event.clone()),
-            SyncOp::Slot(event) => self.on_slot_updated(event.clone()),
+            SyncOp::Patch(event) => {
+                self.on_patch_event(event.clone());
+                true
+            }
+            SyncOp::Slot(event) => {
+                self.on_slot_updated(event.clone());
+                true
+            }
             SyncOp::Stream => self.on_stream_event(),
             SyncOp::UiUpdated(value) => self.on_ui_updated(value.as_ref()),
-            SyncOp::Domain { refresh_meta } => self.on_domain_invalidation(*refresh_meta),
+            SyncOp::Domain { refresh_meta } => {
+                self.on_domain_invalidation(*refresh_meta);
+                true
+            }
         }
     }
 
-    pub(crate) fn on_ui_updated(&mut self, value: Option<&Value>) {
+    pub(crate) fn on_ui_updated(&mut self, value: Option<&Value>) -> bool {
         let Some(val) = value else {
             self.on_domain_invalidation(true);
-            return;
+            return true;
         };
         let kind = string_field(val, "kind");
         if matches!(kind.as_deref(), Some("stream" | "exec_stream")) {
-            self.on_stream_event();
-            return;
+            return self.on_stream_event();
         }
         if is_structural_kind(kind.as_deref()) {
             self.on_domain_invalidation(true);
-            return;
+            return true;
         }
         let slot_id = string_field(val, "slot_id").or_else(|| string_field(val, "slot"));
         let surface_id = string_field(val, "surface_id");
@@ -150,10 +158,11 @@ impl RegistryCache {
                 session_id,
                 kind,
             });
-            return;
+            return true;
         }
         let has_domain_scope = kind.is_some() || session_id.is_some() || plugin_id.is_some();
         self.on_domain_invalidation(!has_domain_scope);
+        true
     }
 
     pub(crate) fn on_domain_invalidation(&mut self, refresh_meta: bool) {
@@ -171,13 +180,13 @@ impl RegistryCache {
         }
     }
 
-    pub(crate) fn on_stream_event(&mut self) {
+    pub(crate) fn on_stream_event(&mut self) -> bool {
         let Some(cached_meta) = &self.meta else {
             self.on_domain_invalidation(false);
-            return;
+            return true;
         };
         if cached_meta.meta.providers.is_empty() {
-            return;
+            return false;
         }
         let legacy: BTreeSet<String> = cached_meta
             .meta
@@ -187,9 +196,10 @@ impl RegistryCache {
             .map(|provider| provider.id.clone())
             .collect();
         if legacy.is_empty() {
-            return;
+            return false;
         }
         self.mark_providers_dirty(legacy, None, None);
+        true
     }
 
     pub(crate) fn on_slot_updated(&mut self, event: UiSlotUpdatedEvent) {

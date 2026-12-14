@@ -197,7 +197,7 @@ impl SlotCache {
             Some("plugin_repos" | "session_title") => {
                 self.mark_slot_names(&["left_rail", "center_stage"]);
             }
-            Some("stream_event" | "status") => {
+            Some("stream_event" | "status" | "sync_pull") => {
                 self.mark_slot_names(&["center_stage", "left_rail", "right_drawer"]);
             }
             Some(

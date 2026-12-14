@@ -60,13 +60,21 @@ impl ShellPlugin {
     }
 
     fn record_op(&self, host: &WasmHost, op: SyncOp) -> Vec<String> {
-        if is_stream_op(&op) && self.lock_cache().cached_meta().is_none() {
+        let is_stream = is_stream_op(&op);
+        if is_stream && self.lock_cache().cached_meta().is_none() {
             let meta_version = self.lock_cache().meta_version();
             if let Ok(meta) = block_on(extensions::load_slot_meta(host)) {
                 self.lock_cache().store_meta_only(meta_version, meta);
             }
         }
-        let legacy_slots = self.lock_cache().apply_sync_op(&op);
+        let (legacy_slots, has_meta) = {
+            let mut cache = self.lock_cache();
+            let slots = cache.apply_sync_op(&op);
+            (slots, cache.cached_meta().is_some())
+        };
+        if is_stream && legacy_slots.is_empty() && has_meta {
+            return legacy_slots;
+        }
         let snapshot = {
             let mut sync = self.lock_sync();
             if sync.journal.epoch == 0 {
@@ -164,6 +172,24 @@ impl Host for WasmHost {
                 .call_service(service, method, payload)
                 .map_err(host_error)?;
             response_json(&response)
+        })
+    }
+
+    fn call_bytes<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Vec<u8>,
+    ) -> HostFuture<'a, Result<Vec<u8>, HostError>> {
+        let ctx = self.ctx;
+        Box::pin(async move {
+            let payload = Payload {
+                content_type: Payload::JSON.to_owned(),
+                body: input,
+            };
+            ctx.call_service(service, method, payload)
+                .map(|response| response.body)
+                .map_err(host_error)
         })
     }
 

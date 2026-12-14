@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on};
-use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
+use crate::manifest::{DISCOVER_CLI_TOPIC, ID, PROVIDES, REQUIRES, VERSION};
 
 #[derive(Clone, Copy)]
 struct WasmHost {
@@ -52,9 +52,20 @@ impl NachoPlugin for GithubPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(services::GITHUB)?;
+        let _ = ctx.subscribe(DISCOVER_CLI_TOPIC)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)?;
         Ok(())
+    }
+
+    fn unmount(&self, ctx: PluginCtx) -> Result<(), PluginError> {
+        let host = WasmHost { ctx };
+        block_on(api::unmount(&host)).map_err(plugin_error)
+    }
+
+    fn on_event(&self, ctx: PluginCtx, topic: &str, _data: Payload) -> Result<(), PluginError> {
+        let host = WasmHost { ctx };
+        block_on(api::on_event(&host, topic)).map_err(plugin_error)
     }
 
     fn invoke_service(

@@ -21,10 +21,13 @@ pub(super) async fn dispatch<H: Host>(
         return Ok(json!([]));
     }
     if let Some(runtime) = cloud::runtime(host).await? {
-        if method == "list"
-            && let Some(view) = cloud::cached(host, &runtime).await?
-        {
-            return encode(&items(&view.snapshot));
+        if method == "list" {
+            if let Some(view) = cloud::cached(host, &runtime).await? {
+                return encode(&items(&view.snapshot));
+            }
+            if input["cached_only"] == true {
+                return Ok(json!([]));
+            }
         }
         return cloud::forward(host, &runtime, UPDATE_SERVICE, method, input).await;
     }

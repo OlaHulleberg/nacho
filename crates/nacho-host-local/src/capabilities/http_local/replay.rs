@@ -47,28 +47,52 @@ impl<'a> Replay<'a> {
 
     pub async fn catch_up(&self, ctx: &Context) -> Result<(), KernelError> {
         let root = &self.request.session_id;
-        let children = self.read_until(ctx, root, None).await?;
+        let (children, _) = self.read_until(ctx, root, None).await?;
         for child in children {
             if child.id == *root || !child.is_subagent() {
                 return Err(invalid("Unexpected child session"));
             }
             ensure_child(ctx, &child).await?;
-            self.read_until(ctx, &child.id, None).await?;
+            let _ = self.read_until(ctx, &child.id, None).await?;
         }
         Ok(())
     }
 
-    pub async fn live(&self, ctx: &Context, event: SessionEvent) -> Result<bool, KernelError> {
+    pub async fn live(
+        &self,
+        ctx: &Context,
+        cursors: &mut BTreeMap<String, u64>,
+        event: SessionEvent,
+    ) -> Result<bool, KernelError> {
         let sid = &event.session_id;
-        let cursor = self.project(ctx, sid, None).await?;
+        let cursor = match cursors.get(sid).copied() {
+            Some(known) => known,
+            None => {
+                let loaded = self.project(ctx, sid, None).await?;
+                cursors.insert(sid.clone(), loaded);
+                loaded
+            }
+        };
         if cursor >= event.seq {
             return Ok(false);
         }
         if event.seq > cursor + 1 {
-            self.read_until(ctx, sid, Some(event.seq - 1)).await?;
+            let (_, caught_up) = self.read_until(ctx, sid, Some(event.seq - 1)).await?;
+            cursors.insert(sid.clone(), caught_up);
+            if caught_up >= event.seq {
+                return Ok(false);
+            }
         }
-        if self.project(ctx, sid, Some(&event)).await? < event.seq {
-            return Err(invalid("Incomplete remote event gap"));
+        let next = self.project(ctx, sid, Some(&event)).await?;
+        cursors.insert(sid.clone(), next);
+        if next < event.seq {
+            let (_, caught_up) = self.read_until(ctx, sid, Some(event.seq - 1)).await?;
+            cursors.insert(sid.clone(), caught_up);
+            let retry = self.project(ctx, sid, Some(&event)).await?;
+            cursors.insert(sid.clone(), retry);
+            if retry < event.seq {
+                return Err(invalid("Incomplete remote event gap"));
+            }
         }
         Ok(true)
     }
@@ -106,13 +130,13 @@ impl<'a> Replay<'a> {
         ctx: &Context,
         sid: &str,
         through: Option<u64>,
-    ) -> Result<Vec<SessionMeta>, KernelError> {
+    ) -> Result<(Vec<SessionMeta>, u64), KernelError> {
         let mut cursor = self.project(ctx, sid, None).await?;
         loop {
             let remaining = through.map_or(u64::MAX, |end| end.saturating_sub(cursor));
             let limit = remaining.min(PAGE_SIZE as u64) as usize;
             if limit == 0 {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), cursor));
             }
             let page = self.page(sid, cursor, limit).await?;
             let count = page.events.len();
@@ -133,7 +157,7 @@ impl<'a> Replay<'a> {
                 }
             }
             if through.is_none() && count < limit {
-                return Ok(page.children);
+                return Ok((page.children, cursor));
             }
             if start == cursor {
                 return Err(invalid("Remote log did not fill the sequence gap"));

@@ -1,5 +1,7 @@
 use super::*;
-use nacho_boat_client::cloud::Pool;
+use nacho_boat_client::cloud::{Pool, ProbeMode};
+
+pub(crate) const PROBE_REFRESH_TOPIC: &str = "sandbox_boat.cloud_probe_refresh";
 
 pub(super) fn operation<'a>(method: &'a str, input: &Value) -> Option<&'a str> {
     match method {
@@ -30,13 +32,20 @@ pub(super) async fn forward(
     };
     let result = pool.call(host, SERVICE, method, payload).await?;
     if method == "set_machine_type" && result["ok"] == true {
-        mount(host).await?;
+        refresh_registration(host, ProbeMode::Fresh).await?;
     }
     Ok(result)
 }
 
-pub(super) async fn apply_readiness(host: &impl Host, provider: &mut SandboxProvider) {
-    let Some(remote) = Pool::ready_descriptor(host, services::SANDBOXES).await else {
+pub(super) async fn apply_readiness(
+    host: &impl Host,
+    provider: &mut SandboxProvider,
+    mode: ProbeMode,
+) {
+    let refresh = (mode == ProbeMode::Boot).then_some((ID, PROBE_REFRESH_TOPIC));
+    let Some(remote) =
+        Pool::ready_descriptor_with_mode(host, services::SANDBOXES, mode, refresh).await
+    else {
         return;
     };
     provider.readiness = SandboxReadiness::Ready;

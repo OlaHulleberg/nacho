@@ -849,6 +849,16 @@ impl Kernel {
             .collect()
     }
 
+    pub fn status_stamp(&self) -> (u64, usize, usize, usize) {
+        let reg = self.inner.read_reg();
+        (
+            reg.revision,
+            self.active_work_count(),
+            reg.scopes.active_scope_count(),
+            reg.scopes.active_handle_count(),
+        )
+    }
+
     pub fn status(&self) -> KernelStatus {
         let reg = self.inner.read_reg();
         let mut plugins: Vec<PluginSnapshot> = reg

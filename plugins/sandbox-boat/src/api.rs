@@ -30,9 +30,18 @@ use nacho_boat_client::lifecycle::{self, Operation, Outcome};
 const INCLUDED_VM_SECONDS_20_PLAN: u64 = 2_000_000;
 const INCLUDED_CREDITS_CENTS_20_PLAN: u64 = 2_000;
 
+pub(crate) use cloud::PROBE_REFRESH_TOPIC;
+
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    refresh_registration(host, nacho_boat_client::cloud::ProbeMode::Boot).await
+}
+
+async fn refresh_registration<H: Host>(
+    host: &H,
+    mode: nacho_boat_client::cloud::ProbeMode,
+) -> Result<(), HostError> {
     let cfg = store::get::<BoatConfig, _>(host, NAMESPACE, CONFIG_KEY).await?;
-    register_provider(host, cfg.as_ref(), None).await
+    register_provider_with_mode(host, cfg.as_ref(), None, mode).await
 }
 
 pub(crate) async fn handle_event(
@@ -40,8 +49,10 @@ pub(crate) async fn handle_event(
     topic: &str,
     data: Value,
 ) -> Result<(), HostError> {
-    if nacho_boat_client::cloud::runtime_changed(topic, &data) {
-        mount(host).await?;
+    if topic == PROBE_REFRESH_TOPIC || nacho_boat_client::cloud::pool_changed(topic, &data) {
+        refresh_registration(host, nacho_boat_client::cloud::ProbeMode::Fresh).await?;
+    } else if nacho_boat_client::cloud::runtime_changed(topic, &data) {
+        refresh_registration(host, nacho_boat_client::cloud::ProbeMode::Cached).await?;
     }
     Ok(())
 }
@@ -566,6 +577,21 @@ async fn register_provider<H: Host>(
     cfg: Option<&BoatConfig>,
     detail_override: Option<String>,
 ) -> Result<(), HostError> {
+    register_provider_with_mode(
+        host,
+        cfg,
+        detail_override,
+        nacho_boat_client::cloud::ProbeMode::Cached,
+    )
+    .await
+}
+
+async fn register_provider_with_mode<H: Host>(
+    host: &H,
+    cfg: Option<&BoatConfig>,
+    detail_override: Option<String>,
+    mode: nacho_boat_client::cloud::ProbeMode,
+) -> Result<(), HostError> {
     let machine = cfg.map_or(DEFAULT_MACHINE_TYPE, |c| c.machine_type.as_str());
     let (spec, rate_card) = machine_spec(machine);
     let connected = cfg.is_some_and(|c| !c.api_key.trim().is_empty());
@@ -600,7 +626,7 @@ async fn register_provider<H: Host>(
         actions: provider_actions(connected, machine),
     };
     if !connected {
-        cloud::apply_readiness(host, &mut provider).await;
+        cloud::apply_readiness(host, &mut provider, mode).await;
     }
     let req = RegisterSandboxReq { provider };
     let _ = call_void(host, services::SANDBOXES, "register", &req).await;

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::batch_fetch::{self, BatchCatalog, DownloadTarget, Prepared};
 use super::{
     build_state, download_verified_wasm, emit_progress, emit_updated, find_catalog_entry,
     read_contracts_version,
@@ -10,12 +11,10 @@ use nacho_contracts::services;
 
 use crate::manifest::{ID, OFFICIAL_PUBLIC_KEY, OFFICIAL_REPO_ID};
 use crate::model::{
-    CatalogPlugin, CatalogStatus, InstallPluginReq, InstalledRecord, PluginReposStateRes,
-    RepoSource,
+    CatalogPlugin, CatalogStatus, InstallPluginReq, InstallPluginsReq, InstallPluginsRes,
+    InstalledRecord, PluginReposStateRes, RepoSource,
 };
 use crate::{crypto, store};
-
-type Prepared = (PluginArtifact, InstalledRecord);
 
 pub(super) async fn install_plugin<H: Host>(
     host: &H,
@@ -203,10 +202,110 @@ async fn complete<H: Host>(
     Ok(state)
 }
 
-enum UpdateStep {
-    Ready(Box<Prepared>),
-    Skipped,
-    Failed(String),
+enum PlannedUpdate {
+    Fetch {
+        plugin_id: String,
+        repo_id: String,
+        index: usize,
+    },
+    Skipped(String),
+    Failed {
+        plugin_id: String,
+        message: String,
+    },
+}
+
+pub(super) async fn install_plugins<H: Host>(
+    host: &H,
+    req: InstallPluginsReq,
+) -> Result<InstallPluginsRes, HostError> {
+    if req.plugins.is_empty() {
+        return Ok(InstallPluginsRes::default());
+    }
+    let installed = store::load_installed(host).await?;
+    let catalog = BatchCatalog::load(host).await?;
+    let (targets, mut failed) = plan_install_targets(&catalog, &installed, req.plugins);
+    if targets.is_empty() {
+        return Ok(InstallPluginsRes {
+            installed: Vec::new(),
+            failed,
+        });
+    }
+    let ids: Vec<String> = targets.iter().map(|t| t.entry.id.clone()).collect();
+    let guard = host.live().updating.start(&ids)?;
+    let _ = emit_progress(host).await;
+    let responses = batch_fetch::download_many(host, &targets).await;
+    let mut prepared = Vec::new();
+    for (target, resp) in targets.iter().zip(responses) {
+        match batch_fetch::verify_target(target, resp) {
+            Ok(plugin) => prepared.push(plugin),
+            Err(_) => failed.push(target.entry.id.clone()),
+        }
+    }
+    let committed = commit(host, prepared, None).await;
+    drop(guard);
+    let _ = emit_updated(host).await;
+    let batch = committed?;
+    Ok(InstallPluginsRes {
+        installed: batch.updated.into_keys().collect(),
+        failed,
+    })
+}
+
+fn plan_install_targets(
+    catalog: &BatchCatalog,
+    installed: &BTreeMap<String, InstalledRecord>,
+    reqs: Vec<InstallPluginReq>,
+) -> (Vec<DownloadTarget>, Vec<String>) {
+    let mut targets = Vec::new();
+    let mut failed = Vec::new();
+    for req in reqs {
+        let pin = installed
+            .get(&req.plugin_id)
+            .filter(|_| req.repo_id.is_none());
+        match catalog.build_target(&req, pin) {
+            Ok(target) => targets.push(target),
+            Err(_) => failed.push(req.plugin_id),
+        }
+    }
+    let ordered_ids = order_target_ids(&targets);
+    let mut by_id: BTreeMap<String, DownloadTarget> = targets
+        .into_iter()
+        .map(|target| (target.entry.id.clone(), target))
+        .collect();
+    let ordered = ordered_ids
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect();
+    (ordered, failed)
+}
+
+fn order_target_ids(targets: &[DownloadTarget]) -> Vec<String> {
+    let items: Vec<CatalogPlugin> = targets
+        .iter()
+        .map(|target| CatalogPlugin {
+            id: target.entry.id.clone(),
+            name: target.entry.name.clone(),
+            version: target.entry.version.clone(),
+            summary: String::new(),
+            category: String::new(),
+            provides: target.entry.provides.clone(),
+            requires: target.entry.requires.clone(),
+            min_contracts_version: target.entry.min_contracts_version.clone(),
+            wasm_url: target.url.clone(),
+            sha256: target.entry.sha256.clone(),
+            size_bytes: target.entry.size_bytes,
+            source_url: String::new(),
+            repo_id: target.source.id.clone(),
+            repo_name: String::new(),
+            repo_owner: String::new(),
+            installed_version: None,
+            status: CatalogStatus::Available,
+            persisted_wasm: false,
+            icon: None,
+        })
+        .collect();
+    order_updates(items).into_iter().map(|i| i.id).collect()
 }
 
 pub(super) async fn apply_available_updates<H: Host>(
@@ -237,24 +336,112 @@ pub(super) async fn apply_available_updates<H: Host>(
     let guard = host.live().updating.start(&remaining_ids)?;
     let _ = emit_progress(host).await;
 
-    let mut prepared = Vec::new();
-    let mut failures = Vec::new();
-    for item in ordered {
-        let plugin_id = item.id.clone();
-        match apply_single_update(host, item, &state.sources, &installed, automatic).await {
-            UpdateStep::Ready(plugin) => prepared.push(*plugin),
-            UpdateStep::Skipped => {}
-            UpdateStep::Failed(message) => failures.push(message),
-        }
-        remaining_ids.retain(|id| id != &plugin_id);
-        if !remaining_ids.is_empty() {
-            guard.remaining(&remaining_ids);
-            let _ = emit_progress(host).await;
-        }
-    }
+    let catalog = BatchCatalog::load(host).await?;
+    let (planned, targets) = plan_updates(&catalog, ordered, &state.sources, &installed, automatic);
+    let responses = batch_fetch::download_many(host, &targets)
+        .await
+        .into_iter()
+        .map(Some)
+        .collect();
+    let mut fetched = FetchedUpdates { targets, responses };
+    let (prepared, failures) =
+        collect_update_batch(host, &guard, &mut remaining_ids, planned, &mut fetched).await;
     let outcome = finish(host, prepared, failures, automatic.then_some(&installed)).await;
     drop(guard);
     complete(host, outcome, !automatic).await
+}
+
+struct FetchedUpdates {
+    targets: Vec<DownloadTarget>,
+    responses: Vec<Option<Result<nacho_contracts::http::HttpResponse, HostError>>>,
+}
+
+fn plan_updates(
+    catalog: &BatchCatalog,
+    ordered: Vec<CatalogPlugin>,
+    sources: &[RepoSource],
+    installed: &BTreeMap<String, InstalledRecord>,
+    automatic: bool,
+) -> (Vec<PlannedUpdate>, Vec<DownloadTarget>) {
+    let mut planned = Vec::with_capacity(ordered.len());
+    let mut targets = Vec::new();
+    for item in ordered {
+        let plugin_id = item.id.clone();
+        let (repo_id, pin) = match resolve_update_target(&item, sources, installed) {
+            Ok(target) => target,
+            Err(message) => {
+                planned.push(if automatic {
+                    PlannedUpdate::Skipped(plugin_id)
+                } else {
+                    PlannedUpdate::Failed { plugin_id, message }
+                });
+                continue;
+            }
+        };
+        let req = InstallPluginReq {
+            plugin_id: plugin_id.clone(),
+            repo_id: Some(repo_id.clone()),
+            skip_reconcile: false,
+        };
+        match catalog.build_target(&req, pin) {
+            Ok(target) => {
+                let index = targets.len();
+                targets.push(target);
+                planned.push(PlannedUpdate::Fetch {
+                    plugin_id,
+                    repo_id,
+                    index,
+                });
+            }
+            Err(err) => planned.push(PlannedUpdate::Failed {
+                plugin_id: plugin_id.clone(),
+                message: format!("{plugin_id} ({repo_id}): {}", err.message),
+            }),
+        }
+    }
+    (planned, targets)
+}
+
+async fn collect_update_batch<H: Host>(
+    host: &H,
+    guard: &crate::host::Guard<'_>,
+    remaining_ids: &mut Vec<String>,
+    planned: Vec<PlannedUpdate>,
+    fetched: &mut FetchedUpdates,
+) -> (Vec<Prepared>, Vec<String>) {
+    let mut prepared = Vec::new();
+    let mut failures = Vec::new();
+    for step in planned {
+        let plugin_id = match step {
+            PlannedUpdate::Skipped(id) => id,
+            PlannedUpdate::Failed { plugin_id, message } => {
+                failures.push(message);
+                plugin_id
+            }
+            PlannedUpdate::Fetch {
+                plugin_id,
+                repo_id,
+                index,
+            } => {
+                let resp = fetched
+                    .responses
+                    .get_mut(index)
+                    .and_then(Option::take)
+                    .unwrap_or_else(|| Err(HostError::new("http", "missing download response")));
+                match batch_fetch::verify_target(&fetched.targets[index], resp) {
+                    Ok(plugin) => prepared.push(plugin),
+                    Err(err) => failures.push(format!("{plugin_id} ({repo_id}): {}", err.message)),
+                }
+                plugin_id
+            }
+        };
+        remaining_ids.retain(|id| id != &plugin_id);
+        if !remaining_ids.is_empty() {
+            guard.remaining(remaining_ids);
+            let _ = emit_progress(host).await;
+        }
+    }
+    (prepared, failures)
 }
 
 async fn finish<H: Host>(
@@ -273,34 +460,6 @@ async fn finish<H: Host>(
                 failures.join("\n")
             ),
         ))
-    }
-}
-
-async fn apply_single_update<H: Host>(
-    host: &H,
-    item: CatalogPlugin,
-    sources: &[RepoSource],
-    installed: &BTreeMap<String, InstalledRecord>,
-    automatic: bool,
-) -> UpdateStep {
-    let (repo_id, pin) = match resolve_update_target(&item, sources, installed) {
-        Ok(target) => target,
-        Err(message) => {
-            return if automatic {
-                UpdateStep::Skipped
-            } else {
-                UpdateStep::Failed(message)
-            };
-        }
-    };
-    let req = InstallPluginReq {
-        plugin_id: item.id,
-        repo_id: Some(repo_id.clone()),
-        skip_reconcile: false,
-    };
-    match prepare(host, &req, pin).await {
-        Ok(plugin) => UpdateStep::Ready(Box::new(plugin)),
-        Err(err) => UpdateStep::Failed(format!("{} ({}): {}", req.plugin_id, repo_id, err.message)),
     }
 }
 

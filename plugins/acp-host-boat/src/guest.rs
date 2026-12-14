@@ -51,6 +51,7 @@ impl NachoPlugin for AcpHostBoatPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.subscribe(nacho_contracts::topics::UI_UPDATED)?;
+        let _ = ctx.subscribe(api::PROBE_REFRESH_TOPIC)?;
         let _ = ctx.provide_service(SERVICE)?;
         let _ = ctx.provide_service(crate::manifest::UPDATE_SERVICE)?;
         let _ = ctx.subscribe(nacho_boat_client::CONNECTION_CHANGED)?;

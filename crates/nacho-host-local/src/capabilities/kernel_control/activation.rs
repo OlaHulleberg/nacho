@@ -146,13 +146,7 @@ impl KernelControlPlugin {
                 deferred: true,
             });
         }
-        let mut instances = Vec::new();
-        let mut records = Vec::new();
-        for artifact in req.plugins {
-            let (record, instance) = self.prepare_artifact(artifact).await?;
-            instances.push(instance);
-            records.push(record);
-        }
+        let (instances, records) = self.prepare_artifacts(req.plugins).await?;
         let committed = self
             .activate_batch(instances, records, req.receipt, req.defer_if_busy)
             .await?;
@@ -162,15 +156,33 @@ impl KernelControlPlugin {
         })
     }
 
+    async fn prepare_artifacts(
+        &self,
+        plugins: Vec<PluginArtifact>,
+    ) -> Result<(Vec<Arc<dyn PluginInstance>>, Vec<StoredWasmRecord>), KernelError> {
+        use futures_util::{StreamExt, stream};
+
+        let mut prepared = vec![None; plugins.len()];
+        let mut tasks = stream::iter(plugins.into_iter().enumerate())
+            .map(|(idx, artifact)| async move { (idx, self.prepare_artifact(artifact).await) })
+            .buffer_unordered(wasm_parallelism());
+        while let Some((idx, result)) = tasks.next().await {
+            prepared[idx] = Some(result?);
+        }
+        let mut instances = Vec::with_capacity(prepared.len());
+        let mut records = Vec::with_capacity(prepared.len());
+        for (record, instance) in prepared.into_iter().flatten() {
+            records.push(record);
+            instances.push(instance);
+        }
+        Ok((instances, records))
+    }
+
     async fn prepare_artifact(
         &self,
         artifact: PluginArtifact,
     ) -> Result<(StoredWasmRecord, Arc<dyn PluginInstance>), KernelError> {
-        let bytes = decode_wasm(&artifact.wasm_base64)?;
         let id = artifact.plugin_id;
-        if !sha256_hex(&bytes).eq_ignore_ascii_case(&artifact.sha256) {
-            return Err(KernelError::plugin("checksum_mismatch", id));
-        }
         let min = artifact.min_contracts_version.trim();
         if !min.is_empty() && !compatible(min) {
             return Err(KernelError::plugin(
@@ -178,6 +190,19 @@ impl KernelControlPlugin {
                 format!("{id} requires contracts {min}, host has {CONTRACTS_VERSION}"),
             ));
         }
+        let b64 = artifact.wasm_base64;
+        let expected_sha = artifact.sha256;
+        let id_clone = id.clone();
+        let (bytes, b64, sha256) = tokio::task::spawn_blocking(move || {
+            let bytes = decode_wasm(&b64)?;
+            let actual_sha = sha256_hex(&bytes);
+            if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+                return Err(KernelError::plugin("checksum_mismatch", id_clone));
+            }
+            Ok((bytes, b64, actual_sha))
+        })
+        .await
+        .map_err(|err| KernelError::Loader(format!("wasm decode task failed: {err}")))??;
         let instance = load_wasm_instance(&self.kernel, self.loader.as_ref(), &bytes).await?;
         let manifest = instance.describe();
         if manifest.id != id || manifest.version != artifact.version {
@@ -191,8 +216,8 @@ impl KernelControlPlugin {
         }
         let record = StoredWasmRecord {
             plugin_id: id,
-            wasm_base64: artifact.wasm_base64,
-            sha256: artifact.sha256.to_ascii_lowercase(),
+            wasm_base64: b64,
+            sha256,
             size_bytes: bytes.len() as u64,
             contracts_version: Some(CONTRACTS_VERSION.to_owned()),
         };

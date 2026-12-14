@@ -107,17 +107,20 @@ pub(super) async fn reconcile(host: &impl Host, state: &mut Baseline) -> Result<
     let _ = host
         .call(services::PLUGIN_REPOS, "refresh_repos", json!({}))
         .await;
-    let mut changed = 0;
+    let mut installs = Vec::new();
+    let mut reverts = Vec::new();
     for (id, record) in std::mem::take(&mut state.pending) {
-        let mut req = json!({"plugin_id":id,"repo_id":record["repo_id"]});
-        let method = if record.is_null() {
-            "revert_plugin"
+        if record.is_null() {
+            reverts.push((id, record));
         } else {
-            req["skip_reconcile"] = json!(true);
-            "install_plugin"
-        };
+            installs.push((id, record));
+        }
+    }
+    let mut changed = reconcile_installs(host, state, installs).await;
+    for (id, record) in reverts {
+        let req = json!({"plugin_id": id, "repo_id": record["repo_id"]});
         if host
-            .call(services::PLUGIN_REPOS, method, req)
+            .call(services::PLUGIN_REPOS, "revert_plugin", req)
             .await
             .is_err()
         {
@@ -136,6 +139,76 @@ pub(super) async fn reconcile(host: &impl Host, state: &mut Baseline) -> Result<
             .await;
     }
     Ok(())
+}
+
+async fn reconcile_installs(
+    host: &impl Host,
+    state: &mut Baseline,
+    installs: Vec<(String, Value)>,
+) -> usize {
+    if installs.len() > 1
+        && let Some(done) = try_batch_install(host, &installs).await
+    {
+        let mut changed = 0;
+        for (id, record) in installs {
+            if done.contains(&id) {
+                changed += 1;
+            } else {
+                state.pending.insert(id, record);
+            }
+        }
+        return changed;
+    }
+    let mut changed = 0;
+    for (id, record) in installs {
+        let req = json!({
+            "plugin_id": id,
+            "repo_id": record["repo_id"],
+            "skip_reconcile": true
+        });
+        if host
+            .call(services::PLUGIN_REPOS, "install_plugin", req)
+            .await
+            .is_err()
+        {
+            state.pending.insert(id, record);
+        } else {
+            changed += 1;
+        }
+    }
+    changed
+}
+
+async fn try_batch_install(
+    host: &impl Host,
+    installs: &[(String, Value)],
+) -> Option<std::collections::BTreeSet<String>> {
+    let plugins: Vec<Value> = installs
+        .iter()
+        .map(|(id, record)| {
+            json!({
+                "plugin_id": id,
+                "repo_id": record["repo_id"],
+                "skip_reconcile": true
+            })
+        })
+        .collect();
+    let res = host
+        .call(
+            services::PLUGIN_REPOS,
+            "install_plugins",
+            json!({ "plugins": plugins }),
+        )
+        .await
+        .ok()?;
+    let installed = res.get("installed")?.as_array()?;
+    Some(
+        installed
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+    )
 }
 
 pub(super) fn overlay_pending(rows: &mut Rows, state: &Baseline) {

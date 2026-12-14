@@ -196,14 +196,16 @@ fn merge_keybindings(sets: Vec<RegisterKeybindingsReq>) -> Vec<UiKeybinding> {
 }
 
 async fn active_plugins<H: Host>(host: &H) -> Result<Option<BTreeSet<String>>, HostError> {
-    let Ok(status) = host
-        .call(services::KERNEL_CONTROL, "status", Value::Null)
-        .await
+    let Ok(status) = call_json::<_, _, KernelStatusRes>(
+        host,
+        services::KERNEL_CONTROL,
+        "status",
+        &Value::Null,
+    )
+    .await
     else {
         return Ok(None);
     };
-    let status: KernelStatusRes = serde_json::from_value(status)
-        .map_err(|error| HostError::new("status_decode", error.to_string()))?;
     let active = status
         .plugins
         .into_iter()

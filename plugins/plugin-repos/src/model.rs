@@ -334,6 +334,18 @@ pub(crate) struct InstallPluginReq {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct InstallPluginsReq {
+    #[serde(default)]
+    pub plugins: Vec<InstallPluginReq>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct InstallPluginsRes {
+    pub installed: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct PluginIdReq {
     pub plugin_id: String,
 }

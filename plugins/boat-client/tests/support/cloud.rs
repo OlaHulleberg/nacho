@@ -16,6 +16,7 @@ struct Dependencies {
     descriptor: Mutex<Value>,
     registrations: Mutex<Vec<Value>>,
     requests: Mutex<Vec<Value>>,
+    kv: Mutex<std::collections::BTreeMap<(String, String), Value>>,
     key: Option<&'static str>,
 }
 
@@ -36,6 +37,7 @@ impl Device {
             descriptor: Mutex::new(json!({"id":"boat","readiness":"ready","instance_spec":"Cloud VM","rate_card":{"vm_rate_multiplier":2.0}})),
             registrations: Mutex::default(),
             requests: Mutex::default(),
+            kv: Mutex::default(),
             key,
         });
         block_on(kernel.register_plugin(deps.clone(), Payload::empty())).unwrap();
@@ -171,16 +173,34 @@ impl PluginInstance for Dependencies {
             let input: Value = input.parse_json()?;
             let value = match (service, method) {
                 (services::STORAGE, "kv_get") => {
-                    let value = if input["namespace"] == "sandbox_boat" {
+                    let ns = input["namespace"].as_str().unwrap_or_default();
+                    let k = input["key"].as_str().unwrap_or_default();
+                    let value = if ns == "sandbox_boat" {
                         self.key.map(|key| json!({"api_key":key}))
-                    } else if input["namespace"] == "runtimes" && input["key"] == "default" {
+                    } else if ns == "runtimes" && k == "default" {
                         self.runtimes
                             .as_ref()
                             .map(|list| list.lock().unwrap()["default_runtime_id"].clone())
                     } else {
-                        None
+                        self.kv
+                            .lock()
+                            .unwrap()
+                            .get(&(ns.to_owned(), k.to_owned()))
+                            .cloned()
                     };
                     json!({"value":value})
+                }
+                (services::STORAGE, "kv_put") => {
+                    let ns = input["namespace"].as_str().unwrap_or_default().to_owned();
+                    let k = input["key"].as_str().unwrap_or_default().to_owned();
+                    self.kv.lock().unwrap().insert((ns, k), input["value"].clone());
+                    Value::Null
+                }
+                (services::STORAGE, "kv_delete") => {
+                    let ns = input["namespace"].as_str().unwrap_or_default().to_owned();
+                    let k = input["key"].as_str().unwrap_or_default().to_owned();
+                    self.kv.lock().unwrap().remove(&(ns, k));
+                    Value::Null
                 }
                 (services::RUNTIMES, "list") => {
                     self.runtimes.as_ref().unwrap().lock().unwrap().clone()

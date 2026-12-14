@@ -5,7 +5,7 @@ use nacho_contracts::model_catalog::{CatalogLookupReq, CatalogLookupRes, ModelCa
 use nacho_contracts::providers::{KeySource, ProviderPreset, ProviderStateRes};
 use nacho_contracts::services;
 
-use crate::host::{Host, HostError, call_json};
+use crate::host::{Host, HostError, call_json, join2};
 use crate::kernel;
 use crate::presets;
 use crate::reasoning;
@@ -32,8 +32,13 @@ impl LoadedState {
 }
 
 pub(crate) async fn load<H: Host>(host: &H) -> Result<LoadedState, HostError> {
-    let visible = kernel::visible(host, store::list_presets(host).await?).await;
-    let (stored_active, mut raw_configs) = store::load_all(host).await?;
+    let ((raw_presets, keys), all) = join2(
+        join2(store::list_presets(host), kernel::active_keys(host)),
+        store::load_all(host),
+    )
+    .await;
+    let visible = kernel::filter_visible(raw_presets?, keys.as_ref());
+    let (stored_active, mut raw_configs) = all?;
     let mut registered = BTreeMap::new();
     let mut configs = BTreeMap::new();
     let mut presets = Vec::with_capacity(visible.len());

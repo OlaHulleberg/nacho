@@ -51,6 +51,7 @@ impl NachoPlugin for SandboxBoatPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.subscribe(nacho_contracts::topics::UI_UPDATED)?;
+        let _ = ctx.subscribe(api::PROBE_REFRESH_TOPIC)?;
         let _ = ctx.provide_service(SERVICE)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)

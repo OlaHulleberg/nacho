@@ -21,9 +21,11 @@ CREATE TABLE IF NOT EXISTS threads (
     updated_at_ms INTEGER NOT NULL, rev INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS threads_rev ON threads(rev);
+CREATE INDEX IF NOT EXISTS threads_deleted ON threads(deleted);
 CREATE VIRTUAL TABLE IF NOT EXISTS thread_fts USING fts5(
     session_id UNINDEXED, title, body, tokenize='unicode61'
 );
 CREATE TABLE IF NOT EXISTS sync_meta (id INTEGER PRIMARY KEY CHECK(id=1), rev INTEGER NOT NULL);
 INSERT OR IGNORE INTO sync_meta VALUES(1,0);
 CREATE TABLE IF NOT EXISTS active_runs (session_id TEXT PRIMARY KEY, expires_at_ms INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS active_expiry ON active_runs(expires_at_ms);

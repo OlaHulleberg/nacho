@@ -36,6 +36,22 @@ const DISABLED_KEY: &str = "disabled_plugins";
 
 type PersistedCache = Arc<RwLock<Option<BTreeMap<String, PersistedPluginEntry>>>>;
 type CompileOutcome = (String, Result<Arc<dyn PluginInstance>, KernelError>);
+type StatusStamp = ((u64, usize, usize, usize), usize);
+
+struct CachedStatus {
+    stamp: StatusStamp,
+    bytes: Arc<[u8]>,
+}
+
+#[derive(Serialize)]
+struct StatusResponse<'a> {
+    #[serde(flatten)]
+    kernel: nacho_kernel::KernelStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin_icons: Option<HashMap<String, &'static str>>,
+    plugin_recovery: &'a [String],
+    contracts_version: &'static str,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredWasmRecord {
@@ -64,6 +80,7 @@ pub struct KernelControlPlugin {
     timers: Option<Arc<LocalTimerPlugin>>,
     http: Option<Arc<LocalHttpPlugin>>,
     persisted_cache: PersistedCache,
+    status_cache: RwLock<Option<CachedStatus>>,
     recovery: Mutex<Vec<String>>,
     mutation: tokio::sync::Mutex<()>,
 }
@@ -77,6 +94,7 @@ impl KernelControlPlugin {
             timers: None,
             http: None,
             persisted_cache: Arc::new(RwLock::new(None)),
+            status_cache: RwLock::new(None),
             recovery: Mutex::default(),
             mutation: tokio::sync::Mutex::new(()),
         }
@@ -119,25 +137,54 @@ impl KernelControlPlugin {
     }
 
     async fn status(&self, input: Payload) -> Result<Payload, KernelError> {
-        let mut value = serde_json::to_value(self.kernel.status())
-            .map_err(|error| KernelError::plugin("encode", error.to_string()))?;
-        if let Some(map) = value.as_object_mut() {
-            if input
+        let include_icons = !input.body.is_empty()
+            && input
                 .parse_json::<serde_json::Value>()
-                .is_ok_and(|request| request["include_icons"] == true)
+                .is_ok_and(|request| request["include_icons"] == true);
+        let cacheable = !include_icons && !nacho_kernel::dispatch::is_staging();
+        let recovery_len = self
+            .recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        let stamp = (self.kernel.status_stamp(), recovery_len);
+        if cacheable {
+            let guard = self
+                .status_cache
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref()
+                && cached.stamp == stamp
             {
-                map.insert("plugin_icons".to_owned(), json!(self.kernel.plugin_icons()));
+                return Ok(Payload {
+                    content_type: "application/json".to_owned(),
+                    body: cached.bytes.to_vec(),
+                });
             }
-            map.insert(
-                "plugin_recovery".to_owned(),
-                json!(*self.recovery.lock().unwrap_or_else(PoisonError::into_inner)),
-            );
-            map.insert(
-                "contracts_version".to_owned(),
-                serde_json::Value::String(CONTRACTS_VERSION.to_owned()),
-            );
         }
-        Payload::json(&value)
+        let recovery = self
+            .recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let response = StatusResponse {
+            kernel: self.kernel.status(),
+            plugin_icons: include_icons.then(|| self.kernel.plugin_icons()),
+            plugin_recovery: &recovery,
+            contracts_version: CONTRACTS_VERSION,
+        };
+        let payload = Payload::json(&response)?;
+        if cacheable {
+            let mut guard = self
+                .status_cache
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            *guard = Some(CachedStatus {
+                stamp: (self.kernel.status_stamp(), recovery.len()),
+                bytes: Arc::from(payload.body.as_slice()),
+            });
+        }
+        Ok(payload)
     }
 
     async fn load_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
@@ -202,7 +249,9 @@ impl KernelControlPlugin {
     }
 
     async fn list_persisted(&self) -> Result<Payload, KernelError> {
-        let plugins = read_persisted_entries(&self.kernel, &self.persisted_cache).await;
+        let plugins =
+            read_persisted_entries(&self.kernel, self.storage.as_deref(), &self.persisted_cache)
+                .await;
         Payload::json(&PersistedPluginsRes {
             contracts_version: CONTRACTS_VERSION.to_owned(),
             plugins,
@@ -400,6 +449,7 @@ fn remove_persisted_cache(cache: &PersistedCache, plugin_id: &str) {
 
 async fn read_persisted_entries(
     kernel: &Kernel,
+    storage: Option<&SqliteStoragePlugin>,
     cache: &PersistedCache,
 ) -> Vec<PersistedPluginEntry> {
     let staging = nacho_kernel::dispatch::is_staging();
@@ -411,7 +461,7 @@ async fn read_persisted_entries(
     }
     let meta = load_persisted_meta(kernel).await;
     let map = if meta.is_empty() {
-        backfill_persisted_meta(kernel).await
+        backfill_persisted_meta(kernel, storage).await
     } else {
         meta
     };
@@ -443,8 +493,11 @@ async fn sync_persisted_meta_on_boot(
     desired
 }
 
-async fn backfill_persisted_meta(kernel: &Kernel) -> BTreeMap<String, PersistedPluginEntry> {
-    let records = load_persisted_records(kernel).await;
+async fn backfill_persisted_meta(
+    kernel: &Kernel,
+    storage: Option<&SqliteStoragePlugin>,
+) -> BTreeMap<String, PersistedPluginEntry> {
+    let records = load_persisted_records(kernel, storage).await;
     let mut entries = BTreeMap::new();
     for rec in records {
         let meta = rec.meta();
@@ -518,7 +571,45 @@ async fn load_persisted_meta(kernel: &Kernel) -> BTreeMap<String, PersistedPlugi
         .collect()
 }
 
-async fn load_persisted_records(kernel: &Kernel) -> Vec<StoredWasmRecord> {
+fn wasm_parallelism() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 12))
+}
+
+fn normalize_stored_record(key: String, mut record: StoredWasmRecord) -> StoredWasmRecord {
+    if record.plugin_id != key {
+        record.plugin_id = key;
+        record.sha256.clear();
+    }
+    record
+}
+
+fn fallback_corrupt_record(key: String) -> StoredWasmRecord {
+    StoredWasmRecord {
+        plugin_id: key,
+        contracts_version: None,
+        wasm_base64: String::new(),
+        sha256: String::new(),
+        size_bytes: 0,
+    }
+}
+
+async fn load_persisted_records(
+    kernel: &Kernel,
+    storage: Option<&SqliteStoragePlugin>,
+) -> Vec<StoredWasmRecord> {
+    if !nacho_kernel::dispatch::is_staging()
+        && let Some(sqlite) = storage
+        && let Ok(rows) = sqlite.raw_kv_namespace(WASM_NAMESPACE)
+    {
+        return rows
+            .into_iter()
+            .map(|(key, raw)| {
+                let record = serde_json::from_str::<StoredWasmRecord>(&raw)
+                    .unwrap_or_else(|_| fallback_corrupt_record(key.clone()));
+                normalize_stored_record(key, record)
+            })
+            .collect();
+    }
     let Ok(input) = Payload::json(&KvListReq {
         namespace: WASM_NAMESPACE.to_owned(),
         prefix: String::new(),
@@ -537,19 +628,9 @@ async fn load_persisted_records(kernel: &Kernel) -> Vec<StoredWasmRecord> {
     res.entries
         .into_iter()
         .map(|entry| {
-            let mut record = serde_json::from_value::<StoredWasmRecord>(entry.value)
-                .unwrap_or_else(|_| StoredWasmRecord {
-                    plugin_id: entry.key.clone(),
-                    contracts_version: None,
-                    wasm_base64: String::new(),
-                    sha256: String::new(),
-                    size_bytes: 0,
-                });
-            if record.plugin_id != entry.key {
-                record.plugin_id = entry.key;
-                record.sha256.clear();
-            }
-            record
+            let record = serde_json::from_value::<StoredWasmRecord>(entry.value)
+                .unwrap_or_else(|_| fallback_corrupt_record(entry.key.clone()));
+            normalize_stored_record(entry.key, record)
         })
         .collect()
 }

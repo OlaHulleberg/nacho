@@ -200,6 +200,13 @@ impl Pending {
         input: Payload,
     ) -> Result<Payload, KernelError> {
         let req: KvListReq = input.parse_json()?;
+        let has_overlay = self
+            .writes
+            .keys()
+            .any(|(ns, key)| *ns == req.namespace && key.starts_with(&req.prefix));
+        if !has_overlay {
+            return storage.kv_list(caller, input);
+        }
         let res: KvListRes = storage.kv_list(caller, input)?.parse_json()?;
         let mut map: BTreeMap<_, _> = res.entries.into_iter().map(|e| (e.key, e.value)).collect();
         for ((ns, key), value) in &self.writes {
