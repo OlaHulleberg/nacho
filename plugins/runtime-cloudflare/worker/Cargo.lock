@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-catalog-models-dev"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -689,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-usage"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64",
  "js-sys",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-providers"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

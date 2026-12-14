@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use nacho_contracts::model_catalog::{CatalogLookupReq, CatalogLookupRes, ModelPricing};
+use nacho_contracts::model_catalog::{
+    CatalogLookupBatchReq, CatalogLookupBatchRes, CatalogLookupReq, CatalogLookupRes, ModelPricing,
+};
 use nacho_contracts::providers::ProviderStateRes;
 use nacho_contracts::services;
+use nacho_contracts::timer::{CancelOwnerTimersReq, ScheduleTimerReq};
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSlotUpdatedEvent, UiSurface};
 use nacho_contracts::usage::{
@@ -12,11 +15,14 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode, now_ms};
 use crate::manifest::{
-    ID, SURFACE_ID, UI_SHELL_SERVICE, VIEW_ID, VIEW_PRIORITY, VIEW_SLOT,
+    ID, REFRESH_LIMITS_TOPIC, SURFACE_ID, UI_SHELL_SERVICE, VIEW_ID, VIEW_PRIORITY, VIEW_SLOT,
 };
 use crate::math;
 use crate::render::{self, UsageRenderData};
 use crate::store::{self, CachedLimits, UsagePeriod, UsageTab, UsageViewState};
+
+const LIMITS_SWR_TTL_MS: u64 = 60_000;
+const DEFER_REFRESH_DELAY_MS: u64 = 10;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let view = json!({
@@ -42,6 +48,15 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
 }
 
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    let _ = call_void(
+        host,
+        services::TIMER,
+        "cancel_owner",
+        &CancelOwnerTimersReq {
+            owner_plugin_id: ID.to_owned(),
+        },
+    )
+    .await;
     for service in [UI_SHELL_SERVICE, services::UI] {
         let _ = call_void(host, service, "unregister_plugin", &json!({ "plugin_id": ID })).await;
     }
@@ -58,6 +73,21 @@ pub(crate) async fn on_event<H: Host>(
             store::append_record(host, record).await?;
             notify_usage_view(host).await;
         }
+        return Ok(());
+    }
+    if topic == REFRESH_LIMITS_TOPIC {
+        let req = ReadUsageLimitsReq {
+            harness_id: data
+                .get("harness_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            force: data
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
+        let silent = data.get("auto").and_then(Value::as_bool).unwrap_or(true);
+        let _ = perform_refresh_limits(host, &req, silent).await;
         return Ok(());
     }
     if topic == topics::USAGE_UPDATED
@@ -105,10 +135,11 @@ pub(crate) async fn dispatch<H: Host>(
 }
 
 async fn render_ui<H: Host>(host: &H) -> Result<Value, HostError> {
-    let state = store::load_state(host).await;
+    let mut state = store::load_state(host).await;
     let cached_limits = store::load_limits(host).await;
     let records = store::load_records(host).await;
     let now = now_ms();
+    maybe_schedule_swr_limits_refresh(host, &mut state, &cached_limits, now).await;
     let provider_labels = load_provider_labels(host, &records, &cached_limits.snapshots).await;
     let env_options = collect_env_options(&records, &cached_limits.snapshots);
     let filtered_snapshots = filter_snapshots(&cached_limits.snapshots, &state);
@@ -218,6 +249,10 @@ async fn action_set_tab<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     let mut state = store::load_state(host).await;
     state.tab = tab;
     store::save_state(host, &state).await?;
+    if tab == UsageTab::Limits {
+        let cached_limits = store::load_limits(host).await;
+        maybe_schedule_swr_limits_refresh(host, &mut state, &cached_limits, now_ms()).await;
+    }
     emit_slot_updated(host).await;
     Ok(ok_res(json!({ "tab": tab })))
 }
@@ -268,6 +303,61 @@ async fn action_set_provider<H: Host>(
     Ok(ok_res(Value::Null))
 }
 
+fn is_limits_stale(cached: &CachedLimits, now: u64) -> bool {
+    cached.checked_at_ms == 0 || now.saturating_sub(cached.checked_at_ms) >= LIMITS_SWR_TTL_MS
+}
+
+fn auto_refresh_due(state: &UsageViewState, cached: &CachedLimits, now: u64) -> bool {
+    if !is_limits_stale(cached, now) {
+        return false;
+    }
+    state
+        .auto_refreshed_at_ms
+        .is_none_or(|last| now.saturating_sub(last) >= LIMITS_SWR_TTL_MS)
+}
+
+async fn schedule_limits_refresh_timer<H: Host>(
+    host: &H,
+    harness_id: Option<&str>,
+    force: bool,
+    auto: bool,
+) -> bool {
+    let req = ScheduleTimerReq {
+        timer_id: Some(REFRESH_LIMITS_TOPIC.to_owned()),
+        delay_ms: DEFER_REFRESH_DELAY_MS,
+        topic: REFRESH_LIMITS_TOPIC.to_owned(),
+        payload: json!({
+            "harness_id": harness_id,
+            "force": force,
+            "auto": auto,
+        }),
+        owner_plugin_id: ID.to_owned(),
+    };
+    call_void(host, services::TIMER, "schedule", &req)
+        .await
+        .is_ok()
+}
+
+async fn maybe_schedule_swr_limits_refresh<H: Host>(
+    host: &H,
+    state: &mut UsageViewState,
+    cached: &CachedLimits,
+    now: u64,
+) {
+    if state.tab != UsageTab::Limits || !auto_refresh_due(state, cached, now) {
+        return;
+    }
+    if schedule_limits_refresh_timer(host, None, false, true).await {
+        state.auto_refreshed_at_ms = Some(now);
+        let _ = store::save_state(host, state).await;
+    }
+}
+
+fn is_deferred_refresh(input: &Value) -> bool {
+    input.get("defer") == Some(&Value::Bool(true))
+        || input.get("background") == Some(&Value::Bool(true))
+}
+
 async fn action_refresh<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let req = ReadUsageLimitsReq {
         harness_id: payload
@@ -279,26 +369,33 @@ async fn action_refresh<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
             .and_then(Value::as_bool)
             .unwrap_or(true),
     };
-    let res = perform_refresh_limits(host, &req).await?;
+    let res = perform_refresh_limits(host, &req, false).await?;
     Ok(ok_res(json!({ "snapshots": res.snapshots.len() })))
 }
 
 async fn refresh_limits_rpc<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let deferred = is_deferred_refresh(&input);
     let req: ReadUsageLimitsReq = if input.is_null() {
-        ReadUsageLimitsReq {
-            harness_id: None,
-            force: true,
-        }
+        ReadUsageLimitsReq::default()
     } else {
         decode(input)?
     };
-    let res = perform_refresh_limits(host, &req).await?;
+    if deferred {
+        let _ = schedule_limits_refresh_timer(host, req.harness_id.as_deref(), req.force, true)
+            .await;
+        let cached = store::load_limits(host).await;
+        return encode(&UsageLimitsRes {
+            snapshots: cached.snapshots,
+        });
+    }
+    let res = perform_refresh_limits(host, &req, false).await?;
     encode(&res)
 }
 
 async fn perform_refresh_limits<H: Host>(
     host: &H,
     req: &ReadUsageLimitsReq,
+    silent_on_error: bool,
 ) -> Result<UsageLimitsRes, HostError> {
     let checked = now_ms();
     match fetch_limit_snapshots(host, req).await {
@@ -319,6 +416,7 @@ async fn perform_refresh_limits<H: Host>(
             .await?;
             let mut state = store::load_state(host).await;
             state.refreshed_at_ms = Some(checked);
+            state.auto_refreshed_at_ms = Some(checked);
             state.status_message = None;
             state.status_is_error = false;
             store::save_state(host, &state).await?;
@@ -328,17 +426,19 @@ async fn perform_refresh_limits<H: Host>(
             })
         }
         Err(()) => {
-            let mut state = store::load_state(host).await;
             let cached = store::load_limits(host).await;
-            let message = if cached.snapshots.is_empty() {
-                "Could not refresh limits. No cached limits are available."
-            } else {
-                "Could not refresh limits. Showing the last available data."
-            };
-            state.status_message = Some(message.to_owned());
-            state.status_is_error = true;
-            store::save_state(host, &state).await?;
-            emit_slot_updated(host).await;
+            if !silent_on_error {
+                let mut state = store::load_state(host).await;
+                let message = if cached.snapshots.is_empty() {
+                    "Could not refresh limits. No cached limits are available."
+                } else {
+                    "Could not refresh limits. Showing the last available data."
+                };
+                state.status_message = Some(message.to_owned());
+                state.status_is_error = true;
+                store::save_state(host, &state).await?;
+                emit_slot_updated(host).await;
+            }
             Ok(UsageLimitsRes {
                 snapshots: cached.snapshots,
             })
@@ -493,15 +593,62 @@ async fn load_pricing_map<H: Host>(
     host: &H,
     records: &[UsageRecord],
 ) -> BTreeMap<(String, String), ModelPricing> {
-    let mut keys = BTreeSet::new();
+    let mut unique = BTreeSet::new();
     for rec in records {
         if !rec.model.trim().is_empty() {
-            keys.insert((rec.provider_id.clone(), rec.model.clone()));
+            unique.insert((rec.provider_id.clone(), rec.model.clone()));
         }
     }
+    if unique.is_empty() {
+        return BTreeMap::new();
+    }
+    let keys: Vec<(String, String)> = unique.into_iter().collect();
+    let queries = keys
+        .iter()
+        .map(|(provider_id, model)| CatalogLookupReq {
+            provider_id: provider_id
+                .strip_prefix("acp_")
+                .unwrap_or(provider_id)
+                .to_owned(),
+            model: model.clone(),
+            base_url: None,
+        })
+        .collect();
+    let req = CatalogLookupBatchReq { queries };
+    match call_json::<_, _, CatalogLookupBatchRes>(
+        host,
+        services::MODEL_CATALOG,
+        "lookup_batch",
+        &req,
+    )
+    .await
+    {
+        Ok(res) => collect_batch_pricing(keys, res),
+        Err(err) if is_unsupported_method(&err) => load_pricing_map_single(host, &keys).await,
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+fn collect_batch_pricing(
+    keys: Vec<(String, String)>,
+    res: CatalogLookupBatchRes,
+) -> BTreeMap<(String, String), ModelPricing> {
+    let mut out = BTreeMap::new();
+    for ((provider_id, model), item) in keys.into_iter().zip(res.items) {
+        if let Some(pricing) = item.capabilities.and_then(|c| c.pricing) {
+            out.insert((provider_id, model), pricing);
+        }
+    }
+    out
+}
+
+async fn load_pricing_map_single<H: Host>(
+    host: &H,
+    keys: &[(String, String)],
+) -> BTreeMap<(String, String), ModelPricing> {
     let mut out = BTreeMap::new();
     for (provider_id, model) in keys {
-        let lookup_provider = provider_id.strip_prefix("acp_").unwrap_or(&provider_id);
+        let lookup_provider = provider_id.strip_prefix("acp_").unwrap_or(provider_id);
         let req = CatalogLookupReq {
             provider_id: lookup_provider.to_owned(),
             model: model.clone(),
@@ -511,10 +658,19 @@ async fn load_pricing_map<H: Host>(
             call_json::<_, _, CatalogLookupRes>(host, services::MODEL_CATALOG, "lookup", &req).await
             && let Some(pricing) = res.capabilities.and_then(|c| c.pricing)
         {
-            out.insert((provider_id, model), pricing);
+            out.insert((provider_id.clone(), model.clone()), pricing);
         }
     }
     out
+}
+
+fn is_unsupported_method(error: &HostError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "unknown_method" | "unimplemented" | "unsupported" | "not_supported"
+    ) || error.message.contains("unknown_method")
+        || error.message.contains("unsupported call")
+        || error.message.contains("unsupported method")
 }
 
 fn collect_env_options(records: &[UsageRecord], snapshots: &[UsageLimitSnapshot]) -> Vec<String> {

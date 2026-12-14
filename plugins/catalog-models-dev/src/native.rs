@@ -1,20 +1,23 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
 use crate::api;
+use crate::catalog::CatalogCache;
 use crate::host::{Host, HostError, HostFuture};
-use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
+use crate::manifest::{ID, PROVIDES, REFRESH_TOPIC, REQUIRES, SERVICE, VERSION};
 
 pub struct CatalogModelsDevNativePlugin {
     ctx: Mutex<Option<Context>>,
+    cache: Arc<CatalogCache>,
 }
 
 impl CatalogModelsDevNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            cache: Arc::new(CatalogCache::default()),
         }
     }
 
@@ -37,6 +40,7 @@ impl Default for CatalogModelsDevNativePlugin {
 
 struct ContextHost {
     ctx: Context,
+    cache: Arc<CatalogCache>,
 }
 
 impl Host for ContextHost {
@@ -55,6 +59,19 @@ impl Host for ContextHost {
                 .map_err(host_error)?;
             response_json(&response)
         })
+    }
+
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        let ctx = self.ctx.clone();
+        Box::pin(async move {
+            let payload = Payload::json(&data).map_err(host_error)?;
+            let _ = ctx.emit(topic, payload).await.map_err(host_error)?;
+            Ok(())
+        })
+    }
+
+    fn cache(&self) -> &CatalogCache {
+        &self.cache
     }
 }
 
@@ -78,7 +95,9 @@ impl PluginInstance for CatalogModelsDevNativePlugin {
         _config: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
+            self.cache.invalidate();
             let _ = ctx.provide_service(SERVICE)?;
+            let _ = ctx.subscribe(REFRESH_TOPIC)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             Ok(())
         })
@@ -86,10 +105,19 @@ impl PluginInstance for CatalogModelsDevNativePlugin {
 
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            self.ctx
+            self.cache.invalidate();
+            let ctx = self
+                .ctx
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .take();
+            if let Some(ctx) = ctx {
+                let host = ContextHost {
+                    ctx,
+                    cache: Arc::clone(&self.cache),
+                };
+                let _ = api::unmount(&host).await;
+            }
             Ok(())
         })
     }
@@ -102,12 +130,34 @@ impl PluginInstance for CatalogModelsDevNativePlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
-            let host = ContextHost { ctx };
+            let host = ContextHost {
+                ctx,
+                cache: Arc::clone(&self.cache),
+            };
             let value = request_json(&input)?;
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
             Payload::json(&output)
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        let topic = topic.to_owned();
+        Box::pin(async move {
+            let ctx = self.context()?;
+            let host = ContextHost {
+                ctx,
+                cache: Arc::clone(&self.cache),
+            };
+            let value = request_json(&data)?;
+            api::handle_event(&host, &topic, value)
+                .await
+                .map_err(kernel_error)
         })
     }
 }

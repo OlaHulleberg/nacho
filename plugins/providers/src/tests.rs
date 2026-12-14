@@ -28,9 +28,12 @@ struct FakeHost {
     catalog_vision: Mutex<BTreeMap<(String, String), bool>>,
     catalog_windows: Mutex<BTreeMap<(String, String), u32>>,
     catalog_request: Mutex<Option<Value>>,
+    catalog_refresh_requests: Mutex<Vec<Value>>,
     emitted: Mutex<Vec<String>>,
     list_models_replies: Mutex<BTreeMap<String, Result<Value, HostError>>>,
     list_models_calls: Mutex<Vec<String>>,
+    list_models_batch_replies: Mutex<BTreeMap<String, Result<Value, HostError>>>,
+    list_models_batch_calls: Mutex<Vec<(String, Value)>>,
 }
 
 impl FakeHost {
@@ -43,10 +46,43 @@ impl FakeHost {
             (services::KERNEL_CONTROL, "status") => Ok(self.status()),
             (services::LLM, "complete") => self.complete(input),
             (services::MODEL_CATALOG, "lookup") => self.catalog_lookup(input),
-            (services::MODEL_CATALOG, "refresh") => Ok(json!({ "fetched": true, "provider_count": 0 })),
+            (services::MODEL_CATALOG, "refresh") => self.catalog_refresh(input),
             (_, "list_models") => self.list_models(input),
+            (_, "list_models_batch") => self.list_models_batch(service, input),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
+    }
+
+    fn catalog_refresh(&self, input: Value) -> Result<Value, HostError> {
+        self.catalog_refresh_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(input.clone());
+        let defer = input.get("defer").and_then(Value::as_bool).unwrap_or(false);
+        Ok(json!({
+            "fetched": !defer,
+            "provider_count": 0,
+            "scheduled": defer,
+        }))
+    }
+
+    fn list_models_batch(&self, service: &str, input: Value) -> Result<Value, HostError> {
+        self.list_models_batch_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((service.to_owned(), input));
+        let reply = self
+            .list_models_batch_replies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(service)
+            .cloned();
+        reply.unwrap_or_else(|| {
+            Err(HostError::new(
+                "unknown_method",
+                format!("unsupported call {service}.list_models_batch"),
+            ))
+        })
     }
 
     fn list_models(&self, input: Value) -> Result<Value, HostError> {

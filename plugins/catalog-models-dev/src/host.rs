@@ -26,6 +26,8 @@ pub(crate) type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+use crate::catalog::CatalogCache;
+
 pub(crate) trait Host: Sync {
     fn call<'a>(
         &'a self,
@@ -33,6 +35,10 @@ pub(crate) trait Host: Sync {
         method: &'a str,
         input: Value,
     ) -> HostFuture<'a, Result<Value, HostError>>;
+
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>>;
+
+    fn cache(&self) -> &CatalogCache;
 }
 
 pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Value, HostError> {

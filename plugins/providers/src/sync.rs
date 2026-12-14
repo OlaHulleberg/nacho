@@ -92,7 +92,7 @@ pub(crate) async fn sync_provider_models<H: Host>(
     preset: &ProviderPreset,
     config: &mut ProviderConfig,
 ) {
-    if let Some(fetched) = models_fetch::fetch_live_models(host, preset, config).await
+    if let Some(fetched) = models_fetch::fetch_live_models(host, preset, config, true).await
         && !fetched.models.is_empty()
     {
         clear_backoff(&preset.id);
@@ -115,7 +115,7 @@ pub(crate) async fn refresh_models<H: Host>(
     if targets.is_empty() {
         return Ok((state::build(&loaded), false));
     }
-    let any_changed = execute_targets(host, targets, now, &loaded.active).await;
+    let any_changed = execute_targets(host, targets, force, now, &loaded.active).await;
     if force || any_changed {
         refresh_catalog(host, &loaded, force).await;
         emit(host).await?;
@@ -241,19 +241,91 @@ async fn collect_all_connected_targets<H: Host>(
     Ok(targets)
 }
 
-async fn execute_targets<H: Host>(
+enum FetchUnit {
+    Single(usize),
+    Batch {
+        service: String,
+        indices: Vec<usize>,
+    },
+}
+
+fn partition_fetch_units(targets: &[SyncTarget]) -> Vec<FetchUnit> {
+    let mut by_service: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut units = Vec::new();
+    for (idx, target) in targets.iter().enumerate() {
+        let service = target.preset.service.trim();
+        if service.is_empty() {
+            units.push(FetchUnit::Single(idx));
+        } else {
+            by_service.entry(service.to_owned()).or_default().push(idx);
+        }
+    }
+    for (service, indices) in by_service {
+        if indices.len() >= 2 {
+            units.push(FetchUnit::Batch { service, indices });
+        } else if let Some(&idx) = indices.first() {
+            units.push(FetchUnit::Single(idx));
+        }
+    }
+    units
+}
+
+async fn run_fetch_unit<H: Host>(
     host: &H,
-    targets: Vec<SyncTarget>,
-    started_ms: u64,
-    active: &ActiveChoice,
-) -> bool {
-    let fetched = join_all(
-        targets
-            .iter()
-            .map(|target| models_fetch::fetch_live_models(host, &target.preset, &target.config))
+    targets: &[SyncTarget],
+    unit: FetchUnit,
+    force: bool,
+) -> Vec<(usize, Option<FetchedModels>)> {
+    match unit {
+        FetchUnit::Single(idx) => {
+            let target = &targets[idx];
+            let res =
+                models_fetch::fetch_live_models(host, &target.preset, &target.config, force).await;
+            vec![(idx, res)]
+        }
+        FetchUnit::Batch { service, indices } => {
+            let batch: Vec<(&ProviderPreset, &ProviderConfig)> = indices
+                .iter()
+                .map(|&idx| (&targets[idx].preset, &targets[idx].config))
+                .collect();
+            let results = models_fetch::fetch_service_batch(host, &service, &batch, force).await;
+            indices.into_iter().zip(results).collect()
+        }
+    }
+}
+
+async fn fetch_all_targets<H: Host>(
+    host: &H,
+    targets: &[SyncTarget],
+    force: bool,
+) -> Vec<Option<FetchedModels>> {
+    let units = partition_fetch_units(targets);
+    let grouped = join_all(
+        units
+            .into_iter()
+            .map(|unit| run_fetch_unit(host, targets, unit, force))
             .collect(),
     )
     .await;
+    let mut fetched: Vec<Option<FetchedModels>> = (0..targets.len()).map(|_| None).collect();
+    for batch in grouped {
+        for (idx, item) in batch {
+            if let Some(slot) = fetched.get_mut(idx) {
+                *slot = item;
+            }
+        }
+    }
+    fetched
+}
+
+async fn execute_targets<H: Host>(
+    host: &H,
+    targets: Vec<SyncTarget>,
+    force: bool,
+    started_ms: u64,
+    active: &ActiveChoice,
+) -> bool {
+    let fetched = fetch_all_targets(host, &targets, force).await;
     let synced_at = now_ms().max(started_ms);
     let mut any_changed = false;
     for (mut target, maybe_live) in targets.into_iter().zip(fetched) {
@@ -302,7 +374,11 @@ async fn refresh_catalog<H: Host>(host: &H, loaded: &LoadedState, force: bool) {
             base_url: base_url(preset, loaded.configs.get(&preset.id)),
         })
         .collect();
-    let req = CatalogRefreshReq { providers, force };
+    let req = CatalogRefreshReq {
+        providers,
+        force,
+        defer: true,
+    };
     let _ = crate::host::call_json::<_, _, CatalogRefreshRes>(
         host,
         services::MODEL_CATALOG,

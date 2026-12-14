@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
-use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
+use crate::manifest::{ID, PROVIDES, REFRESH_LIMITS_TOPIC, REQUIRES, VERSION};
 
 pub struct UsageNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -89,6 +89,7 @@ impl PluginInstance for UsageNativePlugin {
             let _ = ctx.provide_service(services::USAGE)?;
             let _ = ctx.subscribe(topics::USAGE_RECORDED)?;
             let _ = ctx.subscribe(topics::USAGE_UPDATED)?;
+            let _ = ctx.subscribe(REFRESH_LIMITS_TOPIC)?;
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             api::mount(&host).await.map_err(kernel_error)?;
@@ -161,7 +162,10 @@ fn response_json(payload: &Payload) -> Result<Value, HostError> {
 }
 
 fn host_error(error: KernelError) -> HostError {
-    HostError::new("host_error", error.to_string())
+    match error {
+        KernelError::Plugin { code, message } => HostError::new(code, message),
+        other => HostError::new("host_error", other.to_string()),
+    }
 }
 
 fn kernel_error(error: HostError) -> KernelError {

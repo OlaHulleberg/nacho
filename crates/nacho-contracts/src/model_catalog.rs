@@ -43,12 +43,26 @@ pub struct CatalogLookupRes {
     pub capabilities: Option<ModelCapabilities>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogLookupBatchReq {
+    #[serde(default)]
+    pub queries: Vec<CatalogLookupReq>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CatalogLookupBatchRes {
+    #[serde(default)]
+    pub items: Vec<CatalogLookupRes>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogRefreshReq {
     #[serde(default)]
     pub providers: Vec<CatalogProviderRef>,
     #[serde(default)]
     pub force: bool,
+    #[serde(default, alias = "background")]
+    pub defer: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,4 +71,10 @@ pub struct CatalogRefreshRes {
     pub fetched: bool,
     #[serde(default)]
     pub provider_count: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scheduled: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
