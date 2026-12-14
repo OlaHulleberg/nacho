@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use nacho_contracts::timer::{
     CancelOwnerTimersReq, CancelOwnerTimersRes, CancelTimerReq, CancelTimerRes, ScheduleTimerReq,
-    ScheduleTimerRes,
+    ScheduleTimerRes, SleepReq,
 };
 use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance};
@@ -18,6 +18,7 @@ const PLUGIN_ID: &str = "nacho.host.timer-local";
 const VERSION: &str = "0.1.0";
 const MIN_DELAY_MS: u64 = 50;
 const MAX_DELAY_MS: u64 = 86_400_000;
+const MAX_SLEEP_MS: u64 = 30_000;
 const MAX_TIMERS_PER_OWNER: usize = 64;
 
 struct ActiveTimer {
@@ -224,6 +225,13 @@ impl LocalTimerPlugin {
     }
 }
 
+async fn sleep(input: Payload) -> Result<Payload, KernelError> {
+    let req: SleepReq = input.parse_json()?;
+    let delay_ms = req.delay_ms.clamp(1, MAX_SLEEP_MS);
+    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    Payload::json(&serde_json::json!({ "slept_ms": delay_ms }))
+}
+
 fn spawn_fire_task(
     kernel: Kernel,
     timers: Arc<Mutex<HashMap<String, ActiveTimer>>>,
@@ -297,6 +305,7 @@ impl PluginInstance for LocalTimerPlugin {
                 "schedule" => self.schedule(input),
                 "cancel" => self.cancel(input),
                 "cancel_owner" => self.cancel_owner(input),
+                "sleep" => sleep(input).await,
                 other => Err(KernelError::plugin(
                     "unknown_method",
                     format!("unknown timer method: {other}"),
@@ -475,5 +484,30 @@ mod tests {
         kernel.unload("test.owner").await.expect("unload owner");
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(*hits.lock().unwrap(), vec![json!({ "n": 1 })]);
+    }
+
+    #[tokio::test]
+    async fn timer_sleep_awaits_bounded_delay() {
+        let kernel = Kernel::new();
+        kernel
+            .register_plugin(
+                Arc::new(LocalTimerPlugin::new(kernel.clone())),
+                Payload::empty(),
+            )
+            .await
+            .expect("mount timer");
+        let start = std::time::Instant::now();
+        let res: serde_json::Value = kernel
+            .call_service(
+                services::TIMER,
+                "sleep",
+                Payload::json(&SleepReq { delay_ms: 25 }).expect("payload"),
+            )
+            .await
+            .expect("sleep")
+            .parse_json()
+            .expect("decode");
+        assert_eq!(res["slept_ms"], 25);
+        assert!(start.elapsed() >= Duration::from_millis(20));
     }
 }

@@ -98,12 +98,27 @@ pub(crate) async fn env<H: Host>(host: &H, name: &str) -> Result<Option<String>,
 
 async fn whoami<H: Host>(host: &H, expected: &str) -> Result<Whoami, HostError> {
     let output = cli::run(host, expected, Command::Whoami).await?;
-    let identity: Whoami = serde_json::from_str(&output)
+    parse_whoami(&output)
+}
+
+fn parse_whoami(output: &str) -> Result<Whoami, HostError> {
+    let identity: Whoami = serde_json::from_str(output)
         .map_err(|_| HostError::new("cloudflare_auth", "Invalid cf auth whoami JSON."))?;
     if identity.profile.name != "default" {
         return Err(mismatch());
     }
     Ok(identity)
+}
+
+pub(crate) fn select_saved_whoami(output: &str, expected: &str) -> Result<Account, HostError> {
+    let identity = parse_whoami(output)?;
+    if !identity.valid() {
+        return Err(HostError::new(
+            "cloudflare_auth",
+            "Cloudflare authorization expired or lacks Worker write access. Sign in again or replace CLOUDFLARE_API_TOKEN.",
+        ));
+    }
+    identity.select(expected, None)
 }
 
 pub(crate) async fn resolve_saved_account<H: Host>(

@@ -101,12 +101,23 @@ fn decode_body(name: &str, response: HttpResponse) -> Result<Vec<u8>, HostError>
     }
 }
 
-async fn download<H: Host>(host: &H, base: &str, name: &str) -> Result<Vec<u8>, HostError> {
+async fn download_archive<H: Host>(
+    host: &H,
+    base: &str,
+    name: &str,
+) -> Result<(String, Vec<u8>), HostError> {
     let request = build_download_request(base, name, None);
     let response: HttpResponse = call_json(host, services::HTTP, "request", &request)
         .await
         .map_err(|_| HostError::new("cloudflare_bundle", "Worker release download failed."))?;
-    decode_body(name, response)
+    if response.status != 200 {
+        return Err(HostError::new(
+            "cloudflare_bundle",
+            format!("Worker release unavailable (HTTP {}).", response.status),
+        ));
+    }
+    let bytes = STANDARD.decode(&response.body).map_err(|_| invalid())?;
+    Ok((response.body, bytes))
 }
 
 pub(crate) async fn parallel_http_pair<H: Host>(
@@ -346,18 +357,11 @@ pub(crate) async fn verified_release<H: Host>(
     host: &H,
     account: &str,
 ) -> Result<VerifiedRelease, HostError> {
-    let url = identity::env(host, "NACHO_CF_WORKER_BUNDLE_URL").await?;
-    let base = url
-        .as_deref()
-        .unwrap_or(DEFAULT_RELEASE)
-        .trim_end_matches('/');
-    let request = build_download_request(base, "SHA256SUMS", None);
-    let response: HttpResponse = call_json(host, services::HTTP, "request", &request)
+    let prepared = prepare_sums(host).await?;
+    let response: HttpResponse = call_json(host, services::HTTP, "request", &prepared.request)
         .await
         .map_err(|_| HostError::new("cloudflare_bundle", "Worker release download failed."))?;
-    let etag = header_value(&response.headers, "etag");
-    let sums_bytes = decode_body("SHA256SUMS", response)?;
-    verify_and_cache(host, account, base, sums_bytes, etag).await
+    finish_verified_release(host, account, prepared, response).await
 }
 
 impl VerifiedRelease {
@@ -366,8 +370,9 @@ impl VerifiedRelease {
         if record.asset != format!("cf-build-output-{variant}.tar.gz") {
             return Err(invalid());
         }
-        let archive = download(host, &self.base, &record.asset).await?;
+        let (encoded, archive) = download_archive(host, &self.base, &record.asset).await?;
         check_asset(&self.sums, &record.asset, &archive)?;
-        archive::files(&archive, record.files)
+        archive::verify_archive(&archive, record.files)?;
+        Ok(format!("{}\n{encoded}", encoded.len()))
     }
 }

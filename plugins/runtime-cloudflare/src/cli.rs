@@ -35,12 +35,8 @@ gh attestation verify SHA256SUMS --bundle bundle.json --repo OlaHulleberg/nacho 
 "#;
 
 const STAGE: &str = r#"
-mkdir -p .cloudflare/output/v1/workers/default/bundle
-for i in 1 2 3 4 5; do
-  IFS= read -r path
-  IFS= read -r size
-  head -c "$size" | decode >"$path"
-done
+IFS= read -r size
+head -c "$size" | decode | tar -xzf -
 "#;
 
 const INITIAL: &str = r#"
@@ -168,28 +164,22 @@ pub(crate) async fn run<H: Host>(
     execute(host, account, command).await
 }
 
-async fn execute<H: Host>(
-    host: &H,
-    account: &str,
-    command: Command<'_>,
-) -> Result<String, HostError> {
+pub(crate) fn build_request(account: &str, command: &Command<'_>) -> ShellRunReq {
     let mut input = format!("{account}\n");
     let script = command.script(&mut input);
-    let request = ShellRunReq {
+    ShellRunReq {
         cwd: "/".to_owned(),
         command: format!("{PRELUDE}{script}"),
         stdin: Some(input),
         session_id: None,
         timeout_ms: Some(command.timeout_ms()),
-    };
-    let result: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &request)
-        .await
-        .map_err(|_| {
-            HostError::new(
-                "network",
-                "Local Cloudflare command unavailable or timed out.",
-            )
-        })?;
+    }
+}
+
+pub(crate) fn finish_output(
+    command: &Command<'_>,
+    result: ShellRunRes,
+) -> Result<String, HostError> {
     if matches!(command, Command::GetWorker) && result.exit_code == 1 {
         return Err(worker_error(&format!(
             "{}\n{}",
@@ -213,6 +203,23 @@ async fn execute<H: Host>(
         return Ok(format!("{}\n{}", result.stdout, result.stderr));
     }
     Ok(result.stdout)
+}
+
+async fn execute<H: Host>(
+    host: &H,
+    account: &str,
+    command: Command<'_>,
+) -> Result<String, HostError> {
+    let request = build_request(account, &command);
+    let result: ShellRunRes = call_json(host, services::SHELL_LOCAL, "run", &request)
+        .await
+        .map_err(|_| {
+            HostError::new(
+                "network",
+                "Local Cloudflare command unavailable or timed out.",
+            )
+        })?;
+    finish_output(&command, result)
 }
 
 fn worker_error(output: &str) -> HostError {

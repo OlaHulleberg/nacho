@@ -153,10 +153,12 @@ pub(crate) fn health_request(config: &CloudflareConfig, timeout_ms: u64) -> Opti
     {
         return None;
     }
+    let mut headers = auth_headers(config);
+    headers.insert("cache-control".to_owned(), "no-cache".to_owned());
     Some(HttpRequest {
         method: "GET".to_owned(),
         url: format!("{}/health", config.worker_url.trim_end_matches('/')),
-        headers: auth_headers(config),
+        headers,
         body: None,
         timeout_ms: Some(timeout_ms),
     })

@@ -85,7 +85,7 @@ impl FakeHost {
                 self.timers.lock().unwrap().push(input);
                 Ok(Value::Null)
             }
-            (services::TIMER, "cancel_owner") => Ok(Value::Null),
+            (services::TIMER, "cancel_owner" | "sleep") => Ok(Value::Null),
             ("service.ui.shell", "register_slot_provider" | "unregister_plugin") => Ok(Value::Null),
             (services::ENV, "read_env_key") => self.read_env_key(input),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),

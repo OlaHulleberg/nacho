@@ -36,3 +36,8 @@ pub struct CancelOwnerTimersReq {
 pub struct CancelOwnerTimersRes {
     pub cancelled: u32,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SleepReq {
+    pub delay_ms: u64,
+}

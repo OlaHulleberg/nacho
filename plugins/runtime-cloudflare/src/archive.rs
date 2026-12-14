@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use tar::Archive;
@@ -10,6 +9,7 @@ use crate::host::HostError;
 
 const ROOT: &str = ".cloudflare/output/v1/";
 const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 fn allowed(path: &str) -> bool {
     let Some(relative) = path.strip_prefix(ROOT) else {
@@ -44,10 +44,28 @@ pub(crate) fn verify(bytes: &[u8], expected: &str) -> Result<(), HostError> {
     Ok(())
 }
 
-pub(crate) fn files(
+fn verify_stream<R: Read>(reader: &mut R, expected: &str, buf: &mut [u8]) -> Result<(), HostError> {
+    let mut hasher = Sha256::new();
+    loop {
+        let count = reader.read(buf).map_err(|_| invalid())?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buf[..count]);
+    }
+    if format!("{:x}", hasher.finalize()) != expected {
+        return Err(HostError::new(
+            "cloudflare_bundle",
+            "Worker SHA-256 mismatch.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_archive(
     bytes: &[u8],
     mut hashes: BTreeMap<String, String>,
-) -> Result<String, HostError> {
+) -> Result<(), HostError> {
     if hashes.len() != 5
         || !hashes.keys().all(|name| allowed(name))
         || hashes.keys().filter(|name| name.ends_with(".wasm")).count() != 1
@@ -55,7 +73,7 @@ pub(crate) fn files(
         return Err(invalid());
     }
     let mut archive = Archive::new(GzDecoder::new(bytes).take(MAX_OUTPUT));
-    let mut input = String::new();
+    let mut buf = vec![0_u8; HASH_CHUNK_BYTES];
     for entry in archive.entries().map_err(|_| invalid())? {
         let mut file = entry.map_err(|_| invalid())?;
         if !file.header().entry_type().is_file() {
@@ -63,15 +81,10 @@ pub(crate) fn files(
         }
         let name = String::from_utf8(file.path_bytes().into_owned()).map_err(|_| invalid())?;
         let hash = hashes.remove(&name).ok_or_else(invalid)?;
-        let mut content = Vec::new();
-        file.read_to_end(&mut content).map_err(|_| invalid())?;
-        verify(&content, &hash)?;
-        let encoded = STANDARD.encode(content);
-        input.push_str(&format!("{name}\n{}\n", encoded.len()));
-        input.push_str(&encoded);
+        verify_stream(&mut file, &hash, &mut buf)?;
     }
     if !hashes.is_empty() {
         return Err(invalid());
     }
-    Ok(input)
+    Ok(())
 }
