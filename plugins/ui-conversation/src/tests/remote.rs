@@ -144,3 +144,40 @@ fn missing_registry_still_allows_local_and_unassigned_threads() {
         assert!(result.is_ok());
     }
 }
+
+#[test]
+fn busy_remote_turn_returns_the_draft_failure_without_writing_history() {
+    let busy = nacho_kernel::KernelError::plugin("turn_busy", "Already running.");
+    for (error, message) in [
+        (
+            super::HostError::new("turn_busy", "Already running."),
+            "turn_busy: Already running.",
+        ),
+        (
+            super::HostError::new("kernel", busy.to_string()),
+            "Already running.",
+        ),
+    ] {
+        assert_busy_failure(error, message);
+    }
+}
+
+fn assert_busy_failure(error: super::HostError, message: &str) {
+    let host = FakeHost {
+        turn_error: Some(error),
+        ..FakeHost::default()
+    };
+    *host.providers.lock().unwrap() = super::provider_state(true);
+    host.seed_studio(json!({"selected_session_id":"s"}));
+    host.store
+        .lock()
+        .unwrap()
+        .insert(("runtime_threads".into(), "s".into()), json!("remote"));
+    for method in ["send_prompt", "resume"] {
+        let result = action(&host, method, json!({"text":"continue"}));
+        assert!(!result.ok);
+        assert_eq!(result.message.as_deref(), Some(message));
+    }
+    let calls = host.calls.lock().unwrap();
+    assert!(!calls.contains(&"service.session.append_event".to_owned()));
+}

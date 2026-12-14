@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
 
-use nacho_contracts::http::{HttpRequest, HttpResponse};
+use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamStateRes};
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use serde_json::{Value, json};
@@ -116,12 +116,42 @@ pub(crate) async fn clear_local_cancel<H: Host>(host: &H, session_id: &str) {
     store::delete(host, "loop_cancel", session_id).await;
 }
 
+fn starting(id: &str, status: &Value) -> bool {
+    is_local_turn_active(id)
+        || status["starting_until_ms"]
+            .as_i64()
+            .is_some_and(|until| until > crate::release::now_ms())
+}
+
+async fn stream_state(host: &impl Host, id: &str) -> Option<HttpStreamStateRes> {
+    call_json(
+        host,
+        services::HTTP,
+        "stream_state",
+        &json!({"session_id":id}),
+    )
+    .await
+    .ok()
+}
+
+pub(crate) async fn local_writer(host: &impl Host, id: &str, status: &Value) -> bool {
+    starting(id, status)
+        || stream_state(host, id)
+            .await
+            .is_some_and(|state| state.active_stream)
+}
+
 pub(crate) async fn turn_status<H: Host>(
     host: &H,
     request: TurnStatusReq,
 ) -> Result<Value, HostError> {
-    let local = read_local_status(host, &request.session_id).await;
-    if !local.running || is_local_turn_active(&request.session_id) {
+    let (local, status) = read_local_status(host, &request.session_id).await;
+    if !local.running
+        || starting(&request.session_id, &status)
+        || stream_state(host, &request.session_id)
+            .await
+            .is_some_and(|state| state.active_stream || state.active_watch)
+    {
         return encode(&local);
     }
     if !should_probe_remote(&request.session_id) {
@@ -134,22 +164,25 @@ pub(crate) async fn turn_status<H: Host>(
     encode(&resolved)
 }
 
-async fn read_local_status<H: Host>(host: &H, session_id: &str) -> TurnStatusRes {
-    let Ok(Some(value)) = store::get::<Value, _>(host, "loop_status", session_id).await else {
-        return TurnStatusRes {
-            session_id: session_id.to_owned(),
-            ..TurnStatusRes::default()
-        };
-    };
-    TurnStatusRes {
+async fn read_local_status<H: Host>(host: &H, session_id: &str) -> (TurnStatusRes, Value) {
+    let value = store::get::<Value, _>(host, "loop_status", session_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let status = TurnStatusRes {
         session_id: session_id.to_owned(),
-        running: value.get("running").and_then(Value::as_bool).unwrap_or(false),
+        running: value
+            .get("running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         step: value.get("step").and_then(Value::as_u64).unwrap_or(0) as u32,
         detail: value
             .get("detail")
             .and_then(Value::as_str)
             .map(str::to_owned),
-    }
+    };
+    (status, value)
 }
 
 async fn reconcile_orphaned_status<H: Host>(
@@ -190,8 +223,10 @@ async fn heal_local_stale<H: Host>(
     session_id: &str,
     step: u32,
 ) -> TurnStatusRes {
-    if sync_remote_events(host, config, session_id).await.is_err() {
-        return read_local_status(host, session_id).await;
+    let failed = sync_remote_events(host, config, session_id).await.is_err();
+    let (local, status) = read_local_status(host, session_id).await;
+    if failed || local_writer(host, session_id, &status).await {
+        return local;
     }
     finish_turn_local(host, session_id).await;
     let _ = emit_updated(host).await;

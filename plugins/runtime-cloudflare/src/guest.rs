@@ -53,6 +53,7 @@ impl NachoPlugin for RuntimeCloudflarePlugin {
         let _ = ctx.provide_service(SERVICE)?;
         let _ = ctx.provide_service(crate::manifest::UPDATE_SERVICE)?;
         let _ = ctx.subscribe(CLEAR_UPDATE_NOTICE_TOPIC)?;
+        let _ = ctx.subscribe(&crate::profile_sync::watch_topic())?;
         for topic in crate::profile_sync::TOPICS {
             let _ = ctx.subscribe(topic)?;
         }
@@ -86,7 +87,7 @@ impl NachoPlugin for RuntimeCloudflarePlugin {
             return block_on(crate::pool::updates::refresh(&host, data.parse_json()?))
                 .map_err(plugin_error);
         }
-        block_on(api::handle_event(&host, topic)).map_err(plugin_error)
+        block_on(api::handle_event(&host, topic, request_json(&data)?)).map_err(plugin_error)
     }
 }
 

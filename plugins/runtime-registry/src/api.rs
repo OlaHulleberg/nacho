@@ -207,6 +207,7 @@ async fn forward_turn(
     request: &impl Serialize,
 ) -> Result<Value, HostError> {
     match forward(host, &target.service, method, request).await {
+        Err(error) if error.code == "turn_busy" => Err(error),
         Err(error) if target.id != LOCAL => Err(unavailable(&target.id, &error.message)),
         result => result,
     }

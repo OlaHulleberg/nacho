@@ -2,25 +2,44 @@ use super::*;
 use crate::manifest::ID;
 
 const PUSH: &str = "runtime_cloudflare.profile_sync_push";
-const PULL: &str = "runtime_cloudflare.profile_sync_pull";
-pub(crate) const TOPICS: [&str; 4] = [topics::UI_UPDATED, topics::GITHUB_UPDATED, PUSH, PULL];
+pub(super) const PULL: &str = "runtime_cloudflare.profile_sync_pull";
+pub(super) const ACCOUNT_RETRY: &str = "runtime_cloudflare.account_retry";
+pub(super) const TURN_RETRY: &str = "runtime_cloudflare.turn_retry";
+pub(crate) const TOPICS: [&str; 6] = [
+    topics::UI_UPDATED,
+    topics::GITHUB_UPDATED,
+    PUSH,
+    PULL,
+    ACCOUNT_RETRY,
+    TURN_RETRY,
+];
+
+pub(crate) fn watch_topic() -> String {
+    format!("{}{}", topics::HTTP_WATCH_PREFIX, ID)
+}
 
 #[cfg(feature = "native")]
-pub(crate) fn is_timer(topic: &str) -> bool {
-    matches!(topic, PUSH | PULL)
+pub(crate) fn serialized(topic: &str, data: &Value) -> bool {
+    matches!(topic, PUSH | PULL | ACCOUNT_RETRY | TURN_RETRY)
+        || topic == watch_topic() && !(data["key"] == "turn" && data["kind"] == "open")
 }
 
 pub(crate) fn enabled(c: &CloudflareConfig) -> bool {
     (c.device_id.is_some() || c.worker_api >= 6) && c.api_token.is_some() && state_key(c).is_ok()
 }
 
-async fn schedule(host: &impl Host, topic: &str, delay_ms: u64) {
+pub(super) async fn schedule(host: &impl Host, topic: &str, delay_ms: u64) {
+    let id = if delay_ms == 100 {
+        format!("{topic}.urgent")
+    } else {
+        topic.into()
+    };
     let _ = host
         .call(
             services::TIMER,
             "schedule",
             json!({
-                "owner_plugin_id":ID,"topic":topic,"delay_ms":delay_ms,"timer_id":topic
+                "owner_plugin_id":ID,"topic":topic,"delay_ms":delay_ms,"timer_id":id
             }),
         )
         .await;
@@ -28,11 +47,17 @@ async fn schedule(host: &impl Host, topic: &str, delay_ms: u64) {
 
 pub(crate) async fn schedule_pull(host: &impl Host, c: &CloudflareConfig) {
     if enabled(c) {
-        schedule(host, PULL, 30_000).await;
+        let delay = if watch::connected(host).await {
+            60_000
+        } else {
+            30_000
+        };
+        schedule(host, PULL, delay).await;
     }
 }
 
 pub(crate) async fn cancel(host: &impl Host) {
+    watch::stop(host).await;
     let _ = host
         .call(
             services::TIMER,
@@ -42,8 +67,27 @@ pub(crate) async fn cancel(host: &impl Host) {
         .await;
 }
 
-pub(crate) async fn event(host: &impl Host, topic: &str) {
-    if !TOPICS.contains(&topic) {
+async fn new_assignment(host: &impl Host, c: &CloudflareConfig) -> Result<bool, HostError> {
+    let state = baseline(host, c).await?;
+    Ok(collections::list(host, "runtime_threads")
+        .await?
+        .iter()
+        .any(|(id, owner)| {
+            owner == RUNTIME_ID && !state.hashes.contains_key(&format!("thread:{id}"))
+        }))
+}
+
+pub(crate) async fn event(host: &impl Host, topic: &str, data: &Value) {
+    let kind = data["kind"].as_str().unwrap_or_default();
+    if topic == topics::UI_UPDATED
+        && matches!(
+            kind,
+            "stream" | "exec_stream" | "status" | "stream_event" | "sync_pull"
+        )
+    {
+        return;
+    }
+    if !TOPICS.contains(&topic) && topic != watch_topic() {
         return;
     }
     let Ok(config) = api::load_config(host).await else {
@@ -60,6 +104,19 @@ pub(crate) async fn event(host: &impl Host, topic: &str) {
         PUSH => {
             let _ = sync(host, &config, false).await;
         }
-        _ => schedule(host, PUSH, 2_000).await,
+        ACCOUNT_RETRY | TURN_RETRY => {
+            let _ = watch::retry(host, &config, topic).await;
+        }
+        topics::UI_UPDATED | topics::GITHUB_UPDATED => {
+            if topic == topics::UI_UPDATED {
+                let _ = watch::reconcile(host, &config).await;
+            }
+            let urgent =
+                kind == "runtimes" && new_assignment(host, &config).await.unwrap_or_default();
+            schedule(host, PUSH, if urgent { 100 } else { 2_000 }).await;
+        }
+        _ => {
+            let _ = watch::event(host, &config, data).await;
+        }
     }
 }

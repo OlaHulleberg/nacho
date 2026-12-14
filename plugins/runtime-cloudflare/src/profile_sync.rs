@@ -4,6 +4,7 @@ mod projects;
 mod replay;
 mod threads;
 mod timers;
+mod watch;
 
 use crate::{
     account,
@@ -17,10 +18,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-pub(crate) use timers::{TOPICS, cancel, event, schedule_pull};
+pub(crate) use timers::{TOPICS, cancel, event, schedule_pull, watch_topic};
+pub(crate) use watch::{busy, connect};
 
 #[cfg(feature = "native")]
-pub(crate) use timers::is_timer;
+pub(crate) use timers::serialized;
 
 type Rows = BTreeMap<String, Value>;
 
@@ -35,6 +37,7 @@ struct Baseline {
     replay: BTreeMap<String, (u64, u64)>,
     source: String,
     pending: Rows,
+    plugin_config: Rows,
     managed_plugins: std::collections::BTreeSet<String>,
     summary: Value,
 }
@@ -113,8 +116,7 @@ async fn apply_config(
     host: &impl Host,
     state: &mut Baseline,
     changes: &Value,
-    local: &Rows,
-) -> Result<bool, HostError> {
+) -> Result<(), HostError> {
     let mut touched = Vec::new();
     let mut items = changes["config_items"]
         .as_array()
@@ -136,25 +138,79 @@ async fn apply_config(
         if state.hydrated && state.hashes.get(&id) == Some(&hash(&id, &v)) {
             continue;
         }
+        if id.starts_with("plugins:") {
+            state.plugin_config.insert(id, v);
+            continue;
+        }
         collections::apply(host, state, &id, v).await?;
         touched.push(id);
     }
-    let pending = !state.pending.is_empty();
-    plugins::reconcile(host, state).await?;
-    if pending && state.pending.is_empty() {
+    track_applied(host, state, touched).await
+}
+
+async fn track_applied(
+    host: &impl Host,
+    state: &mut Baseline,
+    touched: Vec<String>,
+) -> Result<(), HostError> {
+    if !touched.is_empty() {
+        let applied = collections::snapshot(host, state).await?;
+        for id in touched {
+            state.track(&id, applied.get(&id).unwrap_or(&Value::Null));
+        }
+    }
+    Ok(())
+}
+
+async fn reconcile_plugins(host: &impl Host, state: &mut Baseline) -> Result<(), HostError> {
+    let mut touched = Vec::new();
+    for (id, value) in std::mem::take(&mut state.plugin_config) {
+        collections::apply(host, state, &id, value).await?;
+        touched.push(id);
+    }
+    if !state.pending.is_empty() {
+        plugins::reconcile(host, state).await?;
         touched.push("plugins:plugin_repos.installed".into());
     }
-    if touched.is_empty() {
-        return Ok(false);
+    track_applied(host, state, touched).await
+}
+
+async fn baseline(host: &impl Host, c: &CloudflareConfig) -> Result<Baseline, HostError> {
+    let mut state = store::get::<Baseline, _>(host, NAMESPACE, &state_key(c)?)
+        .await?
+        .unwrap_or_default();
+    if c.device_id != state.device_id {
+        state.hydrated = false;
+        state.last_pull_rev = 0;
+        state.device_id.clone_from(&c.device_id);
     }
-    let applied = collections::snapshot(host, state).await?;
-    for id in touched {
-        state.track(&id, applied.get(&id).unwrap_or(&Value::Null));
+    Ok(state)
+}
+
+async fn emit_pull(host: &impl Host) -> Result<(), HostError> {
+    host.emit(
+        topics::UI_UPDATED,
+        json!({"kind":"sync_pull","id":RUNTIME_ID}),
+    )
+    .await
+}
+
+async fn apply_changes(
+    host: &impl Host,
+    state: &mut Baseline,
+    changes: &Value,
+    threads: &[Value],
+) -> Result<(), HostError> {
+    let mut local = collections::snapshot(host, state).await?;
+    if !state.hydrated || !threads.is_empty() {
+        threads::snapshot(host, state, &mut local).await?;
     }
-    Ok(applied.iter().any(|(k, v)| local.get(k) != Some(v))
-        || local
-            .keys()
-            .any(|k| !k.starts_with("thread:") && !applied.contains_key(k)))
+    apply_config(host, state, changes).await?;
+    for row in threads {
+        threads::apply(host, state, row.clone(), &local).await?;
+    }
+    watch::apply_active(host, &changes["active_sessions"]).await?;
+    Ok(())
 }
 
 async fn pull(
@@ -174,26 +230,25 @@ async fn pull(
         .filter(|rev| *rev >= after)
         .ok_or_else(invalid)?;
     let threads = changes["threads"].as_array().ok_or_else(invalid)?;
-    let mut local = collections::snapshot(host, state).await?;
-    if !state.hydrated || !threads.is_empty() {
-        threads::snapshot(host, state, &mut local).await?;
-    }
-    let changed = apply_config(host, state, &changes, &local).await?;
-    for row in threads {
-        threads::apply(host, state, row.clone(), &local).await?;
-    }
-    replay::catch_up(host, c, state, !threads.is_empty()).await?;
+    apply_changes(host, state, &changes, threads).await?;
     state.hydrated = true;
     state.last_pull_rev = rev;
-    let summary_changed = state.summary != changes["summary"];
-    state.summary = changes["summary"].clone();
+    let summary_changed = changes.get("summary").is_some_and(|v| *v != state.summary);
+    if summary_changed {
+        state.summary = changes["summary"].clone();
+    }
     store::put(host, NAMESPACE, &state_key(c)?, state).await?;
+    emit_pull(host).await?;
+    watch::reconcile(host, c).await?;
     if summary_changed {
         account::emit_pool_updated(host).await?;
-    } else if changed || !threads.is_empty() {
-        api::emit_updated(host).await?;
     }
-    Ok(changes["summary"].clone())
+    if !state.replay.is_empty() || !state.pending.is_empty() || !state.plugin_config.is_empty() {
+        replay::pending(host, c, state, !threads.is_empty()).await?;
+        reconcile_plugins(host, state).await?;
+        store::put(host, NAMESPACE, &state_key(c)?, state).await?;
+    }
+    Ok(state.summary.clone())
 }
 
 fn wire(key: &str, value: &Value, known: bool) -> Result<Value, HostError> {
@@ -278,18 +333,15 @@ pub(crate) async fn run(host: &impl Host, c: &CloudflareConfig) -> Result<Value,
 
 async fn sync(host: &impl Host, c: &CloudflareConfig, refresh: bool) -> Result<Value, HostError> {
     let key = state_key(c)?;
-    let mut state = store::get::<Baseline, _>(host, NAMESPACE, &key)
-        .await?
-        .unwrap_or_default();
-    if c.device_id != state.device_id {
-        state.hydrated = false;
-        state.device_id.clone_from(&c.device_id);
-    }
+    let mut state = baseline(host, c).await?;
     replay::migrate(host, &mut state, c).await?;
     let mut summary = if refresh || !state.hydrated {
         pull(host, c, &mut state).await?
     } else {
-        replay::catch_up(host, c, &mut state, false).await?;
+        replay::pending(host, c, &mut state, false).await?;
+        if !state.plugin_config.is_empty() {
+            reconcile_plugins(host, &mut state).await?;
+        }
         store::put(host, NAMESPACE, &key, &state).await?;
         state.summary.clone()
     };

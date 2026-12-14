@@ -43,7 +43,7 @@ pub(super) async fn migrate(
     Ok(())
 }
 
-pub(super) async fn catch_up(
+pub(super) async fn pending(
     host: &impl Host,
     c: &CloudflareConfig,
     state: &mut Baseline,
@@ -77,7 +77,7 @@ pub(super) async fn catch_up(
             continue;
         };
         if cursor(host, &c.worker_url, &id).await?.unwrap_or_default() >= *last
-            || project(host, c, &id).await.is_ok()
+            || catch_up(host, c, &id).await.is_ok()
         {
             state.replay.remove(&id);
         }
@@ -85,7 +85,11 @@ pub(super) async fn catch_up(
     Ok(())
 }
 
-async fn project(host: &impl Host, c: &CloudflareConfig, id: &str) -> Result<(), HostError> {
+pub(super) async fn catch_up(
+    host: &impl Host,
+    c: &CloudflareConfig,
+    id: &str,
+) -> Result<(), HostError> {
     let before = store::get::<Value, _>(host, "sessions", id).await?;
     api::sync_remote_events(host, c, id).await?;
     let Some(before) = before else { return Ok(()) };

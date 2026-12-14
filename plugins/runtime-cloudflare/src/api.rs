@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::accounts::UnregisterAccountReq;
-use nacho_contracts::agent::{LoopPhase, ResumeReq, RunTurnReq, TurnRes};
+use nacho_contracts::agent::{LoopPhase, ResumeReq, RunTurnReq, SteerReq, TurnRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::runtime::{
     ComputeSessionReq, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeDeployPlan,
@@ -111,8 +111,12 @@ async fn register_sidebar_slot<H: Host>(host: &H, id: &str, slot: &str, priority
     let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &req).await;
 }
 
-pub(crate) async fn handle_event<H: Host>(host: &H, topic: &str) -> Result<(), HostError> {
-    profile_sync::event(host, topic).await;
+pub(crate) async fn handle_event<H: Host>(
+    host: &H,
+    topic: &str,
+    data: Value,
+) -> Result<(), HostError> {
+    profile_sync::event(host, topic, &data).await;
     if topic == CLEAR_UPDATE_NOTICE_TOPIC {
         update::handle_clear_notice(host).await?;
     }
@@ -120,7 +124,7 @@ pub(crate) async fn handle_event<H: Host>(host: &H, topic: &str) -> Result<(), H
 }
 
 async fn mount_connected<H: Host>(host: &H, config: CloudflareConfig) -> Result<(), HostError> {
-    profile_sync::schedule_pull(host, &config).await;
+    profile_sync::connect(host, &config).await;
     let cached = cached_inventory(host, &config).await;
     register_ready_inventory(host, &config, cached).await
 }
@@ -212,6 +216,7 @@ async fn dispatch_runtime<H: Host>(
     match method {
         "pool_operation" => crate::pool::operation(host, input).await,
         "run_turn" => run_turn(host, decode(input)?).await,
+        "steer" => steer(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
         "cancel_turn" => cancel::cancel_turn(host, decode(input)?).await,
         "turn_status" => cancel::turn_status(host, decode(input)?).await,
@@ -396,7 +401,7 @@ pub(crate) async fn finish_sign_in<H: Host>(
     config: CloudflareConfig,
 ) -> Result<UiActionRes, HostError> {
     store::put(host, NAMESPACE, CONFIG_KEY, &config).await?;
-    profile_sync::schedule_pull(host, &config).await;
+    profile_sync::connect(host, &config).await;
     store::delete(host, NAMESPACE, PENDING_CONFIG_KEY).await;
     update::clear_update_state(host).await;
     let inv = inventory::baseline_inventory(&config);
@@ -497,6 +502,13 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
     begin_turn_local(host, &request).await?;
     require_compatible_worker(host, &config, &request.session_id).await?;
     let result = run_turn_synced(host, &config, &request).await;
+    if let Err(ref error) = result
+        && error.code == "turn_busy"
+    {
+        drop(_turn_guard);
+        profile_sync::busy(host, &config, &request.session_id).await;
+        return Err(error.clone());
+    }
     let was_cancelled = cancel::is_locally_cancelled(host, &request.session_id).await;
     finish_turn_local(host, &request.session_id).await;
     let replay = sync_remote_events(host, &config, &request.session_id).await;
@@ -715,6 +727,13 @@ fn forbidden_reason(body: &str) -> Option<String> {
 }
 
 pub(crate) fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
+    if status == 409 && serde_json::from_str::<Value>(body).is_ok_and(|v| v["error"] == "turn_busy")
+    {
+        return HostError::new(
+            "turn_busy",
+            "Another turn is already running on this thread.",
+        );
+    }
     if status == 403
         && let Some(reason) = forbidden_reason(body)
     {
@@ -787,20 +806,36 @@ pub(crate) async fn set_loop_phase<H: Host>(host: &H, session_id: &str, detail: 
 }
 
 async fn set_loop_status<H: Host>(host: &H, session_id: &str, running: bool, detail: Option<&str>) {
-    let status = json!({
+    let mut status = json!({
         "running": running,
         "step": 0,
         "detail": detail
     });
+    if running {
+        status["starting_until_ms"] = json!(crate::release::now_ms() + 15_000);
+    }
     let _ = store::put(host, "loop_status", session_id, &status).await;
+}
+
+async fn steer(host: &impl Host, request: SteerReq) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    let action = format!("service/{}/steer", services::LOOP);
+    let url = worker_endpoint(&config, &request.session_id, &action);
+    post_json(host, &config, &url, &request).await
 }
 
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
     let _turn_guard = cancel::begin_local_turn(&request.session_id);
     set_loop_phase(host, &request.session_id, "Resuming in Cloud...").await;
-    let url = worker_endpoint(&config, &request.session_id, "resume");
-    let result: Result<TurnRes, HostError> = post_json(host, &config, &url, &request).await;
+    let result = post_stream(host, &config, &request.session_id, "resume", &request).await;
+    if let Err(ref error) = result
+        && error.code == "turn_busy"
+    {
+        drop(_turn_guard);
+        profile_sync::busy(host, &config, &request.session_id).await;
+        return Err(error.clone());
+    }
     finish_turn_local(host, &request.session_id).await;
     let replay = sync_remote_events(host, &config, &request.session_id).await;
     let response = result?;
