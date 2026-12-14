@@ -541,11 +541,27 @@ fn overlay_dismisses_on_escape() {
     }
 }
 
+async fn live_workspace_snapshot(transport: &crate::transport::UiTransport) -> UiSnapshot {
+    let snapshot = transport.get_ui_snapshot().await.expect("snapshot");
+    let mut probe = TuiState::default();
+    let _ = render_to_string(&snapshot, &mut probe, 120, 30);
+    if let Some(action) = probe.hit_regions.iter().find_map(|hit| match &hit.action {
+        crate::state::HitAction::Dispatch(spec) if spec.action_id == "local" => {
+            Some(spec.into_request(json!({})))
+        }
+        _ => None,
+    }) {
+        let _ = transport.dispatch_ui_action(&action).await.expect("skip");
+        return transport.get_ui_snapshot().await.expect("after skip");
+    }
+    snapshot
+}
+
 #[tokio::test]
 async fn renders_live_in_process_kernel_snapshot_at_desktop_and_tiny_sizes() {
     let (tx, _rx) = mpsc::unbounded_channel();
     let transport = boot_in_process(None, false, tx).await.expect("boot");
-    let snapshot = transport.get_ui_snapshot().await.expect("snapshot");
+    let snapshot = live_workspace_snapshot(&transport).await;
     assert!(snapshot.root.is_some());
 
     let mut state = TuiState::default();
@@ -567,7 +583,7 @@ async fn navigates_live_views_and_renders_chat_settings_and_plugins() {
     let transport = boot_in_process(None, false, tx).await.expect("boot");
     let mut state = TuiState::default();
 
-    let hero = transport.get_ui_snapshot().await.expect("hero");
+    let hero = live_workspace_snapshot(&transport).await;
     let hero_frame = render_to_string(&hero, &mut state, 120, 30);
     assert!(
         hero_frame.contains("What should we") && hero_frame.contains("build?"),

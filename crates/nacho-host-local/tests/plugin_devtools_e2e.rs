@@ -139,6 +139,7 @@ async fn verify_reset_and_disable(kernel: &Kernel) -> Result<(), Box<dyn Error>>
 #[tokio::test]
 async fn plugin_devtools_mounts_live_edits_ui_and_enforces_scopes() -> Result<(), Box<dyn Error>> {
     let (kernel, _rpc) = boot_full_kernel(None).await?;
+    kernel.disable("nacho.ui-onboarding").await?;
     let names = tool_names(&kernel).await?;
     for expected in [
         "nacho_docs",

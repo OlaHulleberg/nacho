@@ -79,7 +79,9 @@ impl Host for Harness {
                 Value::Null
             }
             (services::SESSION, "list_sessions") => json!({"sessions":d["sessions"]}),
-            (services::PROVIDERS, "get_state") => json!({"providers":d["providers"]}),
+            (services::PROVIDERS, "get_state") => {
+                json!({"ready":d["providers_ready"],"providers":d["providers"]})
+            }
             (services::ACCOUNTS, "list") => json!({"accounts":d["accounts"]}),
             (services::RUNTIMES, "list") => json!({"runtimes":d["runtimes"]}),
             (services::RUNTIMES, "set_default") => {
@@ -119,13 +121,24 @@ impl Host for Harness {
 fn gate_rechecks_storage_sessions_registries_and_contributors() {
     for (key, value) in [
         ("fresh", json!(false)),
+        ("accounts", json!([{"status":"signed_in","identity":"octocat"}])),
+        ("providers", json!([{"key_source":"environment"}])),
+        ("providers", json!([{"key_source":"env"}])),
+    ] {
+        let host = Harness::new();
+        host.data()[key] = value;
+        assert!(!host.render().is_null(), "{key} should keep onboarding visible");
+    }
+    for (key, value) in [
         ("kv", json!({"done":true})),
         ("sessions", json!([{"archived":true}])),
         ("sessions", json!([{"archived":false}])),
         ("providers", json!([{"key_source":"stored"}])),
-        ("providers", json!([{"key_source":"environment"}])),
-        ("accounts", json!([{"status":"signed_in"}])),
+        ("providers", json!([{"key_source":"missing","base_url_override":"https://api.example"}])),
+        ("providers", json!([{"key_source":"missing","masked_key":"sk-..."}])),
+        ("providers_ready", json!(true)),
         ("runtimes", json!([{"id":"remote","readiness":"ready"}])),
+        ("runtimes", json!([{"id":"remote","readiness":"needs_auth","inventory":{"account":"Ada"}}])),
         ("slots", json!([])),
     ] {
         let host = Harness::new();
