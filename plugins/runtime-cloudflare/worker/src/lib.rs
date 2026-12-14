@@ -1,8 +1,8 @@
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, target_arch = "wasm32"))]
 mod alarm;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod busy;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, target_arch = "wasm32"))]
 mod container_cf;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod deadline;
@@ -23,7 +23,7 @@ pub mod shell;
 mod storage_do;
 #[cfg(target_arch = "wasm32")]
 mod stream_cf;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, target_arch = "wasm32"))]
 mod worker_app;
 #[cfg(target_arch = "wasm32")]
 mod workspace_cache_cf;

@@ -1,47 +1,309 @@
+use std::collections::BTreeMap;
+#[cfg(target_arch = "wasm32")]
 use std::sync::Arc;
+#[cfg(target_arch = "wasm32")]
 use std::time::Duration;
 
+#[cfg(target_arch = "wasm32")]
 use crate::{
     alarm, container_cf, exec_cf, http_cf, mcp_cf, pool, sandbox_cf, storage_do, stream_cf,
     workspace_cache_cf, workspace_commit,
 };
 
+#[cfg(target_arch = "wasm32")]
 use futures_channel::oneshot;
+#[cfg(target_arch = "wasm32")]
 use futures_util::future::{Either, select};
+#[cfg(target_arch = "wasm32")]
 use futures_util::pin_mut;
+#[cfg(target_arch = "wasm32")]
 use nacho_acp_host_boat::LeaseLock;
+#[cfg(target_arch = "wasm32")]
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
+#[cfg(target_arch = "wasm32")]
 use nacho_contracts::exec::RepoHydration;
+#[cfg(target_arch = "wasm32")]
 use nacho_contracts::runtime::ComputeState;
+#[cfg(target_arch = "wasm32")]
 use nacho_contracts::sandbox::SandboxSessionReq;
 use nacho_contracts::services;
-use nacho_contracts::session::GetEventsReq;
+use nacho_contracts::session::{GetEventsReq, GetSessionReq, GetSessionRes, ListSessionsRes};
+#[cfg(target_arch = "wasm32")]
 use nacho_contracts::storage::KvPutReq;
+#[cfg(target_arch = "wasm32")]
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use nacho_kernel::{Kernel, KernelError, Payload};
+#[cfg(target_arch = "wasm32")]
 use serde::Serialize;
+#[cfg(target_arch = "wasm32")]
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+#[cfg(target_arch = "wasm32")]
 use worker::{
-    Context as WorkerContext, DurableObject, Env, Request, Response, State, durable_object, event,
+    Context as WorkerContext, DurableObject, Env, Request, Response, SqlStorage, State,
+    durable_object, event,
 };
 
+#[cfg(target_arch = "wasm32")]
 pub use exec_cf::CfExecRouterPlugin;
+#[cfg(target_arch = "wasm32")]
 pub use http_cf::CfHttpPlugin;
+#[cfg(target_arch = "wasm32")]
 pub use storage_do::DoSqliteStoragePlugin;
+#[cfg(target_arch = "wasm32")]
 use stream_cf::{StreamHub, sse_frame};
 
+#[cfg(target_arch = "wasm32")]
 mod boot;
+#[cfg(target_arch = "wasm32")]
 use boot::Role;
 
+#[cfg(target_arch = "wasm32")]
 const SESSION_BINDING: &str = "NACHO_SESSION";
+#[cfg(target_arch = "wasm32")]
 const API_TOKEN_SECRET: &str = "NACHO_API_TOKEN";
+#[cfg(target_arch = "wasm32")]
 const NOT_FOUND: &str = "not_found";
+#[cfg(target_arch = "wasm32")]
 const UI_OBJECT: &str = "ui";
+#[cfg(target_arch = "wasm32")]
 const WORKER_API_VERSION: u32 = 5;
+#[cfg(target_arch = "wasm32")]
 const SSE_KEEPALIVE_SECS: u64 = 15;
 
+pub(crate) struct EventPoll {
+    pub session_id: String,
+    pub child: Option<String>,
+    pub after_seq: u64,
+    pub limit: Option<usize>,
+    pub may_have_children: bool,
+}
+
+pub(crate) struct ChangesContext<'a> {
+    pub session_id: &'a str,
+    pub receipt_revision: Option<&'a str>,
+    pub clean_revision: Option<&'a str>,
+    pub vfs_empty: bool,
+}
+
+pub(crate) async fn load_events_page(
+    kernel: &Kernel,
+    poll: EventPoll,
+) -> Result<(u16, Value), KernelError> {
+    if let Some(child_id) = poll.child {
+        let req = GetSessionReq {
+            id: child_id.clone(),
+        };
+        let out = kernel
+            .call_service(services::SESSION, "get_session", Payload::json(&req)?)
+            .await?;
+        let found: GetSessionRes = out.parse_json()?;
+        if found.session.is_none_or(|meta| !meta.is_subagent()) {
+            return Ok((404, json!({"error": "unknown_child"})));
+        }
+        let events = GetEventsReq {
+            session_id: child_id,
+            after_seq: poll.after_seq,
+            limit: poll.limit,
+        };
+        let page = kernel
+            .call_service(services::SESSION, "get_events", Payload::json(&events)?)
+            .await?
+            .parse_json()?;
+        return Ok((200, page));
+    }
+    let events = GetEventsReq {
+        session_id: poll.session_id.clone(),
+        after_seq: poll.after_seq,
+        limit: poll.limit,
+    };
+    let mut page: Value = kernel
+        .call_service(services::SESSION, "get_events", Payload::json(&events)?)
+        .await?
+        .parse_json()?;
+    let full_page = poll
+        .limit
+        .is_some_and(|max| page["events"].as_array().is_some_and(|items| items.len() >= max));
+    if poll.may_have_children && !full_page {
+        let sessions: ListSessionsRes = kernel
+            .call_service(services::SESSION, "list_sessions", Payload::empty())
+            .await?
+            .parse_json()?;
+        let children: Vec<_> = sessions
+            .sessions
+            .into_iter()
+            .filter(|s| s.is_subagent())
+            .collect();
+        if !children.is_empty() {
+            page["children"] = json!(children);
+        }
+    }
+    Ok((200, page))
+}
+
+pub(crate) fn sandbox_has_no_dirty_paths(payload: &Value) -> bool {
+    if payload.is_null() {
+        return true;
+    }
+    let files_empty = payload
+        .get("files")
+        .and_then(Value::as_object)
+        .is_some_and(serde_json::Map::is_empty);
+    let deleted_empty = payload
+        .get("deleted_files")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    files_empty && deleted_empty
+}
+
+pub(crate) fn can_skip_workspace_diff(
+    sandbox_payload: &Value,
+    ctx: &ChangesContext<'_>,
+) -> Option<String> {
+    if !sandbox_has_no_dirty_paths(sandbox_payload) {
+        return None;
+    }
+    match ctx.receipt_revision {
+        Some(rev) if !rev.is_empty() && ctx.clean_revision == Some(rev) => Some(rev.to_owned()),
+        None if ctx.vfs_empty => Some(String::new()),
+        _ => None,
+    }
+}
+
+pub(crate) fn fast_clean_changes(mut payload: Value, revision: &str) -> Value {
+    if payload.is_null() {
+        payload = json!({
+            "source": "isolate_vfs",
+            "files": {},
+            "deleted_files": [],
+            "diffs": {},
+            "status": nacho_contracts::projects::GitStatusRes::default()
+        });
+    } else {
+        payload["files"] = json!({});
+        payload["deleted_files"] = json!([]);
+    }
+    payload["conflicts"] = json!([]);
+    payload["revision"] = json!(revision);
+    payload
+}
+
+fn changes_are_empty(changes: &Value) -> bool {
+    let files_empty = changes
+        .get("files")
+        .and_then(Value::as_object)
+        .is_some_and(serde_json::Map::is_empty);
+    let deleted_empty = changes
+        .get("deleted_files")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    let conflicts_empty = changes
+        .get("conflicts")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    files_empty && deleted_empty && conflicts_empty
+}
+
+pub(crate) async fn resolve_remote_changes_with<F>(
+    kernel: &Kernel,
+    sandbox_payload: Value,
+    ctx: &ChangesContext<'_>,
+    diff: F,
+) -> Result<(Value, bool), KernelError>
+where
+    F: FnOnce(BTreeMap<String, String>, Value) -> Result<Value, KernelError>,
+{
+    if let Some(revision) = can_skip_workspace_diff(&sandbox_payload, ctx) {
+        return Ok((fast_clean_changes(sandbox_payload, &revision), false));
+    }
+    let snapshot_req = SnapshotReq {
+        session_id: ctx.session_id.to_owned(),
+    };
+    let out = kernel
+        .call_service(
+            services::WORKSPACE,
+            "snapshot",
+            Payload::json(&snapshot_req)?,
+        )
+        .await?;
+    let snap: SnapshotRes = out.parse_json()?;
+    let sandbox_clean = sandbox_has_no_dirty_paths(&sandbox_payload);
+    let changes = diff(snap.files, sandbox_payload)?;
+    let became_clean = sandbox_clean
+        && ctx.receipt_revision.is_some_and(|r| !r.is_empty())
+        && changes_are_empty(&changes);
+    Ok((changes, became_clean))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn has_other_sessions(sql: &SqlStorage, session_id: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct FoundRow {
+        #[serde(rename = "found")]
+        _found: i64,
+    }
+    sql.exec(
+        "SELECT 1 AS found FROM kv WHERE namespace = 'sessions' AND key != ? LIMIT 1",
+        vec![session_id.into()],
+    )
+    .and_then(|cursor| cursor.to_array::<FoundRow>())
+    .map_or(true, |rows| !rows.is_empty())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn install_vfs_tracker(sql: &SqlStorage) -> bool {
+    let statements = [
+        "CREATE TABLE IF NOT EXISTS vfs_clean_state (session_id TEXT PRIMARY KEY, revision TEXT NOT NULL)",
+        "CREATE TRIGGER IF NOT EXISTS vfs_dirty_on_insert AFTER INSERT ON kv WHEN NEW.namespace LIKE 'vfs:%' BEGIN DELETE FROM vfs_clean_state WHERE session_id = substr(NEW.namespace, 5); END",
+        "CREATE TRIGGER IF NOT EXISTS vfs_dirty_on_update AFTER UPDATE ON kv WHEN NEW.namespace LIKE 'vfs:%' BEGIN DELETE FROM vfs_clean_state WHERE session_id = substr(NEW.namespace, 5); END",
+        "CREATE TRIGGER IF NOT EXISTS vfs_dirty_on_delete AFTER DELETE ON kv WHEN OLD.namespace LIKE 'vfs:%' BEGIN DELETE FROM vfs_clean_state WHERE session_id = substr(OLD.namespace, 5); END",
+    ];
+    statements
+        .iter()
+        .all(|stmt| sql.exec(stmt, Vec::new()).is_ok())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn clean_vfs_revision(sql: &SqlStorage, session_id: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct RevRow {
+        revision: String,
+    }
+    sql.exec(
+        "SELECT revision FROM vfs_clean_state WHERE session_id = ? LIMIT 1",
+        vec![session_id.into()],
+    )
+    .and_then(|cursor| cursor.to_array::<RevRow>())
+    .ok()
+    .and_then(|mut rows| rows.pop().map(|row| row.revision))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn mark_vfs_clean(sql: &SqlStorage, session_id: &str, revision: &str) {
+    let _ = sql.exec(
+        "INSERT INTO vfs_clean_state (session_id, revision) VALUES (?, ?) ON CONFLICT (session_id) DO UPDATE SET revision = excluded.revision",
+        vec![session_id.into(), revision.into()],
+    );
+}
+
+#[cfg(target_arch = "wasm32")]
+fn vfs_is_empty(sql: &SqlStorage, session_id: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct FoundRow {
+        #[serde(rename = "found")]
+        _found: i64,
+    }
+    let ns = format!("vfs:{session_id}");
+    sql.exec(
+        "SELECT 1 AS found FROM kv WHERE namespace = ? LIMIT 1",
+        vec![ns.into()],
+    )
+    .and_then(|cursor| cursor.to_array::<FoundRow>())
+    .is_ok_and(|rows| rows.is_empty())
+}
+
+#[cfg(target_arch = "wasm32")]
 fn release() -> Value {
     let sequence = option_env!("GITHUB_RUN_NUMBER")
         .and_then(|s| s.parse::<u64>().ok())
@@ -59,6 +321,7 @@ fn release() -> Value {
     })
 }
 
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
@@ -70,6 +333,7 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+#[cfg(target_arch = "wasm32")]
 fn check_auth(req: &Request, env: &Env) -> Option<worker::Result<Response>> {
     let expected = env
         .secret(API_TOKEN_SECRET)
@@ -97,20 +361,24 @@ fn check_auth(req: &Request, env: &Env) -> Option<worker::Result<Response>> {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn worker_failure(error: worker::Error) -> KernelError {
     KernelError::plugin("worker", error.to_string())
 }
 
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn json_failure(error: serde_json::Error) -> KernelError {
     KernelError::Serialization(error.to_string())
 }
 
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn json_response<T: Serialize>(value: &T, status: u16) -> Result<Response, KernelError> {
     Response::from_json(value)
         .map(|response| response.with_status(status))
         .map_err(worker_failure)
 }
 
+#[cfg(target_arch = "wasm32")]
 fn error_response(error: &KernelError, pool_env: Option<&Env>) -> worker::Result<Response> {
     let status = match error {
         KernelError::ServiceNotFound(_) | KernelError::PluginNotFound(_) => 404,
@@ -123,6 +391,7 @@ fn error_response(error: &KernelError, pool_env: Option<&Env>) -> worker::Result
     Response::from_json(&body).map(|response| response.with_status(status))
 }
 
+#[cfg(target_arch = "wasm32")]
 fn payload_response(payload: Payload) -> Result<Response, KernelError> {
     let mut response = Response::from_bytes(payload.body).map_err(worker_failure)?;
     response
@@ -132,10 +401,12 @@ fn payload_response(payload: Payload) -> Result<Response, KernelError> {
     Ok(response)
 }
 
+#[cfg(target_arch = "wasm32")]
 fn not_found_response() -> worker::Result<Response> {
     Response::from_json(&json!({ "error": NOT_FOUND })).map(|response| response.with_status(404))
 }
 
+#[cfg(target_arch = "wasm32")]
 fn split_session_path(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix("/sessions/")?;
     let (session, tail) = rest.split_once('/').unwrap_or((rest, ""));
@@ -145,6 +416,7 @@ fn split_session_path(path: &str) -> Option<(&str, &str)> {
     Some((session, tail))
 }
 
+#[cfg(target_arch = "wasm32")]
 fn split_service_path(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix("service/")?;
     let (service, method) = rest.split_once('/')?;
@@ -154,10 +426,12 @@ fn split_service_path(path: &str) -> Option<(&str, &str)> {
     Some((service, method))
 }
 
+#[cfg(target_arch = "wasm32")]
 fn is_ui_path(path: &str) -> bool {
     matches!(path, "/ui" | "/ui/action")
 }
 
+#[cfg(target_arch = "wasm32")]
 fn object_name(path: &str) -> Option<&str> {
     if is_ui_path(path) {
         return Some(UI_OBJECT);
@@ -176,6 +450,7 @@ fn object_name(path: &str) -> Option<&str> {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn query_u64(url: &worker::Url, key: &str) -> u64 {
     url.query_pairs()
         .find(|(name, _)| name.as_ref() == key)
@@ -183,12 +458,14 @@ fn query_u64(url: &worker::Url, key: &str) -> u64 {
         .unwrap_or_default()
 }
 
+#[cfg(target_arch = "wasm32")]
 fn query_usize(url: &worker::Url, key: &str) -> Option<usize> {
     url.query_pairs()
         .find(|(name, _)| name.as_ref() == key)
         .and_then(|(_, value)| value.parse().ok())
 }
 
+#[cfg(target_arch = "wasm32")]
 async fn body_payload(req: &mut Request) -> Result<Payload, KernelError> {
     let text = req.text().await.map_err(worker_failure)?;
     let value = if text.trim().is_empty() {
@@ -199,11 +476,13 @@ async fn body_payload(req: &mut Request) -> Result<Payload, KernelError> {
     Payload::json(&value)
 }
 
+#[cfg(target_arch = "wasm32")]
 async fn read_json<T: DeserializeOwned>(req: &mut Request) -> Result<T, KernelError> {
     let text = req.text().await.map_err(worker_failure)?;
     serde_json::from_str(&text).map_err(json_failure)
 }
 
+#[cfg(target_arch = "wasm32")]
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Response> {
     let path = req.path();
@@ -232,10 +511,12 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
         .ok_or_else(|| worker::Error::RustError("Durable Object request timed out".into()))?
 }
 
+#[cfg(target_arch = "wasm32")]
 #[durable_object(alarm)]
 pub struct NachoSessionDo {
     role: Role,
     last_turn: std::cell::Cell<Option<u64>>,
+    vfs_tracker_ready: std::cell::Cell<bool>,
     origin: Arc<std::sync::OnceLock<String>>,
     kernel: std::cell::OnceCell<Kernel>,
     boot: LeaseLock,
@@ -245,7 +526,32 @@ pub struct NachoSessionDo {
     env: Env,
 }
 
+#[cfg(target_arch = "wasm32")]
 impl NachoSessionDo {
+    fn ensure_vfs_tracker(&self, sql: &SqlStorage) -> bool {
+        if self.vfs_tracker_ready.get() {
+            return true;
+        }
+        let installed = install_vfs_tracker(sql);
+        if installed {
+            self.vfs_tracker_ready.set(true);
+        }
+        installed
+    }
+
+    async fn dispatch_pool_route(
+        &self,
+        method: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let mut response = pool::dispatch(&self.kernel().await?, &self.state, method, req).await?;
+        if let Ok(rev) = pool::revision(&self.state.storage().sql()) {
+            let _ = response
+                .headers_mut()
+                .set("x-pool-revision", &rev.to_string());
+        }
+        Ok(response)
+    }
     fn status(&self, kernel: &Kernel) -> Result<Response, KernelError> {
         let mut value = serde_json::to_value(kernel.status()).map_err(json_failure)?;
         value["release"] = release();
@@ -403,26 +709,21 @@ impl NachoSessionDo {
         req: &Request,
     ) -> Result<Response, KernelError> {
         let url = req.url().map_err(worker_failure)?;
-        let child = url.query_pairs().find(|(k, _)| k == "child").map(|(_, v)| v.into_owned());
-        let sessions = kernel.call_service(services::SESSION, "list_sessions", Payload::empty()).await?;
-        let sessions: nacho_contracts::session::ListSessionsRes = sessions.parse_json()?;
-        let children: Vec<_> = sessions.sessions.into_iter().filter(|s| s.is_subagent()).collect();
-        if child.as_ref().is_some_and(|id| !children.iter().any(|s| &s.id == id)) {
-            return json_response(&json!({"error":"unknown_child"}), 404);
-        }
-        let events = GetEventsReq {
-            session_id: child.unwrap_or_else(|| session_id.to_owned()),
+        let child = url
+            .query_pairs()
+            .find(|(k, _)| k == "child")
+            .map(|(_, v)| v.into_owned());
+        let may_have_children =
+            child.is_none() && has_other_sessions(&self.state.storage().sql(), session_id);
+        let poll = EventPoll {
+            session_id: session_id.to_owned(),
+            child,
             after_seq: query_u64(&url, "after_seq"),
             limit: query_usize(&url, "limit"),
+            may_have_children,
         };
-        let output = kernel
-            .call_service(services::SESSION, "get_events", Payload::json(&events)?)
-            .await?;
-        let mut page: Value = output.parse_json()?;
-        if events.session_id == session_id && !children.is_empty() {
-            page["children"] = json!(children);
-        }
-        json_response(&page, 200)
+        let (status, page) = load_events_page(kernel, poll).await?;
+        json_response(&page, status)
     }
 
     async fn sync_workspace(
@@ -564,19 +865,33 @@ impl NachoSessionDo {
         {
             val = changes;
         }
-        let snapshot_req = SnapshotReq {
-            session_id: session_id.to_owned(),
+        let sql = self.state.storage().sql();
+        let tracker_ready = self.ensure_vfs_tracker(&sql);
+        let receipt = workspace_commit::receipt(&sql, session_id)?;
+        let receipt_rev = receipt.as_ref().map(|r| r.revision.clone());
+        let clean_rev = if tracker_ready {
+            clean_vfs_revision(&sql, session_id)
+        } else {
+            None
         };
-        let out = kernel
-            .call_service(
-                services::WORKSPACE,
-                "snapshot",
-                Payload::json(&snapshot_req)?,
-            )
+        let vfs_empty = receipt.is_none() && vfs_is_empty(&sql, session_id);
+        let ctx = ChangesContext {
+            session_id,
+            receipt_revision: receipt_rev.as_deref(),
+            clean_revision: clean_rev.as_deref(),
+            vfs_empty,
+        };
+        let (changes, became_clean) =
+            resolve_remote_changes_with(kernel, val, &ctx, |files, payload| {
+                workspace_commit::changes(receipt, files, payload)
+            })
             .await?;
-        let snap: SnapshotRes = out.parse_json()?;
-        let receipt = workspace_commit::receipt(&self.state.storage().sql(), session_id)?;
-        let changes = workspace_commit::changes(receipt, snap.files, val)?;
+        if tracker_ready
+            && became_clean
+            && let Some(rev) = receipt_rev.as_deref()
+        {
+            mark_vfs_clean(&sql, session_id, rev);
+        }
         json_response(&changes, 200)
     }
 
@@ -675,7 +990,7 @@ impl NachoSessionDo {
             return json_response(&self.alarms.apply(cmd).await?, 200);
         }
         if self.role == Role::Pool && let Some(method) = path.strip_prefix("/pool/") {
-            return pool::dispatch(&self.kernel().await?, &self.state, method, req).await;
+            return self.dispatch_pool_route(method, req).await;
         }
         if is_ui_path(&path) {
             return self.dispatch_ui(&path, req).await;
@@ -773,8 +1088,27 @@ impl NachoSessionDo {
             }
             "workspace/commit" => {
                 let body = read_json(req).await?;
+                let sql = self.state.storage().sql();
+                let tracker_ready = self.ensure_vfs_tracker(&sql);
+                let previous_rev = workspace_commit::receipt(&sql, session_id)?
+                    .map(|r| r.revision)
+                    .filter(|r| !r.is_empty());
+                let clean_before = tracker_ready
+                    && match previous_rev.as_deref() {
+                        Some(rev) => clean_vfs_revision(&sql, session_id).as_deref() == Some(rev),
+                        None => vfs_is_empty(&sql, session_id),
+                    };
                 match workspace_commit::commit(&self.state, session_id, body) {
-                    Ok(ack) => json_response(&ack, 200),
+                    Ok(ack) => {
+                        if clean_before
+                            && let Some(rev) =
+                                ack["committed"]["revision"].as_str().filter(|s| !s.is_empty())
+                            && previous_rev.as_deref() != Some(rev)
+                        {
+                            mark_vfs_clean(&sql, session_id, rev);
+                        }
+                        json_response(&ack, 200)
+                    }
                     Err(err) => json_response(&json!({"error": err.to_string()}), 409),
                 }
             }
@@ -817,12 +1151,14 @@ impl NachoSessionDo {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 impl DurableObject for NachoSessionDo {
     fn new(state: State, env: Env) -> Self {
         let role = Role::of(&state, &env);
         Self {
             role,
             last_turn: Default::default(),
+            vfs_tracker_ready: std::cell::Cell::new(false),
             origin: Arc::default(),
             kernel: std::cell::OnceCell::new(),
             boot: LeaseLock::default(),
@@ -834,19 +1170,29 @@ impl DurableObject for NachoSessionDo {
     }
 
     async fn alarm(&self) -> worker::Result<Response> {
-        let timers = self.alarms.fire().await.map_err(|e| worker::Error::RustError(e.to_string()))?;
+        let timers = self
+            .alarms
+            .fire()
+            .await
+            .map_err(|e| worker::Error::RustError(e.to_string()))?;
         if !timers.is_empty() {
-            let kernel = self.load_kernel(true).await
+            let kernel = self
+                .load_kernel(true)
+                .await
                 .map_err(|e| worker::Error::RustError(e.to_string()))?;
             self.state.wait_until(async move {
-                for timer in timers {
-                    let active = kernel.status().plugins.into_iter().any(|plugin| {
-                        plugin.id == timer.owner_plugin_id && plugin.state == nacho_kernel::PluginState::Active
-                    });
-                    if active && let Ok(data) = Payload::json(&timer.payload) {
-                        let _ = kernel.emit(&timer.topic, data).await;
+                let _ = crate::deadline::within(alarm::ALARM_BUDGET_MS, async {
+                    for timer in timers {
+                        let active = kernel.status().plugins.into_iter().any(|plugin| {
+                            plugin.id == timer.owner_plugin_id
+                                && plugin.state == nacho_kernel::PluginState::Active
+                        });
+                        if active && let Ok(data) = Payload::json(&timer.payload) {
+                            let _ = kernel.emit(&timer.topic, data).await;
+                        }
                     }
-                }
+                })
+                .await;
             });
         }
         Response::empty()
@@ -860,6 +1206,7 @@ impl DurableObject for NachoSessionDo {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 async fn run_loop_frame(
     kernel: &Kernel,
     method: &'static str,
@@ -877,6 +1224,7 @@ async fn run_loop_frame(
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn spawn_sse_keepalive(
     tx: futures_channel::mpsc::UnboundedSender<stream_cf::SseChunk>,
     mut stop_rx: oneshot::Receiver<()>,
@@ -897,6 +1245,7 @@ fn spawn_sse_keepalive(
     });
 }
 
+#[cfg(target_arch = "wasm32")]
 async fn clear_stale_loop_status(kernel: &Kernel, session_id: &str) {
     let req = KvPutReq {
         namespace: "loop_status".to_owned(),
@@ -911,5 +1260,370 @@ async fn clear_stale_loop_status(kernel: &Kernel, session_id: &str) {
         let _ = kernel
             .call_service(services::STORAGE, "kv_put", payload)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context as TaskContext, Poll, Waker};
+
+    use nacho_contracts::session::{
+        GetEventsRes, SessionEvent, SessionKind, SessionMeta, TitleSource,
+    };
+    use nacho_kernel::{BoxFuture, Context, Manifest, PluginInstance};
+
+    use super::*;
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut fut = pin!(fut);
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("unexpected pending future in worker_app test"),
+        }
+    }
+
+    fn meta(id: &str, kind: SessionKind, parent: Option<&str>) -> SessionMeta {
+        SessionMeta {
+            id: id.into(),
+            title: id.into(),
+            title_source: TitleSource::Seed,
+            parent_session_id: parent.map(str::to_owned),
+            forked_from_seq: None,
+            kind,
+            archived: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        }
+    }
+
+    struct MockSessionPlugin {
+        sessions: BTreeMap<String, SessionMeta>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PluginInstance for MockSessionPlugin {
+        fn describe(&self) -> Manifest {
+            Manifest {
+                id: "test.session".into(),
+                version: "0.1.0".into(),
+                provides: vec![services::SESSION.into()],
+                requires: Vec::new(),
+            }
+        }
+
+        fn mount<'a>(
+            &'a self,
+            ctx: Context,
+            _: Payload,
+        ) -> BoxFuture<'a, Result<(), KernelError>> {
+            Box::pin(async move {
+                ctx.provide_service(services::SESSION)?;
+                Ok(())
+            })
+        }
+
+        fn invoke_service<'a>(
+            &'a self,
+            _: &'a str,
+            method: &'a str,
+            input: Payload,
+        ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push(method.to_owned());
+                match method {
+                    "get_session" => {
+                        let req: GetSessionReq = input.parse_json()?;
+                        Payload::json(&GetSessionRes {
+                            session: self.sessions.get(&req.id).cloned(),
+                        })
+                    }
+                    "list_sessions" => Payload::json(&ListSessionsRes {
+                        sessions: self.sessions.values().cloned().collect(),
+                    }),
+                    "get_events" => {
+                        let req: GetEventsReq = input.parse_json()?;
+                        Payload::json(&GetEventsRes {
+                            events: vec![SessionEvent {
+                                seq: req.after_seq + 1,
+                                session_id: req.session_id,
+                                kind: "message".into(),
+                                payload: json!({ "content": "hi" }),
+                            }],
+                        })
+                    }
+                    other => Err(KernelError::plugin("unknown", other)),
+                }
+            })
+        }
+    }
+
+    struct CountingWorkspacePlugin {
+        snapshots: Arc<Mutex<usize>>,
+        files: BTreeMap<String, String>,
+    }
+
+    impl PluginInstance for CountingWorkspacePlugin {
+        fn describe(&self) -> Manifest {
+            Manifest {
+                id: "test.workspace".into(),
+                version: "0.1.0".into(),
+                provides: vec![services::WORKSPACE.into()],
+                requires: Vec::new(),
+            }
+        }
+
+        fn mount<'a>(
+            &'a self,
+            ctx: Context,
+            _: Payload,
+        ) -> BoxFuture<'a, Result<(), KernelError>> {
+            Box::pin(async move {
+                ctx.provide_service(services::WORKSPACE)?;
+                Ok(())
+            })
+        }
+
+        fn invoke_service<'a>(
+            &'a self,
+            _: &'a str,
+            method: &'a str,
+            _: Payload,
+        ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+            Box::pin(async move {
+                if method == "snapshot" {
+                    *self.snapshots.lock().unwrap() += 1;
+                    return Payload::json(&SnapshotRes {
+                        files: self.files.clone(),
+                    });
+                }
+                Err(KernelError::plugin("unknown", method))
+            })
+        }
+    }
+
+    fn session_kernel() -> (Kernel, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut sessions = BTreeMap::new();
+        sessions.insert("root".into(), meta("root", SessionKind::Thread, None));
+        sessions.insert(
+            "sub-1".into(),
+            meta("sub-1", SessionKind::Subagent, Some("root")),
+        );
+        let kernel = Kernel::new();
+        block_on(kernel.register_plugin(
+            Arc::new(MockSessionPlugin {
+                sessions,
+                calls: calls.clone(),
+            }),
+            Payload::empty(),
+        ))
+        .unwrap();
+        (kernel, calls)
+    }
+
+    fn workspace_kernel() -> (Kernel, Arc<Mutex<usize>>) {
+        let snapshots = Arc::new(Mutex::new(0_usize));
+        let mut files = BTreeMap::new();
+        files.insert("src/lib.rs".into(), "pub fn a() {}".into());
+        let kernel = Kernel::new();
+        block_on(kernel.register_plugin(
+            Arc::new(CountingWorkspacePlugin {
+                snapshots: snapshots.clone(),
+                files,
+            }),
+            Payload::empty(),
+        ))
+        .unwrap();
+        (kernel, snapshots)
+    }
+
+    fn clean_sandbox_payload() -> Value {
+        json!({
+            "source": "boat_vm",
+            "files": {},
+            "deleted_files": [],
+            "diffs": {},
+            "status": {
+                "is_repo": true,
+                "branch": "main",
+                "files": [],
+                "total_additions": 0,
+                "total_deletions": 0
+            }
+        })
+    }
+
+    #[test]
+    fn direct_root_get_events_skips_list_sessions_and_fetches_children_only_when_needed() {
+        let (kernel, calls) = session_kernel();
+        let (status, page) = block_on(load_events_page(
+            &kernel,
+            EventPoll {
+                session_id: "root".into(),
+                child: None,
+                after_seq: 0,
+                limit: Some(256),
+                may_have_children: false,
+            },
+        ))
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(page["events"].as_array().unwrap().len(), 1);
+        assert_eq!(*calls.lock().unwrap(), vec!["get_events"]);
+
+        calls.lock().unwrap().clear();
+        let (status, _) = block_on(load_events_page(
+            &kernel,
+            EventPoll {
+                session_id: "root".into(),
+                child: None,
+                after_seq: 0,
+                limit: Some(1),
+                may_have_children: true,
+            },
+        ))
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(*calls.lock().unwrap(), vec!["get_events"]);
+
+        calls.lock().unwrap().clear();
+        let (status, page) = block_on(load_events_page(
+            &kernel,
+            EventPoll {
+                session_id: "root".into(),
+                child: None,
+                after_seq: 0,
+                limit: Some(256),
+                may_have_children: true,
+            },
+        ))
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(page["children"][0]["id"], "sub-1");
+        assert_eq!(*calls.lock().unwrap(), vec!["get_events", "list_sessions"]);
+    }
+
+    #[test]
+    fn child_get_events_uses_get_session_and_preserves_unknown_child_404() {
+        let (kernel, calls) = session_kernel();
+        let (status, page) = block_on(load_events_page(
+            &kernel,
+            EventPoll {
+                session_id: "root".into(),
+                child: Some("sub-1".into()),
+                after_seq: 0,
+                limit: Some(10),
+                may_have_children: false,
+            },
+        ))
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(page["events"][0]["session_id"], "sub-1");
+        assert_eq!(*calls.lock().unwrap(), vec!["get_session", "get_events"]);
+
+        for invalid in ["missing", "root"] {
+            calls.lock().unwrap().clear();
+            let (status, err) = block_on(load_events_page(
+                &kernel,
+                EventPoll {
+                    session_id: "root".into(),
+                    child: Some(invalid.into()),
+                    after_seq: 0,
+                    limit: None,
+                    may_have_children: false,
+                },
+            ))
+            .unwrap();
+            assert_eq!(status, 404);
+            assert_eq!(err["error"], "unknown_child");
+            assert_eq!(*calls.lock().unwrap(), vec!["get_session"]);
+        }
+    }
+
+    #[test]
+    fn remote_changes_skips_workspace_snapshot_when_clean_and_revision_unchanged() {
+        let (kernel, snapshots) = workspace_kernel();
+        let clean_ctx = ChangesContext {
+            session_id: "s1",
+            receipt_revision: Some("rev-1"),
+            clean_revision: Some("rev-1"),
+            vfs_empty: false,
+        };
+        let (res, became_clean) = block_on(resolve_remote_changes_with(
+            &kernel,
+            clean_sandbox_payload(),
+            &clean_ctx,
+            |_, _| panic!("diff should be skipped on clean workspace"),
+        ))
+        .unwrap();
+        assert_eq!(*snapshots.lock().unwrap(), 0);
+        assert!(!became_clean);
+        assert_eq!(res["source"], "boat_vm");
+        assert_eq!(res["status"]["branch"], "main");
+        assert_eq!(res["revision"], "rev-1");
+        assert_eq!(res["conflicts"], json!([]));
+
+        let (null_res, _) = block_on(resolve_remote_changes_with(
+            &kernel,
+            Value::Null,
+            &clean_ctx,
+            |_, _| panic!("diff should be skipped on clean isolate"),
+        ))
+        .unwrap();
+        assert_eq!(*snapshots.lock().unwrap(), 0);
+        assert_eq!(null_res["source"], "isolate_vfs");
+        assert_eq!(null_res["revision"], "rev-1");
+    }
+
+    #[test]
+    fn remote_changes_runs_snapshot_when_sandbox_or_vfs_is_dirty() {
+        let (kernel, snapshots) = workspace_kernel();
+        let clean_ctx = ChangesContext {
+            session_id: "s1",
+            receipt_revision: Some("rev-1"),
+            clean_revision: Some("rev-1"),
+            vfs_empty: false,
+        };
+        let dirty_sandbox = json!({
+            "source": "boat_vm",
+            "files": { "src/lib.rs": "changed" },
+            "deleted_files": []
+        });
+        let (_, became_clean) = block_on(resolve_remote_changes_with(
+            &kernel,
+            dirty_sandbox,
+            &clean_ctx,
+            |snap, mut payload| {
+                assert_eq!(snap.len(), 1);
+                payload["conflicts"] = json!([]);
+                Ok(payload)
+            },
+        ))
+        .unwrap();
+        assert_eq!(*snapshots.lock().unwrap(), 1);
+        assert!(!became_clean);
+
+        let mutated_ctx = ChangesContext {
+            session_id: "s1",
+            receipt_revision: Some("rev-1"),
+            clean_revision: None,
+            vfs_empty: false,
+        };
+        let (_, became_clean) = block_on(resolve_remote_changes_with(
+            &kernel,
+            clean_sandbox_payload(),
+            &mutated_ctx,
+            |_, mut payload| {
+                payload["conflicts"] = json!([]);
+                Ok(payload)
+            },
+        ))
+        .unwrap();
+        assert_eq!(*snapshots.lock().unwrap(), 2);
+        assert!(became_clean);
     }
 }
