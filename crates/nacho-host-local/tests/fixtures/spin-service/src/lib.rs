@@ -64,7 +64,7 @@ impl NachoPlugin for SpinService {
             {
                 Payload::json(&method)
             }
-            "ui_action" | "check" | "apply" => ctx.call_service("fixture.host", "wait", input),
+            "run_turn" | "resume" | "ui_action" | "check" | "apply" => ctx.call_service("fixture.host", "wait", input),
             "trap" => core::arch::wasm32::unreachable(),
             "render_ui" | "ping" => Payload::json(&"pong"),
             "call_healthy" => ctx.call_service("service.healthy", "ping", Payload::empty()),

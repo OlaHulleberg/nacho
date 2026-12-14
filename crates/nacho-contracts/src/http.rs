@@ -135,3 +135,48 @@ pub struct SessionReplayReq {
     pub url: String,
     pub headers: BTreeMap<String, String>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpWatchTransport {
+    Websocket,
+    Sse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpWatchReq {
+    pub key: String,
+    pub transport: HttpWatchTransport,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpWatchRes {
+    pub generation: u64,
+    #[serde(default)]
+    pub active_writer: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpUnwatchReq {
+    pub key: String,
+    #[serde(default)]
+    pub generation: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpStreamStateReq {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpStreamStateRes {
+    pub active_stream: bool,
+    pub active_watch: bool,
+}

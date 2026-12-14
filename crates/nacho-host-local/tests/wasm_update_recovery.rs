@@ -400,3 +400,24 @@ async fn distinct_check_ids_and_runtime_reads_run_concurrently_without_starvatio
     }
     responsive(&kernel).await
 }
+
+#[tokio::test]
+async fn runtime_turns_leave_the_primary_instance_free_for_events() -> TestResult {
+    let (kernel, probe, loader) = setup().await?;
+    kernel
+        .register_plugin(loader.load_async(&fixture()?).await?, Payload::empty())
+        .await?;
+    for method in ["run_turn", "resume"] {
+        let k = kernel.clone();
+        let turn = tokio::spawn(async move {
+            k.call_service(RUNTIME_SERVICE, method, Payload::empty()).await
+        });
+        timeout(Duration::from_secs(5), probe.waiting.notified()).await?;
+        timeout(SHORT, kernel.emit("fixture.ack", Payload::empty())).await??;
+        timeout(SHORT, probe.acknowledged.notified()).await?;
+        assert!(!turn.is_finished());
+        turn.abort();
+        assert!(turn.await.is_err_and(|err| err.is_cancelled()));
+    }
+    Ok(())
+}

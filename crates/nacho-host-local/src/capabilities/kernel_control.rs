@@ -1,3 +1,4 @@
+use super::http_local::{LocalHttpPlugin, WatchStage};
 use super::timer_local::{LocalTimerPlugin, TimerStage};
 use super::storage_sqlite::{KvStage, SqliteStoragePlugin};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -61,6 +62,7 @@ pub struct KernelControlPlugin {
     loader: Option<Arc<WasmtimeLoader>>,
     storage: Option<Arc<SqliteStoragePlugin>>,
     timers: Option<Arc<LocalTimerPlugin>>,
+    http: Option<Arc<LocalHttpPlugin>>,
     persisted_cache: PersistedCache,
     recovery: Mutex<Vec<String>>,
     mutation: tokio::sync::Mutex<()>,
@@ -73,6 +75,7 @@ impl KernelControlPlugin {
             loader: None,
             storage: None,
             timers: None,
+            http: None,
             persisted_cache: Arc::new(RwLock::new(None)),
             recovery: Mutex::default(),
             mutation: tokio::sync::Mutex::new(()),
@@ -84,11 +87,13 @@ impl KernelControlPlugin {
         loader: Arc<WasmtimeLoader>,
         storage: Arc<SqliteStoragePlugin>,
         timers: Arc<LocalTimerPlugin>,
+        http: Arc<LocalHttpPlugin>,
     ) -> Self {
         Self {
             loader: Some(loader),
             storage: Some(storage),
             timers: Some(timers),
+            http: Some(http),
             ..Self::new(kernel)
         }
     }
