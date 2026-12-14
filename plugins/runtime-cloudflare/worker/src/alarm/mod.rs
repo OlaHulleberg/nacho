@@ -1,24 +1,130 @@
-mod boat;
-mod bridge;
-mod schedule;
-mod timer;
+use std::future::Future;
+use std::pin::Pin;
 
-use futures_util::future::try_join;
-use nacho_acp_host_boat::LeaseLock;
-use nacho_contracts::http::HttpResponse;
 use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_kernel::KernelError;
+
+#[cfg(target_arch = "wasm32")]
+mod boat;
+#[cfg(target_arch = "wasm32")]
+mod bridge;
+#[cfg(target_arch = "wasm32")]
+mod schedule;
+#[cfg(target_arch = "wasm32")]
+mod timer;
+
+#[cfg(target_arch = "wasm32")]
+use futures_util::future::try_join;
+#[cfg(target_arch = "wasm32")]
+use nacho_acp_host_boat::LeaseLock;
+#[cfg(target_arch = "wasm32")]
+use nacho_contracts::http::HttpResponse;
+#[cfg(target_arch = "wasm32")]
 use serde::{Deserialize, Serialize};
+#[cfg(target_arch = "wasm32")]
 use worker::{Env, State, Storage, send::SendWrapper};
 
+#[cfg(target_arch = "wasm32")]
 use boat::Connection;
+#[cfg(target_arch = "wasm32")]
 use schedule::{Grant, MAX_OPERATION, MINUTE, Schedule, Ticket};
+#[cfg(target_arch = "wasm32")]
 pub(crate) use timer::TimerPlugin;
 
+#[cfg(target_arch = "wasm32")]
 pub(crate) const INTERNAL_PATH: &str = "/internal/lease";
+pub(crate) const ALARM_BUDGET_MS: u64 = 25_000;
+pub(crate) const ALARM_RESCHEDULE_MS: u64 = 1_000;
+#[cfg(target_arch = "wasm32")]
 const TRANSITION_LEASE_MS: u64 = 25_000;
+#[cfg(target_arch = "wasm32")]
 const KEY: &str = "alarm-schedule-v1";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AlarmBudget {
+    started_at_ms: u64,
+    budget_ms: u64,
+}
+
+impl AlarmBudget {
+    pub(crate) fn new(started_at_ms: u64, budget_ms: u64) -> Self {
+        Self {
+            started_at_ms,
+            budget_ms,
+        }
+    }
+
+    pub(crate) fn remaining_ms(&self, now_ms: u64) -> u64 {
+        let elapsed = now_ms.saturating_sub(self.started_at_ms);
+        self.budget_ms.saturating_sub(elapsed)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct FireOutcome {
+    pub timers: Vec<ScheduleTimerReq>,
+    pub reschedule_delay_ms: Option<u64>,
+    pub processed_leases: usize,
+    pub deferred_leases: usize,
+}
+
+pub(crate) type AlarmFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, KernelError>> + 'a>>;
+pub(crate) type DueTimers = Option<Vec<ScheduleTimerReq>>;
+
+pub(crate) trait AlarmDriver {
+    fn now_ms(&self) -> u64;
+    fn check_lease<'a>(&'a self, vm: &'a str, epoch: u64, remaining_ms: u64) -> AlarmFuture<'a, bool>;
+    fn take_timers<'a>(&'a self, remaining_ms: u64) -> AlarmFuture<'a, DueTimers>;
+    fn reschedule<'a>(&'a self, delay_ms: u64) -> AlarmFuture<'a, ()>;
+}
+
+async fn defer_alarm<D: AlarmDriver>(
+    driver: &D,
+    processed_leases: usize,
+    deferred_leases: usize,
+) -> Result<FireOutcome, KernelError> {
+    driver.reschedule(ALARM_RESCHEDULE_MS).await?;
+    Ok(FireOutcome {
+        timers: Vec::new(),
+        reschedule_delay_ms: Some(ALARM_RESCHEDULE_MS),
+        processed_leases,
+        deferred_leases,
+    })
+}
+
+pub(crate) async fn fire_with_driver<D: AlarmDriver>(
+    driver: &D,
+    due: &[(String, u64)],
+    budget_ms: u64,
+) -> Result<FireOutcome, KernelError> {
+    let budget = AlarmBudget::new(driver.now_ms(), budget_ms);
+    let mut processed = 0;
+    for (vm, epoch) in due {
+        let remaining = budget.remaining_ms(driver.now_ms());
+        if remaining == 0 {
+            return defer_alarm(driver, processed, due.len() - processed).await;
+        }
+        if !driver.check_lease(vm, *epoch, remaining).await? {
+            return defer_alarm(driver, processed, due.len() - processed).await;
+        }
+        processed += 1;
+    }
+    let remaining = budget.remaining_ms(driver.now_ms());
+    if remaining == 0 {
+        return defer_alarm(driver, processed, 0).await;
+    }
+    match driver.take_timers(remaining).await? {
+        Some(timers) => Ok(FireOutcome {
+            timers,
+            reschedule_delay_ms: None,
+            processed_leases: processed,
+            deferred_leases: 0,
+        }),
+        None => defer_alarm(driver, processed, 0).await,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) struct Owner {
     storage: SendWrapper<Storage>,
     transition: LeaseLock,
@@ -26,6 +132,7 @@ pub(crate) struct Owner {
     pool: bool,
 }
 
+#[cfg(target_arch = "wasm32")]
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Command {
     Acquire {
@@ -48,6 +155,7 @@ pub(crate) enum Command {
     },
 }
 
+#[cfg(target_arch = "wasm32")]
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Reply {
     Acquired(Ticket, Grant),
@@ -55,18 +163,68 @@ pub(crate) enum Reply {
     Done,
 }
 
+#[cfg(target_arch = "wasm32")]
 fn now() -> u64 {
     js_sys::Date::now() as u64
 }
 
+#[cfg(target_arch = "wasm32")]
 fn failure(message: &str) -> KernelError {
     KernelError::plugin("lease", message)
 }
 
+#[cfg(target_arch = "wasm32")]
 fn storage_error(err: worker::Error) -> KernelError {
     KernelError::plugin("alarm_storage", err.to_string())
 }
 
+#[cfg(target_arch = "wasm32")]
+impl AlarmDriver for Owner {
+    fn now_ms(&self) -> u64 {
+        now()
+    }
+
+    fn check_lease<'a>(
+        &'a self,
+        vm: &'a str,
+        epoch: u64,
+        remaining_ms: u64,
+    ) -> AlarmFuture<'a, bool> {
+        Box::pin(async move {
+            let work = self.transition.run(
+                TRANSITION_LEASE_MS.min(remaining_ms),
+                self.check(vm, epoch),
+            );
+            match crate::deadline::within(remaining_ms, work).await {
+                Some(result) => result.map(|()| true),
+                None => Ok(false),
+            }
+        })
+    }
+
+    fn take_timers<'a>(&'a self, remaining_ms: u64) -> AlarmFuture<'a, DueTimers> {
+        Box::pin(async move {
+            let work = self
+                .transition
+                .run(TRANSITION_LEASE_MS.min(remaining_ms), self.take_timers());
+            match crate::deadline::within(remaining_ms, work).await {
+                Some(result) => result.map(Some),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn reschedule<'a>(&'a self, delay_ms: u64) -> AlarmFuture<'a, ()> {
+        Box::pin(async move {
+            self.storage
+                .set_alarm(delay_ms as i64)
+                .await
+                .map_err(storage_error)
+        })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 impl Owner {
     pub fn new(state: &State, env: &Env, pool: bool) -> Self {
         Self {
@@ -264,14 +422,16 @@ impl Owner {
                 .map(|(vm, lease)| (vm, lease.owner_epoch))
                 .collect::<Vec<_>>()
         };
-        for (vm, epoch) in due {
-            self.transition
-                .run(TRANSITION_LEASE_MS, self.check(&vm, epoch))
-                .await?;
+        let outcome = fire_with_driver(self, &due, ALARM_BUDGET_MS).await?;
+        if let Some(delay_ms) = outcome.reschedule_delay_ms {
+            worker::console_warn!(
+                "Alarm budget exhausted after {} lease(s) ({} deferred); rescheduled in {}ms",
+                outcome.processed_leases,
+                outcome.deferred_leases,
+                delay_ms
+            );
         }
-        self.transition
-            .run(TRANSITION_LEASE_MS, self.take_timers())
-            .await
+        Ok(outcome.timers)
     }
 
     async fn take_timers(&self) -> Result<Vec<ScheduleTimerReq>, KernelError> {
@@ -324,5 +484,161 @@ impl Owner {
             }
         }
         self.save(&mut schedule).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut fut = pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("unexpected pending future in alarm test"),
+        }
+    }
+
+    struct FakeDriver {
+        now: Cell<u64>,
+        step_advance_ms: u64,
+        timeout_lease_at: Option<usize>,
+        timeout_timers: bool,
+        timers_to_return: Vec<ScheduleTimerReq>,
+        checked: RefCell<Vec<(String, u64)>>,
+        reschedules: RefCell<Vec<u64>>,
+        timers_called: Cell<bool>,
+    }
+
+    impl FakeDriver {
+        fn new(step_advance_ms: u64) -> Self {
+            Self {
+                now: Cell::new(1_000),
+                step_advance_ms,
+                timeout_lease_at: None,
+                timeout_timers: false,
+                timers_to_return: Vec::new(),
+                checked: RefCell::new(Vec::new()),
+                reschedules: RefCell::new(Vec::new()),
+                timers_called: Cell::new(false),
+            }
+        }
+    }
+
+    impl AlarmDriver for FakeDriver {
+        fn now_ms(&self) -> u64 {
+            self.now.get()
+        }
+
+        fn check_lease<'a>(
+            &'a self,
+            vm: &'a str,
+            _epoch: u64,
+            remaining_ms: u64,
+        ) -> AlarmFuture<'a, bool> {
+            Box::pin(async move {
+                let idx = self.checked.borrow().len();
+                self.checked.borrow_mut().push((vm.to_owned(), remaining_ms));
+                self.now.set(self.now.get() + self.step_advance_ms);
+                Ok(self.timeout_lease_at != Some(idx))
+            })
+        }
+
+        fn take_timers<'a>(&'a self, _remaining_ms: u64) -> AlarmFuture<'a, DueTimers> {
+            Box::pin(async move {
+                self.timers_called.set(true);
+                if self.timeout_timers {
+                    Ok(None)
+                } else {
+                    Ok(Some(self.timers_to_return.clone()))
+                }
+            })
+        }
+
+        fn reschedule<'a>(&'a self, delay_ms: u64) -> AlarmFuture<'a, ()> {
+            Box::pin(async move {
+                self.reschedules.borrow_mut().push(delay_ms);
+                Ok(())
+            })
+        }
+    }
+
+    fn due_leases() -> Vec<(String, u64)> {
+        vec![("vm-1".into(), 1), ("vm-2".into(), 2), ("vm-3".into(), 3)]
+    }
+
+    fn sample_timer() -> ScheduleTimerReq {
+        ScheduleTimerReq {
+            timer_id: Some("t1".into()),
+            delay_ms: 100,
+            topic: "refresh".into(),
+            payload: json!({}),
+            owner_plugin_id: "nacho.test".into(),
+        }
+    }
+
+    #[test]
+    fn outer_budget_defers_remaining_leases_and_reschedules_gracefully() {
+        let driver = FakeDriver::new(15_000);
+        let outcome = block_on(fire_with_driver(&driver, &due_leases(), ALARM_BUDGET_MS)).unwrap();
+        assert_eq!(outcome.processed_leases, 2);
+        assert_eq!(outcome.deferred_leases, 1);
+        assert_eq!(outcome.reschedule_delay_ms, Some(ALARM_RESCHEDULE_MS));
+        assert!(outcome.timers.is_empty());
+        assert!(!driver.timers_called.get());
+        assert_eq!(*driver.reschedules.borrow(), vec![ALARM_RESCHEDULE_MS]);
+        assert_eq!(
+            *driver.checked.borrow(),
+            vec![("vm-1".into(), 25_000), ("vm-2".into(), 10_000)]
+        );
+    }
+
+    #[test]
+    fn mid_flight_lease_or_timer_timeout_triggers_graceful_reschedule() {
+        let mut lease_timeout = FakeDriver::new(1_000);
+        lease_timeout.timeout_lease_at = Some(1);
+        let outcome =
+            block_on(fire_with_driver(&lease_timeout, &due_leases(), ALARM_BUDGET_MS)).unwrap();
+        assert_eq!(outcome.processed_leases, 1);
+        assert_eq!(outcome.deferred_leases, 2);
+        assert_eq!(outcome.reschedule_delay_ms, Some(ALARM_RESCHEDULE_MS));
+        assert!(!lease_timeout.timers_called.get());
+        assert_eq!(
+            *lease_timeout.reschedules.borrow(),
+            vec![ALARM_RESCHEDULE_MS]
+        );
+
+        let mut timer_timeout = FakeDriver::new(1_000);
+        timer_timeout.timeout_timers = true;
+        let outcome =
+            block_on(fire_with_driver(&timer_timeout, &due_leases(), ALARM_BUDGET_MS)).unwrap();
+        assert_eq!(outcome.processed_leases, 3);
+        assert_eq!(outcome.deferred_leases, 0);
+        assert_eq!(outcome.reschedule_delay_ms, Some(ALARM_RESCHEDULE_MS));
+        assert!(timer_timeout.timers_called.get());
+        assert_eq!(
+            *timer_timeout.reschedules.borrow(),
+            vec![ALARM_RESCHEDULE_MS]
+        );
+    }
+
+    #[test]
+    fn alarm_within_budget_drains_all_leases_and_timers_without_rescheduling() {
+        let mut driver = FakeDriver::new(100);
+        driver.timers_to_return = vec![sample_timer()];
+        let outcome = block_on(fire_with_driver(&driver, &due_leases(), ALARM_BUDGET_MS)).unwrap();
+        assert_eq!(outcome.processed_leases, 3);
+        assert_eq!(outcome.deferred_leases, 0);
+        assert_eq!(outcome.reschedule_delay_ms, None);
+        assert_eq!(outcome.timers.len(), 1);
+        assert_eq!(outcome.timers[0].topic, "refresh");
+        assert!(driver.reschedules.borrow().is_empty());
     }
 }

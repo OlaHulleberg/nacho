@@ -16,7 +16,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 pub(crate) use upload::sync_project_workspace;
 
-use crate::api::{CloudflareConfig, auth_headers, post_json, worker_endpoint};
+use crate::api::{
+    CHANGES_TIMEOUT_MS, COMPUTE_STATUS_TIMEOUT_MS, CloudflareConfig, auth_headers, get_timeout_ms,
+    post_json, worker_endpoint,
+};
 use crate::host::{Host, HostError, call_json, call_void, join_all};
 use crate::manifest::NAMESPACE;
 use crate::store;
@@ -126,7 +129,14 @@ pub(crate) async fn compute_status<H: Host>(
     session_id: &str,
 ) -> ComputeStatus {
     let url = worker_endpoint(config, session_id, "compute/status");
-    match get_json::<_, ComputeStatus>(host, config, &url).await {
+    match get_json_with_timeout::<_, ComputeStatus>(
+        host,
+        config,
+        &url,
+        Some(COMPUTE_STATUS_TIMEOUT_MS),
+    )
+    .await
+    {
         Ok(status) => status,
         Err(_) => ComputeStatus {
             session_id: session_id.to_owned(),
@@ -156,7 +166,8 @@ pub(crate) async fn fetch_remote_changes<H: Host>(
     session_id: &str,
 ) -> Result<RemoteChangesPayload, HostError> {
     let url = worker_endpoint(config, session_id, "changes");
-    get_json::<_, RemoteChangesPayload>(host, config, &url).await
+    get_json_with_timeout::<_, RemoteChangesPayload>(host, config, &url, Some(CHANGES_TIMEOUT_MS))
+        .await
 }
 
 pub(crate) async fn remote_git_status<H: Host>(
@@ -192,12 +203,25 @@ where
     H: Host,
     Res: serde::de::DeserializeOwned,
 {
+    get_json_with_timeout(host, config, url, get_timeout_ms(url)).await
+}
+
+pub(crate) async fn get_json_with_timeout<H, Res>(
+    host: &H,
+    config: &CloudflareConfig,
+    url: &str,
+    timeout_ms: Option<u64>,
+) -> Result<Res, HostError>
+where
+    H: Host,
+    Res: serde::de::DeserializeOwned,
+{
     let req = HttpRequest {
         method: "GET".to_owned(),
         url: url.to_owned(),
         headers: auth_headers(config),
         body: None,
-        timeout_ms: None,
+        timeout_ms,
     };
     let response: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
     if !(200..300).contains(&response.status) {

@@ -824,6 +824,9 @@ fn active_turn_cancel_sets_flag_and_finish_turn_clears_it() {
 #[path = "tests_updates.rs"]
 mod tests_updates;
 
+#[path = "tests_pool.rs"]
+mod tests_pool;
+
 fn identity_response() -> Value {
     shell_ok(&json!({
         "authenticated":true, "tokenValid":true, "profile":{"name":"default"},

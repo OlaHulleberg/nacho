@@ -411,6 +411,7 @@ async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     for key in [CONFIG_KEY, PENDING_CONFIG_KEY, INVENTORY_KEY, UPDATE_UI_KEY] {
         store::delete(host, NAMESPACE, key).await;
     }
+    crate::pool::clear_cached_revision(host).await;
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
     set_default(host, LOCAL).await?;
     emit_sidebar_slots_updated(host).await;
@@ -691,7 +692,7 @@ fn forbidden_reason(body: &str) -> Option<String> {
     })
 }
 
-fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
+pub(crate) fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
     if status == 403
         && let Some(reason) = forbidden_reason(body)
     {
@@ -828,6 +829,20 @@ pub(crate) fn auth_headers(config: &CloudflareConfig) -> BTreeMap<String, String
     headers
 }
 
+pub(crate) const COMPUTE_STATUS_TIMEOUT_MS: u64 = 6_000;
+pub(crate) const CHANGES_TIMEOUT_MS: u64 = 10_000;
+
+pub(crate) fn get_timeout_ms(url: &str) -> Option<u64> {
+    let path = url.split('?').next().unwrap_or(url);
+    if path.ends_with("/compute/status") {
+        return Some(COMPUTE_STATUS_TIMEOUT_MS);
+    }
+    if path.ends_with("/changes") {
+        return Some(CHANGES_TIMEOUT_MS);
+    }
+    None
+}
+
 fn post_timeout_ms(url: &str, body: &str) -> u64 {
     if url.ends_with("/turn") || url.ends_with("/resume") {
         return 3_600_000;
@@ -844,16 +859,15 @@ fn post_timeout_ms(url: &str, body: &str) -> u64 {
     60_000
 }
 
-pub(crate) async fn post_json<H, Req, Res>(
+pub(crate) async fn post_json_raw<H, Req>(
     host: &H,
     config: &CloudflareConfig,
     url: &str,
     request: &Req,
-) -> Result<Res, HostError>
+) -> Result<HttpResponse, HostError>
 where
     H: Host,
     Req: Serialize,
-    Res: DeserializeOwned,
 {
     let body = serde_json::to_string(request)
         .map_err(|error| HostError::new("serialize", error.to_string()))?;
@@ -866,7 +880,21 @@ where
         timeout_ms: Some(post_timeout_ms(url, &body)),
         body: Some(body),
     };
-    let response: HttpResponse = call_json(host, services::HTTP, "request", &http_request).await?;
+    call_json(host, services::HTTP, "request", &http_request).await
+}
+
+pub(crate) async fn post_json<H, Req, Res>(
+    host: &H,
+    config: &CloudflareConfig,
+    url: &str,
+    request: &Req,
+) -> Result<Res, HostError>
+where
+    H: Host,
+    Req: Serialize,
+    Res: DeserializeOwned,
+{
+    let response = post_json_raw(host, config, url, request).await?;
     if !(200..300).contains(&response.status) {
         return Err(http_status_error(url, response.status, &response.body));
     }
