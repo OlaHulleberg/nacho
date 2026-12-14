@@ -139,3 +139,11 @@ pub struct PluginArtifact {
     pub sha256: String,
     pub wasm_base64: String,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CallProgressReq {
+    pub value: Option<serde_json::Value>,
+    pub on_drop: Option<String>,
+    #[serde(default)]
+    pub event: serde_json::Value,
+}

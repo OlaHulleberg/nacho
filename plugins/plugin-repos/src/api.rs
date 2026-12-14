@@ -88,11 +88,21 @@ pub(crate) async fn dispatch<H: Host>(
 
 async fn operations<H: Host>(host: &H) -> Result<Value, HostError> {
     let receipt = encode(&store::load_installed(host).await?)?;
-    Ok(json!({
-        "updating":host.live().updating.ids(),
-        "syncing":host.live().syncing.ids(),
-        "revision":crypto::sha256_hex(receipt.to_string().as_bytes())
-    }))
+    let mut activity = live_operations(host);
+    #[cfg(target_arch = "wasm32")]
+    if let Ok(shared) = host
+        .call(services::KERNEL_CONTROL, "call_progress", Value::Null)
+        .await
+        && shared.is_object()
+    {
+        activity = shared;
+    }
+    activity["revision"] = json!(crypto::sha256_hex(receipt.to_string().as_bytes()));
+    Ok(activity)
+}
+
+fn live_operations(host: &impl Host) -> Value {
+    json!({"updating":host.live().updating.ids(),"syncing":host.live().syncing.ids()})
 }
 
 async fn dispatch_sources<H: Host>(
@@ -813,6 +823,24 @@ fn derive_repo_id(url: &str, existing: &[RepoSource]) -> String {
 
 fn decode_or_default<T: serde::de::DeserializeOwned + Default>(value: Value) -> T {
     serde_json::from_value(value).unwrap_or_default()
+}
+
+async fn emit_progress<H: Host>(host: &H) -> Result<(), HostError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let request = nacho_contracts::protocol::CallProgressReq {
+            value: Some(live_operations(host)),
+            ..Default::default()
+        };
+        let _ = crate::host::call_void(
+            host,
+            services::KERNEL_CONTROL,
+            "set_call_progress",
+            &request,
+        )
+        .await;
+    }
+    emit_updated(host).await
 }
 
 async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {

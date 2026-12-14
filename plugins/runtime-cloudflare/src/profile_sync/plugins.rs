@@ -107,20 +107,33 @@ pub(super) async fn reconcile(host: &impl Host, state: &mut Baseline) -> Result<
     let _ = host
         .call(services::PLUGIN_REPOS, "refresh_repos", json!({}))
         .await;
+    let mut changed = 0;
     for (id, record) in std::mem::take(&mut state.pending) {
+        let mut req = json!({"plugin_id":id,"repo_id":record["repo_id"]});
         let method = if record.is_null() {
             "revert_plugin"
         } else {
+            req["skip_reconcile"] = json!(true);
             "install_plugin"
         };
-        let req = json!({"plugin_id":id,"repo_id":record["repo_id"]});
         if host
             .call(services::PLUGIN_REPOS, method, req)
             .await
             .is_err()
         {
             state.pending.insert(id, record);
+        } else {
+            changed += 1;
         }
+    }
+    if changed > 0 {
+        let _ = host
+            .call(
+                "service.ui.app_updater",
+                "update_components",
+                json!({"count":changed}),
+            )
+            .await;
     }
     Ok(())
 }
@@ -144,3 +157,6 @@ pub(super) fn overlay_pending(rows: &mut Rows, state: &Baseline) {
         rows.insert(id.into(), desired);
     }
 }
+
+#[cfg(all(test, feature = "native"))]
+mod tests;

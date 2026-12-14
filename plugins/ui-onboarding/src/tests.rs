@@ -70,12 +70,7 @@ impl Host for Harness {
             (services::STORAGE, "kv_put") => {
                 assert_eq!(input["namespace"], "ui_onboarding");
                 d["kv"][input["key"].as_str().unwrap()] = input["value"].clone();
-                if input["value"]["progress"].is_string() {
-                    d["progress"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(input["value"]["progress"].clone())
-                }
+                assert!(input["value"].get("progress").is_none());
                 Value::Null
             }
             (services::SESSION, "list_sessions") => json!({"sessions":d["sessions"]}),
@@ -86,6 +81,15 @@ impl Host for Harness {
             (services::RUNTIMES, "list") => json!({"runtimes":d["runtimes"]}),
             (services::RUNTIMES, "set_default") => {
                 d["default"] = input["runtime_id"].clone();
+                Value::Null
+            }
+            (services::KERNEL_CONTROL, "call_progress") => d["active"].clone(),
+            (services::KERNEL_CONTROL, "set_call_progress") => {
+                d["active"] = input["value"].clone();
+                d["progress"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(input["value"].clone());
                 Value::Null
             }
             (services::KERNEL_CONTROL, "status") => json!({"active_services":d["services"]}),
@@ -298,4 +302,38 @@ fn failed_compute_can_be_skipped_without_keeping_the_key() {
     host.click("next");
     host.click("finish");
     host.finished("cloudflare");
+}
+
+#[test]
+fn stale_enrollment_progress_is_ignored_on_render_and_retry() {
+    let host = Harness::new();
+    host.data()["kv"]["flow"] = json!({
+        "page":"Existing","entry":"sync","account":{"account_id":"abc"},
+        "progress":"Enrolling this device...","use_cli":false
+    });
+    let screen = host.render().to_string();
+    assert!(screen.contains("Sync & Continue"));
+    assert!(!screen.contains("Enrolling this device"));
+    host.click("sync");
+    assert!(host.render().to_string().contains("Boat.dev API key"));
+    assert!(host.data()["kv"]["flow"].get("progress").is_none());
+}
+
+#[test]
+fn interrupted_restore_checkpoint_is_immediately_retryable() {
+    let host = Harness::new();
+    let state = crate::state::State {
+        page: crate::state::Page::Restore,
+        entry: Some("sync".into()),
+        progress: Some("Restoring settings".into()),
+        ..Default::default()
+    };
+    block_on(state.save(&host)).unwrap();
+    assert!(host.render().to_string().contains("Restoring settings"));
+    assert_eq!(host.action("restore", Value::Null)["ok"], false);
+    let restarted = Harness::new();
+    restarted.data()["kv"] = host.data()["kv"].clone();
+    assert!(restarted.render().to_string().contains("Resume sync"));
+    restarted.click("restore");
+    assert_eq!(restarted.data()["calls"], json!(["sync_now"]));
 }

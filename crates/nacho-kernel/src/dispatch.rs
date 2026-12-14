@@ -299,6 +299,11 @@ pub(crate) struct DispatchCall<'a> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+mod activity;
+#[cfg(not(target_arch = "wasm32"))]
+pub use activity::{caller_progress, set_caller_progress};
+
+#[cfg(not(target_arch = "wasm32"))]
 mod native_lane {
     use std::sync::Arc;
     use std::time::Duration;
@@ -422,6 +427,7 @@ mod native_lane {
 
     pub(crate) struct PluginLane {
         plugin_id: PluginId,
+        activity: Arc<super::activity::Activity>,
         admission: Arc<Semaphore>,
         exec_slots: Arc<Semaphore>,
     }
@@ -431,6 +437,7 @@ mod native_lane {
             let max_in_flight = policy.max_in_flight.max(1);
             let total_capacity = policy.total_capacity();
             Self {
+                activity: super::activity::Activity::new(plugin_id.clone()),
                 plugin_id,
                 admission: Arc::new(Semaphore::new(total_capacity)),
                 exec_slots: Arc::new(Semaphore::new(max_in_flight)),
@@ -494,17 +501,14 @@ mod native_lane {
                 )
             };
             let stack = next_call_stack(&call.caller, &self.plugin_id);
-            ACTIVE_PLUGINS
-                .scope(
-                    stack,
-                    call.instance.invoke_service_with_caller(
-                        &call.caller,
-                        call.service,
-                        call.method,
-                        call.input,
-                    ),
-                )
-                .await
+            let invoke = call.instance.invoke_service_with_caller(
+                &call.caller,
+                call.service,
+                call.method,
+                call.input,
+            );
+            let invocation = self.activity.enter(&call.caller);
+            ACTIVE_PLUGINS.scope(stack, invocation.scope(invoke)).await
         }
 
         async fn dispatch_isolated(
@@ -525,6 +529,7 @@ mod native_lane {
             let method_owned = call.method.to_owned();
             let stack = next_call_stack(&call.caller, &self.plugin_id);
             let caller = call.caller;
+            let invocation = self.activity.enter(&caller);
             let instance = call.instance;
             let input = call.input;
             let stage = STAGE.try_with(Clone::clone).ok().flatten();
@@ -532,9 +537,13 @@ mod native_lane {
                 let work = call.work;
                 let _admission = admission;
                 let _exec = exec;
-                let result = instance
-                    .invoke_service_with_caller(&caller, &service_owned, &method_owned, input)
-                    .await;
+                let invoke = instance.invoke_service_with_caller(
+                    &caller,
+                    &service_owned,
+                    &method_owned,
+                    input,
+                );
+                let result = invocation.scope(invoke).await;
                 drop(work);
                 let _ = tx.send(result);
             });

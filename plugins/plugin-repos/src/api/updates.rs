@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    build_state, download_verified_wasm, emit_updated, find_catalog_entry, read_contracts_version,
+    build_state, download_verified_wasm, emit_progress, emit_updated, find_catalog_entry,
+    read_contracts_version,
 };
 use crate::host::{Host, HostError, encode};
 use nacho_contracts::protocol::{PluginArtifact, PluginBatchReq};
@@ -36,7 +37,7 @@ pub(super) async fn install_plugin<H: Host>(
         .live()
         .updating
         .start(std::slice::from_ref(&req.plugin_id))?;
-    let _ = emit_updated(host).await;
+    let _ = emit_progress(host).await;
     let outcome = match prepare(host, &req, pin).await {
         Ok(plugin) => commit(host, vec![plugin], None).await,
         Err(error) => Err(error),
@@ -234,7 +235,7 @@ pub(super) async fn apply_available_updates<H: Host>(
     let ordered = order_updates(pending);
     let mut remaining_ids: Vec<String> = ordered.iter().map(|item| item.id.clone()).collect();
     let guard = host.live().updating.start(&remaining_ids)?;
-    let _ = emit_updated(host).await;
+    let _ = emit_progress(host).await;
 
     let mut prepared = Vec::new();
     let mut failures = Vec::new();
@@ -248,7 +249,7 @@ pub(super) async fn apply_available_updates<H: Host>(
         remaining_ids.retain(|id| id != &plugin_id);
         if !remaining_ids.is_empty() {
             guard.remaining(&remaining_ids);
-            let _ = emit_updated(host).await;
+            let _ = emit_progress(host).await;
         }
     }
     let outcome = finish(host, prepared, failures, automatic.then_some(&installed)).await;

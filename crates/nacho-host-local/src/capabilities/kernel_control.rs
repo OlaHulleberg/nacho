@@ -93,6 +93,26 @@ impl KernelControlPlugin {
         }
     }
 
+    fn set_call_progress(&self, input: Payload) -> Result<Payload, KernelError> {
+        let request: nacho_contracts::protocol::CallProgressReq = input.parse_json()?;
+        let value = request.value.as_ref().map(Payload::json).transpose()?;
+        let cleanup = if let Some(topic) = request.on_drop {
+            let data = Payload::json(&request.event)?;
+            let kernel = self.kernel.clone();
+            let handle = tokio::runtime::Handle::try_current()
+                .map_err(|err| KernelError::plugin("no_runtime", err.to_string()))?;
+            Some(Box::new(move || {
+                handle.spawn(async move {
+                    let _ = kernel.emit(&topic, data).await;
+                });
+            }) as nacho_kernel::scope::DisposeFn)
+        } else {
+            None
+        };
+        nacho_kernel::dispatch::set_caller_progress(value, cleanup)?;
+        Ok(Payload::empty())
+    }
+
     async fn status(&self, input: Payload) -> Result<Payload, KernelError> {
         let mut value = serde_json::to_value(self.kernel.status())
             .map_err(|error| KernelError::plugin("encode", error.to_string()))?;
@@ -234,6 +254,12 @@ impl PluginInstance for KernelControlPlugin {
                 ));
             }
             match method {
+                "call_progress" => {
+                    return Ok(
+                        nacho_kernel::dispatch::caller_progress().unwrap_or_else(Payload::empty)
+                    );
+                }
+                "set_call_progress" => return self.set_call_progress(input),
                 "status" => return self.status(input).await,
                 "call_parallel" => return self.call_parallel(caller, input).await,
                 "list_persisted" => return self.list_persisted().await,
