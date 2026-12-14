@@ -74,6 +74,7 @@ def ensure():
             old[key] = json.loads(value)
     old_port = int(old.get("NACHO_ACP_PORT", port))
     old_token = old.get("NACHO_ACP_TOKEN", token)
+    old_idle = old.get("NACHO_ACP_IDLE_SECS")
     live = request(old_port, old_token)
     known = identity(current) if (current / "verified").exists() else None
     managed = select_release(known)
@@ -81,6 +82,7 @@ def ensure():
     usable = known and known["proxy_api"] >= minimum and (not pinned or known["sha256"] == pinned)
     changed = configure_unit() if SYSTEMD and usable else False
     if (usable and not changed and old_port == port and token == old_token
+            and old_idle == service_env["NACHO_ACP_IDLE_SECS"]
             and matches(live, known) and running()):
         return live
     stale = {(live or {}).get("instance_generation")}
@@ -141,7 +143,7 @@ current = root / "current"
 previous = root / "previous"
 service_env = dict(HOME=str(Path.home()), PATH=f"{Path.home()}/.local/bin:/usr/local/bin:{os.environ['PATH']}",
                    NACHO_ACP_TOKEN=token, NACHO_ACP_BIND="127.0.0.1", NACHO_ACP_PORT=str(port),
-                   NACHO_ACP_IDLE_SECS=str(spec["idle"]))
+                   NACHO_ACP_IDLE_SECS=str(max(int(spec["idle"]), 360)))
 try:
     main()
 except Exception as error:

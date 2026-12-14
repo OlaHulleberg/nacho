@@ -147,6 +147,7 @@ async fn foreign_scopes_and_changed_cached_labels_cannot_be_used() -> Result<(),
     let endpoint = ensure(&kernel, "s2").await?;
     assert!(endpoint.endpoint_url.ends_with("/bx_e2e_1"));
     let count = server.lock_telemetry().commands_seen.len();
+    super::patch_acp_vm_state(&kernel, "verified_at_ms", json!(1)).await?;
     server
         .lock_sandboxes()
         .get_mut("bx_e2e_1")

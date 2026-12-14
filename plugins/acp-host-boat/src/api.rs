@@ -269,11 +269,60 @@ async fn refresh_registration<H: Host>(host: &H) -> Result<Value, HostError> {
     Ok(Value::Null)
 }
 
+const HOT_ENDPOINT_TRUST_MS: u64 = 25_000;
+pub(crate) const MIN_PROXY_IDLE_SECS: u64 = 360;
 const FAST_PROBE_WINDOW_MS: u64 = 2_500;
 const FAST_PROBE_RETRY_MS: u64 = 150;
 const FAST_PROBE_MAX_ATTEMPTS: u64 = 5;
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 4_000;
 const FAST_PROBE_ATTEMPT_TIMEOUT_MS: u64 = 1_500;
+
+pub(crate) fn proxy_idle_secs(idle_secs: u64, op_ttl_secs: u64) -> u64 {
+    idle_secs.max(op_ttl_secs).max(MIN_PROXY_IDLE_SECS)
+}
+
+fn has_ample_lease_margin(
+    archive_after_ms: Option<u64>,
+    now: u64,
+    renew_interval_ms: u64,
+    op_ttl_secs: u64,
+) -> bool {
+    let op_ms = op_ttl_secs.saturating_mul(1_000);
+    archive_after_ms.is_some_and(|exp| {
+        let rem = exp.saturating_sub(now);
+        rem > renew_interval_ms && rem >= op_ms / 2
+    })
+}
+
+fn is_hot_trusted(
+    state: &BoatAcpVmState,
+    policy: &LeasePolicy,
+    op_ttl_secs: u64,
+    release: Option<&crate::release::Release>,
+    now: u64,
+) -> bool {
+    if state.sandbox_id.trim().is_empty() || cached_endpoint_url(state).is_none() {
+        return false;
+    }
+    let Some(identity) = state.identity.as_ref() else {
+        return false;
+    };
+    if release.is_some_and(|next| next.advances(identity)) {
+        return false;
+    }
+    let trust_window_ms = HOT_ENDPOINT_TRUST_MS.min(policy.renew_interval_ms);
+    let recently_verified = state.verified_at_ms > 0
+        && now
+            .checked_sub(state.verified_at_ms)
+            .is_some_and(|age| age < trust_window_ms);
+    recently_verified
+        && has_ample_lease_margin(
+            state.archive_after_ms,
+            now,
+            policy.renew_interval_ms,
+            op_ttl_secs,
+        )
+}
 
 struct CachedEndpointCtx<'a> {
     state: &'a BoatAcpVmState,
@@ -375,7 +424,7 @@ async fn ensure_endpoint<H: Host>(
         cached_state,
         prefetched,
         cached_release,
-        idle_secs,
+        idle_secs: proxy_idle_secs(idle_secs, op_ttl_secs),
         op_ttl_secs,
         policy,
         session_id,
@@ -402,6 +451,28 @@ async fn peek_cached_endpoint<H: Host>(host: &H, cfg: &BoatAcpConfig) -> Option<
         .await
         .ok()
         .flatten()?;
+    let expected_sha_pinned = provision::resolve_install_spec(cfg)
+        .ok()
+        .is_some_and(|spec| spec.expected_sha256.is_some());
+    if !expected_sha_pinned {
+        let policy = LeasePolicy::from_config(cfg);
+        let op_ttl_secs = policy.active_ttl_secs(lease::DEFAULT_IDLE_TTL_SECS);
+        let cached_release = if provision::managed(cfg) {
+            crate::release::cached(host).await.release
+        } else {
+            None
+        };
+        if is_hot_trusted(
+            &state,
+            &policy,
+            op_ttl_secs,
+            cached_release.as_ref(),
+            now_epoch_ms(),
+        ) && let Some(url) = cached_endpoint_url(&state)
+        {
+            return Some(build_endpoint(cfg, url.to_owned()));
+        }
+    }
     let (url, _) = active_proxy(host, cfg, &state).await?;
     Some(build_endpoint(cfg, url.to_owned()))
 }
@@ -414,23 +485,27 @@ async fn active_proxy<'a, H: Host>(
     if state.sandbox_id.trim().is_empty() {
         return None;
     }
-    let url = state.endpoint_url.as_deref()?.trim();
-    if url.is_empty() {
-        return None;
-    }
-    let record = get_sandbox_record(host, cfg, &state.sandbox_id)
-        .await
-        .ok()
-        .flatten()?;
-    if !lease::is_active_state(&record.state) {
-        return None;
-    }
-    let now = now_epoch_ms();
-    if record.archive_after_ms.is_some_and(|exp| exp <= now) {
-        return None;
-    }
+    let url = cached_endpoint_url(state)?;
     let identity = state.identity.as_ref()?;
-    if probe_url(host, cfg, url).await.as_ref() == Some(identity) {
+    let now = now_epoch_ms();
+    let (record_res, probe) = lease::race_guard(
+        get_sandbox_record(host, cfg, &state.sandbox_id),
+        probe_url(host, cfg, url),
+        |res| {
+            matches!(
+                res,
+                Ok(Some(rec))
+                    if lease::is_active_state(&rec.state)
+                        && !lease::is_record_expired(rec, now)
+            )
+        },
+    )
+    .await;
+    let record = record_res.ok().flatten()?;
+    if !lease::is_active_state(&record.state) || lease::is_record_expired(&record, now) {
+        return None;
+    }
+    if probe.flatten().as_ref() == Some(identity) {
         return Some((url, record));
     }
     None
@@ -641,6 +716,12 @@ async fn try_active_cached_endpoint<H: Host>(
         return Ok(CachedEndpointCheck::Miss);
     };
     let now = now_epoch_ms();
+    if is_hot_trusted(state, ctx.policy, ctx.op_ttl_secs, ctx.release, now) {
+        return Ok(CachedEndpointCheck::Ready(build_endpoint(
+            cfg,
+            url.to_owned(),
+        )));
+    }
     let (record_opt, prefetched_probe) =
         fetch_record_with_optional_probe(host, cfg, ctx, url, now).await?;
     let Some(record) = record_opt else {
@@ -697,10 +778,12 @@ async fn finish_active_cached_endpoint<H: Host>(
     let hot_window_ms = (op_ms / 2)
         .clamp(20_000, 45_000)
         .min(ctx.policy.renew_interval_ms);
-    let lease_fresh = record.archive_after_ms.is_some_and(|exp| {
-        let rem = exp.saturating_sub(now);
-        rem > ctx.policy.renew_interval_ms && rem >= op_ms / 2
-    });
+    let lease_fresh = has_ample_lease_margin(
+        record.archive_after_ms,
+        now,
+        ctx.policy.renew_interval_ms,
+        ctx.op_ttl_secs,
+    );
     if ctx.state.verified_at_ms > 0
         && now.saturating_sub(ctx.state.verified_at_ms) < hot_window_ms
         && lease_fresh

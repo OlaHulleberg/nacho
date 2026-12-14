@@ -5,7 +5,7 @@ use nacho_contracts::services;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{find_harness, load_config, resolve_active_endpoint};
+use crate::api::{find_harness, load_config, resolve_active_endpoint_opt};
 use crate::host::{Host, HostError, decode};
 use crate::{models, updates};
 
@@ -53,12 +53,13 @@ pub(crate) async fn prepare<H: Host>(host: &H, input: Value) -> Result<Value, Ho
         result["catalog"] = json!(models::load_cached_catalog(host, &cfg.active_host_id, id).await);
         result["harness"] = json!(harness);
     }
+    let force_refresh = input["force_refresh"] == true;
     result["endpoint"] = if input["ephemeral"] == true {
         json!(updates::resolve_warm_endpoint_no_wake(host, &cfg)
             .await
             .ok_or_else(unavailable)?)
     } else {
-        json!(resolve_active_endpoint(host, &cfg, sid).await?)
+        json!(resolve_active_endpoint_opt(host, &cfg, sid, force_refresh).await?)
     };
     Ok(result)
 }
@@ -68,7 +69,28 @@ pub(crate) async fn acquire<H: Host>(
     sid: &str,
     id: Option<&str>,
 ) -> Result<Grant, HostError> {
-    let input = json!({"session_id":sid,"harness_id":id});
+    acquire_opt(host, sid, id, false).await
+}
+
+pub(crate) async fn acquire_refreshed<H: Host>(
+    host: &H,
+    sid: &str,
+    id: Option<&str>,
+) -> Result<Grant, HostError> {
+    acquire_opt(host, sid, id, true).await
+}
+
+async fn acquire_opt<H: Host>(
+    host: &H,
+    sid: &str,
+    id: Option<&str>,
+    force_refresh: bool,
+) -> Result<Grant, HostError> {
+    let input = if force_refresh {
+        json!({"session_id": sid, "harness_id": id, "force_refresh": true})
+    } else {
+        json!({"session_id": sid, "harness_id": id})
+    };
     acquire_input(host, id, input).await
 }
 

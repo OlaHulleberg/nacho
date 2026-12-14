@@ -13,7 +13,7 @@ use nacho_contracts::exec::{ExecBackendHint, ExecRequest};
 use nacho_contracts::runtime::{ComputeState, ComputeStatus};
 use nacho_contracts::sandbox::{SandboxExecReq, SandboxExecRes, SandboxSessionReq};
 use nacho_contracts::services;
-use nacho_contracts::storage::KvPutReq;
+use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_host_local::boot_full_kernel;
 use nacho_kernel::{Kernel, Payload};
 use serde::Serialize;
@@ -719,6 +719,26 @@ async fn kv_put(
     Ok(())
 }
 
+async fn patch_acp_vm_state(
+    kernel: &Kernel,
+    field: &str,
+    value: Value,
+) -> Result<(), Box<dyn Error>> {
+    let res: KvGetRes = call_json(
+        kernel,
+        services::STORAGE,
+        "kv_get",
+        &KvGetReq {
+            namespace: "acp_host_boat".to_owned(),
+            key: "vm_state".to_owned(),
+        },
+    )
+    .await?;
+    let mut state = res.value.ok_or("missing acp_host_boat vm_state")?;
+    state[field] = value;
+    kv_put(kernel, "acp_host_boat", "vm_state", state).await
+}
+
 fn format_iso_utc(time: SystemTime) -> String {
     let dur = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let total_secs = dur.as_secs();
@@ -781,9 +801,15 @@ async fn seed_idle_boat_plugins(
         &build_long_exec_req("e2e-idle-sess"),
     )
     .await?;
+    let archive_at = SystemTime::now() + Duration::from_millis(ttl_ms);
     for sb in server.lock_sandboxes().values_mut() {
-        sb.archive_after = SystemTime::now() + Duration::from_millis(ttl_ms);
+        sb.archive_after = archive_at;
     }
+    let archive_ms = archive_at
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    patch_acp_vm_state(kernel, "archive_after_ms", json!(archive_ms)).await?;
     *server.lock_telemetry() = MockBoatTelemetry::default();
     Ok(())
 }
@@ -847,7 +873,7 @@ fn assert_long_op_telemetry(server: &MockBoatState, expect_idle_flag: bool) {
         b.get("extendOnly") == Some(&json!(true)) && b.get("ttlSeconds") == Some(&json!(2))
     }));
     if expect_idle_flag {
-        assert!(tel.commands_seen.iter().any(|c| c.contains(r#""idle":60"#)));
+        assert!(tel.commands_seen.iter().any(|c| c.contains(r#""idle":360"#)));
     }
 }
 
@@ -883,6 +909,7 @@ async fn acp_host_rejects_misdirected_route_and_rechecks_cached_generation()
     let commands = server.lock_telemetry().commands_seen.len();
     assert_eq!(endpoint.endpoint_url, ensure().await?.endpoint_url);
     assert_eq!(commands, server.lock_telemetry().commands_seen.len());
+    patch_acp_vm_state(&kernel, "verified_at_ms", json!(1)).await?;
     server.lock_telemetry().route_generation = Some("different-process".to_owned());
     assert!(ensure().await.is_err());
     Ok(())

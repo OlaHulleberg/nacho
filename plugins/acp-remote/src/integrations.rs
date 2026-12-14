@@ -11,8 +11,9 @@ use serde_json::Value;
 
 use crate::api::{emit_updated, find_harness, load_config, sync_provider_preset};
 use crate::auth::{
-    PROXY_INSTALL_TIMEOUT_MS, PROXY_JSON_TIMEOUT_MS, ProxyCall, post_proxy_json_on_endpoint,
-    post_proxy_json_with_retry, refresh_models_on_sign_in, save_cached_status,
+    PROXY_INSTALL_TIMEOUT_MS, PROXY_JSON_TIMEOUT_MS, ProxyCall, load_cached_status,
+    post_proxy_json_on_endpoint, post_proxy_json_with_retry, resolve_signed_in_model_note,
+    save_cached_status,
 };
 use crate::host::{Host, HostError, encode};
 use crate::manifest::NAMESPACE;
@@ -262,9 +263,12 @@ async fn finalize_integrations_update<H: Host>(
     res: &mut AcpHarnessIntegrations,
 ) -> Result<AcpAuthStatus, HostError> {
     let model_note = if res.installed {
+        let was_signed_in = load_cached_status(host, &target.endpoint.host_id, &target.harness.id)
+            .await
+            .is_some_and(|prev| prev.state == AcpAuthState::SignedIn);
+        let clear_stale = target.clear_stale || !was_signed_in;
         Some(
-            refresh_models_on_sign_in(host, target.endpoint, target.harness, target.clear_stale)
-                .await,
+            resolve_signed_in_model_note(host, target.endpoint, target.harness, clear_stale).await,
         )
     } else {
         models::clear_cached_catalog(host, &target.endpoint.host_id, &target.harness.id).await;

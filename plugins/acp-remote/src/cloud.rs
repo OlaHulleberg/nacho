@@ -181,6 +181,19 @@ pub(crate) async fn refresh_list<H: Host>(host: &H, event: Value) -> Result<(), 
     Ok(())
 }
 
+fn needs_projection(service: &str, method: &str) -> bool {
+    !(service == services::ACP_REMOTE
+        && matches!(
+            method,
+            "list"
+                | "read_usage_limits"
+                | "list_models"
+                | "list_models_batch"
+                | "auth_status"
+                | "list_integrations"
+        ))
+}
+
 pub(crate) async fn forward<H: Host>(
     host: &H,
     runtime: &str,
@@ -192,7 +205,7 @@ pub(crate) async fn forward<H: Host>(
     if service == services::ACP_REMOTE && method == "list" {
         return list(host, runtime, &key, &input).await;
     }
-    let refresh = !matches!(method, "list" | "read_usage_limits" | "list_models");
+    let refresh = needs_projection(service, method);
     let request = json!({
         "service":service,"method":method,"input":input,"include_acp_projection":refresh
     });
@@ -200,6 +213,10 @@ pub(crate) async fn forward<H: Host>(
         .call(services::RUNTIMES, "pool_operation", request)
         .await;
     if !refresh {
+        let response = normalize_unsupported_batch(method, response);
+        if let Ok(result) = &response {
+            patch_cached_read(host, &key, method, result).await;
+        }
         return response;
     }
     if let Ok(result) = &mut response
@@ -218,6 +235,69 @@ pub(crate) async fn forward<H: Host>(
         project(host, &key, snapshot).await?;
     }
     Ok(result)
+}
+
+fn normalize_unsupported_batch(
+    method: &str,
+    response: Result<Value, HostError>,
+) -> Result<Value, HostError> {
+    match response {
+        Err(err)
+            if method == "list_models_batch"
+                && err.message.contains("unsupported_pool_operation") =>
+        {
+            Err(HostError::new("unknown_method", err.message))
+        }
+        other => other,
+    }
+}
+
+async fn patch_cached_read<H: Host>(host: &H, key: &str, method: &str, value: &Value) {
+    let field = match method {
+        "auth_status" => "auth_statuses",
+        "list_integrations" => "harness_integrations",
+        _ => return,
+    };
+    let Some(harness_id) = value.get("harness_id").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(Some(mut entry)) = store::get::<CachedList, _>(host, NAMESPACE, key).await else {
+        return;
+    };
+    if !upsert_harness_entry(&mut entry.result, field, harness_id, value) {
+        return;
+    }
+    let _ = store::put(host, NAMESPACE, key, &entry).await;
+    let _ = emit_updated(host).await;
+    if method == "auth_status"
+        && let Ok(projection) = decode::<Projection>(entry.result.clone())
+    {
+        let _ = sync_providers(host, projection.snapshot, &entry.result).await;
+    }
+}
+
+fn upsert_harness_entry(root: &mut Value, field: &str, harness_id: &str, value: &Value) -> bool {
+    let Some(obj) = root.as_object_mut() else {
+        return false;
+    };
+    let list = obj
+        .entry(field.to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Some(arr) = list.as_array_mut() else {
+        return false;
+    };
+    if let Some(existing) = arr
+        .iter_mut()
+        .find(|item| item.get("harness_id").and_then(Value::as_str) == Some(harness_id))
+    {
+        if existing == value {
+            return false;
+        }
+        *existing = value.clone();
+        return true;
+    }
+    arr.push(value.clone());
+    true
 }
 
 async fn invalidate<H: Host>(host: &H, key: &str) -> Result<(), HostError> {

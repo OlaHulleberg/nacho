@@ -24,6 +24,8 @@ use crate::manifest::{MCP_TOKENS_NAMESPACE, PROVIDER_ID};
 #[derive(Default)]
 struct FakeHost {
     remote_calls: Mutex<Vec<String>>,
+    pool_inputs: Mutex<Vec<Value>>,
+    pool_raw_response: Mutex<Option<Value>>,
     pool_projection: Mutex<Value>,
     pool_error: Mutex<Option<HostError>>,
     kv: Mutex<BTreeMap<(String, String), Value>>,
@@ -40,8 +42,13 @@ struct FakeHost {
     fail_stale_proxy_once: Mutex<bool>,
     stream_calls: Mutex<usize>,
     stream_error: Mutex<Option<HostError>>,
+    stream_queue: Mutex<Vec<Result<HttpResponse, HostError>>>,
     recover_terminal: Mutex<bool>,
+    http_requests: Mutex<Vec<(String, Option<Value>)>>,
     models_response: Mutex<Option<HttpResponse>>,
+    models_batch_response: Mutex<Option<HttpResponse>>,
+    usage_batch_response: Mutex<Option<HttpResponse>>,
+    usage_single_response: Mutex<Option<HttpResponse>>,
     auth_response: Mutex<Option<HttpResponse>>,
     stream_response: Mutex<Option<HttpResponse>>,
     versions_response: Mutex<Option<HttpResponse>>,
@@ -135,10 +142,18 @@ impl FakeHost {
     }
 
     fn pool_operation(&self, input: Value) -> Result<Value, HostError> {
+        self.pool_inputs.lock().unwrap().push(input.clone());
         let snapshot = self.pool_projection.lock().unwrap().clone();
         if input["method"] == "list" {
             assert_eq!(input["input"]["include_catalogs"], true);
             self.pool_error.lock().unwrap().clone().map_or(Ok(snapshot), Err)
+        } else if input["include_acp_projection"] == false {
+            Ok(self
+                .pool_raw_response
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({"ok":true})))
         } else {
             assert_eq!(input["include_acp_projection"], true);
             Ok(serde_json::json!({"result":{"ok":true},"acp_projection":snapshot}))
@@ -158,8 +173,39 @@ impl FakeHost {
         })
     }
 
+    fn record_http_request(&self, req: &nacho_contracts::http::HttpRequest) {
+        let parsed = req
+            .body
+            .as_deref()
+            .and_then(|b| serde_json::from_str::<Value>(b).ok());
+        self.http_requests
+            .lock()
+            .unwrap()
+            .push((req.url.clone(), parsed));
+    }
+
+    fn match_canned_http(&self, url: &str) -> Option<Result<Value, HostError>> {
+        let slot = if url.ends_with("/v1/models/batch") {
+            &self.models_batch_response
+        } else if url.ends_with("/v1/usage/limits/batch") {
+            &self.usage_batch_response
+        } else if url.ends_with("/v1/usage/limits") {
+            &self.usage_single_response
+        } else if url.ends_with("/v1/versions/check") {
+            &self.versions_response
+        } else if url.contains("upstream.example.com") {
+            &self.upstream_response
+        } else if url.contains("/v1/auth/") {
+            &self.auth_response
+        } else {
+            return None;
+        };
+        slot.lock().unwrap().clone().map(|resp| encode(&resp))
+    }
+
     fn handle_http_request(&self, input: Value) -> Result<Value, HostError> {
         let req: nacho_contracts::http::HttpRequest = serde_json::from_value(input).unwrap();
+        self.record_http_request(&req);
         if *self.recover_terminal.lock().unwrap() && req.url.contains("/v1/operations/") {
             return Self::operation_response(req);
         }
@@ -177,33 +223,24 @@ impl FakeHost {
         if req.url.ends_with("/v1/complete") {
             return self.handle_complete(req);
         }
-        if req.url.ends_with("/v1/models") {
-            if let Some(resp) = self.models_response.lock().unwrap().clone() {
-                return encode(&resp);
-            }
-            return encode(&HttpResponse {
-                status: 200,
-                headers: BTreeMap::new(),
-                body: serde_json::json!({ "models": [] }).to_string(),
-            });
+        if let Some(res) = self.match_canned_http(&req.url) {
+            return res;
         }
-        if req.url.ends_with("/v1/versions/check")
-            && let Some(resp) = self.versions_response.lock().unwrap().clone()
-        {
+        if req.url.ends_with("/v1/models") {
+            let resp = self
+                .models_response
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: serde_json::json!({ "models": [] }).to_string(),
+                });
             return encode(&resp);
         }
         if req.url.ends_with("/v1/update") {
             return self.handle_update_request(req.body.as_deref());
-        }
-        if req.url.contains("upstream.example.com")
-            && let Some(resp) = self.upstream_response.lock().unwrap().clone()
-        {
-            return encode(&resp);
-        }
-        if req.url.contains("/v1/auth/")
-            && let Some(resp) = self.auth_response.lock().unwrap().clone()
-        {
-            return encode(&resp);
         }
         encode(&HttpResponse {
             status: 200,
@@ -283,6 +320,15 @@ impl FakeHost {
             *self.mcp_token_seen_in_kv.lock().unwrap() = exists;
         }
         *self.last_proxy_req.lock().unwrap() = Some(parsed);
+        {
+            let mut queue = self.stream_queue.lock().unwrap();
+            if !queue.is_empty() {
+                return match queue.remove(0) {
+                    Ok(resp) => encode(&resp),
+                    Err(err) => Err(err),
+                };
+            }
+        }
         if let Some(err) = self.stream_error.lock().unwrap().clone() {
             return Err(err);
         }
@@ -1147,7 +1193,7 @@ fn stream_drop_after_first_text_delta_without_done_errors_without_replaying_post
 }
 
 #[test]
-fn transport_timeout_and_http_5xx_on_ephemeral_turn_do_not_replay_post() {
+fn mid_stream_stall_does_not_replay_while_pre_first_byte_5xx_retries_once() {
     let timeout_host = setup_ephemeral_host();
     *timeout_host.stream_error.lock().unwrap() = Some(HostError::new(
         "http_timeout",
@@ -1177,11 +1223,34 @@ fn transport_timeout_and_http_5xx_on_ephemeral_turn_do_not_replay_post() {
         "run_external_turn",
         encode(&sample_turn()).unwrap(),
     ))
-    .expect_err("HTTP 503 must fail");
+    .expect_err("persistent HTTP 503 must fail after one refresh retry");
     assert_eq!(http_err.code, "acp_proxy_http");
-    assert_eq!(*http_host.stream_calls.lock().unwrap(), 1);
-    assert_eq!(*http_host.ensure_refresh_flags.lock().unwrap(), vec![false]);
+    assert_eq!(*http_host.stream_calls.lock().unwrap(), 2);
+    assert_eq!(
+        *http_host.ensure_refresh_flags.lock().unwrap(),
+        vec![false, true]
+    );
     assert_eq!(mcp_token_count(&http_host), 0);
+}
+
+#[test]
+fn mid_stream_body_read_error_does_not_replay_post() {
+    let body_host = setup_ephemeral_host();
+    *body_host.stream_error.lock().unwrap() = Some(HostError::new(
+        "http",
+        "error reading a body from connection: unexpected EOF",
+    ));
+    let body_err = block_on(api::dispatch(
+        &body_host,
+        services::ACP_REMOTE,
+        "run_external_turn",
+        encode(&sample_turn()).unwrap(),
+    ))
+    .expect_err("mid-stream body error must fail without replay");
+    assert_eq!(body_err.code, "http");
+    assert_eq!(*body_host.stream_calls.lock().unwrap(), 1);
+    assert_eq!(*body_host.ensure_refresh_flags.lock().unwrap(), vec![false]);
+    assert_eq!(mcp_token_count(&body_host), 0);
 }
 
 #[test]
@@ -1878,6 +1947,7 @@ fn cloud_list_retains_harnesses_on_timeout_and_refreshes_after_mutation() {
 }
 
 mod complete;
+mod perf;
 
 #[test]
 fn managed_cli_conflict_defers_without_losing_the_available_update() {

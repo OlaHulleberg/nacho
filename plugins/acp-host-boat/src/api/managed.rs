@@ -143,7 +143,7 @@ async fn apply_active<H: Host>(
         defer_if_busy: true,
         sandbox_id,
         release: Some(next),
-        idle_secs,
+        idle_secs: super::proxy_idle_secs(idle_secs, op_ttl_secs),
         session_id: None,
     };
     let mut ctx = LeaseRunCtx {
