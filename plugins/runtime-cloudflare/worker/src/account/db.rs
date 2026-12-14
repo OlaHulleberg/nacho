@@ -40,4 +40,9 @@ impl Db {
         self.rows("UPDATE sync_meta SET rev=rev+1 WHERE id=1", vec![])?;
         Ok(())
     }
+
+    pub fn set_rev(&self, rev: i64) -> Result<()> {
+        self.rows("UPDATE sync_meta SET rev=? WHERE id=1", vec![rev.into()])?;
+        Ok(())
+    }
 }

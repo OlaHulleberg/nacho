@@ -450,12 +450,42 @@ impl SqliteStoragePlugin {
         Payload::json(&LogReadRes { entries })
     }
 
+    pub(crate) fn raw_kv_namespace(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<(String, String)>, KernelError> {
+        let connection = self.connection()?;
+        let mut stmt = connection
+            .prepare_cached("SELECT key, value FROM kv WHERE namespace = ?1 ORDER BY key ASC")
+            .map_err(storage_err)?;
+        let mut rows = stmt.query(params![namespace]).map_err(storage_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(storage_err)? {
+            out.push((
+                row.get::<_, String>(0).map_err(storage_err)?,
+                row.get::<_, String>(1).map_err(storage_err)?,
+            ));
+        }
+        Ok(out)
+    }
+
     fn tail_entries(
         &self,
         stream: &str,
         through: u64,
         limit: usize,
     ) -> Result<Vec<LogEntry>, KernelError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(all) = guard.logs.get(stream) {
+                let end = all.partition_point(|entry| entry.seq <= through);
+                let start = end.saturating_sub(limit);
+                return Ok(all[start..end].to_vec());
+            }
+        }
         let connection = self.connection()?;
         let mut stmt = connection
             .prepare_cached(

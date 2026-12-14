@@ -1,4 +1,5 @@
 const UPDATER: &str = "service.ui.app_updater";
+mod batch_fetch;
 mod summary;
 mod sync;
 pub(crate) mod updates;
@@ -28,7 +29,7 @@ use crate::model::{
 };
 use crate::store;
 use sync::{refresh_repos, sync_single_source};
-use updates::{apply_available_updates, install_plugin, update_all};
+use updates::{apply_available_updates, install_plugin, install_plugins, update_all};
 
 #[derive(Debug, Default, Deserialize)]
 struct KernelStatusSlim {
@@ -79,6 +80,7 @@ pub(crate) async fn dispatch<H: Host>(
         "install_plugin" | "update_plugin" => {
             encode(&install_plugin(host, decode(input)?, method).await?)
         }
+        "install_plugins" => encode(&install_plugins(host, decode(input)?).await?),
         "update_all" => encode(&update_all(host).await?),
         "revert_plugin" => encode(&revert_plugin(host, decode(input)?).await?),
         "ui_action" => encode(&ui_action(host, decode(input)?).await?),
@@ -436,15 +438,10 @@ async fn revert_plugin<H: Host>(
     build_state(host).await
 }
 
-async fn download_verified_wasm<H: Host>(
-    host: &H,
-    source: &RepoSource,
+fn resolve_download_url(
     entry: &RepoPluginEntry,
-) -> Result<String, HostError> {
-    let signed_in = matches!(
-        auth::compute_auth_state(host, source).await,
-        RepoAuthState::SignedIn { .. }
-    );
+    signed_in: bool,
+) -> Result<(String, Option<&str>), HostError> {
     let (url, accept) = match entry.auth_wasm_url.as_deref().filter(|_| signed_in) {
         Some(auth_url) => (auth_url.trim(), entry.auth_accept.as_deref()),
         None => (entry.wasm_url.trim(), None),
@@ -455,7 +452,16 @@ async fn download_verified_wasm<H: Host>(
             format!("invalid wasm url: {url}"),
         ));
     }
-    let resp = http_get_with_auth(host, Some(&source.id), url, accept).await?;
+    Ok((url.to_owned(), accept))
+}
+
+fn verify_wasm_response(
+    source: &RepoSource,
+    entry: &RepoPluginEntry,
+    signed_in: bool,
+    url: &str,
+    resp: HttpResponse,
+) -> Result<String, HostError> {
     if !(200..300).contains(&resp.status) {
         if matches!(resp.status, 401 | 403 | 404)
             && !signed_in
@@ -474,11 +480,26 @@ async fn download_verified_wasm<H: Host>(
             format!("HTTP {} fetching {url}", resp.status),
         ));
     }
+    let trimmed = resp.body.trim();
     let bytes = STANDARD
-        .decode(resp.body.trim())
+        .decode(trimmed)
         .map_err(|err| HostError::new("invalid_wasm_body", err.to_string()))?;
     crypto::verify_sha256(&bytes, &entry.sha256)?;
-    Ok(STANDARD.encode(&bytes))
+    Ok(trimmed.to_owned())
+}
+
+async fn download_verified_wasm<H: Host>(
+    host: &H,
+    source: &RepoSource,
+    entry: &RepoPluginEntry,
+) -> Result<String, HostError> {
+    let signed_in = matches!(
+        auth::compute_auth_state(host, source).await,
+        RepoAuthState::SignedIn { .. }
+    );
+    let (url, accept) = resolve_download_url(entry, signed_in)?;
+    let resp = http_get_with_auth(host, Some(&source.id), &url, accept).await?;
+    verify_wasm_response(source, entry, signed_in, &url, resp)
 }
 
 enum IndexFetch {

@@ -351,6 +351,7 @@ struct StreamTracker {
     pending_deltas: BTreeMap<String, String>,
     exec_drafts: BTreeMap<String, (String, Option<String>)>,
     pending_exec: BTreeMap<String, (String, String, Option<String>)>,
+    cursors: BTreeMap<String, u64>,
     frames: Vec<TurnFrame>,
     terminal: Option<(&'static str, Option<String>)>,
     pending_status: Option<KvPutReq>,
@@ -369,6 +370,7 @@ impl StreamTracker {
             pending_deltas: BTreeMap::new(),
             exec_drafts: BTreeMap::new(),
             pending_exec: BTreeMap::new(),
+            cursors: BTreeMap::new(),
             frames: Vec::new(),
             terminal: None,
             pending_status: None,
@@ -743,7 +745,7 @@ async fn flush_frames(
                 let sid = event.session_id.clone();
                 let tool = matches!(event.kind.as_str(), "tool_result" | "tool_call");
                 let usage = event.kind == "usage_recorded";
-                if replay.live(ctx, event).await? && !usage {
+                if replay.live(ctx, &mut tracker.cursors, event).await? && !usage {
                     clear_draft(ctx, tracker, &sid, tool).await?;
                 }
             }

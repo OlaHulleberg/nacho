@@ -183,6 +183,26 @@ impl Host for ContextHost {
         })
     }
 
+    fn call_bytes<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Vec<u8>,
+    ) -> HostFuture<'a, Result<Vec<u8>, HostError>> {
+        let ctx = self.ctx.clone();
+        Box::pin(async move {
+            let payload = Payload {
+                content_type: "application/json".to_owned(),
+                body: input,
+            };
+            let response = ctx
+                .call_service(service, method, payload)
+                .await
+                .map_err(host_error)?;
+            Ok(response.body)
+        })
+    }
+
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
         let ctx = self.ctx.clone();
         Box::pin(async move {

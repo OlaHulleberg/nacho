@@ -23,17 +23,41 @@ pub(super) async fn dispatch<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     let pool = operation_pool(host).await?;
-    if method == "list" && input["sidebar_only"] == true && pool.is_some() {
-        return Ok(json!([]));
+    if let Some(pool) = pool {
+        return dispatch_cloud(host, pool, method, input).await;
     }
-    let result = if let Some(pool) = pool {
-        pool.call(host, UPDATE_SERVICE, method, input).await
-    } else {
-        local(host, method, input).await
-    };
+    let result = local(host, method, input).await;
     if method != "list" {
         let _ = host.emit(topics::UPDATES_CHANGED, Value::Null).await;
     }
+    result
+}
+
+async fn dispatch_cloud<H: Host>(
+    host: &H,
+    pool: nacho_boat_client::cloud::Pool,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    let cache_key = format!("cloud_managed_list:{}", pool.id());
+    if method == "list" {
+        if input["sidebar_only"] == true {
+            return Ok(json!([]));
+        }
+        if input["cached_only"] == true {
+            return Ok(store::get::<Value, _>(host, NAMESPACE, &cache_key)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| json!([])));
+        }
+        let result = pool.call(host, UPDATE_SERVICE, method, input).await?;
+        let _ = store::put(host, NAMESPACE, &cache_key, &result).await;
+        return Ok(result);
+    }
+    let _ = store::delete(host, NAMESPACE, &cache_key).await;
+    let result = pool.call(host, UPDATE_SERVICE, method, input).await;
+    let _ = host.emit(topics::UPDATES_CHANGED, Value::Null).await;
     result
 }
 

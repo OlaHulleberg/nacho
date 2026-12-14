@@ -6,16 +6,59 @@ use nacho_contracts::accounts::{
 use nacho_contracts::github::{GithubAuthMode, GithubConfig, GithubConfigureReq, GithubStatusRes};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{ShellRunReq, ShellRunRes};
+use nacho_contracts::timer::{CancelOwnerTimersReq, ScheduleTimerReq};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void};
-use crate::manifest::{DEFAULT_API_BASE, ID};
+use crate::manifest::{DEFAULT_API_BASE, DISCOVER_CLI_TOPIC, ID};
 use crate::store;
 
 const USER_AGENT: &str = "nacho-github-plugin/0.1";
 const ACCEPT_HEADER: &str = "application/vnd.github+json";
 const API_VERSION: &str = "2022-11-28";
+const DISCOVER_CLI_DELAY_MS: u64 = 10;
+
+pub(crate) async fn sync_stored_account<H: Host>(host: &H) -> Result<GithubStatusRes, HostError> {
+    let config = store::load_config(host).await?;
+    let status = status_from_config(config.as_ref());
+    register_account(host, &status).await;
+    if config.is_none() {
+        schedule_cli_discovery(host).await;
+    }
+    Ok(status)
+}
+
+pub(crate) async fn discover_cli_background<H: Host>(host: &H) -> Result<(), HostError> {
+    if store::load_config(host).await?.is_some() {
+        return Ok(());
+    }
+    let Some(cfg) = try_gh_cli_discover(host).await else {
+        return Ok(());
+    };
+    let status = status_from_config(Some(&cfg));
+    register_account(host, &status).await;
+    emit_updated(host, &status).await;
+    Ok(())
+}
+
+pub(crate) async fn cancel_timers<H: Host>(host: &H) {
+    let req = CancelOwnerTimersReq {
+        owner_plugin_id: ID.to_owned(),
+    };
+    let _ = call_void(host, services::TIMER, "cancel_owner", &req).await;
+}
+
+async fn schedule_cli_discovery<H: Host>(host: &H) {
+    let req = ScheduleTimerReq {
+        timer_id: Some(DISCOVER_CLI_TOPIC.to_owned()),
+        delay_ms: DISCOVER_CLI_DELAY_MS,
+        topic: DISCOVER_CLI_TOPIC.to_owned(),
+        payload: Value::Null,
+        owner_plugin_id: ID.to_owned(),
+    };
+    let _ = call_void(host, services::TIMER, "schedule", &req).await;
+}
 
 pub(crate) async fn sync_account<H: Host>(host: &H) -> Result<GithubStatusRes, HostError> {
     let config = match store::load_config(host).await? {

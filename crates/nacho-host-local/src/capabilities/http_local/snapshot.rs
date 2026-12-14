@@ -30,7 +30,8 @@ impl Snapshot {
         if self.status.session_id != *root {
             return Err(KernelError::plugin("snapshot", "Unexpected session"));
         }
-        replay.read_until(ctx, root, Some(self.seq)).await?;
+        let (_, cursor) = replay.read_until(ctx, root, Some(self.seq)).await?;
+        tracker.cursors.insert(root.clone(), cursor);
         let sessions: BTreeSet<_> = tracker
             .drafts
             .keys()

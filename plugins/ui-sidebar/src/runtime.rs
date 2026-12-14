@@ -8,7 +8,7 @@ use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::UiTone;
 use serde_json::Value;
 
-use crate::host::{Host, HostError, call_json};
+use crate::host::{Host, HostError, call_json, join2};
 
 pub(crate) const DEFAULT_ID: &str = "local";
 pub(crate) const DEFAULT_LABEL: &str = "This machine";
@@ -49,8 +49,8 @@ pub(crate) fn fallback_list() -> ListRuntimesRes {
 }
 
 pub(crate) async fn load<H: Host>(host: &H) -> RuntimeView {
-    let list = normalize(list(host).await);
-    let assignments = load_assignments(host).await;
+    let (raw_list, assignments) = join2(list(host), load_assignments(host)).await;
+    let list = normalize(raw_list);
     RuntimeView { list, assignments }
 }
 

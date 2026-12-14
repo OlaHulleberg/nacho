@@ -4,6 +4,7 @@ use serde_json::Value;
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
+use crate::state;
 
 #[derive(Clone, Copy)]
 struct WasmHost {
@@ -27,6 +28,24 @@ impl Host for WasmHost {
                 .call_service(service, method, payload)
                 .map_err(host_error)?;
             response_json(&response)
+        })
+    }
+
+    fn call_bytes<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Vec<u8>,
+    ) -> HostFuture<'a, Result<Vec<u8>, HostError>> {
+        let ctx = self.ctx;
+        Box::pin(async move {
+            let payload = Payload {
+                content_type: Payload::JSON.to_owned(),
+                body: input,
+            };
+            ctx.call_service(service, method, payload)
+                .map(|response| response.body)
+                .map_err(host_error)
         })
     }
 
@@ -62,8 +81,12 @@ impl NachoPlugin for ProvidersPlugin {
         method: &str,
         input: Payload,
     ) -> Result<Payload, PluginError> {
-        let value = request_json(&input)?;
         let host = WasmHost { ctx };
+        if service == SERVICE && method == "get_state" {
+            let loaded = block_on(state::load(&host)).map_err(plugin_error)?;
+            return Payload::json(&state::build(&loaded));
+        }
+        let value = request_json(&input)?;
         let output =
             block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
         Payload::json(&output)

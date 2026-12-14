@@ -21,20 +21,20 @@ struct PluginEntry {
     id: String,
 }
 
-pub(crate) async fn visible<H: Host>(
-    host: &H,
+pub(crate) fn filter_visible(
     presets: Vec<ProviderPreset>,
+    keys: Option<&BTreeSet<String>>,
 ) -> Vec<ProviderPreset> {
-    match active_keys(host).await {
+    match keys {
         Some(keys) => presets
             .into_iter()
-            .filter(|preset| is_visible(preset, &keys))
+            .filter(|preset| is_visible(preset, keys))
             .collect(),
         None => presets,
     }
 }
 
-async fn active_keys<H: Host>(host: &H) -> Option<BTreeSet<String>> {
+pub(crate) async fn active_keys<H: Host>(host: &H) -> Option<BTreeSet<String>> {
     let status: KernelStatus = call_json(host, services::KERNEL_CONTROL, "status", &Value::Null)
         .await
         .ok()?;

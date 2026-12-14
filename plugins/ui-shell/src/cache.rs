@@ -202,7 +202,7 @@ impl SlotCache {
             }
             Some(
                 "providers" | "runtimes" | "sandboxes" | "acp_remote" | "accounts"
-                | "thread_titles" | "devtools_permissions",
+                | "thread_titles" | "devtools_permissions" | "sync_pull",
             ) => self.dirty_domain_settings_slots(),
             Some("action") => self.route_action_ui_updated(plugin_id, action_id),
             Some("state") => self.mark_all_slots_dirty(),

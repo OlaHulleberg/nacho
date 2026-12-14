@@ -89,6 +89,7 @@ impl PluginInstance for SandboxBoatNativePlugin {
         Box::pin(async move {
             let _ = ctx.provide_service(SERVICE)?;
             let _ = ctx.subscribe(nacho_contracts::topics::UI_UPDATED)?;
+            let _ = ctx.subscribe(api::PROBE_REFRESH_TOPIC)?;
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             api::mount(&host).await.map_err(kernel_error)?;

@@ -98,6 +98,15 @@ impl GuestStore {
         self.ctx.call_service(services::STORAGE, method, payload)?;
         Ok(())
     }
+
+    pub(crate) fn log_tail_seq(&self, stream: &str) -> Result<Option<u64>, Fault> {
+        let request = nacho_contracts::storage::LogTailReq {
+            stream: stream.to_owned(),
+            limit: 1,
+        };
+        let response: LogReadRes = self.call("log_tail", &request)?;
+        Ok(response.entries.last().map(|entry| entry.seq))
+    }
 }
 
 impl Store for GuestStore {

@@ -5,16 +5,25 @@ use serde_json::Value;
 use crate::client;
 use crate::commit;
 use crate::host::{Host, HostError, decode, encode};
+use crate::manifest::DISCOVER_CLI_TOPIC;
 use crate::ops;
 use crate::tools;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     tools::register_tools(host).await;
-    let _ = client::sync_account(host).await;
+    let _ = client::sync_stored_account(host).await;
+    Ok(())
+}
+
+pub(crate) async fn on_event<H: Host>(host: &H, topic: &str) -> Result<(), HostError> {
+    if topic == DISCOVER_CLI_TOPIC {
+        let _ = client::discover_cli_background(host).await;
+    }
     Ok(())
 }
 
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    client::cancel_timers(host).await;
     tools::unregister_tools(host).await;
     Ok(())
 }

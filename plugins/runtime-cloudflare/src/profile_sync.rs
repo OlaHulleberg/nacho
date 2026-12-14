@@ -199,18 +199,28 @@ async fn apply_changes(
     host: &impl Host,
     state: &mut Baseline,
     changes: &Value,
+    config_items: &[Value],
     threads: &[Value],
-) -> Result<(), HostError> {
-    let mut local = collections::snapshot(host, state).await?;
-    if !state.hydrated || !threads.is_empty() {
-        threads::snapshot(host, state, &mut local).await?;
+) -> Result<bool, HostError> {
+    let has_delta = !state.hydrated || !config_items.is_empty() || !threads.is_empty();
+    if has_delta {
+        let mut local = collections::snapshot(host, state).await?;
+        let lookup = if !state.hydrated || !threads.is_empty() {
+            Some(threads::snapshot_with_lookup(host, state, &mut local).await?)
+        } else {
+            None
+        };
+        if !config_items.is_empty() {
+            apply_config(host, state, changes).await?;
+        }
+        if let Some(lookup) = lookup.as_ref() {
+            for row in threads {
+                threads::apply(host, state, row.clone(), &local, lookup).await?;
+            }
+        }
     }
-    apply_config(host, state, changes).await?;
-    for row in threads {
-        threads::apply(host, state, row.clone(), &local).await?;
-    }
-    watch::apply_active(host, &changes["active_sessions"]).await?;
-    Ok(())
+    let active_changed = watch::apply_active(host, &changes["active_sessions"]).await?;
+    Ok(has_delta || active_changed)
 }
 
 async fn pull(
@@ -229,16 +239,20 @@ async fn pull(
         .as_u64()
         .filter(|rev| *rev >= after)
         .ok_or_else(invalid)?;
+    let config_items = changes["config_items"].as_array().ok_or_else(invalid)?;
     let threads = changes["threads"].as_array().ok_or_else(invalid)?;
-    apply_changes(host, state, &changes, threads).await?;
+    let applied = apply_changes(host, state, &changes, config_items, threads).await?;
+    let rev_changed = !state.hydrated || rev != state.last_pull_rev;
     state.hydrated = true;
     state.last_pull_rev = rev;
     let summary_changed = changes.get("summary").is_some_and(|v| *v != state.summary);
     if summary_changed {
         state.summary = changes["summary"].clone();
     }
-    store::put(host, NAMESPACE, &state_key(c)?, state).await?;
-    emit_pull(host).await?;
+    if applied || rev_changed || summary_changed {
+        store::put(host, NAMESPACE, &state_key(c)?, state).await?;
+        emit_pull(host).await?;
+    }
     watch::reconcile(host, c).await?;
     if summary_changed {
         account::emit_pool_updated(host).await?;

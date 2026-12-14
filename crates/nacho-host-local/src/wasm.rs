@@ -255,8 +255,7 @@ impl Drop for GuestCallGuard<'_> {
 pub struct WasmPluginInstance {
     manifest: Manifest,
     engine: Engine,
-    linker: Arc<Linker<HostState>>,
-    component: Component,
+    pre: bindings::PluginPre<HostState>,
     runtime: Mutex<WasmRuntime>,
     mounted_ctx: std::sync::Mutex<Option<Context>>,
     parallel_actions: AtomicBool,
@@ -412,7 +411,7 @@ impl WasmPluginInstance {
         if let Some(rt) = pooled {
             return Ok(rt);
         }
-        create_runtime(&self.engine, &self.linker, &self.component).await
+        create_runtime(&self.engine, &self.pre).await
     }
 
     fn release_reentrant_runtime(&self, rt: WasmRuntime) {
@@ -467,7 +466,7 @@ impl WasmPluginInstance {
             return Ok(());
         }
         let saved_ctx = rt.store.data().ctx.clone();
-        let mut fresh = create_runtime(&self.engine, &self.linker, &self.component).await?;
+        let mut fresh = create_runtime(&self.engine, &self.pre).await?;
         fresh.store.data_mut().ctx = saved_ctx;
         *rt = fresh;
         self.reentrant_events().clear();
@@ -861,8 +860,7 @@ impl PluginLoader for WasmtimeLoader {
 
 async fn create_runtime(
     engine: &Engine,
-    linker: &Linker<HostState>,
-    component: &Component,
+    pre: &bindings::PluginPre<HostState>,
 ) -> Result<WasmRuntime, KernelError> {
     let wasi = WasiCtxBuilder::new().inherit_stdio().build();
     let mut store = Store::new(
@@ -878,7 +876,8 @@ async fn create_runtime(
     store.set_epoch_deadline(1);
     store.epoch_deadline_async_yield_and_update(1);
 
-    let instance = bindings::Plugin::instantiate_async(&mut store, component, linker)
+    let instance = pre
+        .instantiate_async(&mut store)
         .await
         .map_err(|e| KernelError::Loader(format!("wasm instantiation failed: {e}")))?;
     Ok(WasmRuntime { store, instance })
@@ -890,7 +889,12 @@ async fn instantiate_component(
     component: Component,
     epoch_ticker: Arc<EpochTicker>,
 ) -> Result<Arc<WasmPluginInstance>, KernelError> {
-    let mut rt = create_runtime(engine, linker, &component).await?;
+    let instance_pre = linker
+        .instantiate_pre(&component)
+        .map_err(|e| KernelError::Loader(format!("wasm pre-instantiation failed: {e}")))?;
+    let pre = bindings::PluginPre::new(instance_pre)
+        .map_err(|e| KernelError::Loader(format!("wasm bindings pre-instantiation failed: {e}")))?;
+    let mut rt = create_runtime(engine, &pre).await?;
 
     let wit_manifest = rt
         .instance
@@ -909,8 +913,7 @@ async fn instantiate_component(
     Ok(Arc::new(WasmPluginInstance {
         manifest,
         engine: engine.clone(),
-        linker: Arc::clone(linker),
-        component,
+        pre,
         runtime: Mutex::new(rt),
         mounted_ctx: std::sync::Mutex::new(None),
         parallel_actions: AtomicBool::new(false),

@@ -6,7 +6,7 @@ pub(crate) mod search;
 use icons::ThreadIcons;
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nacho_contracts::accounts::ListAccountsRes;
 use nacho_contracts::providers::ProviderStateRes;
@@ -94,14 +94,15 @@ struct RenderSlotRes {
 }
 
 pub(crate) async fn surface<H: Host>(host: &H) -> Result<UiSurface, HostError> {
-    let (studio, (runtimes, accounts)) = join2(
-        state::load(host),
-        join2(runtime::load(host), load_accounts(host)),
+    let ((studio, (runtimes, accounts)), (extensions, sidebar_ui)) = join2(
+        join2(
+            state::load(host),
+            join2(runtime::load(host), load_accounts(host)),
+        ),
+        join2(load_shell_views(host), state::load_sidebar_ui(host)),
     )
     .await;
     let studio = studio?;
-    let (extensions, sidebar_ui) =
-        join2(load_shell_views(host), state::load_sidebar_ui(host)).await;
     let dock = profile::dock(&studio, &runtimes, &accounts, &extensions.views);
     let needs_data = studio.sidebar_open || sidebar_ui.search_open || sidebar_ui.rename.is_some();
     let (mut sessions, projects) = if needs_data {
@@ -339,10 +340,14 @@ fn top_bar() -> UiNode {
     nodes::boxed(style, vec![brand, toggle])
 }
 
-fn root_ancestor<'a>(session_id: &'a str, sessions: &'a [SessionMeta]) -> &'a str {
+fn index_sessions(sessions: &[SessionMeta]) -> HashMap<&str, &SessionMeta> {
+    sessions.iter().map(|item| (item.id.as_str(), item)).collect()
+}
+
+fn root_ancestor<'a>(session_id: &'a str, by_id: &HashMap<&'a str, &'a SessionMeta>) -> &'a str {
     let mut current = session_id;
     for _ in 0..8 {
-        let Some(meta) = sessions.iter().find(|item| item.id == current) else {
+        let Some(meta) = by_id.get(current) else {
             break;
         };
         if !meta.is_subagent() {
@@ -358,6 +363,7 @@ fn root_ancestor<'a>(session_id: &'a str, sessions: &'a [SessionMeta]) -> &'a st
 
 fn count_running_subagents(
     sessions: &[SessionMeta],
+    by_id: &HashMap<&str, &SessionMeta>,
     running_ids: &BTreeSet<String>,
 ) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
@@ -365,7 +371,7 @@ fn count_running_subagents(
         if !session.is_subagent() || !running_ids.contains(&session.id) {
             continue;
         }
-        let target = root_ancestor(&session.id, sessions);
+        let target = root_ancestor(&session.id, by_id);
         if target != session.id {
             *counts.entry(target.to_owned()).or_insert(0) += 1;
         }
@@ -374,12 +380,12 @@ fn count_running_subagents(
 }
 
 fn expand_running_to_roots(
-    sessions: &[SessionMeta],
+    by_id: &HashMap<&str, &SessionMeta>,
     running_ids: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let mut active = running_ids.clone();
     for id in running_ids {
-        let root = root_ancestor(id, sessions);
+        let root = root_ancestor(id, by_id);
         active.insert(root.to_owned());
     }
     active
@@ -410,9 +416,10 @@ fn threads(input: &ThreadListInput<'_>) -> UiNode {
                 )
         })
         .collect();
-    let child_counts = count_running_subagents(input.sessions, input.running_ids);
-    let effective_running = expand_running_to_roots(input.sessions, input.running_ids);
-    let meta = build_thread_meta(input, &child_counts, &effective_running);
+    let by_id = index_sessions(input.sessions);
+    let child_counts = count_running_subagents(input.sessions, &by_id, input.running_ids);
+    let effective_running = expand_running_to_roots(&by_id, input.running_ids);
+    let meta = build_thread_meta(input, &by_id, &child_counts, &effective_running);
     let children = if matched.is_empty() {
         empty_threads(&query)
     } else {
@@ -440,6 +447,7 @@ fn threads(input: &ThreadListInput<'_>) -> UiNode {
 
 fn build_thread_meta<'a>(
     input: &'a ThreadListInput<'a>,
+    by_id: &HashMap<&'a str, &'a SessionMeta>,
     child_counts: &'a BTreeMap<String, usize>,
     effective_running: &'a BTreeSet<String>,
 ) -> ThreadMeta<'a> {
@@ -447,7 +455,7 @@ fn build_thread_meta<'a>(
         .studio
         .selected_session_id
         .as_deref()
-        .map(|id| root_ancestor(id, input.sessions));
+        .map(|id| root_ancestor(id, by_id));
     ThreadMeta {
         studio: input.studio,
         now: search::now_ms(),
@@ -559,9 +567,10 @@ fn archived_toggle_bar(count: usize, open: bool) -> UiNode {
 }
 
 fn archived_thread_list(input: &ThreadListInput<'_>, archived: Vec<&SessionMeta>) -> UiNode {
-    let child_counts = count_running_subagents(input.sessions, input.running_ids);
-    let effective_running = expand_running_to_roots(input.sessions, input.running_ids);
-    let meta = build_thread_meta(input, &child_counts, &effective_running);
+    let by_id = index_sessions(input.sessions);
+    let child_counts = count_running_subagents(input.sessions, &by_id, input.running_ids);
+    let effective_running = expand_running_to_roots(&by_id, input.running_ids);
+    let meta = build_thread_meta(input, &by_id, &child_counts, &effective_running);
     let height = match archived.len() {
         1 => 80,
         2 => 140,

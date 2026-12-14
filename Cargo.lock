@@ -2041,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-host-boat"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "base64 0.22.1",
  "nacho-boat-client",
@@ -2055,7 +2055,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-boat-client"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "getrandom 0.3.4",
  "js-sys",
@@ -2165,7 +2165,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-github"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.22.1",
  "nacho-contracts",
@@ -2288,7 +2288,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-repos"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2416,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-providers"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.37"
+version = "0.1.38"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2467,7 +2467,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -2576,7 +2576,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "getrandom 0.3.4",
  "nacho-contracts",
@@ -2599,7 +2599,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-registry"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2621,7 +2621,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -3618,7 +3618,7 @@ dependencies = [
 
 [[package]]
 name = "session-log"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
