@@ -434,14 +434,14 @@ fn render_collapsible_trailing(meta: &str, palette: NachoPalette) -> AnyElement 
             .gap_1p5()
             .flex_shrink_0()
             .text_xs()
-            .font_family("monospace")
+            .font_family(crate::theme::ui_mono())
             .child(div().text_color(palette.active_fg).child(add.to_owned()))
             .child(div().text_color(palette.failed_fg).child(del.to_owned()))
             .into_any_element();
     }
     div()
         .text_xs()
-        .font_family("monospace")
+        .font_family(crate::theme::ui_mono())
         .text_color(palette.muted)
         .flex_shrink_0()
         .child(meta.to_owned())

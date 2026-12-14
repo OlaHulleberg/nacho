@@ -42,26 +42,26 @@ fn tree(host: &FakeHost) -> Value {
 #[test]
 fn file_and_patch_share_totals_without_counting_preview_lines() {
     let host = fixture();
-    host.seed_studio(json!({"drawer":"files","selected_file":"src/main.rs"}));
-    let files = render(&host);
-    assert!(files.contains("File preview · src/main.rs"));
-    assert!(files.contains("\"type\":\"code\""));
-    assert!(!files.contains("diff_view"));
-    assert!(files.contains("+2 -1"));
-    assert!(files.contains("24 B"));
-    assert!(action(&host, "set_drawer", json!({"drawer":"changes"})).ok);
+    host.seed_studio(json!({"drawer":"changes","selected_file":"src/main.rs"}));
     let changes = render(&host);
     assert!(changes.contains("Unified diff"));
     assert!(changes.contains("+2 -1"));
     assert!(changes.contains("\"additions\":2"));
     assert!(changes.contains("\"deletions\":1"));
     assert!(!changes.contains("File preview"));
+    assert!(action(&host, "set_drawer", json!({"drawer":"files"})).ok);
+    let files = render(&host);
+    assert!(files.contains("File preview · src/main.rs"));
+    assert!(files.contains("\"type\":\"code\""));
+    assert!(!files.contains("diff_view"));
+    assert!(files.contains("+2 -1"));
+    assert!(files.contains("24 B"));
 }
 
 #[test]
 fn untracked_and_clean_selections_never_request_synthetic_patches() {
     let host = fixture();
-    for drawer in ["files", "changes"] {
+    for drawer in ["changes", "files"] {
         host.seed_studio(json!({"drawer":drawer,"selected_file":"notes.md"}));
         let text = render(&host);
         assert!(text.contains("Untracked"));
@@ -114,11 +114,11 @@ fn local_preview_uses_local_counts_even_when_remote_has_the_same_path() {
     );
     host.respond(services::RUNTIMES, "remote_git_status", super::status());
     host.seed_studio(
-        json!({"selected_session_id":"sess-3","drawer":"files","selected_file":"src/main.rs"}),
+        json!({"selected_session_id":"sess-3","drawer":"changes","selected_file":"src/main.rs"}),
     );
-    assert!(render(&host).contains("+2 -1"));
-    assert!(action(&host, "set_drawer", json!({"drawer":"changes"})).ok);
     assert!(render(&host).contains("+12 -3"));
+    assert!(action(&host, "set_drawer", json!({"drawer":"files"})).ok);
+    assert!(render(&host).contains("+2 -1"));
 }
 
 #[test]

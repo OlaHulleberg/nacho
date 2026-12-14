@@ -141,6 +141,20 @@ async fn seed_running_session(kernel: &Kernel, session_id: &str) -> Result<(), B
     let _ = kernel
         .call_service(services::UI, "dispatch_action", Payload::json(&select_req)?)
         .await?;
+    let close_drawer_req = UiActionReq {
+        surface_id: "e2e".to_owned(),
+        plugin_id: "nacho.ui.shell".to_owned(),
+        service: "service.ui.shell".to_owned(),
+        action_id: "close_drawer".to_owned(),
+        payload: Value::Null,
+    };
+    let _ = kernel
+        .call_service(
+            services::UI,
+            "dispatch_action",
+            Payload::json(&close_drawer_req)?,
+        )
+        .await?;
     let running_kv = KvPutReq {
         namespace: "loop_status".to_owned(),
         key: session_id.to_owned(),

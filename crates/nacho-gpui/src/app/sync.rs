@@ -23,26 +23,24 @@ use crate::render_content::build_markdown_style;
 use crate::theme::{NachoPalette, apply_gpui_theme_with_patch};
 use crate::transport::{LaunchMode, RefreshSignal, UiTransport, boot_in_process};
 
-use super::refresh_gate::RefreshGate;
+use super::refresh_gate::{RefreshDecision, RefreshGate};
 use super::{ConnectionStatus, NachoApp, ToastItem, WsTarget, resolve_theme_mode};
 
 const INITIAL_SNAPSHOT_RETRY_DELAYS_MS: [u64; 3] = [400, 800, 1600];
 const EMPTY_ROOT_ERROR: &str =
     "No UI root is available. Retry or launch with --safe-mode to check disabled plugins.";
 
-fn suppresses_live_burst(action_id: &str) -> bool {
-    !matches!(
-        action_id,
-        "send_prompt"
-            | "send_quick_prompt"
-            | "resume"
-            | "sign_in"
-            | "update_all_plugins"
-            | "install_repo_plugin"
-            | "update_all"
-            | "install_plugin"
-            | "update_plugin"
-    )
+fn non_zero_version(version: u64) -> Option<u64> {
+    (version > 0).then_some(version)
+}
+
+struct ActionCompletion {
+    surface_id: String,
+    seq: u64,
+    result: Result<UiUpdateRes, ClientError>,
+    toast: Option<(String, bool)>,
+    drafts: Vec<super::drafts::Submission>,
+    accepted: bool,
 }
 
 fn pin_key(req: &UiActionReq, target: bool) -> String {
@@ -242,15 +240,13 @@ impl NachoApp {
         };
         let surface_id = req.surface_id.clone();
         self.begin_preview(&req);
-        let suppresses_burst = suppresses_live_burst(&req.action_id);
-        self.mark_action_pending(&surface_id, suppresses_burst, cx);
+        self.mark_action_pending(&surface_id, cx);
         let runtime = Arc::clone(&self.runtime);
         let snapshot_gen = Arc::clone(&self.snapshot_gen);
-        let action_in_flight = Arc::clone(&self.action_in_flight);
+        let synced_version = Arc::clone(&self.synced_version);
         let notify_tx = self.notify_tx.clone();
-        if suppresses_burst {
-            action_in_flight.fetch_add(1, Ordering::SeqCst);
-        }
+        let notify_tx_err = self.notify_tx.clone();
+        let _ = notify_tx.send(RefreshSignal::ActionStarted(Instant::now()));
         cx.spawn(async move |this, cx| {
             let gen_for_err = Arc::clone(&snapshot_gen);
             let outcome = run_on_tokio(&runtime, async move {
@@ -259,39 +255,59 @@ impl NachoApp {
                 let accepted = res.as_ref().is_ok_and(|out| out.ok);
                 let snapshot_started = Instant::now();
                 let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                let snap = match res {
-                    Ok(_) => transport.get_ui_snapshot().await,
+                let since = non_zero_version(synced_version.load(Ordering::SeqCst));
+                let update = match res {
+                    Ok(_) => fetch_ui_update(&transport, since).await,
                     Err(err) => Err(err),
                 };
-                if suppresses_burst {
-                    action_in_flight.fetch_sub(1, Ordering::SeqCst);
-                    let _ = notify_tx.send(RefreshSignal::ActionFinished { snapshot_started });
-                }
-                Ok((seq, snap, toast, accepted))
+                let _ = notify_tx.send(RefreshSignal::ActionFinished { snapshot_started });
+                Ok((seq, update, toast, accepted))
             })
             .await;
             let (seq, result, toast, accepted) = match outcome {
-                Ok(triple) => triple,
-                Err(err) => (
-                    gen_for_err.fetch_add(1, Ordering::SeqCst) + 1,
-                    Err(err),
-                    None,
-                    false,
-                ),
+                Ok(quad) => quad,
+                Err(err) => {
+                    let _ = notify_tx_err.send(RefreshSignal::ActionFinished {
+                        snapshot_started: Instant::now(),
+                    });
+                    (
+                        gen_for_err.fetch_add(1, Ordering::SeqCst) + 1,
+                        Err(err),
+                        None,
+                        false,
+                    )
+                }
             };
             let _ = this.update(cx, |this, cx| {
-                this.pending_actions.remove(&surface_id);
-                this.live_pending_actions.remove(&surface_id);
-                if let Some((msg, is_danger)) = toast {
-                    this.push_toast(msg, is_danger, cx);
-                }
-                let _ = this.apply_snapshot_if_newer(seq, result, cx);
-                this.finish_submissions(drafts, accepted);
-                this.finish_preview(&surface_id);
-                cx.notify();
+                this.finish_dispatched_action(
+                    ActionCompletion {
+                        surface_id,
+                        seq,
+                        result,
+                        toast,
+                        drafts,
+                        accepted,
+                    },
+                    cx,
+                );
             });
         })
         .detach();
+    }
+
+    fn finish_dispatched_action(&mut self, done: ActionCompletion, cx: &mut Context<Self>) {
+        self.pending_actions.remove(&done.surface_id);
+        self.live_pending_actions.remove(&done.surface_id);
+        if let Some((msg, is_danger)) = done.toast {
+            self.push_toast(msg, is_danger, cx);
+        }
+        if matches!(done.result, Ok(UiUpdateRes::Patch { .. })) {
+            self.finish_preview(&done.surface_id);
+        }
+        let _ = self.apply_update_if_newer(done.seq, done.result, cx);
+        self.finish_submissions(done.drafts, done.accepted);
+        self.finish_preview(&done.surface_id);
+        cx.notify();
     }
 
     pub fn dropdown_pin_state(&self, req: &UiActionReq, pinned: bool) -> bool {
@@ -328,6 +344,7 @@ impl NachoApp {
     ) {
         let runtime = Arc::clone(&self.runtime);
         let snapshot_gen = Arc::clone(&self.snapshot_gen);
+        let synced_version = Arc::clone(&self.synced_version);
         cx.spawn(async move |this, cx| {
             let outcome = run_on_tokio(&runtime, async move {
                 let res = transport.dispatch_ui_action(&req).await;
@@ -338,19 +355,20 @@ impl NachoApp {
                     return Ok((None, toast));
                 }
                 let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                let snap = transport.get_ui_snapshot().await;
-                Ok((Some((seq, snap)), toast))
+                let since = non_zero_version(synced_version.load(Ordering::SeqCst));
+                let update = fetch_ui_update(&transport, since).await;
+                Ok((Some((seq, update)), toast))
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some((maybe_snap, toast)) =
+                if let Some((maybe_update, toast)) =
                     finish_background(&mut this.pending_actions, &key, outcome)
                 {
                     if let Some((msg, is_danger)) = toast {
                         this.push_toast(msg, is_danger, cx);
                     }
-                    if let Some((seq, result)) = maybe_snap {
-                        let _ = this.apply_snapshot_if_newer(seq, result, cx);
+                    if let Some((seq, result)) = maybe_update {
+                        let _ = this.apply_update_if_newer(seq, result, cx);
                     }
                 }
                 cx.notify();
@@ -359,19 +377,12 @@ impl NachoApp {
         .detach();
     }
 
-    fn mark_action_pending(
-        &mut self,
-        surface_id: &str,
-        suppresses_burst: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn mark_action_pending(&mut self, surface_id: &str, cx: &mut Context<Self>) {
         if surface_id.is_empty() {
             return;
         }
         self.pending_actions.insert(surface_id.to_owned());
-        if !suppresses_burst {
-            self.live_pending_actions.insert(surface_id.to_owned());
-        }
+        self.live_pending_actions.insert(surface_id.to_owned());
         cx.notify();
     }
 
@@ -418,26 +429,30 @@ impl NachoApp {
     ) {
         let runtime = Arc::clone(&self.runtime);
         let snapshot_gen = Arc::clone(&self.snapshot_gen);
-        let action_in_flight = Arc::clone(&self.action_in_flight);
         cx.spawn(async move |this, cx| {
             let min_gap = Duration::from_millis(12);
             let mut last_fetch: Option<Instant> = None;
             let mut gate = RefreshGate::default();
             while let Some(first) = notify_rx.recv().await {
-                let mut signals = vec![first];
                 if let Some(prev) = last_fetch {
                     let elapsed = prev.elapsed();
                     if elapsed < min_gap {
                         cx.background_executor().timer(min_gap - elapsed).await;
                     }
                 }
-                while let Ok(sig) = notify_rx.try_recv() {
-                    signals.push(sig);
-                }
-                let in_flight = action_in_flight.load(Ordering::SeqCst) > 0;
-                if !gate.wants_snapshot(&signals, in_flight) {
+                let ready = wait_until_fetch_ready(
+                    &mut gate,
+                    &mut notify_rx,
+                    first,
+                    cx.background_executor(),
+                )
+                .await;
+                let Some(true) = ready else {
+                    if ready.is_none() {
+                        break;
+                    }
                     continue;
-                }
+                };
                 let Ok((transport, since)) = this.read_with(cx, |this, _| {
                     (this.transport.clone(), this.sync_since_version())
                 }) else {
@@ -449,10 +464,9 @@ impl NachoApp {
                 last_fetch = Some(Instant::now());
                 gate.covered_until = last_fetch;
                 let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                let result = run_on_tokio(&runtime, async move {
-                    transport.get_ui_update(since).await
-                })
-                .await;
+                let result =
+                    run_on_tokio(&runtime, async move { fetch_ui_update(&transport, since).await })
+                        .await;
                 if this
                     .update(cx, |this, cx| {
                         if this.apply_update_if_newer(seq, result, cx) {
@@ -472,6 +486,19 @@ impl NachoApp {
         (self.ui.version > 0 && self.ui_root.is_some()).then_some(self.ui.version)
     }
 
+    fn record_ui_version(&mut self, version: u64) {
+        self.ui.version = version;
+        if self.ui_root.is_some() {
+            self.synced_version.store(version, Ordering::SeqCst);
+        }
+    }
+
+    fn clear_live_pending_actions(&mut self) {
+        for id in self.live_pending_actions.drain() {
+            self.pending_actions.remove(&id);
+        }
+    }
+
     fn apply_update_if_newer(
         &mut self,
         seq: u64,
@@ -484,12 +511,16 @@ impl NachoApp {
         self.applied_gen = seq;
         match result {
             Ok(UiUpdateRes::Unchanged { version }) => {
-                self.ui.version = version;
+                self.record_ui_version(version);
                 false
             }
             Ok(UiUpdateRes::Patch { patch }) => {
-                if patch.base_version == self.ui.version && self.apply_ui_patch_ops(&patch.ops) {
-                    self.ui.version = patch.version;
+                if self.preview.is_none()
+                    && patch.base_version == self.ui.version
+                    && self.apply_ui_patch_ops(&patch.ops)
+                {
+                    self.record_ui_version(patch.version);
+                    self.clear_live_pending_actions();
                     return true;
                 }
                 self.refresh_snapshot(cx);
@@ -567,6 +598,7 @@ impl NachoApp {
                     && scroll_sync == VirtualSyncOutcome::Unchanged
                     && !meta_changed
                 {
+                    self.record_ui_version(snapshot.version);
                     return false;
                 }
                 self.connection = ConnectionStatus::Connected;
@@ -583,9 +615,8 @@ impl NachoApp {
                 if root_changed {
                     self.ui_root = next_root.map(Arc::new);
                 }
-                for id in self.live_pending_actions.drain() {
-                    self.pending_actions.remove(&id);
-                }
+                self.synced_version.store(self.ui.version, Ordering::SeqCst);
+                self.clear_live_pending_actions();
                 true
             }
             Err(err) => self.set_connection_error(err.to_string()),
@@ -812,6 +843,72 @@ async fn fetch_initial_snapshot_with_delays(
     }
 }
 
+fn drain_signals(rx: &mut mpsc::UnboundedReceiver<RefreshSignal>, out: &mut Vec<RefreshSignal>) {
+    while let Ok(sig) = rx.try_recv() {
+        out.push(sig);
+    }
+}
+
+async fn wait_until_fetch_ready(
+    gate: &mut RefreshGate,
+    notify_rx: &mut mpsc::UnboundedReceiver<RefreshSignal>,
+    first: RefreshSignal,
+    executor: &gpui::BackgroundExecutor,
+) -> Option<bool> {
+    let mut signals = vec![first];
+    drain_signals(notify_rx, &mut signals);
+    let mut decision = gate.decide(&signals, Instant::now());
+    while let RefreshDecision::Defer(wait) = decision {
+        let next = {
+            let recv = std::pin::pin!(notify_rx.recv());
+            let timer = std::pin::pin!(executor.timer(wait));
+            match futures_util::future::select(recv, timer).await {
+                futures_util::future::Either::Left((Some(sig), _)) => Some(Some(sig)),
+                futures_util::future::Either::Left((None, _)) => None,
+                futures_util::future::Either::Right((_, _)) => Some(None),
+            }
+        };
+        signals.clear();
+        match next {
+            None => return None,
+            Some(Some(sig)) => {
+                signals.push(sig);
+                drain_signals(notify_rx, &mut signals);
+            }
+            Some(None) => {}
+        }
+        decision = gate.decide(&signals, Instant::now());
+    }
+    Some(decision == RefreshDecision::Fetch)
+}
+
+async fn fetch_ui_update(
+    transport: &UiTransport,
+    since: Option<u64>,
+) -> Result<UiUpdateRes, ClientError> {
+    let Some(version) = since.filter(|&v| v > 0) else {
+        return transport
+            .get_ui_snapshot()
+            .await
+            .map(|snapshot| UiUpdateRes::Snapshot {
+                snapshot: Box::new(snapshot),
+            });
+    };
+    match transport.get_ui_update(Some(version)).await {
+        Err(ClientError::Kernel(msg))
+            if msg.contains("unknown_method") || msg.contains("unsupported") =>
+        {
+            transport
+                .get_ui_snapshot()
+                .await
+                .map(|snapshot| UiUpdateRes::Snapshot {
+                    snapshot: Box::new(snapshot),
+                })
+        }
+        other => other,
+    }
+}
+
 async fn run_on_tokio<T: Send + 'static>(
     runtime: &tokio::runtime::Runtime,
     fut: impl Future<Output = Result<T, ClientError>> + Send + 'static,
@@ -917,5 +1014,82 @@ mod tests {
             Err(ClientError::Kernel(msg)) => assert_eq!(msg, EMPTY_ROOT_ERROR),
             other => panic!("expected empty root error, got {other:?}"),
         }
+    }
+
+    struct RecordingUiService {
+        methods: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl PluginInstance for RecordingUiService {
+        fn describe(&self) -> Manifest {
+            Manifest {
+                id: "test.recording-ui".to_owned(),
+                version: "0.1.0".to_owned(),
+                provides: vec![services::UI.to_owned()],
+                requires: Vec::new(),
+            }
+        }
+
+        fn mount<'a>(
+            &'a self,
+            ctx: KernelContext,
+            _config: Payload,
+        ) -> BoxFuture<'a, Result<(), KernelError>> {
+            Box::pin(async move {
+                ctx.provide_service(services::UI)?;
+                Ok(())
+            })
+        }
+
+        fn invoke_service<'a>(
+            &'a self,
+            _service: &'a str,
+            method: &'a str,
+            input: Payload,
+        ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+            let method = method.to_owned();
+            self.methods
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(method.clone());
+            Box::pin(async move {
+                match method.as_str() {
+                    "get_update" => {
+                        let req: nacho_contracts::ui::UiUpdateReq = input.parse_json()?;
+                        let version = req.since_version.unwrap_or(0);
+                        Payload::json(&UiUpdateRes::Unchanged { version })
+                    }
+                    "get_snapshot" => Payload::json(&UiSnapshot {
+                        version: 7,
+                        ..UiSnapshot::default()
+                    }),
+                    other => Err(KernelError::plugin("unknown_method", other)),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_ui_update_uses_incremental_update_when_since_is_nonzero() {
+        let plugin = Arc::new(RecordingUiService {
+            methods: std::sync::Mutex::new(Vec::new()),
+        });
+        let kernel = nacho_kernel::Kernel::new();
+        kernel
+            .register_plugin(Arc::clone(&plugin) as Arc<dyn PluginInstance>, Payload::empty())
+            .await
+            .unwrap();
+        let transport = UiTransport::InProcess { kernel };
+
+        let snap = fetch_ui_update(&transport, None).await.unwrap();
+        assert!(matches!(snap, UiUpdateRes::Snapshot { snapshot } if snapshot.version == 7));
+        let zero = fetch_ui_update(&transport, Some(0)).await.unwrap();
+        assert!(matches!(zero, UiUpdateRes::Snapshot { snapshot } if snapshot.version == 7));
+        let inc = fetch_ui_update(&transport, Some(7)).await.unwrap();
+        assert_eq!(inc, UiUpdateRes::Unchanged { version: 7 });
+        assert_eq!(
+            *plugin.methods.lock().unwrap(),
+            vec!["get_snapshot", "get_snapshot", "get_update"]
+        );
     }
 }

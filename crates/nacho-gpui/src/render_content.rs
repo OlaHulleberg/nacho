@@ -10,8 +10,8 @@ use nacho_contracts::ui::{
     TextSize, UiNode, UiTone,
 };
 
-use crate::render_anim::apply_animation;
-use crate::theme::NachoPalette;
+use crate::render_anim::{apply_animation, mount_spinner_leaf};
+use crate::theme::{NachoPalette, ui_mono};
 use crate::ui_renderer::{RenderCtx, tone_badge_colors, tone_dot_color, tone_fg};
 
 pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
@@ -53,7 +53,9 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &s
         } => render_diff_view(path, *additions, *deletions, lines, palette),
         UiNode::KeyValue { key, value } => render_key_value(key, value, palette),
         UiNode::Progress { .. } => render_progress(node, palette),
-        UiNode::Spinner { label, size } => render_spinner(rctx, label.as_deref(), *size, palette),
+        UiNode::Spinner { label, size } => {
+            render_spinner(rctx, path, label.as_deref(), *size, palette)
+        }
         UiNode::ImageGallery {
             id,
             images,
@@ -118,7 +120,7 @@ fn render_rich_text(node: &UiNode, palette: NachoPalette) -> AnyElement {
         });
     }
     if *mono {
-        el = el.font_family("monospace");
+        el = el.font_family(ui_mono());
     }
     if *truncate {
         el = el.truncate();
@@ -354,7 +356,7 @@ fn render_code(
             div()
                 .w_full()
                 .min_w_0()
-                .font_family("monospace")
+                .font_family(ui_mono())
                 .text_size(px(14.))
                 .line_height(px(21.))
                 .text_color(palette.text)
@@ -414,7 +416,7 @@ fn render_diff_header(
         .child(
             div()
                 .text_xs()
-                .font_family("monospace")
+                .font_family(ui_mono())
                 .text_color(palette.text)
                 .truncate()
                 .child(path.to_owned()),
@@ -426,7 +428,7 @@ fn render_diff_header(
         .child(
             div()
                 .text_xs()
-                .font_family("monospace")
+                .font_family(ui_mono())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.active_fg)
                 .child(format!("+{additions}")),
@@ -434,7 +436,7 @@ fn render_diff_header(
         .child(
             div()
                 .text_xs()
-                .font_family("monospace")
+                .font_family(ui_mono())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.failed_fg)
                 .child(format!("-{deletions}")),
@@ -497,14 +499,14 @@ fn render_diff_line(line: &DiffLine, palette: NachoPalette) -> AnyElement {
                 .w(px(40.))
                 .flex_shrink_0()
                 .text_right()
-                .font_family("monospace")
+                .font_family(ui_mono())
                 .text_xs()
                 .text_color(palette.muted)
                 .child(line_no),
         )
         .child(
             div()
-                .font_family("monospace")
+                .font_family(ui_mono())
                 .text_xs()
                 .text_color(sigil_fg)
                 .flex_shrink_0()
@@ -514,7 +516,7 @@ fn render_diff_line(line: &DiffLine, palette: NachoPalette) -> AnyElement {
             div()
                 .flex_1()
                 .min_w_0()
-                .font_family("monospace")
+                .font_family(ui_mono())
                 .text_xs()
                 .text_color(text_fg)
                 .child(line.text.clone()),
@@ -532,7 +534,7 @@ fn render_key_value(key: &str, value: &str, palette: NachoPalette) -> AnyElement
         .child(
             div()
                 .text_xs()
-                .font_family("monospace")
+                .font_family(ui_mono())
                 .text_color(palette.text)
                 .child(value.to_owned()),
         )
@@ -652,7 +654,7 @@ fn render_progress(node: &UiNode, palette: NachoPalette) -> AnyElement {
                 .child(
                     div()
                         .text_xs()
-                        .font_family("monospace")
+                        .font_family(ui_mono())
                         .text_color(palette.muted)
                         .child(header_right),
                 ),
@@ -662,38 +664,22 @@ fn render_progress(node: &UiNode, palette: NachoPalette) -> AnyElement {
 }
 
 fn render_spinner(
-    rctx: &RenderCtx<'_, '_>,
+    rctx: &mut RenderCtx<'_, '_>,
+    path: &str,
     label: Option<&str>,
     size: Option<u16>,
     palette: NachoPalette,
 ) -> AnyElement {
     let icon_px = px(f32::from(size.unwrap_or(20).max(14)));
-    let spinner = img(rctx.app.spinner_image.clone())
-        .id("nacho-spinner-img")
-        .size(icon_px)
-        .flex_shrink_0();
-    let mut row = h_flex().items_center().gap_2().flex_shrink_0().child(spinner);
-    if let Some(text) = label.filter(|l| !l.trim().is_empty()) {
-        let pulse = AnimationSpec {
-            kind: AnimationKind::Pulse,
-            duration_ms: 1400,
-            easing: AnimationEasing::EaseInOut,
-            repeat: true,
-            live: true,
-        };
-        let label_el = apply_animation(
-            div()
-                .text_xs()
-                .whitespace_nowrap()
-                .text_color(palette.muted)
-                .child(text.to_owned()),
-            SharedString::from(format!("spin-lbl-{text}")),
-            Some(&pulse),
-        );
-        row = row.child(label_el);
-    }
+    let leaf = mount_spinner_leaf(
+        rctx,
+        SharedString::from(format!("spinner-leaf-{path}")),
+        icon_px,
+        label,
+        palette.muted,
+    );
     if rctx.virtual_row.is_some() {
-        return row.into_any_element();
+        return leaf;
     }
     let fade = AnimationSpec {
         kind: AnimationKind::FadeIn,
@@ -703,8 +689,8 @@ fn render_spinner(
         live: true,
     };
     apply_animation(
-        row,
-        SharedString::from(format!("spin-row-{}", label.unwrap_or("default"))),
+        div().flex_shrink_0().child(leaf),
+        SharedString::from(format!("spin-row-{path}")),
         Some(&fade),
     )
 }

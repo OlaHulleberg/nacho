@@ -2,23 +2,33 @@ mod changes;
 mod files;
 mod tabs;
 
-use nacho_contracts::projects::GitStatusRes;
+use nacho_contracts::projects::{GitStatusRes, ProjectInfo};
+use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::runtime::ComputeStatus;
+use nacho_contracts::storage::KvGetRes;
 use nacho_contracts::ui::{Axis, NodeStyle, TextSize, UiNode, UiSurface, UiTone};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::agents::{self, AgentsView};
 use crate::api::PRIORITY;
+use crate::cache::{self, COMPUTE_STATUS_TTL_MS, CachedEntry, GIT_STATUS_TTL_MS, RefreshKind};
+use crate::clock;
 use crate::compute;
-use crate::host::{Host, HostError, call_json, encode};
+use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::lineage;
-use crate::manifest::{ID, SERVICE};
+use crate::manifest::{CACHE_NAMESPACE, ID, SERVICE};
 use crate::nodes;
 use crate::projects::{self, ProjectView};
 use crate::state::{self, StudioState};
 
 pub(crate) const SURFACE_ID: &str = "nacho.ui.workbench.right-drawer";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadMode {
+    Swr,
+    Force,
+}
 
 struct DrawerContext {
     view: ProjectView,
@@ -26,6 +36,7 @@ struct DrawerContext {
     remote_status: Option<GitStatusRes>,
     compute: ComputeStatus,
     agents_view: AgentsView,
+    git_loading: bool,
 }
 
 impl DrawerContext {
@@ -36,6 +47,23 @@ impl DrawerContext {
     fn remote_dirty(&self) -> usize {
         self.remote_status.as_ref().map_or(0, |git| git.files.len())
     }
+}
+
+struct InitialBatch {
+    changes_expanded: bool,
+    extra_tabs: Vec<DrawerTabExt>,
+    view: ProjectView,
+    raw_sessions: Option<Value>,
+    raw_tasks: Option<Value>,
+    cached_compute: Option<CachedEntry<ComputeStatus>>,
+    cached_remote_git: Option<CachedEntry<GitStatusRes>>,
+}
+
+struct GitResolveCtx<'a> {
+    now: u64,
+    mode: LoadMode,
+    needs_git: bool,
+    session_id: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -58,17 +86,22 @@ struct RenderSlotRes {
     nodes: Vec<UiNode>,
 }
 
-pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
+pub(crate) fn needs_git_status(drawer: &str) -> bool {
+    matches!(drawer, "changes" | "diff")
+}
+
+pub(crate) async fn render<H: Host>(host: &H, mode: LoadMode) -> Result<Value, HostError> {
     let mut studio = state::load(host).await?;
     if studio.closed() {
         return surface(nodes::boxed(NodeStyle::default(), Vec::new()));
     }
-    studio.changes_expanded = state::load_changes_expanded(host).await;
-    let ctx = load_drawer_context(host, &studio).await;
-    let extra_tabs = load_extra_tabs(host).await;
+    let batch = load_initial_batch(host, &studio).await;
+    studio.changes_expanded = batch.changes_expanded;
+    let extra_tabs = batch.extra_tabs.clone();
     if !builtin(&studio.drawer) && !extra_tabs.iter().any(|tab| studio.drawer_is(&tab.id)) {
         studio.drawer = state::CHANGES.to_owned();
     }
+    let ctx = load_drawer_context(host, &studio, batch, mode).await;
     let dirty = ctx.status().map_or(0, |git| git.files.len());
     let body = body(host, &studio, &ctx, &extra_tabs).await;
     let frame_children = vec![
@@ -101,36 +134,203 @@ pub(crate) async fn is_valid_drawer<H: Host>(host: &H, drawer: &str) -> bool {
 }
 
 async fn load_extra_tabs<H: Host>(host: &H) -> Vec<DrawerTabExt> {
-    call_json::<_, _, ShellExtRes>(host, "service.ui.shell", "list_extensions", &Value::Null)
+    let raw = host
+        .call("service.ui.shell", "list_extensions", Value::Null)
         .await
-        .map_or_else(|_| Vec::new(), |ext| ext.drawer_tabs)
+        .ok();
+    parse_extra_tabs(raw)
+}
+
+fn parse_extra_tabs(raw: Option<Value>) -> Vec<DrawerTabExt> {
+    raw.and_then(|value| decode::<ShellExtRes>(value).ok())
+        .map_or_else(Vec::new, |ext| ext.drawer_tabs)
         .into_iter()
         .filter(|t| !builtin(&t.id) && !t.id.is_empty() && t.id != "closed")
         .collect()
 }
 
-async fn load_drawer_context<H: Host>(host: &H, studio: &StudioState) -> DrawerContext {
-    let view = projects::load(host, studio.selected_session_id.as_deref()).await;
-    let compute_status = compute::load_status(host, studio.selected_session_id.as_deref()).await;
-    let local_status = match &view.active {
-        Some(project) => projects::git_status(host, project).await,
+fn parse_bool_kv(raw: Option<Value>) -> bool {
+    raw.and_then(|value| decode::<KvGetRes>(value).ok())
+        .and_then(|res| res.value)
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+async fn load_initial_batch<H: Host>(host: &H, studio: &StudioState) -> InitialBatch {
+    let sid = studio.selected_session_id.as_deref();
+    let mut calls = vec![
+        cache::kv_get_call(state::NAMESPACE, state::CHANGES_EXPANDED_KEY.to_owned()),
+        ParallelCall {
+            service: "service.ui.shell".to_owned(),
+            method: "list_extensions".to_owned(),
+            input: Value::Null,
+        },
+        projects::load_call(sid),
+        agents::sessions_call(),
+        agents::tasks_call(),
+    ];
+    if let Some(session_id) = sid {
+        calls.push(cache::kv_get_call(
+            CACHE_NAMESPACE,
+            cache::compute_key(session_id),
+        ));
+        calls.push(cache::kv_get_call(
+            CACHE_NAMESPACE,
+            cache::remote_git_key(session_id),
+        ));
+    }
+    let mut results = cache::call_parallel_or_seq(host, calls).await.into_iter();
+    let changes_expanded = parse_bool_kv(results.next().flatten());
+    let extra_tabs = parse_extra_tabs(results.next().flatten());
+    let view = projects::parse_loaded(sid, results.next().flatten());
+    let raw_sessions = results.next().flatten();
+    let raw_tasks = results.next().flatten();
+    let cached_compute = cache::decode_kv_entry(results.next().flatten());
+    let cached_remote_git = cache::decode_kv_entry(results.next().flatten());
+    InitialBatch {
+        changes_expanded,
+        extra_tabs,
+        view,
+        raw_sessions,
+        raw_tasks,
+        cached_compute,
+        cached_remote_git,
+    }
+}
+
+async fn load_drawer_context<H: Host>(
+    host: &H,
+    studio: &StudioState,
+    batch: InitialBatch,
+    mode: LoadMode,
+) -> DrawerContext {
+    let sid = studio.selected_session_id.as_deref();
+    let now = clock::now_ms();
+    let needs_git = needs_git_status(&studio.drawer);
+    let (compute, compute_loading) =
+        resolve_compute(host, sid, batch.cached_compute, now, mode).await;
+    let cached_local = match batch.view.active.as_ref() {
+        Some(project) => cache::get_entry(host, &cache::local_git_key(&project.id)).await,
         None => None,
     };
-    let remote_status = if compute::is_remote(&compute_status)
-        && let Some(sid) = studio.selected_session_id.as_deref()
-    {
-        let remote = compute::remote_git_status(host, sid).await;
-        (!remote.files.is_empty()).then_some(remote)
-    } else {
-        None
+    let resolve_ctx = GitResolveCtx {
+        now,
+        mode,
+        needs_git,
+        session_id: sid,
     };
+    let (local_status, local_loading) =
+        resolve_local_git(host, batch.view.active.as_ref(), cached_local, &resolve_ctx).await;
+    let (remote_status, remote_loading) =
+        resolve_remote_git(host, &compute, batch.cached_remote_git, &resolve_ctx).await;
+    let agents_view =
+        agents::load_from_batch(host, studio, batch.raw_sessions, batch.raw_tasks).await;
+    let git_loading =
+        local_loading || remote_loading || (needs_git && compute_loading && local_status.is_none());
     DrawerContext {
-        view,
+        view: batch.view,
         local_status,
         remote_status,
-        compute: compute_status,
-        agents_view: agents::load(host, studio).await,
+        compute,
+        agents_view,
+        git_loading,
     }
+}
+
+async fn resolve_compute<H: Host>(
+    host: &H,
+    session_id: Option<&str>,
+    cached: Option<CachedEntry<ComputeStatus>>,
+    now: u64,
+    mode: LoadMode,
+) -> (ComputeStatus, bool) {
+    let Some(sid) = session_id else {
+        return (ComputeStatus::default(), false);
+    };
+    if mode == LoadMode::Swr {
+        if let Some(entry) = cached {
+            if entry.is_fresh(now, COMPUTE_STATUS_TTL_MS) {
+                return (entry.value, false);
+            }
+            if cache::schedule_refresh(host, RefreshKind::Compute, sid, Some(sid)).await {
+                return (entry.value, false);
+            }
+        } else if cache::schedule_refresh(host, RefreshKind::Compute, sid, Some(sid)).await {
+            return (ComputeStatus::default(), true);
+        }
+    }
+    let live = compute::load_status_live(host, sid).await;
+    cache::put_entry(host, &cache::compute_key(sid), &live).await;
+    (live, false)
+}
+
+async fn resolve_local_git<H: Host>(
+    host: &H,
+    project: Option<&ProjectInfo>,
+    cached: Option<CachedEntry<GitStatusRes>>,
+    ctx: &GitResolveCtx<'_>,
+) -> (Option<GitStatusRes>, bool) {
+    let Some(project) = project else {
+        return (None, false);
+    };
+    if !ctx.needs_git {
+        return (cached.map(|entry| entry.value), false);
+    }
+    if ctx.mode == LoadMode::Swr {
+        if let Some(entry) = cached {
+            if entry.is_fresh(ctx.now, GIT_STATUS_TTL_MS) {
+                return (Some(entry.value), false);
+            }
+            if cache::schedule_refresh(host, RefreshKind::LocalGit, &project.id, ctx.session_id)
+                .await
+            {
+                return (Some(entry.value), false);
+            }
+        } else if cache::schedule_refresh(host, RefreshKind::LocalGit, &project.id, ctx.session_id)
+            .await
+        {
+            return (None, true);
+        }
+    }
+    let live = projects::git_status_by_id(host, &project.id).await;
+    if let Some(ref status) = live {
+        cache::put_entry(host, &cache::local_git_key(&project.id), status).await;
+    }
+    (live, false)
+}
+
+async fn resolve_remote_git<H: Host>(
+    host: &H,
+    compute_status: &ComputeStatus,
+    cached: Option<CachedEntry<GitStatusRes>>,
+    ctx: &GitResolveCtx<'_>,
+) -> (Option<GitStatusRes>, bool) {
+    let Some(sid) = ctx.session_id.filter(|_| compute::is_remote(compute_status)) else {
+        return (None, false);
+    };
+    if !ctx.needs_git {
+        return (
+            cached
+                .map(|entry| entry.value)
+                .filter(|git| !git.files.is_empty()),
+            false,
+        );
+    }
+    if ctx.mode == LoadMode::Swr {
+        if let Some(entry) = cached {
+            if entry.is_fresh(ctx.now, GIT_STATUS_TTL_MS) {
+                return ((!entry.value.files.is_empty()).then_some(entry.value), false);
+            }
+            if cache::schedule_refresh(host, RefreshKind::RemoteGit, sid, Some(sid)).await {
+                return ((!entry.value.files.is_empty()).then_some(entry.value), false);
+            }
+        } else if cache::schedule_refresh(host, RefreshKind::RemoteGit, sid, Some(sid)).await {
+            return (None, true);
+        }
+    }
+    let live = compute::remote_git_status_live(host, sid).await;
+    cache::put_entry(host, &cache::remote_git_key(sid), &live).await;
+    ((!live.files.is_empty()).then_some(live), false)
 }
 
 async fn body<H: Host>(

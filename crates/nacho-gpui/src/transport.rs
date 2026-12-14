@@ -17,6 +17,7 @@ use crate::client::{ClientError, EndpointKind, FileUpload, NachoClient};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshSignal {
     Event(Instant),
+    ActionStarted(Instant),
     ActionFinished { snapshot_started: Instant },
 }
 

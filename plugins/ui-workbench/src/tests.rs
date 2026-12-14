@@ -16,6 +16,7 @@ mod agent_icons;
 mod card;
 mod drawer;
 mod remote;
+mod swr;
 
 #[derive(Default)]
 struct FakeHost {
@@ -30,6 +31,10 @@ struct FakeHost {
     remote_status: Mutex<Value>,
     remote_running: Mutex<Vec<String>>,
     calls: Mutex<Vec<String>>,
+    emitted: Mutex<Vec<(String, Value)>>,
+    timers: Mutex<Vec<Value>>,
+    timer_enabled: bool,
+    parallel_enabled: bool,
     responses: BTreeMap<String, Value>,
 }
 
@@ -94,6 +99,43 @@ impl FakeHost {
                 "deleted_files": [],
                 "message": "Pulled 1 modified file"
             })),
+            (services::TIMER, "schedule" | "cancel_owner")
+            | (services::KERNEL_CONTROL, "call_parallel") => self.handle_infra(service, method, input),
+            _ => Err(HostError::new("unknown", "unknown call")),
+        }
+    }
+
+    fn handle_infra(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
+        match (service, method) {
+            (services::TIMER, "schedule") if self.timer_enabled => {
+                self.timers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(input);
+                Ok(json!({ "timer_id": "t", "delay_ms": 10 }))
+            }
+            (services::TIMER, "cancel_owner") if self.timer_enabled => {
+                self.timers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clear();
+                Ok(json!({ "cancelled": 0 }))
+            }
+            (services::KERNEL_CONTROL, "call_parallel") if self.parallel_enabled => {
+                let calls: Vec<nacho_contracts::protocol::ParallelCall> = decode(input)?;
+                let mut out = Vec::with_capacity(calls.len());
+                for call in calls {
+                    self.calls
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(format!("{}.{}", call.service, call.method));
+                    let res = self
+                        .handle(&call.service, &call.method, call.input)
+                        .map_err(|err| err.message);
+                    out.push(res);
+                }
+                Ok(json!(out))
+            }
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -206,7 +248,11 @@ impl Host for FakeHost {
         Box::pin(async move { result })
     }
 
-    fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.emitted
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((topic.to_owned(), data));
         Box::pin(async { Ok(()) })
     }
 }

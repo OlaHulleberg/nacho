@@ -1,9 +1,6 @@
-use std::time::Duration;
-
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Transformation, div, percentage, px, svg,
+    AnyElement, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
@@ -14,7 +11,7 @@ use nacho_contracts::ui::{
 };
 
 use crate::assets::resolve_icon_path;
-use crate::theme::NachoPalette;
+use crate::theme::{NachoPalette, ui_mono};
 use crate::ui_renderer::RenderCtx;
 
 use super::buttons::{hover_icon, render_ui_icon};
@@ -339,24 +336,21 @@ struct DropdownActionBtnStyle {
 }
 
 fn render_dropdown_action_icon(
+    rctx: &mut RenderCtx<'_, '_>,
     action: &DropdownAction,
     icon_px: f32,
     spinning: bool,
     group_id: SharedString,
-    palette: NachoPalette,
 ) -> AnyElement {
+    let palette = rctx.palette;
     if spinning {
-        return svg()
-            .path(resolve_icon_path(&action.icon))
-            .size(px(icon_px))
-            .text_color(palette.accent)
-            .flex_shrink_0()
-            .with_animation(
-                SharedString::from(format!("spin-{group_id}")),
-                Animation::new(Duration::from_millis(800)).repeat(),
-                |el, delta| el.with_transformation(Transformation::rotate(percentage(delta))),
-            )
-            .into_any_element();
+        return crate::render_anim::mount_spin_icon_leaf(
+            rctx,
+            SharedString::from(format!("spin-{group_id}")),
+            SharedString::from(resolve_icon_path(&action.icon)),
+            px(icon_px),
+            palette.accent,
+        );
     }
     hover_icon(&action.icon, icon_px, palette.muted, palette.text, group_id)
 }
@@ -373,7 +367,7 @@ fn render_dropdown_action_button(
     let group_id = SharedString::from(format!("dd-act-grp-{key}"));
     let tip_text = action.tooltip.clone();
     let icon_el =
-        render_dropdown_action_icon(action, style.icon_px, spinning, group_id.clone(), palette);
+        render_dropdown_action_icon(rctx, action, style.icon_px, spinning, group_id.clone());
     let btn = h_flex()
         .id(SharedString::from(key.to_owned()))
         .group(group_id)
@@ -419,7 +413,7 @@ fn render_dropdown_fallback_action(
     let pending = rctx.app.pending_actions.contains(action.id.as_str());
     let spinning = dropdown_action_spins(action, pending);
     let group_id = SharedString::from(format!("dd-fb-grp-{}-{path}-{idx}", action.id));
-    let icon_el = render_dropdown_action_icon(action, 13., spinning, group_id.clone(), palette);
+    let icon_el = render_dropdown_action_icon(rctx, action, 13., spinning, group_id.clone());
     let row = h_flex()
         .id(SharedString::from(format!("dd-fb-{}-{path}-{idx}", action.id)))
         .group(group_id)
@@ -521,7 +515,7 @@ fn render_dropdown_search(
         .child(
             div()
                 .text_xs()
-                .font_family("monospace")
+                .font_family(ui_mono())
                 .text_color(palette.muted)
                 .flex_shrink_0()
                 .child(format!("{matched}")),
@@ -541,7 +535,7 @@ fn render_dropdown_search(
     bar.child(
         div()
             .text_xs()
-            .font_family("monospace")
+            .font_family(ui_mono())
             .text_color(palette.muted)
             .flex_shrink_0()
             .child("Esc"),
@@ -877,7 +871,7 @@ fn append_dropdown_item_meta(
         row = row.child(
             div()
                 .text_xs()
-                .font_family("monospace")
+                .font_family(ui_mono())
                 .text_color(palette.muted)
                 .max_w(px(128.))
                 .min_w_0()

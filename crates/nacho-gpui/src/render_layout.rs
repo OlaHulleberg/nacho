@@ -736,8 +736,8 @@ fn apply_font_style<E: gpui::Styled>(mut el: E, style: &NodeStyle) -> E {
     use nacho_contracts::ui::FontFamily;
     el = match style.font_family {
         Some(FontFamily::Serif) => el.font_family(crate::theme::display_serif()),
-        Some(FontFamily::Sans) => el.font_family(".SystemUIFont"),
-        Some(FontFamily::Mono) => el.font_family("monospace"),
+        Some(FontFamily::Sans) => el.font_family(crate::theme::ui_sans()),
+        Some(FontFamily::Mono) => el.font_family(crate::theme::ui_mono()),
         None => el,
     };
     if style.italic == Some(true) {

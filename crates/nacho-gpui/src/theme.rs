@@ -182,7 +182,9 @@ pub fn effective_theme_mode(base: NachoThemeMode, patch: &ThemePatch) -> NachoTh
     }
 }
 
-static DISPLAY_SERIF: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+static DISPLAY_SERIF: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+static UI_SANS: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+static UI_MONO: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 fn serif_family(names: &[String]) -> &'static str {
     [
@@ -196,21 +198,99 @@ fn serif_family(names: &[String]) -> &'static str {
     ]
     .into_iter()
     .find(|family| names.iter().any(|name| name.eq_ignore_ascii_case(family)))
-    .unwrap_or("serif")
+    .unwrap_or("DejaVu Serif")
+}
+
+fn sans_family(names: &[String]) -> &'static str {
+    [
+        "IBM Plex Sans",
+        "Inter",
+        "Ubuntu",
+        "Adwaita Sans",
+        "Cantarell",
+        "Noto Sans",
+        "Liberation Sans",
+        "DejaVu Sans",
+        "FreeSans",
+        "Arial",
+        "Helvetica",
+    ]
+    .into_iter()
+    .find(|family| names.iter().any(|name| name.eq_ignore_ascii_case(family)))
+    .unwrap_or("DejaVu Sans")
+}
+
+fn mono_family(names: &[String]) -> &'static str {
+    [
+        "JetBrains Mono",
+        "DejaVu Sans Mono",
+        "Noto Sans Mono",
+        "Liberation Mono",
+        "Ubuntu Mono",
+        "Fira Code",
+        "IBM Plex Mono",
+        "Lilex",
+        "Hack",
+        "FreeMono",
+        "Courier New",
+    ]
+    .into_iter()
+    .find(|family| names.iter().any(|name| name.eq_ignore_ascii_case(family)))
+    .unwrap_or_else(|| sans_family(names))
 }
 
 pub fn display_serif() -> &'static str {
     DISPLAY_SERIF.get().copied().unwrap_or("Georgia")
 }
 
-pub fn apply_gpui_theme(mode: NachoThemeMode, cx: &mut App) {
-    if cfg!(target_os = "linux") {
-        DISPLAY_SERIF.get_or_init(|| serif_family(&cx.text_system().all_font_names()));
+#[cfg(target_os = "macos")]
+pub(crate) fn ui_sans() -> &'static str {
+    ".SystemUIFont"
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn ui_sans() -> &'static str {
+    "Segoe UI"
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) fn ui_sans() -> &'static str {
+    UI_SANS.get().copied().unwrap_or("DejaVu Sans")
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn ui_mono() -> &'static str {
+    "Menlo"
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn ui_mono() -> &'static str {
+    "Cascadia Mono"
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) fn ui_mono() -> &'static str {
+    UI_MONO.get().copied().unwrap_or("DejaVu Sans Mono")
+}
+
+fn ensure_linux_fonts(cx: &App) {
+    if cfg!(target_os = "linux")
+        && (DISPLAY_SERIF.get().is_none() || UI_SANS.get().is_none() || UI_MONO.get().is_none())
+    {
+        let names = cx.text_system().all_font_names();
+        let _ = DISPLAY_SERIF.set(serif_family(&names));
+        let _ = UI_SANS.set(sans_family(&names));
+        let _ = UI_MONO.set(mono_family(&names));
     }
+}
+
+pub fn apply_gpui_theme(mode: NachoThemeMode, cx: &mut App) {
+    ensure_linux_fonts(cx);
     apply_gpui_theme_with_patch(mode, &ThemePatch::default(), cx);
 }
 
 pub fn apply_gpui_theme_with_patch(base_mode: NachoThemeMode, patch: &ThemePatch, cx: &mut App) {
+    ensure_linux_fonts(cx);
     let mode = effective_theme_mode(base_mode, patch);
     let gpui_mode = match mode {
         NachoThemeMode::Dark => ThemeMode::Dark,
@@ -219,6 +299,8 @@ pub fn apply_gpui_theme_with_patch(base_mode: NachoThemeMode, patch: &ThemePatch
     Theme::change(gpui_mode, None, cx);
     let palette = mode.palette().apply_patch(patch);
     Theme::update(cx, |theme| {
+        theme.font_family = ui_sans().into();
+        theme.mono_font_family = ui_mono().into();
         theme.colors.background = palette.canvas;
         theme.colors.foreground = palette.text;
         theme.colors.border = palette.border;
@@ -358,5 +440,33 @@ mod tests {
         };
         let patched = dark.apply_patch(&light_patch);
         assert_eq!(patched, NachoPalette::light());
+    }
+
+    #[test]
+    fn platform_fonts_are_non_empty_and_linux_probing_avoids_generic_fallbacks() {
+        let sans = ui_sans();
+        let mono = ui_mono();
+        assert!(!sans.trim().is_empty());
+        assert!(!mono.trim().is_empty());
+        assert_ne!(mono, "monospace");
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(sans, ".SystemUIFont");
+            assert_eq!(mono, "Menlo");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(sans, "Segoe UI");
+            assert_eq!(mono, "Cascadia Mono");
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            assert_ne!(sans, ".SystemUIFont");
+        }
+        let installed = vec!["Noto Sans".to_owned(), "Liberation Mono".to_owned()];
+        assert_eq!(sans_family(&installed), "Noto Sans");
+        assert_eq!(mono_family(&installed), "Liberation Mono");
+        let sans_only = vec!["DejaVu Sans".to_owned()];
+        assert_eq!(mono_family(&sans_only), "DejaVu Sans");
     }
 }
