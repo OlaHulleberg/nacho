@@ -13,6 +13,7 @@ use crate::nodes;
 use crate::state::{self, StudioState};
 
 pub(crate) const SURFACE_ID: &str = "nacho.ui.shell.window-root";
+const STARTUP: &str = "startup";
 const CENTER: &str = "center_stage";
 const LEFT_RAIL: &str = "left_rail";
 const STATUS_BAR: &str = "status_bar";
@@ -20,34 +21,9 @@ const OVERLAY: &str = "overlay";
 
 pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let meta = extensions::load_slot_meta(host).await?;
-    let surface = window_uncached(host, &meta).await?;
-    encode(&surface)
-}
-
-async fn window_uncached<H: Host>(host: &H, meta: &CachedSlotMeta) -> Result<UiSurface, HostError> {
-    let mut studio = state::load(host).await.unwrap_or_default();
-    let main_slot = resolve_main_slot(&studio, meta);
-    let mut slots = vec![LEFT_RAIL, STATUS_BAR, OVERLAY];
-    if let Some(slot) = main_slot
-        && !slots.contains(&slot)
-    {
-        slots.push(slot);
-    }
-    let mut rendered = extensions::render_slots_with_meta(host, meta, &slots).await;
-    let mut main = main_slot
-        .and_then(|slot| rendered.remove(slot))
-        .unwrap_or_default();
-    if !BUILTIN_VIEWS.contains(&studio.active_view.as_str()) && !has_content(&main) {
-        studio = state::forget_views(host, std::slice::from_ref(&studio.active_view)).await?;
-        main = extensions::render_slot_with_meta(host, meta, CENTER).await;
-    }
-    Ok(assemble_surface(
-        &studio,
-        rendered.remove(LEFT_RAIL).unwrap_or_default(),
-        main,
-        rendered.remove(STATUS_BAR).unwrap_or_default(),
-        rendered.remove(OVERLAY).unwrap_or_default(),
-    ))
+    let cache = Mutex::new(SlotCache::new());
+    let version = cache.lock().unwrap_or_else(|e| e.into_inner()).version();
+    encode(&window_cached(host, &meta, &cache, version).await?)
 }
 
 pub(crate) async fn window_cached<H: Host>(
@@ -56,6 +32,21 @@ pub(crate) async fn window_cached<H: Host>(
     cache: &Mutex<SlotCache>,
     version: u64,
 ) -> Result<UiSurface, HostError> {
+    if meta.providers.iter().any(|p| p.slot == STARTUP) {
+        let mut startup = resolve_slots_cached(host, meta, cache, version, &[STARTUP])
+            .await
+            .remove(STARTUP)
+            .unwrap_or_default();
+        if has_content(&startup) {
+            startup.retain(|node| !matches!(node, UiNode::Spacer));
+            let mut layers = Vec::new();
+            nodes::lift_overlays(&mut startup, &mut layers);
+            let overlays = resolve_slots_cached(host, meta, cache, version, &[OVERLAY]).await;
+            layers.extend(overlays.into_values().flatten());
+            startup.extend(nodes::overlay_stack(layers));
+            return Ok(surface(startup));
+        }
+    }
     let mut studio = state::load(host).await.unwrap_or_default();
     let main_slot = resolve_main_slot(&studio, meta);
     let mut wanted = vec![LEFT_RAIL, STATUS_BAR, OVERLAY];
@@ -151,6 +142,10 @@ fn assemble_surface(
     }
     children.push(nodes::stage(&studio.active_view, main, bar));
     children.extend(nodes::overlay_stack(layers));
+    surface(children)
+}
+
+fn surface(children: Vec<UiNode>) -> UiSurface {
     UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),

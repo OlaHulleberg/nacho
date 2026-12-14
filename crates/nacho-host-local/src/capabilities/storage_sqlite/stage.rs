@@ -76,6 +76,7 @@ impl KvStage {
         input: Payload,
     ) -> Result<Payload, KernelError> {
         match StorageMethod::parse(method)? {
+            StorageMethod::Meta => storage.dispatch(caller, method, input),
             StorageMethod::KvPut => {
                 let req: KvPutReq = input.parse_json()?;
                 storage.authorize_namespace(caller, &req.namespace)?;

@@ -1071,3 +1071,25 @@ fn inline_panel(children: Vec<UiNode>) -> UiNode {
         children,
     )
 }
+
+pub(crate) fn onboarding_rows(snapshot: ListAcpRemoteRes) -> Vec<UiNode> {
+    let view = ComputeView {
+        acp: Some(snapshot),
+        ..Default::default()
+    };
+    let mut rows = Vec::new();
+    for harness in view.acp.iter().flat_map(|acp| &acp.harnesses).filter(|h| h.enabled) {
+        let signed_in = view.auth_for(&harness.id).is_some_and(|s| s.state == AcpAuthState::SignedIn);
+        let control = if signed_in {
+            text("Connected ✓", TextSize::Sm, UiTone::Success)
+        } else {
+            harness_sign_in_btn(harness, view.active_host_ready())
+        };
+        let identity = hrow(10, Justify::Start, vec![
+            icon_badge(harness.icon.as_deref().unwrap_or("terminal"), signed_in),
+            bold(&harness.label, TextSize::Base, UiTone::Default),
+        ]);
+        rows.push(hrow(12, Justify::Between, vec![identity, control]));
+    }
+    rows
+}

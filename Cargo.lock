@@ -2041,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-host-boat"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "base64 0.22.1",
  "nacho-boat-client",
@@ -2228,6 +2228,7 @@ dependencies = [
  "nacho-tools-core",
  "nacho-ui-compute",
  "nacho-ui-conversation",
+ "nacho-ui-onboarding",
  "nacho-ui-registry",
  "nacho-ui-shell",
  "nacho-ui-sidebar",
@@ -2562,7 +2563,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-compute"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2584,6 +2585,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-ui-onboarding"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-ui-registry"
 version = "0.1.13"
 dependencies = [
@@ -2596,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

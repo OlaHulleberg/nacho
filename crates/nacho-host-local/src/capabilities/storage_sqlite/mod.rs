@@ -27,6 +27,7 @@ const JSON_CT: &str = "application/json";
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum StorageMethod {
+    Meta,
     KvGet,
     KvPut,
     KvComparePut,
@@ -59,6 +60,7 @@ struct NamespacePolicyEntry {
 
 #[derive(Clone)]
 pub struct SqliteStoragePlugin {
+    fresh_install: bool,
     connection: std::sync::Arc<Mutex<Connection>>,
     cache: std::sync::Arc<RwLock<MemoryCache>>,
     namespace_policies: std::sync::Arc<RwLock<HashMap<String, NamespacePolicyEntry>>>,
@@ -67,12 +69,21 @@ pub struct SqliteStoragePlugin {
 impl SqliteStoragePlugin {
     pub fn in_memory() -> Result<Self, KernelError> {
         let connection = Connection::open_in_memory().map_err(storage_err)?;
-        Self::from_connection(connection)
+        Self::from_connection(connection, false)
+    }
+
+    pub fn in_memory_fresh() -> Result<Self, KernelError> {
+        Self::from_connection(Connection::open_in_memory().map_err(storage_err)?, true)
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, KernelError> {
         let connection = Connection::open(path).map_err(storage_err)?;
-        Self::from_connection(connection)
+        let fresh_install = connection.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
+            [],
+            |row| row.get(0),
+        ).map_err(storage_err)?;
+        Self::from_connection(connection, fresh_install)
     }
 
     pub fn with_namespace_policy(
@@ -93,7 +104,7 @@ impl SqliteStoragePlugin {
         self
     }
 
-    fn from_connection(connection: Connection) -> Result<Self, KernelError> {
+    fn from_connection(connection: Connection, fresh_install: bool) -> Result<Self, KernelError> {
         connection
             .execute_batch(
                 "PRAGMA journal_mode = WAL;
@@ -117,6 +128,7 @@ impl SqliteStoragePlugin {
             )
             .map_err(storage_err)?;
         Ok(Self {
+            fresh_install,
             connection: Mutex::new(connection).into(),
             cache: RwLock::new(MemoryCache::default()).into(),
             namespace_policies: RwLock::new(HashMap::new()).into(),
@@ -502,6 +514,9 @@ impl SqliteStoragePlugin {
         input: Payload,
     ) -> Result<Payload, KernelError> {
         match StorageMethod::parse(method)? {
+            StorageMethod::Meta => Payload::json(&nacho_contracts::storage::StorageMeta {
+                fresh_install: self.fresh_install,
+            }),
             StorageMethod::KvGet => self.kv_get(caller, input),
             StorageMethod::KvPut => self.kv_put(caller, input),
             StorageMethod::KvComparePut => self.compare_write(caller, input.parse_json()?, None),

@@ -186,6 +186,9 @@ pub(super) async fn discover(
     interactive: bool,
 ) -> Result<Discovery, HostError> {
     let saved = store::get::<CloudflareConfig, _>(host, NAMESPACE, CONFIG_KEY).await?;
+    if interactive && saved.is_none() && input["switch_account"] == true {
+        cli::run(host, "", Command::Login).await.map_err(|err| unchanged("auth", &err.message))?;
+    }
     let account = identity::resolve(host, saved.as_ref(), interactive)
         .await
         .map_err(|err| unchanged("auth", &err.message))?;

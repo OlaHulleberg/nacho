@@ -496,3 +496,12 @@ fn replay_is_eager_for_five_then_lazy_and_keeps_cursors_on_domain_change() {
             .ends_with("after_rev=7")
     );
 }
+
+#[test]
+fn switching_accounts_requests_interactive_login_before_discovery() {
+    let host = with_shell(vec![shell_ok(""), identity_response(), shell_err("404 Not Found")]);
+    let account = dispatch(&host, "discover_account", json!({"switch_account":true})).unwrap();
+    assert_eq!(account["status"], "NewAccount");
+    assert!(host.shell_requests()[0].command.contains("auth login"));
+    assert!(host.config().is_none());
+}

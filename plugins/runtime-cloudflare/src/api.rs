@@ -58,6 +58,15 @@ pub(crate) struct CloudflareConfig {
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     retire_sync_markers(host).await?;
     unregister_account(host).await;
+    let entry = json!({
+        "id": "nacho.runtime.cloudflare.entry", "slot": "onboarding:entry",
+        "plugin_id": ID, "service": SERVICE, "priority": 10, "scoped_invalidation": true,
+        "metadata": {
+            "label": "Cloudflare", "icon": include_str!("../../sandbox-cloudflare/icon.svg"),
+            "runtime_id": RUNTIME_ID, "capabilities": ["account_sync", "pairing", "worker_secret"]
+        }
+    });
+    let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &entry).await;
     register_sidebar_slot(host, SIDEBAR_UPDATES_ID, SIDEBAR_FOOTER_SLOT, 15).await;
     register_sidebar_slot(
         host,

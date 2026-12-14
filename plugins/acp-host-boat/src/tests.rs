@@ -20,6 +20,7 @@ mod lifecycle;
 #[path = "../../boat-client/tests/support/mod.rs"]
 mod support;
 mod updates;
+mod onboarding;
 
 #[derive(Default)]
 struct FakeHost {

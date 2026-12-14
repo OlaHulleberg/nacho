@@ -4,7 +4,7 @@ Call `service.runtime.cloudflare` with JSON. The direct methods below return JSO
 
 | Method | Input | Result |
 | --- | --- | --- |
-| `discover_account` | `{}` | Interactive CLI sign-in if needed, then account status |
+| `discover_account` | `{}` | Interactive CLI sign-in if needed, then account status. Pass `{"switch_account":true}` to request a new login before enrollment. |
 | `check_account` | `{}` | Same status without a login prompt |
 | `deploy_new_account` | `{"account_id":"…","device_name":"Desktop"}` | Deployment, enrollment and initial sync |
 | `enroll_existing_account` | `{"account_id":"…","device_name":"Laptop"}` | Upgrade if needed, enrollment and initial sync |
