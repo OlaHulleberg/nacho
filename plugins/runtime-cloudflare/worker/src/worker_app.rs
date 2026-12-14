@@ -544,7 +544,8 @@ impl NachoSessionDo {
         method: &str,
         req: &mut Request,
     ) -> Result<Response, KernelError> {
-        let mut response = pool::dispatch(&self.kernel().await?, &self.state, method, req).await?;
+        let mut response =
+            pool::dispatch(&self.kernel().await?, &self.state, &self.alarms, method, req).await?;
         if let Ok(rev) = pool::revision(&self.state.storage().sql()) {
             let _ = response
                 .headers_mut()

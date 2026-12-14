@@ -314,6 +314,18 @@ impl Owner {
         Ok(serde_json::json!(ticket))
     }
 
+    pub async fn release_turn(&self, ticket: serde_json::Value) {
+        if let Ok(ticket) = serde_json::from_value(ticket) {
+            let _ = self
+                .apply(Command::Finish {
+                    ticket,
+                    pending: None,
+                    completed: None,
+                })
+                .await;
+        }
+    }
+
     pub async fn apply(&self, command: Command) -> Result<Reply, KernelError> {
         self.transition
             .run(TRANSITION_LEASE_MS, self.apply_locked(command))

@@ -1,4 +1,5 @@
 use super::{Edit, ledger, rpc};
+use crate::alarm::Owner;
 use crate::worker_app::{json_failure, json_response};
 use nacho_contracts::services;
 use nacho_kernel::{Kernel, KernelError, Payload};
@@ -82,6 +83,7 @@ fn patch(
 pub(super) async fn manage(
     kernel: &Kernel,
     sql: &SqlStorage,
+    owner: &Owner,
     request: Value,
 ) -> Result<Response, KernelError> {
     let service = request["service"].as_str().unwrap_or_default();
@@ -118,10 +120,7 @@ pub(super) async fn manage(
             return json_response(&json!({"error":"revision_conflict"}), 409);
         }
     }
-    let mut value: Value = kernel
-        .call_service(service, method, Payload::json(input)?)
-        .await?
-        .parse_json()?;
+    let mut value = invoke_managed(kernel, owner, service, method, input).await?;
     if service == services::SANDBOXES
         && method == "list"
         && let Some(providers) = value["providers"].as_array_mut()
@@ -139,6 +138,27 @@ pub(super) async fn manage(
         }
     }
     respond(kernel, &request, public_result(service, method, value)).await
+}
+
+async fn invoke_managed(
+    kernel: &Kernel,
+    owner: &Owner,
+    service: &str,
+    method: &str,
+    input: &Value,
+) -> Result<Value, KernelError> {
+    let ticket = if service == services::ACP_REMOTE && method == "complete" {
+        owner.hold_turn().await.ok()
+    } else {
+        None
+    };
+    let outcome = kernel
+        .call_service(service, method, Payload::json(input)?)
+        .await;
+    if let Some(ticket) = ticket {
+        owner.release_turn(ticket).await;
+    }
+    outcome?.parse_json()
 }
 
 async fn respond(kernel: &Kernel, request: &Value, result: Value) -> Result<Response, KernelError> {
