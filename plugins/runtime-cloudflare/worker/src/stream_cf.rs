@@ -1,202 +1,191 @@
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use nacho_contracts::{services, topics};
-use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance};
+use futures_channel::mpsc::{self, Receiver, Sender};
+use serde::Serialize;
 use serde_json::{Value, json};
 
-const PLUGIN_ID: &str = "nacho.cf.stream-bridge";
-const VERSION: &str = "0.1.0";
+#[cfg(target_arch = "wasm32")]
+mod bridge;
+#[cfg(target_arch = "wasm32")]
+pub use bridge::CfStreamBridgePlugin;
+#[cfg(test)]
+mod tests;
 
+const CAPACITY: usize = 256;
+const MAX_EXEC_BYTES: usize = 16_384;
 pub type SseChunk = Result<Vec<u8>, worker::Error>;
-type SinkEntry = (u64, String, UnboundedSender<SseChunk>);
+
+#[derive(Default, Serialize)]
+struct ExecDraft {
+    text: String,
+    backend: Option<String>,
+}
+
+#[derive(Default)]
+struct ActiveRun {
+    identity: Arc<()>,
+    root_seq: u64,
+    status: Value,
+    drafts: BTreeMap<String, String>,
+    exec_drafts: BTreeMap<String, ExecDraft>,
+    sinks: Vec<Sender<SseChunk>>,
+}
+
+impl ActiveRun {
+    fn subscribe(&mut self, snapshot: bool) -> Option<Receiver<SseChunk>> {
+        let (mut tx, rx) = mpsc::channel(CAPACITY - 1);
+        if snapshot {
+            let frame = json!({
+                "type":"snapshot", "seq":self.root_seq, "status":self.status,
+                "drafts":self.drafts, "exec_drafts":self.exec_drafts,
+            });
+            tx.try_send(Ok(sse_frame(&frame))).ok()?;
+        }
+        self.sinks.retain(|tx| !tx.is_closed());
+        self.sinks.push(tx);
+        Some(rx)
+    }
+
+    fn send(&mut self, frame: &Value) {
+        let bytes = sse_frame(frame);
+        self.sinks
+            .retain_mut(|tx| tx.try_send(Ok(bytes.clone())).is_ok());
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct StreamHub {
-    next_id: Arc<Mutex<u64>>,
-    sinks: Arc<Mutex<Vec<SinkEntry>>>,
-    active_turns: Arc<Mutex<BTreeMap<String, usize>>>,
+    active_runs: Arc<Mutex<BTreeMap<String, ActiveRun>>>,
 }
 
 pub struct ActiveTurnGuard {
-    active_turns: Arc<Mutex<BTreeMap<String, usize>>>,
+    hub: StreamHub,
     session_id: String,
+    identity: Arc<()>,
 }
 
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
-        let mut guard = self
-            .active_turns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(count) = guard.get_mut(&self.session_id) {
-            if *count <= 1 {
-                guard.remove(&self.session_id);
-            } else {
-                *count -= 1;
-            }
+        let mut runs = self.hub.runs();
+        if runs
+            .get(&self.session_id)
+            .is_some_and(|run| Arc::ptr_eq(&run.identity, &self.identity))
+        {
+            runs.remove(&self.session_id);
         }
     }
 }
 
 impl StreamHub {
-    pub fn begin_turn(&self, session_id: &str) -> ActiveTurnGuard {
-        let mut guard = self
-            .active_turns
+    fn runs(&self) -> MutexGuard<'_, BTreeMap<String, ActiveRun>> {
+        self.active_runs
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard.entry(session_id.to_owned()).or_insert(0) += 1;
-        ActiveTurnGuard {
-            active_turns: self.active_turns.clone(),
-            session_id: session_id.to_owned(),
-        }
+            .unwrap_or_else(|err| err.into_inner())
     }
 
-    pub fn is_turn_active(&self, session_id: &str) -> bool {
-        self.active_turns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(session_id)
-            .is_some_and(|&count| count > 0)
-    }
-    pub fn open(&self, session_id: &str) -> (u64, UnboundedSender<SseChunk>, UnboundedReceiver<SseChunk>) {
-        let (tx, rx) = mpsc::unbounded();
-        let id = {
-            let mut next = self
-                .next_id
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *next += 1;
-            *next
+    pub fn try_begin_turn(
+        &self,
+        session_id: &str,
+        initial_root_seq: u64,
+    ) -> Option<ActiveTurnGuard> {
+        let mut runs = self.runs();
+        let Entry::Vacant(slot) = runs.entry(session_id.to_owned()) else {
+            return None;
         };
-        self.sinks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push((id, session_id.to_owned(), tx.clone()));
-        (id, tx, rx)
-    }
-
-    pub fn close(&self, id: u64) {
-        self.sinks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|(entry_id, _, _)| *entry_id != id);
-    }
-
-    pub fn broadcast(&self, session_id: &str, frame: &Value) {
-        let bytes = sse_frame(frame);
-        let mut sinks = self
-            .sinks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sinks.retain(|(_, target, tx)| {
-            if target != session_id {
-                return true;
-            }
-            tx.unbounded_send(Ok(bytes.clone())).is_ok()
+        let run = slot.insert(ActiveRun {
+            root_seq: initial_root_seq,
+            status: json!({"session_id":session_id,"running":true,"step":0,"detail":null}),
+            ..ActiveRun::default()
         });
-    }
-
-    pub fn broadcast_all(&self, frame: &Value) {
-        let bytes = sse_frame(frame);
-        let mut sinks = self
-            .sinks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sinks.retain(|(_, _, tx)| tx.unbounded_send(Ok(bytes.clone())).is_ok());
+        Some(ActiveTurnGuard {
+            hub: self.clone(),
+            session_id: session_id.to_owned(),
+            identity: run.identity.clone(),
+        })
     }
 
     pub fn is_root_session(&self, session_id: &str) -> bool {
-        let sinks = self
-            .sinks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sinks.iter().any(|(_, target, _)| target == session_id)
+        self.runs().contains_key(session_id)
+    }
+
+    pub fn attach(&self, session_id: &str) -> Option<Receiver<SseChunk>> {
+        self.runs().get_mut(session_id)?.subscribe(true)
+    }
+
+    pub fn open(&self, session_id: &str) -> Option<Receiver<SseChunk>> {
+        self.runs().get_mut(session_id)?.subscribe(false)
+    }
+
+    pub fn finish_turn(&self, session_id: &str, terminal: &Value) {
+        if let Some(mut run) = self.runs().remove(session_id) {
+            run.send(terminal);
+        }
+    }
+
+    pub fn broadcast_status(&self, sid: &str, status: Value) {
+        if let Some(run) = self.runs().get_mut(sid) {
+            run.status = status;
+            run.send(&json!({"type":"status","status":run.status}));
+        }
+    }
+
+    fn broadcast(&self, sid: &str, frame: Value, update: impl Fn(&mut ActiveRun, bool)) {
+        let mut runs = self.runs();
+        if let Some(run) = runs.get_mut(sid) {
+            update(run, true);
+            run.send(&frame);
+        } else {
+            for run in runs.values_mut() {
+                update(run, false);
+                run.send(&frame);
+            }
+        }
+    }
+
+    pub fn broadcast_delta(&self, sid: &str, delta: &str) {
+        let frame = json!({"type":"delta", "session_id":sid, "delta":delta});
+        self.broadcast(sid, frame, |run, _| {
+            run.drafts
+                .entry(sid.to_owned())
+                .or_default()
+                .push_str(delta);
+        });
+    }
+
+    pub fn broadcast_exec(&self, sid: &str, stream: &str, chunk: &str, backend: Option<&str>) {
+        let frame = json!({
+            "type":"exec_output","session_id":sid,"stream":stream,"chunk":chunk,"backend":backend
+        });
+        self.broadcast(sid, frame, |run, _| {
+            let draft = run.exec_drafts.entry(sid.to_owned()).or_default();
+            draft.text.push_str(chunk);
+            if draft.text.len() > MAX_EXEC_BYTES {
+                let start = draft
+                    .text
+                    .ceil_char_boundary(draft.text.len() - MAX_EXEC_BYTES);
+                draft.text.drain(..start);
+            }
+            if let Some(name) = backend {
+                draft.backend = Some(name.to_owned());
+            }
+        });
+    }
+
+    pub fn broadcast_event(&self, sid: &str, event: &Value) {
+        let frame = json!({"type":"event","event":event});
+        self.broadcast(sid, frame, |run, root| {
+            if root && let Some(seq) = event["seq"].as_u64() {
+                run.root_seq = run.root_seq.max(seq);
+            }
+            if event["kind"] != "usage_recorded" {
+                run.drafts.remove(sid);
+                run.exec_drafts.remove(sid);
+            }
+        });
     }
 }
 
 pub fn sse_frame(value: &Value) -> Vec<u8> {
     format!("data: {value}\n\n").into_bytes()
-}
-
-pub struct CfStreamBridgePlugin {
-    kernel: Kernel,
-    hub: StreamHub,
-}
-
-impl CfStreamBridgePlugin {
-    pub fn new(kernel: Kernel, hub: StreamHub) -> Self {
-        Self { kernel, hub }
-    }
-}
-
-impl PluginInstance for CfStreamBridgePlugin {
-    fn describe(&self) -> Manifest {
-        Manifest {
-            id: PLUGIN_ID.to_owned(),
-            version: VERSION.to_owned(),
-            provides: Vec::new(),
-            requires: Vec::new(),
-        }
-    }
-
-    fn mount<'a>(
-        &'a self,
-        ctx: Context,
-        _config: Payload,
-    ) -> BoxFuture<'a, Result<(), KernelError>> {
-        Box::pin(async move {
-            ctx.subscribe(topics::AGENT_DELTA)?;
-            ctx.subscribe(topics::SESSION_EVENT)?;
-            ctx.subscribe(topics::USAGE_RECORDED)?;
-            ctx.subscribe(topics::EXEC_OUTPUT)?;
-            Ok(())
-        })
-    }
-
-    fn on_event<'a>(
-        &'a self,
-        topic: &'a str,
-        payload: Payload,
-    ) -> BoxFuture<'a, Result<(), KernelError>> {
-        Box::pin(async move {
-            let Ok(value) = payload.parse_json::<Value>() else {
-                return Ok(());
-            };
-            let Some(session_id) = value.get("session_id").and_then(Value::as_str) else {
-                return Ok(());
-            };
-            if topic == topics::AGENT_DELTA {
-                if let Some(delta) = value.get("delta").and_then(Value::as_str) {
-                    self.hub.broadcast_all(&json!({
-                        "type": "delta",
-                        "session_id": session_id,
-                        "delta": delta
-                    }));
-                }
-            } else if topic == topics::EXEC_OUTPUT {
-                if let Some(chunk) = value.get("chunk").and_then(Value::as_str) {
-                    self.hub.broadcast_all(&json!({
-                        "type": "exec_output",
-                        "session_id": session_id,
-                        "stream": value.get("stream").and_then(Value::as_str).unwrap_or("stdout"),
-                        "chunk": chunk,
-                        "backend": value.get("backend").cloned().unwrap_or(Value::Null),
-                    }));
-                }
-            } else if topic == topics::SESSION_EVENT {
-                self.hub.broadcast_all(&json!({ "type": "event", "event": value }));
-            } else if topic == topics::USAGE_RECORDED {
-                let record: nacho_contracts::usage::UsageRecord = payload.parse_json()?;
-                let event = nacho_contracts::session::AppendEventReq {
-                    session_id: record.session_id.clone(),
-                    kind: "usage_recorded".to_owned(),
-                    payload: json!(record),
-                };
-                self.kernel.call_service(services::SESSION, "append_event", Payload::json(&event)?).await?;
-            }
-            Ok(())
-        })
-    }
 }

@@ -102,7 +102,7 @@ mod wasm {
     use nacho_contracts::exec::{ExecRequest, ExecResult};
     use nacho_contracts::runtime::{ComputeState, ComputeStatus};
     use serde::Serialize;
-    use serde_json::{Value, json};
+    use serde_json::Value;
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
     use worker::{Env, Headers, Method, Request, RequestInit, Response, Stub};
@@ -504,13 +504,12 @@ mod wasm {
         match value.get("type").and_then(Value::as_str) {
             Some("chunk") => {
                 if let Some(chunk) = value.get("chunk").and_then(Value::as_str) {
-                    hub.broadcast_all(&json!({
-                        "type": "exec_output",
-                        "session_id": session_id,
-                        "stream": value.get("stream").and_then(Value::as_str).unwrap_or("stdout"),
-                        "chunk": chunk,
-                        "backend": CONTAINER_BACKEND,
-                    }));
+                    hub.broadcast_exec(
+                        session_id,
+                        value["stream"].as_str().unwrap_or("stdout"),
+                        chunk,
+                        Some(CONTAINER_BACKEND),
+                    );
                 }
                 None
             }

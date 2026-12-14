@@ -7,19 +7,24 @@ pub(super) struct Update {
     pub thread: Thread,
     pub body: String,
     pub has_meta: bool,
+    pub running: Option<bool>,
 }
 
 impl Db {
+    fn last_seq(&self, id: &str) -> Result<i64> {
+        let stream = format!("session:{id}");
+        self.rows(
+            "SELECT coalesce(max(seq),0) AS seq FROM logs WHERE stream=?",
+            vec![stream.as_str().into()],
+        )?
+        .pop()
+        .and_then(|v| v["seq"].as_i64())
+        .ok_or(STORAGE)
+    }
+
     fn recent(&self, id: &str) -> Result<(i64, String)> {
         let stream = format!("session:{id}");
-        let seq = self
-            .rows(
-                "SELECT coalesce(max(seq),0) AS seq FROM logs WHERE stream=?",
-                vec![stream.as_str().into()],
-            )?
-            .pop()
-            .and_then(|v| v["seq"].as_i64())
-            .ok_or(STORAGE)?;
+        let seq = self.last_seq(id)?;
         let rows = self.rows(
             "SELECT substr(json_extract(data,'$.payload.content'),1,4096) AS text
             FROM (SELECT data FROM logs WHERE stream=? ORDER BY seq DESC LIMIT 128)
@@ -76,16 +81,67 @@ impl Db {
             thread,
             body,
             has_meta: meta.is_some(),
+            running: None,
         })
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Publication {
+    pub deleted: bool,
+    pub running: Option<bool>,
+    pub fallback_title: Option<String>,
+}
+
+impl Update {
+    pub fn prepare(&mut self, publication: Publication) {
+        self.running = publication.running;
+        if self.thread.title.trim().is_empty()
+            && !publication.deleted
+            && let Some(title) = publication.fallback_title
+        {
+            self.thread.title = title;
+            self.thread.title_source = nacho_contracts::session::TitleSource::Seed;
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn publish(env: worker::Env, sql: worker::SqlStorage, id: String, deleted: bool) {
-    let Ok(update) = Db(sql).snapshot(&id, deleted, super::edge::now()) else {
+pub(crate) fn root_seq(
+    sql: worker::SqlStorage,
+    id: &str,
+) -> std::result::Result<u64, nacho_kernel::KernelError> {
+    Db(sql)
+        .last_seq(id)
+        .ok()
+        .and_then(|seq| seq.try_into().ok())
+        .ok_or_else(|| nacho_kernel::KernelError::plugin("worker", "cannot read session sequence"))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn heartbeat(env: &worker::Env, id: &str) {
+    let body = serde_json::json!({"session_id": id});
+    let send = super::edge::internal(env, "/internal/threads/heartbeat", None, &body);
+    let _ = crate::deadline::within(5000, send).await;
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn publish(
+    env: worker::Env,
+    sql: worker::SqlStorage,
+    id: String,
+    publication: Publication,
+) {
+    let Ok(mut update) = Db(sql).snapshot(&id, publication.deleted, super::edge::now()) else {
         return;
     };
+    let timeout = if publication.running == Some(true) {
+        500
+    } else {
+        5000
+    };
+    update.prepare(publication);
     let body = serde_json::json!(update);
     let send = super::edge::internal(&env, "/internal/threads/upsert", None, &body);
-    let _ = crate::deadline::within(5000, send).await;
+    let _ = crate::deadline::within(timeout, send).await;
 }

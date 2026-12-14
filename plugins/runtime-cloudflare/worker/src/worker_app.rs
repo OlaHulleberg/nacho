@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
 #[cfg(target_arch = "wasm32")]
 use std::sync::Arc;
-#[cfg(target_arch = "wasm32")]
-use std::time::Duration;
 
 #[cfg(target_arch = "wasm32")]
 use crate::{
@@ -12,10 +10,6 @@ use crate::{
 
 #[cfg(target_arch = "wasm32")]
 use futures_channel::oneshot;
-#[cfg(target_arch = "wasm32")]
-use futures_util::future::{Either, select};
-#[cfg(target_arch = "wasm32")]
-use futures_util::pin_mut;
 #[cfg(target_arch = "wasm32")]
 use nacho_acp_host_boat::LeaseLock;
 #[cfg(target_arch = "wasm32")]
@@ -56,6 +50,8 @@ use stream_cf::{StreamHub, sse_frame};
 
 #[cfg(target_arch = "wasm32")]
 mod boot;
+#[cfg(target_arch = "wasm32")]
+mod turns;
 #[cfg(target_arch = "wasm32")]
 use boot::Role;
 
@@ -455,7 +451,10 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
     if req.method().as_ref() == "GET" && path == "/health" {
         return Response::from_json(&json!({
             "ok": true,
-            "capabilities": ["pool_revisions_v1","boat_inventory_v1","pool_busy_v1","account_sync_v1"],
+            "capabilities": [
+                "pool_revisions_v1", "boat_inventory_v1", "pool_busy_v1",
+                "account_sync_v1", "account_watch_v1", "turn_watch_v1"
+            ],
             "worker_api": WORKER_API_VERSION,
             "release": release(),
             "version": env!("CARGO_PKG_VERSION"),
@@ -476,7 +475,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
 }
 
 #[cfg(target_arch = "wasm32")]
-#[durable_object(alarm)]
+#[durable_object]
 pub struct NachoSessionDo {
     role: Role,
     account_ready: std::cell::Cell<bool>,
@@ -531,7 +530,10 @@ impl NachoSessionDo {
                 self.env.clone(),
                 self.state.storage().sql(),
                 id.to_owned(),
-                deleted,
+                account::Publication {
+                    deleted,
+                    ..Default::default()
+                },
             ));
         }
     }
@@ -558,7 +560,9 @@ impl NachoSessionDo {
             return pool::usage_request(kernel, &self.state, value);
         }
         let target = match (service, method) {
-            (services::SESSION, "set_title" | "set_archived" | "delete_session") => Some("id"),
+            (services::SESSION, "create_session" | "set_title" | "set_archived" | "delete_session") => {
+                Some("id")
+            }
             (services::LOOP, "run_turn" | "resume") => Some("session_id"),
             _ => None,
         };
@@ -569,104 +573,6 @@ impl NachoSessionDo {
             self.index_thread(&id, method == "delete_session");
         }
         payload_response(output)
-    }
-
-    async fn run_turn(
-        &self,
-        kernel: &Kernel,
-        session_id: &str,
-        req: &mut Request,
-    ) -> Result<Response, KernelError> {
-        let mut turn: RunTurnReq = read_json(req).await?;
-        turn.session_id = session_id.to_owned();
-        let _heartbeat = crate::busy::heartbeat(&self.env);
-        let _guard = self.hub.begin_turn(session_id);
-        let output = kernel
-            .call_service(services::LOOP, "run_turn", Payload::json(&turn)?)
-            .await;
-        self.index_thread(session_id, false);
-        payload_response(output?)
-    }
-
-    async fn stream_loop_call(
-        &self,
-        kernel: &Kernel,
-        session_id: &str,
-        method: &'static str,
-        payload: Result<Payload, KernelError>,
-    ) -> Result<Response, KernelError> {
-        let (sink_id, tx, rx) = self.hub.open(session_id);
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        spawn_sse_keepalive(tx.clone(), stop_rx);
-        let kernel = kernel.clone();
-        let hub = self.hub.clone();
-        let sid = session_id.to_owned();
-        let heartbeat = crate::busy::heartbeat(&self.env);
-        let env = self.env.clone();
-        let sql = self.state.storage().sql();
-        self.state.wait_until(async move {
-            let _heartbeat = heartbeat;
-            let _guard = hub.begin_turn(&sid);
-            let frame = run_loop_frame(&kernel, method, payload).await;
-            let _ = tx.unbounded_send(Ok(sse_frame(&frame)));
-            hub.close(sink_id);
-            let _ = stop_tx.send(());
-            drop(tx);
-            drop(_guard);
-            drop(_heartbeat);
-            account::publish(env, sql, sid, false).await;
-        });
-        let mut response = Response::from_stream(rx).map_err(worker_failure)?;
-        response
-            .headers_mut()
-            .set("content-type", "text/event-stream; charset=utf-8")
-            .map_err(worker_failure)?;
-        response
-            .headers_mut()
-            .set("cache-control", "no-cache")
-            .map_err(worker_failure)?;
-        Ok(response)
-    }
-
-    async fn run_turn_stream(
-        &self,
-        kernel: &Kernel,
-        session_id: &str,
-        req: &mut Request,
-    ) -> Result<Response, KernelError> {
-        let mut turn: RunTurnReq = read_json(req).await?;
-        turn.session_id = session_id.to_owned();
-        self.stream_loop_call(kernel, session_id, "run_turn", Payload::json(&turn))
-            .await
-    }
-
-    async fn resume_stream(
-        &self,
-        kernel: &Kernel,
-        session_id: &str,
-        req: &mut Request,
-    ) -> Result<Response, KernelError> {
-        let mut resume: ResumeReq = read_json(req).await?;
-        resume.session_id = session_id.to_owned();
-        self.stream_loop_call(kernel, session_id, "resume", Payload::json(&resume))
-            .await
-    }
-
-    async fn resume(
-        &self,
-        kernel: &Kernel,
-        session_id: &str,
-        req: &mut Request,
-    ) -> Result<Response, KernelError> {
-        let mut resume: ResumeReq = read_json(req).await?;
-        resume.session_id = session_id.to_owned();
-        let _heartbeat = crate::busy::heartbeat(&self.env);
-        let _guard = self.hub.begin_turn(session_id);
-        let output = kernel
-            .call_service(services::LOOP, "resume", Payload::json(&resume)?)
-            .await;
-        self.index_thread(session_id, false);
-        payload_response(output?)
     }
 
     async fn turn_status(
@@ -686,7 +592,7 @@ impl NachoSessionDo {
                 session_id: session_id.to_owned(),
                 ..TurnStatusRes::default()
             });
-        if status.running && !self.hub.is_turn_active(session_id) {
+        if status.running && !self.hub.is_root_session(session_id) {
             clear_stale_loop_status(kernel, session_id).await;
             status.running = false;
             status.detail = None;
@@ -997,6 +903,9 @@ impl NachoSessionDo {
         let Some((session_id, endpoint)) = split_session_path(path) else {
             return json_response(&json!({ "error": NOT_FOUND }), 404);
         };
+        if endpoint == "turn/stream" && req.method() == worker::Method::Get {
+            return turns::sse_response(self.hub.attach(session_id));
+        }
         if matches!(
             endpoint,
             "turn" | "turn/stream" | "resume" | "resume/stream"
@@ -1128,10 +1037,9 @@ impl NachoSessionDo {
         req: &mut Request,
     ) -> Result<Response, KernelError> {
         match endpoint {
-            "turn" => self.run_turn(kernel, session_id, req).await,
-            "turn/stream" => self.run_turn_stream(kernel, session_id, req).await,
-            "resume" => self.resume(kernel, session_id, req).await,
-            "resume/stream" => self.resume_stream(kernel, session_id, req).await,
+            "turn" | "turn/stream" | "resume" | "resume/stream" => {
+                self.start_turn(kernel, session_id, endpoint, req).await
+            }
             "workspace" | "hydrate" | "workspace/batch" | "workspace/commit"
             | "workspace/restore-cache" | "workspace/save-cache" => {
                 self.workspace_post(kernel, session_id, endpoint, req).await
@@ -1150,6 +1058,11 @@ impl NachoSessionDo {
 impl DurableObject for NachoSessionDo {
     fn new(state: State, env: Env) -> Self {
         let role = Role::of(&state, &env);
+        if role == Role::Account
+            && let Ok(pair) = worker::worker_sys::WebSocketRequestResponsePair::new("ping", "pong")
+        {
+            state.set_websocket_auto_response(&pair);
+        }
         Self {
             role,
             account_ready: Default::default(),
@@ -1163,6 +1076,33 @@ impl DurableObject for NachoSessionDo {
             state,
             env,
         }
+    }
+
+    async fn websocket_message(
+        &self,
+        _ws: worker::WebSocket,
+        _message: worker::WebSocketIncomingMessage,
+    ) -> worker::Result<()> {
+        Ok(())
+    }
+
+    async fn websocket_close(
+        &self,
+        ws: worker::WebSocket,
+        code: usize,
+        reason: String,
+        _was_clean: bool,
+    ) -> worker::Result<()> {
+        let _ = ws.close(Some(code as u16), Some(reason));
+        Ok(())
+    }
+
+    async fn websocket_error(
+        &self,
+        _ws: worker::WebSocket,
+        _error: worker::Error,
+    ) -> worker::Result<()> {
+        Ok(())
     }
 
     async fn alarm(&self) -> worker::Result<Response> {
@@ -1206,45 +1146,6 @@ impl DurableObject for NachoSessionDo {
             Err(error) => error_response(&error, (self.role == Role::Pool).then_some(&self.env)),
         }
     }
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn run_loop_frame(
-    kernel: &Kernel,
-    method: &'static str,
-    payload: Result<Payload, KernelError>,
-) -> Value {
-    match payload {
-        Ok(input) => match kernel.call_service(services::LOOP, method, input).await {
-            Ok(out) => match out.parse_json::<Value>() {
-                Ok(val) => json!({ "type": "done", "turn": val }),
-                Err(err) => json!({ "type": "error", "message": err.to_string() }),
-            },
-            Err(err) => json!({ "type": "error", "message": err.to_string() }),
-        },
-        Err(err) => json!({ "type": "error", "message": err.to_string() }),
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn spawn_sse_keepalive(
-    tx: futures_channel::mpsc::UnboundedSender<stream_cf::SseChunk>,
-    mut stop_rx: oneshot::Receiver<()>,
-) {
-    wasm_bindgen_futures::spawn_local(async move {
-        loop {
-            let delay = worker::Delay::from(Duration::from_secs(SSE_KEEPALIVE_SECS));
-            pin_mut!(delay);
-            match select(&mut stop_rx, delay).await {
-                Either::Left(_) => break,
-                Either::Right(_) => {
-                    if tx.unbounded_send(Ok(b": keepalive\n\n".to_vec())).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
 }
 
 #[cfg(target_arch = "wasm32")]

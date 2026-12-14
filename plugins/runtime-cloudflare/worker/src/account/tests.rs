@@ -357,3 +357,81 @@ fn session_snapshot_indexes_only_messages_and_preserves_desktop_context() {
     assert_eq!(deleted["threads"][0]["deleted"], true);
     assert_eq!(deleted["threads"][0]["title"], "Desktop");
 }
+
+#[test]
+fn live_session_transitions_and_heartbeats_have_distinct_revision_semantics() {
+    let db = Db::memory();
+    db.initialize().unwrap();
+    assert_eq!(
+        db.changes(0, None, 0).unwrap()["active_sessions"],
+        json!([])
+    );
+    assert!(!db.set_active("one", false, 1).unwrap());
+    assert!(db.set_active("one", true, 2).unwrap());
+    assert!(!db.set_active("one", true, 3).unwrap());
+    assert_eq!(db.rev().unwrap(), 1);
+    assert!(db.set_active("two", true, 4).unwrap());
+    db.renew_active("one", 30_000).unwrap();
+    db.renew_active("unknown", 30_000).unwrap();
+    assert_eq!(db.rev().unwrap(), 2);
+    assert_eq!(db.active_sessions(90_003).unwrap(), ["one", "two"]);
+    assert_eq!(
+        db.changes(2, None, 90_004).unwrap()["active_sessions"],
+        json!(["one"])
+    );
+    db.renew_active("two", 90_005).unwrap();
+    assert!(!db.set_active("two", false, 90_006).unwrap());
+    assert!(db.set_active("one", false, 90_007).unwrap());
+    assert!(!db.set_active("one", false, 90_008).unwrap());
+    db.renew_active("one", 90_009).unwrap();
+    assert!(db.active_sessions(90_010).unwrap().is_empty());
+    assert_eq!(db.rev().unwrap(), 3);
+}
+
+#[test]
+fn starting_again_at_expiry_is_a_new_transition() {
+    let db = Db::memory();
+    assert!(db.set_active("two", true, 100_000).unwrap());
+    assert!(db.set_active("two", true, 190_000).unwrap());
+    assert_eq!(db.rev().unwrap(), 2);
+}
+
+#[test]
+fn only_full_sync_requests_summary() {
+    assert!(sync::full_sync(0));
+    assert!(!sync::full_sync(1));
+    assert!(!sync::full_sync(MAX_INT));
+}
+
+#[test]
+fn publication_seeds_only_missing_titles() {
+    let mut update: index::Update = serde_json::from_value(json!({
+        "thread":thread("", "seed", 1, 2), "body":"", "has_meta":false
+    }))
+    .unwrap();
+    assert_eq!(update.running, None);
+    for title in ["First", "Second"] {
+        update.prepare(index::Publication {
+            deleted: false,
+            running: Some(true),
+            fallback_title: Some(title.into()),
+        });
+        assert_eq!(update.thread.title, "First");
+        assert_eq!(update.running, Some(true));
+    }
+}
+
+#[test]
+fn seed_fills_blank_index_title_and_survives_empty_completion_metadata() {
+    let db = Db::memory();
+    let blank = thread("", "seed", 1, 0);
+    push(&db, json!({"threads":[blank]}), None).unwrap();
+    for (title, now, has_meta) in [("Prompt", 2, false), ("", 3, true)] {
+        let item = serde_json::from_value(thread(title, "seed", now, now)).unwrap();
+        db.upsert(item, Some((String::new(), has_meta))).unwrap();
+        assert_eq!(
+            db.changes(0, None, now).unwrap()["threads"][0]["title"],
+            "Prompt"
+        );
+    }
+}

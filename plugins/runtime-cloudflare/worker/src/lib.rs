@@ -23,7 +23,7 @@ mod sandbox_cf;
 pub mod shell;
 #[cfg(target_arch = "wasm32")]
 mod storage_do;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, target_arch = "wasm32"))]
 mod stream_cf;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod worker_app;
