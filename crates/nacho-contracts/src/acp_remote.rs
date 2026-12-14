@@ -807,11 +807,39 @@ pub struct AcpDiscoveredCatalog {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpProxyModelsReq {
     pub harness: AcpHarnessProfile,
+    #[serde(default)]
+    pub force: bool,
+}
+
+pub type AcpProxyModelsRes = AcpDiscoveredCatalog;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AcpProxyModelsBatchReq {
+    pub harnesses: Vec<AcpProxyModelsReq>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyModelsBatchItem {
+    pub harness_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<AcpProxyModelsRes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpProxyModelsBatchRes {
+    #[serde(default)]
+    pub items: Vec<AcpProxyModelsBatchItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpProxyUsageLimitsReq {
     pub harness: AcpHarnessProfile,
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -824,6 +852,28 @@ pub struct AcpProxyUsageLimitsRes {
     pub windows: Vec<UsageLimitWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AcpProxyUsageLimitsBatchReq {
+    pub harnesses: Vec<AcpProxyUsageLimitsReq>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AcpProxyUsageLimitsBatchItem {
+    pub harness_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<AcpProxyUsageLimitsRes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AcpProxyUsageLimitsBatchRes {
+    #[serde(default)]
+    pub items: Vec<AcpProxyUsageLimitsBatchItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -144,6 +144,7 @@ async fn fetch_proxy_limits<H: Host>(
     headers.insert("content-type".to_owned(), "application/json".to_owned());
     let body = serde_json::to_string(&AcpProxyUsageLimitsReq {
         harness: harness.clone(),
+        force: false,
     })
     .map_err(|e| HostError::new("encode_error", e.to_string()))?;
     let http_req = HttpRequest {

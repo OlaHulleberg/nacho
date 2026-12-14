@@ -10,6 +10,8 @@ use tokio::process::Command;
 
 use crate::auth::{binary_exists_with, extended_path_with, resolve_binary_with};
 use crate::auth_parse::strip_ansi;
+use crate::probe_cache::VersionCacheKey;
+use crate::probe_pool::binary_fingerprint;
 use crate::state::ProxyState;
 
 const VERSION_PROBE_TIMEOUT_SECS: u64 = 5;
@@ -39,13 +41,22 @@ impl axum::response::IntoResponse for UpdateError {
     }
 }
 
-pub(crate) async fn check_versions(req: &AcpProxyVersionsCheckReq) -> AcpProxyVersionsCheckRes {
-    let futures = req.harnesses.iter().map(probe_harness_version);
+pub(crate) async fn check_versions(
+    state: &ProxyState,
+    req: &AcpProxyVersionsCheckReq,
+) -> AcpProxyVersionsCheckRes {
+    let futures = req
+        .harnesses
+        .iter()
+        .map(|harness| probe_harness_version(state, harness));
     let versions = join_all(futures).await;
     AcpProxyVersionsCheckRes { versions }
 }
 
-pub(crate) async fn probe_harness_version(harness: &AcpHarnessProfile) -> AcpProxyInstalledVersion {
+pub(crate) async fn probe_harness_version(
+    state: &ProxyState,
+    harness: &AcpHarnessProfile,
+) -> AcpProxyInstalledVersion {
     let extra = &harness.launch.extra_path_dirs;
     if !binary_exists_with(&harness.command, extra) {
         return AcpProxyInstalledVersion {
@@ -61,6 +72,14 @@ pub(crate) async fn probe_harness_version(harness: &AcpHarnessProfile) -> AcpPro
         .as_ref()
         .filter(|spec| !spec.version_args.is_empty())
         .map_or(&default_args[..], |spec| spec.version_args.as_slice());
+    let cache_key = VersionCacheKey {
+        harness_id: harness.id.clone(),
+        binary: binary_fingerprint(&harness.command, extra),
+        args: args.to_vec(),
+    };
+    if let Some(cached) = state.probe_cache.get_version(&cache_key).await {
+        return cached;
+    }
     let mut cmd = Command::new(resolve_binary_with(&harness.command, extra));
     cmd.args(args)
         .env("PATH", extended_path_with(extra))
@@ -72,7 +91,16 @@ pub(crate) async fn probe_harness_version(harness: &AcpHarnessProfile) -> AcpPro
         .kill_on_drop(true);
     match tokio::time::timeout(Duration::from_secs(VERSION_PROBE_TIMEOUT_SECS), cmd.output()).await
     {
-        Ok(Ok(out)) => interpret_version_output(&harness.id, &out),
+        Ok(Ok(out)) => {
+            let result = interpret_version_output(&harness.id, &out);
+            if out.status.success() || result.version.is_some() {
+                state
+                    .probe_cache
+                    .put_version(cache_key, result.clone())
+                    .await;
+            }
+            result
+        }
         Ok(Err(err)) => AcpProxyInstalledVersion {
             harness_id: harness.id.clone(),
             installed: true,
@@ -133,14 +161,14 @@ pub(crate) async fn run_install_or_update(
         .try_write_owned()
         .map_err(|_| UpdateError::Busy)?;
     state
-        .evict_warm_for_harness(&harness.id, &harness.command)
+        .evict_all_for_upgrade(&harness.id, &harness.command)
         .await;
     let output = run_update_shell(harness, command).await;
     state
-        .evict_warm_for_harness(&harness.id, &harness.command)
+        .evict_all_for_upgrade(&harness.id, &harness.command)
         .await;
     let tail = output?;
-    let probed = probe_harness_version(harness).await;
+    let probed = probe_harness_version(state, harness).await;
     Ok(AcpProxyUpdateRes {
         harness_id: harness.id.clone(),
         installed: probed.installed,

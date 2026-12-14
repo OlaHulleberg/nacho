@@ -2,6 +2,7 @@ mod acp_auth;
 mod acp_stdio;
 mod auth;
 mod auth_parse;
+mod batch;
 mod cli_stream;
 mod complete;
 mod drain;
@@ -10,6 +11,8 @@ mod integrations_parse;
 mod models;
 mod operations;
 mod persistent_cli;
+mod probe_cache;
+mod probe_pool;
 mod state;
 mod thread_rpc;
 mod usage;
@@ -42,7 +45,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::state::ProxyState;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PROXY_API: u32 = 16;
+const PROXY_API: u32 = 17;
 const BUILD_ID: &str = match option_env!("NACHO_ACP_BUILD_ID") {
     Some(value) => value,
     None => concat!("local-", env!("CARGO_PKG_VERSION")),
@@ -156,7 +159,9 @@ pub(crate) fn router(state: ProxyState) -> Router {
         )
         .route("/v1/integrations/disconnect", post(integrations_disconnect))
         .route("/v1/models", post(discover_models))
+        .route("/v1/models/batch", post(batch::models_batch))
         .route("/v1/usage/limits", post(usage_limits))
+        .route("/v1/usage/limits/batch", post(batch::usage_limits_batch))
         .route("/internal/mcp/{session_id}", post(forward_internal_mcp))
         .layer(axum::middleware::from_fn_with_state(state.clone(), drain::admit))
         .route("/health", get(health))
@@ -423,7 +428,10 @@ async fn auth_set_key(
     state.touch_global().await;
     let _guard = state.command_lock(&req.harness.command).read_owned().await;
     match auth::set_auth_key(&req).await {
-        Ok(status) => Json(status).into_response(),
+        Ok(status) => {
+            state.evict_warm_for_harness(&req.harness.id).await;
+            Json(status).into_response()
+        }
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
     }
 }
@@ -439,7 +447,10 @@ async fn auth_logout(
     state.touch_global().await;
     let _guard = state.command_lock(&req.harness.command).read_owned().await;
     match auth::logout_auth(&req).await {
-        Ok(status) => Json(status).into_response(),
+        Ok(status) => {
+            state.evict_warm_for_harness(&req.harness.id).await;
+            Json(status).into_response()
+        }
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
     }
 }
@@ -453,7 +464,7 @@ async fn discover_models(
         return unauthorized();
     }
     state.touch_global().await;
-    match models::discover_models(&req.harness).await {
+    match models::discover_models(&state, &req.harness, req.force).await {
         Ok(catalog) => Json(catalog).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
     }
@@ -468,7 +479,7 @@ async fn usage_limits(
         return unauthorized();
     }
     state.touch_global().await;
-    match usage::probe_usage_limits(&state, &req.harness).await {
+    match usage::probe_usage_limits(&state, &req.harness, req.force).await {
         Ok(res) => Json(res).into_response(),
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response(),
     }
@@ -498,7 +509,7 @@ async fn check_versions(
         return unauthorized();
     }
     state.touch_global().await;
-    Json(version::check_versions(&req).await).into_response()
+    Json(version::check_versions(&state, &req).await).into_response()
 }
 
 async fn update_harness(

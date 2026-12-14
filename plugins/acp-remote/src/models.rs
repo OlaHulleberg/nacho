@@ -123,6 +123,7 @@ async fn fetch_and_cache_with_retry<H: Host>(
 ) -> Result<AcpDiscoveredCatalog, HostError> {
     let body = AcpProxyModelsReq {
         harness: harness.clone(),
+        force: false,
     };
     let (endpoint, catalog): (AcpHostEndpoint, AcpDiscoveredCatalog) = post_proxy_json_with_retry(
         host,
@@ -182,6 +183,7 @@ pub(crate) async fn fetch_and_cache<H: Host>(
     headers.insert("content-type".to_owned(), "application/json".to_owned());
     let serialized = serde_json::to_string(&AcpProxyModelsReq {
         harness: harness.clone(),
+        force: false,
     })
     .map_err(|err| HostError::new("encode_error", err.to_string()))?;
     let http_req = HttpRequest {

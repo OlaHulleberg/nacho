@@ -28,6 +28,7 @@ use crate::state::{ProxyState, random_hex_secret};
 
 const DAEMON_BOOT_TIMEOUT_MS: u64 = 20_000;
 const DAEMON_PROBE_TIMEOUT_MS: u64 = 1_500;
+const DAEMON_READY_POLL_MS: u64 = 50;
 const DAEMON_REQUEST_TIMEOUT_SECS: u64 = 20;
 const CATALOG_POPULATE_WAIT_MS: u64 = 5_000;
 const DEFAULT_OAUTH_TIMEOUT_SECS: u64 = 600;
@@ -111,6 +112,7 @@ pub(crate) async fn install_harness(
             .map_err(|_| crate::version::UpdateError::Busy)?;
         ensure_cli_installed_with(&req.harness.command, &req.harness.launch.extra_path_dirs, spec)
             .await?;
+        state.evict_warm_for_harness(&req.harness.id).await;
     }
     if !binary_exists_with(&req.harness.command, &req.harness.launch.extra_path_dirs) {
         return Err(format!(
@@ -227,6 +229,7 @@ pub(crate) async fn connect_key(
     if status >= 400 {
         return Err(extract_api_error(&body, status));
     }
+    state.evict_warm_for_harness(&req.harness.id).await;
     list_integrations(state, &req.harness).await
 }
 
@@ -453,6 +456,7 @@ pub(crate) async fn disconnect_credential(
     if status >= 400 {
         return Err(extract_api_error(&body, status));
     }
+    state.evict_warm_for_harness(&req.harness.id).await;
     list_integrations(state, &req.harness).await
 }
 
@@ -499,25 +503,38 @@ async fn evict_daemon(state: &ProxyState, harness_id: &str) {
     }
 }
 
+async fn lookup_warm_daemon(state: &ProxyState, harness_id: &str) -> Option<DaemonEndpoint> {
+    let mut map = state.integration_daemons.lock().await;
+    if let Some(existing) = map.get_mut(harness_id) {
+        if existing.is_alive() {
+            existing.last_used = Instant::now();
+            return Some(DaemonEndpoint {
+                port: existing.port,
+                password: existing.password.clone(),
+                basic_user: existing.basic_user.clone(),
+                freshly_spawned: false,
+            });
+        }
+        map.remove(harness_id);
+    }
+    None
+}
+
 async fn ensure_daemon(
     state: &ProxyState,
     harness: &AcpHarnessProfile,
     api: &AcpIntegrationApiSpec,
 ) -> Result<DaemonEndpoint, String> {
-    {
-        let mut map = state.integration_daemons.lock().await;
-        if let Some(existing) = map.get_mut(&harness.id) {
-            if existing.is_alive() {
-                existing.last_used = Instant::now();
-                return Ok(DaemonEndpoint {
-                    port: existing.port,
-                    password: existing.password.clone(),
-                    basic_user: existing.basic_user.clone(),
-                    freshly_spawned: false,
-                });
-            }
-            map.remove(&harness.id);
-        }
+    if let Some(existing) = lookup_warm_daemon(state, &harness.id).await {
+        return Ok(existing);
+    }
+    let _permit = state
+        .cold_spawn_sem
+        .acquire()
+        .await
+        .map_err(|_| "cold spawn semaphore closed".to_owned())?;
+    if let Some(existing) = lookup_warm_daemon(state, &harness.id).await {
+        return Ok(existing);
     }
     let spawned = spawn_daemon(state, harness, api).await?;
     let endpoint = DaemonEndpoint {
@@ -669,7 +686,7 @@ async fn wait_for_daemon_ready(
         if let Some(err) = check_child_exited(child, stderr_tail).await {
             return Err(err);
         }
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(DAEMON_READY_POLL_MS)).await;
     }
     let hint = format_stderr_hint(stderr_tail).await;
     Err(build_boot_timeout_error(last_status, hint.as_deref()))
@@ -731,6 +748,9 @@ async fn fetch_integrations_populated(
             return Err(extract_api_error(&body, status));
         }
         let parsed = parse_integrations_json(&body, &harness.id)?;
+        if !endpoint.freshly_spawned && !parsed.is_empty() {
+            return Ok(parsed);
+        }
         let settled = !endpoint.freshly_spawned || parsed == previous;
         if (!parsed.is_empty() && settled) || Instant::now() >= deadline {
             return Ok(parsed);
