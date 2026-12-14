@@ -424,15 +424,24 @@ fn hosted_route_must_match_verified_loopback_even_in_hot_cache() {
     for key in ["version", "build_id", "instance_generation", "proxy_api"] {
         let host = FakeHost::default();
         block_on(api::mount(&host)).unwrap();
-        let ensure = || {
+        let ensure = |force_refresh: bool| {
             block_on(api::dispatch(
                 &host,
                 SERVICE,
                 "ensure_endpoint",
-                json!({"session_id":"s1","idle_timeout_secs":60,"force_refresh":false}),
+                json!({"session_id":"s1","idle_timeout_secs":60,"force_refresh":force_refresh}),
             ))
         };
-        ensure().unwrap();
+        ensure(false).unwrap();
+        let state_key = (
+            crate::manifest::NAMESPACE.to_owned(),
+            crate::manifest::STATE_KEY.to_owned(),
+        );
+        {
+            let mut kv = host.kv.lock().unwrap();
+            let entry = kv.get_mut(&state_key).unwrap();
+            entry["verified_at_ms"] = json!(crate::lease::now_epoch_ms().saturating_sub(30_000));
+        }
         let mut mismatch = identity();
         mismatch[key] = if key == "proxy_api" {
             json!(99)
@@ -440,9 +449,10 @@ fn hosted_route_must_match_verified_loopback_even_in_hot_cache() {
             json!("other")
         };
         *host.health_override.lock().unwrap() = Some(mismatch);
-        assert_eq!(ensure().unwrap_err().code, "boat_acp_route");
+        assert_eq!(ensure(false).unwrap_err().code, "boat_acp_route");
         *host.health_override.lock().unwrap() = Some(json!({"ok":true, "proxy_api":16}));
-        assert_eq!(ensure().unwrap_err().code, "boat_acp_route");
+        assert_eq!(ensure(false).unwrap_err().code, "boat_acp_route");
+        assert_eq!(ensure(true).unwrap_err().code, "boat_acp_route");
     }
 }
 
@@ -956,4 +966,191 @@ fn cloud_peek_never_requests_a_direct_proxy_endpoint() {
     let result = block_on(api::dispatch(&host, SERVICE, "peek_endpoint", Value::Null));
     assert_eq!(result, Ok(Value::Null));
     assert!(host.http_log.lock().unwrap().is_empty());
+}
+
+fn ensure_endpoint_req(session_id: &str, idle_timeout_secs: u64, force_refresh: bool) -> Value {
+    encode(&EnsureAcpEndpointReq {
+        session_id: session_id.to_owned(),
+        idle_timeout_secs,
+        force_refresh,
+    })
+    .unwrap()
+}
+
+fn patch_vm_state(host: &FakeHost, field: &str, value: Value) {
+    let key = (
+        crate::manifest::NAMESPACE.to_owned(),
+        crate::manifest::STATE_KEY.to_owned(),
+    );
+    host.kv.lock().unwrap().get_mut(&key).unwrap()[field] = value;
+}
+
+#[test]
+fn hot_endpoint_trust_window_skips_boat_and_health_and_respects_bypasses() {
+    let host = FakeHost::default();
+    block_on(api::mount(&host)).unwrap();
+    let call_ensure = |force_refresh: bool| -> AcpHostEndpoint {
+        serde_json::from_value(
+            block_on(api::dispatch(
+                &host,
+                SERVICE,
+                "ensure_endpoint",
+                ensure_endpoint_req("s-hot", 60, force_refresh),
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let first = call_ensure(false);
+    host.http_log.lock().unwrap().clear();
+    *host.health_calls.lock().unwrap() = 0;
+
+    assert_eq!(call_ensure(false).endpoint_url, first.endpoint_url);
+    assert!(host.http_log.lock().unwrap().is_empty());
+    assert_eq!(*host.health_calls.lock().unwrap(), 0);
+
+    let peeked: AcpHostEndpoint = serde_json::from_value(
+        block_on(api::dispatch(&host, SERVICE, "peek_endpoint", Value::Null)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(peeked.endpoint_url, first.endpoint_url);
+    assert!(host.http_log.lock().unwrap().is_empty());
+    assert_eq!(*host.health_calls.lock().unwrap(), 0);
+
+    let now = crate::lease::now_epoch_ms();
+    for (field, val, force) in [
+        ("archive_after_ms", json!(now.saturating_add(90_000)), false),
+        ("verified_at_ms", json!(now.saturating_sub(30_000)), false),
+        ("verified_at_ms", json!(now), true),
+    ] {
+        host.http_log.lock().unwrap().clear();
+        *host.health_calls.lock().unwrap() = 0;
+        patch_vm_state(&host, field, val);
+        assert_eq!(call_ensure(force).endpoint_url, first.endpoint_url);
+        assert!(!host.http_log.lock().unwrap().is_empty());
+        assert!(*host.health_calls.lock().unwrap() >= 1);
+    }
+}
+
+#[test]
+fn proxy_idle_secs_is_aligned_to_at_least_360_in_deploy_payload_and_script() {
+    let host = FakeHost::default();
+    block_on(api::mount(&host)).unwrap();
+    let _ = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "ensure_endpoint",
+        encode(&EnsureAcpEndpointReq {
+            session_id: "s-idle".to_owned(),
+            idle_timeout_secs: 60,
+            force_refresh: false,
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    let log = host.http_log.lock().unwrap();
+    let (_, _, Some(cmd_body)) = log
+        .iter()
+        .find(|(m, u, _)| m == "POST" && u.ends_with("/commands"))
+        .unwrap()
+    else {
+        panic!("missing deploy command");
+    };
+    let deploy_spec: Value =
+        serde_json::from_str(cmd_body["env"]["NACHO_ACP_DEPLOY"].as_str().unwrap()).unwrap();
+    assert!(
+        deploy_spec["idle"].as_u64().unwrap() >= api::MIN_PROXY_IDLE_SECS,
+        "expected idle >= 360, got {}",
+        deploy_spec["idle"]
+    );
+    assert_eq!(deploy_spec["idle"], json!(360));
+    assert_eq!(api::proxy_idle_secs(600, 600), 600);
+    assert!(crate::provision::DEPLOY_COMMAND.contains("max(int(spec[\"idle\"]), 360)"));
+}
+
+struct BarrierPeekHost {
+    inner: FakeHost,
+    health_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct WaitFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl std::future::Future for WaitFlag {
+    type Output = ();
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            std::task::Poll::Ready(())
+        } else {
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+}
+
+impl Host for BarrierPeekHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        if service == services::HTTP && method == "request" {
+            let url = input["url"].as_str().unwrap_or_default().to_owned();
+            if url.ends_with("/health") {
+                self.health_started
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return self.inner.call(service, method, input);
+            }
+            if url.contains("/sandboxes/bx_acp_1") {
+                let flag = self.health_started.clone();
+                return Box::pin(async move {
+                    WaitFlag(flag).await;
+                    self.inner.call(service, method, input).await
+                });
+            }
+        }
+        self.inner.call(service, method, input)
+    }
+
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.inner.emit(topic, data)
+    }
+}
+
+#[test]
+fn peek_endpoint_runs_sandbox_get_and_health_probe_concurrently_outside_hot_window() {
+    let host = BarrierPeekHost {
+        inner: FakeHost::default(),
+        health_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    host.inner.kv.lock().unwrap().insert(
+        (
+            crate::manifest::NAMESPACE.to_owned(),
+            crate::manifest::CONFIG_KEY.to_owned(),
+        ),
+        json!({"proxy_token": "test-token"}),
+    );
+    host.inner.kv.lock().unwrap().insert(
+        (
+            crate::manifest::NAMESPACE.to_owned(),
+            crate::manifest::STATE_KEY.to_owned(),
+        ),
+        json!({
+            "sandbox_id": "bx_acp_1",
+            "endpoint_url": "https://bx-acp-1-7430.on.boat.dev",
+            "identity": identity(),
+            "verified_at_ms": 1
+        }),
+    );
+    host.inner.seed_owned("bx_acp_1");
+
+    let ep: AcpHostEndpoint = serde_json::from_value(
+        block_on(api::dispatch(&host, SERVICE, "peek_endpoint", Value::Null)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ep.endpoint_url, "https://bx-acp-1-7430.on.boat.dev");
+    assert!(host.health_started.load(std::sync::atomic::Ordering::SeqCst));
 }

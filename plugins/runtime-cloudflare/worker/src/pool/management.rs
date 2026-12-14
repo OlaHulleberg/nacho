@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use worker::{Response, SqlStorage};
 
 pub(super) use super::access::HOST;
-use super::access::{ACP_UI, HARNESS_UPDATES, SANDBOX_UI, allowed, public_result};
+use super::access::{ACP_UI, SANDBOX_UI, allowed, include_acp_projection, public_result};
 
 pub(super) fn edit(input: &Value) -> bool {
     matches!(
@@ -142,12 +142,9 @@ pub(super) async fn manage(
 }
 
 async fn respond(kernel: &Kernel, request: &Value, result: Value) -> Result<Response, KernelError> {
-    if request["include_acp_projection"] == true
-        && matches!(
-            request["service"].as_str(),
-            Some(services::ACP_REMOTE | ACP_UI | HARNESS_UPDATES)
-        )
-    {
+    let service = request["service"].as_str().unwrap_or_default();
+    let method = request["method"].as_str().unwrap_or_default();
+    if include_acp_projection(service, method, request["include_acp_projection"] == true) {
         let input = Payload::json(&json!({"include_catalogs":true}))?;
         let projection: Value = kernel
             .call_service(services::ACP_REMOTE, "list", input)

@@ -237,7 +237,7 @@ pub(crate) async fn auth_status<H: Host>(
         .is_some_and(|prev| prev.state == AcpAuthState::SignedIn);
     if status.state == AcpAuthState::SignedIn {
         let model_note =
-            refresh_models_on_sign_in(host, &endpoint, &harness, !was_signed_in).await;
+            resolve_signed_in_model_note(host, &endpoint, &harness, !was_signed_in).await;
         status.detail = Some(format_auth_summary(&harness.label, &status, &model_note));
     } else if status.state == AcpAuthState::SignedOut {
         models::clear_cached_catalog(host, &endpoint.host_id, &harness.id).await;
@@ -405,6 +405,22 @@ async fn persist_attempt_success<H: Host>(
     let _ = emit_updated(host).await;
 }
 
+pub(crate) async fn resolve_signed_in_model_note<H: Host>(
+    host: &H,
+    endpoint: &AcpHostEndpoint,
+    harness: &nacho_contracts::acp_remote::AcpHarnessProfile,
+    clear_stale: bool,
+) -> Result<usize, String> {
+    if !clear_stale
+        && let Some(cached) =
+            models::load_cached_catalog(host, &endpoint.host_id, &harness.id).await
+        && !cached.models.is_empty()
+    {
+        return Ok(cached.models.len());
+    }
+    refresh_models_on_sign_in(host, endpoint, harness, clear_stale).await
+}
+
 pub(crate) async fn refresh_models_on_sign_in<H: Host>(
     host: &H,
     endpoint: &AcpHostEndpoint,
@@ -414,15 +430,16 @@ pub(crate) async fn refresh_models_on_sign_in<H: Host>(
     if clear_stale {
         models::clear_cached_catalog(host, &endpoint.host_id, &harness.id).await;
     }
-    sync_discovered_models(host, endpoint, harness).await
+    sync_discovered_models(host, endpoint, harness, clear_stale).await
 }
 
 pub(crate) async fn sync_discovered_models<H: Host>(
     host: &H,
     endpoint: &AcpHostEndpoint,
     harness: &nacho_contracts::acp_remote::AcpHarnessProfile,
+    force: bool,
 ) -> Result<usize, String> {
-    match models::fetch_and_cache(host, endpoint, harness).await {
+    match models::fetch_and_cache(host, endpoint, harness, force).await {
         Ok(cat) => Ok(cat.models.len()),
         Err(err) => Err(err.message),
     }
@@ -533,8 +550,12 @@ where
     })
 }
 
+pub(crate) fn is_retryable_http_status(status: u16) -> bool {
+    (500..=599).contains(&status)
+}
+
 fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 502..=504)
+    is_retryable_http_status(status)
 }
 
 fn build_proxy_http_error(status: u16, body: &str) -> HostError {

@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-host-boat"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "base64",
  "nacho-boat-client",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "getrandom",
  "js-sys",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "futures-channel",
  "futures-util",

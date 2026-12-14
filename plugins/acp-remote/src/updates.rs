@@ -20,7 +20,7 @@ use crate::auth::{
     PROXY_INSTALL_TIMEOUT_MS, PROXY_JSON_TIMEOUT_MS, ProxyCall, post_proxy_json_with_retry,
     refresh_models_on_sign_in,
 };
-use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::host::{Host, HostError, call_json, call_void, decode, encode, join_all, join2};
 use crate::manifest::{
     AUTO_VERSION_CHECK_TOPIC, CLEAR_UPDATE_NOTICE_TOPIC, ID, NAMESPACE, STATIC_HOST_ID,
 };
@@ -210,8 +210,12 @@ pub(crate) async fn refresh_warm_versions_for_harnesses<H: Host>(
     if targets.is_empty() {
         return false;
     }
-    let latest = fetch_all_latest(host, targets, force).await;
-    let Ok(probed) = probe_proxy_versions(host, endpoint, targets).await else {
+    let (latest, probed_res) = join2(
+        fetch_all_latest(host, targets, force),
+        probe_proxy_versions(host, endpoint, targets),
+    )
+    .await;
+    let Ok(probed) = probed_res else {
         return false;
     };
     merge_probed_statuses(host, &endpoint.host_id, &probed.versions, &latest)
@@ -238,20 +242,22 @@ pub(crate) async fn check_versions<H: Host>(
 ) -> Result<Vec<AcpHarnessVersionStatus>, HostError> {
     let cfg = load_config(host).await?;
     let targets = select_check_targets(host, &cfg, req.harness_id.as_deref()).await?;
-    let latest = fetch_all_latest(host, &targets, req.force).await;
     if targets.is_empty() {
         return Ok(load_version_statuses(host, &cfg.active_host_id).await);
     }
     let body = AcpProxyVersionsCheckReq {
         harnesses: targets.clone(),
     };
-    let (endpoint, probed): (AcpHostEndpoint, AcpProxyVersionsCheckRes) =
-        post_proxy_json_with_retry(
+    let (latest, probe_res) = join2(
+        fetch_all_latest(host, &targets, req.force),
+        post_proxy_json_with_retry::<_, _, AcpProxyVersionsCheckRes>(
             host,
             &cfg,
             ProxyCall::new("/v1/versions/check", &body),
-        )
-        .await?;
+        ),
+    )
+    .await;
+    let (endpoint, probed) = probe_res?;
     merge_probed_statuses(host, &endpoint.host_id, &probed.versions, &latest).await?;
     let _ = emit_updated(host).await;
     Ok(load_version_statuses(host, &endpoint.host_id).await)
@@ -655,11 +661,51 @@ async fn fetch_all_latest<H: Host>(
     harnesses: &[AcpHarnessProfile],
     force: bool,
 ) -> BTreeMap<String, Option<String>> {
+    let now = now_epoch_ms();
+    let mut cache = load_latest_map(host).await;
     let mut out = BTreeMap::new();
+    let mut to_fetch = Vec::new();
     for harness in harnesses {
-        let ver = fetch_latest_version(host, harness, force).await;
-        out.insert(harness.id.clone(), ver);
+        let Some(source) = harness
+            .update
+            .as_ref()
+            .and_then(|spec| spec.latest_source.as_ref())
+        else {
+            out.insert(harness.id.clone(), None);
+            continue;
+        };
+        if !force
+            && let Some(entry) = cache.get(&harness.id)
+            && is_latest_fresh(entry, now)
+        {
+            out.insert(
+                harness.id.clone(),
+                entry.version.clone().or_else(|| entry.last_known.clone()),
+            );
+            continue;
+        }
+        to_fetch.push((harness.id.clone(), source));
     }
+    if to_fetch.is_empty() {
+        return out;
+    }
+    let futures: Vec<_> = to_fetch
+        .iter()
+        .map(|(_, source)| query_latest_source(host, source))
+        .collect();
+    let fetched_all = join_all(futures).await;
+    for ((harness_id, _), fetched) in to_fetch.into_iter().zip(fetched_all) {
+        let prev_known = cache.get(&harness_id).and_then(|e| e.last_known.clone());
+        let next = CachedLatestVersion {
+            version: fetched.clone(),
+            fetched_at_ms: now,
+            last_known: fetched.or(prev_known),
+        };
+        let resolved = next.version.clone().or_else(|| next.last_known.clone());
+        cache.insert(harness_id.clone(), next);
+        out.insert(harness_id, resolved);
+    }
+    let _ = store::put(host, NAMESPACE, LATEST_VERSIONS_KEY, &cache).await;
     out
 }
 

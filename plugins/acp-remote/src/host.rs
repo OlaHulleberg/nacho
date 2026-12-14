@@ -122,6 +122,15 @@ pub(crate) async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Ou
     .await
 }
 
+pub(crate) async fn join3<A: Future, B: Future, C: Future>(
+    a: A,
+    b: B,
+    c: C,
+) -> (A::Output, B::Output, C::Output) {
+    let (out_a, (out_b, out_c)) = join2(a, join2(b, c)).await;
+    (out_a, out_b, out_c)
+}
+
 enum JoinSlot<F: Future> {
     Pending(Pin<Box<F>>),
     Done(Option<F::Output>),

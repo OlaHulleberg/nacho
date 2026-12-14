@@ -59,6 +59,7 @@ pub(super) fn allowed(service: &str, method: &str) -> bool {
                 | "disconnect_integration"
                 | "refresh_models"
                 | "list_models"
+                | "list_models_batch"
                 | "check_versions"
                 | "update_harness"
                 | "update_all_harnesses"
@@ -89,6 +90,25 @@ pub(super) fn allowed(service: &str, method: &str) -> bool {
                 | "save_saved_snapshot"
                 | "restore_saved_snapshot"
         ),
+        _ => false,
+    }
+}
+
+pub(super) fn include_acp_projection(service: &str, method: &str, requested: bool) -> bool {
+    if !requested {
+        return false;
+    }
+    match service {
+        services::ACP_REMOTE => !matches!(
+            method,
+            "list"
+                | "list_models"
+                | "list_models_batch"
+                | "read_usage_limits"
+                | "auth_status"
+                | "list_integrations"
+        ),
+        ACP_UI | HARNESS_UPDATES => true,
         _ => false,
     }
 }
@@ -142,5 +162,41 @@ mod tests {
             ),
             json!({"endpoint_url":null,"ok":true})
         );
+    }
+
+    #[test]
+    fn allows_list_models_batch_and_skips_projection_on_readonly_calls() {
+        assert!(allowed(services::ACP_REMOTE, "list_models_batch"));
+        assert!(blocked(
+            services::ACP_REMOTE,
+            "list_models_batch",
+            &Value::Null,
+            true
+        ));
+        for method in [
+            "list",
+            "list_models",
+            "list_models_batch",
+            "read_usage_limits",
+            "auth_status",
+            "list_integrations",
+        ] {
+            assert!(
+                !include_acp_projection(services::ACP_REMOTE, method, true),
+                "{method} must skip ACP projection overhead"
+            );
+        }
+        for (service, method) in [
+            (services::ACP_REMOTE, "check_health"),
+            (services::ACP_REMOTE, "check_versions"),
+            (services::ACP_REMOTE, "start_auth"),
+            (services::ACP_REMOTE, "set_config"),
+            (ACP_UI, "ui_action"),
+            (HARNESS_UPDATES, "apply"),
+        ] {
+            assert!(include_acp_projection(service, method, true));
+            assert!(!include_acp_projection(service, method, false));
+        }
+        assert!(!include_acp_projection(HOST, "refresh", true));
     }
 }
