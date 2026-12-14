@@ -14,10 +14,7 @@ use crate::lineage;
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
 
-pub(crate) async fn load_status<H: Host>(host: &H, session_id: Option<&str>) -> ComputeStatus {
-    let Some(session_id) = session_id else {
-        return ComputeStatus::default();
-    };
+pub(crate) async fn load_status_live<H: Host>(host: &H, session_id: &str) -> ComputeStatus {
     let req = ComputeSessionReq {
         session_id: session_id.to_owned(),
     };
@@ -53,7 +50,7 @@ pub(crate) async fn pull_changes<H: Host>(
     call_json(host, services::RUNTIMES, "pull_changes", &req).await
 }
 
-pub(crate) async fn remote_git_status<H: Host>(host: &H, session_id: &str) -> GitStatusRes {
+pub(crate) async fn remote_git_status_live<H: Host>(host: &H, session_id: &str) -> GitStatusRes {
     let req = ComputeSessionReq {
         session_id: session_id.to_owned(),
     };

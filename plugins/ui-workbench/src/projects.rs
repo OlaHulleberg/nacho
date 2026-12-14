@@ -4,56 +4,64 @@ use nacho_contracts::projects::{
     GetSessionProjectReq, GitDiffRes, GitStatusRes, ListProjectsRes, LocalFileEntry,
     LocalFsListRes, LocalFsReadRes, ProjectInfo, SessionProjectRes,
 };
+use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::services;
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde_json::{Value, json};
 
-use crate::host::{Host, call_json};
+use crate::host::{Host, call_json, decode};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProjectView {
     pub active: Option<ProjectInfo>,
 }
 
-pub(crate) async fn load<H: Host>(host: &H, session_id: Option<&str>) -> ProjectView {
-    let active = match session_id {
-        Some(session_id) => session_project(host, session_id).await,
-        None => list_active(host).await.active,
-    };
-    ProjectView { active }
+pub(crate) fn load_call(session_id: Option<&str>) -> ParallelCall {
+    match session_id {
+        Some(session_id) => ParallelCall {
+            service: services::PROJECTS.to_owned(),
+            method: "get_session_project".to_owned(),
+            input: json!(GetSessionProjectReq {
+                session_id: session_id.to_owned(),
+            }),
+        },
+        None => ParallelCall {
+            service: services::PROJECTS.to_owned(),
+            method: "list".to_owned(),
+            input: Value::Null,
+        },
+    }
 }
 
-async fn session_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
-    let request = GetSessionProjectReq {
-        session_id: session_id.to_owned(),
-    };
-    call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &request)
-        .await
-        .ok()
-        .and_then(|response| response.project)
-}
-
-async fn list_active<H: Host>(host: &H) -> ProjectView {
-    let Ok(list) = call_json::<_, _, ListProjectsRes>(
-        host,
-        services::PROJECTS,
-        "list",
-        &Value::Null,
-    )
-    .await
-    else {
+pub(crate) fn parse_loaded(session_id: Option<&str>, raw: Option<Value>) -> ProjectView {
+    let Some(raw) = raw else {
         return ProjectView::default();
     };
-    let active = list
-        .active_project_id
-        .as_deref()
-        .and_then(|id| list.projects.iter().find(|project| project.id == id))
-        .cloned();
+    let active = match session_id {
+        Some(_) => decode::<SessionProjectRes>(raw)
+            .ok()
+            .and_then(|response| response.project),
+        None => decode::<ListProjectsRes>(raw).ok().and_then(|list| {
+            list.active_project_id
+                .as_deref()
+                .and_then(|id| list.projects.iter().find(|project| project.id == id))
+                .cloned()
+        }),
+    };
     ProjectView { active }
 }
 
-pub(crate) async fn git_status<H: Host>(host: &H, project: &ProjectInfo) -> Option<GitStatusRes> {
-    let request = json!({ "project_id": &project.id });
+pub(crate) async fn load<H: Host>(host: &H, session_id: Option<&str>) -> ProjectView {
+    let call = load_call(session_id);
+    let raw = host.call(&call.service, &call.method, call.input).await.ok();
+    parse_loaded(session_id, raw)
+}
+
+pub(crate) async fn git_status_by_id<H: Host>(
+    host: &H,
+    project_id: &str,
+) -> Option<GitStatusRes> {
+    let request = json!({ "project_id": project_id });
     call_json::<_, _, GitStatusRes>(host, services::PROJECTS, "git_status", &request)
         .await
         .ok()

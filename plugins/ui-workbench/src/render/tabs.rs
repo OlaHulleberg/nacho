@@ -25,6 +25,12 @@ pub(super) fn header(
         tab(studio, "files", "folder", "Files".into()),
         tab(studio, "agents", "bot", counted("Agents", active_agents)),
     ];
+    let refresh = Action::new("workbench-refresh", SERVICE, "refresh")
+        .icon("refresh-cw")
+        .tooltip("Refresh Workbench")
+        .variant(ButtonVariant::Icon)
+        .payload(json!({ "session_id": studio.selected_session_id }))
+        .build();
     let close = Action::new("workbench-close", "service.ui.shell", "close_drawer")
         .icon("x")
         .tooltip("Close Workbench")
@@ -38,7 +44,7 @@ pub(super) fn header(
             align: Some(Align::Center),
             ..NodeStyle::default()
         },
-        vec![segments(tabs), close],
+        vec![segments(tabs), refresh, close],
     )];
     for group in extra_tabs.chunks(3) {
         let buttons = group

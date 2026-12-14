@@ -1,10 +1,12 @@
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
 
+use crate::cache;
 use crate::compute;
 use crate::host::{Host, HostError, call_void, decode, encode};
-use crate::manifest::{ID, SERVICE};
-use crate::render;
+use crate::manifest::{ID, REFRESH_TOPIC, SERVICE, SLOT_ID};
+use crate::projects;
+use crate::render::{self, LoadMode};
 use crate::state::{self, CHAT};
 
 pub(crate) const PRIORITY: i32 = 100;
@@ -14,11 +16,27 @@ pub(crate) async fn mount<H: Host>(host: &H, scoped_invalidation: bool) -> Resul
         "id": "nacho.ui.workbench.right-drawer",
         "plugin_id": ID,
         "service": SERVICE,
-        "slot": "right_drawer",
+        "slot": SLOT_ID,
         "priority": PRIORITY,
         "scoped_invalidation": scoped_invalidation
     });
     let _ = call_void(host, "service.ui.shell", "register_slot_provider", &request).await;
+    Ok(())
+}
+
+pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    cache::cancel_timers(host).await;
+    Ok(())
+}
+
+pub(crate) async fn handle_event<H: Host>(
+    host: &H,
+    topic: &str,
+    payload: Value,
+) -> Result<(), HostError> {
+    if topic == REFRESH_TOPIC {
+        return cache::handle_refresh_event(host, payload).await;
+    }
     Ok(())
 }
 
@@ -32,10 +50,21 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
-        "render_ui" => render::render(host).await,
+        "render_ui" => {
+            let mode = if is_forced(&input) {
+                LoadMode::Force
+            } else {
+                LoadMode::Swr
+            };
+            render::render(host, mode).await
+        }
         "ui_action" => ui_action(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
+}
+
+fn is_forced(input: &Value) -> bool {
+    input["force"] == true || input["refresh"] == true || input["force_refresh"] == true
 }
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
@@ -47,9 +76,20 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "show_all_previous_agents" => show_all_previous_agents(host).await?,
         "sleep_compute" => sleep_compute(host, &request.payload).await?,
         "pull_changes" => pull_changes(host, &request.payload).await?,
+        "refresh" | "refresh_workbench" => refresh_workbench(host, &request.payload).await?,
         other => failed(format!("unsupported action {other}")),
     };
     encode(&response)
+}
+
+async fn refresh_workbench<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    let studio = state::load(host).await?;
+    if !studio.accepts(payload) {
+        return Ok(stale());
+    }
+    let view = projects::load(host, studio.selected_session_id.as_deref()).await;
+    cache::force_refresh(host, &studio, &view).await?;
+    Ok(done(json!({ "refreshed": true })))
 }
 
 async fn toggle_previous_agents<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
@@ -130,6 +170,9 @@ async fn sleep_compute<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
     let sandbox = payload["sandbox"].as_bool().unwrap_or_default();
     match compute::sleep(host, &session_id, sandbox).await {
         Ok(status) => {
+            if !sandbox {
+                cache::put_entry(host, &cache::compute_key(&session_id), &status).await;
+            }
             state::emit_updated(host).await?;
             Ok(done(json!({ "state": status.state })))
         }
@@ -147,6 +190,11 @@ async fn pull_changes<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes,
     };
     match compute::pull_changes(host, &session_id).await {
         Ok(res) => {
+            cache::invalidate_session(host, &session_id).await;
+            let view = projects::load(host, Some(&session_id)).await;
+            if let Some(project) = view.active.as_ref() {
+                cache::invalidate_project(host, &project.id).await;
+            }
             state::emit_updated(host).await?;
             Ok(UiActionRes {
                 ok: true,

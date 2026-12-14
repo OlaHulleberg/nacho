@@ -21,7 +21,12 @@ pub(super) async fn panel<H: Host>(
         )];
     };
     let Some(status) = ctx.status() else {
-        return vec![hint("Unable to load workspace changes.")];
+        let message = if ctx.git_loading {
+            "Loading workspace changes..."
+        } else {
+            "Unable to load workspace changes."
+        };
+        return vec![hint(message)];
     };
     if !status.is_repo && status.files.is_empty() {
         return vec![hint("This workspace is not a Git repository.")];

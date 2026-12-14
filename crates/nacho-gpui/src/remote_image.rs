@@ -234,6 +234,19 @@ pub fn render_image_node(
         };
         return wrap_image(rctx, &spec, image, el.into_any_element());
     }
+    if hint.is_none()
+        && let ImageSourceSpec::Asset { name } = source
+        && name == "nacho-spinner"
+    {
+        let size = px(f32::from(width.or(*height).unwrap_or(20).max(14)));
+        return crate::render_anim::mount_spinner_leaf(
+            rctx,
+            SharedString::from(format!("img-spinner-{id}-{path}")),
+            size,
+            None,
+            rctx.palette.muted,
+        );
+    }
     let state = resolve_image_source(rctx, &spec, source);
     match state {
         RemoteImageState::Ready(image) => render_ready_image(rctx, &spec, image),

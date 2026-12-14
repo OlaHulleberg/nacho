@@ -1,5 +1,7 @@
+mod leaf;
 mod offset;
 
+pub use leaf::{REPEAT_MAX_FPS, mount_spin_icon_leaf, mount_spinner_leaf};
 pub use offset::{column_transition, transition};
 
 use std::time::{Duration, Instant};
@@ -166,7 +168,7 @@ fn build_gpui_animation(spec: &AnimationSpec) -> Animation {
     let duration = Duration::from_millis(u64::from(millis));
     let mut anim = Animation::new(duration);
     if spec.repeat {
-        anim = anim.repeat();
+        anim = anim.repeat().with_max_fps(REPEAT_MAX_FPS);
     }
     match spec.easing {
         AnimationEasing::Linear => anim.with_easing(linear),
@@ -233,6 +235,7 @@ mod tests {
         let anim = build_gpui_animation(&spec);
         assert_eq!(anim.duration, Duration::from_millis(16));
         assert!(!anim.oneshot);
+        assert_eq!(anim.max_fps, Some(REPEAT_MAX_FPS));
     }
 
     #[test]

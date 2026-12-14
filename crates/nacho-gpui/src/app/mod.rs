@@ -13,8 +13,8 @@ use std::sync::atomic::AtomicU64;
 
 use gpui::{
     AppContext as _, Context, Entity, FocusHandle, FontWeight, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, Styled as _,
-    Window, WindowDecorations, div, img, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, RenderImage,
+    Styled as _, Window, WindowDecorations, div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState, TextareaState};
@@ -148,6 +148,7 @@ pub struct NachoApp {
     pub split_ratios: HashMap<String, f32>,
     pub logo_image: Arc<Image>,
     pub spinner_image: Arc<Image>,
+    pub spinner_frames: Option<Arc<RenderImage>>,
     pub text_inputs: HashMap<String, Entity<InputState>>,
     pub masked_text_inputs: HashSet<String>,
     pub activity: crate::atlas::Activity,
@@ -179,7 +180,7 @@ pub struct NachoApp {
     notify_tx: mpsc::UnboundedSender<RefreshSignal>,
     snapshot_gen: Arc<AtomicU64>,
     applied_gen: u64,
-    action_in_flight: Arc<AtomicU64>,
+    synced_version: Arc<AtomicU64>,
     pub pending_actions: HashSet<String>,
     pub live_pending_actions: HashSet<String>,
     pub toasts: Vec<ToastItem>,
@@ -210,12 +211,10 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (logo_image, spinner_image) = load_brand_images();
+        let (logo_image, spinner_image, spinner_frames) = load_brand_images();
         let (transport, fallback_endpoint_input, ws_target_tx) =
             setup_mode_transport(&runtime, launch_mode, notify_tx, window, cx);
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-        let palette = NachoPalette::for_mode(NachoThemeMode::Dark);
+        let (focus_handle, palette) = init_focus_and_palette(window, cx);
         Self {
             runtime,
             launch_mode: launch_mode.clone(),
@@ -233,6 +232,7 @@ impl NachoApp {
             split_ratios: HashMap::new(),
             logo_image,
             spinner_image,
+            spinner_frames,
             text_inputs: HashMap::new(),
             masked_text_inputs: HashSet::new(),
             activity: Default::default(),
@@ -264,13 +264,22 @@ impl NachoApp {
             notify_tx: notify_tx.clone(),
             snapshot_gen: Arc::new(AtomicU64::new(0)),
             applied_gen: 0,
-            action_in_flight: Arc::new(AtomicU64::new(0)),
+            synced_version: Arc::new(AtomicU64::new(0)),
             pending_actions: HashSet::new(),
             live_pending_actions: HashSet::new(),
             toasts: Vec::new(),
             next_toast_id: 1,
         }
     }
+}
+
+fn init_focus_and_palette(
+    window: &mut Window,
+    cx: &mut Context<NachoApp>,
+) -> (FocusHandle, NachoPalette) {
+    let focus_handle = cx.focus_handle();
+    focus_handle.focus(window, cx);
+    (focus_handle, NachoPalette::for_mode(NachoThemeMode::Dark))
 }
 
 pub fn resolve_theme_mode(snapshot: &UiSnapshot) -> NachoThemeMode {
@@ -280,7 +289,7 @@ pub fn resolve_theme_mode(snapshot: &UiSnapshot) -> NachoThemeMode {
     }
 }
 
-fn load_brand_images() -> (Arc<Image>, Arc<Image>) {
+fn load_brand_images() -> (Arc<Image>, Arc<Image>, Option<Arc<RenderImage>>) {
     let logo = Arc::new(Image::from_bytes(
         ImageFormat::Png,
         NACHO_LOGO_BYTES.to_vec(),
@@ -289,7 +298,10 @@ fn load_brand_images() -> (Arc<Image>, Arc<Image>) {
         ImageFormat::Webp,
         NACHO_SPINNER_BYTES.to_vec(),
     ));
-    (logo, spinner)
+    let spinner_frames = spinner
+        .to_image_data(gpui::SvgRenderer::new(Arc::new(())))
+        .ok();
+    (logo, spinner, spinner_frames)
 }
 
 fn format_text_view_content(raw_text: &str, is_markdown: bool) -> std::borrow::Cow<'_, str> {

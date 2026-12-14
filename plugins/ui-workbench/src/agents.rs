@@ -6,7 +6,9 @@ pub(crate) use icons::AgentIcons;
 use nacho_contracts::orchestration::{
     DelegatedTask, ListTasksReq, ListTasksRes, TaskRole, WorkState,
 };
+use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::services;
+use nacho_contracts::session::{ListSessionsRes, SessionMeta};
 use nacho_contracts::swarm::{
     ListSwarmsRes, SwarmBoard, SwarmMember, SwarmMemberState, SwarmMessage, SwarmReadReq,
     SwarmReadRes,
@@ -17,7 +19,7 @@ use nacho_contracts::ui::{
 };
 use serde_json::{Value, json};
 
-use crate::host::{Host, call_json};
+use crate::host::{Host, call_json, decode};
 use crate::lineage::{self, LineageView};
 use crate::manifest::ID;
 use crate::nodes::{self, Action};
@@ -40,11 +42,36 @@ impl AgentsView {
     }
 }
 
-pub(crate) async fn load<H: Host>(host: &H, studio: &StudioState) -> AgentsView {
-    let sessions = lineage::load_sessions(host).await;
+pub(crate) fn sessions_call() -> ParallelCall {
+    ParallelCall {
+        service: services::SESSION.to_owned(),
+        method: "list_sessions".to_owned(),
+        input: Value::Null,
+    }
+}
+
+pub(crate) fn tasks_call() -> ParallelCall {
+    ParallelCall {
+        service: services::ORCHESTRATION.to_owned(),
+        method: "list_tasks".to_owned(),
+        input: json!(ListTasksReq {
+            parent_session_id: None,
+        }),
+    }
+}
+
+pub(crate) async fn load_from_batch<H: Host>(
+    host: &H,
+    studio: &StudioState,
+    raw_sessions: Option<Value>,
+    raw_tasks: Option<Value>,
+) -> AgentsView {
+    let sessions: Vec<SessionMeta> = raw_sessions
+        .and_then(|v| decode::<ListSessionsRes>(v).ok())
+        .map_or_else(Vec::new, |r| r.sessions);
     let selected = studio.selected_session_id.as_deref();
     let scope = selected.map(|id| lineage::root_of(id, &sessions));
-    let tasks = load_tasks(host, scope).await;
+    let tasks = filter_tasks(raw_tasks, scope);
     let (board, messages) = load_swarm(host, selected, scope).await;
     let mut active = active_sessions(&tasks, board.as_ref());
     let lineage = lineage::load(host, studio, &sessions, &active).await;
@@ -59,6 +86,19 @@ pub(crate) async fn load<H: Host>(host: &H, studio: &StudioState) -> AgentsView 
     };
     view.icons = icons::load(host, &view, studio.drawer_is("agents")).await;
     view
+}
+
+fn filter_tasks(raw_tasks: Option<Value>, session_id: Option<&str>) -> Vec<DelegatedTask> {
+    let Some(res) = raw_tasks.and_then(|v| decode::<ListTasksRes>(v).ok()) else {
+        return Vec::new();
+    };
+    let Some(selected) = session_id else {
+        return res.tasks;
+    };
+    res.tasks
+        .into_iter()
+        .filter(|task| task.parent_session_id == selected || task.child_session_id == selected)
+        .collect()
 }
 
 fn active_sessions(tasks: &[DelegatedTask], board: Option<&SwarmBoard>) -> BTreeSet<String> {
@@ -77,24 +117,6 @@ fn active_sessions(tasks: &[DelegatedTask], board: Option<&SwarmBoard>) -> BTree
         .filter(|m| !m.is_coordinator && m.state == SwarmMemberState::Working)
         .map(|m| m.session_id.clone());
     tasks.chain(workers).collect()
-}
-
-async fn load_tasks<H: Host>(host: &H, session_id: Option<&str>) -> Vec<DelegatedTask> {
-    let req = ListTasksReq {
-        parent_session_id: None,
-    };
-    let Ok(res) =
-        call_json::<_, _, ListTasksRes>(host, services::ORCHESTRATION, "list_tasks", &req).await
-    else {
-        return Vec::new();
-    };
-    let Some(selected) = session_id else {
-        return res.tasks;
-    };
-    res.tasks
-        .into_iter()
-        .filter(|task| task.parent_session_id == selected || task.child_session_id == selected)
-        .collect()
 }
 
 async fn load_swarm<H: Host>(

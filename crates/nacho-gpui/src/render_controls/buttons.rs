@@ -210,12 +210,8 @@ pub(super) fn render_action_button(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, 
     let pending = *loading || rctx.app.pending_actions.contains(id.as_str());
     let px_size = if *variant == ButtonVariant::CompactIcon { 12. } else { 14. };
     if pending {
-        el = el.child(
-            img(rctx.app.spinner_image.clone())
-                .id(SharedString::from(format!("act-spin-{id}-{path}")))
-                .size(px(px_size))
-                .flex_shrink_0(),
-        );
+        let key = SharedString::from(format!("act-spin-{id}-{path}"));
+        el = el.child(crate::render_anim::mount_spinner_leaf(rctx, key, px(px_size), None, style.icon_fg));
     } else if let Some(icon_name) = icon {
         el = el.child(action_button_icon(icon_name, px_size, style.icon_fg, style.hover_fg, hover_group));
     }
@@ -402,18 +398,20 @@ fn circle_action_colors(is_stop: bool, disabled: bool, palette: NachoPalette) ->
 }
 
 fn circle_glyph(
-    rctx: &RenderCtx<'_, '_>,
+    rctx: &mut RenderCtx<'_, '_>,
     spin_id: SharedString,
     icon_name: &str,
     size_px: f32,
     icon_color: Option<Hsla>,
 ) -> AnyElement {
     match icon_color {
-        None => img(rctx.app.spinner_image.clone())
-            .id(spin_id)
-            .size(px(size_px))
-            .flex_shrink_0()
-            .into_any_element(),
+        None => crate::render_anim::mount_spinner_leaf(
+            rctx,
+            spin_id,
+            px(size_px),
+            None,
+            rctx.palette.muted,
+        ),
         Some(color) => render_ui_icon(icon_name, size_px, color),
     }
 }

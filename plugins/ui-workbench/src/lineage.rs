@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use nacho_contracts::services;
-use nacho_contracts::session::{ListSessionsRes, SessionMeta};
+use nacho_contracts::session::SessionMeta;
 use nacho_contracts::storage::{KvListReq, KvListRes};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
@@ -79,12 +79,6 @@ pub(crate) async fn load<H: Host>(
         }
     }
     view
-}
-
-pub(crate) async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
-    call_json::<_, _, ListSessionsRes>(host, services::SESSION, "list_sessions", &Value::Null)
-        .await
-        .map_or_else(|_| Vec::new(), |response| response.sessions)
 }
 
 async fn load_running<H: Host>(host: &H, sessions: &[SessionMeta]) -> BTreeMap<String, u64> {

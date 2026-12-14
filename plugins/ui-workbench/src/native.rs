@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
-use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
+use crate::manifest::{ID, PROVIDES, REFRESH_TOPIC, REQUIRES, SERVICE, VERSION};
 
 pub struct WorkbenchNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -86,6 +86,7 @@ impl PluginInstance for WorkbenchNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(SERVICE)?;
+            let _ = ctx.subscribe(REFRESH_TOPIC)?;
             let host = ContextHost { ctx: ctx.clone() };
             api::mount(&host, true).await.map_err(kernel_error)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
@@ -95,7 +96,15 @@ impl PluginInstance for WorkbenchNativePlugin {
 
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
+            let ctx = self
+                .ctx
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some(ctx) = ctx {
+                let host = ContextHost { ctx };
+                let _ = api::unmount(&host).await;
+            }
             Ok(())
         })
     }
@@ -114,6 +123,22 @@ impl PluginInstance for WorkbenchNativePlugin {
                 .await
                 .map_err(kernel_error)?;
             Payload::json(&output)
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        let topic = topic.to_owned();
+        Box::pin(async move {
+            let ctx = self.context()?;
+            let host = ContextHost { ctx };
+            let value = request_json(&data)?;
+            api::handle_event(&host, &topic, value)
+                .await
+                .map_err(kernel_error)
         })
     }
 }

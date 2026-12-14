@@ -96,7 +96,7 @@ fn render_shortcut_badge(hint: &str, palette: NachoPalette) -> AnyElement {
         .bg(palette.panel)
         .border_1()
         .border_color(palette.border)
-        .font_family("monospace")
+        .font_family(crate::theme::ui_mono())
         .text_xs()
         .text_color(palette.muted)
         .flex_shrink_0()
