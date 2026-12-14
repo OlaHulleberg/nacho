@@ -26,6 +26,7 @@ pub(crate) async fn begin(State(state): State<ProxyState>, headers: HeaderMap) -
     if state.busy().await {
         return StatusCode::CONFLICT.into_response();
     }
+    state.standby_procs.evict_all().await;
     *task = Some(tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(60)).await;
         drop(guard);

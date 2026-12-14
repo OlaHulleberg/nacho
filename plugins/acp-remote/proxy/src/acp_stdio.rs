@@ -1,18 +1,26 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nacho_contracts::acp_remote::{AcpDiscoveredCatalog, AcpHarnessProfile, AcpProxyTurnReq};
+use nacho_contracts::acp_remote::{
+    AcpDiscoveredCatalog, AcpHarnessProfile, AcpMcpDelivery, AcpProxyTurnReq,
+};
 use nacho_contracts::llm::PermissionMode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+use crate::standby_pool::{
+    StandbyKeyInput, StandbyLaunchSpec, StandbyProtocol, build_standby_identity, current_cwd,
+};
 use crate::state::{ProxyState, WarmAcpProcess, render_template};
 
 const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 45;
 const DEFAULT_PROMPT_IDLE_TIMEOUT_SECS: u64 = 300;
+const EPHEMERAL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct TurnIo<'a> {
     proc: WarmAcpProcess,
@@ -40,6 +48,7 @@ impl AcpReplyErr {
 }
 
 enum AttemptErr {
+    StandbyBroken(String),
     Retryable(String),
     Final(String),
     Cancelled,
@@ -48,10 +57,17 @@ enum AttemptErr {
 impl AttemptErr {
     fn into_message(self) -> String {
         match self {
-            Self::Retryable(msg) | Self::Final(msg) => msg,
+            Self::StandbyBroken(msg) | Self::Retryable(msg) | Self::Final(msg) => msg,
             Self::Cancelled => "turn cancelled".to_owned(),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcpProcessOrigin {
+    SessionWarm,
+    Standby,
+    Cold,
 }
 
 fn env_timeout(name: &str, default_secs: u64) -> Duration {
@@ -102,15 +118,27 @@ pub(crate) async fn run_acp_stdio_with_timeouts(
     mut cancel_rx: oneshot::Receiver<()>,
     timeouts: AcpTimeouts,
 ) -> Result<String, String> {
-    let handshake = timeouts.handshake;
-    let prompt_idle = timeouts.prompt_idle;
-    match run_acp_attempt(state, req, tx, &mut cancel_rx, AcpAttemptCfg {
+    let initial = run_acp_attempt(state, req, tx, &mut cancel_rx, AcpAttemptCfg {
         allow_warm: !req.ephemeral,
-        handshake,
-        prompt_idle,
+        allow_standby: true,
+        handshake: timeouts.handshake,
+        prompt_idle: timeouts.prompt_idle,
     })
-    .await
-    {
+    .await;
+    let after_standby = match initial {
+        Ok(answer) => return Ok(answer),
+        Err(AttemptErr::StandbyBroken(_)) => {
+            run_acp_attempt(state, req, tx, &mut cancel_rx, AcpAttemptCfg {
+                allow_warm: false,
+                allow_standby: false,
+                handshake: timeouts.handshake,
+                prompt_idle: timeouts.prompt_idle,
+            })
+            .await
+        }
+        other => other,
+    };
+    match after_standby {
         Ok(answer) => Ok(answer),
         Err(AttemptErr::Retryable(_)) if !req.ephemeral => {
             state.clear_external_id(&req.session_id).await;
@@ -120,8 +148,9 @@ pub(crate) async fn run_acp_stdio_with_timeouts(
             }));
             run_acp_attempt(state, req, tx, &mut cancel_rx, AcpAttemptCfg {
                 allow_warm: false,
-                handshake,
-                prompt_idle,
+                allow_standby: false,
+                handshake: timeouts.handshake,
+                prompt_idle: timeouts.prompt_idle,
             })
             .await
             .map_err(AttemptErr::into_message)
@@ -132,8 +161,18 @@ pub(crate) async fn run_acp_stdio_with_timeouts(
 
 struct AcpAttemptCfg {
     allow_warm: bool,
+    allow_standby: bool,
     handshake: Duration,
     prompt_idle: Duration,
+}
+
+struct AcpAcquireCtx<'a> {
+    req: &'a AcpProxyTurnReq,
+    desired_args: &'a [String],
+    match_key: &'a str,
+    standby_spec: Option<&'a StandbyLaunchSpec>,
+    allow_warm: bool,
+    allow_standby: bool,
 }
 
 async fn run_acp_attempt(
@@ -145,7 +184,16 @@ async fn run_acp_attempt(
 ) -> Result<String, AttemptErr> {
     let desired_args = full_args(&req.harness);
     let match_key = acp_match_key(req, &desired_args);
-    let proc = acquire_acp_process(state, req, desired_args, match_key, cfg.allow_warm).await?;
+    let standby_spec = build_acp_standby_spec(req, &desired_args, &match_key, cfg.handshake);
+    let ctx = AcpAcquireCtx {
+        req,
+        desired_args: &desired_args,
+        match_key: &match_key,
+        standby_spec: standby_spec.as_ref(),
+        allow_warm: cfg.allow_warm,
+        allow_standby: cfg.allow_standby,
+    };
+    let (proc, origin) = acquire_acp_process(state, &ctx).await?;
     let mut io = TurnIo {
         proc,
         tx,
@@ -155,32 +203,120 @@ async fn run_acp_attempt(
         handshake_timeout: cfg.handshake,
         prompt_idle_timeout: cfg.prompt_idle,
     };
-    if io.proc.next_rpc_id == 1 {
-        let _ = tx.send(json!({
-            "type": "status",
-            "detail": format!("Initializing {}...", req.harness.label),
-        }));
-        let init_id = io.proc.next_id();
-        if let Err(err) = send_rpc(&mut io.proc.stdin, init_id, "initialize", init_params()).await {
-            let detail = exit_detail(&mut io.proc).await.unwrap_or(err);
-            return Err(AttemptErr::Retryable(detail));
+    if let Err(err) = ensure_acp_initialized(state, req, &mut io, origin, standby_spec).await {
+        io.proc.kill_and_reap().await;
+        return Err(err);
+    }
+    let (ext_id, live_modes) = match ensure_acp_session(state, req, &mut io).await {
+        Ok(session) => session,
+        Err(AttemptErr::Retryable(msg)) if origin == AcpProcessOrigin::Standby => {
+            io.proc.kill_and_reap().await;
+            return Err(AttemptErr::StandbyBroken(msg));
         }
-        let _ = read_until_id(&mut io, init_id, "ACP initialize")
-            .await
-            .map_err(AcpReplyErr::into_attempt_err)?;
-    }
-
-    let (ext_id, live_modes) = ensure_acp_session(state, req, &mut io).await?;
+        Err(err) => {
+            io.proc.kill_and_reap().await;
+            return Err(err);
+        }
+    };
     let result = prompt_session(req, &ext_id, &live_modes, &mut io).await;
-    if req.ephemeral && !matches!(result, Err(AttemptErr::Cancelled)) {
-        let cleanup = try_rpc_call(&mut io, "session/delete", json!({"sessionId": ext_id}));
-        let _ = tokio::time::timeout(Duration::from_millis(500), cleanup).await;
-        let _ = io.proc.child.kill().await;
-    } else if result.is_ok() {
-        io.proc.open_session_id = Some(ext_id);
-        state.put_warm_acp(&req.session_id, io.proc).await;
-    }
+    finish_acp_turn(state, req, io.proc, ext_id, &result).await;
     result
+}
+
+async fn ensure_acp_initialized(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    io: &mut TurnIo<'_>,
+    origin: AcpProcessOrigin,
+    standby_spec: Option<StandbyLaunchSpec>,
+) -> Result<(), AttemptErr> {
+    if io.proc.next_rpc_id != 1 {
+        return Ok(());
+    }
+    let _ = io.tx.send(json!({
+        "type": "status",
+        "detail": format!("Initializing {}...", req.harness.label),
+    }));
+    let init_id = io.proc.next_id();
+    if let Err(err) = send_rpc(&mut io.proc.stdin, init_id, "initialize", init_params()).await {
+        let detail = exit_detail(&mut io.proc).await.unwrap_or(err);
+        return Err(AttemptErr::Retryable(detail));
+    }
+    let _ = read_until_id(io, init_id, "ACP initialize")
+        .await
+        .map_err(AcpReplyErr::into_attempt_err)?;
+    if origin == AcpProcessOrigin::Cold
+        && let Some(spec) = standby_spec
+    {
+        state.standby_procs.schedule_replenish(spec).await;
+    }
+    Ok(())
+}
+
+async fn finish_acp_turn(
+    state: &ProxyState,
+    req: &AcpProxyTurnReq,
+    mut proc: WarmAcpProcess,
+    ext_id: String,
+    result: &Result<String, AttemptErr>,
+) {
+    if req.ephemeral {
+        if matches!(result, Err(AttemptErr::Cancelled)) {
+            proc.kill_and_reap().await;
+        } else {
+            spawn_ephemeral_cleanup(proc, ext_id);
+        }
+    } else if result.is_ok() {
+        proc.open_session_id = Some(ext_id);
+        state.put_warm_acp(&req.session_id, proc).await;
+    } else {
+        proc.kill_and_reap().await;
+    }
+}
+
+fn spawn_ephemeral_cleanup(mut proc: WarmAcpProcess, ext_id: String) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(
+            EPHEMERAL_CLEANUP_TIMEOUT,
+            cleanup_ephemeral_session(&mut proc, &ext_id),
+        )
+        .await;
+        proc.kill_and_reap().await;
+    });
+}
+
+async fn cleanup_ephemeral_session(proc: &mut WarmAcpProcess, ext_id: &str) {
+    let close_id = proc.next_id();
+    if send_rpc(
+        &mut proc.stdin,
+        close_id,
+        "session/close",
+        json!({ "sessionId": ext_id }),
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+    let del_id = proc.next_id();
+    if send_rpc(
+        &mut proc.stdin,
+        del_id,
+        "session/delete",
+        json!({ "sessionId": ext_id }),
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+    while let Ok(Some(raw)) = proc.reader.next_line().await {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && val.get("id").and_then(Value::as_u64) == Some(del_id)
+        {
+            break;
+        }
+    }
 }
 
 async fn prompt_session(
@@ -204,21 +340,199 @@ async fn prompt_session(
 
 async fn acquire_acp_process(
     state: &ProxyState,
-    req: &AcpProxyTurnReq,
-    desired_args: Vec<String>,
-    match_key: String,
-    allow_warm: bool,
-) -> Result<WarmAcpProcess, AttemptErr> {
-    if allow_warm
-        && let Some(mut proc) = state.take_warm_acp(&req.session_id).await
-        && proc.matches(&req.harness.command, &match_key)
-        && proc.is_alive()
+    ctx: &AcpAcquireCtx<'_>,
+) -> Result<(WarmAcpProcess, AcpProcessOrigin), AttemptErr> {
+    if ctx.allow_warm
+        && let Some(mut proc) = state.take_warm_acp(&ctx.req.session_id).await
     {
-        return Ok(proc);
+        if proc.matches(&ctx.req.harness.command, ctx.match_key) && proc.is_alive() {
+            return Ok((proc, AcpProcessOrigin::SessionWarm));
+        }
+        proc.kill_and_reap().await;
     }
-    spawn_acp_process(req, desired_args, match_key)
+    if ctx.allow_standby
+        && let Some(spec) = ctx.standby_spec
+        && let Some(mut proc) = state.standby_procs.pop_acp(&spec.key).await
+    {
+        proc.match_key = ctx.match_key.to_owned();
+        state.standby_procs.schedule_replenish(spec.clone()).await;
+        return Ok((proc, AcpProcessOrigin::Standby));
+    }
+    let proc = spawn_acp_process(ctx.req, ctx.desired_args, ctx.match_key)
         .await
-        .map_err(AttemptErr::Final)
+        .map_err(AttemptErr::Final)?;
+    Ok((proc, AcpProcessOrigin::Cold))
+}
+
+pub(crate) fn build_acp_standby_spec(
+    req: &AcpProxyTurnReq,
+    desired_args: &[String],
+    session_match_key: &str,
+    handshake_timeout: Duration,
+) -> Option<StandbyLaunchSpec> {
+    build_acp_standby_spec_in_cwd(
+        req,
+        desired_args,
+        session_match_key,
+        handshake_timeout,
+        current_cwd(),
+    )
+}
+
+pub(crate) fn build_acp_standby_spec_in_cwd(
+    req: &AcpProxyTurnReq,
+    desired_args: &[String],
+    session_match_key: &str,
+    handshake_timeout: Duration,
+    cwd: Option<PathBuf>,
+) -> Option<StandbyLaunchSpec> {
+    if acp_uses_session_specific_env(req) {
+        return None;
+    }
+    let extra = &req.harness.launch.extra_path_dirs;
+    let (env, removed_env) = build_acp_effective_env(req, extra);
+    let identity = build_standby_identity(&StandbyKeyInput {
+        protocol: StandbyProtocol::AcpStdio,
+        harness_id: &req.harness.id,
+        command: &req.harness.command,
+        extra_path_dirs: extra,
+        args: desired_args,
+        cwd: cwd.as_ref(),
+        env: &env,
+        removed_env: &removed_env,
+        ephemeral: req.ephemeral,
+        session_match_key,
+    });
+    Some(StandbyLaunchSpec {
+        key: identity.key,
+        harness_id: req.harness.id.clone(),
+        protocol: StandbyProtocol::AcpStdio,
+        program: identity.program,
+        binary_path: identity.binary_path,
+        binary_sig: identity.binary_sig,
+        args: desired_args.to_vec(),
+        cwd,
+        env,
+        removed_env,
+        session_match_key: session_match_key.to_owned(),
+        handshake_timeout,
+        rpc_mcp: None,
+    })
+}
+
+fn acp_uses_session_specific_env(req: &AcpProxyTurnReq) -> bool {
+    if req.ephemeral || req.mcp.is_none() {
+        return false;
+    }
+    if !matches!(
+        req.harness.launch.mcp_delivery,
+        AcpMcpDelivery::AcpSessionServers
+    ) {
+        return true;
+    }
+    let has_session_token = |value: &String| {
+        value.contains("{mcp_url}") || value.contains("{mcp_token}")
+    };
+    if req.harness.disable_default_tools
+        && req
+            .harness
+            .launch
+            .disable_tools_env
+            .values()
+            .any(has_session_token)
+    {
+        return true;
+    }
+    req.harness
+        .launch
+        .permission_modes
+        .get(&req.permission_mode)
+        .is_some_and(|binding| binding.env.values().any(has_session_token))
+}
+
+fn build_acp_effective_env(
+    req: &AcpProxyTurnReq,
+    extra: &[String],
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut env = BTreeMap::new();
+    env.insert("PATH".to_owned(), crate::auth::extended_path_with(extra));
+    for (k, v) in crate::auth::load_saved_env(&req.harness.id) {
+        env.insert(k, v);
+    }
+    for (k, v) in acp_child_env(req) {
+        env.insert(k, v);
+    }
+    let mut removed_env = Vec::new();
+    if req.ephemeral {
+        for (k, v) in &req.harness.launch.ephemeral_env {
+            env.insert(k.clone(), v.clone());
+        }
+        env.remove("NACHO_MCP_TOKEN");
+        env.remove("NACHO_MCP_URL");
+        removed_env.push("NACHO_MCP_TOKEN".to_owned());
+        removed_env.push("NACHO_MCP_URL".to_owned());
+    }
+    (env, removed_env)
+}
+
+pub(crate) fn spawn_acp_from_spec(spec: &StandbyLaunchSpec) -> Result<WarmAcpProcess, String> {
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(cwd) = &spec.cwd {
+        cmd.current_dir(cwd);
+    }
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    for k in &spec.removed_env {
+        cmd.env_remove(k);
+    }
+    finish_spawn(cmd, spec.key.command.clone(), spec.session_match_key.clone())
+}
+
+pub(crate) async fn spawn_and_init_standby(
+    spec: &StandbyLaunchSpec,
+) -> Result<WarmAcpProcess, String> {
+    let mut proc = spawn_acp_from_spec(spec)?;
+    let init_id = proc.next_id();
+    if let Err(err) = send_rpc(&mut proc.stdin, init_id, "initialize", init_params()).await {
+        proc.kill_and_reap().await;
+        return Err(err);
+    }
+    match wait_standby_init(&mut proc, init_id, spec.handshake_timeout).await {
+        Ok(()) => Ok(proc),
+        Err(err) => {
+            proc.kill_and_reap().await;
+            Err(err)
+        }
+    }
+}
+
+async fn wait_standby_init(
+    proc: &mut WarmAcpProcess,
+    target_id: u64,
+    timeout: Duration,
+) -> Result<(), String> {
+    let future = async {
+        while let Ok(Some(raw)) = proc.reader.next_line().await {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw)
+                && val.get("id").and_then(Value::as_u64) == Some(target_id)
+            {
+                if let Some(err) = val.get("error") {
+                    return Err(format!("ACP standby initialize error: {err}"));
+                }
+                return Ok(());
+            }
+        }
+        Err("ACP standby exited before initialize completed".to_owned())
+    };
+    tokio::time::timeout(timeout, future)
+        .await
+        .map_err(|_| "ACP standby initialize timed out".to_owned())?
 }
 
 pub(crate) async fn delete_acp_session(
@@ -270,23 +584,26 @@ pub(crate) async fn delete_acp_session(
 
 async fn spawn_acp_process(
     req: &AcpProxyTurnReq,
-    args: Vec<String>,
-    match_key: String,
+    args: &[String],
+    match_key: &str,
 ) -> Result<WarmAcpProcess, String> {
     let extra = &req.harness.launch.extra_path_dirs;
     let mut cmd = Command::new(crate::auth::resolve_binary_with(&req.harness.command, extra));
-    cmd.args(&args)
+    cmd.args(args)
         .env("PATH", crate::auth::extended_path_with(extra))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(cwd) = current_cwd() {
+        cmd.current_dir(cwd);
+    }
     crate::auth::apply_saved_env(&mut cmd, &req.harness.id);
     for (k, v) in acp_child_env(req) {
         cmd.env(k, v);
     }
     crate::complete::apply_env(&mut cmd, req);
-    finish_spawn(cmd, req.harness.command.clone(), match_key)
+    finish_spawn(cmd, req.harness.command.clone(), match_key.to_owned())
 }
 
 async fn spawn_bare_acp(harness: &AcpHarnessProfile) -> Result<WarmAcpProcess, String> {
@@ -678,7 +995,7 @@ async fn session_mcp_params(state: &ProxyState, req: &AcpProxyTurnReq) -> Value 
     })
 }
 
-fn full_args(harness: &AcpHarnessProfile) -> Vec<String> {
+pub(crate) fn full_args(harness: &AcpHarnessProfile) -> Vec<String> {
     let mut out = harness.launch.base_args.clone();
     out.extend(harness.args.iter().cloned());
     out
@@ -702,7 +1019,11 @@ pub(crate) fn acp_child_env(req: &AcpProxyTurnReq) -> Vec<(String, String)> {
             env.push((key.clone(), render_template(value, req.mcp.as_ref())));
         }
     }
-    if let Some(mcp) = &req.mcp {
+    if !matches!(
+        req.harness.launch.mcp_delivery,
+        AcpMcpDelivery::AcpSessionServers
+    ) && let Some(mcp) = &req.mcp
+    {
         env.push(("NACHO_MCP_URL".to_owned(), mcp.url.clone()));
         env.push(("NACHO_MCP_TOKEN".to_owned(), mcp.token.clone()));
     }
