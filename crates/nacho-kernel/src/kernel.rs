@@ -860,6 +860,10 @@ impl Kernel {
     }
 
     pub fn status(&self) -> KernelStatus {
+        self.status_with_stamp().0
+    }
+
+    pub fn status_with_stamp(&self) -> (KernelStatus, (u64, usize, usize, usize)) {
         let reg = self.inner.read_reg();
         let mut plugins: Vec<PluginSnapshot> = reg
             .plugins
@@ -878,16 +882,25 @@ impl Kernel {
         active_services.sort();
 
         let active_work_count = self.active_work_count();
-        KernelStatus {
+        let active_scopes = reg.scopes.active_scope_count();
+        let active_handles = reg.scopes.active_handle_count();
+        let stamp = (
+            reg.revision,
+            active_work_count,
+            active_scopes,
+            active_handles,
+        );
+        let status = KernelStatus {
             active_work_count,
             is_idle: active_work_count == 0,
             plugins,
             active_services,
             active_subscriptions: reg.subscriptions.values().map(Vec::len).sum(),
             active_interceptors: reg.interceptors.values().map(Vec::len).sum(),
-            active_scopes: reg.scopes.active_scope_count(),
-            active_handles: reg.scopes.active_handle_count(),
-        }
+            active_scopes,
+            active_handles,
+        };
+        (status, stamp)
     }
 
     fn make_context(

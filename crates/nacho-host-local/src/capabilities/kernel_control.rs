@@ -167,8 +167,9 @@ impl KernelControlPlugin {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        let (kernel, kernel_stamp) = self.kernel.status_with_stamp();
         let response = StatusResponse {
-            kernel: self.kernel.status(),
+            kernel,
             plugin_icons: include_icons.then(|| self.kernel.plugin_icons()),
             plugin_recovery: &recovery,
             contracts_version: CONTRACTS_VERSION,
@@ -180,7 +181,7 @@ impl KernelControlPlugin {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             *guard = Some(CachedStatus {
-                stamp: (self.kernel.status_stamp(), recovery.len()),
+                stamp: (kernel_stamp, recovery.len()),
                 bytes: Arc::from(payload.body.as_slice()),
             });
         }

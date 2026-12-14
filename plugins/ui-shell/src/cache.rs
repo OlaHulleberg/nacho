@@ -197,12 +197,12 @@ impl SlotCache {
             Some("plugin_repos" | "session_title") => {
                 self.mark_slot_names(&["left_rail", "center_stage"]);
             }
-            Some("stream_event" | "status" | "sync_pull") => {
+            Some("stream_event" | "status") => {
                 self.mark_slot_names(&["center_stage", "left_rail", "right_drawer"]);
             }
             Some(
                 "providers" | "runtimes" | "sandboxes" | "acp_remote" | "accounts"
-                | "thread_titles" | "devtools_permissions",
+                | "thread_titles" | "devtools_permissions" | "sync_pull",
             ) => self.dirty_domain_settings_slots(),
             Some("action") => self.route_action_ui_updated(plugin_id, action_id),
             Some("state") => self.mark_all_slots_dirty(),
