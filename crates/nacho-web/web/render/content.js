@@ -89,6 +89,12 @@ export function renderImage(node, ctx, atlas) {
   const src = imageSourceUrl(node.source, ctx);
   const name = node.alt?.trim() || "Image";
   const zoom = node.lightbox && src !== null;
+  const open = () => {
+    if (!src) return;
+    const data = node.source.kind === "base64" ? node.source.data_base64.trim().replace(/=+$/, "") : null;
+    const sizeBytes = data === null ? undefined : Math.floor(data.length * 3 / 4);
+    ctx.openLightbox([{ src, name, sizeBytes }], 0);
+  };
   return h(
     "span",
     {
@@ -101,12 +107,12 @@ export function renderImage(node, ctx, atlas) {
         ? {
             click: (/** @type {MouseEvent} */ event) => {
               event.stopPropagation();
-              ctx.openLightbox([{ src, name }], 0);
+              open();
             },
             keydown: (/** @type {KeyboardEvent} */ event) => {
               if (event.key === "Enter" || event.key === " ") {
                 event.preventDefault();
-                ctx.openLightbox([{ src, name }], 0);
+                open();
               }
             },
           }

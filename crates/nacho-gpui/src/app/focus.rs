@@ -136,7 +136,11 @@ impl NachoApp {
         }
         self.activity.reset();
         cx.notify();
-        if self.lightbox.is_some() || self.suggest_popup.is_some() {
+        if self.lightbox.is_some() && event.keystroke.key != "tab" {
+            self.lightbox_key(event, window, cx);
+            return;
+        }
+        if self.lightbox.is_none() && self.suggest_popup.is_some() {
             return;
         }
         if self.dropdown.id.is_some() {

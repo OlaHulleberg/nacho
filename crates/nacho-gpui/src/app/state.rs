@@ -14,9 +14,8 @@ use nacho_contracts::ui::{DropdownAction, DropdownItem, UiActionReq};
 use serde_json::{Map, Value, json};
 
 use crate::client::FileUpload;
-use crate::media::{
-    self, LightboxEntry, LightboxState, MAX_ATTACHMENTS_PER_MESSAGE, PendingFile, PendingImage,
-};
+use crate::lightbox::LightboxState;
+use crate::media::{self, LightboxEntry, MAX_ATTACHMENTS_PER_MESSAGE, PendingFile, PendingImage};
 
 use super::{
     CachedTextView, ComposerSpec, ContextMenuState, NachoApp, TextInputSpec,
@@ -486,10 +485,7 @@ impl NachoApp {
         }
         self.dropdown = Default::default();
         self.open_context_menu = None;
-        self.lightbox = Some(LightboxState {
-            index: index.min(images.len() - 1),
-            images,
-        });
+        self.lightbox = Some(LightboxState::new(images, index));
         cx.notify();
     }
 
@@ -503,12 +499,7 @@ impl NachoApp {
         let Some(state) = self.lightbox.as_mut() else {
             return;
         };
-        if state.images.len() <= 1 {
-            return;
-        }
-        let len = state.images.len() as isize;
-        let next = (state.index as isize + delta).rem_euclid(len);
-        state.index = next as usize;
+        state.step(delta);
         cx.notify();
     }
 

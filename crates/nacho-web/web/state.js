@@ -6,7 +6,7 @@
  * @typedef {{ pinned: boolean, tail: boolean, count: number, nearStartFired: boolean, nearEndFired: boolean }} ScrollState
  * @typedef {{ attachment: ImageAttachment, url: string }} PendingImage
  * @typedef {{ src: string, name: string, sizeBytes?: number }} LightboxEntry
- * @typedef {{ entries: LightboxEntry[], index: number }} LightboxState
+ * @typedef {{ entries: LightboxEntry[], index: number, view: import("./lightbox.js").LightboxViewport, binding?: { paint: () => void, dispose: () => void } }} LightboxState
  * @typedef {{ id: string, items: DropdownItem[], x: number, y: number }} ContextMenuState
  * @typedef {{ id: string, query: string, highlight: number, reveal?: boolean, preview?: boolean, inDrawer?: boolean }} OpenDropdown
  * @typedef {{ id: number, message: string, tone: "default" | "danger", pause: () => void, resume: () => void }} Toast

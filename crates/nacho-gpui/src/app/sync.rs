@@ -651,13 +651,6 @@ impl NachoApp {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         if self.lightbox.is_some() {
-            if key.eq_ignore_ascii_case("escape") {
-                self.close_lightbox(cx);
-            } else if key.eq_ignore_ascii_case("left") {
-                self.step_lightbox(-1, cx);
-            } else if key.eq_ignore_ascii_case("right") {
-                self.step_lightbox(1, cx);
-            }
             return;
         }
         if key.eq_ignore_ascii_case("escape") {

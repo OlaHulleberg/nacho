@@ -1,5 +1,5 @@
 mod drafts;
-mod focus;
+pub(crate) mod focus;
 mod preview;
 mod refresh_gate;
 mod state;
@@ -25,7 +25,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::assets::resolve_icon_path;
 use crate::client::{DEFAULT_LOCAL_RPC_URL, EndpointKind, NachoClient};
-use crate::media::{self, LightboxState, PendingFile, PendingImage};
+use crate::lightbox::LightboxState;
+use crate::media::{PendingFile, PendingImage};
 use crate::render_chat_list::VirtualScrollEntry;
 use crate::render_content::{build_markdown_style, escape_plain_html};
 use crate::suggest::SuggestPopup;
@@ -199,6 +200,12 @@ impl NachoApp {
         let listener = cx.listener(Self::capture_key);
         let keys = cx.intercept_keystrokes(listener);
         cx.on_release(move |_, _| drop(keys)).detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.cancel_lightbox_gesture(cx);
+            }
+        })
+        .detach();
         app.spawn_refresh_loop(notify_rx, cx);
         app.begin_initial_sync(launch_mode, cx);
         app
@@ -362,7 +369,7 @@ impl Render for NachoApp {
             };
             (fallback, Vec::new())
         };
-        self.sync_layers(!overlays.is_empty(), window, cx);
+        let has_overlays = !overlays.is_empty();
         self.frame_action = None;
         let mut root = div()
             .relative()
@@ -376,9 +383,14 @@ impl Render for NachoApp {
                 &menu, palette, cx,
             ));
         }
-        if let Some(lb) = self.lightbox.clone() {
-            root = root.child(media::render_lightbox_overlay(&lb, palette, cx));
+        if let Some(lb) = &mut self.lightbox {
+            let (layer, fresh) = self.layers.mount("image-lightbox", None, window, cx);
+            if fresh {
+                layer.start.focus(window, cx);
+            }
+            root = root.child(lb.render(palette, &layer, window, cx));
         }
+        self.sync_layers(has_overlays, window, cx);
         if !self.toasts.is_empty() {
             root = root.child(render_toasts_overlay(&self.toasts, palette));
         }

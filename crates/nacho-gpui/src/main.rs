@@ -3,6 +3,7 @@ mod assets;
 mod atlas;
 mod client;
 mod keybindings;
+mod lightbox;
 mod media;
 mod remote_image;
 mod render_anim;
