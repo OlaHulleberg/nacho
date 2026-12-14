@@ -3,7 +3,7 @@ use super::*;
 #[derive(Debug, Deserialize)]
 pub(super) struct Provider {
     id: String,
-    slot: String,
+    pub(super) slot: String,
     service: String,
 }
 
@@ -20,7 +20,7 @@ pub(super) async fn load<H: Host>(host: &H, ext: &ShellExtRes, slot: &str) -> Ve
         .filter(|p| p.slot == slot)
         .collect();
     if providers.iter().filter(|p| p.updates()).count() < 2 {
-        return load_shell_slot(host, slot).await;
+        return load_optional_shell_slot(host, ext, slot).await;
     }
     let mixed = ext.slot_surfaces.iter().any(|s| s["slot"] == slot);
     let mut nodes = if mixed {

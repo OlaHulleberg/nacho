@@ -188,7 +188,7 @@ async fn toggle_archived<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
     let mut ui = state::load_sidebar_ui(host).await;
     ui.archived_open = !ui.archived_open;
     state::save_sidebar_ui(host, &ui).await?;
-    state::emit_updated(host).await?;
+    state::emit_rail_updated(host).await?;
     Ok(done(json!({ "archived_open": ui.archived_open })))
 }
 

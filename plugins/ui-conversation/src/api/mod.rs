@@ -196,7 +196,7 @@ async fn toggle_pin_model<H: Host>(host: &H, payload: &Value) -> Result<UiAction
         return Ok(failed("missing model".to_owned()));
     };
     let pinned = state::toggle_pinned_model(host, &provider_id, &model).await?;
-    state::emit_updated(host).await?;
+    state::emit_center_updated(host).await?;
     Ok(done(json!({
         "provider_id": provider_id,
         "model": model,
@@ -221,7 +221,7 @@ async fn sync_stale_models<H: Host>(
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             if changed {
-                state::emit_updated(host).await?;
+                state::emit_center_updated(host).await?;
             }
             Ok(done(json!({ "changed": changed })))
         }
@@ -239,7 +239,7 @@ async fn refresh_models<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     match host.call(services::PROVIDERS, "refresh_models", req).await {
         Ok(value) => {
             let (msg, data) = summarize_refresh_result(&value, provider_id.as_deref());
-            state::emit_updated(host).await?;
+            state::emit_center_updated(host).await?;
             Ok(UiActionRes {
                 ok: true,
                 message: Some(msg),
@@ -560,7 +560,7 @@ async fn set_permission_mode<H: Host>(
     let request: SetPermissionModeReq = serde_json::from_value(payload.clone())
         .map_err(|error| HostError::new("decode", error.to_string()))?;
     call_json::<_, _, Value>(host, services::PROVIDERS, "set_permission_mode", &request).await?;
-    state::emit_updated(host).await?;
+    state::emit_center_updated(host).await?;
     Ok(done(json!({ "mode": request.mode })))
 }
 
@@ -586,7 +586,7 @@ async fn set_default_runtime<H: Host>(host: &H, payload: &Value) -> Result<UiAct
         return Ok(failed("missing runtime_id".to_owned()));
     };
     set_default_runtime_id(host, &runtime_id).await?;
-    state::emit_updated(host).await?;
+    state::emit_center_updated(host).await?;
     Ok(done(json!({ "runtime_id": runtime_id })))
 }
 

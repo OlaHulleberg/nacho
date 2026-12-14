@@ -2,11 +2,22 @@ use super::*;
 use nacho_contracts::ui::UiActionTarget;
 
 pub(super) async fn updates<H: Host>(host: &H) -> u64 {
-    host.call(services::PLUGIN_REPOS, "get_state", Value::Null)
-        .await
-        .ok()
-        .and_then(|v| v["updates_available"].as_u64())
-        .unwrap_or_default()
+    match host.call(services::PLUGIN_REPOS, "summary", Value::Null).await {
+        Ok(v) => v["updates_available"].as_u64().unwrap_or_default(),
+        Err(err) if is_unknown_method(&err) => host
+            .call(services::PLUGIN_REPOS, "get_state", Value::Null)
+            .await
+            .ok()
+            .and_then(|v| v["updates_available"].as_u64())
+            .unwrap_or_default(),
+        Err(_) => 0,
+    }
+}
+
+fn is_unknown_method(err: &HostError) -> bool {
+    matches!(err.code.as_str(), "unknown_method" | "unknown")
+        || err.message.contains("unknown_method")
+        || err.message.contains("unsupported call")
 }
 
 pub(crate) fn apply_titles(studio: &StudioState, sessions: &mut [SessionMeta]) {

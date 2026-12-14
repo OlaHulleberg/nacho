@@ -972,4 +972,80 @@ fn manual_check_all_forces_live_list_refresh() {
     assert_list_calls_flag(&host, "force");
 }
 
+struct ParallelModelHost {
+    inner: MockHost,
+    batches: Mutex<Vec<Vec<(String, String)>>>,
+}
+
+impl Host for ParallelModelHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        if service == services::KERNEL_CONTROL && method == "call_parallel" {
+            let calls: Vec<nacho_contracts::protocol::ParallelCall> =
+                match serde_json::from_value(input) {
+                    Ok(calls) => calls,
+                    Err(err) => {
+                        return Box::pin(
+                            async move { Err(HostError::new("decode", err.to_string())) },
+                        );
+                    }
+                };
+            let pairs: Vec<(String, String)> = calls
+                .iter()
+                .map(|c| (c.service.clone(), c.method.clone()))
+                .collect();
+            self.batches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(pairs);
+            let mut results = Vec::with_capacity(calls.len());
+            for call in calls {
+                let res = block_on(self.inner.call(&call.service, &call.method, call.input))
+                    .map_err(|err| err.message);
+                results.push(res);
+            }
+            return Box::pin(async move {
+                serde_json::to_value(results)
+                    .map_err(|err| HostError::new("serialize", err.to_string()))
+            });
+        }
+        self.inner.call(service, method, input)
+    }
+
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.inner.emit(topic, data)
+    }
+}
+
+#[test]
+fn model_load_batches_five_rpcs_via_call_parallel_and_matches_sequential() {
+    let parallel_host = ParallelModelHost {
+        inner: MockHost::full(),
+        batches: Mutex::new(Vec::new()),
+    };
+    let parallel_view = block_on(crate::model::load(&parallel_host));
+    let batches = parallel_host.batches.lock().unwrap().clone();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0],
+        vec![
+            (services::LOOP.to_owned(), "describe".to_owned()),
+            (services::PROVIDERS.to_owned(), "get_state".to_owned()),
+            (services::RUNTIMES.to_owned(), "list".to_owned()),
+            (services::SANDBOXES.to_owned(), "list".to_owned()),
+            (services::ACP_REMOTE.to_owned(), "list".to_owned()),
+        ]
+    );
+
+    let seq_view = block_on(crate::model::load(&parallel_host.inner));
+    assert_eq!(parallel_view.rows.len(), seq_view.rows.len());
+    assert_eq!(parallel_view.agent_count(), seq_view.agent_count());
+    assert!(parallel_view.engine.is_some());
+    assert!(parallel_view.acp.is_some());
+}
+
 mod connections;

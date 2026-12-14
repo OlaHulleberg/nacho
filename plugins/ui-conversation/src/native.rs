@@ -80,17 +80,7 @@ impl ConversationNativePlugin {
                 }
                 _ => StreamEventOutcome::NoOp,
             },
-            topics::UI_UPDATED => {
-                let kind = parsed
-                    .as_ref()
-                    .and_then(|v| v.get("kind").and_then(Value::as_str));
-                if let Some(stream_kind @ ("stream" | "exec_stream")) = kind {
-                    cache.on_stream_ui_updated(stream_kind, sid.as_deref())
-                } else {
-                    cache.invalidate_full();
-                    StreamEventOutcome::NoOp
-                }
-            }
+            topics::UI_UPDATED => cache.on_ui_updated(parsed.as_ref()),
             _ => {
                 cache.invalidate_full();
                 StreamEventOutcome::NoOp

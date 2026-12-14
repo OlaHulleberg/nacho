@@ -1,4 +1,5 @@
 const UPDATER: &str = "service.ui.app_updater";
+mod summary;
 mod sync;
 pub(crate) mod updates;
 
@@ -55,6 +56,7 @@ pub(crate) async fn dispatch<H: Host>(
     }
     match method {
         "get_update_notice" | "dismiss_update_notice" => Ok(Value::Null),
+        "summary" => summary::load(host).await,
         "get_state" => {
             let mut state = build_state(host).await?;
             state.update_progress = host
@@ -542,6 +544,7 @@ async fn build_state<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError
         .iter()
         .filter(|item| item.status == CatalogStatus::UpdateAvailable)
         .count();
+    summary::save(host, updates_available).await;
     let updating_plugins = host.live().updating.ids();
     Ok(PluginReposStateRes {
         action_plugin: crate::manifest::ID.to_owned(),
@@ -723,6 +726,7 @@ fn decode_or_default<T: serde::de::DeserializeOwned + Default>(value: Value) -> 
 }
 
 async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
+    summary::invalidate(host).await;
     host.emit(topics::UI_UPDATED, json!({ "kind": "plugin_repos" }))
         .await
 }

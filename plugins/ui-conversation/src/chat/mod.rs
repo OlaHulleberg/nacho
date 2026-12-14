@@ -77,6 +77,14 @@ impl LoadedEvents {
         }
     }
 
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
+    fn fingerprint(&self) -> (usize, u64) {
+        match self {
+            Self::Empty => (0, 0),
+            Self::Cached { fingerprint, .. } | Self::Fresh { fingerprint, .. } => *fingerprint,
+        }
+    }
+
     fn into_nodes(
         self,
         files: &BTreeMap<String, usize>,
@@ -239,6 +247,18 @@ async fn stage_providers<H: Host>(host: &H, studio: &StudioState) -> providers::
     }
 }
 
+async fn load_projects_and_suggestions<H: Host>(
+    host: &H,
+    sid: Option<&str>,
+) -> (ProjectsView, Vec<SuggestGroup>) {
+    let (projects, commands) = join2(projects::load(host, sid), suggest::commands(host)).await;
+    let files = match projects.active.as_ref() {
+        Some(project) => suggest::workspace_files(host, sid, &project.id).await,
+        None => Vec::new(),
+    };
+    (projects, suggest::build_groups(commands, files))
+}
+
 async fn load_stage_inputs<H: Host>(
     host: &H,
     studio: &StudioState,
@@ -253,10 +273,7 @@ async fn load_stage_inputs<H: Host>(
             join2(load_sessions(host), runtime::view(host, sid)),
             join2(
                 stage_providers(host, studio),
-                join2(
-                    projects::load(host, sid),
-                    suggest::command_suggestions(host),
-                ),
+                load_projects_and_suggestions(host, sid),
             ),
         ),
         join2(
@@ -286,11 +303,30 @@ async fn load_stage_inputs<H: Host>(
     })
 }
 
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
+pub(crate) struct StageFrameInfo {
+    pub events_fp: (usize, u64),
+    pub has_pending: bool,
+    pub running: bool,
+}
+
 pub(crate) async fn stage_with_frame<H: Host>(
     host: &H,
 ) -> Result<(UiNode, CachedChatFrame), HostError> {
+    let (node, frame, _) = stage_with_frame_info(host).await?;
+    Ok((node, frame))
+}
+
+pub(crate) async fn stage_with_frame_info<H: Host>(
+    host: &H,
+) -> Result<(UiNode, CachedChatFrame, StageFrameInfo), HostError> {
     let studio = state::load(host).await?;
     let inputs = load_stage_inputs(host, &studio).await?;
+    let info = StageFrameInfo {
+        events_fp: inputs.loaded_events.fingerprint(),
+        has_pending: inputs.pending.is_some(),
+        running: inputs.running,
+    };
     let (stream_draft, exec_draft) = load_live_drafts(host, &studio, inputs.running).await;
     let has_messages =
         inputs.loaded_events.has_events() || inputs.pending.is_some() || inputs.running;
@@ -320,7 +356,7 @@ pub(crate) async fn stage_with_frame<H: Host>(
         exec_text: exec_draft.as_ref().map(|d| d.text.clone()),
         exec_backend: exec_draft.and_then(|d| d.backend),
     };
-    Ok(finalize_chat_stage(StageBuildContext {
+    let (node, frame) = finalize_chat_stage(StageBuildContext {
         studio,
         inputs,
         live,
@@ -330,7 +366,8 @@ pub(crate) async fn stage_with_frame<H: Host>(
         header_extra,
         composer_top,
         drawer_nodes,
-    }))
+    });
+    Ok((node, frame, info))
 }
 
 struct StageBuildContext {
@@ -472,6 +509,55 @@ pub(crate) async fn reload_live_drafts<H: Host>(
         exec_text: exec.as_ref().map(|d| d.text.clone()),
         exec_backend: exec.and_then(|d| d.backend),
     }
+}
+
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
+pub(crate) async fn reload_live_drafts_if_running<H: Host>(
+    host: &H,
+    session_id: Option<&str>,
+) -> Option<LiveDraftState> {
+    let ((markdown, exec), status) = join2(
+        join2(
+            load_stream_draft(host, session_id),
+            load_exec_stream(host, session_id),
+        ),
+        turn_status(host, session_id),
+    )
+    .await;
+    if !status.turn.running {
+        return None;
+    }
+    Some(LiveDraftState {
+        phase: LivePhase::Running,
+        detail: status.turn.detail,
+        markdown,
+        exec_text: exec.as_ref().map(|d| d.text.clone()),
+        exec_backend: exec.and_then(|d| d.backend),
+    })
+}
+
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
+pub(crate) async fn events_fingerprint<H: Host>(host: &H, session_id: Option<&str>) -> (usize, u64) {
+    let Some(sid) = session_id else {
+        return (0, 0);
+    };
+    let request = GetEventsReq {
+        session_id: sid.to_owned(),
+        after_seq: 0,
+        limit: None,
+    };
+    let Ok(input) = serde_json::to_vec(&request) else {
+        return (0, 0);
+    };
+    let Ok(raw) = host.call_bytes(services::SESSION, "get_events", input).await else {
+        return (0, 0);
+    };
+    (raw.len(), fnv1a_64(&raw))
+}
+
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
+pub(crate) fn studio_fingerprint(studio: &StudioState) -> u64 {
+    serde_json::to_vec(studio).map_or(0, |bytes| fnv1a_64(&bytes))
 }
 
 async fn load_live_drafts<H: Host>(

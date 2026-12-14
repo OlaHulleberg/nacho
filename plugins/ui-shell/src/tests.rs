@@ -672,3 +672,178 @@ fn plugins_view_keeps_left_rail_visible_while_focus_hides_it() {
     assert!(!focused_rendered.contains("main-sidebar"));
     assert!(focused_rendered.contains("main-stage"));
 }
+
+#[test]
+fn slot_cache_routes_scoped_ui_updated_and_caches_list_extensions() {
+    assert_eq!(crate::cache::CACHE_TTL_MS, 60_000);
+    let mut cache = seeded_slot_cache(true);
+    let meta_version = cache.meta_version();
+    cache.store_extensions(meta_version, ListExtensionsRes::default());
+    assert!(cache.cached_extensions().is_some());
+
+    cache.on_ui_updated(Some(&json!({ "kind": "state", "slot": "left_rail" })));
+    assert!(cache.slot_if_clean("left_rail").is_none());
+    assert!(cache.slot_if_clean("center_stage").is_some());
+    assert!(cache.cached_meta().is_some());
+    assert!(cache.cached_extensions().is_some());
+
+    cache.on_ui_updated(Some(&json!({
+        "kind": "action",
+        "plugin_id": "nacho.ui.conversation",
+        "action_id": "toggle_pin_model"
+    })));
+    assert!(cache.slot_if_clean("center_stage").is_none());
+    assert!(cache.cached_extensions().is_some());
+
+    cache.on_ui_updated(Some(&json!({ "kind": "extensions" })));
+    assert!(cache.cached_meta().is_none());
+    assert!(cache.cached_extensions().is_none());
+}
+
+struct ParallelCapableHost {
+    inner: FakeHost,
+    parallel_batches: Mutex<Vec<usize>>,
+}
+
+impl Host for ParallelCapableHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        if service == services::KERNEL_CONTROL && method == "call_parallel" {
+            let calls: Vec<nacho_contracts::protocol::ParallelCall> =
+                match serde_json::from_value(input) {
+                    Ok(calls) => calls,
+                    Err(err) => {
+                        return Box::pin(
+                            async move { Err(HostError::new("decode", err.to_string())) },
+                        );
+                    }
+                };
+            self.parallel_batches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(calls.len());
+            let results: Vec<Result<Value, String>> = calls
+                .into_iter()
+                .map(|call| {
+                    self.inner
+                        .handle(&call.service, &call.method, call.input)
+                        .map_err(|err| err.message)
+                })
+                .collect();
+            return Box::pin(async move {
+                serde_json::to_value(results)
+                    .map_err(|e| HostError::new("serialize", e.to_string()))
+            });
+        }
+        self.inner.call(service, method, input)
+    }
+
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.inner.emit(topic, data)
+    }
+}
+
+#[test]
+fn render_slots_fans_out_via_call_parallel_and_falls_back_sequentially() {
+    let host = ParallelCapableHost {
+        inner: FakeHost::default(),
+        parallel_batches: Mutex::new(Vec::new()),
+    };
+    for (id, service, slot, label) in [
+        ("left", "service.left", "left_rail", "left-ok"),
+        ("center", "service.center", "center_stage", "center-ok"),
+        ("bar", "service.bar", "status_bar", "bar-ok"),
+    ] {
+        let _ = block_on(api::dispatch(
+            &host.inner,
+            SERVICE,
+            "register_slot_provider",
+            json!({
+                "id": id,
+                "plugin_id": "test",
+                "service": service,
+                "slot": slot,
+                "priority": 10
+            }),
+        ))
+        .expect("register");
+        host.inner.mock_render(
+            service,
+            &UiSurface {
+                id: id.into(),
+                plugin_id: "test".into(),
+                service: service.into(),
+                priority: 10,
+                root: text_node(label),
+            },
+        );
+    }
+
+    let rendered = block_on(api::dispatch(&host, SERVICE, "render_ui", Value::Null))
+        .expect("render parallel")
+        .to_string();
+    assert!(rendered.contains("left-ok"));
+    assert!(rendered.contains("center-ok"));
+    assert!(rendered.contains("bar-ok"));
+    assert_eq!(
+        *host
+            .parallel_batches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+        vec![3]
+    );
+
+    let fallback = block_on(api::dispatch(&host.inner, SERVICE, "render_ui", Value::Null))
+        .expect("render sequential fallback")
+        .to_string();
+    assert!(fallback.contains("left-ok"));
+    assert!(fallback.contains("center-ok"));
+    assert!(fallback.contains("bar-ok"));
+}
+
+#[test]
+fn shell_sync_journal_replays_scoped_updates_and_patches_across_pools() {
+    use crate::sync::{SyncCursor, SyncJournal, SyncOp};
+    use nacho_contracts::ui::{UiPatchEvent, UiPatchOp, UiSlotUpdatedEvent};
+
+    let mut journal = SyncJournal::reset(0);
+    let mut cursor = SyncCursor {
+        epoch: journal.epoch,
+        seq: journal.seq,
+    };
+    let mut pool_cache = seeded_slot_cache(true);
+
+    journal.record(SyncOp::Patch(UiPatchEvent {
+        plugin_id: Some("conversation".to_owned()),
+        slot_id: Some("center_stage".to_owned()),
+        ops: vec![UiPatchOp::SetMarkdownContent {
+            id: "live-tail".to_owned(),
+            content: "lo".to_owned(),
+            append: true,
+        }],
+    }));
+    journal.apply_to(&mut pool_cache, &mut cursor);
+    assert_eq!(
+        pool_cache.slot_if_clean("center_stage"),
+        Some(vec![UiNode::Markdown {
+            id: "live-tail".to_owned(),
+            content: "Hello".to_owned(),
+            stream_smooth: true,
+        }])
+    );
+
+    journal.record(SyncOp::Slot(UiSlotUpdatedEvent {
+        plugin_id: Some("sidebar".to_owned()),
+        surface_id: None,
+        slot_id: Some("left_rail".to_owned()),
+        session_id: None,
+        kind: Some("manual".to_owned()),
+    }));
+    journal.apply_to(&mut pool_cache, &mut cursor);
+    assert!(pool_cache.slot_if_clean("left_rail").is_none());
+    assert!(pool_cache.slot_if_clean("center_stage").is_some());
+}

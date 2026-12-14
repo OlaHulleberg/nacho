@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -8,7 +11,7 @@ use tracing::{debug, error, info, warn};
 use crate::context::Context;
 use crate::dispatch::{DispatchCall, DispatchPolicy, PluginLane};
 use crate::lock_order::{LockRank, OrderedReadGuard, OrderedRwLock, OrderedWriteGuard};
-use crate::plugin::{PluginInstance, PluginLoader};
+use crate::plugin::{BoxFuture, PluginInstance, PluginLoader};
 use crate::scope::{DisposeFn, ScopeId, ScopeTree};
 use crate::types::{
     Caller, CallerPolicy, Handle, InterceptOutcome, KernelError, Manifest, Payload, PluginId,
@@ -414,13 +417,67 @@ impl KernelInner {
             .map(|list| list.iter().map(|e| Arc::clone(&e.instance)).collect())
             .unwrap_or_default();
 
-        for subscriber in subscribers {
-            if let Err(err) = subscriber.on_event(topic, payload.clone()).await {
+        dispatch_event_subscribers(topic, &payload, &subscribers).await;
+
+        Ok(payload)
+    }
+}
+
+struct JoinEvents<'a> {
+    topic: &'a str,
+    pending: Vec<Option<BoxFuture<'a, Result<(), KernelError>>>>,
+}
+
+impl Future for JoinEvents<'_> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        let mut remaining = false;
+        for slot in &mut this.pending {
+            let Some(fut) = slot.as_mut() else {
+                continue;
+            };
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(())) => {
+                    *slot = None;
+                }
+                Poll::Ready(Err(err)) => {
+                    warn!(topic = this.topic, error = %err, "event subscriber returned error");
+                    *slot = None;
+                }
+                Poll::Pending => {
+                    remaining = true;
+                }
+            }
+        }
+        if remaining {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    }
+}
+
+async fn dispatch_event_subscribers(
+    topic: &str,
+    payload: &Payload,
+    subscribers: &[Arc<dyn PluginInstance>],
+) {
+    match subscribers {
+        [] => {}
+        [single] => {
+            if let Err(err) = single.on_event(topic, payload.clone()).await {
                 warn!(topic, error = %err, "event subscriber returned error");
             }
         }
-
-        Ok(payload)
+        many => {
+            let pending = many
+                .iter()
+                .map(|sub| Some(sub.on_event(topic, payload.clone())))
+                .collect();
+            JoinEvents { topic, pending }.await;
+        }
     }
 }
 
@@ -1539,5 +1596,155 @@ mod tests {
                 .iter()
                 .all(|p| p.state == PluginState::Active)
         );
+    }
+
+    struct BlockingSubscriber {
+        id: String,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        fail: bool,
+    }
+
+    impl PluginInstance for BlockingSubscriber {
+        fn describe(&self) -> Manifest {
+            Manifest {
+                id: self.id.clone(),
+                version: "1.0.0".into(),
+                provides: Vec::new(),
+                requires: Vec::new(),
+            }
+        }
+
+        fn mount<'a>(
+            &'a self,
+            ctx: Context,
+            _config: Payload,
+        ) -> BoxFuture<'a, Result<(), KernelError>> {
+            Box::pin(async move {
+                ctx.subscribe("fanout.topic")?;
+                Ok(())
+            })
+        }
+
+        fn on_event<'a>(
+            &'a self,
+            _topic: &'a str,
+            _data: Payload,
+        ) -> BoxFuture<'a, Result<(), KernelError>> {
+            let entered = Arc::clone(&self.entered);
+            let release = Arc::clone(&self.release);
+            let fail = self.fail;
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                if fail {
+                    return Err(KernelError::plugin("boom", "subscriber failure"));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    struct FastSubscriber {
+        id: String,
+        received: Arc<Mutex<Vec<String>>>,
+        done: Arc<tokio::sync::Notify>,
+    }
+
+    impl PluginInstance for FastSubscriber {
+        fn describe(&self) -> Manifest {
+            Manifest {
+                id: self.id.clone(),
+                version: "1.0.0".into(),
+                provides: Vec::new(),
+                requires: Vec::new(),
+            }
+        }
+
+        fn mount<'a>(
+            &'a self,
+            ctx: Context,
+            _config: Payload,
+        ) -> BoxFuture<'a, Result<(), KernelError>> {
+            Box::pin(async move {
+                ctx.subscribe("fanout.topic")?;
+                Ok(())
+            })
+        }
+
+        fn on_event<'a>(
+            &'a self,
+            _topic: &'a str,
+            data: Payload,
+        ) -> BoxFuture<'a, Result<(), KernelError>> {
+            let received = Arc::clone(&self.received);
+            let done = Arc::clone(&self.done);
+            Box::pin(async move {
+                let text: String = data.parse_json()?;
+                received.lock().unwrap().push(text);
+                done.notify_one();
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn emit_dispatches_subscribers_concurrently_without_stalling_siblings() {
+        let kernel = Kernel::new();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let fast_done = Arc::new(tokio::sync::Notify::new());
+        let received = Arc::new(Mutex::new(Vec::new()));
+
+        kernel
+            .register_plugin(
+                Arc::new(BlockingSubscriber {
+                    id: "sub.slow".into(),
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                    fail: true,
+                }),
+                Payload::empty(),
+            )
+            .await
+            .unwrap();
+        kernel
+            .register_plugin(
+                Arc::new(FastSubscriber {
+                    id: "sub.fast".into(),
+                    received: Arc::clone(&received),
+                    done: Arc::clone(&fast_done),
+                }),
+                Payload::empty(),
+            )
+            .await
+            .unwrap();
+
+        let emit_kernel = kernel.clone();
+        let emit_task = tokio::spawn(async move {
+            emit_kernel
+                .emit("fanout.topic", Payload::json(&"hello").unwrap())
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_millis(250), entered.notified())
+            .await
+            .expect("slow subscriber should enter");
+        tokio::time::timeout(Duration::from_millis(250), fast_done.notified())
+            .await
+            .expect("fast sibling must receive event while slow subscriber is still blocked");
+
+        assert_eq!(*received.lock().unwrap(), vec!["hello".to_owned()]);
+        assert!(!emit_task.is_finished());
+
+        release.notify_one();
+        let out: String = tokio::time::timeout(Duration::from_millis(250), emit_task)
+            .await
+            .expect("emit finishes once slow subscriber completes")
+            .unwrap()
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert_eq!(out, "hello");
     }
 }

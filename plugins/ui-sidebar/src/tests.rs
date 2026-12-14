@@ -1104,3 +1104,69 @@ fn thread_row_subtitle_truncates_on_single_line_next_to_working_badge() {
     assert_eq!(right["children"][0]["type"], json!("spinner"));
     assert_eq!(right["children"][0]["label"], json!("Working"));
 }
+
+struct SummaryAwareHost {
+    inner: FakeHost,
+    summary: Option<u64>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl Host for SummaryAwareHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(format!("{service}.{method}"));
+        if service == services::PLUGIN_REPOS && method == "summary" {
+            return Box::pin(async move {
+                match self.summary {
+                    Some(count) => Ok(json!({ "updates_available": count })),
+                    None => Err(HostError::new("unknown_method", "unsupported")),
+                }
+            });
+        }
+        self.inner.call(service, method, input)
+    }
+
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        self.inner.emit(topic, data)
+    }
+}
+
+#[test]
+fn customize_badge_prefers_plugin_repos_summary_and_falls_back_on_unknown_method() {
+    let fast = SummaryAwareHost {
+        inner: FakeHost {
+            updates: 9,
+            ..FakeHost::default()
+        },
+        summary: Some(4),
+        calls: Mutex::new(Vec::new()),
+    };
+    let surface = block_on(crate::render::surface(&fast)).expect("surface");
+    let rendered = serde_json::to_value(&surface).expect("json").to_string();
+    assert!(rendered.contains("\"badge\":\"4\""));
+    let fast_calls = fast.calls.lock().unwrap();
+    assert!(fast_calls.iter().any(|c| c == "service.plugin_repos.summary"));
+    assert!(!fast_calls.iter().any(|c| c == "service.plugin_repos.get_state"));
+
+    let fallback = SummaryAwareHost {
+        inner: FakeHost {
+            updates: 7,
+            ..FakeHost::default()
+        },
+        summary: None,
+        calls: Mutex::new(Vec::new()),
+    };
+    let surface = block_on(crate::render::surface(&fallback)).expect("surface");
+    let rendered = serde_json::to_value(&surface).expect("json").to_string();
+    assert!(rendered.contains("\"badge\":\"7\""));
+    let fb_calls = fallback.calls.lock().unwrap();
+    assert!(fb_calls.iter().any(|c| c == "service.plugin_repos.summary"));
+    assert!(fb_calls.iter().any(|c| c == "service.plugin_repos.get_state"));
+}

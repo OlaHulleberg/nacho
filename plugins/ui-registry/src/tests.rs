@@ -698,3 +698,70 @@ fn unknown_nodes_do_not_hide_valid_surfaces() {
         .insert("obsolete".to_owned(), invalid);
     assert_eq!(snapshot(&host).root, Some(text("working")));
 }
+
+#[test]
+fn registry_cache_routes_scoped_ui_updated_and_extends_ttl() {
+    assert_eq!(crate::cache::SNAPSHOT_CACHE_TTL_MS, 60_000);
+
+    let mut cache = seeded_registry_cache();
+    cache.on_ui_updated(Some(&json!({ "kind": "state", "slot": "left_rail" })));
+    let scoped = cache.plan_build();
+    assert!(scoped.cached_meta.is_some());
+    assert_eq!(scoped.render_req.dirty_slots, vec!["left_rail".to_owned()]);
+    assert!(
+        scoped
+            .dirty_providers
+            .as_ref()
+            .is_some_and(|set| set.contains("shell-root"))
+    );
+
+    let mut domain_cache = seeded_registry_cache();
+    domain_cache.on_ui_updated(Some(&json!({ "kind": "plugin_repos" })));
+    let domain_plan = domain_cache.plan_build();
+    assert!(domain_plan.cached_meta.is_some());
+    assert!(domain_plan.dirty_providers.is_none());
+
+    domain_cache.on_ui_updated(Some(&json!({ "kind": "plugins" })));
+    assert!(domain_cache.plan_build().cached_meta.is_none());
+}
+
+#[test]
+fn sync_journal_replays_live_patches_and_slot_invalidations_across_pools() {
+    use crate::sync::{SyncCursor, SyncJournal, SyncOp};
+    use nacho_contracts::ui::{UiPatchEvent, UiPatchOp, UiSlotUpdatedEvent, UiUpdateRes};
+
+    let mut journal = SyncJournal::reset(0);
+    let mut cursor = SyncCursor {
+        epoch: journal.epoch,
+        seq: journal.seq,
+    };
+    let mut pool_cache = seeded_registry_cache();
+
+    journal.record(SyncOp::Patch(UiPatchEvent {
+        plugin_id: Some("nacho.ui.conversation".to_owned()),
+        slot_id: Some("center_stage".to_owned()),
+        ops: vec![UiPatchOp::SetMarkdownContent {
+            id: "live-md".to_owned(),
+            content: " there".to_owned(),
+            append: true,
+        }],
+    }));
+    journal.apply_to(&mut pool_cache, &mut cursor);
+
+    assert!(matches!(
+        pool_cache.try_get_update(Some(1), false),
+        Some(UiUpdateRes::Patch { .. })
+    ));
+
+    journal.record(SyncOp::Slot(UiSlotUpdatedEvent {
+        plugin_id: None,
+        surface_id: None,
+        slot_id: Some("status_bar".to_owned()),
+        session_id: None,
+        kind: Some("manual".to_owned()),
+    }));
+    journal.apply_to(&mut pool_cache, &mut cursor);
+    let plan = pool_cache.plan_build();
+    assert!(plan.cached_meta.is_some());
+    assert_eq!(plan.render_req.dirty_slots, vec!["status_bar".to_owned()]);
+}

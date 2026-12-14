@@ -1,6 +1,6 @@
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod api;
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod cache;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod extensions;
@@ -18,6 +18,8 @@ mod nodes;
 mod render;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod state;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod sync;
 #[cfg(all(test, feature = "native"))]
 mod tests;
 

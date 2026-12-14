@@ -1,12 +1,11 @@
-#[cfg(feature = "native")]
-use nacho_contracts::ui::UiPatchOp;
-use nacho_contracts::ui::UiNode;
+use nacho_contracts::ui::{UiNode, UiPatchOp};
+use serde_json::Value;
 
-#[cfg(feature = "native")]
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 const MAX_EXEC_STREAM_BYTES: usize = 16_384;
-#[cfg(feature = "native")]
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 const LIVE_MARKDOWN_ID: &str = "assistant-live-stream";
-#[cfg(feature = "native")]
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 const LIVE_EXEC_ID: &str = "exec-live-stream";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +23,6 @@ pub(crate) struct LiveDraftState {
     pub exec_backend: Option<String>,
 }
 
-#[cfg_attr(not(feature = "native"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct CachedChatFrame {
     pub session_id: Option<String>,
@@ -37,7 +35,15 @@ pub(crate) struct CachedChatFrame {
     pub drawer_nodes: Vec<UiNode>,
 }
 
-#[cfg(feature = "native")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamFastKey {
+    pub studio_fp: u64,
+    pub events_fp: (usize, u64),
+    pub action_gen: u64,
+    pub has_pending: bool,
+}
+
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CacheMode {
     Clean,
@@ -46,7 +52,7 @@ pub(crate) enum CacheMode {
     FullRebuild,
 }
 
-#[cfg(feature = "native")]
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum StreamEventOutcome {
     NoOp,
@@ -54,20 +60,20 @@ pub(crate) enum StreamEventOutcome {
     Patch(UiPatchOp),
 }
 
-#[cfg(feature = "native")]
 pub(crate) struct ConversationCache {
     version: u64,
     frame: Option<CachedChatFrame>,
+    fast_key: Option<StreamFastKey>,
     mode: CacheMode,
     last_stream_handled: Option<String>,
 }
 
-#[cfg(feature = "native")]
 impl ConversationCache {
     pub(crate) fn new() -> Self {
         Self {
             version: 1,
             frame: None,
+            fast_key: None,
             mode: CacheMode::FullRebuild,
             last_stream_handled: None,
         }
@@ -80,15 +86,18 @@ impl ConversationCache {
     pub(crate) fn invalidate_full(&mut self) {
         self.version += 1;
         self.frame = None;
+        self.fast_key = None;
         self.mode = CacheMode::FullRebuild;
         self.last_stream_handled = None;
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn store_frame(&mut self, version: u64, frame: Option<CachedChatFrame>) {
         if self.version != version {
             return;
         }
         self.frame = frame;
+        self.fast_key = None;
         self.mode = if self.frame.is_some() {
             CacheMode::Clean
         } else {
@@ -96,6 +105,58 @@ impl ConversationCache {
         };
     }
 
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
+    pub(crate) fn store_fast_frame(
+        &mut self,
+        version: u64,
+        frame: Option<CachedChatFrame>,
+        key: Option<StreamFastKey>,
+    ) {
+        if self.version != version {
+            return;
+        }
+        self.frame = frame;
+        self.fast_key = if self.frame.is_some() { key } else { None };
+        self.mode = if self.frame.is_some() {
+            CacheMode::Clean
+        } else {
+            CacheMode::FullRebuild
+        };
+    }
+
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
+    pub(crate) fn has_fast_frame(&self, session_id: Option<&str>) -> bool {
+        let Some(frame) = self.frame.as_ref() else {
+            return false;
+        };
+        self.fast_key.is_some()
+            && frame.has_messages
+            && frame.live.phase == LivePhase::Running
+            && frame.dock.is_some()
+            && frame.session_id.as_deref() == session_id
+    }
+
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
+    pub(crate) fn matching_fast_frame(
+        &self,
+        session_id: Option<&str>,
+        key: StreamFastKey,
+    ) -> Option<(u64, CachedChatFrame)> {
+        if self.fast_key != Some(key) {
+            return None;
+        }
+        let frame = self.frame.as_ref()?;
+        if !frame.has_messages
+            || frame.live.phase != LivePhase::Running
+            || frame.dock.is_none()
+            || frame.session_id.as_deref() != session_id
+        {
+            return None;
+        }
+        Some((self.version, frame.clone()))
+    }
+
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn cached_tail_plan(&self) -> Option<(u64, CacheMode, CachedChatFrame)> {
         if !matches!(
             self.mode,
@@ -110,6 +171,29 @@ impl ConversationCache {
         Some((self.version, self.mode, frame))
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(crate) fn on_ui_updated(&mut self, value: Option<&Value>) -> StreamEventOutcome {
+        let Some(val) = value else {
+            self.invalidate_full();
+            return StreamEventOutcome::NoOp;
+        };
+        let kind = val.get("kind").and_then(Value::as_str);
+        let sid = val.get("session_id").and_then(Value::as_str);
+        if let Some(stream_kind @ ("stream" | "exec_stream")) = kind {
+            return self.on_stream_ui_updated(stream_kind, sid);
+        }
+        let slot = val
+            .get("slot_id")
+            .or_else(|| val.get("slot"))
+            .and_then(Value::as_str);
+        if matches!(slot, Some("left_rail" | "status_bar" | "overlay")) {
+            return StreamEventOutcome::NoOp;
+        }
+        self.invalidate_full();
+        StreamEventOutcome::NoOp
+    }
+
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn on_agent_delta(
         &mut self,
         session_id: &str,
@@ -142,6 +226,7 @@ impl ConversationCache {
         StreamEventOutcome::SlotUpdated
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn on_exec_output(
         &mut self,
         session_id: &str,
@@ -178,6 +263,7 @@ impl ConversationCache {
         StreamEventOutcome::SlotUpdated
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn on_stream_ui_updated(
         &mut self,
         kind: &str,
@@ -206,7 +292,7 @@ impl ConversationCache {
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 fn resolve_next_markdown(
     existing: Option<&str>,
     delta: Option<&str>,
@@ -221,7 +307,7 @@ fn resolve_next_markdown(
     Some(combined)
 }
 
-#[cfg(feature = "native")]
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 fn diff_markdown_patch(prev: &mut String, next: String) -> StreamEventOutcome {
     if let Some(suffix) = next.strip_prefix(prev.as_str()) {
         if suffix.is_empty() {
@@ -243,7 +329,7 @@ fn diff_markdown_patch(prev: &mut String, next: String) -> StreamEventOutcome {
     })
 }
 
-#[cfg(feature = "native")]
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 fn diff_exec_patch(prev: &mut String, chunk: &str) -> StreamEventOutcome {
     prev.push_str(chunk);
     if prev.len() > MAX_EXEC_STREAM_BYTES {
@@ -261,7 +347,7 @@ fn diff_exec_patch(prev: &mut String, chunk: &str) -> StreamEventOutcome {
     })
 }
 
-#[cfg(feature = "native")]
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 fn trim_head(text: &mut String, max_bytes: usize) {
     if text.len() <= max_bytes {
         return;

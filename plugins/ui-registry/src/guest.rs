@@ -1,18 +1,147 @@
+use std::sync::Mutex;
+
 use nacho_contracts::services;
+use nacho_contracts::ui::{UiSnapshot, UiUpdateReq, UiUpdateRes};
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
 use serde_json::Value;
 
 use crate::api;
+use crate::cache::{CompletedBuild, RegistryCache};
 use crate::host::{Host, HostError, HostFuture, block_on};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
+use crate::snapshot;
+use crate::sync::{
+    INVALIDATION_TOPICS, SyncCursor, SyncJournal, SyncOp, classify_event, load_journal,
+    save_journal,
+};
 
 #[derive(Clone, Copy)]
 struct WasmHost {
     ctx: PluginCtx,
 }
 
+struct GuestState {
+    cache: RegistryCache,
+    journal: SyncJournal,
+    cursor: SyncCursor,
+}
+
+impl Default for GuestState {
+    fn default() -> Self {
+        Self {
+            cache: RegistryCache::new(),
+            journal: SyncJournal::default(),
+            cursor: SyncCursor::default(),
+        }
+    }
+}
+
 #[derive(Default)]
-struct UiRegistryPlugin;
+struct UiRegistryPlugin {
+    state: Mutex<GuestState>,
+}
+
+impl UiRegistryPlugin {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, GuestState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sync_from_storage(&self, host: &WasmHost) {
+        let Some(journal) = block_on(load_journal(host)) else {
+            return;
+        };
+        let mut state = self.lock_state();
+        let GuestState { cache, cursor, .. } = &mut *state;
+        journal.apply_to(cache, cursor);
+    }
+
+    fn record_op(&self, host: &WasmHost, op: SyncOp) {
+        let snapshot_journal = {
+            let mut state = self.lock_state();
+            if state.journal.epoch == 0 {
+                let prev = block_on(load_journal(host)).map_or(0, |j| j.epoch);
+                state.journal = SyncJournal::reset(prev);
+            }
+            state.cache.apply_sync_op(&op);
+            state.journal.record(op);
+            state.cursor.epoch = state.journal.epoch;
+            state.cursor.seq = state.journal.seq;
+            state.journal.clone()
+        };
+        block_on(save_journal(host, &snapshot_journal));
+    }
+
+    fn build_cached_snapshot(
+        &self,
+        host: &WasmHost,
+        include_surfaces: bool,
+    ) -> Result<UiSnapshot, PluginError> {
+        let plan = self.lock_state().cache.plan_build();
+        let meta = match plan.cached_meta {
+            Some(meta) => meta,
+            None => block_on(snapshot::load_meta(host)).map_err(plugin_error)?,
+        };
+        let mut providers = plan.cached_providers;
+        let rendered = block_on(snapshot::render_providers_incremental(
+            host,
+            &meta,
+            &mut providers,
+            plan.dirty_providers.as_ref(),
+            (&plan.render_req, include_surfaces),
+        ));
+        let built = snapshot::assemble_snapshot(&meta, rendered, include_surfaces, plan.version);
+        self.lock_state().cache.finish_build(CompletedBuild {
+            version: plan.version,
+            meta,
+            rendered_providers: providers,
+            snapshot: built.clone(),
+            include_surfaces,
+        });
+        Ok(built)
+    }
+
+    fn serve_snapshot(&self, host: &WasmHost, input: &Payload) -> Result<Payload, PluginError> {
+        let value = request_json(input)?;
+        let include_surfaces = value
+            .get("include_surfaces")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        self.sync_from_storage(host);
+        if let Some(body) = self
+            .lock_state()
+            .cache
+            .try_get_snapshot_bytes(include_surfaces)
+        {
+            return Ok(Payload {
+                content_type: Payload::JSON.to_owned(),
+                body,
+            });
+        }
+        let built = self.build_cached_snapshot(host, include_surfaces)?;
+        Payload::json(&built)
+    }
+
+    fn serve_update(&self, host: &WasmHost, input: &Payload) -> Result<Payload, PluginError> {
+        let req: UiUpdateReq = if input.body.is_empty() {
+            UiUpdateReq::default()
+        } else {
+            input.parse_json()?
+        };
+        let include_surfaces = req.include_surfaces.unwrap_or(false);
+        self.sync_from_storage(host);
+        if let Some(update) = self
+            .lock_state()
+            .cache
+            .try_get_update(req.since_version, include_surfaces)
+        {
+            return Payload::json(&update);
+        }
+        let built = self.build_cached_snapshot(host, include_surfaces)?;
+        Payload::json(&UiUpdateRes::Snapshot {
+            snapshot: Box::new(built),
+        })
+    }
+}
 
 impl Host for WasmHost {
     fn call<'a>(
@@ -28,6 +157,24 @@ impl Host for WasmHost {
                 .call_service(service, method, payload)
                 .map_err(host_error)?;
             response_json(&response)
+        })
+    }
+
+    fn call_bytes<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Vec<u8>,
+    ) -> HostFuture<'a, Result<Vec<u8>, HostError>> {
+        let ctx = self.ctx;
+        Box::pin(async move {
+            let payload = Payload {
+                content_type: Payload::JSON.to_owned(),
+                body: input,
+            };
+            ctx.call_service(service, method, payload)
+                .map(|response| response.body)
+                .map_err(host_error)
         })
     }
 
@@ -52,6 +199,36 @@ impl NachoPlugin for UiRegistryPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(services::UI)?;
+        for topic in INVALIDATION_TOPICS {
+            let _ = ctx.subscribe(topic)?;
+        }
+        let host = WasmHost { ctx };
+        let prev_epoch = block_on(load_journal(&host)).map_or(0, |j| j.epoch);
+        let journal = SyncJournal::reset(prev_epoch);
+        {
+            let mut state = self.lock_state();
+            state.cache.reset();
+            state.cursor = SyncCursor {
+                epoch: journal.epoch,
+                seq: journal.seq,
+            };
+            state.journal = journal.clone();
+        }
+        block_on(save_journal(&host, &journal));
+        Ok(())
+    }
+
+    fn unmount(&self, _ctx: PluginCtx) -> Result<(), PluginError> {
+        self.lock_state().cache.reset();
+        Ok(())
+    }
+
+    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
+        let Some(op) = classify_event(topic, &data.body) else {
+            return Ok(());
+        };
+        let host = WasmHost { ctx };
+        self.record_op(&host, op);
         Ok(())
     }
 
@@ -62,10 +239,19 @@ impl NachoPlugin for UiRegistryPlugin {
         method: &str,
         input: Payload,
     ) -> Result<Payload, PluginError> {
-        let value = request_json(&input)?;
         let host = WasmHost { ctx };
+        if service == services::UI && method == "get_snapshot" {
+            return self.serve_snapshot(&host, &input);
+        }
+        if service == services::UI && method == "get_update" {
+            return self.serve_update(&host, &input);
+        }
+        let value = request_json(&input)?;
         let output =
             block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
+        if service == services::UI && method != "dispatch_action" {
+            self.record_op(&host, SyncOp::Domain { refresh_meta: true });
+        }
         Payload::json(&output)
     }
 }

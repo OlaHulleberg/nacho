@@ -1,9 +1,7 @@
 use std::sync::Mutex;
 
-use nacho_contracts::ui::{
-    UiPatchEvent, UiSlotUpdatedEvent, UiSnapshot, UiUpdateReq, UiUpdateRes,
-};
-use nacho_contracts::{services, topics};
+use nacho_contracts::services;
+use nacho_contracts::ui::{UiSnapshot, UiUpdateReq, UiUpdateRes};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
@@ -12,25 +10,7 @@ use crate::cache::{CompletedBuild, RegistryCache};
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 use crate::snapshot;
-
-const INVALIDATION_TOPICS: [&str; 16] = [
-    topics::UI_UPDATED,
-    topics::UI_SLOT_UPDATED,
-    topics::UI_PATCH,
-    topics::SESSION_EVENT,
-    topics::AGENT_STEP,
-    topics::AGENT_THINKING,
-    topics::AGENT_DELTA,
-    topics::AGENT_TOOL_CALL,
-    topics::AGENT_TOOL_RESULT,
-    topics::EXEC_OUTPUT,
-    topics::AGENT_DONE,
-    topics::AGENT_CANCELLED,
-    topics::ORCHESTRATION_UPDATED,
-    topics::SWARM_UPDATED,
-    topics::GITHUB_UPDATED,
-    topics::PLUGIN_DEACTIVATED,
-];
+use crate::sync::{INVALIDATION_TOPICS, classify_event};
 
 pub struct UiRegistryNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -54,36 +34,11 @@ impl UiRegistryNativePlugin {
     }
 
     fn handle_event(&self, topic: &str, payload: &Payload) {
+        let Some(op) = classify_event(topic, &payload.body) else {
+            return;
+        };
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        match topic {
-            topics::UI_PATCH => {
-                if let Ok(event) = payload.parse_json::<UiPatchEvent>() {
-                    cache.on_patch_event(event);
-                }
-            }
-            topics::UI_SLOT_UPDATED => {
-                let event = payload
-                    .parse_json::<UiSlotUpdatedEvent>()
-                    .unwrap_or_default();
-                cache.on_slot_updated(event);
-            }
-            topics::AGENT_DELTA | topics::EXEC_OUTPUT => {
-                cache.on_stream_event();
-            }
-            topics::UI_UPDATED => {
-                if is_stream_ui_update(payload) {
-                    cache.on_stream_event();
-                } else {
-                    cache.on_domain_invalidation(true);
-                }
-            }
-            topics::PLUGIN_DEACTIVATED => {
-                cache.on_domain_invalidation(true);
-            }
-            _ => {
-                cache.on_domain_invalidation(false);
-            }
-        }
+        cache.apply_sync_op(&op);
     }
 
     async fn build_cached_snapshot(
@@ -306,23 +261,14 @@ impl PluginInstance for UiRegistryNativePlugin {
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
+            let refresh_meta = method != "dispatch_action";
             self.cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .on_domain_invalidation(true);
+                .on_domain_invalidation(refresh_meta);
             Payload::json(&output)
         })
     }
-}
-
-fn is_stream_ui_update(payload: &Payload) -> bool {
-    let Ok(value) = serde_json::from_slice::<Value>(&payload.body) else {
-        return false;
-    };
-    matches!(
-        value.get("kind").and_then(Value::as_str),
-        Some("stream" | "exec_stream")
-    )
 }
 
 fn request_json(payload: &Payload) -> Result<Value, KernelError> {
