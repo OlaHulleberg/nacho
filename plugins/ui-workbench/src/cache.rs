@@ -247,7 +247,7 @@ async fn refresh_compute<H: Host>(host: &H, session_id: &str) -> bool {
     let previous = get_entry::<H, ComputeStatus>(host, &key).await;
     let mut changed = match previous.as_ref().map(|entry| &entry.value) {
         Some(prev) => prev != &fresh,
-        None => fresh != ComputeStatus::default(),
+        None => compute::is_remote(&fresh),
     };
     put_entry(host, &key, &fresh).await;
     if compute::is_remote(&fresh)

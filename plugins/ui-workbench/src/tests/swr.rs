@@ -179,3 +179,34 @@ fn drawer_context_fans_out_reads_via_call_parallel_and_unmount_cancels_timers() 
     assert_eq!(call_count(&host, "service.timer.cancel_owner"), 1);
     assert!(host.timers.lock().expect("timers").is_empty());
 }
+
+#[test]
+fn initial_local_compute_refresh_caches_without_spurious_slot_update() {
+    let mut host = host();
+    host.timer_enabled = true;
+    host.seed_studio(json!({"selected_session_id":"sess-local","drawer":"changes"}));
+    *host.compute.lock().expect("compute") = json!({
+        "session_id": "sess-local",
+        "runtime_id": "local",
+        "state": "none",
+        "can_sleep": false,
+        "can_pull_changes": false
+    });
+
+    let _ = render(&host);
+    let compute_timer = host
+        .timers
+        .lock()
+        .expect("timers")
+        .iter()
+        .find(|t| t["payload"]["kind"] == "compute")
+        .cloned()
+        .expect("compute timer");
+    block_on(api::handle_event(
+        &host,
+        REFRESH_TOPIC,
+        compute_timer["payload"].clone(),
+    ))
+    .expect("refresh local compute");
+    assert!(slot_events(&host).is_empty());
+}
