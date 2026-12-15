@@ -223,7 +223,12 @@ fn compute_status_and_changes_enforce_explicit_bounded_timeouts() {
     assert_eq!(reqs.len(), 2);
     assert!(reqs[0]["url"].as_str().unwrap().ends_with("/sessions/s-bound/compute/status"));
     assert_eq!(reqs[0]["timeout_ms"], 6_000);
-    assert!(reqs[1]["url"].as_str().unwrap().ends_with("/sessions/s-bound/changes"));
+    assert!(
+        reqs[1]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/sessions/s-bound/changes?view=status")
+    );
     assert_eq!(reqs[1]["timeout_ms"], 10_000);
     assert_eq!(api::get_timeout_ms("https://w.test/sessions/a/compute/status?x=1"), Some(6_000));
     assert_eq!(api::get_timeout_ms("https://w.test/sessions/a/changes?x=1"), Some(10_000));
@@ -237,4 +242,24 @@ fn optional_pool_discovery_requires_device_enrollment() {
     let error = dispatch(&host, "pool_operation", request).unwrap_err();
     assert_eq!(error.code, "pool_unavailable");
     assert!(host.http_requests().is_empty());
+}
+
+#[test]
+fn remote_git_diff_requests_filtered_diff_view() {
+    let host = with_config();
+    host.http_responses.lock().unwrap().push_back(http_ok(json!({
+        "source": "boat_vm",
+        "diffs": {
+            "src/a b.rs": { "path": "src/a b.rs", "additions": 2, "deletions": 1, "lines": [] }
+        }
+    })));
+    let res = dispatch(
+        &host,
+        "remote_git_diff",
+        json!({ "session_id": "s1", "path": "src/a b.rs" }),
+    )
+    .unwrap();
+    assert_eq!(res["additions"], 2);
+    let url = host.http_requests()[0]["url"].as_str().unwrap().to_owned();
+    assert!(url.ends_with("/sessions/s1/changes?view=diff&path=src/a%20b.rs"));
 }

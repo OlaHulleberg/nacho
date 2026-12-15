@@ -2,6 +2,7 @@ use super::transport::Events;
 use super::*;
 use futures_util::SinkExt;
 use reqwest::header::{HeaderName, HeaderValue};
+use std::sync::OnceLock;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::{Error, Message, client::IntoClientRequest};
@@ -13,17 +14,23 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const PING_INTERVAL: Duration = Duration::from_secs(25);
 const PONG_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn connector() -> Result<Connector, KernelError> {
+fn build_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+    rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .map_err(header_err)?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    Ok(Connector::Rustls(Arc::new(config)))
+    .map_err(|err| err.to_string())
+    .map(|builder| Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
+}
+
+fn connector() -> Result<Connector, KernelError> {
+    static TLS: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    match TLS.get_or_init(build_tls_config) {
+        Ok(config) => Ok(Connector::Rustls(Arc::clone(config))),
+        Err(err) => Err(KernelError::plugin("http", err.clone())),
+    }
 }
 
 pub(super) async fn run(events: &Events, req: &HttpWatchReq) -> Result<Value, KernelError> {

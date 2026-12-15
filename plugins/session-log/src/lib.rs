@@ -107,7 +107,11 @@ impl SessionLogPlugin {
     fn invalidate_from_input(&self, method: &str, body: &[u8]) {
         if !matches!(
             method,
-            "project_remote" | "append_event" | "delete_session" | "fork_session"
+            "project_remote"
+                | "project_remote_batch"
+                | "append_event"
+                | "delete_session"
+                | "fork_session"
         ) {
             return;
         }

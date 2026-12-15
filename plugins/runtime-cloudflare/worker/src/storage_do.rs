@@ -64,6 +64,12 @@ fn char_count(text: &str) -> i64 {
     text.chars().count() as i64
 }
 
+pub(crate) fn ensure_tables(sql: &SqlStorage) -> Result<(), KernelError> {
+    sql.exec(CREATE_KV, Vec::new()).map_err(storage_failure)?;
+    sql.exec(CREATE_LOGS, Vec::new()).map_err(storage_failure)?;
+    Ok(())
+}
+
 pub(crate) fn read_kv<T: DeserializeOwned>(
     sql: &SqlStorage,
     namespace: &str,

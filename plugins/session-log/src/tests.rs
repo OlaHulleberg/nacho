@@ -20,6 +20,8 @@ struct Fake {
     entries: BTreeMap<(String, String), Value>,
     logs: BTreeMap<String, Vec<Value>>,
     emitted: Vec<(String, Value)>,
+    batch_enabled: bool,
+    batch_calls: usize,
 }
 
 #[derive(Default)]
@@ -99,6 +101,32 @@ impl Store for FakeStore {
             let log = state.logs.entry(request.append.stream).or_default();
             log.push(request.append.data);
             Ok(log.len() as u64)
+        })
+    }
+
+    async fn log_compare_append_batch(
+        &self,
+        request: nacho_contracts::storage::LogCompareAppendBatchReq,
+    ) -> Result<Vec<u64>, Fault> {
+        let enabled = self.with(|state| state.batch_enabled);
+        if !enabled {
+            return Err(Fault::new("unknown_method", "log_compare_append_batch"));
+        }
+        self.with(|state| {
+            state.batch_calls += 1;
+            let kv = request.checkpoint.write;
+            let key = (kv.namespace, kv.key);
+            if state.entries.get(&key) != request.checkpoint.expected.as_ref() {
+                return Ok(Vec::new());
+            }
+            state.entries.insert(key, kv.value);
+            let mut seqs = Vec::with_capacity(request.appends.len());
+            for append in request.appends {
+                let log = state.logs.entry(append.stream).or_default();
+                log.push(append.data);
+                seqs.push(log.len() as u64);
+            }
+            Ok(seqs)
         })
     }
 
@@ -364,4 +392,30 @@ fn remote_projection_marks_only_the_notification_as_replayed() {
         &json!({"session_id":"s","after_seq":0}),
     );
     assert_eq!(history["events"][0], event);
+}
+
+#[test]
+fn remote_batch_projection_appends_atomically_and_falls_back_when_unsupported() {
+    for batch_enabled in [true, false] {
+        let store = FakeStore::default();
+        store.with(|state| state.batch_enabled = batch_enabled);
+        call(&store, "create_session", &session("s", "Seed"));
+        let events = vec![
+            json!({"session_id":"s","kind":"user_message","seq":1,"payload":{"content":"a"}}),
+            json!({"session_id":"s","kind":"assistant_message","seq":2,"payload":{"content":"b"}}),
+        ];
+        let req = json!({"source":"remote","session_id":"s","events":events});
+        assert_eq!(call(&store, "project_remote_batch", &req), 2);
+        assert_eq!(call(&store, "project_remote_batch", &req), 2);
+        store.with(|state| {
+            assert_eq!(state.emitted.len(), 2);
+            assert_eq!(state.batch_calls, usize::from(batch_enabled));
+        });
+        let history = call(
+            &store,
+            "get_events",
+            &json!({"session_id":"s","after_seq":0}),
+        );
+        assert_eq!(history["events"].as_array().expect("events").len(), 2);
+    }
 }

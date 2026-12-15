@@ -42,6 +42,7 @@ struct FakeHost {
     http_responses: Mutex<VecDeque<Value>>,
     http_requests: Mutex<Vec<Value>>,
     appended_events: Mutex<Vec<Value>>,
+    enable_parallel: Mutex<bool>,
 }
 
 impl FakeHost {
@@ -57,6 +58,18 @@ impl FakeHost {
             (services::KERNEL_CONTROL, "status") => {
                 let count = *self.active_work.lock().unwrap();
                 Ok(json!({"active_work_count":count, "is_idle":count == 0}))
+            }
+            (services::KERNEL_CONTROL, "call_parallel") if *self.enable_parallel.lock().unwrap() => {
+                let calls: Vec<nacho_contracts::protocol::ParallelCall> =
+                    serde_json::from_value(input).unwrap();
+                let results: Vec<Result<Value, String>> = calls
+                    .into_iter()
+                    .map(|call| {
+                        self.handle(&call.service, &call.method, call.input)
+                            .map_err(|e| e.message)
+                    })
+                    .collect();
+                Ok(json!(results))
             }
             (services::STORAGE, "log_append") => {
                 let mut log = self.deployment_log.lock().unwrap();

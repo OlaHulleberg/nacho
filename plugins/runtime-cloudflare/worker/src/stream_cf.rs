@@ -26,10 +26,17 @@ struct ExecDraft {
 struct ActiveRun {
     identity: Arc<()>,
     root_seq: u64,
+    has_child_events: bool,
     status: Value,
     drafts: BTreeMap<String, String>,
     exec_drafts: BTreeMap<String, ExecDraft>,
     sinks: Vec<Sender<SseChunk>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct DoneMeta {
+    pub seq: u64,
+    pub has_children: bool,
 }
 
 impl ActiveRun {
@@ -132,6 +139,21 @@ impl StreamHub {
         }
     }
 
+    pub fn finish_turn_with_meta(&self, session_id: &str, mut terminal: Value, meta: DoneMeta) {
+        if let Some(mut run) = self.runs().remove(session_id) {
+            if terminal.get("type").and_then(Value::as_str) == Some("done")
+                && let Some(obj) = terminal.as_object_mut()
+            {
+                obj.insert("seq".into(), json!(meta.seq.max(run.root_seq)));
+                obj.insert(
+                    "has_children".into(),
+                    json!(run.has_child_events || meta.has_children),
+                );
+            }
+            run.send(&terminal);
+        }
+    }
+
     pub fn broadcast_status(&self, sid: &str, status: Value) {
         if let Some(run) = self.runs().get_mut(sid) {
             run.status = status;
@@ -184,8 +206,12 @@ impl StreamHub {
     pub fn broadcast_event(&self, sid: &str, event: &Value) {
         let frame = json!({"type":"event","event":event});
         self.broadcast(sid, frame, |run, root| {
-            if root && let Some(seq) = event["seq"].as_u64() {
-                run.root_seq = run.root_seq.max(seq);
+            if root {
+                if let Some(seq) = event["seq"].as_u64() {
+                    run.root_seq = run.root_seq.max(seq);
+                }
+            } else {
+                run.has_child_events = true;
             }
             if event["kind"] != "usage_recorded" {
                 run.drafts.remove(sid);

@@ -101,5 +101,31 @@ fn passive_parser_only_retains_the_unfinished_line() {
     assert_eq!(tracker.raw_body, b"data: {\"type\":\"");
     tracker.push_chunk(b"done\"}\r\n\r\n", &spec);
     assert!(tracker.raw_body.is_empty());
-    assert!(matches!(tracker.frames.as_slice(), [TurnFrame::Done]));
+    assert!(matches!(
+        tracker.frames.as_slice(),
+        [TurnFrame::Done { .. }]
+    ));
+}
+
+#[test]
+fn done_frame_parses_seq_and_has_children_fields() {
+    let spec = StreamSpec {
+        session_id: "s",
+        protocol: "nacho-turn",
+        extractor: None,
+        replay: None,
+        passive: true,
+    };
+    let mut tracker = StreamTracker::new();
+    tracker.push_chunk(
+        b"data: {\"type\":\"done\",\"seq\":12,\"has_children\":false}\n\n",
+        &spec,
+    );
+    assert!(matches!(
+        tracker.frames.as_slice(),
+        [TurnFrame::Done {
+            seq: Some(12),
+            has_children: Some(false),
+        }]
+    ));
 }

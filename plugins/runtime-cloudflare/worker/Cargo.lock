@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "session-log"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

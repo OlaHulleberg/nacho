@@ -100,6 +100,12 @@ pub struct LogCompareAppendReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogCompareAppendBatchReq {
+    pub checkpoint: KvComparePutReq,
+    pub appends: Vec<LogAppendReq>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogTailReq {
     pub stream: String,
     pub limit: usize,

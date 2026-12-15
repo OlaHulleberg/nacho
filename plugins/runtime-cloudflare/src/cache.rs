@@ -12,7 +12,7 @@ use crate::api::{self, CloudflareConfig};
 use crate::host::Host;
 use crate::manifest::RUNTIME_ID;
 use crate::native::ContextHost;
-use crate::sync::{self, RemoteChangesPayload};
+use crate::sync;
 
 const COMPUTE_TTL: Duration = Duration::from_secs(5);
 const CHANGES_TTL: Duration = Duration::from_secs(8);
@@ -23,15 +23,21 @@ struct ComputeEntry {
     refreshing: bool,
 }
 
-struct ChangesEntry {
-    value: RemoteChangesPayload,
+struct StatusEntry {
+    value: GitStatusRes,
+    updated_at: Instant,
+}
+
+struct DiffEntry {
+    value: GitDiffRes,
     updated_at: Instant,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct RemoteCache {
     compute: Arc<Mutex<HashMap<String, ComputeEntry>>>,
-    changes: Arc<Mutex<HashMap<String, ChangesEntry>>>,
+    status: Arc<Mutex<HashMap<String, StatusEntry>>>,
+    diffs: Arc<Mutex<HashMap<(String, String), DiffEntry>>>,
 }
 
 impl RemoteCache {
@@ -40,10 +46,14 @@ impl RemoteCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(session_id);
-        self.changes
+        self.status
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(session_id);
+        self.diffs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(sid, _), _| sid != session_id);
     }
 
     pub(crate) fn clear(&self) {
@@ -51,7 +61,11 @@ impl RemoteCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.changes
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.diffs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -86,8 +100,28 @@ impl RemoteCache {
         ctx: Context,
         session_id: &str,
     ) -> Result<GitStatusRes, String> {
-        let payload = self.load_changes(ctx, session_id).await?;
-        Ok(payload.status)
+        if let Some(cached) = self
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .filter(|entry| entry.updated_at.elapsed() < CHANGES_TTL)
+        {
+            return Ok(cached.value.clone());
+        }
+        let host = ContextHost::new(ctx);
+        let config = api::load_config(&host).await.map_err(|e| e.message)?;
+        let fresh = sync::remote_git_status(&host, &config, session_id)
+            .await
+            .map_err(|e| e.message)?;
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            session_id.to_owned(),
+            StatusEntry {
+                value: fresh.clone(),
+                updated_at: Instant::now(),
+            },
+        );
+        Ok(fresh)
     }
 
     pub(crate) async fn remote_git_diff(
@@ -99,39 +133,28 @@ impl RemoteCache {
         let Some(path) = path else {
             return Ok(GitDiffRes::default());
         };
-        let payload = self.load_changes(ctx, session_id).await?;
-        Ok(payload.diffs.get(path).cloned().unwrap_or_default())
-    }
-
-    async fn load_changes(
-        &self,
-        ctx: Context,
-        session_id: &str,
-    ) -> Result<RemoteChangesPayload, String> {
+        let key = (session_id.to_owned(), path.to_owned());
         if let Some(cached) = self
-            .changes
+            .diffs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
+            .get(&key)
             .filter(|entry| entry.updated_at.elapsed() < CHANGES_TTL)
         {
             return Ok(cached.value.clone());
         }
         let host = ContextHost::new(ctx);
         let config = api::load_config(&host).await.map_err(|e| e.message)?;
-        let fresh = sync::fetch_remote_changes(&host, &config, session_id)
+        let fresh = sync::remote_git_diff(&host, &config, session_id, Some(path))
             .await
             .map_err(|e| e.message)?;
-        self.changes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                session_id.to_owned(),
-                ChangesEntry {
-                    value: fresh.clone(),
-                    updated_at: Instant::now(),
-                },
-            );
+        self.diffs.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            key,
+            DiffEntry {
+                value: fresh.clone(),
+                updated_at: Instant::now(),
+            },
+        );
         Ok(fresh)
     }
 

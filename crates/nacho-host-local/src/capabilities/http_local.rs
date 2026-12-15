@@ -46,6 +46,10 @@ impl LocalHttpPlugin {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_while_idle(true)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -146,7 +150,7 @@ impl LocalHttpPlugin {
         if status >= 500 {
             log_http_server_error(&req.method, &req.url, status);
         }
-        let headers = collect_headers(response.headers());
+        let mut headers = collect_headers(response.headers());
         if !(200..300).contains(&status) {
             let body = response.text().await.map_err(|err| {
                 log_http_failure(&req.method, &req.url, &err);
@@ -166,6 +170,9 @@ impl LocalHttpPlugin {
             passive: false,
         };
         let tracker = stream_body(response, self.context(), &spec).await?;
+        if tracker.caught_up {
+            headers.insert("x-nacho-replay-caught-up".to_owned(), "1".to_owned());
+        }
         let body = String::from_utf8_lossy(&tracker.raw_body).into_owned();
         Payload::json(&HttpResponse {
             status,
@@ -354,6 +361,7 @@ struct StreamTracker {
     cursors: BTreeMap<String, u64>,
     frames: Vec<TurnFrame>,
     terminal: Option<(&'static str, Option<String>)>,
+    caught_up: bool,
     pending_status: Option<KvPutReq>,
     last_proxy_status: String,
     last_flush: Instant,
@@ -373,6 +381,7 @@ impl StreamTracker {
             cursors: BTreeMap::new(),
             frames: Vec::new(),
             terminal: None,
+            caught_up: false,
             pending_status: None,
             last_proxy_status: String::new(),
             last_flush: now.checked_sub(FLUSH_INTERVAL).unwrap_or(now),
@@ -463,7 +472,12 @@ impl StreamTracker {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum TurnFrame {
     Snapshot(snapshot::Snapshot),
-    Done,
+    Done {
+        #[serde(default)]
+        seq: Option<u64>,
+        #[serde(default)]
+        has_children: Option<bool>,
+    },
     Error {
         message: Option<String>,
     },
@@ -731,7 +745,12 @@ async fn flush_frames(
     for frame in std::mem::take(&mut tracker.frames) {
         match frame {
             TurnFrame::Snapshot(snapshot) => snapshot.apply(ctx, tracker, replay).await?,
-            TurnFrame::Done => tracker.terminal = Some(("done", None)),
+            TurnFrame::Done { seq, has_children } => {
+                tracker.caught_up = seq.is_some_and(|done_seq| {
+                    has_children == Some(false) && tracker.cursors.get(root) == Some(&done_seq)
+                });
+                tracker.terminal = Some(("done", None));
+            }
             TurnFrame::Idle => tracker.terminal = Some(("idle", None)),
             TurnFrame::Error { message } => tracker.terminal = Some(("error", message)),
             TurnFrame::Status { status } if status.session_id == *root => {

@@ -60,7 +60,7 @@ nacho-ui-theme-obsidian = { path = "../../plugins/ui-theme-obsidian", features =
 nacho-ui-workbench = { path = "../../plugins/ui-workbench", features = ["native"] }
 nacho-plugin-usage = { path = "../../plugins/usage", features = ["native"] }
 nacho-web = { path = "../nacho-web" }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream", "gzip", "brotli", "deflate"] }
 rpc-acp = { path = "../../plugins/rpc-acp" }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

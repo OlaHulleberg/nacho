@@ -175,6 +175,24 @@ pub(super) async fn attach(
         .await
 }
 
+async fn finish_terminal(
+    host: &impl Host,
+    c: &CloudflareConfig,
+    watch: &Watch,
+    id: &str,
+    caught_up: bool,
+) -> Result<(), HostError> {
+    if !caught_up {
+        let _ = replay::catch_up(host, c, id).await;
+    }
+    if Watch::read(host, TURN).await?.generation == watch.generation {
+        hint(host, id, false).await?;
+        store::delete(host, NAMESPACE, "watch:turn").await;
+        emit_pull(host).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn closed(
     host: &impl Host,
     c: &CloudflareConfig,
@@ -189,12 +207,7 @@ pub(super) async fn closed(
         return Ok(());
     }
     if matches!(data["terminal"].as_str(), Some("done" | "error" | "idle")) {
-        let _ = replay::catch_up(host, c, id).await;
-        if Watch::read(host, TURN).await?.generation == watch.generation {
-            hint(host, id, false).await?;
-            store::delete(host, NAMESPACE, "watch:turn").await;
-            emit_pull(host).await?;
-        }
+        finish_terminal(host, c, &watch, id, data["caught_up"] == true).await?;
     } else if desired(host, &watch).await? == watch.session {
         watch.backoff(host, TURN).await?;
     } else {

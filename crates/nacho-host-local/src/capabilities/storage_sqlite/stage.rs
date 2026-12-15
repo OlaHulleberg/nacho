@@ -1,5 +1,7 @@
 use super::*;
-use nacho_contracts::storage::{KvComparePutReq, LogCompareAppendReq, LogTailReq};
+use nacho_contracts::storage::{
+    KvComparePutReq, LogCompareAppendBatchReq, LogCompareAppendReq, LogTailReq,
+};
 use serde_json::Value;
 
 type Writes = BTreeMap<(String, String), Option<Value>>;
@@ -112,6 +114,10 @@ impl KvStage {
                 self.pending()
                     .compare(storage, caller, req.checkpoint, Some(req.append))
             }
+            StorageMethod::LogCompareAppendBatch => {
+                let req: LogCompareAppendBatchReq = input.parse_json()?;
+                self.pending().compare_batch(storage, caller, req)
+            }
             StorageMethod::LogAppend => {
                 let seq = self.pending().append(storage, input.parse_json()?)?;
                 Payload::json(&LogAppendRes { seq })
@@ -191,6 +197,37 @@ impl Pending {
         }
         self.writes.insert(key, Some(req.write.value));
         Ok(result)
+    }
+
+    fn compare_batch(
+        &mut self,
+        storage: &SqliteStoragePlugin,
+        caller: &Caller,
+        req: LogCompareAppendBatchReq,
+    ) -> Result<Payload, KernelError> {
+        let key = (req.checkpoint.write.namespace, req.checkpoint.write.key);
+        storage.authorize_namespace(caller, &key.0)?;
+        if req.appends.is_empty() {
+            return Payload::json(&Vec::<u64>::new());
+        }
+        let staged = self.writes.get(&key);
+        let matches = match staged {
+            Some(value) => value == &req.checkpoint.expected,
+            None => stored_value(&*storage.connection()?, &key.0, &key.1)? == req.checkpoint.expected,
+        };
+        if !matches {
+            return Payload::json(&Vec::<u64>::new());
+        }
+        let check_at_commit = staged.is_none();
+        let mut seqs = Vec::with_capacity(req.appends.len());
+        for entry in req.appends {
+            seqs.push(self.append(storage, entry)?);
+        }
+        if check_at_commit {
+            self.expected.insert(key.clone(), req.checkpoint.expected);
+        }
+        self.writes.insert(key, Some(req.checkpoint.write.value));
+        Payload::json(&seqs)
     }
 
     fn list(

@@ -64,14 +64,19 @@ pub(super) async fn internal(
     response.json().await
 }
 
-async fn verify(env: &Env, token: &str) -> Result<Option<String>> {
+fn lookup_cached(token: &str, start: i64) -> (u64, String, Option<String>) {
     let digest = hash(token);
-    let start = now();
     let (generation, hit) = CACHE.with_borrow_mut(|cache| {
         cache.entries.retain(|(_, _, expiry)| *expiry > start);
         let hit = cache.entries.iter().find(|(key, _, _)| equal(key, &digest));
         (cache.generation, hit.map(|(_, id, _)| id.clone()))
     });
+    (generation, digest, hit)
+}
+
+async fn verify(env: &Env, token: &str) -> Result<Option<String>> {
+    let start = now();
+    let (generation, digest, hit) = lookup_cached(token, start);
     if hit.is_some() {
         return Ok(hit);
     }
@@ -109,6 +114,12 @@ pub(crate) async fn authorize(
         return Ok(None);
     }
     if token.starts_with("ndev_") {
+        if path.starts_with("/sync/") {
+            if let (_, _, Some(id)) = lookup_cached(&token, now()) {
+                req.headers_mut()?.set(DEVICE, &id)?;
+            }
+            return Ok(None);
+        }
         if let Some(id) = verify(env, &token).await? {
             req.headers_mut()?.set(DEVICE, &id)?;
             return Ok(None);
